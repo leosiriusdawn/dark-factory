@@ -863,7 +863,7 @@ class TestRepairSelfSwapGate:
     async def test_replacement_equal_to_victim_is_refused_before_any_io(
         self, tmp_path, spelling, reason, justification
     ):
-        """Case-insensitively equal, because that is what ``_is_citation_of`` matches.
+        """Case-insensitively equal, because that is what ``is_citation_of`` matches.
 
         Neither backend normalises UUID case on read-back, so an
         upper-cased replacement is the SAME citation and would be re-appended
@@ -1645,7 +1645,7 @@ class TestRepairDropOnlyAndIdempotency:
 class TestRepairCitationMatching:
     """Which stored entries the victim/replacement ids actually match.
 
-    Both discriminators inside ``_is_citation_of`` are load-bearing and both
+    Both discriminators inside ``is_citation_of`` are load-bearing and both
     were previously unpinned: deleting either left the whole suite green.
     """
 
@@ -1655,7 +1655,7 @@ class TestRepairCitationMatching:
 
         The dangerous shape, not the parameter gate: ``store='mem0'`` is a legal
         argument, so the earlier ``store != SUPPORTED_STORE`` check does not
-        fire — only ``_is_citation_of``'s per-entry store discriminator stands
+        fire — only ``is_citation_of``'s per-entry store discriminator stands
         between a mem0 repair and DELETING a valid graph citation that happens
         to share the id. (A supersession can leave the same UUID dangling in
         mem0 while the graph edge is untouched, so this is not a contrived
