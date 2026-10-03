@@ -1,10 +1,15 @@
 """Tests for the memory-level shared-citation guard (task 5151, esc-3796-1 (e))."""
 
 import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
 
 from fused_memory.reconciliation.shared_citation_guard import (
     FindingCiter,
     collect_finding_citers,
+    scan_finding_citations,
 )
 
 MEMORY_ID = '0537dbec-f74a-4430-bd39-9e719a361ac8'
@@ -200,3 +205,43 @@ class TestCollectFindingCiters:
         ]
 
         assert _ids(collect_finding_citers(rows, MEMORY_ID)) == [('run-good', 'f-good')]
+
+
+def _journal(rows: list | None = None, *, side_effect: BaseException | None = None):
+    return SimpleNamespace(
+        find_runs_citing_memory=AsyncMock(return_value=rows or [], side_effect=side_effect)
+    )
+
+
+class TestScanFindingCitations:
+    @pytest.mark.asyncio
+    async def test_returns_live_citers_for_a_cited_memory(self):
+        journal = _journal([_row('run-a', [_finding('f-1')])])
+
+        citers = await scan_finding_citations(journal, MEMORY_ID)
+
+        assert _ids(citers) == [('run-a', 'f-1')]
+        journal.find_runs_citing_memory.assert_awaited_once_with(MEMORY_ID)
+
+    @pytest.mark.asyncio
+    async def test_prose_only_superset_is_narrowed_to_nothing(self):
+        prose = _finding('f-1', cited=[], description=f'see {MEMORY_ID}')
+        journal = _journal([_row('run-a', [prose])])
+
+        assert await scan_finding_citations(journal, MEMORY_ID) == []
+        journal.find_runs_citing_memory.assert_awaited_once_with(MEMORY_ID)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('fragment', ['0537dbec', '%', ''])
+    async def test_non_uuid_id_never_reaches_the_corpus(self, fragment):
+        journal = _journal([_row('run-a', [_finding('f-1')])])
+
+        assert await scan_finding_citations(journal, fragment) == []
+        journal.find_runs_citing_memory.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_journal_failure_propagates(self):
+        journal = _journal(side_effect=RuntimeError('database is locked'))
+
+        with pytest.raises(RuntimeError, match='database is locked'):
+            await scan_finding_citations(journal, MEMORY_ID)
