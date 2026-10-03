@@ -1781,3 +1781,92 @@ class TestMemoryServiceReconJournalWiring:
         svc.set_recon_journal(journal)
 
         assert svc.recon_journal is journal
+
+
+class TestFindRunsCitingMemory:
+    """The shared-citation guard's corpus read (task 5151, esc-3796-1 (e)).
+
+    A deliberate SUPERSET — narrowed by ``shared_citation_guard`` — that is
+    cross-project and unbounded, because any narrowing here fails open.
+    """
+
+    MEMORY_ID = '0537dbec-f74a-4430-bd39-9e719a361ac8'
+
+    @staticmethod
+    async def _seed(journal, text: str, project_id: str = 'test-project') -> str:
+        run_id = str(uuid.uuid4())
+        await journal.start_run(
+            ReconciliationRun(
+                id=run_id,
+                project_id=project_id,
+                run_type=RunType.full,
+                trigger_reason='test',
+                started_at=datetime.now(UTC),
+                status=RunStatus.running,
+            )
+        )
+        await journal.update_run_stage_reports(
+            run_id,
+            {
+                'memory_consolidator': {
+                    'stage': 'memory_consolidator',
+                    'items_flagged': [{'finding_id': 'f-1', 'description': text}],
+                }
+            },
+        )
+        return run_id
+
+    @pytest.mark.asyncio
+    async def test_returns_only_matching_rows_as_raw_projections(self, journal):
+        hit = await self._seed(journal, f'cites {self.MEMORY_ID}')
+        await self._seed(journal, 'cites nothing at all')
+
+        rows = await journal.find_runs_citing_memory(self.MEMORY_ID)
+
+        assert [row['id'] for row in rows] == [hit]
+        assert set(rows[0]) == {'id', 'project_id', 'status', 'stage_reports'}
+        assert rows[0]['project_id'] == 'test-project'
+        assert rows[0]['status'] == 'running'
+        blob = json.loads(rows[0]['stage_reports'])
+        assert self.MEMORY_ID in json.dumps(blob)
+
+    @pytest.mark.asyncio
+    async def test_returns_empty_list_when_nothing_matches(self, journal):
+        await self._seed(journal, 'cites nothing at all')
+
+        assert await journal.find_runs_citing_memory(self.MEMORY_ID) == []
+
+    @pytest.mark.asyncio
+    async def test_is_not_project_scoped(self, journal):
+        first = await self._seed(journal, self.MEMORY_ID, project_id='dark_factory')
+        second = await self._seed(journal, self.MEMORY_ID, project_id='reify')
+
+        rows = await journal.find_runs_citing_memory(self.MEMORY_ID)
+
+        assert {(row['id'], row['project_id']) for row in rows} == {
+            (first, 'dark_factory'),
+            (second, 'reify'),
+        }
+
+    @pytest.mark.asyncio
+    async def test_is_never_truncated(self, journal):
+        seeded = {await self._seed(journal, self.MEMORY_ID) for _ in range(60)}
+
+        rows = await journal.find_runs_citing_memory(self.MEMORY_ID)
+
+        assert {row['id'] for row in rows} == seeded
+
+    @pytest.mark.asyncio
+    async def test_like_wildcards_are_escaped(self, journal):
+        await self._seed(journal, 'abc')
+
+        assert await journal.find_runs_citing_memory('a_c') == []
+        assert await journal.find_runs_citing_memory('%') == []
+
+    @pytest.mark.asyncio
+    async def test_matching_is_case_insensitive(self, journal):
+        upper = await self._seed(journal, self.MEMORY_ID.upper())
+
+        rows = await journal.find_runs_citing_memory(self.MEMORY_ID)
+
+        assert [row['id'] for row in rows] == [upper]
