@@ -785,6 +785,40 @@ class ReconciliationJournal:
         )
         return [_row_to_run(row) for row in rows]
 
+    async def find_runs_citing_memory(self, memory_id: str) -> list[dict[str, Any]]:
+        """Every run whose ``stage_reports`` text contains ``memory_id``.
+
+        A deliberate SUPERSET: prose quoting the id matches too, so the caller
+        MUST narrow it with ``shared_citation_guard.collect_finding_citers``.
+
+        Deliberately NOT project-scoped: the 43-citer memory measured for task
+        5151 returns 0 rows under ``project_id='dark_factory'``. Deliberately
+        UNBOUNDED: a LIMIT could fill with prose-only matches and hide the one
+        genuine citer, which fails open.
+
+        Cost: a full scan, since no index can reach an id embedded in JSON.
+        Measured 0.10-0.13s warm and 0.44s cold over 29,081 rows; the
+        AtomicConnection lock is held throughout, so journal writers queue
+        behind it.
+        """
+        escaped = (
+            memory_id.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+        )
+        rows = await self._require_access().read_all(
+            "SELECT id, project_id, status, stage_reports FROM runs "
+            "WHERE stage_reports LIKE ? ESCAPE '\\'",
+            (f'%{escaped}%',),
+        )
+        return [
+            {
+                'id': row['id'],
+                'project_id': row['project_id'],
+                'status': row['status'],
+                'stage_reports': row['stage_reports'],
+            }
+            for row in rows
+        ]
+
     async def is_run_active(self, project_id: str) -> bool:
         row = await self._require_access().read_one(
             "SELECT 1 FROM runs WHERE project_id = ? AND status = 'running' LIMIT 1",
