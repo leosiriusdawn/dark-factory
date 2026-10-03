@@ -2274,6 +2274,13 @@ def create_mcp_server(
         if not citers:
             return None, []
         citing_findings = [citer.as_dict() for citer in citers]
+        # After the scan, never an early-out: the override can then NAME what
+        # it dangles, and an unreadable journal still fails closed. It logs
+        # nothing here; the caller reports at its commit point so a later
+        # refusal never leaves a WARNING claiming dangles
+        # (tests/test_delete_memory_shared_citation_guard.py::TestAllowDanglingFindingCitations).
+        if allow_dangling_citations:
+            return None, citing_findings
         return {
             'error': (
                 f'{len(citing_findings)} live reconciliation finding(s) still '
@@ -2286,6 +2293,28 @@ def create_mcp_server(
             'citing_finding_count': len(citing_findings),
             'hint': _SHARED_CITATION_BLOCKED_HINT,
         }, []
+
+    def _report_dangled_finding_citations(
+        agent_id: str | None, memory_id: str, dangled: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        """WARN once and return the caller-facing stats for an override.
+
+        Call only at the commit point, immediately before the delete.
+        """
+        if not dangled:
+            return None
+        logger.warning(
+            'shared-citation guard: allow_dangling_citations override by %s — '
+            'deleting %s, leaving %d live finding citation(s) dangling: %s',
+            agent_id,
+            memory_id,
+            len(dangled),
+            dangled,
+        )
+        return {
+            'dangled_finding_citations': dangled,
+            'dangled_finding_citation_count': len(dangled),
+        }
 
     async def _citation_repoint_gate(
         memory_id: str,
@@ -5234,11 +5263,11 @@ def create_mcp_server(
             session_id: Session context (optional, auto-derived from MCP context)
             metadata: Optional key-value pairs (may contain _causation_id for
                 recon). Set {'allow_dangling_citations': True} to accept
-                dangling live task citations deliberately, for a drop with no
-                surviving entry to repoint to; only a LITERAL ``True`` counts,
-                the override is recorded at WARNING with every citer it strands,
-                and it does not unlock the fail-closed ``CitationScanFailed``
-                path. The flag is write-time-only and is never forwarded to the
+                dangling live task AND finding citations deliberately, for a
+                drop with no surviving entry to repoint to; only a LITERAL
+                ``True`` counts, the override is recorded at WARNING with every
+                citer it strands, and it does not unlock the fail-closed
+                ``CitationScanFailed`` / ``SharedCitationScanFailed`` paths. The flag is write-time-only and is never forwarded to the
                 store.
             replacement_memory_id: The SURVIVING entry's full 36-char UUID, when
                 this delete supersedes one duplicate in favour of another.
@@ -5389,6 +5418,7 @@ def create_mcp_server(
         # call, so the dangling-pointer window is closed rather than moved.
         rejection: dict[str, Any] | None = None
         repoint_stats: dict[str, Any] | None = None
+        dangled_finding_citers: list[dict[str, Any]] = []
         cascade_ids: list[str] = []
         # Scoped to THIS invocation and passed by reference, so the two
         # cascade passes share one answer about the replacement's existence
@@ -5433,7 +5463,7 @@ def create_mcp_server(
         elif rejection is None:
             # The read-only memory-level guard goes FIRST, so a finding
             # refusal never follows a task repoint (task 5151).
-            rejection, _ = await _finding_citation_guard(
+            rejection, dangled_finding_citers = await _finding_citation_guard(
                 resolved_id, store, allow_dangling_citations=allow_dangling_citations,
             )
             if rejection is None:
@@ -5453,11 +5483,13 @@ def create_mcp_server(
                 # Charged only where the gate has something to lose: the mutating
                 # arm needs a replacement_memory_id, and the override arm logs a
                 # WARNING naming citations it claims to have dangled on a delete
-                # that then never happened. A plain uncited delete — the common
-                # path, and every one of the six in-repo recon callers — pays
-                # nothing extra.
-                if _citation_gate_applies(store, project_id) and (
-                    replacement_memory_id is not None or allow_dangling_citations
+                # that then never happened — task citations, or finding
+                # citations even with the task gate inactive (task 5151). A
+                # plain uncited delete — the common path, and every one of the
+                # six in-repo recon callers — pays nothing extra.
+                if dangled_finding_citers or (
+                    _citation_gate_applies(store, project_id)
+                    and (replacement_memory_id is not None or allow_dangling_citations)
                 ):
                     await memory_service.refuse_if_children(
                         resolved_id, project_id=project_id
@@ -5483,6 +5515,9 @@ def create_mcp_server(
                     ),
                 }
             return rejection
+        finding_dangle_stats = _report_dangled_finding_citations(
+            agent_id, resolved_id, dangled_finding_citers,
+        )
         result = await memory_service.delete_memory(
             memory_id=resolved_id,
             store=store,
@@ -5495,6 +5530,8 @@ def create_mcp_server(
         )
         if repoint_stats and isinstance(result, dict):
             result = {**result, **repoint_stats}
+        if finding_dangle_stats and isinstance(result, dict):
+            result = {**result, **finding_dangle_stats}
         return result
 
     @mcp.tool()
