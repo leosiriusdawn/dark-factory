@@ -229,3 +229,104 @@ class TestSharedFindingCitationBlocked:
         assert result['error_type'] == 'SharedFindingCitationBlocked'
         interceptor.update_task.assert_not_awaited()
         service.delete_memory.assert_not_awaited()
+
+
+class TestSharedCitationGuardScopingAndFailures:
+    """Inert when unwired, mem0-only, fail-closed, and keyed on the record."""
+
+    @pytest.mark.asyncio
+    async def test_inert_when_journal_is_not_wired(self):
+        service = _make_service()
+        mcp_server = create_mcp_server(
+            service,
+            task_interceptor=_make_interceptor([]),
+            known_projects=KNOWN_PROJECTS,
+        )
+
+        result = await _call_delete(mcp_server)
+
+        assert result == {'status': 'deleted', 'store': 'mem0', 'id': DOOMED}
+        service.delete_memory.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_graphiti_store_never_consults_the_journal(self):
+        journal = _make_journal(_cited(DOOMED, ('run-a', 'reify')))
+        service = _make_service()
+        mcp_server = create_mcp_server(
+            service,
+            task_interceptor=_make_interceptor([]),
+            known_projects=KNOWN_PROJECTS,
+            recon_journal=journal,
+        )
+
+        await _call_delete(mcp_server, store='graphiti')
+
+        journal.find_runs_citing_memory.assert_not_awaited()
+        service.delete_memory.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_unreadable_journal_fails_closed(self):
+        service = _make_service()
+        mcp_server = create_mcp_server(
+            service,
+            task_interceptor=_make_interceptor([]),
+            known_projects=KNOWN_PROJECTS,
+            recon_journal=_make_journal(side_effect=RuntimeError('database is locked')),
+        )
+
+        result = await _call_delete(mcp_server)
+
+        assert result['error_type'] == 'SharedCitationScanFailed'
+        service.delete_memory.assert_not_awaited()
+        assert result['memory_id'] == DOOMED
+        assert result['scan_error'] == 'database is locked'
+        assert result['scan_error_type'] == 'RuntimeError'
+        assert result['hint']
+
+    @pytest.mark.asyncio
+    async def test_refusal_is_identical_for_every_caller(self):
+        results = []
+        for agent_id in (None, 'claude-interactive', RECON_AGENT):
+            service = _make_service()
+            mcp_server = create_mcp_server(
+                service,
+                task_interceptor=_make_interceptor([]),
+                known_projects=KNOWN_PROJECTS,
+                recon_journal=_make_journal(_cited(DOOMED, ('run-a', 'reify'))),
+            )
+            results.append(await _call_delete(mcp_server, agent_id=agent_id))
+            service.delete_memory.assert_not_awaited()
+
+        assert [r['error_type'] for r in results] == ['SharedFindingCitationBlocked'] * 3
+        assert results[0] == results[1] == results[2]
+
+    @pytest.mark.asyncio
+    async def test_does_not_inherit_the_task_gate_preconditions(self):
+        service = _make_service()
+        mcp_server = create_mcp_server(
+            service,
+            task_interceptor=None,
+            known_projects=KNOWN_PROJECTS,
+            recon_journal=_make_journal(_cited(DOOMED, ('run-a', 'reify'))),
+        )
+
+        result = await _call_delete(mcp_server)
+
+        assert result['error_type'] == 'SharedFindingCitationBlocked'
+        service.delete_memory.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_uncited_memory_deletes_with_no_new_keys(self):
+        service = _make_service()
+        journal = _make_journal(_cited(SURVIVOR, ('run-a', 'reify')))
+        mcp_server = create_mcp_server(
+            service,
+            task_interceptor=_make_interceptor([]),
+            known_projects=KNOWN_PROJECTS,
+            recon_journal=journal,
+        )
+
+        result = await _call_delete(mcp_server)
+
+        assert result == {'status': 'deleted', 'store': 'mem0', 'id': DOOMED}
+        journal.find_runs_citing_memory.assert_awaited_once_with(DOOMED)
