@@ -429,3 +429,120 @@ class TestAllowDanglingFindingCitations:
         service.delete_memory.assert_not_awaited()
         assert 'dangled_finding_citations' not in result
         assert not [w for w in _fm_warnings(caplog) if DOOMED in w and 'dangl' in w]
+
+
+def _finding_dangle_warnings(caplog) -> list[str]:
+    return [w for w in _fm_warnings(caplog) if 'live finding citation' in w]
+
+
+class TestCascadeSharedCitationPreflight:
+    """Every record a cascade destroys clears the guard on its own account."""
+
+    @staticmethod
+    def _server(service, *, tasks=(), journal=None, interceptor=True):
+        return create_mcp_server(
+            service,
+            task_interceptor=_make_interceptor(list(tasks)) if interceptor else None,
+            known_projects=KNOWN_PROJECTS,
+            recon_journal=journal,
+        )
+
+    @pytest.mark.asyncio
+    async def test_finding_cited_descendant_refuses_the_whole_cascade(self):
+        service = _make_service(descendants=[CHILD])
+        journal = _make_journal(_cited(CHILD, ('run-a', 'reify')))
+
+        result = await _call_delete(self._server(service, journal=journal), cascade=True)
+
+        assert result['error_type'] == 'CascadeCitationGateRejected'
+        service.delete_memory.assert_not_awaited()
+        assert [b['memory_id'] for b in result['blocked']] == [CHILD]
+        assert result['blocked'][0]['error_type'] == 'SharedFindingCitationBlocked'
+        assert [c['finding_id'] for c in result['blocked'][0]['citing_findings']] == ['run-a-f']
+
+    @pytest.mark.asyncio
+    async def test_preflight_refusal_repoints_nothing(self):
+        service = _make_service(descendants=[CHILD])
+        tasks = [_task('101', 'pending', {'mem0_canonical_entry': DOOMED})]
+        interceptor = _make_interceptor(tasks)
+        mcp_server = create_mcp_server(
+            service,
+            task_interceptor=interceptor,
+            known_projects=KNOWN_PROJECTS,
+            recon_journal=_make_journal(_cited(CHILD, ('run-a', 'reify'))),
+        )
+
+        result = await _call_delete(
+            mcp_server, cascade=True, replacement_memory_id=SURVIVOR,
+        )
+
+        assert result['error_type'] == 'CascadeCitationGateRejected'
+        interceptor.update_task.assert_not_awaited()
+        service.delete_memory.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_clear_set_proceeds(self):
+        service = _make_service(descendants=[CHILD, GRANDCHILD])
+        journal = _make_journal(_cited(SURVIVOR, ('run-a', 'reify')))
+
+        result = await _call_delete(self._server(service, journal=journal), cascade=True)
+
+        assert result['status'] == 'deleted'
+        service.delete_memory.assert_awaited_once()
+        assert journal.find_runs_citing_memory.await_count == 3
+
+    @pytest.mark.asyncio
+    async def test_finding_gate_alone_still_enumerates_the_cascade(self):
+        service = _make_service(descendants=[CHILD])
+        journal = _make_journal(_cited(CHILD, ('run-a', 'reify')))
+
+        result = await _call_delete(
+            self._server(service, journal=journal, interceptor=False), cascade=True,
+        )
+
+        service.list_descendant_ids.assert_awaited_once()
+        assert result['error_type'] == 'CascadeCitationGateRejected'
+        assert result['blocked'][0]['error_type'] == 'SharedFindingCitationBlocked'
+        service.delete_memory.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_no_enumeration_when_both_gates_are_inactive(self):
+        service = _make_service(descendants=[CHILD])
+
+        result = await _call_delete(self._server(service, interceptor=False), cascade=True)
+
+        assert result['status'] == 'deleted'
+        service.list_descendant_ids.assert_not_awaited()
+        service.delete_memory.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_override_reports_finding_dangles_per_record(self, caplog):
+        service = _make_service(descendants=[CHILD])
+        tasks = [_task('101', 'pending', {'mem0_canonical_entry': CHILD})]
+        journal = _make_journal({
+            **_cited(CHILD, ('run-a', 'reify')),
+            **_cited(DOOMED, ('run-b', 'dark_factory')),
+        })
+
+        with caplog.at_level('WARNING'):
+            result = await _call_delete(
+                self._server(service, tasks=tasks, journal=journal),
+                cascade=True,
+                metadata=OVERRIDE,
+            )
+
+        service.delete_memory.assert_awaited_once()
+        dangled = result['cascade_dangled_finding_citations']
+        assert set(dangled) == {CHILD, DOOMED}
+        assert dangled[CHILD]['dangled_finding_citation_count'] == 1
+        assert [c['finding_id'] for c in dangled[CHILD]['dangled_finding_citations']] == ['run-a-f']
+        assert [c['finding_id'] for c in dangled[DOOMED]['dangled_finding_citations']] == ['run-b-f']
+        assert 'dangled_finding_citations' not in result
+        warnings = _finding_dangle_warnings(caplog)
+        assert len(warnings) == 2
+        assert sum(CHILD in w for w in warnings) == 1
+        assert sum(DOOMED in w for w in warnings) == 1
+        repoint = result['cascade_citation_repoint']
+        assert set(repoint) == {CHILD}
+        assert repoint[CHILD]['outcome'] == 'dangled'
+        assert 'dangled_finding_citations' not in repoint[CHILD]
