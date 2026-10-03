@@ -1,0 +1,202 @@
+"""Tests for the memory-level shared-citation guard (task 5151, esc-3796-1 (e))."""
+
+import json
+
+from fused_memory.reconciliation.shared_citation_guard import (
+    FindingCiter,
+    collect_finding_citers,
+)
+
+MEMORY_ID = '0537dbec-f74a-4430-bd39-9e719a361ac8'
+OTHER_ID = '11111111-2222-3333-4444-555555555555'
+
+CITER_KEYS = {'run_id', 'project_id', 'run_status', 'stage', 'finding_id', 'flag_type'}
+
+
+def _citation(memory_id: str = MEMORY_ID, store: str = 'mem0') -> dict:
+    return {'memory_id': memory_id, 'store': store}
+
+
+def _finding(
+    finding_id: str | None = 'f-1',
+    *,
+    cited: list | None = None,
+    flag_type: str = 'stale_memory',
+    description: str = 'a finding',
+    suggested_action: str = 'review it',
+    **extra,
+) -> dict:
+    finding: dict = {
+        'flag_type': flag_type,
+        'description': description,
+        'suggested_action': suggested_action,
+        'cited_memories': [_citation()] if cited is None else cited,
+        **extra,
+    }
+    if finding_id is not None:
+        finding['finding_id'] = finding_id
+    return finding
+
+
+def _row(
+    run_id: str,
+    findings: list,
+    *,
+    project_id: str = 'dark_factory',
+    status: str = 'completed',
+    stage: str = 'memory_consolidator',
+) -> dict:
+    blob = {
+        stage: {'stage': stage, 'items_flagged': findings},
+        '_error': {'error_type': 'x', 'error_message': 'y', 'failed_stage': None},
+        '_resume': {'count': 1, 'last_stage': stage},
+    }
+    return {
+        'id': run_id,
+        'project_id': project_id,
+        'status': status,
+        'stage_reports': json.dumps(blob),
+    }
+
+
+def _ids(citers: list[FindingCiter]) -> list[tuple[str, str | None]]:
+    return [(c.run_id, c.finding_id) for c in citers]
+
+
+class TestCollectFindingCiters:
+    def test_returns_one_citer_per_citing_finding_with_evidence(self):
+        rows = [
+            _row('run-a', [_finding('f-1'), _finding('f-2', flag_type='contradiction')]),
+            _row('run-b', [_finding('f-3')], project_id='reify', stage='integrity_check'),
+        ]
+
+        citers = collect_finding_citers(rows, MEMORY_ID)
+
+        assert citers == [
+            FindingCiter('run-a', 'dark_factory', 'completed', 'memory_consolidator', 'f-1', 'stale_memory'),
+            FindingCiter('run-a', 'dark_factory', 'completed', 'memory_consolidator', 'f-2', 'contradiction'),
+            FindingCiter('run-b', 'reify', 'completed', 'integrity_check', 'f-3', 'stale_memory'),
+        ]
+        assert citers[0].as_dict() == {
+            'run_id': 'run-a',
+            'project_id': 'dark_factory',
+            'run_status': 'completed',
+            'stage': 'memory_consolidator',
+            'finding_id': 'f-1',
+            'flag_type': 'stale_memory',
+        }
+        assert all(set(c.as_dict()) == CITER_KEYS for c in citers)
+
+    def test_finding_citing_a_different_id_is_not_returned(self):
+        rows = [_row('run-a', [_finding('f-1', cited=[_citation(OTHER_ID)])])]
+
+        assert collect_finding_citers(rows, MEMORY_ID) == []
+
+    def test_prose_mention_is_not_a_citation(self):
+        rows = [
+            _row(
+                'run-a',
+                [
+                    _finding(
+                        'f-1',
+                        cited=[],
+                        description=f'memory {MEMORY_ID} looks stale',
+                        suggested_action=f'delete {MEMORY_ID}',
+                    )
+                ],
+            )
+        ]
+
+        assert collect_finding_citers(rows, MEMORY_ID) == []
+
+    def test_truthy_superseded_by_is_not_live(self):
+        rows = [
+            _row(
+                'run-a',
+                [
+                    _finding('superseded', superseded_by='f-9'),
+                    _finding('explicit-none', superseded_by=None),
+                    _finding('absent'),
+                ],
+            )
+        ]
+
+        assert _ids(collect_finding_citers(rows, MEMORY_ID)) == [
+            ('run-a', 'explicit-none'),
+            ('run-a', 'absent'),
+        ]
+
+    def test_run_status_never_gates_and_is_carried_verbatim(self):
+        statuses = ['completed', 'failed', 'interrupted', 'running']
+        rows = [
+            _row(f'run-{status}', [_finding(f'f-{status}')], status=status)
+            for status in statuses
+        ]
+
+        citers = collect_finding_citers(rows, MEMORY_ID)
+
+        assert [c.run_status for c in citers] == statuses
+
+    def test_matching_is_case_insensitive(self):
+        rows = [_row('run-a', [_finding('f-1', cited=[_citation(MEMORY_ID.upper())])])]
+
+        assert _ids(collect_finding_citers(rows, MEMORY_ID)) == [('run-a', 'f-1')]
+
+    def test_citation_failures_alone_are_not_a_citation(self):
+        dropped = _finding(
+            'dropped',
+            cited=[],
+            citation_failures=[{'memory_id': MEMORY_ID, 'reason': 'memory_not_found'}],
+        )
+        kept = _finding(
+            'kept',
+            citation_failures=[{'memory_id': MEMORY_ID, 'reason': 'verification_error'}],
+        )
+        rows = [_row('run-a', [dropped, kept])]
+
+        assert _ids(collect_finding_citers(rows, MEMORY_ID)) == [('run-a', 'kept')]
+
+    def test_citing_finding_without_finding_id_is_kept(self):
+        rows = [_row('run-a', [_finding(None)])]
+
+        citers = collect_finding_citers(rows, MEMORY_ID)
+
+        assert len(citers) == 1
+        assert citers[0].finding_id is None
+        assert citers[0].as_dict()['finding_id'] is None
+
+    def test_non_mem0_store_is_ignored(self):
+        rows = [_row('run-a', [_finding('f-1', cited=[_citation(store='graphiti')])])]
+
+        assert collect_finding_citers(rows, MEMORY_ID) == []
+
+    def test_malformed_input_never_raises(self):
+        good = _row('run-good', [_finding('f-good')])
+        rows = [
+            {'id': 'run-bad-json', 'project_id': 'p', 'status': 'completed', 'stage_reports': '{not json'},
+            {'id': 'run-none', 'project_id': 'p', 'status': 'completed', 'stage_reports': None},
+            {
+                'id': 'run-shapes',
+                'project_id': 'p',
+                'status': 'completed',
+                'stage_reports': json.dumps(
+                    {
+                        'not_a_dict': 'oops',
+                        'not_a_list': {'stage': 'not_a_list', 'items_flagged': {'f': 1}},
+                        'mixed': {
+                            'stage': 'mixed',
+                            'items_flagged': [
+                                'not a finding',
+                                None,
+                                _finding('bare-string', cited=[MEMORY_ID]),
+                                _finding('cited-not-list', cited=None) | {'cited_memories': MEMORY_ID},
+                            ],
+                        },
+                    }
+                ),
+            },
+            {'id': 'run-list-blob', 'project_id': 'p', 'status': 'completed', 'stage_reports': '[1, 2]'},
+            good,
+        ]
+
+        assert _ids(collect_finding_citers(rows, MEMORY_ID)) == [('run-good', 'f-good')]
