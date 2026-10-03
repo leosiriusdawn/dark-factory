@@ -87,6 +87,7 @@ from fused_memory.reconciliation.citation_verifier import (
 from fused_memory.reconciliation.mem0_tombstone import (
     record_mem0_deletion_tombstones,
 )
+from fused_memory.reconciliation.shared_citation_guard import scan_finding_citations
 from fused_memory.reconciliation.task_filter import (
     ACTIVE_TASK_STATUSES,
     INACTIVE_TASK_STATUSES,
@@ -209,6 +210,7 @@ if TYPE_CHECKING:
     from fused_memory.reconciliation.backlog_policy import BacklogPolicy
     from fused_memory.reconciliation.event_queue import EventQueue
     from fused_memory.reconciliation.harness import ReconciliationHarness
+    from fused_memory.reconciliation.journal import ReconciliationJournal
     from fused_memory.services.write_journal import WriteJournal
 
 logger = logging.getLogger(__name__)
@@ -1179,6 +1181,7 @@ def create_mcp_server(
     curator_usage_gate: UsageGate | None = None,
     known_projects: dict[str, str] | None = None,
     topic_cluster_store: TopicClusterStore | None = None,
+    recon_journal: ReconciliationJournal | None = None,
 ) -> FastMCP:
     """Create and configure the FastMCP server with all tools."""
 
@@ -1604,6 +1607,19 @@ def create_mcp_server(
         'strand exactly the pointers this gate protects. Inspect unrepointed[] '
         'for each write rejection, then retry the delete; already-repointed '
         'tasks are idempotent on a second pass.'
+    )
+    # (task 5151) The memory-level refusal. replacement_memory_id is named as
+    # NOT a remedy because it repoints task metadata only, never a finding.
+    _SHARED_CITATION_BLOCKED_HINT = (
+        'nothing was deleted. Every entry in citing_findings is a live '
+        'reconciliation finding that cites this memory as its evidence, so '
+        'retiring it would leave that finding citing nothing. '
+        'replacement_memory_id does not clear this: it repoints task metadata, '
+        'never a finding. Leave the memory in place (for consolidate_memories, '
+        'move its id from supersedes to retain), or, for a delete_memory drop '
+        "that is deliberate, pass metadata={'allow_dangling_citations': True}; "
+        'the override is recorded at WARNING and the response names every '
+        'finding it strands.'
     )
     # (task 3197) A cascade is one intent over a whole subtree, so its refusal
     # names escapes that apply to the whole subtree — and one that does not
@@ -2197,6 +2213,50 @@ def create_mcp_server(
         record and the task DB, not of who asked.
         """
         return store == 'mem0' and _taskmaster_configured and project_id in _kp
+
+    def _finding_citation_gate_applies(store: str) -> bool:
+        """Is the memory-level shared-citation guard live for this record?
+
+        One home for the precondition, as ``_citation_gate_applies`` is for the
+        task gate's. Keyed on neither ``project_id`` nor ``agent_id``: the
+        finding corpus is cross-project, and whether a live finding cites a
+        record is a property of the record, not of who asked.
+        """
+        return store == 'mem0' and recon_journal is not None
+
+    async def _finding_citation_guard(
+        memory_id: str,
+        store: str,
+        *,
+        allow_dangling_citations: bool = False,
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        """esc-3796-1 clause (e): refuse retiring a memory a live finding cites.
+
+        Returns ``(rejection, dangled_citers)``. READ-ONLY, which is why every
+        seam runs it BEFORE the mutating ``_citation_repoint_gate``: a refusal
+        here leaves no task repoint behind. The memory level complements that
+        task-metadata gate and never replaces it; see
+        ``reconciliation/shared_citation_guard.py``.
+        """
+        journal = recon_journal if _finding_citation_gate_applies(store) else None
+        if journal is None:
+            return None, []
+        citers = await scan_finding_citations(journal, memory_id)
+        if not citers:
+            return None, []
+        citing_findings = [citer.as_dict() for citer in citers]
+        return {
+            'error': (
+                f'{len(citing_findings)} live reconciliation finding(s) still '
+                f'cite {memory_id}; refusing to retire a memory that is still '
+                'evidence for a live finding.'
+            ),
+            'error_type': 'SharedFindingCitationBlocked',
+            'memory_id': memory_id,
+            'citing_findings': citing_findings,
+            'citing_finding_count': len(citing_findings),
+            'hint': _SHARED_CITATION_BLOCKED_HINT,
+        }, []
 
     async def _citation_repoint_gate(
         memory_id: str,
@@ -5127,6 +5187,13 @@ def create_mcp_server(
         pre-flight each descendant would be destroyed unchecked — one guarded
         record and N unguarded ones, reported as a success.
 
+        **A memory a live reconciliation finding still cites is refused**
+        (``SharedFindingCitationBlocked``, task 5151, esc-3796-1 clause (e)),
+        whichever project's run filed the finding. This is the MEMORY-level
+        guard, distinct from the task-metadata gate above; it runs first
+        because it is read-only, so its refusal never leaves a repoint behind.
+        See ``_finding_citation_guard``.
+
         Args:
             store: "graphiti" or "mem0" (from search results)
             project_id: Project scope (required)
@@ -5335,35 +5402,41 @@ def create_mcp_server(
                 replacement_cache=replacement_cache,
             )
         elif rejection is None:
-            # CHILD PRE-FLIGHT for the single-record path (task 3197 review),
-            # the non-cascade counterpart of `_cascade_enumerate` running
-            # before `_cascade_citation_preflight`. The gate below mutates
-            # live task metadata; the service's child refusal fires AFTER it.
-            # So a delete of a cited PARENT used to repoint every citation to
-            # the replacement and only then be refused with
-            # ParentHasChildrenError — mutation left behind by an operation
-            # that reported failure, contradicting the service's own "a
-            # refused delete leaves nothing claiming a deletion happened".
-            # The raise propagates to `mcp_tool_errors`, which produces the
-            # identical wire envelope the service's own refusal does, because
-            # it IS the same refusal (one home for its construction, INV-5).
-            #
-            # Charged only where the gate has something to lose: the mutating
-            # arm needs a replacement_memory_id, and the override arm logs a
-            # WARNING naming citations it claims to have dangled on a delete
-            # that then never happened. A plain uncited delete — the common
-            # path, and every one of the six in-repo recon callers — pays
-            # nothing extra.
-            if _citation_gate_applies(store, project_id) and (
-                replacement_memory_id is not None or allow_dangling_citations
-            ):
-                await memory_service.refuse_if_children(
-                    resolved_id, project_id=project_id
-                )
-            rejection, repoint_stats = await _citation_repoint_gate(
-                resolved_id, store, project_id, agent_id, replacement_memory_id,
-                allow_dangling_citations=allow_dangling_citations,
+            # The read-only memory-level guard goes FIRST, so a finding
+            # refusal never follows a task repoint (task 5151).
+            rejection, _ = await _finding_citation_guard(
+                resolved_id, store, allow_dangling_citations=allow_dangling_citations,
             )
+            if rejection is None:
+                # CHILD PRE-FLIGHT for the single-record path (task 3197 review),
+                # the non-cascade counterpart of `_cascade_enumerate` running
+                # before `_cascade_citation_preflight`. The gate below mutates
+                # live task metadata; the service's child refusal fires AFTER it.
+                # So a delete of a cited PARENT used to repoint every citation to
+                # the replacement and only then be refused with
+                # ParentHasChildrenError — mutation left behind by an operation
+                # that reported failure, contradicting the service's own "a
+                # refused delete leaves nothing claiming a deletion happened".
+                # The raise propagates to `mcp_tool_errors`, which produces the
+                # identical wire envelope the service's own refusal does, because
+                # it IS the same refusal (one home for its construction, INV-5).
+                #
+                # Charged only where the gate has something to lose: the mutating
+                # arm needs a replacement_memory_id, and the override arm logs a
+                # WARNING naming citations it claims to have dangled on a delete
+                # that then never happened. A plain uncited delete — the common
+                # path, and every one of the six in-repo recon callers — pays
+                # nothing extra.
+                if _citation_gate_applies(store, project_id) and (
+                    replacement_memory_id is not None or allow_dangling_citations
+                ):
+                    await memory_service.refuse_if_children(
+                        resolved_id, project_id=project_id
+                    )
+                rejection, repoint_stats = await _citation_repoint_gate(
+                    resolved_id, store, project_id, agent_id, replacement_memory_id,
+                    allow_dangling_citations=allow_dangling_citations,
+                )
         if rejection:
             # The `is True` strictness above is right, but dropping a
             # non-conforming value in SILENCE is not: the caller would get back
