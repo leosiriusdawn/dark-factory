@@ -1679,7 +1679,10 @@ def create_mcp_server(
         'byte-identical to before this call — the pre-flight runs before '
         'the canonical is created precisely so a refusal costs nothing. '
         'Every id in blocked[] carries its own error_type and, where the '
-        'scan got that far, its citing_tasks. A CitationScanFailed entry '
+        'scan got that far, its citing_tasks or citing_findings. A '
+        'SharedFindingCitationBlocked id cannot be cleared by this op, since '
+        'the canonical repoints tasks and never a finding: move it from '
+        'supersedes to retain and retry. A CitationScanFailed entry '
         'means the task DB was unreadable and an unknown citation state '
         'must not be read as "no citations" before an irreversible delete: '
         'retry once the task backend is reachable. There is deliberately no '
@@ -5804,6 +5807,13 @@ def create_mcp_server(
         dangling-citation escape is offered; the reachable refusal is a scan
         that could not be completed, which fails closed.
 
+        Both passes first ask the read-only memory-level guard (task 5151):
+        a supersede id a live reconciliation finding still cites refuses the
+        whole op at the pre-flight (``SharedFindingCitationBlocked``), since
+        the canonical can repoint tasks but never a finding. A finding citer
+        that appears after the pre-flight suppresses only that id's delete,
+        before its task citations are repointed.
+
         WHAT "A REFUSED CONSOLIDATION LEAVES THE CORPUS BYTE-IDENTICAL"
         COVERS, exactly: refusals from steps (1)-(4) — authorization,
         validation, the ``scan_only`` pre-flight and the canonical write
@@ -6028,6 +6038,12 @@ def create_mcp_server(
         replacement_cache: dict[tuple[str, str], Any] = {}
         blocked: list[dict[str, Any]] = []
         for supersede_id in supersedes_ids:
+            # The read-only memory-level guard (task 5151). Never deferred
+            # like CitationRepointRequired: writing the canonical cannot clear
+            # a finding citation.
+            finding_rejection, _ = await _finding_citation_guard(supersede_id, 'mem0')
+            if finding_rejection:
+                blocked.append(finding_rejection)
             rejection, _ = await _citation_repoint_gate(
                 supersede_id,
                 'mem0',
@@ -6048,11 +6064,13 @@ def create_mcp_server(
             ):
                 blocked.append(rejection)
         if blocked:
+            blocked_records = len({entry['memory_id'] for entry in blocked})
             return {
                 'error': (
-                    f'{len(blocked)} of the {len(supersedes_ids)} record(s) this '
-                    'consolidation would delete could not be cleared for live '
-                    'task citations. Nothing was written and nothing was deleted.'
+                    f'{blocked_records} of the {len(supersedes_ids)} record(s) '
+                    'this consolidation would delete could not be cleared for '
+                    'live task or finding citations. Nothing was written and '
+                    'nothing was deleted.'
                 ),
                 'error_type': 'ConsolidationCitationGateRejected',
                 'topic': topic,
@@ -6105,6 +6123,13 @@ def create_mcp_server(
         citation_repoint: dict[str, Any] = {}
         citation_blocked: dict[str, dict[str, Any]] = {}
         for supersede_id in supersedes_ids:
+            # Re-asked live, BEFORE this id's mutating repoint: a finding
+            # citer that appeared after the pre-flight suppresses only this
+            # id, and leaves its task citations un-rewritten.
+            rejection, _ = await _finding_citation_guard(supersede_id, 'mem0')
+            if rejection:
+                citation_blocked[supersede_id] = rejection
+                continue
             rejection, stats = await _citation_repoint_gate(
                 supersede_id,
                 'mem0',
