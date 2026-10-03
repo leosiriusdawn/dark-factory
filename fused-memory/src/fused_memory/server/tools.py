@@ -1621,6 +1621,14 @@ def create_mcp_server(
         'the override is recorded at WARNING and the response names every '
         'finding it strands.'
     )
+    # No override is offered: with nothing enumerated there is nothing to
+    # knowingly accept (the CitationScanFailed posture).
+    _SHARED_CITATION_SCAN_FAILED_HINT = (
+        'the reconciliation journal could not be read, so "no live finding '
+        'cites this memory" cannot be distinguished from an unknown citation '
+        'state. Retiring a memory is irreversible, so it is refused rather '
+        'than risked; retry once the journal is readable.'
+    )
     # (task 3197) A cascade is one intent over a whole subtree, so its refusal
     # names escapes that apply to the whole subtree — and one that does not
     # require an escape at all. Same vocabulary as the _CITATION_*_HINT
@@ -2241,7 +2249,28 @@ def create_mcp_server(
         journal = recon_journal if _finding_citation_gate_applies(store) else None
         if journal is None:
             return None, []
-        citers = await scan_finding_citations(journal, memory_id)
+        try:
+            citers = await scan_finding_citations(journal, memory_id)
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as exc:
+            logger.warning(
+                'shared-citation guard: finding scan failed for %s; failing closed',
+                memory_id,
+                exc_info=True,
+            )
+            return {
+                'error': (
+                    'Could not determine whether any live reconciliation '
+                    f'finding still cites {memory_id}; refusing to retire it '
+                    'on an unknown citation state.'
+                ),
+                'error_type': 'SharedCitationScanFailed',
+                'memory_id': memory_id,
+                'scan_error': str(exc),
+                'scan_error_type': type(exc).__name__,
+                'hint': _SHARED_CITATION_SCAN_FAILED_HINT,
+            }, []
         if not citers:
             return None, []
         citing_findings = [citer.as_dict() for citer in citers]
