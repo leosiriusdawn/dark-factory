@@ -330,3 +330,102 @@ class TestSharedCitationGuardScopingAndFailures:
 
         assert result == {'status': 'deleted', 'store': 'mem0', 'id': DOOMED}
         journal.find_runs_citing_memory.assert_awaited_once_with(DOOMED)
+
+
+def _fm_warnings(caplog) -> list[str]:
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelname == 'WARNING' and r.name.startswith('fused_memory')
+    ]
+
+
+OVERRIDE = {'allow_dangling_citations': True}
+
+
+class TestAllowDanglingFindingCitations:
+    """The existing override dangles finding citers knowingly, loudly, once."""
+
+    @staticmethod
+    def _server(service, *, tasks=(), journal=None, interceptor=True):
+        return create_mcp_server(
+            service,
+            task_interceptor=_make_interceptor(list(tasks)) if interceptor else None,
+            known_projects=KNOWN_PROJECTS,
+            recon_journal=journal
+            or _make_journal(_cited(DOOMED, ('run-a', 'reify'), ('run-b', 'dark_factory'))),
+        )
+
+    @pytest.mark.asyncio
+    async def test_override_proceeds_and_reports_to_the_caller(self, caplog):
+        service = _make_service()
+
+        with caplog.at_level('WARNING'):
+            result = await _call_delete(
+                self._server(service), agent_id='claude-interactive', metadata=OVERRIDE,
+            )
+
+        service.delete_memory.assert_awaited_once()
+        assert result['status'] == 'deleted'
+        assert result['dangled_finding_citation_count'] == 2
+        assert [c['finding_id'] for c in result['dangled_finding_citations']] == [
+            'run-a-f',
+            'run-b-f',
+        ]
+        assert all(set(c) == CITER_KEYS for c in result['dangled_finding_citations'])
+        assert 'dangled_citations' not in result
+        warnings = _fm_warnings(caplog)
+        assert len(warnings) == 1
+        for needle in ('claude-interactive', DOOMED, 'run-a-f', 'run-b-f'):
+            assert needle in warnings[0]
+
+    @pytest.mark.asyncio
+    async def test_task_and_finding_dangles_are_reported_side_by_side(self):
+        service = _make_service()
+        tasks = [_task('101', 'pending', {'mem0_canonical_entry': DOOMED})]
+
+        result = await _call_delete(self._server(service, tasks=tasks), metadata=OVERRIDE)
+
+        service.delete_memory.assert_awaited_once()
+        assert result['dangled_citation_count'] == 1
+        assert [c['task_id'] for c in result['dangled_citations']] == ['101']
+        assert result['dangled_finding_citation_count'] == 2
+        assert len(result['dangled_finding_citations']) == 2
+
+    @pytest.mark.asyncio
+    async def test_non_boolean_override_is_ignored_and_named(self):
+        service = _make_service()
+
+        result = await _call_delete(
+            self._server(service), metadata={'allow_dangling_citations': 'true'},
+        )
+
+        assert result['error_type'] == 'SharedFindingCitationBlocked'
+        service.delete_memory.assert_not_awaited()
+        assert result['ignored_override'] == {'allow_dangling_citations': 'true'}
+        assert 'literal boolean True' in result['hint']
+
+    @pytest.mark.asyncio
+    async def test_override_does_not_unlock_a_failed_scan(self):
+        service = _make_service()
+        journal = _make_journal(side_effect=RuntimeError('database is locked'))
+
+        result = await _call_delete(self._server(service, journal=journal), metadata=OVERRIDE)
+
+        assert result['error_type'] == 'SharedCitationScanFailed'
+        service.delete_memory.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('interceptor', [True, False], ids=['task-gate', 'no-task-gate'])
+    async def test_no_warning_or_stats_when_a_later_refusal_wins(self, caplog, interceptor):
+        service = _make_service(children=(CHILD,))
+
+        with caplog.at_level('WARNING'):
+            result = await _call_delete(
+                self._server(service, interceptor=interceptor), metadata=OVERRIDE,
+            )
+
+        assert result['error_type'] == 'ParentHasChildrenError'
+        service.delete_memory.assert_not_awaited()
+        assert 'dangled_finding_citations' not in result
+        assert not [w for w in _fm_warnings(caplog) if DOOMED in w and 'dangl' in w]
