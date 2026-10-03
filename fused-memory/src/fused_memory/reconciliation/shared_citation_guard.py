@@ -37,18 +37,25 @@ import json
 import logging
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import asdict, dataclass
-from typing import Any
+from typing import Any, Protocol
 
 from fused_memory.reconciliation.citation_repair import is_citation_of
+from fused_memory.reconciliation.citation_verifier import is_concrete_memory_id
 
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    'FindingCitationSource',
     'FindingCiter',
     'collect_finding_citers',
     'is_live_finding_citation',
     'iter_flagged_findings',
+    'scan_finding_citations',
 ]
+
+
+class FindingCitationSource(Protocol):
+    async def find_runs_citing_memory(self, memory_id: str) -> list[dict[str, Any]]: ...
 
 
 @dataclass(frozen=True)
@@ -116,6 +123,23 @@ def collect_finding_citers(
             if is_live_finding_citation(finding, memory_id)
         )
     return citers
+
+
+async def scan_finding_citations(
+    journal: FindingCitationSource, memory_id: str
+) -> list[FindingCiter]:
+    """The live finding citers of ``memory_id`` across every project's runs.
+
+    A non-UUID id returns ``[]`` before any read, so a fragment never becomes a
+    corpus-wide LIKE pattern. Exceptions propagate deliberately: the tool-layer
+    caller turns a raised read into a fail-closed refusal, while ``[]`` would
+    read as "no citers" and permit the delete. Closure-free so recon code
+    (task 5154) can call it directly.
+    """
+    if not is_concrete_memory_id(memory_id):
+        return []
+    rows = await journal.find_runs_citing_memory(memory_id)
+    return collect_finding_citers(rows, memory_id)
 
 
 def _optional_str(value: Any) -> str | None:

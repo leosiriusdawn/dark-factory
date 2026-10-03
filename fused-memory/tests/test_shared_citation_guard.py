@@ -1,11 +1,11 @@
 """Tests for the memory-level shared-citation guard (task 5151, esc-3796-1 (e))."""
 
 import json
-from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from fused_memory.reconciliation.journal import ReconciliationJournal
 from fused_memory.reconciliation.shared_citation_guard import (
     FindingCiter,
     collect_finding_citers,
@@ -207,10 +207,14 @@ class TestCollectFindingCiters:
         assert _ids(collect_finding_citers(rows, MEMORY_ID)) == [('run-good', 'f-good')]
 
 
-def _journal(rows: list | None = None, *, side_effect: BaseException | None = None):
-    return SimpleNamespace(
-        find_runs_citing_memory=AsyncMock(return_value=rows or [], side_effect=side_effect)
+def _journal(
+    rows: list | None = None, *, side_effect: BaseException | None = None
+) -> MagicMock:
+    journal = MagicMock(spec=ReconciliationJournal)
+    journal.find_runs_citing_memory = AsyncMock(
+        return_value=rows or [], side_effect=side_effect
     )
+    return journal
 
 
 class TestScanFindingCitations:
