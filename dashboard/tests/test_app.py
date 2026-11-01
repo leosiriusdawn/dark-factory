@@ -911,6 +911,11 @@ def test_memory_returns_memory_status(client):
     stats = ms['queue']['stats']
     assert stats['state'] == 'fresh'
     assert stats['value']['pending'] == 2
+    # The route builds both store totals from get_status: offline, so holes
+    # carrying its error, never the zeros the old offline branch fabricated.
+    for total in (ms['graphiti']['node_count'], ms['mem0']['memory_count']):
+        assert total['state'] == 'unknown'
+        assert total['reason'] == 'no fused-memory'
     assert 'served_at' in body
 
 

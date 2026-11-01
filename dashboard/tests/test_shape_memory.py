@@ -8,7 +8,13 @@ import pytest
 
 from dashboard.data import redux_api
 from dashboard.data.datum import DatumContractError, DatumInvariant, unknown_datum
-from dashboard.data.memory import MEMORY_FANOUT_FRESHNESS_BOUND_SECONDS, write_queue_datum
+from dashboard.data.memory import (
+    GRAPHITI_NODES,
+    MEM0_MEMORIES,
+    MEMORY_FANOUT_FRESHNESS_BOUND_SECONDS,
+    store_total_datum,
+    write_queue_datum,
+)
 
 # ---------------------------------------------------------------------------
 # shape_memory
@@ -31,11 +37,16 @@ def _queue_datum(*, pending=0, retry=0, dead=0, oldest=None, measured_at=_MEMORY
 
 
 def _shape_memory(status, queue=None, **kwargs):
+    """shape_memory with each store total built from *status* by its real producer."""
+    totals = {
+        'node_count': store_total_datum(status, GRAPHITI_NODES, measured_at=_MEMORY_SERVED_AT),
+        'memory_count': store_total_datum(status, MEM0_MEMORIES, measured_at=_MEMORY_SERVED_AT),
+    }
     return redux_api.shape_memory(
         status,
         _queue_datum() if queue is None else queue,
+        **{**totals, **kwargs},
         served_at=_MEMORY_SERVED_AT,
-        **kwargs,
     )
 
 
@@ -108,8 +119,8 @@ def test_shape_memory_uptime_threaded_when_present():
     """online status with uptime fields → both appear in MEMORY_STATUS."""
     body = _shape_memory(
         {
-            'graphiti': {'node_count': 10},
-            'mem0': {'memory_count': 5},
+            'graphiti': {},
+            'mem0': {},
             'uptime_seconds': 277020,
             'started_at': '2026-06-12T10:00:00+00:00',
         },
@@ -121,7 +132,7 @@ def test_shape_memory_uptime_threaded_when_present():
 
 def test_shape_memory_uptime_none_when_absent():
     """online status missing uptime fields → keys present but None."""
-    body = _shape_memory({'graphiti': {'node_count': 1}, 'mem0': {'memory_count': 1}})
+    body = _shape_memory({'graphiti': {}, 'mem0': {}})
     ms = body['MEMORY_STATUS']
     assert ms['uptime_seconds'] is None
     assert ms['started_at'] is None
@@ -137,17 +148,85 @@ def test_shape_memory_offline_uptime_keys_none():
     assert ms['started_at'] is None
 
 
-def test_shape_memory_online_passes_through_plus_defaults():
+def test_shape_memory_online_passes_the_queue_and_projects_through():
     body = _shape_memory(
-        {'graphiti': {'node_count': 100}, 'mem0': {'memory_count': 50},
-         'projects': {'dark_factory': {'graphiti_nodes': 100}}},
+        {'graphiti': {'connected': True}, 'mem0': {'connected': True},
+         'projects': {'dark_factory': {'graphiti_nodes': 100, 'mem0_memories': 50}}},
         _queue_datum(pending=4, oldest=12.5),
     )
     ms = body['MEMORY_STATUS']
-    assert ms['graphiti']['node_count'] == 100
     assert ms['queue']['stats']['value']['pending'] == 4
     assert ms['queue']['stats']['value']['oldest_pending_age_seconds'] == 12.5
     assert ms['projects']['dark_factory']['graphiti_nodes'] == 100
+    assert ms['projects']['dark_factory']['mem0_memories'] == 50
+
+
+def test_shape_memory_offline_serves_the_store_totals_as_holes():
+    ms = _shape_memory(_OFFLINE_STATUS)['MEMORY_STATUS']
+    for total in (ms['graphiti']['node_count'], ms['mem0']['memory_count']):
+        assert total['state'] == 'unknown'
+        assert total['value'] is None
+        assert total['reason'] == 'unreachable'
+    assert 'edge_count' not in ms['graphiti'], 'nothing measures edges'
+    assert 'episode_count' not in ms['graphiti'], 'nothing measures episodes'
+
+
+def test_shape_memory_online_without_counts_derives_totals_from_projects():
+    projects = {
+        'a': {'graphiti_nodes': 10, 'mem0_memories': 5},
+        'b': {'graphiti_nodes': 1, 'mem0_memories': 0},
+    }
+    ms = _shape_memory({
+        'graphiti': {'connected': True}, 'mem0': {'connected': True}, 'projects': projects,
+    })['MEMORY_STATUS']
+    assert ms['graphiti']['node_count'] == {
+        'value': 11,
+        'as_of': _MEMORY_SERVED_AT.isoformat(),
+        'state': 'fresh',
+        'reason': None,
+        'freshness_bound_seconds': MEMORY_FANOUT_FRESHNESS_BOUND_SECONDS,
+    }
+    assert ms['mem0']['memory_count']['value'] == 5
+    assert ms['mem0']['memory_count']['state'] == 'fresh'
+    assert 'edge_count' not in ms['graphiti']
+    assert 'episode_count' not in ms['graphiti']
+    for pid, counts in projects.items():
+        assert ms['projects'][pid]['graphiti_nodes'] == counts['graphiti_nodes']
+        assert ms['projects'][pid]['mem0_memories'] == counts['mem0_memories']
+
+
+def test_shape_memory_a_failed_project_count_makes_the_total_a_lower_bound():
+    ms = _shape_memory({
+        'graphiti': {'connected': True},
+        'mem0': {'connected': True},
+        'projects': {
+            'a': {'graphiti_nodes': 10, 'mem0_memories': 5},
+            'b': {'graphiti_nodes': -1, 'mem0_memories': 0},
+        },
+    })['MEMORY_STATUS']
+    node_count = ms['graphiti']['node_count']
+    assert node_count['state'] == 'lower_bound'
+    assert node_count['value'] == 10
+    assert "'b'" in node_count['reason']
+
+
+@pytest.mark.parametrize('field', ['node_count', 'memory_count'])
+def test_shape_memory_refuses_store_totals_that_are_not_datums(field):
+    with pytest.raises(DatumContractError) as raised:
+        _shape_memory(_ONLINE_STATUS, **{field: 11})
+    assert raised.value.invariant is DatumInvariant.DATUM_REQUIRED
+
+
+def test_shape_memory_ages_a_store_total_past_its_bound():
+    measured_at = _MEMORY_SERVED_AT - timedelta(seconds=MEMORY_FANOUT_FRESHNESS_BOUND_SECONDS + 30)
+    status = {'graphiti': {'connected': True}, 'mem0': {'connected': True}, 'projects': {}}
+    body = _shape_memory(
+        status, node_count=store_total_datum(status, GRAPHITI_NODES, measured_at=measured_at),
+    )
+    node_count = body['MEMORY_STATUS']['graphiti']['node_count']
+    assert node_count['state'] == 'stale'
+    assert node_count['value'] == 0
+    assert 'freshness bound' in node_count['reason']
 
 
 def test_shape_memory_online_serves_connectivity_as_get_status_measured_it():
@@ -182,7 +261,7 @@ def _basic_status_and_queue():
 
 def test_shape_memory_wal_offline_when_wal_missing():
     status, queue = _basic_status_and_queue()
-    body = redux_api.shape_memory(status, queue, served_at=_MEMORY_SERVED_AT, wal=None)
+    body = _shape_memory(status, queue, wal=None)
     wal = body['MEMORY_STATUS']['wal']
     assert wal['status'] == 'offline'
     assert wal['rows'] == []
@@ -190,9 +269,7 @@ def test_shape_memory_wal_offline_when_wal_missing():
 
 def test_shape_memory_wal_offline_payload_propagates_error():
     status, queue = _basic_status_and_queue()
-    body = redux_api.shape_memory(
-        status, queue, served_at=_MEMORY_SERVED_AT, wal={'offline': True, 'error': 'unreachable'},
-    )
+    body = _shape_memory(status, queue, wal={'offline': True, 'error': 'unreachable'})
     wal = body['MEMORY_STATUS']['wal']
     assert wal['status'] == 'offline'
     assert wal['reason'] == 'unreachable'
@@ -202,7 +279,7 @@ def test_shape_memory_wal_ok_when_all_rows_healthy():
     from datetime import UTC, datetime
     now_iso = datetime.now(UTC).isoformat()
     status, queue = _basic_status_and_queue()
-    body = redux_api.shape_memory(status, queue, served_at=_MEMORY_SERVED_AT, wal={
+    body = _shape_memory(status, queue, wal={
         'stores': {
             'http://srv': {
                 'task_backend': {'ts': now_iso, 'busy': 0, 'log': 12, 'checkpointed': 12,
@@ -224,7 +301,7 @@ def test_shape_memory_wal_red_on_busy_row():
     from datetime import UTC, datetime
     now_iso = datetime.now(UTC).isoformat()
     status, queue = _basic_status_and_queue()
-    body = redux_api.shape_memory(status, queue, served_at=_MEMORY_SERVED_AT, wal={
+    body = _shape_memory(status, queue, wal={
         'stores': {'http://srv': {
             'recon_journal': {'ts': now_iso, 'busy': 1, 'log': 200, 'checkpointed': 0,
                               'detail': None},
@@ -240,7 +317,7 @@ def test_shape_memory_wal_warn_on_log_frames_overflow():
     from datetime import UTC, datetime
     now_iso = datetime.now(UTC).isoformat()
     status, queue = _basic_status_and_queue()
-    body = redux_api.shape_memory(status, queue, served_at=_MEMORY_SERVED_AT, wal={
+    body = _shape_memory(status, queue, wal={
         'stores': {'http://srv': {
             'event_buffer': {'ts': now_iso, 'busy': 0, 'log': 10_000, 'checkpointed': 10_000,
                              'detail': None},
@@ -255,7 +332,7 @@ def test_shape_memory_wal_red_on_stale_ts():
     from datetime import UTC, datetime, timedelta
     old_iso = (datetime.now(UTC) - timedelta(hours=2)).isoformat()
     status, queue = _basic_status_and_queue()
-    body = redux_api.shape_memory(status, queue, served_at=_MEMORY_SERVED_AT, wal={
+    body = _shape_memory(status, queue, wal={
         'stores': {'http://srv': {
             'write_journal': {'ts': old_iso, 'busy': 0, 'log': 5, 'checkpointed': 5,
                               'detail': None},
@@ -277,7 +354,7 @@ def test_shape_wal_status_red_on_corrupt_ts(caplog):
 
     status, queue = _basic_status_and_queue()
     with caplog.at_level(logging.WARNING):
-        body = redux_api.shape_memory(status, queue, served_at=_MEMORY_SERVED_AT, wal={
+        body = _shape_memory(status, queue, wal={
             'stores': {'http://srv': {
                 'task_backend': {
                     'ts': 'not-a-date',
@@ -315,7 +392,7 @@ def test_shape_wal_status_ok_on_valid_recent_ts():
     from datetime import UTC, datetime
     now_iso = datetime.now(UTC).isoformat()
     status, queue = _basic_status_and_queue()
-    body = redux_api.shape_memory(status, queue, served_at=_MEMORY_SERVED_AT, wal={
+    body = _shape_memory(status, queue, wal={
         'stores': {'http://srv': {
             'task_backend': {'ts': now_iso, 'busy': 0, 'log': 0, 'checkpointed': 0,
                              'detail': None},
@@ -332,7 +409,7 @@ def test_shape_wal_status_benign_on_missing_ts(caplog):
 
     status, queue = _basic_status_and_queue()
     with caplog.at_level(logging.WARNING):
-        body = redux_api.shape_memory(status, queue, served_at=_MEMORY_SERVED_AT, wal={
+        body = _shape_memory(status, queue, wal={
             'stores': {'http://srv': {
                 'task_backend': {'ts': None, 'busy': 0, 'log': 0, 'checkpointed': 0,
                                  'detail': None},
