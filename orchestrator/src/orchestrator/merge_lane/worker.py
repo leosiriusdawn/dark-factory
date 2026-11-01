@@ -85,6 +85,12 @@ from orchestrator.merge_lane.disposition import (
     classify_merge_failure_disposition,
 )
 from orchestrator.merge_lane.drift import _maybe_run_drift_check
+from orchestrator.merge_lane.finalize_head_liveness import (
+    PhantomHeadEvidence,
+    PhantomHeadMonitor,
+    alarm_phantom_finalize_head,
+    assess_finalize_head,
+)
 from orchestrator.merge_lane.gates import (
     DROPPED_PLAN_TARGETS_REASON_PREFIX,
     POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX,
@@ -7689,6 +7695,8 @@ class SpeculativeMergeWorker:
     # = 4.5h before resolving `blocked`, up from 1.5h. That is strictly better
     # than the livelock above, which had no terminating condition at all.
     INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS: float = 5400.0
+    # Rationale: merge_lane/finalize_head_liveness.py::PhantomHeadMonitor.
+    PHANTOM_FINALIZE_HEAD_CONFIRM_SECS: float = 600.0
     # Throttle for the newest_content_mtime() worktree-subtree walk that
     # drives the budget above — distinct from VERIFY_ABANDON_POLL_SECS so
     # the walk cost is bounded independently of the 10s abort-poll cadence.
@@ -8034,6 +8042,7 @@ class SpeculativeMergeWorker:
         self._verifier: VerifyPort = verifier
         self._clock: ClockPort = clock
         self._escalation: EscalationPort = escalation_port(escalation_queue)
+        self._phantom_heads = PhantomHeadMonitor()
         # Shared done_evidence_stale sink (task 2677): injected BY REFERENCE
         # from the harness's single ProvenanceConflictSink instance so a
         # coalesce re-drive's rejection folds into the same memo + dedupe
@@ -13044,6 +13053,34 @@ class SpeculativeMergeWorker:
                     event_store=self._event_store,
                 )
 
+    def _check_phantom_finalize_heads(self, now: float) -> None:
+        """Alarm once per episode on a confirmed phantom finalize head."""
+        git_dir = self._git_ops.project_root / '.git'
+        phantoms: dict[str, PhantomHeadEvidence] = {}
+        head = self._finalizing_head_entry()
+        for entry in [head] if head is not None else []:
+            evidence = assess_finalize_head(
+                entry,
+                now=now,
+                budget_secs=self.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS,
+                git_dir=git_dir,
+                phase=self._entry_phase(entry),
+            )
+            if evidence is not None:
+                phantoms[evidence.request_id] = evidence
+        sweep = self._phantom_heads.observe(
+            phantoms, now, confirm_secs=self.PHANTOM_FINALIZE_HEAD_CONFIRM_SECS,
+        )
+        for evidence in sweep.confirmed:
+            alarm_phantom_finalize_head(
+                evidence, escalation=self._escalation, event_store=self._event_store,
+            )
+        for request_id in sweep.cleared:
+            logger.info(
+                'merge queue: phantom finalize head episode ended request_id=%s',
+                request_id,
+            )
+
     def _maybe_log_queue_heartbeat(self, now: float) -> bool:
         """Emit a queue-depth heartbeat log line and event if conditions are met.
 
@@ -13096,6 +13133,11 @@ class SpeculativeMergeWorker:
         wrapped in its own try/except so a resource-audit bug can never
         suppress the depth heartbeat below, and likewise never affects this
         method's own return value.
+
+        Task 3235: a third independent sweep,
+        :meth:`_check_phantom_finalize_heads`, also runs before the depth gate;
+        a phantom keeps depth above zero anyway, but its confirmation window
+        must not depend on the heartbeat rate limit.
         """
         try:
             self._check_request_liveness(now)
@@ -13106,6 +13148,11 @@ class SpeculativeMergeWorker:
             self._check_resource_audit(now)
         except Exception:
             logger.exception('merge queue heartbeat: resource-audit check failed')
+
+        try:
+            self._check_phantom_finalize_heads(now)
+        except Exception:
+            logger.exception('merge queue heartbeat: phantom-finalize-head check failed')
 
         snap = self.snapshot()
         if snap['depth'] == 0:
