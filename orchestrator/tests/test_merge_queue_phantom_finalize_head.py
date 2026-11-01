@@ -298,3 +298,33 @@ class TestHeartbeatSweepsPhantomFinalizeHeads:
         ]
         assert len(failures) == 1
         assert failures[0].exc_info is not None
+
+    async def test_every_accreted_phantom_alarms_not_only_the_chosen_head(
+        self, lane: MergeLane, config: OrchestratorConfig, git_ops: GitOps,
+        clock: FakeClock, escalations: RecordingEscalations,
+        dead_task: asyncio.Task[MergeOutcome], caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        t0 = clock.now()
+        budget = lane.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS
+        confirm = lane.PHANTOM_FINALIZE_HEAD_CONFIRM_SECS
+        _strand(
+            lane, config, request_id='mr-dead0001', task_id='5687',
+            verify_task=dead_task, merge_wt=git_ops.worktree_base / '_merge-dead0001',
+            started_at=t0,
+        )
+        _strand(
+            lane, config, request_id='mr-dead0002', task_id='5830',
+            verify_task=dead_task, merge_wt=git_ops.worktree_base / '_merge-dead0002',
+            started_at=t0,
+        )
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+            lane._maybe_log_queue_heartbeat(t0 + budget)
+            lane._maybe_log_queue_heartbeat(t0 + budget + confirm)
+            head_of_line = lane.snapshot()['head_of_line']
+
+        assert sorted(_phantom_escalations(escalations)) == ['mr-dead0001', 'mr-dead0002']
+        assert head_of_line == '5687'
+        assert any(
+            'extra InflightEntry object(s)' in r.getMessage() for r in caplog.records
+        )
