@@ -200,14 +200,14 @@ def test_shape_memory_a_failed_project_count_makes_the_total_a_lower_bound():
         'graphiti': {'connected': True},
         'mem0': {'connected': True},
         'projects': {
-            'a': {'graphiti_nodes': 10, 'mem0_memories': 5},
-            'b': {'graphiti_nodes': -1, 'mem0_memories': 0},
+            'alpha': {'graphiti_nodes': 10, 'mem0_memories': 5},
+            'bravo': {'graphiti_nodes': -1, 'mem0_memories': 0},
         },
     })['MEMORY_STATUS']
     node_count = ms['graphiti']['node_count']
     assert node_count['state'] == 'lower_bound'
     assert node_count['value'] == 10
-    assert "'b'" in node_count['reason']
+    assert 'bravo' in node_count['reason']
 
 
 @pytest.mark.parametrize('field', ['node_count', 'memory_count'])

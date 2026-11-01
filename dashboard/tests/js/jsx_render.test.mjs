@@ -990,7 +990,7 @@ for (const chart of COUNT_AXIS_CHARTS) {
 // bound as a floor, and neither tile carries a hint nothing measures.
 
 const UNMEASURED_GRAPHITI = 'graphiti not connected: falkordb down';
-const PARTIAL_MEM0 = "the total excludes the projects whose mem0_memories failed: ['reify']";
+const PARTIAL_MEM0 = 'the total excludes the projects whose mem0_memories failed: reify';
 
 // MEMORY_STATUS in the shape redux_api.py::shape_memory serves it.
 function memoryStatusPayload() {

@@ -558,14 +558,15 @@ def store_total_datum(
 
     if failed and not measured:
         return unknown_datum(
-            f'{count.project_field} failed for every project: {failed}', bound,
+            f'{count.project_field} failed for every project: ' + ', '.join(failed), bound,
         )
     if failed:
         return Datum(
             sum(measured),
             measured_at,
             DatumState.LOWER_BOUND,
-            f'the total excludes the projects whose {count.project_field} failed: {failed}',
+            f'the total excludes the projects whose {count.project_field} failed: '
+            + ', '.join(failed),
             bound,
         )
     return Datum(sum(measured), measured_at, DatumState.FRESH, None, bound)
