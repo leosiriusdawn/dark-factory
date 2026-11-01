@@ -163,8 +163,9 @@ def _queue_block(
 
 
 def _store_block(
-    store: str,
     raw: Mapping[str, Any],
+    *,
+    store: str,
     count_key: str,
     count: object,
     spark: Mapping[str, list],
@@ -212,8 +213,25 @@ def shape_memory(
     ``graphiti.node_count`` and ``mem0.memory_count`` in both branches.
     Nothing measures edges or episodes, so neither is served.
     """
-    spark_g = (sparks or {}).get('graphiti_nodes') or _EMPTY_SERIES
-    spark_m = (sparks or {}).get('mem0_memories') or _EMPTY_SERIES
+    offline = bool(status.get('offline'))
+    store_status: Mapping[str, Any] = {} if offline else status
+    store_sparks: Mapping[str, Mapping[str, list]] = {} if offline else (sparks or {})
+    graphiti = _store_block(
+        store_status.get('graphiti') or {},
+        store='graphiti',
+        count_key='node_count',
+        count=node_count,
+        spark=store_sparks.get('graphiti_nodes') or _EMPTY_SERIES,
+        served_at=served_at,
+    )
+    mem0 = _store_block(
+        store_status.get('mem0') or {},
+        store='mem0',
+        count_key='memory_count',
+        count=memory_count,
+        spark=store_sparks.get('mem0_memories') or _EMPTY_SERIES,
+        served_at=served_at,
+    )
     delta_map = delta_24h or {}
     queue_block = _queue_block(queue, queue_spark, served_at)
 
@@ -225,14 +243,10 @@ def shape_memory(
             'mem0_memories_24h_ago': before.get('mem0_memories'),
         }
 
-    if status.get('offline'):
+    if offline:
         return {'MEMORY_STATUS': {
-            'graphiti': _store_block(
-                'graphiti', {}, 'node_count', node_count, _EMPTY_SERIES, served_at,
-            ),
-            'mem0': _store_block(
-                'mem0', {}, 'memory_count', memory_count, _EMPTY_SERIES, served_at,
-            ),
+            'graphiti': graphiti,
+            'mem0': mem0,
             'queue': queue_block,
             'projects': {},
             'wal': _shape_wal_status(wal),
@@ -242,12 +256,6 @@ def shape_memory(
             'started_at': None,
         }, 'served_at': served_at.isoformat()}
 
-    graphiti = _store_block(
-        'graphiti', status.get('graphiti') or {}, 'node_count', node_count, spark_g, served_at,
-    )
-    mem0 = _store_block(
-        'mem0', status.get('mem0') or {}, 'memory_count', memory_count, spark_m, served_at,
-    )
     raw_projects = dict(status.get('projects') or {})
     enriched_projects = {pid: _project_block(pid, payload) for pid, payload in raw_projects.items()}
 
