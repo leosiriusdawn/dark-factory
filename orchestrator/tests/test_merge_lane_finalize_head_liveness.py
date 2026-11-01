@@ -11,25 +11,32 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
+import logging
 import shutil
 import subprocess
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 import pytest_asyncio
 
 from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.event_store import EventType
 from orchestrator.git_ops import MergeResult
+from orchestrator.merge_lane import DiscardingEscalations
 from orchestrator.merge_lane.finalize_head_liveness import (
     PhantomHeadEvidence,
     PhantomHeadMonitor,
     PhantomSweep,
+    alarm_phantom_finalize_head,
     assess_finalize_head,
     worktree_gone,
 )
 from orchestrator.merge_lane.types import (
     DecidedItem,
+    EscalationRecord,
     InflightEntry,
     LandingCandidate,
     MergeOutcome,
@@ -479,3 +486,130 @@ class TestPhantomHeadMonitor:
         assert _observe(PhantomHeadMonitor(), 5.0, 'A', confirm_secs=0.0).confirmed == (
             _evidence('A', 5.0),
         )
+
+
+# ---------------------------------------------------------------------------
+# alarm_phantom_finalize_head
+# ---------------------------------------------------------------------------
+
+ALARM_EVIDENCE = PhantomHeadEvidence(
+    request_id='mr-alarm001',
+    task_id='5687',
+    branch='5687',
+    host='local',
+    phase='finalizing',
+    worktrees=('/wt/_merge-dead0001', '/wt/_merge-verify'),
+    verify_started_at=1000.0,
+    verify_age_secs=6012.5,
+    budget_secs=5400.0,
+    result_resolved=True,
+    measured_at=7012.5,
+)
+
+
+class _RecordingPort:
+    def __init__(self) -> None:
+        self.filed: list[EscalationRecord] = []
+
+    def file(self, record: EscalationRecord) -> str:
+        self.filed.append(record)
+        return f'esc-{len(self.filed)}'
+
+
+class _RecordingEventStore:
+    def __init__(self) -> None:
+        self.emitted: list[tuple[EventType, dict[str, Any]]] = []
+
+    def emit(self, event_type: EventType, **kw: Any) -> None:
+        self.emitted.append((event_type, kw))
+
+
+def _phantom_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [
+        r for r in caplog.records
+        if r.name == 'orchestrator.merge_lane'
+        and r.levelno == logging.WARNING
+        and ALARM_EVIDENCE.request_id in r.getMessage()
+    ]
+
+
+class TestAlarmPhantomFinalizeHead:
+    def test_files_one_l1_escalation_keyed_on_the_request(self) -> None:
+        port = _RecordingPort()
+
+        alarm_phantom_finalize_head(ALARM_EVIDENCE, escalation=port, event_store=None)
+
+        assert len(port.filed) == 1
+        record = port.filed[0]
+        assert record.task_id == '__merge_phantom_finalize_head__mr-alarm001'
+        assert record.level == 1
+        assert record.severity == 'blocking'
+        assert record.agent_role == 'orchestrator-merge-liveness-monitor'
+        assert record.category == 'merge_request_stuck'
+        assert ALARM_EVIDENCE.request_id in record.summary
+        assert ALARM_EVIDENCE.task_id in record.summary
+
+    def test_detail_carries_every_evidence_value_and_a_hypothesis(self) -> None:
+        port = _RecordingPort()
+
+        alarm_phantom_finalize_head(ALARM_EVIDENCE, escalation=port, event_store=None)
+
+        detail = port.filed[0].detail
+        for name, value in dataclasses.asdict(ALARM_EVIDENCE).items():
+            if name == 'worktrees':
+                continue
+            assert str(value) in detail, name
+        for worktree in ALARM_EVIDENCE.worktrees:
+            assert worktree in detail
+        assert any(line.startswith('Hypothesis:') for line in detail.splitlines())
+
+    def test_suggested_action_names_both_remedies(self) -> None:
+        port = _RecordingPort()
+
+        alarm_phantom_finalize_head(ALARM_EVIDENCE, escalation=port, event_store=None)
+
+        action = port.filed[0].suggested_action
+        assert 'merge_cancel' in action
+        assert 'restart' in action
+
+    def test_emits_escalation_created_with_the_evidence(self) -> None:
+        store = _RecordingEventStore()
+
+        alarm_phantom_finalize_head(
+            ALARM_EVIDENCE, escalation=_RecordingPort(), event_store=store,
+        )
+
+        assert store.emitted == [(
+            EventType.escalation_created,
+            {
+                'task_id': ALARM_EVIDENCE.task_id,
+                'phase': 'merge',
+                'data': {
+                    **dataclasses.asdict(ALARM_EVIDENCE),
+                    'worktrees': list(ALARM_EVIDENCE.worktrees),
+                },
+            },
+        )]
+
+    def test_logs_one_warning_naming_the_request(
+        self, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+            alarm_phantom_finalize_head(
+                ALARM_EVIDENCE, escalation=_RecordingPort(), event_store=None,
+            )
+
+        assert len(_phantom_warnings(caplog)) == 1
+
+    def test_unfiled_escalation_still_warns_but_emits_nothing(
+        self, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        store = _RecordingEventStore()
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+            alarm_phantom_finalize_head(
+                ALARM_EVIDENCE, escalation=DiscardingEscalations(), event_store=store,
+            )
+
+        assert len(_phantom_warnings(caplog)) == 1
+        assert store.emitted == []
