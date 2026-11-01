@@ -919,6 +919,31 @@ def test_memory_returns_memory_status(client):
     assert 'served_at' in body
 
 
+def test_memory_serves_each_store_total_from_its_own_count(client):
+    """The route totals graphiti_nodes under graphiti and mem0_memories under mem0.
+
+    The two per-store sums differ, so a route that swapped the two counts
+    serves the wrong number under each key.
+    """
+    with patch(
+        'dashboard.data.memory.get_memory_status',
+        new=AsyncMock(return_value={
+            'graphiti': {'connected': True},
+            'mem0': {'connected': True},
+            'projects': {'a': {'graphiti_nodes': 11, 'mem0_memories': 5}},
+        }),
+    ), patch(
+        'dashboard.data.memory.get_queue_stats',
+        new=AsyncMock(return_value={'offline': True, 'error': 'no queue'}),
+    ):
+        resp = client.get('/api/v2/dashboard/memory')
+    assert resp.status_code == 200
+    ms = resp.json()['MEMORY_STATUS']
+    graphiti, mem0 = ms['graphiti']['node_count'], ms['mem0']['memory_count']
+    assert (graphiti['state'], graphiti['value']) == ('fresh', 11)
+    assert (mem0['state'], mem0['value']) == ('fresh', 5)
+
+
 def test_recon_returns_recon_state_and_agents(client):
     resp = client.get('/api/v2/dashboard/recon')
     assert resp.status_code == 200
