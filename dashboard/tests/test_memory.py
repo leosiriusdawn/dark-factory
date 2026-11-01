@@ -895,6 +895,7 @@ class TestGetQueueStats:
         # 1 server × 3 pending = 3 (all share same transport/handler)
         assert result['counts']['pending'] == 3
         assert result['oldest_pending_age_seconds'] == 5.5
+        assert result['failures'] == []
 
     async def test_all_down_returns_offline(self, two_url_config):
         """When all servers are unreachable, returns offline naming each failure."""
@@ -926,6 +927,10 @@ class TestGetQueueStats:
         # 1 server (9001) × 3 pending = 3
         assert result['counts']['pending'] == 3
         assert 'offline' not in result
+        assert result['failures'] == ['http://localhost:9000: ConnectError: refused'], (
+            'a partial outage must name each url missing from the sum, in the '
+            "same '<url>: <describe_exc>' form the all-down error uses"
+        )
         # Prove both ports were actually contacted
         assert 9000 in handler.ports_seen
         assert 9001 in handler.ports_seen
@@ -938,6 +943,11 @@ class TestWriteQueueDatum:
     REACHABLE = {
         'counts': {'pending': 4, 'retry': 1, 'in_flight': 2, 'completed': 9},
         'oldest_pending_age_seconds': 12.5,
+    }
+    PARTIAL = {
+        'counts': {'pending': 4, 'retry': 1, 'dead': 0},
+        'oldest_pending_age_seconds': 12.5,
+        'failures': ['http://a:1: ConnectError: refused', 'http://b:2: ReadTimeout: '],
     }
 
     def test_reachable_answer_is_a_fresh_datum_of_the_four_counts(self):
@@ -976,7 +986,38 @@ class TestWriteQueueDatum:
         assert datum.state is DatumState.UNKNOWN
         assert 'get_queue_stats' in (datum.reason or '')
 
-    @pytest.mark.parametrize('stats', [REACHABLE, {'offline': True, 'error': 'X'}])
+    def test_partial_answer_is_a_lower_bound_naming_each_failure(self):
+        from dashboard.data.memory import (
+            MEMORY_FANOUT_FRESHNESS_BOUND_SECONDS,
+            write_queue_datum,
+        )
+
+        datum = write_queue_datum(self.PARTIAL, measured_at=self.MEASURED_AT)
+
+        assert datum.state is DatumState.LOWER_BOUND
+        assert datum.value == {
+            'pending': 4, 'retry': 1, 'dead': 0, 'oldest_pending_age_seconds': 12.5,
+        }
+        assert datum.as_of == self.MEASURED_AT
+        assert datum.freshness_bound_seconds == MEMORY_FANOUT_FRESHNESS_BOUND_SECONDS
+        for failure in self.PARTIAL['failures']:
+            assert failure in (datum.reason or '')
+
+    def test_an_empty_failure_list_is_not_a_partial_answer(self):
+        from dashboard.data.memory import write_queue_datum
+
+        datum = write_queue_datum(
+            {**self.REACHABLE, 'failures': []}, measured_at=self.MEASURED_AT,
+        )
+
+        assert datum.state is DatumState.FRESH
+        assert datum.reason is None
+
+    @pytest.mark.parametrize(
+        'stats',
+        [REACHABLE, PARTIAL, {'offline': True, 'error': 'X'}],
+        ids=['reachable', 'partial', 'offline'],
+    )
     def test_result_passes_the_datum_contract(self, stats):
         from dashboard.data.memory import write_queue_datum
 
