@@ -9,13 +9,35 @@ the module's public functions; the registry arm runs against real git.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import shutil
 import subprocess
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
+import pytest_asyncio
 
-from orchestrator.merge_lane.finalize_head_liveness import worktree_gone
+from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.git_ops import MergeResult
+from orchestrator.merge_lane.finalize_head_liveness import (
+    PhantomHeadEvidence,
+    assess_finalize_head,
+    worktree_gone,
+)
+from orchestrator.merge_lane.types import (
+    DecidedItem,
+    InflightEntry,
+    LandingCandidate,
+    MergeOutcome,
+    MergeRequest,
+    PendingGate,
+    QueuedBranch,
+    RealMergeItem,
+    VerifyWorktreeHandle,
+)
+from orchestrator.verify_runner import HostLease
 
 # ---------------------------------------------------------------------------
 # Fixtures + helpers (per-file duplication convention — see
@@ -102,3 +124,279 @@ class TestWorktreeGone:
 
         assert worktree_gone(path, git_dir=git_repo / '.git') is True
 
+
+
+# ---------------------------------------------------------------------------
+# assess_finalize_head: the three ANDed signals
+# ---------------------------------------------------------------------------
+
+STARTED_AT = 1000.0
+BUDGET = 100.0
+PHASE = 'finalizing'
+
+
+@pytest.fixture
+def config(git_repo: Path) -> OrchestratorConfig:
+    return OrchestratorConfig(
+        project_root=git_repo,
+        git=GitConfig(
+            main_branch='main',
+            branch_prefix='task/',
+            remote='origin',
+            worktree_dir='.worktrees',
+            push_after_advance=False,
+        ),
+    )
+
+
+@pytest.fixture
+def dead_wt(git_repo: Path) -> Path:
+    """A merge worktree path that was never created."""
+    return git_repo / '.worktrees' / '_merge-dead0001'
+
+
+@pytest.fixture
+def live_wt(git_repo: Path) -> Path:
+    path = git_repo / '.worktrees' / '_merge-verify'
+    path.mkdir(parents=True)
+    return path
+
+
+async def _finishes() -> MergeOutcome:
+    return MergeOutcome('done')
+
+
+async def _never_finishes() -> MergeOutcome:
+    await asyncio.Event().wait()
+    return MergeOutcome('done')
+
+
+@pytest_asyncio.fixture
+async def dead_task() -> asyncio.Task[MergeOutcome]:
+    task = asyncio.create_task(_finishes())
+    await task
+    return task
+
+
+@pytest_asyncio.fixture
+async def live_task() -> AsyncIterator[asyncio.Task[MergeOutcome]]:
+    task = asyncio.create_task(_never_finishes())
+    yield task
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+
+def _request(config: OrchestratorConfig, git_repo: Path) -> MergeRequest:
+    return MergeRequest(
+        task_id='4242',
+        branch=QueuedBranch.parse('4242', config.git.branch_prefix),
+        worktree=git_repo,
+        pre_rebased=False,
+        task_files=None,
+        module_configs=[],
+        config=config,
+        result=asyncio.get_running_loop().create_future(),
+        request_id='mr-phantom1',
+    )
+
+
+def _gate(
+    req: MergeRequest, task: asyncio.Task[MergeOutcome], merge_wt: Path,
+) -> PendingGate:
+    item = RealMergeItem(
+        request=req,
+        merge_result=MergeResult(success=True),
+        merge_wt=merge_wt,
+        base_sha='abc123',
+        speculative=False,
+    )
+    candidate = LandingCandidate(
+        item=item, sha='def456', merge_wt=merge_wt, spec_warm=False,
+        warm_results={}, verified_commit='def456',
+    )
+    return PendingGate(
+        task=task, candidate=candidate, rebased_sha='fed654', rebased_onto='cba321',
+    )
+
+
+def _entry(
+    req: MergeRequest,
+    *,
+    verify_task: asyncio.Task[MergeOutcome] | None,
+    merge_wt: Path | None,
+    verify_wt: VerifyWorktreeHandle | None = None,
+    gate: PendingGate | None = None,
+    started_at: float | None = STARTED_AT,
+) -> InflightEntry:
+    return InflightEntry(
+        item=DecidedItem(
+            request=req,
+            immediate_outcome=MergeOutcome('blocked', reason='test-filler'),
+            base_sha='abc123',
+            speculative=False,
+        ),
+        lease=HostLease(name='local', runner=None, is_local=True),
+        verify_task=verify_task,
+        merge_wt=merge_wt,
+        was_speculative=False,
+        started_at=started_at,
+        verify_wt=verify_wt,
+        gate=gate,
+    )
+
+
+def _assess(
+    entry: InflightEntry, git_repo: Path, now: float = STARTED_AT + BUDGET,
+) -> PhantomHeadEvidence | None:
+    return assess_finalize_head(
+        entry, now=now, budget_secs=BUDGET, git_dir=git_repo / '.git', phase=PHASE,
+    )
+
+
+@pytest.mark.asyncio
+class TestAssessFinalizeHead:
+    async def test_all_three_signals_yield_evidence_at_the_budget_boundary(
+        self, config: OrchestratorConfig, git_repo: Path,
+        dead_task: asyncio.Task[MergeOutcome], dead_wt: Path,
+    ) -> None:
+        req = _request(config, git_repo)
+        entry = _entry(req, verify_task=dead_task, merge_wt=dead_wt)
+
+        assert _assess(entry, git_repo) == PhantomHeadEvidence(
+            request_id='mr-phantom1',
+            task_id='4242',
+            branch='4242',
+            host='local',
+            phase=PHASE,
+            worktrees=(str(dead_wt),),
+            verify_started_at=STARTED_AT,
+            verify_age_secs=BUDGET,
+            budget_secs=BUDGET,
+            result_resolved=False,
+            measured_at=STARTED_AT + BUDGET,
+        )
+
+    async def test_running_verify_task_is_not_a_phantom(
+        self, config: OrchestratorConfig, git_repo: Path,
+        live_task: asyncio.Task[MergeOutcome], dead_wt: Path,
+    ) -> None:
+        entry = _entry(_request(config, git_repo), verify_task=live_task, merge_wt=dead_wt)
+
+        assert _assess(entry, git_repo) is None
+
+    async def test_head_with_no_task_at_all_is_a_phantom(
+        self, config: OrchestratorConfig, git_repo: Path, dead_wt: Path,
+    ) -> None:
+        entry = _entry(_request(config, git_repo), verify_task=None, merge_wt=dead_wt)
+
+        assert _assess(entry, git_repo) is not None
+
+    async def test_under_budget_is_not_a_phantom(
+        self, config: OrchestratorConfig, git_repo: Path,
+        dead_task: asyncio.Task[MergeOutcome], dead_wt: Path,
+    ) -> None:
+        entry = _entry(_request(config, git_repo), verify_task=dead_task, merge_wt=dead_wt)
+
+        assert _assess(entry, git_repo, now=STARTED_AT + BUDGET - 1.0) is None
+
+    async def test_unstamped_start_is_not_a_phantom(
+        self, config: OrchestratorConfig, git_repo: Path,
+        dead_task: asyncio.Task[MergeOutcome], dead_wt: Path,
+    ) -> None:
+        entry = _entry(
+            _request(config, git_repo), verify_task=dead_task, merge_wt=dead_wt,
+            started_at=None,
+        )
+
+        assert _assess(entry, git_repo) is None
+
+    async def test_live_verify_lane_keeps_the_head_alive(
+        self, config: OrchestratorConfig, git_repo: Path,
+        dead_task: asyncio.Task[MergeOutcome], dead_wt: Path, live_wt: Path,
+    ) -> None:
+        entry = _entry(
+            _request(config, git_repo), verify_task=dead_task, merge_wt=dead_wt,
+            verify_wt=VerifyWorktreeHandle(merge_wt=live_wt),
+        )
+
+        assert _assess(entry, git_repo) is None
+
+    async def test_every_gone_worktree_is_carried_once(
+        self, config: OrchestratorConfig, git_repo: Path,
+        dead_task: asyncio.Task[MergeOutcome], dead_wt: Path,
+    ) -> None:
+        req = _request(config, git_repo)
+        dead_lane = git_repo / '.worktrees' / '_merge-verify'
+        both = _entry(
+            req, verify_task=dead_task, merge_wt=dead_wt,
+            verify_wt=VerifyWorktreeHandle(merge_wt=dead_lane),
+        )
+        same = _entry(
+            req, verify_task=dead_task, merge_wt=dead_wt,
+            verify_wt=VerifyWorktreeHandle(merge_wt=dead_wt),
+        )
+
+        both_evidence = _assess(both, git_repo)
+        same_evidence = _assess(same, git_repo)
+
+        assert both_evidence is not None
+        assert both_evidence.worktrees == (str(dead_wt), str(dead_lane))
+        assert same_evidence is not None
+        assert same_evidence.worktrees == (str(dead_wt),)
+
+    async def test_merge_worktree_on_disk_is_not_a_phantom(
+        self, config: OrchestratorConfig, git_repo: Path,
+        dead_task: asyncio.Task[MergeOutcome], live_wt: Path,
+    ) -> None:
+        entry = _entry(_request(config, git_repo), verify_task=dead_task, merge_wt=live_wt)
+
+        assert _assess(entry, git_repo) is None
+
+    async def test_resolved_result_is_reported(
+        self, config: OrchestratorConfig, git_repo: Path,
+        dead_task: asyncio.Task[MergeOutcome], dead_wt: Path,
+    ) -> None:
+        req = _request(config, git_repo)
+        req.result.set_result(MergeOutcome('done'))
+        entry = _entry(req, verify_task=dead_task, merge_wt=dead_wt)
+
+        evidence = _assess(entry, git_repo)
+
+        assert evidence is not None
+        assert evidence.result_resolved is True
+
+    async def test_nothing_advertised_yields_empty_worktrees(
+        self, config: OrchestratorConfig, git_repo: Path,
+        dead_task: asyncio.Task[MergeOutcome],
+    ) -> None:
+        entry = _entry(_request(config, git_repo), verify_task=dead_task, merge_wt=None)
+
+        evidence = _assess(entry, git_repo)
+
+        assert evidence is not None
+        assert evidence.worktrees == ()
+
+    async def test_running_parked_gate_keeps_the_head_alive(
+        self, config: OrchestratorConfig, git_repo: Path,
+        dead_task: asyncio.Task[MergeOutcome], live_task: asyncio.Task[MergeOutcome], dead_wt: Path,
+    ) -> None:
+        req = _request(config, git_repo)
+        entry = _entry(
+            req, verify_task=dead_task, merge_wt=dead_wt,
+            gate=_gate(req, live_task, dead_wt),
+        )
+
+        assert _assess(entry, git_repo) is None
+
+    async def test_finished_gate_on_an_adopted_head_is_a_phantom(
+        self, config: OrchestratorConfig, git_repo: Path,
+        dead_task: asyncio.Task[MergeOutcome], dead_wt: Path,
+    ) -> None:
+        req = _request(config, git_repo)
+        entry = _entry(
+            req, verify_task=None, merge_wt=dead_wt,
+            gate=_gate(req, dead_task, dead_wt),
+        )
+
+        assert _assess(entry, git_repo) is not None
