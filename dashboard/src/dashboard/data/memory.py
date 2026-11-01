@@ -11,8 +11,9 @@ import asyncio
 import json
 import logging
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, TypeGuard
 
 import anyio
 import httpx
@@ -494,6 +495,80 @@ def write_queue_datum(
     return Datum(
         value, measured_at, DatumState.FRESH, None, MEMORY_FANOUT_FRESHNESS_BOUND_SECONDS,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class StoreCount:
+    """Where one backend's total lives in a get_status answer.
+
+    ``store`` names the backend's connectivity block; ``project_field`` names
+    that backend's count in each ``projects[pid]`` entry.
+    """
+
+    store: str
+    project_field: str
+
+
+GRAPHITI_NODES = StoreCount('graphiti', 'graphiti_nodes')
+MEM0_MEMORIES = StoreCount('mem0', 'mem0_memories')
+
+
+def _is_measured_count(n: object) -> TypeGuard[int]:
+    return type(n) is int and n >= 0
+
+
+def store_total_datum(
+    status: Mapping[str, Any], count: StoreCount, *, measured_at: datetime,
+) -> Datum[int]:
+    """One store's total as one Datum: the one normaliser of a get_status answer.
+
+    Two producer facts (``fused-memory/src/fused_memory/services/memory_service.py::get_status``)
+    decide the arms: a per-project count of -1 marks that project's count as
+    failed, and a backend whose listing failed (``connected`` False) still has
+    every project's count zero-filled. So a total is a hole unless its backend
+    reports ``connected`` True; a failed project makes it a ``lower_bound`` over
+    the measured ones, naming the failed; and with nothing measured it is a hole.
+    """
+    bound = MEMORY_FANOUT_FRESHNESS_BOUND_SECONDS
+    if status.get('offline'):
+        return unknown_datum(
+            status.get('error') or 'get_status reported offline without an error', bound,
+        )
+    block = status.get(count.store) or {}
+    connected = block.get('connected')
+    if connected is False:
+        return unknown_datum(
+            f'{count.store} not connected: {block.get("error") or "no error reported"}', bound,
+        )
+    if connected is not True:
+        return unknown_datum(f'get_status did not report {count.store} connectivity', bound)
+    projects = status.get('projects')
+    if not isinstance(projects, Mapping):
+        return unknown_datum('get_status served no per-project counts', bound)
+
+    measured: list[int] = []
+    failed: list[str] = []
+    for pid, entry in projects.items():
+        n = entry.get(count.project_field) if isinstance(entry, Mapping) else None
+        if _is_measured_count(n):
+            measured.append(n)
+        else:
+            failed.append(pid)
+    failed.sort()
+
+    if failed and not measured:
+        return unknown_datum(
+            f'{count.project_field} failed for every project: {failed}', bound,
+        )
+    if failed:
+        return Datum(
+            sum(measured),
+            measured_at,
+            DatumState.LOWER_BOUND,
+            f'the total excludes the projects whose {count.project_field} failed: {failed}',
+            bound,
+        )
+    return Datum(sum(measured), measured_at, DatumState.FRESH, None, bound)
 
 
 # Intentionally NOT converted to first_success: collects a per-URL entry from

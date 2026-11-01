@@ -1126,10 +1126,12 @@ class TestStoreTotalDatum:
 
         assert graphiti.state is DatumState.LOWER_BOUND
         assert graphiti.value == 10
-        assert 'b' in (graphiti.reason or '')
+        assert "'b'" in (graphiti.reason or '')
+        assert "'a'" not in (graphiti.reason or ''), 'a measured project is not a failure'
         assert mem0.state is DatumState.LOWER_BOUND
         assert mem0.value == 3
-        assert 'a' in (mem0.reason or '')
+        assert "'a'" in (mem0.reason or '')
+        assert "'b'" not in (mem0.reason or '')
 
     def test_every_project_count_failed_is_a_hole_not_a_vacuous_floor(self):
         datum = self._total(_STATUS_EVERY_GRAPHITI_COUNT_FAILED, 'GRAPHITI_NODES')
