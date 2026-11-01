@@ -439,12 +439,13 @@ async def get_queue_stats(
     return {'counts': merged_counts, 'oldest_pending_age_seconds': oldest_age}
 
 
-WRITE_QUEUE_FRESHNESS_BOUND_SECONDS = 30
-"""How long a write-queue reading stays fresh.
+MEMORY_FANOUT_FRESHNESS_BOUND_SECONDS = 30
+"""How long any reading taken by the /memory route's fan-out stays fresh.
 
-It must outlast the /memory route's own fan-out (each leg is bounded at 5 s),
-so the routine slow path does not serve its own probe stale — the same
-reasoning as ``merge_queue.py::LIVE_QUEUE_FRESHNESS_BOUND_SECONDS``.
+It bounds the get_status and get_queue_stats readings alike. It must outlast
+the route's own fan-out (each leg is bounded at 5 s), so the routine slow path
+does not serve its own probe stale — the same reasoning as
+``merge_queue.py::LIVE_QUEUE_FRESHNESS_BOUND_SECONDS``.
 """
 
 
@@ -461,7 +462,7 @@ def write_queue_datum(
     if stats.get('offline'):
         return unknown_datum(
             stats.get('error') or 'get_queue_stats reported offline without an error',
-            WRITE_QUEUE_FRESHNESS_BOUND_SECONDS,
+            MEMORY_FANOUT_FRESHNESS_BOUND_SECONDS,
         )
     counts = stats.get('counts') or {}
     return Datum(
@@ -474,7 +475,7 @@ def write_queue_datum(
         measured_at,
         DatumState.FRESH,
         None,
-        WRITE_QUEUE_FRESHNESS_BOUND_SECONDS,
+        MEMORY_FANOUT_FRESHNESS_BOUND_SECONDS,
     )
 
 

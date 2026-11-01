@@ -8,7 +8,7 @@ import pytest
 
 from dashboard.data import redux_api
 from dashboard.data.datum import DatumContractError, DatumInvariant, unknown_datum
-from dashboard.data.memory import WRITE_QUEUE_FRESHNESS_BOUND_SECONDS, write_queue_datum
+from dashboard.data.memory import MEMORY_FANOUT_FRESHNESS_BOUND_SECONDS, write_queue_datum
 
 # ---------------------------------------------------------------------------
 # shape_memory
@@ -63,7 +63,7 @@ def test_shape_memory_offline_status_still_renders_a_measured_queue():
 
 def test_shape_memory_online_status_renders_an_unmeasured_queue_as_unknown():
     queue = unknown_datum(
-        'http://localhost:8002: ConnectError: refused', WRITE_QUEUE_FRESHNESS_BOUND_SECONDS,
+        'http://localhost:8002: ConnectError: refused', MEMORY_FANOUT_FRESHNESS_BOUND_SECONDS,
     )
     body = _shape_memory(_ONLINE_STATUS, queue)
     block = body['MEMORY_STATUS']['queue']
@@ -91,7 +91,7 @@ def test_shape_memory_refuses_a_queue_that_is_not_a_datum():
 
 
 def test_shape_memory_ages_a_queue_reading_past_its_bound():
-    measured_at = _MEMORY_SERVED_AT - timedelta(seconds=WRITE_QUEUE_FRESHNESS_BOUND_SECONDS + 30)
+    measured_at = _MEMORY_SERVED_AT - timedelta(seconds=MEMORY_FANOUT_FRESHNESS_BOUND_SECONDS + 30)
     body = _shape_memory(_ONLINE_STATUS, _queue_datum(pending=1, measured_at=measured_at))
     stats = body['MEMORY_STATUS']['queue']['stats']
     assert stats['state'] == 'stale'

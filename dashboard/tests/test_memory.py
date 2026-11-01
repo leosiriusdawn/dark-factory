@@ -942,7 +942,7 @@ class TestWriteQueueDatum:
 
     def test_reachable_answer_is_a_fresh_datum_of_the_four_counts(self):
         from dashboard.data.memory import (
-            WRITE_QUEUE_FRESHNESS_BOUND_SECONDS,
+            MEMORY_FANOUT_FRESHNESS_BOUND_SECONDS,
             write_queue_datum,
         )
 
@@ -953,12 +953,12 @@ class TestWriteQueueDatum:
             self.MEASURED_AT,
             DatumState.FRESH,
             None,
-            WRITE_QUEUE_FRESHNESS_BOUND_SECONDS,
+            MEMORY_FANOUT_FRESHNESS_BOUND_SECONDS,
         )
 
     def test_offline_answer_is_unknown_with_the_verbatim_error(self):
         from dashboard.data.memory import (
-            WRITE_QUEUE_FRESHNESS_BOUND_SECONDS,
+            MEMORY_FANOUT_FRESHNESS_BOUND_SECONDS,
             write_queue_datum,
         )
 
@@ -966,7 +966,7 @@ class TestWriteQueueDatum:
             {'offline': True, 'error': 'X'}, measured_at=self.MEASURED_AT,
         )
 
-        assert datum == unknown_datum('X', WRITE_QUEUE_FRESHNESS_BOUND_SECONDS)
+        assert datum == unknown_datum('X', MEMORY_FANOUT_FRESHNESS_BOUND_SECONDS)
 
     def test_offline_answer_without_an_error_still_says_why(self):
         from dashboard.data.memory import write_queue_datum
