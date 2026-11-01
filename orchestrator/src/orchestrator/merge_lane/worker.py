@@ -9208,17 +9208,47 @@ class SpeculativeMergeWorker:
         :meth:`_frozen_inflight_entries` (task 2435 step-6), so every reader
         shares one derivation instead of a second bespoke reconstruction.
 
-        The at-most-one ordering invariant above is NOT enforced elsewhere,
-        so this scans the full ``_live_items`` mapping rather than
-        short-circuiting on the first match: if more than one qualifying
-        ``InflightEntry`` is ever found, that invariant has been violated
-        (e.g. by a future change to registration ordering) and a WARNING is
-        logged so the regression is observable instead of silently
-        reporting an arbitrary entry as THE finalize head. The first entry
-        found (in ``_live_items`` iteration order) is still returned,
-        fail-safe.
+        The candidates come from :meth:`_finalize_head_candidates`. If it
+        finds more than one, a WARNING is logged so the regression is
+        observable instead of silently reporting an arbitrary entry as THE
+        finalize head. The first candidate (in ``_live_items`` iteration
+        order) is still returned, fail-safe.
 
         Returns ``None`` when nothing is mid-finalize (the common case).
+        """
+        candidates = self._finalize_head_candidates(inflight_ids)
+        if not candidates:
+            return None
+        found, *extras = candidates
+        if extras:
+            logger.warning(
+                'Invariant violation: %d extra InflightEntry object(s) in '
+                '_live_items absent from _inflight beyond the expected '
+                'single finalize head (chosen=%s, extra=%s) — the '
+                '"at most one mid-finalize" ordering invariant no longer '
+                'holds. Returning the first found, fail-safe.',
+                len(extras),
+                found.item.request.request_id,
+                [e.item.request.request_id for e in extras],
+            )
+        return found
+
+    def _finalize_head_candidates(
+        self, inflight_ids: set[str] | None = None,
+    ) -> list[InflightEntry]:
+        """Every ``InflightEntry`` in ``_live_items`` whose request_id is absent
+        from *inflight_ids* (derived from ``_inflight`` when ``None``) and whose
+        registry state is not TERMINAL, in ``_live_items`` iteration order.
+
+        The single derivation of a finalize-head candidate (task 3235), shared
+        by :meth:`_finalizing_head_entry` and
+        :meth:`_check_phantom_finalize_heads`.
+
+        The at-most-one ordering invariant documented on
+        :meth:`_finalizing_head_entry` is NOT enforced elsewhere, so this
+        scans the full ``_live_items`` mapping rather than short-circuiting on
+        the first match: more than one candidate means that invariant has been
+        violated (e.g. by a future change to registration ordering).
 
         A candidate is also skipped if its registry state has already
         advanced to TERMINAL — e.g. a terminal-but-not-yet-retired window a
@@ -9232,29 +9262,12 @@ class SpeculativeMergeWorker:
         """
         if inflight_ids is None:
             inflight_ids = {e.item.request.request_id for e in self._inflight}
-        found: InflightEntry | None = None
-        extra_rids: list[str] = []
-        for rid, obj in self._live_items.items():
-            if not isinstance(obj, InflightEntry) or rid in inflight_ids:
-                continue
-            if self._lifecycle.current(rid) == ItemLifecycleState.TERMINAL:
-                continue
-            if found is None:
-                found = obj
-            else:
-                extra_rids.append(rid)
-        if extra_rids:
-            logger.warning(
-                'Invariant violation: %d extra InflightEntry object(s) in '
-                '_live_items absent from _inflight beyond the expected '
-                'single finalize head (chosen=%s, extra=%s) — the '
-                '"at most one mid-finalize" ordering invariant no longer '
-                'holds. Returning the first found, fail-safe.',
-                len(extra_rids),
-                found.item.request.request_id if found is not None else None,
-                extra_rids,
-            )
-        return found
+        return [
+            obj for rid, obj in self._live_items.items()
+            if isinstance(obj, InflightEntry)
+            and rid not in inflight_ids
+            and self._lifecycle.current(rid) != ItemLifecycleState.TERMINAL
+        ]
 
     def _resolve_merging_requests(self, outcome: MergeOutcome) -> None:
         """Resolve the Future of every ``_live_items`` request still at
@@ -13057,8 +13070,7 @@ class SpeculativeMergeWorker:
         """Alarm once per episode on a confirmed phantom finalize head."""
         git_dir = self._git_ops.project_root / '.git'
         phantoms: dict[str, PhantomHeadEvidence] = {}
-        head = self._finalizing_head_entry()
-        for entry in [head] if head is not None else []:
+        for entry in self._finalize_head_candidates():
             evidence = assess_finalize_head(
                 entry,
                 now=now,
