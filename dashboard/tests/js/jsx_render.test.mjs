@@ -983,3 +983,68 @@ for (const chart of COUNT_AXIS_CHARTS) {
     assert.deepEqual(axis.labels, tickValues(max, axis.ticks).map(v => `${v} ops`));
   });
 }
+
+// ── Decision 10: the store totals (memory_readings.js::graphitiNodes / mem0Memories) ──
+// MemoryTab's Graphiti and Mem0 tiles render the served totals through their
+// readers: a hole reads as a dash titled with the server's reason, a lower
+// bound as a floor, and neither tile carries a hint nothing measures.
+
+const UNMEASURED_GRAPHITI = 'graphiti not connected: falkordb down';
+const PARTIAL_MEM0 = "the total excludes the projects whose mem0_memories failed: ['reify']";
+
+// MEMORY_STATUS in the shape redux_api.py::shape_memory serves it.
+function memoryStatusPayload() {
+  const spark = { labels: [], values: [] };
+  return {
+    graphiti: {
+      connected: false,
+      error: 'falkordb down',
+      node_count: wireDatum(null, { as_of: null, state: 'unknown', reason: UNMEASURED_GRAPHITI }),
+      spark,
+    },
+    mem0: {
+      connected: true,
+      memory_count: wireDatum(7, { state: 'lower_bound', reason: PARTIAL_MEM0 }),
+      spark,
+    },
+    queue: {
+      stats: wireDatum(null, { as_of: null, state: 'unknown', reason: 'get_queue_stats offline' }),
+      spark,
+    },
+    projects: {},
+    wal: { status: 'offline', reason: null, rows: [] },
+    uptime_seconds: null,
+    started_at: null,
+  };
+}
+
+const STORE_TOTAL_TILES = [
+  { label: 'Graphiti nodes', reader: 'graphitiNodes' },
+  { label: 'Mem0 memories', reader: 'mem0Memories' },
+];
+
+test('tabs.jsx::MemoryTab renders each store total through its reader, with no unmeasured hint', t => {
+  const harness = openWindow(t);
+  seedDashboardData(harness.window, {
+    MEMORY_STATUS: memoryStatusPayload(),
+    __receipt: receiptsFor(harness.window.DF_DATA_LOADER, ['MEMORY_STATUS']),
+  });
+  const { container } = harness.mount(harness.window.DF_TABS.MemoryTab, { projectFilter: [], onNavigate: () => {} });
+
+  const D = harness.window.DF_DATA;
+  const { datumView, EM_DASH, LOWER_BOUND_PREFIX } = harness.window.DF_DATUM;
+  const views = {};
+  for (const { label, reader } of STORE_TOTAL_TILES) {
+    const tile = statTile(container, label);
+    const view = datumView(harness.window.DF_MEMORY_READINGS[reader](D), { format: n => n.toLocaleString() });
+    views[label] = view;
+    const val = tile.querySelector('.val');
+    assert.equal(val.textContent, view.text, `the ${label} tile must render ${reader}'s datumView text`);
+    assert.equal(val.title, view.title || '', `the ${label} tile must be titled with the served reason`);
+    const lbl = tile.querySelector('.lbl').textContent;
+    assert.ok(!lbl.includes('edges') && !lbl.includes('episodes'), `the ${label} tile still carries a hint: ${lbl}`);
+  }
+  assert.equal(views['Graphiti nodes'].text, EM_DASH, 'the fixture must make the Graphiti total a hole');
+  assert.equal(views['Graphiti nodes'].title, UNMEASURED_GRAPHITI);
+  assert.ok(views['Mem0 memories'].text.startsWith(LOWER_BOUND_PREFIX), 'the fixture must make the Mem0 total a floor');
+});

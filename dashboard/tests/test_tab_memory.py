@@ -1,13 +1,14 @@
 """MemoryTab's wiring probes; its behaviour is tested where it can execute.
 
-tabs.jsx is ``type="text/babel"`` behind CDN Babel with no JSX render harness,
-so nothing here renders MemoryTab. What the Memory tab DECIDES lives in
+Nothing here renders MemoryTab. What the Memory tab DECIDES lives in
 ``memory_readings.js`` and is executed by
 dashboard/tests/js/memory_readings.test.mjs: whether the write queue is a hole
-or a measurement and what its hint says (``writeQueue``, ``queueHint``), and
-the memory-ops caption, donut total and newest hour (``opsTotals``,
+or a measurement and what its hint says (``writeQueue``, ``queueHint``), the
+Graphiti and Mem0 store totals (``graphitiNodes``, ``mem0Memories``), and the
+memory-ops caption, donut total and newest hour (``opsTotals``,
 ``opsCaption``, ``opsTotalText``, ``newestHourOps``) — the reconciliation of
-PRD sketch #11 at the client.
+PRD sketch #11 at the client. The store-total tiles' render is executed by
+dashboard/tests/js/jsx_render.test.mjs.
 
 What is left for this file is the WIRING that source text can settle and
 behaviour cannot: that MemoryTab reaches those readers, and kept no second
@@ -61,7 +62,10 @@ def test_tabs_destructures_the_memory_readers_without_fallback(tabs_jsx_code):
         'a fallback turns a load-order regression into a silently blank Memory tab.'
     )
     bound = set(re.findall(r'\w+', destructure.group(1)))
-    used = {'writeQueue', 'queueHint', 'newestHourOps', 'opsTotals', 'opsCaption', 'opsTotalText'}
+    used = {
+        'writeQueue', 'queueHint', 'newestHourOps', 'opsTotals', 'opsCaption', 'opsTotalText',
+        'graphitiNodes', 'mem0Memories',
+    }
     assert used <= bound, f'tabs.jsx reads {sorted(used - bound)} without binding them'
 
 
@@ -110,9 +114,16 @@ def test_the_reads_vs_writes_panel_states_the_window_totals(memory_tab_code):
     ), f'the Reads vs writes panel does not render opsCaption over opsTotals:\n{panel}'
 
 
-@pytest.mark.parametrize('retired', ['queue.counts', 'MEMORY_TIMESERIES', 'MEMORY_OPS_BREAKDOWN'])
+@pytest.mark.parametrize(
+    'retired',
+    [
+        'queue.counts', 'MEMORY_TIMESERIES', 'MEMORY_OPS_BREAKDOWN',
+        'edge_count', 'episode_count', '.node_count', '.memory_count',
+    ],
+)
 def test_the_retired_reads_are_gone(memory_tab_code, retired):
     assert retired not in memory_tab_code, (
-        f'MemoryTab still reads `{retired}`, which /memory and /memory-graphs no '
-        'longer serve — it would render undefined silently.'
+        f'MemoryTab still reads `{retired}` raw. /memory and /memory-graphs either no '
+        'longer serve it or serve it as a Datum for a memory_readings.js reader, so '
+        'a raw read renders undefined or an unprovenanced object silently.'
     )

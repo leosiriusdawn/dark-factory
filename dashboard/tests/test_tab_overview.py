@@ -273,6 +273,14 @@ class TestOverviewReadsTheMemoryReadings:
             f'OverviewTab still reads `{retired}`, which the server no longer serves.'
         )
 
+    @pytest.mark.parametrize('per_project_count', ['graphiti_nodes', 'mem0_memories'])
+    def test_the_overview_never_re_counts_a_store_total(self, overview_code, per_project_count):
+        assert per_project_count not in overview_code, (
+            f'OverviewTab reads the per-project `{per_project_count}`. The server serves '
+            'each store total as a Datum (memory.py::store_total_datum), and a client sum '
+            "counts get_status's -1 failure mark as a measurement."
+        )
+
     def test_no_client_queue_arithmetic_remains(self, overview_code):
         assert not re.search(r'queue\.pending\s*\+\s*queue\.retry', overview_code), (
             'OverviewTab still sums queue counts by hand.'
