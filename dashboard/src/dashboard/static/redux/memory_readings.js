@@ -2,6 +2,8 @@
 // by MemoryTab, the Overview and the topbar alike so they cannot disagree:
 //   - the write queue, served by /memory as one Datum
 //     (dashboard/src/dashboard/data/memory.py::write_queue_datum);
+//   - the Graphiti and Mem0 store totals, served by /memory as Datums
+//     (dashboard/src/dashboard/data/memory.py::store_total_datum);
 //   - the window's memory operations, served by /memory-graphs as MEMORY_OPS
 //     (data/write_journal.py::get_memory_ops via redux_api.shape_memory_graphs),
 //     whose totals and newest_hour_total are served Datums the server derives,
@@ -63,6 +65,26 @@ function queueHealth(queue) {
   };
 }
 
+// ── The store totals ──
+
+function servedStoreTotal(data, store, countKey) {
+  const served = (((data.MEMORY_STATUS || {})[store]) || {})[countKey];
+  return servedMemoryDatum(
+    served,
+    MEMORY_ENDPOINT,
+    'the /memory payload has no ' + store + '.' + countKey + ' Datum',
+    memoryReceipts(data),
+  );
+}
+
+function graphitiNodes(data) {
+  return servedStoreTotal(data, 'graphiti', 'node_count');
+}
+
+function mem0Memories(data) {
+  return servedStoreTotal(data, 'mem0', 'memory_count');
+}
+
 // ── The window's memory operations ──
 
 function formatOpsCount(n) {
@@ -106,6 +128,8 @@ const MEMORY_READINGS_API = {
   queueCountsText,
   queueHint,
   queueHealth,
+  graphitiNodes,
+  mem0Memories,
   opsTotals,
   opsCaption,
   opsTotalText,
