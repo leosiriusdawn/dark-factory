@@ -360,6 +360,19 @@ test or config patches later.
 | `_HEARTBEAT_POLL_S` | merge_lane/liveness.py | How often the worker heartbeat loop wakes (30.0 s); moved out of the worker, task 5036 |
 | `_MERGE_AHEAD_BOUND` | merge_lane/liveness.py | Max counted (non-speculative, non-train) items in the verifier queue at once (= 1; Mechanism 1, task 1646); moved out of the worker, task 5036 |
 
+### 7.5a merge_lane/finalize_head_liveness.py — phantom finalize-head backstop (task 3235)
+
+Detection only: nothing is retired and no Future is resolved. An escalation whose task_id starts
+with `__merge_phantom_finalize_head__` (followed by the request_id) was filed from here.
+
+| Symbol | Location | Description |
+|--------|----------|-------------|
+| `assess_finalize_head()` | merge_lane/finalize_head_liveness.py | Evidence that a finalize-head candidate is a phantom: its pending verify/gate task is dead, its verify is past `INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS`, and every worktree it advertises is gone from disk and git's registry |
+| `PhantomHeadMonitor` | merge_lane/finalize_head_liveness.py | Confirms a phantom only after `PHANTOM_FINALIZE_HEAD_CONFIRM_SECS` of continuous observation, once per episode |
+| `alarm_phantom_finalize_head()` | merge_lane/finalize_head_liveness.py | WARNING plus an L1 `merge_request_stuck` escalation keyed `__merge_phantom_finalize_head__<request_id>`, plus an `escalation_created` event |
+| `_check_phantom_finalize_heads()` | merge_lane/worker.py | The heartbeat sweep: assesses every candidate and alarms on confirmed ones; runs in `_maybe_log_queue_heartbeat` before the depth gate |
+| `_finalize_head_candidates()` | merge_lane/worker.py | The single derivation of a finalize-head candidate (an `InflightEntry` in `_live_items`, absent from `_inflight`, not TERMINAL), shared by `_finalizing_head_entry` and the sweep |
+
 ### 7.6 suffix_graph.py — SuffixConflictTracker (conflict graph + bounce state) (MQ-refactor task δ)
 
 The two-layer suffix-conflict machinery — the `SuffixConflictGraph` immutable conflict-graph
