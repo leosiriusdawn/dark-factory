@@ -185,8 +185,8 @@ window.DF_DATA = {
   // performance_cards.js::cardsListing answers a missing Datum, so no zero is seeded.
   PERFORMANCE_LISTING: null,
   MEMORY_STATUS: {
-    graphiti: { connected: null, node_count: 0, edge_count: 0, episode_count: 0 },
-    mem0: { connected: null, memory_count: 0 },
+    graphiti: { connected: null, node_count: null },
+    mem0: { connected: null, memory_count: null },
     queue: { stats: null, spark: { labels: [], values: [] } },
     projects: {},
     wal: { status: 'offline', reason: null, rows: [] },

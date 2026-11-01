@@ -33,7 +33,9 @@ const {
   projectInQueue, inQueueOver, inQueueHistory, latencyCaption, depthBucketCaption,
   queuedSince, projectSpeculative, speculativeOver, hitRateText, recentTotal,
 } = window.DF_MERGE_QUEUE;
-const { writeQueue, queueHint, newestHourOps, opsTotals, opsCaption, opsTotalText } = window.DF_MEMORY_READINGS;
+const {
+  writeQueue, queueHint, graphitiNodes, mem0Memories, newestHourOps, opsTotals, opsCaption, opsTotalText,
+} = window.DF_MEMORY_READINGS;
 // PerfTab reads the served cards, and why a tile over them is empty — performance_cards.js.
 const { projectCards, cardsAbsentReason, cardsShortfall } = window.DF_PERFORMANCE_CARDS;
 const { useState: uS } = React;
@@ -618,11 +620,9 @@ function MemoryTab({ projectFilter, onNavigate }) {
   return (
     <div className="grid cols-12" style={{ gap: 12 }}>
       <div className="col-span-12 grid cols-5">
-        <ST label="Graphiti nodes" datum={plainDatum(DF.MEMORY_STATUS.graphiti.node_count, EP.memory)} format={fmtCount}
-            hint={`${DF.MEMORY_STATUS.graphiti.edge_count.toLocaleString()} edges`}
+        <ST label="Graphiti nodes" datum={graphitiNodes(DF)} format={fmtCount}
             history={(DF.MEMORY_STATUS.graphiti.spark?.values || []).slice(-30)} sparkColor={CP.accent} />
-        <ST label="Mem0 memories" datum={plainDatum(DF.MEMORY_STATUS.mem0.memory_count, EP.memory)} format={fmtCount}
-            hint={`${DF.MEMORY_STATUS.graphiti.episode_count.toLocaleString()} episodes`}
+        <ST label="Mem0 memories" datum={mem0Memories(DF)} format={fmtCount}
             history={(DF.MEMORY_STATUS.mem0.spark?.values || []).slice(-30)} sparkColor={CP.info} />
         <ST label="Write queue" datum={queue} format={q => fmtCount(q.pending)}
             hint={queueHint(queue)}
