@@ -10,7 +10,8 @@ of ``plans/two-layer-merge-queue-prd.md`` §5.3.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from orchestrator.merge_lane.types import InflightEntry
@@ -108,3 +109,62 @@ def _advertised_worktrees(entry: InflightEntry) -> tuple[Path, ...]:
     lane = entry.verify_wt.merge_wt if entry.verify_wt is not None else None
     candidates = (entry.merge_wt, lane if lane != entry.merge_wt else None)
     return tuple(path for path in candidates if path is not None)
+
+
+@dataclass(frozen=True)
+class PhantomSweep:
+    """One sweep's outcome: phantoms confirmed by it, and request ids whose
+    alarmed episode it ended."""
+
+    confirmed: tuple[PhantomHeadEvidence, ...]
+    cleared: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _Episode:
+    first_seen_at: float
+    alarmed: bool = False
+
+
+class PhantomHeadMonitor:
+    """Confirms a phantom once it has been observed continuously for
+    ``confirm_secs``, and alarms once per episode.
+
+    The window filters legitimate finalize tails that last seconds after
+    worktree cleanup, such as the gap between ``_release_or_cleanup`` and
+    ``_resolve_or_drop_abandoned``'s retire, or the ``_land_chain_prefix`` CAS
+    walk.  A single sweep that does not see a request ends its episode and
+    restarts the clock.  The window is small next to the 14-hour field
+    incident it exists to catch.
+    """
+
+    def __init__(self) -> None:
+        self._episodes: dict[str, _Episode] = {}
+
+    def observe(
+        self,
+        phantoms: Mapping[str, PhantomHeadEvidence],
+        now: float,
+        *,
+        confirm_secs: float,
+    ) -> PhantomSweep:
+        cleared = self._end_absent_episodes(phantoms)
+        confirmed: list[PhantomHeadEvidence] = []
+        for request_id, evidence in phantoms.items():
+            if self._confirms(request_id, now, confirm_secs):
+                confirmed.append(evidence)
+        return PhantomSweep(confirmed=tuple(confirmed), cleared=cleared)
+
+    def _end_absent_episodes(self, phantoms: Mapping[str, PhantomHeadEvidence]) -> tuple[str, ...]:
+        absent = [rid for rid in self._episodes if rid not in phantoms]
+        ended = tuple(rid for rid in absent if self._episodes[rid].alarmed)
+        for rid in absent:
+            del self._episodes[rid]
+        return ended
+
+    def _confirms(self, request_id: str, now: float, confirm_secs: float) -> bool:
+        episode = self._episodes.setdefault(request_id, _Episode(first_seen_at=now))
+        if episode.alarmed or now - episode.first_seen_at < confirm_secs:
+            return False
+        self._episodes[request_id] = replace(episode, alarmed=True)
+        return True
