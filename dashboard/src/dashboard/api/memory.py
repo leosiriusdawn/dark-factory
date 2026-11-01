@@ -41,7 +41,7 @@ _MEMORY_ENDPOINT_TIMEOUT_SECONDS = 5.0
 
 @router.get('/api/v2/dashboard/memory')
 async def api_memory(request: Request) -> JSONResponse:
-    """MEMORY_STATUS, including the write-queue Datum and per-project totals."""
+    """MEMORY_STATUS, carrying the write-queue and store-total Datums."""
     http_client = request.app.state.http_client
     config: DashboardConfig = request.app.state.config
     pool: DbPool = request.app.state.db
@@ -68,6 +68,12 @@ async def api_memory(request: Request) -> JSONResponse:
         redux_api.shape_memory(
             status,
             memory_data.write_queue_datum(raw_queue, measured_at=render_at),
+            node_count=memory_data.store_total_datum(
+                status, memory_data.GRAPHITI_NODES, measured_at=render_at,
+            ),
+            memory_count=memory_data.store_total_datum(
+                status, memory_data.MEM0_MEMORIES, measured_at=render_at,
+            ),
             served_at=served_at,
             sparks=sparks,
             queue_spark=queue_spark,

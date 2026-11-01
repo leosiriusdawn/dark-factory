@@ -148,10 +148,6 @@ def shape_orchestrators(
 _EMPTY_SERIES: dict[str, list] = {'labels': [], 'values': []}
 
 
-def _empty_series_dict() -> dict[str, list]:
-    return {'labels': [], 'values': []}
-
-
 def _queue_block(
     queue: object, queue_spark: Mapping[str, list] | None, served_at: datetime,
 ) -> dict[str, Any]:
@@ -166,10 +162,32 @@ def _queue_block(
     }
 
 
+def _store_block(
+    store: str,
+    raw: Mapping[str, Any],
+    count_key: str,
+    count: object,
+    spark: Mapping[str, list],
+    served_at: datetime,
+) -> dict[str, Any]:
+    """One store's block: *raw* passed through, its total served as a Datum, its spark."""
+    return {
+        **dict(raw),
+        'connected': raw.get('connected'),
+        count_key: _wire_served(count, f'MEMORY_STATUS {store}.{count_key}', served_at),
+        'spark': {
+            'labels': list(spark.get('labels') or []),
+            'values': list(spark.get('values') or []),
+        },
+    }
+
+
 def shape_memory(
     status: Mapping[str, Any],
     queue: Datum[dict[str, Any]],
     *,
+    node_count: Datum[int],
+    memory_count: Datum[int],
     served_at: datetime,
     sparks: Mapping[str, Mapping[str, list]] | None = None,
     queue_spark: Mapping[str, list] | None = None,
@@ -189,6 +207,10 @@ def shape_memory(
 
     graphiti/mem0 ``connected`` is served as ``get_status`` measured it, and
     null when unmeasured: an absent flag, or fused-memory itself unreachable.
+    ``node_count`` and ``memory_count`` are the store totals
+    (``memory.py::store_total_datum``), served as Datums under
+    ``graphiti.node_count`` and ``mem0.memory_count`` in both branches.
+    Nothing measures edges or episodes, so neither is served.
     """
     spark_g = (sparks or {}).get('graphiti_nodes') or _EMPTY_SERIES
     spark_m = (sparks or {}).get('mem0_memories') or _EMPTY_SERIES
@@ -205,9 +227,12 @@ def shape_memory(
 
     if status.get('offline'):
         return {'MEMORY_STATUS': {
-            'graphiti': {'connected': None, 'node_count': 0, 'edge_count': 0, 'episode_count': 0,
-                         'spark': _empty_series_dict()},
-            'mem0': {'connected': None, 'memory_count': 0, 'spark': _empty_series_dict()},
+            'graphiti': _store_block(
+                'graphiti', {}, 'node_count', node_count, _EMPTY_SERIES, served_at,
+            ),
+            'mem0': _store_block(
+                'mem0', {}, 'memory_count', memory_count, _EMPTY_SERIES, served_at,
+            ),
             'queue': queue_block,
             'projects': {},
             'wal': _shape_wal_status(wal),
@@ -217,21 +242,12 @@ def shape_memory(
             'started_at': None,
         }, 'served_at': served_at.isoformat()}
 
-    graphiti = dict(status.get('graphiti') or {})
-    graphiti['connected'] = graphiti.get('connected')
-    for _key in ('node_count', 'edge_count', 'episode_count'):
-        graphiti.setdefault(_key, 0)
-    graphiti['spark'] = {
-        'labels': list(spark_g.get('labels') or []),
-        'values': list(spark_g.get('values') or []),
-    }
-    mem0 = dict(status.get('mem0') or {})
-    mem0['connected'] = mem0.get('connected')
-    mem0.setdefault('memory_count', 0)
-    mem0['spark'] = {
-        'labels': list(spark_m.get('labels') or []),
-        'values': list(spark_m.get('values') or []),
-    }
+    graphiti = _store_block(
+        'graphiti', status.get('graphiti') or {}, 'node_count', node_count, spark_g, served_at,
+    )
+    mem0 = _store_block(
+        'mem0', status.get('mem0') or {}, 'memory_count', memory_count, spark_m, served_at,
+    )
     raw_projects = dict(status.get('projects') or {})
     enriched_projects = {pid: _project_block(pid, payload) for pid, payload in raw_projects.items()}
 
