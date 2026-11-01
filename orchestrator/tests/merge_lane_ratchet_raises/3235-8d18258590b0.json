@@ -1,0 +1,30 @@
+{
+  "task_id": "3235",
+  "reason": "Net-additive detector, not a failed refactor: adds the finalize-head liveness backstop (merge_lane/finalize_head_liveness.py plus a heartbeat sweep and an extracted _finalize_head_candidates in worker.py). It alarms once per episode on an InflightEntry whose pending verify/gate task is dead, whose advertised worktrees are gone from disk and from git's registry, and whose verify age is past INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS: the task-3082 class that ran 14h undetected. Test private reads are the two documented stranding/heartbeat seams.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 2261,
+      "current": 2262
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::_maybe_log_queue_heartbeat",
+      "baseline": 14,
+      "current": 15
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5064,
+      "current": 5095
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6422,
+      "current": 6432
+    }
+  ]
+}
