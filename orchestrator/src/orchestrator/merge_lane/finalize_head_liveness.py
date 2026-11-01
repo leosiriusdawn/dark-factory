@@ -11,12 +11,34 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-from orchestrator.merge_lane.types import InflightEntry
+from orchestrator.event_store import EventType
+from orchestrator.merge_lane.types import EscalationRecord, InflightEntry
+
+if TYPE_CHECKING:
+    from orchestrator.merge_lane.ports import EscalationPort
 
 logger = logging.getLogger('orchestrator.merge_lane')
+
+_SENTINEL_PREFIX = '__merge_phantom_finalize_head__'
+
+_HYPOTHESIS = (
+    'Hypothesis: _finalize_inflight exited without retiring this entry (the '
+    'task-3082 class, through a new trigger), or the finalize tail is itself wedged.'
+)
+
+_SUGGESTED_ACTION = (
+    'merge_cancel is not the remedy: worker.py::SpeculativeMergeWorker.cancel_request '
+    '(task 5248) refuses a FINALIZING request, answers NOT_LIVE once the result is '
+    'resolved, and otherwise only cancels the future, leaving the drop to the '
+    'abandonment checkpoint of the lane phase holding the request; no phase holds '
+    'this entry. Capture the journal lines for the request_id first, to identify the '
+    'new trigger, then restart the orchestrator (run '
+    'scripts/orchestrator-watchdog.py --report first).'
+)
 
 
 def worktree_gone(path: Path, *, git_dir: Path) -> bool:
@@ -168,3 +190,45 @@ class PhantomHeadMonitor:
             return False
         self._episodes[request_id] = replace(episode, alarmed=True)
         return True
+
+
+def alarm_phantom_finalize_head(
+    evidence: PhantomHeadEvidence,
+    *,
+    escalation: EscalationPort,
+    event_store: Any,
+) -> None:
+    """Warn, file a per-request L1 escalation, and emit ``escalation_created``
+    when the port filed it.  Observation only: nothing is retired or resolved."""
+    logger.warning(
+        'merge queue: phantom finalize head request_id=%s task_id=%s phase=%s '
+        'verify_age=%.0fs budget=%.0fs worktrees=%s: nothing finalize waits on is '
+        'running and every advertised worktree is gone',
+        evidence.request_id, evidence.task_id, evidence.phase,
+        evidence.verify_age_secs, evidence.budget_secs, list(evidence.worktrees),
+    )
+    escalation_id = escalation.file(_escalation_record(evidence))
+    if escalation_id is not None and event_store is not None:
+        event_store.emit(
+            EventType.escalation_created,
+            task_id=evidence.task_id,
+            phase='merge',
+            data={**asdict(evidence), 'worktrees': list(evidence.worktrees)},
+        )
+
+
+def _escalation_record(evidence: PhantomHeadEvidence) -> EscalationRecord:
+    facts = '\n'.join(f'{key}: {value}' for key, value in asdict(evidence).items())
+    return EscalationRecord(
+        task_id=_SENTINEL_PREFIX + evidence.request_id,
+        agent_role='orchestrator-merge-liveness-monitor',
+        severity='blocking',
+        level=1,
+        category='merge_request_stuck',
+        summary=(
+            f'Phantom merge finalize head: request {evidence.request_id} '
+            f'(task {evidence.task_id}) is reported live but nothing behind it runs'
+        ),
+        detail=f'{facts}\n{_HYPOTHESIS}',
+        suggested_action=_SUGGESTED_ACTION,
+    )
