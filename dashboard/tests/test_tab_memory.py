@@ -11,10 +11,10 @@ PRD sketch #11 at the client. The store-total tiles' render is executed by
 dashboard/tests/js/jsx_render.test.mjs.
 
 What is left for this file is the WIRING that source text can settle and
-behaviour cannot: that MemoryTab reaches those readers, and kept no second
-answer beside them (a client re-count of the breakdown, a raw read of the
-retired queue counts or of the two retired wire keys). Every probe runs over
-comment-stripped code, so prose that names a retired key is free to.
+behaviour cannot: that MemoryTab binds those readers with no fallback, and
+kept no second answer beside them (a client re-count of the breakdown, or a
+raw read of a retired wire key). Every probe runs over comment-stripped code,
+so prose that names a retired key is free to.
 """
 
 from __future__ import annotations
@@ -62,10 +62,7 @@ def test_tabs_destructures_the_memory_readers_without_fallback(tabs_jsx_code):
         'a fallback turns a load-order regression into a silently blank Memory tab.'
     )
     bound = set(re.findall(r'\w+', destructure.group(1)))
-    used = {
-        'writeQueue', 'queueHint', 'newestHourOps', 'opsTotals', 'opsCaption', 'opsTotalText',
-        'graphitiNodes', 'mem0Memories',
-    }
+    used = {'writeQueue', 'queueHint', 'newestHourOps', 'opsTotals', 'opsCaption', 'opsTotalText'}
     assert used <= bound, f'tabs.jsx reads {sorted(used - bound)} without binding them'
 
 
