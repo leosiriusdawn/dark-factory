@@ -1,6 +1,7 @@
 // Module-contract tests for memory_readings.js, the CLIENT reader of the two
-// memory payloads: the write-queue Datum served by /memory (server half
-// dashboard/src/dashboard/data/memory.py::write_queue_datum) and the MEMORY_OPS
+// memory payloads: the write-queue and store-total Datums served by /memory
+// (server half dashboard/src/dashboard/data/memory.py::write_queue_datum and
+// ::store_total_datum) and the MEMORY_OPS
 // block served by /memory-graphs, whose totals and newest_hour_total are served
 // Datums (data/write_journal.py::get_memory_ops via
 // redux_api.shape_memory_graphs; server half test_memory_graphs.py). MemoryTab, the Overview and the topbar read
@@ -44,7 +45,7 @@ const {
   opsTotalText,
   newestHourOps,
 } = readings;
-const { isDatum, datumView, EM_DASH } = datum;
+const { isDatum, datumView, EM_DASH, LOWER_BOUND_PREFIX } = datum;
 
 // ── Fixtures ────────────────────────────────────────────────────────────────
 
@@ -189,6 +190,21 @@ test('queueHealth: a stale queue always warns', () => {
   assert.equal(queueHealth(writeQueue(memoryData(queueStats('stale', counts())))).warn, true);
 });
 
+test('a lower_bound queue (a partial outage) renders as a floor and warns', () => {
+  const served = {
+    value: counts({ pending: 4, retry: 1 }),
+    as_of: MEASURED_AT,
+    state: 'lower_bound',
+    reason: 'the counts exclude the unreachable servers: http://a:1: ConnectError: refused',
+    freshness_bound_seconds: 30,
+  };
+  const q = writeQueue(memoryData(served));
+  const view = datumView(q, { format: queueCountsText });
+  assert.ok(view.text.startsWith(LOWER_BOUND_PREFIX), view.text);
+  assert.equal(view.title, served.reason);
+  assert.equal(queueHealth(q).warn, true);
+});
+
 // ── Memory ops (PRD sketch #11, at the client) ──────────────────────────────
 
 test('opsCaption: the three window totals the caption states', () => {
@@ -254,3 +270,87 @@ test('before the /memory-graphs receipt both ops readings are not yet fetched', 
     assert.equal(reading.reason, 'not yet fetched');
   }
 });
+
+// ── Store totals ────────────────────────────────────────────────────────────
+
+const STORE_TOTAL_REASON = 'graphiti not connected: falkordb down';
+
+// A served store-total Datum, honouring datum.py's unknown triad.
+function storeTotal(state, value, reason = STORE_TOTAL_REASON) {
+  if (state === 'unknown') {
+    return { value: null, as_of: null, state, reason, freshness_bound_seconds: 30 };
+  }
+  return {
+    value,
+    as_of: MEASURED_AT,
+    state,
+    reason: state === 'fresh' ? null : reason,
+    freshness_bound_seconds: 30,
+  };
+}
+
+function memoryStatus({ nodeCount, memoryCount } = {}, receipts = { [MEMORY_ENDPOINT]: RECEIPT }) {
+  return {
+    MEMORY_STATUS: {
+      graphiti: { connected: true, node_count: nodeCount },
+      mem0: { connected: true, memory_count: memoryCount },
+    },
+    __receipt: receipts,
+  };
+}
+
+const formatCount = n => n.toLocaleString();
+
+// [reader name, its wire path, its memoryStatus key]. Looked up by name so a
+// missing reader fails its own tests, not the module load.
+const STORE_TOTAL_READERS = [
+  ['graphitiNodes', 'graphiti.node_count', 'nodeCount'],
+  ['mem0Memories', 'mem0.memory_count', 'memoryCount'],
+];
+
+for (const [name, path, key] of STORE_TOTAL_READERS) {
+  const read = data => readings[name](data);
+
+  test(`${name}: before the /memory receipt the total is not yet fetched`, () => {
+    const total = read(memoryStatus({ [key]: storeTotal('fresh', 11) }, {}));
+    assert.equal(total.state, 'unknown');
+    assert.equal(total.reason, 'not yet fetched');
+  });
+
+  test(`${name}: a served unknown keeps the SERVER's reason verbatim and renders a dash`, () => {
+    const total = read(memoryStatus({ [key]: storeTotal('unknown') }));
+    assert.equal(total.state, 'unknown');
+    assert.equal(total.value, null);
+    assert.equal(total.reason, STORE_TOTAL_REASON);
+    assert.equal(datumView(total, { format: formatCount }).text, EM_DASH);
+  });
+
+  test(`${name}: a fresh served total is that Datum, stamped with its receipt`, () => {
+    const served = storeTotal('fresh', 1234);
+    const total = read(memoryStatus({ [key]: served }));
+    assert.ok(isDatum(total));
+    assert.equal(total.state, 'fresh');
+    assert.equal(total.value, 1234);
+    assert.equal(total.as_of, MEASURED_AT);
+    assert.equal(total._served_at, SERVED_AT);
+    assert.equal(total._received_at, RECEIVED_AT);
+    assert.equal(datumView(total, { format: formatCount }).text, formatCount(1234));
+  });
+
+  test(`${name}: a served lower_bound renders as a floor titled with the server's reason`, () => {
+    const reason = `${path} failed for some projects: ['reify']`;
+    const total = read(memoryStatus({ [key]: storeTotal('lower_bound', 7, reason) }));
+    const view = datumView(total, { format: formatCount });
+    assert.equal(view.text, LOWER_BOUND_PREFIX + formatCount(7));
+    assert.equal(view.title, reason);
+  });
+
+  for (const [label, delivered] of [['a bare 0', 0], ['absent', undefined]]) {
+    test(`${name}: a delivered ${path} that is ${label} is a hole naming the /memory payload`, () => {
+      const total = read(memoryStatus({ [key]: delivered }));
+      assert.equal(total.state, 'unknown');
+      assert.match(total.reason, /\/memory payload/);
+      assert.ok(total.reason.includes(path), total.reason);
+    });
+  }
+}
