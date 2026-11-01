@@ -23,6 +23,8 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import MergeResult
 from orchestrator.merge_lane.finalize_head_liveness import (
     PhantomHeadEvidence,
+    PhantomHeadMonitor,
+    PhantomSweep,
     assess_finalize_head,
     worktree_gone,
 )
@@ -400,3 +402,80 @@ class TestAssessFinalizeHead:
         )
 
         assert _assess(entry, git_repo) is not None
+
+
+# ---------------------------------------------------------------------------
+# PhantomHeadMonitor: confirmation window + per-episode dedup
+# ---------------------------------------------------------------------------
+
+CONFIRM = 600.0
+NOTHING = PhantomSweep(confirmed=(), cleared=())
+
+
+def _evidence(request_id: str, measured_at: float) -> PhantomHeadEvidence:
+    return PhantomHeadEvidence(
+        request_id=request_id,
+        task_id=f'task-{request_id}',
+        branch=f'task-{request_id}',
+        host='local',
+        phase=PHASE,
+        worktrees=(f'/wt/_merge-{request_id}',),
+        verify_started_at=0.0,
+        verify_age_secs=measured_at,
+        budget_secs=BUDGET,
+        result_resolved=False,
+        measured_at=measured_at,
+    )
+
+
+def _observe(
+    monitor: PhantomHeadMonitor, now: float, *rids: str, confirm_secs: float = CONFIRM,
+) -> PhantomSweep:
+    return monitor.observe(
+        {rid: _evidence(rid, now) for rid in rids}, now, confirm_secs=confirm_secs,
+    )
+
+
+class TestPhantomHeadMonitor:
+    def test_first_observation_confirms_nothing(self) -> None:
+        assert _observe(PhantomHeadMonitor(), 0.0, 'A') == NOTHING
+
+    def test_confirms_once_at_the_inclusive_window_boundary(self) -> None:
+        monitor = PhantomHeadMonitor()
+        _observe(monitor, 0.0, 'A')
+
+        assert _observe(monitor, 599.0, 'A') == NOTHING
+        assert _observe(monitor, 600.0, 'A') == PhantomSweep(
+            confirmed=(_evidence('A', 600.0),), cleared=(),
+        )
+        assert _observe(monitor, 630.0, 'A') == NOTHING
+
+    def test_omission_ends_an_alarmed_episode_and_restarts_the_clock(self) -> None:
+        monitor = PhantomHeadMonitor()
+        _observe(monitor, 0.0, 'A')
+        _observe(monitor, 600.0, 'A')
+
+        assert _observe(monitor, 700.0) == PhantomSweep(confirmed=(), cleared=('A',))
+        assert _observe(monitor, 800.0, 'A') == NOTHING
+        assert _observe(monitor, 1399.0, 'A') == NOTHING
+        assert _observe(monitor, 1400.0, 'A').confirmed == (_evidence('A', 1400.0),)
+
+    def test_omission_of_an_unalarmed_episode_clears_nothing(self) -> None:
+        monitor = PhantomHeadMonitor()
+        _observe(monitor, 0.0, 'A')
+
+        assert _observe(monitor, 100.0) == NOTHING
+
+    def test_rids_are_tracked_independently(self) -> None:
+        monitor = PhantomHeadMonitor()
+        _observe(monitor, 0.0, 'A')
+        _observe(monitor, 300.0, 'A', 'B')
+
+        assert _observe(monitor, 600.0, 'A', 'B').confirmed == (_evidence('A', 600.0),)
+        assert _observe(monitor, 899.0, 'A', 'B') == NOTHING
+        assert _observe(monitor, 900.0, 'A', 'B').confirmed == (_evidence('B', 900.0),)
+
+    def test_confirm_secs_is_read_per_call(self) -> None:
+        assert _observe(PhantomHeadMonitor(), 5.0, 'A', confirm_secs=0.0).confirmed == (
+            _evidence('A', 5.0),
+        )
