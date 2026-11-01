@@ -386,6 +386,11 @@ async def get_queue_stats(
     """Fetch and aggregate write-queue stats from all configured servers.
 
     Counts are summed; oldest_pending_age_seconds is the max across servers.
+    ``failures`` names each url that did not answer, as ``<url>: <error>``,
+    and is empty when every url answered. On a partial outage the sum and the
+    max age are therefore under-counts, and ``failures`` names each url
+    missing from them. When every url failed the answer is
+    ``{'offline': True, 'error': ...}`` instead.
 
     *timeout* is a per-HTTP-request budget (see :func:`mcp_tool_call`), NOT a
     bound on this call: unlike a first-success failover this visits ALL N
@@ -436,7 +441,11 @@ async def get_queue_stats(
 
     if not any_success:
         return {'offline': True, 'error': '; '.join(errors)}
-    return {'counts': merged_counts, 'oldest_pending_age_seconds': oldest_age}
+    return {
+        'counts': merged_counts,
+        'oldest_pending_age_seconds': oldest_age,
+        'failures': errors,
+    }
 
 
 MEMORY_FANOUT_FRESHNESS_BOUND_SECONDS = 30
@@ -454,10 +463,12 @@ def write_queue_datum(
 ) -> Datum[dict[str, Any]]:
     """The write queue as one Datum: the one normaliser of a get_queue_stats answer.
 
-    A reachable answer is a fresh ``{pending, retry, dead,
-    oldest_pending_age_seconds}``, a missing count reading 0. An offline one
-    is ``unknown`` carrying the probe's own error verbatim: an unmeasured
-    queue is a hole, never a row of zeros.
+    An answer from every server is a fresh ``{pending, retry, dead,
+    oldest_pending_age_seconds}``, a missing count reading 0. An answer with
+    ``failures`` is the same value as a ``lower_bound``: the counts exclude the
+    unreachable servers, which the reason names. An offline one is ``unknown``
+    carrying the probe's own error verbatim: an unmeasured queue is a hole,
+    never a row of zeros.
     """
     if stats.get('offline'):
         return unknown_datum(
@@ -465,17 +476,23 @@ def write_queue_datum(
             MEMORY_FANOUT_FRESHNESS_BOUND_SECONDS,
         )
     counts = stats.get('counts') or {}
+    value = {
+        'pending': counts.get('pending', 0),
+        'retry': counts.get('retry', 0),
+        'dead': counts.get('dead', 0),
+        'oldest_pending_age_seconds': stats.get('oldest_pending_age_seconds'),
+    }
+    failures = stats.get('failures')
+    if failures:
+        return Datum(
+            value,
+            measured_at,
+            DatumState.LOWER_BOUND,
+            'the counts exclude the unreachable servers: ' + '; '.join(failures),
+            MEMORY_FANOUT_FRESHNESS_BOUND_SECONDS,
+        )
     return Datum(
-        {
-            'pending': counts.get('pending', 0),
-            'retry': counts.get('retry', 0),
-            'dead': counts.get('dead', 0),
-            'oldest_pending_age_seconds': stats.get('oldest_pending_age_seconds'),
-        },
-        measured_at,
-        DatumState.FRESH,
-        None,
-        MEMORY_FANOUT_FRESHNESS_BOUND_SECONDS,
+        value, measured_at, DatumState.FRESH, None, MEMORY_FANOUT_FRESHNESS_BOUND_SECONDS,
     )
 
 
