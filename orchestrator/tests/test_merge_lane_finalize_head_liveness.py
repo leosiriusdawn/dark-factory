@@ -21,6 +21,7 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
+from shared.project_layout import CheckoutRootError
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
@@ -140,11 +141,32 @@ class TestWorktreeGone:
 
         assert worktree_gone(path, git_dir=git_repo / '.git') is False
 
-    def test_git_dir_that_is_a_file_reads_as_unregistered(self, tmp_path: Path) -> None:
+    def test_linked_worktree_git_file_is_followed_to_the_main_registry(
+        self, git_repo: Path,
+    ) -> None:
+        project_root = _add_worktree(git_repo, 'project-root', 'root')
+        path = _add_worktree(git_repo, '_merge-aaaa1111', 'x')
+        shutil.rmtree(path)
+
+        assert (project_root / '.git').is_file()
+        assert worktree_gone(path, git_dir=project_root / '.git') is False
+
+    def test_git_file_leading_nowhere_raises(self, tmp_path: Path) -> None:
         git_file = tmp_path / '.git'
         git_file.write_text('gitdir: elsewhere\n')
 
-        assert worktree_gone(tmp_path / '_merge-never000', git_dir=git_file) is True
+        with pytest.raises(CheckoutRootError):
+            worktree_gone(tmp_path / '_merge-never000', git_dir=git_file)
+
+    def test_git_file_with_no_main_checkout_behind_it_raises(self, tmp_path: Path) -> None:
+        module_git_dir = tmp_path / 'modules' / 'sub'
+        _git(tmp_path, 'init', '--bare', str(module_git_dir))
+        checkout = tmp_path / 'sub'
+        checkout.mkdir()
+        (checkout / '.git').write_text(f'gitdir: {module_git_dir}\n')
+
+        with pytest.raises(NotADirectoryError):
+            worktree_gone(checkout / '_merge-never000', git_dir=checkout / '.git')
 
     def test_unrelated_registration_does_not_count(self, git_repo: Path) -> None:
         _add_worktree(git_repo, '_merge-other222', 'y')
@@ -545,6 +567,11 @@ class _RecordingPort:
         return f'esc-{len(self.filed)}'
 
 
+class _UnreachablePort:
+    def file(self, record: EscalationRecord) -> str:
+        raise OSError('escalation queue unavailable')
+
+
 class _RecordingEventStore:
     def __init__(self) -> None:
         self.emitted: list[tuple[EventType, dict[str, Any]]] = []
@@ -619,6 +646,25 @@ class TestAlarmPhantomFinalizeHead:
             )
 
         assert len(_phantom_warnings(caplog)) == 1
+
+    def test_failed_filing_warns_and_logs_but_never_raises(
+        self, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        store = _RecordingEventStore()
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+            alarm_phantom_finalize_head(
+                ALARM_EVIDENCE, escalation=_UnreachablePort(), event_store=store,
+            )
+
+        assert len(_phantom_warnings(caplog)) == 1
+        failures = [
+            r for r in caplog.records
+            if r.levelno == logging.ERROR and ALARM_EVIDENCE.request_id in r.getMessage()
+        ]
+        assert len(failures) == 1
+        assert failures[0].exc_info is not None
+        assert store.emitted == []
 
     def test_unfiled_escalation_still_warns_but_emits_nothing(
         self, caplog: pytest.LogCaptureFixture,

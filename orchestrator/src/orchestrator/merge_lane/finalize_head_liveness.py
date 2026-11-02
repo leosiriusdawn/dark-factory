@@ -15,6 +15,8 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
+from shared.project_layout import main_checkout_of
+
 from orchestrator.event_store import EventType
 from orchestrator.merge_lane.types import EscalationRecord, InflightEntry
 
@@ -26,8 +28,8 @@ logger = logging.getLogger('orchestrator.merge_lane')
 _SENTINEL_PREFIX = '__merge_phantom_finalize_head__'
 
 _HYPOTHESIS = (
-    'Hypothesis: _finalize_inflight exited without retiring this entry (the '
-    'task-3082 class, through a new trigger), or the finalize tail is itself wedged.'
+    'Hypothesis: _finalize_inflight exited, by returning or by cancellation, '
+    'without retiring this entry (the task-3082 class, through a new trigger).'
 )
 
 _SUGGESTED_ACTION = (
@@ -45,8 +47,11 @@ def worktree_gone(path: Path, *, git_dir: Path) -> bool:
     """True iff *path* is absent from disk AND unregistered with git.
 
     Reads ``<git_dir>/worktrees/*/gitdir``, which is what ``git worktree list``
-    reads, so no subprocess runs.  An OSError other than a concurrently pruned
-    entry propagates rather than reading as 'absent'.
+    reads, so no subprocess runs.  A *git_dir* that is a gitfile, as a linked
+    worktree's ``.git`` is, is followed to its main checkout's registry.  A
+    registry that cannot be located or read raises rather than reading as
+    'absent': a gitfile leading nowhere, or one with no main checkout behind
+    it (a submodule), included.  Only a concurrently pruned entry is skipped.
     """
     if path.exists():
         return False
@@ -54,10 +59,8 @@ def worktree_gone(path: Path, *, git_dir: Path) -> bool:
 
 
 def _registered_with_git(path: Path, git_dir: Path) -> bool:
-    if not git_dir.is_dir():
-        return False
     try:
-        entries = list((git_dir / 'worktrees').iterdir())
+        entries = list(_worktree_registry(git_dir).iterdir())
     except FileNotFoundError:
         return False
     expected = (path / '.git').resolve()
@@ -69,6 +72,12 @@ def _registered_with_git(path: Path, git_dir: Path) -> bool:
         if (entry / text.strip()).resolve() == expected:
             return True
     return False
+
+
+def _worktree_registry(git_dir: Path) -> Path:
+    if git_dir.is_file():
+        git_dir = main_checkout_of(git_dir.parent) / '.git'
+    return git_dir / 'worktrees'
 
 
 @dataclass(frozen=True)
@@ -103,7 +112,9 @@ def assess_finalize_head(
     (*finalize_running*) nor anything it waits on is running, (c) the verify
     is past *budget_secs*, (a) every advertised worktree is gone.  A running
     finalize vetoes outright: its post-advance gates can outlast any fixed
-    window while the entry's own worktree is already removed.
+    window while the entry's own worktree is already removed.  So a finalize
+    wedged forever is never flagged here; while its result is unresolved the
+    stuck-request ladder (``merge_lane/request_ledger.py``) flags it instead.
     """
     if finalize_running:
         return None
@@ -219,7 +230,9 @@ def alarm_phantom_finalize_head(
     event_store: EventSink | None,
 ) -> None:
     """Warn, file a per-request L1 escalation, and emit ``escalation_created``
-    when the port filed it.  Observation only: nothing is retired or resolved."""
+    when the port filed it.  A failed filing is logged, never raised, so it
+    cannot cost another phantom in the same sweep its alarm.  Observation
+    only: nothing is retired or resolved."""
     logger.warning(
         'merge queue: phantom finalize head request_id=%s task_id=%s phase=%s '
         'verify_age=%.0fs budget=%.0fs worktrees=%s: nothing finalize waits on is '
@@ -227,6 +240,22 @@ def alarm_phantom_finalize_head(
         evidence.request_id, evidence.task_id, evidence.phase,
         evidence.verify_age_secs, evidence.budget_secs, list(evidence.worktrees),
     )
+    try:
+        _file_and_announce(evidence, escalation=escalation, event_store=event_store)
+    except Exception:
+        logger.exception(
+            'merge queue: filing the phantom finalize head alarm failed request_id=%s; '
+            'its episode still counts as alarmed, so it is not filed again',
+            evidence.request_id,
+        )
+
+
+def _file_and_announce(
+    evidence: PhantomHeadEvidence,
+    *,
+    escalation: EscalationPort,
+    event_store: EventSink | None,
+) -> None:
     escalation_id = escalation.file(_escalation_record(evidence))
     if escalation_id is not None and event_store is not None:
         event_store.emit(
