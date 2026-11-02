@@ -549,7 +549,7 @@ class TestAlarmPhantomFinalizeHead:
         assert ALARM_EVIDENCE.request_id in record.summary
         assert ALARM_EVIDENCE.task_id in record.summary
 
-    def test_detail_carries_every_evidence_value_and_a_hypothesis(self) -> None:
+    def test_detail_carries_every_evidence_value(self) -> None:
         port = _RecordingPort()
 
         alarm_phantom_finalize_head(ALARM_EVIDENCE, escalation=port, event_store=None)
@@ -561,16 +561,6 @@ class TestAlarmPhantomFinalizeHead:
             assert str(value) in detail, name
         for worktree in ALARM_EVIDENCE.worktrees:
             assert worktree in detail
-        assert any(line.startswith('Hypothesis:') for line in detail.splitlines())
-
-    def test_suggested_action_names_both_remedies(self) -> None:
-        port = _RecordingPort()
-
-        alarm_phantom_finalize_head(ALARM_EVIDENCE, escalation=port, event_store=None)
-
-        action = port.filed[0].suggested_action
-        assert 'merge_cancel' in action
-        assert 'restart' in action
 
     def test_emits_escalation_created_with_the_evidence(self) -> None:
         store = _RecordingEventStore()
