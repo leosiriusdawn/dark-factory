@@ -127,6 +127,25 @@ class TestWorktreeGone:
         assert not (git_repo / '.git' / 'worktrees').exists()
         assert worktree_gone(path, git_dir=git_repo / '.git') is True
 
+    def test_relative_gitdir_registration_resolves_against_its_admin_entry(
+        self, git_repo: Path,
+    ) -> None:
+        path = _add_worktree(git_repo, '_merge-aaaa1111', 'x')
+        shutil.rmtree(path)
+        (admin_entry,) = (git_repo / '.git' / 'worktrees').iterdir()
+        gitdir_file = admin_entry / 'gitdir'
+        relative = Path('..', '..', '..', '.worktrees', '_merge-aaaa1111', '.git')
+        assert (admin_entry / relative).resolve() == (path / '.git').resolve()
+        gitdir_file.write_text(f'{relative}\n')
+
+        assert worktree_gone(path, git_dir=git_repo / '.git') is False
+
+    def test_git_dir_that_is_a_file_reads_as_unregistered(self, tmp_path: Path) -> None:
+        git_file = tmp_path / '.git'
+        git_file.write_text('gitdir: elsewhere\n')
+
+        assert worktree_gone(tmp_path / '_merge-never000', git_dir=git_file) is True
+
     def test_unrelated_registration_does_not_count(self, git_repo: Path) -> None:
         _add_worktree(git_repo, '_merge-other222', 'y')
         path = git_repo / '.worktrees' / '_merge-never000'
@@ -257,9 +276,11 @@ def _entry(
 
 def _assess(
     entry: InflightEntry, git_repo: Path, now: float = STARTED_AT + BUDGET,
+    *, finalize_running: bool = False,
 ) -> PhantomHeadEvidence | None:
     return assess_finalize_head(
         entry, now=now, budget_secs=BUDGET, git_dir=git_repo / '.git', phase=PHASE,
+        finalize_running=finalize_running,
     )
 
 
@@ -293,6 +314,14 @@ class TestAssessFinalizeHead:
         entry = _entry(_request(config, git_repo), verify_task=live_task, merge_wt=dead_wt)
 
         assert _assess(entry, git_repo) is None
+
+    async def test_running_finalize_is_not_a_phantom(
+        self, config: OrchestratorConfig, git_repo: Path,
+        dead_task: asyncio.Task[MergeOutcome], dead_wt: Path,
+    ) -> None:
+        entry = _entry(_request(config, git_repo), verify_task=dead_task, merge_wt=dead_wt)
+
+        assert _assess(entry, git_repo, now=STARTED_AT + 10 * BUDGET, finalize_running=True) is None
 
     async def test_head_with_no_task_at_all_is_a_phantom(
         self, config: OrchestratorConfig, git_repo: Path, dead_wt: Path,

@@ -8043,6 +8043,7 @@ class SpeculativeMergeWorker:
         self._clock: ClockPort = clock
         self._escalation: EscalationPort = escalation_port(escalation_queue)
         self._phantom_heads = PhantomHeadMonitor()
+        self._finalize_running: set[str] = set()
         # Shared done_evidence_stale sink (task 2677): injected BY REFERENCE
         # from the harness's single ProvenanceConflictSink instance so a
         # coalesce re-drive's rejection folds into the same memo + dedupe
@@ -13071,13 +13072,22 @@ class SpeculativeMergeWorker:
         git_dir = self._git_ops.project_root / '.git'
         phantoms: dict[str, PhantomHeadEvidence] = {}
         for entry in self._finalize_head_candidates():
-            evidence = assess_finalize_head(
-                entry,
-                now=now,
-                budget_secs=self.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS,
-                git_dir=git_dir,
-                phase=self._entry_phase(entry),
-            )
+            request_id = entry.item.request.request_id
+            try:
+                evidence = assess_finalize_head(
+                    entry,
+                    now=now,
+                    budget_secs=self.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS,
+                    git_dir=git_dir,
+                    phase=self._entry_phase(entry),
+                    finalize_running=request_id in self._finalize_running,
+                )
+            except Exception:
+                logger.exception(
+                    'merge queue: phantom-finalize-head assessment failed '
+                    'request_id=%s', request_id,
+                )
+                continue
             if evidence is not None:
                 phantoms[evidence.request_id] = evidence
         sweep = self._phantom_heads.observe(
@@ -19340,6 +19350,12 @@ class SpeculativeMergeWorker:
         restoring the same-candidate warm-vs-cold shadow compare (PRD §10 invariant
         6b).  When verify_task is None (compat shim / pre-established pass) there is
         no vr, so warm_results defaults to {}, matching the pre-refactor behaviour.
+
+        FINALIZE RUNNING (task 3235): ``req.request_id`` sits in
+        ``_finalize_running`` from the ``try`` to the top of its ``finally``,
+        so a finalize in progress, its post-advance gates included, is never a
+        phantom finalize head
+        (``merge_lane/finalize_head_liveness.py::assess_finalize_head``).
         """
         item = entry.item
         req = item.request
@@ -19349,6 +19365,7 @@ class SpeculativeMergeWorker:
         _cancel_release = False   # True → cancel_and_release; False → release
         _n_failed_val = None      # None → defer to 'not advanced' in finally (PASS path)
 
+        self._finalize_running.add(req.request_id)
         try:
             # ── Resume a head parked on its gate re-verify (task 6155) ───────
             # The prelude below already ran when the head parked, so the
@@ -19911,6 +19928,7 @@ class SpeculativeMergeWorker:
             return advanced
 
         finally:
+            self._finalize_running.discard(req.request_id)
             # A head parked on its gate keeps its lease, permit, chain flag
             # and drift base until the call that resumes it ends.
             if entry.gate is None:

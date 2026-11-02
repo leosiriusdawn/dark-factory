@@ -1,6 +1,6 @@
 """The merge lane's heartbeat sweep for a phantom finalize head (task 3235).
 
-Two private seams are used, both established elsewhere in the suite:
+Three private seams are used, the first two established elsewhere in the suite:
 
 * ``_register_item(entry, initial=ItemLifecycleState.VERIFYING)`` strands an
   ``InflightEntry`` in ``_live_items`` with nothing behind it.  That state is
@@ -10,6 +10,10 @@ Two private seams are used, both established elsewhere in the suite:
 * ``_maybe_log_queue_heartbeat(now)`` is the clock-injectable heartbeat poll,
   driven exactly as TestHeartbeatWiringRunsLivenessCheckFirst in
   test_merge_queue_request_liveness.py drives it.
+* ``_candidate_after_gate`` is replaced by one that blocks, so the real
+  ``_finalize_inflight`` resuming a parked head holds a finalize open across
+  heartbeats, as a long post-advance gate does after the merge worktree is
+  removed.
 """
 
 from __future__ import annotations
@@ -32,15 +36,18 @@ from _merge_lane_fakes import (
 )
 
 from orchestrator.config import GitConfig, OrchestratorConfig
-from orchestrator.git_ops import GitOps
+from orchestrator.git_ops import GitOps, MergeResult
 from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane.types import (
     DecidedItem,
     InflightEntry,
     ItemLifecycleState,
+    LandingCandidate,
     MergeOutcome,
     MergeRequest,
+    PendingGate,
     QueuedBranch,
+    RealMergeItem,
     VerifyWorktreeHandle,
 )
 from orchestrator.verify_runner import HostLease
@@ -261,10 +268,57 @@ class TestHeartbeatSweepsPhantomFinalizeHeads:
 
         assert _phantom_escalations(escalations) == []
 
-    async def test_a_failing_sweep_never_suppresses_the_depth_heartbeat(
+    async def test_finalize_in_progress_never_alarms(
         self, lane: MergeLane, config: OrchestratorConfig, git_ops: GitOps,
-        clock: FakeClock, dead_task: asyncio.Task[MergeOutcome],
-        caplog: pytest.LogCaptureFixture,
+        clock: FakeClock, escalations: RecordingEscalations,
+        dead_task: asyncio.Task[MergeOutcome], monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        t0 = clock.now()
+        budget = lane.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS
+        confirm = lane.PHANTOM_FINALIZE_HEAD_CONFIRM_SECS
+        merge_wt = git_ops.worktree_base / '_merge-gone0001'
+        entry = _strand(
+            lane, config, request_id='mr-land0001', task_id='5691',
+            verify_task=dead_task, merge_wt=merge_wt, started_at=t0,
+        )
+        item = RealMergeItem(
+            request=entry.item.request, merge_result=MergeResult(success=True),
+            merge_wt=merge_wt, base_sha='abc123', speculative=False,
+        )
+        entry.gate = PendingGate(
+            task=dead_task,
+            candidate=LandingCandidate(
+                item=item, sha='def456', merge_wt=merge_wt, spec_warm=False,
+                warm_results={}, verified_commit='def456',
+            ),
+            rebased_sha='fed654', rebased_onto='cba321',
+        )
+        landing_entered = asyncio.Event()
+        landing_released = asyncio.Event()
+
+        async def landing_still_running(*_args: object) -> LandingCandidate | None:
+            landing_entered.set()
+            await landing_released.wait()
+            return None
+
+        monkeypatch.setattr(lane, '_candidate_after_gate', landing_still_running)
+        finalize = asyncio.create_task(lane._finalize_inflight(entry))
+        await landing_entered.wait()
+
+        for now in (t0 + budget, t0 + budget + confirm, t0 + budget + confirm + 7200):
+            lane._maybe_log_queue_heartbeat(now)
+        assert _phantom_escalations(escalations) == []
+
+        landing_released.set()
+        assert await finalize is False
+        lane._maybe_log_queue_heartbeat(t0 + budget + confirm + 7300)
+        lane._maybe_log_queue_heartbeat(t0 + budget + 2 * confirm + 7300)
+        assert _phantom_escalations(escalations) == ['mr-land0001']
+
+    async def test_a_failing_assessment_blinds_only_its_own_candidate(
+        self, lane: MergeLane, config: OrchestratorConfig, git_ops: GitOps,
+        clock: FakeClock, escalations: RecordingEscalations,
+        dead_task: asyncio.Task[MergeOutcome], caplog: pytest.LogCaptureFixture,
     ) -> None:
         t0 = clock.now()
         budget = lane.INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS
@@ -274,18 +328,24 @@ class TestHeartbeatSweepsPhantomFinalizeHeads:
             verify_task=dead_task, merge_wt=git_ops.worktree_base / '_merge-dead0001',
             started_at=t0, verify_wt=_ExplodingHandle(),
         )
+        _strand(
+            lane, config, request_id='mr-dead0002', task_id='5830',
+            verify_task=dead_task, merge_wt=git_ops.worktree_base / '_merge-dead0002',
+            started_at=t0,
+        )
 
         with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
+            lane._maybe_log_queue_heartbeat(t0 + budget)
             emitted = lane._maybe_log_queue_heartbeat(t0 + budget + confirm)
 
         assert emitted is True
+        assert _phantom_escalations(escalations) == ['mr-dead0002']
         failures = [
             r for r in caplog.records
-            if r.levelno == logging.ERROR
-            and 'phantom-finalize-head check failed' in r.getMessage()
+            if r.levelno == logging.ERROR and 'mr-boom0001' in r.getMessage()
         ]
-        assert len(failures) == 1
-        assert failures[0].exc_info is not None
+        assert len(failures) == 2
+        assert all(r.exc_info is not None for r in failures)
 
     async def test_every_accreted_phantom_alarms_not_only_the_chosen_head(
         self, lane: MergeLane, config: OrchestratorConfig, git_ops: GitOps,

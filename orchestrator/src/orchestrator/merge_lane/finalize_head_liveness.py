@@ -1,9 +1,9 @@
 """Detect a dead finalize head the merge lane still reports as live, and alarm.
 
 A finalize-head candidate is a phantom when three signals hold together:
-nothing finalize could wait on is still running, its verify is older than the
-no-progress budget, and every worktree it advertises is gone from disk and
-from git's worktree registry.  The incident record is the blast-radius bullet
+neither its finalize nor anything finalize could wait on is still running, its
+verify is older than the no-progress budget, and every worktree it advertises
+is gone from disk and from git's worktree registry.  The incident record is the blast-radius bullet
 of ``plans/two-layer-merge-queue-prd.md`` §5.3.
 """
 
@@ -13,7 +13,7 @@ import logging
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from orchestrator.event_store import EventType
 from orchestrator.merge_lane.types import EscalationRecord, InflightEntry
@@ -54,6 +54,8 @@ def worktree_gone(path: Path, *, git_dir: Path) -> bool:
 
 
 def _registered_with_git(path: Path, git_dir: Path) -> bool:
+    if not git_dir.is_dir():
+        return False
     try:
         entries = list((git_dir / 'worktrees').iterdir())
     except FileNotFoundError:
@@ -64,7 +66,7 @@ def _registered_with_git(path: Path, git_dir: Path) -> bool:
             text = (entry / 'gitdir').read_text()
         except (FileNotFoundError, NotADirectoryError):
             continue
-        if Path(text.strip()).resolve() == expected:
+        if (entry / text.strip()).resolve() == expected:
             return True
     return False
 
@@ -93,13 +95,18 @@ def assess_finalize_head(
     budget_secs: float,
     git_dir: Path,
     phase: str,
+    finalize_running: bool,
 ) -> PhantomHeadEvidence | None:
     """Evidence that *entry* is a phantom finalize head, else None.
 
-    Signals are evaluated cheapest first: (b) nothing finalize waits on is
-    running, (c) the verify is past *budget_secs*, (a) every advertised
-    worktree is gone.
+    Signals are evaluated cheapest first: (b) neither the entry's finalize
+    (*finalize_running*) nor anything it waits on is running, (c) the verify
+    is past *budget_secs*, (a) every advertised worktree is gone.  A running
+    finalize vetoes outright: its post-advance gates can outlast any fixed
+    window while the entry's own worktree is already removed.
     """
+    if finalize_running:
+        return None
     if (task := entry.pending_task) is not None and not task.done():
         return None
     started_at = entry.started_at
@@ -152,12 +159,12 @@ class PhantomHeadMonitor:
     """Confirms a phantom once it has been observed continuously for
     ``confirm_secs``, and alarms once per episode.
 
-    The window filters legitimate finalize tails that last seconds after
-    worktree cleanup, such as the gap between ``_release_or_cleanup`` and
-    ``_resolve_or_drop_abandoned``'s retire, or the ``_land_chain_prefix`` CAS
-    walk.  A single sweep that does not see a request ends its episode and
-    restarts the clock.  The window is small next to the 14-hour field
-    incident it exists to catch.
+    A finalize in progress never reaches the monitor
+    (:func:`assess_finalize_head`'s *finalize_running*), so the window bounds
+    no finalize tail.  It is a margin against a sweep racing a hand-off whose
+    marker is not yet set or already cleared.  A single sweep that does not
+    see a request ends its episode and restarts the clock.  The window is
+    small next to the 14-hour field incident it exists to catch.
     """
 
     def __init__(self) -> None:
@@ -192,11 +199,24 @@ class PhantomHeadMonitor:
         return True
 
 
+class EventSink(Protocol):
+    """The slice of ``event_store.py::EventStore`` the alarm emits through."""
+
+    def emit(
+        self,
+        event_type: EventType,
+        *,
+        task_id: str | None = ...,
+        phase: str | None = ...,
+        data: dict[str, Any] | None = ...,
+    ) -> None: ...
+
+
 def alarm_phantom_finalize_head(
     evidence: PhantomHeadEvidence,
     *,
     escalation: EscalationPort,
-    event_store: Any,
+    event_store: EventSink | None,
 ) -> None:
     """Warn, file a per-request L1 escalation, and emit ``escalation_created``
     when the port filed it.  Observation only: nothing is retired or resolved."""

@@ -367,7 +367,7 @@ with `__merge_phantom_finalize_head__` (followed by the request_id) was filed fr
 
 | Symbol | Location | Description |
 |--------|----------|-------------|
-| `assess_finalize_head()` | merge_lane/finalize_head_liveness.py | Evidence that a finalize-head candidate is a phantom: its pending verify/gate task is dead, its verify is past `INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS`, and every worktree it advertises is gone from disk and git's registry |
+| `assess_finalize_head()` | merge_lane/finalize_head_liveness.py | Evidence that a finalize-head candidate is a phantom: no `_finalize_inflight` call for it is running (`_finalize_running`), its pending verify/gate task is dead, its verify is past `INFLIGHT_VERIFY_PROGRESS_BUDGET_SECS`, and every worktree it advertises is gone from disk and git's registry |
 | `PhantomHeadMonitor` | merge_lane/finalize_head_liveness.py | Confirms a phantom only after `PHANTOM_FINALIZE_HEAD_CONFIRM_SECS` of continuous observation, once per episode |
 | `alarm_phantom_finalize_head()` | merge_lane/finalize_head_liveness.py | WARNING plus an L1 `merge_request_stuck` escalation keyed `__merge_phantom_finalize_head__<request_id>`, plus an `escalation_created` event |
 | `_check_phantom_finalize_heads()` | merge_lane/worker.py | The heartbeat sweep: assesses every candidate and alarms on confirmed ones; runs in `_maybe_log_queue_heartbeat` before the depth gate |
