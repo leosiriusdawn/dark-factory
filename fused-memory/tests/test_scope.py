@@ -67,19 +67,15 @@ class TestReadDeclaredProjectId:
     `<root>/dark-factory-orchestrator.yaml`, normalizing it with the same
     underscore-canonical rule as resolve_project_id, and fails open (returns
     None, never raises) on any error or absent/ill-typed key.
-
-    This is what makes project_id rename-stable: a directory whose basename
-    differs from its declared manifest id (the exact shape produced by a
-    project-dir rename) resolves to the DECLARED id, not the basename.
     """
 
     def _write_manifest(self, root: Path, body: str) -> None:
         (root / 'dark-factory-orchestrator.yaml').write_text(body)
 
-    def test_declared_id_wins_over_basename(self, tmp_path):
+    def test_returns_the_declared_id(self, tmp_path):
         """A dir named `solar-challenge` whose manifest declares
-        project_id my_solar_challenge resolves to 'my_solar_challenge'
-        (declared id), NOT the basename-derived 'solar_challenge'."""
+        project_id my_solar_challenge reads back 'my_solar_challenge', which
+        differs from the basename-derived 'solar_challenge'."""
         d = tmp_path / 'solar-challenge'
         d.mkdir()
         self._write_manifest(d, 'project_id: "my_solar_challenge"\n')
@@ -200,18 +196,27 @@ class TestReadDeclaredProjectId:
 
 
 class TestResolveProjectIdForRoot:
-    """resolve_project_id_for_root is the rename-stable resolver:
-    manifest-declared id first, pure basename derivation as the fallback."""
+    """resolve_project_id_for_root keys a root by the basename rule, and logs
+    a manifest declaring a different id at ERROR without honouring it."""
 
-    def test_declared_id_wins(self, tmp_path):
-        """A dir named `solar-challenge` whose manifest declares
-        project_id my_solar_challenge resolves to 'my_solar_challenge'."""
+    def test_a_disagreeing_declaration_is_ignored_and_logged(self, tmp_path, caplog):
         d = tmp_path / 'solar-challenge'
         d.mkdir()
         (d / 'dark-factory-orchestrator.yaml').write_text(
             'project_id: "my_solar_challenge"\n',
         )
-        assert resolve_project_id_for_root(str(d)) == 'my_solar_challenge'
+        with caplog.at_level(logging.ERROR, logger='fused_memory.models.scope'):
+            assert resolve_project_id_for_root(str(d)) == 'solar_challenge'
+
+        (error,) = [
+            r for r in caplog.records
+            if r.name == 'fused_memory.models.scope'
+            and r.levelno == logging.ERROR
+        ]
+        message = error.getMessage()
+        assert str(d) in message
+        assert 'my_solar_challenge' in message
+        assert 'solar_challenge' in message.replace('my_solar_challenge', '')
 
     def test_basename_fallback_no_manifest(self, tmp_path):
         """A dir with NO manifest resolves to the basename derivation,
@@ -362,12 +367,10 @@ class TestBuildKnownProjectsMap:
             'dark_factory': str(b.resolve()),
         }
 
-    def test_renamed_dir_registers_under_declared_manifest_id(self, tmp_path):
-        """Core guard: a directory whose basename (`solar-challenge`) differs
-        from the project_id declared in its manifest (`my_solar_challenge`)
-        registers under the DECLARED id — re-pointing the recon registry to
-        the new path under the SAME id after a rename, instead of orphaning
-        the records under the basename-derived 'solar_challenge'.
+    def test_renamed_dir_registers_under_the_basename_id(self, tmp_path):
+        """A directory whose basename (`solar-challenge`) differs from the
+        project_id declared in its manifest (`my_solar_challenge`) registers
+        under the basename id, the one every hot path derives from the root.
         """
         renamed = tmp_path / 'solar-challenge'
         renamed.mkdir()
@@ -381,8 +384,8 @@ class TestBuildKnownProjectsMap:
         result = build_known_projects_map(
             '', extra_roots=[str(renamed), str(plain)],
         )
-        assert result['my_solar_challenge'] == str(renamed.resolve())
-        assert 'solar_challenge' not in result
+        assert result['solar_challenge'] == str(renamed.resolve())
+        assert 'my_solar_challenge' not in result
         assert result['plain_proj'] == str(plain.resolve())
 
     @staticmethod

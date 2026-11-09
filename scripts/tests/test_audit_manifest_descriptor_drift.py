@@ -578,18 +578,6 @@ def test_external_registry_task_block_is_its_own_coverage_class(
     assert audit.coverage.mechanical_capabilities_compared == 0
 
 
-def _declare_project_id(root: Path, project_id: str) -> None:
-    """Give a synthetic root the manifest that names its project_id.
-
-    ``resolve_project_id_for_root`` reads the declared id from
-    ``dark-factory-orchestrator.yaml`` first and falls back to the
-    basename derivation. Declaring it makes the tests below say WHICH id
-    they mean instead of depending on tmp_path's directory naming.
-    """
-    (root / "dark-factory-orchestrator.yaml").write_text(
-        f"project_id: {project_id}\n", encoding="utf-8")
-
-
 def test_external_task_id_naming_the_audited_project_is_not_excused(
         tmp_path, make_tasks_db):
     """A block cannot excuse ITSELF from comparison by claiming to be foreign.
@@ -605,13 +593,12 @@ def test_external_task_id_naming_the_audited_project_is_not_excused(
     exists to prevent, pointed at the side this audit is responsible for.
     """
     root = make_project(
-        tmp_path, make_tasks_db,
+        tmp_path, make_tasks_db, name="home-proj",
         tasks=[task_row(5613, [check_entry("gate", GREP_CHECK)])],
         manifests=[("plans/a-prd.capability-manifest.yaml",
                     manifest_doc(None, label="η",
                                   external_task_id="home_proj:5613"))],
     )
-    _declare_project_id(root, "home_proj")
 
     coverage = audit_project(str(root)).coverage
 
@@ -632,13 +619,12 @@ def test_a_self_bound_external_block_is_NAMED_not_merely_counted(
     failure at exactly the reporting boundary no-silent-fail-soft is about.
     """
     root = make_project(
-        tmp_path, make_tasks_db,
+        tmp_path, make_tasks_db, name="home-proj",
         tasks=[task_row(5613, [check_entry("gate", GREP_CHECK)])],
         manifests=[("plans/a-prd.capability-manifest.yaml",
                     manifest_doc(None, label="η",
                                   external_task_id="home_proj:5613"))],
     )
-    _declare_project_id(root, "home_proj")
 
     details = audit_project(str(root)).coverage.uncomparable_details
 
@@ -661,13 +647,12 @@ def test_a_foreign_block_whose_number_collides_with_a_local_row_stays_foreign(
     by task numbering. This test pins that it does not.
     """
     root = make_project(
-        tmp_path, make_tasks_db,
+        tmp_path, make_tasks_db, name="home-proj",
         tasks=[task_row(5613, [check_entry("gate", GREP_CHECK)])],
         manifests=[("plans/a-prd.capability-manifest.yaml",
                     manifest_doc(None, label="η",
                                   external_task_id="reify:5613"))],
     )
-    _declare_project_id(root, "home_proj")
 
     coverage = audit_project(str(root)).coverage
 
@@ -676,16 +661,17 @@ def test_a_foreign_block_whose_number_collides_with_a_local_row_stays_foreign(
     assert coverage.uncomparable_details == ()
 
 
-def test_self_binding_check_uses_the_declared_id_not_the_directory_name(
+def test_self_binding_check_uses_the_directory_name_not_a_declared_id(
         tmp_path, make_tasks_db):
-    """Resolution goes through the repo's own rename-stable resolver.
+    """Resolution goes through the registry's one root-to-id rule.
 
-    ``resolve_project_id_for_root`` prefers the id declared in
-    ``dark-factory-orchestrator.yaml`` over the directory basename, so a
-    checkout whose directory was renamed still self-identifies. Re-deriving
-    that rule locally would give this audit a second, drifting answer to
-    "which project is this" — the same single-authority argument that keeps
-    the wire-form check in ``ExternalDep.parse``.
+    ``resolve_project_id_for_root`` keys a root by its basename and ignores a
+    project_id declared in ``dark-factory-orchestrator.yaml``, so a checkout
+    named ``renamed-checkout`` is ``renamed_checkout`` whatever its manifest
+    claims, and a ``home_proj`` binding is foreign to it. Re-deriving that rule
+    locally would give this audit a second, drifting answer to "which project
+    is this" — the same single-authority argument that keeps the wire-form
+    check in ``ExternalDep.parse``.
     """
     root = make_project(
         tmp_path, make_tasks_db, name="renamed-checkout",
@@ -694,13 +680,13 @@ def test_self_binding_check_uses_the_declared_id_not_the_directory_name(
                     manifest_doc(None, label="η",
                                   external_task_id="home_proj:5613"))],
     )
-    _declare_project_id(root, "home_proj")
+    (root / "dark-factory-orchestrator.yaml").write_text(
+        "project_id: home_proj\n", encoding="utf-8")
 
     coverage = audit_project(str(root)).coverage
 
-    # Caught on the DECLARED id, though the directory is named otherwise.
-    assert coverage.self_bound_external_task_blocks == 1
-    assert coverage.external_registry_task_blocks == 0
+    assert coverage.external_registry_task_blocks == 1
+    assert coverage.self_bound_external_task_blocks == 0
 
 
 def test_seen_arithmetic_is_untouched_by_a_self_bound_block(
@@ -712,7 +698,7 @@ def test_seen_arithmetic_is_untouched_by_a_self_bound_block(
     the arithmetic from the two tests above does not have to relearn it.
     """
     root = make_project(
-        tmp_path, make_tasks_db,
+        tmp_path, make_tasks_db, name="home-proj",
         tasks=[task_row(100, [check_entry("paired", GREP_CHECK)])],
         manifests=[
             ("plans/a-prd.capability-manifest.yaml",
@@ -722,7 +708,6 @@ def test_seen_arithmetic_is_untouched_by_a_self_bound_block(
                            checks=(("self-bound-gate", GREP_CHECK),))),
         ],
     )
-    _declare_project_id(root, "home_proj")
 
     c = audit_project(str(root)).coverage
 

@@ -7,6 +7,7 @@ fold (invariant I2). Contract: plans/review-all-s14-shared-leaves-prd.md (B4).
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import pytest
@@ -17,9 +18,11 @@ from shared.project_id import fold_project_token, normalize_project_id, project_
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import TaskmasterConfig
+from fused_memory.middleware.project_prefix_registry import ProjectPrefixRegistry
 from fused_memory.models.scope import (
     ORCHESTRATOR_CONFIG_NAME,
     Scope,
+    build_known_projects_map,
     read_declared_project_id,
     resolve_project_id,
 )
@@ -38,6 +41,25 @@ def _root_declaring(root: Path, project_id: str) -> Path:
         yaml.safe_dump({'project_id': project_id}), encoding='utf-8',
     )
     return root
+
+
+registry_builders = pytest.mark.parametrize('registry_of', [
+    lambda roots: build_known_projects_map('', extra_roots=roots),
+    lambda roots: ProjectPrefixRegistry.from_roots(roots).project_to_root,
+], ids=['known_projects_map', 'prefix_registry'])
+
+
+@pytest.fixture
+def some_dir(tmp_path):
+    return _root_declaring(tmp_path / 'some-dir', 'declared_x')
+
+
+@pytest.fixture
+def mixed_roots(tmp_path, some_dir):
+    agrees = _root_declaring(tmp_path / 'agrees-dir', 'agrees_dir')
+    plain = tmp_path / 'plain-dir'
+    plain.mkdir()
+    return [str(some_dir), str(agrees), str(plain)]
 
 
 @pytest_asyncio.fixture
@@ -86,6 +108,32 @@ async def test_a_qualified_dependency_stores_the_shared_rule(raw, backend, tmp_p
 @raw_ids
 def test_the_canonical_id_folds_like_the_raw_token(raw):
     assert fold_project_token(canonicalize_project_id(raw)) == fold_project_token(raw)
+
+
+@registry_builders
+def test_every_registry_key_is_resolve_project_id_of_its_root(registry_of, mixed_roots):
+    registry = registry_of(mixed_roots)
+
+    assert set(registry) == {'some_dir', 'agrees_dir', 'plain_dir'}
+    for project_id, root in registry.items():
+        assert project_id == resolve_project_id(root)
+
+
+@registry_builders
+def test_a_registry_build_logs_one_error_naming_a_disagreeing_declaration(
+    registry_of, mixed_roots, some_dir, caplog,
+):
+    with caplog.at_level(logging.ERROR, logger='fused_memory.models.scope'):
+        registry_of(mixed_roots)
+
+    (error,) = [
+        r for r in caplog.records
+        if r.name == 'fused_memory.models.scope' and r.levelno == logging.ERROR
+    ]
+    message = error.getMessage()
+    assert str(some_dir.resolve()) in message
+    assert 'declared_x' in message
+    assert 'some_dir' in message
 
 
 class TestAPathShapedIdIsStillRejected:
