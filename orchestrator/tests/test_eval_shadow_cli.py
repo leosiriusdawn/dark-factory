@@ -32,8 +32,10 @@ from orchestrator.shadow_types import ReferenceKind
 
 
 @pytest.fixture
-def project(tmp_path) -> SeededProject:
-    return make_project(tmp_path)
+def project(tmp_path, monkeypatch) -> SeededProject:
+    seeded = make_project(tmp_path)
+    monkeypatch.setenv('ORCH_PROJECT_ROOT', str(seeded.project_root))
+    return seeded
 
 
 def _report(*args: str) -> Result:

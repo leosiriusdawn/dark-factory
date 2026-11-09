@@ -1226,7 +1226,6 @@ verify_env_probes:
 # Port scheme: reify=xxx0, autopilot-video=xxx1, dark-factory=xxx2
 fused_memory:
   url: "http://localhost:8002"
-  project_id: "dark_factory"
   config_path: "fused-memory/config/config.yaml"
   server_command: []
 

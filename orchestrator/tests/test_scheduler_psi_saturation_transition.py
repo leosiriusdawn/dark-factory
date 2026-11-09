@@ -47,7 +47,7 @@ import pytest
 from _psi_admission_yaml import cpu_arm_cfg
 from shared.psi import PsiSample, read_psi_sample
 
-from orchestrator.config import FusedMemoryConfig, OrchestratorConfig, PsiAdmissionConfig
+from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig
 from orchestrator.event_store import EventStore
 from orchestrator.scheduler import Scheduler
 
@@ -585,11 +585,13 @@ class TestPsiSaturationTransition:
         # Before construction: the scheduler binds the module-level reader.
         monkeypatch.setattr('orchestrator.scheduler.read_psi_sample', tree.reader())
         event_store = EventStore(db_path=tmp_path / 'psi.db', run_id='row-6')
+        project_root = tmp_path / 'x'
+        project_root.mkdir()
         config = OrchestratorConfig(
             max_per_module=1,
             max_concurrent_tasks=6,
             psi_admission=PsiAdmissionConfig(runqueue_ratio=4.0),
-            fused_memory=FusedMemoryConfig(project_id='x'),
+            project_root=project_root,
         )
         heavy_ids = {'H1', 'H2', 'H3', 'H4'}
         tasks = [

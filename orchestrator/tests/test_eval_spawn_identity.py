@@ -77,8 +77,14 @@ async def test_measured_call_declares_the_eval_identity(stage: MeasurementStage)
 
 
 @pytest.mark.asyncio
-async def test_eval_calls_file_under_the_operational_project_id() -> None:
-    """The project TaskWorkflow agents file under: the operational yaml's, loaded by the autouse config fixture."""
+async def test_eval_calls_file_under_the_operational_project_id(monkeypatch) -> None:
+    """The project TaskWorkflow agents file under: the id of the operational yaml's own project_root.
+
+    The autouse config fixture loads that yaml but pins ORCH_PROJECT_ROOT to a
+    tmp dir, so both root variables are dropped to let the yaml's default apply.
+    """
+    monkeypatch.delenv('ORCH_PROJECT_ROOT', raising=False)
+    monkeypatch.delenv('PROJECT_ROOT', raising=False)
     invoke, calls = _recording_invoke(answered({'x': 1}))
 
     await measured_call(invoke, json_answer, stage=MeasurementStage.JUDGE, backend='claude', prompt='P')

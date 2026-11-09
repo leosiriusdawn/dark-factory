@@ -28,8 +28,10 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 
 @pytest.fixture
 def briefing(tmp_path: Path) -> BriefingAssembler:
+    project_root = tmp_path / 'dark-factory'
+    project_root.mkdir()
     config = OrchestratorConfig(
-        project_root=tmp_path,
+        project_root=project_root,
         git=GitConfig(
             main_branch='main',
             branch_prefix='task/',
