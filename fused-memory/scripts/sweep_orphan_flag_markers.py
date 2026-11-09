@@ -1924,13 +1924,12 @@ def _known_projects_map() -> dict[str, str]:
     ``scripts/fused-memory-flag-marker-sweep.sh``: the wrapper needs a list of
     project_ids to loop over, and deriving one in bash would mean
     reimplementing the registry's root-to-id rule
-    (:func:`~fused_memory.models.scope.resolve_project_id_for_root`, which
-    prefers the id declared in ``<root>/dark-factory-orchestrator.yaml`` over
-    the basename, and resolves symlinks first). A bash basename derivation
-    would compute ids that no memory is stored under for any project whose
-    manifest id differs from its directory name — and since the sweep does no
-    known-project validation, such a run counts 0, sweeps 0 and exits 0: a
-    SILENT green, the same failure class this flag exists to close. Resolving
+    (:func:`~fused_memory.models.scope.resolve_project_id_for_root`, the
+    basename rule applied after the registry builder resolves symlinks). A
+    bash derivation that drifted from it would compute ids that no memory is
+    stored under — and since the sweep does no known-project validation, such
+    a run counts 0, sweeps 0 and exits 0: a SILENT green, the same failure
+    class this flag exists to close. Resolving
     here reuses the one registry builder and keeps the wrapper a plain loop.
 
     Fail-safe posture mirrors :func:`_resolve_terminal_task_ids`: any failure
@@ -2173,8 +2172,7 @@ async def _resolve_terminal_task_ids(project_id: str) -> tuple[set[str], str]:
         if config.taskmaster is None:
             return set(), 'unconfigured'
 
-        # Resolved with the same rename-stable resolver the registry builder
-        # uses, so a manifest-declared id (not the directory basename) is
+        # Resolved with the registry builder's basename rule, so it is
         # compared against the same id space --list-known-projects emits.
         primary_project_id = scope.resolve_project_id_for_root(
             config.taskmaster.project_root

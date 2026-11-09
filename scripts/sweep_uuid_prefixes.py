@@ -1084,10 +1084,10 @@ def _project_root(
         known = build_known_projects_map(str(_CHECKOUT_ROOT)).get(project_id)
         return None if known is None else Path(known)
     root = Path(given).resolve()
-    declared = resolve_project_id_for_root(root)
-    if declared != project_id:
+    root_project_id = resolve_project_id_for_root(root)
+    if root_project_id != project_id:
         parser.error(
-            f'--project-root {root} belongs to project {declared!r}, not --project {project_id!r}'
+            f'--project-root {root} belongs to project {root_project_id!r}, not --project {project_id!r}'
         )
     return root
 

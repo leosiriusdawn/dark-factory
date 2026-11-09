@@ -187,14 +187,12 @@ def read_declared_project_id(project_root: str | Path) -> str | None:
     missing/non-string/empty ``project_id``, or a path-shaped declared value
     (one containing a path separator or a leading ``-``/``/`` — something
     :func:`resolve_project_id` could never produce from a basename) all
-    return ``None`` so callers degrade to today's basename derivation —
-    mirroring :func:`build_known_projects_map`'s
+    return ``None`` — mirroring :func:`build_known_projects_map`'s
     must-not-raise-during-startup contract (both registries are built once at
     process start).  A parse error is debug-logged, not surfaced.
 
-    This is what makes the id rename-stable: a project whose directory was
-    renamed but whose manifest still declares the original id resolves to the
-    declared id, not the new basename.
+    It is read only so :func:`resolve_project_id_for_root` can report a
+    declaration that disagrees with the basename rule; it never chooses an id.
     """
     manifest = Path(project_root) / ORCHESTRATOR_CONFIG_NAME
     try:
@@ -219,8 +217,8 @@ def read_declared_project_id(project_root: str | Path) -> str | None:
     # normalize_project_id resolve_project_id applies to an already-
     # extracted basename): a value with a path separator or leading '-'/'/'
     # is something resolve_project_id could never produce, so reject it and
-    # fail open to basename derivation instead of registering a nonsensical
-    # id.  canonicalize_project_id applies the same normalize_project_id
+    # fail open (None) instead of reporting a nonsensical declaration.
+    # canonicalize_project_id applies the same normalize_project_id
     # rule to every non-path-shaped value, so declared and derived ids still
     # share one canonicalization source of truth.
     try:
@@ -228,31 +226,34 @@ def read_declared_project_id(project_root: str | Path) -> str | None:
     except PathShapedProjectIdError as exc:
         logger.debug(
             'read_declared_project_id: declared project_id %r in %s is '
-            'path-shaped; ignoring (falling back to basename): %s',
+            'path-shaped; ignoring it: %s',
             declared, manifest, exc,
         )
         return None
 
 
 def resolve_project_id_for_root(project_root: str | Path) -> str:
-    """Rename-stable project_id resolver: manifest-declared id first.
+    """The id a registry keys *project_root* under: the basename rule.
 
-    Returns the id declared in ``<project_root>/dark-factory-orchestrator.yaml``
-    (via :func:`read_declared_project_id`) when present, else falls back to
-    the pure basename derivation of :func:`resolve_project_id`.  This is the
-    resolver the two registry BUILDERS
-    (:func:`build_known_projects_map` and
-    :class:`~fused_memory.middleware.project_prefix_registry.ProjectPrefixRegistry.from_roots`)
-    use so a directory rename that preserves the manifest's ``project_id``
-    re-points them to the new path under the SAME id instead of churning.
-
-    :func:`resolve_project_id` itself is intentionally left unchanged (still a
-    pure, no-I/O basename derivation) so its many hot-path callers are
-    unaffected.
+    Returns :func:`resolve_project_id` of the root, the id every hot path
+    derives, so the two registry builders (:func:`build_known_projects_map`
+    and
+    :meth:`~fused_memory.middleware.project_prefix_registry.ProjectPrefixRegistry.from_roots`)
+    agree with them.  A ``project_id`` declared in the root's
+    ``dark-factory-orchestrator.yaml`` that differs is logged at ERROR and
+    ignored.  Never raises.
     """
-    return read_declared_project_id(project_root) or resolve_project_id(
-        str(project_root)
-    )
+    project_id = resolve_project_id(str(project_root))
+    declared = read_declared_project_id(project_root)
+    if declared is not None and declared != project_id:
+        logger.error(
+            'project root %s declares project_id %r in %s, but its project_id '
+            'is %r by the basename rule (shared.project_id.project_id_for_root); '
+            'the declaration is ignored: rename the directory or drop the '
+            'declaration',
+            project_root, declared, ORCHESTRATOR_CONFIG_NAME, project_id,
+        )
+    return project_id
 
 
 def known_project_roots_from_env() -> list[str]:
@@ -287,6 +288,10 @@ def build_known_projects_map(
     extra_roots: list[str] | None = None,
 ) -> dict[str, str]:
     """Build ``{project_id → project_root}`` from a primary root + extras.
+
+    Each key is :func:`resolve_project_id` of the resolved root, via
+    :func:`resolve_project_id_for_root`, which logs a manifest declaring a
+    different id at ERROR.
 
     *primary_root* is included first (so its ``project_id`` always wins on
     duplicate-id collisions).  *extra_roots* defaults to the parsed

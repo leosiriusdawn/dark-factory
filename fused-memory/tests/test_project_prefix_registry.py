@@ -120,7 +120,7 @@ class TestFromRootsCollisions:
 
 
 # ---------------------------------------------------------------------------
-# from_roots — rename-stable declared-id resolution
+# from_roots — keys by the basename rule, whatever a manifest declares
 # ---------------------------------------------------------------------------
 
 
