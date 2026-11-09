@@ -42,7 +42,7 @@ Flags combine: `/review --scope fused-memory --phase integration`. `--full` and 
 
 Every anchor in a run is verified against one tree (§5).
 
-1. **Project.** `project_root` is the main checkout root — `git worktree list | head -1 | awk '{print $1}'` (the derivation `skills/do/SKILL.md` owns; `git rev-parse --show-toplevel` answers the worktree you stand in). `project_id` is `fused_memory.project_id` in `<project_root>/dark-factory-orchestrator.yaml`. Never assume either.
+1. **Project.** `project_root` is the main checkout root — `git worktree list | head -1 | awk '{print $1}'` (the derivation `skills/do/SKILL.md` owns; `git rev-parse --show-toplevel` answers the worktree you stand in). `project_id` is the basename rule `factory-init` Stage 3 states (`skills/factory-init/SKILL.md`), computed by `shared.project_id.project_id_for_root`: `/home/leo/src/dark-factory/.venv/bin/python -c 'import sys; from shared.project_id import project_id_for_root; print(project_id_for_root(sys.argv[1]))' <project_root>`. It is never declared in the yaml. Never assume either.
 2. **`as_of_sha`** = the `--as-of` commit when given (it must be an ancestor of main), else `git -C <project_root> rev-parse main`. `--launched-from <esc id>` is recorded as `method.extra.launched_from`.
 3. **`run_id`** = `review-<project_id>-<YYYYMMDD>`, with `-<n>` when `review/reports/` already holds that day's id.
 4. **Pinned tree.** `git -C <project_root> worktree add --detach <project_root>/.claude/worktrees/review-<run_id> <as_of_sha>`, then run the project's `verify_cold_preprovision_command` (orchestrator config) inside it. Every phase reads and runs there. Reports are written to `<project_root>/review/reports/`, not the pinned tree.

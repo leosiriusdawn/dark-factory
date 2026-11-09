@@ -15,7 +15,7 @@ This skill is about driving the **orchestrator** — not about implementing task
 
 ## Critical: identify the target project FIRST
 
-The orchestrator binary lives in `/home/leo/src/dark-factory/orchestrator` and is **always** invoked from there (because `uv run --project orchestrator` resolves the package path). But the **target project** — the codebase whose tasks the orchestrator operates on — is determined entirely by the **config file**, which sets `project_root` and `fused_memory.project_id`.
+The orchestrator binary lives in `/home/leo/src/dark-factory/orchestrator` and is **always** invoked from there (because `uv run --project orchestrator` resolves the package path). But the **target project** — the codebase whose tasks the orchestrator operates on — is determined entirely by the **config file**, which sets `project_root` (the `project_id` derives from it).
 
 When the user invokes /orchestrate, they expect it to operate on the project they are currently in — *not* on dark-factory by default. The orchestrator binary now refuses to start without an explicit target (`--config` flag or `ORCH_CONFIG_PATH` env var) — there is no auto-discovery and no default. Identify the target project before any other action.
 
@@ -57,9 +57,14 @@ glob over the legacy names win over the canonical path when both exist.
 Verify the file actually points at the target:
 
 ```bash
-grep -E '^project_root|project_id' "$TARGET_CONFIG"
+grep -E '^project_root' "$TARGET_CONFIG"
 # Expect: project_root: "/home/leo/src/<target>"
-#         project_id: "<target>"
+```
+
+The target's `project_id` is never declared in the config: it is the basename rule `factory-init` Stage 3 states (`skills/factory-init/SKILL.md`), computed by `shared.project_id.project_id_for_root`:
+
+```bash
+/home/leo/src/dark-factory/.venv/bin/python -c 'import sys; from shared.project_id import project_id_for_root; print(project_id_for_root(sys.argv[1]))' "$TARGET_PROJECT"
 ```
 
 If no config exists for the target, **stop and ask the user** — the project may need an orchestrator config created before it can be run. See `references/project-setup.md` for the schema.
@@ -73,7 +78,7 @@ Once you've identified `TARGET_PROJECT` and `TARGET_CONFIG`, every command and M
 | Launch / status command | `cd /home/leo/src/dark-factory` (binary lives there) **and** `--config "$TARGET_CONFIG"` |
 | `project_root="..."` in fused-memory MCP calls (`get_tasks`, `submit_task`, `resolve_ticket`, `set_task_status`, `add_dependency`, `update_task`, etc.) | `"$TARGET_PROJECT"` |
 | Worktree inspection paths | `"$TARGET_PROJECT"/.worktrees/<task-id>` |
-| `project_id` in `add_memory` writes | the `project_id` from `TARGET_CONFIG` (e.g. `"reify"`, `"dark_factory"`, `"autopilot_video"`) |
+| `project_id` in `add_memory` writes | the target's `project_id` from Step 2 (e.g. `"reify"`, `"dark_factory"`, `"autopilot_video"`) |
 | Manual git merge target | `"$TARGET_PROJECT"` (the target's `main` branch, not dark-factory's) |
 
 There are no exceptions — even when the target *is* dark-factory, `--config` (or `ORCH_CONFIG_PATH`) must be set. See `references/project-setup.md` for `.envrc`/direnv ergonomics.
@@ -239,7 +244,7 @@ ORCH_CONFIG_PATH="$TARGET_CONFIG" uv run --project orchestrator orchestrator run
 If you omit both `--config` and `ORCH_CONFIG_PATH`, the orchestrator exits 1 with an educational error message pointing at `references/project-setup.md`. There is no silent fallback — this is the hard guard against the cross-project execution incident that lost work.
 
 **Options:**
-- `--config <path>` — **required** unless `ORCH_CONFIG_PATH` is set. Selects the target project (sets `project_root` and `fused_memory.project_id`). When both are set, `--config` wins.
+- `--config <path>` — **required** unless `ORCH_CONFIG_PATH` is set. Selects the target project (sets `project_root`, from which the `project_id` derives). When both are set, `--config` wins.
 - `--prd <path>` — path to PRD markdown file. If omitted, skips PRD parsing and runs existing pending tasks.
 - `--dry-run` — verify task tree and module tags, but don't execute workflows. Useful for confirming you're pointed at the right project before committing to a real run.
 - `--verbose` — debug-level logging.
@@ -552,13 +557,13 @@ All paths below operate on the **target** project (`$TARGET_PROJECT`), not dark-
 
 ### Writing context to help future runs
 
-If the block was caused by missing architectural context, write it to memory so the orchestrator's agents can find it next time. Use the **target project's** `project_id` (read it from `$TARGET_CONFIG` under `fused_memory.project_id` — e.g. `"reify"`, `"dark_factory"`), not a hardcoded value:
+If the block was caused by missing architectural context, write it to memory so the orchestrator's agents can find it next time. Use the **target project's** `project_id` (derive it from `$TARGET_PROJECT` as in Step 2 — e.g. `"reify"`, `"dark_factory"`), not a hardcoded value:
 
 ```
 add_memory(
   content="Task 3127 was blocked on <the decision or convention that was missing>",
   category="decisions_and_rationale",  # or "preferences_and_norms" for conventions
-  project_id="<target project_id from TARGET_CONFIG>",
+  project_id="<target project_id from Step 2>",
   agent_id="claude-interactive",
   entities=[{'kind': 'task', 'id': 3127}]  # replace 3127 with the blocked task id here and in content; [] if none
 )
