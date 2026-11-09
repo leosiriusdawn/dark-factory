@@ -15,7 +15,7 @@ Hold this end-state in mind; every stage moves toward it:
 
 1. dark-factory is present and its backing services are healthy.
 2. The target is a git repo (the orchestrator branches task worktrees from `main` — no repo, no worktrees).
-3. A canonical `project_id` is chosen — lowercase, **no hyphens** — and pinned where the directory name would otherwise disagree with it.
+3. The canonical `project_id` is derived from the directory name — lowercase, **no hyphens** — and its underscore spelling is pinned in `CLAUDE.md` where the directory name is hyphenated.
 4. A unique escalation port is chosen and recorded.
 5. The target repo contains `dark-factory-orchestrator.yaml`, `.mcp.json`, `.envrc`, a `.gitignore` covering orchestrator scratch dirs, a `.jcodemunch.jsonc` indexer config, a `.claude/settings.json` with the `BASH_MAX_TIMEOUT_MS` env (escalation-watcher waits need it), and (where needed) a `CLAUDE.md` project_id pin.
 6. The project root is registered in `DASHBOARD_KNOWN_PROJECT_ROOTS` (reconciliation, restarted + verified — **before any task is queued**) and added to the `jcodemunch-watcher` `--repos` list (re-indexed).
@@ -45,11 +45,11 @@ The target is the path the user named (an argument like `../my-solar-challenge`)
 
 `git -C <target> rev-parse --is-inside-work-tree`. If it isn't a repo, offer `git init` plus an initial commit of whatever's there. The orchestrator creates each task's worktree by branching from `main`, so a repo with at least one commit on `main` is a hard prerequisite.
 
-## Stage 3 — Choose the project_id (no hyphens)
+## Stage 3 — Derive the project_id (no hyphens)
 
-The canonical id is the directory basename, lowercased, with hyphens replaced by underscores — this is exactly what `resolve_project_id` does, so matching it avoids a write/read mismatch (`my-solar-challenge` → `my_solar_challenge`).
+The project_id is always `shared.project_id.project_id_for_root(<root>)`: the directory basename, lowercased, with hyphens replaced by underscores (`my-solar-challenge` → `my_solar_challenge`). It is never declared. The orchestrator's config loader refuses a `fused_memory.project_id` or top-level `project_id` that differs, and fused-memory logs a disagreeing manifest declaration at ERROR and ignores it.
 
-- **Collision check.** The id must not already belong to another project. Scan the existing project configs and `DASHBOARD_KNOWN_PROJECT_ROOTS` (Stage 4's script surfaces these). If it's taken, pick a distinct name with the user.
+- **Collision check.** The id must not already belong to another project. Scan the existing project configs and `DASHBOARD_KNOWN_PROJECT_ROOTS` (Stage 4's script surfaces these). If it's taken, or the user wants a different id, rename the directory with the user before onboarding; never declare an id.
 - **Hyphen handling.** When the directory name contains hyphens, the dashboard label (hyphenated) will differ from the canonical underscore id, and an interactive session left to its own devices may improvise the wrong form. Pin the canonical id in the target's `CLAUDE.md` (Stage 5) so spawned sessions and MCP writes always use the underscore form. For a *brand-new* project, prefer a hyphen-free directory name from the outset and sidestep the whole issue.
 
 ## Stage 4 — Choose an unused escalation port
@@ -143,7 +143,7 @@ Surface these as options once the core onboarding is done; don't do them unpromp
 - **Recon storm** — register the project_id (Stage 6) *before* any task is queued (Stage 7); an unknown/mistyped id poisons the recon buffer for good.
 - **MCP death on restart** — the Stage 6 restart kills this session's fused-memory tools; that's expected and fine here.
 - **curl is broken on this host** — use python `urllib` for all HTTP probes.
-- **Hyphen → underscore** — pin the canonical id in CLAUDE.md whenever the directory name has a hyphen.
+- **Hyphen → underscore** — pin the canonical id's underscore spelling in CLAUDE.md whenever the directory name has a hyphen. The id itself always comes from the directory name; a different id means renaming the directory.
 - **`.task/` contamination** — must be gitignored; never let it reach `main`.
 - **No global `--config` default** — the orchestrator refuses to run without `--config`/`ORCH_CONFIG_PATH`; that's a safety feature (it once ran 12h on the wrong project). The `.envrc` is the ergonomic fix.
 - **venv-in-worktree (Python)** — a project editable-installed into a local `venv/` won't have that env inside a task worktree (it's gitignored), so bare `pytest`/`mypy` verify commands fail there. Flag this and propose a worktree-safe strategy (a `verify.sh` that provisions a per-worktree env, or `uv run`) — don't ship verify commands that silently can't work under the orchestrator.

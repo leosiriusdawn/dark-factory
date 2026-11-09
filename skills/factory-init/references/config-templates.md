@@ -11,7 +11,7 @@ Placeholders:
 
 ## dark-factory-orchestrator.yaml
 
-Modelled on the existing project configs (reify, dark-factory). Only `project_root`, `fused_memory.project_id`, the verify commands, and `escalation.port` are strictly required; the rest are sensible, explicit defaults worth writing so the file is self-documenting.
+Modelled on the existing project configs (reify, dark-factory). Only `project_root`, the verify commands, and `escalation.port` are strictly required; `fused_memory.project_id` derives from `project_root`. The rest are sensible, explicit defaults worth writing so the file is self-documenting.
 
 ```yaml
 # <PROJECT_ID> — dark-factory orchestrator configuration.
@@ -24,6 +24,8 @@ project_root: "<TARGET>"
 # is per-project; the URL is always 8002.
 fused_memory:
   url: "http://127.0.0.1:8002"
+  # Must equal project_root's basename rule (shared.project_id.project_id_for_root),
+  # or the loader refuses the config; omit it to derive.
   project_id: "<PROJECT_ID>"
   server_command: []
 
