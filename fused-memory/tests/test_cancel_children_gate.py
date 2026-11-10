@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
+from mcp.server.fastmcp.exceptions import ToolError
 from shared.cancel_dispositions import CancelDispositionEntry, ChildRow
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
@@ -399,9 +400,11 @@ async def test_get_cancel_children_refuses_a_non_integer_superseder(
     stack = await build_stack()
     parent = await stack.seed('pending', 'P')
 
-    result = await stack.interceptor.get_cancel_children(
-        parent, stack.root, superseded_by=['x'],
+    with pytest.raises(ToolError, match='superseded_by'):
+        await stack.call('get_cancel_children', id=parent, superseded_by=['x'])
+    in_process = await stack.interceptor.get_cancel_children(
+        parent, stack.root, superseded_by=[True],
     )
 
-    assert result['error'] == 'cancel_children_invalid'
-    assert result['field'] == 'superseded_by.0'
+    assert in_process['error'] == 'cancel_children_invalid'
+    assert in_process['field'] == 'superseded_by.0'

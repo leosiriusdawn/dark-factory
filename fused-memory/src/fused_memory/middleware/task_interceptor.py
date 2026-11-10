@@ -69,6 +69,11 @@ from fused_memory.middleware.amendment_advisory import (
     amendment_advisory,
     text_fields_written,
 )
+from fused_memory.middleware.cancel_children_gate import (
+    CancelChildrenGate,
+    enforce_reader,
+    known_roots_reader,
+)
 from fused_memory.middleware.candidate_key import normalize_title
 from fused_memory.middleware.curation_deferral import (
     POOL_UNAVAILABLE_ERRORS,
@@ -804,6 +809,11 @@ class TaskInterceptor:
         # row for the resolved task backend. Without a journal, the
         # helpers no-op.
         self._write_journal: WriteJournal | None = None
+        self._cancel_gate = CancelChildrenGate(
+            known_roots=known_roots_reader(self._backlog_policy),
+            enforce=enforce_reader(self._config),
+            journal=self._log_write_op_row,
+        )
 
         # Task 2624: code-enforced before/after live-task-write self-check.
         # When wired by the bootstrap (post ReconReportState construction —
@@ -6328,6 +6338,26 @@ class TaskInterceptor:
     async def get_task(self, task_id: str, project_root: str, tag: str | None = None) -> dict:
         tm = await self._ensure_taskmaster()
         return await tm.get_task(task_id, project_root, tag)
+
+    async def get_cancel_children(
+        self,
+        task_id: str,
+        project_root: str,
+        superseded_by: list[int] | None = None,
+        tag: str | None = None,
+        *,
+        agent_id: str | None = None,
+    ) -> dict:
+        """Every live child of *task_id* with the facts a cancel's dispositions are decided from."""
+        tm = await self._ensure_taskmaster()
+        return await self._cancel_gate.view(
+            tm,
+            task_id=task_id,
+            project_root=project_root,
+            superseded_by=superseded_by,
+            tag=tag,
+            agent_id=agent_id,
+        )
 
     async def find_tasks_by_metadata(
         self,

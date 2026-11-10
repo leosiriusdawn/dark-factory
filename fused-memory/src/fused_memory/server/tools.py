@@ -9153,6 +9153,48 @@ def create_mcp_server(
 
     @mcp.tool()
     @mcp_tool_errors()
+    async def get_cancel_children(
+        id: str,
+        project_root: str,
+        superseded_by: list[int] | None = None,
+        tag: str | None = None,
+        agent_id: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """List every live child of a task before cancelling it, with the facts each
+        disposition is decided from (plans/cancel-with-children-prd.md §4.3).
+
+        A child is a task spawned from it (metadata.spawned_from), a task depending on
+        it, or a task in another known project whose metadata.external_deps names it.
+        Each row's ``id`` (or ``<project_id>:<id>`` for an ``external_dependent`` row)
+        is its key in ``set_task_status(..., children={...})``.
+        ``external_dependents_checked: false`` means other projects could not be read:
+        their dependents are unknown, never none.
+
+        Args:
+            id: Task ID of the task to be cancelled (a top-level id, e.g. "15")
+            project_root: Absolute path to project root
+            superseded_by: The task ids replacing it, if any; rows named there are
+                flagged ``named_superseder`` and default to ``keep`` on the cancel
+            tag: Tag context (optional)
+            agent_id: Which agent is asking (optional, auto-derived from MCP context)
+        """
+        agent_id, _ = _resolve_identity(agent_id, None, ctx)
+        if err := _reject_if_ticket_id('id', id):
+            return err
+        _normalized = _normalize_project_root(project_root)
+        if isinstance(_normalized, dict):
+            return _normalized
+        return await task_interceptor.get_cancel_children(
+            task_id=id,
+            project_root=_normalized,
+            superseded_by=superseded_by,
+            tag=tag,
+            agent_id=agent_id,
+        )
+
+    @mcp.tool()
+    @mcp_tool_errors()
     async def set_task_status(
         id: str,
         status: str,
