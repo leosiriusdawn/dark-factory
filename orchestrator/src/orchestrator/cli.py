@@ -46,7 +46,7 @@ from orchestrator.verify_cancel import (
     write_pgid_file,
     write_worktree_path,
 )
-from orchestrator.verify_scope_registry import StopCause, registry_dir, scope_run
+from orchestrator.verify_scope_registry import StopCause, reap_dead_runs, registry_dir, scope_run
 
 if TYPE_CHECKING:
     from orchestrator.git_ops import GitOps
@@ -71,6 +71,11 @@ SHUTDOWN_WATCHDOG_TIMEOUT_SECS = 30
 # distinguished contention VerifyResult instead of ever falling back to an
 # ephemeral worktree. Monkeypatchable so tests run the bounded wait fast.
 MERGE_VERIFY_FLOCK_WAIT_SECS = 10.0
+
+# How long cancel-verify waits, across its whole dead-run sweep, for the run it
+# just SIGKILLed to release its scope record's flock (its fds close a moment
+# after the signal). A record still locked at the deadline is a live run's.
+CANCEL_SCOPE_SETTLE_SECS = 5.0
 
 
 def _env_float(name: str, default: float) -> float:
@@ -1271,7 +1276,9 @@ def cancel_verify(request_id: str, config_path: Path | None):
     (which leave ``verify-merge``'s process group but remain its descendants in
     the ``/proc`` parent chain).  The SIGKILL skips that run's own ``finally``,
     so the ``_merge-`` worktree it recorded beside the pgid file is reaped here
-    (:func:`_recorded_merge_worktree_remover`).
+    (:func:`_recorded_merge_worktree_remover`).  It also skips the run's own
+    scope stop, so cancel-verify then stops the scopes recorded by any run of
+    this project whose owner is dead (``verify_scope_registry.py::reap_dead_runs``).
 
     **Idempotent**: exits 0 when the file is absent (already cancelled or never
     started), when the content is corrupt, or when all processes are already
@@ -1351,6 +1358,13 @@ def cancel_verify(request_id: str, config_path: Path | None):
     # route and is deliberately NOT addressed here.
     if killed_pgid and read_lock_holder_pgid(git_ops.worktree_base) == killed_pgid[0]:
         remove_lock_holder_pgid(git_ops.worktree_base)
+    try:
+        reap_dead_runs(
+            registry_dir(git_ops.worktree_base),
+            settle_secs=CANCEL_SCOPE_SETTLE_SECS if killed_pgid else 0.0,
+        )
+    except Exception as e:  # the sweep never changes cancel-verify's verdict
+        click.echo(f'cancel-verify: dead-run scope sweep failed: {e!r}', err=True)
     for pid in failed_pids:
         click.echo(
             f'cancel-verify: PermissionError: could not SIGKILL pid {pid} '
