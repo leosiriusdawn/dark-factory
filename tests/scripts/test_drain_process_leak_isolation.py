@@ -38,6 +38,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 
 import pytest
+from shared.proc_group import ProcessGroupMember, process_group_members, read_stat_fields
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 # APPEND, never insert(0, ...): the repo root must stay LAST on sys.path or the
@@ -143,6 +144,26 @@ def _reap(pid: int | None) -> None:
         return
     with contextlib.suppress(OSError):
         os.kill(pid, signal.SIGKILL)
+
+
+def _pgrp_of(pid: int) -> int:
+    fields = read_stat_fields(Path('/proc') / str(pid), skip_malformed=False)
+    assert fields is not None, f'pid {pid} was already gone'
+    return fields.pgrp
+
+
+def _live_group_members(pgrp: int, *, timeout: float) -> list[ProcessGroupMember]:
+    """Members of *pgrp* still running once *timeout* passes, or [] as soon as none is.
+
+    Read from /proc rather than probed with ``killpg``, which a degraded-branch
+    test monkeypatches to raise.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        live = [m for m in process_group_members(pgrp) if not m.terminated]
+        if not live or time.monotonic() >= deadline:
+            return live
+        time.sleep(0.05)
 
 
 class TestRunInNewSession:
@@ -257,6 +278,7 @@ class TestRunInNewSession:
         pidfile = tmp_path / 'leaked.pid'
         leaker = _leaker_script(tmp_path)
         leaked_pid = None
+        leaker_pgrp = None
         try:
             started = time.monotonic()
             with pytest.raises(subprocess.TimeoutExpired):
@@ -265,6 +287,7 @@ class TestRunInNewSession:
                 )
             elapsed = time.monotonic() - started
             leaked_pid = read_leaked_pid(pidfile)
+            leaker_pgrp = _pgrp_of(leaked_pid)
 
             drain_cap = df_pytest_isolation._POST_KILL_DRAIN_SECS
             assert elapsed < 2 + drain_cap + 5, (
@@ -285,10 +308,26 @@ class TestRunInNewSession:
                 'could both elapse — so the bounded drain this test exists to '
                 'cover was never entered and the assertion above proves nothing.'
             )
+            # THE TEST'S OWN LEAK (task 7805). Reaping the one survivor the
+            # leaker records must leave nothing of its group alive, or every
+            # run strands a 300 s orphan in its verify scope.
+            _reap(leaked_pid)
+            survivors = _live_group_members(leaker_pgrp, timeout=5)
+            assert not survivors, (
+                f'the leaker group {leaker_pgrp} still has live members after the '
+                f'test reaped its recorded grandchild {leaked_pid}: '
+                f'{[(m.pid, m.comm) for m in survivors]}. On the {degrade!r} '
+                'fallback p.kill() reaches only the direct child, so any other '
+                'process the leaker started outlives this test.'
+            )
         finally:
             # MANDATORY here in a way it is not elsewhere: on these branches the
-            # grandchild survives BY DESIGN, so this test leaks without it.
+            # grandchild survives BY DESIGN, so this test leaks without it. The
+            # group sweep is by pid, because os.killpg may be the patched one.
             _reap(leaked_pid)
+            if leaker_pgrp is not None:
+                for member in process_group_members(leaker_pgrp):
+                    _reap(member.pid)
 
     def test_partial_output_is_attached_to_the_timeout(self, tmp_path: Path) -> None:
         """``TimeoutExpired.stdout`` still carries what the child managed to print.
