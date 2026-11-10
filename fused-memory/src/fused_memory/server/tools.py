@@ -9326,7 +9326,9 @@ def create_mcp_server(
                 refused. Recipe: the ``/cancel-with-children`` skill.
             superseded_by: Cancel only, single id only: the task id(s) replacing
                 this one, stamped as its ``metadata.superseded_by``; a live child
-                named here defaults to ``keep``.
+                named here defaults to ``keep``. On a task already ``cancelled``
+                the stamp is written late and the answer's
+                ``superseded_by_stamped`` says whether it landed.
             co_cancelled: Cancel only, single id only: live children this same act
                 cancels separately; they need no disposition and are stamped
                 ``co_cancelled``.

@@ -1141,7 +1141,9 @@ async def test_a_concurrent_identical_retry_waits_and_replays(build_stack: Stack
     }
 
     first = asyncio.create_task(_cancel(stack, family.parent, **call))
-    await asyncio.wait_for(backend.holding.wait(), timeout=10)
+    holding = asyncio.create_task(backend.holding.wait())
+    await asyncio.wait({first, holding}, return_when=asyncio.FIRST_COMPLETED)
+    assert holding.done(), 'the first call finished without reaching the held stamp'
     second = asyncio.create_task(_cancel(stack, family.parent, **call))
     await asyncio.sleep(0.2)
     release.set()
