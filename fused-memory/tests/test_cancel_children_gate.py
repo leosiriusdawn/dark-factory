@@ -42,6 +42,7 @@ from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.backends.task_backend_types import StatusWriteNotPersistedResult
 from fused_memory.config.reload import apply_reload
 from fused_memory.config.schema import FusedMemoryConfig, TaskmasterConfig
+from fused_memory.middleware.cancel_children_gate import LOOKUP_PAGE, find_all
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.middleware.ticket_store import TicketStore
 from fused_memory.models.reconciliation import ReconciliationEvent
@@ -328,12 +329,40 @@ async def test_get_cancel_children_lists_every_live_child_with_its_facts(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('page_size', [1, 2, 5, 6])
+async def test_find_all_reads_every_match_page_by_page(
+    build_stack: StackBuilder, page_size: int,
+) -> None:
+    stack = await build_stack()
+    parent = await stack.seed('pending', 'P')
+    children = [
+        await stack.seed('pending', f'child {n}', {'spawned_from': int(parent)})
+        for n in range(5)
+    ]
+    await stack.seed('pending', 'X')
+
+    rows = await find_all(
+        stack.backend, stack.root, 'spawned_from', int(parent), tag=None, page_size=page_size,
+    )
+
+    assert sorted(row['task_id'] for row in rows) == sorted(int(child) for child in children)
+
+
+@pytest.mark.asyncio
+async def test_find_all_refuses_a_page_size_that_cannot_advance(build_stack: StackBuilder) -> None:
+    stack = await build_stack()
+
+    with pytest.raises(ValueError, match='page_size'):
+        await find_all(stack.backend, stack.root, 'spawned_from', 1, tag=None, page_size=0)
+
+
+@pytest.mark.asyncio
 async def test_get_cancel_children_pages_past_one_lookup_page(build_stack: StackBuilder) -> None:
     stack = await build_stack()
     parent = await stack.seed('pending', 'P')
     children = [
         await stack.seed('pending', f'child {n}', {'spawned_from': int(parent)})
-        for n in range(60)
+        for n in range(LOOKUP_PAGE + 1)
     ]
 
     view = await stack.call('get_cancel_children', id=parent)
