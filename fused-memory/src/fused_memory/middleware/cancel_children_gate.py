@@ -14,7 +14,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from shared.cancel_dispositions import (
     CANCEL_CHILDREN_SKILL,
@@ -60,6 +60,9 @@ from fused_memory.middleware.lock_charter_guard import extract_files
 from fused_memory.middleware.metadata_dict import raw_metadata_dict
 from fused_memory.models.scope import known_project_roots_from_env, resolve_project_id
 
+if TYPE_CHECKING:
+    from fused_memory.config.schema import FusedMemoryConfig
+
 logger = logging.getLogger(__name__)
 
 _LIVE_STATUSES = sorted(status.value for status in ACTIVE)
@@ -68,11 +71,6 @@ LOOKUP_PAGE = 2 * DEFAULT_LOOKUP_LIMIT
 
 class KnownRootsSource(Protocol):
     def known_project_roots(self) -> Mapping[str, str]: ...
-
-
-class _ConfigWithCancelChildren(Protocol):
-    @property
-    def cancel_children(self) -> Any: ...
 
 
 class JournalRow(Protocol):
@@ -103,9 +101,9 @@ def known_roots_reader(policy: KnownRootsSource | None) -> Callable[[], Mapping[
     return read
 
 
-def enforce_reader(config: _ConfigWithCancelChildren | None) -> Callable[[], bool]:
+def enforce_reader(config: FusedMemoryConfig | None) -> Callable[[], bool]:
     """cancel_children.enforce, read on every call so a hot reload is observed."""
-    return lambda: config is not None and bool(config.cancel_children.enforce)
+    return lambda: config is not None and config.cancel_children.enforce
 
 
 def is_live(status: str) -> bool:
