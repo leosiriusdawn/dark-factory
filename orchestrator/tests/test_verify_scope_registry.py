@@ -8,7 +8,13 @@ so a stopped scope's reparented orphan really dies. Only the public API of
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import os
+import subprocess
+import time
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -19,12 +25,20 @@ from _fake_systemd_scopes import (
     kill_if_alive,
     launch_scope,
     orphan_command,
+    read_ready_unit,
+    sigkill_owner,
+    start_scope_owner,
     wait_for_pidfile,
     wait_pid_gone,
 )
 from _fake_systemd_scopes import fake_scope_systemd as fake_scope_systemd
 
-from orchestrator.verify_scope_registry import ScopeRun, StopCause, registry_dir
+from orchestrator.verify_scope_registry import (
+    ScopeRun,
+    StopCause,
+    reap_dead_runs,
+    registry_dir,
+)
 
 _REGISTRY_LOGGER = 'orchestrator.verify_scope_registry'
 
@@ -142,3 +156,159 @@ class TestScopeRunLifecycle:
             assert run.close() == []
         finally:
             kill_if_alive(orphan)
+
+
+@dataclass(frozen=True)
+class _Owner:
+    process: subprocess.Popen[str]
+    unit: str
+    orphan: int
+
+
+StartOwner = Callable[[Path, str], _Owner]
+
+
+@pytest.fixture
+def scope_owners(
+    tmp_path: Path, fake_scope_systemd: FakeScopeSystemd,
+) -> Iterator[StartOwner]:
+    """Start separate processes that each own one orphaned scope; kill them all after."""
+    started: list[_Owner] = []
+
+    def start(directory: Path, project: str) -> _Owner:
+        pidfile = tmp_path / f'owner-orphan-{len(started)}.pid'
+        process = start_scope_owner(
+            directory, project, pidfile, {**os.environ, 'PATH': fake_scope_systemd.path_env()},
+        )
+        owner = _Owner(process, read_ready_unit(process), wait_for_pidfile(pidfile))
+        started.append(owner)
+        return owner
+
+    yield start
+    for owner in started:
+        if owner.process.poll() is None:
+            owner.process.kill()
+        owner.process.wait(timeout=10)
+        for stream in (owner.process.stdin, owner.process.stdout, owner.process.stderr):
+            if stream is not None:
+                with contextlib.suppress(OSError):
+                    stream.close()
+        kill_if_alive(owner.orphan)
+
+
+def _touched(fake: FakeScopeSystemd, unit: str) -> list[str]:
+    return [c for c in calls(fake) if c in _kill_and_stop(unit)]
+
+
+@pytest.mark.timeout(60)
+class TestReapDeadRuns:
+    def test_a_dead_owners_scope_is_stopped_and_its_record_removed(
+        self, tmp_path: Path, fake_scope_systemd: FakeScopeSystemd,
+        scope_owners: StartOwner, caplog: pytest.LogCaptureFixture,
+    ):
+        caplog.set_level(logging.WARNING, logger=_REGISTRY_LOGGER)
+        directory = registry_dir(tmp_path / 'worktrees')
+        owner = scope_owners(directory, 'proj-dead')
+        sigkill_owner(owner.process)
+
+        stops = reap_dead_runs(directory)
+
+        assert wait_pid_gone(owner.orphan), f'dead run orphan {owner.orphan} survived the sweep'
+        assert [(s.unit, s.project) for s in stops] == [(owner.unit, 'proj-dead')]
+        assert _records(directory) == []
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert any(
+            owner.unit in m and 'proj-dead' in m and f'age {stops[0].age_secs:.1f}s' in m
+            for m in warnings
+        ), warnings
+
+    def test_a_live_owners_scope_is_never_touched(
+        self, tmp_path: Path, fake_scope_systemd: FakeScopeSystemd, scope_owners: StartOwner,
+    ):
+        directory = registry_dir(tmp_path / 'worktrees')
+        owner = scope_owners(directory, 'proj-live')
+
+        assert reap_dead_runs(directory) == []
+
+        assert wait_pid_gone(owner.orphan, timeout=0.5) is False
+        assert len(_records(directory)) == 1
+        assert _touched(fake_scope_systemd, owner.unit) == []
+
+        owner.process.communicate(timeout=30)
+        assert owner.process.returncode == 0
+        assert wait_pid_gone(owner.orphan), 'the live owner did not stop its own scope on close'
+
+    def test_an_unrecorded_scope_survives_a_sweep_of_a_dead_record(
+        self, tmp_path: Path, fake_scope_systemd: FakeScopeSystemd, scope_owners: StartOwner,
+    ):
+        directory = registry_dir(tmp_path / 'worktrees')
+        dead = scope_owners(directory, 'proj-dead')
+        sigkill_owner(dead.process)
+        stranger = fresh_unit()
+        launch_scope(stranger, orphan_command(tmp_path / 'stranger.pid'))
+        stranger_orphan = wait_for_pidfile(tmp_path / 'stranger.pid')
+        try:
+            stops = reap_dead_runs(directory)
+
+            assert [s.unit for s in stops] == [dead.unit]
+            assert wait_pid_gone(stranger_orphan, timeout=0.5) is False
+            assert _touched(fake_scope_systemd, stranger) == []
+        finally:
+            kill_if_alive(stranger_orphan)
+
+    def test_an_unkillable_scope_keeps_its_record_for_the_next_sweep(
+        self, tmp_path: Path, fake_scope_systemd: FakeScopeSystemd,
+        scope_owners: StartOwner, caplog: pytest.LogCaptureFixture,
+    ):
+        caplog.set_level(logging.WARNING, logger=_REGISTRY_LOGGER)
+        directory = registry_dir(tmp_path / 'worktrees')
+        owner = scope_owners(directory, 'proj-stuck')
+        marker = fake_scope_systemd.mark_stuck(owner.unit)
+        sigkill_owner(owner.process)
+
+        assert reap_dead_runs(directory) == []
+        assert len(_records(directory)) == 1
+        assert any(
+            owner.unit in r.getMessage() and 'STILL ACTIVE' in r.getMessage()
+            for r in caplog.records if r.levelno == logging.WARNING
+        )
+
+        marker.unlink()
+        stops = reap_dead_runs(directory)
+
+        assert [s.unit for s in stops] == [owner.unit]
+        assert wait_pid_gone(owner.orphan)
+        assert _records(directory) == []
+
+    def test_a_settle_wait_on_a_live_owner_is_bounded_and_touches_nothing(
+        self, tmp_path: Path, fake_scope_systemd: FakeScopeSystemd, scope_owners: StartOwner,
+    ):
+        directory = registry_dir(tmp_path / 'worktrees')
+        owner = scope_owners(directory, 'proj-live')
+        started = time.monotonic()
+
+        assert reap_dead_runs(directory, settle_secs=1.0) == []
+
+        assert time.monotonic() - started < 1.0 + 2.0
+        assert _touched(fake_scope_systemd, owner.unit) == []
+        assert wait_pid_gone(owner.orphan, timeout=0.5) is False
+
+    def test_a_settle_wait_reaps_an_owner_killed_just_before_the_sweep(
+        self, tmp_path: Path, fake_scope_systemd: FakeScopeSystemd, scope_owners: StartOwner,
+    ):
+        directory = registry_dir(tmp_path / 'worktrees')
+        owner = scope_owners(directory, 'proj-dying')
+        owner.process.kill()
+
+        stops = reap_dead_runs(directory, settle_secs=5.0)
+
+        assert [s.unit for s in stops] == [owner.unit]
+        assert wait_pid_gone(owner.orphan)
+
+    def test_a_missing_record_dir_yields_nothing_and_is_not_created(
+        self, tmp_path: Path, fake_scope_systemd: FakeScopeSystemd,
+    ):
+        directory = registry_dir(tmp_path / 'never-used')
+
+        assert reap_dead_runs(directory) == []
+        assert not directory.exists()
