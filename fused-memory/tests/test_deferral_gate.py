@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 from shared import task_deferral
+from shared.cancel_dispositions import CancelDispositionEntryVariant
 from shared.project_layout import tasks_db
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
@@ -53,6 +54,7 @@ class RecordingReconciler(TargetedReconciler):
         task_before: dict,
         project_root: str,
         reopen_reason: str | None = None,
+        cancel_cause: CancelDispositionEntryVariant | None = None,
     ) -> dict:
         self.calls.append({'task_id': task_id, 'transition': transition})
         return {}
