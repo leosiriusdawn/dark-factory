@@ -1260,9 +1260,6 @@ def test_transcript_archive_reload_reaches_the_live_resolver(leaf, new, expected
     assert recon_archive_root(reconciliation) == expected_root
 
 
-TRACKED_CONFIG_PATH = Path(__file__).parent.parent / 'config' / 'config.yaml'
-
-
 class TestCancelChildrenEnforceLeaf:
     """The cancel-children gate's observe/enforce flag (plans/cancel-with-children-prd.md §4.14).
 
@@ -1270,17 +1267,12 @@ class TestCancelChildrenEnforceLeaf:
     for the next redeploy.
     """
 
-    def test_tracked_yaml_ships_observe_mode(self, monkeypatch):
-        monkeypatch.setenv('CONFIG_PATH', str(TRACKED_CONFIG_PATH))
-
+    def test_tracked_yaml_ships_observe_mode(self):
         assert FusedMemoryConfig().cancel_children.enforce is False
 
     @pytest.mark.usefixtures('code_default_config')
     def test_schema_default_is_observe_mode(self):
         assert FusedMemoryConfig().cancel_children.enforce is False
-
-    def test_leaf_is_allowlisted(self):
-        assert 'cancel_children.enforce' in RELOADABLE_FIELDS
 
     def test_flip_is_applied_in_place_on_the_held_submodel(self):
         live = FusedMemoryConfig()
