@@ -1150,3 +1150,185 @@ async def test_a_concurrent_identical_retry_waits_and_replays(build_stack: Stack
         family.spawned: 1, family.dependent: 1,
     }
     assert (await stack.read(family.parent))['status'] == 'cancelled'
+
+
+# The late path (PRD §4.9, rows 13, 14, 28): dispositions for a parent already cancelled.
+
+
+@dataclass
+class LateFamily:
+    """Row 13's tasks: P already cancelled, C2 depending on it, C4 spawned from it."""
+
+    parent: str
+    dependent: str
+    spawned: str
+    superseder: str
+    unrelated: str
+
+
+async def _late_family(stack: Stack) -> LateFamily:
+    parent = await stack.seed('pending', 'P')
+    family = LateFamily(
+        parent=parent,
+        dependent=await stack.seed('pending', 'C2', dependencies=[parent]),
+        spawned=await stack.seed('pending', 'C4', {'spawned_from': int(parent)}),
+        superseder=await stack.seed('pending', 'S'),
+        unrelated=await stack.seed('pending', 'X'),
+    )
+    await stack.backend.set_task_status(parent, 'cancelled', stack.root)
+    return family
+
+
+def _assert_late(result: dict[str, Any], parent: str) -> None:
+    assert result['success'] is True, result
+    assert result['no_op'] is True, result
+    assert result['late_disposition'] is True, result
+    assert result['task_id'] == parent, result
+
+
+def _repoint_onto(task_id: str) -> dict[str, Any]:
+    return {'action': 'repoint', 'onto': [int(task_id)]}
+
+
+@pytest.mark.asyncio
+async def test_a_late_disposition_executes_the_subset_it_names(build_stack: StackBuilder) -> None:
+    stack = await build_stack()
+    late = await _late_family(stack)
+
+    result = await _cancel(
+        stack, late.parent, children={late.dependent: _repoint_onto(late.superseder)},
+        agent_id=_CANCELLER,
+    )
+
+    _assert_late(result, late.parent)
+    assert result['executed'] == [
+        {'child': late.dependent, 'action': 'repoint', 'outcome': 'repointed'},
+    ]
+    assert 'superseded_by_stamped' not in result
+    edges = await stack.backend.get_dependency_edges(stack.root)
+    assert edges[int(late.dependent)] == [int(late.superseder)]
+    repoint = _only_entry(await stack.read(late.dependent))
+    assert isinstance(repoint, RepointEntry)
+    _assert_canceller_stamp(repoint, stack.ref(late.parent))
+    untouched = await stack.read(late.spawned)
+    assert untouched['status'] == 'pending'
+    assert 'cancel_dispositions' not in (untouched.get('metadata') or {})
+
+
+@pytest.mark.asyncio
+async def test_a_late_superseded_by_is_stamped_on_the_parent(build_stack: StackBuilder) -> None:
+    stack = await build_stack()
+    late = await _late_family(stack)
+
+    result = await _cancel(
+        stack, late.parent, superseded_by=[int(late.superseder)], agent_id=_CANCELLER,
+    )
+
+    _assert_late(result, late.parent)
+    assert result['superseded_by_stamped'] is True
+    assert (await stack.read(late.parent))['metadata']['superseded_by'] == [int(late.superseder)]
+
+
+@pytest.mark.asyncio
+async def test_a_recon_stage_late_call_stamps_children_but_not_the_terminal_parent(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack()
+    late = await _late_family(stack)
+
+    result = await _cancel(
+        stack, late.parent,
+        children={late.spawned: {'action': 'keep'}},
+        superseded_by=[int(late.superseder)],
+        agent_id='recon-stage-2',
+    )
+
+    _assert_late(result, late.parent)
+    assert result['executed'] == [{'child': late.spawned, 'action': 'keep', 'outcome': 'stamped'}]
+    assert result['superseded_by_stamped'] is False
+    assert 'superseded_by' not in ((await stack.read(late.parent)).get('metadata') or {})
+    assert _only_entry(await stack.read(late.spawned)).action == 'keep'
+
+
+@pytest.mark.asyncio
+async def test_a_repeated_late_call_changes_nothing(build_stack: StackBuilder) -> None:
+    stack = await build_stack()
+    late = await _late_family(stack)
+    call = {
+        'children': {
+            late.dependent: _repoint_onto(late.superseder),
+            late.spawned: {'action': 'keep'},
+        },
+        'agent_id': _CANCELLER,
+    }
+
+    await _cancel(stack, late.parent, **call)
+    written = await stack.journal.get_stored_ops_since('1970-01-01', limit=10_000)
+    repeated = await _cancel(stack, late.parent, **call)
+
+    _assert_late(repeated, late.parent)
+    assert repeated['executed'] == [
+        {'child': late.dependent, 'action': 'repoint', 'outcome': 'unchanged'},
+        {'child': late.spawned, 'action': 'keep', 'outcome': 'unchanged'},
+    ]
+    assert await stack.journal.get_stored_ops_since('1970-01-01', limit=10_000) == written
+
+
+@pytest.mark.asyncio
+async def test_a_late_call_still_refuses_unknown_nested_and_invalid(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack()
+    late = await _late_family(stack)
+    grandchild = await stack.seed('pending', 'G', dependencies=[late.dependent])
+    before = await _snapshot(stack)
+
+    unknown = await _cancel(stack, late.parent, children={late.unrelated: {'action': 'keep'}})
+    nested = await _cancel(stack, late.parent, children={late.dependent: {'action': 'moot'}})
+    invalid = await _cancel(
+        stack, late.parent, children={late.dependent: _repoint_onto(late.parent)},
+    )
+
+    _assert_refusal(unknown, 'cancel_children_unknown', late.parent)
+    assert unknown['unknown'] == [late.unrelated]
+    _assert_refusal(nested, 'cancel_children_nested', late.parent)
+    assert [row['id'] for row in nested['grandchildren']] == [int(grandchild)]
+    _assert_refusal(invalid, 'cancel_children_invalid', late.parent)
+    assert invalid['reason_code'] == 'target_is_parent'
+    assert await _snapshot(stack) == before
+
+
+@pytest.mark.asyncio
+async def test_a_late_call_does_not_hold_the_project_write_lock(build_stack: StackBuilder) -> None:
+    stack = await build_stack()
+    late = await _late_family(stack)
+
+    result, renamed = await asyncio.wait_for(
+        asyncio.gather(
+            _cancel(
+                stack, late.parent,
+                children={late.dependent: _repoint_onto(late.superseder)},
+                superseded_by=[int(late.superseder)],
+                agent_id=_CANCELLER,
+            ),
+            stack.interceptor.update_task(late.unrelated, stack.root, title='X renamed'),
+        ),
+        timeout=30,
+    )
+
+    _assert_late(result, late.parent)
+    assert result['superseded_by_stamped'] is True
+    assert 'error' not in renamed, renamed
+    assert (await stack.read(late.unrelated))['title'] == 'X renamed'
+
+
+@pytest.mark.asyncio
+async def test_a_bare_cancel_of_a_cancelled_task_keeps_the_same_status_no_op(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack()
+    late = await _late_family(stack)
+
+    result = await _cancel(stack, late.parent)
+
+    assert result == {'success': True, 'no_op': True, 'task_id': late.parent}
