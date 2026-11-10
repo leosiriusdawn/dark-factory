@@ -1677,3 +1677,36 @@ async def test_a_childless_cancel_answers_as_it_always_did(build_stack: StackBui
     assert not {'executed', 'defaulted_keep', 'already_terminal'} & result.keys(), result
     assert await _would_refuse_rows(stack) == []
     assert (await stack.read(task))['status'] == 'cancelled'
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_known_root_does_not_break_a_bare_observe_cancel(
+    build_stack: StackBuilder, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stack = await build_stack(enforce=False)
+    monkeypatch.setenv(KNOWN_PROJECT_ROOTS_ENV, f'{stack.root},/nonexistent/stale_proj')
+    parent = await stack.seed('pending', 'P')
+    await stack.seed('pending', 'C2', dependencies=[parent])
+
+    result = await _cancel(stack, parent, agent_id=_CANCELLER)
+
+    assert 'error' not in result, result
+    assert (await stack.read(parent))['status'] == 'cancelled'
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_known_root_does_not_break_an_executed_map(
+    build_stack: StackBuilder, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stack = await build_stack()
+    monkeypatch.setenv(KNOWN_PROJECT_ROOTS_ENV, f'{stack.root},/nonexistent/stale_proj')
+    parent = await stack.seed('pending', 'P')
+    dependent = await stack.seed('pending', 'C2', dependencies=[parent])
+
+    result = await _cancel(
+        stack, parent, children={dependent: {'action': 'moot'}}, agent_id=_CANCELLER,
+    )
+
+    assert 'error' not in result, result
+    assert result['executed'] == [{'child': dependent, 'action': 'moot', 'outcome': 'cancelled'}]
+    assert (await stack.read(parent))['status'] == 'cancelled'

@@ -685,13 +685,26 @@ class Stamped:
 async def _stamped_for_parent(
     reader: TaskBackendProtocol, request: CancelRequest, known_roots: Mapping[str, str],
 ) -> dict[ChildKey, Stamped]:
-    """Every task, in any known project, carrying an entry for this parent."""
+    """Every task, in any readable known project, carrying an entry for this parent.
+
+    An unreadable foreign root is skipped, as _external_dependents degrades it: a stale
+    registration must not turn every cancel into an exception. The parent's own root is
+    read unguarded, since enumeration has already read it."""
     roots = {**known_roots, request.project_id: request.project_root}
     stamped: dict[ChildKey, Stamped] = {}
     for project_id, root in sorted(roots.items()):
-        rows = await find_all(
-            reader, root, 'cancel_dispositions', None, tag=request.tag, include_value=True,
-        )
+        try:
+            rows = await find_all(
+                reader, root, 'cancel_dispositions', None, tag=request.tag, include_value=True,
+            )
+        except Exception:
+            if project_id == request.project_id:
+                raise
+            logger.warning(
+                'cancel_children: dispositions for %s unreadable in %s',
+                qualified_task_ref(request.project_id, request.parent_id), root, exc_info=True,
+            )
+            continue
         for row in rows:
             metadata = {'cancel_dispositions': row.get('matched_value')}
             entry = disposition_for_parent(metadata, request.project_id, request.parent_id)
@@ -756,6 +769,7 @@ class TaskWriter(Protocol):
 
 
 class ExecutionStep(StrEnum):
+    READ = 'read'
     ADD_DEPENDENCY = 'add_dependency'
     REMOVE_DEPENDENCY = 'remove_dependency'
     STAMP = 'stamp'
@@ -900,7 +914,10 @@ async def _execute_one(
     reader: TaskBackendProtocol,
     writer: TaskWriter,
 ) -> ExecutionOutcome:
-    task = await reader.get_task(planned.task_id, planned.project_root, request.tag)
+    try:
+        task = await reader.get_task(planned.task_id, planned.project_root, request.tag)
+    except Exception as exc:
+        raise _StepFailed(ExecutionStep.READ, f'{type(exc).__name__}: {exc}') from exc
     if not is_live(str(task.get('status'))):
         return ExecutionOutcome.ALREADY_TERMINAL
     entry = planned.entry
