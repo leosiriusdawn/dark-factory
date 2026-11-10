@@ -16,13 +16,15 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
+import pytest
 import pytest_asyncio
+from shared.cancel_dispositions import CancelDispositionEntry, ChildRow
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import FusedMemoryConfig, TaskmasterConfig
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.models.reconciliation import ReconciliationEvent
-from fused_memory.models.scope import resolve_project_id
+from fused_memory.models.scope import KNOWN_PROJECT_ROOTS_ENV, resolve_project_id
 from fused_memory.reconciliation.backlog_policy import BacklogPolicy
 from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.server.tools import create_mcp_server
@@ -206,3 +208,200 @@ async def build_stack(tmp_path: Path) -> AsyncIterator[StackBuilder]:
             await journal.close()
             await event_buffer.close()
             await backend.close()
+
+
+def _rows_by_id(view: dict[str, Any]) -> dict[int, dict[str, Any]]:
+    return {row['id']: row for row in view['children']}
+
+
+def _keep_entry(parent_ref: str) -> dict[str, Any]:
+    return {
+        'parent': parent_ref,
+        'action': 'keep',
+        'stamped_at': '2026-11-10T00:00:00+00:00',
+        'stamped_by': 'tester',
+        'source': 'canceller',
+    }
+
+
+async def _unchecked_rows(stack: Stack) -> list[dict]:
+    return await stack.journal_rows('cancel_children_external_unchecked')
+
+
+# get_cancel_children: the enumeration a caller decides from (PRD §4.3).
+
+
+@pytest.mark.asyncio
+async def test_get_cancel_children_lists_every_live_child_with_its_facts(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack()
+    parent = await stack.seed('pending', 'P')
+    superseder = await stack.seed('pending', 'S')
+    spawned_int = await stack.seed(
+        'pending', 'C1',
+        {'spawned_from': int(parent), 'files': ['README', 'src/missing.py']},
+    )
+    spawned_str = await stack.seed(
+        'pending', 'C1s', {'spawned_from': parent, 'escalation_id': 'esc-1-1'},
+    )
+    dependent = await stack.seed('pending', 'C2', dependencies=[parent])
+    both = await stack.seed(
+        'in-progress', 'C1b', {'spawned_from': int(parent)}, dependencies=[parent, superseder],
+    )
+    await stack.seed('done', 'C3', dependencies=[parent])
+    await stack.seed('pending', 'X')
+    await stack.seed('pending', 'G', dependencies=[dependent])
+    await stack.backend.update_task(
+        dependent, stack.root,
+        metadata=json.dumps({'cancel_dispositions': [_keep_entry(stack.ref(parent))]}),
+        metadata_mode='merge',
+    )
+
+    view = await stack.call(
+        'get_cancel_children', id=parent, superseded_by=[int(superseder), int(dependent)],
+    )
+
+    assert view['task_id'] == int(parent)
+    assert view['project_id'] == stack.project_id
+    assert view['status'] == 'pending'
+    assert view['enforce'] is True
+    assert view['superseded_by'] == [int(superseder), int(dependent)]
+    rows = _rows_by_id(view)
+    assert sorted(rows) == sorted(int(t) for t in (spawned_int, spawned_str, dependent, both))
+    assert [row['id'] for row in view['children']] == sorted(rows)
+    assert {task: rows[int(task)]['relation'] for task in (spawned_int, spawned_str, dependent, both)} == {
+        spawned_int: 'spawned_from',
+        spawned_str: 'spawned_from',
+        dependent: 'dependent',
+        both: 'both',
+    }
+    c1 = rows[int(spawned_int)]
+    assert c1['title'] == 'C1'
+    assert c1['status'] == 'pending'
+    assert c1['project_id'] == stack.project_id
+    assert c1['declared_files_total'] == 2
+    assert c1['declared_files_missing_from_main'] == ['src/missing.py']
+    assert c1['declared_files_missing_from_main_total'] == 1
+    assert c1['has_live_children'] is False
+    assert c1['escalation_id'] is None
+    assert c1['existing_disposition'] is None
+    assert rows[int(spawned_str)]['escalation_id'] == 'esc-1-1'
+    assert rows[int(both)]['status'] == 'in-progress'
+    c2 = rows[int(dependent)]
+    assert c2['has_live_children'] is True
+    assert c2['named_superseder'] is True
+    assert c2['depends_on_superseder'] is False
+    assert (
+        CancelDispositionEntry.model_validate(c2['existing_disposition']).root
+        == CancelDispositionEntry.model_validate(_keep_entry(stack.ref(parent))).root
+    )
+    assert rows[int(both)]['depends_on_superseder'] is True
+    assert rows[int(both)]['named_superseder'] is False
+
+
+@pytest.mark.asyncio
+async def test_get_cancel_children_pages_past_one_lookup_page(build_stack: StackBuilder) -> None:
+    stack = await build_stack()
+    parent = await stack.seed('pending', 'P')
+    children = [
+        await stack.seed('pending', f'child {n}', {'spawned_from': int(parent)})
+        for n in range(60)
+    ]
+
+    view = await stack.call('get_cancel_children', id=parent)
+
+    assert sorted(_rows_by_id(view)) == sorted(int(child) for child in children)
+
+
+@pytest.mark.asyncio
+async def test_get_cancel_children_with_no_known_roots_is_unchecked_and_journalled(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack(enforce=False)
+    parent = await stack.seed('pending', 'P')
+
+    first = await stack.call('get_cancel_children', id=parent)
+    second = await stack.call('get_cancel_children', id=parent)
+
+    assert first['external_dependents_checked'] is False
+    assert second['external_dependents_checked'] is False
+    assert first['enforce'] is False
+    rows = await _unchecked_rows(stack)
+    assert len(rows) == 2, rows
+    assert json.loads(rows[0]['params'])['task_id'] == parent
+
+
+@pytest.mark.asyncio
+async def test_get_cancel_children_lists_an_external_dependent_in_a_registered_project(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack(other_projects=1, register_roots=True)
+    other = stack.others[0]
+    parent = await stack.seed('pending', 'P')
+    external = await other.seed('pending', 'B child', {'external_deps': [stack.ref(parent)]})
+    await other.seed('pending', 'B unrelated', {'external_deps': [stack.ref(int(parent) + 99)]})
+
+    view = await stack.call('get_cancel_children', id=parent)
+
+    assert view['external_dependents_checked'] is True
+    assert len(view['children']) == 1, view
+    row = ChildRow.model_validate(view['children'][0])
+    assert row.relation == 'external_dependent'
+    assert row.project_id == other.project_id
+    assert row.id == int(external)
+    assert row.key == other.ref(external)
+    assert row.title == 'B child'
+    assert await _unchecked_rows(stack) == []
+
+
+@pytest.mark.asyncio
+async def test_get_cancel_children_falls_back_to_the_known_roots_env(
+    build_stack: StackBuilder, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stack = await build_stack(other_projects=1)
+    other = stack.others[0]
+    monkeypatch.setenv(KNOWN_PROJECT_ROOTS_ENV, f'{stack.root},{other.root}')
+    parent = await stack.seed('pending', 'P')
+    external = await other.seed('pending', 'B child', {'external_deps': [stack.ref(parent)]})
+
+    view = await stack.call('get_cancel_children', id=parent)
+
+    assert view['external_dependents_checked'] is True
+    assert [row['id'] for row in view['children']] == [int(external)]
+    assert await _unchecked_rows(stack) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('superseded_by', 'reason_code'),
+    [('parent', 'target_is_parent'), ([], 'invalid_value')],
+)
+async def test_get_cancel_children_refuses_an_invalid_superseded_by(
+    build_stack: StackBuilder, superseded_by: Any, reason_code: str,
+) -> None:
+    stack = await build_stack()
+    parent = await stack.seed('pending', 'P')
+    raw = [int(parent)] if superseded_by == 'parent' else superseded_by
+
+    result = await stack.call('get_cancel_children', id=parent, superseded_by=raw)
+
+    assert result['success'] is False, result
+    assert result['error'] == 'cancel_children_invalid'
+    assert result['reason_code'] == reason_code
+    assert result['field'].startswith('superseded_by')
+
+
+@pytest.mark.asyncio
+async def test_get_cancel_children_refuses_a_non_integer_superseder(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack()
+    parent = await stack.seed('pending', 'P')
+
+    result = await stack.interceptor.get_cancel_children(
+        parent, stack.root, superseded_by=['x'],
+    )
+
+    assert result['error'] == 'cancel_children_invalid'
+    assert result['field'] == 'superseded_by.0'
