@@ -10,7 +10,7 @@ import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -447,6 +447,7 @@ class CancelRequest:
     reopens: bool
     cause: CancelDispositionEntryVariant | None
     agent_id: str | None
+    batch_ids: frozenset[int] = frozenset()
 
     @property
     def names_children(self) -> bool:
@@ -482,8 +483,12 @@ def parse_cancel_request(
     reopens: bool,
     cause: CancelDispositionEntryVariant | None,
     agent_id: str | None,
+    batch_ids: frozenset[int] = frozenset(),
 ) -> CancelRequest | dict[str, Any]:
-    """The request, or the cancel_children_invalid refusal for a malformed one."""
+    """The request, or the cancel_children_invalid refusal for a malformed one.
+
+    batch_ids are the decimal ids of the comma-separated call this one belongs to.
+    """
     try:
         carried = (children, superseded_by, co_cancelled)
         if status != TaskStatus.CANCELLED and any(arg is not None for arg in carried):
@@ -511,6 +516,7 @@ def parse_cancel_request(
             reopens=reopens,
             cause=cause,
             agent_id=agent_id,
+            batch_ids=batch_ids,
         )
     except CancelChildrenInvalid as invalid:
         return invalid.to_error_dict(task_id=task_id)
@@ -598,7 +604,10 @@ def coverage(
         if cancelling and live and child in family.with_live_children:
             return Nested(child)
     undispositioned, defaulted_keep = _uncovered(family, request, request.children)
-    terminal = {key for key in request.children if key in relatives and not relatives[key].live}
+    terminal = {
+        key for key in (*request.children, *request.co_cancelled)
+        if key in relatives and not relatives[key].live
+    }
     if undispositioned:
         return Undispositioned(
             _ordered_text(undispositioned), _ordered_text(defaulted_keep), _ordered_text(terminal),
@@ -617,12 +626,30 @@ def _refusal(code: CancelChildrenRefusalCode, task_id: str, hint: str, **fields:
     }
 
 
-def _undispositioned_hint(task_id: str) -> str:
+def _undispositioned_hint(request: CancelRequest) -> str:
+    if request.batch_ids:
+        return (
+            f'A comma-separated cancel carries no dispositions: cancel {request.task_id} singly '
+            f'with children={{...}} covering undispositioned (see {CANCEL_CHILDREN_SKILL} '
+            f'{request.task_id}). Nothing was written for it.'
+        )
     return (
-        f'Run {CANCEL_CHILDREN_SKILL} {task_id}; or pass children={{...}} with a disposition '
-        'for every id in undispositioned; or, for an L2-held task, '
+        f'Run {CANCEL_CHILDREN_SKILL} {request.task_id}; or pass children={{...}} with a '
+        'disposition for every id in undispositioned; or, for an L2-held task, '
         "resolve_issue(action='abandon', children=...). Nothing was written."
     )
+
+
+def _with_batch(
+    request: CancelRequest, family: Family, stamped: Mapping[ChildKey, Stamped],
+) -> CancelRequest:
+    """PRD §4.10: the batch members that are this parent's relatives are co-cancelled with it;
+    the others are parents of their own, not errors."""
+    relatives = {relative.key for relative in family.relatives} | set(stamped)
+    batch = {
+        task for task in request.batch_ids if task != request.parent_id and task in relatives
+    }
+    return replace(request, co_cancelled=request.co_cancelled | batch) if batch else request
 
 
 @dataclass(frozen=True)
@@ -1094,6 +1121,7 @@ class CancelChildrenGate:
         if status == TaskStatus.CANCELLED or (status == TaskStatus.DONE and not request.reopens):
             return await transition(None)
         family, stamped = await self._family_and_stamped(request, reader)
+        request = _with_batch(request, family, stamped)
         verdict = coverage(request, family, stamped=stamped.keys())
         if not isinstance(verdict, Covered | Undispositioned) or (
             isinstance(verdict, Undispositioned) and self._enforce()
@@ -1130,7 +1158,7 @@ class CancelChildrenGate:
         )
         stamped = (
             await _stamped_for_parent(reader, request, known_roots)
-            if request.names_children else {}
+            if request.names_children or request.batch_ids else {}
         )
         return family, stamped
 
@@ -1217,7 +1245,7 @@ class CancelChildrenGate:
         return _refusal(
             CancelChildrenRefusalCode.UNDISPOSITIONED,
             request.task_id,
-            _undispositioned_hint(request.task_id),
+            _undispositioned_hint(request),
             **capped('children', rows),
             **capped('undispositioned', verdict.keys),
             **capped('defaulted_keep', verdict.defaulted_keep),

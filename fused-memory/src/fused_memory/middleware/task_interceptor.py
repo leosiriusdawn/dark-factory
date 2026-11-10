@@ -16,7 +16,11 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypedDict, get_args
 import shared.deploy_state  # noqa: F401  # populate W3 metadata registry with the deploy_state sub-model (DS shared-visible registration; §5.2)
 from pydantic import ValidationError
 from shared import process_identity
-from shared.cancel_dispositions import CancelChildrenInvalid, CancelDispositionEntryVariant
+from shared.cancel_dispositions import (
+    CancelChildrenInvalid,
+    CancelChildrenInvalidReason,
+    CancelDispositionEntryVariant,
+)
 from shared.declared_scope import (
     DECLARED_SCOPE_METADATA_KEY,
     derive_declared_scope,
@@ -1476,7 +1480,8 @@ class TaskInterceptor:
         (middleware/cancel_children_gate.py) under its per-parent lock;
         ``children``, ``superseded_by`` and ``co_cancelled`` are the dispositions
         it checks, and ``_cancel_cause`` is the entry a fold/moot executor stamps
-        on the child it cancels.
+        on the child it cancels. A comma-separated call carries none of them:
+        each id is gated with the batch's other members as its co_cancelled.
         """
         if (hit := await self._idempotency_replay(client_op_id)) is not None:
             return hit
@@ -1502,8 +1507,33 @@ class TaskInterceptor:
                 agent_id,
             )
 
+        def transition_for(tid: str, pending_since_now: str | None) -> Transition:
+            async def transition(plan: CancelPlan | None) -> dict:
+                return await self._apply_status_transition(
+                    task_id=tid,
+                    status=status,
+                    project_root=project_root,
+                    tag=tag,
+                    done_provenance=done_provenance,
+                    reopen_reason=reopen_reason,
+                    claimant_run_id=claimant_run_id,
+                    heartbeat_at=heartbeat_at,
+                    agent_id=agent_id,
+                    pending_since_now=pending_since_now,
+                    deferral_call=deferral_call,
+                    cancel_plan=plan,
+                    cancel_cause=None if plan is None else plan.cause,
+                )
+
+            return transition
+
         if ',' in task_id:
+            if any(arg is not None for arg in (children, superseded_by, co_cancelled)):
+                return CancelChildrenInvalid(
+                    CancelChildrenInvalidReason.CSV_NOT_ALLOWED, 'task_id', task_id,
+                ).to_error_dict(task_id=task_id)
             ids = [t.strip() for t in task_id.split(',') if t.strip()]
+            batch_ids = frozenset(int(tid) for tid in ids if tid.isdecimal())
             results: list[dict] = []
             # One `metadata.pending_since` clock for the whole batch (task
             # 3816, PRD §C1 invariants / rule 5). A CSV flip -- what
@@ -1520,18 +1550,16 @@ class TaskInterceptor:
                 task_timestamp_now() if status == TaskStatus.PENDING else None
             )
             for tid in ids:
-                per_result = await self._apply_status_transition(
+                per_result = await self._route_status_change(
+                    tm,
                     task_id=tid,
                     status=status,
                     project_root=project_root,
                     tag=tag,
-                    done_provenance=done_provenance,
                     reopen_reason=reopen_reason,
-                    claimant_run_id=claimant_run_id,
-                    heartbeat_at=heartbeat_at,
                     agent_id=agent_id,
-                    pending_since_now=batch_pending_since,
-                    deferral_call=deferral_call,
+                    transition=transition_for(tid, batch_pending_since),
+                    batch_ids=batch_ids,
                 )
                 results.append({'task_id': tid, 'result': per_result})
             all_ok = all(
@@ -1542,46 +1570,66 @@ class TaskInterceptor:
             await self._idempotency_record(client_op_id, 'set_task_status', csv_result)
             return csv_result
 
-        async def transition(plan: CancelPlan | None) -> dict:
-            return await self._apply_status_transition(
-                task_id=task_id,
-                status=status,
-                project_root=project_root,
-                tag=tag,
-                done_provenance=done_provenance,
-                reopen_reason=reopen_reason,
-                claimant_run_id=claimant_run_id,
-                heartbeat_at=heartbeat_at,
-                agent_id=agent_id,
-                deferral_call=deferral_call,
-                cancel_plan=plan,
-                cancel_cause=None if plan is None else plan.cause,
-            )
-
-        dispositions = (children, superseded_by, co_cancelled)
-        gated = status == TaskStatus.CANCELLED and task_id.isdecimal()
-        if gated or any(arg is not None for arg in dispositions):
-            request = parse_cancel_request(
-                task_id=task_id,
-                status=status,
-                project_root=project_root,
-                tag=tag,
-                children=children,
-                superseded_by=superseded_by,
-                co_cancelled=co_cancelled,
-                reopens=bool((reopen_reason or '').strip()),
-                cause=_cancel_cause,
-                agent_id=agent_id,
-            )
-            if not isinstance(request, CancelRequest):
-                return request
-            result = await self._cancel_through_gate(
-                request, tm, client_op_id=client_op_id, transition=transition,
-            )
-        else:
-            result = await transition(None)
+        result = await self._route_status_change(
+            tm,
+            task_id=task_id,
+            status=status,
+            project_root=project_root,
+            tag=tag,
+            reopen_reason=reopen_reason,
+            agent_id=agent_id,
+            transition=transition_for(task_id, None),
+            children=children,
+            superseded_by=superseded_by,
+            co_cancelled=co_cancelled,
+            cause=_cancel_cause,
+            client_op_id=client_op_id,
+        )
         await self._idempotency_record(client_op_id, 'set_task_status', result)
         return result
+
+    async def _route_status_change(
+        self,
+        tm: TaskBackendProtocol,
+        *,
+        task_id: str,
+        status: str,
+        project_root: str,
+        tag: str | None,
+        reopen_reason: str | None,
+        agent_id: str | None,
+        transition: Transition,
+        children: dict | None = None,
+        superseded_by: list[int] | None = None,
+        co_cancelled: list[int] | None = None,
+        cause: CancelDispositionEntryVariant | None = None,
+        batch_ids: frozenset[int] = frozenset(),
+        client_op_id: str | None = None,
+    ) -> dict:
+        """One id's status change, single or batch member: a top-level cancel (or any call
+        carrying dispositions) runs the cancel-children gate, anything else goes straight on."""
+        carried = (children, superseded_by, co_cancelled)
+        gated = status == TaskStatus.CANCELLED and task_id.isdecimal()
+        if not gated and all(arg is None for arg in carried):
+            return await transition(None)
+        request = parse_cancel_request(
+            task_id=task_id,
+            status=status,
+            project_root=project_root,
+            tag=tag,
+            children=children,
+            superseded_by=superseded_by,
+            co_cancelled=co_cancelled,
+            reopens=bool((reopen_reason or '').strip()),
+            cause=cause,
+            agent_id=agent_id,
+            batch_ids=batch_ids,
+        )
+        if not isinstance(request, CancelRequest):
+            return request
+        return await self._cancel_through_gate(
+            request, tm, client_op_id=client_op_id, transition=transition,
+        )
 
     async def _cancel_through_gate(
         self,
