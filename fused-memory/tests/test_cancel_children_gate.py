@@ -39,6 +39,7 @@ from shared.cancel_dispositions import (
 from shared.task_metadata import parse_metadata
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
+from fused_memory.config.reload import apply_reload
 from fused_memory.config.schema import FusedMemoryConfig, TaskmasterConfig
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.middleware.ticket_store import TicketStore
@@ -1455,3 +1456,115 @@ async def test_commit_planning_cancels_a_planned_parent_with_its_planned_child(
     assert {task: (await stack.read(task))['status'] for task in (parent, child)} == {
         parent: 'cancelled', child: 'cancelled',
     }
+
+
+# Observe mode, large maps and the hot-reload consumer (PRD §4.4, §4.14, rows 30-31).
+
+
+async def _would_refuse_rows(stack: Stack) -> list[dict[str, Any]]:
+    return await stack.journal_rows('cancel_children_would_refuse')
+
+
+@pytest.mark.asyncio
+async def test_observe_mode_allows_an_undispositioned_cancel_and_journals_it_once(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack(enforce=False)
+    parent = await stack.seed('pending', 'P')
+    dependent = await stack.seed('pending', 'C2', dependencies=[parent])
+
+    result = await _cancel(stack, parent, agent_id=_CANCELLER)
+
+    assert 'error' not in result, result
+    assert (await stack.read(parent))['status'] == 'cancelled'
+    [row] = await _would_refuse_rows(stack)
+    assert row['success'] in (1, True)
+    assert not row['error']
+    assert row['agent_id'] == _CANCELLER
+    payload = json.loads(row['params'])
+    assert payload['error'] == 'cancel_children_undispositioned'
+    assert payload['task_id'] == parent
+    assert payload['undispositioned'] == [dependent]
+    assert [child['id'] for child in payload['children']] == [int(dependent)]
+
+
+@pytest.mark.asyncio
+async def test_observe_mode_still_validates_and_executes_a_supplied_map(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack(enforce=False)
+    family = await _family(stack)
+
+    unknown = await _cancel(stack, family.parent, children={family.unrelated: {'action': 'keep'}})
+    kept = await _cancel(
+        stack, family.parent, children={family.spawned: {'action': 'keep'}}, agent_id=_CANCELLER,
+    )
+    view = await stack.call('get_cancel_children', id=family.parent)
+
+    _assert_refusal(unknown, 'cancel_children_unknown', family.parent)
+    assert 'error' not in kept, kept
+    assert _only_entry(await stack.read(family.spawned)).action == 'keep'
+    assert (await stack.read(family.parent))['status'] == 'cancelled'
+    assert [json.loads(row['params'])['undispositioned'] for row in await _would_refuse_rows(stack)] == [
+        [family.dependent],
+    ]
+    assert view['enforce'] is False
+
+
+@pytest.mark.asyncio
+async def test_a_large_family_is_capped_in_the_refusal_but_never_in_the_map(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack()
+    parent = await stack.seed('pending', 'P')
+    children = [
+        await stack.seed('pending', f'child {n}', {'spawned_from': int(parent)})
+        for n in range(75)
+    ]
+
+    refused = await _cancel(stack, parent)
+    accepted = await _cancel(
+        stack, parent, children={child: {'action': 'keep'} for child in children},
+        agent_id=_CANCELLER,
+    )
+
+    _assert_refusal(refused, 'cancel_children_undispositioned', parent)
+    assert (len(refused['children']), refused['children_total']) == (50, 75)
+    assert (len(refused['undispositioned']), refused['undispositioned_total']) == (50, 75)
+    assert 'error' not in accepted, accepted
+    assert (len(accepted['executed']), accepted['executed_total']) == (50, 75)
+    assert (await stack.read(parent))['status'] == 'cancelled'
+    for child in children:
+        assert _only_entry(await stack.read(child)).action == 'keep', child
+
+
+@pytest.mark.asyncio
+async def test_a_hot_reload_turns_enforcement_on_without_a_rebuild(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack(enforce=False)
+    parent = await stack.seed('pending', 'P')
+    dependent = await stack.seed('pending', 'C2', dependencies=[parent])
+    fresh = FusedMemoryConfig()
+    fresh.cancel_children.enforce = True
+
+    report = apply_reload(stack.config, fresh)
+    result = await _cancel(stack, parent)
+
+    assert report['applied'] == {'cancel_children.enforce': {'old': False, 'new': True}}
+    _assert_refusal(result, 'cancel_children_undispositioned', parent)
+    assert result['undispositioned'] == [dependent]
+    assert (await stack.read(parent))['status'] == 'pending'
+
+
+@pytest.mark.asyncio
+async def test_a_childless_cancel_answers_as_it_always_did(build_stack: StackBuilder) -> None:
+    stack = await build_stack()
+    task = await stack.seed('pending', 'lonely')
+
+    result = await _cancel(stack, task)
+
+    assert 'error' not in result, result
+    assert not {'executed', 'defaulted_keep', 'already_terminal'} & result.keys(), result
+    assert await _would_refuse_rows(stack) == []
+    assert (await stack.read(task))['status'] == 'cancelled'
