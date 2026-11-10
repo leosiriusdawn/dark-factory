@@ -23,6 +23,7 @@ from _fake_systemd_scopes import (
     wait_pid_gone,
 )
 from _fake_systemd_scopes import fake_scope_systemd as fake_scope_systemd
+
 from orchestrator.verify_scope_registry import ScopeRun, StopCause, registry_dir
 
 _REGISTRY_LOGGER = 'orchestrator.verify_scope_registry'
