@@ -360,6 +360,7 @@ class TestScopeRunBinding:
                 orphan = _launch_orphaned(unit, tmp_path / 'orphan.pid')
                 raise RuntimeError('leg blew up')
 
+            assert orphan is not None, 'the block raised before launching its scope'
             assert wait_pid_gone(orphan)
             assert _records(directory) == []
         finally:

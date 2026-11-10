@@ -14,6 +14,7 @@ because on a shared host they classify a live run's scope as a leftover
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import fcntl
 import json
 import logging
@@ -24,7 +25,7 @@ import subprocess
 import threading
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -316,3 +317,28 @@ def reap_dead_runs(directory: Path, *, settle_secs: float = 0.0) -> list[ScopeSt
         elif path.name.startswith('.') and path.suffix == '.tmp':
             _remove_abandoned_tmp(path)
     return stopped
+
+
+_bound_run: contextvars.ContextVar[ScopeRun | None] = contextvars.ContextVar(
+    'verify_scope_run', default=None,
+)
+
+
+def record_scope(unit: str) -> None:
+    """Record *unit* in the scope run bound by :func:`scope_run`; a no-op when none is."""
+    run = _bound_run.get()
+    if run is not None:
+        run.record(unit)
+
+
+@contextlib.contextmanager
+def scope_run(directory: Path, *, project: str) -> Iterator[ScopeRun]:
+    """Sweep dead runs, then own a run whose scopes are stopped when the block exits."""
+    reap_dead_runs(directory)
+    run = ScopeRun.open(directory, project=project)
+    token = _bound_run.set(run)
+    try:
+        yield run
+    finally:
+        _bound_run.reset(token)
+        run.close()
