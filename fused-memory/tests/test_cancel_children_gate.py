@@ -41,6 +41,7 @@ from shared.task_metadata import parse_metadata
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import FusedMemoryConfig, TaskmasterConfig
 from fused_memory.middleware.task_interceptor import TaskInterceptor
+from fused_memory.middleware.ticket_store import TicketStore
 from fused_memory.models.reconciliation import ReconciliationEvent
 from fused_memory.models.scope import KNOWN_PROJECT_ROOTS_ENV, resolve_project_id
 from fused_memory.reconciliation.backlog_policy import BacklogPolicy
@@ -172,7 +173,7 @@ async def build_stack(tmp_path: Path) -> AsyncIterator[StackBuilder]:
     git checkouts served by the same store, and ``register_roots`` names every project's root
     in a BacklogPolicy through register_known_project_roots.
     """
-    built: list[tuple[TaskInterceptor, WriteJournal, EventBuffer, SqliteTaskBackend]] = []
+    built: list[tuple[TaskInterceptor, WriteJournal, EventBuffer, SqliteTaskBackend, TicketStore]] = []
 
     async def build(
         *,
@@ -195,6 +196,8 @@ async def build_stack(tmp_path: Path) -> AsyncIterator[StackBuilder]:
         await event_buffer.initialize()
         journal = WriteJournal(base / 'wj')
         await journal.initialize()
+        ticket_store = TicketStore(base / 'tickets.db')
+        await ticket_store.initialize()
         config = FusedMemoryConfig()
         config.cancel_children.enforce = enforce
         policy: BacklogPolicy | None = None
@@ -206,10 +209,11 @@ async def build_stack(tmp_path: Path) -> AsyncIterator[StackBuilder]:
             })
         interceptor = TaskInterceptor(
             backend, None, event_buffer, config=config, backlog_policy=policy,
+            ticket_store=ticket_store,
         )
         interceptor.set_write_journal(journal)
         server = create_mcp_server(AsyncMock(), task_interceptor=interceptor)
-        built.append((interceptor, journal, event_buffer, backend))
+        built.append((interceptor, journal, event_buffer, backend, ticket_store))
         return Stack(
             project=Project(root, backend),
             interceptor=interceptor,
@@ -223,10 +227,11 @@ async def build_stack(tmp_path: Path) -> AsyncIterator[StackBuilder]:
     try:
         yield build
     finally:
-        for interceptor, journal, event_buffer, backend in reversed(built):
+        for interceptor, journal, event_buffer, backend, ticket_store in reversed(built):
             await interceptor.close()
             await journal.close()
             await event_buffer.close()
+            await ticket_store.close()
             await backend.close()
 
 
@@ -1340,3 +1345,113 @@ async def test_a_bare_cancel_of_a_cancelled_task_keeps_the_same_status_no_op(
     result = await _cancel(stack, late.parent)
 
     assert result == {'success': True, 'no_op': True, 'task_id': late.parent}
+
+
+# Comma-separated cancels and commit_planning (PRD §4.10, rows 7-9).
+
+
+def _per_id(result: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {str(one['task_id']): one['result'] for one in result['results']}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('carried', ['children', 'superseded_by', 'co_cancelled'])
+async def test_dispositions_on_a_csv_cancel_are_refused(
+    build_stack: StackBuilder, carried: str,
+) -> None:
+    stack = await build_stack()
+    family = await _family(stack)
+    other = await stack.seed('pending', 'Q')
+    batch = f'{family.parent},{other}'
+    args: dict[str, Any] = {
+        'children': {'children': {family.spawned: {'action': 'keep'}}},
+        'superseded_by': {'superseded_by': [int(family.superseder)]},
+        'co_cancelled': {'co_cancelled': [int(family.spawned)]},
+    }[carried]
+    before = await _snapshot(stack)
+
+    result = await _cancel(stack, batch, **args)
+
+    _assert_refusal(result, 'cancel_children_invalid', batch)
+    assert (result['reason_code'], result['field']) == ('csv_not_allowed', 'task_id')
+    assert await _snapshot(stack) == before
+
+
+@pytest.mark.asyncio
+async def test_a_csv_cancel_of_a_parent_and_its_child_co_cancels_the_child(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack()
+    parent = await stack.seed('pending', 'P')
+    child = await stack.seed('pending', 'C1', dependencies=[parent])
+
+    result = await _cancel(stack, f'{parent},{child}', agent_id=_CANCELLER)
+
+    assert result['success'] is True, result
+    assert {task: (await stack.read(task))['status'] for task in (parent, child)} == {
+        parent: 'cancelled', child: 'cancelled',
+    }
+    co = _only_entry(await stack.read(child))
+    assert co.action == 'co_cancelled'
+    _assert_canceller_stamp(co, stack.ref(parent))
+
+
+@pytest.mark.asyncio
+async def test_a_csv_member_with_undispositioned_children_is_refused_alone(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack()
+    parent = await stack.seed('pending', 'P')
+    dependent = await stack.seed('pending', 'C2', dependencies=[parent])
+    other = await stack.seed('pending', 'Q')
+
+    result = await _cancel(stack, f'{parent},{other}')
+
+    assert result['success'] is False, result
+    per_id = _per_id(result)
+    _assert_refusal(per_id[parent], 'cancel_children_undispositioned', parent)
+    assert per_id[parent]['undispositioned'] == [dependent]
+    assert 'singly' in per_id[parent]['hint'], per_id[parent]['hint']
+    assert (await stack.read(parent))['status'] == 'pending'
+    assert (await stack.read(other))['status'] == 'cancelled'
+
+
+@pytest.mark.asyncio
+async def test_a_csv_cancel_is_order_independent(build_stack: StackBuilder) -> None:
+    stack = await build_stack()
+    parent = await stack.seed('pending', 'P')
+    child = await stack.seed('pending', 'C1', dependencies=[parent])
+
+    result = await _cancel(stack, f'{child},{parent}')
+
+    assert result['success'] is True, result
+    assert _per_id(result)[parent]['already_terminal'] == [child]
+    assert (await stack.read(parent))['status'] == 'cancelled'
+
+
+@pytest.mark.asyncio
+async def test_commit_planning_cancels_a_planned_parent_with_its_planned_child(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack()
+
+    async def birth(title: str) -> str:
+        born = await stack.call(
+            'submit_task', title=title, description=f'{title} body', planning_mode=True,
+            agent_id=_CANCELLER,
+        )
+        assert born.get('status') == 'deferred', born
+        return str(born['task_id'])
+
+    parent = await birth('planned P')
+    child = await birth('planned C1')
+    await stack.call('add_dependency', id=child, depends_on=parent)
+
+    result = await stack.call(
+        'commit_planning', task_ids=f'{parent},{child}', target_status='cancelled',
+    )
+
+    assert result['success'] is True, result
+    assert {task: (await stack.read(task))['status'] for task in (parent, child)} == {
+        parent: 'cancelled', child: 'cancelled',
+    }
