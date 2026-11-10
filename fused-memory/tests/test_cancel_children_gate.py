@@ -408,3 +408,255 @@ async def test_get_cancel_children_refuses_a_non_integer_superseder(
 
     assert in_process['error'] == 'cancel_children_invalid'
     assert in_process['field'] == 'superseded_by.0'
+
+
+# Pre-check refusals (PRD §4.3/§4.4, rows 1, 4-6, 27): nothing is written before a refusal.
+
+
+@dataclass
+class Family:
+    """Row 1's tasks: P live; C1 spawned from it (int form), C2 depending on it, C3 done."""
+
+    parent: str
+    spawned: str
+    dependent: str
+    done: str
+    superseder: str
+    unrelated: str
+
+
+async def _family(stack: Stack) -> Family:
+    parent = await stack.seed('pending', 'P')
+    return Family(
+        parent=parent,
+        spawned=await stack.seed('pending', 'C1', {'spawned_from': int(parent)}),
+        dependent=await stack.seed('pending', 'C2', dependencies=[parent]),
+        done=await stack.seed('done', 'C3', dependencies=[parent]),
+        superseder=await stack.seed('pending', 'S'),
+        unrelated=await stack.seed('pending', 'X'),
+    )
+
+
+@dataclass(frozen=True)
+class StoreSnapshot:
+    statuses: dict[str, str]
+    edges: dict[int, list[int]]
+    stamped: frozenset[str]
+
+
+async def _snapshot(stack: Stack) -> StoreSnapshot:
+    tasks = (await stack.backend.get_tasks(stack.root))['tasks']
+    return StoreSnapshot(
+        statuses={str(task['id']): task['status'] for task in tasks},
+        edges=await stack.backend.get_dependency_edges(stack.root),
+        stamped=frozenset(
+            str(task['id']) for task in tasks
+            if 'cancel_dispositions' in (task.get('metadata') or {})
+        ),
+    )
+
+
+async def _assert_nothing_written(stack: Stack, before: StoreSnapshot, parent: str) -> None:
+    assert await _snapshot(stack) == before
+    assert before.stamped == frozenset()
+    assert [
+        event for event in await stack.events('task_status_changed')
+        if event.payload.get('task_id') == parent
+    ] == []
+
+
+async def _cancel(stack: Stack, task_id: str, **args: Any) -> dict[str, Any]:
+    return await stack.call('set_task_status', id=task_id, status='cancelled', **args)
+
+
+def _assert_refusal(result: dict[str, Any], error: str, task_id: str) -> None:
+    assert result['success'] is False, result
+    assert result['error'] == error, result
+    assert result['error_type'] == ''.join(word.capitalize() for word in error.split('_'))
+    assert result['task_id'] == task_id, result
+    assert isinstance(result['hint'], str) and result['hint'], result
+
+
+@pytest.mark.asyncio
+async def test_a_bare_cancel_of_a_parent_with_live_children_is_undispositioned(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack()
+    family = await _family(stack)
+    before = await _snapshot(stack)
+
+    result = await _cancel(stack, family.parent)
+
+    _assert_refusal(result, 'cancel_children_undispositioned', family.parent)
+    assert [(row['id'], row['relation']) for row in result['children']] == [
+        (int(family.spawned), 'spawned_from'),
+        (int(family.dependent), 'dependent'),
+    ]
+    assert result['children_total'] == 2
+    assert result['undispositioned'] == [family.spawned, family.dependent]
+    assert result['undispositioned_total'] == 2
+    assert result['defaulted_keep'] == []
+    assert result['external_dependents_checked'] is False
+    assert result['skill'] == '/cancel-with-children'
+    assert '\n' not in result['hint']
+    for needle in ('/cancel-with-children', 'children={', "resolve_issue(action='abandon'"):
+        assert needle in result['hint'], result['hint']
+    await _assert_nothing_written(stack, before, family.parent)
+
+
+@pytest.mark.asyncio
+async def test_a_partial_map_names_only_the_children_it_leaves_out(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack()
+    family = await _family(stack)
+    before = await _snapshot(stack)
+
+    result = await _cancel(stack, family.parent, children={family.spawned: {'action': 'keep'}})
+
+    _assert_refusal(result, 'cancel_children_undispositioned', family.parent)
+    assert result['undispositioned'] == [family.dependent]
+    await _assert_nothing_written(stack, before, family.parent)
+
+
+@pytest.mark.asyncio
+async def test_a_key_outside_the_family_is_unknown(build_stack: StackBuilder) -> None:
+    stack = await build_stack()
+    family = await _family(stack)
+    before = await _snapshot(stack)
+
+    keyed = await _cancel(stack, family.parent, children={
+        family.spawned: {'action': 'keep'},
+        family.dependent: {'action': 'keep'},
+        family.unrelated: {'action': 'keep'},
+    })
+    co_cancelled = await _cancel(stack, family.parent, co_cancelled=[int(family.unrelated)])
+
+    _assert_refusal(keyed, 'cancel_children_unknown', family.parent)
+    assert keyed['unknown'] == [family.unrelated]
+    assert keyed['unknown_total'] == 1
+    assert {row['id'] for row in keyed['children']} == {int(family.spawned), int(family.dependent)}
+    _assert_refusal(co_cancelled, 'cancel_children_unknown', family.parent)
+    assert co_cancelled['unknown'] == [family.unrelated]
+    await _assert_nothing_written(stack, before, family.parent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('action', ['moot', 'fold'])
+async def test_folding_or_mooting_a_child_with_live_children_is_nested(
+    build_stack: StackBuilder, action: str,
+) -> None:
+    stack = await build_stack()
+    family = await _family(stack)
+    grandchild = await stack.seed('pending', 'G', dependencies=[family.spawned])
+    before = await _snapshot(stack)
+    disposition: dict[str, Any] = {'action': action}
+    if action == 'fold':
+        disposition['into'] = int(family.superseder)
+
+    result = await _cancel(stack, family.parent, children={
+        family.spawned: disposition,
+        family.dependent: {'action': 'keep'},
+    })
+
+    _assert_refusal(result, 'cancel_children_nested', family.parent)
+    assert result['child'] == family.spawned
+    assert [(row['id'], row['relation']) for row in result['grandchildren']] == [
+        (int(grandchild), 'dependent'),
+    ]
+    await _assert_nothing_written(stack, before, family.parent)
+
+
+def _invalid_cases(family: Family, cancelled: str, cycle_target: str) -> list[tuple[dict[str, Any], str, str]]:
+    keep = {'action': 'keep'}
+    dependent = family.dependent
+    return [
+        (
+            {'children': {family.spawned: keep, dependent: {'action': 'repoint', 'onto': [int(family.parent)]}}},
+            'target_is_parent', f'children.{dependent}.onto',
+        ),
+        (
+            {'children': {family.spawned: keep, dependent: {'action': 'repoint', 'onto': [int(cancelled)]}}},
+            'target_cancelled', f'children.{dependent}.onto',
+        ),
+        (
+            {'children': {family.spawned: keep, dependent: {'action': 'repoint', 'onto': [987654]}}},
+            'target_not_found', f'children.{dependent}.onto',
+        ),
+        (
+            {'children': {family.spawned: {'action': 'fold', 'into': int(family.spawned)}, dependent: keep}},
+            'target_is_child', f'children.{family.spawned}.into',
+        ),
+        (
+            {'children': {family.spawned: keep, dependent: {'action': 'repoint', 'onto': [int(cycle_target)]}}},
+            'repoint_cycle', f'children.{dependent}.onto',
+        ),
+        ({'superseded_by': [int(family.parent)]}, 'target_is_parent', 'superseded_by'),
+        (
+            {'children': {family.spawned: {'action': 'defer'}, dependent: keep}},
+            'unknown_action', f'children.{family.spawned}.action',
+        ),
+        (
+            {'children': {family.spawned: {'action': 'co_cancelled'}, dependent: keep}},
+            'entry_only_action', f'children.{family.spawned}.action',
+        ),
+        (
+            {'children': {'otherproj:5': {'action': 'fold', 'into': int(family.superseder)}}},
+            'external_not_repoint', 'children.otherproj:5.action',
+        ),
+        (
+            {'children': {family.spawned: keep}, 'co_cancelled': [int(family.spawned)]},
+            'co_cancelled_child', f'children.{family.spawned}',
+        ),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_invalid_map_is_refused_with_its_field_and_reason(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack()
+    family = await _family(stack)
+    cancelled = await stack.seed('cancelled', 'gone')
+    cycle_target = await stack.seed('pending', 'S2', dependencies=[family.dependent])
+    before = await _snapshot(stack)
+
+    for args, reason_code, field_path in _invalid_cases(family, cancelled, cycle_target):
+        result = await _cancel(stack, family.parent, **args)
+
+        _assert_refusal(result, 'cancel_children_invalid', family.parent)
+        assert (result['reason_code'], result['field']) == (reason_code, field_path), args
+        assert 'value' in result
+    await _assert_nothing_written(stack, before, family.parent)
+
+
+@pytest.mark.asyncio
+async def test_dispositions_on_a_status_other_than_cancelled_are_invalid(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack()
+    family = await _family(stack)
+
+    result = await stack.call(
+        'set_task_status', id=family.parent, status='in-progress',
+        children={family.spawned: {'action': 'keep'}},
+    )
+
+    _assert_refusal(result, 'cancel_children_invalid', family.parent)
+    assert result['field'] == 'status'
+    assert (await stack.read(family.parent))['status'] == 'pending'
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_is_not_recorded_for_idempotent_replay(build_stack: StackBuilder) -> None:
+    stack = await build_stack()
+    family = await _family(stack)
+
+    refused = await _cancel(stack, family.parent, client_op_id='op-refused-once')
+    for child in (family.spawned, family.dependent):
+        await stack.backend.set_task_status(child, 'done', stack.root)
+    retried = await _cancel(stack, family.parent, client_op_id='op-refused-once')
+
+    assert refused['error'] == 'cancel_children_undispositioned'
+    assert 'error' not in retried, retried
+    assert (await stack.read(family.parent))['status'] == 'cancelled'
