@@ -1027,6 +1027,12 @@ class _ScriptedBackend(SqliteTaskBackend):
         self.after_update: dict[str, Callable[[], Awaitable[Any]]] = {}
         self.update_calls: Counter[str] = Counter()
         self.lose_status_for: set[str] = set()
+        self.fail_read_for: set[str] = set()
+
+    async def get_task(self, task_id: str, project_root: str, tag: str | None = None) -> dict:
+        if task_id in self.fail_read_for:
+            raise RuntimeError(f'injected get_task failure for task {task_id}')
+        return await super().get_task(task_id, project_root, tag)
 
     async def _not_persisted(
         self, task_id: str, status: str, project_root: str, tag: str | None,
@@ -1128,6 +1134,43 @@ async def test_a_failed_child_write_leaves_the_parent_live_and_a_retry_converges
     assert (await stack.read(family.parent))['status'] == 'cancelled'
     edges = await stack.backend.get_dependency_edges(stack.root)
     assert edges[int(family.dependent)] == [int(family.superseder)]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_child_read_stops_the_run_at_the_read_step(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack(backend_factory=_ScriptedBackend)
+    backend = _scripted(stack)
+    family = await _family(stack)
+    call = {
+        'children': _keep_and_repoint(family),
+        'superseded_by': [int(family.superseder)],
+        'agent_id': _CANCELLER,
+    }
+
+    async def fail_the_next_childs_read() -> None:
+        backend.fail_read_for.add(family.dependent)
+
+    backend.after_update[family.spawned] = fail_the_next_childs_read
+
+    failed = await _cancel(stack, family.parent, **call)
+
+    _assert_refusal(failed, 'cancel_children_execution_failed', family.parent)
+    assert failed['executed'] == [{'child': family.spawned, 'action': 'keep', 'outcome': 'stamped'}]
+    assert (failed['failed']['child'], failed['failed']['step']) == (family.dependent, 'read')
+    assert 'injected get_task failure' in failed['failed']['error']
+    backend.fail_read_for.clear()
+    assert (await stack.read(family.parent))['status'] == 'pending'
+
+    retried = await _cancel(stack, family.parent, **call)
+
+    assert 'error' not in retried, retried
+    assert retried['executed'] == [
+        {'child': family.spawned, 'action': 'keep', 'outcome': 'unchanged'},
+        {'child': family.dependent, 'action': 'repoint', 'outcome': 'repointed'},
+    ]
+    assert (await stack.read(family.parent))['status'] == 'cancelled'
 
 
 @pytest.mark.asyncio
