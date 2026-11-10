@@ -1765,3 +1765,26 @@ async def test_a_padded_id_is_gated_like_the_bare_id(build_stack: StackBuilder, 
 
     _assert_refusal(result, 'cancel_children_undispositioned', family.parent)
     assert (await stack.read(family.parent))['status'] == 'pending'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('enforce', [True, False])
+async def test_mooting_a_repointed_child_with_live_children_is_nested(
+    build_stack: StackBuilder, enforce: bool,
+) -> None:
+    stack = await build_stack(enforce=enforce)
+    parent = await stack.seed('pending', 'P')
+    child = await stack.seed('pending', 'C', dependencies=[parent])
+    grandchild = await stack.seed('pending', 'G', dependencies=[child])
+    superseder = await stack.seed('pending', 'S')
+    repointed = await _cancel(
+        stack, parent, children={child: {'action': 'repoint', 'onto': [int(superseder)]}},
+    )
+    assert 'error' not in repointed, repointed
+
+    result = await _cancel(stack, parent, children={child: {'action': 'moot'}})
+
+    _assert_refusal(result, 'cancel_children_nested', parent)
+    assert result['child'] == child
+    assert [row['id'] for row in result['grandchildren']] == [int(grandchild)]
+    assert (await stack.read(child))['status'] == 'pending'

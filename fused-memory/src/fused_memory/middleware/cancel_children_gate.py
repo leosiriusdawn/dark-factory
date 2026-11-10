@@ -204,6 +204,12 @@ class Family:
     def live(self) -> tuple[Relative, ...]:
         return tuple(relative for relative in self.relatives if relative.live)
 
+    def is_live(self, task: int) -> bool:
+        """A local task's liveness from the store, relative or only stamped (PRD §4.3's V);
+        a task the status read did not return counts as live, so it is never waved through."""
+        status = self.statuses.get(task)
+        return status is None or is_live(status)
+
     def find(self, key: ChildKey) -> Relative | None:
         return next((relative for relative in self.relatives if relative.key == key), None)
 
@@ -608,8 +614,7 @@ def coverage(
         return invalid
     for child in sorted(key for key in request.children if isinstance(key, int)):
         cancelling = request.children[child].action in CHILD_CANCELLING_ACTIONS
-        live = child in relatives and relatives[child].live
-        if cancelling and live and child in family.with_live_children:
+        if cancelling and family.is_live(child) and child in family.with_live_children:
             return Nested(child)
     undispositioned, defaulted_keep = _uncovered(family, request, request.children)
     terminal = {
