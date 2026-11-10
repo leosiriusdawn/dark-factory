@@ -46,9 +46,14 @@ from orchestrator.cli import main
 from orchestrator.config import OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.task_verify_spec import task_spec_to_json
-from orchestrator.verify_cancel import kill_process_tree, pgid_file
+from orchestrator.verify_cancel import (
+    WATCHDOG_FIRE_TRIGGER_TOKEN,
+    WatchdogTrigger,
+    kill_process_tree,
+    pgid_file,
+)
 from orchestrator.verify_runner import result_from_json
-from orchestrator.verify_scope_registry import registry_dir
+from orchestrator.verify_scope_registry import reap_dead_runs, registry_dir
 
 _FAKE_PGID = 55555
 _REPO_SCOPE_KILL = re.compile(
@@ -204,7 +209,15 @@ class _RealVerifyTask:
         )
 
     def wait_exit(self) -> tuple[int, str]:
-        """The child's exit code and stderr, failing if it outlives the bound."""
+        """Wait with the dispatch channel (stdin) still open; the exit code and stderr."""
+        try:
+            self.child.wait(timeout=_CHILD_EXIT_BOUND_SECS)
+        except subprocess.TimeoutExpired:
+            pytest.fail(f'verify-task did not exit within {_CHILD_EXIT_BOUND_SECS}s')
+        return self.hang_up()
+
+    def hang_up(self) -> tuple[int, str]:
+        """Close the dispatch channel (EOF on stdin); the exit code and stderr."""
         try:
             _, stderr = self.child.communicate(timeout=_CHILD_EXIT_BOUND_SECS)
         except subprocess.TimeoutExpired:
@@ -249,3 +262,22 @@ class TestTerminationSignalsStopTheRunsScopes:
             assert wait_pid_gone(orphan), f'the leg orphan {orphan} outlived the signalled run'
             assert _records(run.config) == []
             assert not run.pgid_file.exists()
+
+
+class TestAFiredWatchdogStopsTheRunsScopes:
+    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+    def test_stdin_eof_stops_the_scope_the_proc_walk_cannot_reach(
+        self, tmp_path: Path, verify_repo: tuple[Path, str],
+        fake_scope_systemd: FakeScopeSystemd,
+    ) -> None:
+        with _real_verify_task(
+            tmp_path, verify_repo, fake_scope_systemd, 'req-watchdog',
+            ORCH_WATCHDOG_KILL_GRACE_SECS='0.5',
+        ) as (run, orphan):
+            returncode, stderr = run.hang_up()
+
+            assert returncode == 1, f'exit {returncode}; stderr: {stderr[-3000:]}'
+            assert f'{WATCHDOG_FIRE_TRIGGER_TOKEN}={WatchdogTrigger.EOF}' in stderr, stderr[-3000:]
+            assert wait_pid_gone(orphan), f'the leg orphan {orphan} outlived the fired watchdog'
+            directory = registry_dir(GitOps(run.config.git, run.config.project_root).worktree_base)
+            assert reap_dead_runs(directory) == [], 'a dead record still named a live scope'
