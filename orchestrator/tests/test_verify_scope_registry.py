@@ -8,6 +8,7 @@ so a stopped scope's reparented orphan really dies. Only the public API of
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import os
@@ -37,7 +38,9 @@ from orchestrator.verify_scope_registry import (
     ScopeRun,
     StopCause,
     reap_dead_runs,
+    record_scope,
     registry_dir,
+    scope_run,
 )
 
 _REGISTRY_LOGGER = 'orchestrator.verify_scope_registry'
@@ -312,3 +315,103 @@ class TestReapDeadRuns:
 
         assert reap_dead_runs(directory) == []
         assert not directory.exists()
+
+
+def _launch_orphaned(unit: str, pidfile: Path) -> int:
+    launch_scope(unit, orphan_command(pidfile))
+    return wait_for_pidfile(pidfile)
+
+
+@pytest.mark.timeout(60)
+class TestScopeRunBinding:
+    def test_record_scope_outside_a_scope_run_does_nothing(
+        self, tmp_path: Path, fake_scope_systemd: FakeScopeSystemd,
+    ):
+        record_scope(fresh_unit())
+
+        assert list(tmp_path.rglob('*.jsonl')) == []
+        assert calls(fake_scope_systemd) == []
+
+    def test_a_scope_recorded_inside_the_block_is_stopped_when_it_exits(
+        self, tmp_path: Path, fake_scope_systemd: FakeScopeSystemd,
+    ):
+        directory = registry_dir(tmp_path / 'worktrees')
+        orphan = None
+        try:
+            with scope_run(directory, project='p'):
+                unit = fresh_unit()
+                record_scope(unit)
+                orphan = _launch_orphaned(unit, tmp_path / 'orphan.pid')
+
+            assert wait_pid_gone(orphan)
+            assert _records(directory) == []
+        finally:
+            kill_if_alive(orphan)
+
+    def test_a_block_that_raises_still_stops_its_scopes(
+        self, tmp_path: Path, fake_scope_systemd: FakeScopeSystemd,
+    ):
+        directory = registry_dir(tmp_path / 'worktrees')
+        orphan = None
+        try:
+            with pytest.raises(RuntimeError, match='leg blew up'), scope_run(directory, project='p'):
+                unit = fresh_unit()
+                record_scope(unit)
+                orphan = _launch_orphaned(unit, tmp_path / 'orphan.pid')
+                raise RuntimeError('leg blew up')
+
+            assert wait_pid_gone(orphan)
+            assert _records(directory) == []
+        finally:
+            kill_if_alive(orphan)
+
+    def test_the_binding_reaches_tasks_and_threads_and_ends_with_the_block(
+        self, tmp_path: Path, fake_scope_systemd: FakeScopeSystemd,
+    ):
+        directory = registry_dir(tmp_path / 'worktrees')
+        orphans: list[int] = []
+
+        def record_and_launch(name: str) -> None:
+            unit = fresh_unit()
+            record_scope(unit)
+            orphans.append(_launch_orphaned(unit, tmp_path / f'{name}.pid'))
+
+        async def legs() -> None:
+            async def in_task() -> None:
+                record_and_launch('task')
+
+            await asyncio.gather(in_task())
+            await asyncio.to_thread(record_and_launch, 'thread')
+
+        try:
+            with scope_run(directory, project='p'):
+                asyncio.run(legs())
+            record_and_launch('after')
+
+            task_orphan, thread_orphan, after_orphan = orphans
+            assert wait_pid_gone(task_orphan), 'a scope recorded in an asyncio task survived'
+            assert wait_pid_gone(thread_orphan), 'a scope recorded in to_thread survived'
+            assert wait_pid_gone(after_orphan, timeout=0.5) is False, (
+                'record_scope after the block reached the closed run'
+            )
+        finally:
+            for orphan in orphans:
+                kill_if_alive(orphan)
+
+    def test_entering_reaps_dead_runs_but_not_live_ones(
+        self, tmp_path: Path, fake_scope_systemd: FakeScopeSystemd, scope_owners: StartOwner,
+    ):
+        directory = registry_dir(tmp_path / 'worktrees')
+        dead = scope_owners(directory, 'proj-dead')
+        live = scope_owners(directory, 'proj-live')
+        sigkill_owner(dead.process)
+
+        with scope_run(directory, project='p'):
+            dead_gone_in_body = wait_pid_gone(dead.orphan)
+            live_alive_in_body = not wait_pid_gone(live.orphan, timeout=0.5)
+            records_in_body = len(_records(directory))
+
+        assert dead_gone_in_body, f'dead run orphan {dead.orphan} outlived entering scope_run'
+        assert live_alive_in_body, 'entering scope_run touched a live run'
+        assert records_in_body == 2, "expected the live run's record and this run's own"
+        assert _touched(fake_scope_systemd, live.unit) == []
