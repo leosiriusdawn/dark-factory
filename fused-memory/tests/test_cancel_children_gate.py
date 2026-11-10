@@ -26,7 +26,9 @@ from shared.cancel_dispositions import (
     ChildDisposition,
     ChildRow,
     DispositionSource,
+    FoldEntry,
     InvalidEntries,
+    RepointEntry,
     co_cancelled_entry,
     entries_to_json,
     parse_entries,
@@ -865,15 +867,15 @@ async def test_a_full_map_is_executed_before_the_parent_cancels(build_stack: Sta
     assert repointed['status'] == 'pending'
     assert (await stack.backend.get_dependency_edges(stack.root))[int(family.dependent)] == [superseder]
     repoint = _only_entry(repointed)
-    assert repoint.action == 'repoint'
-    assert getattr(repoint, 'onto') == (superseder,)
+    assert isinstance(repoint, RepointEntry)
+    assert repoint.onto == (superseder,)
     _assert_canceller_stamp(repoint, stack.ref(family.parent))
 
     [parent_row] = [
         params for params in await _rows_for(stack, 'set_task_status', family.parent)
         if params['status'] == 'cancelled'
     ]
-    assert parent_row['children'] == children
+    assert parent_row['children'] == {key: {'reason': None, **value} for key, value in children.items()}
     assert parent_row['superseded_by'] == [superseder]
     assert parent_row['executed'] == result['executed']
     assert await _rows_for(stack, 'set_task_status', family.spawned)
@@ -923,8 +925,8 @@ async def test_a_fold_cancels_the_child_with_a_fold_entry(build_stack: StackBuil
     folded = await stack.read(family.spawned)
     assert folded['status'] == 'cancelled'
     fold = _only_entry(folded)
-    assert fold.action == 'fold'
-    assert getattr(fold, 'into') == int(family.superseder)
+    assert isinstance(fold, FoldEntry)
+    assert fold.into == int(family.superseder)
     _assert_canceller_stamp(fold, stack.ref(family.parent))
     assert (await stack.read(family.parent))['status'] == 'cancelled'
 

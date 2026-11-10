@@ -6,10 +6,13 @@ Contract: plans/cancel-with-children-prd.md §4.3–§4.10.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -17,6 +20,7 @@ from shared.cancel_dispositions import (
     CANCEL_CHILDREN_SKILL,
     CHILD_CANCELLING_ACTIONS,
     MISSING_FILES_CAP,
+    CancelAction,
     CancelChildrenInvalid,
     CancelChildrenInvalidReason,
     CancelChildrenRefusalCode,
@@ -26,10 +30,16 @@ from shared.cancel_dispositions import (
     ChildKey,
     ChildRelation,
     ChildRow,
+    DispositionSource,
     ExternalChild,
     InvalidEntries,
+    KeepDisposition,
+    RepointEntry,
     capped,
     check_targets,
+    children_to_json,
+    co_cancelled_entry,
+    entries_to_json,
     entry_for_parent,
     parse_children,
     parse_entries,
@@ -37,7 +47,10 @@ from shared.cancel_dispositions import (
     qualified_task_ref,
     rows_to_json,
     sibling_lookup_values,
+    stamp_entry,
+    with_entry,
 )
+from shared.mcp_envelope import write_failure_reason
 from shared.task_statuses import ACTIVE, TERMINAL, TaskStatus
 
 from fused_memory.backends.metadata_lookup import DEFAULT_LOOKUP_LIMIT
@@ -99,12 +112,16 @@ def is_live(status: str) -> bool:
     return status not in TERMINAL
 
 
+def _stored_entries(metadata: object) -> tuple[CancelDispositionEntryVariant, ...] | InvalidEntries:
+    raw = raw_metadata_dict(metadata, source='cancel_children_gate').get('cancel_dispositions')
+    return parse_entries(raw)
+
+
 def disposition_for_parent(
     metadata: object, project_id: str, parent_id: int,
 ) -> CancelDispositionEntryVariant | None:
     """The cancel_dispositions entry the parent stamped on this metadata, if any."""
-    raw = raw_metadata_dict(metadata, source='cancel_children_gate').get('cancel_dispositions')
-    entries = parse_entries(raw)
+    entries = _stored_entries(metadata)
     if isinstance(entries, InvalidEntries):
         logger.warning(
             'cancel_children: unreadable cancel_dispositions read as no entry for %s: %s',
@@ -112,6 +129,31 @@ def disposition_for_parent(
         )
         return None
     return entry_for_parent(entries, qualified_task_ref(project_id, parent_id))
+
+
+def stamped_dispositions(
+    stored_metadata: object, entry: CancelDispositionEntryVariant,
+) -> list[dict[str, Any]] | CancelChildrenInvalid:
+    """The child's cancel_dispositions with *entry* as its parent's one; never overwrites an unreadable list.
+
+    Two different parents of one child cancelled concurrently can race this
+    read-modify-write: accepted, plans/cancel-with-children-prd.md §10 T5.
+    """
+    entries = _stored_entries(stored_metadata)
+    if isinstance(entries, InvalidEntries):
+        return CancelChildrenInvalid(
+            CancelChildrenInvalidReason.INVALID_VALUE, 'cancel_dispositions', entries.detail,
+        )
+    return entries_to_json(with_entry(entries, entry))
+
+
+def _same_disposition(
+    existing: CancelDispositionEntryVariant | None, entry: CancelDispositionEntryVariant,
+) -> bool:
+    stamp = {'stamped_at', 'stamped_by', 'source'}
+    return existing is not None and (
+        existing.model_dump(exclude=stamp) == entry.model_dump(exclude=stamp)
+    )
 
 
 @dataclass(frozen=True)
@@ -484,6 +526,7 @@ class Nested:
 class Undispositioned:
     keys: tuple[str, ...]
     defaulted_keep: tuple[str, ...]
+    already_terminal: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -503,8 +546,26 @@ def _target_status(family: Family) -> dict[int, TaskStatus | None]:
     }
 
 
+def _defaulted_keep(family: Family, request: CancelRequest) -> set[ChildKey]:
+    live_keys = {relative.key for relative in family.live}
+    return {
+        task for task in request.superseded_by
+        if task in live_keys and task not in request.children
+    }
+
+
+def _uncovered(
+    family: Family, request: CancelRequest, dispositioned: Collection[ChildKey],
+) -> tuple[set[ChildKey], set[ChildKey]]:
+    """The live children nothing covers, and the named superseders defaulted to keep."""
+    live_keys = {relative.key for relative in family.live}
+    defaulted_keep = _defaulted_keep(family, request)
+    uncovered = live_keys - set(dispositioned) - defaulted_keep - request.co_cancelled
+    return uncovered, defaulted_keep
+
+
 def coverage(
-    request: CancelRequest, family: Family, *, stamped: frozenset[int],
+    request: CancelRequest, family: Family, *, stamped: Collection[ChildKey],
 ) -> Coverage:
     """Whether the request disposes of every live child: one verdict, first failure wins.
 
@@ -513,7 +574,7 @@ def coverage(
     """
     relatives = {relative.key: relative for relative in family.relatives}
     named: set[ChildKey] = {*request.children, *request.co_cancelled}
-    unknown = named - relatives.keys() - stamped
+    unknown = named - relatives.keys() - set(stamped)
     if unknown:
         return Unknown(_ordered_text(unknown))
     try:
@@ -532,15 +593,12 @@ def coverage(
         live = child in relatives and relatives[child].live
         if cancelling and live and child in family.with_live_children:
             return Nested(child)
-    live_keys = {relative.key for relative in family.live}
-    defaulted_keep = {
-        task for task in request.superseded_by
-        if task in live_keys and task not in request.children
-    }
-    undispositioned = live_keys - set(request.children) - defaulted_keep - request.co_cancelled
-    if undispositioned:
-        return Undispositioned(_ordered_text(undispositioned), _ordered_text(defaulted_keep))
+    undispositioned, defaulted_keep = _uncovered(family, request, request.children)
     terminal = {key for key in request.children if key in relatives and not relatives[key].live}
+    if undispositioned:
+        return Undispositioned(
+            _ordered_text(undispositioned), _ordered_text(defaulted_keep), _ordered_text(terminal),
+        )
     return Covered(_ordered_text(terminal), _ordered_text(defaulted_keep))
 
 
@@ -563,24 +621,326 @@ def _undispositioned_hint(task_id: str) -> str:
     )
 
 
+@dataclass(frozen=True)
+class Stamped:
+    """A task carrying an entry for the parent: where it lives, and the entry."""
+
+    project_root: str
+    entry: CancelDispositionEntryVariant
+
+
 async def _stamped_for_parent(
-    reader: TaskBackendProtocol, request: CancelRequest,
-) -> frozenset[int]:
-    rows = await find_all(
-        reader, request.project_root, 'cancel_dispositions', None,
-        tag=request.tag, include_value=True,
-    )
-    return frozenset(
-        row['task_id'] for row in rows
-        if disposition_for_parent(
-            {'cancel_dispositions': row.get('matched_value')},
-            request.project_id,
-            request.parent_id,
-        ) is not None
+    reader: TaskBackendProtocol, request: CancelRequest, known_roots: Mapping[str, str],
+) -> dict[ChildKey, Stamped]:
+    """Every task, in any known project, carrying an entry for this parent."""
+    roots = {**known_roots, request.project_id: request.project_root}
+    stamped: dict[ChildKey, Stamped] = {}
+    for project_id, root in sorted(roots.items()):
+        rows = await find_all(
+            reader, root, 'cancel_dispositions', None, tag=request.tag, include_value=True,
+        )
+        for row in rows:
+            metadata = {'cancel_dispositions': row.get('matched_value')}
+            entry = disposition_for_parent(metadata, request.project_id, request.parent_id)
+            if entry is None:
+                continue
+            key: ChildKey = (
+                row['task_id'] if project_id == request.project_id
+                else ExternalChild(project_id=project_id, task_id=row['task_id'])
+            )
+            stamped[key] = Stamped(project_root=root, entry=entry)
+    return stamped
+
+
+def _stamp_covers(key: ChildKey, stamped: Stamped, family: Family) -> bool:
+    """A live child's entry disposes of it: keep, or repoint with no edge to the parent left."""
+    if stamped.entry.action == CancelAction.KEEP:
+        return True
+    return (
+        stamped.entry.action == CancelAction.REPOINT
+        and not isinstance(key, ExternalChild)
+        and family.parent_id not in family.depends_on.get(key, ())
     )
 
 
-Transition = Callable[[], Awaitable[dict[str, Any]]]
+class TaskWriter(Protocol):
+    """The interceptor's public writes the executor goes through, so every gate still runs."""
+
+    async def add_dependency(
+        self, task_id: str, depends_on: str, project_root: str, tag: str | None = None,
+    ) -> dict: ...
+
+    async def remove_dependency(
+        self, task_id: str, depends_on: str, project_root: str, tag: str | None = None,
+    ) -> dict: ...
+
+    async def update_task(
+        self,
+        task_id: str,
+        project_root: str,
+        *,
+        agent_id: str | None = None,
+        metadata: str,
+        metadata_mode: str,
+        tag: str | None,
+    ) -> dict: ...
+
+    async def set_task_status(
+        self,
+        task_id: str,
+        status: str,
+        project_root: str,
+        tag: str | None = None,
+        *,
+        claimant_run_id: str | None = ...,
+        heartbeat_at: str | None = ...,
+        agent_id: str | None = None,
+        _cancel_cause: CancelDispositionEntryVariant | None = None,
+    ) -> dict:
+        """The claimant pair is never passed; it is declared because the interceptor
+        defaults it with an untyped sentinel that pyright would otherwise check."""
+        ...
+
+
+class ExecutionStep(StrEnum):
+    ADD_DEPENDENCY = 'add_dependency'
+    REMOVE_DEPENDENCY = 'remove_dependency'
+    STAMP = 'stamp'
+    SET_TASK_STATUS = 'set_task_status'
+
+
+class ExecutionOutcome(StrEnum):
+    STAMPED = 'stamped'
+    UNCHANGED = 'unchanged'
+    REPOINTED = 'repointed'
+    CANCELLED = 'cancelled'
+    ALREADY_TERMINAL = 'already_terminal'
+
+
+@dataclass(frozen=True)
+class Executed:
+    child: str
+    action: CancelAction
+    outcome: ExecutionOutcome
+
+    def to_json(self) -> dict[str, str]:
+        return {'child': self.child, 'action': self.action.value, 'outcome': self.outcome.value}
+
+
+@dataclass(frozen=True)
+class ExecutionFailed:
+    """A child write that failed: what ran before it, and the step that stopped the run."""
+
+    task_id: str
+    executed: tuple[Executed, ...]
+    child: str
+    step: ExecutionStep
+    error: str
+
+    def to_error_dict(self) -> dict[str, Any]:
+        return _refusal(
+            CancelChildrenRefusalCode.EXECUTION_FAILED,
+            self.task_id,
+            f'Task {self.task_id} is unchanged; the children in executed were written. '
+            'Retry the same call: executed steps converge.',
+            **capped('executed', [executed.to_json() for executed in self.executed]),
+            failed={'child': self.child, 'step': self.step.value, 'error': self.error},
+        )
+
+
+class _StepFailed(Exception):
+    def __init__(self, step: ExecutionStep, error: str) -> None:
+        super().__init__(error)
+        self.step = step
+        self.error = error
+
+
+@dataclass(frozen=True)
+class _Planned:
+    """One child the executor writes: its key, its project's root and the entry it gets."""
+
+    key: ChildKey
+    project_root: str
+    entry: CancelDispositionEntryVariant
+
+    @property
+    def task_id(self) -> str:
+        return str(self.key.task_id if isinstance(self.key, ExternalChild) else self.key)
+
+
+@dataclass(frozen=True)
+class CancelPlan:
+    """What the gate did before the parent's own transition, and what that transition records."""
+
+    request: CancelRequest
+    executed: tuple[Executed, ...]
+    defaulted_keep: tuple[str, ...]
+    already_terminal: tuple[str, ...]
+    reports_children: bool
+
+    @property
+    def cause(self) -> CancelDispositionEntryVariant | None:
+        return self.request.cause
+
+    def parent_audit_fields(self) -> dict[str, Any]:
+        superseded_by = list(self.request.superseded_by)
+        return {'superseded_by': superseded_by} if superseded_by else {}
+
+    def journal_params(self) -> dict[str, Any]:
+        if not self.reports_children:
+            return {}
+        return {
+            'children': children_to_json(self.request.children),
+            'superseded_by': list(self.request.superseded_by),
+            'executed': [executed.to_json() for executed in self.executed],
+        }
+
+    def result_fields(self) -> dict[str, Any]:
+        if not self.reports_children:
+            return {}
+        return {
+            **capped('executed', [executed.to_json() for executed in self.executed]),
+            **capped('defaulted_keep', self.defaulted_keep),
+            **capped('already_terminal', self.already_terminal),
+        }
+
+
+Transition = Callable[[CancelPlan | None], Awaitable[dict[str, Any]]]
+
+
+async def _write_step(step: ExecutionStep, write: Awaitable[dict]) -> None:
+    """Await one child write; a raised error or a refusing reply stops the run at *step*."""
+    try:
+        reply = await write
+    except Exception as exc:
+        raise _StepFailed(step, f'{type(exc).__name__}: {exc}') from exc
+    if (reason := write_failure_reason(reply)) is not None:
+        raise _StepFailed(step, reason)
+
+
+def _points_at_parent(task: Mapping[str, Any], planned: _Planned, request: CancelRequest) -> bool:
+    if isinstance(planned.key, ExternalChild):
+        metadata = raw_metadata_dict(task.get('metadata'), source='cancel_children_gate')
+        return qualified_task_ref(request.project_id, request.parent_id) in _external_deps(metadata)
+    return any(_as_task_id(dep) == request.parent_id for dep in task.get('dependencies') or ())
+
+
+def _parent_dependency(planned: _Planned, request: CancelRequest, target: int) -> str:
+    """How the child's own project spells a dependency on *target* in the parent's project."""
+    if isinstance(planned.key, ExternalChild):
+        return qualified_task_ref(request.project_id, target)
+    return str(target)
+
+
+async def _execute_one(
+    planned: _Planned,
+    request: CancelRequest,
+    *,
+    reader: TaskBackendProtocol,
+    writer: TaskWriter,
+) -> ExecutionOutcome:
+    task = await reader.get_task(planned.task_id, planned.project_root, request.tag)
+    if not is_live(str(task.get('status'))):
+        return ExecutionOutcome.ALREADY_TERMINAL
+    entry = planned.entry
+    if entry.action in CHILD_CANCELLING_ACTIONS:
+        await _write_step(ExecutionStep.SET_TASK_STATUS, writer.set_task_status(
+            planned.task_id, TaskStatus.CANCELLED.value, planned.project_root, request.tag,
+            agent_id=request.agent_id, _cancel_cause=entry,
+        ))
+        return ExecutionOutcome.CANCELLED
+    existing = disposition_for_parent(task.get('metadata'), request.project_id, request.parent_id)
+    unchanged = _same_disposition(existing, entry)
+    if isinstance(entry, RepointEntry):
+        if unchanged and not _points_at_parent(task, planned, request):
+            return ExecutionOutcome.UNCHANGED
+        for target in entry.onto:
+            await _write_step(ExecutionStep.ADD_DEPENDENCY, writer.add_dependency(
+                planned.task_id, _parent_dependency(planned, request, target),
+                planned.project_root, request.tag,
+            ))
+        await _write_step(ExecutionStep.REMOVE_DEPENDENCY, writer.remove_dependency(
+            planned.task_id, _parent_dependency(planned, request, request.parent_id),
+            planned.project_root, request.tag,
+        ))
+        if not unchanged:
+            await _stamp(planned, request, task, writer)
+        return ExecutionOutcome.REPOINTED
+    if unchanged:
+        return ExecutionOutcome.UNCHANGED
+    await _stamp(planned, request, task, writer)
+    return ExecutionOutcome.STAMPED
+
+
+async def _stamp(
+    planned: _Planned, request: CancelRequest, task: Mapping[str, Any], writer: TaskWriter,
+) -> None:
+    stamps = stamped_dispositions(task.get('metadata'), planned.entry)
+    if isinstance(stamps, CancelChildrenInvalid):
+        raise _StepFailed(ExecutionStep.STAMP, str(stamps))
+    await _write_step(ExecutionStep.STAMP, writer.update_task(
+        planned.task_id,
+        planned.project_root,
+        agent_id=request.agent_id,
+        metadata=json.dumps({'cancel_dispositions': stamps}),
+        metadata_mode='merge',
+        tag=request.tag,
+    ))
+
+
+def _planned_writes(
+    request: CancelRequest, family: Family, stamped: Mapping[ChildKey, Stamped],
+) -> tuple[_Planned, ...]:
+    """Each child's entry in execution order: local ids ascending, then external keys."""
+    parent = qualified_task_ref(request.project_id, request.parent_id)
+    stamp: dict[str, Any] = {
+        'parent': parent,
+        'stamped_at': datetime.now(UTC),
+        'stamped_by': request.agent_id,
+        'source': DispositionSource.CANCELLER,
+    }
+    entries: dict[ChildKey, CancelDispositionEntryVariant] = {
+        key: stamp_entry(disposition, **stamp) for key, disposition in request.children.items()
+    }
+    for key in _defaulted_keep(family, request):
+        entries[key] = stamp_entry(KeepDisposition(), **stamp)
+    live_keys = {relative.key for relative in family.live}
+    for key in (task for task in request.co_cancelled if task in live_keys):
+        entries[key] = co_cancelled_entry(**stamp)
+
+    def root_of(key: ChildKey) -> str:
+        relative = family.find(key)
+        return relative.project_root if relative is not None else stamped[key].project_root
+
+    return tuple(
+        _Planned(key=key, project_root=root_of(key), entry=entry)
+        for key, entry in sorted(entries.items(), key=lambda item: _key_order(item[0]))
+    )
+
+
+async def _execute(
+    planned: tuple[_Planned, ...],
+    request: CancelRequest,
+    *,
+    reader: TaskBackendProtocol,
+    writer: TaskWriter,
+) -> tuple[Executed, ...] | ExecutionFailed:
+    """Run every planned write in order; the first failure stops the run."""
+    executed: list[Executed] = []
+    for item in planned:
+        child = key_text(item.key)
+        try:
+            outcome = await _execute_one(item, request, reader=reader, writer=writer)
+        except _StepFailed as failed:
+            return ExecutionFailed(
+                task_id=request.task_id,
+                executed=tuple(executed),
+                child=child,
+                step=failed.step,
+                error=failed.error,
+            )
+        executed.append(Executed(child=child, action=item.entry.action, outcome=outcome))
+    return tuple(executed)
 
 
 @dataclass
@@ -619,15 +979,21 @@ class CancelChildrenGate:
                 del self._locks[key]
 
     async def enumerate(
-        self, reader: TaskBackendProtocol, *, parent_id: int, project_root: str, tag: str | None,
+        self,
+        reader: TaskBackendProtocol,
+        *,
+        parent_id: int,
+        project_root: str,
+        tag: str | None,
         agent_id: str | None,
+        known_roots: Mapping[str, str],
     ) -> Family:
         family = await enumerate_family(
             reader,
             parent_id=parent_id,
             project_root=project_root,
             tag=tag,
-            known_roots=self._known_roots(),
+            known_roots=known_roots,
         )
         if not family.external_dependents_checked:
             await self._journal(
@@ -663,7 +1029,12 @@ class CancelChildrenGate:
             return invalid.to_error_dict(task_id=task_id)
         parent = await reader.get_task(task_id, project_root, tag)
         family = await self.enumerate(
-            reader, parent_id=parent_id, project_root=project_root, tag=tag, agent_id=agent_id,
+            reader,
+            parent_id=parent_id,
+            project_root=project_root,
+            tag=tag,
+            agent_id=agent_id,
+            known_roots=self._known_roots(),
         )
         view = CancelChildrenView(
             task_id=parent_id,
@@ -681,28 +1052,72 @@ class CancelChildrenGate:
         request: CancelRequest,
         *,
         reader: TaskBackendProtocol,
+        writer: TaskWriter,
         transition: Transition,
     ) -> dict[str, Any]:
-        """Run under the caller-held parent lock: refuse, or hand the parent to *transition*."""
+        """Run under the caller-held parent lock: refuse, or execute the dispositions and
+        hand the parent to *transition* with the plan its write records."""
         parent = await reader.get_task(request.task_id, request.project_root, request.tag)
         status = parent.get('status')
         if status == TaskStatus.CANCELLED or (status == TaskStatus.DONE and not request.reopens):
-            return await transition()
+            return await transition(None)
+        known_roots = self._known_roots()
         family = await self.enumerate(
             reader,
             parent_id=request.parent_id,
             project_root=request.project_root,
             tag=request.tag,
             agent_id=request.agent_id,
+            known_roots=known_roots,
         )
         stamped = (
-            await _stamped_for_parent(reader, request) if request.names_children else frozenset()
+            await _stamped_for_parent(reader, request, known_roots)
+            if request.names_children else {}
         )
-        verdict = coverage(request, family, stamped=stamped)
-        if isinstance(verdict, Covered) or (
-            isinstance(verdict, Undispositioned) and not self._enforce()
+        verdict = coverage(request, family, stamped=stamped.keys())
+        if not isinstance(verdict, Covered | Undispositioned) or (
+            isinstance(verdict, Undispositioned) and self._enforce()
         ):
-            return await transition()
+            return await self._refusal_payload(verdict, request, family, reader)
+        executed = await _execute(
+            _planned_writes(request, family, stamped), request, reader=reader, writer=writer,
+        )
+        if isinstance(executed, ExecutionFailed):
+            return executed.to_error_dict()
+        plan = CancelPlan(
+            request=request,
+            executed=executed,
+            defaulted_keep=verdict.defaulted_keep,
+            already_terminal=verdict.already_terminal,
+            reports_children=bool(family.live) or request.names_children,
+        )
+        result = await transition(plan)
+        if write_failure_reason(result) is not None:
+            return result
+        return {**result, **plan.result_fields()}
+
+    async def verify(self, plan: CancelPlan, reader: TaskBackendProtocol) -> dict[str, Any] | None:
+        """The second enforcement point, under the parent's write lock: every live child,
+        read fresh, carries a covering entry or is named by the plan."""
+        request = plan.request
+        known_roots = self._known_roots()
+        family = await enumerate_family(
+            reader,
+            parent_id=request.parent_id,
+            project_root=request.project_root,
+            tag=request.tag,
+            known_roots=known_roots,
+        )
+        if not family.live:
+            return None
+        stamped = await _stamped_for_parent(reader, request, known_roots)
+        dispositioned = [
+            key for key, stamp in stamped.items() if _stamp_covers(key, stamp, family)
+        ]
+        uncovered, defaulted_keep = _uncovered(family, request, dispositioned)
+        if not uncovered or not self._enforce():
+            return None
+        verdict = Undispositioned(_ordered_text(uncovered), _ordered_text(defaulted_keep))
         return await self._refusal_payload(verdict, request, family, reader)
 
     async def _refusal_payload(

@@ -7,7 +7,7 @@ import json
 import logging
 import os
 import uuid as uuid_mod
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Mapping, Sequence
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypedDict, get_args
 import shared.deploy_state  # noqa: F401  # populate W3 metadata registry with the deploy_state sub-model (DS shared-visible registration; §5.2)
 from pydantic import ValidationError
 from shared import process_identity
-from shared.cancel_dispositions import CancelDispositionEntryVariant
+from shared.cancel_dispositions import CancelChildrenInvalid, CancelDispositionEntryVariant
 from shared.declared_scope import (
     DECLARED_SCOPE_METADATA_KEY,
     derive_declared_scope,
@@ -72,10 +72,13 @@ from fused_memory.middleware.amendment_advisory import (
 )
 from fused_memory.middleware.cancel_children_gate import (
     CancelChildrenGate,
+    CancelPlan,
     CancelRequest,
+    Transition,
     enforce_reader,
     known_roots_reader,
     parse_cancel_request,
+    stamped_dispositions,
 )
 from fused_memory.middleware.candidate_key import normalize_title
 from fused_memory.middleware.curation_deferral import (
@@ -1539,7 +1542,7 @@ class TaskInterceptor:
             await self._idempotency_record(client_op_id, 'set_task_status', csv_result)
             return csv_result
 
-        async def transition() -> dict:
+        async def transition(plan: CancelPlan | None) -> dict:
             return await self._apply_status_transition(
                 task_id=task_id,
                 status=status,
@@ -1551,6 +1554,8 @@ class TaskInterceptor:
                 heartbeat_at=heartbeat_at,
                 agent_id=agent_id,
                 deferral_call=deferral_call,
+                cancel_plan=plan,
+                cancel_cause=None if plan is None else plan.cause,
             )
 
         dispositions = (children, superseded_by, co_cancelled)
@@ -1574,7 +1579,7 @@ class TaskInterceptor:
                 request, tm, client_op_id=client_op_id, transition=transition,
             )
         else:
-            result = await transition()
+            result = await transition(None)
         await self._idempotency_record(client_op_id, 'set_task_status', result)
         return result
 
@@ -1584,13 +1589,15 @@ class TaskInterceptor:
         tm: TaskBackendProtocol,
         *,
         client_op_id: str | None,
-        transition: Callable[[], Awaitable[dict]],
+        transition: Transition,
     ) -> dict:
         """One parent's cancel under its per-parent lock, a concurrent identical call replayed."""
         async with self._cancel_gate.parent_lock(request.project_id, request.parent_id):
             if (hit := await self._idempotency_replay(client_op_id)) is not None:
                 return hit
-            return await self._cancel_gate.cancel(request, reader=tm, transition=transition)
+            return await self._cancel_gate.cancel(
+                request, reader=tm, writer=self, transition=transition,
+            )
 
     async def _journal_deferral_refusal(
         self,
@@ -1624,6 +1631,8 @@ class TaskInterceptor:
         agent_id: str | None = None,
         pending_since_now: str | None = None,
         deferral_call: deferral_gate.DeferralCall,
+        cancel_plan: CancelPlan | None = None,
+        cancel_cause: CancelDispositionEntryVariant | None = None,
     ) -> dict:
         """Single-id status transition with all gates + event emission.
 
@@ -1636,6 +1645,11 @@ class TaskInterceptor:
         a whole batch, and the single-id branch leaves it ``None`` so the
         backend computes its own clock, exactly as before. No gate logic,
         event payload, or reconciliation behaviour keys on it.
+
+        ``cancel_plan`` is what the cancel-children gate executed for this
+        parent: its verifier runs under the write lock and its superseded_by
+        lands with the status. ``cancel_cause`` is the entry a fold/moot stamps
+        on this child, merged into its cancel_dispositions in the same write.
         """
         tm = await self._ensure_taskmaster()
         project_id = resolve_project_id(project_root)
@@ -2088,6 +2102,17 @@ class TaskInterceptor:
                     actor,
                 )
 
+            if cancel_plan is not None:
+                if (refusal := await self._cancel_gate.verify(cancel_plan, tm)) is not None:
+                    return refusal
+                audit_fields.update(cancel_plan.parent_audit_fields())
+                _journal_params.update(cancel_plan.journal_params())
+            if cancel_cause is not None:
+                stamps = stamped_dispositions(stored_metadata, cancel_cause)
+                if isinstance(stamps, CancelChildrenInvalid):
+                    return stamps.to_error_dict(task_id=task_id)
+                audit_fields['cancel_dispositions'] = stamps
+
             # 2f. The deferral gate runs last, so a refusal's self-correction
             # hint never sends the caller into a gate above that refuses the
             # retry (a terminal exit with no reopen_reason, an illegal edge).
@@ -2237,6 +2262,7 @@ class TaskInterceptor:
                     # writes (reopen_reason starting "parent_cancelled:")
                     # and short-circuit before re-walking the dep-tree.
                     reopen_reason=reopen_reason,
+                    **_maybe_kwargs(None, cancel_cause=cancel_cause),
                 ),
                 name=f'targeted-recon-{task_id}-{status}',
             )
