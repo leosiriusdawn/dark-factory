@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -426,6 +426,13 @@ async def live_rows(
     ])
 
 
+async def _live_rows_json(
+    reader: TaskBackendProtocol, family: Family, request: CancelRequest,
+) -> list[dict[str, Any]]:
+    rows = await live_rows(reader, family, superseded_by=request.superseded_by, tag=request.tag)
+    return rows_to_json(rows)
+
+
 def parse_parent_id(task_id: str) -> int:
     if not task_id.isdecimal() or int(task_id) < 1:
         raise CancelChildrenInvalid(CancelChildrenInvalidReason.INVALID_VALUE, 'task_id', task_id)
@@ -640,6 +647,20 @@ def _undispositioned_hint(request: CancelRequest) -> str:
     )
 
 
+def _after_execution_hint(request: CancelRequest) -> str:
+    if request.batch_ids:
+        retry = (
+            f'cancel {request.task_id} singly with children={{...}} covering undispositioned'
+        )
+    else:
+        retry = 'retry with a disposition added for every id in undispositioned'
+    return (
+        f'Task {request.task_id} is unchanged; the children in executed were written, but a '
+        f'live child with no disposition was found after they were: {retry} '
+        f'(see {CANCEL_CHILDREN_SKILL} {request.task_id}). Executed steps converge.'
+    )
+
+
 def _with_batch(
     request: CancelRequest, family: Family, stamped: Mapping[ChildKey, Stamped],
 ) -> CancelRequest:
@@ -758,6 +779,11 @@ class Executed:
         return {'child': self.child, 'action': self.action.value, 'outcome': self.outcome.value}
 
 
+def executed_fields(executed: Sequence[Executed]) -> dict[str, Any]:
+    """executed as a caller sees it: capped, with its total."""
+    return capped('executed', [item.to_json() for item in executed])
+
+
 @dataclass(frozen=True)
 class ExecutionFailed:
     """A child write that failed: what ran before it, and the step that stopped the run."""
@@ -774,7 +800,7 @@ class ExecutionFailed:
             self.task_id,
             f'Task {self.task_id} is unchanged; the children in executed were written. '
             'Retry the same call: executed steps converge.',
-            **capped('executed', [executed.to_json() for executed in self.executed]),
+            **executed_fields(self.executed),
             failed={'child': self.child, 'step': self.step.value, 'error': self.error},
         )
 
@@ -826,11 +852,14 @@ class CancelPlan:
             'executed': [executed.to_json() for executed in self.executed],
         }
 
+    def executed_fields(self) -> dict[str, Any]:
+        return executed_fields(self.executed)
+
     def result_fields(self) -> dict[str, Any]:
         if not self.reports_children:
             return {}
         return {
-            **capped('executed', [executed.to_json() for executed in self.executed]),
+            **self.executed_fields(),
             **capped('defaulted_keep', self.defaulted_keep),
             **capped('already_terminal', self.already_terminal),
         }
@@ -1141,7 +1170,7 @@ class CancelChildrenGate:
         )
         result = await transition(plan)
         if write_failure_reason(result) is not None:
-            return result
+            return {**result, **plan.executed_fields()} if plan.executed else result
         return {**result, **plan.result_fields()}
 
     async def _family_and_stamped(
@@ -1186,7 +1215,7 @@ class CancelChildrenGate:
             'no_op': True,
             'late_disposition': True,
             'task_id': request.task_id,
-            **capped('executed', [item.to_json() for item in executed]),
+            **executed_fields(executed),
         }
         if request.superseded_by:
             result['superseded_by_stamped'] = await _stamp_superseded_by(
@@ -1217,7 +1246,9 @@ class CancelChildrenGate:
         if not uncovered:
             return None
         verdict = Undispositioned(_ordered_text(uncovered), _ordered_text(defaulted_keep))
-        refusal = await self._refusal_payload(verdict, request, family, reader)
+        refusal = await self._undispositioned_payload(
+            verdict, request, family, reader, executed=plan.executed,
+        )
         if self._enforce():
             return refusal
         await self._journal(
@@ -1237,26 +1268,42 @@ class CancelChildrenGate:
             return verdict.to_error_dict(task_id=request.task_id)
         if isinstance(verdict, Nested):
             return await self._nested_payload(verdict, request, reader)
-        rows = rows_to_json(
-            await live_rows(reader, family, superseded_by=request.superseded_by, tag=request.tag)
-        )
-        if isinstance(verdict, Unknown):
-            return _refusal(
-                CancelChildrenRefusalCode.UNKNOWN,
-                request.task_id,
-                f'Every children key and co_cancelled id must name a task spawned from, '
-                f'depending on, or stamped by task {request.task_id}; '
-                f'get_cancel_children lists them. Nothing was written.',
-                **capped('unknown', verdict.keys),
-                **capped('children', rows),
+        if isinstance(verdict, Undispositioned):
+            return await self._undispositioned_payload(
+                verdict, request, family, reader, executed=None,
             )
+        return _refusal(
+            CancelChildrenRefusalCode.UNKNOWN,
+            request.task_id,
+            f'Every children key and co_cancelled id must name a task spawned from, '
+            f'depending on, or stamped by task {request.task_id}; '
+            f'get_cancel_children lists them. Nothing was written.',
+            **capped('unknown', verdict.keys),
+            **capped('children', await _live_rows_json(reader, family, request)),
+        )
+
+    async def _undispositioned_payload(
+        self,
+        verdict: Undispositioned,
+        request: CancelRequest,
+        family: Family,
+        reader: TaskBackendProtocol,
+        *,
+        executed: tuple[Executed, ...] | None,
+    ) -> dict[str, Any]:
+        """executed is None before the executor ran, else what it ran before this refusal."""
+        if executed is None:
+            hint, written = _undispositioned_hint(request), {}
+        else:
+            hint, written = _after_execution_hint(request), executed_fields(executed)
         return _refusal(
             CancelChildrenRefusalCode.UNDISPOSITIONED,
             request.task_id,
-            _undispositioned_hint(request),
-            **capped('children', rows),
+            hint,
+            **capped('children', await _live_rows_json(reader, family, request)),
             **capped('undispositioned', verdict.keys),
             **capped('defaulted_keep', verdict.defaulted_keep),
+            **written,
             external_dependents_checked=family.external_dependents_checked,
             skill=CANCEL_CHILDREN_SKILL,
         )
