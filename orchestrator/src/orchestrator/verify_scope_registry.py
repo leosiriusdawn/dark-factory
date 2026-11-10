@@ -36,6 +36,8 @@ SCOPE_KILL_ACTIONS: tuple[tuple[str, ...], ...] = (('kill', '--signal=SIGKILL'),
 REGISTRY_DIR_NAME = '.verify_scope_runs'
 
 _SYSTEMCTL_TIMEOUT_SECS = 10.0
+_LOCK_RETRY_SECS = 0.1
+_OPEN_ATTEMPTS = 3
 _LIVE_SCOPE_STATES = frozenset({'active', 'activating', 'deactivating'})
 _VERIFY_SCOPE_UNIT = re.compile(re.escape(SCOPE_UNIT_PREFIX) + r'[A-Za-z0-9_.-]+\.scope')
 
@@ -121,6 +123,22 @@ def _append_line(fd: int, entry: dict[str, object]) -> None:
     os.write(fd, (json.dumps(entry) + '\n').encode())
 
 
+def _create_locked_record(directory: Path, project: str) -> tuple[Path, int]:
+    run_id = uuid.uuid4().hex
+    tmp = directory / f'.{run_id}.tmp'
+    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_APPEND | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        _append_line(fd, {'project': project, 'pid': os.getpid(), 'opened_at': time.time()})
+        path = directory / f'{run_id}.jsonl'
+        os.rename(tmp, path)
+    except BaseException:
+        os.close(fd)
+        tmp.unlink(missing_ok=True)
+        raise
+    return path, fd
+
+
 class ScopeRun:
     """One verify run's locked record of the scopes it started."""
 
@@ -135,21 +153,17 @@ class ScopeRun:
 
     @classmethod
     def open(cls, directory: Path, *, project: str) -> ScopeRun:
-        """Create a record that is already locked by the time it is visible."""
+        """Create a record that is already locked by the time it is visible.
+
+        A dead-run sweep can take the lock of a just-created ``.tmp`` before
+        this run does and remove it; the rename then fails and a fresh record
+        is tried.
+        """
         directory.mkdir(parents=True, exist_ok=True)
-        run_id = uuid.uuid4().hex
-        tmp = directory / f'.{run_id}.tmp'
-        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_APPEND | os.O_CLOEXEC, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            _append_line(fd, {'project': project, 'pid': os.getpid(), 'opened_at': time.time()})
-            path = directory / f'{run_id}.jsonl'
-            os.rename(tmp, path)
-        except BaseException:
-            os.close(fd)
-            tmp.unlink(missing_ok=True)
-            raise
-        return cls(path, fd, project)
+        for _ in range(_OPEN_ATTEMPTS - 1):
+            with contextlib.suppress(FileNotFoundError):
+                return cls(*_create_locked_record(directory, project), project)
+        return cls(*_create_locked_record(directory, project), project)
 
     def record(self, unit: str) -> None:
         """Record *unit* before it is spawned, so a dead run's sweep can find it."""
@@ -188,3 +202,117 @@ class ScopeRun:
             self._path.unlink(missing_ok=True)
             os.close(self._fd)
         return stopped
+
+
+@dataclass(frozen=True)
+class _RunRecord:
+    project: str
+    scopes: tuple[_RecordedScope, ...]
+
+
+_UNKNOWN_PROJECT = '<unknown>'
+
+
+def _parse_record(path: Path, text: str) -> _RunRecord:
+    """Parse a record's header and unit lines, skipping any torn or malformed line."""
+    project = _UNKNOWN_PROJECT
+    scopes: list[_RecordedScope] = []
+    for number, line in enumerate(text.splitlines(), start=1):
+        try:
+            entry = json.loads(line)
+            if number == 1:
+                project = str(entry['project'])
+            else:
+                scopes.append(_RecordedScope(str(entry['unit']), float(entry['recorded_at'])))
+        except (ValueError, KeyError, TypeError):
+            logger.warning('Skipping malformed line %d of verify scope record %s', number, path)
+    return _RunRecord(project, tuple(scopes))
+
+
+def _verify_scopes_only(record: _RunRecord, path: Path) -> list[_RecordedScope]:
+    """The record's scopes, re-checked at use: never stop a unit outside the namespace."""
+    kept: list[_RecordedScope] = []
+    for scope in record.scopes:
+        if is_verify_scope_unit(scope.unit):
+            kept.append(scope)
+        else:
+            logger.warning('Not stopping %r from verify scope record %s: not a verify scope', scope.unit, path)
+    return kept
+
+
+def _lock_if_owner_dead(path: Path, deadline: float) -> int | None:
+    """An fd holding *path*'s exclusive lock, or None while a live run holds it.
+
+    Retries a busy lock until *deadline* (time.monotonic), which the whole
+    sweep shares. None also when the record is already gone.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+    except OSError:
+        return None
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                os.close(fd)
+                logger.debug('Verify scope record %s is held by a live run', path)
+                return None
+            time.sleep(min(_LOCK_RETRY_SECS, remaining))
+
+
+def _read_fd(fd: int) -> str:
+    chunks: list[bytes] = []
+    while chunk := os.read(fd, 65536):
+        chunks.append(chunk)
+    return b''.join(chunks).decode('utf-8', 'replace')
+
+
+def _reap_record(path: Path, deadline: float) -> list[ScopeStop]:
+    """Stop a dead run's scopes; drop its record only once none survives."""
+    fd = _lock_if_owner_dead(path, deadline)
+    if fd is None:
+        return []
+    try:
+        record = _parse_record(path, _read_fd(fd))
+        stopped, survivors = _stop_recorded(
+            _verify_scopes_only(record, path), record.project, StopCause.DEAD_RUN,
+        )
+        if not survivors:
+            path.unlink(missing_ok=True)
+        return stopped
+    finally:
+        os.close(fd)
+
+
+def _remove_abandoned_tmp(path: Path) -> None:
+    """Drop a ``.tmp`` whose creator died before renaming it; it never holds a unit."""
+    fd = _lock_if_owner_dead(path, time.monotonic())
+    if fd is None:
+        return
+    try:
+        path.unlink(missing_ok=True)
+    finally:
+        os.close(fd)
+
+
+def reap_dead_runs(directory: Path, *, settle_secs: float = 0.0) -> list[ScopeStop]:
+    """Stop the recorded scopes of every run in *directory* whose owner is dead.
+
+    A record whose lock can be taken has no live owner. A busy lock is retried
+    until one deadline, *settle_secs* from now, shared by the whole sweep, so a
+    just-killed owner can finish releasing it; still busy then means a live
+    run, which is left alone. Scopes no record names are never touched.
+    """
+    if not directory.is_dir() or shutil.which('systemctl') is None:
+        return []
+    deadline = time.monotonic() + settle_secs
+    stopped: list[ScopeStop] = []
+    for path in sorted(directory.iterdir()):
+        if path.suffix == '.jsonl':
+            stopped.extend(_reap_record(path, deadline))
+        elif path.name.startswith('.') and path.suffix == '.tmp':
+            _remove_abandoned_tmp(path)
+    return stopped
