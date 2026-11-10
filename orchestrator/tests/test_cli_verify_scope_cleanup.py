@@ -13,9 +13,14 @@ if the scope is really stopped.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
+import signal
+import subprocess
+import sys
+from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -41,6 +46,7 @@ from orchestrator.cli import main
 from orchestrator.config import OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.task_verify_spec import task_spec_to_json
+from orchestrator.verify_cancel import kill_process_tree, pgid_file
 from orchestrator.verify_runner import result_from_json
 from orchestrator.verify_scope_registry import registry_dir
 
@@ -141,3 +147,105 @@ class TestInProcessVerifyTaskStopsItsScopes:
             if owner.poll() is None:
                 sigkill_owner(owner)
             kill_if_alive(orphan)
+
+
+_ORCHESTRATOR_SRC = Path(__file__).resolve().parent.parent / 'src'
+_CHILD_EXIT_BOUND_SECS = 60
+
+
+def _child_env(fake: FakeScopeSystemd, **overrides: str) -> dict[str, str]:
+    """test_cli_verify_task.py's real-subprocess child env, with the fake systemd first on PATH."""
+    env = dict(os.environ)
+    existing = env.get('PYTHONPATH', '')
+    env['PYTHONPATH'] = f'{_ORCHESTRATOR_SRC}{os.pathsep}{existing}' if existing else str(_ORCHESTRATOR_SRC)
+    env.pop('ORCH_PROJECT_ROOT', None)
+    env.pop('ORCH_VERIFY_COLD_PREPROVISION_COMMAND', None)
+    env['ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS'] = '600'
+    env['PATH'] = fake.path_env()
+    env.update(overrides)
+    return env
+
+
+def _kill_leftover_scopes(fake: FakeScopeSystemd) -> None:
+    """SIGKILL every fake scope's group nothing stopped, so a RED run leaks nothing."""
+    for state in fake.state_dir.iterdir():
+        if state.suffix == '.stuck':
+            continue
+        with contextlib.suppress(ValueError, OSError):
+            os.killpg(int(state.read_text().strip()), signal.SIGKILL)
+
+
+class _RealVerifyTask:
+    """A real ``verify-task --request-id`` child whose one leg leaves an orphaned scope."""
+
+    def __init__(
+        self, tmp_path: Path, repo: Path, head_sha: str, fake: FakeScopeSystemd,
+        request_id: str, **env_overrides: str,
+    ) -> None:
+        cfg_file = tmp_path / 'config.yaml'
+        cfg_file.write_text(
+            f"project_root: {repo}\n"
+            "verify_cold_preprovision_command: ''\n"
+            'verify_use_cgroup_scope: true\n'
+        )
+        self.config = OrchestratorConfig(
+            project_root=repo, verify_cold_preprovision_command='', verify_use_cgroup_scope=True,
+        )
+        self.pgid_file = pgid_file(GitOps(self.config.git, repo).worktree_base, request_id)
+        self.orphan_pidfile = tmp_path / 'orphan.pid'
+        test_command = f'{orphan_command(self.orphan_pidfile)}; sleep 300'
+        self.child = subprocess.Popen(
+            [sys.executable, '-c', 'from orchestrator.cli import main; main()',
+             'verify-task', '--sha', head_sha,
+             '--spec', task_spec_to_json(task_verify_spec(head_sha, test_command)),
+             '--config', str(cfg_file), '--request-id', request_id],
+            env=_child_env(fake, **env_overrides),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+
+    def wait_exit(self) -> tuple[int, str]:
+        """The child's exit code and stderr, failing if it outlives the bound."""
+        try:
+            _, stderr = self.child.communicate(timeout=_CHILD_EXIT_BOUND_SECS)
+        except subprocess.TimeoutExpired:
+            pytest.fail(f'verify-task did not exit within {_CHILD_EXIT_BOUND_SECS}s')
+        return self.child.returncode, stderr.decode(errors='replace')
+
+
+@contextlib.contextmanager
+def _real_verify_task(
+    tmp_path: Path, verify_repo: tuple[Path, str], fake: FakeScopeSystemd,
+    request_id: str, **env_overrides: str,
+) -> Iterator[tuple[_RealVerifyTask, int]]:
+    """Start the child, yield it with its leg's orphan pid, and leave nothing behind."""
+    repo, head_sha = verify_repo
+    run = _RealVerifyTask(tmp_path, repo, head_sha, fake, request_id, **env_overrides)
+    orphan = None
+    try:
+        orphan = wait_for_pidfile(run.orphan_pidfile)
+        yield run, orphan
+    finally:
+        if run.child.poll() is None:
+            kill_process_tree(run.child.pid, backstop_pgid=run.child.pid)
+        with contextlib.suppress(subprocess.TimeoutExpired, ValueError):
+            run.child.communicate(timeout=10)
+        _kill_leftover_scopes(fake)
+        kill_if_alive(orphan)
+
+
+class TestTerminationSignalsStopTheRunsScopes:
+    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+    @pytest.mark.parametrize('sig', [signal.SIGTERM, signal.SIGHUP], ids=['SIGTERM', 'SIGHUP'])
+    def test_a_signalled_run_cleans_up_and_exits_one(
+        self, tmp_path: Path, verify_repo: tuple[Path, str],
+        fake_scope_systemd: FakeScopeSystemd, sig: signal.Signals,
+    ) -> None:
+        with _real_verify_task(tmp_path, verify_repo, fake_scope_systemd, 'req-sig') as (run, orphan):
+            os.kill(run.child.pid, sig)
+
+            returncode, stderr = run.wait_exit()
+
+            assert returncode == 1, f'exit {returncode}; stderr: {stderr[-3000:]}'
+            assert wait_pid_gone(orphan), f'the leg orphan {orphan} outlived the signalled run'
+            assert _records(run.config) == []
+            assert not run.pgid_file.exists()
