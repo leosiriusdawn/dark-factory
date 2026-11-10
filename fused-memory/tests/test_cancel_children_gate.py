@@ -39,6 +39,7 @@ from shared.cancel_dispositions import (
 from shared.task_metadata import parse_metadata
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
+from fused_memory.backends.task_backend_types import StatusWriteNotPersistedResult
 from fused_memory.config.reload import apply_reload
 from fused_memory.config.schema import FusedMemoryConfig, TaskmasterConfig
 from fused_memory.middleware.task_interceptor import TaskInterceptor
@@ -996,6 +997,37 @@ class _ScriptedBackend(SqliteTaskBackend):
         self.holding = asyncio.Event()
         self.after_update: dict[str, Callable[[], Awaitable[Any]]] = {}
         self.update_calls: Counter[str] = Counter()
+        self.lose_status_for: set[str] = set()
+
+    async def _not_persisted(
+        self, task_id: str, status: str, project_root: str, tag: str | None,
+    ) -> StatusWriteNotPersistedResult:
+        stored = await self.get_task(task_id, project_root, tag)
+        return {
+            'success': False,
+            'error': 'status_write_not_persisted',
+            'task_id': task_id,
+            'requested_status': status,
+            'actual_status': stored.get('status'),
+        }
+
+    async def set_task_status(
+        self, task_id: str, status: str, project_root: str, tag: str | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        if task_id in self.lose_status_for:
+            return await self._not_persisted(task_id, status, project_root, tag)
+        return await super().set_task_status(task_id, status, project_root, tag, **kwargs)
+
+    async def set_status_and_stamp_audit(
+        self, task_id: str, status: str, project_root: str, tag: str | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        if task_id in self.lose_status_for:
+            return await self._not_persisted(task_id, status, project_root, tag)
+        return await super().set_status_and_stamp_audit(
+            task_id, status, project_root, tag, **kwargs,
+        )
 
     async def add_dependency(
         self, task_id: str, depends_on: str, project_root: str, tag: str | None = None,
@@ -1087,6 +1119,13 @@ async def test_a_dependent_landing_mid_run_is_refused_by_the_verifier(
     _assert_refusal(refused, 'cancel_children_undispositioned', family.parent)
     assert refused['undispositioned'] == [newcomer]
     assert [row['id'] for row in refused['children']] == [int(family.spawned), int(newcomer)]
+    assert refused['executed'] == [
+        {'child': family.spawned, 'action': 'keep', 'outcome': 'stamped'},
+        {'child': family.dependent, 'action': 'repoint', 'outcome': 'repointed'},
+    ]
+    assert refused['executed_total'] == 2
+    assert 'Nothing was written' not in refused['hint']
+    assert 'executed' in refused['hint']
     assert (await stack.read(family.parent))['status'] == 'pending'
     assert _only_entry(await stack.read(family.spawned)).action == 'keep'
     assert _only_entry(await stack.read(family.dependent)).action == 'repoint'
@@ -1106,6 +1145,45 @@ async def test_a_dependent_landing_mid_run_is_refused_by_the_verifier(
     for child in (family.spawned, family.dependent):
         assert backend.update_calls[child] == stamps[child], child
     assert (await stack.read(family.parent))['status'] == 'cancelled'
+
+
+@pytest.mark.asyncio
+async def test_a_parent_write_refused_after_execution_reports_what_was_executed(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack(backend_factory=_ScriptedBackend)
+    backend = _scripted(stack)
+    family = await _family(stack)
+    call = {
+        'children': _keep_and_repoint(family),
+        'superseded_by': [int(family.superseder)],
+        'agent_id': _CANCELLER,
+    }
+    backend.lose_status_for.add(family.parent)
+
+    lost = await _cancel(stack, family.parent, **call)
+
+    assert lost['success'] is False, lost
+    assert lost['error'] == 'status_write_not_persisted', lost
+    assert lost['executed'] == [
+        {'child': family.spawned, 'action': 'keep', 'outcome': 'stamped'},
+        {'child': family.dependent, 'action': 'repoint', 'outcome': 'repointed'},
+    ]
+    assert lost['executed_total'] == 2
+    assert (await stack.read(family.parent))['status'] == 'pending'
+    assert _only_entry(await stack.read(family.spawned)).action == 'keep'
+    edges = await stack.backend.get_dependency_edges(stack.root)
+    assert edges[int(family.dependent)] == [int(family.superseder)]
+
+    backend.lose_status_for.clear()
+    retried = await _cancel(stack, family.parent, **call)
+
+    assert 'error' not in retried, retried
+    assert (await stack.read(family.parent))['status'] == 'cancelled'
+    assert retried['executed'] == [
+        {'child': family.spawned, 'action': 'keep', 'outcome': 'unchanged'},
+        {'child': family.dependent, 'action': 'repoint', 'outcome': 'unchanged'},
+    ]
 
 
 @pytest.mark.asyncio
