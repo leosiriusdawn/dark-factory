@@ -112,6 +112,11 @@ from orchestrator.verify_cmd import (
     with_pytest_timeout,
 )
 from orchestrator.verify_event_channel import VerifyEventChannel, allocate_verify_event_log
+from orchestrator.verify_scope_registry import (
+    SCOPE_KILL_ACTIONS,
+    SCOPE_UNIT_PREFIX,
+    record_scope,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -5034,7 +5039,7 @@ def _verify_scope_name(scope_tag: str) -> str:
     project; the 12-hex uuid segment keeps concurrent verifies from colliding
     on a unit name.
     """
-    return f'df-verify-{scope_tag}-{uuid.uuid4().hex[:12]}.scope'
+    return f'{SCOPE_UNIT_PREFIX}{scope_tag}-{uuid.uuid4().hex[:12]}.scope'
 
 
 async def _kill_cgroup_scope(unit: str) -> None:
@@ -5049,10 +5054,10 @@ async def _kill_cgroup_scope(unit: str) -> None:
     in ``suppress`` and bounded by a short timeout so a hung manager cannot
     block the verify path.
     """
-    for action in (['kill', '--signal=SIGKILL', unit], ['stop', unit]):
+    for action in SCOPE_KILL_ACTIONS:
         with contextlib.suppress(Exception):
             p = await asyncio.create_subprocess_exec(
-                'systemctl', '--user', *action,
+                'systemctl', '--user', *action, unit,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
@@ -5982,6 +5987,10 @@ async def _run_cmd(
     inner GNU ``timeout`` that setpgid'd cargo into a separate group, which
     defeats the ``killpg``-on-spawn-pgid fallback and was the leak that let a
     defeated post-merge verify strand live ``cargo`` for up to 30 minutes.
+    A clean exit tears nothing down here, so a child the command leaves
+    running keeps its scope alive; the scope is recorded before the spawn in
+    the run bound by ``verify_scope_registry.py::scope_run`` (if any; the
+    remote verify CLI binds one), which stops it when that run ends.
     Falls back to the plain ``start_new_session`` + ``killpg`` path when the
     flag is off or ``systemd-run`` is missing, so the default behaviour and the
     existing test suite are unchanged. When *cpu_weight* is not None the scope
@@ -6078,11 +6087,13 @@ async def _run_cmd(
     wall_deadline = launched_at + timeout
     try:
         if scope_unit is not None:
+            record_scope(scope_unit)
             # Launch inside a transient --user scope (its own cgroup) so a
             # timeout/cancel can reap the WHOLE subtree by cgroup.  --scope runs
             # bash as a direct child of systemd-run, inheriting our cwd/env and
-            # forwarding stdio to our pipe; --collect auto-removes the scope when
-            # it exits (no unit leak on the normal-completion path).
+            # forwarding stdio to our pipe; --collect auto-removes the scope once
+            # its last process exits (a leaked child keeps it until the bound
+            # scope run, if any, stops it).
             proc = await asyncio.create_subprocess_exec(
                 *_scope_launch_argv(scope_unit, cpu_weight, memory_properties),
                 '/bin/bash', '-c', cmd,

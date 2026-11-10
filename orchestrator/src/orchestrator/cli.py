@@ -46,6 +46,7 @@ from orchestrator.verify_cancel import (
     write_pgid_file,
     write_worktree_path,
 )
+from orchestrator.verify_scope_registry import registry_dir, scope_run
 
 if TYPE_CHECKING:
     from orchestrator.git_ops import GitOps
@@ -804,6 +805,14 @@ def _run_remote_verify(
         click.echo(result_to_json(preflight_result))
         return
 
+    # Every scope a leg starts is recorded in this run and stopped when it
+    # ends; entering also stops the scopes of this project's dead runs. A
+    # remote host runs no orchestrator, so nothing else would (task 7805).
+    scope_hold = contextlib.ExitStack()
+    scope_hold.enter_context(
+        scope_run(registry_dir(git_ops.worktree_base), project=str(config.project_root))
+    )
+
     # Connection-death watchdog (task 2308 γ): ties this process's lifetime to
     # the ssh dispatch channel on fd 0. Fires on stdin EOF (channel closed) or
     # heartbeat starvation (hard partition), killing the build subtree and
@@ -841,6 +850,7 @@ def _run_remote_verify(
         click.echo(f'Error: {e}', err=True)
         sys.exit(1)
     finally:
+        scope_hold.close()
         preflight_hold.close()
         # Always remove the pgid file so cancel-verify knows this run is done.
         if pgf is not None:
