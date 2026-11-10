@@ -8,8 +8,10 @@ through its public constructor, and nothing private is patched.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
+from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -973,3 +975,178 @@ async def test_an_external_child_is_repointed_in_its_own_project(build_stack: St
     assert stamp.action == 'repoint'
     _assert_canceller_stamp(stamp, stack.ref(parent))
     assert (await stack.read(parent))['status'] == 'cancelled'
+
+
+# Failure, race and replay (PRD §4.5 partial-failure contract, §4.6, rows 10-12 and 29).
+
+
+class _ScriptedBackend(SqliteTaskBackend):
+    """A real store whose child writes a test can fail, hold, or follow with one more write."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.fail_for: set[str] = set()
+        self.hold_update: dict[str, asyncio.Event] = {}
+        self.holding = asyncio.Event()
+        self.after_update: dict[str, Callable[[], Awaitable[Any]]] = {}
+        self.update_calls: Counter[str] = Counter()
+
+    async def add_dependency(
+        self, task_id: str, depends_on: str, project_root: str, tag: str | None = None,
+    ) -> Any:
+        if task_id in self.fail_for:
+            raise RuntimeError(f'injected add_dependency failure for task {task_id}')
+        return await super().add_dependency(task_id, depends_on, project_root, tag)
+
+    async def update_task(self, task_id: str, project_root: str, *args: Any, **kwargs: Any) -> Any:
+        if (held := self.hold_update.get(task_id)) is not None:
+            self.holding.set()
+            await held.wait()
+        result = await super().update_task(task_id, project_root, *args, **kwargs)
+        self.update_calls[task_id] += 1
+        if (follow := self.after_update.pop(task_id, None)) is not None:
+            await follow()
+        return result
+
+
+def _scripted(stack: Stack) -> _ScriptedBackend:
+    assert isinstance(stack.backend, _ScriptedBackend)
+    return stack.backend
+
+
+def _keep_and_repoint(family: Family) -> dict[str, Any]:
+    return {
+        family.spawned: {'action': 'keep'},
+        family.dependent: {'action': 'repoint', 'onto': [int(family.superseder)]},
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_failed_child_write_leaves_the_parent_live_and_a_retry_converges(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack(backend_factory=_ScriptedBackend)
+    backend = _scripted(stack)
+    family = await _family(stack)
+    call = {
+        'children': _keep_and_repoint(family),
+        'superseded_by': [int(family.superseder)],
+        'agent_id': _CANCELLER,
+    }
+    backend.fail_for.add(family.dependent)
+
+    failed = await _cancel(stack, family.parent, **call)
+
+    _assert_refusal(failed, 'cancel_children_execution_failed', family.parent)
+    assert failed['executed'] == [{'child': family.spawned, 'action': 'keep', 'outcome': 'stamped'}]
+    assert failed['executed_total'] == 1
+    assert (failed['failed']['child'], failed['failed']['step']) == (
+        family.dependent, 'add_dependency',
+    )
+    assert 'injected add_dependency failure' in failed['failed']['error']
+    parent = await stack.read(family.parent)
+    assert parent['status'] == 'pending'
+    assert 'superseded_by' not in (parent.get('metadata') or {})
+    stamps_after_failure = backend.update_calls[family.spawned]
+
+    backend.fail_for.clear()
+    retried = await _cancel(stack, family.parent, **call)
+
+    assert 'error' not in retried, retried
+    assert retried['executed'] == [
+        {'child': family.spawned, 'action': 'keep', 'outcome': 'unchanged'},
+        {'child': family.dependent, 'action': 'repoint', 'outcome': 'repointed'},
+    ]
+    assert backend.update_calls[family.spawned] == stamps_after_failure
+    assert (await stack.read(family.parent))['status'] == 'cancelled'
+    edges = await stack.backend.get_dependency_edges(stack.root)
+    assert edges[int(family.dependent)] == [int(family.superseder)]
+
+
+@pytest.mark.asyncio
+async def test_a_dependent_landing_mid_run_is_refused_by_the_verifier(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack(backend_factory=_ScriptedBackend)
+    backend = _scripted(stack)
+    family = await _family(stack)
+    newcomer = await stack.seed('pending', 'D')
+    children = _keep_and_repoint(family)
+    backend.after_update[family.dependent] = lambda: backend.add_dependency(
+        newcomer, family.parent, stack.root,
+    )
+
+    refused = await _cancel(stack, family.parent, children=children, agent_id=_CANCELLER)
+
+    _assert_refusal(refused, 'cancel_children_undispositioned', family.parent)
+    assert refused['undispositioned'] == [newcomer]
+    assert [row['id'] for row in refused['children']] == [int(family.spawned), int(newcomer)]
+    assert (await stack.read(family.parent))['status'] == 'pending'
+    assert _only_entry(await stack.read(family.spawned)).action == 'keep'
+    assert _only_entry(await stack.read(family.dependent)).action == 'repoint'
+    stamps = Counter(backend.update_calls)
+
+    retried = await _cancel(
+        stack, family.parent,
+        children={**children, newcomer: {'action': 'keep'}}, agent_id=_CANCELLER,
+    )
+
+    assert 'error' not in retried, retried
+    assert retried['executed'] == [
+        {'child': family.spawned, 'action': 'keep', 'outcome': 'unchanged'},
+        {'child': family.dependent, 'action': 'repoint', 'outcome': 'unchanged'},
+        {'child': newcomer, 'action': 'keep', 'outcome': 'stamped'},
+    ]
+    for child in (family.spawned, family.dependent):
+        assert backend.update_calls[child] == stamps[child], child
+    assert (await stack.read(family.parent))['status'] == 'cancelled'
+
+
+@pytest.mark.asyncio
+async def test_a_recorded_success_is_replayed_without_writing(build_stack: StackBuilder) -> None:
+    stack = await build_stack()
+    family = await _family(stack)
+    call = {
+        'children': {family.spawned: {'action': 'keep'}, family.dependent: {'action': 'keep'}},
+        'agent_id': _CANCELLER,
+        'client_op_id': 'op-cancel-once',
+    }
+
+    first = await _cancel(stack, family.parent, **call)
+    journalled = await stack.journal.get_stored_ops_since('1970-01-01', limit=10_000)
+    second = await _cancel(stack, family.parent, **call)
+
+    assert 'error' not in first, first
+    assert second == first
+    assert await stack.journal.get_stored_ops_since('1970-01-01', limit=10_000) == journalled
+
+
+@pytest.mark.asyncio
+async def test_a_concurrent_identical_retry_waits_and_replays(build_stack: StackBuilder) -> None:
+    stack = await build_stack(backend_factory=_ScriptedBackend)
+    backend = _scripted(stack)
+    family = await _family(stack)
+    release = asyncio.Event()
+    backend.hold_update[family.spawned] = release
+    call = {
+        'children': {family.spawned: {'action': 'keep'}, family.dependent: {'action': 'keep'}},
+        'agent_id': _CANCELLER,
+        'client_op_id': 'op-cancel-concurrent',
+    }
+
+    first = asyncio.create_task(_cancel(stack, family.parent, **call))
+    await asyncio.wait_for(backend.holding.wait(), timeout=10)
+    second = asyncio.create_task(_cancel(stack, family.parent, **call))
+    await asyncio.sleep(0.2)
+    release.set()
+    first_result, second_result = await asyncio.wait_for(
+        asyncio.gather(first, second), timeout=30,
+    )
+
+    assert 'error' not in first_result, first_result
+    assert second_result == first_result or second_result.get('late_disposition') is True
+    assert second_result.get('no_op') is not True or second_result.get('late_disposition') is True
+    assert {child: backend.update_calls[child] for child in (family.spawned, family.dependent)} == {
+        family.spawned: 1, family.dependent: 1,
+    }
+    assert (await stack.read(family.parent))['status'] == 'cancelled'
