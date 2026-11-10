@@ -708,6 +708,22 @@ class TaskStatusConfig(BaseModel):
     )
 
 
+class CancelChildrenConfig(BaseModel):
+    """The cancel-with-children gate's rollout flag (plans/cancel-with-children-prd.md §4.14)."""
+
+    enforce: bool = Field(
+        default=False,
+        description=(
+            'Observe mode when False: a cancel that leaves a live child without a '
+            'disposition is allowed and journals one cancel_children_would_refuse '
+            'write_op row. True refuses it as cancel_children_undispositioned. '
+            'Green-tier: read per call off the interceptor\'s shared config. Owned '
+            'by task 8147 (zeta), which flips it, and task 8148 (eta), which '
+            'removes it.'
+        ),
+    )
+
+
 # --- Reconciliation ---
 
 class ProceduralTopicCluster(BaseModel):
@@ -3661,6 +3677,8 @@ class FusedMemoryConfig(BaseSettings):
     task_metadata: TaskMetadataConfig = Field(default_factory=TaskMetadataConfig)
     memory_metadata: MemoryMetadataConfig = Field(default_factory=MemoryMetadataConfig)
     task_status: TaskStatusConfig = Field(default_factory=TaskStatusConfig)
+    # Bare submodel for the same per-leaf-reload reason as write_triage below.
+    cancel_children: CancelChildrenConfig = Field(default_factory=CancelChildrenConfig)
     reconciliation: ReconciliationConfig = Field(default_factory=ReconciliationConfig)
     # Bare (non-Optional) submodel on purpose — see WriteTriageConfig's docstring:
     # reload.py descends only into required submodels, so nullability here would

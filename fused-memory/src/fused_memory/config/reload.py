@@ -287,6 +287,12 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset({
     'link_heal.misfile_share_ceiling',
     'link_heal.corrects_share_ceiling',
     'link_heal.shard_failure_streak',
+    # The cancel-children gate's observe/enforce flag (plans/cancel-with-children-prd.md
+    # §4.14). Read per call by middleware/cancel_children_gate.py::enforce_reader off the
+    # interceptor's config, which server/main.py constructs from the same FusedMemoryConfig
+    # instance memory_service.config holds; never captured by value. Restart-only would make
+    # task 8147's flip wait for a redeploy.
+    'cancel_children.enforce',
 })
 
 

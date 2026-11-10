@@ -348,6 +348,11 @@ task_metadata:
 task_status:
   enforce_transitions: true
 
+# cancel_children.enforce — green-tier observe/enforce flag for the cancel-with-children gate;
+# see plans/cancel-with-children-prd.md §4.14 (task 8147 flips it, task 8148 removes it).
+cancel_children:
+  enforce: false
+
 reconciliation:
   enabled: true
   # Leo 2026-09-27 (esc-3135-8, A′): ζ's autoseed stays on; the three derived
