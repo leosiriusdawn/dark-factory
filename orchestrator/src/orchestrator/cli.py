@@ -729,6 +729,22 @@ def _hand_exit_to_fired_watchdog(
     sys.exit(1)
 
 
+async def _cancel_on_termination_signals(
+    coro: Coroutine[Any, Any, 'VerifyResult'],
+) -> 'VerifyResult':
+    """Await *coro*, letting SIGTERM/SIGHUP cancel it so every ``finally`` runs.
+
+    Installed only on the main thread: in-process callers run verify-task on
+    worker threads, where a signal handler cannot be installed.
+    """
+    if threading.current_thread() is threading.main_thread():
+        loop = asyncio.get_running_loop()
+        cancel = _make_cancel_handler(asyncio.current_task(), logging.getLogger(__name__))
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            loop.add_signal_handler(sig, cancel, sig.name)
+    return await coro
+
+
 class _RemoteVerifyContext(NamedTuple):
     """One remote verify invocation's host state, shared by its preflight and body."""
 
@@ -757,7 +773,8 @@ def _run_remote_verify(
     the pgid file (with ``--request-id``), enters *preflight*, starts the
     stdin watchdog, then runs *body*.  Prints one VerifyResult JSON to stdout
     and exits 0 whenever it has one (even ``passed=False``); exits 1 on bad
-    input or an infrastructure error.  *preflight* yields a VerifyResult to
+    input, an infrastructure error or a SIGTERM/SIGHUP (which cancels *body*
+    so every cleanup still runs).  *preflight* yields a VerifyResult to
     emit instead of running *body*, or None to proceed; whatever it holds is
     released first on the way out.
     """
@@ -845,7 +862,10 @@ def _run_remote_verify(
         )
 
     try:
-        result = asyncio.run(body(ctx, spec))
+        result = asyncio.run(_cancel_on_termination_signals(body(ctx, spec)))
+    except asyncio.CancelledError:
+        click.echo('Error: verify cancelled by a termination signal', err=True)
+        sys.exit(1)
     except Exception as e:
         click.echo(f'Error: {e}', err=True)
         sys.exit(1)
