@@ -26,10 +26,13 @@ from shared.cancel_dispositions import (
     ChildDisposition,
     ChildRow,
     DispositionSource,
+    InvalidEntries,
     co_cancelled_entry,
     entries_to_json,
+    parse_entries,
     stamp_entry,
 )
+from shared.task_metadata import parse_metadata
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import FusedMemoryConfig, TaskmasterConfig
@@ -791,3 +794,180 @@ async def test_a_fold_or_moot_cause_does_not_re_enter_the_sweep(
 
     assert bool(_sweep_actions(result)) is sweeps, result
     assert (await stack.read(grandchild))['status'] == ('blocked' if sweeps else 'pending')
+
+
+# The executor (PRD §4.5 step 3, rows 2, 3, 26): dispositions land before the parent cancels.
+
+_CANCELLER = 'canceller-agent'
+
+
+def _entries(task: dict[str, Any]) -> tuple[CancelDispositionEntryVariant, ...]:
+    parsed = parse_entries((task.get('metadata') or {}).get('cancel_dispositions'))
+    assert not isinstance(parsed, InvalidEntries), parsed
+    return parsed
+
+
+def _only_entry(task: dict[str, Any]) -> CancelDispositionEntryVariant:
+    entries = _entries(task)
+    assert len(entries) == 1, entries
+    return entries[0]
+
+
+def _assert_canceller_stamp(entry: CancelDispositionEntryVariant, parent_ref: str) -> None:
+    assert entry.parent == parent_ref
+    assert entry.source == DispositionSource.CANCELLER
+    assert entry.stamped_by == _CANCELLER
+
+
+async def _rows_for(stack: Stack, operation: str, task_id: str) -> list[dict[str, Any]]:
+    return [
+        json.loads(row['params']) for row in await stack.journal_rows(operation)
+        if json.loads(row['params']).get('task_id') == task_id
+    ]
+
+
+def _schema_findings(task: dict[str, Any]) -> list[tuple[str, str]]:
+    _, warnings = parse_metadata(task.get('metadata'), direction='read')
+    return [
+        (warning.field, warning.code) for warning in warnings
+        if warning.code in {'unknown_key', 'invalid_submodel'}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_full_map_is_executed_before_the_parent_cancels(build_stack: StackBuilder) -> None:
+    stack = await build_stack()
+    family = await _family(stack)
+    superseder = int(family.superseder)
+    children = {
+        family.spawned: {'action': 'moot'},
+        family.dependent: {'action': 'repoint', 'onto': [superseder]},
+    }
+
+    result = await _cancel(
+        stack, family.parent, children=children, superseded_by=[superseder], agent_id=_CANCELLER,
+    )
+
+    assert 'error' not in result, result
+    assert result['executed'] == [
+        {'child': family.spawned, 'action': 'moot', 'outcome': 'cancelled'},
+        {'child': family.dependent, 'action': 'repoint', 'outcome': 'repointed'},
+    ]
+    parent = await stack.read(family.parent)
+    assert parent['status'] == 'cancelled'
+    assert parent['metadata']['superseded_by'] == [superseder]
+    mooted = await stack.read(family.spawned)
+    assert mooted['status'] == 'cancelled'
+    moot = _only_entry(mooted)
+    assert moot.action == 'moot'
+    _assert_canceller_stamp(moot, stack.ref(family.parent))
+    repointed = await stack.read(family.dependent)
+    assert repointed['status'] == 'pending'
+    assert (await stack.backend.get_dependency_edges(stack.root))[int(family.dependent)] == [superseder]
+    repoint = _only_entry(repointed)
+    assert repoint.action == 'repoint'
+    assert getattr(repoint, 'onto') == (superseder,)
+    _assert_canceller_stamp(repoint, stack.ref(family.parent))
+
+    [parent_row] = [
+        params for params in await _rows_for(stack, 'set_task_status', family.parent)
+        if params['status'] == 'cancelled'
+    ]
+    assert parent_row['children'] == children
+    assert parent_row['superseded_by'] == [superseder]
+    assert parent_row['executed'] == result['executed']
+    assert await _rows_for(stack, 'set_task_status', family.spawned)
+    for operation in ('add_dependency', 'remove_dependency', 'update_task'):
+        assert await _rows_for(stack, operation, family.dependent), operation
+    for task in (parent, mooted, repointed):
+        assert _schema_findings(task) == [], task['id']
+
+
+@pytest.mark.asyncio
+async def test_a_named_superseder_without_an_entry_defaults_to_keep(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack()
+    family = await _family(stack)
+
+    result = await _cancel(
+        stack, family.parent,
+        children={family.spawned: {'action': 'keep'}},
+        superseded_by=[int(family.dependent)],
+        agent_id=_CANCELLER,
+    )
+
+    assert 'error' not in result, result
+    assert result['defaulted_keep'] == [family.dependent]
+    assert result['defaulted_keep_total'] == 1
+    assert (await stack.read(family.parent))['status'] == 'cancelled'
+    kept = _only_entry(await stack.read(family.dependent))
+    assert kept.action == 'keep'
+    _assert_canceller_stamp(kept, stack.ref(family.parent))
+    edges = await stack.backend.get_dependency_edges(stack.root)
+    assert int(family.parent) in edges[int(family.dependent)]
+    assert _only_entry(await stack.read(family.spawned)).action == 'keep'
+
+
+@pytest.mark.asyncio
+async def test_a_fold_cancels_the_child_with_a_fold_entry(build_stack: StackBuilder) -> None:
+    stack = await build_stack()
+    family = await _family(stack)
+
+    result = await _cancel(stack, family.parent, agent_id=_CANCELLER, children={
+        family.spawned: {'action': 'fold', 'into': int(family.superseder)},
+        family.dependent: {'action': 'keep'},
+    })
+
+    assert 'error' not in result, result
+    folded = await stack.read(family.spawned)
+    assert folded['status'] == 'cancelled'
+    fold = _only_entry(folded)
+    assert fold.action == 'fold'
+    assert getattr(fold, 'into') == int(family.superseder)
+    _assert_canceller_stamp(fold, stack.ref(family.parent))
+    assert (await stack.read(family.parent))['status'] == 'cancelled'
+
+
+@pytest.mark.asyncio
+async def test_a_second_parents_stamp_keeps_the_first_parents_entry(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack()
+    parent = await stack.seed('pending', 'P')
+    other_parent = await stack.seed('pending', 'Q')
+    child = await stack.seed('pending', 'C', dependencies=[parent, other_parent])
+    await _stamp(stack, child, _entry({'action': 'keep'}, stack.ref(other_parent)))
+
+    result = await _cancel(stack, parent, children={child: {'action': 'keep'}}, agent_id=_CANCELLER)
+
+    assert 'error' not in result, result
+    entries = _entries(await stack.read(child))
+    assert [(entry.parent, entry.action) for entry in entries] == [
+        (stack.ref(other_parent), 'keep'), (stack.ref(parent), 'keep'),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_external_child_is_repointed_in_its_own_project(build_stack: StackBuilder) -> None:
+    stack = await build_stack(other_projects=1, register_roots=True)
+    other = stack.others[0]
+    parent = await stack.seed('pending', 'P')
+    superseder = await stack.seed('pending', 'S')
+    external = await other.seed('pending', 'B child', {'external_deps': [stack.ref(parent)]})
+
+    result = await _cancel(stack, parent, agent_id=_CANCELLER, children={
+        other.ref(external): {'action': 'repoint', 'onto': [int(superseder)]},
+    })
+
+    assert 'error' not in result, result
+    assert result['executed'] == [
+        {'child': other.ref(external), 'action': 'repoint', 'outcome': 'repointed'},
+    ]
+    task = await stack.read(external, other.root)
+    assert stack.ref(superseder) in task['metadata']['external_deps']
+    assert stack.ref(parent) not in task['metadata']['external_deps']
+    stamp = _only_entry(task)
+    assert stamp.action == 'repoint'
+    _assert_canceller_stamp(stamp, stack.ref(parent))
+    assert (await stack.read(parent))['status'] == 'cancelled'
