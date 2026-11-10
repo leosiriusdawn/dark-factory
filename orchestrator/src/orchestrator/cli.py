@@ -46,7 +46,7 @@ from orchestrator.verify_cancel import (
     write_pgid_file,
     write_worktree_path,
 )
-from orchestrator.verify_scope_registry import registry_dir, scope_run
+from orchestrator.verify_scope_registry import StopCause, registry_dir, scope_run
 
 if TYPE_CHECKING:
     from orchestrator.git_ops import GitOps
@@ -826,7 +826,7 @@ def _run_remote_verify(
     # ends; entering also stops the scopes of this project's dead runs. A
     # remote host runs no orchestrator, so nothing else would (task 7805).
     scope_hold = contextlib.ExitStack()
-    scope_hold.enter_context(
+    scopes = scope_hold.enter_context(
         scope_run(registry_dir(git_ops.worktree_base), project=str(config.project_root))
     )
 
@@ -855,6 +855,9 @@ def _run_remote_verify(
 
         def _on_watchdog_fire(trigger: WatchdogTrigger) -> None:
             watchdog_fired.set()
+            # The kill below reaches only /proc descendants and ends in
+            # os._exit, which skips the scope-run close: stop the scopes first.
+            scopes.stop_all(StopCause.WATCHDOG)
             fire_watchdog_kill(pgid, trigger=trigger, grace_secs=grace_secs)
 
         watchdog_thread = start_stdin_watchdog(

@@ -83,6 +83,13 @@ def _invoke_verify_task(tmp_path: Path, sha: str, test_command: str, *extra: str
     ])
 
 
+def _assert_a_repo_scope_was_killed(fake: FakeScopeSystemd) -> None:
+    recorded = calls(fake)
+    assert any(_REPO_SCOPE_KILL.fullmatch(c) for c in recorded), (
+        f'no repo scope was ever killed, so the leg did not run in a scope: {recorded}'
+    )
+
+
 def _records(config: OrchestratorConfig) -> list[Path]:
     return sorted(registry_dir(GitOps(config.git, config.project_root).worktree_base).glob('*.jsonl'))
 
@@ -114,8 +121,7 @@ class TestInProcessVerifyTaskStopsItsScopes:
             assert r.exit_code == 0, r.output
             assert result_from_json(r.stdout).passed
             assert wait_pid_gone(orphan), f'the leg orphan {orphan} outlived the verify run'
-            recorded = calls(fake_scope_systemd)
-            assert any(_REPO_SCOPE_KILL.fullmatch(c) for c in recorded), recorded
+            _assert_a_repo_scope_was_killed(fake_scope_systemd)
             assert _records(config) == []
         finally:
             kill_if_alive(orphan)
@@ -156,6 +162,11 @@ class TestInProcessVerifyTaskStopsItsScopes:
 
 _ORCHESTRATOR_SRC = Path(__file__).resolve().parent.parent / 'src'
 _CHILD_EXIT_BOUND_SECS = 60
+_LEG_TAIL = 'sleep 300'
+# Ignoring SIGTERM keeps the run blocked on its leg until the watchdog's
+# SIGKILL, which its os._exit follows at once: the main thread's own
+# scope-run close never gets to run first.
+_SIGTERM_IGNORING_LEG_TAIL = "trap '' TERM; sleep 300"
 
 
 def _child_env(fake: FakeScopeSystemd, **overrides: str) -> dict[str, str]:
@@ -165,6 +176,9 @@ def _child_env(fake: FakeScopeSystemd, **overrides: str) -> dict[str, str]:
     env['PYTHONPATH'] = f'{_ORCHESTRATOR_SRC}{os.pathsep}{existing}' if existing else str(_ORCHESTRATOR_SRC)
     env.pop('ORCH_PROJECT_ROOT', None)
     env.pop('ORCH_VERIFY_COLD_PREPROVISION_COMMAND', None)
+    # conftest's autouse _isolate_orch_config pins this to false, and the env
+    # outranks the child's yaml: left in place, the leg never runs in a scope.
+    env.pop('ORCH_VERIFY_USE_CGROUP_SCOPE', None)
     env['ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS'] = '600'
     env['PATH'] = fake.path_env()
     env.update(overrides)
@@ -185,7 +199,7 @@ class _RealVerifyTask:
 
     def __init__(
         self, tmp_path: Path, repo: Path, head_sha: str, fake: FakeScopeSystemd,
-        request_id: str, **env_overrides: str,
+        request_id: str, leg_tail: str, **env_overrides: str,
     ) -> None:
         cfg_file = tmp_path / 'config.yaml'
         cfg_file.write_text(
@@ -198,7 +212,7 @@ class _RealVerifyTask:
         )
         self.pgid_file = pgid_file(GitOps(self.config.git, repo).worktree_base, request_id)
         self.orphan_pidfile = tmp_path / 'orphan.pid'
-        test_command = f'{orphan_command(self.orphan_pidfile)}; sleep 300'
+        test_command = f'{orphan_command(self.orphan_pidfile)}; {leg_tail}'
         self.child = subprocess.Popen(
             [sys.executable, '-c', 'from orchestrator.cli import main; main()',
              'verify-task', '--sha', head_sha,
@@ -228,11 +242,11 @@ class _RealVerifyTask:
 @contextlib.contextmanager
 def _real_verify_task(
     tmp_path: Path, verify_repo: tuple[Path, str], fake: FakeScopeSystemd,
-    request_id: str, **env_overrides: str,
+    request_id: str, *, leg_tail: str = _LEG_TAIL, **env_overrides: str,
 ) -> Iterator[tuple[_RealVerifyTask, int]]:
     """Start the child, yield it with its leg's orphan pid, and leave nothing behind."""
     repo, head_sha = verify_repo
-    run = _RealVerifyTask(tmp_path, repo, head_sha, fake, request_id, **env_overrides)
+    run = _RealVerifyTask(tmp_path, repo, head_sha, fake, request_id, leg_tail, **env_overrides)
     orphan = None
     try:
         orphan = wait_for_pidfile(run.orphan_pidfile)
@@ -260,6 +274,7 @@ class TestTerminationSignalsStopTheRunsScopes:
 
             assert returncode == 1, f'exit {returncode}; stderr: {stderr[-3000:]}'
             assert wait_pid_gone(orphan), f'the leg orphan {orphan} outlived the signalled run'
+            _assert_a_repo_scope_was_killed(fake_scope_systemd)
             assert _records(run.config) == []
             assert not run.pgid_file.exists()
 
@@ -272,12 +287,13 @@ class TestAFiredWatchdogStopsTheRunsScopes:
     ) -> None:
         with _real_verify_task(
             tmp_path, verify_repo, fake_scope_systemd, 'req-watchdog',
-            ORCH_WATCHDOG_KILL_GRACE_SECS='0.5',
+            leg_tail=_SIGTERM_IGNORING_LEG_TAIL, ORCH_WATCHDOG_KILL_GRACE_SECS='0.5',
         ) as (run, orphan):
             returncode, stderr = run.hang_up()
 
             assert returncode == 1, f'exit {returncode}; stderr: {stderr[-3000:]}'
             assert f'{WATCHDOG_FIRE_TRIGGER_TOKEN}={WatchdogTrigger.EOF}' in stderr, stderr[-3000:]
             assert wait_pid_gone(orphan), f'the leg orphan {orphan} outlived the fired watchdog'
+            _assert_a_repo_scope_was_killed(fake_scope_systemd)
             directory = registry_dir(GitOps(run.config.git, run.config.project_root).worktree_base)
             assert reap_dead_runs(directory) == [], 'a dead record still named a live scope'
