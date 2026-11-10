@@ -75,6 +75,12 @@ def taskmaster():
     tm.remove_tasks = AsyncMock(return_value={'success': True})
     tm.add_dependency = AsyncMock(return_value={'success': True})
     tm.remove_dependency = AsyncMock(return_value={'success': True})
+    # Every cancel enumerates the task's children through these three reads.
+    tm.find_tasks_by_metadata = AsyncMock(return_value={
+        'results': [], 'total': 0, 'tasks_with_key': 0, 'malformed_metadata_ids': [],
+    })
+    tm.get_dependency_edges = AsyncMock(return_value={})
+    tm.get_statuses_raw = AsyncMock(return_value={})
     return tm
 
 

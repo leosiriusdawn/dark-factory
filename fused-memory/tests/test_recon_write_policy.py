@@ -1439,6 +1439,12 @@ def taskmaster():
     tm.remove_tasks = AsyncMock(return_value={'success': True})
     tm.add_dependency = AsyncMock(return_value={'success': True})
     tm.remove_dependency = AsyncMock(return_value={'success': True})
+    # Every cancel enumerates the task's children through these three reads.
+    tm.find_tasks_by_metadata = AsyncMock(return_value={
+        'results': [], 'total': 0, 'tasks_with_key': 0, 'malformed_metadata_ids': [],
+    })
+    tm.get_dependency_edges = AsyncMock(return_value={})
+    tm.get_statuses_raw = AsyncMock(return_value={})
     return tm
 
 
@@ -2388,11 +2394,23 @@ class TestGate2PendingAwaitingDependency:
     @staticmethod
     def _arrange(taskmaster, monkeypatch, task: dict, dependency_statuses) -> None:
         taskmaster.get_task = AsyncMock(return_value=task)
-        if isinstance(dependency_statuses, Exception):
-            taskmaster.get_statuses_raw = AsyncMock(side_effect=dependency_statuses)
-        else:
-            taskmaster.get_statuses_raw = AsyncMock(return_value=dependency_statuses)
+
+        async def statuses(project_root, tag=None, ids=None):
+            if ids is None:
+                return {}  # the cancel-children gate's project-wide read
+            if isinstance(dependency_statuses, Exception):
+                raise dependency_statuses
+            return dependency_statuses
+
+        taskmaster.get_statuses_raw = AsyncMock(side_effect=statuses)
         TestGate2PendingAwaitingDependency._force_orchestrator_live(monkeypatch)
+
+    @staticmethod
+    def _dependency_status_reads(taskmaster) -> list:
+        return [
+            call for call in taskmaster.get_statuses_raw.await_args_list
+            if call.kwargs.get('ids') is not None
+        ]
 
     @staticmethod
     async def _cancel(interceptor) -> dict:
@@ -2408,7 +2426,9 @@ class TestGate2PendingAwaitingDependency:
 
         assert result.get('error_type') != 'ReconLiveWorkflowWriteRejected'
         taskmaster.set_task_status.assert_awaited_once()
-        taskmaster.get_statuses_raw.assert_awaited_once_with('/project', tag=None, ids=['9739'])
+        assert [call.kwargs for call in self._dependency_status_reads(taskmaster)] == [
+            {'tag': None, 'ids': ['9739']},
+        ]
 
     @pytest.mark.parametrize(
         ('dependencies', 'statuses'),
@@ -2485,7 +2505,7 @@ class TestGate2PendingAwaitingDependency:
 
         assert result.get('error_type') == 'ReconLiveWorkflowWriteRejected'
         taskmaster.set_task_status.assert_not_awaited()
-        taskmaster.get_statuses_raw.assert_not_awaited()
+        assert self._dependency_status_reads(taskmaster) == []
 
     @pytest.mark.asyncio
     async def test_deterministic_task_outside_rule_5_keeps_the_lock(

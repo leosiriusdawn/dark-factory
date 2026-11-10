@@ -7,27 +7,35 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
 from shared.cancel_dispositions import (
+    CANCEL_CHILDREN_SKILL,
+    CHILD_CANCELLING_ACTIONS,
     MISSING_FILES_CAP,
     CancelChildrenInvalid,
     CancelChildrenInvalidReason,
+    CancelChildrenRefusalCode,
     CancelChildrenView,
     CancelDispositionEntryVariant,
+    ChildDispositionVariant,
     ChildKey,
     ChildRelation,
     ChildRow,
     ExternalChild,
     InvalidEntries,
+    capped,
+    check_targets,
     entry_for_parent,
+    parse_children,
     parse_entries,
     parse_superseded_by,
     qualified_task_ref,
+    rows_to_json,
     sibling_lookup_values,
 )
 from shared.task_statuses import ACTIVE, TERMINAL, TaskStatus
@@ -128,6 +136,14 @@ def _key_order(key: ChildKey) -> tuple[bool, int, str]:
     if isinstance(key, ExternalChild):
         return True, 0, key.key
     return False, key, ''
+
+
+def key_text(key: ChildKey) -> str:
+    return key.key if isinstance(key, ExternalChild) else str(key)
+
+
+def _ordered_text(keys: Collection[ChildKey]) -> tuple[str, ...]:
+    return tuple(key_text(key) for key in sorted(keys, key=_key_order))
 
 
 @dataclass(frozen=True)
@@ -374,6 +390,199 @@ def parse_parent_id(task_id: str) -> int:
     return int(task_id)
 
 
+@dataclass(frozen=True)
+class CancelRequest:
+    """One parent's cancel as the gate sees it: parsed, never yet checked against the store."""
+
+    task_id: str
+    parent_id: int
+    project_root: str
+    project_id: str
+    tag: str | None
+    children: Mapping[ChildKey, ChildDispositionVariant]
+    superseded_by: tuple[int, ...]
+    co_cancelled: frozenset[int]
+    reopens: bool
+    cause: CancelDispositionEntryVariant | None
+    agent_id: str | None
+
+    @property
+    def names_children(self) -> bool:
+        return bool(self.children or self.co_cancelled)
+
+
+def _co_cancelled(raw: object, *, parent_id: int) -> frozenset[int]:
+    ids = list(raw) if isinstance(raw, list | tuple) else None
+    if ids is None or not all(
+        isinstance(task, int) and not isinstance(task, bool) and task > 0 for task in ids
+    ):
+        raise CancelChildrenInvalid(CancelChildrenInvalidReason.INVALID_VALUE, 'co_cancelled', raw)
+    if parent_id in ids:
+        raise CancelChildrenInvalid(
+            CancelChildrenInvalidReason.CHILD_IS_PARENT, 'co_cancelled', parent_id,
+        )
+    return frozenset(ids)
+
+
+def parse_cancel_request(
+    *,
+    task_id: str,
+    status: str,
+    project_root: str,
+    tag: str | None,
+    children: object,
+    superseded_by: object,
+    co_cancelled: object,
+    reopens: bool,
+    cause: CancelDispositionEntryVariant | None,
+    agent_id: str | None,
+) -> CancelRequest | dict[str, Any]:
+    """The request, or the cancel_children_invalid refusal for a malformed one."""
+    try:
+        carried = (children, superseded_by, co_cancelled)
+        if status != TaskStatus.CANCELLED and any(arg is not None for arg in carried):
+            raise CancelChildrenInvalid(CancelChildrenInvalidReason.INVALID_VALUE, 'status', status)
+        parent_id = parse_parent_id(task_id)
+        project_id = resolve_project_id(project_root)
+        return CancelRequest(
+            task_id=task_id,
+            parent_id=parent_id,
+            project_root=project_root,
+            project_id=project_id,
+            tag=tag,
+            children=(
+                {} if children is None
+                else parse_children(children, parent_id=parent_id, parent_project_id=project_id)
+            ),
+            superseded_by=(
+                () if superseded_by is None
+                else parse_superseded_by(superseded_by, parent_id=parent_id)
+            ),
+            co_cancelled=(
+                frozenset() if co_cancelled is None
+                else _co_cancelled(co_cancelled, parent_id=parent_id)
+            ),
+            reopens=reopens,
+            cause=cause,
+            agent_id=agent_id,
+        )
+    except CancelChildrenInvalid as invalid:
+        return invalid.to_error_dict(task_id=task_id)
+
+
+@dataclass(frozen=True)
+class Unknown:
+    keys: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Nested:
+    child: int
+
+
+@dataclass(frozen=True)
+class Undispositioned:
+    keys: tuple[str, ...]
+    defaulted_keep: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Covered:
+    already_terminal: tuple[str, ...]
+    defaulted_keep: tuple[str, ...]
+
+
+Coverage = Unknown | CancelChildrenInvalid | Nested | Undispositioned | Covered
+
+
+def _target_status(family: Family) -> dict[int, TaskStatus | None]:
+    vocabulary = {status.value for status in TaskStatus}
+    return {
+        task: TaskStatus(status) if status in vocabulary else None
+        for task, status in family.statuses.items()
+    }
+
+
+def coverage(
+    request: CancelRequest, family: Family, *, stamped: frozenset[int],
+) -> Coverage:
+    """Whether the request disposes of every live child: one verdict, first failure wins.
+
+    stamped names the tasks already carrying an entry for this parent; with the
+    relatives of any status they are the keys a request may name (PRD §4.3's V).
+    """
+    relatives = {relative.key: relative for relative in family.relatives}
+    named: set[ChildKey] = {*request.children, *request.co_cancelled}
+    unknown = named - relatives.keys() - stamped
+    if unknown:
+        return Unknown(_ordered_text(unknown))
+    try:
+        check_targets(
+            request.children,
+            request.superseded_by,
+            parent_id=request.parent_id,
+            co_cancelled=request.co_cancelled,
+            target_status=_target_status(family),
+            depends_on=family.depends_on,
+        )
+    except CancelChildrenInvalid as invalid:
+        return invalid
+    for child in sorted(key for key in request.children if isinstance(key, int)):
+        cancelling = request.children[child].action in CHILD_CANCELLING_ACTIONS
+        live = child in relatives and relatives[child].live
+        if cancelling and live and child in family.with_live_children:
+            return Nested(child)
+    live_keys = {relative.key for relative in family.live}
+    defaulted_keep = {
+        task for task in request.superseded_by
+        if task in live_keys and task not in request.children
+    }
+    undispositioned = live_keys - set(request.children) - defaulted_keep - request.co_cancelled
+    if undispositioned:
+        return Undispositioned(_ordered_text(undispositioned), _ordered_text(defaulted_keep))
+    terminal = {key for key in request.children if key in relatives and not relatives[key].live}
+    return Covered(_ordered_text(terminal), _ordered_text(defaulted_keep))
+
+
+def _refusal(code: CancelChildrenRefusalCode, task_id: str, hint: str, **fields: Any) -> dict:
+    return {
+        'success': False,
+        'error': code.value,
+        'error_type': code.error_type,
+        'task_id': task_id,
+        **fields,
+        'hint': hint,
+    }
+
+
+def _undispositioned_hint(task_id: str) -> str:
+    return (
+        f'Run {CANCEL_CHILDREN_SKILL} {task_id}; or pass children={{...}} with a disposition '
+        'for every id in undispositioned; or, for an L2-held task, '
+        "resolve_issue(action='abandon', children=...). Nothing was written."
+    )
+
+
+async def _stamped_for_parent(
+    reader: TaskBackendProtocol, request: CancelRequest,
+) -> frozenset[int]:
+    rows = await find_all(
+        reader, request.project_root, 'cancel_dispositions', None,
+        tag=request.tag, include_value=True,
+    )
+    return frozenset(
+        row['task_id'] for row in rows
+        if disposition_for_parent(
+            {'cancel_dispositions': row.get('matched_value')},
+            request.project_id,
+            request.parent_id,
+        ) is not None
+    )
+
+
+Transition = Callable[[], Awaitable[dict[str, Any]]]
+
+
 @dataclass
 class _KeyedLock:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -466,3 +675,87 @@ class CancelChildrenGate:
             enforce=self._enforce(),
         )
         return view.model_dump(mode='json')
+
+    async def cancel(
+        self,
+        request: CancelRequest,
+        *,
+        reader: TaskBackendProtocol,
+        transition: Transition,
+    ) -> dict[str, Any]:
+        """Run under the caller-held parent lock: refuse, or hand the parent to *transition*."""
+        parent = await reader.get_task(request.task_id, request.project_root, request.tag)
+        status = parent.get('status')
+        if status == TaskStatus.CANCELLED or (status == TaskStatus.DONE and not request.reopens):
+            return await transition()
+        family = await self.enumerate(
+            reader,
+            parent_id=request.parent_id,
+            project_root=request.project_root,
+            tag=request.tag,
+            agent_id=request.agent_id,
+        )
+        stamped = (
+            await _stamped_for_parent(reader, request) if request.names_children else frozenset()
+        )
+        verdict = coverage(request, family, stamped=stamped)
+        if isinstance(verdict, Covered) or (
+            isinstance(verdict, Undispositioned) and not self._enforce()
+        ):
+            return await transition()
+        return await self._refusal_payload(verdict, request, family, reader)
+
+    async def _refusal_payload(
+        self,
+        verdict: Unknown | CancelChildrenInvalid | Nested | Undispositioned,
+        request: CancelRequest,
+        family: Family,
+        reader: TaskBackendProtocol,
+    ) -> dict[str, Any]:
+        if isinstance(verdict, CancelChildrenInvalid):
+            return verdict.to_error_dict(task_id=request.task_id)
+        if isinstance(verdict, Nested):
+            return await self._nested_payload(verdict, request, reader)
+        rows = rows_to_json(
+            await live_rows(reader, family, superseded_by=request.superseded_by, tag=request.tag)
+        )
+        if isinstance(verdict, Unknown):
+            return _refusal(
+                CancelChildrenRefusalCode.UNKNOWN,
+                request.task_id,
+                f'Every children key and co_cancelled id must name a task spawned from, '
+                f'depending on, or stamped by task {request.task_id}; '
+                f'get_cancel_children lists them. Nothing was written.',
+                **capped('unknown', verdict.keys),
+                **capped('children', rows),
+            )
+        return _refusal(
+            CancelChildrenRefusalCode.UNDISPOSITIONED,
+            request.task_id,
+            _undispositioned_hint(request.task_id),
+            **capped('children', rows),
+            **capped('undispositioned', verdict.keys),
+            **capped('defaulted_keep', verdict.defaulted_keep),
+            external_dependents_checked=family.external_dependents_checked,
+            skill=CANCEL_CHILDREN_SKILL,
+        )
+
+    async def _nested_payload(
+        self, verdict: Nested, request: CancelRequest, reader: TaskBackendProtocol,
+    ) -> dict[str, Any]:
+        child_family = await enumerate_family(
+            reader,
+            parent_id=verdict.child,
+            project_root=request.project_root,
+            tag=request.tag,
+            known_roots={},
+        )
+        grandchildren = await live_rows(reader, child_family, superseded_by=(), tag=request.tag)
+        return _refusal(
+            CancelChildrenRefusalCode.NESTED,
+            request.task_id,
+            f'Task {verdict.child} has live children of its own: cancel them first with their '
+            f'own dispositions (bottom-up), then fold or moot {verdict.child}. Nothing was written.',
+            child=str(verdict.child),
+            **capped('grandchildren', rows_to_json(grandchildren)),
+        )

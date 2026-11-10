@@ -9209,6 +9209,9 @@ def create_mcp_server(
         deferral: dict | None = None,
         expected_stamped_at: str | None = None,
         restamp_only: bool = False,
+        children: dict | None = None,
+        superseded_by: list[int] | None = None,
+        co_cancelled: list[int] | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Update task status. Triggers targeted reconciliation for
@@ -9300,6 +9303,33 @@ def create_mcp_server(
                 and a ``deferral`` required: refused ``deferral_changed`` unless
                 the row is ``deferred`` now with the record named by
                 ``expected_stamped_at`` (omitted = no record).
+            children: Cancel only, single id only: one disposition per live child
+                ``get_cancel_children`` lists, keyed by its ``id`` (or
+                ``<project_id>:<id>`` for an ``external_dependent``):
+                ``{'action': 'keep'}``, ``{'action': 'repoint', 'onto': [<id>, ...]}``,
+                ``{'action': 'fold', 'into': <id>}`` or ``{'action': 'moot'}``, each
+                with an optional ``reason``. Every cancel of a task with live
+                children must cover them all (``children`` plus ``superseded_by``);
+                the dispositions are executed before the cancel lands. On a task
+                already ``cancelled`` they are executed as a late disposition and
+                answered ``{'success': True, 'no_op': True, 'late_disposition': True,
+                'executed': [...]}``. Refusals: ``cancel_children_undispositioned``
+                (live children without a disposition; the payload lists them),
+                ``cancel_children_invalid`` (with ``reason_code``, ``field``,
+                ``value``), ``cancel_children_unknown`` (a key that is not this
+                task's child), ``cancel_children_nested`` (fold/moot of a child
+                that has live children: cancel bottom-up),
+                ``cancel_children_execution_failed`` (``executed`` and ``failed``;
+                the task stays as it was, retry the same call). While the
+                fused-memory leaf ``cancel_children.enforce`` is false an
+                undispositioned cancel is allowed and journalled instead of
+                refused. Recipe: the ``/cancel-with-children`` skill.
+            superseded_by: Cancel only, single id only: the task id(s) replacing
+                this one, stamped as its ``metadata.superseded_by``; a live child
+                named here defaults to ``keep``.
+            co_cancelled: Cancel only, single id only: live children this same act
+                cancels separately; they need no disposition and are stamped
+                ``co_cancelled``.
         """
         agent_id, _ = _resolve_identity(agent_id, None, ctx)
         if err := _reject_if_ticket_id('id', id):
@@ -9331,6 +9361,9 @@ def create_mcp_server(
             deferral=deferral,
             expected_stamped_at=expected_stamped_at,
             restamp_only=restamp_only,
+            **_maybe_kwargs(
+                None, children=children, superseded_by=superseded_by, co_cancelled=co_cancelled,
+            ),
             **claimant_kwargs,
         )
 
