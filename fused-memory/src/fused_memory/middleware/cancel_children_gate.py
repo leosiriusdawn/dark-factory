@@ -276,10 +276,12 @@ async def _external_dependents(
     parent_id: int,
     other_roots: Mapping[str, str],
     tag: str | None,
-) -> tuple[Relative, ...] | None:
-    """Tasks in other projects whose external_deps name the parent; None when a read failed."""
+) -> tuple[tuple[Relative, ...], bool]:
+    """Tasks in other projects whose external_deps name the parent, and whether every root
+    was read. An unreadable root is skipped, the readable roots' dependents kept."""
     ref = qualified_task_ref(project_id, parent_id)
     found: list[Relative] = []
+    checked = True
     for other_id, other_root in sorted(other_roots.items()):
         try:
             rows = await find_all(reader, other_root, 'external_deps', ref, tag=tag)
@@ -288,7 +290,8 @@ async def _external_dependents(
                 'cancel_children: external dependents of %s unreadable in %s',
                 ref, other_root, exc_info=True,
             )
-            return None
+            checked = False
+            continue
         found.extend(
             Relative(
                 key=ExternalChild(project_id=other_id, task_id=row['task_id']),
@@ -298,7 +301,7 @@ async def _external_dependents(
             )
             for row in rows
         )
-    return tuple(found)
+    return tuple(found), checked
 
 
 def _relation(spawned: bool, dependent: bool) -> ChildRelation:
@@ -339,10 +342,10 @@ async def enumerate_family(
     other_roots = {
         other_id: root for other_id, root in known_roots.items() if other_id != project_id
     }
-    external = (
+    external, external_checked = (
         await _external_dependents(reader, project_id, parent_id, other_roots, tag)
         if known_roots
-        else None
+        else ((), False)
     )
     live_dependents_of = {
         dep
@@ -354,8 +357,8 @@ async def enumerate_family(
         parent_id=parent_id,
         project_id=project_id,
         project_root=project_root,
-        relatives=local + (external or ()),
-        external_dependents_checked=external is not None,
+        relatives=local + external,
+        external_dependents_checked=external_checked,
         known_roots=len(known_roots),
         depends_on=depends_on,
         statuses=statuses,
@@ -667,6 +670,14 @@ def _after_execution_hint(request: CancelRequest) -> str:
     )
 
 
+def _observed_hint(request: CancelRequest) -> str:
+    return (
+        f'Observe mode (cancel_children.enforce off): task {request.task_id} was cancelled '
+        'with the live children in undispositioned left without a disposition; with enforce '
+        f'on this cancel would be refused (see {CANCEL_CHILDREN_SKILL} {request.task_id}).'
+    )
+
+
 def _with_batch(
     request: CancelRequest, family: Family, stamped: Mapping[ChildKey, Stamped],
 ) -> CancelRequest:
@@ -692,7 +703,7 @@ async def _stamped_for_parent(
 ) -> dict[ChildKey, Stamped]:
     """Every task, in any readable known project, carrying an entry for this parent.
 
-    An unreadable foreign root is skipped, as _external_dependents degrades it: a stale
+    An unreadable foreign root is skipped, as _external_dependents skips it: a stale
     registration must not turn every cancel into an exception. The parent's own root is
     read unguarded, since enumeration has already read it."""
     roots = {**known_roots, request.project_id: request.project_root}
@@ -1269,10 +1280,11 @@ class CancelChildrenGate:
         if not uncovered:
             return None
         verdict = Undispositioned(_ordered_text(uncovered), _ordered_text(defaulted_keep))
+        enforce = self._enforce()
         refusal = await self._undispositioned_payload(
-            verdict, request, family, reader, executed=plan.executed,
+            verdict, request, family, reader, executed=plan.executed, observed=not enforce,
         )
-        if self._enforce():
+        if enforce:
             return refusal
         await self._journal(
             'cancel_children_would_refuse', request.project_root, refusal,
@@ -1293,7 +1305,7 @@ class CancelChildrenGate:
             return await self._nested_payload(verdict, request, reader)
         if isinstance(verdict, Undispositioned):
             return await self._undispositioned_payload(
-                verdict, request, family, reader, executed=None,
+                verdict, request, family, reader, executed=(),
             )
         return _refusal(
             CancelChildrenRefusalCode.UNKNOWN,
@@ -1312,13 +1324,18 @@ class CancelChildrenGate:
         family: Family,
         reader: TaskBackendProtocol,
         *,
-        executed: tuple[Executed, ...] | None,
+        executed: tuple[Executed, ...],
+        observed: bool = False,
     ) -> dict[str, Any]:
-        """executed is None before the executor ran, else what it ran before this refusal."""
-        if executed is None:
-            hint, written = _undispositioned_hint(request), {}
+        """executed is what the executor ran before this refusal; observed marks the row an
+        observe-mode cancel journals instead of refusing, since that cancel goes ahead."""
+        if observed:
+            hint = _observed_hint(request)
+        elif executed:
+            hint = _after_execution_hint(request)
         else:
-            hint, written = _after_execution_hint(request), executed_fields(executed)
+            hint = _undispositioned_hint(request)
+        written = executed_fields(executed) if executed else {}
         return _refusal(
             CancelChildrenRefusalCode.UNDISPOSITIONED,
             request.task_id,

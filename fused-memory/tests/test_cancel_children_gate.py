@@ -1638,6 +1638,8 @@ async def test_observe_mode_allows_an_undispositioned_cancel_and_journals_it_onc
     assert payload['task_id'] == parent
     assert payload['undispositioned'] == [dependent]
     assert [child['id'] for child in payload['children']] == [int(dependent)]
+    assert 'unchanged' not in payload['hint']
+    assert 'executed' not in payload
 
 
 @pytest.mark.asyncio
@@ -1788,3 +1790,33 @@ async def test_mooting_a_repointed_child_with_live_children_is_nested(
     assert result['child'] == child
     assert [row['id'] for row in result['grandchildren']] == [int(grandchild)]
     assert (await stack.read(child))['status'] == 'pending'
+
+
+
+@pytest.mark.asyncio
+async def test_a_phantom_root_keeps_the_readable_projects_external_dependents(
+    build_stack: StackBuilder, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stack = await build_stack(other_projects=1)
+    other = stack.others[0]
+    monkeypatch.setenv(
+        KNOWN_PROJECT_ROOTS_ENV, f'{stack.root},{other.root},/nonexistent/stale_proj',
+    )
+    parent = await stack.seed('pending', 'P')
+    superseder = await stack.seed('pending', 'S')
+    external = await other.seed('pending', 'B child', {'external_deps': [stack.ref(parent)]})
+
+    view = await stack.call('get_cancel_children', id=parent)
+
+    assert view['external_dependents_checked'] is False
+    assert [row['id'] for row in view['children']] == [int(external)]
+
+    result = await _cancel(stack, parent, children={
+        other.ref(external): {'action': 'repoint', 'onto': [int(superseder)]},
+    })
+
+    assert 'error' not in result, result
+    assert result['executed'] == [
+        {'child': other.ref(external), 'action': 'repoint', 'outcome': 'repointed'},
+    ]
+    assert (await stack.read(parent))['status'] == 'cancelled'
