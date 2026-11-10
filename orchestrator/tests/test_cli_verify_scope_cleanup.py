@@ -90,6 +90,14 @@ def _assert_a_repo_scope_was_killed(fake: FakeScopeSystemd) -> None:
     )
 
 
+def _invoke_cancel_verify(tmp_path: Path, request_id: str) -> Result:
+    cfg_file = tmp_path / 'dummy.yaml'
+    cfg_file.write_text('')
+    return CliRunner().invoke(
+        main, ['cancel-verify', '--request-id', request_id, '--config', str(cfg_file)],
+    )
+
+
 def _records(config: OrchestratorConfig) -> list[Path]:
     return sorted(registry_dir(GitOps(config.git, config.project_root).worktree_base).glob('*.jsonl'))
 
@@ -297,3 +305,24 @@ class TestAFiredWatchdogStopsTheRunsScopes:
             _assert_a_repo_scope_was_killed(fake_scope_systemd)
             directory = registry_dir(GitOps(run.config.git, run.config.project_root).worktree_base)
             assert reap_dead_runs(directory) == [], 'a dead record still named a live scope'
+
+
+class TestCancelVerifyStopsTheKilledRunsScopes:
+    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+    def test_cancel_stops_the_scope_its_sigkill_cannot_reach(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verify_repo: tuple[Path, str],
+        fake_scope_systemd: FakeScopeSystemd,
+    ) -> None:
+        with _real_verify_task(
+            tmp_path, verify_repo, fake_scope_systemd, 'req-cancel',
+        ) as (run, orphan):
+            monkeypatch.setattr(cli_module, 'load_config', lambda _: run.config)
+
+            r = _invoke_cancel_verify(tmp_path, 'req-cancel')
+
+            assert r.exit_code == 0, r.output
+            assert wait_pid_gone(orphan, timeout=5), (
+                f'the cancelled run orphan {orphan} outlived cancel-verify'
+            )
+            _assert_a_repo_scope_was_killed(fake_scope_systemd)
+            assert _records(run.config) == []
