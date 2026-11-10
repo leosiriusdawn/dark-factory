@@ -89,6 +89,9 @@ _GUARD_NAME = '_df_no_leaked_drain_processes'
 # inherits the spawn's stdout/stderr pipe write ends, so a drain run against it
 # after the kill never sees EOF — unbounded, it blocks forever.  That is what
 # makes it the right probe for `run_in_new_session`, which bounds its drain.
+# The foreground sleep is `exec`ed so it IS the spawned process: a kill of the
+# direct child alone then leaves only the recorded grandchild, which the test
+# reaps (task 7805 measured an un-`exec`ed one outliving every degraded run).
 #
 # The tests that drive the REAL spawners — in
 # `scripts/tests/test_restart_all_orchestrators.py` and
@@ -105,7 +108,7 @@ _PIPE_HOLDING_LEAKER = '''\
 sleep 300 &
 echo $! > "$LEAK_PIDFILE"
 echo MAIN_UP
-sleep 300
+exec sleep 300
 '''
 
 
