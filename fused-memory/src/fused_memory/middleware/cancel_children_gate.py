@@ -1196,7 +1196,8 @@ class CancelChildrenGate:
 
     async def verify(self, plan: CancelPlan, reader: TaskBackendProtocol) -> dict[str, Any] | None:
         """The second enforcement point, under the parent's write lock: every live child,
-        read fresh, carries a covering entry or is named by the plan."""
+        read fresh, carries a covering entry or is named by the plan. In observe mode the
+        refusal it would return is journalled as the one cancel_children_would_refuse row."""
         request = plan.request
         known_roots = self._known_roots()
         family = await enumerate_family(
@@ -1213,10 +1214,17 @@ class CancelChildrenGate:
             key for key, stamp in stamped.items() if _stamp_covers(key, stamp, family)
         ]
         uncovered, defaulted_keep = _uncovered(family, request, dispositioned)
-        if not uncovered or not self._enforce():
+        if not uncovered:
             return None
         verdict = Undispositioned(_ordered_text(uncovered), _ordered_text(defaulted_keep))
-        return await self._refusal_payload(verdict, request, family, reader)
+        refusal = await self._refusal_payload(verdict, request, family, reader)
+        if self._enforce():
+            return refusal
+        await self._journal(
+            'cancel_children_would_refuse', request.project_root, refusal,
+            agent_id=request.agent_id,
+        )
+        return None
 
     async def _refusal_payload(
         self,
