@@ -1,19 +1,17 @@
 """Boundary rows for cancel-with-children at the status choke point (task 8143).
 
 The rows are plans/cancel-with-children-prd.md §6. Each one drives the public MCP tools and
-the public interceptor and reconciler seams against a real SQLite store, a real write journal
-and a real event buffer; fault and delay injection is a SqliteTaskBackend subclass built
-through its public constructor, and nothing private is patched.
+the public interceptor and reconciler seams against the real stack _fm_cancel_children_stack
+builds; nothing private is patched.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
-import subprocess
 from collections import Counter
-from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass, field
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -21,6 +19,16 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
+from _fm_cancel_children_stack import (
+    CHECKOUT_FILE,
+    LookupRecordingJournal,
+    ScriptedBackend,
+    Stack,
+    StackBuilder,
+    StackFactory,
+    recording_journal,
+    scripted,
+)
 from mcp.server.fastmcp.exceptions import ToolError
 from shared.cancel_dispositions import (
     CancelDispositionEntry,
@@ -38,204 +46,22 @@ from shared.cancel_dispositions import (
 )
 from shared.task_metadata import parse_metadata
 
-from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
-from fused_memory.backends.task_backend_types import StatusWriteNotPersistedResult
 from fused_memory.config.reload import apply_reload
-from fused_memory.config.schema import FusedMemoryConfig, TaskmasterConfig
+from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.middleware.cancel_children_gate import LOOKUP_PAGE, find_all
-from fused_memory.middleware.task_interceptor import TaskInterceptor
-from fused_memory.middleware.ticket_store import TicketStore
-from fused_memory.models.reconciliation import ReconciliationEvent
-from fused_memory.models.scope import KNOWN_PROJECT_ROOTS_ENV, resolve_project_id
-from fused_memory.reconciliation.backlog_policy import BacklogPolicy
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.models.scope import KNOWN_PROJECT_ROOTS_ENV
 from fused_memory.reconciliation.journal import ReconciliationJournal
 from fused_memory.reconciliation.targeted import TargetedReconciler
-from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.write_journal import WriteJournal
-
-_EVENT_PEEK_LIMIT = 1000
-
-BackendFactory = Callable[[TaskmasterConfig], SqliteTaskBackend]
-
-
-def _git(root: Path, *args: str) -> str:
-    done = subprocess.run(
-        ['git', '-C', str(root), *args], check=True, capture_output=True, text=True,
-    )
-    return done.stdout.strip()
-
-
-def git_main_checkout(root: Path) -> str:
-    """A real main checkout, so the tool layer's project_root resolution runs unpatched."""
-    root.mkdir()
-    _git(root, 'init', '-q', '-b', 'main')
-    _git(root, 'config', 'user.email', 'cancel-children@test')
-    _git(root, 'config', 'user.name', 'cancel-children')
-    (root / 'README').write_text('cancel-children fixture\n')
-    _git(root, 'add', 'README')
-    _git(root, 'commit', '-q', '-m', 'seed')
-    return str(root.resolve())
-
-
-@dataclass
-class Project:
-    """One project's checkout, seen through the stack's shared store."""
-
-    root: str
-    backend: SqliteTaskBackend
-
-    @property
-    def project_id(self) -> str:
-        return resolve_project_id(self.root)
-
-    def ref(self, task_id: str | int) -> str:
-        return f'{self.project_id}:{task_id}'
-
-    async def seed(
-        self,
-        status: str,
-        title: str,
-        metadata: dict[str, Any] | None = None,
-        dependencies: list[str] | None = None,
-    ) -> str:
-        created = await self.backend.add_task(
-            project_root=self.root,
-            title=title,
-            status=status,
-            metadata=None if metadata is None else json.dumps(metadata),
-        )
-        task_id = str(created['id'])
-        for depends_on in dependencies or ():
-            await self.backend.add_dependency(task_id, depends_on, self.root)
-        return task_id
-
-
-@dataclass
-class Stack:
-    project: Project
-    interceptor: TaskInterceptor
-    journal: WriteJournal
-    event_buffer: EventBuffer
-    config: FusedMemoryConfig
-    server: Any
-    others: list[Project] = field(default_factory=list)
-
-    @property
-    def root(self) -> str:
-        return self.project.root
-
-    @property
-    def backend(self) -> SqliteTaskBackend:
-        return self.project.backend
-
-    @property
-    def project_id(self) -> str:
-        return self.project.project_id
-
-    def ref(self, task_id: str | int) -> str:
-        return self.project.ref(task_id)
-
-    async def call(self, tool: str, **args: Any) -> Any:
-        return await self.server._tool_manager.call_tool(
-            tool, {'project_root': self.root, **args},
-        )
-
-    async def seed(
-        self,
-        status: str,
-        title: str,
-        metadata: dict[str, Any] | None = None,
-        dependencies: list[str] | None = None,
-    ) -> str:
-        return await self.project.seed(status, title, metadata, dependencies)
-
-    async def read(self, task_id: str | int, project_root: str | None = None) -> dict:
-        return await self.interceptor.get_task(str(task_id), project_root or self.root)
-
-    async def journal_rows(self, operation: str) -> list[dict]:
-        return [
-            row for row in await self.journal.get_stored_ops_since('1970-01-01', limit=10_000)
-            if row['operation'] == operation
-        ]
-
-    async def events(self, event_type: str) -> list[ReconciliationEvent]:
-        buffered = await self.event_buffer.peek_buffered(self.project_id, _EVENT_PEEK_LIMIT)
-        return [event for event in buffered if event.type == event_type]
-
-
-StackBuilder = Callable[..., Awaitable[Stack]]
 
 
 @pytest_asyncio.fixture
 async def build_stack(tmp_path: Path) -> AsyncIterator[StackBuilder]:
-    """Build a Stack; every one built is closed at teardown.
-
-    ``enforce`` sets ``cancel_children.enforce`` on the stack's config; ``backend_factory``
-    lets a test inject a SqliteTaskBackend subclass; ``other_projects`` adds that many more
-    git checkouts served by the same store, and ``register_roots`` names every project's root
-    in a BacklogPolicy through register_known_project_roots.
-    """
-    built: list[tuple[TaskInterceptor, WriteJournal, EventBuffer, SqliteTaskBackend, TicketStore]] = []
-
-    async def build(
-        *,
-        enforce: bool = True,
-        backend_factory: BackendFactory = SqliteTaskBackend,
-        other_projects: int = 0,
-        register_roots: bool = False,
-    ) -> Stack:
-        index = len(built)
-        base = tmp_path / f'stack{index}'
-        base.mkdir()
-        root = git_main_checkout(base / 'proja')
-        backend = backend_factory(TaskmasterConfig(project_root=root))
-        await backend.start()
-        others = [
-            Project(git_main_checkout(base / f'proj{chr(ord("b") + n)}'), backend)
-            for n in range(other_projects)
-        ]
-        event_buffer = EventBuffer(db_path=base / 'events.db', buffer_size_threshold=100)
-        await event_buffer.initialize()
-        journal = WriteJournal(base / 'wj')
-        await journal.initialize()
-        ticket_store = TicketStore(base / 'tickets.db')
-        await ticket_store.initialize()
-        config = FusedMemoryConfig()
-        config.cancel_children.enforce = enforce
-        policy: BacklogPolicy | None = None
-        if register_roots:
-            policy = BacklogPolicy(event_buffer, None, hard_limit=1_000_000)
-            policy.register_known_project_roots({
-                project.project_id: project.root
-                for project in (Project(root, backend), *others)
-            })
-        interceptor = TaskInterceptor(
-            backend, None, event_buffer, config=config, backlog_policy=policy,
-            ticket_store=ticket_store,
-        )
-        interceptor.set_write_journal(journal)
-        server = create_mcp_server(AsyncMock(), task_interceptor=interceptor)
-        built.append((interceptor, journal, event_buffer, backend, ticket_store))
-        return Stack(
-            project=Project(root, backend),
-            interceptor=interceptor,
-            journal=journal,
-            event_buffer=event_buffer,
-            config=config,
-            server=server,
-            others=others,
-        )
-
+    """StackFactory.build; every stack built is closed at teardown."""
+    factory = StackFactory(tmp_path)
     try:
-        yield build
+        yield factory.build
     finally:
-        for interceptor, journal, event_buffer, backend, ticket_store in reversed(built):
-            await interceptor.close()
-            await journal.close()
-            await event_buffer.close()
-            await ticket_store.close()
-            await backend.close()
+        await factory.close()
 
 
 def _rows_by_id(view: dict[str, Any]) -> dict[int, dict[str, Any]]:
@@ -268,7 +94,7 @@ async def test_get_cancel_children_lists_every_live_child_with_its_facts(
     superseder = await stack.seed('pending', 'S')
     spawned_int = await stack.seed(
         'pending', 'C1',
-        {'spawned_from': int(parent), 'files': ['README', 'src/missing.py']},
+        {'spawned_from': int(parent), 'files': [CHECKOUT_FILE, 'src/missing.py']},
     )
     spawned_str = await stack.seed(
         'pending', 'C1s', {'spawned_from': parent, 'escalation_id': 'esc-1-1'},
@@ -703,6 +529,54 @@ async def test_dispositions_on_a_status_other_than_cancelled_are_invalid(
 
 
 @pytest.mark.asyncio
+async def test_a_done_parent_without_reopen_reason_is_rejected_before_any_child_is_written(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack()
+    parent = await stack.seed('done', 'P')
+    child = await stack.seed('pending', 'C', dependencies=[parent])
+
+    result = await _cancel(stack, parent, children={child: {'action': 'keep'}})
+
+    assert (result['success'], result['error']) == (False, 'terminal_exit_rejected'), result
+    assert (await stack.read(parent))['status'] == 'done'
+    assert 'cancel_dispositions' not in ((await stack.read(child)).get('metadata') or {})
+
+
+@pytest.mark.asyncio
+async def test_a_reopened_done_parent_runs_the_gate(build_stack: StackBuilder) -> None:
+    stack = await build_stack()
+    parent = await stack.seed('done', 'P')
+    child = await stack.seed('pending', 'C', dependencies=[parent])
+
+    refused = await _cancel(stack, parent, reopen_reason='re-scoped')
+    result = await _cancel(
+        stack, parent, children={child: {'action': 'keep'}}, reopen_reason='re-scoped',
+    )
+
+    _assert_refusal(refused, 'cancel_children_undispositioned', parent)
+    assert 'error' not in result, result
+    assert result['executed'] == [{'child': child, 'action': 'keep', 'outcome': 'stamped'}]
+    assert (await stack.read(parent))['status'] == 'cancelled'
+    assert _only_entry(await stack.read(child)).action == 'keep'
+
+
+@pytest.mark.asyncio
+async def test_a_subtask_cancel_takes_the_ungated_path(build_stack: StackBuilder) -> None:
+    """PRD §9: a dotted id is no parent the gate enumerates; it goes straight to the
+    transition, which this store refuses for its own reason."""
+    stack = await build_stack()
+    parent = await stack.seed('pending', 'P')
+    await stack.seed('pending', 'C', dependencies=[parent])
+
+    result = await _cancel(stack, f'{parent}.1')
+
+    assert 'cancel_children' not in str(result.get('error')), result
+    assert 'dotted task ids are not supported' in result['error'], result
+    assert (await stack.read(parent))['status'] == 'pending'
+
+
+@pytest.mark.asyncio
 async def test_a_refusal_is_not_recorded_for_idempotent_replay(build_stack: StackBuilder) -> None:
     stack = await build_stack()
     family = await _family(stack)
@@ -1016,77 +890,6 @@ async def test_an_external_child_is_repointed_in_its_own_project(build_stack: St
 # Failure, race and replay (PRD §4.5 partial-failure contract, §4.6, rows 10-12 and 29).
 
 
-class _ScriptedBackend(SqliteTaskBackend):
-    """A real store whose child writes a test can fail, hold, or follow with one more write."""
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self.fail_for: set[str] = set()
-        self.hold_update: dict[str, asyncio.Event] = {}
-        self.holding = asyncio.Event()
-        self.after_update: dict[str, Callable[[], Awaitable[Any]]] = {}
-        self.update_calls: Counter[str] = Counter()
-        self.lose_status_for: set[str] = set()
-        self.fail_read_for: set[str] = set()
-
-    async def get_task(self, task_id: str, project_root: str, tag: str | None = None) -> dict:
-        if task_id in self.fail_read_for:
-            raise RuntimeError(f'injected get_task failure for task {task_id}')
-        return await super().get_task(task_id, project_root, tag)
-
-    async def _not_persisted(
-        self, task_id: str, status: str, project_root: str, tag: str | None,
-    ) -> StatusWriteNotPersistedResult:
-        stored = await self.get_task(task_id, project_root, tag)
-        return {
-            'success': False,
-            'error': 'status_write_not_persisted',
-            'task_id': task_id,
-            'requested_status': status,
-            'actual_status': stored.get('status'),
-        }
-
-    async def set_task_status(
-        self, task_id: str, status: str, project_root: str, tag: str | None = None,
-        **kwargs: Any,
-    ) -> Any:
-        if task_id in self.lose_status_for:
-            return await self._not_persisted(task_id, status, project_root, tag)
-        return await super().set_task_status(task_id, status, project_root, tag, **kwargs)
-
-    async def set_status_and_stamp_audit(
-        self, task_id: str, status: str, project_root: str, tag: str | None = None,
-        **kwargs: Any,
-    ) -> Any:
-        if task_id in self.lose_status_for:
-            return await self._not_persisted(task_id, status, project_root, tag)
-        return await super().set_status_and_stamp_audit(
-            task_id, status, project_root, tag, **kwargs,
-        )
-
-    async def add_dependency(
-        self, task_id: str, depends_on: str, project_root: str, tag: str | None = None,
-    ) -> Any:
-        if task_id in self.fail_for:
-            raise RuntimeError(f'injected add_dependency failure for task {task_id}')
-        return await super().add_dependency(task_id, depends_on, project_root, tag)
-
-    async def update_task(self, task_id: str, project_root: str, *args: Any, **kwargs: Any) -> Any:
-        if (held := self.hold_update.get(task_id)) is not None:
-            self.holding.set()
-            await held.wait()
-        result = await super().update_task(task_id, project_root, *args, **kwargs)
-        self.update_calls[task_id] += 1
-        if (follow := self.after_update.pop(task_id, None)) is not None:
-            await follow()
-        return result
-
-
-def _scripted(stack: Stack) -> _ScriptedBackend:
-    assert isinstance(stack.backend, _ScriptedBackend)
-    return stack.backend
-
-
 def _keep_and_repoint(family: Family) -> dict[str, Any]:
     return {
         family.spawned: {'action': 'keep'},
@@ -1098,8 +901,8 @@ def _keep_and_repoint(family: Family) -> dict[str, Any]:
 async def test_a_failed_child_write_leaves_the_parent_live_and_a_retry_converges(
     build_stack: StackBuilder,
 ) -> None:
-    stack = await build_stack(backend_factory=_ScriptedBackend)
-    backend = _scripted(stack)
+    stack = await build_stack(backend_factory=ScriptedBackend)
+    backend = scripted(stack)
     family = await _family(stack)
     call = {
         'children': _keep_and_repoint(family),
@@ -1140,8 +943,8 @@ async def test_a_failed_child_write_leaves_the_parent_live_and_a_retry_converges
 async def test_a_failed_child_read_stops_the_run_at_the_read_step(
     build_stack: StackBuilder,
 ) -> None:
-    stack = await build_stack(backend_factory=_ScriptedBackend)
-    backend = _scripted(stack)
+    stack = await build_stack(backend_factory=ScriptedBackend)
+    backend = scripted(stack)
     family = await _family(stack)
     call = {
         'children': _keep_and_repoint(family),
@@ -1173,12 +976,56 @@ async def test_a_failed_child_read_stops_the_run_at_the_read_step(
     assert (await stack.read(family.parent))['status'] == 'cancelled'
 
 
+async def _with_unreadable_dispositions(stack: Stack) -> tuple[str, str]:
+    parent = await stack.seed('pending', 'P')
+    child = await stack.seed('pending', 'C', dependencies=[parent])
+    await stack.backend.update_task(
+        child, stack.root,
+        metadata=json.dumps({'cancel_dispositions': 'not a list'}), metadata_mode='merge',
+    )
+    return parent, child
+
+
+@pytest.mark.asyncio
+async def test_a_stamp_over_an_unreadable_dispositions_list_fails_at_the_stamp_step(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack()
+    parent, child = await _with_unreadable_dispositions(stack)
+
+    result = await _cancel(stack, parent, children={child: {'action': 'keep'}})
+
+    _assert_refusal(result, 'cancel_children_execution_failed', parent)
+    assert result['executed'] == []
+    assert (result['failed']['child'], result['failed']['step']) == (child, 'stamp')
+    assert 'cancel_dispositions' in result['failed']['error']
+    assert (await stack.read(child))['metadata']['cancel_dispositions'] == 'not a list'
+    assert (await stack.read(parent))['status'] == 'pending'
+
+
+@pytest.mark.asyncio
+async def test_a_moot_over_an_unreadable_dispositions_list_leaves_the_child_live(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack()
+    parent, child = await _with_unreadable_dispositions(stack)
+
+    result = await _cancel(stack, parent, children={child: {'action': 'moot'}})
+
+    _assert_refusal(result, 'cancel_children_execution_failed', parent)
+    assert (result['failed']['child'], result['failed']['step']) == (child, 'set_task_status')
+    assert 'CancelChildrenInvalid' in result['failed']['error']
+    stored = await stack.read(child)
+    assert (stored['status'], stored['metadata']['cancel_dispositions']) == ('pending', 'not a list')
+    assert (await stack.read(parent))['status'] == 'pending'
+
+
 @pytest.mark.asyncio
 async def test_a_dependent_landing_mid_run_is_refused_by_the_verifier(
     build_stack: StackBuilder,
 ) -> None:
-    stack = await build_stack(backend_factory=_ScriptedBackend)
-    backend = _scripted(stack)
+    stack = await build_stack(backend_factory=ScriptedBackend)
+    backend = scripted(stack)
     family = await _family(stack)
     newcomer = await stack.seed('pending', 'D')
     children = _keep_and_repoint(family)
@@ -1223,8 +1070,8 @@ async def test_a_dependent_landing_mid_run_is_refused_by_the_verifier(
 async def test_a_parent_write_refused_after_execution_reports_what_was_executed(
     build_stack: StackBuilder,
 ) -> None:
-    stack = await build_stack(backend_factory=_ScriptedBackend)
-    backend = _scripted(stack)
+    stack = await build_stack(backend_factory=ScriptedBackend)
+    backend = scripted(stack)
     family = await _family(stack)
     call = {
         'children': _keep_and_repoint(family),
@@ -1279,31 +1126,38 @@ async def test_a_recorded_success_is_replayed_without_writing(build_stack: Stack
 
 @pytest.mark.asyncio
 async def test_a_concurrent_identical_retry_waits_and_replays(build_stack: StackBuilder) -> None:
-    stack = await build_stack(backend_factory=_ScriptedBackend)
-    backend = _scripted(stack)
+    """The second call's outer replay lookup misses while the first holds the parent lock,
+    so only the in-lock re-check, its second lookup, can replay the first's result."""
+    stack = await build_stack(
+        backend_factory=ScriptedBackend, journal_factory=LookupRecordingJournal,
+    )
+    backend = scripted(stack)
+    journal = recording_journal(stack)
     family = await _family(stack)
     release = asyncio.Event()
     backend.hold_update[family.spawned] = release
+    op = 'op-cancel-concurrent'
     call = {
         'children': {family.spawned: {'action': 'keep'}, family.dependent: {'action': 'keep'}},
         'agent_id': _CANCELLER,
-        'client_op_id': 'op-cancel-concurrent',
+        'client_op_id': op,
     }
 
     first = asyncio.create_task(_cancel(stack, family.parent, **call))
     holding = asyncio.create_task(backend.holding.wait())
     await asyncio.wait({first, holding}, return_when=asyncio.FIRST_COMPLETED)
     assert holding.done(), 'the first call finished without reaching the held stamp'
+    assert journal.hits(op) == [False, False]
     second = asyncio.create_task(_cancel(stack, family.parent, **call))
-    await asyncio.sleep(0.2)
+    await asyncio.wait_for(journal.wait_for_lookups(op, 3), timeout=30)
     release.set()
     first_result, second_result = await asyncio.wait_for(
         asyncio.gather(first, second), timeout=30,
     )
 
     assert 'error' not in first_result, first_result
-    assert second_result == first_result or second_result.get('late_disposition') is True
-    assert second_result.get('no_op') is not True or second_result.get('late_disposition') is True
+    assert journal.hits(op) == [False, False, False, True]
+    assert second_result == first_result
     assert {child: backend.update_calls[child] for child in (family.spawned, family.dependent)} == {
         family.spawned: 1, family.dependent: 1,
     }
@@ -1663,6 +1517,32 @@ async def test_observe_mode_still_validates_and_executes_a_supplied_map(
         [family.dependent],
     ]
     assert view['enforce'] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('enforce', [True, False])
+async def test_a_child_covered_only_by_an_older_stamp_is_undispositioned_in_both_modes(
+    build_stack: StackBuilder, enforce: bool,
+) -> None:
+    """The pre-check counts only what the call names; observe mode must journal what
+    enforce mode refuses, though the verifier alone would count the stamp as cover."""
+    stack = await build_stack(enforce=enforce)
+    parent = await stack.seed('pending', 'P')
+    dependent = await stack.seed('pending', 'C2', dependencies=[parent])
+    await _stamp(stack, dependent, _entry({'action': 'keep'}, stack.ref(parent)))
+
+    result = await _cancel(stack, parent, agent_id=_CANCELLER)
+
+    rows = [json.loads(row['params']) for row in await _would_refuse_rows(stack)]
+    if enforce:
+        _assert_refusal(result, 'cancel_children_undispositioned', parent)
+        assert result['undispositioned'] == [dependent]
+        assert rows == []
+        assert (await stack.read(parent))['status'] == 'pending'
+    else:
+        assert 'error' not in result, result
+        assert [row['undispositioned'] for row in rows] == [[dependent]]
+        assert (await stack.read(parent))['status'] == 'cancelled'
 
 
 @pytest.mark.asyncio

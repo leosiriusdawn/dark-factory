@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
+from _fm_git_repos import _init_git_repo, git_stdout
 from shared import task_deferral
 from shared.cancel_dispositions import CancelDispositionEntryVariant
 from shared.project_layout import tasks_db
@@ -112,22 +113,9 @@ class Stack:
         return replace(self, interceptor=interceptor, server=server)
 
 
-def _git(root: Path, *args: str) -> str:
-    done = subprocess.run(
-        ['git', '-C', str(root), *args], check=True, capture_output=True, text=True,
-    )
-    return done.stdout.strip()
-
-
 def _git_main_checkout(root: Path) -> str:
     """A real main checkout, so the tool layer's project_root resolution runs unpatched."""
-    root.mkdir()
-    _git(root, 'init', '-q', '-b', 'main')
-    _git(root, 'config', 'user.email', 'deferral-gate@test')
-    _git(root, 'config', 'user.name', 'deferral-gate')
-    (root / 'README').write_text('deferral gate fixture\n')
-    _git(root, 'add', 'README')
-    _git(root, 'commit', '-q', '-m', 'seed')
+    _init_git_repo(root)
     return str(root.resolve())
 
 
@@ -553,7 +541,7 @@ async def test_csv_entry_applies_one_record_to_every_id(stack: Stack) -> None:
 async def _exit_arguments(stack: Stack, exit_status: str) -> dict[str, Any]:
     if exit_status != 'done':
         return {}
-    head = _git(Path(stack.root), 'rev-parse', 'HEAD')
+    head = git_stdout(stack.root, 'rev-parse', 'HEAD')
     return {'done_provenance': {'kind': 'found_on_main', 'commit': head, 'note': 'test'}}
 
 

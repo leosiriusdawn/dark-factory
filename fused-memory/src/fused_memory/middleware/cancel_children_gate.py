@@ -20,6 +20,7 @@ from shared.cancel_dispositions import (
     CANCEL_CHILDREN_SKILL,
     CHILD_CANCELLING_ACTIONS,
     MISSING_FILES_CAP,
+    PAYLOAD_ID_CAP,
     CancelAction,
     CancelChildrenInvalid,
     CancelChildrenInvalidReason,
@@ -106,8 +107,10 @@ def enforce_reader(config: FusedMemoryConfig | None) -> Callable[[], bool]:
     return lambda: config is not None and config.cancel_children.enforce
 
 
-def is_live(status: str) -> bool:
-    return status not in TERMINAL
+def status_is_live(status: str | None) -> bool:
+    """A stored status's liveness. A status the read did not return (None) counts as live,
+    so a task of unknown status is never waved through."""
+    return status is None or status not in TERMINAL
 
 
 def _stored_entries(metadata: object) -> tuple[CancelDispositionEntryVariant, ...] | InvalidEntries:
@@ -160,7 +163,7 @@ class Relative:
 
     key: ChildKey
     relation: ChildRelation
-    status: str
+    status: str | None
     project_root: str
 
     @property
@@ -169,7 +172,7 @@ class Relative:
 
     @property
     def live(self) -> bool:
-        return is_live(self.status)
+        return status_is_live(self.status)
 
 
 def _key_order(key: ChildKey) -> tuple[bool, int, str]:
@@ -198,17 +201,20 @@ class Family:
     known_roots: int
     depends_on: Mapping[int, tuple[int, ...]]
     statuses: Mapping[int, str]
-    with_live_children: frozenset[int]
+    with_live_children: frozenset[int] | None
 
     @property
     def live(self) -> tuple[Relative, ...]:
         return tuple(relative for relative in self.relatives if relative.live)
 
-    def is_live(self, task: int) -> bool:
-        """A local task's liveness from the store, relative or only stamped (PRD §4.3's V);
-        a task the status read did not return counts as live, so it is never waved through."""
-        status = self.statuses.get(task)
-        return status is None or is_live(status)
+    def task_is_live(self, task: int) -> bool:
+        """A local task's liveness from the store, relative or only stamped (PRD §4.3's V)."""
+        return status_is_live(self.statuses.get(task))
+
+    def has_live_children(self, task: int) -> bool:
+        if self.with_live_children is None:
+            raise ValueError(f'family of {self.parent_id} was enumerated without its live children')
+        return task in self.with_live_children
 
     def find(self, key: ChildKey) -> Relative | None:
         return next((relative for relative in self.relatives if relative.key == key), None)
@@ -310,6 +316,20 @@ def _relation(spawned: bool, dependent: bool) -> ChildRelation:
     return ChildRelation.SPAWNED_FROM if spawned else ChildRelation.DEPENDENT
 
 
+async def family_with_live_children(
+    reader: TaskBackendProtocol, family: Family, tag: str | None,
+) -> Family:
+    """The family with the tasks that have live children of their own: a project-wide read."""
+    depended_on_by_live = {
+        dep
+        for task, deps in family.depends_on.items()
+        if status_is_live(family.statuses.get(task))
+        for dep in deps
+    }
+    spawners = await _live_spawners(reader, family.project_root, tag)
+    return replace(family, with_live_children=frozenset(depended_on_by_live | spawners))
+
+
 async def enumerate_family(
     reader: TaskBackendProtocol,
     *,
@@ -317,8 +337,10 @@ async def enumerate_family(
     project_root: str,
     tag: str | None,
     known_roots: Mapping[str, str],
+    read_live_children: bool = True,
 ) -> Family:
-    """The parent's relatives of every status, read fresh from the store."""
+    """The parent's relatives of every status, read fresh from the store; without
+    read_live_children the family cannot say which tasks have live children."""
     project_id = resolve_project_id(project_root)
     spawned = await _spawned_from(reader, project_root, parent_id, tag)
     edges = await reader.get_dependency_edges(project_root, tag)
@@ -333,7 +355,7 @@ async def enumerate_family(
         Relative(
             key=task,
             relation=_relation(task in spawned, task in dependents),
-            status=statuses.get(task, spawned.get(task, TaskStatus.DONE)),
+            status=statuses.get(task, spawned.get(task)),
             project_root=project_root,
         )
         for task in sorted(set(spawned) | dependents)
@@ -347,13 +369,7 @@ async def enumerate_family(
         if known_roots
         else ((), False)
     )
-    live_dependents_of = {
-        dep
-        for task, deps in depends_on.items()
-        if is_live(statuses.get(task, TaskStatus.DONE))
-        for dep in deps
-    }
-    return Family(
+    family = Family(
         parent_id=parent_id,
         project_id=project_id,
         project_root=project_root,
@@ -362,10 +378,9 @@ async def enumerate_family(
         known_roots=len(known_roots),
         depends_on=depends_on,
         statuses=statuses,
-        with_live_children=frozenset(
-            live_dependents_of | await _live_spawners(reader, project_root, tag)
-        ),
+        with_live_children=None,
     )
+    return await family_with_live_children(reader, family, tag) if read_live_children else family
 
 
 def _missing_from_main(project_root: str, declared: list[str]) -> list[str]:
@@ -401,7 +416,7 @@ async def child_row(
         deps = family.depends_on.get(relative.key, ())
         depends_on_superseder = any(s in deps for s in superseded_by)
         named = relative.key in superseded_by
-        has_live_children = relative.key in family.with_live_children
+        has_live_children = family.has_live_children(relative.key)
         project_id = family.project_id
     return ChildRow(
         id=relative.task_id,
@@ -428,19 +443,25 @@ async def live_rows(
     *,
     superseded_by: tuple[int, ...],
     tag: str | None,
+    limit: int | None = None,
 ) -> tuple[ChildRow, ...]:
-    ordered = sorted(family.live, key=lambda relative: _key_order(relative.key))
+    """The first *limit* live children's rows in key order (all of them by default)."""
+    ordered = sorted(family.live, key=lambda relative: _key_order(relative.key))[:limit]
     return tuple([
         await child_row(reader, family, relative, superseded_by=superseded_by, tag=tag)
         for relative in ordered
     ])
 
 
-async def _live_rows_json(
+async def _capped_children(
     reader: TaskBackendProtocol, family: Family, request: CancelRequest,
-) -> list[dict[str, Any]]:
-    rows = await live_rows(reader, family, superseded_by=request.superseded_by, tag=request.tag)
-    return rows_to_json(rows)
+) -> dict[str, Any]:
+    """The payload's children in capped()'s shape, reading only the rows the cap keeps."""
+    rows = await live_rows(
+        reader, family,
+        superseded_by=request.superseded_by, tag=request.tag, limit=PAYLOAD_ID_CAP,
+    )
+    return {'children': rows_to_json(rows), 'children_total': len(family.live)}
 
 
 def parse_parent_id(task_id: str) -> int:
@@ -551,9 +572,13 @@ class Nested:
 
 @dataclass(frozen=True)
 class Undispositioned:
-    keys: tuple[str, ...]
+    uncovered: frozenset[ChildKey]
     defaulted_keep: tuple[str, ...]
     already_terminal: tuple[str, ...] = ()
+
+    @property
+    def keys(self) -> tuple[str, ...]:
+        return _ordered_text(self.uncovered)
 
 
 @dataclass(frozen=True)
@@ -617,7 +642,7 @@ def coverage(
         return invalid
     for child in sorted(key for key in request.children if isinstance(key, int)):
         cancelling = request.children[child].action in CHILD_CANCELLING_ACTIONS
-        if cancelling and family.is_live(child) and child in family.with_live_children:
+        if cancelling and family.task_is_live(child) and family.has_live_children(child):
             return Nested(child)
     undispositioned, defaulted_keep = _uncovered(family, request, request.children)
     terminal = {
@@ -626,7 +651,7 @@ def coverage(
     }
     if undispositioned:
         return Undispositioned(
-            _ordered_text(undispositioned), _ordered_text(defaulted_keep), _ordered_text(terminal),
+            frozenset(undispositioned), _ordered_text(defaulted_keep), _ordered_text(terminal),
         )
     return Covered(_ordered_text(terminal), _ordered_text(defaulted_keep))
 
@@ -858,13 +883,18 @@ class _Planned:
 
 @dataclass(frozen=True)
 class CancelPlan:
-    """What the gate did before the parent's own transition, and what that transition records."""
+    """What the gate did before the parent's own transition, and what that transition records.
+
+    prechecked_undispositioned is what the pre-check found nothing covering, which observe
+    mode lets through: the verifier's would-refuse row names it alongside its own finding.
+    """
 
     request: CancelRequest
     executed: tuple[Executed, ...]
     defaulted_keep: tuple[str, ...]
     already_terminal: tuple[str, ...]
     reports_children: bool
+    prechecked_undispositioned: frozenset[ChildKey] = frozenset()
 
     @property
     def cause(self) -> CancelDispositionEntryVariant | None:
@@ -934,7 +964,7 @@ async def _execute_one(
         task = await reader.get_task(planned.task_id, planned.project_root, request.tag)
     except Exception as exc:
         raise _StepFailed(ExecutionStep.READ, f'{type(exc).__name__}: {exc}') from exc
-    if not is_live(str(task.get('status'))):
+    if not status_is_live(task.get('status')):
         return ExecutionOutcome.ALREADY_TERMINAL
     entry = planned.entry
     if entry.action in CHILD_CANCELLING_ACTIONS:
@@ -1201,6 +1231,9 @@ class CancelChildrenGate:
             defaulted_keep=verdict.defaulted_keep,
             already_terminal=verdict.already_terminal,
             reports_children=bool(family.live) or request.names_children,
+            prechecked_undispositioned=(
+                verdict.uncovered if isinstance(verdict, Undispositioned) else frozenset()
+            ),
         )
         result = await transition(plan)
         if write_failure_reason(result) is not None:
@@ -1260,7 +1293,8 @@ class CancelChildrenGate:
     async def verify(self, plan: CancelPlan, reader: TaskBackendProtocol) -> dict[str, Any] | None:
         """The second enforcement point, under the parent's write lock: every live child,
         read fresh, carries a covering entry or is named by the plan. In observe mode the
-        refusal it would return is journalled as the one cancel_children_would_refuse row."""
+        refusal it would return, naming what the pre-check let through as well, is
+        journalled as the one cancel_children_would_refuse row."""
         request = plan.request
         known_roots = self._known_roots()
         family = await enumerate_family(
@@ -1269,17 +1303,21 @@ class CancelChildrenGate:
             project_root=request.project_root,
             tag=request.tag,
             known_roots=known_roots,
+            read_live_children=False,
         )
-        if not family.live:
+        uncovered: set[ChildKey] = set()
+        defaulted_keep: set[ChildKey] = set()
+        if family.live:
+            stamped = await _stamped_for_parent(reader, request, known_roots)
+            dispositioned = [
+                key for key, stamp in stamped.items() if _stamp_covers(key, stamp, family)
+            ]
+            uncovered, defaulted_keep = _uncovered(family, request, dispositioned)
+        undispositioned = uncovered | plan.prechecked_undispositioned
+        if not undispositioned:
             return None
-        stamped = await _stamped_for_parent(reader, request, known_roots)
-        dispositioned = [
-            key for key, stamp in stamped.items() if _stamp_covers(key, stamp, family)
-        ]
-        uncovered, defaulted_keep = _uncovered(family, request, dispositioned)
-        if not uncovered:
-            return None
-        verdict = Undispositioned(_ordered_text(uncovered), _ordered_text(defaulted_keep))
+        family = await family_with_live_children(reader, family, request.tag)
+        verdict = Undispositioned(frozenset(undispositioned), _ordered_text(defaulted_keep))
         enforce = self._enforce()
         refusal = await self._undispositioned_payload(
             verdict, request, family, reader, executed=plan.executed, observed=not enforce,
@@ -1314,7 +1352,7 @@ class CancelChildrenGate:
             f'depending on, or stamped by task {request.task_id}; '
             f'get_cancel_children lists them. Nothing was written.',
             **capped('unknown', verdict.keys),
-            **capped('children', await _live_rows_json(reader, family, request)),
+            **await _capped_children(reader, family, request),
         )
 
     async def _undispositioned_payload(
@@ -1340,7 +1378,7 @@ class CancelChildrenGate:
             CancelChildrenRefusalCode.UNDISPOSITIONED,
             request.task_id,
             hint,
-            **capped('children', await _live_rows_json(reader, family, request)),
+            **await _capped_children(reader, family, request),
             **capped('undispositioned', verdict.keys),
             **capped('defaulted_keep', verdict.defaulted_keep),
             **written,

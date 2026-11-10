@@ -1571,7 +1571,7 @@ class TaskInterceptor:
             await self._idempotency_record(client_op_id, 'set_task_status', csv_result)
             return csv_result
 
-        result = await self._route_status_change(
+        return await self._route_status_change(
             tm,
             task_id=task_id,
             status=status,
@@ -1586,8 +1586,6 @@ class TaskInterceptor:
             cause=_cancel_cause,
             client_op_id=client_op_id,
         )
-        await self._idempotency_record(client_op_id, 'set_task_status', result)
-        return result
 
     async def _route_status_change(
         self,
@@ -1608,11 +1606,14 @@ class TaskInterceptor:
         client_op_id: str | None = None,
     ) -> dict:
         """One id's status change, single or batch member: a top-level cancel (or any call
-        carrying dispositions) runs the cancel-children gate, anything else goes straight on."""
+        carrying dispositions) runs the cancel-children gate, anything else goes straight on.
+        The outcome is recorded under client_op_id, which a batch member never carries."""
         carried = (children, superseded_by, co_cancelled)
         gated = status == TaskStatus.CANCELLED and task_id.isdecimal()
         if not gated and all(arg is None for arg in carried):
-            return await transition(None)
+            result = await transition(None)
+            await self._idempotency_record(client_op_id, 'set_task_status', result)
+            return result
         request = parse_cancel_request(
             task_id=task_id,
             status=status,
@@ -1640,13 +1641,16 @@ class TaskInterceptor:
         client_op_id: str | None,
         transition: Transition,
     ) -> dict:
-        """One parent's cancel under its per-parent lock, a concurrent identical call replayed."""
+        """One parent's cancel under its per-parent lock. The outcome is recorded before the
+        lock is released, so a concurrent identical call waiting on it replays that outcome."""
         async with self._cancel_gate.parent_lock(request.project_id, request.parent_id):
             if (hit := await self._idempotency_replay(client_op_id)) is not None:
                 return hit
-            return await self._cancel_gate.cancel(
+            result = await self._cancel_gate.cancel(
                 request, reader=tm, writer=self, transition=transition,
             )
+            await self._idempotency_record(client_op_id, 'set_task_status', result)
+            return result
 
     async def _journal_deferral_refusal(
         self,
