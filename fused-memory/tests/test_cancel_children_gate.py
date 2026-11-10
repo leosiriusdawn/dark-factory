@@ -1753,3 +1753,15 @@ async def test_an_unreadable_known_root_does_not_break_an_executed_map(
     assert 'error' not in result, result
     assert result['executed'] == [{'child': dependent, 'action': 'moot', 'outcome': 'cancelled'}]
     assert (await stack.read(parent))['status'] == 'cancelled'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('pad', [' {}', '{} ', ' {} '])
+async def test_a_padded_id_is_gated_like_the_bare_id(build_stack: StackBuilder, pad: str) -> None:
+    stack = await build_stack()
+    family = await _family(stack)
+
+    result = await _cancel(stack, pad.format(family.parent))
+
+    _assert_refusal(result, 'cancel_children_undispositioned', family.parent)
+    assert (await stack.read(family.parent))['status'] == 'pending'

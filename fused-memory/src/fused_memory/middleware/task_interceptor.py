@@ -1483,6 +1483,7 @@ class TaskInterceptor:
         on the child it cancels. A comma-separated call carries none of them:
         each id is gated with the batch's other members as its co_cancelled.
         """
+        task_id = task_id.strip()
         if (hit := await self._idempotency_replay(client_op_id)) is not None:
             return hit
         if err := await self._backlog_gate(project_root):
