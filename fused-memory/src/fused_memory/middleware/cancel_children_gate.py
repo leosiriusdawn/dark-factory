@@ -452,6 +452,10 @@ class CancelRequest:
     def names_children(self) -> bool:
         return bool(self.children or self.co_cancelled)
 
+    @property
+    def carries_dispositions(self) -> bool:
+        return self.names_children or bool(self.superseded_by)
+
 
 def _co_cancelled(raw: object, *, parent_id: int) -> frozenset[int]:
     ids = list(raw) if isinstance(raw, list | tuple) else None
@@ -943,6 +947,32 @@ async def _execute(
     return tuple(executed)
 
 
+async def _stamp_superseded_by(
+    request: CancelRequest, parent: Mapping[str, Any], writer: TaskWriter,
+) -> bool:
+    """Write a cancelled parent's superseded_by; whether it landed is the write's own answer."""
+    superseded_by = list(request.superseded_by)
+    stored = raw_metadata_dict(parent.get('metadata'), source='cancel_children_gate')
+    if stored.get('superseded_by') == superseded_by:
+        return True
+    try:
+        await _write_step(ExecutionStep.STAMP, writer.update_task(
+            request.task_id,
+            request.project_root,
+            agent_id=request.agent_id,
+            metadata=json.dumps({'superseded_by': superseded_by}),
+            metadata_mode='merge',
+            tag=request.tag,
+        ))
+    except _StepFailed as failed:
+        logger.warning(
+            'cancel_children: superseded_by not stamped on cancelled task %s: %s',
+            request.task_id, failed.error,
+        )
+        return False
+    return True
+
+
 @dataclass
 class _KeyedLock:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -1059,21 +1089,11 @@ class CancelChildrenGate:
         hand the parent to *transition* with the plan its write records."""
         parent = await reader.get_task(request.task_id, request.project_root, request.tag)
         status = parent.get('status')
+        if status == TaskStatus.CANCELLED and request.carries_dispositions:
+            return await self._late(request, parent, reader=reader, writer=writer)
         if status == TaskStatus.CANCELLED or (status == TaskStatus.DONE and not request.reopens):
             return await transition(None)
-        known_roots = self._known_roots()
-        family = await self.enumerate(
-            reader,
-            parent_id=request.parent_id,
-            project_root=request.project_root,
-            tag=request.tag,
-            agent_id=request.agent_id,
-            known_roots=known_roots,
-        )
-        stamped = (
-            await _stamped_for_parent(reader, request, known_roots)
-            if request.names_children else {}
-        )
+        family, stamped = await self._family_and_stamped(request, reader)
         verdict = coverage(request, family, stamped=stamped.keys())
         if not isinstance(verdict, Covered | Undispositioned) or (
             isinstance(verdict, Undispositioned) and self._enforce()
@@ -1095,6 +1115,56 @@ class CancelChildrenGate:
         if write_failure_reason(result) is not None:
             return result
         return {**result, **plan.result_fields()}
+
+    async def _family_and_stamped(
+        self, request: CancelRequest, reader: TaskBackendProtocol,
+    ) -> tuple[Family, dict[ChildKey, Stamped]]:
+        known_roots = self._known_roots()
+        family = await self.enumerate(
+            reader,
+            parent_id=request.parent_id,
+            project_root=request.project_root,
+            tag=request.tag,
+            agent_id=request.agent_id,
+            known_roots=known_roots,
+        )
+        stamped = (
+            await _stamped_for_parent(reader, request, known_roots)
+            if request.names_children else {}
+        )
+        return family, stamped
+
+    async def _late(
+        self,
+        request: CancelRequest,
+        parent: Mapping[str, Any],
+        *,
+        reader: TaskBackendProtocol,
+        writer: TaskWriter,
+    ) -> dict[str, Any]:
+        """PRD §4.9: dispositions for a parent already cancelled. Only the subset named is
+        executed (no coverage), and the parent's own transition is never re-entered."""
+        family, stamped = await self._family_and_stamped(request, reader)
+        verdict = coverage(request, family, stamped=stamped.keys())
+        if not isinstance(verdict, Covered | Undispositioned):
+            return await self._refusal_payload(verdict, request, family, reader)
+        executed = await _execute(
+            _planned_writes(request, family, stamped), request, reader=reader, writer=writer,
+        )
+        if isinstance(executed, ExecutionFailed):
+            return executed.to_error_dict()
+        result: dict[str, Any] = {
+            'success': True,
+            'no_op': True,
+            'late_disposition': True,
+            'task_id': request.task_id,
+            **capped('executed', [item.to_json() for item in executed]),
+        }
+        if request.superseded_by:
+            result['superseded_by_stamped'] = await _stamp_superseded_by(
+                request, parent, writer,
+            )
+        return result
 
     async def verify(self, plan: CancelPlan, reader: TaskBackendProtocol) -> dict[str, Any] | None:
         """The second enforcement point, under the parent's write lock: every live child,

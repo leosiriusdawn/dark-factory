@@ -1186,6 +1186,14 @@ def _assert_late(result: dict[str, Any], parent: str) -> None:
     assert result['task_id'] == parent, result
 
 
+async def _write_rows(stack: Stack) -> list[dict[str, Any]]:
+    """Every journalled write; the per-enumeration external-unchecked audit row is not one."""
+    return [
+        row for row in await stack.journal.get_stored_ops_since('1970-01-01', limit=10_000)
+        if row['operation'] != 'cancel_children_external_unchecked'
+    ]
+
+
 def _repoint_onto(task_id: str) -> dict[str, Any]:
     return {'action': 'repoint', 'onto': [int(task_id)]}
 
@@ -1263,7 +1271,7 @@ async def test_a_repeated_late_call_changes_nothing(build_stack: StackBuilder) -
     }
 
     await _cancel(stack, late.parent, **call)
-    written = await stack.journal.get_stored_ops_since('1970-01-01', limit=10_000)
+    written = await _write_rows(stack)
     repeated = await _cancel(stack, late.parent, **call)
 
     _assert_late(repeated, late.parent)
@@ -1271,7 +1279,7 @@ async def test_a_repeated_late_call_changes_nothing(build_stack: StackBuilder) -
         {'child': late.dependent, 'action': 'repoint', 'outcome': 'unchanged'},
         {'child': late.spawned, 'action': 'keep', 'outcome': 'unchanged'},
     ]
-    assert await stack.journal.get_stored_ops_since('1970-01-01', limit=10_000) == written
+    assert await _write_rows(stack) == written
 
 
 @pytest.mark.asyncio
