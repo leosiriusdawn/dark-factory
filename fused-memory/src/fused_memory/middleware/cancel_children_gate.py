@@ -63,7 +63,7 @@ from fused_memory.models.scope import known_project_roots_from_env, resolve_proj
 logger = logging.getLogger(__name__)
 
 _LIVE_STATUSES = sorted(status.value for status in ACTIVE)
-_LOOKUP_PAGE = 2 * DEFAULT_LOOKUP_LIMIT
+LOOKUP_PAGE = 2 * DEFAULT_LOOKUP_LIMIT
 
 
 class KnownRootsSource(Protocol):
@@ -219,13 +219,16 @@ async def find_all(
     tag: str | None,
     statuses: list[str] | None = None,
     include_value: bool = False,
+    page_size: int = LOOKUP_PAGE,
 ) -> list[MetadataLookupRow]:
     """Every match of one metadata lookup, paged on its total so none is cut off."""
+    if page_size < 1:
+        raise ValueError(f'find_all page_size must be at least 1, got {page_size}')
     rows: list[MetadataLookupRow] = []
     while True:
         page = await reader.find_tasks_by_metadata(
             project_root, key, value,
-            statuses=statuses, limit=_LOOKUP_PAGE, offset=len(rows), tag=tag,
+            statuses=statuses, limit=page_size, offset=len(rows), tag=tag,
             include_value=include_value,
         )
         rows.extend(page['results'])
