@@ -31,6 +31,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
 from urllib.parse import quote
 
@@ -326,6 +327,18 @@ class BacklogPolicy:
     def project_root_for(self, project_id: str) -> str | None:
         state = self._state.get(project_id)
         return state.project_root if state else None
+
+    def known_project_roots(self) -> Mapping[str, str]:
+        """Every project whose root is known, seeded or observed, as a read-only snapshot.
+
+        The accessor the cancel-children gate enumerates cross-project dependents through
+        (plans/cancel-with-children-prd.md §4.3); its only other accessor is project_root_for.
+        """
+        return MappingProxyType({
+            project_id: state.project_root
+            for project_id, state in self._state.items()
+            if state.project_root
+        })
 
     def _queue_pressure(self) -> int:
         """Global (un-sharded) queue depth + retries in flight."""
