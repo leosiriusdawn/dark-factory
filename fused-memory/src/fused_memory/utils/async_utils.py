@@ -34,14 +34,16 @@ The standard two-tier guard pattern separates these concerns:
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import threading
 from collections.abc import Awaitable, Callable, Iterable, Sequence
-from typing import Any, TypeVar
+from typing import Any, ParamSpec, TypeVar
 
 logger = logging.getLogger(__name__)
 
 _T = TypeVar('_T')
+_P = ParamSpec('_P')
 
 
 def propagate_cancellations(results: Sequence[Any]) -> None:  # Sequence, not list: callers may wrap/slice gather's return value
@@ -154,7 +156,9 @@ async def gather_or_raise(
     return results
 
 
-async def run_to_completion_in_thread(fn: Callable[..., _T], /, *args: Any, **kwargs: Any) -> _T:
+async def run_to_completion_in_thread(
+    fn: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs,
+) -> _T:
     """Run blocking *fn* on its own thread, and wait for it even when cancelled.
 
     A cancellation of the awaiter is held until *fn* finishes, then
@@ -171,21 +175,18 @@ async def run_to_completion_in_thread(fn: Callable[..., _T], /, *args: Any, **kw
     done: asyncio.Future[_T] = loop.create_future()
     name = getattr(fn, '__qualname__', repr(fn))
 
-    def _settle(result: Any, error: BaseException | None) -> None:
-        if error is None:
-            done.set_result(result)
-        else:
-            done.set_exception(error)
-
     def _run() -> None:
-        result: Any = None
         error: BaseException | None = None
+        settle: Callable[[], None]
         try:
             result = fn(*args, **kwargs)
         except BaseException as exc:
             error = exc
+            settle = functools.partial(done.set_exception, exc)
+        else:
+            settle = functools.partial(done.set_result, result)
         try:
-            loop.call_soon_threadsafe(_settle, result, error)
+            loop.call_soon_threadsafe(settle)
         except RuntimeError:
             _log_unreturned_error(name, error, 'its event loop has closed')
 
