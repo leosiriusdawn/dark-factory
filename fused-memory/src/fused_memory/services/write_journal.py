@@ -500,7 +500,7 @@ class WriteJournal:
         return self.data_dir / 'write_journal.db'
 
     async def initialize(self) -> None:
-        self.data_dir.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(self.data_dir.mkdir, parents=True, exist_ok=True)
         db_path = self.db_path
         conn = await connect_daemon(str(db_path))
         conn.row_factory = aiosqlite.Row

@@ -12,6 +12,7 @@ the SQLite runs.db schema.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -206,7 +207,7 @@ async def read_scheduler_events(
     import aiosqlite
 
     db_path = runs_db(project_root).resolve()
-    if not db_path.exists():
+    if not await asyncio.to_thread(db_path.exists):
         return {'events': [], 'count': 0}
 
     clauses: list[str] = []

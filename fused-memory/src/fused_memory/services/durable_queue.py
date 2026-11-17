@@ -275,7 +275,7 @@ class DurableWriteQueue:
     # -- lifecycle ------------------------------------------------------------
 
     async def initialize(self) -> None:
-        self._data_dir.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(self._data_dir.mkdir, parents=True, exist_ok=True)
         db_path = self._data_dir / 'write_queue.db'
         conn = await connect_daemon(str(db_path))
         conn.row_factory = aiosqlite.Row

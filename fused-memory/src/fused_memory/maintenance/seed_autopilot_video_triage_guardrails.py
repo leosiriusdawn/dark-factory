@@ -142,7 +142,9 @@ class SeedManager:
         *,
         source_path: Path | None = None,
     ) -> SeedReport:
-        payloads = load_guardrail_payloads(agent_id, source_path=source_path)
+        payloads = await asyncio.to_thread(
+            load_guardrail_payloads, agent_id, source_path=source_path
+        )
         project_ids = {p['project_id'] for p in payloads}
         if len(project_ids) != 1:
             raise RuntimeError(

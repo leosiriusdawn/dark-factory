@@ -198,6 +198,7 @@ Injectable ``now`` for deterministic tests.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -585,7 +586,7 @@ async def detect_live_workflow(
         orchestrator_live = (
             _orchestrator_live
             if _orchestrator_live is not None
-            else is_orchestrator_live_for(project_root)
+            else await asyncio.to_thread(is_orchestrator_live_for, project_root)
         )
 
     # Per-task corroboration gate (task 2963). Composes with — and runs after —

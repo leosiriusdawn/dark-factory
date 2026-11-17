@@ -1944,7 +1944,7 @@ class SqliteTaskBackend:
                 return access
 
             db_path = tasks_db(project_root)
-            db_path.parent.mkdir(parents=True, exist_ok=True)
+            await asyncio.to_thread(db_path.parent.mkdir, parents=True, exist_ok=True)
             conn = await connect_daemon(str(db_path))
             conn.row_factory = aiosqlite.Row
             await apply_full_durability_pragmas(conn, busy_timeout_ms=5000)
@@ -2336,7 +2336,7 @@ class SqliteTaskBackend:
             exist yet or the read fails for any reason.
         """
         db_path = tasks_db(project_root)
-        if not db_path.exists():
+        if not await asyncio.to_thread(db_path.exists):
             return {}
         # conn is opened *inside* the try (not before it) so that a failure
         # to even open the dedicated connection — e.g. a permission error,
