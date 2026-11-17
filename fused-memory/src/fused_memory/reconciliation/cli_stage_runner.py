@@ -801,9 +801,9 @@ def gc_run_config_dir(
 
     Synchronous and never raises. A coroutine reaches it only through
     ``fused_memory.utils.async_utils.run_to_completion_in_thread``, which
-    starts it before any cancellation point and lets it finish. A bare
-    ``asyncio.to_thread`` can drop unstarted work when its awaiter is
-    cancelled, and a SIGTERM-driven teardown is exactly what cancels it.
+    holds a cancellation until it finishes; a bare ``asyncio.to_thread``
+    would abandon or drop it, and a SIGTERM-driven teardown is exactly what
+    cancels it.
     """
     config_dir = run_config_dir_path(data_dir, run_id)
     if archive_root is None:

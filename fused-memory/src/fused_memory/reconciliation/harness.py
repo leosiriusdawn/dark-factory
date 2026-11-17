@@ -2692,8 +2692,9 @@ class ReconciliationHarness:
         finding: dict | None = None,
         resolved_fps: frozenset[str] | None = None,
     ) -> None:
-        """:meth:`_escalate` on its own thread: a cancelled caller neither
-        prevents nor interrupts the filing."""
+        """:meth:`_escalate` on its own thread through
+        ``run_to_completion_in_thread``: a cancellation of the caller waits for
+        the filing, then propagates."""
         await run_to_completion_in_thread(
             self._escalate, category, run_id, summary, detail,
             finding=finding, resolved_fps=resolved_fps,
@@ -4225,9 +4226,9 @@ class ReconciliationHarness:
         :meth:`_flush_cycle_summaries` so the persisted copy carries its markers.
 
         The GC runs on its own thread through ``run_to_completion_in_thread``,
-        so the loop stays free and no cancellation can skip or interrupt it. It
-        runs even when a second cancellation lands mid-write, and that
-        cancellation still propagates
+        so the loop stays free, and a cancellation landing during the GC waits
+        for it, then propagates. It runs even when a second cancellation lands
+        mid-write, and that cancellation still propagates
         (``tests/test_harness.py::test_run_full_cycle_finally_gcs_config_dir_despite_a_second_cancellation``).
         A GC failure is logged, never raised.
         """

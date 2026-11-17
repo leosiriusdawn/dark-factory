@@ -155,27 +155,27 @@ async def gather_or_raise(
 
 
 async def run_to_completion_in_thread(fn: Callable[..., _T], /, *args: Any, **kwargs: Any) -> _T:
-    """Run blocking *fn* on its own thread; cancelling the awaiter never stops it.
+    """Run blocking *fn* on its own thread, and wait for it even when cancelled.
 
-    Use this instead of ``asyncio.to_thread`` where the call must not be lost
-    to a cancellation. A cancelled ``to_thread`` awaiter cancels executor work
-    that has not started yet, and ``asyncio.run``'s shutdown cancels every
-    task. This helper starts *fn* on a non-daemon thread before its first
-    suspension point and never interrupts it, and interpreter shutdown joins
-    that thread. An exception *fn* raises after its awaiter has gone is
-    logged, not dropped.
+    A cancellation of the awaiter is held until *fn* finishes, then
+    re-raised; an exception *fn* raised meanwhile is logged. That is the
+    difference from ``asyncio.to_thread``, whose cancelled awaiter abandons the
+    work, and drops it entirely if it has not started. ``asyncio.run``'s
+    shutdown cancels and then gathers every task, so it too waits for *fn*.
+    Only a hard process exit stops *fn*: ``os._exit`` (``server/main.py::main``
+    after ``asyncio.run``, and its force-exit watchdog) or SIGKILL. A stuck *fn*
+    therefore holds its awaiter, and at shutdown the process until that
+    watchdog fires, so pass only bounded work.
     """
     loop = asyncio.get_running_loop()
-    future: asyncio.Future[_T] = loop.create_future()
+    done: asyncio.Future[_T] = loop.create_future()
     name = getattr(fn, '__qualname__', repr(fn))
 
     def _settle(result: Any, error: BaseException | None) -> None:
-        if future.done():
-            _log_orphaned_error(name, error)
-        elif error is None:
-            future.set_result(result)
+        if error is None:
+            done.set_result(result)
         else:
-            future.set_exception(error)
+            done.set_exception(error)
 
     def _run() -> None:
         result: Any = None
@@ -187,12 +187,22 @@ async def run_to_completion_in_thread(fn: Callable[..., _T], /, *args: Any, **kw
         try:
             loop.call_soon_threadsafe(_settle, result, error)
         except RuntimeError:
-            _log_orphaned_error(name, error)
+            _log_unreturned_error(name, error, 'its event loop has closed')
 
     threading.Thread(target=_run, name=f'run-to-completion:{name}', daemon=False).start()
-    return await future
+    held: asyncio.CancelledError | None = None
+    while not done.done():
+        try:
+            await asyncio.wait((done,))
+        except asyncio.CancelledError as cancellation:
+            if held is None:
+                held = cancellation
+    if held is not None:
+        _log_unreturned_error(name, done.exception(), 'a cancellation of its awaiter takes precedence')
+        raise held
+    return done.result()
 
 
-def _log_orphaned_error(name: str, error: BaseException | None) -> None:
+def _log_unreturned_error(name: str, error: BaseException | None, why: str) -> None:
     if error is not None:
-        logger.error('%s raised after its awaiter was cancelled', name, exc_info=error)
+        logger.error('%s raised, but %s', name, why, exc_info=error)
