@@ -2764,6 +2764,9 @@ class ReconciliationHarness:
         *liveness_unknown* says the target is filed because its liveness probe
         failed, not because it was confirmed not live (task 5370). It marks the
         WARNING-level filed log line; the record's detail does not carry it.
+
+        It blocks on the flock probe and queue I/O, so coroutines reach it
+        through ``asyncio.to_thread``.
         """
         # Mirrors _escalate's guard: on ImportError the module-level names are
         # left UNBOUND (not set to None as in targeted.py), so `HAS_ESCALATION`
@@ -5701,8 +5704,8 @@ class ReconciliationHarness:
                 # unparseable lock.
                 _corroboration_inputs_failed = False
                 try:
-                    _sched_state: SchedulerStateSnapshot | None = read_scheduler_state(
-                        Path(project_root)
+                    _sched_state: SchedulerStateSnapshot | None = await asyncio.to_thread(
+                        read_scheduler_state, Path(project_root)
                     )
                 except Exception:
                     logger.warning(
@@ -5712,7 +5715,9 @@ class ReconciliationHarness:
                     _sched_state = None
                     _corroboration_inputs_failed = True
                 try:
-                    _orch_started: datetime | None = orchestrator_started_at(project_root)
+                    _orch_started: datetime | None = await asyncio.to_thread(
+                        orchestrator_started_at, project_root
+                    )
                 except Exception:
                     logger.warning(
                         'orchestrator_started_at failed for %s; negative liveness '
@@ -6068,7 +6073,8 @@ class ReconciliationHarness:
                                 routed_liveness = await _task_liveness_memoised(
                                     routed_task_id
                                 )
-                                self._file_finding_task_escalation(
+                                await asyncio.to_thread(
+                                    self._file_finding_task_escalation,
                                     project_id, run_id, finding, persistence,
                                     task_id=routed_task_id,
                                     liveness_unknown=(
