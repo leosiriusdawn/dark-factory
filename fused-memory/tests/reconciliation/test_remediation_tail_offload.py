@@ -46,6 +46,7 @@ from reconciliation.harness_fixtures import (
     open_event_buffer,
     open_journal,
 )
+from reconciliation.orchestrator_lock_fixtures import held_orchestrator_lock
 from reconciliation.remediation_pass_fixtures import (
     finding_citing,
     in_progress_task,
@@ -57,6 +58,8 @@ pytest.importorskip('escalation.queue')
 from escalation.dedupe import compute_content_fingerprint
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from shared.project_layout import escalation_queue_dir
+from shared.scheduler_state import SchedulerStateSnapshot
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
@@ -768,6 +771,75 @@ class TestPersistentFindingsAreFiledOffTheLoop:
             e for e in esc_queue.get_pending() if 'Persistently unresolved' in e.summary
         ]
         assert len(stranded) == len(findings)
+        probe.assert_loop_stayed_free()
+
+
+# ── SITE 5: the pass's corroboration reads and its routed finding-task filing ─
+
+
+class TestCorroborationReadsLeaveTheLoop:
+    """The scheduler-state and orchestrator-lock reads the live-workflow gate
+    consumes are file reads, so the pass makes them off the loop."""
+
+    @pytest.mark.asyncio
+    async def test_corroboration_reads_leave_the_loop_free(
+        self, journal, event_buffer, memory_service, tmp_path, monkeypatch,
+    ):
+        _stub_probe(monkeypatch, [], live_ids=frozenset({'901'}), block=0.0)
+        _, _, run_pass = await prepare_remediation_pass(
+            journal=journal, event_buffer=event_buffer, memory_service=memory_service,
+            tmp_path=tmp_path, monkeypatch=monkeypatch,
+            findings=[finding_citing('901')],
+            cited_tasks=[in_progress_task('901')],
+        )
+        probe = LoopFreedomProbe()
+
+        def probed_scheduler_state(_root):
+            probe.block()
+            return SchedulerStateSnapshot.empty()
+
+        def probed_orchestrator_started_at(_root):
+            probe.block()
+            return None
+
+        monkeypatch.setattr(harness_module, 'read_scheduler_state', probed_scheduler_state)
+        monkeypatch.setattr(
+            harness_module, 'orchestrator_started_at', probed_orchestrator_started_at,
+        )
+
+        with caplog_silent():
+            await run_pass()
+
+        assert len(probe.observations) == 2
+        probe.assert_loop_stayed_free()
+
+
+class TestRoutedFindingTaskFilingLeavesTheLoop:
+    """The routed filing probes the orchestrator flock and writes the
+    project's orchestrator queue, so the pass makes it off the loop."""
+
+    @pytest.mark.asyncio
+    async def test_routed_filing_leaves_the_loop_free(
+        self, journal, event_buffer, memory_service, tmp_path, monkeypatch,
+    ):
+        project_root = tmp_path / 'project'
+        project_root.mkdir()
+        _stub_probe(monkeypatch, [], block=0.0)
+        _, _, run_pass = await prepare_remediation_pass(
+            journal=journal, event_buffer=event_buffer, memory_service=memory_service,
+            tmp_path=tmp_path, monkeypatch=monkeypatch,
+            findings=[finding_citing('901')],
+            cited_tasks=[in_progress_task('901')],
+            project_root=str(project_root),
+        )
+        orchestrator_queue = EscalationQueue(escalation_queue_dir(project_root))
+        probe = LoopFreedomProbe()
+        probe_escalation_queue_io(monkeypatch, probe)
+
+        with held_orchestrator_lock(project_root), caplog_silent():
+            await run_pass()
+
+        assert [e.task_id for e in orchestrator_queue.get_pending()] == ['901']
         probe.assert_loop_stayed_free()
 
 
