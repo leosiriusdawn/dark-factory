@@ -667,7 +667,9 @@ async def run_server():
     # models/scope.py::configured_known_projects_map (GraphitiBackend calls it
     # too).  This SNAPSHOT is shared with ProjectPrefixRegistry, MemoryService,
     # ReconciliationHarness and TicketJanitor (task 1164).
-    _known_projects_map = configured_known_projects_map(config.taskmaster)
+    _known_projects_map = await asyncio.to_thread(
+        configured_known_projects_map, config.taskmaster
+    )
     # Task 3088: the same snapshot, injected into MemoryService so update_memory's
     # storm escalator can resolve a project_root. Deliberately HERE — before the
     # `if config.reconciliation ... enabled:` block below — because the alarm is

@@ -382,7 +382,7 @@ async def _open_overrides_db(
     why ``set_override`` MUST use this pattern.
     """
     db_path = _overrides_db_path(project_root)
-    db_path.parent.mkdir(parents=True, exist_ok=True)
+    await asyncio.to_thread(db_path.parent.mkdir, parents=True, exist_ok=True)
     if autocommit:
         db = await connect_daemon(str(db_path), timeout=30, isolation_level=None)
     else:
@@ -415,7 +415,7 @@ async def _connect_overrides_db(
     :func:`_open_overrides_db`.
     """
     db_path = _overrides_db_path(project_root)
-    db_path.parent.mkdir(parents=True, exist_ok=True)
+    await asyncio.to_thread(db_path.parent.mkdir, parents=True, exist_ok=True)
     if autocommit:
         db = await connect_daemon(str(db_path), timeout=30, isolation_level=None)
     else:
@@ -484,7 +484,7 @@ async def _checkpoint_overrides_db_if_exists(project_root: str) -> CheckpointRes
         ``CheckpointResult(busy, log, checkpointed)`` — ``(0, 0, 0)`` if absent;
         otherwise the result of :func:`_checkpoint_overrides_db`.
     """
-    if not _overrides_db_path(project_root).exists():
+    if not await asyncio.to_thread(_overrides_db_path(project_root).exists):
         return CheckpointResult(0, 0, 0)
     return await _checkpoint_overrides_db(project_root)
 
@@ -536,7 +536,7 @@ async def _open_park_eviction_db(project_root: str) -> aiosqlite.Connection:
     serialization is unnecessary here.
     """
     db_path = _park_eviction_db_path(project_root)
-    db_path.parent.mkdir(parents=True, exist_ok=True)
+    await asyncio.to_thread(db_path.parent.mkdir, parents=True, exist_ok=True)
     db = await connect_daemon(str(db_path))
     await apply_full_durability_pragmas(db, busy_timeout_ms=5000)
     await db.executescript(_PARK_EVICTION_SCHEMA)
@@ -9437,7 +9437,9 @@ def create_mcp_server(
         # Deterministic-task-kind guard α: validate task_kind enum + invariants,
         # then inject task_kind into metadata so it is persisted via the existing
         # metadata path (both curator and planning_mode paths).
-        _det_err = deterministic_task_error(task_kind, metadata, project_root)
+        _det_err = await asyncio.to_thread(
+            deterministic_task_error, task_kind, metadata, project_root
+        )
         if _det_err is not None:
             return _det_err
         metadata = inject_task_kind(metadata, task_kind)
