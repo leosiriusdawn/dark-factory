@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-import time
 
 import pytest
 from _fm_helpers import LoopFreedomProbe
@@ -226,13 +225,14 @@ class TestGatherOrRaise:
         )
 
 
-async def _until(predicate, *, timeout: float = _WAIT_SECONDS) -> bool:
-    deadline = time.monotonic() + timeout
-    while not predicate():
-        if time.monotonic() > deadline:
-            return False
-        await asyncio.sleep(0.01)
-    return True
+class _ExcInfoLogged(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(level=logging.ERROR)
+        self.seen = threading.Event()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.exc_info:
+            self.seen.set()
 
 
 class TestRunToCompletionInThread:
@@ -309,22 +309,28 @@ class TestRunToCompletionInThread:
     @pytest.mark.asyncio
     async def test_an_exception_raised_after_the_awaiter_left_is_logged(self, caplog) -> None:
         started, release = threading.Event(), threading.Event()
+        exc_info_logged = _ExcInfoLogged()
+        async_utils_logger = logging.getLogger('fused_memory.utils.async_utils')
 
         def _work():
             started.set()
             release.wait(_WAIT_SECONDS)
             raise ValueError('raised after the awaiter left')
 
-        with caplog.at_level(logging.ERROR, logger='fused_memory.utils.async_utils'):
-            task = asyncio.create_task(run_to_completion_in_thread(_work))
-            try:
-                assert await asyncio.to_thread(started.wait, _WAIT_SECONDS)
-                task.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await task
-            finally:
-                release.set()
-            assert await _until(lambda: any(r.exc_info for r in caplog.records))
+        async_utils_logger.addHandler(exc_info_logged)
+        try:
+            with caplog.at_level(logging.ERROR, logger='fused_memory.utils.async_utils'):
+                task = asyncio.create_task(run_to_completion_in_thread(_work))
+                try:
+                    assert await asyncio.to_thread(started.wait, _WAIT_SECONDS)
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                finally:
+                    release.set()
+                assert await asyncio.to_thread(exc_info_logged.seen.wait, _WAIT_SECONDS)
+        finally:
+            async_utils_logger.removeHandler(exc_info_logged)
 
         logged = [r for r in caplog.records if r.exc_info]
         assert len(logged) == 1
