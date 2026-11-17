@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import threading
 
@@ -9,6 +10,7 @@ import pytest
 from _fm_helpers import LoopFreedomProbe
 
 from fused_memory.utils.async_utils import (
+    ThreadStartError,
     gather_collect,
     gather_or_raise,
     propagate_cancellations,
@@ -249,6 +251,33 @@ class TestRunToCompletionInThread:
         with pytest.raises(ValueError) as exc_info:
             await run_to_completion_in_thread(_raise)
         assert exc_info.value is err
+
+    @pytest.mark.asyncio
+    async def test_the_callable_runs_in_a_copy_of_the_awaiters_context(self) -> None:
+        seen = contextvars.ContextVar('seen', default='unset')
+        seen.set('set by the awaiter')
+
+        def _read_and_overwrite():
+            observed = seen.get()
+            seen.set('set by the callable')
+            return observed
+
+        assert await run_to_completion_in_thread(_read_and_overwrite) == 'set by the awaiter'
+        assert seen.get() == 'set by the awaiter'
+
+    @pytest.mark.asyncio
+    async def test_a_thread_that_cannot_start_raises_thread_start_error(self, monkeypatch) -> None:
+        refusal = RuntimeError("can't start new thread")
+        called: list[bool] = []
+
+        def _refuse(_thread):
+            raise refusal
+
+        monkeypatch.setattr(threading.Thread, 'start', _refuse)
+        with pytest.raises(ThreadStartError) as exc_info:
+            await run_to_completion_in_thread(called.append, True)
+        assert exc_info.value.__cause__ is refusal
+        assert called == []
 
     @pytest.mark.asyncio
     async def test_runs_on_a_non_daemon_thread_and_leaves_the_loop_free(self) -> None:

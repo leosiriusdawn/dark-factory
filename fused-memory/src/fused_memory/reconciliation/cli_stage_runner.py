@@ -803,7 +803,8 @@ def gc_run_config_dir(
     ``fused_memory.utils.async_utils.run_to_completion_in_thread``, which
     holds a cancellation until it finishes; a bare ``asyncio.to_thread``
     would abandon or drop it, and a SIGTERM-driven teardown is exactly what
-    cancels it.
+    cancels it. It touches only this run's config dir, so its duration grows
+    with that run's transcripts.
     """
     config_dir = run_config_dir_path(data_dir, run_id)
     if archive_root is None:

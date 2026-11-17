@@ -6150,6 +6150,35 @@ async def test_run_full_cycle_failure_keeps_filing_and_bookkeeping_when_cancelle
 
 
 @pytest.mark.asyncio
+async def test_escalate_off_loop_drops_and_logs_a_filing_no_thread_can_start_for(
+    journal, event_buffer, mock_memory_service, tmp_path, monkeypatch, caplog,
+):
+    """The off-loop seam never raises, as _escalate never does: a filing whose
+    thread cannot start is logged as dropped and returns, so _record_failed_run
+    still re-raises its stage error and _recover_stale_runs keeps going."""
+    harness, esc_queue = _make_queued_test_harness(
+        journal, event_buffer, mock_memory_service, tmp_path,
+    )
+
+    def refuse(_thread):
+        raise RuntimeError("can't start new thread")
+
+    with monkeypatch.context() as patched, caplog.at_level(
+        logging.WARNING, logger='fused_memory.reconciliation.harness',
+    ):
+        patched.setattr(threading.Thread, 'start', refuse)
+        await harness._escalate_off_loop('recon_failure', 'run-aaaa1111', 'Reconciliation failed')
+
+    assert esc_queue.get_pending() == []
+    dropped = [
+        r.getMessage() for r in caplog.records
+        if r.getMessage().startswith('reconciliation.escalation_dropped (thread start failed')
+    ]
+    assert len(dropped) == 1
+    assert 'category=recon_failure run_id=run-aaaa1111' in dropped[0]
+
+
+@pytest.mark.asyncio
 async def test_run_full_cycle_failure_bookkeeping_lands_despite_a_second_cancellation(
     journal, event_buffer, mock_memory_service, tmp_path,
 ):

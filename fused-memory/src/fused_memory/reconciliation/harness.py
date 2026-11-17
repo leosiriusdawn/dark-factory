@@ -134,7 +134,7 @@ from fused_memory.services.orchestrator_detector import (
     is_orchestrator_lock_held,
     orchestrator_started_at,
 )
-from fused_memory.utils.async_utils import run_to_completion_in_thread
+from fused_memory.utils.async_utils import ThreadStartError, run_to_completion_in_thread
 
 if TYPE_CHECKING:
     from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
@@ -2694,11 +2694,23 @@ class ReconciliationHarness:
     ) -> None:
         """:meth:`_escalate` on its own thread through
         ``run_to_completion_in_thread``: a cancellation of the caller waits for
-        the filing, then propagates."""
-        await run_to_completion_in_thread(
-            self._escalate, category, run_id, summary, detail,
-            finding=finding, resolved_fps=resolved_fps,
-        )
+        the filing, then propagates. Like :meth:`_escalate`, it never raises
+        an Exception: a filing no thread can start for is logged as dropped.
+
+        The wait is :meth:`_escalate`'s own duration. Without
+        ``resolved_fps`` it walks the whole escalation archive once for each
+        run of consecutive calls sharing a ``run_id``; then ``make_id`` waits
+        on the queue's flock for as long as another process holds it, and the
+        record is fsynced."""
+        try:
+            await run_to_completion_in_thread(
+                self._escalate, category, run_id, summary, detail,
+                finding=finding, resolved_fps=resolved_fps,
+            )
+        except ThreadStartError as e:
+            _log_dropped_escalation(
+                category, run_id, summary, reason=f'thread start failed: {e.__cause__!r}',
+            )
 
     def _file_finding_task_escalation(
         self,
