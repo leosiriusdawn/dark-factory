@@ -154,32 +154,6 @@ _FIXED_STAT_GUARD_WHY = (
     'list, never by what is on disk.'
 )
 
-#: Task 5099: one exists() per metadata.files entry a task author declared.
-_DECLARED_FILES_STAT_WHY = (
-    'ACCEPTED, bounded by an authored list (one cause): '
-    'middleware/task_interceptor.py::_missing_files does one exists() per '
-    'metadata.files entry the task author declared -- 3-4us each (task '
-    '5099: 20000-call timeit, CPython 3.13.9), so a 20-file task costs '
-    '~0.1 ms. Its callers reach it only on a status transition, never per '
-    'read.'
-)
-
-#: Task 5099: the curator COMBINE audit line; task 8415 added its item fields.
-_COMBINE_AUDIT_APPEND_WHY = (
-    'ACCEPTED, bounded by an LLM decision (one cause): '
-    'TaskInterceptor._execute_combine reaches _append_combine_audit, an '
-    'idempotent mkdir (6-11us, task 5099 timeit) plus one open(\'a\') '
-    'append of a single JSON line, with no fsync. The line is about 2 KB '
-    '(descriptions and justification truncated to 500 chars) plus, since '
-    'task 8415, the items_before/items_after lists: one 16-hex item key '
-    'per follow-up item on the target, so roughly 40 bytes per item. It '
-    'runs once per curator COMBINE decision, '
-    'each of which follows an LLM call of seconds, so the append is never '
-    'on a hot or storm-coupled path. The one storm-coupled defect of this '
-    'shape, the EventQueue dead-letter append that fires during a drop '
-    'storm, was moved onto a dedicated writer thread by task 6085.'
-)
-
 #: Task 6089: who owns the measured-cheap ``resolve`` rows its widening added.
 _CHEAP_RESOLVE_OWNER_WHY = (
     ' OWNED BY TASK 7572, created from task 6089\'s follow-up ticket '
@@ -217,72 +191,13 @@ _STARTUP_PATH_RESOLVE_WHY = (
 #: ``(relpath, qualname, content_hash, disposition, justification)``.
 AUDITED_SITES: list[tuple[str, str, str, str, str]] = [
 
-    # ---- backends/sqlite_task_backend.py ----
-    (
-        'fused-memory/src/fused_memory/backends/sqlite_task_backend.py',
-        'SqliteTaskBackend._get_write_access',
-        '14c6bfa75f63',
-        'accepted',
-        _MKDIR_ON_STORE_OPEN_WHY,
-    ),
-    (
-        'fused-memory/src/fused_memory/backends/sqlite_task_backend.py',
-        'SqliteTaskBackend.get_statuses_fresh',
-        '09007f79712d',
-        'accepted',
-        _FIXED_STAT_GUARD_WHY,
-    ),
-
-    # ---- maintenance/seed_autopilot_video_triage_guardrails.py ----
-    (
-        'fused-memory/src/fused_memory/maintenance/seed_autopilot_video_triage_guardrails.py',
-        'SeedManager.seed',
-        '43bbc3406b55',
-        'accepted',
-        'ACCEPTED, no server loop to stall: SeedManager.seed reaches '
-        'load_guardrail_payloads\'s exists() inside a one-shot maintenance '
-        'CLI driven by asyncio.run in its __main__ block. Nothing under '
-        'fused-memory/src imports the module, so the only event loop it '
-        'ever runs on is its own, with no concurrent work to block.',
-    ),
-
     # ---- mcp_tools/scheduler_state.py ----
-    (
-        'fused-memory/src/fused_memory/mcp_tools/scheduler_state.py',
-        'read_scheduler_events',
-        '09007f79712d',
-        'accepted',
-        _FIXED_STAT_GUARD_WHY,
-    ),
     (
         'fused-memory/src/fused_memory/mcp_tools/scheduler_state.py',
         'read_scheduler_events',
         '14947dd93734',
         'filed',
         _PATH_RESOLVE_GUARD_WHY,
-    ),
-
-    # ---- middleware/task_interceptor.py ----
-    (
-        'fused-memory/src/fused_memory/middleware/task_interceptor.py',
-        'TaskInterceptor._apply_status_transition',
-        'c387b27712b9',
-        'accepted',
-        _DECLARED_FILES_STAT_WHY,
-    ),
-    (
-        'fused-memory/src/fused_memory/middleware/task_interceptor.py',
-        'TaskInterceptor._execute_combine',
-        '0a7e982628a1',
-        'accepted',
-        _COMBINE_AUDIT_APPEND_WHY,
-    ),
-    (
-        'fused-memory/src/fused_memory/middleware/task_interceptor.py',
-        'TaskInterceptor._execute_combine',
-        'ab64655040c9',
-        'accepted',
-        _COMBINE_AUDIT_APPEND_WHY,
     ),
 
     # ---- middleware/task_curator.py ----
@@ -307,43 +222,6 @@ AUDITED_SITES: list[tuple[str, str, str, str, str]] = [
         + _CHEAP_RESOLVE_OWNER_WHY,
     ),
 
-    # ---- middleware/ticket_store.py ----
-    (
-        'fused-memory/src/fused_memory/middleware/ticket_store.py',
-        'TicketStore.initialize',
-        'f485b909e349',
-        'accepted',
-        _MKDIR_ON_STORE_OPEN_WHY,
-    ),
-
-    # ---- services/durable_queue.py ----
-    (
-        'fused-memory/src/fused_memory/services/durable_queue.py',
-        'DurableWriteQueue.initialize',
-        'c57d271d306d',
-        'accepted',
-        _MKDIR_ON_STORE_OPEN_WHY,
-    ),
-
-    # ---- services/live_workflow_detector.py ----
-    (
-        'fused-memory/src/fused_memory/services/live_workflow_detector.py',
-        'detect_live_workflow',
-        'b9609c7cf5b4',
-        'accepted',
-        'ACCEPTED, measured cheap: is_orchestrator_live_for is one '
-        'read_text of the small data/orchestrator/orchestrator.lock file '
-        'plus an os.kill(pid, 0) probe -- no subprocess -- measured at '
-        '~41us/call (2000 calls against the live dark-factory lock, task '
-        '3778 merge resolution). It is reached only as the fallback when '
-        'the caller did not hoist the project-wide signal: the Live-'
-        'Workflow Signals renderer threads it once per render, so this '
-        'runs at most once per per-call detector use (harness gate, '
-        'recon_write_policy Gate 2), not once per task in a fan-out. The '
-        'row surfaced only because task 3778 made detect_live_workflow a '
-        'coroutine; its git probes, the real cost, are awaited.',
-    ),
-
     # ---- services/overreach_shadow.py ----
     (
         'fused-memory/src/fused_memory/services/overreach_shadow.py',
@@ -351,24 +229,6 @@ AUDITED_SITES: list[tuple[str, str, str, str, str]] = [
         'fa698adde643',
         'filed',
         _PATH_RESOLVE_GUARD_WHY,
-    ),
-
-    # ---- services/planned_episode_registry.py ----
-    (
-        'fused-memory/src/fused_memory/services/planned_episode_registry.py',
-        'PlannedEpisodeRegistry.initialize',
-        'c57d271d306d',
-        'accepted',
-        _MKDIR_ON_STORE_OPEN_WHY,
-    ),
-
-    # ---- services/write_journal.py ----
-    (
-        'fused-memory/src/fused_memory/services/write_journal.py',
-        'WriteJournal.initialize',
-        '863ff109dbaf',
-        'accepted',
-        _MKDIR_ON_STORE_OPEN_WHY,
     ),
 
     # ---- server/main.py ----
