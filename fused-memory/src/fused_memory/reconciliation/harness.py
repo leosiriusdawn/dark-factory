@@ -2064,7 +2064,7 @@ class ReconciliationHarness:
                         f"projects: {proj_label}) — "
                         f'watchdog SIGABRT churn — full recon runs not completing'
                     )
-                    self._escalate(
+                    await self._escalate_off_loop(
                         'recon_watchdog_kill_storm',
                         run.id,
                         summary,
@@ -2072,7 +2072,7 @@ class ReconciliationHarness:
                         finding=_DEAD_OWNER_STORM_FINDING,
                     )
             else:
-                self._escalate(
+                await self._escalate_off_loop(
                     'recon_stale_run',
                     run.id,
                     f'Run stale (>{cutoff}s, lock expired), recovered',
@@ -2624,6 +2624,8 @@ class ReconciliationHarness:
 
         Every path that files nothing, other than the recently-resolved fold,
         logs ``reconciliation.escalation_dropped``.
+
+        It blocks on queue I/O, so coroutines reach it through :meth:`_escalate_off_loop`.
         """
         if not HAS_ESCALATION or self._escalation_queue is None:
             _log_dropped_escalation(
@@ -2679,6 +2681,23 @@ class ReconciliationHarness:
             submit_or_dedupe(queue, esc, _RECON_DEDUP_CONFIG)  # type: ignore[possibly-undefined]
         except Exception as e:
             _log_dropped_escalation(category, run_id, summary, reason=f'submit failed: {e!r}')
+
+    async def _escalate_off_loop(
+        self,
+        category: str,
+        run_id: str,
+        summary: str,
+        detail: str = '',
+        *,
+        finding: dict | None = None,
+        resolved_fps: frozenset[str] | None = None,
+    ) -> None:
+        """:meth:`_escalate` on its own thread: a cancelled caller neither
+        prevents nor interrupts the filing."""
+        await run_to_completion_in_thread(
+            self._escalate, category, run_id, summary, detail,
+            finding=finding, resolved_fps=resolved_fps,
+        )
 
     def _file_finding_task_escalation(
         self,
@@ -3896,15 +3915,18 @@ class ReconciliationHarness:
         )
         run.status = RunStatus.failed
         run.stage_reports['_error'] = failure
-        # Filed first: a failing or cancelled bookkeeping write below must not lose it (esc-5545-1).
-        self._escalate(
-            'recon_failure', run_id,
-            f'Stage {current_stage_name} failed: {exc}',
-        )
-        await self._end_run_unless_completed(
-            run, project_id, current_stage_name,
-            lambda: self._journal_failed_and_restore_drained(run_id, project_id),
-        )
+        # Filed first, so a failing or cancelled bookkeeping write cannot lose it,
+        # and the bookkeeping still runs when a cancellation lands at the filing (esc-5545-1).
+        try:
+            await self._escalate_off_loop(
+                'recon_failure', run_id,
+                f'Stage {current_stage_name} failed: {exc}',
+            )
+        finally:
+            await self._end_run_unless_completed(
+                run, project_id, current_stage_name,
+                lambda: self._journal_failed_and_restore_drained(run_id, project_id),
+            )
 
     async def _journal_failed_and_restore_drained(self, run_id: str, project_id: str) -> None:
         """The ending the failed arms share: journal *run_id* failed, then
@@ -4753,7 +4775,7 @@ class ReconciliationHarness:
                 current, prior_flags, blocked=is_snapshot_write_blocked(project_id),
             )
             if result['escalate']:
-                self._escalate(
+                await self._escalate_off_loop(
                     TASK_COUNT_SNAPSHOT_ESCALATION_CATEGORY,
                     run_id,
                     summary=(
@@ -5090,7 +5112,7 @@ class ReconciliationHarness:
                         f'and recent memory deletions'
                     )
                     storm_detail = f'project={project_id} parent_run={parent_run_id}'
-                    self._escalate(
+                    await self._escalate_off_loop(
                         'recon_remediation_phantom_citation_storm',
                         parent_run_id,
                         storm_summary,
@@ -5127,7 +5149,7 @@ class ReconciliationHarness:
                         f'without a follow-up cite_* call)'
                     )
                     storm_detail = f'project={project_id} parent_run={parent_run_id}'
-                    self._escalate(
+                    await self._escalate_off_loop(
                         'recon_remediation_placeholder_storm',
                         parent_run_id,
                         storm_summary,
@@ -5267,7 +5289,7 @@ class ReconciliationHarness:
             )
         except Exception as e:
             logger.error(f'Remediation check failed for run {parent_run_id}: {e}')
-            self._escalate(
+            await self._escalate_off_loop(
                 _RECON_INTEGRITY_ISSUE_CATEGORY,
                 parent_run_id,
                 f'Remediation orchestration failed: {e}',
@@ -5900,7 +5922,7 @@ class ReconciliationHarness:
                                         'task_ids': sorted(liveness_unknown),
                                     },
                                 )
-                            self._escalate(
+                            await self._escalate_off_loop(
                                 _RECON_INTEGRITY_ISSUE_CATEGORY,
                                 run_id,
                                 f'Persistently unresolved after remediation '
@@ -6124,7 +6146,7 @@ class ReconciliationHarness:
                 )
             # Do NOT re-raise — parent run already completed
             # Do NOT restore events — there are none
-            self._escalate(
+            await self._escalate_off_loop(
                 _RECON_INTEGRITY_ISSUE_CATEGORY,
                 run_id,
                 f'Remediation pass failed at {current_stage_name}: {e}',
@@ -6314,7 +6336,7 @@ class BacklogIterator:
                     )
                 except Exception as e:
                     logger.error(f'Backlog chunk {chunk_num} failed: {e}')
-                    self.harness._escalate(
+                    await self.harness._escalate_off_loop(
                         'recon_backlog_overflow', chunk_id,
                         f'Backlog chunk {chunk_num} failed, stopping iteration: {e}',
                     )

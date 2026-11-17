@@ -168,9 +168,8 @@ class TestArchiveScanLeavesTheLoop:
     ):
         """Seconds of scan must not cost the loop seconds of silence.
 
-        Task 901 reads as live so nothing escalates: `_escalate` still fsyncs
-        on the loop (task 5270), and under load that stall would be measured
-        instead of the scan's.
+        Task 901 reads as live so nothing escalates, which keeps the
+        measurement about the scan alone.
         """
         calls: list = []
         _stub_scan(monkeypatch, calls)
@@ -328,9 +327,8 @@ class TestLiveWorkflowProbesLeaveTheLoopAndAreMemoised:
     async def test_loop_keeps_ticking_while_the_git_probes_run(
         self, journal, event_buffer, memory_service, tmp_path, monkeypatch,
     ):
-        """Both cited tasks read as live so nothing escalates: `_escalate` still
-        fsyncs on the loop (task 5270), and under load that stall would be
-        measured instead of the probes'."""
+        """Both cited tasks read as live so nothing escalates, which keeps the
+        measurement about the probes alone."""
         probed: list[str] = []
         _stub_probe(monkeypatch, probed, live_ids=frozenset({'901', '902'}))
         _, _, run_pass = await prepare_remediation_pass(
@@ -507,9 +505,8 @@ class TestHoistedWorktreeIndexLeavesTheLoop:
     async def test_loop_keeps_ticking_while_the_worktree_index_is_listed(
         self, journal, event_buffer, memory_service, tmp_path, monkeypatch,
     ):
-        """Task 901 reads as live so nothing escalates: `_escalate` still
-        fsyncs on the loop (task 5270), and under load that stall would be
-        measured instead of git's."""
+        """Task 901 reads as live so nothing escalates, which keeps the
+        measurement about git alone."""
         git_calls = _slow_git_first_on_path(monkeypatch, tmp_path, block=GIT_BLOCK_SECONDS)
         _stub_scan(monkeypatch, [], block=0.0)
         _stub_detector(monkeypatch, [], live_ids=frozenset({'901'}), block=0.0)
@@ -592,9 +589,9 @@ def escalating_harness(journal, event_buffer, memory_service, esc_queue):
 class TestFallbackArmIsBoundedToOneScanPerRun:
     """`_escalate` stays synchronous, so its archive scan is BOUNDED, not gone.
 
-    Task 5270 owns the full offload of `_escalate`; this task routes the
-    fallback arm through a run-scoped memo, so consecutive calls within one run
-    share one archive walk instead of paying one each.
+    Coroutines reach it off the loop, through `_escalate_off_loop`. Its
+    fallback arm goes through a run-scoped memo, so consecutive calls within
+    one run share one archive walk instead of paying one each.
     """
 
     def test_three_escalates_sharing_a_run_id_scan_once(
