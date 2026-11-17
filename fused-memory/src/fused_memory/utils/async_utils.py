@@ -35,10 +35,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Iterable, Sequence
-from typing import Any
+import threading
+from collections.abc import Awaitable, Callable, Iterable, Sequence
+from typing import Any, TypeVar
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar('_T')
 
 
 def propagate_cancellations(results: Sequence[Any]) -> None:  # Sequence, not list: callers may wrap/slice gather's return value
@@ -149,3 +152,47 @@ async def gather_or_raise(
                 logger.warning('%s: %s: %s', label, type(r).__name__, r)
         raise first_exc
     return results
+
+
+async def run_to_completion_in_thread(fn: Callable[..., _T], /, *args: Any, **kwargs: Any) -> _T:
+    """Run blocking *fn* on its own thread; cancelling the awaiter never stops it.
+
+    Use this instead of ``asyncio.to_thread`` where the call must not be lost
+    to a cancellation. A cancelled ``to_thread`` awaiter cancels executor work
+    that has not started yet, and ``asyncio.run``'s shutdown cancels every
+    task. This helper starts *fn* on a non-daemon thread before its first
+    suspension point and never interrupts it, and interpreter shutdown joins
+    that thread. An exception *fn* raises after its awaiter has gone is
+    logged, not dropped.
+    """
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future[_T] = loop.create_future()
+    name = getattr(fn, '__qualname__', repr(fn))
+
+    def _settle(result: Any, error: BaseException | None) -> None:
+        if future.done():
+            _log_orphaned_error(name, error)
+        elif error is None:
+            future.set_result(result)
+        else:
+            future.set_exception(error)
+
+    def _run() -> None:
+        result: Any = None
+        error: BaseException | None = None
+        try:
+            result = fn(*args, **kwargs)
+        except BaseException as exc:
+            error = exc
+        try:
+            loop.call_soon_threadsafe(_settle, result, error)
+        except RuntimeError:
+            _log_orphaned_error(name, error)
+
+    threading.Thread(target=_run, name=f'run-to-completion:{name}', daemon=False).start()
+    return await future
+
+
+def _log_orphaned_error(name: str, error: BaseException | None) -> None:
+    if error is not None:
+        logger.error('%s raised after its awaiter was cancelled', name, exc_info=error)
