@@ -225,21 +225,11 @@ class TestGatherOrRaise:
         )
 
 
-class _ExcInfoLogged(logging.Handler):
-    def __init__(self) -> None:
-        super().__init__(level=logging.ERROR)
-        self.seen = threading.Event()
-
-    def emit(self, record: logging.LogRecord) -> None:
-        if record.exc_info:
-            self.seen.set()
-
-
 class TestRunToCompletionInThread:
     """run_to_completion_in_thread runs a blocking callable on its own thread.
 
-    Cancelling the awaiter neither prevents nor interrupts the call, which is
-    what separates it from asyncio.to_thread.
+    A cancellation of the awaiter is held until the call finishes, then
+    re-raised, which is what separates it from asyncio.to_thread.
     """
 
     @pytest.mark.asyncio
@@ -275,7 +265,7 @@ class TestRunToCompletionInThread:
         probe.assert_loop_stayed_free()
 
     @pytest.mark.asyncio
-    async def test_cancelling_the_awaiter_does_not_stop_the_call(self) -> None:
+    async def test_a_cancellation_waits_for_the_call_then_propagates(self) -> None:
         started, release, finished = threading.Event(), threading.Event(), threading.Event()
 
         def _work():
@@ -287,12 +277,17 @@ class TestRunToCompletionInThread:
         try:
             assert await asyncio.to_thread(started.wait, _WAIT_SECONDS)
             task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
+            await asyncio.wait({task}, timeout=0.2)
+            assert not task.done()
             assert not finished.is_set()
+            task.cancel()
+            await asyncio.wait({task}, timeout=0.2)
+            assert not task.done()
         finally:
             release.set()
-        assert await asyncio.to_thread(finished.wait, _WAIT_SECONDS)
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert finished.is_set()
 
     @pytest.mark.asyncio
     async def test_a_cancellation_already_pending_does_not_prevent_the_call(self) -> None:
@@ -306,35 +301,57 @@ class TestRunToCompletionInThread:
 
         with pytest.raises(asyncio.CancelledError):
             await asyncio.create_task(_cancelled_then_awaits())
-        assert await asyncio.to_thread(finished.wait, _WAIT_SECONDS)
+        assert finished.is_set()
 
     @pytest.mark.asyncio
-    async def test_an_exception_raised_after_the_awaiter_left_is_logged(self, caplog) -> None:
+    async def test_an_exception_raised_while_a_cancellation_is_held_is_logged(self, caplog) -> None:
         started, release = threading.Event(), threading.Event()
-        exc_info_logged = _ExcInfoLogged()
-        async_utils_logger = logging.getLogger('fused_memory.utils.async_utils')
 
         def _work():
             started.set()
             release.wait(_WAIT_SECONDS)
-            raise ValueError('raised after the awaiter left')
+            raise ValueError('raised while a cancellation was held')
 
-        async_utils_logger.addHandler(exc_info_logged)
-        try:
-            with caplog.at_level(logging.ERROR, logger='fused_memory.utils.async_utils'):
-                task = asyncio.create_task(run_to_completion_in_thread(_work))
-                try:
-                    assert await asyncio.to_thread(started.wait, _WAIT_SECONDS)
-                    task.cancel()
-                    with pytest.raises(asyncio.CancelledError):
-                        await task
-                finally:
-                    release.set()
-                assert await asyncio.to_thread(exc_info_logged.seen.wait, _WAIT_SECONDS)
-        finally:
-            async_utils_logger.removeHandler(exc_info_logged)
+        with caplog.at_level(logging.ERROR, logger='fused_memory.utils.async_utils'):
+            task = asyncio.create_task(run_to_completion_in_thread(_work))
+            try:
+                assert await asyncio.to_thread(started.wait, _WAIT_SECONDS)
+                task.cancel()
+            finally:
+                release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
 
         logged = [r for r in caplog.records if r.exc_info]
         assert len(logged) == 1
         assert logged[0].levelno == logging.ERROR
         assert isinstance(logged[0].exc_info[1], ValueError)
+
+    def test_asyncio_run_returns_only_after_a_cancelled_call_has_finished(self) -> None:
+        started, release, finished = threading.Event(), threading.Event(), threading.Event()
+        in_flight: list[asyncio.Task] = []
+        finished_when_run_returned: list[bool] = []
+
+        def _work():
+            started.set()
+            release.wait(_WAIT_SECONDS)
+            finished.set()
+
+        async def _main():
+            in_flight.append(asyncio.create_task(run_to_completion_in_thread(_work)))
+            await asyncio.to_thread(started.wait, _WAIT_SECONDS)
+
+        def _run():
+            asyncio.run(_main())
+            finished_when_run_returned.append(finished.is_set())
+
+        runner = threading.Thread(target=_run, daemon=True)
+        runner.start()
+        try:
+            assert started.wait(_WAIT_SECONDS)
+            runner.join(0.5)
+            assert runner.is_alive()
+        finally:
+            release.set()
+        runner.join(_WAIT_SECONDS)
+        assert finished_when_run_returned == [True]

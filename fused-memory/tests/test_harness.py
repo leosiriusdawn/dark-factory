@@ -6130,6 +6130,8 @@ async def test_run_full_cycle_failure_keeps_filing_and_bookkeeping_when_cancelle
     try:
         assert await asyncio.to_thread(entered.wait, _FILING_WAIT_SECONDS)
         outer.cancel()
+        await asyncio.wait({outer}, timeout=0.2)
+        assert not outer.done(), 'the in-flight filing holds the cancellation'
     finally:
         release.set()
     with pytest.raises(asyncio.CancelledError):
@@ -6138,13 +6140,13 @@ async def test_run_full_cycle_failure_keeps_filing_and_bookkeeping_when_cancelle
         'the cancellation must land while the filing is in flight; a filing '
         'that holds the loop finishes before the test can cancel'
     )
-
-    async def filed_and_journalled_failed():
-        [row] = await journal.get_recent_runs('test-project', limit=1)
-        return row.status == 'failed' and _pending_recon_failures(esc_queue)
-
-    assert await _poll_until(filed_and_journalled_failed)
     assert len(_pending_recon_failures(esc_queue)) == 1
+
+    async def journalled_failed():
+        [row] = await journal.get_recent_runs('test-project', limit=1)
+        return row.status == 'failed'
+
+    assert await _poll_until(journalled_failed)
 
 
 @pytest.mark.asyncio
@@ -20482,9 +20484,9 @@ class TestPerRunConfigDirGCLeavesTheLoopFree:
         monkeypatch.setattr(harness_module, 'gc_run_config_dir', probing_gc)
         return probe
 
-    @pytest.mark.asyncio
-    async def test_full_cycle_gcs_its_config_dir_off_the_loop(
-        self, journal, event_buffer, mock_memory_service, monkeypatch,
+    @staticmethod
+    def _harness_whose_cycle_creates_a_config_dir(
+        journal, event_buffer, mock_memory_service,
     ):
         mock_memory_service.recon_ledger = None
         mock_memory_service.get_memories_by_metadata = AsyncMock(return_value=[])
@@ -20508,6 +20510,15 @@ class TestPerRunConfigDirGCLeavesTheLoopFree:
         harness.stages[0].run = stage_creating_config_dir
         _mock_stage_run(harness.stages[1])
         _mock_stage_run(harness.stages[2])
+        return harness, created_dirs
+
+    @pytest.mark.asyncio
+    async def test_full_cycle_gcs_its_config_dir_off_the_loop(
+        self, journal, event_buffer, mock_memory_service, monkeypatch,
+    ):
+        harness, created_dirs = self._harness_whose_cycle_creates_a_config_dir(
+            journal, event_buffer, mock_memory_service,
+        )
         probe = self._probe_gc(monkeypatch)
 
         run = await harness.run_full_cycle('test-project', 'test-trigger')
@@ -20516,6 +20527,37 @@ class TestPerRunConfigDirGCLeavesTheLoopFree:
         assert len(created_dirs) == 1
         assert not created_dirs[0].exists()
         probe.assert_loop_stayed_free()
+
+    @pytest.mark.asyncio
+    async def test_a_cancellation_during_the_gc_waits_for_it_then_propagates(
+        self, journal, event_buffer, mock_memory_service, monkeypatch,
+    ):
+        import fused_memory.reconciliation.harness as harness_module
+
+        harness, created_dirs = self._harness_whose_cycle_creates_a_config_dir(
+            journal, event_buffer, mock_memory_service,
+        )
+        entered, release = threading.Event(), threading.Event()
+        real_gc = harness_module.gc_run_config_dir
+
+        def held_gc(*args, **kwargs):
+            entered.set()
+            release.wait(_FILING_WAIT_SECONDS)
+            return real_gc(*args, **kwargs)
+
+        monkeypatch.setattr(harness_module, 'gc_run_config_dir', held_gc)
+        outer = asyncio.create_task(harness.run_full_cycle('test-project', 'test-trigger'))
+        try:
+            assert await asyncio.to_thread(entered.wait, _FILING_WAIT_SECONDS)
+            outer.cancel()
+            await asyncio.wait({outer}, timeout=0.2)
+            assert not outer.done(), 'the in-flight GC holds the cancellation'
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await outer
+        assert len(created_dirs) == 1
+        assert not created_dirs[0].exists()
 
     @pytest.mark.asyncio
     async def test_recovered_run_gcs_its_config_dir_off_the_loop(
