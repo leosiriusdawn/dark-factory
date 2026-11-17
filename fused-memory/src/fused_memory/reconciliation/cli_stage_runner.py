@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import shutil
@@ -919,7 +920,8 @@ async def run_stage_via_cli(
                 'or set reconciliation.sandbox_recon_agents=false.',
             )
         try:
-            sandbox_wrap = resolve_recon_sandbox_wrap(
+            sandbox_wrap = await asyncio.to_thread(
+                resolve_recon_sandbox_wrap,
                 effective_cwd,
                 writable_extras,
                 # Hand the dir back to the guard so the grant above is VERIFIED,

@@ -30,6 +30,7 @@ unit — see :class:`shared.async_sqlite_base.AtomicConnection`.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import Sequence
@@ -322,7 +323,7 @@ class ReconLedgerStore:
         """
         if self._access is not None:
             await self.close()
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(self._db_path.parent.mkdir, parents=True, exist_ok=True)
         conn = await connect_daemon(str(self._db_path))
         conn.row_factory = aiosqlite.Row
         await apply_full_durability_pragmas(conn, busy_timeout_ms=5000)

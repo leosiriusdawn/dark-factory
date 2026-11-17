@@ -1360,7 +1360,7 @@ class TargetedReconciler:
             })
             return actions
 
-        orchestrator_live = is_orchestrator_live_for(project_root)
+        orchestrator_live = await asyncio.to_thread(is_orchestrator_live_for, project_root)
         parent_id_str = str(parent_id)
 
         # Lazy memo for the co-cancellation live re-check (task 1490).
@@ -1412,7 +1412,9 @@ class TargetedReconciler:
 
             declared_files = _extract_metadata_files(t)
             missing = (
-                _missing_files(project_root, declared_files) if declared_files else []
+                await asyncio.to_thread(_missing_files, project_root, declared_files)
+                if declared_files
+                else []
             )
             files_some_exist = bool(declared_files) and len(missing) < len(declared_files)
 

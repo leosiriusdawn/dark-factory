@@ -3124,7 +3124,7 @@ async def _write_task_count_snapshot(
         snapshot_unavailable = False
         if tree.total_count == 0:
             try:
-                resolve_main_checkout(project_root)
+                await asyncio.to_thread(resolve_main_checkout, project_root)
             except ValueError:
                 snapshot_unavailable = True
         if snapshot_unavailable:
@@ -5286,11 +5286,11 @@ async def _run_briefing_known_gaps_script(project_root: ProjectRoot) -> list[dic
     - 2+: script error → log WARNING, return None
     """
     script_path = Path(project_root) / 'scripts' / 'refresh_briefing_known_gaps.py'
-    if not script_path.exists():
+    if not await asyncio.to_thread(script_path.exists):
         return None
 
     briefing_path = Path(project_root) / 'review' / 'briefing.yaml'
-    if not briefing_path.exists():
+    if not await asyncio.to_thread(briefing_path.exists):
         return None
 
     tasks_path = Path(project_root) / '.taskmaster' / 'tasks' / 'tasks.json'

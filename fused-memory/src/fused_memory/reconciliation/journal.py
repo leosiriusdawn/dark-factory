@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import uuid as uuid_mod
@@ -275,7 +276,7 @@ class ReconciliationJournal:
         return self._write_journal
 
     async def initialize(self) -> None:
-        self.data_dir.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(self.data_dir.mkdir, parents=True, exist_ok=True)
         db_path = self.data_dir / 'reconciliation.db'
         conn = await self._connect(str(db_path))
         conn.row_factory = aiosqlite.Row
