@@ -798,9 +798,11 @@ def gc_run_config_dir(
     DISABLED branch (``recon_archive_root`` returned None) and keeps the plain
     rmtree. The keyword is required so every caller states which it means.
 
-    SYNCHRONOUS by contract and never raises: callers must not wrap it in
-    ``asyncio.to_thread``, since an ``await`` is a cancellation point and a
-    SIGTERM-driven teardown is exactly what would then skip it.
+    Synchronous and never raises. A coroutine reaches it only through
+    ``fused_memory.utils.async_utils.run_to_completion_in_thread``, which
+    starts it before any cancellation point and lets it finish. A bare
+    ``asyncio.to_thread`` can drop unstarted work when its awaiter is
+    cancelled, and a SIGTERM-driven teardown is exactly what cancels it.
     """
     config_dir = run_config_dir_path(data_dir, run_id)
     if archive_root is None:

@@ -134,6 +134,7 @@ from fused_memory.services.orchestrator_detector import (
     is_orchestrator_lock_held,
     orchestrator_started_at,
 )
+from fused_memory.utils.async_utils import run_to_completion_in_thread
 
 if TYPE_CHECKING:
     from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
@@ -2138,7 +2139,8 @@ class ReconciliationHarness:
         # Task 2744: sweep the config dir a dead predecessor process may have left
         # behind for this run. Defensive — never mask the recovery outcome.
         try:
-            gc_run_config_dir(
+            await run_to_completion_in_thread(
+                gc_run_config_dir,
                 self.journal.data_dir, run.id,
                 archive_root=recon_archive_root(self.config),
             )
@@ -4197,7 +4199,9 @@ class ReconciliationHarness:
         :meth:`run_full_cycle` and :meth:`_run_remediation_pass`, called after
         :meth:`_flush_cycle_summaries` so the persisted copy carries its markers.
 
-        The GC runs even when a second cancellation lands mid-write, and that
+        The GC runs on its own thread through ``run_to_completion_in_thread``,
+        so the loop stays free and no cancellation can skip or interrupt it. It
+        runs even when a second cancellation lands mid-write, and that
         cancellation still propagates
         (``tests/test_harness.py::test_run_full_cycle_finally_gcs_config_dir_despite_a_second_cancellation``).
         A GC failure is logged, never raised.
@@ -4212,7 +4216,8 @@ class ReconciliationHarness:
             await asyncio.shield(stage_reports_write)
         finally:
             try:
-                gc_run_config_dir(
+                await run_to_completion_in_thread(
+                    gc_run_config_dir,
                     self.journal.data_dir, run.id,
                     archive_root=recon_archive_root(self.config),
                 )
