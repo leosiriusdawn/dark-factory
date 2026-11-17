@@ -1338,6 +1338,53 @@ class TestSweepIsNotVacuous:
         )
 
 
+class TestInlineEscalateIsStillFlagged:
+    """An inline ``_escalate`` in a harness coroutine is still a finding.
+
+    Coroutines reach the blocking ``ReconciliationHarness._escalate`` only
+    through ``_escalate_off_loop``, so the live tree has no such site. Whether
+    the gate would see one being reintroduced depends on every helper on
+    ``_escalate``'s blocking reach staying under ``_SCOPE_PREFIX``. This puts
+    one synthetic inline call into a fresh parse of the harness, leaving the
+    shared trees alone, and sweeps it with the rest of the package.
+    """
+
+    _HARNESS = 'fused-memory/src/fused_memory/reconciliation/harness.py'
+    _INLINE_CALLER = textwrap.dedent('''\
+        async def _synthetic_inline_escalate(self):
+            self._escalate('recon_failure', 'run-id', 'summary')
+    ''')
+
+    def test_an_inline_escalate_in_a_harness_coroutine_is_flagged(self, first_party_tree):
+        in_scope = [
+            record for record in first_party_tree
+            if record.relpath.startswith(_SCOPE_PREFIX) and record.tree is not None
+        ]
+        trees = {record.relpath: record.tree for record in in_scope}
+        (harness,) = [record for record in in_scope if record.relpath == self._HARNESS]
+        harness_tree = ast.parse(harness.source, filename=self._HARNESS)
+        (harness_class,) = [
+            node for node in harness_tree.body
+            if isinstance(node, ast.ClassDef) and node.name == 'ReconciliationHarness'
+        ]
+        harness_class.body.extend(ast.parse(self._INLINE_CALLER).body)
+        trees[self._HARNESS] = harness_tree
+
+        flagged = [
+            (site.qualname, site.callee)
+            for site in find_loop_blocking_sites_in_trees(trees)
+            if site.qualname == 'ReconciliationHarness._synthetic_inline_escalate'
+        ]
+
+        assert flagged == [('ReconciliationHarness._synthetic_inline_escalate', '_escalate')], (
+            'an inline self._escalate(...) in a ReconciliationHarness coroutine is '
+            'no longer flagged. Unless _escalate itself stopped blocking, a helper '
+            'on its reach (the archive walk in '
+            'reconciliation/escalation_archive.py) has moved out of '
+            f'{_SCOPE_PREFIX}, where the scanner cannot follow it.'
+        )
+
+
 class TestRatchet:
     """Every live finding is dispositioned, and every disposition is live."""
 

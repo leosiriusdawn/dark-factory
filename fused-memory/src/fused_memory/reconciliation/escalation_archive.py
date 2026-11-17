@@ -23,6 +23,8 @@ off the loop, through ``asyncio.to_thread`` or
 ``ReconciliationHarness._escalate_off_loop``.  Kept in view, an inline call
 reintroduced from a coroutine (``_escalate`` called directly, say) is still
 flagged by the gate; moved out of view, it would slip past unseen.
+``tests/repo_guards/test_loop_blocking_gate.py::TestInlineEscalateIsStillFlagged``
+checks this.
 """
 from __future__ import annotations
 

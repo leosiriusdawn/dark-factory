@@ -13,6 +13,7 @@ from unittest.mock import DEFAULT, AsyncMock, MagicMock, patch
 import httpx
 import pytest
 import pytest_asyncio
+from _escalation_queue_probe import probe_escalation_queue_io
 from _fm_helpers import LoopFreedomProbe
 from _qdrant_responses import missing_collection_404
 from qdrant_client.http.exceptions import UnexpectedResponse
@@ -10542,6 +10543,34 @@ async def test_backlog_iterator_chunk_failure_restores_only_the_failing_chunk(
     assert await event_buffer.count_buffered('test-project') == 2
     assert [e for e in esc_queue.get_pending() if e.category == 'recon_backlog_overflow']
     assert failed_chunk.id in {c.kwargs.get('run_id') for c in drain_spy.await_args_list}
+
+
+@pytest.mark.asyncio
+async def test_backlog_iterator_files_a_chunk_failure_off_the_loop(
+    journal, event_buffer, mock_memory_service, tmp_path, monkeypatch,
+):
+    """The chunk-failure filing takes the escalation queue's flock and fsyncs
+    its record, so it is made off the loop. The call goes through
+    ``self.harness``, which the loop-blocking gate cannot resolve, so this is
+    the only check on it."""
+    harness, esc_queue = _make_completing_harness(
+        journal, event_buffer, mock_memory_service, tmp_path,
+    )
+    harness.run_full_cycle = AsyncMock(side_effect=RuntimeError('chunk exploded'))
+    await event_buffer.push(_make_event())
+    probe = LoopFreedomProbe()
+    probe_escalation_queue_io(monkeypatch, probe)
+
+    with patch(
+        'fused_memory.reconciliation.context_assembler.ContextAssembler',
+        side_effect=_one_event_per_chunk_assembler,
+    ):
+        await BacklogIterator(
+            harness.config, harness.journal, harness.buffer, harness,
+        ).run('test-project')
+
+    assert [e.category for e in esc_queue.get_pending()] == ['recon_backlog_overflow']
+    probe.assert_loop_stayed_free()
 
 
 @pytest.mark.asyncio
