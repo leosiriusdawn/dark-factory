@@ -78,7 +78,7 @@ LOOP_BLOCKING_LEDGER = governed_exceptions(
     dispositions={
         'fused-memory/src/fused_memory/mcp_tools/scheduler_state.py::read_scheduler_events::14947dd93734': Debt(TaskRef(7572)),
         'fused-memory/src/fused_memory/middleware/task_curator.py::TaskCurator._invoke_curator::2be781b317a0': Debt(TaskRef(7572)),
-        'fused-memory/src/fused_memory/server/main.py::run_server::91313b9744f3': Debt(TicketRef('tkt_0RX3258K7G2ZXWNTMJ3KJFJWR7')),
+        'fused-memory/src/fused_memory/server/main.py::run_server::91313b9744f3': Debt(TaskRef(10518)),
         'fused-memory/src/fused_memory/server/main.py::run_server::8a884f86a26c': Debt(TaskRef(7572)),
         'fused-memory/src/fused_memory/server/main.py::run_server::f6a7ff40db1f': Debt(TaskRef(7572)),
         'fused-memory/src/fused_memory/server/main.py::run_server::43c97372205c': Debt(TaskRef(7572)),

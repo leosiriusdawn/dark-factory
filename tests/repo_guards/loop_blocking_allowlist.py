@@ -211,7 +211,7 @@ AUDITED_SITES: list[tuple[str, str, str, str, str]] = [
         'fused-memory/src/fused_memory/server/main.py',
         'run_server',
         '91313b9744f3',
-        'to_file',
+        'filed',
         'run_server reaches build_topic_cluster_store -> '
         'TopicClusterStore.open(), which runs mkdir, connect, schema and '
         'hydrate on the loop thread at startup. It cannot hop threads: '
@@ -220,8 +220,9 @@ AUDITED_SITES: list[tuple[str, str, str, str, str]] = [
         'because the add_memory guard reads the store synchronously on the '
         'loop thread; a connection opened on a worker thread would raise on '
         'first use. Closing it takes a store redesign or a per-row Policy '
-        'ruling, filed by task 5270\'s architect on 2026-11-17.'
-        ' Ticket: tkt_0RX3258K7G2ZXWNTMJ3KJFJWR7.',
+        'ruling: task 10518, created from ticket '
+        'tkt_0RX3258K7G2ZXWNTMJ3KJFJWR7 that task 5270\'s architect filed on '
+        '2026-11-17.',
     ),
     (
         'fused-memory/src/fused_memory/server/main.py',
