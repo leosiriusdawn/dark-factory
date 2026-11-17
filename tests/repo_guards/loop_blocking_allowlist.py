@@ -45,7 +45,7 @@ Each entry is a 5-tuple::
 ``justification`` non-empty prose.  ``accepted`` must say what makes the cost
                   acceptable (cached / startup-only / measured cheap), not
                   merely that the call exists.  ``filed`` must name the task id.
-                  ``to_file`` names the TICKET task 4484 step-9 filed for it.
+                  ``to_file`` names the follow-up TICKET filed for it.
                   ``submit_task`` returns a ticket, not a task id: the curator
                   decides create / combine / drop asynchronously, so no task id
                   exists at filing time.  These rows therefore stay ``to_file``
@@ -126,33 +126,8 @@ from __future__ import annotations
 DISPOSITIONS = frozenset({
     'accepted',  # measured cheap, cached, or startup-only -- say WHICH
     'filed',     # an existing task owns it -- justification carries the id
-    'to_file',   # confirmed defect; a task 4484 step-9 ticket is named
+    'to_file',   # confirmed defect; its follow-up ticket is named
 })
-
-#: Task 5099: an idempotent mkdir of a store's own data dir as it opens.
-_MKDIR_ON_STORE_OPEN_WHY = (
-    'ACCEPTED, measured cheap (one cause): one idempotent '
-    'mkdir(parents=True, exist_ok=True) of the store\'s own data dir as it '
-    'opens its SQLite connection -- measured 6-11us on an existing dir '
-    '(task 5099: 20000-call timeit, CPython 3.13.9). A store opener pays it '
-    'once per store lifetime: at startup, or once per project behind a '
-    'cached connection. A per-MCP-call DB opener pays it immediately before '
-    'an awaited connect_daemon(...) that already hops threads and costs far '
-    'more. Only the directory is created inline; every read and write of '
-    'the store itself is awaited.'
-)
-
-#: Task 5099: a fixed number of existence / type guards per invocation.
-_FIXED_STAT_GUARD_WHY = (
-    'ACCEPTED, measured cheap (one cause): a fixed, data-independent '
-    'number of stat calls per invocation -- an existence or type guard in '
-    'front of the real work, never a scan -- measured 3-4us each against a '
-    'warm dentry cache (task 5099: 20000-call timeit of exists/stat/is_dir, '
-    'CPython 3.13.9). The work each guard fronts is awaited and costs '
-    'orders of magnitude more (a SQLite connect, a subprocess, an LLM '
-    'call). The count is set by the code or an operator-authored config '
-    'list, never by what is on disk.'
-)
 
 #: Task 6089: who owns the measured-cheap ``resolve`` rows its widening added.
 _CHEAP_RESOLVE_OWNER_WHY = (
@@ -235,36 +210,18 @@ AUDITED_SITES: list[tuple[str, str, str, str, str]] = [
     (
         'fused-memory/src/fused_memory/server/main.py',
         'run_server',
-        '06814d9a4e68',
-        'accepted',
-        'ACCEPTED: run_server calls configured_known_projects_map '
-        '(models/scope.py -- Path.resolve() of the primary root, then '
-        'open() and yaml.safe_load of each project manifest; the sweep '
-        'reports whichever the walk reaches first) during process STARTUP, before the server binds '
-        'and begins serving traffic, so there is no concurrent work for it '
-        'to stall and no request whose latency it can affect. This is what '
-        'an accepted row must say -- what makes the cost acceptable, not '
-        'merely that the call exists. If this ever moves onto a request or '
-        'reload path, the content_hash changes and the gate re-asks.',
-    ),
-    (
-        'fused-memory/src/fused_memory/server/main.py',
-        'run_server',
         '91313b9744f3',
-        'accepted',
-        'ACCEPTED, startup only: run_server reaches '
-        'build_topic_cluster_store -> TopicClusterStore.open(), a sync '
-        'SQLite open (mkdir, connect, schema, hydrate) matched by the method '
-        'name open. It runs once per process, before server.serve() binds, '
-        'so no request is in flight to be delayed; background tasks '
-        'run_server has already started can be stalled for that one open. '
-        'It cannot simply hop threads: the store keeps sqlite3 '
-        'check_same_thread at its default because its add_memory-path '
-        'reader is sync, so the connection must be opened on the loop '
-        'thread that uses it. Owned with the other accepted rows by task '
-        '5270 (the ledger default, docs/legibility/inv12-day-one-rulings.md). '
-        'If it ever moves onto a request or reload path, the content_hash '
-        'changes and the gate re-asks.',
+        'to_file',
+        'run_server reaches build_topic_cluster_store -> '
+        'TopicClusterStore.open(), which runs mkdir, connect, schema and '
+        'hydrate on the loop thread at startup. It cannot hop threads: '
+        'topic_cluster_store.py keeps sqlite3 check_same_thread at its '
+        'default by documented design, so a cross-thread call fails loudly, '
+        'because the add_memory guard reads the store synchronously on the '
+        'loop thread; a connection opened on a worker thread would raise on '
+        'first use. Closing it takes a store redesign or a per-row Policy '
+        'ruling, filed by task 5270\'s architect on 2026-11-17.'
+        ' Ticket: tkt_0RX3258K7G2ZXWNTMJ3KJFJWR7.',
     ),
     (
         'fused-memory/src/fused_memory/server/main.py',
@@ -289,41 +246,6 @@ AUDITED_SITES: list[tuple[str, str, str, str, str]] = [
     ),
 
     # ---- server/tools.py ----
-    (
-        'fused-memory/src/fused_memory/server/tools.py',
-        '_open_overrides_db',
-        '14c6bfa75f63',
-        'accepted',
-        _MKDIR_ON_STORE_OPEN_WHY,
-    ),
-    (
-        'fused-memory/src/fused_memory/server/tools.py',
-        '_connect_overrides_db',
-        '14c6bfa75f63',
-        'accepted',
-        _MKDIR_ON_STORE_OPEN_WHY,
-    ),
-    (
-        'fused-memory/src/fused_memory/server/tools.py',
-        '_open_park_eviction_db',
-        '14c6bfa75f63',
-        'accepted',
-        _MKDIR_ON_STORE_OPEN_WHY,
-    ),
-    (
-        'fused-memory/src/fused_memory/server/tools.py',
-        '_checkpoint_overrides_db_if_exists',
-        '051cd59d92be',
-        'accepted',
-        _FIXED_STAT_GUARD_WHY,
-    ),
-    (
-        'fused-memory/src/fused_memory/server/tools.py',
-        'create_mcp_server.submit_task',
-        '32c0a08cd635',
-        'accepted',
-        _FIXED_STAT_GUARD_WHY,
-    ),
     (
         'fused-memory/src/fused_memory/server/tools.py',
         'create_mcp_server.get_tasks',
