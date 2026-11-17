@@ -20416,6 +20416,87 @@ class TestPerRunConfigDirGC:
         ]
 
 
+class TestPerRunConfigDirGCLeavesTheLoopFree:
+    """gc_run_config_dir archives and then rmtrees a directory tree, so both
+    harness callers run it off the loop thread, and the dir is still gone
+    when the caller returns."""
+
+    @staticmethod
+    def _probe_gc(monkeypatch) -> LoopFreedomProbe:
+        import fused_memory.reconciliation.harness as harness_module
+
+        probe = LoopFreedomProbe()
+        real_gc = harness_module.gc_run_config_dir
+
+        def probing_gc(*args, **kwargs):
+            probe.block()
+            return real_gc(*args, **kwargs)
+
+        monkeypatch.setattr(harness_module, 'gc_run_config_dir', probing_gc)
+        return probe
+
+    @pytest.mark.asyncio
+    async def test_full_cycle_gcs_its_config_dir_off_the_loop(
+        self, journal, event_buffer, mock_memory_service, monkeypatch,
+    ):
+        mock_memory_service.recon_ledger = None
+        mock_memory_service.get_memories_by_metadata = AsyncMock(return_value=[])
+        harness = _make_test_harness(journal, event_buffer, mock_memory_service)
+        created_dirs: list = []
+        create_config_dir = _config_dir_creator(journal, created_dirs)
+
+        async def stage_creating_config_dir(events, watermark, prior_reports, run_id, model=None):
+            create_config_dir(run_id)
+            assert created_dirs[-1].exists()
+            return StageReport(
+                stage=harness.stages[0].stage_id,
+                started_at=datetime.now(UTC),
+                completed_at=datetime.now(UTC),
+                items_flagged=[],
+                stats={},
+                llm_calls=0,
+                tokens_used=0,
+            )
+
+        harness.stages[0].run = stage_creating_config_dir
+        _mock_stage_run(harness.stages[1])
+        _mock_stage_run(harness.stages[2])
+        probe = self._probe_gc(monkeypatch)
+
+        run = await harness.run_full_cycle('test-project', 'test-trigger')
+
+        assert run.status == RunStatus.completed
+        assert len(created_dirs) == 1
+        assert not created_dirs[0].exists()
+        probe.assert_loop_stayed_free()
+
+    @pytest.mark.asyncio
+    async def test_recovered_run_gcs_its_config_dir_off_the_loop(
+        self, journal, event_buffer, mock_memory_service, monkeypatch,
+    ):
+        harness = _make_test_harness(journal, event_buffer, mock_memory_service)
+        harness._replay_deferred_writes = AsyncMock()
+        run = ReconciliationRun(
+            id=str(uuid.uuid4()),
+            project_id='test-project',
+            run_type=RunType.full,
+            trigger_reason='orphan',
+            started_at=datetime.now(UTC),
+            status=RunStatus.running,
+            instance_id='dead-predecessor',
+        )
+        await journal.start_run(run)
+        created_dirs: list = []
+        _config_dir_creator(journal, created_dirs)(run.id)
+        assert created_dirs[0].exists()
+        probe = self._probe_gc(monkeypatch)
+
+        await harness._recover_one_run(run, lock_holder=None, lock_age=None)
+
+        assert not created_dirs[0].exists()
+        probe.assert_loop_stayed_free()
+
+
 # ── the backlog-mode predicate (task 3049) ────────────────────────────
 #
 # The backlog-mode threshold must have exactly ONE definition.  It lives in the
