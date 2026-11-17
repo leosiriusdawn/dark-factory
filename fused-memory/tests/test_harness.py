@@ -5,6 +5,7 @@ import contextlib
 import json
 import logging
 import sqlite3
+import threading
 import uuid
 from datetime import UTC, datetime, timedelta
 from unittest.mock import DEFAULT, AsyncMock, MagicMock, patch
@@ -6097,6 +6098,52 @@ async def test_run_full_cycle_failure_escalates_even_when_failure_bookkeeping_is
     with pytest.raises(asyncio.CancelledError):
         await harness.run_full_cycle('test-project', 'buffer_size:1')
 
+    assert len(_pending_recon_failures(esc_queue)) == 1
+
+
+_FILING_WAIT_SECONDS = 30.0
+
+
+@pytest.mark.asyncio
+async def test_run_full_cycle_failure_keeps_filing_and_bookkeeping_when_cancelled_mid_filing(
+    journal, event_buffer, mock_memory_service, tmp_path, monkeypatch,
+):
+    """esc-5545-1: a cancellation landing while the recon_failure filing is in
+    flight still files it, still journals the run failed, and propagates."""
+    import fused_memory.reconciliation.harness as harness_module
+
+    harness, esc_queue = _make_failing_harness(
+        journal, event_buffer, mock_memory_service, tmp_path,
+    )
+    await event_buffer.push(_make_event())
+    entered, release = threading.Event(), threading.Event()
+    released_while_held: list[bool] = []
+    real_submit = harness_module.submit_or_dedupe
+
+    def held_submit(*args, **kwargs):
+        entered.set()
+        released_while_held.append(release.wait(_FILING_WAIT_SECONDS))
+        return real_submit(*args, **kwargs)
+
+    monkeypatch.setattr(harness_module, 'submit_or_dedupe', held_submit)
+    outer = asyncio.create_task(harness.run_full_cycle('test-project', 'buffer_size:1'))
+    try:
+        assert await asyncio.to_thread(entered.wait, _FILING_WAIT_SECONDS)
+        outer.cancel()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await outer
+    assert released_while_held == [True], (
+        'the cancellation must land while the filing is in flight; a filing '
+        'that holds the loop finishes before the test can cancel'
+    )
+
+    async def filed_and_journalled_failed():
+        [row] = await journal.get_recent_runs('test-project', limit=1)
+        return row.status == 'failed' and _pending_recon_failures(esc_queue)
+
+    assert await _poll_until(filed_and_journalled_failed)
     assert len(_pending_recon_failures(esc_queue)) == 1
 
 

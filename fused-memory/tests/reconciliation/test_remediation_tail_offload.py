@@ -35,6 +35,8 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
+from _escalation_queue_probe import probe_escalation_queue_io
+from _fm_helpers import LoopFreedomProbe
 
 import fused_memory.reconciliation.harness as harness_module
 from fused_memory.reconciliation import escalation_archive
@@ -738,6 +740,38 @@ class TestFallbackArmIsBoundedToOneScanPerRun:
             f'a {len(findings)}-finding pass must cost exactly one archive walk, '
             f'got {len(calls)}'
         )
+
+
+# ── SITE 4: the pass's own filings ───────────────────────────────────────────
+
+
+class TestPersistentFindingsAreFiledOffTheLoop:
+    """Each filing takes the escalation queue's flock for its id and fsyncs
+    its record, so the pass files persistent findings off the loop."""
+
+    @pytest.mark.asyncio
+    async def test_filing_persistent_findings_leaves_the_loop_free(
+        self, journal, event_buffer, memory_service, tmp_path, monkeypatch,
+    ):
+        _stub_probe(monkeypatch, [], block=0.0)
+        findings = [finding_citing('901'), finding_citing('902')]
+        _, esc_queue, run_pass = await prepare_remediation_pass(
+            journal=journal, event_buffer=event_buffer, memory_service=memory_service,
+            tmp_path=tmp_path, monkeypatch=monkeypatch,
+            findings=findings,
+            cited_tasks=[in_progress_task('901'), in_progress_task('902')],
+        )
+        probe = LoopFreedomProbe()
+        probe_escalation_queue_io(monkeypatch, probe)
+
+        with caplog_silent():
+            await run_pass()
+
+        stranded = [
+            e for e in esc_queue.get_pending() if 'Persistently unresolved' in e.summary
+        ]
+        assert len(stranded) == len(findings)
+        probe.assert_loop_stayed_free()
 
 
 @contextlib.contextmanager
