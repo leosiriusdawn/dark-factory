@@ -299,7 +299,9 @@ class TestRunToCompletionInThread:
         finished = threading.Event()
 
         async def _cancelled_then_awaits():
-            asyncio.current_task().cancel()
+            this_task = asyncio.current_task()
+            assert this_task is not None
+            this_task.cancel()
             await run_to_completion_in_thread(finished.set)
 
         with pytest.raises(asyncio.CancelledError):
