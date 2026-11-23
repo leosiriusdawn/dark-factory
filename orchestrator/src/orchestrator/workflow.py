@@ -5890,6 +5890,10 @@ class TaskWorkflow:
                         salvaged
                         and salvaged.get('_finalized_at')
                         and salvaged.get('steps')
+                        # A session that never had plan-tools cannot have
+                        # finalized a plan: this one is a prior session's, and
+                        # salvaging it would run the plan under revalidation.
+                        and cls.kind is not AgentFailureKind.MCP_SERVER_UNREGISTERED
                     ):
                         logger.warning(
                             'Task %s: architect run failed (%s) but a finalized '
