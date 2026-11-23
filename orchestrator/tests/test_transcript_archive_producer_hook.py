@@ -33,6 +33,7 @@ from _workflow_helpers import (
     _make_transcript_workflow,
     fixed_prompt,
 )
+from shared.cli_invoke import read_transcript_records
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import SIMPLE_TASK
@@ -427,12 +428,17 @@ class TestProducerHookIsUncancellable:
         every other test here would still pass — while quietly restoring the
         cancellation point that loses the transcript. Making
         ``asyncio.to_thread`` explode proves archival does not route through it.
+        The one offload let through is the MCP registration check's transcript
+        read (task 4175), which is off-loop by design.
         """
         config = _config(git_repo)
         workflow, cwd = await _make_transcript_workflow(config, git_ops, task_assignment)
         payload = b'{"transcript":"synchronous"}\n'
+        real_to_thread = asyncio.to_thread
 
-        async def _explode(*_a, **_kw):
+        async def _explode(fn, *args, **kwargs):
+            if fn is read_transcript_records:
+                return await real_to_thread(fn, *args, **kwargs)
             raise AssertionError('archival must not be offloaded to a thread')
 
         with patch('orchestrator.workflow.asyncio.to_thread', _explode), patch(

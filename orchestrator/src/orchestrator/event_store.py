@@ -49,6 +49,11 @@ class EventType(StrEnum):
 
     # Agent invocations
     invocation_end = 'invocation_end'
+    # Emitted by TaskWorkflow._invoke once per session whose transcript shows a
+    # required per-invocation MCP server (plan-tools / verdict-tools) never
+    # registered (task 4175). data = {role, servers (sorted list), session_id,
+    # attempt (1 = retried, 2 = final)}.
+    mcp_server_unregistered = 'mcp_server_unregistered'
     # Adaptive model routing (plans/adaptive-model-routing-prd.md, task γ) —
     # emitted once per LLM invocation by TaskWorkflow._invoke, immediately
     # after invocation_end.  Payload: the resolved model/effort/budget_usd/
