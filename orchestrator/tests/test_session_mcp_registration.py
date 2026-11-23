@@ -74,9 +74,7 @@ class TestRegisteredMcpServers:
             ]),
             _ASSISTANT,
         ]
-        servers = registered_mcp_servers(records)
-        assert servers == frozenset({'fused-memory', 'escalation'})
-        assert 'plan-tools' not in servers
+        assert registered_mcp_servers(records) == frozenset({'fused-memory', 'escalation'})
 
     def test_unions_late_registration_and_readded_names(self):
         records = [
