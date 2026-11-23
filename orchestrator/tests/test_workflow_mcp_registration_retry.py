@@ -19,6 +19,7 @@ from _recording_event_store import _RecordingEventStore
 from _workflow_helpers import (
     ENC,
     _config,
+    _config_dir,
     _init_transcript_repo,
     _make_git_ops,
     _make_transcript_workflow,
@@ -129,8 +130,7 @@ class TestMcpRegistrationRetry:
         workflow, cwd = await _make_transcript_workflow(
             _config(git_repo), git_ops, task_assignment, event_store=store,
         )
-        assert workflow._config_dir is not None
-        dispatch = _ScriptedDispatch(workflow._config_dir.path, transcripts)
+        dispatch = _ScriptedDispatch(_config_dir(cwd, task_assignment.task_id), transcripts)
         with patch(
             'orchestrator.workflow.invoke_with_cap_retry',
             new_callable=AsyncMock,
