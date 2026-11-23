@@ -1,0 +1,12 @@
+{
+  "task_id": "4175",
+  "reason": "Net-additive: task 4175 adds a guard to the TaskWorkflow._invoke chokepoint (re-dispatch once, then fail loudly, when a session's transcript shows a required per-invocation MCP server never registered), and test_workflow_mcp_registration_retry.py drives the real TaskWorkflow._invoke to prove it -- the same private dispatch seam test_lane_in_use.py, test_eval_mcp_isolation.py and the other dispatch tests drive (one private read)",
+  "measures": [
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6118,
+      "current": 6119
+    }
+  ]
+}

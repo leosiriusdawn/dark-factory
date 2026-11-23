@@ -4162,7 +4162,7 @@ class TestSessionResumeStorm:
 
     async def test_by_design_restore_constant_classifies_every_producible_outcome(self):
         """``_BY_DESIGN_RESTORE_OUTCOMES`` classifies EXACTLY the restore
-        vocabulary ``TaskWorkflow._invoke``'s arm block can produce (ε/3733).
+        vocabulary ``TaskWorkflow._invoke_session``'s arm block can produce (ε/3733).
 
         The sibling of the row above, one seam downstream. β's constant covers
         the ELIGIBILITY predicate, evaluated before dispatch on a sidecar; this
@@ -4191,7 +4191,7 @@ class TestSessionResumeStorm:
         from orchestrator.workflow import TaskWorkflow
 
         fn = ast.parse(
-            textwrap.dedent(inspect.getsource(TaskWorkflow._invoke))
+            textwrap.dedent(inspect.getsource(TaskWorkflow._invoke_session))
         ).body[0]
 
         producible: set[str] = set()
@@ -4222,7 +4222,7 @@ class TestSessionResumeStorm:
                         producible |= set(resolved)
 
         assert producible == {'disabled', 'miss', 'fault', 'published'}, (
-            'the restore outcomes assigned in TaskWorkflow._invoke no longer '
+            'the restore outcomes assigned in TaskWorkflow._invoke_session no longer '
             'match the known vocabulary. If you added an OUTCOME, classify it '
             'in harness.py::_BY_DESIGN_RESTORE_OUTCOMES (or deliberately leave '
             'it out, making it a genuine storm feeder) and extend this '
