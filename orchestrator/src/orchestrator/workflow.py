@@ -239,6 +239,10 @@ from orchestrator.scope_drift import (
     build_scope_drift_report,
     pending_scope_paths,
 )
+from orchestrator.session_mcp_registration import (
+    PLAN_TOOLS_MCP_SERVER,
+    VERDICT_TOOLS_MCP_SERVER,
+)
 from orchestrator.session_records import build_session_slug
 from orchestrator.stranded_verified_green import (
     DURABLE_MERGE_FAILURE_STATUSES,
@@ -324,12 +328,6 @@ def _meta_root_for_worktree(worktree: Path) -> Path:
     or ``.task-meta`` themselves.
     """
     return TaskArtifacts.meta_root_for(worktree.parent, worktree.name)
-
-
-PLAN_TOOLS_MCP_SERVER = 'plan-tools'
-VERDICT_TOOLS_MCP_SERVER = 'verdict-tools'
-#: The servers spawned for one invocation and bound to its worktree; neither reaches a shared service.
-PER_INVOCATION_MCP_SERVERS = frozenset({PLAN_TOOLS_MCP_SERVER, VERDICT_TOOLS_MCP_SERVER})
 
 
 def _inject_plan_tools_mcp(

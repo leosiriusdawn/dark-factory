@@ -27,8 +27,8 @@ from orchestrator.evals.runner import eval_mcp_lifecycle
 from orchestrator.evals.shadow_invocation import build_shadow_orch_config
 from orchestrator.evals.snapshots import eval_worktree_root
 from orchestrator.fm_retry import is_fm_null_sentinel
+from orchestrator.session_mcp_registration import PER_INVOCATION_MCP_SERVERS
 from orchestrator.workflow import (
-    PER_INVOCATION_MCP_SERVERS,
     McpConfigSource,
     compose_invocation_mcp_config,
     escalation_mcp_url,

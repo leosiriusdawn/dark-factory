@@ -38,7 +38,7 @@ from orchestrator.evals.snapshots import eval_worktree_root
 from orchestrator.event_store import EventType
 from orchestrator.fm_retry import FM_NULL_SENTINEL_URL
 from orchestrator.mcp_lifecycle import McpLifecycle
-from orchestrator.workflow import PER_INVOCATION_MCP_SERVERS, PLAN_TOOLS_MCP_SERVER
+from orchestrator.session_mcp_registration import PER_INVOCATION_MCP_SERVERS, PLAN_TOOLS_MCP_SERVER
 from orchestrator.workflow_types import WorkflowState
 
 _SHADOW_ID = 'shadow_4242_0123456789abcdef0123456789abcdef'
