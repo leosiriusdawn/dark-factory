@@ -1426,10 +1426,11 @@ def _make_git_ops(git_repo: Path, **kwargs) -> GitOps:
     )
 
 
-async def _make_transcript_workflow(config, git_ops, task_assignment):
+async def _make_transcript_workflow(config, git_ops, task_assignment, *, event_store=None):
     """Build a probe TaskWorkflow over a REAL worktree, with ``_config_dir``
     set manually (driving ``_invoke`` directly skips ``run()``'s setup where
-    ``_config_dir`` is normally created).
+    ``_config_dir`` is normally created). *event_store* is forwarded to the
+    constructor.
 
     Named ``_make_transcript_workflow`` rather than the bare ``_make_workflow``
     for the same reason Group B's ``_make_warmlane_workflow`` was: that bare
@@ -1446,6 +1447,7 @@ async def _make_transcript_workflow(config, git_ops, task_assignment):
         scheduler=FakeScheduler(),  # type: ignore[arg-type]
         briefing=FakeBriefing(),  # type: ignore[arg-type]
         mcp=FakeMcp(),  # type: ignore[arg-type]
+        event_store=event_store,
     )
     workflow.artifacts = None
     workflow._config_dir = TaskConfigDir(task_assignment.task_id, base_dir=cwd / '.task')
