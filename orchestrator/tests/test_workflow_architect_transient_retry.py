@@ -26,6 +26,7 @@ from shared.cli_invoke import AgentResult
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 
@@ -369,3 +370,48 @@ class TestSuccessPathHeuristicUnchanged:
 
         assert f.invoke.await_count == 2
         f.mark_blocked.assert_not_called()
+
+
+@pytest.mark.asyncio
+class TestUnregisteredPlanToolsNeverSalvagesAPriorPlan:
+    """Task 4175: a session that never had plan-tools cannot have finalized a
+    plan, so a finalized plan on disk is a prior session's. Salvaging it would
+    run the plan the architect was asked to revalidate."""
+
+    async def _drive(self, tmp_path: Path, failure: AgentResult):
+        f = _make(
+            worktree=tmp_path / 'wt',
+            project_root=tmp_path / 'proj',
+            invoke_side_effect=[failure, _succeeded()],
+        )
+        store = EventStore(tmp_path / 'runs.db', run_id='run-4175')
+        f.wf.event_store = store
+        _write_finalized_plan(f.artifacts, steps=3)
+        outcome = await f.wf._plan()
+        return f, outcome, store.fetch_events_by_type(EventType.plan_salvaged)
+
+    async def test_unregistered_plan_tools_blocks_instead_of_salvaging(self, tmp_path: Path):
+        failure = AgentResult(
+            success=False, output='plan-tools unavailable', turns=6, cost_usd=0.9,
+            duration_ms=60_000, unregistered_mcp_servers=frozenset({'plan-tools'}),
+        )
+
+        f, outcome, salvage_events = await self._drive(tmp_path, failure)
+
+        f.mark_blocked.assert_awaited_once()
+        assert 'plan-tools' in f.mark_blocked.await_args.args[0]
+        assert outcome is WorkflowOutcome.BLOCKED
+        assert salvage_events == []
+        assert f.invoke.await_count == 1
+
+    async def test_other_failure_kinds_still_salvage(self, tmp_path: Path):
+        failure = AgentResult(
+            success=False, output='plan-tools unavailable', subtype='error_max_turns',
+            turns=6, cost_usd=0.9, duration_ms=60_000,
+        )
+
+        f, _outcome, salvage_events = await self._drive(tmp_path, failure)
+
+        f.mark_blocked.assert_not_called()
+        assert len(salvage_events) == 1
+        assert len(f.wf.plan.get('steps', [])) == 3
