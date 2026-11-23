@@ -494,6 +494,10 @@ class AgentResult:
     cost_delta_clamped: bool = False
     """True when a prior total was supplied for this resume and the delta over
     it was rejected as implausible, so ``cost_usd`` fell back."""
+    unregistered_mcp_servers: frozenset[str] = frozenset()
+    """Per-invocation MCP servers the caller required that the session's
+    transcript shows never registered. Stamped by the orchestrator; empty means
+    none missing or not checked."""
 
 
 # The ``AgentResult.subtype`` the Claude CLI stamps when its own
@@ -1864,6 +1868,7 @@ class AgentFailureKind(enum.StrEnum):
     TIMED_OUT = 'timed_out'
     STRUCTURAL = 'structural'
     API_REFUSAL = 'api_refusal'
+    MCP_SERVER_UNREGISTERED = 'mcp_server_unregistered'
     UNKNOWN = 'unknown'
 
 
@@ -1902,14 +1907,19 @@ def classify_agent_failure(result: AgentResult) -> AgentFailureClass:
 
     1. ``classify_invocation(result, strict_confirm=True)`` is ``OK``
        (mirrors ``result.success``) → ``SUCCESS``.
-    2. ``result.ended_awaiting_background`` → ``ENDED_AWAITING_BACKGROUND``
+    2. ``result.unregistered_mcp_servers`` is non-empty →
+       ``MCP_SERVER_UNREGISTERED``: a required per-invocation MCP server never
+       registered, so the session lacked its contract tools from turn one. The
+       missing server explains every later symptom of the run, so it outranks
+       them all.
+    3. ``result.ended_awaiting_background`` → ``ENDED_AWAITING_BACKGROUND``
        (the run ended its turn while a background task it started was still
        pending; ``parse_claude_output`` already downgraded ``success`` to
-       False, so this sits immediately below the OK check — it can never
+       False, so this sits below the OK check — it can never
        shadow a genuine success — and above the timeout rule, which it cannot
        shadow either since the two flags are mutually exclusive by
        construction: the timeout path never sets this flag).
-    3. ``is_server_error_status(result.api_error_status)`` → ``API_ERROR``
+    4. ``is_server_error_status(result.api_error_status)`` → ``API_ERROR``
        (task 3314, plans/server-side-api-error-handling-prd.md). Placed
        ABOVE the timeout rule: a watchdog SIGTERM kill flushes the CLI's
        result JSON with ``api_error_status`` set (2026-07-29 incident), so
@@ -1919,39 +1929,39 @@ def classify_agent_failure(result: AgentResult) -> AgentFailureClass:
        requeue lane keys on was never produced. The summary's prefix is that
        verbatim marker; a free-form kill-context suffix is appended only when
        ``result.timed_out``, so the non-timed-out summary is unchanged.
-       This rule outranks rule 4 ONLY: it yields to rule 4's productive-kill
-       branch and to rules 5 and 6, which sit below rule 4 in source order
+       This rule outranks rule 5 ONLY: it yields to rule 5's productive-kill
+       branch and to rules 6 and 7, which sit below rule 5 in source order
        but ABOVE this rule in precedence (each says why), so it behaves as
-       rule "3.5".
-    4. ``result.timed_out`` → ``TIMED_OUT`` (summary distinguishes a
+       rule "4.5".
+    5. ``result.timed_out`` → ``TIMED_OUT`` (summary distinguishes a
        PRODUCTIVE kill — ``transcript_turns > 0`` — from a no-progress wedge;
        see ``is_timed_out_with_progress``/reify-4827). A productive kill
-       keeps this kind even when a 5xx status rode along (rule 3 defers to
+       keeps this kind even when a 5xx status rode along (rule 4 defers to
        it): the wall-clock ceiling, not the provider, is what ended a run
        that did real agentic work, and downstream consumers key on
        ``TIMED_OUT`` for that (``dry_run_unblock``'s infra-failure kinds,
        the scheduler's genuine — not transient — requeue lane).
-    5. ``_ceiling_reported_by_subtype`` names a configured ceiling:
+    6. ``_ceiling_reported_by_subtype`` names a configured ceiling:
        ``CapReason.TURNS`` (subtype ``'error_max_turns'``) → ``MAX_TURNS``
        (high ``turns`` + non-zero ``output_tokens`` but empty ``output``), or
        ``CapReason.BUDGET`` (subtype ``BUDGET_EXHAUSTED_SUBTYPE``, the CLI's
        own ``--max-budget-usd`` ceiling) → ``BUDGET``. BUDGET ranks above
-       rules 6 and 7 because a budget abort proves the API accepted the
+       rules 7 and 8 because a budget abort proves the API accepted the
        request, so the model resolved and the account was live.
-       Rule 3 defers to this because the ceiling, not the provider, ended a
+       Rule 4 defers to this because the ceiling, not the provider, ended a
        run the API had accepted, so either kind survives an incidental 5xx
        — which keeps saturation detectable (workflow
        ``_stamp_simple_saturated``).
-    6. the outcome is ``ModelNotFound`` → ``MODEL_NOT_FOUND`` (TERMINAL —
+    7. the outcome is ``ModelNotFound`` → ``MODEL_NOT_FOUND`` (TERMINAL —
        no cross-account retry; placed ABOVE the ``api_error_status`` rule
        below because a 404 also sets ``api_error_status`` and would
-       otherwise be mis-tagged as transient ``API_ERROR``. Rule 3 defers to
+       otherwise be mis-tagged as transient ``API_ERROR``. Rule 4 defers to
        this for the same reason: a ModelNotFound marker alongside a 5xx
        status is terminal for ``invoke_with_cap_retry``, so emitting the
        transient marker for it would tell the scheduler to requeue a run
        the retry loop already gave up on — and the deferral matches
        ``classify_invocation``'s ModelNotFound > ServerError ranking, INV-5).
-    7. ``result.api_error_status`` set, OR the outcome is ``AuthFailed`` →
+    8. ``result.api_error_status`` set, OR the outcome is ``AuthFailed`` →
        ``API_ERROR`` (status code in the summary; 401/403 are failed over by
        ``invoke_with_cap_retry``'s ``AuthFailed`` branch, other 4xx/429 are
        not transient — see ``scheduler.py::is_transient_api_requeue``).
@@ -1959,11 +1969,11 @@ def classify_agent_failure(result: AgentResult) -> AgentFailureClass:
        strict subset of "api_error_status is not None", so the ``OR`` never
        changes the verdict — it keeps this rule visibly tied to the
        InvocationOutcome contract without narrowing API_ERROR away from
-       429, which InvocationOutcome does not model. Since rule 3 landed, only
+       429, which InvocationOutcome does not model. Since rule 4 landed, only
        NON-5xx statuses ever reach here (a 5xx is claimed above), so this
        rule now covers 4xx/429 exclusively — its verdict for those is
        unchanged.
-    8. ``result.subtype == 'error_cli_input_rejected'`` OR
+    9. ``result.subtype == 'error_cli_input_rejected'`` OR
        ``is_cli_invocation_rejected(result)`` → ``CLI_INPUT_REJECTED``
        (task 3143 / esc-3118-1): the CLI rejected the
        invocation on ARGUMENT VALIDATION before any model turn, because no
@@ -1973,9 +1983,9 @@ def classify_agent_failure(result: AgentResult) -> AgentFailureClass:
        inside ``parse_claude_output``'s empty-stdout branch, so a rejection
        that emitted some stdout carries no subtype yet still satisfies the
        predicate.  Precedence is unchanged by the disjunct: the predicate
-       requires ``not timed_out``, so rule 2 still claims every killed run,
-       and rules 3/6/7 still claim a run carrying a server error, a
-       ModelNotFound marker or an ``api_error_status``.  Placed immediately ABOVE rule 9 because a
+       requires ``not timed_out``, so rule 5 still claims every killed run,
+       and rules 4/7/8 still claim a run carrying a server error, a
+       ModelNotFound marker or an ``api_error_status``.  Placed immediately ABOVE rule 10 because a
        rejection is a strict, MORE SPECIFIC subset of "empty stdout": both
        arrive with empty output, but only this one means the agent was never
        asked anything.  Ranked below it, the generic rule would claim every
@@ -1983,17 +1993,17 @@ def classify_agent_failure(result: AgentResult) -> AgentFailureClass:
        agent-failure bucket, replacing the only evidence there is (the CLI's
        own stderr line) with the fixed, actively-wrong string 'agent returned
        empty output'.  The summary embeds that stderr line verbatim.
-    9. ``result.subtype == 'error_empty_output'`` → ``EMPTY_OUTPUT``
+    10. ``result.subtype == 'error_empty_output'`` → ``EMPTY_OUTPUT``
        (may be transient).
-    10. ``result.schema_salvaged`` → ``STRUCTURAL`` (schema-salvage: the
+    11. ``result.schema_salvaged`` → ``STRUCTURAL`` (schema-salvage: the
        subtype looked like an error but a valid structured output was
        recovered; callers usually treat as success).
-    11. ``result.stop_reason == 'refusal'`` → ``API_REFUSAL`` (task 6022): the
+    12. ``result.stop_reason == 'refusal'`` → ``API_REFUSAL`` (task 6022): the
        API's usage-policy safeguards refused the call, and the refused session
        cannot be continued.  It sits last so that it only reclassifies results
        that were ``UNKNOWN``, which means no existing kind, and no
        orchestrator routing keyed on one, moves.
-    12. otherwise → ``UNKNOWN``.
+    13. otherwise → ``UNKNOWN``.
 
     ``diagnostic_detail`` always includes: subtype, turns, cost_usd,
     duration_ms, timed_out, transcript_turns, api_error_status, output
@@ -2021,11 +2031,23 @@ def classify_agent_failure(result: AgentResult) -> AgentFailureClass:
         f'output (last 500 chars):\n{tail_out}\n'
         f'stderr (last 500 chars):\n{tail_err}'
     )
+    unregistered = sorted(result.unregistered_mcp_servers)
+    if unregistered:
+        diagnostic_detail += f'\nunregistered_mcp_servers={unregistered}'
 
     if isinstance(outcome, OK):
         return AgentFailureClass(
             kind=AgentFailureKind.SUCCESS,
             summary='agent succeeded',
+            diagnostic_detail=diagnostic_detail,
+        )
+    if unregistered:
+        return AgentFailureClass(
+            kind=AgentFailureKind.MCP_SERVER_UNREGISTERED,
+            summary=(
+                f'required MCP server(s) {unregistered} never registered in the session '
+                '(CLI connect failure); its contract tools were unavailable'
+            ),
             diagnostic_detail=diagnostic_detail,
         )
     if result.ended_awaiting_background:
