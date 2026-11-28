@@ -52,7 +52,9 @@ class EventType(StrEnum):
     # Emitted by TaskWorkflow._invoke once per session whose transcript shows a
     # required per-invocation MCP server (plan-tools / verdict-tools) never
     # registered (task 4175). data = {role, servers (sorted list), session_id,
-    # attempt (1 = retried, 2 = final)}.
+    # attempt}. attempt counts sessions: 1 = the first, 2 = the re-dispatch.
+    # A lone attempt-1 event means the re-dispatch registered the servers, or
+    # the prompt builder declined it and the run failed naming them.
     mcp_server_unregistered = 'mcp_server_unregistered'
     # Adaptive model routing (plans/adaptive-model-routing-prd.md, task γ) —
     # emitted once per LLM invocation by TaskWorkflow._invoke, immediately
