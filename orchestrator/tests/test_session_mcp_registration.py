@@ -24,6 +24,7 @@ from orchestrator.agents.roles import (
     IMPLEMENTER,
     JUDGE,
     MERGER,
+    ROLES,
     SIMPLE_TASK,
     STEWARD,
 )
@@ -35,6 +36,7 @@ from orchestrator.session_mcp_registration import (
     required_session_servers,
     unregistered_session_servers,
 )
+from orchestrator.workflow import compose_invocation_mcp_config
 
 
 class TestRegisteredMcpServers:
@@ -148,6 +150,15 @@ class TestRequiredSessionServers:
     def test_plan_tools_family_without_a_grant_requires_nothing(self):
         assert 'plan_tools' in _ZERO_GRANT_PLAN_TOOLS_ROLE.mcp_families
         assert required_session_servers(_ZERO_GRANT_PLAN_TOOLS_ROLE) == frozenset()
+
+    @pytest.mark.parametrize('role', list(ROLES.values()), ids=list(ROLES))
+    def test_required_servers_are_ones_the_composer_injects(self, role, tmp_path):
+        mcp_config = compose_invocation_mcp_config(
+            role, mcp=None, escalation_url=None, cwd=tmp_path, task_root=tmp_path,
+            strict_mcp_config=False,
+        )
+        injected = frozenset((mcp_config or {}).get('mcpServers', {}))
+        assert required_session_servers(role) <= injected <= PER_INVOCATION_MCP_SERVERS
 
     def test_per_invocation_servers_are_the_two_family_servers(self):
         assert frozenset(
