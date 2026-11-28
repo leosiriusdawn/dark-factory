@@ -415,3 +415,30 @@ class TestUnregisteredPlanToolsNeverSalvagesAPriorPlan:
         f.mark_blocked.assert_not_called()
         assert len(salvage_events) == 1
         assert len(f.wf.plan.get('steps', [])) == 3
+
+    async def test_a_plan_confirmed_during_this_phase_is_still_salvaged(self, tmp_path: Path):
+        """A falsely flagged session that did confirm its plan through
+        plan-tools is counter-evidence to the flag: its plan is salvaged."""
+        failure = AgentResult(
+            success=False, output='plan written', turns=6, cost_usd=0.9,
+            duration_ms=60_000, unregistered_mcp_servers=frozenset({'plan-tools'}),
+        )
+
+        async def _confirms_then_fails(*_args, **_kwargs) -> AgentResult:
+            _write_finalized_plan(f.artifacts, steps=3)
+            return failure
+
+        f = _make(
+            worktree=tmp_path / 'wt',
+            project_root=tmp_path / 'proj',
+            invoke_side_effect=_confirms_then_fails,
+        )
+        store = EventStore(tmp_path / 'runs.db', run_id='run-4175')
+        f.wf.event_store = store
+
+        await f.wf._plan()
+
+        f.mark_blocked.assert_not_called()
+        assert f.invoke.await_count == 1
+        assert len(store.fetch_events_by_type(EventType.plan_salvaged)) == 1
+        assert len(f.wf.plan.get('steps', [])) == 3

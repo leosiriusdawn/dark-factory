@@ -6048,12 +6048,14 @@ class TaskWorkflow:
                     # session's completion pass finish it.
                     salvaged_plan = self.artifacts.read_plan_model()
                     salvaged = salvaged_plan.to_json() if salvaged_plan is not None else {}
-                    if (
-                        is_confirmed(salvaged_plan)
+                    if is_confirmed(salvaged_plan) and (
                         # A session that never had plan-tools cannot have
-                        # finalized a plan: this one is a prior session's, and
-                        # salvaging it would run the plan under revalidation.
-                        and cls.kind is not AgentFailureKind.MCP_SERVER_UNREGISTERED
+                        # finalized a plan, so a confirmation older than this
+                        # phase is a prior session's, and salvaging it would
+                        # run the plan under revalidation.  One made during
+                        # this phase refutes the flag instead.
+                        cls.kind is not AgentFailureKind.MCP_SERVER_UNREGISTERED
+                        or newly_confirmed(salvaged_plan, plan_before_phase)
                     ):
                         logger.warning(
                             'Task %s: architect run failed (%s) but a finalized '
