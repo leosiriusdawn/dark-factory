@@ -10,12 +10,18 @@ test_transcript_archive_producer_hook.py.
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from _recording_event_store import _RecordingEventStore
+from _transcript_records import (
+    USER,
+    WITH_PLAN_TOOLS,
+    WITHOUT_PLAN_TOOLS,
+    deferred_tools_delta,
+    to_jsonl,
+)
 from _workflow_helpers import (
     ENC,
     _config,
@@ -32,26 +38,6 @@ from orchestrator.agents.roles import SIMPLE_TASK
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.scheduler import TaskAssignment
-
-_WITHOUT_PLAN_TOOLS = ['Bash', 'mcp__fused-memory__search', 'mcp__escalation__escalate_info']
-_WITH_PLAN_TOOLS = [*_WITHOUT_PLAN_TOOLS, 'mcp__plan-tools__create_plan']
-
-
-def _delta(added: list[str]) -> dict:
-    return {
-        'type': 'attachment',
-        'attachment': {
-            'type': 'deferred_tools_delta',
-            'addedNames': added,
-            'removedNames': [],
-            'readdedNames': [],
-            'pendingMcpServers': [],
-            'needsAuthMcpServers': [],
-        },
-    }
-
-
-_USER = {'type': 'user', 'message': {'role': 'user', 'content': 'go'}}
 
 
 @pytest.fixture
@@ -99,7 +85,7 @@ class _ScriptedDispatch:
         path = self._config_dir / 'projects' / ENC / f'{sid}.jsonl'
         path.parent.mkdir(parents=True, exist_ok=True)
         records = self._transcripts.pop(0)
-        path.write_text(''.join(json.dumps(r) + '\n' for r in records))
+        path.write_text(to_jsonl(records))
         result = AgentResult(success=True, output='ok', session_id=sid)
         self.results.append(result)
         return result
@@ -144,7 +130,7 @@ class TestMcpRegistrationRetry:
     ):
         result, mock_invoke, dispatch, store = await self._run(
             git_repo, git_ops, task_assignment,
-            [[_USER, _delta(_WITHOUT_PLAN_TOOLS)], [_USER, _delta(_WITH_PLAN_TOOLS)]],
+            [[USER, deferred_tools_delta(WITHOUT_PLAN_TOOLS)], [USER, deferred_tools_delta(WITH_PLAN_TOOLS)]],
             fixed_prompt('p'),
         )
 
@@ -166,7 +152,7 @@ class TestMcpRegistrationRetry:
     ):
         result, mock_invoke, dispatch, store = await self._run(
             git_repo, git_ops, task_assignment,
-            [[_delta(_WITHOUT_PLAN_TOOLS)], [_delta(_WITHOUT_PLAN_TOOLS)]],
+            [[deferred_tools_delta(WITHOUT_PLAN_TOOLS)], [deferred_tools_delta(WITHOUT_PLAN_TOOLS)]],
             fixed_prompt('p'),
         )
 
@@ -183,7 +169,7 @@ class TestMcpRegistrationRetry:
     ):
         result, mock_invoke, dispatch, store = await self._run(
             git_repo, git_ops, task_assignment,
-            [[_USER]],
+            [[USER]],
             fixed_prompt('p'),
         )
 
@@ -196,7 +182,7 @@ class TestMcpRegistrationRetry:
     ):
         result, mock_invoke, _dispatch, store = await self._run(
             git_repo, git_ops, task_assignment,
-            [[_delta(_WITHOUT_PLAN_TOOLS)], [_delta(_WITH_PLAN_TOOLS)]],
+            [[deferred_tools_delta(WITHOUT_PLAN_TOOLS)], [deferred_tools_delta(WITH_PLAN_TOOLS)]],
             _prompts('p', None),
         )
 
@@ -211,6 +197,6 @@ class TestMcpRegistrationRetry:
         with pytest.raises(ValueError, match='declined the first dispatch'):
             await self._run(
                 git_repo, git_ops, task_assignment,
-                [[_delta(_WITH_PLAN_TOOLS)]],
+                [[deferred_tools_delta(WITH_PLAN_TOOLS)]],
                 _prompts(None),
             )

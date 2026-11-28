@@ -4,10 +4,18 @@ servers a session's transcript shows the CLI registered."""
 from __future__ import annotations
 
 import dataclasses
-import json
 from pathlib import Path
 
 import pytest
+from _transcript_records import (
+    ASSISTANT,
+    USER,
+    WITH_PLAN_TOOLS,
+    WITHOUT_PLAN_TOOLS,
+    assistant_tool_use,
+    deferred_tools_delta,
+    to_jsonl,
+)
 
 from orchestrator.agents.roles import (
     ARCHITECT,
@@ -29,35 +37,17 @@ from orchestrator.session_mcp_registration import (
 )
 
 
-def _delta(added=(), readded=(), removed=()) -> dict:
-    return {
-        'type': 'attachment',
-        'attachment': {
-            'type': 'deferred_tools_delta',
-            'addedNames': list(added),
-            'removedNames': list(removed),
-            'readdedNames': list(readded),
-            'pendingMcpServers': [],
-            'needsAuthMcpServers': [],
-        },
-    }
-
-
-_USER = {'type': 'user', 'message': {'role': 'user', 'content': 'go'}}
-_ASSISTANT = {'type': 'assistant', 'message': {'role': 'assistant', 'content': []}}
-
-
 class TestRegisteredMcpServers:
     def test_collects_every_server_named_by_an_mcp_tool(self):
         records = [
-            _USER,
-            _delta(added=[
+            USER,
+            deferred_tools_delta(added=[
                 'Bash', 'Read', 'WebSearch',
                 'mcp__fused-memory__search',
                 'mcp__escalation__escalate_info',
                 'mcp__plan-tools__create_plan',
             ]),
-            _ASSISTANT,
+            ASSISTANT,
         ]
         assert registered_mcp_servers(records) == frozenset(
             {'fused-memory', 'escalation', 'plan-tools'}
@@ -65,34 +55,34 @@ class TestRegisteredMcpServers:
 
     def test_task_3403_failure_shape_lacks_plan_tools(self):
         records = [
-            _USER,
-            _delta(added=[
+            USER,
+            deferred_tools_delta(added=[
                 'Bash',
                 'mcp__fused-memory__search',
                 'mcp__fused-memory__add_memory',
                 'mcp__escalation__escalate_blocker',
             ]),
-            _ASSISTANT,
+            ASSISTANT,
         ]
         assert registered_mcp_servers(records) == frozenset({'fused-memory', 'escalation'})
 
     def test_unions_late_registration_and_readded_names(self):
         records = [
-            _delta(added=['mcp__fused-memory__search']),
-            _ASSISTANT,
-            _delta(added=['mcp__plan-tools__confirm_plan']),
-            _delta(readded=['mcp__verdict-tools__submit_review_verdict']),
+            deferred_tools_delta(added=['mcp__fused-memory__search']),
+            ASSISTANT,
+            deferred_tools_delta(added=['mcp__plan-tools__confirm_plan']),
+            deferred_tools_delta(readded=['mcp__verdict-tools__submit_review_verdict']),
         ]
         assert registered_mcp_servers(records) == frozenset(
             {'fused-memory', 'plan-tools', 'verdict-tools'}
         )
 
     def test_no_delta_record_is_unknown(self):
-        assert registered_mcp_servers([_USER, _ASSISTANT]) is None
+        assert registered_mcp_servers([USER, ASSISTANT]) is None
         assert registered_mcp_servers([]) is None
 
     def test_deltas_naming_only_builtins_are_unknown(self):
-        records = [_delta(added=['Bash', 'Read']), _delta(readded=['Grep'])]
+        records = [deferred_tools_delta(added=['Bash', 'Read']), deferred_tools_delta(readded=['Grep'])]
         assert registered_mcp_servers(records) is None
 
     def test_malformed_input_is_skipped_without_raising(self):
@@ -104,9 +94,27 @@ class TestRegisteredMcpServers:
             {'type': 'attachment', 'attachment': 'not a dict'},
             {'type': 'attachment', 'attachment': {'type': 'deferred_tools_delta', 'addedNames': 'x'}},
             {'type': 'attachment', 'attachment': {'type': 'deferred_tools_delta', 'addedNames': [7, None]}},
-            _delta(added=['mcp__', 'mcp____tool', 'mcp__verdict-tools__submit_review_verdict']),
+            deferred_tools_delta(added=['mcp__', 'mcp____tool', 'mcp__verdict-tools__submit_review_verdict']),
         ]
         assert registered_mcp_servers(records) == frozenset({'verdict-tools'})
+
+    def test_a_called_mcp_tool_proves_its_server_registered(self):
+        records = [
+            USER,
+            deferred_tools_delta(added=WITHOUT_PLAN_TOOLS),
+            assistant_tool_use('mcp__plan-tools__create_plan'),
+        ]
+        assert registered_mcp_servers(records) == frozenset(
+            {'fused-memory', 'escalation', 'plan-tools'}
+        )
+
+    def test_calls_without_an_mcp_listing_stay_unknown(self):
+        records = [
+            deferred_tools_delta(added=['Bash']),
+            assistant_tool_use('mcp__fused-memory__search'),
+            assistant_tool_use('Read'),
+        ]
+        assert registered_mcp_servers(records) is None
 
     def test_other_attachment_types_are_ignored(self):
         records = [
@@ -148,49 +156,47 @@ class TestRequiredSessionServers:
 
 
 _SID = 'sess-0001'
-_WITHOUT_PLAN_TOOLS = ['Bash', 'mcp__fused-memory__search', 'mcp__escalation__escalate_info']
-_WITH_PLAN_TOOLS = [*_WITHOUT_PLAN_TOOLS, 'mcp__plan-tools__create_plan']
 
 
 def _write_transcript(config_dir: Path, session_id: str, records: list[dict]) -> None:
     path = config_dir / 'projects' / '-encoded-cwd' / f'{session_id}.jsonl'
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(''.join(json.dumps(r) + '\n' for r in records))
+    path.write_text(to_jsonl(records))
 
 
 @pytest.mark.asyncio
 class TestUnregisteredSessionServers:
     async def test_architect_missing_plan_tools(self, tmp_path):
-        _write_transcript(tmp_path, _SID, [_USER, _delta(added=_WITHOUT_PLAN_TOOLS), _ASSISTANT])
+        _write_transcript(tmp_path, _SID, [USER, deferred_tools_delta(added=WITHOUT_PLAN_TOOLS), ASSISTANT])
         assert await unregistered_session_servers(ARCHITECT, tmp_path, _SID) == frozenset(
             {'plan-tools'}
         )
 
     async def test_architect_with_plan_tools_misses_nothing(self, tmp_path):
-        _write_transcript(tmp_path, _SID, [_delta(added=_WITH_PLAN_TOOLS)])
+        _write_transcript(tmp_path, _SID, [deferred_tools_delta(added=WITH_PLAN_TOOLS)])
         assert await unregistered_session_servers(ARCHITECT, tmp_path, _SID) == frozenset()
 
     async def test_absent_transcript_misses_nothing(self, tmp_path):
         assert await unregistered_session_servers(ARCHITECT, tmp_path, _SID) == frozenset()
 
     async def test_transcript_without_delta_misses_nothing(self, tmp_path):
-        _write_transcript(tmp_path, _SID, [_USER, _ASSISTANT])
+        _write_transcript(tmp_path, _SID, [USER, ASSISTANT])
         assert await unregistered_session_servers(ARCHITECT, tmp_path, _SID) == frozenset()
 
     async def test_no_config_dir_misses_nothing(self):
         assert await unregistered_session_servers(ARCHITECT, None, _SID) == frozenset()
 
     async def test_empty_session_id_misses_nothing(self, tmp_path):
-        _write_transcript(tmp_path, '', [_delta(added=_WITHOUT_PLAN_TOOLS)])
+        _write_transcript(tmp_path, '', [deferred_tools_delta(added=WITHOUT_PLAN_TOOLS)])
         assert await unregistered_session_servers(ARCHITECT, tmp_path, '') == frozenset()
 
     async def test_role_requiring_nothing_needs_no_transcript(self, tmp_path):
-        _write_transcript(tmp_path, _SID, [_delta(added=['mcp__fused-memory__search'])])
+        _write_transcript(tmp_path, _SID, [deferred_tools_delta(added=['mcp__fused-memory__search'])])
         assert await unregistered_session_servers(STEWARD, tmp_path, _SID) == frozenset()
         assert await unregistered_session_servers(STEWARD, None, '') == frozenset()
 
     async def test_zero_grant_plan_tools_role_is_not_flagged(self, tmp_path):
-        _write_transcript(tmp_path, _SID, [_delta(added=_WITHOUT_PLAN_TOOLS)])
+        _write_transcript(tmp_path, _SID, [deferred_tools_delta(added=WITHOUT_PLAN_TOOLS)])
         assert (
             await unregistered_session_servers(_ZERO_GRANT_PLAN_TOOLS_ROLE, tmp_path, _SID)
             == frozenset()

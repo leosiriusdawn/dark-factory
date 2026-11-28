@@ -11,7 +11,7 @@ import asyncio
 from collections.abc import Iterable
 from pathlib import Path
 
-from shared.cli_invoke import read_transcript_records
+from shared.cli_invoke import read_transcript_records, transcript_evidence
 
 from orchestrator.agents.roles import AgentRole
 
@@ -49,20 +49,24 @@ def _delta_tool_names(record: object) -> list[object]:
     return names
 
 
+def _servers_named(tool_names: Iterable[object]) -> set[str]:
+    return {server for name in tool_names if (server := _server_of(name)) is not None}
+
+
 def registered_mcp_servers(records: Iterable[object]) -> frozenset[str] | None:
-    """Every MCP server any deferred_tools_delta offered to the agent.
+    """Every MCP server a deferred_tools_delta offered to the agent or the agent called.
 
     None means unknown: no delta named a single MCP tool, so the transcript
-    proves nothing about how MCP tools are listed. Removals are not folded
-    in, because the question is whether the server was ever offered.
+    proves nothing about how MCP tools are listed, whatever the agent called.
+    Removals are not folded in, because the question is whether the server
+    was ever offered.
     """
-    servers = {
-        server
-        for record in records
-        for name in _delta_tool_names(record)
-        if (server := _server_of(name)) is not None
-    }
-    return frozenset(servers) if servers else None
+    dict_records = [record for record in records if isinstance(record, dict)]
+    offered = _servers_named(name for record in dict_records for name in _delta_tool_names(record))
+    if not offered:
+        return None
+    called = _servers_named(transcript_evidence(dict_records).other_tool_uses)
+    return frozenset(offered | called)
 
 
 def required_session_servers(role: AgentRole) -> frozenset[str]:
