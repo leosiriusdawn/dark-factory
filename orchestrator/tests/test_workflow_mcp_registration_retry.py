@@ -71,11 +71,18 @@ def task_assignment() -> TaskAssignment:
 
 class _ScriptedDispatch:
     """An ``invoke_with_cap_retry`` double: each call writes the next scripted
-    transcript under the session's config dir and returns a successful result."""
+    transcript under the session's config dir and returns a successful result.
 
-    def __init__(self, config_dir: Path, transcripts: list[list[dict]]) -> None:
+    With *reports_session_id* False the result carries ``session_id=''``, the
+    shape a hard-SIGKILLed CLI run returns.
+    """
+
+    def __init__(
+        self, config_dir: Path, transcripts: list[list[dict]], *, reports_session_id: bool = True,
+    ) -> None:
         self._config_dir = config_dir
         self._transcripts = list(transcripts)
+        self._reports_session_id = reports_session_id
         self.session_ids: list[str] = []
         self.results: list[AgentResult] = []
 
@@ -86,7 +93,9 @@ class _ScriptedDispatch:
         path.parent.mkdir(parents=True, exist_ok=True)
         records = self._transcripts.pop(0)
         path.write_text(to_jsonl(records))
-        result = AgentResult(success=True, output='ok', session_id=sid)
+        result = AgentResult(
+            success=True, output='ok', session_id=sid if self._reports_session_id else '',
+        )
         self.results.append(result)
         return result
 
@@ -111,12 +120,18 @@ def _unregistered_events(store: _RecordingEventStore) -> list[dict]:
 @pytest.mark.usefixtures('code_default_config')
 class TestMcpRegistrationRetry:
 
-    async def _run(self, git_repo, git_ops, task_assignment, transcripts, build_prompt):
+    async def _run(
+        self, git_repo, git_ops, task_assignment, transcripts, build_prompt,
+        *, reports_session_id: bool = True,
+    ):
         store = _RecordingEventStore()
         workflow, cwd = await _make_transcript_workflow(
             _config(git_repo), git_ops, task_assignment, event_store=store,
         )
-        dispatch = _ScriptedDispatch(_config_dir(cwd, task_assignment.task_id), transcripts)
+        dispatch = _ScriptedDispatch(
+            _config_dir(cwd, task_assignment.task_id), transcripts,
+            reports_session_id=reports_session_id,
+        )
         with patch(
             'orchestrator.workflow.invoke_with_cap_retry',
             new_callable=AsyncMock,
@@ -130,7 +145,10 @@ class TestMcpRegistrationRetry:
     ):
         result, mock_invoke, dispatch, store = await self._run(
             git_repo, git_ops, task_assignment,
-            [[USER, deferred_tools_delta(WITHOUT_PLAN_TOOLS)], [USER, deferred_tools_delta(WITH_PLAN_TOOLS)]],
+            [
+                [USER, deferred_tools_delta(WITHOUT_PLAN_TOOLS)],
+                [USER, deferred_tools_delta(WITH_PLAN_TOOLS)],
+            ],
             fixed_prompt('p'),
         )
 
@@ -163,6 +181,21 @@ class TestMcpRegistrationRetry:
         events = _unregistered_events(store)
         assert [e['data']['attempt'] for e in events] == [1, 2]
         assert [e['data']['session_id'] for e in events] == dispatch.session_ids
+
+    async def test_a_session_reporting_no_id_is_checked_under_its_preallocated_id(
+        self, git_repo, git_ops, task_assignment,
+    ):
+        result, mock_invoke, dispatch, store = await self._run(
+            git_repo, git_ops, task_assignment,
+            [[deferred_tools_delta(WITHOUT_PLAN_TOOLS)], [deferred_tools_delta(WITH_PLAN_TOOLS)]],
+            fixed_prompt('p'),
+            reports_session_id=False,
+        )
+
+        assert mock_invoke.await_count == 2
+        assert result.success is True
+        events = _unregistered_events(store)
+        assert [e['data']['session_id'] for e in events] == [dispatch.session_ids[0]]
 
     async def test_transcript_without_evidence_is_not_retried(
         self, git_repo, git_ops, task_assignment,
