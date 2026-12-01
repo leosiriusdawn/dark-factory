@@ -678,6 +678,10 @@ _RETIRED_REVIEWS_DIR = 'retired-reviews'
 _ZERO_OUTPUT_EVIDENCE_NAME_TEMPLATE = 'zero_output_evidence-iter{}.json'
 _ZERO_OUTPUT_EVIDENCE_FAMILY = _ZERO_OUTPUT_EVIDENCE_NAME_TEMPLATE.format('<n>')
 
+#: Where a sandboxed plan-tools spools the escalation records it cannot file,
+#: for the orchestrator to deliver (orchestrator/src/orchestrator/mcp/markup_outbox.py).
+MARKUP_OUTBOX = 'markup_outbox'
+
 ARTIFACT_ROOTS: Mapping[str, ArtifactRoot] = MappingProxyType({
     'metadata.json': ArtifactRoot.LANE,
     'agent_session.json': ArtifactRoot.LANE,
@@ -699,6 +703,7 @@ ARTIFACT_ROOTS: Mapping[str, ArtifactRoot] = MappingProxyType({
     _REVIEW_ARCHIVE_FAMILY: ArtifactRoot.TASK,
     _RETIRED_REVIEWS_DIR: ArtifactRoot.TASK,
     _ZERO_OUTPUT_EVIDENCE_FAMILY: ArtifactRoot.TASK,
+    MARKUP_OUTBOX: ArtifactRoot.TASK,
 })
 """The single routing table: artifact name (or family key) -> owning root.
 
