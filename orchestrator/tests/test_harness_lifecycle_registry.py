@@ -59,7 +59,7 @@ from orchestrator.verify_admission_gate import AdmissionPlan, AdmissionPolicy, g
 # service's whole life and stops last (task 7366); then escalation-server and
 # merge-worker (the recovery block needs the escalation server live and the
 # merge worker constructed, not running; task 8268); the remaining bespoke adapter (offline-lane)
-# and the eight BackgroundService sweeps follow, then the always-on services
+# and the eleven BackgroundService sweeps follow, then the always-on services
 # that keep their cadence whatever the dispatch loop does (task 5344; the
 # verify-admission watch, task 5628; the flake-debt drain, task 6934; the
 # flake-debt resolution sweep, task 8409).
@@ -69,6 +69,7 @@ _CANONICAL_ORDER = [
     'merge-worker',
     'offline-lane',
     'orphan-l0-reaper',
+    'stale-l0-surface',
     'terminal-status-watcher',
     'watcher-supervisor',
     'stranded-reconcile',
@@ -120,6 +121,27 @@ class TestLifecycleRegistrationOrder:
         names = [s.name for s in harness._lifecycle.services]
         assert 'warm-lane-gc' not in names
         assert names == [n for n in _CANONICAL_ORDER if n != 'warm-lane-gc']
+
+    def test_disabled_stale_l0_surface_is_absent(self, tmp_path: Path) -> None:
+        harness = Harness(OrchestratorConfig(project_root=tmp_path, stale_l0_surface_enabled=False))
+
+        harness._build_lifecycle_registry()
+
+        assert harness._lifecycle is not None
+        names = [s.name for s in harness._lifecycle.services]
+        assert names == [n for n in _CANONICAL_ORDER if n != 'stale-l0-surface']
+
+    @pytest.mark.usefixtures("code_default_config")
+    def test_stale_l0_surface_runs_at_its_configured_interval(self, tmp_path: Path) -> None:
+        config = OrchestratorConfig(project_root=tmp_path)
+        harness = Harness(config)
+
+        harness._build_lifecycle_registry()
+
+        assert harness._lifecycle is not None
+        [surface] = [s for s in harness._lifecycle.services if s.name == 'stale-l0-surface']
+        assert isinstance(surface, BackgroundService)
+        assert surface.interval_secs == config.stale_l0_surface_interval_secs == 900.0
 
     def test_scheduled_deploy_settle_follows_the_recon_sweep_gate(self, tmp_path: Path) -> None:
         config = OrchestratorConfig(project_root=tmp_path)
