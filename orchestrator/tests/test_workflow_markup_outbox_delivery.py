@@ -89,6 +89,10 @@ async def workflow_with_artifacts(git_repo, git_ops, task_assignment):
     return workflow, cwd
 
 
+async def invoke_simple_task(workflow, cwd: Path) -> AgentResult:
+    return await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
+
+
 def outbox_of(workflow) -> markup_outbox.MarkupOutbox:
     return markup_outbox.MarkupOutbox(
         workflow.artifacts.artifact_path(MARKUP_OUTBOX), plan_tools.MARKUP_SINK_SPEC,
@@ -129,7 +133,7 @@ class TestTheInvocationDeliversItsOutbox:
             new_callable=AsyncMock,
             side_effect=spools_then(workflow, cwd, lambda: AgentResult(success=True, output='')),
         ):
-            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
+            await invoke_simple_task(workflow, cwd)
 
         (filed,) = queued_residue(git_repo)
         assert filed.detail.endswith(LEAKED)
@@ -146,7 +150,7 @@ class TestTheInvocationDeliversItsOutbox:
             new_callable=AsyncMock,
             side_effect=spools_then(workflow, cwd, _boom),
         ), pytest.raises(asyncio.CancelledError):
-            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
+            await invoke_simple_task(workflow, cwd)
 
         assert len(queued_residue(git_repo)) == 1
         assert outbox_entries(workflow) == []
@@ -164,7 +168,7 @@ class TestTheInvocationDeliversItsOutbox:
             new_callable=AsyncMock,
             return_value=AgentResult(success=True, output='the agent spoke'),
         ), caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
-            result = await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
+            result = await invoke_simple_task(workflow, cwd)
 
         assert result.success is True
         assert result.output == 'the agent spoke'
@@ -186,7 +190,7 @@ class TestTheInvocationDeliversItsOutbox:
             new_callable=AsyncMock,
             return_value=AgentResult(success=True, output=''),
         ):
-            result = await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
+            result = await invoke_simple_task(workflow, cwd)
 
         assert result.success is True
         assert not escalation_queue_dir(git_repo.resolve()).exists()

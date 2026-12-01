@@ -2161,6 +2161,7 @@
     "orchestrator/tests/test_workflow_head_commit.py": {"patch_targets": [], "private_reads": 3},
     "orchestrator/tests/test_workflow_helpers.py": {"patch_targets": [], "private_reads": 4},
     "orchestrator/tests/test_workflow_main_health_routing.py": {"patch_targets": ["intake.enqueue_merge_request"], "private_reads": 6},
+    "orchestrator/tests/test_workflow_markup_outbox_delivery.py": {"patch_targets": [], "private_reads": 1},
     "orchestrator/tests/test_workflow_merge_blocked_surfacing.py": {"patch_targets": [], "private_reads": 12},
     "orchestrator/tests/test_workflow_merge_phase_liveness.py": {"patch_targets": [], "private_reads": 59},
     "orchestrator/tests/test_workflow_merge_provenance.py": {"patch_targets": [], "private_reads": 89},
