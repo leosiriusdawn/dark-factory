@@ -84,6 +84,14 @@ class EventType(StrEnum):
     # restart noise.  `WHERE event_type = 'stale_l0_strand_dismissed'` answers
     # it directly; a json_extract discriminator over every resolution would not.
     stale_l0_strand_dismissed = 'stale_l0_strand_dismissed'
+    # A level-0 still pending past stale_l0_surface_threshold_secs, surfaced
+    # mid-run by stale_l0_strands.py::StaleL0SurfaceSweep (task 5543), once
+    # per process per record.  The record itself is left untouched.  Keyed on
+    # the record's REAL task_id.  `attended` means the task had a live
+    # workflow signal at that pass.
+    # data: {escalation_id, pending_secs, severity, workflow_blocked, category,
+    #        agent_role, attended, threshold_secs}
+    stale_l0_strand_surfaced = 'stale_l0_strand_surfaced'
     # One info-severity L0 was dispositioned by the router or the reviewer leg
     # (plans/info-l0-disposition-router-prd.md D11).  The escalation record is
     # the fact's home; this row is telemetry naming it, keyed on the subject's
