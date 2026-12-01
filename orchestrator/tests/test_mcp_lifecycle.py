@@ -467,6 +467,30 @@ class TestPlanToolsLaunchCallerRole:
         assert '--caller-role' not in args
 
 
+class TestPlanToolsLaunchMarkupOutbox:
+    """plan_tools_mcp_server(markup_outbox=True) tells a sandboxed launch to
+    spool its markup escalation records under the task root, on both launch
+    forms (task 7927). The default emits no flag."""
+
+    @pytest.mark.parametrize('python_executable', [None, '/venv/bin/python'], ids=['uv', 'direct'])
+    def test_the_flag_is_emitted_once(self, python_executable):
+        args = plan_tools_mcp_server(
+            orch_project_dir=Path('/orch'), worktree=Path('/wt'),
+            python_executable=python_executable, markup_outbox=True,
+        )['args']
+
+        assert args.count('--markup-outbox') == 1
+
+    @pytest.mark.parametrize('python_executable', [None, '/venv/bin/python'], ids=['uv', 'direct'])
+    def test_the_default_emits_no_flag(self, python_executable):
+        args = plan_tools_mcp_server(
+            orch_project_dir=Path('/orch'), worktree=Path('/wt'),
+            python_executable=python_executable,
+        )['args']
+
+        assert '--markup-outbox' not in args
+
+
 # ---------------------------------------------------------------------------
 # Step-1/Step-2 (task 2482, PRD mcp-verdict-servers-prd.md task β):
 # verdict_tools_mcp_server()
