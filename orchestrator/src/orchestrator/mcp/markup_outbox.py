@@ -23,7 +23,6 @@ D14.
 
 from __future__ import annotations
 
-import contextlib
 import enum
 import json
 import logging
@@ -37,6 +36,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeVar
 
+from shared import safe_io
 from shared.mcp_markup_middleware import ResiduePreservation, SpooledResidue
 
 from orchestrator.mcp import markup_journal, markup_sink
@@ -143,23 +143,15 @@ def _read_entry(path: Path) -> OutboxEntry:
 def _spool(records_dir: Path, entry: OutboxEntry) -> SpooledResidue | markup_sink.RecordLost:
     """Write *entry* atomically under *records_dir*.
 
-    Staged under a hidden ``.tmp`` name and fsync'd, then renamed into place,
+    Written durably through ``shared/src/shared/safe_io.py::atomic_write_text``,
     so a delivery never reads a partial entry. The name leads with the write
     time, so the sorted names are the write order.
     """
     name = f'{time.time_ns():020d}-{os.getpid()}-{uuid.uuid4().hex}{_ENTRY_SUFFIX}'
     final = (records_dir / name).absolute()
-    staged = final.with_name(f'.{name}.tmp')
     try:
-        records_dir.mkdir(parents=True, exist_ok=True)
-        with staged.open('w', encoding='utf-8') as handle:
-            handle.write(entry.to_json())
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(staged, final)
+        safe_io.atomic_write_text(final, entry.to_json(), fsync=True, mkdir=True)
     except OSError as exc:
-        with contextlib.suppress(OSError):
-            staged.unlink(missing_ok=True)
         return markup_sink.RecordLost(markup_sink.LossCause.OUTBOX_UNWRITABLE, exc)
     return SpooledResidue(str(final))
 
