@@ -163,7 +163,7 @@ class TestTheDefaultModeFilesDirectly:
 
 
 class TestTheOutboxIsATaskRootArtifact:
-    def test_it_survives_lane_reuse(self, tmp_path):
+    def test_the_outbox_routes_to_the_task_root(self, tmp_path):
         artifacts = TaskArtifacts.for_task(tmp_path / 'lane', '1')
 
         assert artifacts.artifact_path(MARKUP_OUTBOX).is_relative_to(artifacts.task_root)

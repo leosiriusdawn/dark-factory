@@ -6,6 +6,19 @@ a sandboxed plan-tools spools each record its escalation sink would have filed
 into an outbox under the task root, which it can write, and the unsandboxed
 orchestrator delivers that outbox into the queue after the invocation, through
 the same ``markup_sink.queue_delivery`` the direct path files with.
+
+The worktree-local copy task 4584 retired died with the lane unread
+(``markup_sink.make_escalation_sink``). The outbox does not: it lives under
+the task root, outside the lane, and the orchestrator delivers it after every
+invocation, so the caller's "preserved" names a record on its way to the
+queue. One residual remains: an entry still undeliverable after a task's final
+invocation is never read again; that delivery logs it at ERROR, naming the
+directory.
+
+The outbox is inside the agent's write set, so every entry is untrusted. One
+the writer could not have produced is set aside as ``.rejected`` and never
+ends the walk; what a forged well-formed entry can still file is bounded in
+D14.
 """
 
 from __future__ import annotations
@@ -15,6 +28,7 @@ import enum
 import json
 import logging
 import os
+import stat
 import time
 import uuid
 from collections import Counter
@@ -31,6 +45,10 @@ logger = logging.getLogger(__name__)
 
 _ENTRY_SUFFIX = '.json'
 _REJECTED_SUFFIX = '.rejected'
+
+#: Far above any one tool call's payload after the entry's escaping. A larger
+#: entry is not the writer's, and is never read into the orchestrator.
+MAX_ENTRY_BYTES = 16 * 1024 * 1024
 
 _T = TypeVar('_T')
 
@@ -77,8 +95,8 @@ class OutboxEntry:
         """Parse an entry the agent could have written. Raises :class:`MalformedOutboxEntry`."""
         try:
             raw = json.loads(text)
-        except ValueError as exc:
-            raise MalformedOutboxEntry(f'not JSON: {exc}') from exc
+        except (ValueError, RecursionError) as exc:
+            raise MalformedOutboxEntry(f'not JSON: {exc!r}') from exc
         if not isinstance(raw, dict):
             raise MalformedOutboxEntry(f'the entry is {type(raw).__name__}, not dict')
         return cls(
@@ -98,6 +116,28 @@ class OutboxEntry:
             'subject_task_id': self.subject_task_id,
             'record': self.record,
         })
+
+
+def _read_entry(path: Path) -> OutboxEntry:
+    """Read and parse one entry. Raises :class:`MalformedOutboxEntry`.
+
+    Opened without following a symlink and without blocking on a FIFO, and
+    read only when it is a regular file of at most :data:`MAX_ENTRY_BYTES`.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise MalformedOutboxEntry('not a regular file')
+            if info.st_size > MAX_ENTRY_BYTES:
+                raise MalformedOutboxEntry(f'{info.st_size} bytes, over {MAX_ENTRY_BYTES}')
+            text = handle.read(MAX_ENTRY_BYTES + 1)
+    except OSError as exc:
+        raise MalformedOutboxEntry(f'unreadable: {exc}') from exc
+    if len(text) > MAX_ENTRY_BYTES:
+        raise MalformedOutboxEntry(f'grew past {MAX_ENTRY_BYTES} bytes while read')
+    return OutboxEntry.from_json(text)
 
 
 def _spool(records_dir: Path, entry: OutboxEntry) -> SpooledResidue | markup_sink.RecordLost:
@@ -175,9 +215,12 @@ def deliver_outbox(
     exists; an entry's own worktree may not. That happens only when an entry
     is waiting, so an empty outbox costs one directory listing.
 
-    A filed entry is removed and a malformed one renamed ``.rejected``. Any
-    other entry stays for the next delivery, so a queue outage delays a record
-    and never loses it.
+    A filed entry is removed. One the writer could not have produced is
+    renamed ``.rejected``: unreadable, not a regular file, over
+    :data:`MAX_ENTRY_BYTES`, not an :class:`OutboxEntry`, or holding a record
+    the queue refuses with anything but an ``OSError``. Any other entry stays
+    for the next delivery, so a queue outage delays a record and never loses
+    it.
     """
     entries: list[Path] = []
     settled: Counter[_Settled] = Counter()
@@ -216,7 +259,8 @@ def _deliver_entries(
     """File *entries* in order, yielding each one that was settled.
 
     Stops at the first entry the queue itself is unavailable for, because
-    every later entry would fail the same way.
+    every later entry would fail the same way. No single entry's content ends
+    the walk.
     """
     project_root = resolve_root(worktree)
     if project_root is None:
@@ -230,23 +274,35 @@ def _deliver_entries(
     )
     for path in entries:
         try:
-            entry = OutboxEntry.from_json(path.read_bytes())
+            entry = _read_entry(path)
         except MalformedOutboxEntry as exc:
-            path.rename(path.with_name(path.name + _REJECTED_SUFFIX))
-            logger.error(
-                'markup outbox: set the malformed entry %s aside as %s: %s',
-                path, _REJECTED_SUFFIX, exc,
-            )
-            yield _Settled.REJECTED
+            if _set_aside(path, f'it is malformed: {exc}'):
+                yield _Settled.REJECTED
             continue
         result = deliver(entry.worktree, entry.subject_task_id, entry.record)
         if not isinstance(result, markup_sink.RecordLost):
             path.unlink()
             yield _Settled.FILED
-        elif result.cause is markup_sink.LossCause.SUBMIT_FAILED:
+        elif result.cause is not markup_sink.LossCause.SUBMIT_FAILED:
+            return
+        elif isinstance(result.error, OSError):
             logger.error(
                 'markup outbox: the escalation queue refused %s; it stays for the '
                 'next delivery', path, exc_info=result.error,
             )
-        else:
-            return
+        elif _set_aside(path, f'the queue refused its record: {result.error!r}'):
+            yield _Settled.REJECTED
+
+
+def _set_aside(path: Path, reason: str) -> bool:
+    """Rename a rejected entry aside as ``.rejected``. ``False`` when even that failed."""
+    try:
+        path.rename(path.with_name(path.name + _REJECTED_SUFFIX))
+    except OSError:
+        logger.error(
+            'markup outbox: could not set %s aside, so it is skipped and stays; %s',
+            path, reason, exc_info=True,
+        )
+        return False
+    logger.error('markup outbox: set %s aside as %s, because %s', path, _REJECTED_SUFFIX, reason)
+    return True

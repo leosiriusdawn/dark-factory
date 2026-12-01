@@ -11,20 +11,19 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 from _git_checkouts import main_checkout_with_lane
 from _markup_helpers import LT, closer, param_opener
+from _markup_records import declared_residue_record, storm_record
 from _markup_sink_rig import LossRecorder, RefusingQueue
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
-from shared.mcp_markup_middleware import (
-    MARKUP_STORM_ERROR_TYPE,
-    MARKUP_UNREPAIRABLE_ERROR_TYPE,
-    SpooledResidue,
-)
+from shared.mcp_markup_middleware import SpooledResidue
 from shared.project_layout import escalation_queue_dir
 
 from orchestrator.mcp import markup_outbox, plan_tools
@@ -39,32 +38,7 @@ def leaked_value(tag: str) -> str:
 
 
 def residue_record(tag: str = 'one') -> dict[str, Any]:
-    return {
-        'error_type': MARKUP_UNREPAIRABLE_ERROR_TYPE,
-        'category': 'mcp_markup_residue',
-        'owner': 'l2-escalation-watcher',
-        'level': 2,
-        'tool': 'add_design_decision',
-        'field': 'decision',
-        'matched_pattern': closer('parameter'),
-        'agent_id': None,
-        'project': None,
-        'raw_value': leaked_value(tag),
-        'summary': 'Unrepairable MCP envelope markup in add_design_decision.decision',
-        'suggested_action': 'Recover the raw_value.',
-    }
-
-
-def storm_record() -> dict[str, Any]:
-    return {
-        'error_type': MARKUP_STORM_ERROR_TYPE,
-        'count': 7,
-        'threshold': 5,
-        'window_seconds': 3600,
-        'outcome': 'repaired',
-        'project': None,
-        'callers': [],
-    }
+    return declared_residue_record(leaked_value(tag), closer('parameter'))
 
 
 @pytest.fixture
@@ -117,6 +91,20 @@ class CountingResolver:
     def __call__(self, worktree: Path) -> Path | None:
         self.calls += 1
         raise AssertionError('an empty outbox must not resolve a project root')
+
+
+class UnopenableQueue:
+    """A channel opener whose queue never opens, counting every attempt."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __call__(self, project_root: Path) -> None:
+        self.calls += 1
+
+
+def error_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.name == OUTBOX_LOGGER and r.levelno >= logging.ERROR]
 
 
 class TestTheWriterSpoolsEachRecord:
@@ -251,49 +239,126 @@ class TestAFailedDeliveryIsRetriedWithoutDuplication:
         assert markup_outbox.deliver_outbox(outbox, worktree=lane).filed == 1
         assert len(pending_under(checkout, SPEC.residue_anchor_task_id)) == 1
 
+    @pytest.mark.asyncio
+    async def test_an_unopened_queue_stops_the_walk_and_keeps_every_entry(
+        self, checkout_and_lane, outbox,
+    ):
+        checkout, lane = checkout_and_lane
+        await spool(outbox, lane, residue_record('a'), residue_record('b'))
+        opener = UnopenableQueue()
 
-MALFORMED_ENTRIES = [
-    pytest.param('{not json', id='not-json'),
+        report = markup_outbox.deliver_outbox(outbox, worktree=lane, open_channel=opener)
+
+        assert report == markup_outbox.OutboxDelivery(filed=0, kept=2, rejected=0)
+        assert opener.calls == 1
+        assert len(entries(outbox)) == 2
+        assert not escalation_queue_dir(checkout).exists()
+
+    @pytest.mark.asyncio
+    async def test_a_raising_seam_is_contained_and_keeps_every_entry(
+        self, checkout_and_lane, outbox, caplog,
+    ):
+        checkout, lane = checkout_and_lane
+        await spool(outbox, lane, residue_record('a'), residue_record('b'))
+
+        def broken_root(_worktree: Path) -> Path | None:
+            raise RuntimeError('git is gone')
+
+        with caplog.at_level(logging.INFO, logger=OUTBOX_LOGGER):
+            report = markup_outbox.deliver_outbox(outbox, worktree=lane, resolve_root=broken_root)
+
+        assert report == markup_outbox.OutboxDelivery(filed=0, kept=2, rejected=0)
+        assert len(entries(outbox)) == 2
+        assert any(
+            r.exc_info and isinstance(r.exc_info[1], RuntimeError) for r in error_records(caplog)
+        )
+        assert not escalation_queue_dir(checkout).exists()
+
+
+def writes(text: str) -> Callable[[Path], object]:
+    return lambda path: path.write_text(text, encoding='utf-8')
+
+
+def a_symlink_to_a_valid_entry(path: Path) -> None:
+    target = path.parent.parent / 'outside-the-outbox'
+    target.write_text(
+        json.dumps({'worktree': '/w', 'subject_task_id': 'T', 'record': {}}), encoding='utf-8',
+    )
+    path.symlink_to(target)
+
+
+def an_oversized_file(path: Path) -> None:
+    with path.open('wb') as handle:
+        handle.truncate(markup_outbox.MAX_ENTRY_BYTES + 1)
+
+
+#: Every entry the writer could not have produced, as what plants it at a path.
+UNPRODUCIBLE_ENTRIES = [
+    pytest.param(writes('{not json'), id='not-json'),
+    pytest.param(writes(json.dumps({'worktree': '/w', 'record': {}})), id='no-subject'),
     pytest.param(
-        json.dumps({'worktree': '/w', 'record': {}}), id='no-subject',
+        writes(json.dumps({'worktree': '/w', 'subject_task_id': 7, 'record': {}})),
+        id='int-subject',
     ),
+    pytest.param(writes(json.dumps({'subject_task_id': 'T', 'record': {}})), id='no-worktree'),
     pytest.param(
-        json.dumps({'worktree': '/w', 'subject_task_id': 7, 'record': {}}), id='int-subject',
-    ),
-    pytest.param(
-        json.dumps({'subject_task_id': 'T', 'record': {}}), id='no-worktree',
-    ),
-    pytest.param(
-        json.dumps({'worktree': '/w', 'subject_task_id': 'T', 'record': ['x']}),
+        writes(json.dumps({'worktree': '/w', 'subject_task_id': 'T', 'record': ['x']})),
         id='record-not-object',
     ),
-    pytest.param(json.dumps(['a list']), id='not-an-object'),
+    pytest.param(writes(json.dumps(['a list'])), id='not-an-object'),
+    pytest.param(writes('[' * 100_000), id='nested-past-the-recursion-limit'),
+    pytest.param(Path.mkdir, id='a-directory'),
+    pytest.param(os.mkfifo, id='a-fifo'),
+    pytest.param(a_symlink_to_a_valid_entry, id='a-symlink'),
+    pytest.param(an_oversized_file, id='oversized'),
+]
+
+
+#: Well-formed entries whose record the queue refuses for its content, as
+#: what each overrides in a valid residue.
+CONTENT_REFUSED_RECORDS = [
+    pytest.param({'summary': 7}, id='non-str-summary'),
+    pytest.param({'category': 'not_a_registered_category'}, id='unregistered-category'),
 ]
 
 
 class TestAgentWritableEntriesAreParsedAtTheBoundary:
     @pytest.mark.asyncio
-    @pytest.mark.parametrize('text', MALFORMED_ENTRIES)
-    async def test_a_malformed_entry_is_set_aside_and_its_siblings_still_filed(
-        self, checkout_and_lane, outbox, caplog, text,
+    @pytest.mark.parametrize('plant', UNPRODUCIBLE_ENTRIES)
+    async def test_an_unproducible_entry_is_set_aside_and_its_siblings_still_filed(
+        self, checkout_and_lane, outbox, caplog, plant,
     ):
         checkout, lane = checkout_and_lane
         await spool(outbox, lane, residue_record())
-        bad = outbox.records_dir / '00000000000000000000-0-malformed.json'
-        bad.write_text(text, encoding='utf-8')
+        bad = outbox.records_dir / '00000000000000000000-0-planted.json'
+        plant(bad)
 
         with caplog.at_level(logging.INFO, logger=OUTBOX_LOGGER):
             report = markup_outbox.deliver_outbox(outbox, worktree=lane)
 
         assert report == markup_outbox.OutboxDelivery(filed=1, kept=0, rejected=1)
-        assert not bad.exists()
-        assert bad.with_name(bad.name + '.rejected').exists()
-        assert any(
-            r.levelno >= logging.ERROR and bad.name in r.getMessage()
-            for r in caplog.records if r.name == OUTBOX_LOGGER
-        )
+        assert not os.path.lexists(bad)
+        assert os.path.lexists(bad.with_name(bad.name + '.rejected'))
+        assert any(bad.name in r.getMessage() for r in error_records(caplog))
         assert len(pending_under(checkout, SPEC.residue_anchor_task_id)) == 1
         assert entries(outbox) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('override', CONTENT_REFUSED_RECORDS)
+    async def test_a_record_refused_for_its_content_is_set_aside_not_retried(
+        self, checkout_and_lane, outbox, override,
+    ):
+        checkout, lane = checkout_and_lane
+        await spool(outbox, lane, {**residue_record('forged'), **override}, residue_record('valid'))
+
+        first = markup_outbox.deliver_outbox(outbox, worktree=lane)
+        second = markup_outbox.deliver_outbox(outbox, worktree=lane)
+
+        assert first == markup_outbox.OutboxDelivery(filed=1, kept=0, rejected=1)
+        assert second == markup_outbox.OutboxDelivery(filed=0, kept=0, rejected=0)
+        (filed,) = pending_under(checkout, SPEC.residue_anchor_task_id)
+        assert filed.detail.endswith(leaked_value('valid'))
+        assert len(list(outbox.records_dir.glob('*.rejected'))) == 1
 
 
 class TestAnEmptyOutboxCostsNothing:
