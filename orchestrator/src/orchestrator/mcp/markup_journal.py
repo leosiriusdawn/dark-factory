@@ -125,7 +125,7 @@ MARKUP_JOURNAL_TRUNCATED_KEY = 'journal_truncated'
 MARKUP_JOURNAL_OVERFLOW_KEY = 'journal_overflow'
 
 
-def _encode(entry: dict[str, Any]) -> str:
+def encode_journal_line(entry: dict[str, Any]) -> str:
     """One journal record as a line, with no envelope literal left verbatim.
 
     Deterministic key order is what makes the file greppable BY FIELD, and
@@ -183,13 +183,13 @@ def _fit(entry: dict[str, Any], budget: int) -> str:
     outcome. Ugly, and still strictly more than the nothing that was written
     before this journal existed.
     """
-    line = _encode(entry)
+    line = encode_journal_line(entry)
     if len(line.encode('utf-8')) <= budget:
         return line
     cut = MARKUP_JOURNAL_MAX_FIELD_CHARS
     while cut > 0:
         cut //= 4
-        line = _encode({
+        line = encode_journal_line({
             key: value[:cut] if isinstance(value, str) else value
             for key, value in entry.items()
         })
@@ -235,7 +235,7 @@ def _scalar(value: Any) -> Any:
     Used only for the identity-only floor, which is reached BY a record that
     could not be encoded or could not be bounded — so it must not be built out
     of the same values that just failed. A JSON scalar passes through; anything
-    else becomes its ``str()`` (the same coercion ``_encode``'s ``default``
+    else becomes its ``str()`` (the same coercion ``encode_journal_line``'s ``default``
     applies, hoisted so the floor cannot depend on it), capped like any other
     field.
     """
@@ -379,7 +379,7 @@ def make_fact_journal(
             entry[MARKUP_JOURNAL_TRUNCATED_KEY] = sorted(set(trimmed))
 
         try:
-            line = _encode(entry)
+            line = encode_journal_line(entry)
             degrade = len(line.encode('utf-8')) > MARKUP_JOURNAL_MAX_LINE_BYTES
             if degrade:
                 logger.warning(
