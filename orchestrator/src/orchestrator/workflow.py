@@ -177,6 +177,7 @@ from orchestrator.main_health_fix_owner import (
     build_main_fix_task_arguments,
     ensure_main_fix_owner,
 )
+from orchestrator.mcp.plan_tools import deliver_markup_outbox
 from orchestrator.mcp_lifecycle import plan_tools_mcp_server, verdict_tools_mcp_server
 from orchestrator.merge_halt_escalation import (
     MergeHaltEscalationText,
@@ -15758,6 +15759,19 @@ class TaskWorkflow:
             # a cancelled-in-flight invocation keeps its sidecar for resume.
             if self.artifacts is not None and not session_preserved:
                 self.artifacts.clear_agent_session()
+            # A sandboxed plan-tools spools the markup escalation records it
+            # cannot file (task 7927). Delivered after EVERY invocation, so a
+            # leftover from an earlier failed delivery goes out too, and
+            # synchronously, so a shutdown cancellation cannot skip it.
+            if self.artifacts is not None:
+                try:
+                    deliver_markup_outbox(self.artifacts)
+                except Exception:
+                    logger.warning(
+                        'Task %s: delivering the plan-tools markup outbox failed; '
+                        'its entries stay for the next invocation',
+                        self.task_id, exc_info=True,
+                    )
             # Producer hook (task 2742, agent-transcript-archival-prd α): archive
             # this just-finished session's transcripts to a durable archive root
             # OUTSIDE the worktree (project_root / config.root), so they survive
