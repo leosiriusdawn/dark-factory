@@ -54,6 +54,7 @@ from shared.mcp_markup_middleware import (
     HostAttribution,
     MarkupGuardMiddleware,
     RepairPolicy,
+    ResiduePreservation,
 )
 from shared.mcp_missing_arguments import MissingArgumentMiddleware
 from shared.plan_deviation import DeviationRecord, UnknownDeviationKind
@@ -1472,7 +1473,7 @@ def _markup_subject_task_id(artifacts: TaskArtifacts) -> str:
 def _markup_escalation_sink(
     artifacts: TaskArtifacts,
     loss_sink: Callable[[dict[str, Any]], Awaitable[object]],
-) -> Callable[[dict[str, Any]], Awaitable[str | None]]:
+) -> Callable[[dict[str, Any]], Awaitable[ResiduePreservation]]:
     """Build plan-tools' emitter — the shared channel, this server's spec.
 
     The queue-or-nothing payload floor is ``markup_sink``'s, shared with
