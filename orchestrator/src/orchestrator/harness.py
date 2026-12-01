@@ -270,7 +270,7 @@ from orchestrator.stale_l0_strand_identity import (
     STALE_L0_STRAND_ROOT_CAUSE,
     STALE_L0_STRAND_SENTINEL,
 )
-from orchestrator.stale_l0_strands import find_stale_l0_strands
+from orchestrator.stale_l0_strands import StaleL0SurfaceSweep, find_stale_l0_strands
 from orchestrator.startup_steps import (
     EntryFailures,
     StartupJournal,
@@ -2436,18 +2436,18 @@ class Harness:
 
         Registration order (also the ``stop_all()`` REVERSE order — LR-2):
         loop-stall-monitor, escalation-server, merge-worker, offline-lane,
-        orphan-l0-reaper, terminal-status-watcher, watcher-supervisor,
-        stranded-reconcile, main-tip-sweep, no-landings-breaker,
-        deterministic-recon-sweep, warm-lane-gc, stale-service-restart,
-        merge-heartbeat, verify-admission-watch, flake-debt-drain,
-        flake-debt-resolution.
+        orphan-l0-reaper, stale-l0-surface, terminal-status-watcher,
+        watcher-supervisor, stranded-reconcile, main-tip-sweep,
+        no-landings-breaker, deterministic-recon-sweep, scheduled-deploy-settle,
+        warm-lane-gc, stale-service-restart, merge-heartbeat,
+        verify-admission-watch, flake-debt-drain, flake-debt-resolution.
         loop-stall-monitor starts first so it watches every other service's
         whole life, and stops last (task 7366). escalation-server and
         merge-worker start next: the recovery block (which runs immediately
         after ``start_all()`` returns) needs the escalation server live and the
         merge worker CONSTRUCTED, not running; ``_launch_merge_worker_loop``
         runs its loop after ``scheduler.finish_startup()``. The
-        seven sweeps are conditionally registered on their own
+        nine sweeps are conditionally registered on their own
         ``config.X_enabled`` gate — ``BackgroundService`` itself has no
         ``enabled`` field (PRD §5.3 shape); a disabled sweep is simply
         absent from the registry. The last five always run: they must keep
@@ -2490,6 +2490,15 @@ class Harness:
                 name='orphan-l0-reaper',
                 pass_fn=self._run_orphan_l0_reaper_pass,
                 interval_secs=self.config.orphan_l0_check_interval_secs,
+                backoff=sweep_backoff,
+                stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
+                max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            ))
+        if self.config.stale_l0_surface_enabled:
+            registry.register(BackgroundService(
+                name='stale-l0-surface',
+                pass_fn=functools.partial(self._run_stale_l0_surface_pass, StaleL0SurfaceSweep()),
+                interval_secs=self.config.stale_l0_surface_interval_secs,
                 backoff=sweep_backoff,
                 stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
                 max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
@@ -2667,6 +2676,24 @@ class Harness:
         pass_fn (task 2241, W10-η).
         """
         await self._reap_orphan_l0_escalations()
+
+    async def _run_stale_l0_surface_pass(self, sweep: StaleL0SurfaceSweep) -> None:
+        """A mid-run pass that surfaces long-pending L0s and never dismisses them (task 5543;
+        ``_dismiss_stale_escalations`` is safe only at startup).
+
+        The queue is read when the pass runs: the registry is built before the
+        escalation server creates it.
+        """
+        if self._escalation_queue is None:
+            return
+        sweep.run_pass(
+            self._escalation_queue.get_pending(),
+            now=datetime.now(UTC),
+            threshold_secs=self.config.stale_l0_surface_threshold_secs,
+            router_enabled=self.config.info_l0_router_enabled,
+            attended=self._has_live_workflow_signal,
+            event_store=self.event_store,
+        )
 
     async def _run_terminal_status_watcher_pass(self) -> None:
         """Async ``pass_fn`` wrapper discarding the terminal-scan cancelled count.
@@ -14644,6 +14671,10 @@ class Harness:
         """True when the info-L0 router is *esc*'s consumer under the live config."""
         return router_owns(esc, enabled=self.config.info_l0_router_enabled)
 
+    def _has_live_workflow_signal(self, task_id: str) -> bool:
+        """True when some workflow is dispatched for, or actively holding, *task_id*."""
+        return task_id in self._escalation_events or self.scheduler.is_actively_held(task_id)
+
     #: "not read yet", distinguishable from a genuine ``get_task`` -> ``None``
     #: (no such row).  Scoped to :meth:`_reap_orphan_l0_escalations`'s per-record
     #: memo, whose whole point is that ONE record costs at most ONE task read.
@@ -14766,10 +14797,7 @@ class Harness:
             # promoted L1's summary and the dismissal note may only claim what
             # that arm actually established — see the promotion site below.
             liveness_note = 'no active workflow'
-            if (
-                esc.task_id in self._escalation_events
-                or self.scheduler.is_actively_held(esc.task_id)
-            ):
+            if self._has_live_workflow_signal(esc.task_id):
                 live_row = await _task_row()
                 live_run_id = (live_row or {}).get('claimant_run_id')
                 pins = classify_pins(

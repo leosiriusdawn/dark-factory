@@ -128,12 +128,13 @@ escalation server binary; all of it is asyncio tasks inside `Harness`.
 `Harness._build_lifecycle_registry()` registers an ordered `LifecycleRegistry`
 (`orchestrator/src/orchestrator/background_service.py`) that starts, in
 order: `escalation-server`, `merge-worker`, `offline-lane`,
-`orphan-l0-reaper` (conditional), `terminal-status-watcher` (conditional),
-`watcher-supervisor`, then the conditional sweeps `stranded-reconcile`,
-`main-tip-sweep`, `no-landings-breaker`, `deterministic-recon-sweep`,
-`warm-lane-gc`. `escalation-server` and `merge-worker` start first so the
-rest of the system has somewhere to file problems and somewhere to land
-code from the moment it comes up.
+`orphan-l0-reaper` (conditional), `stale-l0-surface` (conditional),
+`terminal-status-watcher` (conditional), `watcher-supervisor`, then the
+conditional sweeps `stranded-reconcile`, `main-tip-sweep`,
+`no-landings-breaker`, `deterministic-recon-sweep`, `warm-lane-gc`.
+`escalation-server` and `merge-worker` start first so the rest of the
+system has somewhere to file problems and somewhere to land code from the
+moment it comes up.
 
 The **scheduler** (`scheduler.py`, class `Scheduler`) is not a lifecycle
 entry — it's driven directly by `Harness.run()`'s own loop, calling
