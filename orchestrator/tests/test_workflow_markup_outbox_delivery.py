@@ -6,8 +6,8 @@ root. The unsandboxed orchestrator files them when the invocation ends, beside
 the transcript-archive producer hook and in the same shape: synchronous, run
 on cancellation, never masking the in-flight outcome.
 
-Reuses the _invoke-probe harness of test_transcript_archive_producer_hook.py:
-a TaskWorkflow over a real worktree, with ``invoke_with_cap_retry`` patched to
+Runs on the _invoke-probe fixtures of ``_invoke_probe_fixtures.py``: a
+TaskWorkflow over a real worktree, with ``invoke_with_cap_retry`` patched to
 act as the agent would. Here the agent's plan-tools spools one residue.
 """
 
@@ -21,66 +21,23 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from _invoke_probe_fixtures import TASK_ID
+from _invoke_probe_fixtures import git_ops as git_ops
+from _invoke_probe_fixtures import git_repo as git_repo
+from _invoke_probe_fixtures import task_assignment as task_assignment
 from _markup_helpers import closer, param_opener
+from _markup_records import residue_record
 from _markup_sink_rig import LossRecorder
-from _workflow_helpers import (
-    _config,
-    _init_transcript_repo,
-    _make_git_ops,
-    _make_transcript_workflow,
-    fixed_prompt,
-)
+from _workflow_helpers import _config, _make_transcript_workflow, fixed_prompt
 from escalation.queue import EscalationQueue
-from shared.mcp_markup_middleware import MARKUP_UNREPAIRABLE_ERROR_TYPE
 from shared.project_layout import escalation_queue_dir
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import SIMPLE_TASK
 from orchestrator.artifacts import MARKUP_OUTBOX, TaskArtifacts
-from orchestrator.git_ops import GitOps
 from orchestrator.mcp import markup_outbox, plan_tools
-from orchestrator.scheduler import TaskAssignment
 
-TASK_ID = '42'
 LEAKED = 'a decision ' + closer('decision') + param_opener('rationale') + 'swallowed'
-
-
-@pytest.fixture
-def git_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    _init_transcript_repo(repo)
-    return repo
-
-
-@pytest.fixture
-def git_ops(git_repo: Path) -> GitOps:
-    return _make_git_ops(git_repo)
-
-
-@pytest.fixture
-def task_assignment() -> TaskAssignment:
-    return TaskAssignment(
-        task_id=TASK_ID,
-        task={
-            'id': TASK_ID,
-            'title': 'X',
-            'description': 'Y',
-            'status': 'pending',
-            'metadata': {'files': ['lib']},
-            'dependencies': [],
-        },
-        modules=['lib'],
-    )
-
-
-def residue_record() -> dict[str, Any]:
-    return {
-        'error_type': MARKUP_UNREPAIRABLE_ERROR_TYPE,
-        'tool': 'add_design_decision',
-        'field': 'decision',
-        'raw_value': LEAKED,
-    }
 
 
 async def workflow_with_artifacts(git_repo, git_ops, task_assignment):
@@ -106,7 +63,7 @@ def spools_then(workflow, cwd: Path, then: Callable[[], AgentResult]):
             outbox_of(workflow), worktree=cwd, subject_task_id=lambda: TASK_ID,
             loss_sink=LossRecorder(),
         )
-        spooled = await sink(residue_record())
+        spooled = await sink(residue_record(LEAKED))
         assert spooled is not None
         return then()
     return _side_effect

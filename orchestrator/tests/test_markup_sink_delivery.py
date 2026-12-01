@@ -17,14 +17,11 @@ from typing import Any
 import pytest
 from _git_checkouts import main_checkout_with_lane
 from _markup_helpers import closer
+from _markup_records import residue_record, storm_record
 from _markup_sink_rig import LossRecorder, RefusingQueue
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
-from shared.mcp_markup_middleware import (
-    MARKUP_STORM_ERROR_TYPE,
-    MARKUP_UNREPAIRABLE_ERROR_TYPE,
-    SpooledResidue,
-)
+from shared.mcp_markup_middleware import SpooledResidue
 from shared.project_layout import escalation_queue_dir
 
 from orchestrator.mcp import markup_sink, plan_tools
@@ -32,27 +29,6 @@ from orchestrator.mcp import markup_sink, plan_tools
 SPEC = plan_tools.MARKUP_SINK_SPEC
 SUBJECT = '7927'
 RAW = 'the caller payload ' + closer('parameter') + ' and its tail'
-
-
-def residue_record() -> dict[str, Any]:
-    return {
-        'error_type': MARKUP_UNREPAIRABLE_ERROR_TYPE,
-        'tool': 'add_design_decision',
-        'field': 'decision',
-        'raw_value': RAW,
-    }
-
-
-def storm_record() -> dict[str, Any]:
-    return {
-        'error_type': MARKUP_STORM_ERROR_TYPE,
-        'count': 7,
-        'threshold': 5,
-        'window_seconds': 3600,
-        'outcome': 'repaired',
-        'project': None,
-        'callers': [],
-    }
 
 
 class RememberingRefusal(RefusingQueue):
@@ -83,7 +59,7 @@ class TestQueueDeliveryFiles:
         checkout, lane = checkout_and_lane
         deliver = markup_sink.queue_delivery(spec=SPEC)
 
-        esc_id = deliver(lane, SUBJECT, residue_record())
+        esc_id = deliver(lane, SUBJECT, residue_record(RAW))
 
         assert isinstance(esc_id, str)
         filed = main_queue(checkout).get(esc_id)
@@ -112,7 +88,7 @@ class TestQueueDeliveryAnswersALossAsAValue:
     def test_an_unresolved_root(self, tmp_path):
         deliver = markup_sink.queue_delivery(spec=SPEC, resolve_root=lambda _wt: None)
 
-        assert deliver(tmp_path, SUBJECT, residue_record()) == markup_sink.RecordLost(
+        assert deliver(tmp_path, SUBJECT, residue_record(RAW)) == markup_sink.RecordLost(
             cause=markup_sink.LossCause.ROOT_UNRESOLVED, error=None,
         )
 
@@ -121,7 +97,7 @@ class TestQueueDeliveryAnswersALossAsAValue:
             spec=SPEC, resolve_root=lambda wt: wt, open_channel=lambda _root: None,
         )
 
-        assert deliver(tmp_path, SUBJECT, residue_record()) == markup_sink.RecordLost(
+        assert deliver(tmp_path, SUBJECT, residue_record(RAW)) == markup_sink.RecordLost(
             cause=markup_sink.LossCause.QUEUE_UNOPENED, error=None,
         )
 
@@ -131,7 +107,7 @@ class TestQueueDeliveryAnswersALossAsAValue:
             spec=SPEC, resolve_root=lambda wt: wt, open_channel=lambda _root: (Escalation, queue),
         )
 
-        lost = deliver(tmp_path, SUBJECT, residue_record())
+        lost = deliver(tmp_path, SUBJECT, residue_record(RAW))
 
         assert isinstance(lost, markup_sink.RecordLost)
         assert lost.cause is markup_sink.LossCause.SUBMIT_FAILED
@@ -145,7 +121,7 @@ class TestQueueDeliveryAnswersALossAsAValue:
         deliver = markup_sink.queue_delivery(spec=SPEC, resolve_root=exploding_root)
 
         with pytest.raises(RuntimeError, match='the resolver blew up'):
-            deliver(tmp_path, SUBJECT, residue_record())
+            deliver(tmp_path, SUBJECT, residue_record(RAW))
 
 
 class FakeDelivery:
@@ -180,7 +156,7 @@ class TestTheRecordSinkShell:
         )
 
         with caplog.at_level(logging.INFO, logger='orchestrator.mcp.markup_sink'):
-            assert await sink(residue_record()) is None
+            assert await sink(residue_record(RAW)) is None
 
         (loss,) = losses.records
         assert loss['cause'] == 'outbox_unwritable'
@@ -201,7 +177,7 @@ class TestTheRecordSinkShell:
         losses = LossRecorder()
         sink = record_sink(tmp_path, FakeDelivery(spooled), losses)
 
-        assert await sink(residue_record()) == spooled
+        assert await sink(residue_record(RAW)) == spooled
         assert losses.records == []
 
     @pytest.mark.asyncio
@@ -209,13 +185,13 @@ class TestTheRecordSinkShell:
         losses = LossRecorder()
         sink = record_sink(tmp_path, FakeDelivery('esc-1'), losses)
 
-        assert await sink(residue_record()) == 'esc-1'
+        assert await sink(residue_record(RAW)) == 'esc-1'
         assert losses.records == []
 
     @pytest.mark.asyncio
     async def test_the_delivery_receives_the_worktree_subject_and_record(self, tmp_path):
         deliver = FakeDelivery('esc-1')
-        record = residue_record()
+        record = residue_record(RAW)
         sink = record_sink(tmp_path, deliver, LossRecorder())
 
         await sink(record)
@@ -228,6 +204,6 @@ class TestTheRecordSinkShell:
         losses = LossRecorder()
         sink = record_sink(tmp_path, deliver, losses, subject='df_task_2430_adv_plan')
 
-        assert await sink(residue_record()) is None
+        assert await sink(residue_record(RAW)) is None
         assert deliver.calls == []
         assert losses.records == []
