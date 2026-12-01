@@ -1327,6 +1327,9 @@ def mock_orch_config(tmp_path: Path) -> MagicMock:
     config.orphan_l0_check_interval_secs = 60.0
     config.orphan_l0_reaper_enabled = False
     config.orphan_l0_timeout_secs = 600.0
+    config.stale_l0_surface_enabled = False
+    config.stale_l0_surface_interval_secs = 900.0
+    config.stale_l0_surface_threshold_secs = 3600.0
     config.terminal_status_watcher_enabled = False
     config.terminal_status_poll_interval_secs = 30.0
     # Stranded-in-progress reconcile sweep — disabled by default in tests so

@@ -2705,6 +2705,7 @@ async def test_harness_run_invokes_reconcile_before_scheduler_loop(
     # BackgroundService — this config is a bare spec_set MagicMock, so an
     # unset interval would be a MagicMock and crash asyncio.sleep().
     config.orphan_l0_reaper_enabled = False
+    config.stale_l0_surface_enabled = False
     config.terminal_status_watcher_enabled = False
     config.stranded_reconcile_enabled = False
     config.main_tip_sweep_enabled = False

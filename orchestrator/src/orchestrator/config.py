@@ -5176,6 +5176,34 @@ class OrchestratorConfig(BaseSettings):
     orphan_l0_timeout_secs: float = Field(default=600.0)
     orphan_l0_check_interval_secs: float = Field(default=60.0)
 
+    # Mid-run sweep that surfaces L0s still pending past the threshold and
+    # never resolves them (task 5543):
+    # orchestrator/src/orchestrator/stale_l0_strands.py::StaleL0SurfaceSweep.
+    stale_l0_surface_enabled: bool = Field(
+        default=True,
+        description='Register the stale-l0-surface sweep; read once at registry build.',
+    )
+    stale_l0_surface_interval_secs: float = Field(
+        default=900.0, gt=0,
+        description='Seconds between stale-l0-surface passes; read once at registry build.',
+    )
+    stale_l0_surface_threshold_secs: float = Field(
+        default=3600.0, gt=0,
+        description='Pending age past which a level-0 is surfaced; must exceed orphan_l0_timeout_secs.',
+    )
+
+    @model_validator(mode='after')
+    def _stale_l0_surface_waits_out_the_orphan_reaper(self) -> 'OrchestratorConfig':
+        if self.stale_l0_surface_threshold_secs <= self.orphan_l0_timeout_secs:
+            raise ValueError(
+                f'stale_l0_surface_threshold_secs ({self.stale_l0_surface_threshold_secs}s) '
+                f'must exceed orphan_l0_timeout_secs ({self.orphan_l0_timeout_secs}s): '
+                'a level-0 is surfaced as stranded only after the orphan reaper has '
+                'had its chance to promote it. Raise the surface threshold or lower '
+                'the strand threshold.'
+            )
+        return self
+
     # Info-L0 disposition router (plans/info-l0-disposition-router-prd.md
     # D5/D9/D12, plus beta's reviewer block): routes info-severity L0s at
     # workflow exit, in the orphan-L0 reaper, and at restart.  The kill switch
@@ -7431,6 +7459,7 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # failure-mode family and stay restart-only)
         'idle_poll_secs',
         'orphan_l0_timeout_secs',
+        'stale_l0_surface_threshold_secs',
         # Siblings of orphan_l0_timeout_secs, read live on each sweep or exit:
         # a retune lands on the next routing pass, and the kill switch must not need a restart.
         'info_l0_router_enabled',
