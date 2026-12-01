@@ -126,15 +126,15 @@ Entry point: `orchestrator/pyproject.toml` (`orchestrator = "orchestrator.cli:ma
 It is **one process** — no separate scheduler daemon, merge daemon, or
 escalation server binary; all of it is asyncio tasks inside `Harness`.
 `Harness._build_lifecycle_registry()` registers an ordered `LifecycleRegistry`
-(`orchestrator/src/orchestrator/background_service.py`) that starts, in
-order: `escalation-server`, `merge-worker`, `offline-lane`,
-`orphan-l0-reaper` (conditional), `stale-l0-surface` (conditional),
-`terminal-status-watcher` (conditional), `watcher-supervisor`, then the
-conditional sweeps `stranded-reconcile`, `main-tip-sweep`,
-`no-landings-breaker`, `deterministic-recon-sweep`, `warm-lane-gc`.
-`escalation-server` and `merge-worker` start first so the rest of the
+(`orchestrator/src/orchestrator/background_service.py`) of the process's
+long-running services. The one list of them, in start order, is that
+method's docstring
+(`orchestrator/src/orchestrator/harness.py::Harness._build_lifecycle_registry`).
+`loop-stall-monitor` starts first so it watches every other service's whole
+life. `escalation-server` and `merge-worker` start next, so the rest of the
 system has somewhere to file problems and somewhere to land code from the
-moment it comes up.
+moment it comes up. Many of the periodic sweeps after them register only
+when their own `config.*_enabled` gate is on.
 
 The **scheduler** (`scheduler.py`, class `Scheduler`) is not a lifecycle
 entry — it's driven directly by `Harness.run()`'s own loop, calling
