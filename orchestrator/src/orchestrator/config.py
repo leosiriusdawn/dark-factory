@@ -5194,13 +5194,15 @@ class OrchestratorConfig(BaseSettings):
 
     @model_validator(mode='after')
     def _stale_l0_surface_waits_out_the_orphan_reaper(self) -> 'OrchestratorConfig':
+        if not self.stale_l0_surface_enabled:
+            return self
         if self.stale_l0_surface_threshold_secs <= self.orphan_l0_timeout_secs:
             raise ValueError(
                 f'stale_l0_surface_threshold_secs ({self.stale_l0_surface_threshold_secs}s) '
                 f'must exceed orphan_l0_timeout_secs ({self.orphan_l0_timeout_secs}s): '
                 'a level-0 is surfaced as stranded only after the orphan reaper has '
-                'had its chance to promote it. Raise the surface threshold or lower '
-                'the strand threshold.'
+                'had its chance to promote it. Raise the surface threshold, lower '
+                'the strand threshold, or set stale_l0_surface_enabled false.'
             )
         return self
 

@@ -2906,28 +2906,36 @@ class TestWarmLaneGcConfig:
         )
 
 
-# ---------------------------------------------------------------------------
-# task/2005 (config-hot-reload PRD, task alpha): RELOADABLE_FIELDS + diff_config
-# + apply_reload
-# ---------------------------------------------------------------------------
-
-
 class TestStaleL0SurfaceConfig:
-    """Task 5543: the mid-run surface threshold must exceed the strand threshold."""
+    """Task 5543: while the sweep runs, its surface threshold must exceed the strand threshold."""
 
     def test_surface_threshold_at_the_strand_threshold_is_refused(self):
         with pytest.raises(ValidationError) as excinfo:
             OrchestratorConfig(
+                stale_l0_surface_enabled=True,
                 stale_l0_surface_threshold_secs=600.0, orphan_l0_timeout_secs=600.0,
             )
         message = str(excinfo.value)
         assert 'stale_l0_surface_threshold_secs (600.0' in message
         assert 'orphan_l0_timeout_secs (600.0' in message
 
+    def test_a_disabled_sweep_accepts_a_strand_threshold_at_or_past_the_surface_threshold(self):
+        config = OrchestratorConfig(
+            stale_l0_surface_enabled=False,
+            stale_l0_surface_threshold_secs=3600.0, orphan_l0_timeout_secs=7200.0,
+        )
+        assert config.orphan_l0_timeout_secs >= config.stale_l0_surface_threshold_secs
+
     @pytest.mark.usefixtures("code_default_config")
     def test_default_surface_threshold_exceeds_the_strand_threshold(self):
         config = OrchestratorConfig()
         assert config.stale_l0_surface_threshold_secs > config.orphan_l0_timeout_secs
+
+
+# ---------------------------------------------------------------------------
+# task/2005 (config-hot-reload PRD, task alpha): RELOADABLE_FIELDS + diff_config
+# + apply_reload
+# ---------------------------------------------------------------------------
 
 
 class TestConfigReload:
