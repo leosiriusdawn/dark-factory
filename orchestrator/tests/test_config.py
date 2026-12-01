@@ -2912,6 +2912,24 @@ class TestWarmLaneGcConfig:
 # ---------------------------------------------------------------------------
 
 
+class TestStaleL0SurfaceConfig:
+    """Task 5543: the mid-run surface threshold must exceed the strand threshold."""
+
+    def test_surface_threshold_at_the_strand_threshold_is_refused(self):
+        with pytest.raises(ValidationError) as excinfo:
+            OrchestratorConfig(
+                stale_l0_surface_threshold_secs=600.0, orphan_l0_timeout_secs=600.0,
+            )
+        message = str(excinfo.value)
+        assert 'stale_l0_surface_threshold_secs (600.0' in message
+        assert 'orphan_l0_timeout_secs (600.0' in message
+
+    @pytest.mark.usefixtures("code_default_config")
+    def test_default_surface_threshold_exceeds_the_strand_threshold(self):
+        config = OrchestratorConfig()
+        assert config.stale_l0_surface_threshold_secs > config.orphan_l0_timeout_secs
+
+
 class TestConfigReload:
     """RELOADABLE_FIELDS: code-owned allowlist of dotted leaf paths safe to
     apply via hot-reload without a process restart.
@@ -2959,6 +2977,7 @@ class TestConfigReload:
         'starvation_watchdog.idle_secs',
         'idle_poll_secs',
         'orphan_l0_timeout_secs',
+        'stale_l0_surface_threshold_secs',
         'watcher_rotation_escalations',
         'watcher_crashloop_window_secs',
         'watcher_empty_queue_poll_secs',
@@ -2986,6 +3005,8 @@ class TestConfigReload:
         'escalation.port',
         'project_root',
         'git.main_branch',
+        'stale_l0_surface_enabled',
+        'stale_l0_surface_interval_secs',
     ])
     def test_restart_only_members_absent(self, path):
         assert path not in RELOADABLE_FIELDS, (
