@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import logging
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from _l0_sweep_harness import pending_l0
 from _recording_event_store import _RecordingEventStore
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
@@ -30,15 +31,9 @@ def _escalation(
     severity: str = 'blocking',
     timestamp: str | None = None,
 ) -> Escalation:
-    return Escalation(
-        id=esc_id,
-        task_id=task_id,
-        agent_role='implementer',
-        severity=severity,
-        category='design_concern',
-        summary='stuck',
-        timestamp=timestamp or (NOW - timedelta(seconds=seconds_ago)).isoformat(),
-        level=level,
+    return pending_l0(
+        esc_id, task_id=task_id, pending_secs=seconds_ago, now=NOW,
+        level=level, severity=severity, timestamp=timestamp,
     )
 
 
@@ -119,16 +114,7 @@ def queue(tmp_path: Path) -> EscalationQueue:
 def _submit(
     queue: EscalationQueue, task_id: str, *, seconds_ago: float = 7200,
 ) -> Escalation:
-    esc = Escalation(
-        id=queue.make_id(task_id),
-        task_id=task_id,
-        agent_role='implementer',
-        severity='blocking',
-        category='design_concern',
-        summary='stuck',
-        timestamp=(NOW - timedelta(seconds=seconds_ago)).isoformat(),
-        level=0,
-    )
+    esc = _escalation(queue.make_id(task_id), task_id=task_id, seconds_ago=seconds_ago)
     queue.submit(esc)
     return esc
 
