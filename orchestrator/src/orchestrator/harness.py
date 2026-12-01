@@ -64,7 +64,6 @@ from shared.task_claimant import (
 )
 from shared.task_metadata import RoutingState
 from shared.task_submit import SubmittedTask
-from shared.timestamps import parse_timestamp_or_warn
 from shared.transcript_archive import (
     archive_task_transcripts,
     durable_archive_path,
@@ -271,6 +270,7 @@ from orchestrator.stale_l0_strand_identity import (
     STALE_L0_STRAND_ROOT_CAUSE,
     STALE_L0_STRAND_SENTINEL,
 )
+from orchestrator.stale_l0_strands import find_stale_l0_strands
 from orchestrator.startup_steps import (
     EntryFailures,
     StartupJournal,
@@ -13505,38 +13505,19 @@ class Harness:
         if self._escalation_queue is None:
             return []
 
-        strands: list[dict[str, Any]] = []
         try:
-            now = datetime.now(UTC)
-            for esc in self._escalation_queue.get_pending():
-                if esc.level != 0 or self._router_owns(esc):
-                    continue
-                # fallback=datetime.max — same sentinel direction as the queue
-                # side, so an unparseable timestamp is never mistaken for a
-                # maximally stale strand.  A parse failure logs a WARNING.
-                parsed, ok = parse_timestamp_or_warn(
-                    esc.timestamp,
-                    fallback=datetime.max.replace(tzinfo=UTC),
-                    context=f'_dismiss_stale_escalations:{esc.id}',
+            return [
+                {'task_id': s.task_id, **s.event_data(), 'resolution_class': 'stale-strand'}
+                for s in find_stale_l0_strands(
+                    self._escalation_queue.get_pending(),
+                    now=datetime.now(UTC),
+                    threshold_secs=threshold_secs,
+                    router_enabled=self.config.info_l0_router_enabled,
                 )
-                if not ok:
-                    continue
-                age_secs = (now - parsed.astimezone(UTC)).total_seconds()
-                if age_secs < threshold_secs:
-                    continue
-                strands.append({
-                    'escalation_id': esc.id,
-                    'task_id': esc.task_id,
-                    'pending_secs': round(age_secs),
-                    'severity': esc.severity,
-                    'workflow_blocked': esc.severity != 'info',
-                    'category': esc.category,
-                    'agent_role': esc.agent_role,
-                    'resolution_class': 'stale-strand',
-                })
+            ]
         except Exception as e:  # pragma: no cover - defensive
             logger.warning(f'Failed to snapshot stale L0 strands: {e}')
-        return strands
+            return []
 
     def _report_stale_l0_strands(self, strands: list[dict[str, Any]]) -> None:
         """Emit one event per swept strand, log the sweep, and hand it to the record filer."""
