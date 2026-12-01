@@ -221,7 +221,8 @@ Invariants:
 | 23 | rows 3 and 6 shapes with `declared_files` holding a non-docs path | mixed declared files | both still denied |
 | 24 | a sandboxed plan-tools child refuses a repairable markup leak | `<main>/data/` has no `markup-guard/` yet | succeeds; one `markup_detected` line appended to `<main>/data/orchestrator/markup-guard/plan-tools.jsonl` (task 12150) |
 | 25 | write `<main>/data/escalations/<x>` | queue dir exists | permission error; the queue is written only through the escalation server |
-| 26 | a sandboxed plan-tools child refuses an unrepairable markup leak | `<main>/data/` has no `markup-guard/` yet | the residue is not filed, and `data/escalations` is never created; the journal holds the `markup_detected` line and a `markup_record_lost` line with cause `queue_unopened` |
+| 26 | a sandboxed plan-tools child refuses an unrepairable markup leak | plan-tools launched with `--markup-outbox` | the residue is spooled to `<task_root>/markup_outbox/plan-tools/` and returned as `residue_spool_path`; `data/escalations` is never created; the journal holds only the `markup_detected` line |
+| 27 | the orchestrator delivers that outbox after the invocation | unsandboxed | the queue holds the residue under `plan-tools-markup-residue`; the spool entry is removed (task 7927) |
 
 Rows 3 and 6 are unconditional for non-docs tasks; see row 23.
 
