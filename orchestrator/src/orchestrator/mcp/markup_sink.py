@@ -779,10 +779,17 @@ def queue_delivery(
 ) -> RecordDelivery:
     """Deliver each record into the main checkout's escalation queue.
 
-    Blocking: call it off the event loop. A record the queue could not take is
-    answered with a :class:`RecordLost` rather than raised, so the caller
-    accounts for it. A RAISING *resolve_root* or *open_channel* is not a
-    record the queue refused, and propagates.
+    Blocking: one delivery can run a ``git rev-parse`` subprocess and the
+    queue's locked, fsync'd writes. :func:`make_record_sink` hops it to a
+    worker thread. The orchestrator's outbox relay runs it inline on purpose
+    (``orchestrator/src/orchestrator/workflow.py::TaskWorkflow._invoke``'s
+    ``finally``), because a thread hop there is an await a shutdown
+    cancellation could skip.
+
+    A record the queue could not take is answered with a :class:`RecordLost`
+    rather than raised, so the caller accounts for it. A RAISING
+    *resolve_root* or *open_channel* is not a record the queue refused, and
+    propagates.
     """
     #: Both memos hold SUCCESSES ONLY. A failed git resolution or a failed
     #: queue open is TRANSIENT by nature (a fork failure under load, an EINTR,

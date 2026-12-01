@@ -15762,7 +15762,10 @@ class TaskWorkflow:
             # A sandboxed plan-tools spools the markup escalation records it
             # cannot file (task 7927). Delivered after EVERY invocation, so a
             # leftover from an earlier failed delivery goes out too, and
-            # synchronously, so a shutdown cancellation cannot skip it.
+            # synchronously, so a shutdown cancellation cannot skip it. That
+            # blocks the loop only while entries wait: one git rev-parse and
+            # the queue's fsync'd writes
+            # (orchestrator/src/orchestrator/mcp/markup_sink.py::queue_delivery).
             if self.artifacts is not None:
                 try:
                     deliver_markup_outbox(self.artifacts)
