@@ -7,6 +7,7 @@ workflow writes back to the task.
 from __future__ import annotations
 
 import pytest
+from shared.task_text_fingerprint import task_text_fingerprint
 
 from orchestrator.premise_correction import (
     PREMISE_CORRECTION_METADATA_KEY,
@@ -18,7 +19,6 @@ from orchestrator.premise_correction import (
     corrections_in,
     with_correction,
 )
-from shared.task_text_fingerprint import task_text_fingerprint
 
 _AT = '2026-12-02T06:00:00+00:00'
 _LATER = '2026-12-03T06:00:00+00:00'
@@ -54,6 +54,12 @@ def _task(description: str | None = _ORIGINAL, title: str = _TITLE, metadata: di
         'details': _DETAILS,
         'metadata': {} if metadata is None else metadata,
     }
+
+
+def _amendment(task: dict, plan: dict, *, at: str = _AT, session_id: str = _SESSION) -> TaskTextAmendment:
+    amendment = amendment_for(task, plan, at=at, session_id=session_id)
+    assert amendment is not None
+    return amendment
 
 
 def _applied(task: dict, amendment: TaskTextAmendment) -> dict:
@@ -151,7 +157,7 @@ def test_no_recorded_correction_means_no_amendment():
 
 def test_one_correction_is_prepended_above_the_original_description():
     correction = _correction()
-    amendment = amendment_for(_task(), _plan(correction), at=_AT, session_id=_SESSION)
+    amendment = _amendment(_task(), _plan(correction))
     assert isinstance(amendment, TaskTextAmendment)
     block, original = amendment.description[:-len(_ORIGINAL)], amendment.description[-len(_ORIGINAL):]
     assert original == _ORIGINAL
@@ -161,13 +167,13 @@ def test_one_correction_is_prepended_above_the_original_description():
 
 
 def test_the_cas_token_is_the_fingerprint_of_the_text_the_architect_read():
-    amendment = amendment_for(_task(), _plan(_correction()), at=_AT, session_id=_SESSION)
+    amendment = _amendment(_task(), _plan(_correction()))
     assert amendment.expected_text_fp == task_text_fingerprint(_ORIGINAL, _DETAILS)
 
 
 def test_the_metadata_records_each_applied_correction():
     correction = _correction()
-    amendment = amendment_for(_task(), _plan(correction), at=_AT, session_id=_SESSION)
+    amendment = _amendment(_task(), _plan(correction))
     assert amendment.metadata == {
         PREMISE_CORRECTION_METADATA_KEY: {
             'corrections': [{
@@ -187,16 +193,16 @@ def test_the_metadata_records_each_applied_correction():
 def test_an_already_recorded_correction_is_not_applied_again():
     plan = _plan(_correction())
     task = _task()
-    amended = _applied(task, amendment_for(task, plan, at=_AT, session_id=_SESSION))
+    amended = _applied(task, _amendment(task, plan))
     assert amendment_for(amended, plan, at=_LATER, session_id='4560-later') is None
 
 
 def test_a_second_correction_is_prepended_alone_above_the_amended_text():
     first, second = _correction(1), _correction(2)
     task = _task()
-    once = amendment_for(task, _plan(first), at=_AT, session_id=_SESSION)
+    once = _amendment(task, _plan(first))
     amended = _applied(task, once)
-    twice = amendment_for(amended, _plan(first, second), at=_LATER, session_id='4560-later')
+    twice = _amendment(amended, _plan(first, second), at=_LATER, session_id='4560-later')
     assert twice is not None
     assert twice.description.endswith(once.description)
     new_block = twice.description[:-len(once.description)]
@@ -216,7 +222,7 @@ _NEW_TITLE = 'Add a contradiction check to the steward'
 
 def test_a_corrected_title_replaces_the_title_and_keeps_the_one_it_replaced():
     plan = _plan(_correction(corrected_task_title=_NEW_TITLE))
-    amendment = amendment_for(_task(), plan, at=_AT, session_id=_SESSION)
+    amendment = _amendment(_task(), plan)
     assert amendment.title == _NEW_TITLE
     assert amendment.metadata[PREMISE_CORRECTION_METADATA_KEY]['title_before'] == _TITLE
 
@@ -224,9 +230,9 @@ def test_a_corrected_title_replaces_the_title_and_keeps_the_one_it_replaced():
 def test_a_later_retitle_keeps_the_first_title_before():
     task = _task()
     first = _correction(1, corrected_task_title=_NEW_TITLE)
-    amended = _applied(task, amendment_for(task, _plan(first), at=_AT, session_id=_SESSION))
+    amended = _applied(task, _amendment(task, _plan(first)))
     second = _correction(2, corrected_task_title='A third title')
-    again = amendment_for(amended, _plan(first, second), at=_LATER, session_id='4560-later')
+    again = _amendment(amended, _plan(first, second), at=_LATER, session_id='4560-later')
     assert again.title == 'A third title'
     assert again.metadata[PREMISE_CORRECTION_METADATA_KEY]['title_before'] == _TITLE
 
@@ -234,7 +240,7 @@ def test_a_later_retitle_keeps_the_first_title_before():
 def test_an_applied_title_is_not_reapplied_over_a_later_human_retitle():
     task = _task()
     plan = _plan(_correction(corrected_task_title=_NEW_TITLE))
-    amended = _applied(task, amendment_for(task, plan, at=_AT, session_id=_SESSION))
+    amended = _applied(task, _amendment(task, plan))
     retitled_by_a_human = {**amended, 'title': 'A human chose this title'}
     assert amendment_for(retitled_by_a_human, plan, at=_LATER, session_id='4560-later') is None
 
@@ -242,10 +248,10 @@ def test_an_applied_title_is_not_reapplied_over_a_later_human_retitle():
 def test_a_corrected_title_equal_to_the_current_title_changes_nothing():
     task = _task()
     first = _correction(1)
-    amended = _applied(task, amendment_for(task, _plan(first), at=_AT, session_id=_SESSION))
+    amended = _applied(task, _amendment(task, _plan(first)))
     same_title = _correction(1, corrected_task_title=_TITLE)
     assert amendment_for(amended, _plan(same_title), at=_LATER, session_id='4560-later') is None
-    fresh = amendment_for(_task(), _plan(_correction(corrected_task_title=_TITLE)), at=_AT, session_id=_SESSION)
+    fresh = _amendment(_task(), _plan(_correction(corrected_task_title=_TITLE)))
     assert fresh.title is None
     assert 'title_before' not in fresh.metadata[PREMISE_CORRECTION_METADATA_KEY]
 
@@ -255,8 +261,8 @@ def test_a_corrected_title_equal_to_the_current_title_changes_nothing():
 @pytest.mark.parametrize('description', [None, ''])
 def test_an_empty_description_becomes_the_block_alone(description):
     correction = _correction()
-    amendment = amendment_for(_task(description=description), _plan(correction), at=_AT, session_id=_SESSION)
+    amendment = _amendment(_task(description=description), _plan(correction))
     assert correction.premise in amendment.description
     assert not amendment.description.endswith('\n')
-    block_only = amendment_for(_task(description=''), _plan(correction), at=_AT, session_id=_SESSION)
+    block_only = _amendment(_task(description=''), _plan(correction))
     assert amendment.description == block_only.description
