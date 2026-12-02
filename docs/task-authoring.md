@@ -1941,7 +1941,7 @@ stream, cross_repo, cross_repo_project, human_curator_gate,
 human_curator_adjudicated_at, last_blocked_at, merge_first_enqueued_at,
 merge_phase_liveness, recurrence, execution_class, pure_gate_from, merge_lane, pending_since,
 pending_since_backfilled, claimant_exception, audit_trail_rotation,
-plan_text_fp, plan_authored_at,
+plan_text_fp, plan_authored_at, premise_correction,
 main_health_signature, ptodo_fingerprints, superseded_by,
 cancel_dispositions, trigger_chain, predicate_recheck, predicate_verdict,
 filed_from_project
@@ -2964,6 +2964,20 @@ event carrying the advisory plus `writer_source` (`update_task` or
 `curator_combine`) and `agent_id`. That includes a curator combine
 rewriting a planned task's text, which no caller is told about. Contract:
 `plans/task-amendment-delivery-prd.md` §9 C7.
+
+### Correcting a refuted premise
+
+An architect that refutes a premise of the task text while still planning
+the real remedy records it with the `record_premise_correction` plan tool.
+After planning, the orchestrator prepends a correction block to the task's
+description, and replaces the title when the architect gave a corrected one.
+The write is a compare-and-swap `update_task` against the text the architect
+read, and it records what it applied in `metadata.premise_correction`
+(`{corrections: [...], title_before}`). The plan's text fingerprint is then
+re-stamped from the corrected text, so the correction does not itself force a
+re-plan. If the text changed concurrently, the write is skipped and the next
+architect pass retries it. The composition and idempotency rules are in
+`orchestrator/src/orchestrator/premise_correction.py` (task 4560).
 
 ### Superseding another task's plan
 
