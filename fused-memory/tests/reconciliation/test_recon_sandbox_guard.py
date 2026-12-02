@@ -28,6 +28,7 @@ from shared.sandbox import bwrap, landlock
 from shared.sandbox.backends import resolve_available_backend
 from shared.sandbox.landlock import is_landlock_available
 from shared.testing_own_time import run_on_own_time
+from shared.testing_sandbox import fake_sandbox_probes
 
 from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.reconciliation.sandbox_guard import (
@@ -890,11 +891,7 @@ class TestSandboxGuardResolvesThroughShared:
     def fake_backends(self, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setattr(landlock, 'build_landlock_command', lambda *a, **k: _LANDLOCK_ARGV)
         monkeypatch.setattr(bwrap, 'build_bwrap_command', lambda *a, **k: _BWRAP_ARGV)
-
-        def install(*, landlock_ok: bool, bwrap_ok: bool) -> None:
-            monkeypatch.setattr(landlock, 'is_landlock_available', lambda: landlock_ok)
-            monkeypatch.setattr(bwrap, 'is_bwrap_available', lambda: bwrap_ok)
-        return install
+        return functools.partial(fake_sandbox_probes, monkeypatch)
 
     def test_a_fresh_interpreter_wraps_with_orchestrator_blocked(self) -> None:
         result = run_on_own_time(

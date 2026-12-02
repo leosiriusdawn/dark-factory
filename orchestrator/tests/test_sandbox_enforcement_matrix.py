@@ -950,7 +950,6 @@ class TestLandlockSandboxedConflictedMerge:
     ):
         from orchestrator.agents import sandbox_dispatch
         from orchestrator.agents.invoke import invoke_agent
-        from orchestrator.agents.write_set import compute_write_set
         from orchestrator.rebase_recovery import scan_merge_rr
 
         # /var/tmp, never /tmp: landlock_exec blanket-grants /tmp, which would

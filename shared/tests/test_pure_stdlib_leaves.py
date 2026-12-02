@@ -126,6 +126,7 @@ PURE_STDLIB_LEAVES = (
     'testing_mcp_stub',
     'testing_own_time',
     'testing_repo_wide_tests',
+    'testing_sandbox',
     'testing_sockets',
     'testing_streams',
     'testing_timeout_headroom',

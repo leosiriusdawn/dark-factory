@@ -19,6 +19,7 @@ from shared.sandbox.backends import (
     parse_sandbox_backend,
     resolve_available_backend,
 )
+from shared.testing_sandbox import fake_sandbox_probes, forbid_sandbox_probes
 
 _COLUMNS = ((False, False), (False, True), (True, False), (True, True))
 
@@ -37,42 +38,35 @@ _TABLE = [
 ]
 
 
-def _fake_probes(monkeypatch: pytest.MonkeyPatch, *, landlock_ok: bool, bwrap_ok: bool) -> None:
-    monkeypatch.setattr(landlock, 'is_landlock_available', lambda: landlock_ok)
-    monkeypatch.setattr(bwrap, 'is_bwrap_available', lambda: bwrap_ok)
-
-
-def _forbidden_probe() -> bool:
-    raise AssertionError('an availability probe ran')
-
-
 @pytest.mark.parametrize(('preferred', 'landlock_ok', 'bwrap_ok', 'expected'), _TABLE)
 def test_resolution_table(monkeypatch, preferred, landlock_ok, bwrap_ok, expected):
-    _fake_probes(monkeypatch, landlock_ok=landlock_ok, bwrap_ok=bwrap_ok)
+    fake_sandbox_probes(monkeypatch, landlock_ok=landlock_ok, bwrap_ok=bwrap_ok)
 
     assert resolve_available_backend(preferred) == expected
 
 
 def test_none_runs_no_probe(monkeypatch):
-    monkeypatch.setattr(landlock, 'is_landlock_available', _forbidden_probe)
-    monkeypatch.setattr(bwrap, 'is_bwrap_available', _forbidden_probe)
+    forbid_sandbox_probes(monkeypatch)
 
     assert resolve_available_backend('none') == 'none'
 
 
-@pytest.mark.parametrize('preferred', ['landlock', 'bwrap'])
-def test_unavailable_explicit_backend_warns_naming_it(monkeypatch, caplog, preferred):
-    _fake_probes(monkeypatch, landlock_ok=False, bwrap_ok=False)
+@pytest.mark.parametrize('preferred', ['auto', 'landlock', 'bwrap'])
+def test_an_unavailable_backend_warns_naming_it_and_leaves_the_outcome_to_the_caller(
+    monkeypatch, caplog, preferred,
+):
+    fake_sandbox_probes(monkeypatch, landlock_ok=False, bwrap_ok=False)
 
     with caplog.at_level(logging.WARNING, logger='shared.sandbox.backends'):
         assert resolve_available_backend(preferred) == 'none'
 
     warnings = [
-        r for r in caplog.records
+        r.getMessage() for r in caplog.records
         if r.name == 'shared.sandbox.backends' and r.levelno == logging.WARNING
     ]
     assert warnings, caplog.text
-    assert any(preferred in r.getMessage() for r in warnings), caplog.text
+    assert any(preferred in message for message in warnings), warnings
+    assert not any('unsandboxed' in message for message in warnings), warnings
 
 
 @pytest.mark.parametrize('value', get_args(Backend))

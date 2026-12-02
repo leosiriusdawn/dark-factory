@@ -1,36 +1,28 @@
-"""Tests for sandbox_dispatch.set_backend() input contract.
+"""The orchestrator's sandbox policy and how invoke applies it.
 
-Two test classes:
-- TestSetBackendAcceptsValidValues: one test per Backend Literal member;
-  these pass with the current (permissive) implementation.
-- TestSetBackendRejectsInvalidInput: five tests asserting the correct
-  exception for bad inputs:
-    - TypeError  for wrong-type values (not a str): MagicMock, int, None
-    - ValueError for right-type-but-invalid strings: 'docker', ''
-  This split lets callers distinguish 'caller passed garbage type' from
-  'caller passed a typo string'.
-
-Module-local autouse fixture _restore_backend snapshots and restores
-_preferred around each test so this file is independent of the
-project-wide _reset_sandbox_backend autouse fixture (which was retired
-once the validator makes corruption impossible via fail-fast TypeError/
-ValueError rather than silent global poisoning).
+Covers the configured backend preference (``SandboxConfig.backend`` and
+``sandbox_dispatch.set_backend``), its fail-open (``wrap_command``) and
+fail-closed (``resolve_backend_or_refuse``) application with the escalation
+dedup, and ``invoke_agent`` launching through it. The autouse fixtures restore
+the process-global preference and dedup state around every test.
 """
 
 from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from pydantic import ValidationError
 from shared.sandbox import bwrap, landlock
 from shared.sandbox.backends import resolve_available_backend
+from shared.testing_sandbox import fake_sandbox_probes, forbid_sandbox_probes
 
 from orchestrator.agents import sandbox_dispatch
+from orchestrator.agents.invoke import invoke_agent
 from orchestrator.agents.sandbox_dispatch import Backend
+from orchestrator.config import SandboxConfig
 
 
 @pytest.fixture(autouse=True)
@@ -119,7 +111,6 @@ class TestResolveActiveBackendCorruptionGuard:
             sandbox_dispatch.resolve_active_backend()
 
     def test_wrap_command_raises_on_corrupted_preferred(self, tmp_path):
-        from pathlib import Path
         sandbox_dispatch._preferred = 'docker'  # type: ignore[assignment]
         with pytest.raises(RuntimeError, match='_preferred is corrupted'):
             sandbox_dispatch.wrap_command(
@@ -303,13 +294,9 @@ class TestInvokeBackendDispatch:
         ('none', False, False),
     ])
     async def test_dispatches_by_backend(
-        self, tmp_path: Path, backend: str, expect_bwrap: bool, expect_landlock: bool,
+        self, tmp_path: Path, backend: Backend, expect_bwrap: bool, expect_landlock: bool,
     ):
-        from orchestrator.agents import sandbox_dispatch
-
-        # Root conftest's _restore_sandbox_backend autouse fixture restores
-        # the prior backend after this test, so no try/finally needed here.
-        sandbox_dispatch.set_backend(cast(Backend, backend))
+        sandbox_dispatch.set_backend(backend)
         with patch(
             'shared.sandbox.bwrap.is_bwrap_available', return_value=True,
         ), patch(
@@ -328,7 +315,6 @@ class TestInvokeBackendDispatch:
             mock_proc.returncode = 0
             mock_exec.return_value = mock_proc
 
-            from orchestrator.agents.invoke import invoke_agent
             await invoke_agent(
                 prompt='test', system_prompt='sys', cwd=tmp_path,
                 sandbox_modules=['mod_a'],
@@ -344,27 +330,22 @@ class TestInvokeBackendDispatch:
 
 class TestSandboxConfigBackendField:
     def test_default_backend_is_auto(self):
-        from orchestrator.config import SandboxConfig
         cfg = SandboxConfig()
         assert cfg.backend == 'auto'
 
     def test_accepts_landlock(self):
-        from orchestrator.config import SandboxConfig
         cfg = SandboxConfig(backend='landlock')
         assert cfg.backend == 'landlock'
 
     def test_accepts_bwrap(self):
-        from orchestrator.config import SandboxConfig
         cfg = SandboxConfig(backend='bwrap')
         assert cfg.backend == 'bwrap'
 
     def test_accepts_none(self):
-        from orchestrator.config import SandboxConfig
         cfg = SandboxConfig(backend='none')
         assert cfg.backend == 'none'
 
     def test_rejects_garbage(self):
-        from orchestrator.config import SandboxConfig
         with pytest.raises(ValidationError):
             SandboxConfig(backend='seccomp-magic')  # type: ignore[arg-type]
 
@@ -382,9 +363,6 @@ class TestInvokeAgentSandboxFallback:
         claude.write_text('#!/bin/sh\nexit 0\n')
         claude.chmod(0o755)
         monkeypatch.setenv('CLAUDE_BINARY', str(claude))
-        # Root conftest's _restore_sandbox_backend autouse fixture restores
-        # the prior backend after this test, so no try/finally needed here.
-        from orchestrator.agents import sandbox_dispatch
         sandbox_dispatch.set_backend('auto')
         with patch('shared.sandbox.bwrap.is_bwrap_available', return_value=False), \
              patch('shared.sandbox.landlock.is_landlock_available', return_value=False), \
@@ -394,7 +372,6 @@ class TestInvokeAgentSandboxFallback:
             mock_proc.returncode = 0
             mock_exec.return_value = mock_proc
 
-            from orchestrator.agents.invoke import invoke_agent
             await invoke_agent(
                 prompt='test',
                 system_prompt='sys',
@@ -420,32 +397,21 @@ _LANDLOCK_ARGV = ['landlock-wrapped', 'claude']
 _BWRAP_ARGV = ['bwrap-wrapped', 'claude']
 
 
-def _forbidden_probe() -> bool:
-    raise AssertionError('an availability probe ran')
-
-
 class TestDispatchFollowsSharedResolution:
     """Orchestrator dispatch resolves exactly as shared.sandbox.backends does."""
 
-    @pytest.fixture
-    def fake_probes(self, monkeypatch: pytest.MonkeyPatch):
-        def install(*, landlock_ok: bool, bwrap_ok: bool) -> None:
-            monkeypatch.setattr(landlock, 'is_landlock_available', lambda: landlock_ok)
-            monkeypatch.setattr(bwrap, 'is_bwrap_available', lambda: bwrap_ok)
-        return install
-
     @pytest.mark.parametrize(('preferred', 'landlock_ok', 'bwrap_ok'), _ROWS)
-    def test_resolve_active_backend_matches_shared(self, fake_probes, preferred, landlock_ok, bwrap_ok):
-        fake_probes(landlock_ok=landlock_ok, bwrap_ok=bwrap_ok)
+    def test_resolve_active_backend_matches_shared(self, monkeypatch, preferred, landlock_ok, bwrap_ok):
+        fake_sandbox_probes(monkeypatch, landlock_ok=landlock_ok, bwrap_ok=bwrap_ok)
         sandbox_dispatch.set_backend(preferred)
 
         assert sandbox_dispatch.resolve_active_backend() == resolve_available_backend(preferred)
 
     @pytest.mark.parametrize(('preferred', 'landlock_ok', 'bwrap_ok'), _ROWS)
     def test_wrap_command_applies_the_shared_resolution(
-        self, monkeypatch, tmp_path, fake_probes, preferred, landlock_ok, bwrap_ok,
+        self, monkeypatch, tmp_path, preferred, landlock_ok, bwrap_ok,
     ):
-        fake_probes(landlock_ok=landlock_ok, bwrap_ok=bwrap_ok)
+        fake_sandbox_probes(monkeypatch, landlock_ok=landlock_ok, bwrap_ok=bwrap_ok)
         monkeypatch.setattr(landlock, 'build_landlock_command', lambda *a, **k: _LANDLOCK_ARGV)
         monkeypatch.setattr(bwrap, 'build_bwrap_command', lambda *a, **k: _BWRAP_ARGV)
         sandbox_dispatch.set_backend(preferred)
@@ -457,15 +423,29 @@ class TestDispatchFollowsSharedResolution:
         assert sandbox_dispatch.wrap_command(inner, tmp_path, ['mod_a']) == expected
 
     def test_wrap_command_with_none_runs_no_probe(self, monkeypatch, tmp_path):
-        monkeypatch.setattr(landlock, 'is_landlock_available', _forbidden_probe)
-        monkeypatch.setattr(bwrap, 'is_bwrap_available', _forbidden_probe)
+        forbid_sandbox_probes(monkeypatch)
         sandbox_dispatch.set_backend('none')
         inner = ['claude', '--print']
 
         assert sandbox_dispatch.wrap_command(inner, tmp_path, ['mod_a']) == inner
 
-    def test_refuse_under_auto_falls_back_to_bwrap(self, fake_probes):
-        fake_probes(landlock_ok=False, bwrap_ok=True)
+    @pytest.mark.parametrize('preferred', ['auto', 'landlock', 'bwrap'])
+    def test_wrap_command_warns_when_it_runs_unsandboxed(self, monkeypatch, tmp_path, caplog, preferred):
+        fake_sandbox_probes(monkeypatch, landlock_ok=False, bwrap_ok=False)
+        sandbox_dispatch.set_backend(preferred)
+        inner = ['claude', '--print']
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.agents.sandbox_dispatch'):
+            assert sandbox_dispatch.wrap_command(inner, tmp_path, ['mod_a']) == inner
+
+        warnings = [
+            r.getMessage() for r in caplog.records
+            if r.name == 'orchestrator.agents.sandbox_dispatch' and r.levelno == logging.WARNING
+        ]
+        assert any(preferred in message and 'unsandboxed' in message for message in warnings), warnings
+
+    def test_refuse_under_auto_falls_back_to_bwrap(self, monkeypatch):
+        fake_sandbox_probes(monkeypatch, landlock_ok=False, bwrap_ok=True)
         sandbox_dispatch.set_backend('auto')
 
         assert sandbox_dispatch.resolve_backend_or_refuse() == 'bwrap'
