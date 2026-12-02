@@ -1,0 +1,133 @@
+"""A premise an architect refuted is written back to the task text (task 4560).
+
+Dispatch chains over ``_amendment_delivery_scene.AmendmentScene``: each
+dispatch is a fresh workflow over one real worktree, and only the agent
+subprocess is faked. So the text one dispatch writes back is the text the next
+dispatch reads, and the prompt a later architect got is the one asserted.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from _amendment_delivery_scene import (
+    PLAN_FILE,
+    TITLE,
+    UNRELATED_FILE,
+    AmendmentScene,
+    add_step,
+    amend_stored,
+    confirm,
+    create_plan,
+    record_correction,
+)
+from shared.task_text_fingerprint import task_text_fingerprint
+
+from orchestrator.artifacts import PLAN_TASK_TEXT_FP_KEY
+from orchestrator.event_store import EventType
+from orchestrator.premise_correction import PREMISE_CORRECTION_METADATA_KEY
+from orchestrator.workflow import WorkflowOutcome
+
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures('code_default_config')]
+
+_SKIP = 'revalidation_skipped_no_overlap'
+
+_ORIGINAL = 'Extend the greet_loudly helper so it greets by name.'
+_CONCURRENT = 'Extend greet so it greets by name and title.'
+_PREMISE = 'greeter/greet.py defines a greet_loudly helper'
+_EVIDENCE = 'git grep greet_loudly finds nothing on main'
+_CORRECTION = 'Only greet exists; the remedy extends greet itself'
+_NEW_TITLE = 'Greet the caller by name through greet'
+
+_AUTHORING = [create_plan(), add_step('step-1', 'test'), add_step('step-2', 'impl')]
+_CORRECTING = [
+    *_AUTHORING,
+    record_correction(_PREMISE, _EVIDENCE, _CORRECTION, corrected_task_title=_NEW_TITLE),
+    confirm(),
+]
+
+
+async def _corrected(tmp_path: Path) -> AmendmentScene:
+    """Half one: a dispatch at ``_ORIGINAL`` whose architect refutes one premise."""
+    scene = AmendmentScene(tmp_path)
+    planned = await scene.dispatch(_ORIGINAL, architect=_CORRECTING)
+    assert planned.outcome is WorkflowOutcome.PLANNED
+    return scene
+
+
+async def test_the_correction_is_prepended_to_the_stored_text_and_retitles_it(
+    tmp_path: Path,
+) -> None:
+    scene = await _corrected(tmp_path)
+
+    stored = scene.stored_description()
+    assert stored.endswith(_ORIGINAL)
+    block = stored[:-len(_ORIGINAL)]
+    for text in (_PREMISE, _EVIDENCE, _CORRECTION):
+        assert text in block
+    assert scene.stored_title() == _NEW_TITLE
+    record = scene.metadata()[PREMISE_CORRECTION_METADATA_KEY]
+    assert [entry['premise'] for entry in record['corrections']] == [_PREMISE]
+    assert record['title_before'] == TITLE
+    [call] = scene.amend_task_text_calls()
+    assert call['expected_text_fp'] == task_text_fingerprint(_ORIGINAL, None)
+    corrected_fp = task_text_fingerprint(stored, None)
+    assert scene.plan()[PLAN_TASK_TEXT_FP_KEY] == corrected_fp
+    assert scene.metadata()['plan_text_fp'] == corrected_fp
+
+
+async def test_an_architect_that_records_no_correction_leaves_the_text_alone(
+    tmp_path: Path,
+) -> None:
+    scene = AmendmentScene(tmp_path)
+
+    planned = await scene.dispatch(_ORIGINAL, architect=[*_AUTHORING, confirm()])
+
+    assert planned.outcome is WorkflowOutcome.PLANNED
+    assert scene.amend_task_text_calls() == []
+    assert scene.stored_description() == _ORIGINAL
+    assert scene.stored_title() == TITLE
+
+
+async def test_a_concurrent_edit_wins_and_planning_still_completes(tmp_path: Path) -> None:
+    scene = AmendmentScene(tmp_path)
+
+    planned = await scene.dispatch(_ORIGINAL, architect=[amend_stored(_CONCURRENT), *_CORRECTING])
+
+    assert planned.outcome is WorkflowOutcome.PLANNED
+    assert scene.stored_description() == _CONCURRENT
+    assert scene.stored_title() == TITLE
+    assert PREMISE_CORRECTION_METADATA_KEY not in scene.metadata()
+    assert scene.plan()[PLAN_TASK_TEXT_FP_KEY] == task_text_fingerprint(_ORIGINAL, None)
+
+
+async def test_the_next_dispatch_at_the_corrected_text_is_not_re_planned(tmp_path: Path) -> None:
+    scene = await _corrected(tmp_path)
+    scene.advance_main({UNRELATED_FILE: 'main moved on\n'})
+
+    again = await scene.dispatch(scene.stored_description())
+
+    assert again.outcome is WorkflowOutcome.PLANNED
+    assert again.prompts == []
+    assert scene.events(EventType.plan_text_drift) == []
+    assert len(scene.events(EventType.phase_skipped, reason=_SKIP)) == 1
+
+
+async def test_a_later_architect_is_briefed_with_the_correction_and_does_not_reapply_it(
+    tmp_path: Path,
+) -> None:
+    scene = await _corrected(tmp_path)
+    corrected = scene.stored_description()
+    scene.advance_main({PLAN_FILE: 'def greet(name):\n    return f"hello {name}"\n'})
+
+    later = await scene.dispatch(corrected, architect=[
+        record_correction(_PREMISE, _EVIDENCE, _CORRECTION, corrected_task_title=_NEW_TITLE),
+        confirm(),
+    ])
+
+    assert later.outcome is WorkflowOutcome.PLANNED
+    [prompt] = later.prompts
+    assert corrected != _ORIGINAL and corrected in prompt
+    assert len(scene.amend_task_text_calls()) == 1
+    assert scene.stored_description() == corrected

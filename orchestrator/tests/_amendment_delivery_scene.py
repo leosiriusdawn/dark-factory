@@ -46,6 +46,7 @@ from _workflow_helpers import (
     wire_metadata_backend,
 )
 from shared.cli_invoke import AgentResult
+from shared.task_text_fingerprint import task_text_fingerprint
 
 from orchestrator.agents.briefing import BriefingAssembler
 from orchestrator.artifacts import PLAN_TASK_TEXT_FP_KEY, TaskArtifacts
@@ -55,6 +56,7 @@ from orchestrator.mcp.plan_tools import (
     _confirm_plan,
     _create_plan,
     _record_descoped_step,
+    _record_premise_correction,
 )
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
@@ -124,6 +126,22 @@ def record_drop(
     )
 
 
+def record_correction(
+    premise: str, evidence: str, correction: str, corrected_task_title: str = '',
+) -> Action:
+    """The premise-correction record, written by the plan tool an architect calls."""
+    return lambda scene: _ok(_record_premise_correction(
+        scene.artifacts, premise, evidence, correction, corrected_task_title,
+    ))
+
+
+def amend_stored(description: str) -> Action:
+    """A concurrent human or recon edit: the stored description changes, the running dispatch's does not."""
+    def act(scene: AmendmentScene) -> None:
+        scene._text = {**scene._text, 'description': description}
+    return act
+
+
 def replay(name: str) -> dict:
     """A recorded incident shape from ``fixtures/amendment_delivery/replays.json``."""
     return json.loads(_REPLAYS.read_text())[name]
@@ -189,6 +207,8 @@ class AmendmentScene:
         self.event_store = EventStore(tmp_path / 'runs.db', run_id='amendment-delivery')
         self._metadata = FakeMetadataBackend()
         self._text: _TaskText = {'description': '', 'details': None}
+        self._title = TITLE
+        self._amend_task_text_calls: list[dict] = []
         self._refused_recall = AsyncMock(side_effect=ConnectionRefusedError('no memory in tests'))
         with memory_transport(self._refused_recall):
             self.briefing = BriefingAssembler(self.config)
@@ -296,6 +316,16 @@ class AmendmentScene:
 
     def metadata(self) -> dict:
         return dict(self._metadata.blob)
+
+    def stored_description(self) -> str:
+        return self._text['description']
+
+    def stored_title(self) -> str:
+        return self._title
+
+    def amend_task_text_calls(self) -> list[dict]:
+        """The keyword arguments of every ``amend_task_text`` call the workflows made, in order."""
+        return list(self._amend_task_text_calls)
 
     def metadata_writes(self) -> list[dict]:
         """The payload of every metadata write the workflows made, in order."""
@@ -419,9 +449,31 @@ class AmendmentScene:
 
     def _stored_task(self) -> dict:
         return {
-            'id': TASK_ID, 'title': TITLE, **self._text,
+            'id': TASK_ID, 'title': self._title, **self._text,
             'status': 'in-progress', 'metadata': self.metadata(),
         }
+
+    async def _amend_task_text(
+        self,
+        task_id: str,
+        /,
+        *,
+        description: str,
+        title: str | None,
+        metadata: dict,
+        expected_text_fp: str,
+    ) -> bool:
+        """Compare-and-swap faithful to fused-memory ``update_task`` (task 4650)."""
+        self._amend_task_text_calls.append({
+            'task_id': task_id, 'description': description, 'title': title,
+            'metadata': metadata, 'expected_text_fp': expected_text_fp,
+        })
+        if expected_text_fp != task_text_fingerprint(self._text['description'], self._text['details']):
+            return False
+        self._text = {**self._text, 'description': description}
+        if title is not None:
+            self._title = title
+        return await self._metadata.update_task(task_id, metadata, metadata_mode='merge')
 
     def _workflow(self, description: str, details: str | None) -> TaskWorkflow:
         """A fresh dispatch, reading this task text and the stored metadata."""
@@ -431,6 +483,7 @@ class AmendmentScene:
         scheduler.set_task_status = AsyncMock()
         wire_metadata_backend(scheduler, self._metadata, seed=task['metadata'], grants=True)
         scheduler.get_task = AsyncMock(side_effect=lambda _task_id: self._stored_task())
+        scheduler.amend_task_text = AsyncMock(side_effect=self._amend_task_text)
         workflow = TaskWorkflow(
             assignment=TaskAssignment(task_id=TASK_ID, task=task, modules=[]),
             config=self.config,
