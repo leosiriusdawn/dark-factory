@@ -110,6 +110,7 @@ class FakeScheduler:
         # directly, bypassing handle_blast_radius_expansion) can be asserted.
         # Purely additive — the existing no-op `return True` is preserved.
         self.update_task_calls: list[tuple[str, str | dict]] = []
+        self.amend_task_text_calls: list[dict] = []
         # Tasks a Table-B action teardown owns, modelling
         # scheduler.py::Scheduler.blocked_writes_suppressed: their 'blocked'
         # writes are absorbed, every other write lands.
@@ -227,6 +228,26 @@ class FakeScheduler:
         self, task_id: str, metadata: str | dict, *, append: bool = False,
     ) -> bool:
         self.update_task_calls.append((task_id, metadata))
+        return True
+
+    async def amend_task_text(
+        self,
+        task_id: str,
+        /,
+        *,
+        description: str,
+        title: str | None,
+        metadata: dict,
+        expected_text_fp: str,
+    ) -> bool:
+        """Record the call and persist nothing, as ``update_task`` does here."""
+        self.amend_task_text_calls.append({
+            'task_id': task_id,
+            'description': description,
+            'title': title,
+            'metadata': metadata,
+            'expected_text_fp': expected_text_fp,
+        })
         return True
 
     async def dispatch_tool(
