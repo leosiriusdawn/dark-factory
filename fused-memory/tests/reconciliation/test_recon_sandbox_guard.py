@@ -23,7 +23,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from df_pytest_child_env import workspace_child_env
+from shared.sandbox import bwrap, landlock
+from shared.sandbox.backends import resolve_available_backend
 from shared.sandbox.landlock import is_landlock_available
+from shared.testing_own_time import run_on_own_time
 
 from fused_memory.config.schema import ReconciliationConfig
 
@@ -854,3 +858,95 @@ class TestRelativePathContainment:
         assert os.path.realpath(str(extra)) in roots, (
             f'An existing absolute extra must remain a writable root; got {roots!r}'
         )
+
+
+# The guard must resolve through shared.sandbox with orchestrator unimportable.
+# orchestrator/src is on the child's PYTHONPATH too, so it is this blocker, not
+# path absence, that proves the guard needs no orchestrator.
+_ORCHESTRATOR_BLOCKED_PROBE = """
+import sys
+import tempfile
+from pathlib import Path
+
+
+class _BlockOrchestrator:
+    def find_spec(self, name, path=None, target=None):
+        if name == 'orchestrator' or name.startswith('orchestrator.'):
+            raise ImportError(f'orchestrator is blocked in this probe: {name}')
+        return None
+
+
+sys.meta_path.insert(0, _BlockOrchestrator())
+
+from fused_memory.reconciliation import sandbox_guard
+
+assert 'shared.sandbox.backends' in sys.modules, 'sandbox_guard does not import shared.sandbox.backends'
+
+import shared.sandbox.landlock
+
+shared.sandbox.landlock.is_landlock_available = lambda: True
+argv = sandbox_guard.resolve_recon_sandbox_wrap(Path(tempfile.mkdtemp()))(['claude'])
+assert argv[1].endswith('landlock_exec.py'), argv
+loaded = sorted(n for n in sys.modules if n == 'orchestrator' or n.startswith('orchestrator.'))
+assert not loaded, loaded
+"""
+
+_LANDLOCK_ARGV = ['landlock-wrapped', 'claude']
+_BWRAP_ARGV = ['bwrap-wrapped', 'claude']
+
+
+@pytest.mark.skipif(not _SANDBOX_GUARD_AVAILABLE, reason='sandbox_guard not yet implemented')
+class TestSandboxGuardResolvesThroughShared:
+    """resolve_recon_sandbox_wrap uses shared.sandbox's resolution and names its backend."""
+
+    @pytest.fixture
+    def fake_backends(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setattr(landlock, 'build_landlock_command', lambda *a, **k: _LANDLOCK_ARGV)
+        monkeypatch.setattr(bwrap, 'build_bwrap_command', lambda *a, **k: _BWRAP_ARGV)
+
+        def install(*, landlock_ok: bool, bwrap_ok: bool) -> None:
+            monkeypatch.setattr(landlock, 'is_landlock_available', lambda: landlock_ok)
+            monkeypatch.setattr(bwrap, 'is_bwrap_available', lambda: bwrap_ok)
+        return install
+
+    def test_a_fresh_interpreter_wraps_with_orchestrator_blocked(self) -> None:
+        result = run_on_own_time(
+            [sys.executable, '-c', _ORCHESTRATOR_BLOCKED_PROBE], budget=120, env=workspace_child_env(),
+        )
+
+        assert result.returncode == 0, f'stdout={result.stdout}\nstderr={result.stderr}'
+
+    @pytest.mark.parametrize(
+        ('landlock_ok', 'bwrap_ok', 'backend'), [(True, False, 'landlock'), (False, True, 'bwrap')],
+    )
+    def test_logs_the_backend_it_resolved(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, fake_backends,
+        landlock_ok: bool, bwrap_ok: bool, backend: str,
+    ) -> None:
+        fake_backends(landlock_ok=landlock_ok, bwrap_ok=bwrap_ok)
+
+        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.sandbox_guard'):
+            resolve_recon_sandbox_wrap(tmp_path)  # type: ignore[possibly-unbound]
+
+        infos = [
+            r.getMessage() for r in caplog.records
+            if r.name == 'fused_memory.reconciliation.sandbox_guard' and r.levelno == logging.INFO
+        ]
+        assert len(infos) == 1, infos
+        assert backend in infos[0], infos
+
+    @pytest.mark.parametrize(
+        ('landlock_ok', 'bwrap_ok'), [(False, False), (False, True), (True, False), (True, True)],
+    )
+    def test_wraps_with_the_shared_auto_resolution_or_refuses(
+        self, tmp_path: Path, fake_backends, landlock_ok: bool, bwrap_ok: bool,
+    ) -> None:
+        fake_backends(landlock_ok=landlock_ok, bwrap_ok=bwrap_ok)
+        resolved = resolve_available_backend('auto')
+
+        if resolved == 'none':
+            with pytest.raises(RemediationSandboxUnavailable):  # type: ignore[possibly-unbound]
+                resolve_recon_sandbox_wrap(tmp_path)  # type: ignore[possibly-unbound]
+            return
+        wrap = resolve_recon_sandbox_wrap(tmp_path)  # type: ignore[possibly-unbound]
+        assert wrap(['claude']) == {'landlock': _LANDLOCK_ARGV, 'bwrap': _BWRAP_ARGV}[resolved]
