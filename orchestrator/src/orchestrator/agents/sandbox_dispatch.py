@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import get_args
 
 from shared.sandbox.backends import (
     Backend,
@@ -62,11 +61,10 @@ def get_backend() -> Backend:
 
 def _checked_preferred() -> Backend:
     """The preference, re-validated: set_backend guards the public API, this guards a direct mutation."""
-    if _preferred not in get_args(Backend):
-        raise RuntimeError(
-            f'sandbox_dispatch._preferred is corrupted: {_preferred!r}',
-        )
-    return _preferred
+    try:
+        return parse_sandbox_backend(_preferred)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(f'sandbox_dispatch._preferred is corrupted: {_preferred!r}') from exc
 
 
 def resolve_active_backend() -> ResolvedBackend:
