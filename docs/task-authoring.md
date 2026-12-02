@@ -2975,7 +2975,10 @@ The write is a compare-and-swap `update_task` against the text the architect
 read, and it records what it applied in `metadata.premise_correction`
 (`{corrections: [...], title_before}`). The plan's text fingerprint is then
 re-stamped from the corrected text, so the correction does not itself force a
-re-plan. If the text changed concurrently, the write is skipped and the next
+re-plan. On a task already planned once, whose `metadata.plan_text_fp` is
+stamped, the write draws one `amendment_advisory` and one `task_text_amended`
+event as above; its `will_replan` prediction is then false, because of that
+re-stamp. If the text changed concurrently, the write is skipped and the next
 architect pass retries it. The composition and idempotency rules are in
 `orchestrator/src/orchestrator/premise_correction.py` (task 4560).
 
