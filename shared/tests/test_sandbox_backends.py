@@ -7,12 +7,18 @@ modules, the same seam every consumer resolves through.
 from __future__ import annotations
 
 import logging
-from pathlib import Path
+import re
+from typing import get_args
 
 import pytest
 
 from shared.sandbox import bwrap, landlock
-from shared.sandbox.backends import build_wrapped_command, resolve_available_backend
+from shared.sandbox.backends import (
+    Backend,
+    build_wrapped_command,
+    parse_sandbox_backend,
+    resolve_available_backend,
+)
 
 _COLUMNS = ((False, False), (False, True), (True, False), (True, True))
 
@@ -69,12 +75,21 @@ def test_unavailable_explicit_backend_warns_naming_it(monkeypatch, caplog, prefe
     assert any(preferred in r.getMessage() for r in warnings), caplog.text
 
 
-def test_out_of_vocabulary_preference_raises_naming_it(monkeypatch):
-    monkeypatch.setattr(landlock, 'is_landlock_available', _forbidden_probe)
-    monkeypatch.setattr(bwrap, 'is_bwrap_available', _forbidden_probe)
+@pytest.mark.parametrize('value', get_args(Backend))
+def test_parse_sandbox_backend_accepts_every_vocabulary_member(value):
+    assert parse_sandbox_backend(value) == value
 
-    with pytest.raises(ValueError, match='docker'):
-        resolve_available_backend('docker')  # type: ignore[arg-type]
+
+@pytest.mark.parametrize('value', ['docker', ''])
+def test_parse_sandbox_backend_rejects_an_unknown_str_naming_it(value):
+    with pytest.raises(ValueError, match=re.escape(repr(value))):
+        parse_sandbox_backend(value)
+
+
+@pytest.mark.parametrize(('value', 'type_name'), [(42, 'int'), (None, 'NoneType')])
+def test_parse_sandbox_backend_rejects_a_non_str_naming_its_type(value, type_name):
+    with pytest.raises(TypeError, match=type_name):
+        parse_sandbox_backend(value)
 
 
 class _RecordingBuilder:
@@ -118,8 +133,3 @@ def test_build_wrapped_command_forwards_empty_extras_by_default(monkeypatch, tmp
     build_wrapped_command('landlock', ['claude'], tmp_path, [])
 
     assert builder.calls == [((['claude'], tmp_path, []), {'writable_extras': []})]
-
-
-def test_build_wrapped_command_refuses_none(tmp_path: Path):
-    with pytest.raises(ValueError, match="'none'"):
-        build_wrapped_command('none', ['claude'], tmp_path, [])  # type: ignore[arg-type]
