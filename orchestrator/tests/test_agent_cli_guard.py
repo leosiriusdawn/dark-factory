@@ -26,10 +26,10 @@ from _zcode_fixture import BASE_URL as ZCODE_BASE_URL
 from df_pytest_child_env import workspace_child_env
 from shared.backends import AGENT_CLI_BACKENDS
 from shared.cli_invoke import build_claude_argv
+from shared.sandbox.landlock import build_landlock_command
 
 import orchestrator.workflow
 from orchestrator.agents import invoke, sandbox_dispatch
-from orchestrator.agents.landlock import build_landlock_command
 from orchestrator.agents.mimo_backend import (
     mimo_export_argv,
     mimo_run_argv,

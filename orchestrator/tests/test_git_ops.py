@@ -10665,7 +10665,7 @@ class TestCreateWorktreeWarmLaneRouting:
         self, git_repo: Path,
     ):
         """build_landlock_command with lane path produces --writable paths within the lane."""
-        from orchestrator.agents.landlock import build_landlock_command
+        from shared.sandbox.landlock import build_landlock_command
 
         await _add_warm_lane_scripts(git_repo)
         config = GitConfig(

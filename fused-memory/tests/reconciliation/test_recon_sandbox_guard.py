@@ -23,6 +23,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from shared.sandbox.landlock import is_landlock_available
 
 from fused_memory.config.schema import ReconciliationConfig
 
@@ -37,14 +38,6 @@ try:
     _SANDBOX_GUARD_AVAILABLE = True
 except ImportError:
     _SANDBOX_GUARD_AVAILABLE = False
-
-try:
-    from orchestrator.agents.landlock import is_landlock_available  # type: ignore[import-not-found]
-    _LANDLOCK_IMPORTABLE = True
-except ImportError:
-    _LANDLOCK_IMPORTABLE = False
-    def is_landlock_available() -> bool:  # type: ignore[misc]
-        return False
 
 
 _VAR_TMP_SKIP_REASON = '/var/tmp not writable in this sandbox'
@@ -62,7 +55,7 @@ def _var_tmp_writable() -> bool:
     whole module, the exact failure mode these guards exist to prevent. Must be
     an actual write attempt rather than an os.access/stat-mode check.
 
-    NOTE: duplicated verbatim in orchestrator/tests/test_landlock.py and
+    NOTE: duplicated verbatim in shared/tests/test_landlock.py and
     orchestrator/tests/test_sandbox_enforcement_matrix.py — no shared
     test-helper module spans both packages, so keep the three copies in sync.
     """
@@ -81,7 +74,7 @@ def _skip_var_tmp() -> bool:
     writable /var/tmp and a landlock-capable kernel — an unwritable /var/tmp is
     an environment regression, not a reason to skip: quietly dropping the
     real-kernel enforcement assertions would leave the suite green while they
-    stopped running. Fail loudly there instead (mirrors test_landlock.py's copy).
+    stopped running. Fail loudly there instead (mirrors shared/tests/test_landlock.py's copy).
     """
     if _var_tmp_writable():
         return False
@@ -136,7 +129,7 @@ class TestSandboxGuardLandlockBranch:
           (writable_modules=[] ⇒ no repo dir writable)
         """
         with patch(
-            'orchestrator.agents.landlock.is_landlock_available',
+            'shared.sandbox.landlock.is_landlock_available',
             return_value=True,
         ):
             wrap = resolve_recon_sandbox_wrap(tmp_path, writable_extras=['/var/tmp/extra'])  # type: ignore[possibly-unbound]
@@ -272,10 +265,10 @@ class TestSandboxGuardFailClosedAndBwrap:
         silently reopen the write hole.
         """
         with patch(
-            'orchestrator.agents.landlock.is_landlock_available',
+            'shared.sandbox.landlock.is_landlock_available',
             return_value=False,
         ), patch(
-            'orchestrator.agents.sandbox.is_bwrap_available',
+            'shared.sandbox.bwrap.is_bwrap_available',
             return_value=False,
         ), pytest.raises(RemediationSandboxUnavailable):  # type: ignore[possibly-unbound]
             resolve_recon_sandbox_wrap(tmp_path)  # type: ignore[possibly-unbound]
@@ -288,13 +281,13 @@ class TestSandboxGuardFailClosedAndBwrap:
         """
         sentinel_result = ['bwrap', '--', 'claude']
         with patch(
-            'orchestrator.agents.landlock.is_landlock_available',
+            'shared.sandbox.landlock.is_landlock_available',
             return_value=False,
         ), patch(
-            'orchestrator.agents.sandbox.is_bwrap_available',
+            'shared.sandbox.bwrap.is_bwrap_available',
             return_value=True,
         ), patch(
-            'orchestrator.agents.sandbox.build_bwrap_command',
+            'shared.sandbox.bwrap.build_bwrap_command',
             return_value=sentinel_result,
         ) as mock_bwrap:
             wrap = resolve_recon_sandbox_wrap(tmp_path, writable_extras=['/e'])  # type: ignore[possibly-unbound]
@@ -345,7 +338,7 @@ class TestConfigDirContainment:
         """
         orphan = Path('/var/tmp/recon-config/claude-config-x')
         with patch(
-            'orchestrator.agents.landlock.is_landlock_available',
+            'shared.sandbox.landlock.is_landlock_available',
             return_value=True,
         ), pytest.raises(RemediationSandboxUnavailable) as excinfo:  # type: ignore[possibly-unbound]
             resolve_recon_sandbox_wrap(  # type: ignore[possibly-unbound]
@@ -368,7 +361,7 @@ class TestConfigDirContainment:
         cfg.mkdir(parents=True)
 
         with patch(
-            'orchestrator.agents.landlock.is_landlock_available',
+            'shared.sandbox.landlock.is_landlock_available',
             return_value=True,
         ):
             wrap = resolve_recon_sandbox_wrap(  # type: ignore[possibly-unbound]
@@ -397,7 +390,7 @@ class TestConfigDirContainment:
         cfg.mkdir(parents=True)
 
         with patch(
-            'orchestrator.agents.landlock.is_landlock_available',
+            'shared.sandbox.landlock.is_landlock_available',
             return_value=True,
         ):
             wrap = resolve_recon_sandbox_wrap(  # type: ignore[possibly-unbound]
@@ -435,7 +428,7 @@ class TestConfigDirContainment:
         cfg = Path(tempfile.mkdtemp(prefix='recon-cfg-', dir='/tmp'))
         try:
             with patch(
-                'orchestrator.agents.landlock.is_landlock_available',
+                'shared.sandbox.landlock.is_landlock_available',
                 return_value=True,
             ):
                 with pytest.raises(RemediationSandboxUnavailable):  # type: ignore[possibly-unbound]
@@ -486,7 +479,7 @@ class TestConfigDirContainment:
         )
 
         with patch(
-            'orchestrator.agents.landlock.is_landlock_available',
+            'shared.sandbox.landlock.is_landlock_available',
             return_value=True,
         ):
             wrap = resolve_recon_sandbox_wrap(  # type: ignore[possibly-unbound]
@@ -502,7 +495,7 @@ class TestConfigDirContainment:
         today's behaviour exactly.
         """
         with patch(
-            'orchestrator.agents.landlock.is_landlock_available',
+            'shared.sandbox.landlock.is_landlock_available',
             return_value=True,
         ):
             wrap = resolve_recon_sandbox_wrap(tmp_path, [])  # type: ignore[possibly-unbound]
@@ -529,7 +522,7 @@ class TestConfigDirContainment:
         assert not ghost_root.exists(), 'precondition: the root must not exist on disk'
 
         with patch(
-            'orchestrator.agents.landlock.is_landlock_available',
+            'shared.sandbox.landlock.is_landlock_available',
             return_value=True,
         ), pytest.raises(RemediationSandboxUnavailable):  # type: ignore[possibly-unbound]
             resolve_recon_sandbox_wrap(  # type: ignore[possibly-unbound]
@@ -656,7 +649,7 @@ class TestRelativePathContainment:
 
         monkeypatch.chdir(parent_cwd)
         with patch(
-            'orchestrator.agents.landlock.is_landlock_available',
+            'shared.sandbox.landlock.is_landlock_available',
             return_value=True,
         ), pytest.raises(RemediationSandboxUnavailable) as excinfo:  # type: ignore[possibly-unbound]
             resolve_recon_sandbox_wrap(  # type: ignore[possibly-unbound]
@@ -692,7 +685,7 @@ class TestRelativePathContainment:
         for standing_in in (parent_cwd, child_root):
             monkeypatch.chdir(standing_in)
             with patch(
-                'orchestrator.agents.landlock.is_landlock_available',
+                'shared.sandbox.landlock.is_landlock_available',
                 return_value=True,
             ):
                 wrap = resolve_recon_sandbox_wrap(  # type: ignore[possibly-unbound]
@@ -759,7 +752,7 @@ class TestRelativePathContainment:
 
         monkeypatch.chdir(parent_cwd)
         with patch(
-            'orchestrator.agents.landlock.is_landlock_available',
+            'shared.sandbox.landlock.is_landlock_available',
             return_value=True,
         ), pytest.raises(RemediationSandboxUnavailable):  # type: ignore[possibly-unbound]
             resolve_recon_sandbox_wrap(  # type: ignore[possibly-unbound]
@@ -820,7 +813,7 @@ class TestRelativePathContainment:
 
         monkeypatch.chdir(parent_cwd)
         with patch(
-            'orchestrator.agents.landlock.is_landlock_available',
+            'shared.sandbox.landlock.is_landlock_available',
             return_value=True,
         ):
             wrap = resolve_recon_sandbox_wrap(  # type: ignore[possibly-unbound]

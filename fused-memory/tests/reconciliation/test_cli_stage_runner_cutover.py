@@ -571,7 +571,7 @@ class TestReconConfigDirHelpers:
         )
 
         with _patch(
-            'orchestrator.agents.landlock.is_landlock_available',
+            'shared.sandbox.landlock.is_landlock_available',
             return_value=True,
         ):
             wrap = resolve_recon_sandbox_wrap(

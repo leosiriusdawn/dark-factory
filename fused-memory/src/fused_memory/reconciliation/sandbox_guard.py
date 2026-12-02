@@ -365,13 +365,13 @@ def resolve_recon_sandbox_wrap(
 
     # ── Landlock branch ───────────────────────────────────────────────────────
     try:
-        from orchestrator.agents.landlock import (  # type: ignore[import]
+        from shared.sandbox.landlock import (
             build_landlock_command,
             is_landlock_available,
         )
     except ImportError as exc:
         raise RemediationSandboxUnavailable(
-            f'Cannot import orchestrator.agents.landlock — refusing to run '
+            f'Cannot import shared.sandbox.landlock — refusing to run '
             f'reconciliation agent unconfined. '
             f'Install orchestrator in the same venv or set '
             f'reconciliation.sandbox_recon_agents=false to opt out. '
@@ -388,13 +388,13 @@ def resolve_recon_sandbox_wrap(
 
     # ── bwrap fallback ────────────────────────────────────────────────────────
     try:
-        from orchestrator.agents.sandbox import (  # type: ignore[import]
+        from shared.sandbox.bwrap import (
             build_bwrap_command,
             is_bwrap_available,
         )
     except ImportError as exc:
         raise RemediationSandboxUnavailable(
-            f'Landlock unavailable and cannot import orchestrator.agents.sandbox '
+            f'Landlock unavailable and cannot import shared.sandbox.bwrap '
             f'for bwrap fallback — refusing to run reconciliation agent unconfined. '
             f'(ImportError: {exc})'
         ) from exc

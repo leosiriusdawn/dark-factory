@@ -105,7 +105,7 @@ class TestGuardSandbox:
         wf = _make_bare_workflow(tmp_path, worktree=tmp_path)
         sandbox_dispatch.set_backend('landlock')
         with patch(
-            'orchestrator.agents.landlock.is_landlock_available',
+            'shared.sandbox.landlock.is_landlock_available',
             return_value=False,
         ):
             for _ in range(3):
@@ -138,7 +138,7 @@ class TestGuardSandbox:
         wf = _make_bare_workflow(tmp_path, worktree=tmp_path)
         sandbox_dispatch.set_backend('landlock')
         with patch(
-            'orchestrator.agents.landlock.is_landlock_available',
+            'shared.sandbox.landlock.is_landlock_available',
             return_value=True,
         ):
             assert wf._guard_sandbox('implementer') == 'landlock'
@@ -157,7 +157,7 @@ class TestGuardSandbox:
         wf = _make_bare_workflow(tmp_path, worktree=tmp_path, event_store=store)
         sandbox_dispatch.set_backend('landlock')
         with patch(
-            'orchestrator.agents.landlock.is_landlock_available',
+            'shared.sandbox.landlock.is_landlock_available',
             return_value=False,
         ):
             for _ in range(3):

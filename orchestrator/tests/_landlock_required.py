@@ -4,7 +4,7 @@ A host whose verify_env arms ``DF_REQUIRE_SANDBOX_TESTS=1``
 (dark-factory-orchestrator.yaml, task 4635) is known to be landlock-capable, so
 there a missing landlock is a host or probe regression and fails the run
 instead of quietly removing the test. The same rule, with its rationale, is
-orchestrator/tests/test_landlock.py::_skip_landlock.
+shared/tests/test_landlock.py::_skip_landlock.
 """
 
 from __future__ import annotations
@@ -12,8 +12,7 @@ from __future__ import annotations
 import os
 
 import pytest
-
-from orchestrator.agents.landlock import is_landlock_available
+from shared.sandbox.landlock import is_landlock_available
 
 ARMING_VAR = 'DF_REQUIRE_SANDBOX_TESTS'
 LANDLOCK_SKIP_REASON = 'landlock not supported on this kernel'

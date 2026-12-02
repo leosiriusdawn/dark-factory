@@ -4,7 +4,7 @@ Alternative to bwrap that does not use user namespaces, so it sidesteps the
 Bun v1.3.13 + kernel 6.17 self-init segfault observed in
 ``claude`` CLI launches inside ``bwrap`` on this host.
 
-Shape mirrors ``orchestrator.agents.sandbox`` (bwrap): a cached availability
+Shape mirrors ``shared.sandbox.bwrap``: a cached availability
 probe plus a command-wrapper function that returns a ``list[str]`` suitable
 for ``asyncio.create_subprocess_exec``.
 """

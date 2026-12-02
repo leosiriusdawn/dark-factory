@@ -7,7 +7,7 @@ kernel 6.17 self-init segfault.
 
 Usage::
 
-    python -m orchestrator.agents.landlock_exec \\
+    python -m shared.sandbox.landlock_exec \\
         --writable /path/mod_a \\
         --writable /path/mod_b \\
         [--writable ...] \\
