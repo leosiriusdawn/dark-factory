@@ -24,7 +24,7 @@ from _amendment_delivery_scene import (
 )
 from shared.task_text_fingerprint import task_text_fingerprint
 
-from orchestrator.artifacts import PLAN_TASK_TEXT_FP_KEY
+from orchestrator.artifacts import PLAN_TASK_TEXT_FP_KEY, plan_base_commit
 from orchestrator.event_store import EventType
 from orchestrator.premise_correction import PREMISE_CORRECTION_METADATA_KEY
 from orchestrator.workflow import WorkflowOutcome
@@ -35,6 +35,7 @@ _SKIP = 'revalidation_skipped_no_overlap'
 
 _ORIGINAL = 'Extend the greet_loudly helper so it greets by name.'
 _CONCURRENT = 'Extend greet so it greets by name and title.'
+_AMENDED = 'Extend the greet_loudly helper so it greets by name, politely.'
 _PREMISE = 'greeter/greet.py defines a greet_loudly helper'
 _EVIDENCE = 'git grep greet_loudly finds nothing on main'
 _CORRECTION = 'Only greet exists; the remedy extends greet itself'
@@ -131,3 +132,60 @@ async def test_a_later_architect_is_briefed_with_the_correction_and_does_not_rea
     assert corrected != _ORIGINAL and corrected in prompt
     assert len(scene.amend_task_text_calls()) == 1
     assert scene.stored_description() == corrected
+
+
+async def test_an_unconfirmed_pass_keeps_the_text_drift_it_did_not_plan_against(
+    tmp_path: Path,
+) -> None:
+    scene = AmendmentScene(tmp_path)
+    planned = await scene.dispatch(_ORIGINAL, architect=[*_AUTHORING, confirm()])
+    assert planned.outcome is WorkflowOutcome.PLANNED
+    original_fp = task_text_fingerprint(_ORIGINAL, None)
+
+    unconfirmed = await scene.dispatch(
+        _AMENDED, architect=[record_correction(_PREMISE, _EVIDENCE, _CORRECTION)],
+    )
+
+    assert unconfirmed.outcome is WorkflowOutcome.PLANNED
+    stored = scene.stored_description()
+    assert stored.endswith(_AMENDED)
+    assert _PREMISE in stored[:-len(_AMENDED)]
+    assert scene.plan()[PLAN_TASK_TEXT_FP_KEY] == original_fp
+    assert scene.metadata()['plan_text_fp'] == original_fp
+
+    drifts_before = scene.count(EventType.plan_text_drift)
+    confirming = await scene.dispatch(stored, architect=[confirm()])
+
+    assert confirming.outcome is WorkflowOutcome.PLANNED
+    assert len(confirming.prompts) == 1
+    assert scene.count(EventType.plan_text_drift) == drifts_before + 1
+    assert scene.events(EventType.phase_skipped, reason=_SKIP) == []
+    assert scene.plan()[PLAN_TASK_TEXT_FP_KEY] == task_text_fingerprint(stored, None)
+
+
+async def test_an_unconfirmed_pass_re_mints_only_the_text_fingerprint_it_was_current_against(
+    tmp_path: Path,
+) -> None:
+    scene = AmendmentScene(tmp_path)
+    planned = await scene.dispatch(_ORIGINAL, architect=[*_AUTHORING, confirm()])
+    assert planned.outcome is WorkflowOutcome.PLANNED
+    base = plan_base_commit(scene.plan())
+    scene.advance_main({PLAN_FILE: 'def greet(name):\n    return f"hello {name}"\n'})
+    scene.rebase_onto_main()
+
+    unconfirmed = await scene.dispatch(
+        _ORIGINAL, architect=[record_correction(_PREMISE, _EVIDENCE, _CORRECTION)],
+    )
+
+    assert unconfirmed.outcome is WorkflowOutcome.PLANNED
+    corrected_fp = task_text_fingerprint(scene.stored_description(), None)
+    assert scene.plan()[PLAN_TASK_TEXT_FP_KEY] == corrected_fp
+    assert scene.metadata()['plan_text_fp'] == corrected_fp
+    assert plan_base_commit(scene.plan()) == base
+
+    confirming = await scene.dispatch(scene.stored_description(), architect=[confirm()])
+
+    assert confirming.outcome is WorkflowOutcome.PLANNED
+    assert len(confirming.prompts) == 1
+    assert scene.events(EventType.plan_text_drift) == []
+    assert scene.events(EventType.phase_skipped, reason=_SKIP) == []
