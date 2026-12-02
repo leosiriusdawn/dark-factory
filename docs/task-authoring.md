@@ -2973,14 +2973,20 @@ After planning, the orchestrator prepends a correction block to the task's
 description, and replaces the title when the architect gave a corrected one.
 The write is a compare-and-swap `update_task` against the text the architect
 read, and it records what it applied in `metadata.premise_correction`
-(`{corrections: [...], title_before}`). The plan's text fingerprint is then
-re-stamped from the corrected text, so the correction does not itself force a
-re-plan. On a task already planned once, whose `metadata.plan_text_fp` is
-stamped, the write draws one `amendment_advisory` and one `task_text_amended`
-event as above; its `will_replan` prediction is then false, because of that
-re-stamp. If the text changed concurrently, the write is skipped and the next
+(`{corrections: [...], title_before}`). The plan's text fingerprint is
+re-stamped from the corrected text when the pass confirmed the plan, or when
+the plan was already current against the text the correction was composed on;
+then the correction does not itself force a re-plan. A pass that did not
+confirm otherwise keeps the plan's old stamp, and its base commit, so the next
+dispatch still revalidates drift no architect confirmed against. On a task
+already planned once, whose `metadata.plan_text_fp` is stamped, the write draws
+one `amendment_advisory` and one `task_text_amended` event as above; its
+`will_replan` prediction is false only when that re-stamp happened, and true
+otherwise. If the text changed concurrently, the write is skipped and the next
 architect pass retries it. The composition and idempotency rules are in
-`orchestrator/src/orchestrator/premise_correction.py` (task 4560).
+`orchestrator/src/orchestrator/premise_correction.py`, the stamp rule in
+`orchestrator/src/orchestrator/workflow.py::TaskWorkflow._stamp_architect_plan`
+(task 4560).
 
 ### Superseding another task's plan
 

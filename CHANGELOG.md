@@ -32,7 +32,11 @@ replaces its title when a corrected one was given, through
 the architect read. What it applied is kept in the new blessed metadata key
 `premise_correction` (`{corrections, title_before}`), so a correction is
 written once. The plan's text fingerprint is re-stamped from the corrected
-text, so the write-back does not itself force a re-plan. A stale or failed
+text when the pass confirmed the plan or the plan was already current against
+the text the correction was composed on, so the write-back does not itself
+force a re-plan; an unconfirmed pass otherwise keeps the plan's old stamp and
+base commit, so drift no architect confirmed against is still revalidated
+(`workflow.py::TaskWorkflow._stamp_architect_plan`). A stale or failed
 write is skipped with a WARNING and retried by the next architect pass. Later
 architect dispatches, the steward and reviewers are briefed with the corrected
 text (`docs/task-authoring.md` §9 "Correcting a refuted premise").
