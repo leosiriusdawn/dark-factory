@@ -30,19 +30,11 @@ from shared.sandbox.landlock import is_landlock_available
 from shared.testing_own_time import run_on_own_time
 
 from fused_memory.config.schema import ReconciliationConfig
-
-# Deferred import so tests that don't touch sandbox_guard can still run
-# when the module doesn't exist yet (S3/S4 tests stay green before S6).
-try:
-    from fused_memory.reconciliation.sandbox_guard import (
-        RemediationSandboxUnavailable,
-        _writable_roots,
-        resolve_recon_sandbox_wrap,
-    )
-    _SANDBOX_GUARD_AVAILABLE = True
-except ImportError:
-    _SANDBOX_GUARD_AVAILABLE = False
-
+from fused_memory.reconciliation.sandbox_guard import (
+    RemediationSandboxUnavailable,
+    _writable_roots,
+    resolve_recon_sandbox_wrap,
+)
 
 _VAR_TMP_SKIP_REASON = '/var/tmp not writable in this sandbox'
 
@@ -117,7 +109,6 @@ class TestReconciliationConfigSandboxDefaults:
 # ── sandbox_guard shape, enforcement, network (S5 / S6) ──────────────────────
 
 
-@pytest.mark.skipif(not _SANDBOX_GUARD_AVAILABLE, reason='sandbox_guard not yet implemented')
 class TestSandboxGuardLandlockBranch:
     """Landlock-branch tests for resolve_recon_sandbox_wrap."""
 
@@ -136,7 +127,7 @@ class TestSandboxGuardLandlockBranch:
             'shared.sandbox.landlock.is_landlock_available',
             return_value=True,
         ):
-            wrap = resolve_recon_sandbox_wrap(tmp_path, writable_extras=['/var/tmp/extra'])  # type: ignore[possibly-unbound]
+            wrap = resolve_recon_sandbox_wrap(tmp_path, writable_extras=['/var/tmp/extra'])
 
         inner = ['claude', '--print']
         wrapped = wrap(inner)
@@ -191,7 +182,7 @@ class TestSandboxGuardLandlockBranch:
                     f'touch /tmp/{nonce} && echo tmp_ok'
                 ),
             ]
-            wrap = resolve_recon_sandbox_wrap(base)  # type: ignore[possibly-unbound]
+            wrap = resolve_recon_sandbox_wrap(base)
             wrapped = wrap(inner)
             result = subprocess.run(wrapped, capture_output=True, text=True, timeout=15)
 
@@ -244,7 +235,7 @@ class TestSandboxGuardLandlockBranch:
                     f"s.close(); print('net_ok')"
                 ),
             ]
-            wrap = resolve_recon_sandbox_wrap(tmp_path)  # type: ignore[possibly-unbound]
+            wrap = resolve_recon_sandbox_wrap(tmp_path)
             wrapped = wrap(inner)
             result = subprocess.run(wrapped, capture_output=True, text=True, timeout=15)
             assert result.returncode == 0, (
@@ -258,7 +249,6 @@ class TestSandboxGuardLandlockBranch:
 # ── Fail-closed and bwrap fallback (S7 / S8) ─────────────────────────────────
 
 
-@pytest.mark.skipif(not _SANDBOX_GUARD_AVAILABLE, reason='sandbox_guard not yet implemented')
 class TestSandboxGuardFailClosedAndBwrap:
     """Fail-closed and bwrap-fallback paths for resolve_recon_sandbox_wrap."""
 
@@ -274,8 +264,8 @@ class TestSandboxGuardFailClosedAndBwrap:
         ), patch(
             'shared.sandbox.bwrap.is_bwrap_available',
             return_value=False,
-        ), pytest.raises(RemediationSandboxUnavailable):  # type: ignore[possibly-unbound]
-            resolve_recon_sandbox_wrap(tmp_path)  # type: ignore[possibly-unbound]
+        ), pytest.raises(RemediationSandboxUnavailable):
+            resolve_recon_sandbox_wrap(tmp_path)
 
     def test_bwrap_fallback_when_landlock_unavailable(self, tmp_path: Path) -> None:
         """When Landlock is unavailable and bwrap is available, routes to bwrap.
@@ -294,7 +284,7 @@ class TestSandboxGuardFailClosedAndBwrap:
             'shared.sandbox.bwrap.build_bwrap_command',
             return_value=sentinel_result,
         ) as mock_bwrap:
-            wrap = resolve_recon_sandbox_wrap(tmp_path, writable_extras=['/e'])  # type: ignore[possibly-unbound]
+            wrap = resolve_recon_sandbox_wrap(tmp_path, writable_extras=['/e'])
             result = wrap(['claude'])
 
         assert result is sentinel_result
@@ -311,7 +301,6 @@ class TestSandboxGuardFailClosedAndBwrap:
         )
 
 
-@pytest.mark.skipif(not _SANDBOX_GUARD_AVAILABLE, reason='sandbox_guard not yet implemented')
 class TestConfigDirContainment:
     """The per-run ``CLAUDE_CONFIG_DIR`` must be inside the writable set (task 4003).
 
@@ -344,8 +333,8 @@ class TestConfigDirContainment:
         with patch(
             'shared.sandbox.landlock.is_landlock_available',
             return_value=True,
-        ), pytest.raises(RemediationSandboxUnavailable) as excinfo:  # type: ignore[possibly-unbound]
-            resolve_recon_sandbox_wrap(  # type: ignore[possibly-unbound]
+        ), pytest.raises(RemediationSandboxUnavailable) as excinfo:
+            resolve_recon_sandbox_wrap(
                 tmp_path, [], config_dir=orphan,
             )
 
@@ -368,7 +357,7 @@ class TestConfigDirContainment:
             'shared.sandbox.landlock.is_landlock_available',
             return_value=True,
         ):
-            wrap = resolve_recon_sandbox_wrap(  # type: ignore[possibly-unbound]
+            wrap = resolve_recon_sandbox_wrap(
                 tmp_path, [str(cfg)], config_dir=cfg,
             )
             wrapped = wrap(['claude', '--print'])
@@ -397,14 +386,14 @@ class TestConfigDirContainment:
             'shared.sandbox.landlock.is_landlock_available',
             return_value=True,
         ):
-            wrap = resolve_recon_sandbox_wrap(  # type: ignore[possibly-unbound]
+            wrap = resolve_recon_sandbox_wrap(
                 tmp_path, [], config_dir=cfg,
             )
 
         assert callable(wrap), f'Expected a callable; got {wrap!r}'
 
         task_root = os.path.realpath(str(tmp_path / '.task'))
-        roots = _writable_roots(tmp_path, [])  # type: ignore[possibly-unbound]
+        roots = _writable_roots(tmp_path, [])
         assert task_root in roots, (
             f'`<cwd>/.task` must be one of the writable roots; got {roots!r}'
         )
@@ -435,12 +424,12 @@ class TestConfigDirContainment:
                 'shared.sandbox.landlock.is_landlock_available',
                 return_value=True,
             ):
-                with pytest.raises(RemediationSandboxUnavailable):  # type: ignore[possibly-unbound]
-                    resolve_recon_sandbox_wrap(  # type: ignore[possibly-unbound]
+                with pytest.raises(RemediationSandboxUnavailable):
+                    resolve_recon_sandbox_wrap(
                         cfg, [], config_dir=cfg,
                     )
 
-                wrap = resolve_recon_sandbox_wrap(  # type: ignore[possibly-unbound]
+                wrap = resolve_recon_sandbox_wrap(
                     cfg, [str(cfg)], config_dir=cfg,
                 )
 
@@ -476,7 +465,7 @@ class TestConfigDirContainment:
         assert not cfg.parent.exists(), 'precondition: .task must not exist yet'
 
         task_root = os.path.realpath(str(cfg.parent))
-        roots = _writable_roots(fresh_cwd, [])  # type: ignore[possibly-unbound]
+        roots = _writable_roots(fresh_cwd, [])
         assert task_root in roots, (
             f'`<cwd>/.task` must be a writable root even before it is created; '
             f'got {roots!r}'
@@ -486,7 +475,7 @@ class TestConfigDirContainment:
             'shared.sandbox.landlock.is_landlock_available',
             return_value=True,
         ):
-            wrap = resolve_recon_sandbox_wrap(  # type: ignore[possibly-unbound]
+            wrap = resolve_recon_sandbox_wrap(
                 fresh_cwd, [], config_dir=cfg,
             )
 
@@ -502,7 +491,7 @@ class TestConfigDirContainment:
             'shared.sandbox.landlock.is_landlock_available',
             return_value=True,
         ):
-            wrap = resolve_recon_sandbox_wrap(tmp_path, [])  # type: ignore[possibly-unbound]
+            wrap = resolve_recon_sandbox_wrap(tmp_path, [])
 
         assert callable(wrap), f'Expected a callable; got {wrap!r}'
 
@@ -528,8 +517,8 @@ class TestConfigDirContainment:
         with patch(
             'shared.sandbox.landlock.is_landlock_available',
             return_value=True,
-        ), pytest.raises(RemediationSandboxUnavailable):  # type: ignore[possibly-unbound]
-            resolve_recon_sandbox_wrap(  # type: ignore[possibly-unbound]
+        ), pytest.raises(RemediationSandboxUnavailable):
+            resolve_recon_sandbox_wrap(
                 tmp_path, [str(ghost_root)], config_dir=cfg,
             )
 
@@ -583,7 +572,7 @@ class TestConfigDirContainment:
                     f'touch {other}/planted 2>/dev/null || echo sibling_create_denied'
                 ),
             ]
-            wrap = resolve_recon_sandbox_wrap(  # type: ignore[possibly-unbound]
+            wrap = resolve_recon_sandbox_wrap(
                 repo, [str(mine)], config_dir=mine,
             )
             result = subprocess.run(
@@ -615,7 +604,6 @@ class TestConfigDirContainment:
             shutil.rmtree(base, ignore_errors=True)
 
 
-@pytest.mark.skipif(not _SANDBOX_GUARD_AVAILABLE, reason='sandbox_guard not yet implemented')
 class TestRelativePathContainment:
     """Containment is undecidable for a RELATIVE path — refuse it (task 4592).
 
@@ -655,8 +643,8 @@ class TestRelativePathContainment:
         with patch(
             'shared.sandbox.landlock.is_landlock_available',
             return_value=True,
-        ), pytest.raises(RemediationSandboxUnavailable) as excinfo:  # type: ignore[possibly-unbound]
-            resolve_recon_sandbox_wrap(  # type: ignore[possibly-unbound]
+        ), pytest.raises(RemediationSandboxUnavailable) as excinfo:
+            resolve_recon_sandbox_wrap(
                 child_root, ['relcfg'], config_dir=Path('relcfg'),
             )
 
@@ -692,7 +680,7 @@ class TestRelativePathContainment:
                 'shared.sandbox.landlock.is_landlock_available',
                 return_value=True,
             ):
-                wrap = resolve_recon_sandbox_wrap(  # type: ignore[possibly-unbound]
+                wrap = resolve_recon_sandbox_wrap(
                     child_root, [str(cfg)], config_dir=cfg,
                 )
             assert callable(wrap), (
@@ -720,7 +708,7 @@ class TestRelativePathContainment:
         (parent_cwd / 'relextra').mkdir()
 
         monkeypatch.chdir(parent_cwd)
-        roots = _writable_roots(tmp_path / 'child', ['relextra'])  # type: ignore[possibly-unbound]
+        roots = _writable_roots(tmp_path / 'child', ['relextra'])
 
         assert os.path.realpath(str(parent_cwd / 'relextra')) not in roots, (
             f'A relative extra must not become a writable root — the parent '
@@ -758,8 +746,8 @@ class TestRelativePathContainment:
         with patch(
             'shared.sandbox.landlock.is_landlock_available',
             return_value=True,
-        ), pytest.raises(RemediationSandboxUnavailable):  # type: ignore[possibly-unbound]
-            resolve_recon_sandbox_wrap(  # type: ignore[possibly-unbound]
+        ), pytest.raises(RemediationSandboxUnavailable):
+            resolve_recon_sandbox_wrap(
                 tmp_path / 'child', ['relextra'], config_dir=config_dir,
             )
 
@@ -783,7 +771,7 @@ class TestRelativePathContainment:
         with caplog.at_level(
             logging.WARNING, logger='fused_memory.reconciliation.sandbox_guard',
         ):
-            _writable_roots(tmp_path / 'child', ['relextra'])  # type: ignore[possibly-unbound]
+            _writable_roots(tmp_path / 'child', ['relextra'])
 
         assert any('relextra' in rec.getMessage() for rec in caplog.records), (
             f'Dropping a relative extra must emit a warning naming it; got '
@@ -820,7 +808,7 @@ class TestRelativePathContainment:
             'shared.sandbox.landlock.is_landlock_available',
             return_value=True,
         ):
-            wrap = resolve_recon_sandbox_wrap(  # type: ignore[possibly-unbound]
+            wrap = resolve_recon_sandbox_wrap(
                 child_root, ['relextra', str(absextra)],
             )
         wrapped = wrap(['claude', '--print'])
@@ -853,7 +841,7 @@ class TestRelativePathContainment:
         extra.mkdir()
 
         monkeypatch.chdir(parent_cwd)
-        roots = _writable_roots(tmp_path / 'child', [str(extra)])  # type: ignore[possibly-unbound]
+        roots = _writable_roots(tmp_path / 'child', [str(extra)])
 
         assert os.path.realpath(str(extra)) in roots, (
             f'An existing absolute extra must remain a writable root; got {roots!r}'
@@ -895,7 +883,6 @@ _LANDLOCK_ARGV = ['landlock-wrapped', 'claude']
 _BWRAP_ARGV = ['bwrap-wrapped', 'claude']
 
 
-@pytest.mark.skipif(not _SANDBOX_GUARD_AVAILABLE, reason='sandbox_guard not yet implemented')
 class TestSandboxGuardResolvesThroughShared:
     """resolve_recon_sandbox_wrap uses shared.sandbox's resolution and names its backend."""
 
@@ -926,7 +913,7 @@ class TestSandboxGuardResolvesThroughShared:
         fake_backends(landlock_ok=landlock_ok, bwrap_ok=bwrap_ok)
 
         with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.sandbox_guard'):
-            resolve_recon_sandbox_wrap(tmp_path)  # type: ignore[possibly-unbound]
+            resolve_recon_sandbox_wrap(tmp_path)
 
         infos = [
             r.getMessage() for r in caplog.records
@@ -945,8 +932,8 @@ class TestSandboxGuardResolvesThroughShared:
         resolved = resolve_available_backend('auto')
 
         if resolved == 'none':
-            with pytest.raises(RemediationSandboxUnavailable):  # type: ignore[possibly-unbound]
-                resolve_recon_sandbox_wrap(tmp_path)  # type: ignore[possibly-unbound]
+            with pytest.raises(RemediationSandboxUnavailable):
+                resolve_recon_sandbox_wrap(tmp_path)
             return
-        wrap = resolve_recon_sandbox_wrap(tmp_path)  # type: ignore[possibly-unbound]
+        wrap = resolve_recon_sandbox_wrap(tmp_path)
         assert wrap(['claude']) == {'landlock': _LANDLOCK_ARGV, 'bwrap': _BWRAP_ARGV}[resolved]
