@@ -16,6 +16,7 @@ from shared.sandbox.backends import (
     Backend,
     ResolvedBackend,
     build_wrapped_command,
+    parse_sandbox_backend,
     resolve_available_backend,
 )
 
@@ -51,17 +52,8 @@ def set_backend(name: Backend) -> None:
     Raises TypeError if ``name`` is not a ``str``.
     Raises ValueError if ``name`` is a ``str`` but not in the Backend Literal.
     """
-    valid = get_args(Backend)
-    if not isinstance(name, str):
-        raise TypeError(
-            f'set_backend: expected a str, got {type(name).__name__!r}'
-        )
-    if name not in valid:
-        raise ValueError(
-            f'set_backend: invalid backend {name!r}; expected one of {valid}'
-        )
     global _preferred
-    _preferred = name
+    _preferred = parse_sandbox_backend(name)
 
 
 def get_backend() -> Backend:

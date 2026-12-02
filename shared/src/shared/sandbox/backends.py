@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Literal, get_args
+from typing import Literal, assert_never, get_args
 
 from shared.sandbox import bwrap, landlock
 
@@ -18,20 +18,28 @@ logger = logging.getLogger(__name__)
 Backend = Literal['auto', 'bwrap', 'landlock', 'none']
 ResolvedBackend = Literal['bwrap', 'landlock', 'none']
 
+_VOCABULARY: tuple[Backend, ...] = get_args(Backend)
+
+
+def parse_sandbox_backend(value: object) -> Backend:
+    """Return ``value`` as a ``Backend``: TypeError for a non-str, ValueError naming an unknown str."""
+    if not isinstance(value, str):
+        raise TypeError(f'sandbox backend must be a str, got {type(value).__name__}')
+    for member in _VOCABULARY:
+        if member == value:
+            return member
+    raise ValueError(f'unknown sandbox backend {value!r}; expected one of {_VOCABULARY}')
+
 
 def resolve_available_backend(preferred: Backend) -> ResolvedBackend:
     """Resolve ``preferred`` to a backend this host can apply, or ``'none'``.
 
     ``'none'`` runs no probe; ``'auto'`` prefers landlock, then bwrap. An
     unavailable backend resolves to ``'none'``: whether to run unconfined or
-    refuse is the caller's decision. Raises ValueError for a value outside
-    ``Backend``.
+    refuse is the caller's decision. Raises TypeError or ValueError, through
+    ``parse_sandbox_backend``, for a value outside ``Backend``.
     """
-    vocabulary = get_args(Backend)
-    if preferred not in vocabulary:
-        raise ValueError(
-            f'unknown sandbox backend {preferred!r}; expected one of {vocabulary}'
-        )
+    preferred = parse_sandbox_backend(preferred)
     if preferred == 'none':
         return 'none'
     if preferred == 'auto':
@@ -70,4 +78,4 @@ def build_wrapped_command(
         return bwrap.build_bwrap_command(
             cmd, cwd, list(writable_modules), writable_extras=list(writable_extras),
         )
-    raise ValueError(f'cannot wrap a command in sandbox backend {backend!r}')
+    assert_never(backend)
