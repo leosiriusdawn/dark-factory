@@ -1,20 +1,25 @@
-"""Sandbox backend dispatcher.
+"""The orchestrator's sandbox policy: the process-global backend preference.
 
-Chooses between ``bwrap`` and ``landlock`` at wrap-time, based on a
-process-global preference set once at startup from
-``SandboxConfig.backend``. Each of the three agent backends
-(claude/codex/gemini) calls ``wrap_command()`` at its sandbox point.
+The preference is set once at startup from ``SandboxConfig.backend``.
+``wrap_command`` applies it fail-open; ``resolve_backend_or_refuse`` is the
+fail-closed refusal, with its escalation dedup. The mechanism (probes,
+resolution order, builders) lives in ``shared.sandbox``.
 """
 
 from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Literal, get_args
+from typing import get_args
+
+from shared.sandbox.backends import (
+    Backend,
+    ResolvedBackend,
+    build_wrapped_command,
+    resolve_available_backend,
+)
 
 logger = logging.getLogger(__name__)
-
-Backend = Literal['auto', 'bwrap', 'landlock', 'none']
 
 _preferred: Backend = 'auto'
 
@@ -63,51 +68,22 @@ def get_backend() -> Backend:
     return _preferred
 
 
-def resolve_active_backend() -> Backend:
-    """Return the effective backend for the current process.
+def _checked_preferred() -> Backend:
+    """The preference, re-validated: set_backend guards the public API, this guards a direct mutation."""
+    if _preferred not in get_args(Backend):
+        raise RuntimeError(
+            f'sandbox_dispatch._preferred is corrupted: {_preferred!r}',
+        )
+    return _preferred
 
-    - ``none`` → ``none``
-    - ``auto`` → first available of landlock, bwrap, or ``none``
-    - ``landlock`` / ``bwrap`` → verified available; else ``none`` with a warning
 
-    Callers can use this to decide whether to take a sandboxed code path at
-    all (e.g. skip manual cmd assembly when the result would be unsandboxed).
+def resolve_active_backend() -> ResolvedBackend:
+    """Return the backend the current preference resolves to on this host.
+
+    ``'none'`` when the preference is ``none`` or names nothing available;
+    whether that means running unsandboxed or refusing is the caller's call.
     """
-    if _preferred == 'none':
-        return 'none'
-    if _preferred == 'auto':
-        return _resolve_auto()
-    # On the unavailable branch, return 'none' and let the CALLER decide the
-    # outcome — do NOT assert "running unsandboxed" here. resolve_active_backend
-    # is shared by a fail-OPEN caller (invoke._invoke_claude_with_sandbox, which
-    # runs unsandboxed) AND a fail-CLOSED caller (resolve_backend_or_refuse,
-    # which REFUSES). Claiming an unsandboxed run in the log would be false on
-    # the fail-closed path (task 2908 review).
-    if _preferred == 'landlock':
-        from shared.sandbox.landlock import is_landlock_available
-        if is_landlock_available():
-            return 'landlock'
-        logger.warning(
-            'sandbox backend=landlock configured but unavailable — resolving to '
-            'none (caller decides: run unsandboxed or refuse fail-closed)',
-        )
-        return 'none'
-    if _preferred == 'bwrap':
-        from shared.sandbox.bwrap import is_bwrap_available
-        if is_bwrap_available():
-            return 'bwrap'
-        logger.warning(
-            'sandbox backend=bwrap configured but unavailable — resolving to '
-            'none (caller decides: run unsandboxed or refuse fail-closed)',
-        )
-        return 'none'
-    # set_backend's input validator blocks corrupt values from entering via the
-    # public API, so reaching this branch means _preferred was mutated directly
-    # (attribute assignment) past the validator. Fail loudly rather than
-    # silently invoke the agent unsandboxed.
-    raise RuntimeError(
-        f'sandbox_dispatch._preferred is corrupted: {_preferred!r}',
-    )
+    return resolve_available_backend(_checked_preferred())
 
 
 class SandboxUnavailable(RuntimeError):
@@ -138,7 +114,7 @@ class SandboxUnavailable(RuntimeError):
         self.backend_state = backend_state
 
 
-def resolve_backend_or_refuse() -> Backend:
+def resolve_backend_or_refuse() -> ResolvedBackend:
     """Fail-CLOSED backend resolution for the sandboxed-dispatch call-site.
 
     Unlike ``resolve_active_backend()`` (which returns ``'none'`` when the
@@ -205,52 +181,17 @@ def wrap_command(
 ) -> list[str]:
     """Wrap ``inner_cmd`` with the preferred sandbox backend.
 
-    Returns the (possibly unwrapped) command to exec. If the preferred
-    backend is unavailable or ``none``, logs a warning and returns
-    ``inner_cmd`` unchanged.
+    Fail-open: when the preference is ``none`` or resolves to no available
+    backend, logs and returns ``inner_cmd`` unchanged.
     """
-    backend = _preferred
-    if backend == 'none':
+    preferred = _checked_preferred()
+    if preferred == 'none':
         logger.info('sandbox backend=none — running unsandboxed')
         return inner_cmd
-
-    if backend == 'auto':
-        backend = _resolve_auto()
-
-    if backend == 'landlock':
-        from shared.sandbox.landlock import (
-            build_landlock_command,
-            is_landlock_available,
-        )
-        if is_landlock_available():
-            return build_landlock_command(inner_cmd, cwd, writable_modules, writable_extras)
-        logger.warning('sandbox backend=landlock but unavailable — running unsandboxed')
+    resolved = resolve_available_backend(preferred)
+    if resolved == 'none':
+        logger.warning('sandbox backend=%s resolved to none — running unsandboxed', preferred)
         return inner_cmd
-
-    if backend == 'bwrap':
-        from shared.sandbox.bwrap import build_bwrap_command, is_bwrap_available
-        if is_bwrap_available():
-            return build_bwrap_command(inner_cmd, cwd, writable_modules, writable_extras)
-        logger.warning('sandbox backend=bwrap but unavailable — running unsandboxed')
-        return inner_cmd
-
-    # set_backend's input validator blocks corrupt values from entering via the
-    # public API, so reaching this branch means _preferred was mutated directly
-    # (attribute assignment) past the validator. Fail loudly rather than
-    # silently invoke the agent unsandboxed.
-    raise RuntimeError(
-        f'sandbox_dispatch._preferred is corrupted: {backend!r}',
+    return build_wrapped_command(
+        resolved, inner_cmd, cwd, writable_modules, writable_extras=writable_extras or (),
     )
-
-
-def _resolve_auto() -> Backend:
-    """Pick the best available backend: landlock > bwrap > none."""
-    from shared.sandbox.bwrap import is_bwrap_available
-    from shared.sandbox.landlock import is_landlock_available
-
-    if is_landlock_available():
-        return 'landlock'
-    if is_bwrap_available():
-        return 'bwrap'
-    logger.warning('auto: no sandbox backend available — running unsandboxed')
-    return 'none'
