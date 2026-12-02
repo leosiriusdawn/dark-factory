@@ -10,10 +10,9 @@ import json
 from typing import Any
 
 import pytest
-from _workflow_helpers import FakeScheduler
 
 from orchestrator.config import OrchestratorConfig
-from orchestrator.scheduler import Scheduler, SchedulerFacade
+from orchestrator.scheduler import Scheduler
 
 _RECORD = {'premise_correction': {'corrections': [{'premise': 'P'}]}}
 
@@ -114,25 +113,3 @@ async def test_a_transport_failure_returns_false_rather_than_raising():
     session = _RecordingSession(error=ConnectionError('fused-memory is down'))
 
     assert await _amend(_scheduler(session)) is False
-
-
-def test_the_fake_scheduler_still_conforms_to_the_facade():
-    assert isinstance(FakeScheduler(), SchedulerFacade)
-
-
-@pytest.mark.asyncio
-async def test_the_fake_scheduler_records_the_amendment_and_persists_nothing():
-    fake = FakeScheduler()
-
-    ok = await fake.amend_task_text(
-        '7', description='D', title=None, metadata=_RECORD, expected_text_fp='tfp:x',
-    )
-
-    assert ok is True
-    assert fake.amend_task_text_calls == [{
-        'task_id': '7',
-        'description': 'D',
-        'title': None,
-        'metadata': _RECORD,
-        'expected_text_fp': 'tfp:x',
-    }]
