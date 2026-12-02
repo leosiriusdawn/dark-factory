@@ -6515,13 +6515,18 @@ class TaskWorkflow:
 
         Best-effort, as ``_mirror_plan_text_fp``: a stale compare-and-swap or a
         failed write leaves nothing recorded as applied, so the next architect
-        pass retries, and PLAN proceeds either way.
+        pass retries, and PLAN proceeds either way. A retitle is dropped when
+        the stored title moved since dispatch, which the swap does not guard.
         """
         assert self.artifacts is not None
-        amendment = premise_correction.amendment_for(
-            self.task, self.artifacts.read_plan(),
+        compose = partial(
+            premise_correction.amendment_for, self.task, self.artifacts.read_plan(),
             at=datetime.now(UTC).isoformat(), session_id=self.session_id,
         )
+        amendment = compose()
+        retitles = amendment is not None and amendment.title is not None
+        if retitles and not await self._stored_title_unchanged():
+            amendment = compose(retitle=False)
         if amendment is None:
             return None
         try:
@@ -6546,6 +6551,11 @@ class TaskWorkflow:
             self.task['title'] = amendment.title
         self._mutable_task_metadata().update(amendment.metadata)
         return amendment
+
+    async def _stored_title_unchanged(self) -> bool:
+        """Whether the store still holds the title this dispatch read; an unreadable task counts as moved."""
+        stored = await self.scheduler.get_task(self.task_id)
+        return stored is not None and (stored.get('title') or '') == (self.task.get('title') or '')
 
     def _stamped_task_text_fp(self) -> str | None:
         assert self.artifacts is not None

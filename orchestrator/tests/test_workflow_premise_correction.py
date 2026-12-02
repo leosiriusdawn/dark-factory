@@ -21,6 +21,7 @@ from _amendment_delivery_scene import (
     confirm,
     create_plan,
     record_correction,
+    retitle_stored,
 )
 from shared.task_text_fingerprint import task_text_fingerprint
 
@@ -40,6 +41,7 @@ _PREMISE = 'greeter/greet.py defines a greet_loudly helper'
 _EVIDENCE = 'git grep greet_loudly finds nothing on main'
 _CORRECTION = 'Only greet exists; the remedy extends greet itself'
 _NEW_TITLE = 'Greet the caller by name through greet'
+_HUMAN_TITLE = 'Greet the caller, as a human retitled it'
 
 _AUTHORING = [create_plan(), add_step('step-1', 'test'), add_step('step-2', 'impl')]
 _CORRECTING = [
@@ -101,6 +103,21 @@ async def test_a_concurrent_edit_wins_and_planning_still_completes(tmp_path: Pat
     assert scene.stored_title() == TITLE
     assert PREMISE_CORRECTION_METADATA_KEY not in scene.metadata()
     assert scene.plan()[PLAN_TASK_TEXT_FP_KEY] == task_text_fingerprint(_ORIGINAL, None)
+
+
+async def test_a_concurrent_retitle_wins_and_the_correction_still_lands(tmp_path: Path) -> None:
+    scene = AmendmentScene(tmp_path)
+
+    planned = await scene.dispatch(
+        _ORIGINAL, architect=[retitle_stored(_HUMAN_TITLE), *_CORRECTING],
+    )
+
+    assert planned.outcome is WorkflowOutcome.PLANNED
+    assert scene.stored_title() == _HUMAN_TITLE
+    stored = scene.stored_description()
+    assert stored.endswith(_ORIGINAL)
+    assert _PREMISE in stored[:-len(_ORIGINAL)]
+    assert 'title_before' not in scene.metadata()[PREMISE_CORRECTION_METADATA_KEY]
 
 
 async def test_the_next_dispatch_at_the_corrected_text_is_not_re_planned(tmp_path: Path) -> None:

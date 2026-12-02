@@ -142,6 +142,13 @@ def amend_stored(description: str) -> Action:
     return act
 
 
+def retitle_stored(title: str) -> Action:
+    """A concurrent human or recon retitle: the stored title changes, the running dispatch's does not."""
+    def act(scene: AmendmentScene) -> None:
+        scene._title = title
+    return act
+
+
 def replay(name: str) -> dict:
     """A recorded incident shape from ``fixtures/amendment_delivery/replays.json``."""
     return json.loads(_REPLAYS.read_text())[name]

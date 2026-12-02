@@ -122,15 +122,20 @@ def with_correction(entries: object, correction: PremiseCorrection) -> list[dict
 
 
 def amendment_for(
-    task: Mapping, plan: Mapping, *, at: str, session_id: str,
+    task: Mapping, plan: Mapping, *, at: str, session_id: str, retitle: bool = True,
 ) -> TaskTextAmendment | None:
-    """The write that applies the plan's corrections not yet recorded on ``task``, if any."""
+    """The write that applies the plan's corrections not yet recorded on ``task``, if any.
+
+    With *retitle* False it replaces no title: the compare-and-swap guards
+    only description and details, so a caller that sees the stored title
+    moved since ``task`` was read passes False and lets that retitle stand.
+    """
     record = _prior_record(task)
     recorded = [entry for entry in record.get(_CORRECTIONS) or [] if isinstance(entry, Mapping)]
     plan_corrections = corrections_in(plan)
     new = _unrecorded(plan_corrections, {_entry_key(entry) for entry in recorded})
     current_title = str(task.get('title') or '')
-    title = _corrected_title(plan_corrections, current_title, recorded)
+    title = _corrected_title(plan_corrections, current_title, recorded) if retitle else None
     if not new and title is None:
         return None
     description = str(task.get('description') or '')

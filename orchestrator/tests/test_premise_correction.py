@@ -257,6 +257,38 @@ def test_a_corrected_title_equal_to_the_current_title_changes_nothing():
     assert 'title_before' not in fresh.metadata[PREMISE_CORRECTION_METADATA_KEY]
 
 
+def test_without_retitle_the_correction_lands_and_no_title_before_is_recorded():
+    plan = _plan(_correction(corrected_task_title=_NEW_TITLE))
+    amendment = amendment_for(_task(), plan, at=_AT, session_id=_SESSION, retitle=False)
+    assert amendment is not None
+    assert amendment.title is None
+    assert 'title_before' not in amendment.metadata[PREMISE_CORRECTION_METADATA_KEY]
+    assert amendment.description == _amendment(_task(), plan).description
+
+
+def test_without_retitle_a_title_only_change_writes_nothing():
+    task = _task()
+    first = _correction(1)
+    amended = _applied(task, _amendment(task, _plan(first)))
+    retitled = _correction(1, corrected_task_title=_NEW_TITLE)
+    assert amendment_for(
+        amended, _plan(retitled), at=_LATER, session_id='4560-later', retitle=False,
+    ) is None
+
+
+def test_without_retitle_an_earlier_title_before_is_kept():
+    task = _task()
+    first = _correction(1, corrected_task_title=_NEW_TITLE)
+    amended = _applied(task, _amendment(task, _plan(first)))
+    second = _correction(2, corrected_task_title='A third title')
+    again = amendment_for(
+        amended, _plan(first, second), at=_LATER, session_id='4560-later', retitle=False,
+    )
+    assert again is not None
+    assert again.title is None
+    assert again.metadata[PREMISE_CORRECTION_METADATA_KEY]['title_before'] == _TITLE
+
+
 # --- (7) an empty description --------------------------------------------------
 
 @pytest.mark.parametrize('description', [None, ''])

@@ -2983,7 +2983,9 @@ already planned once, whose `metadata.plan_text_fp` is stamped, the write draws
 one `amendment_advisory` and one `task_text_amended` event as above; its
 `will_replan` prediction is false only when that re-stamp happened, and true
 otherwise. If the text changed concurrently, the write is skipped and the next
-architect pass retries it. The composition and idempotency rules are in
+architect pass retries it. The swap guards only the description and details, so
+the stored title is re-read just before the write: a retitle that landed since
+dispatch stands, and the correction block is still written. The composition and idempotency rules are in
 `orchestrator/src/orchestrator/premise_correction.py`, the stamp rule in
 `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._stamp_architect_plan`
 (task 4560).

@@ -37,7 +37,10 @@ the text the correction was composed on, so the write-back does not itself
 force a re-plan; an unconfirmed pass otherwise keeps the plan's old stamp and
 base commit, so drift no architect confirmed against is still revalidated
 (`workflow.py::TaskWorkflow._stamp_architect_plan`). A stale or failed
-write is skipped with a WARNING and retried by the next architect pass. Later
+write is skipped with a WARNING and retried by the next architect pass. A
+retitle that landed since dispatch stands: the swap guards only the description
+and details, so the stored title is re-read and the corrected title dropped when
+it moved. Later
 architect dispatches, the steward and reviewers are briefed with the corrected
 text (`docs/task-authoring.md` §9 "Correcting a refuted premise").
 
