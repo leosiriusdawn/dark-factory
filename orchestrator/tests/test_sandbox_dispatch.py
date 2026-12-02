@@ -26,6 +26,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from pydantic import ValidationError
+from shared.sandbox import bwrap, landlock
+from shared.sandbox.backends import resolve_available_backend
 
 from orchestrator.agents import sandbox_dispatch
 from orchestrator.agents.sandbox_dispatch import Backend
@@ -401,3 +403,69 @@ class TestInvokeAgentSandboxFallback:
             )
             call_args = mock_exec.call_args[0]
             assert call_args[0] == str(claude)
+
+
+# ---------------------------------------------------------------------------
+# Dispatch resolves through shared.sandbox.backends, row for row
+# ---------------------------------------------------------------------------
+
+_PREFERENCES: tuple[Backend, ...] = ('auto', 'bwrap', 'landlock', 'none')
+_AVAILABILITY = ((False, False), (False, True), (True, False), (True, True))
+_ROWS = [
+    pytest.param(preferred, landlock_ok, bwrap_ok, id=f'{preferred}-{landlock_ok:d}{bwrap_ok:d}')
+    for preferred in _PREFERENCES
+    for landlock_ok, bwrap_ok in _AVAILABILITY
+]
+_LANDLOCK_ARGV = ['landlock-wrapped', 'claude']
+_BWRAP_ARGV = ['bwrap-wrapped', 'claude']
+
+
+def _forbidden_probe() -> bool:
+    raise AssertionError('an availability probe ran')
+
+
+class TestDispatchFollowsSharedResolution:
+    """Orchestrator dispatch resolves exactly as shared.sandbox.backends does."""
+
+    @pytest.fixture
+    def fake_probes(self, monkeypatch: pytest.MonkeyPatch):
+        def install(*, landlock_ok: bool, bwrap_ok: bool) -> None:
+            monkeypatch.setattr(landlock, 'is_landlock_available', lambda: landlock_ok)
+            monkeypatch.setattr(bwrap, 'is_bwrap_available', lambda: bwrap_ok)
+        return install
+
+    @pytest.mark.parametrize(('preferred', 'landlock_ok', 'bwrap_ok'), _ROWS)
+    def test_resolve_active_backend_matches_shared(self, fake_probes, preferred, landlock_ok, bwrap_ok):
+        fake_probes(landlock_ok=landlock_ok, bwrap_ok=bwrap_ok)
+        sandbox_dispatch.set_backend(preferred)
+
+        assert sandbox_dispatch.resolve_active_backend() == resolve_available_backend(preferred)
+
+    @pytest.mark.parametrize(('preferred', 'landlock_ok', 'bwrap_ok'), _ROWS)
+    def test_wrap_command_applies_the_shared_resolution(
+        self, monkeypatch, tmp_path, fake_probes, preferred, landlock_ok, bwrap_ok,
+    ):
+        fake_probes(landlock_ok=landlock_ok, bwrap_ok=bwrap_ok)
+        monkeypatch.setattr(landlock, 'build_landlock_command', lambda *a, **k: _LANDLOCK_ARGV)
+        monkeypatch.setattr(bwrap, 'build_bwrap_command', lambda *a, **k: _BWRAP_ARGV)
+        sandbox_dispatch.set_backend(preferred)
+        inner = ['claude', '--print']
+        expected = {
+            'landlock': _LANDLOCK_ARGV, 'bwrap': _BWRAP_ARGV, 'none': inner,
+        }[resolve_available_backend(preferred)]
+
+        assert sandbox_dispatch.wrap_command(inner, tmp_path, ['mod_a']) == expected
+
+    def test_wrap_command_with_none_runs_no_probe(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(landlock, 'is_landlock_available', _forbidden_probe)
+        monkeypatch.setattr(bwrap, 'is_bwrap_available', _forbidden_probe)
+        sandbox_dispatch.set_backend('none')
+        inner = ['claude', '--print']
+
+        assert sandbox_dispatch.wrap_command(inner, tmp_path, ['mod_a']) == inner
+
+    def test_refuse_under_auto_falls_back_to_bwrap(self, fake_probes):
+        fake_probes(landlock_ok=False, bwrap_ok=True)
+        sandbox_dispatch.set_backend('auto')
+
+        assert sandbox_dispatch.resolve_backend_or_refuse() == 'bwrap'
