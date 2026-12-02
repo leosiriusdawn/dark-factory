@@ -236,5 +236,5 @@ prints `ratchet-baseline`.
 - `scripts/git_env.py::scrubbed_git_env` — the ambient-redirection scrub every
   git call of that job runs under.
 - `orchestrator/src/orchestrator/agents/sandbox_git_config.py` — the sandbox
-  git-config policy; `orchestrator/tests/test_landlock.py::TestLandlockSandboxedConflictedMerge`
+  git-config policy; `orchestrator/tests/test_sandbox_enforcement_matrix.py::TestLandlockSandboxedConflictedMerge`
   — its real-kernel regression test.
