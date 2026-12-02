@@ -6,6 +6,8 @@ workflow writes back to the task.
 """
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 from shared.task_text_fingerprint import task_text_fingerprint
 
@@ -76,8 +78,7 @@ def _applied(task: dict, amendment: TaskTextAmendment) -> dict:
 
 def test_a_correction_is_frozen():
     correction = _correction()
-    with pytest.raises(AttributeError):
-        correction.premise = 'other'  # type: ignore[misc]
+    pytest.raises(dataclasses.FrozenInstanceError, setattr, correction, 'premise', 'other')
 
 
 @pytest.mark.parametrize('field', ['premise', 'evidence', 'correction'])
