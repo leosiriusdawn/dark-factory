@@ -1,11 +1,15 @@
 """The amendment-delivery scene: one real task worktree, dispatched again and again.
 
-Shared by ``test_amendment_delivery_boundary.py`` (task 4037, η), which runs
-``plans/task-amendment-delivery-prd.md`` §10 rows 1–12 as dispatch chains.
+Its dispatch chains run ``plans/task-amendment-delivery-prd.md`` §10 rows 1–12
+in ``test_amendment_delivery_boundary.py`` (task 4037, η), and the
+premise-correction write-back in ``test_workflow_premise_correction.py``
+(task 4560).
 
 The scene holds what outlives a dispatch: a real repo and task worktree, a real
-GitOps, the task's durable ``.task-meta`` roots, a real EventStore and a
-merge-faithful metadata store. Each ``dispatch`` builds a FRESH TaskWorkflow
+GitOps, the task's durable ``.task-meta`` roots, a real EventStore, a
+merge-faithful metadata store, and the stored task text and title, which a
+dispatch's ``amend_task_text`` rewrites only through a compare-and-swap
+faithful to fused-memory ``update_task``. Each ``dispatch`` builds a FRESH TaskWorkflow
 over them and fakes only the agent subprocess: ``invoke_with_cap_retry`` is
 replaced by a stand-in that records the prompt it was handed and runs scripted
 actions through the real plan tools. The real ``_invoke`` and the real
@@ -512,7 +516,8 @@ class AmendmentScene:
         ), 'the plan tools must open the roots the dispatch resolved'
         workflow._old_plan_base = artifacts.read_base_commit()
         artifacts.init(
-            TASK_ID, TITLE, workflow.task.get('description', ''), base_commit=self.fork_point(),
+            TASK_ID, workflow.task.get('title', ''), workflow.task.get('description', ''),
+            base_commit=self.fork_point(),
         )
         artifacts.ensure_lane_symlinks()
         workflow.artifacts = artifacts
