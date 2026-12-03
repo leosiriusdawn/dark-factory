@@ -8,14 +8,16 @@ is polluted by sibling tests, the same reason as test_chronic_flake_imports.py.
 
 import json
 import os
-import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
+from shared.testing_own_time import run_on_own_time
 
 DRILL_PATH = Path(__file__).with_name('_deleted_module_drill.py')
+#: The real-tree drill measured 27 s of wall clock at host loadavg ~120, an upper bound on its own time.
+_DRILL_OWN_TIME_BUDGET_SECS = 120.0
 
 _TOY_ROOTS = ('drilltoy',)
 _TOY_ENTRY_SOURCE = '''\
@@ -50,11 +52,9 @@ def _run_drill(entry: str, roots: Sequence[str], *, extra_pythonpath: str | None
     if extra_pythonpath is not None:
         inherited = env.get('PYTHONPATH', '')
         env['PYTHONPATH'] = os.pathsep.join(p for p in (extra_pythonpath, inherited) if p)
-    result = subprocess.run(
+    result = run_on_own_time(
         [sys.executable, str(DRILL_PATH), '--entry', entry, '--roots', *roots],
-        capture_output=True,
-        text=True,
-        timeout=240,
+        budget=_DRILL_OWN_TIME_BUDGET_SECS,
         env=env,
     )
     assert result.returncode == 0, result.stderr
