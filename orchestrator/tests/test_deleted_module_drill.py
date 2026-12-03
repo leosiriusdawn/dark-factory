@@ -1,0 +1,98 @@
+"""The deleted-module drill: no running orchestrator imports first-party code from disk (task 7098).
+
+The drill simulates deleting from the checkout every first-party module the
+process has not loaded, then runs each import a loaded module makes inside a
+function. It runs in a FRESH interpreter: this pytest process's ``sys.modules``
+is polluted by sibling tests, the same reason as test_chronic_flake_imports.py.
+"""
+
+import json
+import os
+import subprocess
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+
+import pytest
+
+DRILL_PATH = Path(__file__).with_name('_deleted_module_drill.py')
+
+_TOY_ROOTS = ('drilltoy',)
+_TOY_ENTRY_SOURCE = '''\
+from typing import TYPE_CHECKING
+
+import drilltoy.eager
+
+
+def uses_eager():
+    from drilltoy.eager import X
+    return X
+
+
+def uses_lazy():
+    from drilltoy.lazy import Y
+    return Y
+
+
+def uses_submodule_via_package():
+    from drilltoy import lazysub
+    return lazysub.Z
+
+
+def annotated_only():
+    if TYPE_CHECKING:
+        from drilltoy.typeonly import T
+'''
+
+
+def _run_drill(entry: str, roots: Sequence[str], *, extra_pythonpath: str | None = None) -> dict:
+    env = dict(os.environ)
+    if extra_pythonpath is not None:
+        inherited = env.get('PYTHONPATH', '')
+        env['PYTHONPATH'] = os.pathsep.join(p for p in (extra_pythonpath, inherited) if p)
+    result = subprocess.run(
+        [sys.executable, str(DRILL_PATH), '--entry', entry, '--roots', *roots],
+        capture_output=True,
+        text=True,
+        timeout=240,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+def _line_of(source: str, statement: str) -> int:
+    lines = [n for n, text in enumerate(source.splitlines(), start=1) if text.strip() == statement]
+    assert len(lines) == 1, (statement, lines)
+    return lines[0]
+
+
+@pytest.fixture
+def toy_report(tmp_path: Path) -> dict:
+    package = tmp_path / 'drilltoy'
+    package.mkdir()
+    (package / '__init__.py').write_text('')
+    (package / 'eager.py').write_text('X = 1\n')
+    (package / 'lazy.py').write_text('Y = 2\n')
+    (package / 'lazysub.py').write_text('Z = 3\n')
+    (package / 'entry.py').write_text(_TOY_ENTRY_SOURCE)
+    return _run_drill('drilltoy.entry', _TOY_ROOTS, extra_pythonpath=str(tmp_path))
+
+
+def test_drill_flags_a_deferred_import_of_a_module_the_entry_import_did_not_load(toy_report):
+    violations = toy_report['violations']
+    assert {(v['importer'], v['missing']) for v in violations} == {
+        ('drilltoy.entry', 'drilltoy.lazy'),
+        ('drilltoy.entry', 'drilltoy.lazysub'),
+    }
+    expected_lines = {
+        'drilltoy.lazy': _line_of(_TOY_ENTRY_SOURCE, 'from drilltoy.lazy import Y'),
+        'drilltoy.lazysub': _line_of(_TOY_ENTRY_SOURCE, 'from drilltoy import lazysub'),
+    }
+    assert {v['missing']: v['line'] for v in violations} == expected_lines
+
+
+def test_drill_spares_resident_and_type_checking_only_imports(toy_report):
+    assert toy_report['exercised'] == 3
+    named = {v['missing'] for v in toy_report['violations']}
+    assert not named & {'drilltoy.eager', 'drilltoy.typeonly'}
