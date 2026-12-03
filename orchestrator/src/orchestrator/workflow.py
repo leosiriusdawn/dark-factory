@@ -253,6 +253,11 @@ from orchestrator.review_suggestions.curator_intake import (
     review_suggestion_parent,
     review_suggestion_submit_arguments,
 )
+from orchestrator.review_suggestions.dedup import (
+    find_prior_review_suggestion,
+    hash_marker,
+    review_suggestion_payload_hash,
+)
 from orchestrator.review_suggestions.disposition import SuggestionDisposition
 from orchestrator.review_suggestions.location import location_file
 from orchestrator.reviewer_failure import (
@@ -19306,8 +19311,6 @@ class TaskWorkflow:
         ``(no mcp, no queue)`` case is a documented no-op — a WARNING is logged so the
         drop is auditable, but the suggestions are not persisted to any sink.
         """
-        from orchestrator.review_suggestions.dedup import review_suggestion_payload_hash
-
         suggestions = reviews.suggestions
         if not suggestions:
             return SuggestionDisposition.NONE
@@ -19381,12 +19384,6 @@ class TaskWorkflow:
         from ``orchestrator.review_suggestions.dedup``.
         """
         from escalation.models import Escalation
-
-        from orchestrator.review_suggestions.dedup import (
-            find_prior_review_suggestion,
-            hash_marker,
-            review_suggestion_payload_hash,
-        )
 
         suggestions = reviews.suggestions
         if not suggestions or not self.escalation_queue:
