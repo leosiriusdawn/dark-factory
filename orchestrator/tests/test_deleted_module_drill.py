@@ -41,6 +41,16 @@ def uses_submodule_via_package():
     return lazysub.Z
 
 
+def uses_plain_import():
+    import drilltoy.lazyplain
+    return drilltoy.lazyplain.W
+
+
+def uses_relative():
+    from . import lazyrel
+    return lazyrel.V
+
+
 def annotated_only():
     if TYPE_CHECKING:
         from drilltoy.typeonly import T
@@ -75,6 +85,8 @@ def toy_report(tmp_path: Path) -> dict:
     (package / 'eager.py').write_text('X = 1\n')
     (package / 'lazy.py').write_text('Y = 2\n')
     (package / 'lazysub.py').write_text('Z = 3\n')
+    (package / 'lazyplain.py').write_text('W = 4\n')
+    (package / 'lazyrel.py').write_text('V = 5\n')
     (package / 'entry.py').write_text(_TOY_ENTRY_SOURCE)
     return _run_drill('drilltoy.entry', _TOY_ROOTS, extra_pythonpath=str(tmp_path))
 
@@ -84,16 +96,20 @@ def test_drill_flags_a_deferred_import_of_a_module_the_entry_import_did_not_load
     assert {(v['importer'], v['missing']) for v in violations} == {
         ('drilltoy.entry', 'drilltoy.lazy'),
         ('drilltoy.entry', 'drilltoy.lazysub'),
+        ('drilltoy.entry', 'drilltoy.lazyplain'),
+        ('drilltoy.entry', 'drilltoy.lazyrel'),
     }
     expected_lines = {
         'drilltoy.lazy': _line_of(_TOY_ENTRY_SOURCE, 'from drilltoy.lazy import Y'),
         'drilltoy.lazysub': _line_of(_TOY_ENTRY_SOURCE, 'from drilltoy import lazysub'),
+        'drilltoy.lazyplain': _line_of(_TOY_ENTRY_SOURCE, 'import drilltoy.lazyplain'),
+        'drilltoy.lazyrel': _line_of(_TOY_ENTRY_SOURCE, 'from . import lazyrel'),
     }
     assert {v['missing']: v['line'] for v in violations} == expected_lines
 
 
 def test_drill_spares_resident_and_type_checking_only_imports(toy_report):
-    assert toy_report['exercised'] == 3
+    assert toy_report['exercised'] == 5
     named = {v['missing'] for v in toy_report['violations']}
     assert not named & {'drilltoy.eager', 'drilltoy.typeonly'}
 
