@@ -12,6 +12,8 @@ import logging
 from pathlib import Path
 from typing import Literal, get_args
 
+from orchestrator.agents import landlock, sandbox
+
 logger = logging.getLogger(__name__)
 
 Backend = Literal['auto', 'bwrap', 'landlock', 'none']
@@ -84,8 +86,7 @@ def resolve_active_backend() -> Backend:
     # which REFUSES). Claiming an unsandboxed run in the log would be false on
     # the fail-closed path (task 2908 review).
     if _preferred == 'landlock':
-        from orchestrator.agents.landlock import is_landlock_available
-        if is_landlock_available():
+        if landlock.is_landlock_available():
             return 'landlock'
         logger.warning(
             'sandbox backend=landlock configured but unavailable — resolving to '
@@ -93,8 +94,7 @@ def resolve_active_backend() -> Backend:
         )
         return 'none'
     if _preferred == 'bwrap':
-        from orchestrator.agents.sandbox import is_bwrap_available
-        if is_bwrap_available():
+        if sandbox.is_bwrap_available():
             return 'bwrap'
         logger.warning(
             'sandbox backend=bwrap configured but unavailable — resolving to '
@@ -218,19 +218,14 @@ def wrap_command(
         backend = _resolve_auto()
 
     if backend == 'landlock':
-        from orchestrator.agents.landlock import (
-            build_landlock_command,
-            is_landlock_available,
-        )
-        if is_landlock_available():
-            return build_landlock_command(inner_cmd, cwd, writable_modules, writable_extras)
+        if landlock.is_landlock_available():
+            return landlock.build_landlock_command(inner_cmd, cwd, writable_modules, writable_extras)
         logger.warning('sandbox backend=landlock but unavailable — running unsandboxed')
         return inner_cmd
 
     if backend == 'bwrap':
-        from orchestrator.agents.sandbox import build_bwrap_command, is_bwrap_available
-        if is_bwrap_available():
-            return build_bwrap_command(inner_cmd, cwd, writable_modules, writable_extras)
+        if sandbox.is_bwrap_available():
+            return sandbox.build_bwrap_command(inner_cmd, cwd, writable_modules, writable_extras)
         logger.warning('sandbox backend=bwrap but unavailable — running unsandboxed')
         return inner_cmd
 
@@ -245,12 +240,9 @@ def wrap_command(
 
 def _resolve_auto() -> Backend:
     """Pick the best available backend: landlock > bwrap > none."""
-    from orchestrator.agents.landlock import is_landlock_available
-    from orchestrator.agents.sandbox import is_bwrap_available
-
-    if is_landlock_available():
+    if landlock.is_landlock_available():
         return 'landlock'
-    if is_bwrap_available():
+    if sandbox.is_bwrap_available():
         return 'bwrap'
     logger.warning('auto: no sandbox backend available — running unsandboxed')
     return 'none'
