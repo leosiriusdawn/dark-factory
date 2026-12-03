@@ -96,3 +96,15 @@ def test_drill_spares_resident_and_type_checking_only_imports(toy_report):
     assert toy_report['exercised'] == 3
     named = {v['missing'] for v in toy_report['violations']}
     assert not named & {'drilltoy.eager', 'drilltoy.typeonly'}
+
+
+def test_no_running_orchestrator_imports_first_party_code_from_disk_after_startup():
+    from orchestrator.deployed_sha import RUN_STARTUP_MODULE
+
+    report = _run_drill(RUN_STARTUP_MODULE, ['orchestrator', 'shared', 'escalation'])
+    assert report['exercised'] > 0
+    found = [f"{v['importer']}:{v['line']} imports {v['missing']}" for v in report['violations']]
+    assert found == [], (
+        '\n'.join(found)
+        + '\nHoist each import to module level, or make the startup import load the module.'
+    )
