@@ -4,8 +4,10 @@ module imports inside a function body is already resident.
 So deleting or renaming any not-yet-loaded module on main cannot raise
 ModuleNotFoundError in a running orchestrator (task 7098).
 
-Run by path in a fresh interpreter: ``--entry <module> --roots <pkg> ...``
+Run by path in a fresh interpreter: ``--entry <module> [--roots <pkg> ...]``
 prints ``{"exercised": n, "violations": [{"importer", "line", "missing"}]}``.
+The first-party roots default to every top-level package in this checkout's
+workspace members, since every member is deployed by checkout.
 Deletion is simulated by a meta-path finder that refuses every first-party
 module not yet in ``sys.modules``, and each deferred import statement runs
 through the real import machinery, so ``from pkg import submodule``, relative
@@ -26,7 +28,17 @@ from types import ModuleType
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 
+import _checkout
 import source_measures
+
+
+def _workspace_packages() -> tuple[str, ...]:
+    return tuple(
+        package.name
+        for src in _checkout.MEMBER_SRC
+        for package in sorted(src.iterdir())
+        if (package / '__init__.py').is_file()
+    )
 
 
 def _top_level(name: str) -> str:
@@ -106,9 +118,10 @@ def run_drill(entry: str, roots: tuple[str, ...]) -> dict:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Deleted-module drill (task 7098).')
     parser.add_argument('--entry', required=True)
-    parser.add_argument('--roots', nargs='+', required=True)
+    parser.add_argument('--roots', nargs='+')
     args = parser.parse_args(argv)
-    print(json.dumps(run_drill(args.entry, tuple(args.roots))))
+    roots = tuple(args.roots) if args.roots else _workspace_packages()
+    print(json.dumps(run_drill(args.entry, roots)))
     return 0
 
 

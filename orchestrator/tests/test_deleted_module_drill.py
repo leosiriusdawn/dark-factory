@@ -57,13 +57,13 @@ def annotated_only():
 '''
 
 
-def _run_drill(entry: str, roots: Sequence[str], *, extra_pythonpath: str | None = None) -> dict:
+def _run_drill(entry: str, roots: Sequence[str] = (), *, extra_pythonpath: str | None = None) -> dict:
     env = dict(os.environ)
     if extra_pythonpath is not None:
         inherited = env.get('PYTHONPATH', '')
         env['PYTHONPATH'] = os.pathsep.join(p for p in (extra_pythonpath, inherited) if p)
     result = run_on_own_time(
-        [sys.executable, str(DRILL_PATH), '--entry', entry, '--roots', *roots],
+        [sys.executable, str(DRILL_PATH), '--entry', entry, *(['--roots', *roots] if roots else [])],
         budget=_DRILL_OWN_TIME_BUDGET_SECS,
         env=env,
     )
@@ -117,7 +117,7 @@ def test_drill_spares_resident_and_type_checking_only_imports(toy_report):
 def test_no_running_orchestrator_imports_first_party_code_from_disk_after_startup():
     from orchestrator.deployed_sha import RUN_STARTUP_MODULE
 
-    report = _run_drill(RUN_STARTUP_MODULE, ['orchestrator', 'shared', 'escalation'])
+    report = _run_drill(RUN_STARTUP_MODULE)
     assert report['exercised'] > 0
     found = [f"{v['importer']}:{v['line']} imports {v['missing']}" for v in report['violations']]
     assert found == [], (
