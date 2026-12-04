@@ -502,16 +502,19 @@ def verify_cache_status_cmd(config: OrchestratorConfig):
 @click.option('--log-dir', type=click.Path(path_type=Path), default=None,
               help='Where each module\'s raw output is written '
                    '(default: <project_root>/.df-verify-cache-audit).')
-def verify_cache_audit_run_cmd(config: OrchestratorConfig, log_dir: Path | None):
+@click.argument('nodes', nargs=-1)
+def verify_cache_audit_run_cmd(config: OrchestratorConfig, log_dir: Path | None, nodes: tuple[str, ...]):
     """Run every module's test leg uncached, printing failures as <module>::<node id>.
 
     The offline lane's verify-cache-audit command (plans/verify-result-cache-prd.md § Audit).
+    Given NODES, as it prints them, it runs only those tests, each in its module's serial
+    confirm form, as the lane's narrowed confirm does.
     """
     from orchestrator.verify_cache.audit_run import DEFAULT_LOG_DIR, drop_runner_only_env, run_audit
 
     drop_runner_only_env(os.environ)
     tree = Path(config.project_root)
-    sys.exit(asyncio.run(run_audit(tree, config, log_dir or tree / DEFAULT_LOG_DIR)))
+    sys.exit(asyncio.run(run_audit(tree, config, log_dir or tree / DEFAULT_LOG_DIR, nodes)))
 
 
 @verify_cache_group.command('record-run')

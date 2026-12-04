@@ -557,6 +557,7 @@ class TestNarrowedAudit:
             f'FAILED {_ALPHA_REAL_ONE}', f'FAILED {_SCRIPTS_REAL}',
         ], report
         assert 'test_three' not in report, report
+        assert f'# failed {_ALPHA_REAL_ONE}:' in report.splitlines(), report
         assert _summary(report) == (2, 0), report
 
     async def test_a_named_test_that_passes_is_green_with_a_summary(self, pytest_tree, capsys):
