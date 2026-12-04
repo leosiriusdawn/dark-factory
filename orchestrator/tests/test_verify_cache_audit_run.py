@@ -779,13 +779,17 @@ class TestCommittedLaneEntry:
             'uv run --project orchestrator orchestrator verify-cache audit-run --config dark-factory-orchestrator.yaml'
             in entry.command
         ), entry.command
+        assert entry.command.endswith('--config dark-factory-orchestrator.yaml'), (
+            f'the narrowed confirm appends node ids after the command, so nothing may follow --config: {entry.command}'
+        )
         assert (entry.cwd, entry.fix_task_priority, entry.outage_probe) == ('.', 'high', None)
 
-    def test_the_lane_treats_the_audit_as_opaque_and_intersects(self, monkeypatch):
+    def test_the_lane_narrows_the_audits_confirm_to_the_failing_ids(self, monkeypatch):
         entry = next(
             entry for entry in _committed_config(monkeypatch).git.offline_lane_commands
             if entry.name == audit_run.AUDIT_COMMAND
         )
 
-        assert reproduce_line(entry, ['m::t.py::x']) is None
-        assert confirm_mode(entry, _detect_naming_ids()) is ConfirmMode.INTERSECTED
+        assert entry.confirm_appends_ids is True
+        assert confirm_mode(entry, _detect_naming_ids()) is ConfirmMode.NARROWED
+        assert reproduce_line(entry, ['m::t.py::x']) == f'cd . && {entry.command} m::t.py::x'
