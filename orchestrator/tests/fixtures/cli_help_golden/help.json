@@ -452,7 +452,7 @@
         "Show this message and exit."
       ]
     ],
-    "usage": "[OPTIONS]"
+    "usage": "[OPTIONS] [NODES]..."
   },
   "verify-cache enable": {
     "options": [
