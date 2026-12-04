@@ -10,10 +10,11 @@ from __future__ import annotations
 
 import copy
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -27,9 +28,11 @@ from shared.cli_invoke import AgentResult
 from shared.defects import (
     DEFECT_TEST_RETIREMENTS_METADATA_KEY,
     DEFECTS_METADATA_KEY,
+    DeclareClosure,
     DefectDeclaration,
     DefectOrigin,
     DefectStatus,
+    Exemption,
     ExemptionReason,
     IssueKind,
     PlanCheck,
@@ -38,9 +41,11 @@ from shared.defects import (
     RetirementCode,
     RetirementState,
     WithdrawalCode,
+    apply_event,
     mint_human_ref,
     mint_review_ref,
 )
+from shared.governed_exceptions import Debt, TicketRef
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig
@@ -67,11 +72,11 @@ def _defect(ref: str) -> dict[str, Any]:
     ).model_dump(mode='json')
 
 
-def _task(defects: Sequence[str]) -> dict[str, Any]:
+def _task(defects: Sequence[str], extra_metadata: Mapping[str, Any]) -> dict[str, Any]:
     metadata: dict[str, Any] = {'files': ['mod_a/x.py']}
     if defects:
         metadata[DEFECTS_METADATA_KEY] = [_defect(ref) for ref in defects]
-    return {'id': TASK_ID, 'title': 'T', 'description': 'd', 'metadata': metadata}
+    return {'id': TASK_ID, 'title': 'T', 'description': 'd', 'metadata': {**metadata, **extra_metadata}}
 
 
 def _write_plan(
@@ -117,10 +122,11 @@ class _Fixture:
 
 
 def _make(
-    tmp_path: Path, mode: DefectTestsMode, *, defects: Sequence[str] = (REF,), architects: Sequence[Architect],
+    tmp_path: Path, mode: DefectTestsMode, *, defects: Sequence[str] = (REF,), architects: Sequence[Architect] = (),
+    extra_metadata: Mapping[str, Any] = MappingProxyType({}),
 ) -> _Fixture:
-    """A workflow over *defects* whose n-th architect dispatch runs ``architects[n]``."""
-    task = _task(defects)
+    """A workflow over *defects* whose n-th agent dispatch runs ``architects[n]``."""
+    task = _task(defects, extra_metadata)
     assignment = MagicMock()
     assignment.task_id = TASK_ID
     assignment.task = copy.deepcopy(task)
@@ -364,3 +370,98 @@ class TestReplanSite:
         assert [(record['outcome'], record['action']) for record in self._replan_checks(run)] == [
             ('missing', 'proceed'),
         ]
+
+
+def _stamped_missing_plan(artifacts: TaskArtifacts) -> dict[str, Any]:
+    """A prior session's stamped plan that does not reproduce REF, as the revalidation skip receives it."""
+    _write_plan(artifacts)
+    artifacts.stamp_plan_provenance('prior-session', task_text_fp='tfp:prior', base_commit='oldbase')
+    return artifacts.read_plan()
+
+
+@pytest.mark.asyncio
+class TestRevalidationSkipSite:
+    async def test_enforce_falls_through_before_stamping_or_locking(self, tmp_path: Path):
+        f = _make(tmp_path, DefectTestsMode.ENFORCE)
+        plan = _stamped_missing_plan(f.artifacts)
+
+        assert await f.wf._apply_revalidation_skip(plan, 'currentmain') is None
+
+        assert f.artifacts.read_plan() == plan
+        assert not f.artifacts.is_plan_locked()
+        assert f.plan_checks() == [_check_record(
+            site='revalidation_skip', mode='enforce', outcome='missing', refs=[REF],
+            action='fall_through', repairs=0,
+        )]
+
+    async def test_shadow_records_and_skips(self, tmp_path: Path):
+        f = _make(tmp_path, DefectTestsMode.SHADOW)
+        plan = _stamped_missing_plan(f.artifacts)
+
+        assert await f.wf._apply_revalidation_skip(plan, 'currentmain') is WorkflowOutcome.PLANNED
+
+        assert [(record['site'], record['action']) for record in f.plan_checks()] == [
+            ('revalidation_skip', 'proceed'),
+        ]
+
+
+_SIMPLE = {'complexity': 'simple'}
+
+
+def _pending_defect(ref: str) -> dict[str, Any]:
+    open_defect = DefectDeclaration.model_validate(_defect(ref))
+    closure = Exemption(reason=ExemptionReason.NEEDS_EXTERNAL_SYSTEM, owner=Debt(TicketRef(TICKET_OWNER['id'])))
+    return apply_event(open_defect, DeclareClosure(ref=ref, closure=closure)).model_dump(mode='json')
+
+
+class TestSimplePathVeto:
+    @pytest.mark.parametrize(('mode', 'expected'), [
+        (DefectTestsMode.ENFORCE, False), (DefectTestsMode.SHADOW, True), (DefectTestsMode.OFF, True),
+    ])
+    def test_an_open_defect_keeps_enforce_off_the_simple_path(
+        self, tmp_path: Path, mode: DefectTestsMode, expected: bool,
+    ):
+        f = _make(tmp_path, mode, extra_metadata=_SIMPLE)
+        f.wf.config.simple_task_enabled = True
+
+        assert f.wf._should_run_simple_task() is expected
+
+    def test_a_pending_defect_does_not_veto(self, tmp_path: Path):
+        f = _make(
+            tmp_path, DefectTestsMode.ENFORCE,
+            extra_metadata={**_SIMPLE, DEFECTS_METADATA_KEY: [_pending_defect(REF)]},
+        )
+        f.wf.config.simple_task_enabled = True
+
+        assert f.wf._should_run_simple_task() is True
+
+
+def _simple_task_plan(artifacts: TaskArtifacts) -> None:
+    """What a SIMPLE_TASK leaves: one done impl step reproducing nothing, and SECOND_REF withdrawn."""
+    _write_plan(artifacts)
+    plan = artifacts.read_plan()
+    plan['steps'] = [{**plan['steps'][1], 'status': 'done', 'commit': 'abc123'}]
+    artifacts.write_plan(plan)
+    plan_tools._declare_withdrawn(artifacts, SECOND_REF, WithdrawalCode.TEST_WAS_WRONG.value)
+
+
+@pytest.mark.asyncio
+class TestSimpleTaskSite:
+    async def test_shadow_records_the_simple_plan_and_copies_its_declarations(self, tmp_path: Path):
+        f = _make(
+            tmp_path, DefectTestsMode.SHADOW, defects=(REF, SECOND_REF), architects=[_simple_task_plan],
+            extra_metadata=_SIMPLE,
+        )
+        f.wf.briefing.build_simple_task_prompt = AsyncMock(return_value='SIMPLE PROMPT')
+
+        assert await f.wf._run_simple_task() is WorkflowOutcome.PLANNED
+
+        assert f.plan_checks() == [_check_record(
+            site='simple_task', mode='shadow', outcome='missing', refs=[REF], action='proceed', repairs=0,
+        )]
+        defects = {
+            entry.ref: entry
+            for entry in map(DefectDeclaration.model_validate, f.metadata()[DEFECTS_METADATA_KEY])
+        }
+        assert defects[SECOND_REF].status is DefectStatus.PENDING
+        assert defects[REF].status is DefectStatus.OPEN
