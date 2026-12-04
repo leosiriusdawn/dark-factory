@@ -56,8 +56,8 @@ from shared.governed_exceptions import Debt, TicketRef
 from orchestrator.agents.review_briefing import ReviewBriefing, ReviewSubject
 from orchestrator.agents.roles import REVIEWER_COMPREHENSIVE
 from orchestrator.artifacts import TaskArtifacts
+from orchestrator.defect_record_writes import RECORD_DEFECT_OUTCOME_TOOL
 from orchestrator.escalation_rulings import Ruling as EscalationRuling
-from orchestrator.review_defects import RECORD_DEFECT_OUTCOME_TOOL
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import WorkflowOutcome
 

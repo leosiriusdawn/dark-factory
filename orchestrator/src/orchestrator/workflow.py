@@ -130,6 +130,7 @@ from orchestrator.config import EscalationConfig, ModuleConfig, OrchestratorConf
 from orchestrator.curator_submit import SubmitBatchResult, submit_task_batch
 from orchestrator.decision_note import decision_note_fields
 from orchestrator.declared_scope_outcome import declared_scope_outcome
+from orchestrator.defect_record_writes import send_defect_events
 from orchestrator.defect_records import awaits_a_ruling
 from orchestrator.delivered_checks import (
     DeliveredChecksBlock,
@@ -237,7 +238,6 @@ from orchestrator.review_defects import (
     reports_a_defect,
     review_defect_declarations,
     review_ruling_events,
-    send_defect_events,
     with_live_defect_records,
 )
 from orchestrator.review_inputs import gather_review_subject
