@@ -1,4 +1,7 @@
-"""No dispatched role's ``allowed_tools`` grants ``record_defect_outcome``.
+"""Which dispatched roles' ``allowed_tools`` grant the two defect-record tools.
+
+No role grants ``record_defect_outcome``; ``declare_defect`` is granted to
+exactly the roles that declare a defect off the planning path.
 
 Authority over a defect's proof and ruling is by tool exposure
 (``plans/defect-tests-prd.md`` decision 7): fused-memory has no authenticated
@@ -11,6 +14,10 @@ A grant can be the tool's own name, the whole ``mcp__fused-memory`` server, or
 a glob that matches it; the planted cases below show the predicate catches each
 form, so the guard over ``ROLES`` is not vacuous.
 
+``declare_defect`` is any filer's tool (decision 7), granted to IMPLEMENTER,
+DEBUGGER, STEWARD and SIMPLE_TASK (leaf ε). ARCHITECT declares through the plan
+instead, and reviewers, judges and the merger never declare.
+
 This pins the grant half only. ``allowed_tools`` is a permission allow list,
 so a session that mounts fused-memory can still reach the tool; denying it
 takes a ``disallowed_tools`` entry, which no role carries yet.
@@ -21,8 +28,13 @@ from fnmatch import fnmatchcase
 import pytest
 
 from orchestrator.agents.roles import ROLES
+from orchestrator.defect_record_writes import DECLARE_DEFECT_TOOL
 
 RECORD_DEFECT_OUTCOME = 'mcp__fused-memory__record_defect_outcome'
+DECLARE_DEFECT = 'mcp__fused-memory__' + DECLARE_DEFECT_TOOL
+
+#: The roles that declare defects, closures and retirements off the planning path.
+_DECLARING_ROLES = frozenset({'implementer', 'debugger', 'steward', 'simple_task'})
 
 
 def _server_of(tool: str) -> str:
@@ -76,3 +88,13 @@ def test_no_role_grants_record_defect_outcome() -> None:
         f'but these (role, allowed_tools entry) pairs grant it: '
         f'{grants}'
     )
+
+
+def test_exactly_the_declaring_roles_grant_declare_defect() -> None:
+    granting = {
+        name for name, role in ROLES.items()
+        if any(_grants(entry, DECLARE_DEFECT) for entry in role.allowed_tools)
+    }
+
+    assert granting == _DECLARING_ROLES
+    assert 'architect' not in granting

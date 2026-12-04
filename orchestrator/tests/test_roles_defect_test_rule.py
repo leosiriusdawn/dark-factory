@@ -12,6 +12,9 @@ The standing rule and its rationale live in
 
 from __future__ import annotations
 
+import asyncio
+from pathlib import Path
+
 import pytest
 from _role_splice_contract import (
     SpliceContract,
@@ -19,14 +22,20 @@ from _role_splice_contract import (
     assert_nonempty,
     assert_opens_own_section,
 )
+from fastmcp import Client
 
 from orchestrator.agents.roles import (
+    DEFECT_DECLARATION_PLAN_TOOLS,
+    DEFECT_DECLARATION_TOOL,
     DEFECT_TEST_RULE,
     ESCALATION_LADDER_CORE,
     FIXING_ROLE_PROMPT_BUILDERS,
     ROLES,
     splice_defect_test_rule,
 )
+from orchestrator.artifacts import TaskArtifacts
+from orchestrator.defect_record_writes import DECLARE_DEFECT_TOOL
+from orchestrator.mcp import plan_tools
 
 _SENTINEL = '\n## DEFECT-TEST-RULE-SENTINEL-7047\n'
 
@@ -160,3 +169,28 @@ class TestFixingRolePrompts:
                 '(PRD decision 17); reviewers, the judge and the merger do not.'
             ),
         )
+
+
+def _registered_plan_tools(root: Path) -> frozenset[str]:
+    async def listed() -> frozenset[str]:
+        async with Client(plan_tools.create_server(TaskArtifacts(root))) as client:
+            return frozenset(tool.name for tool in await client.list_tools())
+
+    return asyncio.run(listed())
+
+
+class TestDeclarationToolNames:
+    """The tool names the rule's declaration clause renders, held to their registrations."""
+
+    def test_every_declaration_plan_tool_is_registered(self, tmp_path):
+        assert DEFECT_DECLARATION_PLAN_TOOLS
+        assert set(DEFECT_DECLARATION_PLAN_TOOLS) <= _registered_plan_tools(tmp_path)
+
+    def test_the_declaration_tool_is_the_one_defect_record_writes_sends_to(self):
+        assert DEFECT_DECLARATION_TOOL == DECLARE_DEFECT_TOOL
+
+    @pytest.mark.parametrize(
+        'name', [*DEFECT_DECLARATION_PLAN_TOOLS, DEFECT_DECLARATION_TOOL],
+    )
+    def test_the_rule_names_each_declaration_tool(self, name):
+        assert name in DEFECT_TEST_RULE
