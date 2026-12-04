@@ -133,6 +133,19 @@ from orchestrator.decision_note import decision_note_fields
 from orchestrator.declared_scope_outcome import declared_scope_outcome
 from orchestrator.defect_record_writes import send_defect_events
 from orchestrator.defect_records import awaits_a_ruling
+from orchestrator.defect_tests import (
+    PlanCheckAction,
+    PlanCheckRecord,
+    PlanCheckSite,
+    declared_defects,
+    plan_check_action,
+    plan_check_applies,
+    plan_defect_declarations,
+    plan_reproduces_declared_defects,
+    recorded_retirements,
+    undelivered_plan_declarations,
+)
+from orchestrator.defect_tests_config import DefectTestsMode
 from orchestrator.delivered_checks import (
     DeliveredChecksBlock,
     gate_mark_done_on_delivered_checks,
@@ -6093,6 +6106,8 @@ class TaskWorkflow:
                 return outcome
             if outcome := await self._validate_prerequisites_or_block('initial plan'):
                 return outcome
+            if outcome := await self._gate_plan_on_declared_defects(PlanCheckSite.PLAN, 'initial plan'):
+                return outcome
         elif outcome := await self._revise_plan_keeping_done_steps(
             before_plan, build_prompt, revalidation_changed_files, text_drift,
         ):
@@ -6459,12 +6474,13 @@ class TaskWorkflow:
         self, before: dict, build_prompt: PromptBuilder,
         changed_files: list[str], text_drift: TaskTextDrift | None,
     ) -> WorkflowOutcome | None:
-        """Until β and the prerequisite check pass, every exit puts *before* back, so the next dispatch revalidates under β instead of taking the completion pass or fresh-plan branch."""
+        """Until β, the prerequisite check and the declared-defect plan check pass, every exit puts *before* back, so the next dispatch revalidates under β instead of taking the completion pass or fresh-plan branch."""
         try:
             outcome = (
                 await self._run_architect_for_plan(build_prompt)
                 or await self._enforce_done_step_integrity(before, changed_files, text_drift)
                 or await self._validate_prerequisites_or_block('initial plan')
+                or await self._gate_plan_on_declared_defects(PlanCheckSite.PLAN, 'initial plan')
             )
         except BaseException:
             self._restore_plan_under_exception(before)
@@ -7145,6 +7161,96 @@ class TaskWorkflow:
             self.task_id,
         )
         return False
+
+    async def _live_defect_metadata(self) -> dict:
+        metadata = (await self._task_with_live_defect_records()).get('metadata')
+        return metadata if isinstance(metadata, dict) else {}
+
+    async def _record_plan_check(
+        self, site: PlanCheckSite, *, repaired: bool,
+    ) -> PlanCheckRecord | None:
+        """Copy the plan's defect declarations to the task, then check the plan against the task's live defects (PRD I5).
+
+        The copy runs in every mode: declarations are contract writes, not a
+        gate. None when the mode is off or the check has nothing to say;
+        otherwise the record, emitted as ``defect_plan_check``.
+        """
+        assert self.artifacts is not None
+        plan = self.artifacts.read_plan()
+        metadata = await self._live_defect_metadata()
+        undelivered = undelivered_plan_declarations(
+            plan_defect_declarations(plan), declared_defects(metadata), recorded_retirements(metadata),
+        )
+        if undelivered:
+            await send_defect_events(
+                self.scheduler.dispatch_tool, project_root=str(self.config.project_root),
+                task_id=self.task_id, events=undelivered,
+            )
+            metadata = await self._live_defect_metadata()
+        settings = self.config.defect_tests
+        defects = declared_defects(metadata)
+        if settings.mode is DefectTestsMode.OFF or not plan_check_applies(plan, defects):
+            return None
+        check = plan_reproduces_declared_defects(plan, defects)
+        repairs_total = self.artifacts.get_defect_plan_repairs_total()
+        action = plan_check_action(
+            check, mode=settings.mode, site=site, repairs_total=repairs_total,
+            max_repairs=settings.max_plan_repairs, repaired=repaired,
+        )
+        record = PlanCheckRecord(
+            site=site, mode=settings.mode, check=check, action=action, repairs_total=repairs_total,
+        )
+        if self.event_store:
+            self.event_store.emit(
+                EventType.defect_plan_check, task_id=self.task_id, phase='plan', data=record.event_data(),
+            )
+        return record
+
+    async def _gate_plan_on_declared_defects(
+        self, site: PlanCheckSite, context: str,
+    ) -> WorkflowOutcome | None:
+        """The I5 plan gate at a plan or replan site: None lets the plan proceed, else the task is blocked.
+
+        A refused plan gets at most one repair pass here, which must leave the
+        prerequisites valid and is checked again.
+        """
+        repaired = False
+        while (record := await self._record_plan_check(site, repaired=repaired)) is not None:
+            if record.action is PlanCheckAction.PROCEED:
+                return None
+            if record.action is not PlanCheckAction.REPAIR or not await self._repair_defect_plan(record.check):
+                return await self._block_on_plan_check(record, context)
+            if outcome := await self._validate_prerequisites_or_block(context):
+                return outcome
+            repaired = True
+        return None
+
+    async def _repair_defect_plan(self, check: PlanCheck) -> bool:
+        """One architect pass over the plan *check* refused; True when it left a confirmed plan with steps.
+
+        The repair is counted before it runs, so a run that dies mid-repair
+        still spends the task-lifetime allowance.
+        """
+        assert self.artifacts is not None and self.worktree is not None
+        self.artifacts.set_review_counters(
+            defect_plan_repairs_total=self.artifacts.get_defect_plan_repairs_total() + 1,
+        )
+        build_prompt = partial(self.briefing.build_defect_plan_repair_prompt, self.task, check)
+        try:
+            await self._invoke(ARCHITECT, build_prompt, self.worktree)
+        except Exception:
+            logger.warning('Task %s: the defect plan repair invocation failed', self.task_id, exc_info=True)
+            return False
+        self.plan = self.artifacts.read_plan()
+        return bool(self.plan.get('steps')) and bool(self.plan.get('_finalized_at'))
+
+    async def _block_on_plan_check(self, record: PlanCheckRecord, context: str) -> WorkflowOutcome:
+        refs = ', '.join(record.check.defect_refs)
+        return await self._mark_blocked(
+            f'Planning refused ({context}): the plan does not reproduce declared defects '
+            f'{refs} ({record.check.outcome})',
+            detail=json.dumps(record.event_data(), indent=2),
+        )
 
     async def _read_fresh_backend_metadata(
         self,
@@ -9760,6 +9866,8 @@ class TaskWorkflow:
                     detail=f'Replan content:\n{plan_dump[:4000]}',
                 )
             if outcome := await self._validate_prerequisites_or_block('replan'):
+                return outcome
+            if outcome := await self._gate_plan_on_declared_defects(PlanCheckSite.REPLAN, 'replan'):
                 return outcome
             self.artifacts.stamp_plan_provenance(
                 self.session_id, task_text_fp=stamped_fp, base_commit=stamped_base,
