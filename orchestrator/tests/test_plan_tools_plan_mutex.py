@@ -19,8 +19,10 @@ import pytest
 from _git_fixtures import RepoSeed, seed_repo
 from _plan_model_helpers import read_model
 from _plan_mutex_race import HOLDER_MARKER_KEY, mark_holder, race_writer_against_held_mutex
+from shared.defects import mint_redmain_ref
 
 from orchestrator.artifacts import PlanMutexNotHeld, PlanState, TaskArtifacts
+from orchestrator.defect_tests import plan_defect_declarations
 from orchestrator.mcp import plan_markup_stamp
 from orchestrator.mcp.plan_tools import (
     _add_design_decision,
@@ -29,6 +31,8 @@ from orchestrator.mcp.plan_tools import (
     _add_reuse_item,
     _confirm_plan,
     _create_plan,
+    _declare_not_reproducible,
+    _declare_withdrawn,
     _drop_plan_file,
     _mark_step_committed,
     _mark_step_done,
@@ -36,10 +40,12 @@ from orchestrator.mcp.plan_tools import (
     _record_step_deviation,
     _remove_plan_step,
     _replace_plan_step,
+    _retire_defect_test,
     _supersede_design_decision,
     _update_plan_metadata,
 )
 
+_DEFECT_REF = mint_redmain_ref('0123456789abcdef')
 _SEED = RepoSeed(files=(('.gitignore', '.task/\n'), ('m.py', 'x = 1\n')), message='Initial')
 _REJECTIONS = plan_markup_stamp.PLAN_MARKUP_REJECTIONS_KEY
 _UNBLOCKED_WRITER_BOUND_SECS = 10.0
@@ -92,6 +98,10 @@ def _stamp_one_rejection(plan: dict) -> None:
 
 def _one_rejection_carried(plan: dict) -> bool:
     return plan.get(_REJECTIONS, {}).get('count') == 1
+
+
+def _declared_refs(plan: dict) -> list[str]:
+    return [event.ref for event in plan_defect_declarations(plan)]
 
 
 def _add_then_supersede_decision(ta: TaskArtifacts, head: str) -> dict[str, Any]:
@@ -215,6 +225,23 @@ _CENSUS = [
         ),
         after_stamped=PlanState.STAMPED,
     ), id='mark_step_committed'),
+    pytest.param(_Case(
+        mutate=lambda ta, head: _declare_not_reproducible(
+            ta, _DEFECT_REF, 'needs_external_system', {'type': 'task', 'id': 1},
+        ),
+        landed=lambda plan, head: _declared_refs(plan) == [_DEFECT_REF],
+        after_stamped=PlanState.STAMPED,
+    ), id='declare_not_reproducible'),
+    pytest.param(_Case(
+        mutate=lambda ta, head: _declare_withdrawn(ta, _DEFECT_REF, 'not_a_defect'),
+        landed=lambda plan, head: _declared_refs(plan) == [_DEFECT_REF],
+        after_stamped=PlanState.STAMPED,
+    ), id='declare_withdrawn'),
+    pytest.param(_Case(
+        mutate=lambda ta, head: _retire_defect_test(ta, _DEFECT_REF, 'test_relocated'),
+        landed=lambda plan, head: _declared_refs(plan) == [_DEFECT_REF],
+        after_stamped=PlanState.STAMPED,
+    ), id='retire_defect_test'),
 ]
 
 

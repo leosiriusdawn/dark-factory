@@ -44,12 +44,22 @@ import re
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Concatenate, ParamSpec, TypeVar
 
 from fastmcp import FastMCP
-from shared.defects import MalformedDefectRef, parse_ref
+from pydantic import ValidationError
+from shared.defects import (
+    DeclareClosure,
+    DeclareRetirement,
+    ExemptionReason,
+    MalformedDefectRef,
+    RetirementCode,
+    WithdrawalCode,
+    parse_ref,
+)
 from shared.markup_override_param import accepts_markup_override
 from shared.mcp_markup_middleware import (
     HostAttribution,
@@ -1091,6 +1101,85 @@ def _remove_plan_step(
     )
 
 
+def _declaration_added(
+    plan: dict[str, Any],
+    build: Callable[[], defect_tests.PlanDeclaration],
+    reasons: type[StrEnum],
+) -> dict[str, Any]:
+    """Record the declaration *build* makes on *plan* and answer ok, or answer its refusal and leave *plan* alone."""
+    try:
+        event = build()
+    except ValidationError as exc:
+        allowed = [reason.value for reason in reasons]
+        return {
+            'status': 'error',
+            'message': f'The declaration is refused; the allowed reasons are {allowed}. {exc}',
+            'allowed_reasons': allowed,
+        }
+    plan[defect_tests.PLAN_DEFECT_DECLARATIONS_KEY] = defect_tests.with_plan_declaration(
+        plan.get(defect_tests.PLAN_DEFECT_DECLARATIONS_KEY) or [], event,
+    )
+    return {'status': 'ok', 'declared': event.event.value, 'ref': event.ref}
+
+
+@_plan_mutation
+def _declare_not_reproducible(
+    artifacts: TaskArtifacts, ref: str, reason: str, owner: dict[str, Any],
+) -> dict[str, Any]:
+    plan, markup_facts = _read_plan_repaired(artifacts)
+    if not plan:
+        return {'status': 'error', 'message': 'No plan exists. Call create_plan first.'}
+    response = _declaration_added(
+        plan,
+        lambda: DeclareClosure.model_validate({
+            'ref': ref, 'closure': {'kind': 'exemption', 'reason': reason, 'owner': owner},
+        }),
+        ExemptionReason,
+    )
+    if response['status'] == 'ok':
+        artifacts.write_plan_model(_body_edit(plan), mutex_held=True)
+    return _with_markup_repairs(response, markup_facts)
+
+
+@_plan_mutation
+def _declare_withdrawn(
+    artifacts: TaskArtifacts, ref: str, reason: str, duplicate_of: str | None = None,
+) -> dict[str, Any]:
+    plan, markup_facts = _read_plan_repaired(artifacts)
+    if not plan:
+        return {'status': 'error', 'message': 'No plan exists. Call create_plan first.'}
+    response = _declaration_added(
+        plan,
+        lambda: DeclareClosure.model_validate({
+            'ref': ref,
+            'closure': {'kind': 'withdrawal', 'reason': {'reason': reason, 'ref': duplicate_of}},
+        }),
+        WithdrawalCode,
+    )
+    if response['status'] == 'ok':
+        artifacts.write_plan_model(_body_edit(plan), mutex_held=True)
+    return _with_markup_repairs(response, markup_facts)
+
+
+@_plan_mutation
+def _retire_defect_test(
+    artifacts: TaskArtifacts, ref: str, reason: str, superseded_by: str | None = None,
+) -> dict[str, Any]:
+    plan, markup_facts = _read_plan_repaired(artifacts)
+    if not plan:
+        return {'status': 'error', 'message': 'No plan exists. Call create_plan first.'}
+    response = _declaration_added(
+        plan,
+        lambda: DeclareRetirement.model_validate({
+            'retirement': {'ref': ref, 'reason': {'reason': reason, 'ref': superseded_by}},
+        }),
+        RetirementCode,
+    )
+    if response['status'] == 'ok':
+        artifacts.write_plan_model(_body_edit(plan), mutex_held=True)
+    return _with_markup_repairs(response, markup_facts)
+
+
 @_plan_mutation
 def _replace_plan_step(
     artifacts: TaskArtifacts,
@@ -2079,6 +2168,57 @@ def _server_with_every_tool(
                 reproduces; omitted on replace means [].
         """
         return _replace_plan_step(artifacts, step_id, step_type, description, reproduces)
+
+    @tool
+    @accepts_markup_override
+    def declare_not_reproducible(ref: str, reason: str, owner: dict[str, Any]) -> dict[str, Any]:
+        """Declare on the plan that a declared defect cannot be proven by a test.
+
+        Records the declaration on the plan; the orchestrator declares it on
+        the task when it checks the plan, and the reviewer rules on it. A
+        second declaration for the same ref replaces the first.
+
+        Args:
+            ref: The declared defect's ref.
+            reason: One of nondeterministic_environment, needs_external_system,
+                no_runnable_harness.
+            owner: Who owes the proof: {"type": "task" | "ticket", "id": <id>}.
+        """
+        return _declare_not_reproducible(artifacts, ref, reason, owner)
+
+    @tool
+    @accepts_markup_override
+    def declare_withdrawn(ref: str, reason: str, duplicate_of: str | None = None) -> dict[str, Any]:
+        """Declare on the plan that a declared defect is not one to prove.
+
+        Records the declaration on the plan; the orchestrator declares it on
+        the task when it checks the plan, and the reviewer rules on it. A
+        second declaration for the same ref replaces the first.
+
+        Args:
+            ref: The declared defect's ref.
+            reason: One of not_a_defect, test_was_wrong, duplicate_of.
+            duplicate_of: The ref this defect duplicates; required with
+                reason duplicate_of and refused otherwise.
+        """
+        return _declare_withdrawn(artifacts, ref, reason, duplicate_of)
+
+    @tool
+    @accepts_markup_override
+    def retire_defect_test(ref: str, reason: str, superseded_by: str | None = None) -> dict[str, Any]:
+        """Declare on the plan that this change removes a proven defect's test.
+
+        Records the declaration on the plan; the orchestrator declares it on
+        the task when it checks the plan, and the reviewer rules on it. A
+        second retirement for the same ref replaces the first.
+
+        Args:
+            ref: The proven defect's ref.
+            reason: One of feature_removed, superseded_by, test_relocated.
+            superseded_by: The ref whose test supersedes this one; required
+                with reason superseded_by and refused otherwise.
+        """
+        return _retire_defect_test(artifacts, ref, reason, superseded_by)
 
     @tool
     @accepts_markup_override

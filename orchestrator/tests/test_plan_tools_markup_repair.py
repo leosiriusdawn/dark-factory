@@ -59,6 +59,7 @@ from _plan_markup_fixtures import (
     isolate_the_refusal_memo,  # noqa: F401 — autouse; pytest resolves it by name
     on_disk,
 )
+from shared.defects import ExemptionReason, RetirementCode, WithdrawalCode, mint_redmain_ref
 from shared.plan_deviation import DEVIATION_KINDS
 from shared.toolcall_markup import detect
 
@@ -67,7 +68,11 @@ from orchestrator.artifacts import (
     ArtifactWriteError,
     TaskArtifacts,
 )
+from orchestrator.defect_tests import plan_defect_declarations
 from orchestrator.mcp import plan_markup_repair, plan_tools
+
+#: A well-formed defect ref for the probes of the defect declaration tools.
+_PROBE_DEFECT_REF = mint_redmain_ref('0123456789abcdef')
 
 # ---------------------------------------------------------------------------
 # The four REAL specimen shapes, measured on the 28 corrupted live plans.
@@ -496,6 +501,12 @@ def _alternate_writer_changed_the_cell(
             kwargs[name] = False
         elif name == 'reproduces':
             kwargs[name] = []
+        elif name == 'ref':
+            kwargs[name] = _PROBE_DEFECT_REF
+        elif name == 'owner':
+            kwargs[name] = {'type': 'task', 'id': 1}
+        elif name in ('duplicate_of', 'superseded_by'):
+            kwargs[name] = None
         elif name in ('sha', 'commit_sha', 'commit'):
             kwargs[name] = _head_sha(artifacts.worktree)
         elif name == 'disposition':
@@ -2669,6 +2680,10 @@ def _step_removed(plan: dict, _sha: str) -> None:
     assert [s['id'] for s in plan['steps']] == ['step-1']
 
 
+def _declared(plan: dict, _sha: str) -> None:
+    assert [event.ref for event in plan_defect_declarations(plan)] == [_PROBE_DEFECT_REF]
+
+
 def _step_replaced(plan: dict, _sha: str) -> None:
     assert plan['steps'][1]['type'] == 'impl'
     assert plan['steps'][1]['description'] == 'A newly written step description.'
@@ -2803,6 +2818,30 @@ READ_PATH_CASES = [
         ),
         lambda _sha: {'status': 'ok', 'replaced': 'step-2'},
         _step_replaced,
+    ),
+    (
+        'declare_not_reproducible',
+        lambda a, _sha: plan_tools._declare_not_reproducible(
+            a, _PROBE_DEFECT_REF, ExemptionReason.NEEDS_EXTERNAL_SYSTEM.value, {'type': 'task', 'id': 1},
+        ),
+        lambda _sha: {'status': 'ok', 'declared': 'declare_closure', 'ref': _PROBE_DEFECT_REF},
+        _declared,
+    ),
+    (
+        'declare_withdrawn',
+        lambda a, _sha: plan_tools._declare_withdrawn(
+            a, _PROBE_DEFECT_REF, WithdrawalCode.TEST_WAS_WRONG.value,
+        ),
+        lambda _sha: {'status': 'ok', 'declared': 'declare_closure', 'ref': _PROBE_DEFECT_REF},
+        _declared,
+    ),
+    (
+        'retire_defect_test',
+        lambda a, _sha: plan_tools._retire_defect_test(
+            a, _PROBE_DEFECT_REF, RetirementCode.FEATURE_REMOVED.value,
+        ),
+        lambda _sha: {'status': 'ok', 'declared': 'declare_retirement', 'ref': _PROBE_DEFECT_REF},
+        _declared,
     ),
     (
         'confirm_plan',

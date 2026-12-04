@@ -358,3 +358,20 @@ class TestDeclarationsOnThePlan:
         assert (await declare(artifacts))['status'] == 'ok'
 
         assert artifacts.read_plan()['_finalized_at'] == confirmed_at
+
+
+@pytest.mark.parametrize(
+    ('tool_name', 'reasons'),
+    [
+        ('declare_not_reproducible', ExemptionReason),
+        ('declare_withdrawn', WithdrawalCode),
+        ('retire_defect_test', RetirementCode),
+    ],
+)
+async def test_each_declaration_tool_describes_every_allowed_reason(artifacts, tool_name, reasons):
+    async with Client(plan_tools.create_server(artifacts)) as client:
+        (tool,) = [tool for tool in await client.list_tools() if tool.name == tool_name]
+
+    assert tool.description is not None
+    for reason in reasons:
+        assert reason.value in tool.description
