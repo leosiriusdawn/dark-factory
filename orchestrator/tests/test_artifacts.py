@@ -2785,6 +2785,38 @@ class TestReviewCounters:
         assert rec['reviewer_fingerprint'] == 'FP1'
 
 
+class TestDefectPlanRepairsCounter:
+    """The task-lifetime count of defect plan repairs (plans/defect-tests-prd.md leaf ε)."""
+
+    def test_defaults_zero_without_review_state(self, artifacts: TaskArtifacts):
+        assert not artifacts.artifact_path('review_state.json').exists()
+        assert artifacts.get_defect_plan_repairs_total() == 0
+
+    def test_persists_and_preserves_the_other_review_state(self, artifacts: TaskArtifacts):
+        artifacts.record_review_verdict('tree_abc', 'suggestions_only', True)
+        artifacts.set_review_counters(amendment_rounds_total=3, review_cycles_total=1)
+
+        artifacts.set_review_counters(defect_plan_repairs_total=2)
+
+        assert artifacts.get_defect_plan_repairs_total() == 2
+        assert artifacts.get_amendment_rounds_total() == 3
+        assert artifacts.get_review_cycles_total() == 1
+        rec = artifacts.get_cached_verdict('tree_abc')
+        assert rec is not None and rec['verdict'] == 'suggestions_only'
+
+    def test_setting_another_counter_leaves_it_intact(self, artifacts: TaskArtifacts):
+        artifacts.set_review_counters(defect_plan_repairs_total=2)
+
+        artifacts.set_review_counters(review_cycles_total=4)
+
+        assert artifacts.get_defect_plan_repairs_total() == 2
+
+    def test_survives_a_redispatch(self, artifacts: TaskArtifacts, worktree: Path):
+        artifacts.set_review_counters(defect_plan_repairs_total=1)
+
+        assert TaskArtifacts(worktree).get_defect_plan_repairs_total() == 1
+
+
 _LANE_ARTIFACT_WRITERS: dict[str, Callable[[TaskArtifacts], None]] = {
     'plan.json': lambda a: a.write_plan({'steps': [{'id': 'step-1', 'status': 'pending', 'commit': None}]}),
     'iterations.jsonl': lambda a: a.append_iteration_log({'iteration': 1}),
