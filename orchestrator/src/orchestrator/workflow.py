@@ -144,6 +144,7 @@ from orchestrator.defect_tests import (
     plan_reproduces_declared_defects,
     recorded_retirements,
     undelivered_plan_declarations,
+    vetoes_simple_path,
 )
 from orchestrator.defect_tests_config import DefectTestsMode
 from orchestrator.delivered_checks import (
@@ -6745,6 +6746,16 @@ class TaskWorkflow:
         signal the caller should fall through to the architect path."""
         assert self.artifacts is not None and self.worktree is not None
 
+        # Enforce sends a plan that misses a declared defect to the architect
+        # path, whose own plan check repairs or blocks it (PRD I5).
+        record = await self._record_plan_check(PlanCheckSite.REVALIDATION_SKIP, repaired=False)
+        if record is not None and record.action is PlanCheckAction.FALL_THROUGH:
+            logger.info(
+                'Task %s: revalidation skip declined — the plan does not reproduce declared defects %s',
+                self.task_id, list(record.check.defect_refs),
+            )
+            return None
+
         # Re-derive modules from plan files; if scope grew, ask scheduler
         # to expand the lock. Denial means a sibling task holds an
         # overlapping module — fall through to the architect path which
@@ -6825,6 +6836,10 @@ class TaskWorkflow:
         SIMPLE_TASK dispatch has demonstrably exhausted its turn cap
         (``_stamp_simple_saturated``), the "simple" label is retired and every
         subsequent dispatch takes the full architect path.
+
+        ``vetoes_simple_path`` is the defect-test runtime veto (task 7052): in
+        enforce, a task with an open declared defect takes the architect path,
+        whose plan check can repair or block its plan.
         """
         from orchestrator.agents.triage import is_declared_simple_task
         metadata = self.task.get('metadata') or {}
@@ -6835,6 +6850,7 @@ class TaskWorkflow:
             and not metadata.get('force_full_path')
             and is_declared_simple_task(self.task)
             and not RoutingState.from_metadata(metadata).simple_saturated
+            and not vetoes_simple_path(self.config.defect_tests.mode, declared_defects(metadata))
         )
 
     async def _run_simple_task(self) -> WorkflowOutcome | None:
@@ -6964,6 +6980,9 @@ class TaskWorkflow:
                 'SIMPLE_TASK plan expansion',
             )
 
+        # Post-hoc record only: enforce keeps a task with an open defect off
+        # this path in _should_run_simple_task.
+        await self._record_plan_check(PlanCheckSite.SIMPLE_TASK, repaired=False)
         await self._stamp_optimistic_path('simple_task')
 
         if self.event_store:
