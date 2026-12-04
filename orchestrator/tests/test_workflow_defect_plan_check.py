@@ -1,0 +1,366 @@
+"""The declared-defect plan check at the workflow's plan sites (task 7052, defect-tests ε).
+
+plans/defect-tests-prd.md B2 and I5, and the declaration half of B8, B9 and
+B23. ``_plan()`` is driven with the agent-dispatch seam (``_invoke``)
+scripted, as test_workflow_plan_repair_replan.py does; the task's defect
+records live in FakeScheduler.task_data, folded by FakeDefectRecords.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from _defect_workflow_run import DefectRun
+from _info_l0_router_fixtures import TASK_ID as RUN_TASK_ID
+from _orch_helpers import pydantic_spec
+from _replanning_review_stub import ReplanningReviewStub
+from _workflow_helpers import FakeScheduler, agent_side_artifacts
+from shared.cli_invoke import AgentResult
+from shared.defects import (
+    DEFECT_TEST_RETIREMENTS_METADATA_KEY,
+    DEFECTS_METADATA_KEY,
+    DefectDeclaration,
+    DefectOrigin,
+    DefectStatus,
+    ExemptionReason,
+    IssueKind,
+    PlanCheck,
+    PlanCheckOutcome,
+    Retirement,
+    RetirementCode,
+    RetirementState,
+    WithdrawalCode,
+    mint_human_ref,
+    mint_review_ref,
+)
+
+from orchestrator.artifacts import TaskArtifacts
+from orchestrator.config import OrchestratorConfig
+from orchestrator.defect_tests_config import DefectTestsConfig, DefectTestsMode
+from orchestrator.event_store import EventStore, EventType
+from orchestrator.mcp import plan_tools
+from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
+
+TASK_ID = '7052'
+DECLARED_AT = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+ADDED_AT = (DECLARED_AT + timedelta(hours=1)).isoformat()
+REF = mint_human_ref(datetime(2026, 12, 1, 11, 0, tzinfo=UTC), 'farewell crashes')
+SECOND_REF = mint_human_ref(datetime(2026, 12, 1, 11, 30, tzinfo=UTC), 'greeting drops a comma')
+RETIRED_REF = mint_human_ref(datetime(2026, 11, 1, 11, 0, tzinfo=UTC), 'shout was too loud')
+TICKET_OWNER = {'type': 'ticket', 'id': 'tkt_0RW782Z6RY3X8W8Q3NX8J1EKD0'}
+_ARCHITECT_CONFIRMED_AT = '2026-12-01T13:00:00+00:00'
+_REPAIR_CONFIRMED_AT = '2026-12-01T14:00:00+00:00'
+
+
+def _defect(ref: str) -> dict[str, Any]:
+    return DefectDeclaration(
+        ref=ref, origin=DefectOrigin.HUMAN, summary='farewell crashes', declared_at=DECLARED_AT,
+        declared_by='leo', status=DefectStatus.OPEN,
+    ).model_dump(mode='json')
+
+
+def _task(defects: Sequence[str]) -> dict[str, Any]:
+    metadata: dict[str, Any] = {'files': ['mod_a/x.py']}
+    if defects:
+        metadata[DEFECTS_METADATA_KEY] = [_defect(ref) for ref in defects]
+    return {'id': TASK_ID, 'title': 'T', 'description': 'd', 'metadata': metadata}
+
+
+def _write_plan(
+    artifacts: TaskArtifacts, *, reproduces: Sequence[str] = (), confirmed_at: str = _ARCHITECT_CONFIRMED_AT,
+) -> None:
+    """A confirmed two-step plan; its test step reproduces *reproduces*."""
+    artifacts.write_plan({
+        'task_id': TASK_ID,
+        'title': 'T',
+        'analysis': 'a',
+        'files': ['mod_a/x.py'],
+        'prerequisites': [],
+        'steps': [
+            {'id': 'step-1', 'type': 'test', 'description': 'reproduce', 'status': 'pending',
+             'commit': None, 'reproduces': list(reproduces), 'added_at': ADDED_AT},
+            {'id': 'step-2', 'type': 'impl', 'description': 'fix', 'status': 'pending',
+             'commit': None, 'reproduces': [], 'added_at': ADDED_AT},
+        ],
+        'design_decisions': [],
+        'reuse': [],
+        '_finalized_at': confirmed_at,
+    })
+
+
+Architect = Callable[[TaskArtifacts], None]
+
+
+@dataclass
+class _Fixture:
+    wf: TaskWorkflow
+    artifacts: TaskArtifacts
+    scheduler: FakeScheduler
+    events: EventStore
+    briefing: MagicMock
+    invoke: AsyncMock
+    mark_blocked: AsyncMock
+
+    def plan_checks(self) -> list[dict[str, Any]]:
+        return [row['data'] for row in self.events.fetch_events_by_type(EventType.defect_plan_check)]
+
+    def metadata(self) -> dict[str, Any]:
+        return self.scheduler.task_data[TASK_ID]['metadata']
+
+
+def _make(
+    tmp_path: Path, mode: DefectTestsMode, *, defects: Sequence[str] = (REF,), architects: Sequence[Architect],
+) -> _Fixture:
+    """A workflow over *defects* whose n-th architect dispatch runs ``architects[n]``."""
+    task = _task(defects)
+    assignment = MagicMock()
+    assignment.task_id = TASK_ID
+    assignment.task = copy.deepcopy(task)
+    assignment.modules = ['mod_a']
+
+    config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
+    config.fused_memory.project_id = 'dark_factory'
+    config.fused_memory.url = 'http://localhost:8002'
+    config.lock_depth = 2
+    config.project_root = tmp_path / 'proj'
+    config.defect_tests = DefectTestsConfig(mode=mode)
+
+    scheduler = FakeScheduler()
+    scheduler.task_data[TASK_ID] = copy.deepcopy(task)
+
+    git_ops = MagicMock()
+    git_ops.get_main_sha = AsyncMock(return_value='currentmain')
+
+    escalation_queue = MagicMock()
+    escalation_queue.get_by_task = MagicMock(return_value=[])
+
+    briefing = MagicMock()
+    briefing.build_architect_prompt = AsyncMock(return_value='ARCHITECT PROMPT')
+    briefing.build_defect_plan_repair_prompt = AsyncMock(return_value='DEFECT REPAIR PROMPT')
+
+    events = EventStore(tmp_path / 'events.db', 'run-1')
+    wf = TaskWorkflow(
+        assignment=assignment, config=config, git_ops=git_ops, scheduler=scheduler,
+        briefing=briefing, mcp=MagicMock(), escalation_queue=escalation_queue, event_store=events,
+    )
+    worktree = tmp_path / 'wt'
+    worktree.mkdir(parents=True)
+    artifacts = TaskArtifacts(worktree)
+    artifacts.init(TASK_ID, 'T', 'd', base_commit='oldbase')
+    wf.artifacts = artifacts
+    wf.worktree = worktree
+
+    scripted = list(architects)
+
+    async def dispatch(_role, build_prompt, *_args, **_kwargs) -> AgentResult:
+        await build_prompt()
+        scripted.pop(0)(artifacts)
+        return AgentResult(success=True, output='done', cost_usd=1.0, duration_ms=1000, turns=3)
+
+    invoke = AsyncMock(side_effect=dispatch)
+    wf._invoke = invoke  # type: ignore[method-assign]
+    mark_blocked = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
+    wf._mark_blocked = mark_blocked  # type: ignore[method-assign]
+    wf._handle_no_plan_failure = AsyncMock(return_value=WorkflowOutcome.BLOCKED)  # type: ignore[method-assign]
+    wf._write_decisions_to_memory = AsyncMock()  # type: ignore[method-assign]
+    return _Fixture(
+        wf=wf, artifacts=artifacts, scheduler=scheduler, events=events, briefing=briefing,
+        invoke=invoke, mark_blocked=mark_blocked,
+    )
+
+
+def _missing_plan(artifacts: TaskArtifacts) -> None:
+    _write_plan(artifacts)
+
+
+def _reproducing_plan(artifacts: TaskArtifacts) -> None:
+    _write_plan(artifacts, reproduces=(REF,))
+
+
+def _repair_reproducing(artifacts: TaskArtifacts) -> None:
+    _write_plan(artifacts, reproduces=(REF,), confirmed_at=_REPAIR_CONFIRMED_AT)
+
+
+def _repair_still_missing(artifacts: TaskArtifacts) -> None:
+    _write_plan(artifacts, confirmed_at=_REPAIR_CONFIRMED_AT)
+
+
+def _check_record(*, site: str, mode: str, outcome: str, refs: Sequence[str], action: str, repairs: int) -> dict:
+    return {
+        'site': site, 'mode': mode, 'outcome': outcome, 'defect_refs': list(refs),
+        'action': action, 'defect_plan_repairs_total': repairs,
+    }
+
+
+@pytest.mark.asyncio
+class TestPlanSite:
+    async def test_shadow_records_a_missing_reproduction_and_proceeds(self, tmp_path: Path):
+        f = _make(tmp_path, DefectTestsMode.SHADOW, architects=[_missing_plan])
+
+        assert await f.wf._plan() is WorkflowOutcome.PLANNED
+
+        assert f.plan_checks() == [_check_record(
+            site='plan', mode='shadow', outcome='missing', refs=[REF], action='proceed', repairs=0,
+        )]
+        assert f.invoke.await_count == 1
+        f.briefing.build_defect_plan_repair_prompt.assert_not_awaited()
+
+    async def test_enforce_repairs_a_missing_reproduction_once(self, tmp_path: Path):
+        f = _make(tmp_path, DefectTestsMode.ENFORCE, architects=[_missing_plan, _repair_reproducing])
+
+        assert await f.wf._plan() is WorkflowOutcome.PLANNED
+
+        assert f.invoke.await_count == 2
+        f.briefing.build_defect_plan_repair_prompt.assert_awaited_once()
+        task, check = f.briefing.build_defect_plan_repair_prompt.await_args.args[:2]
+        assert task is f.wf.task
+        assert check == PlanCheck(outcome=PlanCheckOutcome.MISSING, defect_refs=(REF,))
+        assert f.artifacts.get_defect_plan_repairs_total() == 1
+        assert [record['action'] for record in f.plan_checks()] == ['repair', 'proceed']
+        f.mark_blocked.assert_not_awaited()
+
+    async def test_enforce_blocks_when_the_repair_still_misses(self, tmp_path: Path):
+        f = _make(tmp_path, DefectTestsMode.ENFORCE, architects=[_missing_plan, _repair_still_missing])
+
+        assert await f.wf._plan() is WorkflowOutcome.BLOCKED
+
+        assert f.invoke.await_count == 2
+        f.mark_blocked.assert_awaited_once()
+        blocking = f.plan_checks()[-1]
+        assert blocking == _check_record(
+            site='plan', mode='enforce', outcome='missing', refs=[REF], action='block', repairs=1,
+        )
+        assert json.loads(f.mark_blocked.await_args.kwargs['detail']) == blocking
+
+    async def test_enforce_blocks_without_repair_once_the_budget_is_spent(self, tmp_path: Path):
+        f = _make(tmp_path, DefectTestsMode.ENFORCE, architects=[_missing_plan])
+        f.artifacts.set_review_counters(defect_plan_repairs_total=1)
+
+        assert await f.wf._plan() is WorkflowOutcome.BLOCKED
+
+        assert f.invoke.await_count == 1
+        f.briefing.build_defect_plan_repair_prompt.assert_not_awaited()
+        assert [record['action'] for record in f.plan_checks()] == ['block']
+
+    async def test_off_records_nothing_and_repairs_nothing(self, tmp_path: Path):
+        f = _make(tmp_path, DefectTestsMode.OFF, architects=[_missing_plan])
+
+        assert await f.wf._plan() is WorkflowOutcome.PLANNED
+
+        assert f.plan_checks() == []
+        assert f.invoke.await_count == 1
+
+    async def test_a_task_without_defects_or_reproductions_records_nothing(self, tmp_path: Path):
+        f = _make(tmp_path, DefectTestsMode.ENFORCE, defects=(), architects=[_missing_plan])
+
+        assert await f.wf._plan() is WorkflowOutcome.PLANNED
+
+        assert f.plan_checks() == []
+
+    async def test_a_reproducing_plan_proceeds_in_enforce(self, tmp_path: Path):
+        f = _make(tmp_path, DefectTestsMode.ENFORCE, architects=[_reproducing_plan])
+
+        assert await f.wf._plan() is WorkflowOutcome.PLANNED
+
+        assert [record['outcome'] for record in f.plan_checks()] == ['ok']
+        assert f.invoke.await_count == 1
+
+
+def _declaring_plan(artifacts: TaskArtifacts) -> None:
+    """A plan that reproduces nothing but closes both defects and retires another's test."""
+    _write_plan(artifacts)
+    plan_tools._declare_not_reproducible(artifacts, REF, ExemptionReason.NEEDS_EXTERNAL_SYSTEM.value, TICKET_OWNER)
+    plan_tools._declare_withdrawn(artifacts, SECOND_REF, WithdrawalCode.TEST_WAS_WRONG.value)
+    plan_tools._retire_defect_test(artifacts, RETIRED_REF, RetirementCode.FEATURE_REMOVED.value)
+
+
+@pytest.mark.asyncio
+class TestPlanDeclarationsReachTheTask:
+    async def test_closures_and_retirements_are_copied_and_a_pending_defect_is_not_checked(self, tmp_path: Path):
+        f = _make(tmp_path, DefectTestsMode.ENFORCE, defects=(REF, SECOND_REF), architects=[_declaring_plan])
+
+        assert await f.wf._plan() is WorkflowOutcome.PLANNED
+
+        defects = {
+            entry.ref: entry
+            for entry in map(DefectDeclaration.model_validate, f.metadata()[DEFECTS_METADATA_KEY])
+        }
+        assert defects[REF].status is DefectStatus.PENDING
+        assert defects[REF].closure is not None
+        assert defects[SECOND_REF].status is DefectStatus.PENDING
+        (retirement,) = map(Retirement.model_validate, f.metadata()[DEFECT_TEST_RETIREMENTS_METADATA_KEY])
+        assert retirement.ref == RETIRED_REF
+        assert retirement.state is RetirementState.PENDING
+        assert f.invoke.await_count == 1
+        assert [record['outcome'] for record in f.plan_checks()] == ['ok']
+
+
+REVIEW_LOCATION = 'lib.py:5'
+REVIEW_DESCRIPTION = 'farewell crashes on an empty name'
+REVIEW_REF = mint_review_ref(int(RUN_TASK_ID), REVIEW_LOCATION, REVIEW_DESCRIPTION)
+_REVIEW_DEFECT = {
+    'severity': 'blocking',
+    'kind': IssueKind.DEFECT.value,
+    'location': REVIEW_LOCATION,
+    'category': 'correctness',
+    'description': REVIEW_DESCRIPTION,
+    'suggested_fix': 'Guard the empty name',
+}
+
+
+class _RepairKeepingStub(ReplanningReviewStub):
+    """The first review declares a defect; the replan reproduces nothing and a repair changes nothing."""
+
+    def __init__(self) -> None:
+        super().__init__(blocking_issue=_REVIEW_DEFECT)
+        self.repairs = 0
+
+    async def invoke_agent(self, prompt: str, system_prompt: str, cwd: Path, *args, **kwargs) -> AgentResult:
+        if 'Repair the plan for declared defects' in prompt:
+            self.repairs += 1
+            artifacts = agent_side_artifacts(cwd)
+            artifacts.write_plan(artifacts.read_plan())
+            return AgentResult(success=True, output='Plan kept', cost_usd=0.40)
+        return await super().invoke_agent(prompt, system_prompt, cwd, *args, **kwargs)
+
+
+@pytest.mark.asyncio
+class TestReplanSite:
+    def _run(self, tmp_path, monkeypatch, mode: DefectTestsMode) -> tuple[DefectRun, _RepairKeepingStub]:
+        stub = _RepairKeepingStub()
+        run = DefectRun(tmp_path, monkeypatch, stub, max_review_cycles=2)
+        run.workflow.config.defect_tests = DefectTestsConfig(mode=mode)
+        return run, stub
+
+    def _replan_checks(self, run: DefectRun) -> list[dict[str, Any]]:
+        rows = run.event_store.fetch_events_by_type(EventType.defect_plan_check)
+        return [row['data'] for row in rows if row['data']['site'] == 'replan']
+
+    async def test_enforce_repairs_a_missing_reproduction_once_then_blocks(self, tmp_path, monkeypatch):
+        run, stub = self._run(tmp_path, monkeypatch, DefectTestsMode.ENFORCE)
+
+        assert await run.run() is WorkflowOutcome.BLOCKED
+
+        assert stub.repairs == 1
+        checks = self._replan_checks(run)
+        assert [(record['outcome'], record['defect_refs'], record['action']) for record in checks] == [
+            ('missing', [REVIEW_REF], 'repair'), ('missing', [REVIEW_REF], 'block'),
+        ]
+
+    async def test_shadow_records_the_replan_and_proceeds(self, tmp_path, monkeypatch):
+        run, stub = self._run(tmp_path, monkeypatch, DefectTestsMode.SHADOW)
+
+        assert await run.run() is WorkflowOutcome.DONE
+
+        assert stub.repairs == 0
+        assert [(record['outcome'], record['action']) for record in self._replan_checks(run)] == [
+            ('missing', 'proceed'),
+        ]
