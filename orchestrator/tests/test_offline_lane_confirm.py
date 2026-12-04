@@ -36,6 +36,7 @@ from _orch_helpers import env_resolving_running_interpreter
 from _poll_responsive import poll_responsive
 from _serial_recovery_helpers import effective_worker_count
 from shared.proc_group import pid_running
+from shared.verify_admission import nice_prefix
 
 from orchestrator.config import LaneCommand
 from orchestrator.offline_lane_confirm import (
@@ -848,6 +849,98 @@ class TestIntersectedRoundTrip:
         assert runner.calls == []
 
 
+AUDIT_COMMAND = 'FOO=1 run-audit --config c.yaml'
+
+
+def _appending(command: str = AUDIT_COMMAND) -> LaneCommand:
+    return _lane_command(command).model_copy(update={'confirm_appends_ids': True})
+
+
+def _appended_ids_argv(command: str, *ids: str) -> list[str]:
+    return [*nice_prefix('background'), 'sh', '-c', f'{command} "$@"', 'sh', *ids]
+
+
+class TestAppendedIdsNarrowing:
+    """A command declaring ``confirm_appends_ids`` is confirmed by running it with the failing ids appended."""
+
+    def test_the_audit_shaped_command_is_opaque_to_the_lanes_own_narrowing(self) -> None:
+        assert not _narrowable(AUDIT_COMMAND)
+
+    def test_a_detection_naming_ids_narrows(self) -> None:
+        assert confirm_mode(_appending(), _run(('m::tests/t.py::test_a', 'failed'))) is ConfirmMode.NARROWED
+
+    def test_a_detection_without_ids_intersects(self) -> None:
+        detect = _run(('m::tests/t.py::test_a', 'failed'), ids_available=False)
+        assert confirm_mode(_appending(), detect) is ConfirmMode.INTERSECTED
+
+    @pytest.mark.asyncio
+    async def test_the_confirm_appends_each_id_as_its_own_argument_in_detection_order(self, tmp_path: Path) -> None:
+        ids = ('m::tests/t.py::test_b', 'm::tests/t.py::test_a[x y]', 'n::tests/u.py::test_c')
+        project = _project(tmp_path)
+        runner = _FakeRunner(_rerun(*((node, 'failed') for node in ids)))
+
+        outcome = await confirm(
+            ConfirmTarget.generic(_appending(), project), _run(*((node, 'failed') for node in ids)), runner,
+        )
+
+        assert outcome == Confirmed(ConfirmMode.NARROWED, ids, (), ())
+        assert runner.only_call == _Call(
+            _appended_ids_argv(AUDIT_COMMAND, *ids), project / 'fused-memory', OutputFormat.PYTEST, None,
+        )
+
+    @pytest.mark.asyncio
+    async def test_the_declaration_wins_over_narrowing_a_structured_pytest_command(self, tmp_path: Path) -> None:
+        runner = _FakeRunner(_rerun(('tests/t.py::test_a', 'failed')))
+
+        await confirm(
+            ConfirmTarget.generic(_appending('pytest -m integration'), _project(tmp_path)),
+            _run(('tests/t.py::test_a', 'failed')),
+            runner,
+        )
+
+        assert runner.only_call.argv == _appended_ids_argv('pytest -m integration', 'tests/t.py::test_a')
+        assert runner.only_call.junit_path is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('rerun', 'expected'),
+        [
+            pytest.param(
+                _rerun(('m::t.py::a', 'failed')),
+                (('m::t.py::a',), ('m::t.py::b',), ()),
+                id='a-session-complete-rerun-clears-what-it-did-not-name',
+            ),
+            pytest.param(
+                _rerun(('m::t.py::a', 'failed'), session_complete=False),
+                (('m::t.py::a',), (), ('m::t.py::b',)),
+                id='a-session-incomplete-rerun-leaves-what-it-did-not-name-inconclusive',
+            ),
+        ],
+    )
+    async def test_the_rerun_record_decides_the_partition(
+        self, tmp_path: Path, rerun: RunRecord, expected: tuple[tuple[str, ...], ...],
+    ) -> None:
+        detect = _run(('m::t.py::a', 'failed'), ('m::t.py::b', 'failed'))
+
+        outcome = await confirm(ConfirmTarget.generic(_appending(), _project(tmp_path)), detect, _FakeRunner(rerun))
+
+        assert outcome == Confirmed(ConfirmMode.NARROWED, *expected)
+
+    @pytest.mark.asyncio
+    async def test_an_id_with_unbalanced_brackets_runs_no_confirm(self, tmp_path: Path) -> None:
+        runner = _FakeRunner(_rerun(('m::t.py::x[a', 'failed')))
+        detect = _run(('m::t.py::ok', 'failed'), ('m::t.py::x[a', 'failed'))
+
+        outcome = await confirm(ConfirmTarget.generic(_appending(), _project(tmp_path)), detect, runner)
+
+        assert outcome == Unconfirmable(UnconfirmableReason.ID_FAILED_ROUND_TRIP, 'm::t.py::x[a')
+        assert runner.calls == []
+
+    def test_the_reproduce_line_appends_the_shell_quoted_ids(self) -> None:
+        line = reproduce_line(_appending(), ['m::t.py::x[a b]', 'n::u.py'])
+        assert line == f"cd fused-memory && {AUDIT_COMMAND} 'm::t.py::x[a b]' n::u.py"
+
+
 LANE = LaneCommand(name='lane', command='pytest -q tests', cwd='.')
 OPAQUE = LaneCommand(name='opaque', command='timeout 600 pytest -q tests', cwd='.')
 KILLED = LaneCommand(name='killed', command='kill -9 $$', cwd='.')
@@ -1064,6 +1157,35 @@ class TestRealPytestGenericLeg:
 
         assert outcome == Unconfirmable(UnconfirmableReason.ID_FAILED_ROUND_TRIP, 'tests/test_t.py::test_a[a]')
         assert store.last_record(LANE.name, Phase.CONFIRM) is None
+
+
+_ECHOING_AUDIT = """\
+printf '%s\n' "$@" > argv.txt
+for node in "$@"; do echo "FAILED $node - boom"; done
+echo "== $# failed in 0.1s =="
+exit 1
+"""
+
+
+class TestRealLaunchAppendedIds:
+    @pytest.mark.asyncio
+    async def test_each_failing_id_reaches_the_command_intact_as_its_own_argument(
+        self, tmp_path: Path, store: RunRecordStore,
+    ) -> None:
+        script = tmp_path / 'audit.sh'
+        script.write_text(_ECHOING_AUDIT, encoding='utf-8')
+        project = tmp_path / 'wt'
+        project.mkdir()
+        cmd = LaneCommand(
+            name='audit', command=f'FOO=1 sh {shlex.quote(str(script))}', cwd='.', confirm_appends_ids=True,
+        )
+        ids = ('a::t.py::x[p;q]', 'b::u.py::y[$HOME]')
+        store.allocate_pass(cmd.name, Leg.GENERIC, HEAD)
+
+        outcome = await _confirm(store, cmd, project, _run(*((node, 'failed') for node in ids)))
+
+        assert outcome == Confirmed(ConfirmMode.NARROWED, ids, (), ())
+        assert (project / 'argv.txt').read_text(encoding='utf-8').splitlines() == list(ids)
 
 
 @pytest.mark.usefixtures('pytest_on_path')
