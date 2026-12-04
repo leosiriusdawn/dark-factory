@@ -5,9 +5,12 @@ from __future__ import annotations
 import copy
 import json
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 from shared.defects import (
+    DEFECT_TEST_RETIREMENTS_METADATA_KEY,
+    DEFECTS_METADATA_KEY,
     Declare,
     DeclareClosure,
     DeclareRetirement,
@@ -35,16 +38,19 @@ from shared.defects import (
     WithdrawalReason,
     mint_human_ref,
 )
+from shared.governed_exceptions import Debt, TaskRef, TicketRef
 
 from orchestrator.defect_tests import (
     PLAN_DEFECT_DECLARATIONS_KEY,
     PlanCheckAction,
     PlanCheckRecord,
     PlanCheckSite,
+    declared_defects,
     plan_check_action,
     plan_check_applies,
     plan_defect_declarations,
     plan_reproduces_declared_defects,
+    recorded_retirements,
     undelivered_plan_declarations,
     vetoes_simple_path,
     with_plan_declaration,
@@ -68,7 +74,7 @@ def _accepted_closure_ruling() -> Ruling:
 
 
 def _exemption() -> Exemption:
-    return Exemption(reason=ExemptionReason.NEEDS_EXTERNAL_SYSTEM, owner={'type': 'task', 'id': 7052})
+    return Exemption(reason=ExemptionReason.NEEDS_EXTERNAL_SYSTEM, owner=Debt(TaskRef(7052)))
 
 
 def _withdrawal() -> Withdrawal:
@@ -94,7 +100,7 @@ def defect(
     ref: str = REF, status: DefectStatus = DefectStatus.OPEN, *, declared_at: datetime = DECLARED_AT,
 ) -> DefectDeclaration:
     """A human-origin declaration of *ref* in *status*, with whatever that status needs to cohere."""
-    standing: dict[str, object] = {
+    standing: dict[str, Any] = {
         DefectStatus.OPEN: {},
         DefectStatus.PENDING: {'closure': _exemption()},
         DefectStatus.PROVEN: {'proof': _proof(ref)},
@@ -249,7 +255,7 @@ class TestPlanReproducesDeclaredDefects:
 
 
 def _ticket_exemption(reason: ExemptionReason = ExemptionReason.NEEDS_EXTERNAL_SYSTEM) -> Exemption:
-    return Exemption(reason=reason, owner={'type': 'ticket', 'id': 'tkt_01ABC'})
+    return Exemption(reason=reason, owner=Debt(TicketRef('tkt_01ABC')))
 
 
 def closure(ref: str = REF, *, exemption: Exemption | None = None) -> DeclareClosure:
@@ -411,6 +417,21 @@ class TestUndeliveredPlanDeclarations:
         events = (declare_retirement(SECOND_REF), closure(), withdrawn(SECOND_REF))
 
         assert undelivered(events) == events
+
+
+class TestTaskRecords:
+    def test_readable_defects_and_retirements_come_from_their_metadata_keys(self):
+        metadata = {
+            DEFECTS_METADATA_KEY: [_wire(defect()), {'ref': 'not a record'}],
+            DEFECT_TEST_RETIREMENTS_METADATA_KEY: ['not a record', _wire(retirement())],
+        }
+
+        assert declared_defects(metadata) == (defect(),)
+        assert recorded_retirements(metadata) == (retirement(),)
+
+    def test_absent_keys_hold_no_records(self):
+        assert declared_defects({}) == ()
+        assert recorded_retirements({}) == ()
 
 
 class TestPlanCheckApplies:

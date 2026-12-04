@@ -35,6 +35,7 @@ from shared.defects import (
     parse_declare_event,
     parse_outcome_event,
 )
+from shared.governed_exceptions import Debt, TicketRef
 
 from orchestrator.defect_record_writes import (
     DECLARE_DEFECT_TOOL,
@@ -103,7 +104,7 @@ def _proof_event(ref: str) -> Proof:
 def _ticket_exemption_closure(ref: str) -> DeclareClosure:
     return DeclareClosure(ref=ref, closure=Exemption(
         reason=ExemptionReason.NEEDS_EXTERNAL_SYSTEM,
-        owner={'type': 'ticket', 'id': 'tkt_01ABC'},
+        owner=Debt(TicketRef('tkt_01ABC')),
     ))
 
 
