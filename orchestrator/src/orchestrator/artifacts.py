@@ -1536,23 +1536,34 @@ class TaskArtifacts:
         except (TypeError, ValueError):
             return 0
 
+    def get_defect_plan_repairs_total(self) -> int:
+        """Return the persisted task-lifetime defect plan-repair count (0 default)."""
+        try:
+            return int(self.read_review_state().get('defect_plan_repairs_total', 0))
+        except (TypeError, ValueError):
+            return 0
+
     def set_review_counters(
         self,
         *,
         amendment_rounds_total: int | None = None,
         review_cycles_total: int | None = None,
+        defect_plan_repairs_total: int | None = None,
     ) -> None:
         """Persist the task-lifetime review counters (read-modify-write).
 
         Updates only the provided keys, preserving the verdicts map and the
-        other counter, so ``max_amendment_rounds`` / ``max_review_cycles``
-        can bound the whole task lifetime rather than each dispatch.
+        other counters, so ``max_amendment_rounds`` / ``max_review_cycles`` /
+        ``defect_tests.max_plan_repairs`` bound the whole task lifetime rather
+        than each dispatch.
         """
         state = self.read_review_state()
         if amendment_rounds_total is not None:
             state['amendment_rounds_total'] = int(amendment_rounds_total)
         if review_cycles_total is not None:
             state['review_cycles_total'] = int(review_cycles_total)
+        if defect_plan_repairs_total is not None:
+            state['defect_plan_repairs_total'] = int(defect_plan_repairs_total)
         self._write_json('review_state.json', state)
 
     def clear_review_counters(self) -> None:
