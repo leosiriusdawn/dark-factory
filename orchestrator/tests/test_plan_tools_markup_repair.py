@@ -494,6 +494,8 @@ def _alternate_writer_changed_the_cell(
             kwargs[name] = sorted(DEVIATION_KINDS)[0]
         elif name == 'prose_only':
             kwargs[name] = False
+        elif name == 'reproduces':
+            kwargs[name] = []
         elif name in ('sha', 'commit_sha', 'commit'):
             kwargs[name] = _head_sha(artifacts.worktree)
         elif name == 'disposition':

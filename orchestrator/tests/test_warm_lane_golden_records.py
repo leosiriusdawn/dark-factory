@@ -14,7 +14,8 @@ real producer and asserts byte equality with the checked-in golden:
   ``orchestrator/src/orchestrator/lane_lifecycle.py::LaneState``, in enum order,
   framed by this module as an indent-2 JSON list with a trailing newline;
 - ``plan.json``: the bytes ``orchestrator/src/orchestrator/mcp/plan_tools.py::create_server``'s
-  tools persist through ``orchestrator/src/orchestrator/artifacts.py::TaskArtifacts``.
+  tools persist through ``orchestrator/src/orchestrator/artifacts.py::TaskArtifacts``,
+  with plan_tools' clock held at ``GOLDEN_PLAN_CLOCK`` so the step stamps are fixed.
 
 Refresh procedure. Never hand-edit a golden. When a deliberate serialiser change
 turns this module red, copy the produced bytes named in the failure message over
@@ -24,6 +25,7 @@ the golden. Then copy every golden byte-for-byte into reify's
 """
 
 import json
+from datetime import UTC, datetime, tzinfo
 from pathlib import Path
 
 import pytest
@@ -55,6 +57,15 @@ GOLDEN_PLAN_ANALYSIS = 'Fixed analysis for the golden plan record.'
 GOLDEN_PLAN_FILES = ['orchestrator/src/example.py', 'orchestrator/tests/test_example.py']
 PREREQ_COMMIT = 'a1' * 20
 STEP_COMMIT = 'b2' * 20
+GOLDEN_PLAN_CLOCK = datetime(2026, 12, 4, 12, 0, tzinfo=UTC)
+
+
+class _GoldenClock(datetime):
+    """``datetime`` whose ``now`` is always ``GOLDEN_PLAN_CLOCK``."""
+
+    @classmethod
+    def now(cls, tz: tzinfo | None = None) -> datetime:
+        return GOLDEN_PLAN_CLOCK if tz is None else GOLDEN_PLAN_CLOCK.astimezone(tz)
 
 GOLDEN_PLAN_CALLS: list[tuple[str, dict[str, object]]] = [
     (
@@ -99,7 +110,8 @@ def _assert_matches_golden(name: str, produced: bytes, scratch: Path) -> None:
     )
 
 
-async def _produce_plan_bytes(worktree: Path) -> bytes:
+async def _produce_plan_bytes(worktree: Path, monkeypatch: pytest.MonkeyPatch) -> bytes:
+    monkeypatch.setattr(plan_tools, 'datetime', _GoldenClock)
     worktree.mkdir()
     artifacts = TaskArtifacts(worktree)
     artifacts.task_root.mkdir(parents=True)
@@ -127,6 +139,6 @@ def test_lane_states_golden_lists_every_lane_state_member(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_plan_golden_is_plan_tools_writer_output(tmp_path):
-    produced = await _produce_plan_bytes(tmp_path / 'lane')
+async def test_plan_golden_is_plan_tools_writer_output(tmp_path, monkeypatch):
+    produced = await _produce_plan_bytes(tmp_path / 'lane', monkeypatch)
     _assert_matches_golden('plan.json', produced, tmp_path / 'produced')

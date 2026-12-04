@@ -49,6 +49,7 @@ from types import MappingProxyType
 from typing import Any, Concatenate, ParamSpec, TypeVar
 
 from fastmcp import FastMCP
+from shared.defects import MalformedDefectRef, parse_ref
 from shared.markup_override_param import accepts_markup_override
 from shared.mcp_markup_middleware import (
     HostAttribution,
@@ -58,7 +59,7 @@ from shared.mcp_markup_middleware import (
 from shared.mcp_missing_arguments import MissingArgumentMiddleware
 from shared.plan_deviation import DeviationRecord, UnknownDeviationKind
 
-from orchestrator import plan_decisions, plan_descope, quarantine_provenance
+from orchestrator import defect_tests, plan_decisions, plan_descope, quarantine_provenance
 from orchestrator.artifacts import Plan, PlanConfirmation, PlanState, TaskArtifacts
 from orchestrator.mcp import (
     branch_probes,
@@ -423,6 +424,28 @@ def _step_type_refusal(step_type: str) -> dict[str, Any] | None:
     }
 
 
+def _reproduces_refusal(reproduces: Sequence[str]) -> dict[str, Any] | None:
+    """``None`` when every entry of *reproduces* is a defect ref, else the refusal naming the first that is not."""
+    for value in reproduces:
+        try:
+            parse_ref(value)
+        except MalformedDefectRef as exc:
+            return {
+                'status': 'error',
+                'message': f'reproduces holds {value!r}, which is not a defect ref: {exc}',
+                'malformed_ref': value,
+            }
+    return None
+
+
+def _defect_step_fields(reproduces: Sequence[str] | None) -> dict[str, Any]:
+    """The defect-test keys a step gets on add and on replace: its deduped refs and a fresh added_at."""
+    return {
+        defect_tests.STEP_REPRODUCES_KEY: list(dict.fromkeys(reproduces or ())),
+        defect_tests.STEP_ADDED_AT_KEY: datetime.now(UTC).isoformat(),
+    }
+
+
 @_plan_mutation
 def _create_plan(
     artifacts: TaskArtifacts,
@@ -531,12 +554,13 @@ def _add_plan_step(
     step_id: str,
     step_type: str,
     description: str,
+    reproduces: list[str] | None = None,
 ) -> dict[str, Any]:
     plan, markup_facts = _read_plan_repaired(artifacts)
     if not plan:
         return {'status': 'error', 'message': 'No plan exists. Call create_plan first.'}
 
-    refusal = _step_type_refusal(step_type)
+    refusal = _step_type_refusal(step_type) or _reproduces_refusal(reproduces or ())
     if refusal is not None:
         return _with_markup_repairs(refusal, markup_facts)
 
@@ -559,6 +583,7 @@ def _add_plan_step(
         'description': description,
         'status': 'pending',
         'commit': None,
+        **_defect_step_fields(reproduces),
     }
     plan.setdefault('steps', []).append(step)
     artifacts.write_plan_model(_step_set_edit(plan), mutex_held=True)
@@ -1072,12 +1097,13 @@ def _replace_plan_step(
     step_id: str,
     step_type: str,
     description: str,
+    reproduces: list[str] | None = None,
 ) -> dict[str, Any]:
     plan, markup_facts = _read_plan_repaired(artifacts)
     if not plan:
         return {'status': 'error', 'message': 'No plan exists.'}
 
-    refusal = _step_type_refusal(step_type)
+    refusal = _step_type_refusal(step_type) or _reproduces_refusal(reproduces or ())
     if refusal is not None:
         return _with_markup_repairs(refusal, markup_facts)
 
@@ -1096,6 +1122,7 @@ def _replace_plan_step(
                     )
                 item['type'] = step_type
                 item['description'] = description
+                item.update(_defect_step_fields(reproduces))
                 artifacts.write_plan_model(_step_set_edit(plan), mutex_held=True)
                 return _with_markup_repairs(
                     _annotate_entry_paths({'status': 'ok', 'replaced': step_id}, artifacts, [item]),
@@ -1716,6 +1743,7 @@ def _server_with_every_tool(
         step_id: str,
         step_type: str,
         description: str,
+        reproduces: list[str] | None = None,
     ) -> dict[str, Any]:
         """Add a TDD step to the plan. Steps execute in the order added.
 
@@ -1732,8 +1760,9 @@ def _server_with_every_tool(
             description: What the step changes and which test it greens. Not
                 suite-state forecasts such as exact counts, error types or
                 "must stay green".
+            reproduces: The refs of declared defects this test step reproduces.
         """
-        return _add_plan_step(artifacts, step_id, step_type, description)
+        return _add_plan_step(artifacts, step_id, step_type, description, reproduces)
 
     @tool
     @accepts_markup_override
@@ -2028,6 +2057,7 @@ def _server_with_every_tool(
         step_id: str,
         step_type: str,
         description: str,
+        reproduces: list[str] | None = None,
     ) -> dict[str, Any]:
         """Replace a pending step's type and description in-place.
 
@@ -2045,8 +2075,10 @@ def _server_with_every_tool(
             step_type: New step type — either "test" or "impl". An
                 out-of-vocabulary value is refused.
             description: New description of what this step does.
+            reproduces: The refs of declared defects this test step
+                reproduces; omitted on replace means [].
         """
-        return _replace_plan_step(artifacts, step_id, step_type, description)
+        return _replace_plan_step(artifacts, step_id, step_type, description, reproduces)
 
     @tool
     @accepts_markup_override
