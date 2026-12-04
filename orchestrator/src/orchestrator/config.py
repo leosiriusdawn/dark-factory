@@ -2352,7 +2352,9 @@ class LaneCommand(BaseModel):
     with ``DF_VERIFY_ROLE=offline``, off the merge hot path, always from the
     current ``main`` head. A red result routes through the existing
     ``OfflineLaneWorker`` red path: a red detection run is confirmed and
-    narrowed to the named tests; a command that declares ``outage_probe``
+    narrowed to the named tests, by the lane for a structured pytest command
+    or by the command itself when it declares ``confirm_appends_ids``; a
+    command that declares ``outage_probe``
     runs it first, and a probe that exits 75 naming a dependency makes the
     pass an outage, escalated rather than filed; each failing test is a
     per-test episode; an episode is filed as one fix task (at ``fix_task_priority``) once it is
@@ -2440,6 +2442,23 @@ class LaneCommand(BaseModel):
             '``LaneEngine.tick`` while the command is in an outage. Green '
             'tier: part of the ``git.offline_lane_commands`` leaf, hot-reloaded '
             'by ``reload_config``.'
+        ),
+    )
+    confirm_appends_ids: bool = Field(
+        default=False,
+        description=(
+            'When true, the confirm of a red detection that named tests runs '
+            '``command`` with the detection\'s failing test ids appended as '
+            'separate arguments (``sh -c \'<command> "$@"\' sh <ids>``) instead '
+            'of re-running it whole. The command must then run only those '
+            'tests, print each failure in the same id format its detection '
+            'prints, and print a pytest-shaped final summary line only when '
+            'its session completed. The declaration takes precedence over the '
+            "lane's own narrowing of a structured pytest command "
+            '(plans/offline-lane-red-path-prd.md D3). Read by '
+            '``offline_lane_confirm.py::narrowing``. Green tier: part of the '
+            '``git.offline_lane_commands`` leaf, hot-reloaded by '
+            '``reload_config``.'
         ),
     )
 
