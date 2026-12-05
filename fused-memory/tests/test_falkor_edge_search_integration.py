@@ -23,7 +23,14 @@ from typing import TypeVar
 import pytest
 import pytest_asyncio
 from _falkor_index_live import live_backends, scratch_graphs
-from _falkor_plans import explain, non_leaf_scans, peak_records_produced, profile, spy_on_queries
+from _falkor_plans import (
+    explain,
+    non_leaf_scans,
+    peak_records_produced,
+    profile,
+    spy_on_queries,
+    spy_on_replies,
+)
 from _fm_falkor_live import await_index_operational, falkor_skipif
 from _query_recorder import IssuedQuery, recording_driver
 from falkordb.asyncio.graph import AsyncGraph
@@ -805,3 +812,112 @@ class TestNodeBfsLeg:
 
         rewritten = {node.uuid for node in nodes}
         assert rewritten == {node.uuid for node in builtin_nodes} == set(BFS_LABELLED_NODES)
+
+
+# --- No embedding vector in any reply -----------------------------------------
+
+# Not a graphiti stopword, alphanumeric, and a single RediSearch token.
+NODE_CANARY_TOKEN = 'nodesearchcanary'
+
+SEED_NODE_SEARCH_CYPHER = (
+    'UNWIND $nodes AS node MATCH (n:Entity {uuid: node.uuid}) '
+    'SET n.summary = $summary, n.name_embedding = vecf32(node.embedding)'
+)
+
+EMBEDDING_KEYS = ('fact_embedding', 'name_embedding')
+
+
+@pytest_asyncio.fixture
+async def seed_searchable_nodes(seed_ring) -> Callable[[int], Awaitable[SeededGraph]]:
+    """``seed(count)``: ``seed_ring`` whose ring nodes also carry a ring name_embedding and a canary summary."""
+
+    async def seed(count: int) -> SeededGraph:
+        seeded = await seed_ring(count)
+        await seeded.graph.query(
+            SEED_NODE_SEARCH_CYPHER,
+            {
+                'nodes': [
+                    {'uuid': f'node-{i}', 'embedding': list(ring_embedding(i, count))}
+                    for i in range(1, count + 1)
+                ],
+                'summary': f'{NODE_CANARY_TOKEN} summary',
+            },
+        )
+        return seeded
+
+    return seed
+
+
+def node_similarity_leg(group_id: str, limit: int) -> NodeSearchLeg:
+    return lambda driver: search_utils.node_similarity_search(
+        driver, list(SIMILARITY_QUERY_VECTOR), SearchFilters(), [group_id], limit, SIMILARITY_MIN_SCORE
+    )
+
+
+def node_fulltext_leg(group_id: str, limit: int) -> NodeSearchLeg:
+    return lambda driver: search_utils.node_fulltext_search(
+        driver, NODE_CANARY_TOKEN, SearchFilters(), [group_id], limit
+    )
+
+
+EmbeddingFreeLeg = Callable[[str], Callable[[GraphDriver], Awaitable[list[EntityEdge] | list[EntityNode]]]]
+
+EMBEDDING_FREE_LEGS: dict[str, EmbeddingFreeLeg] = {
+    'edge_fulltext': lambda group_id: bm25_leg(group_id, 1000),
+    'edge_similarity': lambda group_id: similarity_leg(group_id, 1000),
+    'edge_bfs': lambda group_id: bfs_leg(group_id, 1000),
+    'node_fulltext': lambda group_id: node_fulltext_leg(group_id, 1000),
+    'node_similarity': lambda group_id: node_similarity_leg(group_id, 1000),
+    'node_bfs': lambda group_id: node_bfs_leg([group_id], 1000),
+}
+
+
+def embeddings_in(replies: list[list[dict]]) -> list[tuple[str, str]]:
+    """``(key, record uuid)`` for every embedding a reply record's ``attributes`` carries."""
+    return [
+        (key, record.get('uuid'))
+        for records in replies
+        for record in records
+        for key in EMBEDDING_KEYS
+        if (record.get('attributes') or {}).get(key) is not None
+    ]
+
+
+@pytest.mark.parametrize('leg', sorted(EMBEDDING_FREE_LEGS))
+class TestRepliesCarryNoEmbedding:
+    @pytest.mark.asyncio
+    async def test_no_reply_record_carries_an_embedding(self, seed_searchable_nodes, leg: str):
+        seeded = await seed_searchable_nodes(50)
+        replies = spy_on_replies(seeded.driver)
+
+        rows = await EMBEDDING_FREE_LEGS[leg](seeded.name)(seeded.driver)
+
+        assert rows, 'else no record could carry an embedding'
+        assert embeddings_in(replies) == []
+
+    @pytest.mark.asyncio
+    async def test_builtin_replies_carry_the_embedding(self, seed_searchable_nodes, leg: str):
+        """Negative control: the seeded rows hold vectors, so the assertion above discriminates."""
+        seeded = await seed_searchable_nodes(50)
+        builtin = without_search_interface(seeded.driver)
+        replies = spy_on_replies(builtin)
+
+        await EMBEDDING_FREE_LEGS[leg](seeded.name)(builtin)
+
+        assert embeddings_in(replies) != []
+
+    @pytest.mark.asyncio
+    async def test_parses_the_rows_graphiti_builtin_cypher_parses(
+        self, seed_searchable_nodes, leg: str
+    ):
+        seeded = await seed_searchable_nodes(50)
+
+        rows, builtin_rows = await hardened_and_builtin_rows(
+            seeded, EMBEDDING_FREE_LEGS[leg](seeded.name)
+        )
+
+        assert rows
+        assert {row.uuid: row.model_dump() for row in rows} == {
+            row.uuid: row.model_dump() for row in builtin_rows
+        }
+

@@ -1,17 +1,21 @@
 """Pin the FalkorDB plan shape of the Cypher graphiti issues.
 
-``spy_on_queries`` captures the Cypher a live driver issues, ``explain`` asks
-FalkorDB how it would plan one captured query, ``profile`` runs a captured
-query under GRAPH.PROFILE, ``non_leaf_scans`` reads the structured plan for
-scans that re-execute once per input row, ``scan_operators`` lists every scan
-the plan runs, and ``peak_records_produced`` reads the most records any
-operator of a profiled plan produced. ``match_pattern`` and
-``anchors_on_a_labelled_node`` are their static, connection-free counterparts:
-they read the Cypher text itself for the pattern FalkorDB plans its scans from.
+``spy_on_queries`` captures the Cypher a live driver issues, ``spy_on_replies``
+the records each of its queries returned, ``explain`` asks FalkorDB how it
+would plan one captured query, ``profile`` runs a captured query under
+GRAPH.PROFILE, ``non_leaf_scans`` reads the structured plan for scans that
+re-execute once per input row, ``scan_operators`` lists every scan the plan
+runs, and ``peak_records_produced`` reads the most records any operator of a
+profiled plan produced. ``match_pattern`` and ``anchors_on_a_labelled_node``
+are their static, connection-free counterparts: they read the Cypher text
+itself for the pattern FalkorDB plans its scans from.
+``projects_whole_property_map`` reads it for a ``properties(...)`` projection,
+which carries every stored embedding vector into the reply.
 """
 
 from __future__ import annotations
 
+import copy
 import re
 from collections.abc import Iterator
 from typing import Any
@@ -33,6 +37,25 @@ def spy_on_queries(driver: GraphDriver) -> list[IssuedQuery]:
 
     driver.execute_query = spy  # pyright: ignore[reportAttributeAccessIssue]
     return issued
+
+
+def spy_on_replies(driver: GraphDriver) -> list[list[dict[str, Any]]]:
+    """Record the records of every query *driver* issues while still executing it.
+
+    Each reply is copied as it arrives: graphiti's record parsers pop keys from
+    the records they are handed.
+    """
+    replies: list[list[dict[str, Any]]] = []
+    execute = driver.execute_query
+
+    async def spy(cypher: str, **params: Any):
+        result = await execute(cypher, **params)
+        records, _, _ = result
+        replies.append(copy.deepcopy(list(records)))
+        return result
+
+    driver.execute_query = spy  # pyright: ignore[reportAttributeAccessIssue]
+    return replies
 
 
 def _server_params(query: IssuedQuery) -> dict[str, Any]:
@@ -84,3 +107,8 @@ def match_pattern(cypher: str) -> str:
 def anchors_on_a_labelled_node(pattern: str) -> bool:
     """A labelled node such as ``(n:Entity)`` makes FalkorDB scan that label first."""
     return re.search(r'\(\s*\w*\s*:', pattern) is not None
+
+
+def projects_whole_property_map(cypher: str) -> bool:
+    """``properties(e)`` or ``properties(n)`` returns every stored property, embeddings included."""
+    return re.search(r'\bproperties\s*\(', cypher) is not None
