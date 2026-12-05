@@ -59,6 +59,7 @@ from shared.mcp_post import open_mcp_client, post_mcp_tool_call
 from shared.prompt_artifact import PromptArtifactStore, default_artifacts_root
 from shared.quality_series.rows import CharterClass
 from shared.task_claimant import compose_claimant_run_id
+from shared.task_fields import dependency_ids
 from shared.task_metadata import RetryLedger, RoutingDecisionMirror, RoutingState
 from shared.task_statuses import TaskStatus
 from shared.task_text_fingerprint import (
@@ -144,6 +145,7 @@ from orchestrator.delivered_checks import (
     DeliveredChecksBlock,
     gate_mark_done_on_delivered_checks,
 )
+from orchestrator.dependency_verdict import task_external_deps
 from orchestrator.dispatch_base import (
     MergerDisposition,
     find_base_conflict,
@@ -8227,7 +8229,8 @@ class TaskWorkflow:
           :meth:`_exit_requeued`, which writes ``pending`` — the scheduler's
           dep-check keeps the task from dispatching until the dep is
           ``done``/``cancelled``.  The requeue counts against the retry cap
-          only when the dependency did not register.
+          unless the dependency is newly registered: a refused write, or a
+          dependency already on the task at dispatch, cannot hold the task.
         - If the dep is already terminal: a race occurred (dep landed
           between architect-start and report).  Rebase onto current
           main, clear the artifact, and return ``None`` so the caller
@@ -8290,9 +8293,15 @@ class TaskWorkflow:
             '(status=%s); registering dep and requeueing — reason: %s',
             self.task_id, dep_id, dep_status, reason[:200],
         )
+        already_declared = dep_id in {*dependency_ids(self.task), *task_external_deps(self.task)}
         failure = await self._register_blocking_dependency(dep_id)
         self.artifacts.clear_blocking_dependency()
-        registration = 'registered' if failure is None else f'not registered: {failure}'
+        if failure is not None:
+            registration = f'not registered: {failure}'
+        elif already_declared:
+            registration = 'already declared at dispatch'
+        else:
+            registration = 'registered'
         return await self._exit_requeued(
             RequeueCause.ARCHITECT_BLOCKING_DEPENDENCY.value,
             detail=(
@@ -8302,7 +8311,7 @@ class TaskWorkflow:
             ),
             api_error_status=None,
             requeue_cause=RequeueCause.ARCHITECT_BLOCKING_DEPENDENCY,
-            counts_against_requeue_cap=failure is not None,
+            counts_against_requeue_cap=failure is not None or already_declared,
         )
 
     async def _register_blocking_dependency(self, dep_id: str) -> str | None:
