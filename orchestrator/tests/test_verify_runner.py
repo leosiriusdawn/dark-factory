@@ -2,6 +2,7 @@
 
 import asyncio
 import dataclasses
+import inspect
 import json
 import os
 import sqlite3
@@ -6019,9 +6020,9 @@ class TestDriftDetectorConclusion:
 
     async def test_check_requires_a_probe(self):
         from orchestrator.verify_runner import DriftDetector
-        pool, _, _ = _make_drift_pool()
-        with pytest.raises(TypeError):
-            await DriftDetector(pool).check('sha1', _make_spec())  # type: ignore[call-arg]
+        probe = inspect.signature(DriftDetector.check).parameters['probe']
+        assert probe.kind is inspect.Parameter.KEYWORD_ONLY
+        assert probe.default is inspect.Parameter.empty, 'a check without a probe must not run'
 
     async def test_agreement_concludes_agreed_without_a_rerun(self):
         from orchestrator.verify_runner import DriftDetector, DriftVerdict

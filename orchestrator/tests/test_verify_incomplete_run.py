@@ -156,20 +156,21 @@ async def test_a_multi_module_run_is_incomplete_only_when_every_failing_module_i
     assert result.incomplete_causes == expected
 
 
-def _bare_result(**fields: object) -> VerifyResult:
+def _failed_result(*, incomplete_causes: list[str] | None) -> VerifyResult:
     return VerifyResult(
-        passed=False, test_output='', lint_output='', type_output='', summary='', **fields,
+        passed=False, test_output='', lint_output='', type_output='', summary='',
+        incomplete_causes=incomplete_causes,
     )
 
 
 def test_incomplete_causes_round_trips_the_verify_runner_codec() -> None:
-    result = _bare_result(incomplete_causes=['killed'])
+    result = _failed_result(incomplete_causes=['killed'])
 
     assert result_from_dict(result_to_dict(result)).incomplete_causes == ['killed']
 
 
 def test_a_payload_without_incomplete_causes_reads_as_not_recorded() -> None:
-    payload = result_to_dict(_bare_result(incomplete_causes=['killed']))
+    payload = result_to_dict(_failed_result(incomplete_causes=['killed']))
     del payload['incomplete_causes']
 
     assert result_from_dict(payload).incomplete_causes is None
