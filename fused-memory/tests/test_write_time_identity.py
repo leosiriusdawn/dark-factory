@@ -51,7 +51,6 @@ from fused_memory.backends.graphiti_client import (
     IdentityLockBusy,
     IdentityLockReentry,
     SurvivorRankTypeError,
-    _MultiTenantFalkorDriver,
 )
 from fused_memory.utils.task_naming import task_node_referent
 from fused_memory.utils.validation import PathShapedProjectIdError
@@ -464,7 +463,7 @@ class TestResolveOrCreateEntityCollapse:
 class TestGroupIdScopingAmendment:
     """2026-07-06 amendment: get_nodes_by_exact_name and find_duplicate_entity_nodes
     must filter by the n.group_id PROPERTY, not just the graph key selected via
-    _graph_for. Task-2115's active cross-graph leak (~1 episode/day) plants
+    graph_access. Task-2115's active cross-graph leak (~1 episode/day) plants
     misrouted foreign nodes (group_id property of ANOTHER project) physically
     inside a graph key; without this predicate, _resolve_or_create_entity's
     resolve-or-collapse would destructively auto-merge a foreign clone into the
@@ -476,9 +475,8 @@ class TestGroupIdScopingAmendment:
     ):
         """STRUCTURAL: Cypher gains a group_id predicate + param; the existing
         exact-name MATCH substring is preserved untouched."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'home': graph}))
         await backend.get_nodes_by_exact_name('Foo', group_id='home')
         cypher = extract_cypher(graph.ro_query.call_args)
         params = extract_params(graph.ro_query.call_args)
@@ -492,9 +490,8 @@ class TestGroupIdScopingAmendment:
     ):
         """STRUCTURAL: Cypher gains a group_id predicate + param; the existing
         exact-name MATCH and invalid_at substrings are preserved untouched."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'home': graph}))
         await backend.find_duplicate_entity_nodes('Foo', group_id='home')
         cypher = extract_cypher(graph.ro_query.call_args)
         params = extract_params(graph.ro_query.call_args)
@@ -568,10 +565,9 @@ class TestGroupIdScopingAmendment:
                 result.result_set = []
             return result
 
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
         graph.ro_query = AsyncMock(side_effect=fake_ro_query)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'home': graph}))
         backend.merge_entities = AsyncMock()
 
         result = await backend._resolve_or_create_entity('Foo', group_id='home')
@@ -601,6 +597,23 @@ def _create_calls(graph: MagicMock) -> list:
     return [c for c in graph.query.call_args_list if 'CREATE' in extract_cypher(c)]
 
 
+def _backend_with_resolve_mocks(make_backend, config, graph, wired_ids):
+    """A backend serving *graph* under each of *wired_ids*, its resolve inputs mocked.
+
+    The read, collapse, merge and embedding seams are AsyncMocks; the graph
+    captures every write and is kept on ``backend._test_graph``. A lookup under
+    any id outside *wired_ids* raises a KeyError naming it.
+    """
+    backend = make_backend(config, graph_access=FakeGraphAccess(dict.fromkeys(wired_ids, graph)))
+    backend.get_nodes_by_exact_name = AsyncMock(return_value=[])
+    backend.find_duplicate_entity_nodes = AsyncMock(return_value=[])
+    backend.merge_entities = AsyncMock()
+    backend.update_node_embedding = AsyncMock()
+    backend.client.embedder.create = AsyncMock(return_value=[0.1, 0.2, 0.3])
+    backend._test_graph = graph
+    return backend
+
+
 class TestEnsureEntityNode:
     """GraphitiBackend.ensure_entity_node(name, *, group_id, summary='') — the
     resolve-or-MINT sibling of _resolve_or_create_entity (task 3335).
@@ -624,16 +637,9 @@ class TestEnsureEntityNode:
         REAL _resolve_or_create_entity runs, so resolve/collapse behaviour is
         exercised rather than stubbed.
         """
-        backend = make_backend(mock_config)
-        graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
-        backend.get_nodes_by_exact_name = AsyncMock(return_value=[])
-        backend.find_duplicate_entity_nodes = AsyncMock(return_value=[])
-        backend.merge_entities = AsyncMock()
-        backend.update_node_embedding = AsyncMock()
-        backend.client.embedder.create = AsyncMock(return_value=[0.1, 0.2, 0.3])
-        backend._test_graph = graph
-        return backend
+        return _backend_with_resolve_mocks(
+            make_backend, mock_config, make_graph_mock([]), ('reify',),
+        )
 
     @pytest.mark.asyncio
     async def test_single_match_resolves_without_minting(self, backend_with_mocks):
@@ -766,17 +772,18 @@ class TestEnsureEntityNode:
         assert len(_create_calls(backend._test_graph)) == 1
 
     @pytest.mark.asyncio
-    async def test_group_id_is_canonicalized(self, backend_with_mocks):
+    async def test_group_id_is_canonicalized(self, mock_config, make_backend, make_graph_mock):
         """(f) Decorated with @_canonicalize_group_args: a hyphenated/uppercase
         group_id resolves AND mints under the canonical key, so the graph key,
         the node's group_id property and any later $group_id filter agree."""
-        backend = backend_with_mocks
+        backend = _backend_with_resolve_mocks(
+            make_backend, mock_config, make_graph_mock([]), ('dark_factory',),
+        )
         await backend.ensure_entity_node('dark_factory:2500', group_id='Dark-Factory')
         backend.get_nodes_by_exact_name.assert_awaited_once_with(
             'dark_factory:2500', group_id='dark_factory'
         )
         assert extract_params(_create_calls(backend._test_graph)[0])['group_id'] == 'dark_factory'
-        backend._driver._get_graph.assert_called_with('dark_factory')
 
 
 # ---------------------------------------------------------------------------
@@ -799,16 +806,9 @@ class TestEnsureEntityNodeNoMerge:
     def backend_with_mocks(self, mock_config, make_backend, make_graph_mock):
         """Same shape as TestEnsureEntityNode's fixture: the REAL resolve half
         runs against mocked reads, and the graph mock captures every write."""
-        backend = make_backend(mock_config)
-        graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
-        backend.get_nodes_by_exact_name = AsyncMock(return_value=[])
-        backend.find_duplicate_entity_nodes = AsyncMock(return_value=[])
-        backend.merge_entities = AsyncMock()
-        backend.update_node_embedding = AsyncMock()
-        backend.client.embedder.create = AsyncMock(return_value=[0.1, 0.2, 0.3])
-        backend._test_graph = graph
-        return backend
+        return _backend_with_resolve_mocks(
+            make_backend, mock_config, make_graph_mock([]), ('dark_factory', 'reify'),
+        )
 
     @staticmethod
     def _two_matches(backend) -> None:
@@ -947,16 +947,9 @@ class TestMintEntityNode:
     def backend_with_mocks(self, mock_config, make_backend, make_graph_mock):
         """Same shape as TestEnsureEntityNode's fixture. The read, collapse and
         merge seams are AsyncMocks so assert_not_awaited is meaningful."""
-        backend = make_backend(mock_config)
-        graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
-        backend.get_nodes_by_exact_name = AsyncMock(return_value=[])
-        backend.find_duplicate_entity_nodes = AsyncMock(return_value=[])
-        backend.merge_entities = AsyncMock()
-        backend.update_node_embedding = AsyncMock()
-        backend.client.embedder.create = AsyncMock(return_value=[0.1, 0.2, 0.3])
-        backend._test_graph = graph
-        return backend
+        return _backend_with_resolve_mocks(
+            make_backend, mock_config, make_graph_mock([]), ('reify',),
+        )
 
     @pytest.mark.asyncio
     async def test_mints_one_entity_node_and_returns_its_uuid(self, backend_with_mocks):
@@ -993,16 +986,15 @@ class TestMintEntityNode:
 
     @pytest.mark.asyncio
     async def test_mints_even_when_a_same_name_node_exists(
-        self, backend_with_mocks, make_graph_mock
+        self, mock_config, make_backend, make_graph_mock
     ):
         """The 0-match precondition is the CALLER's to establish; the primitive
         must not quietly re-introduce a read to check it. Both read routes, the
         method and raw Cypher on the graph, would see the existing node."""
-        backend = backend_with_mocks
         existing = {'uuid': 'u-1', 'name': 'dark_factory:2500', 'summary': '', 'labels': []}
-        backend.get_nodes_by_exact_name.return_value = [existing]
         graph = make_graph_mock(ro_rows=[list(existing.values())], q_rows=[])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = _backend_with_resolve_mocks(make_backend, mock_config, graph, ('reify',))
+        backend.get_nodes_by_exact_name.return_value = [existing]
 
         await backend._mint_entity_node('dark_factory:2500', group_id='reify')
 
@@ -1059,11 +1051,12 @@ class TestMintEntityNode:
             await backend._mint_entity_node('dark_factory:2500', group_id='reify')
 
     @pytest.mark.asyncio
-    async def test_group_id_is_canonicalized(self, backend_with_mocks):
-        backend = backend_with_mocks
+    async def test_group_id_is_canonicalized(self, mock_config, make_backend, make_graph_mock):
+        backend = _backend_with_resolve_mocks(
+            make_backend, mock_config, make_graph_mock([]), ('dark_factory',),
+        )
         await backend._mint_entity_node('dark_factory:2500', group_id='Dark-Factory')
         assert extract_params(_create_calls(backend._test_graph)[0])['group_id'] == 'dark_factory'
-        backend._driver._get_graph.assert_called_with('dark_factory')
 
     @pytest.mark.asyncio
     async def test_path_shaped_group_id_is_rejected_before_any_db_call(
@@ -1103,9 +1096,8 @@ class TestFindEntityNodesByNameSubstring:
         exact-equality shape it replaces is what made the old arrival-keyed
         normalizer able to see only two spellings of a family.
         """
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'home': graph}))
 
         await backend.find_entity_nodes_by_name_substring('605', group_id='home')
 
@@ -1127,9 +1119,8 @@ class TestFindEntityNodesByNameSubstring:
         inside this graph key, and without the predicate the normalizer would
         happily merge that foreign node into the local family.
         """
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'know_live': graph}))
 
         await backend.find_entity_nodes_by_name_substring('605', group_id='know-live')
 
@@ -1150,13 +1141,12 @@ class TestFindEntityNodesByNameSubstring:
         both. ``name`` joins the returned columns because the caller has to
         canonicalize each candidate to decide family membership.
         """
-        backend = make_backend(mock_config)
         graph = make_graph_mock([
             ['u-high', 'task 605', '2026-01-02', 13, 1, 14],
             ['u-canon', 'Task 605', '2026-01-01', 2, 0, 2],
             ['u-low', 'tasks 605', '2026-01-03', 1, 0, 1],
         ])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'home': graph}))
 
         rows = await backend.find_entity_nodes_by_name_substring('605', group_id='home')
 
@@ -1187,9 +1177,8 @@ class TestFindEntityNodesByNameSubstring:
         appear verbatim in BOTH emitted queries is what turns the promise into
         something a change has to break loudly.
         """
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'home': graph}))
 
         await backend.find_entity_nodes_by_name_substring('605', group_id='home')
         substring_cypher = extract_cypher(graph.ro_query.call_args)
@@ -1208,12 +1197,11 @@ class TestFindEntityNodesByNameSubstring:
         not re-derive the ordering: a Python-side sort would be a second copy
         of the survivor rule, free to drift from the clause both siblings share.
         """
-        backend = make_backend(mock_config)
         graph = make_graph_mock([
             ['u-low', 'tasks 605', '2026-01-03', 1, 0, 1],
             ['u-high', 'task 605', '2026-01-02', 13, 1, 14],
         ])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'home': graph}))
 
         rows = await backend.find_entity_nodes_by_name_substring('605', group_id='home')
 
@@ -1223,9 +1211,8 @@ class TestFindEntityNodesByNameSubstring:
     async def test_no_match_yields_an_empty_list_rather_than_raising(
         self, mock_config, make_backend, make_graph_mock,
     ):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'home': graph}))
 
         assert await backend.find_entity_nodes_by_name_substring(
             '99999', group_id='home'
@@ -1295,9 +1282,8 @@ class TestEnumerateRankedEntityNodes:
     async def test_is_group_scoped_in_both_the_census_and_the_pages_and_binds_the_canonical_id(
         self, mock_config, make_backend, make_graph_mock,
     ):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([['u1', 'Task 1', '2026-01-01', 1, 0, 1]])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'know_live': graph}))
 
         await backend.enumerate_ranked_entity_nodes(group_id='know-live')
 
@@ -1305,7 +1291,6 @@ class TestEnumerateRankedEntityNodes:
         for call_args in graph.ro_query.call_args_list:
             assert 'n.group_id = $group_id' in extract_cypher(call_args)
             assert extract_params(call_args).get('group_id') == 'know_live'
-        backend._driver._get_graph.assert_called_with('know_live')
 
     @pytest.mark.asyncio
     async def test_cuts_each_page_by_uuid_before_aggregating_the_shared_rank_clause(
@@ -1313,9 +1298,8 @@ class TestEnumerateRankedEntityNodes:
     ):
         """The paging invariant needs a total order over NON-aggregated rows: a
         rank computed per page can move between pages on a live store."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([['u1', 'Task 1', '2026-01-01', 1, 0, 1]])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'home': graph}))
 
         await backend.enumerate_ranked_entity_nodes(group_id='home')
 
@@ -1339,9 +1323,8 @@ class TestEnumerateRankedEntityNodes:
             ['u5', 'Task 5', '2026-03-01', 0, 1, 1],
             ['u6', 'Task 6', '2026-01-15', 7, 2, 9],
         ]
-        backend = make_backend(mock_config)
         graph = make_graph_mock(in_uuid_order)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'home': graph}))
 
         rows, _ = await backend.enumerate_ranked_entity_nodes(group_id='home', page_size=2)
 
@@ -1354,14 +1337,13 @@ class TestEnumerateRankedEntityNodes:
     async def test_a_row_re_emitted_across_a_page_boundary_is_returned_once(
         self, mock_config, make_backend, make_graph_mock,
     ):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([
             ['a', 'Task 1', '2026-01-01', 1, 0, 1],
             ['b', 'Task 2', '2026-01-01', 1, 0, 1],
             ['b', 'Task 2', '2026-01-01', 1, 0, 1],
             ['c', 'Task 3', '2026-01-01', 1, 0, 1],
         ])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'home': graph}))
 
         rows, paged = await backend.enumerate_ranked_entity_nodes(group_id='home', page_size=2)
 
@@ -1379,9 +1361,8 @@ class TestEnumerateRankedEntityNodes:
             ['b', 'Alice', '2026-01-01', 0, 2, 2],
             ['c', 'Task 3', '2026-01-01', 1, 0, 1],
         ]
-        backend = make_backend(mock_config)
         graph = make_graph_mock(corpus)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'home': graph}))
 
         _, paged = await backend.enumerate_ranked_entity_nodes(group_id='home', page_size=2)
 
@@ -1393,9 +1374,8 @@ class TestEnumerateRankedEntityNodes:
     async def test_never_touches_the_writable_query_channel(
         self, mock_config, make_backend, make_graph_mock,
     ):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([['a', 'Task 1', '2026-01-01', 1, 0, 1]])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'home': graph}))
 
         await backend.enumerate_ranked_entity_nodes(group_id='home')
 
@@ -1419,9 +1399,8 @@ class TestEnumerateRankedEntityNodes:
             }
             for i, (rank, created_at, _copy) in enumerate(combos)
         ]
-        backend = make_backend(mock_config)
         graph = make_graph_mock([list(row.values()) for row in rows])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'home': graph}))
 
         ranked, _ = await backend.enumerate_ranked_entity_nodes(group_id='home', page_size=4)
 
@@ -1431,12 +1410,11 @@ class TestEnumerateRankedEntityNodes:
     async def test_a_rank_column_mixing_value_types_fails_naming_column_and_types(
         self, mock_config, make_backend, make_graph_mock,
     ):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([
             ['a', 'Task 1', '2026-01-01T00:00:00Z', 1, 0, 1],
             ['b', 'Task 2', 1767225600, 1, 0, 1],
         ])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'home': graph}))
 
         with pytest.raises(SurvivorRankTypeError) as raised:
             await backend.enumerate_ranked_entity_nodes(group_id='home')
@@ -1494,7 +1472,7 @@ class TestEnumerateRankedEntityNodesLiveFalkorDB:
 
     @pytest.mark.asyncio
     async def test_python_survivor_order_matches_the_servers_order_by(
-        self, mock_config, ranked_census_live_graph,
+        self, mock_config, make_backend, ranked_census_live_graph,
     ):
         graph_name, graph = ranked_census_live_graph
         await self._node(graph, 'nbr', 'Neighbour', graph_name, '2026-01-01T00:00:00Z')
@@ -1519,8 +1497,7 @@ class TestEnumerateRankedEntityNodesLiveFalkorDB:
                 {'ep': f'ep{i}', 'm': f'm-a{i}'},
             )
 
-        backend = GraphitiBackend(mock_config)
-        backend._driver = _MultiTenantFalkorDriver(host=FALKOR_HOST, port=FALKOR_PORT)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({graph_name: graph}))
         try:
             rows, paged = await backend.enumerate_ranked_entity_nodes(
                 group_id=graph_name, page_size=2,
