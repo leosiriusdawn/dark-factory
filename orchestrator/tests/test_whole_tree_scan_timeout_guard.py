@@ -67,7 +67,7 @@ from __future__ import annotations
 
 import ast
 import tomllib
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
@@ -1446,6 +1446,63 @@ def test_a_builder_missing_any_of_its_marks_is_an_offence(marks: str, needle: st
 def test_the_builder_is_a_family_member_outside_the_shared_pass_by_design() -> None:
     modules = {TREE_PASS_BUILDER_MODULE: _ModuleCensus(readable=True, is_family_member=True)}
     assert _members_outside_the_shared_pass(modules) == []
+
+
+# Each census section's remedy prescribes the mark shape of its offender's own
+# guard kind: only a private sweeper is ever told to add the sweep ceiling.
+_SWEEP_CEILING_MARK = 'pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)'
+
+
+def _remedies_naming(name: str, census: _ModuleCensus, *, by_name: bool) -> list[str]:
+    """Remedies of the census sections reporting *census*'s own offence or, when *by_name*, any line about *name*."""
+    return [
+        remedy
+        for remedy, offences in _census_checks(MappingProxyType({name: census}))
+        if any(
+            line == census.offence or (by_name and line.startswith(f'{name}:'))
+            for line in offences
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    'census',
+    [
+        pytest.param(
+            lambda: _ModuleCensus(
+                readable=True, consumes=True, is_family_member=True, xdist_group=TREE_PASS_XDIST_GROUP,
+                offence=_consumer_offence('test_c.py', _synthetic_consumer(
+                    f'pytestmark = [pytest.mark.whole_tree_guard, {_SWEEP_CEILING_MARK}, {_CONSUMER_GROUP}]\n',
+                )),
+            ),
+            id='consumer-carrying-the-sweep-ceiling',
+        ),
+        pytest.param(
+            lambda: _ModuleCensus(readable=True, consumes=True, is_family_member=True),
+            id='ungrouped-consumer',
+        ),
+        pytest.param(lambda: _ModuleCensus(readable=True, is_family_member=True), id='member-outside-the-pass'),
+    ],
+)
+def test_census_checks_never_prescribe_the_sweep_ceiling_to_a_consumer_shaped_offender(
+    census: Callable[[], _ModuleCensus],
+) -> None:
+    remedies = _remedies_naming('test_c.py', census(), by_name=True)
+    assert remedies
+    for remedy in remedies:
+        assert _SWEEP_CEILING_MARK not in remedy
+        assert 'pytest.mark.whole_tree_guard' in remedy
+        assert _CONSUMER_GROUP in remedy
+
+
+def test_census_checks_prescribe_the_sweep_ceiling_to_a_private_sweeper() -> None:
+    offence = _scanner_offence('test_s.py', 'def scan(root):\n    return root.rglob("*.py")\n')
+    census = _ModuleCensus(readable=True, sweeps_privately=True, offence=offence)
+    remedies = _remedies_naming('test_s.py', census, by_name=False)
+    assert remedies
+    for remedy in remedies:
+        assert 'pytest.mark.whole_tree_guard' in remedy
+        assert _SWEEP_CEILING_MARK in remedy
 
 
 # ---------------------------------------------------------------------------
