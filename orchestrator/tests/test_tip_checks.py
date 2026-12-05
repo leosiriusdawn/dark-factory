@@ -16,8 +16,8 @@ from _delivered_check_fixtures import (
     install_delivered_check_script,
     script_check,
 )
+from shared.git_async import run_git
 
-from orchestrator import git_ops
 from orchestrator.delivered_checks import ChecksAtCommit
 from orchestrator.tip_checks import TipChecks
 
@@ -25,7 +25,7 @@ pytestmark = pytest.mark.asyncio
 
 
 class _CountingRunner:
-    """The real runner, counting every call and every grep it is asked to run."""
+    """A real git runner, counting every call and every grep it is asked to run."""
 
     def __init__(self, *, fail_first_greps: int = 0) -> None:
         self.calls = 0
@@ -38,7 +38,8 @@ class _CountingRunner:
             self.greps += 1
             if self.greps <= self._fail_first_greps:
                 return (128, '', 'fatal: transient')
-        return await git_ops._run(argv, *args, **kwargs)
+        result = await run_git(argv, *args, bounded=False, **kwargs)
+        return result.returncode, result.stdout, result.stderr
 
 
 @pytest.fixture
