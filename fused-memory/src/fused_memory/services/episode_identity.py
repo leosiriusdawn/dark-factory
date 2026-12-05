@@ -1175,42 +1175,13 @@ class EpisodeIdentityReconciler:
     async def _intended_endpoint_uuid(
         self, name: str, *, group_id: str
     ) -> tuple[str | None, bool]:
-        """The uuid of the node *name* denotes, or ``None`` — never a write.
-
-        ``get_nodes_by_exact_name`` SPECIFICALLY, because it is documented
-        ``ro_query``-only and never raises on zero-or-many. zeta detects and must
-        not write, which rules out ``ensure_entity_node`` (MINTS) and
-        ``_resolve_or_create_entity`` (COLLAPSES) despite both being available
-        and both being what leaf eta will use.
-
-        ``len(rows) != 1`` yields ``None``, collapsing ABSENT and
-        DUPLICATE-NAME-GROUP to the same answer on purpose: the PRD measured 38
-        live name keys carrying more than one node, and zeta picking a survivor
-        from such a group would pre-empt the identity-lock-held collapse that is
-        ``_resolve_or_create_entity``'s job — while eta's ``ensure_entity_node``
-        handles both cases identically anyway. ``None`` therefore means "eta
-        resolves-or-mints", NEVER "unrepairable"; that is
-        :attr:`ReferentFinding.resolvable`.
-
-        Best-effort, mirroring ``_normalize_task_node_names``: a transient
-        backend error degrades the uuid to ``None`` rather than losing the
-        finding. Detection is the primary result and the uuid is an audit
-        convenience, so a lookup failure must not cost the evidence.
-
-        THE THIRD OUTCOME IS REPORTED, NOT COLLAPSED. The two paragraphs above
-        describe DELIBERATE collapses — absent and duplicate-name-group are one
-        answer because eta treats them as one. A backend that would not answer
-        at all is a different thing entirely, and a bare ``None`` for it would
-        make "could not look" indistinguishable from "not there". Hence the
-        pair: the uuid, and whether the lookup was DEGRADED. See
-        :attr:`ReferentFinding.uuid_lookup_degraded`; eta defers a degraded
-        finding rather than resolving-or-minting off it
-        (:meth:`_repair_edge_findings`).
-
-        Returns:
-            ``(uuid_or_None, degraded)``. ``degraded`` is ``True`` only for the
-            exception path — a clean lookup returning zero or many rows is an
-            ANSWER, and reports ``False``.
+        """Look up the uuid of the node *name* denotes through
+        ``get_nodes_by_exact_name``, never writing, and return
+        ``(uuid_or_None, degraded)``. Zero or several matching nodes give
+        ``(None, False)``, because the repair resolves-or-mints either way. A
+        lookup that raised gives ``(None, True)``, so the repair defers rather
+        than mints (see :attr:`ReferentFinding.uuid_lookup_degraded`);
+        cancellation, ``KeyboardInterrupt`` and ``SystemExit`` propagate.
         """
         try:
             rows = await self._graphiti.get_nodes_by_exact_name(
@@ -1230,48 +1201,30 @@ class EpisodeIdentityReconciler:
     async def _repair_episode_referents(
         self, stats: ReferentStats, *, group_id: str, episode_uuid: str = ''
     ) -> ReferentRepairStats:
-        """Repair the edge ends verification found on the wrong node; return one record per finding.
-
-        Findings are grouped by edge. An edge whose findings would put both
-        ends on one node is skipped whole; every other edge goes through
-        :meth:`_repair_edge_findings`, which lists the guards that leave a
-        finding alone. Then the nodes the repairs emptied are cleaned up, the
-        group's streak is recorded, and the storm alarm fires at the threshold.
-
-        The uuid handed to ``reassign_edge`` is always ``ensure_entity_node``'s
-        return, never the finding's ``new_endpoint_uuid``: it re-reads under
-        the lock, mints an absent target and, with ``merge_duplicates=False``,
-        refuses a target name several nodes share. ``reassign_edge`` re-reads
-        both endpoints and no-ops on an already-correct edge, so a record's old
-        endpoint is the one it reports.
-
-        *episode_uuid* is used only by the cleanup's foreign-relationship
-        check; ``''`` excludes nothing, which is the fail-closed value.
+        """Repair the edge ends verification found on the wrong node and return
+        one record per finding. Findings are grouped by edge, in verification's
+        order; an edge whose findings would put both ends on one node is
+        skipped whole, and every other edge goes through
+        :meth:`_repair_edge_findings`. Then the nodes the repairs emptied are
+        cleaned up, the group's streak is recorded, and the storm alarm fires at
+        the threshold. The uuid handed to ``reassign_edge`` is always
+        ``ensure_entity_node``'s return, never the finding's
+        ``new_endpoint_uuid``. *episode_uuid* is read only by the cleanup's
+        foreign-relationship check, where ``''`` excludes nothing. Why:
+        ``plans/review-all-s26-memory-service-write-path-and-graph-client-prd.md``
+        §Rationale rehomed.
         """
         repair_stats = ReferentRepairStats()
-
-        # Grouped by edge FIRST, so the degenerate predicate is evaluated once
-        # per edge BEFORE any backend call for that edge. dict preserves
-        # insertion order, so findings are still processed in verification's order.
         findings_by_edge: dict[str, list[ReferentFinding]] = {}
         for finding in stats.findings:
             findings_by_edge.setdefault(finding.edge_uuid, []).append(finding)
 
-        # uuid -> the name this episode's result reported for that node, the
-        # only thing the cleanup's canonical-label guard has to parse. Keyed by
-        # the FINDING's uuid: when `reassign_edge`'s topology re-read disagrees
-        # with it, we have no name for the node that actually lost the edge,
-        # and no name means no deletion (fail closed).
         endpoint_names: dict[str, str] = {
             f.old_endpoint_uuid: f.old_endpoint_name for f in stats.findings
         }
 
         for edge_uuid, edge_findings in findings_by_edge.items():
             if self._is_degenerate_edge(edge_findings):
-                # Skip the edge WHOLE — never half-move it. One warning naming
-                # the edge and BOTH endpoint node uuids, because "which edge,
-                # which nodes" is the whole of what a human needs to decide
-                # this case by hand (NEVER GUESS: recorded, left alone).
                 logger.warning(
                     'Referent repair: skipping degenerate edge %s WHOLE — both '
                     'ends would sit on one node (endpoints %s); repairing '

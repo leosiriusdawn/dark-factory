@@ -609,8 +609,8 @@ class TestSetMembershipCheck:
     async def test_an_entity_edges_only_result_is_walked_like_the_sibling_sweeps(
         self, reconciler, graphiti,
     ):
-        """The `result.edges or result.entity_edges` idiom, which this pass's
-        docstring promises parity with.
+        """The `result.edges or result.entity_edges` idiom, which
+        `EpisodeWriteResult.from_graphiti` applies for every pass.
 
         Every identity pass reads the result through
         `EpisodeWriteResult.from_graphiti`, which falls back from `edges` to
@@ -2423,9 +2423,9 @@ class TestPerEdgeFactScanIsLazy:
     `identity_lock` critical section that other same-group writes queue
     behind.
 
-    Deferring must not cost the "scanned ONCE per edge, not once per endpoint"
-    property the eager comment defends, so the two-task-endpoint case is pinned
-    explicitly: laziness is memoized per edge, not recomputed per end.
+    Deferring must not cost the property that a fact is scanned ONCE per edge,
+    not once per endpoint, so the two-task-endpoint case is pinned explicitly:
+    laziness is memoized per edge, not recomputed per end.
     """
 
     @staticmethod
