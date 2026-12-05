@@ -622,10 +622,14 @@ def _timeout_marks_below_ceiling_in(tree: ast.Module) -> tuple[tuple[str, float]
 def _scanner_offence(name: str, source: str) -> str | None:
     """Why the whole-tree scanner *name* (content *source*) breaks the family invariant, else None.
 
-    The three halves in order: a module-level timeout NAME, a resolvable VALUE
-    not below the family ceiling (an unresolvable one is no opinion), and
-    MEMBERSHIP of the family task-role verify enumerates, which is the
-    module-level ``pytest.mark.whole_tree_guard`` enrolment marker.
+    The four halves in order: a module-level timeout NAME, a resolvable VALUE
+    not below the family ceiling (an unresolvable one is no opinion), the
+    SPELLING of that timeout through ``WHOLE_TREE_SCAN_TEST_TIMEOUT``, bare or
+    dotted, and MEMBERSHIP of the family task-role verify enumerates, which is
+    the module-level ``pytest.mark.whole_tree_guard`` enrolment marker.  The
+    spelling, not the value, puts the module in the ``whole_tree_scan``
+    anchor population that the leg-budget gate and the nightly self-check size
+    from, so a larger literal is still an offence.
     """
     if 'timeout' not in module_level_marker_names(source):
         return f'{name}: no module-level pytestmark timeout'
@@ -634,6 +638,12 @@ def _scanner_offence(name: str, source: str) -> str | None:
         return (
             f'{name}: module-level timeout pins {ceiling:g}s, below '
             f'the {WHOLE_TREE_SCAN_TEST_TIMEOUT}s family ceiling'
+        )
+    if not _spells_the_sweep_ceiling(source):
+        return (
+            f'{name}: module-level timeout is not spelled through '
+            f'{WHOLE_TREE_SCAN_TIMEOUT_NAME}, so the sweep-ceiling anchor and the '
+            'leg budgets sized from it do not see it'
         )
     if not is_whole_tree_guard_module(source):
         return (
@@ -1078,40 +1088,49 @@ def test_offence_names_a_ceiling_below_the_family_ceiling() -> None:
     assert 'below the' in offence and 'family ceiling' in offence
 
 
-@pytest.mark.parametrize(
-    'mark_line',
-    [
-        pytest.param(
-            'pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)\n',
-            id='the-ceiling-without-the-marker',
-        ),
-        pytest.param('pytestmark = pytest.mark.timeout(1500)\n', id='literal-above-the-ceiling'),
-        pytest.param(
-            'from somewhere import SOME_OTHER_TIMEOUT\n'
-            'pytestmark = pytest.mark.timeout(SOME_OTHER_TIMEOUT)\n',
-            id='unresolvable-constant',
-        ),
-    ],
-)
-def test_offence_names_a_mark_outside_the_guard_family(mark_line: str) -> None:
-    """Passing the name and value halves is not enough: task-role verify runs
-    only the family ``is_whole_tree_guard_module`` admits, so a scanner without
-    the enrolment marker would stop running before the merge gate."""
-    offence = _scanner_offence('test_new.py', _synthetic_scanner(mark_line))
+def test_offence_names_a_mark_outside_the_guard_family() -> None:
+    """Passing the name, value and spelling halves is not enough: task-role
+    verify runs only the family ``is_whole_tree_guard_module`` admits, so a
+    scanner without the enrolment marker would stop running before the merge
+    gate."""
+    offence = _scanner_offence(
+        'test_new.py',
+        _synthetic_scanner('pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)\n'),
+    )
     assert offence is not None
     assert 'pytest.mark.whole_tree_guard' in offence
     assert 'guard family' in offence
 
 
-def test_a_synthetic_new_scanner_marked_by_a_literal_is_not_a_family_member() -> None:
-    """END TO END on the third half: detected, named, AT the ceiling by value --
-    and still an offender, proving the membership half is not dead code."""
-    synthetic_source = _synthetic_scanner('pytestmark = pytest.mark.timeout(1500)\n')
+@pytest.mark.parametrize(
+    'mark_lines',
+    [
+        pytest.param(
+            'pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(1500)]\n',
+            id='literal-above-the-ceiling',
+        ),
+        pytest.param(
+            'from somewhere import SOME_OTHER_TIMEOUT\n'
+            'pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(SOME_OTHER_TIMEOUT)]\n',
+            id='unresolvable-constant',
+        ),
+    ],
+)
+def test_offence_names_an_enrolled_ceiling_not_spelled_through_the_constant(
+    mark_lines: str,
+) -> None:
+    """END TO END on the spelling half: detected, enrolled, named, and not
+    below the ceiling by value -- and still an offender, because only the
+    spelling puts the module in the anchor population the leg budgets size
+    from."""
+    synthetic_source = _synthetic_scanner(mark_lines)
     assert _scans_whole_tree_py(synthetic_source) is True
-    assert 'timeout' in module_level_marker_names(synthetic_source)
+    assert is_whole_tree_guard_module(synthetic_source) is True
     ceiling = _module_level_timeout_ceiling(synthetic_source)
-    assert ceiling is not None and ceiling >= WHOLE_TREE_SCAN_TEST_TIMEOUT
-    assert _scanner_offence('test_new.py', synthetic_source) is not None
+    assert ceiling is None or ceiling >= WHOLE_TREE_SCAN_TEST_TIMEOUT
+    offence = _scanner_offence('test_new.py', synthetic_source)
+    assert offence is not None
+    assert 'WHOLE_TREE_SCAN_TEST_TIMEOUT' in offence
 
 
 # ---------------------------------------------------------------------------
@@ -1715,8 +1734,9 @@ def _stale_allowlist_entries(modules: Mapping[str, _ModuleCensus]) -> list[str]:
 _SWEEPER_MARK_REMEDY = (
     f'Private sweeper(s) under {TESTS_DIR.name}/ lack the module-level '
     'pytest.mark.whole_tree_guard enrolment marker or a module-level timeout '
-    'mark AT THE SWEEP CEILING (no mark at all or one pinned lower). Make the '
-    'module-level pytestmark\n\n'
+    'mark AT THE SWEEP CEILING (no mark at all, one pinned lower, or one not '
+    'spelled through WHOLE_TREE_SCAN_TEST_TIMEOUT). Make the module-level '
+    'pytestmark\n\n'
     '    from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT\n\n'
     '    pytestmark = [\n'
     '        pytest.mark.whole_tree_guard,\n'
@@ -1730,9 +1750,12 @@ _SWEEPER_MARK_REMEDY = (
     'exists to prevent.\n\n'
     'Use WHOLE_TREE_SCAN_TEST_TIMEOUT rather than a hand-picked number: a '
     'smaller literal carries the marker NAME while leaving the test at or under '
-    'the cliff, which is why the value is checked and not just the name. '
-    'Without the enrolment marker the module is outside the guard family '
-    'task-role verify runs.'
+    'the cliff, which is why the value is checked and not just the name. Any '
+    'other spelling, even a larger literal, is refused too: only the constant '
+    'puts the module in the sweep-ceiling anchor population the leg budgets '
+    'and the nightly self-check size from, and only the constant moves with '
+    'the next retune. Without the enrolment marker the module is outside the '
+    'guard family task-role verify runs.'
 )
 _CONSUMER_MARK_REMEDY = (
     f'Shared-pass consumer(s) under {TESTS_DIR.name}/ lack the module-level '
