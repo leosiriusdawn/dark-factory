@@ -95,9 +95,10 @@ from fused_memory.backends.task_backend_types import (
 )
 from fused_memory.backends.task_projection import (
     SCHEMA_OPTIONAL_ROW_KEYS,
+    TaskProjection,
     parse_task_projection,
 )
-from fused_memory.backends.task_rows_sql import metadata_object_doc
+from fused_memory.backends.task_rows_sql import metadata_object_doc, task_rows_query
 from fused_memory.backends.task_text_markup_gate import refuse_leaked_task_text
 from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.middleware.candidate_key import compute_candidate_key
@@ -2127,21 +2128,13 @@ class SqliteTaskBackend:
     async def _get_tasks_internal(
         self, project_root: str, tag: str,
         statuses: list[str] | None = None,
+        projection: TaskProjection | None = None,
     ) -> list[dict[str, Any]]:
         if statuses is not None and not statuses:
             return []
+        query = task_rows_query(tag=tag, statuses=statuses, projection=projection, window=None)
         access = await self._get_read_access(project_root)
-        if statuses is None:
-            rows = await access.read_all(
-                'SELECT * FROM tasks WHERE tag = ? ORDER BY id',
-                (tag,),
-            )
-        else:
-            placeholders = ','.join('?' * len(statuses))
-            rows = await access.read_all(
-                f'SELECT * FROM tasks WHERE tag = ? AND status IN ({placeholders}) ORDER BY id',
-                (tag, *statuses),
-            )
+        rows = await access.read_all(query.sql, query.params)
         deps = await _fetch_dependencies(access.read_all, tag)
         return [
             _row_to_task(row, deps.get(row['id'], []), project_root=project_root)
@@ -2158,7 +2151,9 @@ class SqliteTaskBackend:
         projection = parse_task_projection(fields)
         await self.ensure_connected()
         tag = tag or DEFAULT_TAG
-        tasks = await self._get_tasks_internal(project_root, tag, statuses=statuses)
+        tasks = await self._get_tasks_internal(
+            project_root, tag, statuses=statuses, projection=projection,
+        )
         if projection is not None:
             tasks = [projection.apply(task) for task in tasks]
         return {'tasks': tasks}
