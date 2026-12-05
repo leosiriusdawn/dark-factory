@@ -597,6 +597,27 @@ class TestLeadsToTask:
         assert not rig.table.leads_to_task('X', 'S')
 
 
+class TestCountsAsSealed:
+    def test_a_task_whose_live_attempt_is_sealed_counts_as_sealed_with_or_without_keys(self):
+        rig = _Rig()
+        rig.sealed('S', 's.py')
+        rig.writer('W', 'w.py')
+        rig.claim('N')
+        rig.attempts.seal(rig.current('N'))
+
+        assert rig.table.counts_as_sealed('S')
+        assert rig.table.counts_as_sealed('N')
+        assert not rig.table.counts_as_sealed('W')
+        assert not rig.table.counts_as_sealed('X')
+
+    def test_with_the_switch_off_nothing_counts_as_sealed(self):
+        rig = _Rig(switch=False)
+        rig.claim('S')
+        rig.attempts.seal(rig.current('S'))
+
+        assert not rig.table.counts_as_sealed('S')
+
+
 class _LimitReadFails(OrchestratorConfig):
     """Fails the holder-limit read for ``broken.py``, as a malformed module config would."""
 

@@ -35,7 +35,7 @@ from _queued_work_rig import (
 from escalation.queue import EscalationQueue
 
 from orchestrator import tip_checks
-from orchestrator.attempt_register import AttemptState
+from orchestrator.attempt_register import AttemptId, AttemptState
 from orchestrator.event_store import EventType
 from orchestrator.lock_table import EdgeKind
 from orchestrator.pin_reservation import Blocker, BlockerKind
@@ -216,6 +216,47 @@ class TestRow25TheRequestersEarlierAttempt:
         assert not rig.scheduler.lock_table.is_held('S')
         assert rig.scheduler.queued_work_refusal('S') is QueuedWorkRefusal.BUILT_ON_REQUESTER
         assert _built_on(rig, 'N') == [('S', LOCK)]
+
+
+class TestTheRequestersOwnSealedAttempt:
+    """N's own attempt is still live and sealed, as a restored hold's is while its merge is in flight, and N is pending."""
+
+    def _sealed_leftover(self, rig: Rig) -> AttemptId:
+        rig.claim('N')
+        rig.seal('N')
+        leftover = rig.scheduler.attempts.current('N')
+        assert leftover is not None
+        return leftover
+
+    @pytest.mark.parametrize('beside_sealed_holder', [False, True], ids=['free-key', 'beside-a-sealed-holder'])
+    async def test_it_is_refused_and_keeps_its_attempt(self, tmp_path, monkeypatch, beside_sealed_holder):
+        rig = build_rig(tmp_path, monkeypatch)
+        beside = ()
+        if beside_sealed_holder:
+            rig.sealed('S', 'f.py')
+            beside = (running('S', 'f.py'),)
+        leftover = self._sealed_leftover(rig)
+        offer(rig.scheduler, *beside, pending('N', 'f.py'))
+
+        assert await rig.scheduler.acquire_next() is None
+
+        assert not rig.scheduler.lock_table.is_held('N')
+        assert rig.scheduler.attempts.current('N') == leftover
+        assert rig.scheduler.attempts.state(leftover) is AttemptState.SEALED
+        assert rig.scheduler.queued_work_refusal('N') is QueuedWorkRefusal.OWN_ATTEMPT_SEALED
+
+    async def test_with_the_switch_off_it_starts_and_its_leftover_attempt_ends(self, tmp_path, monkeypatch):
+        rig = build_rig(tmp_path, monkeypatch, switch=False)
+        leftover = self._sealed_leftover(rig)
+
+        await dispatch(rig, pending('N', 'f.py'))
+
+        attempts = rig.scheduler.attempts
+        current = attempts.current('N')
+        assert attempts.state(leftover) is AttemptState.ENDED
+        assert current is not None and current > leftover
+        assert attempts.state(current) is AttemptState.WORKING
+        assert rig.scheduler.queued_work_refusal('N') is None
 
 
 class TestRow38TheSwitchOff:

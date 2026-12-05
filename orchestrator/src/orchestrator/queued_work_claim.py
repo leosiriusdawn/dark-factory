@@ -48,6 +48,7 @@ class QueuedWorkRefusal(StrEnum):
     TRAIN_MEMBER = 'train_member'
     BUILT_ON_REQUESTER = 'built_on_requester'
     HOLDS_KEYS = 'holds_keys'
+    OWN_ATTEMPT_SEALED = 'own_attempt_sealed'
     STORM_ESCAPE = 'storm_escape'
     REMEMBERED_REFUSAL = 'remembered_refusal'
 
@@ -104,6 +105,7 @@ class ClaimFacts:
     holds_keys: bool = False
     train_member: bool = False
     escaped: bool = False
+    requester_sealed: bool = False
 
     def __post_init__(self) -> None:
         named = [holder.attempt.task_id for holder in self.sealed_holders]
@@ -119,12 +121,17 @@ def plan_built_on(
 ) -> BuiltOnPlan | QueuedWorkRefusal:
     """What *facts.requester*'s start is built on, or why it may not start on queued work.
 
-    Each unfinished dependency must be sealed, and gets a DEPENDENCY edge;
-    each other sealed holder gets a LOCK edge.  Nothing it is built on may
-    lead back to it (invariant 14).  A start built on anything is refused for
-    a train member, a task already holding keys, an escaped task, and a set
-    of attempts *remembered* as refused; an ordinary start never is.
+    A requester whose own live attempt the count reads as sealed may not
+    start at all: its work is still queued, and the count would read its new
+    attempt in another column than the one the plan was made in.  Each
+    unfinished dependency must be sealed, and gets a DEPENDENCY edge; each
+    other sealed holder gets a LOCK edge.  Nothing it is built on may lead
+    back to it (invariant 14).  A start built on anything is refused for a
+    train member, a task already holding keys, an escaped task, and a set of
+    attempts *remembered* as refused; an ordinary start never is.
     """
+    if facts.requester_sealed:
+        return QueuedWorkRefusal.OWN_ATTEMPT_SEALED
     if any(dependency.state is not AttemptState.SEALED for dependency in facts.dependencies):
         return QueuedWorkRefusal.DEPENDENCY_NOT_SEALED
     if any(holder.leads_to_requester for holder in facts.sealed_holders) or any(

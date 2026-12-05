@@ -8189,6 +8189,7 @@ class Scheduler:
             holds_keys=self.lock_table.is_held(task_id),
             train_member=train_id_of(task) is not None,
             escaped=self._requeue_streaks.escaped(task_id),
+            requester_sealed=self.lock_table.counts_as_sealed(task_id),
         )
         return plan_built_on(
             facts,
@@ -8207,7 +8208,12 @@ class Scheduler:
         )
 
     def _create_claim_attempt(self, task_id: str) -> AttemptId:
-        """A new CLAIM attempt for *task_id*; a live one left over (a restored hold's) is ended first, for good."""
+        """A new CLAIM attempt for *task_id*; a live one left over (a restored hold's) is ended first, for good.
+
+        The leftover is never one the count reads as sealed: :meth:`_plan_claim`
+        refuses that requester, so the plan, ``admits`` and ``try_acquire`` all
+        count it in the same column.
+        """
         leftover = self._attempts.current(task_id)
         if leftover is not None:
             logger.warning(

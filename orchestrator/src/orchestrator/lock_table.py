@@ -1259,6 +1259,10 @@ class ModuleLockTable:
             admitted_parks=admitted_parks,
         )
 
+    def counts_as_sealed(self, task_id: str) -> bool:
+        """Whether the count treats *task_id* as sealed, as a holder and as a requester. A READ."""
+        return self._sealed_for_count(task_id)
+
     def leads_to_task(self, task_id: str, other_task: str) -> bool:
         """Whether *task_id*'s edges lead, through any number of steps, to an attempt of *other_task*. A READ."""
         return any(

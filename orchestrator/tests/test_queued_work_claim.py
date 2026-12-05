@@ -155,6 +155,14 @@ class TestPlanBuiltOn:
         assert plan_built_on(facts, remembered=remembered) is Refusal.REMEMBERED_REFUSAL
         assert asked == [frozenset({p, s})]
 
+    @pytest.mark.parametrize('beside_sealed_holder', [False, True], ids=['ordinary', 'beside-a-sealed-holder'])
+    def test_a_requester_whose_own_attempt_counts_as_sealed_is_refused(self, beside_sealed_holder):
+        holders = (_holder(_Attempts()('S')),) if beside_sealed_holder else ()
+
+        facts = ClaimFacts('N', sealed_holders=holders, requester_sealed=True)
+
+        assert plan_built_on(facts) is Refusal.OWN_ATTEMPT_SEALED
+
     def test_an_ordinary_plan_is_never_refused_for_train_keys_escape_or_memory(self):
         facts = ClaimFacts('N', holds_keys=True, train_member=True, escaped=True)
 
@@ -247,7 +255,8 @@ class TestDependencyStartRefusal:
         assert {refusal.value for refusal in QueuedWorkRefusal} == {
             'dependency_not_sealed', 'dependency_script_check', 'dependency_check_failed',
             'dependency_check_unread', 'not_code_task', 'has_milestone', 'train_member',
-            'built_on_requester', 'holds_keys', 'storm_escape', 'remembered_refusal',
+            'built_on_requester', 'holds_keys', 'own_attempt_sealed', 'storm_escape',
+            'remembered_refusal',
         }
 
 
