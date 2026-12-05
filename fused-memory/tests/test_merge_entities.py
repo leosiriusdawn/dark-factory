@@ -25,6 +25,7 @@ from _fm_helpers import (
     extract_params,
     make_rebuild_detail,
 )
+from _graph_access_fake import FakeGraphAccess
 from falkordb.asyncio import FalkorDB
 
 from fused_memory.backends.graphiti_client import (
@@ -855,13 +856,13 @@ class TestFindDuplicateEntityNodes:
     @pytest.mark.asyncio
     async def test_uses_ro_query_only(self, mock_config, make_backend, make_graph_mock):
         """Read-only lookup: awaits graph.ro_query exactly once, never graph.query."""
-        backend = make_backend(mock_config)
-        rows = [
+        graph = make_graph_mock([
             ['canon-uuid', 100, 5, 1, 6],
             ['dup-uuid-1', 200, 2, 0, 2],
-        ]
+        ])
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await assert_ro_query_only(
-            backend, make_graph_mock, rows, 'find_duplicate_entity_nodes',
+            backend, graph, 'find_duplicate_entity_nodes',
             'orchestrator-reify.service', group_id='test',
         )
 

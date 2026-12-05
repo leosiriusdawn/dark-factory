@@ -23,6 +23,7 @@ from _fm_helpers import (
     extract_params,
     make_rebuild_detail,
 )
+from _graph_access_fake import FakeGraphAccess
 from falkordb.asyncio import FalkorDB
 
 from fused_memory.backends.graphiti_client import (
@@ -116,8 +117,9 @@ class TestResolveEntityByName:
     @pytest.mark.asyncio
     async def test_uses_ro_query_not_query(self, mock_config, make_backend, make_graph_mock):
         """resolve_entity_by_name uses ro_query (read-only path) and never calls graph.query."""
-        backend = make_backend(mock_config)
-        await assert_ro_query_only(backend, make_graph_mock, [['uuid-alice', 'Alice']], 'resolve_entity_by_name', 'Alice', group_id='test')
+        graph = make_graph_mock([['uuid-alice', 'Alice']])
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
+        await assert_ro_query_only(backend, graph, 'resolve_entity_by_name', 'Alice', group_id='test')
 
 
 # ---------------------------------------------------------------------------
@@ -204,12 +206,9 @@ class TestGetNodesByExactName:
     @pytest.mark.asyncio
     async def test_uses_ro_query_not_query(self, mock_config, make_backend, make_graph_mock):
         """Uses ro_query (read-only path) — graph.query must never be called."""
-        backend = make_backend(mock_config)
-        graph = await assert_ro_query_only(
-            backend, make_graph_mock,
-            [['u-115', 'Task 115', 'summary', ['Entity']]],
-            'get_nodes_by_exact_name', 'Task 115', group_id='test',
-        )
+        graph = make_graph_mock([['u-115', 'Task 115', 'summary', ['Entity']]])
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
+        await assert_ro_query_only(backend, graph, 'get_nodes_by_exact_name', 'Task 115', group_id='test')
         cypher = extract_cypher(graph.ro_query.call_args)
         assert 'MATCH (n:Entity {name: $name})' in cypher
 
@@ -354,8 +353,9 @@ class TestGetValidEdgesForNode:
     @pytest.mark.asyncio
     async def test_uses_ro_query_not_query(self, mock_config, make_backend, make_graph_mock):
         """Uses ro_query (read-only) — graph.query must NOT be called."""
-        backend = make_backend(mock_config)
-        await assert_ro_query_only(backend, make_graph_mock, [], 'get_valid_edges_for_node', 'node-uuid-1', group_id='test')
+        graph = make_graph_mock([])
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
+        await assert_ro_query_only(backend, graph, 'get_valid_edges_for_node', 'node-uuid-1', group_id='test')
 
     @pytest.mark.asyncio
     async def test_cypher_has_no_with_distinct_dedup_is_uuid_keyed(

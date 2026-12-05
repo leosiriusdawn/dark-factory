@@ -39,6 +39,7 @@ from _fm_helpers import (
     extract_params,
     identity_lock_held_by_another_task,
 )
+from _graph_access_fake import FakeGraphAccess
 from falkordb.asyncio import FalkorDB
 from shared.testing_virtual_clock import virtual_clock_test
 
@@ -1234,12 +1235,12 @@ class TestFindEntityNodesByNameSubstring:
     async def test_is_read_only(self, mock_config, make_backend, make_graph_mock):
         """Structural, not asserted-about: the census workstream's whole promise
         is that nothing on its path can write, and this is its only query."""
-        backend = make_backend(mock_config)
+        graph = make_graph_mock([])
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'home': graph}))
 
         await assert_ro_query_only(
             backend,
-            make_graph_mock,
-            [],
+            graph,
             'find_entity_nodes_by_name_substring',
             '605',
             group_id='home',

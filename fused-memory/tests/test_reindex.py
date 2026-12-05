@@ -154,8 +154,9 @@ class TestGetNodeText:
     @pytest.mark.asyncio
     async def test_uses_ro_query_not_query(self, mock_config, make_backend, make_graph_mock):
         """get_node_text uses ro_query (read-only path) and never calls graph.query."""
-        backend = make_backend(mock_config)
-        await assert_ro_query_only(backend, make_graph_mock, [['Node', 'Summary']], 'get_node_text', 'uuid-1', group_id='test')
+        graph = make_graph_mock([['Node', 'Summary']])
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
+        await assert_ro_query_only(backend, graph, 'get_node_text', 'uuid-1', group_id='test')
 
 
 class TestGetEdgeText:
@@ -196,8 +197,9 @@ class TestGetEdgeText:
     @pytest.mark.asyncio
     async def test_uses_ro_query_not_query(self, mock_config, make_backend, make_graph_mock):
         """get_edge_text uses ro_query (read-only path) and never calls graph.query."""
-        backend = make_backend(mock_config)
-        await assert_ro_query_only(backend, make_graph_mock, [['edge-name', 'Some fact']], 'get_edge_text', 'edge-uuid-1', group_id='test')
+        graph = make_graph_mock([['edge-name', 'Some fact']])
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
+        await assert_ro_query_only(backend, graph, 'get_edge_text', 'edge-uuid-1', group_id='test')
 
 
 # ---------------------------------------------------------------------------
@@ -340,15 +342,9 @@ class TestListIndices:
     @pytest.mark.asyncio
     async def test_uses_ro_query_not_query(self, mock_config, make_backend, make_graph_mock):
         """list_indices uses ro_query (read-only path) and never calls graph.query."""
-        backend = make_backend(mock_config)
-        # The factory is wrapped rather than passed bare because list_indices()
-        # now resolves its columns by name and so needs a real header; the shared
-        # helper's own contract (ro_query awaited once, query never) is unchanged.
-        graph = await assert_ro_query_only(
-            backend,
-            lambda rows: make_graph_mock(rows, header=LIVE_INDEXES_HEADER),
-            [], 'list_indices', group_id='test',
-        )
+        graph = make_graph_mock([], header=LIVE_INDEXES_HEADER)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
+        await assert_ro_query_only(backend, graph, 'list_indices', group_id='test')
         cypher = extract_cypher(graph.ro_query.call_args)
         assert 'db.indexes' in cypher
 
