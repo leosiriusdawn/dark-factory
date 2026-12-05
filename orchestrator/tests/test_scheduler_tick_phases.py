@@ -18,11 +18,14 @@ import pytest
 from _recording_event_store import _RecordingEventStore
 from shared.psi import PsiSample
 
+from orchestrator.attempt_register import AttemptOrigin
 from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig, apply_reload
+from orchestrator.delivered_checks import ChecksAtCommit
 from orchestrator.event_store import EventStore
 from orchestrator.overrides import OverrideRow, OverrideSource, OverrideStore
 from orchestrator.pause_policy import PauseClass
 from orchestrator.scheduler import _CONTINUE, PsiHold, Scheduler, TickContext, TickOutcome
+from orchestrator.tip_checks import TipChecks
 
 
 @pytest.fixture
@@ -70,6 +73,8 @@ class TestTickContextShape:
         assert default_ctx.stale_ids == set()
         assert default_ctx.psi_hold is None
         assert default_ctx.dispatch_deferred_emitted is False
+        assert default_ctx.sealed_tasks == frozenset()
+        assert default_ctx.tip_checks == {}
 
 
 class TestHygienePhases:
@@ -269,6 +274,31 @@ class TestBackfillDepStatusPhase:
         assert scheduler._streak_local_backfill.counts[('T', '9')] == 1
 
 
+class TestUnfinishedDepGraphPhase:
+    """Isolation test for the unfinished_dep_graph phase: the pass's graph, from the completed statuses."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('dependency_status', 'unfinished'),
+        [('in-progress', True), ('done', False)],
+        ids=['unfinished', 'done-though-the-fetch-left-it-out'],
+    )
+    async def test_phase_builds_the_graph_from_the_status_map(
+        self, scheduler: Scheduler, dependency_status, unfinished,
+    ):
+        dependent = {'id': 'D', 'status': 'pending', 'dependencies': ['P']}
+        ctx = TickContext(
+            tasks=[dependent],
+            status_map={'D': 'pending', 'P': dependency_status},
+            tasks_by_id={'D': dependent},
+        )
+
+        result = await scheduler._phase_unfinished_dep_graph(ctx)
+
+        assert result is _CONTINUE
+        assert scheduler._depends_on('D', 'P') is unfinished
+
+
 class TestPolicySelectionPrepPhases:
     """Isolation tests for the Policy/selection-prep phases (external_dep_policy,
     delivered_check_gate, stamp_milestone, override_snapshot_gc, reserve_now,
@@ -330,6 +360,67 @@ class TestPolicySelectionPrepPhases:
 
         assert ctx.delivered_check_cache == {}
         assert result is _CONTINUE
+
+    @staticmethod
+    async def _queued_work_ctx(scheduler: Scheduler, *, switch: bool) -> TickContext:
+        """D pending on P, whose attempt is sealed, with the pass's dependency graph built."""
+        scheduler.config.early_start.enabled = switch
+        scheduler.attempts.seal(scheduler.attempts.create('P', AttemptOrigin.CLAIM))
+        dependent = {'id': 'D', 'status': 'pending', 'dependencies': ['P'], 'metadata': {}}
+        dependency = {'id': 'P', 'status': 'in-progress', 'dependencies': [], 'metadata': {}}
+        ctx = TickContext(
+            tasks=[dependent, dependency],
+            status_map={'D': 'pending', 'P': 'in-progress'},
+            tasks_by_id={'D': dependent, 'P': dependency},
+        )
+        await scheduler._phase_backfill_dep_status(ctx)
+        await scheduler._phase_unfinished_dep_graph(ctx)
+        return ctx
+
+    @pytest.mark.asyncio
+    async def test_phase_queued_work_reads_names_sealed_tasks_and_their_tip_verdicts(
+        self, scheduler: Scheduler, monkeypatch,
+    ):
+        verdict = AsyncMock(return_value=ChecksAtCommit.PASSED)
+        monkeypatch.setattr(TipChecks, 'verdict', verdict)
+        ctx = await self._queued_work_ctx(scheduler, switch=True)
+
+        result = await scheduler._phase_queued_work_reads(ctx)
+
+        assert ctx.sealed_tasks == frozenset({'P'})
+        assert ctx.tip_checks == {'P': ChecksAtCommit.PASSED}
+        assert result is _CONTINUE
+
+    @pytest.mark.asyncio
+    async def test_phase_queued_work_reads_with_the_switch_off_reads_nothing(
+        self, scheduler: Scheduler, monkeypatch,
+    ):
+        verdict = AsyncMock(return_value=ChecksAtCommit.PASSED)
+        monkeypatch.setattr(TipChecks, 'verdict', verdict)
+        ctx = await self._queued_work_ctx(scheduler, switch=False)
+
+        result = await scheduler._phase_queued_work_reads(ctx)
+
+        verdict.assert_not_awaited()
+        assert ctx.sealed_tasks == frozenset()
+        assert ctx.tip_checks == {}
+        assert result is _CONTINUE
+
+    @pytest.mark.asyncio
+    async def test_phase_queued_work_reads_degrades_to_empty_reads_on_raise(
+        self, scheduler: Scheduler, monkeypatch, caplog,
+    ):
+        """Fail-safe: nobody starts on a sealed dependency this pass."""
+        monkeypatch.setattr(TipChecks, 'verdict', AsyncMock(side_effect=RuntimeError('boom')))
+        ctx = await self._queued_work_ctx(scheduler, switch=True)
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.scheduler'):
+            result = await scheduler._phase_queued_work_reads(ctx)
+
+        assert ctx.sealed_tasks == frozenset()
+        assert ctx.tip_checks == {}
+        assert result is _CONTINUE
+        assert any(record.levelno == logging.WARNING for record in caplog.records)
 
     @pytest.mark.asyncio
     async def test_phase_build_candidates_fills_ctx(self, scheduler: Scheduler):
@@ -905,6 +996,17 @@ class TestTickPhaseOrderLiteral:
         )
         assert order.index('build_candidates') < order.index('landed_outbox_gate')
         assert order.index('already_landed_gate') < order.index('starvation')
+        # (7) the reads a start on queued work decides on (task 12588) run
+        # once, after the delivered-check gate and before both candidate loops.
+        assert order.count('queued_work_reads') == 1
+        assert order.index('delivered_check_gate') < order.index('queued_work_reads')
+        assert order.index('queued_work_reads') < order.index('build_candidates')
+        assert order.index('queued_work_reads') < order.index('select_pins')
+        # (8) the pass's unfinished-dependency graph is built once, from the
+        # status map backfill_dep_status completed, before anything reads it.
+        assert order.count('unfinished_dep_graph') == 1
+        assert order.index('unfinished_dep_graph') == order.index('backfill_dep_status') + 1
+        assert order.index('unfinished_dep_graph') < order.index('queued_work_reads')
 
         # Every label genuinely drives dispatch — it maps to a real
         # coroutine method on Scheduler, not just a decorative string.
