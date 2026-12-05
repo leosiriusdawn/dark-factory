@@ -96,7 +96,8 @@ def _put(
 
 
 def _run(root: str, **query_args: Any) -> list[sqlite3.Row]:
-    query = task_rows_query(**{'tag': 'master', 'statuses': None, 'window': None, **query_args})
+    defaults = {'tag': 'master', 'statuses': None, 'projection': None, 'window': None}
+    query = task_rows_query(**{**defaults, **query_args})
     with contextlib.closing(sqlite3.connect(tasks_db(root))) as conn:
         conn.row_factory = sqlite3.Row
         return conn.execute(query.sql, query.params).fetchall()

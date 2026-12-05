@@ -97,6 +97,7 @@ from fused_memory.backends.task_projection import (
     SCHEMA_OPTIONAL_ROW_KEYS,
     parse_task_projection,
 )
+from fused_memory.backends.task_rows_sql import metadata_object_doc
 from fused_memory.backends.task_text_markup_gate import refuse_leaked_task_text
 from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.middleware.candidate_key import compute_candidate_key
@@ -1531,9 +1532,7 @@ def _metadata_lookup_sql(status_count: int | None) -> str:
 WITH scoped AS (
     SELECT id, title, status, priority, updated_at,
            COALESCE(metadata, '') <> '' AS has_metadata,
-           CASE WHEN json_valid(metadata) THEN
-               CASE WHEN json_type(metadata) = 'object' THEN metadata END
-           END AS doc
+           {metadata_object_doc('metadata')} AS doc
     FROM tasks
     WHERE tag = :tag {status_clause}
 ),
