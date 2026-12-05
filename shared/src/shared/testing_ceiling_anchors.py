@@ -48,6 +48,8 @@ __all__ = [
     'Population',
     'PopulationKind',
     'evidence_floor_secs',
+    'longest_spelled_ceiling',
+    'min_leg_budget_for_ceiling',
     'registered_anchors',
     'required_ceiling_secs',
 ]
@@ -193,3 +195,13 @@ def evidence_floor_secs(anchors: Iterable[CeilingAnchor]) -> float:
     if not floors:
         raise ValueError('an evidence floor is undefined over an empty anchor set')
     return min(floors)
+
+
+def min_leg_budget_for_ceiling(worst_green_run_secs: float, ceiling_secs: float) -> int:
+    """The smallest whole-100s leg budget at which a hang starting when the leg's slowest green run ends still reaches *ceiling_secs*."""
+    raise NotImplementedError
+
+
+def longest_spelled_ceiling(sources: Iterable[str | None]) -> CeilingAnchor | None:
+    """The registered SPELLED_THROUGH anchor with the largest ceiling any timeout site in *sources* spells, else None."""
+    raise NotImplementedError

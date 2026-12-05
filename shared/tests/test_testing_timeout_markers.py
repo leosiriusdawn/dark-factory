@@ -20,6 +20,7 @@ from shared.testing_timeout_markers import (
     closest_timeout_site,
     inverts,
     judge_inversion_band,
+    module_level_timeout_arguments,
     scan_python_tree,
     scan_timeout_marker_sites,
     timeout_marker_sites,
@@ -844,3 +845,54 @@ def test_a_census_below_its_floor_fails() -> None:
     assert verdict.census_failure is not None
     assert 'only 1 timeout marker site(s) found across 10 files' in verdict.census_failure
     assert verdict.new_offender_failure is None
+
+
+@pytest.mark.parametrize(
+    ('source', 'expected'),
+    [
+        pytest.param('import pytest\npytestmark = pytest.mark.timeout(30)\n', ['30'], id='positional'),
+        pytest.param(
+            'import pytest\npytestmark = pytest.mark.timeout(timeout=30)\n', ['30'], id='keyword',
+        ),
+        pytest.param(
+            'import pytest\n'
+            'pytestmark = [pytest.mark.timeout(300), pytest.mark.timeout(30)]\n',
+            ['300', '30'],
+            id='two-marks-in-element-order',
+        ),
+        pytest.param(
+            'import pytest\n'
+            'pytestmark = [pytest.mark.slow, pytest.mark.timeout(_orch_helpers.X)]\n',
+            ['_orch_helpers.X'],
+            id='non-timeout-siblings-skipped',
+        ),
+        pytest.param(
+            'import pytest\n'
+            'pytestmark = pytest.mark.timeout(30)\n'
+            'pytestmark = pytest.mark.timeout(45)\n',
+            ['45'],
+            id='last-binding-wins',
+        ),
+        pytest.param('import pytest\n', [], id='no-pytestmark'),
+        pytest.param('import pytest\npytestmark = pytest.mark.asyncio\n', [], id='no-timeout'),
+        pytest.param('import pytest\npytestmark = pytest.mark.timeout()\n', [], id='zero-arg'),
+        pytest.param('def f(:\n', [], id='syntax-error'),
+        pytest.param(None, [], id='none'),
+    ],
+)
+def test_module_level_timeout_arguments_reads_the_seconds_expressions(
+    source: str | None, expected: list[str],
+) -> None:
+    arguments = module_level_timeout_arguments(source)
+    assert isinstance(arguments, tuple)
+    assert [ast.unparse(argument) for argument in arguments] == expected
+
+
+def test_module_level_timeout_arguments_returns_the_name_node_unevaluated() -> None:
+    (argument,) = module_level_timeout_arguments(
+        'import pytest\n'
+        'from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT\n'
+        'pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)\n'
+    )
+    assert isinstance(argument, ast.Name)
+    assert argument.id == 'WHOLE_TREE_SCAN_TEST_TIMEOUT'

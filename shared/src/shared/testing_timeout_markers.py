@@ -58,6 +58,7 @@ from typing import Generic, NamedTuple, TypeVar
 from shared.pytest_mark_grammar import mark_elements, marker_name, pytestmark_value
 
 __all__ = [
+    'module_level_timeout_arguments',
     'DELIBERATE_TIGHT_BOUND_CEILING',
     'InversionVerdict',
     'SiteKind',
@@ -562,3 +563,8 @@ def _stale_failure(stale: tuple[tuple[str, str], ...]) -> str | None:
         'shrink; a stale entry would silently admit a new in-band marker that '
         f'reuses its name.\n  {listing}'
     )
+
+
+def module_level_timeout_arguments(source: str | None) -> tuple[ast.expr, ...]:
+    """The seconds expression of every ``pytest.mark.timeout(...)`` in *source*'s module ``pytestmark``."""
+    raise NotImplementedError

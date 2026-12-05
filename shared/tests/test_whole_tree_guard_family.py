@@ -18,7 +18,6 @@ from shared.whole_tree_guard_family import (
     is_whole_tree_guard_ast,
     is_whole_tree_guard_module,
     min_leg_budget_for_family,
-    module_level_timeout_arguments,
 )
 
 _HOUSE_GUARD_SOURCE = (
@@ -170,53 +169,6 @@ def test_the_tree_level_core_rejects_what_the_source_predicate_rejects(source: s
 
 def test_the_spelling_names_the_module_own_binding() -> None:
     assert getattr(family, WHOLE_TREE_SCAN_TIMEOUT_NAME) == WHOLE_TREE_SCAN_TEST_TIMEOUT
-
-
-@pytest.mark.parametrize(
-    ('source', 'expected'),
-    [
-        pytest.param('import pytest\npytestmark = pytest.mark.timeout(30)\n', ['30'], id='positional'),
-        pytest.param(
-            'import pytest\npytestmark = pytest.mark.timeout(timeout=30)\n', ['30'], id='keyword',
-        ),
-        pytest.param(
-            'import pytest\n'
-            'pytestmark = [pytest.mark.timeout(300), pytest.mark.timeout(30)]\n',
-            ['300', '30'],
-            id='two-marks-in-element-order',
-        ),
-        pytest.param(
-            'import pytest\n'
-            'pytestmark = [pytest.mark.slow, pytest.mark.timeout(_orch_helpers.X)]\n',
-            ['_orch_helpers.X'],
-            id='non-timeout-siblings-skipped',
-        ),
-        pytest.param(
-            'import pytest\n'
-            'pytestmark = pytest.mark.timeout(30)\n'
-            'pytestmark = pytest.mark.timeout(45)\n',
-            ['45'],
-            id='last-binding-wins',
-        ),
-        pytest.param('import pytest\n', [], id='no-pytestmark'),
-        pytest.param('import pytest\npytestmark = pytest.mark.asyncio\n', [], id='no-timeout'),
-        pytest.param('import pytest\npytestmark = pytest.mark.timeout()\n', [], id='zero-arg'),
-        pytest.param('def f(:\n', [], id='syntax-error'),
-        pytest.param(None, [], id='none'),
-    ],
-)
-def test_module_level_timeout_arguments_reads_the_seconds_expressions(
-    source: str | None, expected: list[str],
-) -> None:
-    arguments = module_level_timeout_arguments(source)
-    assert isinstance(arguments, tuple)
-    assert [ast.unparse(argument) for argument in arguments] == expected
-
-
-def test_module_level_timeout_arguments_returns_the_name_node_unevaluated() -> None:
-    (argument,) = module_level_timeout_arguments(_HOUSE_GUARD_SOURCE)
-    assert isinstance(argument, ast.Name)
-    assert argument.id == 'WHOLE_TREE_SCAN_TEST_TIMEOUT'
 
 
 _RECORDED_WORST_GREEN_RUNS = [0.0, 296.88, 397.47, 930.59, 1695.08, 4626.17]
