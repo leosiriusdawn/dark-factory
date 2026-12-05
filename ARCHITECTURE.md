@@ -248,9 +248,10 @@ default off and are not enabled for this project.
 
 An OS-level write sandbox for the implementer, debugger and simple_task
 agents is **enabled per project** (`SandboxConfig`,
-`agents/sandbox_dispatch.py`). The shipped default stays off: a project that
-declares a `sandbox:` block pins `backend: landlock`, and one that declares
-none inherits `enabled: false` and runs those roles unconfined. Which
+`agents/sandbox_dispatch.py`). The shipped default stays off; a project
+enables it with a `sandbox:` block (this fleet's convention is to pin
+`backend: landlock`), and one that declares none inherits `enabled: false`
+and runs those roles unconfined. Which
 projects are which is the census in `docs/sandbox-fleet-status.md`; what it
 does not cover: §9. This is separate from fused-memory's reconciliation
 confinement (`reconciliation/sandbox_guard.py`), which is likewise enabled
@@ -828,7 +829,7 @@ most for reasoning about safety:
 | `implementer` | EXECUTE | RED test → GREEN implementation → commit, per plan step; sandboxed | sonnet / xhigh / $10 / 80 (routed to opus above ~12 steps or ~3 modules) |
 | `debugger` | VERIFY failure loop | Fixes test/lint/typecheck failures with minimal changes; sandboxed | sonnet / xhigh / $5 / 50 |
 | `reviewer_comprehensive` | REVIEW | Sole reviewer: test quality, reuse, architecture, performance, robustness; read-only | opus / xhigh / $12 / 90 (config resolves `reviewer_comprehensive` → the `reviewer` config key) |
-| `resettled_adjudicator` (defined in `agents/resettled_adjudicator.py`, outside `ROLES`) | REVIEW amendment rounds while `suppress_resettled_review_suggestions` is on (shipped default true); `workflow.py::TaskWorkflow._adjudicate_resettled` | Classification only, no tools: per current-round review suggestion, whether it re-flags one a prior round resolved; fails safe to emitting it | sonnet / high / $2 / 30 / 1200s (no `defaults.yaml` row: its `AgentRole` literals, copied from the reviewer builder, plus workflow's role-default effort) |
+| `resettled_adjudicator` (defined in `agents/resettled_adjudicator.py`, outside `ROLES`) | REVIEW amendment rounds while `suppress_resettled_review_suggestions` is on (shipped default true); `workflow.py::TaskWorkflow._adjudicate_resettled` | Classification only, no tools: per current-round review suggestion, whether it re-flags one a prior round resolved; fails safe to emitting it | sonnet / high / $2 / 30 / 1200s (no `defaults.yaml` models/effort/budgets/max_turns row: its `AgentRole` literals, copied from the reviewer builder, plus workflow's role-default effort; timeout from `timeouts.resettled_adjudicator`) |
 | `judge` | Post-EXECUTE-iteration, evals only (never in production) | Read-only completion verdict on the diff vs. the plan | sonnet / medium / $0.50 / 15 |
 | `merger` | Merge-conflict resolution | Conservative conflict resolution with a drop-aware protocol | opus / xhigh / $5 / 50 |
 | `steward` | ESCALATED (persistent, per task) | L0 escalation handling; the only role that may set task status | opus / high / $5 / 100 |

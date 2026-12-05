@@ -10,9 +10,9 @@ rather than restating it. Decisions (D1–D13) are those of
 **Enabled on every running factory target that declares a `sandbox:` block**,
 for the sandboxed roles: those with `sandboxed=True` in
 `orchestrator/src/orchestrator/agents/roles.py`, which today are implementer,
-debugger and simple_task (D3). The exception is scoping-intake, the census row
-with no block: a project that declares none inherits the shipped
-`enabled: false` (see Standing exceptions) and runs those roles unconfined.
+debugger and simple_task (D3). A running target with no block (Census lists
+any) inherits the shipped `enabled: false` (see Standing exceptions) and
+runs those roles unconfined.
 Dispatch goes through
 `orchestrator/src/orchestrator/workflow.py::_guard_sandbox`. The production
 EACCES denials are recorded in `docs/sandbox-containment-probe-report.md` (γ4).
