@@ -18,6 +18,7 @@ from _verify_cache_fixtures import (
     gate_code,
     head_of,
     merge_pool,
+    module_units,
     pin_interpreter,
     ran_legs,
     use_real_legs,
@@ -35,6 +36,7 @@ from orchestrator.verify_runner import build_merge_verify_spec
 KEYED_MODULES = ('alpha', 'beta')
 #: The repo-wide guard module: no workspace member, and ``verify_cache: never``.
 NEVER_MODULE = 'guards'
+KEYED_UNITS = frozenset(unit_id for module in KEYED_MODULES for unit_id in module_units(module))
 #: The interpreter every checkout that keys the workspace runs under.
 INTERPRETER = '3.13.9.final.0'
 ROOT_CONFIG = 'dark-factory-orchestrator.yaml'
@@ -220,8 +222,26 @@ class GateWorkspace:
         result = await self.merge(modes)
         return result, children_cpu_seconds() - before
 
+    async def recorded_gate(self, modes: VerifyCacheConfig = ON_MODES) -> VerifyResult:
+        """A green merge gate at HEAD that recorded every keyed unit's green."""
+        result = await self.merge(modes)
+        assert result.passed, result.summary
+        assert set(await self.entries(result)) == KEYED_UNITS
+        return result
+
     def commit(self, path: str, text: str) -> None:
         commit_edit(self.repo, path, text)
+
+    def repin(self, version_info: str) -> None:
+        """Run the checkout under interpreter *version_info*, its tree unchanged."""
+        pin_interpreter(self.repo, version_info)
+
+    def bump_pyright(self, version: str) -> None:
+        self.commit('package-lock.json', package_lock(version))
+
+    def touch_uv_lock(self) -> None:
+        """Commit a uv.lock whose blob moves while every locked tool stays put."""
+        self.commit('uv.lock', uv_lock(revision=2))
 
     def ran_legs(self, module: str) -> set[str]:
         """Which legs of *module* ran since the last verify started."""

@@ -11,7 +11,7 @@ import pytest
 import pytest_asyncio
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
 from _verify_cache_fixtures import module_units, row_units, units_by_id
-from _verify_cache_gate_fixture import KEYED_MODULES, NEVER_MODULE, GateWorkspace
+from _verify_cache_gate_fixture import KEYED_MODULES, KEYED_UNITS, NEVER_MODULE, GateWorkspace
 
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_cache import keys
@@ -19,7 +19,6 @@ from orchestrator.verify_evidence import UnitOutcome
 
 pytestmark = [pytest.mark.medium, pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)]
 
-_KEYED_UNITS = frozenset(unit_id for module in KEYED_MODULES for unit_id in module_units(module))
 _NEVER_UNITS = frozenset(module_units(NEVER_MODULE))
 _ALL_LEGS = {'test', 'lint', 'type'}
 _PYRIGHT_INPUT = 'toolchain.tool.pyright@package-lock.json'
@@ -34,7 +33,7 @@ def _key_inputs(result: VerifyResult) -> dict[str, dict[str, str]]:
 def _every_keyed_unit_ran(gate: GateWorkspace, result: VerifyResult) -> None:
     assert result.passed, result.summary
     units = units_by_id(result)
-    assert {units[unit_id].outcome for unit_id in _KEYED_UNITS} == {UnitOutcome.RAN_GREEN}
+    assert {units[unit_id].outcome for unit_id in KEYED_UNITS} == {UnitOutcome.RAN_GREEN}
     for module in KEYED_MODULES:
         assert gate.ran_legs(module) == _ALL_LEGS, module
 
@@ -50,15 +49,15 @@ async def test_row_1_first_gate_records(gate):
 
     assert result.passed, result.summary
     units = units_by_id(result)
-    assert {units[unit_id].outcome for unit_id in _KEYED_UNITS | _NEVER_UNITS} == {UnitOutcome.RAN_GREEN}
+    assert {units[unit_id].outcome for unit_id in KEYED_UNITS | _NEVER_UNITS} == {UnitOutcome.RAN_GREEN}
     for module in (*KEYED_MODULES, NEVER_MODULE):
         assert gate.ran_legs(module) == _ALL_LEGS, module
-    assert set(await gate.entries(result)) == _KEYED_UNITS
-    live = await gate.registry.candidates(sorted(_KEYED_UNITS), per_unit=16)
-    assert sorted(candidate.unit_id for candidate in live) == sorted(_KEYED_UNITS)
+    assert set(await gate.entries(result)) == KEYED_UNITS
+    live = await gate.registry.candidates(sorted(KEYED_UNITS), per_unit=16)
+    assert sorted(candidate.unit_id for candidate in live) == sorted(KEYED_UNITS)
     assert await gate.registry.candidates([*sorted(_NEVER_UNITS), keys.TREE_UNIT_ID], per_unit=16) == ()
     (row,) = gate.events()
-    assert set(row_units(row)) == set(units) >= _KEYED_UNITS | _NEVER_UNITS
+    assert set(row_units(row)) == set(units) >= KEYED_UNITS | _NEVER_UNITS
 
 
 @pytest.mark.asyncio
@@ -100,7 +99,7 @@ async def test_row_4_root_input_change_misses_all(gate):
 
     _every_keyed_unit_ran(gate, result)
     before, after = _key_inputs(first), _key_inputs(result)
-    for unit_id in _KEYED_UNITS:
+    for unit_id in KEYED_UNITS:
         assert before[unit_id]['root:uv.lock'] != after[unit_id]['root:uv.lock']
         assert {name: value for name, value in before[unit_id].items() if name.startswith('toolchain.tool.')} == {
             name: value for name, value in after[unit_id].items() if name.startswith('toolchain.tool.')
@@ -127,7 +126,7 @@ async def test_row_5_an_interpreter_change_alone_misses_all(gate):
 
     _every_keyed_unit_ran(gate, result)
     before, after = _key_inputs(first), _key_inputs(result)
-    for unit_id in _KEYED_UNITS:
+    for unit_id in KEYED_UNITS:
         moved = {name for name in before[unit_id].keys() | after[unit_id].keys()
                  if before[unit_id].get(name) != after[unit_id].get(name)}
         assert moved == {'toolchain.interpreter'}, (unit_id, moved)
