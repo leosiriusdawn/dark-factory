@@ -806,6 +806,16 @@ type_check_command: "cd fused-memory && npx pyright && cd ../orchestrator && npx
 # 3600/5400, task 4902's re-measurement and the false infra_timeout it recorded,
 # the 2026-09-12 raise and its revert condition, and task 3496's finding — is in
 # plans/fleet-verify-budget-history.md.
+#
+# SHORT OF ITS CEILING FLOOR, DELIBERATELY UNRAISED (task 9396). This chain's
+# worst green run (7033.84s, task 10419 attempt-1, 2026-12-01) plus even the
+# 300s verify CLI default exceeds 7200, which ruling D17
+# (CENSUS_FLOOR_REFUSAL_CEILING) forbids raising past, so a hang late in the
+# chain is killed before its per-test ceiling fires. It is recorded as the
+# '__fallback__' entry of
+# tests/scripts/test_module_verify_budgets.py::LEGS_SHORT_OF_THEIR_CEILING
+# (esc-9396-1), owned by tkt_0RXSG40HJ0DKZ94VRMXSKXQ4TQ, which trims or splits
+# the chain; that entry fails once the chain meets its floor.
 verify_command_timeout_secs: 7200
 verify_cold_command_timeout_secs: 10800
 

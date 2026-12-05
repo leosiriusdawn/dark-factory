@@ -37,7 +37,7 @@ import pytest
 from _ast_guard import parse_python_module
 from _fm_helpers import make_insufficient_quota_error
 from shared.project_layout import escalation_queue_dir
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.middleware import _folded_escalation
 from fused_memory.middleware._folded_escalation import (
@@ -52,7 +52,7 @@ from fused_memory.services.plan_route import PlanRouteSnapshot, PlanRouteStateNa
 from fused_memory.services.provider_billing import classify_billing_exhaustion, plan_cap_of
 from fused_memory.services.write_journal import JournalGrowthSample, Mem0RetryBacklog
 
-pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 #: Applied PER CLASS rather than as a module-level ``pytestmark``, so the
 #: pairwise anchor-collision regression at the foot of this file keeps running

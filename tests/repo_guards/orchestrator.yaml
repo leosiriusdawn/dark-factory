@@ -31,19 +31,22 @@ type_check_command: "uv run --project shared pyright tests/repo_guards/"
 #   258.77s green, task 8254 attempt 3, task role,
 #   `uv run --project shared pytest tests/repo_guards/test_timing_rule_wiring.py`;
 #   summary data/verify-logs/8254/attempt-3.tests_repo_guards.summary-20261121T150523_060543Z.json
-# The family floor below takes the leg's worst green run of ANY command: a hang
+# The ceiling floor below takes the leg's worst green run of ANY command: a hang
 # in any run the leg makes must still reach the per-test ceiling.
-# W = 258.77, recorded in
+# Task 9396 re-derived W from the same dry-run: 279.85s green, task 9158
+# attempt-2, task role, the verbatim test_command, summary
+# data/verify-logs/9158/attempt-2.tests_repo_guards.summary-20261201T030557_677088Z.json.
+# W = 279.85, recorded in
 # tests/scripts/test_module_verify_budgets.py::MEASURED_MODULE_SUITE_WORST_SECS.
 # Re-measure by repeating that dry-run, and whenever guards move in or out.
 #
-# FAMILY-CEILING FLOOR (task 8402). Every test module here is a whole-tree
-# guard family member, whose per-test ceiling is
-# shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_SCAN_TEST_TIMEOUT.
+# CEILING FLOOR (task 8402; generalised by task 9396). Tests here hold the
+# sweep ceiling, the longest anchored per-test ceiling they spell:
+# shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT.
 # A budget below W + that ceiling kills the leg before a member's backstop
 # fires, turning an attributable hang into a retried infra_timeout. min_budget(W)
 # is ~2W and this floor ~W + that ceiling, so this floor binds only while W
 # stays below about that ceiling; the key below declares the larger of the two,
 # which at today's W is this one. Gated by
-# tests/scripts/test_module_verify_budgets.py::test_every_leg_running_the_family_outlasts_its_ceiling.
+# tests/scripts/test_module_verify_budgets.py::test_every_leg_outlasts_the_longest_ceiling_its_tests_carry.
 verify_command_timeout_secs: 1500

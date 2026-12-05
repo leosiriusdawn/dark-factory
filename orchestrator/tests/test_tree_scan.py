@@ -19,11 +19,13 @@ import pytest
 from _git_fixtures import RepoSeed, seed_repo
 from _orch_helpers import git_env_with_ceiling
 from _tree_scan import (
+    TREE_PASS_BUILDER_MODULE,
     TREE_PASS_FIXTURE,
     ParsedModule,
     TreeAnalysis,
     TreePass,
     analyses_requested_by,
+    builder_first,
     checkout_python_files,
     git_tracked_python_files,
     python_files,
@@ -539,3 +541,29 @@ class TestGitTrackedPythonFiles:
         )
 
         assert git_tracked_python_files(plain) == ()
+
+
+class _CollectedItem(NamedTuple):
+    """The one attribute ``builder_first`` reads from a pytest item, plus a name to tell items apart."""
+
+    path: Path
+    name: str
+
+
+def _item(module: str, name: str) -> _CollectedItem:
+    return _CollectedItem(Path('/repo/orchestrator/tests') / module, name)
+
+
+def test_builder_first_moves_the_builder_items_ahead_and_keeps_every_other_order() -> None:
+    plain_a, plain_b, plain_c = (_item(f'test_{n}.py', n) for n in 'abc')
+    build_1, build_2 = (_item(TREE_PASS_BUILDER_MODULE, n) for n in ('build_1', 'build_2'))
+
+    ordered = builder_first([plain_a, build_1, plain_b, build_2, plain_c])
+
+    assert ordered == [build_1, build_2, plain_a, plain_b, plain_c]
+
+
+def test_builder_first_leaves_an_order_without_the_builder_unchanged() -> None:
+    items = [_item('test_z.py', 'z'), _item('test_a.py', 'a'), _item('test_tree_pass_build_extra.py', 'x')]
+
+    assert builder_first(items) == items

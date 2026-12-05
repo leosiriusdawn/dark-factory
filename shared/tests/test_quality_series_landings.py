@@ -28,9 +28,8 @@ from shared.quality_series.landings import (
     recorded_landing_keys,
     recorded_landings,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 
 @pytest.fixture(scope='module')

@@ -18,7 +18,6 @@ from _git_root_helper import make_git_root
 from shared.cli_invoke import AgentResult
 from shared.project_layout import escalation_queue_dir
 from shared.testing import make_gate_mock
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.config.schema import FusedMemoryConfig, ReconciliationConfig
 from fused_memory.memory_metadata import is_completion_record
@@ -33,7 +32,7 @@ from fused_memory.reconciliation.journal import ReconciliationJournal
 from fused_memory.reconciliation.targeted import TargetedReconciler
 from fused_memory.reconciliation.verify import CodebaseVerifier
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 
 @pytest_asyncio.fixture

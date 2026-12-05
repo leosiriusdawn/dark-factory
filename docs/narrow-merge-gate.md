@@ -88,10 +88,12 @@ pins that boundary.
 the command set. For each registered module it runs one FILE_SCOPED pytest run,
 over two sets of tests:
 
-- the module's whole-tree guard family. Its single home is
+- the module's whole-tree guard family: every test module carrying the
+  module-level `pytest.mark.whole_tree_guard` marker. Its single home is
   `shared/src/shared/whole_tree_guard_family.py`. The census in
   `shared/src/shared/testing_repo_wide_tests.py` fails any test module that
-  reads the repository beyond its imports but is not a member. The census is a
+  reads the repository beyond its imports but is not a member, and any that
+  walks a tree without a registered sweep ceiling. The census is a
   floor, not a proof of completeness: it sees only the reads a module spells
   itself (see Accepted residual risk);
 - the consumer tests of every touched behavioural artifact, from

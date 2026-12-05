@@ -143,7 +143,7 @@ test_command: "uv run --project shared pytest tests/scripts/ --tb=short -q --tim
 #     scripts/ and tests/scripts/ also runs it twice.
 #
 # That cuts against this file's own premise — the budget below was re-sized
-# (task 4320; the FAMILY-CEILING FLOOR since task 8402) for a 2.91x
+# (task 4320; the CEILING FLOOR since task 8402) for a 2.91x
 # run-to-run spread attributed to host oversubscription, and duplicate
 # execution is itself a contributor to that oversubscription.
 #   CORRECTED IN PLACE (task 4320): this paragraph said "the 600s budget below
@@ -374,7 +374,7 @@ type_check_command: "uv run --project shared pyright tests/scripts/"
 #
 #   PARALLEL runs (verbatim since task 5470). They were left out of sizing
 #   while they ran FASTER than the serial form; the archive run below does not,
-#   and the family floor's W is the leg's worst green run of EITHER form:
+#   and the ceiling floor's W is the leg's worst green run of EITHER form:
 #     735.04s green                  ARCHIVE: task 9123 attempt 2, task role,
 #                                    the verbatim test_command; read on
 #                                    2026-11-26 by
@@ -404,7 +404,7 @@ type_check_command: "uv run --project shared pyright tests/scripts/"
 # SIZING (task 11824). W is the largest figure across EVERY row above, either
 # form: since task 11824, the parallel-form archive run. The key declares the
 # larger of the two gated floors (see the RAISE-TOGETHER RULE); at this W that
-# is min_leg_budget_for_family(W), the FAMILY-CEILING FLOOR stated just above
+# is min_leg_budget_for_ceiling(W, ceiling), the CEILING FLOOR stated just above
 # the key. Task 4320's argument still
 # bounds it from below: the serial form is what the ENV_TRANSIENT recovery runs
 # inside this budget, so the budget must never be sized below the serial worst
@@ -420,7 +420,7 @@ type_check_command: "uv run --project shared pyright tests/scripts/"
 # figure by 1.43x. Sizing at exactly 700 would have left 1.76x headroom over
 # the worst run, THINNER than the 2.91x band measured below on byte-identical
 # input, i.e. it would have re-created the false-infra_timeout-on-the-green-path
-# failure this per-module budget exists to stop. Task 8402's FAMILY-CEILING
+# failure this per-module budget exists to stop. Task 8402's CEILING
 # FLOOR then overtook the convention figure.
 #
 # THE BAND IS 2.91x ON IDENTICAL INPUT, which is what makes "the worst RUN,
@@ -465,7 +465,7 @@ type_check_command: "uv run --project shared pyright tests/scripts/"
 # RAISE-TOGETHER RULE. Whenever a re-measure (the selfcheck dry-run of the
 # ARCHIVE row above) moves W, raise BOTH the value declared below, to the
 # larger of the two gated floors,
-# max(min_leg_budget_for_family(W), MIN_MODULE_BUDGET_SECS), and
+# max(min_leg_budget_for_ceiling(W, ceiling), MIN_MODULE_BUDGET_SECS), and
 # MEASURED_SUITE_WORST_SECS in
 # tests/scripts/test_tests_scripts_module_config.py, from which
 # MIN_MODULE_BUDGET_SECS follows BY DERIVATION (min_budget: ~2x the worst run,
@@ -515,13 +515,13 @@ type_check_command: "uv run --project shared pyright tests/scripts/"
 # test_tests_scripts_is_a_registered_module_config already records for
 # lock_depth.
 #
-# FAMILY-CEILING FLOOR (task 8402). This leg runs whole-tree guard family
-# members, whose per-test ceiling is
-# shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_SCAN_TEST_TIMEOUT.
+# CEILING FLOOR (task 8402; generalised by task 9396). This leg runs tests
+# holding the sweep ceiling, the longest anchored per-test ceiling they spell:
+# shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT.
 # A budget below W + that ceiling kills the leg before a member's backstop
 # fires, turning an attributable hang into a retried infra_timeout. min_budget(W)
 # is ~2W and this floor ~W + that ceiling, so this floor binds only while W
 # stays below about that ceiling; the key below declares the larger of the two,
 # which at today's W is this one. Gated by
-# tests/scripts/test_module_verify_budgets.py::test_every_leg_running_the_family_outlasts_its_ceiling.
+# tests/scripts/test_module_verify_budgets.py::test_every_leg_outlasts_the_longest_ceiling_its_tests_carry.
 verify_command_timeout_secs: 2000

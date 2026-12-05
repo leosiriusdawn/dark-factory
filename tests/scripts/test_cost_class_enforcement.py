@@ -25,7 +25,7 @@ from pathlib import Path
 from subprocess import Popen
 
 import pytest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from df_pytest_cost_class import (
     REPO_ROOT,
@@ -39,7 +39,7 @@ from df_pytest_cost_class import (
     install_interception,
 )
 
-pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 REPO_DIR = REPO_ROOT / 'docs'
 SMALL, MEDIUM, LARGE = CostClass.SMALL, CostClass.MEDIUM, CostClass.LARGE

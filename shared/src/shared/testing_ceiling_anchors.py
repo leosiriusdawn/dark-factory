@@ -11,12 +11,11 @@ named constant, or that carry no timeout argument at all and so run under the
 ini default.  Membership is decided by the spelling, never by the value: a
 literal equal to a ceiling today parts from it on the next retune.
 
-This module is the code home of the recorded worst cases.  The guard tests
-import them, and ``scripts/timeout_headroom_selfcheck.py`` re-measures them
-against the archived verify junits every night.  Ceilings already homed
-elsewhere are read, not restated: the family ceiling from
-``shared.whole_tree_guard_family`` and the ini default from this package's
-``pyproject.toml``.  Corpus and derivations:
+This module is the code home of the measured ceilings and the recorded worst
+cases they rest on.  The guard tests import them, and
+``scripts/timeout_headroom_selfcheck.py`` re-measures them against the archived
+verify junits every night.  The ini default is read from this package's
+``pyproject.toml``, not restated.  Corpus and derivations:
 ``plans/pytest-per-test-timeout-measurement-2026-09-17.md``.
 
 Pure stdlib plus ``shared``, registered in ``shared/tests/test_pure_stdlib_leaves.py``.
@@ -25,6 +24,7 @@ Importing it does no I/O.
 
 from __future__ import annotations
 
+import ast
 import math
 import tomllib
 from collections.abc import Iterable
@@ -33,39 +33,72 @@ from enum import StrEnum
 from pathlib import Path
 
 from shared.testing_timeout_headroom import UNDER_LOAD_HEADROOM_FACTOR
-from shared.testing_timeout_markers import TimeoutSite
-from shared.whole_tree_guard_family import (
-    WHOLE_TREE_SCAN_TEST_TIMEOUT,
-    WHOLE_TREE_SCAN_TIMEOUT_NAME,
-)
+from shared.testing_timeout_markers import TimeoutSite, timeout_marker_sites
 
 __all__ = [
     'INI_DEFAULT_MEASURED_WORST_SECS',
     'MAGICMOCK_REPO_SCAN_MEASURED_WORST_SECS',
     'MAGICMOCK_REPO_SCAN_TEST_TIMEOUT',
-    'WHOLE_TREE_FAMILY_MEASURED_WORST_SECS',
+    'WHOLE_TREE_SCAN_MEASURED_WORST_SECS',
+    'WHOLE_TREE_SCAN_TEST_TIMEOUT',
+    'WHOLE_TREE_SCAN_TIMEOUT_NAME',
     'CeilingAnchor',
     'Population',
     'PopulationKind',
     'evidence_floor_secs',
+    'longest_spelled_ceiling',
+    'min_leg_budget_for_ceiling',
     'registered_anchors',
     'required_ceiling_secs',
 ]
 
-# Whole-tree guard family (every module marked with WHOLE_TREE_SCAN_TEST_TIMEOUT):
-# test_merge_lane_ratchet.py::TestLanePatchTargets::test_real_tree_union_anchor,
-# almost all of it module-fixture setup, in task 3165's orchestrator verify
-# (2026-10-08, `-n 8`, loadavg 64 -> 79).  The worst run is kept, never the
-# freshest; a figure measured on code since replaced retires with that code.
-# Task 6556 addendum of the corpus; task 9396 owns family membership and sizing.
-WHOLE_TREE_FAMILY_MEASURED_WORST_SECS = 148.65
+# The per-test ceiling for a test that SWEEPS a tree: an ast.parse, walk,
+# complexipy or ls-files pass over a package or the repo, done directly or
+# through a helper or script.  A module carries it by need, at module level or
+# on the class holding the sweep; enrolment in the whole-tree guard family
+# (shared/src/shared/whole_tree_guard_family.py) sets no timeout.  Sized as
+# required_ceiling_secs(WHOLE_TREE_SCAN_MEASURED_WORST_SECS), never below the
+# ini default, and never lowered without remote (laptop) evidence.  Enforced by
+# shared/src/shared/testing_repo_wide_tests.py::judge_repo_wide_family (every
+# tree-walking module outside orchestrator) and
+# orchestrator/tests/test_whole_tree_scan_timeout_guard.py (its private
+# sweepers and the shared tree pass's builder), whose module docstring holds
+# what a breach costs, the thread-era os._exit history and the measured ~4.8x
+# load inflation.  Raising it is also a budget
+# change for every leg whose tests hold it (min_leg_budget_for_ceiling, gated
+# by tests/scripts/test_module_verify_budgets.py).  Value history:
+# plans/pytest-per-test-timeout-measurement-2026-09-17.md.
+WHOLE_TREE_SCAN_TEST_TIMEOUT = 1200
 
-# fused-memory/tests/test_check_bare_magicmock_config.py's two repo-wide scan
-# classes, which sweep all seven packages' tests/: 61.52 x 8 = 492.16, rounded up
-# to a whole minute.  Root-bound worst under real load, task 5442; task 5581
-# addendum of the corpus.
-MAGICMOCK_REPO_SCAN_TEST_TIMEOUT = 540
-MAGICMOCK_REPO_SCAN_MEASURED_WORST_SECS = 61.52
+#: The spelling a timeout mark binds the sweep ceiling through.  Censuses read
+#: the ceiling by this NAME, never by the mark's value: a literal equal to the
+#: ceiling today would silently part from it on the next retune.
+WHOLE_TREE_SCAN_TIMEOUT_NAME = 'WHOLE_TREE_SCAN_TEST_TIMEOUT'
+
+# The sweep population (task 9396: 132 modules plus the shared tree pass's
+# builder): orchestrator/tests/test_archive_sole_locator_gate.py::
+# test_durable_archive_path_is_the_sole_archive_locator, the item then billed
+# the shared pass (the builder's row since task 9396), in
+# deploy-memory-metadata-census-20261205T050159Z attempt-1, local, 2026-12-05.
+# Window: archived runs since task 10939's merge (2026-11-30), 1117 runs, no
+# remote rows.  A figure measured on code since replaced retires with that
+# code: test_deploy_clock_redirect's 154.29s nested-pytest tail went with task
+# 11079.  The worst run is kept, never the freshest.  The window excludes a
+# 193.54s shared-pass row of 2026-11-29 on unchanged pass code; whether it
+# re-anchors this ceiling awaits esc-9396-5.  Task 9396 addendum of the corpus.
+WHOLE_TREE_SCAN_MEASURED_WORST_SECS = 121.76
+
+# fused-memory/tests/test_check_bare_magicmock_config.py's repo-wide scan
+# classes, which sweep all seven packages' tests/:
+# TestAllScannedTestDirsClean::test_every_scanned_tests_directory_exits_zero in
+# task 5254 attempt-1, local, 2026-11-29: 184.34 x 8 = 1474.72, rounded up to a
+# whole minute.  The row predates the window (task 10939's merge) but ran the
+# scan's current code, and a ceiling may rise on local evidence alone.  Task
+# 8254's scan-once change (merged 2026-11-23, one walk per file where there
+# were two) retired the 222.11s row of 2026-11-21.  Task 9396 addendum of the
+# corpus.
+MAGICMOCK_REPO_SCAN_TEST_TIMEOUT = 1500
+MAGICMOCK_REPO_SCAN_MEASURED_WORST_SECS = 184.34
 
 # Unmarked tests, which run under [tool.pytest.ini_options].timeout:
 # orchestrator/tests/test_hard_v2_fixture_pool.py::TestMintedPool::
@@ -156,13 +189,13 @@ def registered_anchors() -> tuple[CeilingAnchor, ...]:
     """Every registered anchor.  Reads the ini default from ``shared/pyproject.toml`` on each call."""
     return (
         CeilingAnchor(
-            anchor_id='whole_tree_family',
+            anchor_id='whole_tree_scan',
             ceiling_secs=WHOLE_TREE_SCAN_TEST_TIMEOUT,
-            measured_worst_secs=WHOLE_TREE_FAMILY_MEASURED_WORST_SECS,
+            measured_worst_secs=WHOLE_TREE_SCAN_MEASURED_WORST_SECS,
             population=Population(
                 PopulationKind.SPELLED_THROUGH, constant=WHOLE_TREE_SCAN_TIMEOUT_NAME
             ),
-            provenance=f'{_THIS_MODULE}::WHOLE_TREE_FAMILY_MEASURED_WORST_SECS',
+            provenance=f'{_THIS_MODULE}::WHOLE_TREE_SCAN_MEASURED_WORST_SECS',
         ),
         CeilingAnchor(
             anchor_id='bare_magicmock_repo_scan',
@@ -193,3 +226,38 @@ def evidence_floor_secs(anchors: Iterable[CeilingAnchor]) -> float:
     if not floors:
         raise ValueError('an evidence floor is undefined over an empty anchor set')
     return min(floors)
+
+
+def min_leg_budget_for_ceiling(worst_green_run_secs: float, ceiling_secs: float) -> int:
+    """The smallest whole-100s leg budget at which a hang starting when the leg's slowest green run ends still reaches *ceiling_secs*.
+
+    Below it, verify kills the leg before the per-test ceiling fires, and an
+    attributable hang becomes an unattributed infra timeout.
+    """
+    return math.ceil((worst_green_run_secs + ceiling_secs) / 100) * 100
+
+
+def longest_spelled_ceiling(sources: Iterable[str | None]) -> CeilingAnchor | None:
+    """The registered SPELLED_THROUGH anchor with the largest ceiling any timeout site in *sources* spells, else None.
+
+    Module, class and function sites all count, bare or dotted; a literal or an
+    unregistered constant does not.  An absent or unparseable source is skipped.
+    """
+    by_constant = {
+        anchor.population.constant: anchor
+        for anchor in registered_anchors()
+        if anchor.population.kind is PopulationKind.SPELLED_THROUGH
+    }
+    spelled = {site.constant for source in sources for site in _sites_naming_any(source, by_constant)}
+    held = [anchor for constant, anchor in by_constant.items() if constant in spelled]
+    return max(held, key=lambda anchor: anchor.ceiling_secs, default=None)
+
+
+def _sites_naming_any(source: str | None, constants: Iterable[str | None]) -> tuple[TimeoutSite, ...]:
+    if not source or not any(constant and constant in source for constant in constants):
+        return ()
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return ()
+    return timeout_marker_sites(tree, {})

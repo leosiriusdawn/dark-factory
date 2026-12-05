@@ -13,9 +13,8 @@ from fake_git_cat_file import install_fake_cat_file
 from junit_case_marks import CaseMarks, CatFileError, Unresolved
 from shared.junit_cases import CaseOutcome, JunitCase
 from shared.testing_timeout_markers import TimeoutSite
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 _UNMARKED_MODULE = '''
     import pytest
@@ -31,7 +30,7 @@ _UNMARKED_MODULE = '''
 _MARKED_MODULE = '''
     import pytest
     from shared.testing_ceiling_anchors import MAGICMOCK_REPO_SCAN_TEST_TIMEOUT
-    from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+    from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
     pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 

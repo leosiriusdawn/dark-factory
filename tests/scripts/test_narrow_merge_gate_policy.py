@@ -18,12 +18,11 @@ from typing import TYPE_CHECKING
 
 import pytest
 from orchestrator.narrow_gate_class import ChangedPath, MergeGateResolution, classify_docs_change
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 if TYPE_CHECKING:
     from orchestrator.config import OrchestratorConfig
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 PROSE = (
     'README.md',

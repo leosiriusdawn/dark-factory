@@ -15,8 +15,7 @@ GUARD = 'pkg/tests/test_guard.py'
 SOURCE = 'pkg/src/pkg/mod.py'
 GUARD_SOURCE = (
     'import pytest\n'
-    'from _orch_helpers import WHOLE_TREE_SCAN_TEST_TIMEOUT\n'
-    'pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)\n'
+    'pytestmark = pytest.mark.whole_tree_guard\n'
 )
 REGISTERED_MODULE: dict[str, str] = {
     'pkg/orchestrator.yaml': yaml.safe_dump({

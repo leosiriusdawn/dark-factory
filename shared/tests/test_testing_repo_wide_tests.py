@@ -15,14 +15,12 @@ from shared.testing_repo_wide_tests import (
     judge_repo_wide_family,
     repo_wide_signals,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 _NO_FLOORS = RepoWideFloors(test_files=0, repo_wide_modules=0)
 
-_IMPORT_LINE = 'from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT'
-_MARK_LINE = 'pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)'
+_MARK_LINE = 'pytestmark = pytest.mark.whole_tree_guard'
 
 
 def _signals(source: str) -> frozenset[RepoWideSignal]:
@@ -233,18 +231,14 @@ def test_an_unmarked_repo_wide_test_module_is_an_offender(tmp_path: Path) -> Non
     assert failure is not None
     assert 'sub/test_x.py' in failure
     assert str(RepoWideSignal.TREE_WALK) in failure
-    assert _IMPORT_LINE in failure
     assert _MARK_LINE in failure
 
 
 @pytest.mark.parametrize('mark_lines', [
-    pytest.param((_IMPORT_LINE, _MARK_LINE), id='alone'),
-    pytest.param(
-        (_IMPORT_LINE, 'pytestmark = [pytest.mark.slow, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]'),
-        id='inside-a-list',
-    ),
+    pytest.param((_MARK_LINE,), id='alone'),
+    pytest.param(('pytestmark = [pytest.mark.slow, pytest.mark.whole_tree_guard]',), id='inside-a-list'),
 ])
-def test_a_house_marked_repo_wide_module_is_not_an_offender(
+def test_an_enrolled_repo_wide_module_is_not_an_offender(
     tmp_path: Path, mark_lines: tuple[str, ...],
 ) -> None:
     _write(tmp_path, 'test_x.py', _module(*mark_lines))
@@ -256,8 +250,20 @@ def test_a_house_marked_repo_wide_module_is_not_an_offender(
     assert verdict.offender_failure is None
 
 
-def test_a_literal_timeout_at_the_ceiling_is_still_an_offender(tmp_path: Path) -> None:
-    _write(tmp_path, 'test_x.py', _module('pytestmark = pytest.mark.timeout(1200)'))
+@pytest.mark.parametrize('mark_lines', [
+    pytest.param(('pytestmark = pytest.mark.timeout(1200)',), id='literal'),
+    pytest.param(
+        (
+            'from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT',
+            'pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)',
+        ),
+        id='the-sweep-ceiling-constant',
+    ),
+])
+def test_a_timeout_mark_without_the_marker_is_still_an_offender(
+    tmp_path: Path, mark_lines: tuple[str, ...],
+) -> None:
+    _write(tmp_path, 'test_x.py', _module(*mark_lines))
 
     assert [offender.module for offender in _judge(tmp_path).offenders] == ['test_x.py']
 
@@ -299,7 +305,7 @@ def test_a_syntax_error_file_is_examined_but_never_flagged(tmp_path: Path) -> No
 
 @pytest.fixture
 def two_file_tree(tmp_path: Path) -> Path:
-    _write(tmp_path, 'test_wide.py', _module(_IMPORT_LINE, _MARK_LINE))
+    _write(tmp_path, 'test_wide.py', _module(_MARK_LINE))
     _write(tmp_path, 'test_unit.py', 'def test_one() -> None:\n    assert 1\n')
     return tmp_path
 
@@ -334,3 +340,90 @@ def test_a_sweep_below_its_file_floor_cannot_report_a_clean_tree(two_file_tree: 
     assert verdict.offenders == ()
     assert verdict.offender_failure == verdict.census_failure
     assert verdict.offender_failure is not None
+
+
+# ---------------------------------------------------------------------------
+# The sweep-ceiling axis: enrolment sets no timeout, so a module that walks a
+# tree must carry a registered sweep ceiling of its own.
+# ---------------------------------------------------------------------------
+
+_SWEEP_CEILING_IMPORT = 'from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT'
+_GIT_ONLY_BODY = (
+    '\n\n'
+    'import subprocess\n\n'
+    'def test_reads_history() -> None:\n'
+    "    assert subprocess.run(['git', 'log', '-1'], check=False)\n"
+)
+
+
+def test_an_enrolled_tree_walker_without_a_timeout_is_unceilinged(tmp_path: Path) -> None:
+    _write(tmp_path, 'test_x.py', _module(_MARK_LINE))
+
+    verdict = _judge(tmp_path)
+
+    assert [module.module for module in verdict.unceilinged_sweepers] == ['test_x.py']
+    failure = verdict.sweep_ceiling_failure
+    assert failure is not None
+    assert 'test_x.py' in failure
+    assert 'WHOLE_TREE_SCAN_TEST_TIMEOUT' in failure
+
+
+@pytest.mark.parametrize('mark_lines', [
+    pytest.param(
+        (_SWEEP_CEILING_IMPORT, 'pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]'),
+        id='module-level-sweep-ceiling',
+    ),
+    pytest.param(
+        (
+            'import shared.testing_ceiling_anchors as family',
+            'pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(family.WHOLE_TREE_SCAN_TEST_TIMEOUT)]',
+        ),
+        id='dotted-sweep-ceiling',
+    ),
+])
+def test_an_enrolled_tree_walker_at_a_registered_sweep_ceiling_is_clean(
+    tmp_path: Path, mark_lines: tuple[str, ...],
+) -> None:
+    _write(tmp_path, 'test_x.py', _module(*mark_lines))
+
+    verdict = _judge(tmp_path)
+
+    assert verdict.unceilinged_sweepers == ()
+    assert verdict.sweep_ceiling_failure is None
+
+
+def test_a_class_level_registered_sweep_ceiling_is_clean(tmp_path: Path) -> None:
+    source = (
+        'from pathlib import Path\n\nimport pytest\n'
+        'from shared.testing_ceiling_anchors import MAGICMOCK_REPO_SCAN_TEST_TIMEOUT\n'
+        f'{_MARK_LINE}\n\n\n'
+        '@pytest.mark.timeout(MAGICMOCK_REPO_SCAN_TEST_TIMEOUT)\n'
+        'class TestScan:\n'
+        '    def test_reads_the_tree(self) -> None:\n'
+        "        assert list(Path('.').rglob('*.py'))\n"
+    )
+    _write(tmp_path, 'test_x.py', source)
+
+    assert _judge(tmp_path).unceilinged_sweepers == ()
+
+
+def test_a_literal_timeout_at_the_ceiling_value_is_still_unceilinged(tmp_path: Path) -> None:
+    _write(tmp_path, 'test_x.py', _module('pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(1200)]'))
+
+    assert [module.module for module in _judge(tmp_path).unceilinged_sweepers] == ['test_x.py']
+
+
+def test_an_enrolled_git_subprocess_module_needs_no_sweep_ceiling(tmp_path: Path) -> None:
+    _write(tmp_path, 'test_x.py', 'import pytest\n' + _MARK_LINE + '\n' + _GIT_ONLY_BODY)
+
+    verdict = _judge(tmp_path)
+
+    assert [module.module for module in verdict.repo_wide] == ['test_x.py']
+    assert verdict.unceilinged_sweepers == ()
+    assert verdict.sweep_ceiling_failure is None
+
+
+def test_a_tree_walker_that_is_not_enrolled_is_still_a_membership_offender(tmp_path: Path) -> None:
+    _write(tmp_path, 'test_x.py', _module())
+
+    assert [offender.module for offender in _judge(tmp_path).offenders] == ['test_x.py']

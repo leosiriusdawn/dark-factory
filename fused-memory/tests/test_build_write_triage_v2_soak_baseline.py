@@ -20,11 +20,11 @@ from typing import Any
 import pytest
 from _fm_helpers import load_script_module
 from _mem0_history_db import mem0_history_db
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.server.grouped_read import DEFAULT_AMENDMENT_TEXT_CHARS
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 SCRIPTS = Path(__file__).parent.parent / 'scripts'
 

@@ -110,12 +110,11 @@ from shared.testing_sqlite_spill import (
     require_sort_to_spill,
     run_unable_to_write_files,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from tasks_db_schema import columns_outside, introspect, introspect_ddl
 
 from shared import project_layout
 
-pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 # ---------------------------------------------------------------------------
 # Synthetic candidate builder.

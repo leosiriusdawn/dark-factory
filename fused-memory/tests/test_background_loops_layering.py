@@ -8,9 +8,8 @@ from pathlib import Path
 
 import pytest
 from shared.testing_own_time import run_on_own_time
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 _IMPORT_PROBE_BUDGET_S = 120.0
 

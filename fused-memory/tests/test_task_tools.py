@@ -12,14 +12,13 @@ import pytest_asyncio
 import yaml
 from reconciliation.harness_fixtures import open_harness
 from shared.filing_origin import FILED_FROM_PROJECT_KEY
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.middleware.cross_project_provenance import cross_project_line
 from fused_memory.middleware.task_text_write_guard import text_fp_of
 from fused_memory.reconciliation.active_runs import ActiveRunRegistry
 from fused_memory.server.tools import create_mcp_server
 
-pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 _TOOLS_LOGGER = 'fused_memory.server.tools'
 

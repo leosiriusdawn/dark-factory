@@ -26,7 +26,8 @@ from _live_mcp_guard import (
     assert_no_live_attempts,
     install_live_mcp_guard,
 )
-from _tree_pass_workers import TreePass, pass_requested_by
+from _tree_pass_workers import TreePass, tree_pass_for
+from _tree_scan import builder_first
 
 # Repo root of this worktree.  Also used by the autouse ``_isolate_orch_config``
 # fixture to pin ``ORCH_CONFIG_PATH`` at the canonical top-level
@@ -314,16 +315,15 @@ def pristine_repo_templates(
 
 @pytest.fixture(scope='session')
 def tree_pass(request: pytest.FixtureRequest) -> TreePass:
-    """The one streaming whole-tree pass every ``TREE_ANALYSES`` consumer shares.
+    """The one streaming whole-tree pass every ``TREE_ANALYSES`` consumer shares, kept in the config stash.
 
-    LAZY: only a worker that runs a consumer pays for it, and that cost is
-    billed to the first consumer item it runs, which is why every consumer
-    carries the whole-tree family mark.  NOT prebuilt at collection time
-    (unlike shared/tests/session_prebuild.py): every xdist worker collects
-    every item, so a prebuild would make every worker parse.  ``_tree_scan``
-    holds the mechanism; ``_tree_pass_workers`` runs it in worker processes.
+    Billed to ``test_tree_pass_build.py``, which :func:`pytest_collection_modifyitems`
+    puts first; a run without it bills its first consumer for a pass over the
+    selected modules only, at the default ceiling.  NOT prebuilt at collection
+    time: every xdist worker collects every item, so a prebuild would make
+    every worker parse.  ``_tree_pass_workers`` runs it in worker processes.
     """
-    return pass_requested_by(request.session.items)
+    return tree_pass_for(request.config, request.session.items)
 
 
 @pytest.fixture
@@ -638,6 +638,12 @@ def df_warm_lane_script_dir(monkeypatch, tmp_path: Path):
         return path
 
     return _pin
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Put the shared tree pass's builder first, so it is the one item billed the pass."""
+    items[:] = builder_first(items)
 
 
 def pytest_configure(config: pytest.Config) -> None:
