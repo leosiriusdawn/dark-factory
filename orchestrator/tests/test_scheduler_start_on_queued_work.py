@@ -10,6 +10,7 @@ on unless a case says off.
 
 from __future__ import annotations
 
+from enum import StrEnum
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -31,6 +32,7 @@ from _queued_work_rig import (
     running,
     store_rows,
 )
+from escalation.queue import EscalationQueue
 
 from orchestrator import tip_checks
 from orchestrator.attempt_register import AttemptState
@@ -603,3 +605,151 @@ class TestRow33AWideningOntoAKeySealedAttemptsHold:
         assert taken.contested == (Blocker('g.py', 'S', SEALED),)
         assert rig.scheduler.lock_table.is_held('N')
         status_writes.assert_not_awaited()
+
+
+STORM_SENTINEL = '__queued_work_requeue_storm__:N'
+
+
+def _storm_escalations(rig: Rig) -> list:
+    queue = rig.scheduler.escalation_queue
+    assert queue is not None
+    return [esc for esc in queue.get_pending() if esc.task_id == STORM_SENTINEL]
+
+
+def _counted_requeue(rig: Rig, task_id: str) -> None:
+    rig.scheduler.record_requeue(
+        task_id, phase='execute', reason='verify failed', detail='', run_id='run-1', cost_usd=0.0,
+    )
+
+
+class TestRow15TheStormEscape:
+    """N's requeues that do not count, three in a row, offer it only ordinary starts until it next starts."""
+
+    def _rig(self, tmp_path, monkeypatch) -> Rig:
+        rig = build_rig(tmp_path, monkeypatch)
+        rig.scheduler.config.early_start.requeue_streak_alert = 3
+        rig.scheduler.escalation_queue = EscalationQueue(tmp_path / 'escalations')
+        rig.sealed('S', 'f.py')
+        return rig
+
+    async def test_an_escaped_task_waits_for_an_ordinary_start_with_one_escalation(
+        self, tmp_path, monkeypatch,
+    ):
+        rig = self._rig(tmp_path, monkeypatch)
+        for _ in range(3):
+            rig.scheduler.note_uncounted_requeue('N')
+        offer(rig.scheduler, running('S', 'f.py'), pending('N', 'f.py'))
+
+        assert await rig.scheduler.acquire_next() is None
+
+        assert rig.scheduler.attempts.current('N') is None
+        assert rig.scheduler.queued_work_refusal('N') is QueuedWorkRefusal.STORM_ESCAPE
+        [escalation] = _storm_escalations(rig)
+        assert escalation.level == 1 and escalation.category == 'risk_identified'
+        assert 'N' in escalation.summary and '3' in escalation.summary
+
+        rig.scheduler.note_uncounted_requeue('N')
+        assert len(_storm_escalations(rig)) == 1
+
+        rig.scheduler.release('S')
+        await dispatch(rig, pending('N', 'f.py'))
+
+        assert rig.scheduler.lock_table.built_on_of('N') == ()
+        assert _storm_escalations(rig) == []
+
+        rig.scheduler.note_uncounted_requeue('N')
+        rig.scheduler.note_uncounted_requeue('N')
+        assert _storm_escalations(rig) == []
+
+    async def test_a_counted_requeue_breaks_the_row(self, tmp_path, monkeypatch):
+        rig = self._rig(tmp_path, monkeypatch)
+        rig.scheduler.note_uncounted_requeue('N')
+        rig.scheduler.note_uncounted_requeue('N')
+        _counted_requeue(rig, 'N')
+        rig.scheduler.note_uncounted_requeue('N')
+
+        await dispatch(rig, pending('N', 'f.py'), running('S', 'f.py'))
+
+        assert _built_on(rig, 'N') == [('S', LOCK)]
+        assert _storm_escalations(rig) == []
+
+    async def test_an_escaped_dependent_of_a_sealed_dependency_is_not_a_candidate(
+        self, tmp_path, monkeypatch,
+    ):
+        rig = self._rig(tmp_path, monkeypatch)
+        rig.sealed('P', 'p.py')
+        for _ in range(3):
+            rig.scheduler.note_uncounted_requeue('D')
+        offer(rig.scheduler, _dependent('D', 'd.py', on=('P',)), _sealed_dependency('P', 'p.py'))
+
+        assert await rig.scheduler.acquire_next() is None
+
+        assert rig.scheduler.attempts.current('D') is None
+        assert rig.scheduler.queued_work_refusal('D') is QueuedWorkRefusal.STORM_ESCAPE
+
+
+class _BaseRefusal(StrEnum):
+    """A refusal reason of T5's own, as its base step records one."""
+
+    BASE_CONFLICT = 'base_conflict'
+
+
+class TestRememberedStartRefusals:
+    def _remember(self, rig: Rig, *built_on: str, retry_after_secs: float | None = None) -> None:
+        attempts = frozenset(rig.scheduler.attempts.current(task_id) for task_id in built_on)
+        assert None not in attempts
+        rig.scheduler.remember_start_refusal(
+            'N', attempts, _BaseRefusal.BASE_CONFLICT, retry_after_secs=retry_after_secs,
+        )
+
+    async def test_a_refused_start_waits_until_the_attempt_is_resubmitted(self, tmp_path, monkeypatch):
+        rig = build_rig(tmp_path, monkeypatch)
+        rig.sealed('S', 'f.py')
+        self._remember(rig, 'S')
+        offer(rig.scheduler, running('S', 'f.py'), pending('N', 'f.py'))
+
+        assert await rig.scheduler.acquire_next() is None
+        assert rig.scheduler.queued_work_refusal('N') is QueuedWorkRefusal.REMEMBERED_REFUSAL
+
+        attempt = rig.scheduler.attempts.current('S')
+        assert attempt is not None
+        rig.scheduler.attempts.work(attempt)
+        rig.scheduler.attempts.seal(attempt)
+        await dispatch(rig, pending('N', 'f.py'), running('S', 'f.py'))
+
+        assert _built_on(rig, 'N') == [('S', LOCK)]
+
+    async def test_a_transient_refusal_lapses_on_the_clock(self, tmp_path, monkeypatch):
+        clock = _Clock()
+        rig = build_rig(tmp_path, monkeypatch, time_source=clock)
+        rig.sealed('S', 'f.py')
+        self._remember(rig, 'S', retry_after_secs=60)
+        offer(rig.scheduler, running('S', 'f.py'), pending('N', 'f.py'))
+
+        assert await rig.scheduler.acquire_next() is None
+
+        clock.now += 61
+        await dispatch(rig, pending('N', 'f.py'), running('S', 'f.py'))
+
+        assert _built_on(rig, 'N') == [('S', LOCK)]
+
+    async def test_a_different_set_of_attempts_is_a_different_start(self, tmp_path, monkeypatch):
+        rig = build_rig(tmp_path, monkeypatch)
+        rig.sealed('S', 'f.py')
+        rig.sealed('S2', 'g.py')
+        self._remember(rig, 'S')
+
+        await dispatch(rig, pending('N', 'f.py', 'g.py'), running('S', 'f.py'), running('S2', 'g.py'))
+
+        assert _built_on(rig, 'N') == [('S', LOCK), ('S2', LOCK)]
+
+    async def test_a_start_forgets_the_tasks_refusals(self, tmp_path, monkeypatch):
+        rig = build_rig(tmp_path, monkeypatch)
+        rig.sealed('S', 'f.py')
+        self._remember(rig, 'S')
+        await dispatch(rig, pending('N', 'x.py'), running('S', 'f.py'))
+        rig.scheduler.release('N')
+
+        await dispatch(rig, pending('N', 'f.py'), running('S', 'f.py'))
+
+        assert _built_on(rig, 'N') == [('S', LOCK)]
