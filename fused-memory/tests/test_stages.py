@@ -2854,21 +2854,27 @@ class TestProactiveSampling:
             'the cancel-children rules must be a subsection of ## Authority Model'
         )
 
-    def test_stage2_routes_every_cancel_through_the_cancel_children_rules(self):
-        """No Stage 2 cancel instruction may teach a bare ``set_task_status('cancelled')``.
+    def test_every_stage2_cancel_call_shape_carries_a_children_map(self):
+        """Every ``set_task_status(...)`` call the prompt spells out with ``cancelled`` passes ``children=``.
 
-        This replaces a test that positively pinned that bare call shape. Task 8146 retires
-        it: every cancel of a task with live children must now carry a ``children`` map
-        (plans/cancel-with-children-prd.md §4.13), so each cancel site points at the
-        rendered rules instead. The contract changed, not the code under the old test.
+        This replaces a test that positively pinned the bare ``set_task_status('cancelled')``
+        shape. Task 8146 retires it: every cancel of a task with live children must now carry
+        a ``children`` map (plans/cancel-with-children-prd.md §4.13). The check reads only
+        call shapes written out in the prompt, whatever their argument order; prose that
+        spells no call is not checked here. That the rules sit inside ``## Authority Model``
+        is pinned by ``test_stage2_prompt_carries_the_cancel_children_rules``.
         Status still goes only through ``set_task_status``: the server rejects
         ``update_task(status=…)``, and naming that shape would let agents rediscover the
         broken route.
         """
         from fused_memory.reconciliation.prompts.stage2 import STAGE2_SYSTEM_PROMPT
 
-        assert "set_task_status('cancelled')" not in STAGE2_SYSTEM_PROMPT, (
-            "Stage 2 prompt must not teach a bare set_task_status('cancelled'); every cancel "
+        calls = re.findall(r'set_task_status\([^)]*\)', STAGE2_SYSTEM_PROMPT)
+        cancel_calls = [call for call in calls if 'cancelled' in call]
+        assert cancel_calls, 'Stage 2 prompt must spell out the cancel call it teaches'
+        bare = [call for call in cancel_calls if 'children=' not in call]
+        assert not bare, (
+            f'Stage 2 prompt teaches a cancel with no children map: {bare}; every cancel '
             'follows the cancel-children rules in ## Authority Model.'
         )
         assert 'update_task(status=' not in STAGE2_SYSTEM_PROMPT, (
