@@ -16,7 +16,7 @@ A cancel carries a disposition for every live child, decided before the cancel l
 
 - From a terminal: `/cancel-with-children <id> [--late] [superseded by <ids>]`.
 - A session without a terminal (a spawned or dispatched `/escalation-watcher`) invokes this skill through the Skill tool: skill `cancel-with-children`, args `<id> [--late]`, the way `/spawn`'s handoff step 3 invokes `/reflect`.
-- The L1 `escalation-watcher-auto` rotation cannot run it: it holds no Skill tool and no `set_task_status`. A record that needs this skill goes to L2 from there; the rotation never closes it.
+- The L1 `escalation-watcher-auto` rotation cannot run it: it holds no Skill tool and no `set_task_status`. A residue record must reach L2, where a session that can run it resolves it. Until task 12874 lands, the rotation may instead close one as stale, because its subject task is already cancelled.
 
 ## Step 1 — read the children
 

@@ -1156,8 +1156,9 @@ For any project running unattended, keep one long-running
        invokes it through the Skill tool), then
        `resolve_issue(action='close_only')`, never `abandon`. It is filed
        at L1, but the L1 `escalation-watcher-auto` rotation cannot run the
-       skill (it holds no Skill tool and no `set_task_status`), so it
-       reaches this session at L2.
+       skill (it holds no Skill tool and no `set_task_status`), so it must
+       reach this session at L2. Until task 12874 lands, the rotation may
+       instead close it as stale, because its subject task is cancelled.
    - `design_concern` / `risk_identified` → always a human judgment call —
      never auto-resolved.
 4. Waits for the next escalation to fire (or for a spawned sub-agent to
