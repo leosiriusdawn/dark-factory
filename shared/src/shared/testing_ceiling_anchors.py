@@ -83,17 +83,22 @@ WHOLE_TREE_SCAN_TIMEOUT_NAME = 'WHOLE_TREE_SCAN_TEST_TIMEOUT'
 # Window: archived runs since task 10939's merge (2026-11-30), 1117 runs, no
 # remote rows.  A figure measured on code since replaced retires with that
 # code: test_deploy_clock_redirect's 154.29s nested-pytest tail went with task
-# 11079.  The worst run is kept, never the freshest.  Task 9396 addendum of the
-# corpus.
+# 11079.  The worst run is kept, never the freshest.  The window excludes a
+# 193.54s shared-pass row of 2026-11-29 on unchanged pass code; whether it
+# re-anchors this ceiling awaits esc-9396-5.  Task 9396 addendum of the corpus.
 WHOLE_TREE_SCAN_MEASURED_WORST_SECS = 121.76
 
 # fused-memory/tests/test_check_bare_magicmock_config.py's repo-wide scan
 # classes, which sweep all seven packages' tests/:
 # TestAllScannedTestDirsClean::test_every_scanned_tests_directory_exits_zero in
-# task 12754 attempt-1, local, 2026-12-04, same window: 179.54 x 8 = 1436.32,
-# rounded up to a whole minute.  Task 9396 addendum of the corpus.
-MAGICMOCK_REPO_SCAN_TEST_TIMEOUT = 1440
-MAGICMOCK_REPO_SCAN_MEASURED_WORST_SECS = 179.54
+# task 5254 attempt-1, local, 2026-11-29: 184.34 x 8 = 1474.72, rounded up to a
+# whole minute.  The row predates the window (task 10939's merge) but ran the
+# scan's current code, and a ceiling may rise on local evidence alone.  Task
+# 8254's scan-once change (merged 2026-11-23, one walk per file where there
+# were two) retired the 222.11s row of 2026-11-21.  Task 9396 addendum of the
+# corpus.
+MAGICMOCK_REPO_SCAN_TEST_TIMEOUT = 1500
+MAGICMOCK_REPO_SCAN_MEASURED_WORST_SECS = 184.34
 
 # Unmarked tests, which run under [tool.pytest.ini_options].timeout:
 # orchestrator/tests/test_hard_v2_fixture_pool.py::TestMintedPool::

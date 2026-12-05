@@ -963,17 +963,68 @@ TREE_WALK-detected, so it is SWEEP, not middle-group.
   remote rows it may not fall.
 - The orchestrator floor `_ABSOLUTE_FLOOR_SECONDS` = 1020.
 
-`MAGICMOCK_REPO_SCAN_MEASURED_WORST_SECS = 179.54`:
+`MAGICMOCK_REPO_SCAN_MEASURED_WORST_SECS = 184.34`:
 
-- Row: task 12754 attempt-1, 2026-12-04.
-- `MAGICMOCK_REPO_SCAN_TEST_TIMEOUT` rises 540 -> 1440.
+- Row: task 5254 attempt-1, 2026-11-29T20:17Z, local.
+- The row predates the window by four hours, but it ran the scan's current
+  code: the scan runs no nested pytest, and no change since task 8254's
+  scan-once change is known to alter its cost. A ceiling may rise on local
+  evidence alone, so the row stands. The window alone gave 179.54 s (task
+  12754 attempt-1, 2026-12-04).
+- Task 8254's scan-once change (merged 2026-11-23) retired the 222.11 s row
+  of 2026-11-21 (task 8254 attempt-3). That change made
+  `fused-memory/scripts/check_bare_magicmock_config.py::scan_tree` walk each
+  file once, where the repo-wide scan had walked it twice. That row's nightly
+  finding is the one converted into this task.
+- `MAGICMOCK_REPO_SCAN_TEST_TIMEOUT` rises 540 -> 1500 (184.34 x 8 =
+  1474.72).
 
-The nightly self-check judges the whole archive, so until the pre-10939 rows
-age out it still reports two breaches:
+### What the nightly self-check reports after this merge
 
-- whole_tree_scan: test_worker_id_fixture 302.90 s;
-- bare_magicmock_repo_scan: 184.34 s, task 5254, 2026-11-29T20:17Z, four
-  hours before 10939's merge.
+Measured on 2026-12-05 with this task's code:
+
+- Command: `--dry-run` over the archive as it then stood.
+- Archive: 2032 runs, oldest junit 2026-11-25, no remote rows.
+- Each row is judged at its run's own tree where the archive records one,
+  else at HEAD.
+
+`bare_magicmock_repo_scan` (1500 s): no breach.
+
+`ini_default` (420 s): breach. Its slot,
+`timeout-headroom:per_test_headroom:ini_default:420`, already holds a record,
+so nothing is filed.
+
+`whole_tree_scan` (1200 s, admissible 150 s) has 13 breaching rows.
+
+- The anchor was renamed from `whole_tree_family`. So its slot,
+  `timeout-headroom:per_test_headroom:whole_tree_scan:1200`, holds no record,
+  and the first nightly after the merge files it.
+- The finding names only the worst row.
+- 12 rows are nested-pytest tails on code that task 11079 replaced, all from
+  before 11079's merge:
+  - test_worker_id_fixture, 302.90 s (task 11543, 2026-11-25), the worst row;
+  - test_deploy_clock_redirect, 300.47 s down to 154.29 s.
+  They are retired, and they age out of the archive.
+- 1 row is not retired: `test_archive_sole_locator_gate`, the shared-pass
+  row, 193.54 s (task 7056 attempt-1, 2026-11-29T22:29Z, tip tree).
+  - It ran the pass code that runs today: no commit has touched
+    `orchestrator/tests/_tree_scan.py` or `_tree_pass_workers.py` since
+    2026-11-19.
+  - Only the window excluded it.
+  - By the rule applied to `MAGICMOCK_REPO_SCAN_MEASURED_WORST_SECS` above,
+    it needs `required_ceiling_secs(193.54)` = 1560.
+
+Disposition of the whole_tree_scan filing: it cannot be dismissed as retired
+rows. Dismissing it would also silence the 193.54 s row, because a slot never
+re-files until its ceiling changes. So no note was filed to pre-empt it.
+
+Re-anchoring at 1560 would move three things:
+- `orchestrator/tests/test_whole_tree_scan_timeout_guard.py::_ABSOLUTE_FLOOR_SECONDS`
+  (1020 -> 1560);
+- the tests/scripts floor (2300 against a budget of 2000);
+- the tests/repo_guards floor (1900 against a budget of 1500).
+
+That waits on a ruling: esc-9396-5.
 
 ### Leg W
 
@@ -981,10 +1032,10 @@ Read by `scripts/timeout_headroom_selfcheck.py --dry-run` on 2026-12-05.
 
 | leg | W | source | budget | held ceiling | floor |
 |---|---|---|---|---|---|
-| fused-memory | 1695.08 -> 2363.17 | task 11882 attempt-1, task role | 4500 -> 4700 (= min_budget) | 1440 | 3900 |
+| fused-memory | 1695.08 -> 2363.17 | task 11882 attempt-1, task role | 4500 -> 4700 (= min_budget) | 1500 | 3900 |
 | tests/repo_guards | 258.77 -> 279.85 | task 9158 attempt-2, verbatim command | 1500 | 1200 | 1500 |
-| merge-gate-history | 520.95 | one hand run, 2026-12-05T14:43Z, loadavg 261.72, rc 0 | root 7200 | 1440 | 2000 |
-| `__fallback__` | 7033.84 | task 10419 attempt-1 | 7200 | 1440 | 8500 |
+| merge-gate-history | 520.95 | one hand run, 2026-12-05T14:43Z, loadavg 261.72, rc 0 | root 7200 | 1500 | 2100 |
+| `__fallback__` | 7033.84 | task 10419 attempt-1 | 7200 | 1500 | 8600 |
 
 - The `__fallback__` floor is 7400 even at the 300 s CLI default. Ruling D17
   (CENSUS_FLOOR_REFUSAL_CEILING) forbids a raise past 7200, so the leg is the
