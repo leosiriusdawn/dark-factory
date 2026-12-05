@@ -86,6 +86,7 @@ async def _conclude_with_failing(
     return await conclude(SHA, local, remote, probe=probe)
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize('result', [PASS, FAIL], ids=['both_pass', 'both_fail'])
 async def test_legs_that_agree_conclude_agreed_without_a_rerun(result):
     probe = _ScriptedProbe()
@@ -99,6 +100,7 @@ async def test_legs_that_agree_conclude_agreed_without_a_rerun(result):
     assert probe.tip_calls == []
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize('failing', list(DriftLeg))
 async def test_a_failing_leg_that_passes_its_same_commit_rerun_flaked(failing):
     probe = _ScriptedProbe({(failing, SHA): PASS})
@@ -110,6 +112,7 @@ async def test_a_failing_leg_that_passes_its_same_commit_rerun_flaked(failing):
     assert probe.rerun_calls == [(failing, SHA)]
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize('failing', list(DriftLeg))
 async def test_a_failing_leg_that_fails_its_rerun_again_diverged(failing):
     rerun = _result(passed=False, category='lint_error', incomplete_causes=[])
@@ -124,6 +127,7 @@ async def test_a_failing_leg_that_fails_its_rerun_again_diverged(failing):
     assert probe.rerun_calls == [(failing, SHA)]
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize('failing', list(DriftLeg))
 @pytest.mark.parametrize(('rerun', 'reason'), [
     (None, 'rerun_unavailable'),
@@ -139,6 +143,7 @@ async def test_a_rerun_that_reaches_no_verdict_is_no_result(failing, rerun, reas
     assert probe.tip_calls == []
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize('incomplete', list(DriftLeg))
 @pytest.mark.parametrize('other', [PASS, FAIL], ids=['other_passes', 'other_fails'])
 async def test_an_incomplete_first_leg_is_no_result_and_reruns_nothing(incomplete, other):
@@ -153,6 +158,7 @@ async def test_an_incomplete_first_leg_is_no_result_and_reruns_nothing(incomplet
     assert probe.tip_calls == []
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize('failing', list(DriftLeg))
 async def test_an_unrecorded_completion_counts_as_completed(failing):
     unrecorded = _result(passed=False, category='test_failure', incomplete_causes=None)
@@ -170,6 +176,7 @@ def test_a_passing_run_completed_and_a_killed_run_did_not():
     assert _run(DriftLeg.LOCAL, KILLED).completed is False
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize('failing', list(DriftLeg))
 async def test_event_data_carries_every_run_with_its_verdict_and_completion(failing):
     rerun = _result(passed=False, category='lint_error', incomplete_causes=[])
@@ -195,6 +202,7 @@ async def test_event_data_carries_every_run_with_its_verdict_and_completion(fail
     }
 
 
+@pytest.mark.asyncio
 async def test_event_data_records_why_a_leg_reached_no_verdict():
     local, remote = _first_runs({DriftLeg.LOCAL: KILLED, DriftLeg.REMOTE: PASS})
 
