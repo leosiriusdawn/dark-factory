@@ -4777,8 +4777,11 @@ def create_mcp_server(
             reads FAILED — not that there are no children — and such a hit
             suppresses nothing; a top-level 'parent_unresolved': True means the
             hit is a child whose parent_id no store could resolve, and it stays
-            a top-level hit.  A record that is neither a child nor has children
-            carries no 'grouped' key at all.
+            a top-level hit; a top-level 'parent_unavailable': True (+
+            'error_type') means the parent LOOKUP failed, so whether the
+            pointer dangles is unknown, and the hit stays top-level too.  A
+            record that is neither a child nor has children carries no
+            'grouped' key at all.
 
             ATTRIBUTION (task 3137).  Every top-level result carries 'agent_id' (the writer),
             'task_id' (the writer's metadata task_id, as a string) and 'project_id' (the
