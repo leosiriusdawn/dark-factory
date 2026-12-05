@@ -438,7 +438,8 @@ def descriptor_digest(checks: list | None) -> str:
     at a FIXED main SHA is a cache MISS — forcing a re-evaluation on the
     very next sweep — rather than continuing to serve a stale cached
     verdict until an unrelated commit advances main and prunes it
-    (esc-2911-1/2 recurrence).
+    (esc-2911-1/2 recurrence). ``tip_checks.py::TipChecks`` keys its kept
+    verdicts at a dependency's branch tip by it for the same reason.
 
     ``sort_keys=True`` canonicalizes dict-key order within each check so a
     cosmetic key reordering does not needlessly bust the cache; list order
