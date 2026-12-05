@@ -559,8 +559,8 @@ class TestAdmits:
         rig.sealed('S', 'a.py')
         rig.claim('N')
 
-        assert not rig.table.admits('N', ['./a.py'])
-        assert rig.table.admits('N', ['./a.py'], built_on={rig.current('S')})
+        assert not rig.table.admits('N', ['/a.py/'])
+        assert rig.table.admits('N', ['/a.py/'], built_on={rig.current('S')})
 
 
 class TestLeadsToTask:

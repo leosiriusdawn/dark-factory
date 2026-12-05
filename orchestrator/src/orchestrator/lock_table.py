@@ -254,8 +254,12 @@ class ModuleLockTable:
 
     def _built_on_closure(self, edges: Iterable[Edge]) -> frozenset[AttemptId]:
         """Every attempt *edges* are built on, followed through the recorded edges of those attempts."""
+        return self._closure_from(edge.built_on for edge in edges)
+
+    def _closure_from(self, attempts: Iterable[AttemptId]) -> frozenset[AttemptId]:
+        """*attempts*, and every attempt their recorded edges lead to."""
         found: set[AttemptId] = set()
-        frontier = [edge.built_on for edge in edges]
+        frontier = list(attempts)
         while frontier:
             attempt = frontier.pop()
             if attempt in found:
@@ -1235,6 +1239,32 @@ class ModuleLockTable:
                     f'task {task_id!r} cannot be built on {edge.built_on!r}: its edges '
                     f'lead back to task {task_id!r}'
                 )
+
+    def admits(
+        self,
+        task_id: str,
+        modules: list[str],
+        *,
+        built_on: Collection[AttemptId] = (),
+        admitted_parks: frozenset[str] = frozenset(),
+    ) -> bool:
+        """Whether :meth:`try_acquire` with edges to *built_on* would admit *modules* now. A READ."""
+        depth = self._config.lock_depth
+        normalized = list({normalize_lock(m, depth) for m in modules})
+        own = (edge.built_on for edge in self._edges.get(task_id, ()))
+        return self._admits(
+            task_id,
+            normalized,
+            built_on=self._closure_from((*built_on, *own)),
+            admitted_parks=admitted_parks,
+        )
+
+    def leads_to_task(self, task_id: str, other_task: str) -> bool:
+        """Whether *task_id*'s edges lead, through any number of steps, to an attempt of *other_task*. A READ."""
+        return any(
+            attempt.task_id == other_task
+            for attempt in self._built_on_closure(self._edges.get(task_id, ()))
+        )
 
     def built_on_of(self, task_id: str) -> tuple[Edge, ...]:
         """The edges of *task_id*'s live attempt, ordered by built-on attempt; empty for none. A READ."""
