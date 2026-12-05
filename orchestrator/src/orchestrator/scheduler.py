@@ -61,6 +61,7 @@ from shared.status_paging import (
     walk_status_pages,
 )
 from shared.task_claimant import has_live_claimant, is_stranded_blocked
+from shared.task_fields import train_id as train_id_of
 from shared.task_metadata import Milestone
 from shared.task_metadata_wire import coerce_task_metadata
 from shared.task_read import (
@@ -86,7 +87,7 @@ from orchestrator.already_landed_tick_view import (
     PendingEscalationsByTask,
 )
 from orchestrator.anchor_coverage_gate import AnchorCoverageGate
-from orchestrator.attempt_register import AttemptRegister
+from orchestrator.attempt_register import AttemptId, AttemptOrigin, AttemptRegister
 from orchestrator.blocker_liveness import LockWorld
 from orchestrator.config import (
     DEFAULT_TIER,
@@ -134,6 +135,7 @@ from orchestrator.pause_policy import PauseClass, PausePolicy, policy_for
 from orchestrator.pending_age import AnchorReading, read_pending_age
 from orchestrator.pin_reservation import (
     Blocker,
+    BlockerKind,
     ParkPriority,
     PinBlockedLimiter,
     PinOrder,
@@ -142,6 +144,16 @@ from orchestrator.pin_reservation import (
     pin_release_reason,
     priority_payload,
     rank_payload,
+)
+from orchestrator.queued_work_claim import (
+    BuiltOnPlan,
+    ClaimFacts,
+    QueuedWorkRefusal,
+    RememberedRefusals,
+    RequeueStreaks,
+    SealedHolder,
+    UnfinishedDependency,
+    plan_built_on,
 )
 from orchestrator.recovery_emission import (
     LeaveReason,
@@ -1663,6 +1675,12 @@ class Scheduler:
         # answer the lock table's count (plans/start-on-queued-work-prd.md 5.1).
         self._attempts = AttemptRegister()
         self._unfinished_deps = UnfinishedDependencyGraph.empty()
+        # Starts on queued work (plans/start-on-queued-work-prd.md 5.4, 5.5):
+        # refused starts kept until an attempt changes, the storm escape, and
+        # the last reason each task was refused.  All dropped at a restart.
+        self._remembered_refusals = RememberedRefusals()
+        self._requeue_streaks = RequeueStreaks()
+        self._queued_work_refusals: dict[str, QueuedWorkRefusal] = {}
         self.lock_table = ModuleLockTable(
             config,
             wall_time_source=self._wall_now,
@@ -5879,9 +5897,14 @@ class Scheduler:
         ``_iter_pending_deps_in`` (task 2124) for all three inner passes
         (degraded-bump, recovered-clear, still-missing-bump) — CONSUMED
         here, not re-collapsed into a hand loop. Always continues.
+
+        Then builds the pass's unfinished-dependency graph from the completed
+        statuses, so a done dependency the fetch left out is not unfinished to
+        the lock table's count or to the claim.
         """
         read = await self._read_dep_statuses(ctx.tasks, ctx.status_map)
         self._apply_dep_statuses(ctx.tasks, read, ctx.status_map)
+        self._unfinished_deps = UnfinishedDependencyGraph.of(ctx.tasks_by_id, ctx.status_map)
         return _CONTINUE
 
     async def _read_dep_statuses(
@@ -7463,7 +7486,7 @@ class Scheduler:
                     heads += 1
                 continue
             modules = self._get_modules(pin.task)
-            if self._claim(pin.task_id, modules):
+            if self._claim(pin.task_id, pin.task, modules):
                 match await self._confirm_claim(ctx, pin.task_id, pin.task):
                     case _DispatchRefusal.UNREADABLE:
                         return TickOutcome(None)
@@ -7515,7 +7538,7 @@ class Scheduler:
                 self._note_heavy_deferral(ctx, ctx.psi_hold, tid)
                 continue
             modules = self._get_modules(task)
-            if not self._claim(tid, modules):
+            if not self._claim(tid, task, modules):
                 continue
             match await self._confirm_claim(ctx, tid, task):
                 case _DispatchRefusal.UNREADABLE:
@@ -7890,7 +7913,7 @@ class Scheduler:
                     self._note_heavy_deferral(ctx, ctx.psi_hold, task_id)
                     continue
                 modules = self._get_modules(task)
-                acquired = self._claim(task_id, modules)
+                acquired = self._claim(task_id, task, modules)
                 grant: _BackfillGrant | None = None
                 if not acquired:
                     # EASY-backfill (task 3823 / PRD C7): this candidate may be
@@ -7908,7 +7931,7 @@ class Scheduler:
                     grant = self._backfill_admission(task_id, task, modules)
                     if grant is not None:
                         acquired = self._claim(
-                            task_id, modules, admitted_parks=frozenset(grant.park_owners)
+                            task_id, task, modules, admitted_parks=frozenset(grant.park_owners)
                         )
                         if not acquired:
                             grant = None
@@ -7953,21 +7976,113 @@ class Scheduler:
         self._bump_skip_and_maybe_park(top_id, top_modules, top_pri)
 
     def _claim(
-        self, task_id: str, modules: list[str], *, admitted_parks: frozenset[str] = frozenset(),
+        self,
+        task_id: str,
+        task: Mapping[str, Any],
+        modules: list[str],
+        *,
+        admitted_parks: frozenset[str] = frozenset(),
     ) -> bool:
-        """The ordinary claim: refuse a started task, else take its keys and mark it started.
+        """The claim: refuse a started task, else plan what it is built on, take its keys and mark it started.
 
         One synchronous step, so nothing can start the task between the check
         and the mark (invariant 11, PRD §5.4 "Never started twice"); the lock
         table alone cannot refuse, since it admits a requester's own holds.
+        The attempt is created only once the lock table admits the plan, so a
+        refused candidate creates none (plans/start-on-queued-work-prd.md 5.3).
         """
         if task_id in self._dispatched:
             return False
-        if not self.lock_table.try_acquire(task_id, modules, admitted_parks=admitted_parks):
+        plan = self._plan_claim(task_id, task, modules)
+        if isinstance(plan, QueuedWorkRefusal):
+            self._note_queued_work_refusal(task_id, plan)
             return False
+        self._queued_work_refusals.pop(task_id, None)
+        if not self.lock_table.admits(
+            task_id, modules, built_on=plan.attempts, admitted_parks=admitted_parks,
+        ):
+            return False
+        attempt = self._create_claim_attempt(task_id)
+        if not self.lock_table.try_acquire(
+            task_id, modules, admitted_parks=admitted_parks, edges=plan.edges_from(attempt),
+        ):
+            self._attempts.end(attempt)
+            raise RuntimeError(
+                f'Task {task_id}: try_acquire refused {modules} built on {sorted(plan.attempts)}, '
+                'which admits() reported admitted; the read and the acquire must agree'
+            )
         self._dispatched.add(task_id)
         self._restored_holds.discard(task_id)
         return True
+
+    def _plan_claim(
+        self, task_id: str, task: Mapping[str, Any], modules: list[str],
+    ) -> BuiltOnPlan | QueuedWorkRefusal:
+        """What *task_id*'s start is built on, from the live lock table and register, or why it is refused."""
+        sealed_owners = sorted({
+            blocker.owner
+            for blocker in self.lock_table.blockers(task_id, modules)
+            if blocker.kind is BlockerKind.SEALED
+        })
+        holders = tuple(
+            SealedHolder(attempt, self.lock_table.leads_to_task(owner, task_id))
+            for owner in sealed_owners
+            if (attempt := self._attempts.current(owner)) is not None
+        )
+        dependencies = tuple(
+            self._unfinished_dependency(dependency, task_id)
+            for dependency in sorted(self._unfinished_deps.unfinished_deps.get(task_id, ()))
+        )
+        facts = ClaimFacts(
+            task_id,
+            sealed_holders=holders,
+            dependencies=dependencies,
+            holds_keys=self.lock_table.is_held(task_id),
+            train_member=train_id_of(task) is not None,
+            escaped=self._requeue_streaks.escaped(task_id),
+        )
+        return plan_built_on(
+            facts,
+            remembered=lambda attempts: self._remembered_refusals.refusal(
+                task_id, attempts, register=self._attempts, now=self._time_source(),
+            ) is not None,
+        )
+
+    def _unfinished_dependency(self, dependency: str, requester: str) -> UnfinishedDependency:
+        attempt = self._attempts.current(dependency)
+        return UnfinishedDependency(
+            task_id=dependency,
+            attempt=attempt,
+            state=None if attempt is None else self._attempts.state(attempt),
+            leads_to_requester=self.lock_table.leads_to_task(dependency, requester),
+        )
+
+    def _create_claim_attempt(self, task_id: str) -> AttemptId:
+        """A new CLAIM attempt for *task_id*; a live one left over (a restored hold's) is ended first, for good."""
+        leftover = self._attempts.current(task_id)
+        if leftover is not None:
+            logger.warning(
+                'Task %s claimed while its attempt %r is still live; ending it: a dispatch '
+                'ends a restored hold for good',
+                task_id, leftover,
+            )
+            self._attempts.end(leftover)
+        return self._attempts.create(task_id, AttemptOrigin.CLAIM)
+
+    def _end_live_attempt(self, task_id: str) -> None:
+        attempt = self._attempts.current(task_id)
+        if attempt is not None:
+            self._attempts.end(attempt)
+
+    def _note_queued_work_refusal(self, task_id: str, reason: QueuedWorkRefusal) -> None:
+        """Record why *task_id* did not start on queued work; logged only when the reason changes."""
+        if self._queued_work_refusals.get(task_id) is not reason:
+            logger.info('Task %s not started on queued work: %s', task_id, reason.value)
+        self._queued_work_refusals[task_id] = reason
+
+    def queued_work_refusal(self, task_id: str) -> QueuedWorkRefusal | None:
+        """Why *task_id* was last refused a start on queued work, or None. A READ."""
+        return self._queued_work_refusals.get(task_id)
 
     def _unclaim(self, task_id: str) -> None:
         """Undo a :meth:`_claim` that never became a dispatch: free its keys and its started mark.
@@ -7981,6 +8096,7 @@ class Scheduler:
         """
         self.lock_table.withdraw_acquire(task_id)
         self._dispatched.discard(task_id)
+        self._end_live_attempt(task_id)
 
     async def _confirm_claim(
         self, ctx: TickContext, task_id: str, snapshot_row: dict,
@@ -8198,7 +8314,6 @@ class Scheduler:
             scope=scope,
             tasks_read_at=tasks_read_at,
         )
-        self._unfinished_deps = UnfinishedDependencyGraph.of(ctx.tasks_by_id, ctx.status_map)
 
         # Ordering-as-data (task 2236, W10-β): drive the whole tick from
         # Scheduler._TICK_PHASE_ORDER — the single source of dispatch
@@ -8997,6 +9112,9 @@ class Scheduler:
         if requeued:
             self._arm_requeue_cooldown(task_id, armed_n)
         modules = self.lock_table.release(task_id)
+        # The end of the task's slot, or for a restored hold its request being
+        # answered: its attempt ends (plans/start-on-queued-work-prd.md 5.2).
+        self._end_live_attempt(task_id)
         # Defensive: dispatch already settled this task's parks, so this only
         # clears parks installed after dispatch (e.g. a park rehydrated at
         # startup for a task that is already running).

@@ -150,7 +150,7 @@ class TestRow12ASealedHolderUnderAPinReservation:
 
         assert assignment is not None and assignment.task_id == 'T'
         assert _built_on(rig, 'T') == [('S', LOCK)]
-        assert set(rig.scheduler.lock_table.snapshot_pin_reservations()) == {'two.py', 'w.py'}
+        assert set(rig.scheduler.lock_table.snapshot_pin_reservations()) == {'P'}
 
     async def test_on_a_one_holder_key_the_reservation_refuses_a_third_task(self, tmp_path, monkeypatch):
         rig = self._reserved(tmp_path, monkeypatch, 'a.py')
