@@ -7,18 +7,22 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from fused_memory.models.memory import MemoryResult
 from fused_memory.server.grouped_read import (
     _MAX_CONCURRENT_GROUP_READS,
     AMENDMENT_KIND,
+    GROUPED_SEARCH_HIT_CEILING,
     SIGHTING_KIND,
     build_grouped_document,
     group_search_results,
+    grouping_skipped_marker,
 )
 from server.grouped_read_doubles import (
     AMEND_1,
     AMEND_2,
     CANONICAL_ID,
     PROJECT_ID,
+    child_search_hit,
     search_hit,
     stub_service,
     two_amendments_three_sightings,
@@ -210,3 +214,64 @@ class TestDetailReadsAreConcurrent:
             f'{service.count_memories_by_metadata.await_args_list!r}'
         )
         assert service.get_memories_by_metadata.await_count == 0
+
+
+class TestSearchHitCeiling:
+    """Above a named hit count, grouping is skipped rather than paid for.
+
+    Grouping costs one child count per Mem0 hit, so the caller's ``limit`` sets
+    its price.  Above the ceiling the hits come back UNGROUPED at zero backend
+    reads: a superset of the grouped list, never a loss of content.
+    """
+
+    @staticmethod
+    def _hits_with_a_foldable_pair(total: int) -> list[MemoryResult]:
+        pair = [
+            search_hit(CANONICAL_ID, 'the canonical claim', 0.9, metadata={'kind': 'canonical'}),
+            child_search_hit(AMEND_1, 0.8),
+        ]
+        filler = [
+            search_hit(f'55555555-5555-4555-8555-{index:012d}', f'hit {index}', 0.5)
+            for index in range(total - len(pair))
+        ]
+        return pair + filler
+
+    @pytest.mark.asyncio
+    async def test_above_the_ceiling_hits_are_returned_ungrouped_at_zero_reads(self):
+        service = stub_service(two_amendments_three_sightings())
+        hits = self._hits_with_a_foldable_pair(GROUPED_SEARCH_HIT_CEILING + 1)
+
+        grouped = await group_search_results(service, PROJECT_ID, hits)
+
+        assert grouped == [hit.model_dump() for hit in hits], (
+            'Above the ceiling every hit must come back exactly as dumped — the '
+            'child NOT folded and no grouped block anywhere'
+        )
+        for read in (
+            service.count_memories_by_metadata,
+            service.get_memories_by_metadata,
+            service.get_memory_by_id,
+        ):
+            assert read.await_count == 0, (
+                f'Skipped grouping must cost no backend read, got {read.await_args_list!r}'
+            )
+
+    @pytest.mark.asyncio
+    async def test_at_the_ceiling_grouping_still_runs(self):
+        service = stub_service(two_amendments_three_sightings())
+        hits = self._hits_with_a_foldable_pair(GROUPED_SEARCH_HIT_CEILING)
+
+        grouped = await group_search_results(service, PROJECT_ID, hits)
+
+        ids = [entry['id'] for entry in grouped]
+        assert AMEND_1 not in ids, f'At the ceiling the child must still fold, got {ids[:3]!r}'
+        assert grouped[0]['id'] == CANONICAL_ID
+        assert grouped[0]['grouped']['sighting_count'] == 3
+
+    def test_the_marker_names_the_count_and_the_ceiling_only_above_it(self):
+        assert grouping_skipped_marker(0) is None
+        assert grouping_skipped_marker(GROUPED_SEARCH_HIT_CEILING) is None
+        assert grouping_skipped_marker(GROUPED_SEARCH_HIT_CEILING + 1) == {
+            'hit_count': GROUPED_SEARCH_HIT_CEILING + 1,
+            'ceiling': GROUPED_SEARCH_HIT_CEILING,
+        }

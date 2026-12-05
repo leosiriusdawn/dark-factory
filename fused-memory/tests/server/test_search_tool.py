@@ -17,6 +17,7 @@ from _graphiti_fake import FakeGraphitiClient
 from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
+from fused_memory.server.grouped_read import GROUPED_SEARCH_HIT_CEILING
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.memory_service import SearchResults
 from server.grouped_read_doubles import childless_read_service
@@ -356,6 +357,41 @@ class TestSearchToolGroupedReads:
         assert result['results'] == [plain.model_dump()], (
             'The fallback must be the PLAIN ungrouped list — exactly what the tool '
             f'returned before grouping existed, got {result["results"]!r}'
+        )
+
+
+class TestSearchToolGroupingCeiling:
+    """A search too wide to group says so, rather than looking childless."""
+
+    @staticmethod
+    async def _search_over(hit_count: int) -> dict:
+        mock_service = childless_read_service()
+        hits = [
+            _hit(f'55555555-5555-4555-8555-{index:012d}', f'hit {index}', 0.5, {})
+            for index in range(hit_count)
+        ]
+        mock_service.search = AsyncMock(return_value=SearchResults(hits))
+        server = create_mcp_server(mock_service)
+        return await server._tool_manager.call_tool(
+            'search', {'query': 'test query', 'project_id': _PROJECT_ID, 'limit': 1000},
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_search_above_the_ceiling_is_marked_grouping_skipped(self):
+        result = await self._search_over(GROUPED_SEARCH_HIT_CEILING + 1)
+
+        assert result['grouping_skipped'] == {
+            'hit_count': GROUPED_SEARCH_HIT_CEILING + 1,
+            'ceiling': GROUPED_SEARCH_HIT_CEILING,
+        }, f'An ungrouped wide reply must say so, got keys {sorted(result)!r}'
+        assert len(result['results']) == GROUPED_SEARCH_HIT_CEILING + 1
+
+    @pytest.mark.asyncio
+    async def test_a_default_sized_search_carries_no_marker(self):
+        result = await self._search_over(10)
+
+        assert 'grouping_skipped' not in result, (
+            f'Fault-only loudness: a grouped reply carries no marker, got {sorted(result)!r}'
         )
 
 
