@@ -31,7 +31,6 @@ from falkordb.asyncio import FalkorDB
 from fused_memory.backends.graphiti_client import (
     GraphitiBackend,
     NodeNotFoundError,
-    _MultiTenantFalkorDriver,
 )
 
 pytestmark = [pytest.mark.whole_tree_guard]
@@ -46,11 +45,10 @@ class TestRedirectNodeEdges:
     @pytest.mark.asyncio
     async def test_redirects_outgoing_edges(self, mock_config, make_backend, make_graph_mock):
         """Creates new edges from surviving→target and deletes old edges from deprecated→target."""
-        backend = make_backend(mock_config)
         # Simulate query calls: first (inter-node delete) returns empty,
         # second (outgoing redirect) returns empty, third (incoming) returns empty
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.redirect_node_edges('dep-uuid', 'sur-uuid', group_id='test')
         # Should have called graph.query at least 3 times (inter-node, outgoing, incoming)
         assert graph.query.await_count >= 3
@@ -61,9 +59,8 @@ class TestRedirectNodeEdges:
     @pytest.mark.asyncio
     async def test_deletes_inter_node_edges(self, mock_config, make_backend, make_graph_mock):
         """Edges between deprecated and surviving nodes are removed before redirect."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         dep_uuid = 'dep-abc'
         sur_uuid = 'sur-xyz'
         await backend.redirect_node_edges(dep_uuid, sur_uuid, group_id='test')
@@ -78,9 +75,8 @@ class TestRedirectNodeEdges:
     @pytest.mark.asyncio
     async def test_returns_count_dict(self, mock_config, make_backend, make_graph_mock):
         """Returns dict with outgoing_redirected, incoming_redirected, inter_node_deleted counts."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.redirect_node_edges('dep-uuid', 'sur-uuid', group_id='test')
         assert isinstance(result['outgoing_redirected'], int)
         assert isinstance(result['incoming_redirected'], int)
@@ -96,9 +92,8 @@ class TestRedirectNodeEdges:
     @pytest.mark.asyncio
     async def test_handles_empty_edge_sets(self, mock_config, make_backend, make_graph_mock):
         """When no edges exist, returns zeros for all counts."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.redirect_node_edges('dep-uuid', 'sur-uuid', group_id='test')
         assert result['outgoing_redirected'] == 0
         assert result['incoming_redirected'] == 0
@@ -113,7 +108,6 @@ class TestRedirectNodeEdges:
         prior buggy merge — then redirects one edge per query, minting a
         FRESH uuid4 for each and recording the original uuid as
         new.superseded_edge_uuid for audit (task 2207 W6-δ / S4)."""
-        backend = make_backend(mock_config)
 
         async def router(cypher, params=None):
             result = MagicMock()
@@ -126,7 +120,7 @@ class TestRedirectNodeEdges:
 
         graph = make_graph_mock([])
         graph.query = AsyncMock(side_effect=router)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         await backend.redirect_node_edges('dep-uuid', 'sur-uuid', group_id='test')
 
@@ -182,7 +176,6 @@ class TestRedirectNodeEdges:
         prior buggy merge — then redirects one edge per query, minting a
         FRESH uuid4 for each and recording the original uuid as
         new.superseded_edge_uuid for audit (task 2207 W6-δ / S4)."""
-        backend = make_backend(mock_config)
 
         async def router(cypher, params=None):
             result = MagicMock()
@@ -195,7 +188,7 @@ class TestRedirectNodeEdges:
 
         graph = make_graph_mock([])
         graph.query = AsyncMock(side_effect=router)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         await backend.redirect_node_edges('dep-uuid', 'sur-uuid', group_id='test')
 
@@ -253,10 +246,9 @@ class TestDeleteEntityNode:
     @pytest.mark.asyncio
     async def test_executes_detach_delete(self, mock_config, make_backend, make_graph_mock):
         """Issues DETACH DELETE Cypher for the given UUID."""
-        backend = make_backend(mock_config)
         # Pre-check uses ro_query; DETACH DELETE uses query
         graph = make_graph_mock(ro_rows=[['NodeName', 'some summary']], q_rows=[])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.delete_entity_node('node-uuid-1', group_id='test')
         assert graph.ro_query.await_count == 1
         assert graph.query.await_count == 1
@@ -267,10 +259,9 @@ class TestDeleteEntityNode:
     @pytest.mark.asyncio
     async def test_passes_uuid_as_param(self, mock_config, make_backend, make_graph_mock):
         """Passes node UUID as parameter to both the pre-check and delete Cypher calls."""
-        backend = make_backend(mock_config)
         node_uuid = 'my-node-uuid'
         graph = make_graph_mock(ro_rows=[['Name', '']], q_rows=[])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.delete_entity_node(node_uuid, group_id='test')
         # Pre-check (ro_query) should pass uuid param
         ro_params = extract_params(graph.ro_query.call_args)
@@ -285,9 +276,8 @@ class TestDeleteEntityNode:
     @pytest.mark.asyncio
     async def test_raises_node_not_found_when_missing(self, mock_config, make_backend, make_graph_mock):
         """Raises NodeNotFoundError when pre-check returns no rows."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         with pytest.raises(NodeNotFoundError):
             await backend.delete_entity_node('missing-uuid', group_id='test')
         graph.ro_query.assert_awaited_once()  # pre-check ran exactly once
@@ -797,7 +787,6 @@ class TestDedupValidEdgesForNode:
     ):
         """One duplicate group (uuids 'e-2' and 'e-1') collapses to the
         non-survivor 'e-2'; an unrelated distinct edge is left alone."""
-        backend = make_backend(mock_config)
         valid_at = '2026-07-06T00:00:00+00:00'
         rows = [
             ['B-uuid', 'e-2', 'Some fact.', valid_at],
@@ -805,7 +794,7 @@ class TestDedupValidEdgesForNode:
             ['C-uuid', 'e-3', 'Unrelated fact.', valid_at],
         ]
         graph = make_graph_mock(rows)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         backend.bulk_remove_edges = AsyncMock(return_value=1)
 
         result = await backend.dedup_valid_edges_for_node('A-uuid', group_id='test')
@@ -823,13 +812,12 @@ class TestDedupValidEdgesForNode:
         self, mock_config, make_backend, make_graph_mock,
     ):
         """All-distinct rows -> returns 0 and bulk_remove_edges is never called."""
-        backend = make_backend(mock_config)
         rows = [
             ['B-uuid', 'e-1', 'Fact one.', '2026-07-06T00:00:00+00:00'],
             ['C-uuid', 'e-2', 'Fact two.', '2026-07-06T01:00:00+00:00'],
         ]
         graph = make_graph_mock(rows)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         backend.bulk_remove_edges = AsyncMock(return_value=0)
 
         result = await backend.dedup_valid_edges_for_node('A-uuid', group_id='test')
@@ -871,9 +859,8 @@ class TestFindDuplicateEntityNodes:
         self, mock_config, make_backend, make_graph_mock,
     ):
         """Cypher matches Entity by exact $name param and counts only valid RELATES_TO edges."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.find_duplicate_entity_nodes('Reify', group_id='test')
         cypher = extract_cypher(graph.ro_query.call_args)
         assert '(n:Entity {name: $name})' in cypher
@@ -887,9 +874,8 @@ class TestFindDuplicateEntityNodes:
     async def test_cypher_orders_canonical_first(self, mock_config, make_backend, make_graph_mock):
         """ORDER BY ranks highest provenance_rank first, then oldest created_at,
         then uuid (task 4986: was edge_count DESC, which is MENTIONS-blind)."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.find_duplicate_entity_nodes('Reify', group_id='test')
         cypher = extract_cypher(graph.ro_query.call_args)
         order_idx = cypher.find('ORDER BY')
@@ -917,14 +903,13 @@ class TestFindDuplicateEntityNodes:
     @pytest.mark.asyncio
     async def test_returns_rows_preserving_order(self, mock_config, make_backend, make_graph_mock):
         """Returns list[dict] with uuid/created_at/edge_count, preserving DB row order."""
-        backend = make_backend(mock_config)
         rows = [
             ['canon-uuid', 100, 5, 1, 6],
             ['dup-uuid-1', 200, 2, 3, 5],
             ['dup-uuid-2', 300, 1, 0, 1],
         ]
         graph = make_graph_mock(rows)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.find_duplicate_entity_nodes('Reify', group_id='test')
         assert result == [
             {'uuid': 'canon-uuid', 'created_at': 100, 'edge_count': 5,
@@ -938,9 +923,8 @@ class TestFindDuplicateEntityNodes:
     @pytest.mark.asyncio
     async def test_returns_empty_list_when_no_matches(self, mock_config, make_backend, make_graph_mock):
         """Empty result_set -> []."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.find_duplicate_entity_nodes('Nonexistent', group_id='test')
         assert result == []
 
@@ -949,10 +933,9 @@ class TestFindDuplicateEntityNodes:
         self, mock_config, make_backend, make_graph_mock,
     ):
         """A single matching node -> single-element list (no duplicate to merge)."""
-        backend = make_backend(mock_config)
         rows = [['only-uuid', 100, 0, 0, 0]]
         graph = make_graph_mock(rows)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.find_duplicate_entity_nodes('Unique', group_id='test')
         assert result == [{'uuid': 'only-uuid', 'created_at': 100, 'edge_count': 0,
                            'mentions_count': 0, 'provenance_rank': 0}]
@@ -1265,7 +1248,7 @@ class TestRedirectNodeEdgesLiveFalkorDB:
 
     @pytest.mark.asyncio
     async def test_redirect_repairs_dup_uuids_no_loss_preserves_embeddings(
-        self, mock_config, merge_entities_live_graph,
+        self, mock_config, make_backend, merge_entities_live_graph,
     ):
         graph_name, graph = merge_entities_live_graph
 
@@ -1305,8 +1288,7 @@ class TestRedirectNodeEdgesLiveFalkorDB:
         await seed_edge('s2', 'dep', 'idup', 's2 relates to dep', [9.0, 10.0])
         await seed_edge('s3', 'dep', 'idup', 's3 relates to dep', [11.0, 12.0])
 
-        backend = GraphitiBackend(mock_config)
-        backend._driver = _MultiTenantFalkorDriver(host=FALKOR_HOST, port=FALKOR_PORT)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({graph_name: graph}))
         try:
             result = await backend.redirect_node_edges('dep', 'sur', group_id=graph_name)
 
@@ -1383,7 +1365,7 @@ class TestRedirectNodeEdgesPreservesExpiredAtLiveFalkorDB:
 
     @pytest.mark.asyncio
     async def test_redirect_preserves_expired_at_and_stamps_losing_node(
-        self, mock_config, merge_entities_live_graph,
+        self, mock_config, make_backend, merge_entities_live_graph,
     ):
         graph_name, graph = merge_entities_live_graph
 
@@ -1418,8 +1400,7 @@ class TestRedirectNodeEdgesPreservesExpiredAtLiveFalkorDB:
         await seed_edge('dep', 't2', 'o-plain', 'dep plain to t2')
         await seed_edge('s2', 'dep', 'i-plain', 's2 plain to dep')
 
-        backend = GraphitiBackend(mock_config)
-        backend._driver = _MultiTenantFalkorDriver(host=FALKOR_HOST, port=FALKOR_PORT)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({graph_name: graph}))
         try:
             result = await backend.redirect_node_edges('dep', 'sur', group_id=graph_name)
 
@@ -1528,12 +1509,6 @@ class TestRedirectNodeMentionsLiveFalkorDB:
         )
 
     @staticmethod
-    def _backend(mock_config):
-        backend = GraphitiBackend(mock_config)
-        backend._driver = _MultiTenantFalkorDriver(host=FALKOR_HOST, port=FALKOR_PORT)
-        return backend
-
-    @staticmethod
     async def _mentions_of(graph, entity_uuid):
         """{episode_uuid: [(link_uuid, group_id, created_at, stamp), ...]}"""
         result = await graph.query(
@@ -1548,7 +1523,7 @@ class TestRedirectNodeMentionsLiveFalkorDB:
 
     @pytest.mark.asyncio
     async def test_relocates_unlinked_episodes_and_skips_already_linked(
-        self, mock_config, merge_entities_live_graph,
+        self, mock_config, make_backend, merge_entities_live_graph,
     ):
         graph_name, graph = merge_entities_live_graph
         await self._seed(graph)
@@ -1559,7 +1534,7 @@ class TestRedirectNodeMentionsLiveFalkorDB:
         await self._link(graph, 'ep3', 'dep', 'm-ep3-dep', '2026-01-01T00:00:03Z')
         await self._link(graph, 'ep1', 'sur', 'm-ep1-sur', '2026-01-01T00:00:04Z')
 
-        backend = self._backend(mock_config)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({graph_name: graph}))
         try:
             result = await backend.redirect_node_mentions('dep', 'sur', group_id=graph_name)
             assert result == {'redirected': 2, 'already_linked': 1}
@@ -1597,7 +1572,7 @@ class TestRedirectNodeMentionsLiveFalkorDB:
             await backend.close()
 
     @pytest.mark.asyncio
-    async def test_second_call_is_a_no_op(self, mock_config, merge_entities_live_graph):
+    async def test_second_call_is_a_no_op(self, mock_config, make_backend, merge_entities_live_graph):
         """Idempotent re-run: a crash partway through leaves some links already
         moved, so retrying from the top must converge rather than double-count."""
         graph_name, graph = merge_entities_live_graph
@@ -1607,7 +1582,7 @@ class TestRedirectNodeMentionsLiveFalkorDB:
         await self._link(graph, 'ep3', 'dep', 'm-ep3-dep', '2026-01-01T00:00:03Z')
         await self._link(graph, 'ep1', 'sur', 'm-ep1-sur', '2026-01-01T00:00:04Z')
 
-        backend = self._backend(mock_config)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({graph_name: graph}))
         try:
             await backend.redirect_node_mentions('dep', 'sur', group_id=graph_name)
             again = await backend.redirect_node_mentions('dep', 'sur', group_id=graph_name)
@@ -1623,7 +1598,7 @@ class TestRedirectNodeMentionsLiveFalkorDB:
 
     @pytest.mark.asyncio
     async def test_same_episode_duplicate_links_collapse_to_one(
-        self, mock_config, merge_entities_live_graph,
+        self, mock_config, make_backend, merge_entities_live_graph,
     ):
         """Two links from the SAME episode to the loser collapse to one on the
         survivor. This is what pins the existence probe INSIDE the loop: hoisted
@@ -1633,7 +1608,7 @@ class TestRedirectNodeMentionsLiveFalkorDB:
         await self._link(graph, 'ep2', 'dep', 'm-ep2-dep-a', '2026-01-01T00:00:01Z')
         await self._link(graph, 'ep2', 'dep', 'm-ep2-dep-b', '2026-01-01T00:00:02Z')
 
-        backend = self._backend(mock_config)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({graph_name: graph}))
         try:
             result = await backend.redirect_node_mentions('dep', 'sur', group_id=graph_name)
             assert result == {'redirected': 1, 'already_linked': 1}
@@ -1649,18 +1624,13 @@ class TestRedirectNodeMentionsLiveFalkorDB:
 
     @pytest.mark.asyncio
     async def test_loser_with_no_mentions_writes_nothing(
-        self, mock_config, merge_entities_live_graph,
+        self, mock_config, make_backend, merge_entities_live_graph,
     ):
         graph_name, graph = merge_entities_live_graph
         await self._seed(graph)
 
-        # Hold the driver concretely: backend._driver is Optional, and the spy
-        # has to be installed on the same object the backend will read through.
-        driver = _MultiTenantFalkorDriver(host=FALKOR_HOST, port=FALKOR_PORT)
-        backend = GraphitiBackend(mock_config)
-        backend._driver = driver
-        spy = _WriteCountingGraph(driver._get_graph(graph_name))
-        driver._get_graph = MagicMock(return_value=spy)
+        spy = _WriteCountingGraph(graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({graph_name: spy}))
         try:
             result = await backend.redirect_node_mentions('dep', 'sur', group_id=graph_name)
             assert result == {'redirected': 0, 'already_linked': 0}
@@ -1690,12 +1660,6 @@ class TestFindDuplicateEntityNodesProvenanceRankLiveFalkorDB:
     """
 
     @staticmethod
-    def _backend(mock_config):
-        backend = GraphitiBackend(mock_config)
-        backend._driver = _MultiTenantFalkorDriver(host=FALKOR_HOST, port=FALKOR_PORT)
-        return backend
-
-    @staticmethod
     async def _node(graph, uuid_, name, group_id, created_at):
         await graph.query(
             'CREATE (:Entity {uuid: $uuid, name: $name, group_id: $gid, created_at: $created})',
@@ -1720,7 +1684,7 @@ class TestFindDuplicateEntityNodesProvenanceRankLiveFalkorDB:
 
     @pytest.mark.asyncio
     async def test_episode_richer_node_wins_the_rank(
-        self, mock_config, merge_entities_live_graph,
+        self, mock_config, make_backend, merge_entities_live_graph,
     ):
         graph_name, graph = merge_entities_live_graph
         # A: 2 valid RELATES_TO + 1 MENTIONS -> rank 3
@@ -1741,7 +1705,7 @@ class TestFindDuplicateEntityNodesProvenanceRankLiveFalkorDB:
         for i, ep in enumerate(('ep1', 'ep2', 'ep3')):
             await self._mentions(graph, ep, 'B', f'm-b{i}')
 
-        backend = self._backend(mock_config)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({graph_name: graph}))
         try:
             dups = await backend.find_duplicate_entity_nodes('Dup', group_id=graph_name)
             by_uuid = {row['uuid']: row for row in dups}
@@ -1763,7 +1727,7 @@ class TestFindDuplicateEntityNodesProvenanceRankLiveFalkorDB:
 
     @pytest.mark.asyncio
     async def test_edge_count_stays_zero_for_a_mentions_only_node(
-        self, mock_config, merge_entities_live_graph,
+        self, mock_config, make_backend, merge_entities_live_graph,
     ):
         """SWEEP CONTRACT GUARD (task 3673 hazard note 2).
 
@@ -1779,7 +1743,7 @@ class TestFindDuplicateEntityNodesProvenanceRankLiveFalkorDB:
             await graph.query('CREATE (:Episodic {uuid: $u})', {'u': ep})
             await self._mentions(graph, ep, 'M', f'm-{ep}')
 
-        backend = self._backend(mock_config)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({graph_name: graph}))
         try:
             (row,) = await backend.find_duplicate_entity_nodes('Dup', group_id=graph_name)
             assert row['edge_count'] == 0, (
@@ -1794,7 +1758,7 @@ class TestFindDuplicateEntityNodesProvenanceRankLiveFalkorDB:
 
     @pytest.mark.asyncio
     async def test_equal_rank_falls_through_to_created_at_then_uuid(
-        self, mock_config, merge_entities_live_graph,
+        self, mock_config, make_backend, merge_entities_live_graph,
     ):
         """The pre-existing tie-breaks are unchanged beneath the new primary key."""
         graph_name, graph = merge_entities_live_graph
@@ -1810,7 +1774,7 @@ class TestFindDuplicateEntityNodesProvenanceRankLiveFalkorDB:
         await self._relates(graph, 'newer-a', 'nbr', 'na-e1')
         await self._relates(graph, 'newer-b', 'nbr', 'nb-e1')
 
-        backend = self._backend(mock_config)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({graph_name: graph}))
         try:
             dups = await backend.find_duplicate_entity_nodes('Dup', group_id=graph_name)
             assert all(row['provenance_rank'] == 1 for row in dups), dups
@@ -1836,15 +1800,9 @@ class TestLosslessMergeEndToEndLiveFalkorDB:
     RESTORED_EXPIRED_AT = '2026-03-04T05:06:07Z'
     UNBACKED_SUMMARY = 'Dep is the "legacy" node.\nNo edge asserts this — naïve prose.'
 
-    @staticmethod
-    def _backend(mock_config):
-        backend = GraphitiBackend(mock_config)
-        backend._driver = _MultiTenantFalkorDriver(host=FALKOR_HOST, port=FALKOR_PORT)
-        return backend
-
     @pytest.mark.asyncio
     async def test_a_real_merge_preserves_edges_mentions_and_the_losers_summary(
-        self, mock_config, merge_entities_live_graph, caplog,
+        self, mock_config, make_backend, merge_entities_live_graph, caplog,
     ):
         graph_name, graph = merge_entities_live_graph
 
@@ -1873,7 +1831,7 @@ class TestLosslessMergeEndToEndLiveFalkorDB:
             '       (s)-[:RELATES_TO {uuid: "e-sur", fact: "sur fact"}]->(n)'
         )
 
-        backend = self._backend(mock_config)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({graph_name: graph}))
         try:
             with caplog.at_level(logging.INFO, logger='fused_memory.backends.graphiti_client'):
                 audit = await backend.merge_entities('dep', 'sur', group_id=graph_name)
@@ -1950,7 +1908,7 @@ class TestLosslessMergeEndToEndLiveFalkorDB:
 
     @pytest.mark.asyncio
     async def test_both_ranking_paths_keep_the_episode_rich_node_alive(
-        self, mock_config, merge_entities_live_graph,
+        self, mock_config, make_backend, merge_entities_live_graph,
     ):
         """The survivor-selection half, on BOTH ranking methods -- each now
         feeds a merge, so each can destroy provenance by mis-ranking.
@@ -1999,7 +1957,7 @@ class TestLosslessMergeEndToEndLiveFalkorDB:
         await mentions('t-edgy', ['ta'], 'mte')
         await mentions('t-episodic', ['tb', 'tc', 'td', 'te'], 'mtp')
 
-        backend = self._backend(mock_config)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({graph_name: graph}))
         try:
             exact = await backend.find_duplicate_entity_nodes('Exact', group_id=graph_name)
             assert [r['uuid'] for r in exact] == ['x-episodic', 'x-edgy']
