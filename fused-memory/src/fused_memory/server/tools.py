@@ -8996,9 +8996,10 @@ def create_mcp_server(
             project_root: Absolute path to project root
             tag: Tag context (optional)
             page_size: If provided, return at most this many tasks (must be a positive
-                integer).  When omitted (default), the full task list is returned with no
-                ``pagination`` key — backward-compatible behaviour for the scheduler and
-                all existing callers.
+                integer), windowed in the store over the ascending-id population, with a
+                ``pagination`` envelope.  When omitted (default), the full task list is
+                returned with no ``pagination`` key — backward-compatible behaviour for
+                the scheduler and all existing callers.
             offset: Zero-based index of the first task to return (default 0).  Only
                 meaningful when page_size is provided.
             statuses: Opt-in status filter.  When omitted or None, the full unfiltered
@@ -9035,35 +9036,30 @@ def create_mcp_server(
         if isinstance(_normalized, dict):
             return _normalized
         project_root = _normalized
-        result = await task_interceptor.get_tasks(
-            project_root=project_root, tag=tag, statuses=statuses, fields=fields,
-        )
+        if page_size is None:
+            result = await task_interceptor.get_tasks(
+                project_root=project_root, tag=tag, statuses=statuses, fields=fields,
+            )
+        else:
+            page = await task_interceptor.get_task_page(
+                project_root=project_root, tag=tag, statuses=statuses, fields=fields,
+                limit=page_size, offset=offset,
+            )
+            # auto_paginated deliberately omitted — get_tasks has no
+            # auto-pagination concept (see _pagination_meta).
+            result = {
+                'tasks': page['tasks'],
+                'pagination': _pagination_meta(
+                    total=page['total'],
+                    offset=offset,
+                    page_size=page_size,
+                    returned=len(page['tasks']),
+                ),
+            }
         if isinstance(result, dict) and 'error' not in result:
             pid = resolve_project_id(project_root)
             # Shallow copy to avoid mutating a potentially shared/cached interceptor dict.
             result = {**result, 'project_id': pid, 'project_root': project_root}
-
-            # Opt-in pagination — only applied when page_size is explicitly provided.
-            # When page_size is None the response is the full untouched list (no
-            # ``pagination`` key), preserving backward compatibility for the scheduler.
-            if page_size is not None:
-                all_tasks = result.get('tasks')
-                # Only paginate when tasks is a proper list — a non-standard backend
-                # could return None or a dict; in that case skip pagination and leave
-                # the result untouched rather than masking the real failure with a
-                # generic slicing error.
-                if isinstance(all_tasks, list):
-                    total = len(all_tasks)
-                    page = all_tasks[offset:offset + page_size]
-                    result['tasks'] = page
-                    # auto_paginated deliberately omitted — get_tasks has no
-                    # auto-pagination concept (see _pagination_meta).
-                    result['pagination'] = _pagination_meta(
-                        total=total,
-                        offset=offset,
-                        page_size=page_size,
-                        returned=len(page),
-                    )
 
             await _log_read(
                 'get_tasks',

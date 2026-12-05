@@ -90,6 +90,7 @@ from fused_memory.backends.task_backend_types import (
     SetTaskStatusResult,
     StatusWriteNotPersistedResult,
     TaskFactsRow,
+    TaskPageResult,
     UpdateTaskResult,
     ValidateDependenciesResult,
 )
@@ -98,7 +99,12 @@ from fused_memory.backends.task_projection import (
     TaskProjection,
     parse_task_projection,
 )
-from fused_memory.backends.task_rows_sql import metadata_object_doc, task_rows_query
+from fused_memory.backends.task_rows_sql import (
+    TaskRowsQuery,
+    TaskWindow,
+    metadata_object_doc,
+    task_rows_query,
+)
 from fused_memory.backends.task_text_markup_gate import refuse_leaked_task_text
 from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.middleware.candidate_key import compute_candidate_key
@@ -2133,13 +2139,25 @@ class SqliteTaskBackend:
         if statuses is not None and not statuses:
             return []
         query = task_rows_query(tag=tag, statuses=statuses, projection=projection, window=None)
+        _, tasks = await self._read_task_rows(project_root, tag, query, projection)
+        return tasks
+
+    async def _read_task_rows(
+        self, project_root: str, tag: str, query: TaskRowsQuery,
+        projection: TaskProjection | None,
+    ) -> tuple[list[aiosqlite.Row], list[dict[str, Any]]]:
+        """Run a ``task_rows_query`` statement: its rows, and the projected wire task of each row holding one."""
         access = await self._get_read_access(project_root)
-        rows = await access.read_all(query.sql, query.params)
+        rows = list(await access.read_all(query.sql, query.params))
         deps = await _fetch_dependencies(access.read_all, tag)
-        return [
+        tasks = [
             _row_to_task(row, deps.get(row['id'], []), project_root=project_root)
             for row in rows
+            if row['id'] is not None
         ]
+        if projection is not None:
+            tasks = [projection.apply(task) for task in tasks]
+        return rows, tasks
 
     # ── Public surface ─────────────────────────────────────────────────
 
@@ -2154,9 +2172,34 @@ class SqliteTaskBackend:
         tasks = await self._get_tasks_internal(
             project_root, tag, statuses=statuses, projection=projection,
         )
-        if projection is not None:
-            tasks = [projection.apply(task) for task in tasks]
         return {'tasks': tasks}
+
+    async def get_task_page(
+        self, project_root: str, tag: str | None = None,
+        statuses: list[str] | None = None,
+        fields: Sequence[str] | None = None,
+        *,
+        limit: int,
+        offset: int,
+    ) -> TaskPageResult:
+        """The ``[offset:offset + limit]`` window of what ``get_tasks`` would return, and its full length.
+
+        The window, the projection and the total come from one statement, so
+        they describe one snapshot, and only the windowed rows reach Python.
+
+        Raises:
+            InvalidTaskProjectionField: as for :meth:`get_tasks`.
+            ValueError: ``limit`` is not an int >= 1, or ``offset`` not an int >= 0.
+        """
+        projection = parse_task_projection(fields)
+        window = TaskWindow(limit=limit, offset=offset)
+        await self.ensure_connected()
+        tag = tag or DEFAULT_TAG
+        if statuses is not None and not statuses:
+            return {'tasks': [], 'total': 0}
+        query = task_rows_query(tag=tag, statuses=statuses, projection=projection, window=window)
+        rows, tasks = await self._read_task_rows(project_root, tag, query, projection)
+        return {'tasks': tasks, 'total': rows[0]['total']}
 
     async def get_task(
         self, task_id: str, project_root: str, tag: str | None = None,
