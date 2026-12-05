@@ -267,7 +267,9 @@ class TestDispatchHold:
 
         assert withheld is True
         ports.mark_found_on_main.assert_awaited_once()
-        task_id, sha, note, _reason = ports.mark_found_on_main.await_args.args
+        call = ports.mark_found_on_main.await_args
+        assert call is not None
+        task_id, sha, note, _reason = call.args
         assert (task_id, sha) == ('7', 'c0ffee')
         assert '9' in note
         assert 'c0ffee' in note
@@ -321,6 +323,7 @@ class TestResumeHold:
         hold = await ports.gate().resume_hold(_ORIGINAL_ROW)
 
         assert hold == ResumeHold(task_id='7', partner_id='9', partner_status='pending')
+        assert hold is not None
         assert '9' in hold.note()
         assert 'pending' in hold.note()
 

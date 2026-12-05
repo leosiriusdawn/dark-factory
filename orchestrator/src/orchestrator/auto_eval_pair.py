@@ -8,19 +8,23 @@ the redo.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import logging
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 from shared.task_metadata import DoneProvenance
-from shared.task_statuses import TaskStatus
+from shared.task_statuses import TERMINAL, TaskStatus
 
 from orchestrator.merge_lane.landing_evidence import Containment, classify_containment
 
 if TYPE_CHECKING:
     from orchestrator.git_ops import GitOps
 
+logger = logging.getLogger(__name__)
+
+_CLOSE_REASON = 'auto-eval-partner-landed'
 _IN_FLIGHT: frozenset[str] = frozenset({
     TaskStatus.IN_PROGRESS,
     TaskStatus.REVIEW,
@@ -32,6 +36,11 @@ _IN_FLIGHT: frozenset[str] = frozenset({
 def _metadata_of(row: Mapping[str, Any]) -> Mapping[str, Any] | None:
     metadata = row.get('metadata')
     return metadata if isinstance(metadata, Mapping) else None
+
+
+def _status_of(row: Mapping[str, Any] | None) -> str | None:
+    status = row.get('status') if row is not None else None
+    return status if isinstance(status, str) else None
 
 
 @dataclass(frozen=True)
@@ -118,3 +127,92 @@ async def branch_adds_nothing(git_ops: GitOps, branch: str) -> bool | None:
         return None
     containment = await classify_containment(git_ops, tip=tip, target=main_sha)
     return _ADDS_NOTHING_BY_CONTAINMENT[containment]
+
+
+@dataclass(frozen=True)
+class ResumeHold:
+    """A resume of ``task_id`` refused because its partner must run alone."""
+
+    task_id: str
+    partner_id: str
+    partner_status: str
+
+    def note(self) -> str:
+        return (
+            f'auto-eval pair: resume of task {self.task_id} held because its partner task '
+            f'{self.partner_id} is {self.partner_status}; task {self.task_id} stays blocked '
+            f'until task {self.partner_id} is no longer {self.partner_status}, and is closed '
+            f'found_on_main if task {self.partner_id} lands'
+        )
+
+
+class AutoEvalPairGate:
+    """Applies the pair rule at dispatch and at resume, over injected reads and writes.
+
+    ``mark_found_on_main`` takes ``(task_id, sha, note, reason)``.
+    """
+
+    def __init__(
+        self,
+        *,
+        read_task: Callable[[str], Awaitable[Mapping[str, Any] | None]],
+        branch_adds_nothing: Callable[[str], Awaitable[bool | None]],
+        delivered_checks_block: Callable[[str, Mapping[str, Any] | None], Awaitable[object | None]],
+        mark_found_on_main: Callable[[str, str, str, str], Awaitable[bool]],
+    ) -> None:
+        self._read_task = read_task
+        self._branch_adds_nothing = branch_adds_nothing
+        self._delivered_checks_block = delivered_checks_block
+        self._mark_found_on_main = mark_found_on_main
+
+    async def dispatch_hold(self, task: Mapping[str, Any], status_map: Mapping[str, str]) -> bool:
+        """Whether to withhold *task* from dispatch this tick.
+
+        True while its partner holds it, or once the partner has landed and
+        this task, whose branch adds nothing beyond main, is closed instead.
+        """
+        pair = AutoEvalPair.of(task)
+        if pair is None:
+            return False
+        status = status_map.get(pair.partner_id)
+        if status is not None and status not in TERMINAL:
+            return pair.partner_blocks(status)
+        row = await self._read_task(pair.partner_id)
+        landing = PartnerLanding.of(pair.partner_id, row)
+        if landing is None:
+            return pair.partner_blocks(_status_of(row))
+        return await self._close_on_partner_landing(pair, task, landing)
+
+    async def resume_hold(self, task: Mapping[str, Any]) -> ResumeHold | None:
+        """The hold refusing a resume of *task*, or None when it may re-pend."""
+        pair = AutoEvalPair.of(task)
+        if pair is None:
+            return None
+        status = _status_of(await self._read_task(pair.partner_id))
+        if status is None or not pair.partner_blocks(status):
+            return None
+        return ResumeHold(task_id=pair.task_id, partner_id=pair.partner_id, partner_status=status)
+
+    async def _close_on_partner_landing(
+        self, pair: AutoEvalPair, task: Mapping[str, Any], landing: PartnerLanding
+    ) -> bool:
+        block = await self._delivered_checks_block(pair.task_id, _metadata_of(task))
+        if block is not None:
+            logger.info(
+                'auto-eval pair: task %s not closed on partner %s landing %s: '
+                'delivered-checks guard refused (%s); dispatching normally',
+                pair.task_id, landing.partner_id, landing.commit, block,
+            )
+            return False
+        adds_nothing = await self._branch_adds_nothing(pair.task_id)
+        if adds_nothing is not True:
+            logger.warning(
+                'auto-eval pair: task %s not closed on partner %s landing %s: '
+                'branch_adds_nothing=%s; dispatching normally',
+                pair.task_id, landing.partner_id, landing.commit, adds_nothing,
+            )
+            return False
+        await self._mark_found_on_main(
+            pair.task_id, landing.commit, landing.note(pair.task_id), _CLOSE_REASON,
+        )
+        return True
