@@ -214,3 +214,72 @@ async def test_event_data_records_why_a_leg_reached_no_verdict():
     assert data['local']['completed'] is False
     assert data['local']['incomplete_causes'] == ['killed']
     assert data['remote']['completed'] is True
+
+
+TIP = 'tip-sha'
+FAIL_AGAIN = _result(passed=False, category='test_failure', incomplete_causes=[])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failing', list(DriftLeg))
+async def test_a_failing_leg_that_passes_the_descendant_main_tip_was_fixed_since(failing):
+    probe = _ScriptedProbe({(failing, SHA): FAIL_AGAIN, (failing, TIP): PASS}, tip=TIP)
+
+    finding = await _conclude_with_failing(failing, FAIL, probe)
+
+    assert finding.outcome is DriftOutcome.FIXED_SINCE
+    assert finding.rerun == _run(failing, FAIL_AGAIN)
+    assert finding.tip_run == _run(failing, PASS, sha=TIP)
+    assert probe.tip_calls == [SHA]
+    assert probe.rerun_calls == [(failing, SHA), (failing, TIP)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failing', list(DriftLeg))
+@pytest.mark.parametrize('tip_result', [FAIL_AGAIN, KILLED], ids=['tip_fails', 'tip_incomplete'])
+async def test_a_tip_run_that_does_not_pass_leaves_the_divergence_standing(failing, tip_result):
+    probe = _ScriptedProbe({(failing, SHA): FAIL_AGAIN, (failing, TIP): tip_result}, tip=TIP)
+
+    finding = await _conclude_with_failing(failing, FAIL, probe)
+
+    assert finding.outcome is DriftOutcome.DIVERGED
+    assert finding.rerun == _run(failing, FAIL_AGAIN)
+    assert finding.tip_run == _run(failing, tip_result, sha=TIP)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failing', list(DriftLeg))
+async def test_a_tip_run_that_cannot_get_its_host_leaves_the_divergence_standing(failing):
+    probe = _ScriptedProbe({(failing, SHA): FAIL_AGAIN, (failing, TIP): None}, tip=TIP)
+
+    finding = await _conclude_with_failing(failing, FAIL, probe)
+
+    assert finding.outcome is DriftOutcome.DIVERGED
+    assert finding.rerun == _run(failing, FAIL_AGAIN)
+    assert finding.tip_run is None
+    assert probe.rerun_calls == [(failing, SHA), (failing, TIP)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failing', list(DriftLeg))
+async def test_no_descendant_tip_means_no_tip_run(failing):
+    probe = _ScriptedProbe({(failing, SHA): FAIL_AGAIN}, tip=None)
+
+    finding = await _conclude_with_failing(failing, FAIL, probe)
+
+    assert finding.outcome is DriftOutcome.DIVERGED
+    assert finding.tip_run is None
+    assert probe.tip_calls == [SHA]
+    assert probe.rerun_calls == [(failing, SHA)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failing', list(DriftLeg))
+async def test_a_same_commit_pass_is_decided_before_main_tip_is_asked(failing):
+    probe = _ScriptedProbe({(failing, SHA): PASS}, tip=TIP)
+
+    finding = await _conclude_with_failing(failing, FAIL, probe)
+
+    assert finding.outcome is DriftOutcome.FLAKED
+    assert finding.tip_run is None
+    assert probe.tip_calls == []
