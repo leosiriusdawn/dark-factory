@@ -97,28 +97,30 @@ def task_rows_query(
     statuses: Sequence[str] | None,
     projection: TaskProjection | None,
     window: TaskWindow | None,
+    columns: Sequence[str] = TASK_COLUMNS,
 ) -> TaskRowsQuery:
     """The id-ordered task rows of ``tag``, each with ``metadata`` already narrowed to ``projection``.
 
     ``statuses`` is ``None`` for every status, else non-empty. A ``window``
     keeps only its slice and adds a ``total`` column holding the filtered
     count; a window past the end yields one row whose task columns are NULL.
+    ``columns`` are the ``TASK_COLUMNS`` the store's table really has.
     """
     params: dict[str, Any] = {'tag': tag}
     status_clause = _status_clause(statuses, params)
     metadata = _metadata_expr(projection, params)
-    columns = ', '.join(TASK_COLUMNS)
+    selected = ', '.join(columns)
     scoped = f"""WITH scoped AS (
-    SELECT {columns}, metadata, {metadata_object_doc('metadata')} AS doc
+    SELECT {selected}, metadata, {metadata_object_doc('metadata')} AS doc
     FROM tasks
     WHERE tag = :tag {status_clause}
 )"""
     if window is None:
-        sql = f'{scoped}\nSELECT {columns}, {metadata} AS metadata FROM scoped ORDER BY id'
+        sql = f'{scoped}\nSELECT {selected}, {metadata} AS metadata FROM scoped ORDER BY id'
         return TaskRowsQuery(sql=sql, params=params)
     params['limit'] = window.limit
     params['offset'] = window.offset
-    page_columns = ', '.join(f'page.{column}' for column in TASK_COLUMNS)
+    page_columns = ', '.join(f'page.{column}' for column in columns)
     sql = f"""{scoped},
 stats AS (SELECT count(*) AS total FROM scoped),
 page AS (SELECT * FROM scoped ORDER BY id LIMIT :limit OFFSET :offset)

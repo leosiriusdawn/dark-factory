@@ -15,12 +15,14 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _task_store_shapes import CREATED_AT_COLUMNS, store_without_created_at
 from shared.project_layout import tasks_db
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.backends.task_projection import parse_task_projection
 from fused_memory.backends.task_rows_sql import (
+    TASK_COLUMNS,
     TaskWindow,
     metadata_object_doc,
     task_rows_query,
@@ -208,6 +210,26 @@ def test_every_row_carries_every_column_row_to_task_reads(root):
             '2026-12-01T00:00:00.000Z', 'stamped',
         )
         assert (unstamped['created_at'], unstamped['created_at_source']) == (None, None)
+
+
+@pytest.mark.parametrize('window', [None, TaskWindow(limit=5, offset=0)])
+def test_a_store_without_the_created_at_pair_is_read_through_the_columns_it_has(tmp_path, window):
+    db_path = tmp_path / 'tasks.db'
+    store_without_created_at(
+        db_path, user_version=6,
+        rows=[{'id': 1, 'title': 't', 'status': 'pending', 'updated_at': 'u'}],
+    )
+    columns = tuple(column for column in TASK_COLUMNS if column not in CREATED_AT_COLUMNS)
+    query = task_rows_query(
+        tag='master', statuses=None, projection=None, window=window, columns=columns,
+    )
+
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        (row,) = conn.execute(query.sql, query.params).fetchall()
+
+    assert row['id'] == 1
+    assert not set(CREATED_AT_COLUMNS) & set(row.keys())
 
 
 def test_statuses_are_bound_parameters_not_sql_text(root):

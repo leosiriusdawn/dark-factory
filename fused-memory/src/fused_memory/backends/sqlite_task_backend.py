@@ -100,7 +100,7 @@ from fused_memory.backends.task_projection import (
     parse_task_projection,
 )
 from fused_memory.backends.task_rows_sql import (
-    TaskRowsQuery,
+    TASK_COLUMNS,
     TaskWindow,
     metadata_object_doc,
     task_rows_query,
@@ -948,6 +948,13 @@ async def _claimant_columns_present(conn: aiosqlite.Connection) -> bool:
     info_rows = await (await conn.execute('PRAGMA table_info(tasks)')).fetchall()
     col_names = {r[1] for r in info_rows}
     return 'claimant_run_id' in col_names and 'heartbeat_at' in col_names
+
+
+async def _task_row_columns(conn: aiosqlite.Connection) -> tuple[str, ...]:
+    """The ``task_rows_sql.TASK_COLUMNS`` this store's ``tasks`` table really has, in that order."""
+    info_rows = await (await conn.execute('PRAGMA table_info(tasks)')).fetchall()
+    present = {r[1] for r in info_rows}
+    return tuple(column for column in TASK_COLUMNS if column in present)
 
 
 async def _candidate_key_index_present(conn: aiosqlite.Connection) -> bool:
@@ -1870,6 +1877,10 @@ class SqliteTaskBackend:
         # claimant write (the heartbeat-refresh hot path) is unnecessary.
         # Absent entries default to False (fail-safe) in the write paths.
         self._claimant_columns_cache: dict[str, bool] = {}
+        # The TASK_COLUMNS each project's tasks table really has, read once in
+        # `_get_write_access` after `_migrate`: a store stamped v6 whose ALTER
+        # never landed lacks the created_at pair, and `_migrate` never revisits it.
+        self._task_row_columns_cache: dict[str, tuple[str, ...]] = {}
         # Cached result of `_candidate_key_index_present` per project_root
         # (reviewer follow-up to fm-task-dedup self-heal amendment):
         # populated in `_get_write_access` right after `_migrate` runs, and
@@ -2026,6 +2037,7 @@ class SqliteTaskBackend:
             # __init__ for why this is safe to compute a single time here
             # rather than on every claimant write.
             self._claimant_columns_cache[project_root] = await _claimant_columns_present(conn)
+            self._task_row_columns_cache[project_root] = await _task_row_columns(conn)
             self._candidate_key_index_cache[project_root] = await _candidate_key_index_present(conn)
             access = AtomicConnection(conn)
             self._write_accesses[project_root] = access
@@ -2138,16 +2150,23 @@ class SqliteTaskBackend:
     ) -> list[dict[str, Any]]:
         if statuses is not None and not statuses:
             return []
-        query = task_rows_query(tag=tag, statuses=statuses, projection=projection, window=None)
-        _, tasks = await self._read_task_rows(project_root, tag, query, projection)
+        _, tasks = await self._read_task_rows(
+            project_root, tag, statuses=statuses, projection=projection, window=None,
+        )
         return tasks
 
     async def _read_task_rows(
-        self, project_root: str, tag: str, query: TaskRowsQuery,
+        self, project_root: str, tag: str, *,
+        statuses: list[str] | None,
         projection: TaskProjection | None,
+        window: TaskWindow | None,
     ) -> tuple[list[aiosqlite.Row], list[dict[str, Any]]]:
-        """Run a ``task_rows_query`` statement: its rows, and the projected wire task of each row holding one."""
+        """Run ``task_rows_query``'s statement: its rows, and the projected wire task of each row holding one."""
         access = await self._get_read_access(project_root)
+        query = task_rows_query(
+            tag=tag, statuses=statuses, projection=projection, window=window,
+            columns=self._task_row_columns_cache[project_root],
+        )
         rows = list(await access.read_all(query.sql, query.params))
         deps = await _fetch_dependencies(access.read_all, tag)
         tasks = [
@@ -2197,8 +2216,9 @@ class SqliteTaskBackend:
         tag = tag or DEFAULT_TAG
         if statuses is not None and not statuses:
             return {'tasks': [], 'total': 0}
-        query = task_rows_query(tag=tag, statuses=statuses, projection=projection, window=window)
-        rows, tasks = await self._read_task_rows(project_root, tag, query, projection)
+        rows, tasks = await self._read_task_rows(
+            project_root, tag, statuses=statuses, projection=projection, window=window,
+        )
         return {'tasks': tasks, 'total': rows[0]['total']}
 
     async def get_task(
