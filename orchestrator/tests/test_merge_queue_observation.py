@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
+    FakeClock,
     FakeRemoteRunner,
     FakeVerifier,
     VerifyScript,
@@ -40,6 +41,7 @@ from orchestrator.config import DepthRow, GitConfig, MergeDeepConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
+from orchestrator.merge_lane.verify_dispatch import VerifyDispatcher
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
 
@@ -151,7 +153,8 @@ async def test_each_entrys_verdict_writes_one_row_with_its_tree(tmp_path: Path) 
 
 
 async def _solo(
-    tmp_path: Path, verifier: FakeVerifier, *, remote_runners: tuple[Any, ...] = (), **overrides: Any,
+    tmp_path: Path, verifier: FakeVerifier, *, remote_runners: tuple[Any, ...] = (),
+    clock: FakeClock | None = None, **overrides: Any,
 ) -> tuple[MergeOutcome, list[dict[str, Any]], MergeRequest]:
     """One request through a fresh lane; its outcome, the rows written, and the request."""
     repo = seed_repo(tmp_path / 'repo')
@@ -161,7 +164,8 @@ async def _solo(
     store = EventStore(db_path=tmp_path / 'events.db', run_id='observation')
     queue: asyncio.Queue[Any] = asyncio.Queue()
     lane = make_lane(
-        git_ops, queue, verifier=verifier, event_store=store, remote_runners=list(remote_runners),
+        git_ops, queue, verifier=verifier, clock=clock, event_store=store,
+        remote_runners=list(remote_runners),
     )
     outcome = await merge_through_lane(lane, queue, req)
     return outcome, _rows(store), req
@@ -202,11 +206,19 @@ async def test_a_verdict_with_no_evidence_writes_one_row_saying_why(
         assert _facts(row) == VerdictFacts(Evidence.NONE, NoEvidence.SKIPPED, None, 0.0, 'local')
 
 
+def _production_poll_clock() -> FakeClock:
+    """A healthy verify clock whose abort poll really waits a production poll
+    interval, so a verify that halts the queue on its way to a verdict reaches
+    that verdict before the next poll sees the halt, as it does in production."""
+    return FakeClock(content_mtime=1.0, content_tick=1.0, wait_cap=VerifyDispatcher.VERIFY_ABANDON_POLL_SECS)
+
+
 async def test_a_local_fail_adopted_over_a_remote_green_writes_one_red_row(tmp_path: Path) -> None:
     outcome, rows, _ = await _solo(
         tmp_path,
         FakeVerifier(fails(category='test_failure', summary='red on the anchor')),
         remote_runners=(FakeRemoteRunner('laptop'),),
+        clock=_production_poll_clock(),
         verify_host_policy='prefer_remote', verify_cross_check_remote_green=True,
     )
 
