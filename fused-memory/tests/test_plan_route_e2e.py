@@ -276,6 +276,9 @@ _ATTEMPT_BUDGET_SECONDS: float = QueueConfig.model_fields['write_timeout_seconds
 #: longer attempt, so the attempt has an outcome well before this expires.
 _ATTEMPT_WAIT_SECONDS = 2 * _ATTEMPT_BUDGET_SECONDS
 
+#: A unit-test attempt budget, small so that outlasting it costs little real time.
+_UNIT_ATTEMPT_BUDGET_SECONDS = 0.2
+
 _GraphitiStandIn = Callable[[MemoryService], Coroutine[Any, Any, None]]
 
 
@@ -387,13 +390,13 @@ def _queue_rows(tmp_path: Path) -> list[dict]:
         return [dict(row) for row in conn.execute('SELECT * FROM write_queue')]
 
 
-_UNATTEMPTED = frozenset({WriteQueueStatus.PENDING, WriteQueueStatus.IN_FLIGHT})
+_AWAITING_OUTCOME = frozenset({WriteQueueStatus.PENDING, WriteQueueStatus.IN_FLIGHT})
 
 
 def _attempted(tmp_path: Path) -> dict | None:
     """The write's queue row once its attempt has an outcome, else None."""
     [row] = _queue_rows(tmp_path)
-    return None if row['status'] in _UNATTEMPTED else row
+    return None if row['status'] in _AWAITING_OUTCOME else row
 
 
 async def _parked_by_its_attempt(tmp_path: Path, message: str) -> dict:
@@ -499,7 +502,8 @@ class TestACappedPlanThroughMemoryService:
 
             clock.advance(_interval(svc))
             [confirmed] = await poll_until(
-                lambda: _refreshed(root, page), message='a re-probe did not refresh the page',
+                lambda: _refreshed(root, page), timeout=_ATTEMPT_WAIT_SECONDS,
+                message='a re-probe did not refresh the page',
             )
             assert confirmed['id'] == page['id']
             assert _ONE_WRITE_WAITING in confirmed['detail'].splitlines()
@@ -592,7 +596,8 @@ class TestACappedPlanThroughMemoryService:
 
             clock.advance(_interval(svc))
             await poll_until(
-                lambda: _refreshed(root, page), message='a due ungated cap did not refresh the page',
+                lambda: _refreshed(root, page), timeout=_ATTEMPT_WAIT_SECONDS,
+                message='a due ungated cap did not refresh the page',
             )
 
             reparked = await _parked_by_its_attempt(tmp_path, 'the due re-probe did not re-park')
@@ -610,17 +615,18 @@ class TestACappedPlanThroughMemoryService:
             assert [r['status'] for r in _capped_records(root)] == ['pending']
             assert endpoints.api_llm_requests() == []
 
+    @pytest.mark.timing(reason='models an extraction slower than the unit-test queue attempt budget')
     @pytest.mark.asyncio
     async def test_an_extraction_slower_than_a_unit_test_budget_still_parks_the_write(
         self, mock_config: FusedMemoryConfig, tmp_path: Path, endpoints: _Endpoints,
         build_memory_service: Any,
     ) -> None:
-        unit_budget = mock_config.queue.write_timeout_seconds
+        mock_config.queue.write_timeout_seconds = _UNIT_ATTEMPT_BUDGET_SECONDS
         endpoints.cap()
         clock = FakeClock(start=_CLOCK_START)
         async with _routed_service(
             mock_config, tmp_path, endpoints,
-            clock=clock, graphiti_stand_in=_extract_after(unit_budget + 0.5),
+            clock=clock, graphiti_stand_in=_extract_after(3 * _UNIT_ATTEMPT_BUDGET_SECONDS),
             build_memory_service=build_memory_service,
         ) as svc:
             await _add_a_graphiti_write(svc)
