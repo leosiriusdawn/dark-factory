@@ -1148,6 +1148,16 @@ For any project running unattended, keep one long-running
      `cleanup_needed` → spawn an interactive `/unblock` session via `/spawn`.
    - `scope_violation` / matched `dependency_discovered` → resolve
      directly.
+     - A `scope_violation` **cancel-children residue record** (one per
+       cancelled parent whose children were never dispositioned;
+       `cancel_children` lists them; `suggested_action`
+       `/cancel-with-children <parent> --late`) is resolved by
+       `/cancel-with-children <parent> --late` (a terminal-less session
+       invokes it through the Skill tool), then
+       `resolve_issue(action='close_only')`, never `abandon`. It is filed
+       at L1, but the L1 `escalation-watcher-auto` rotation cannot run the
+       skill (it holds no Skill tool and no `set_task_status`), so it
+       reaches this session at L2.
    - `design_concern` / `risk_identified` → always a human judgment call —
      never auto-resolved.
 4. Waits for the next escalation to fire (or for a spawned sub-agent to
