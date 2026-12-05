@@ -4,9 +4,9 @@
 only writer of the shared quarantine set and of the per-host
 RunnerUnavailable tracker. Every other lane site asks it through a method:
 a RunnerUnavailable goes through :meth:`HostQuarantine.bench` or
-:meth:`HostQuarantine.quarantine_unreachable`, and a verdict divergence (the
-land-time cross-check, the drift detective) through
-:meth:`HostQuarantine.quarantine_divergent`.
+:meth:`HostQuarantine.quarantine_unreachable`, and the land-time
+cross-check's verdict divergence through
+:meth:`HostQuarantine.quarantine_divergent`.  The drift check benches no host.
 
 Lane-side, the set leaves this class only into the ``verify_runner.HostAllocator``
 it builds (:meth:`HostQuarantine.allocator_over`), which shares it BY
@@ -140,25 +140,18 @@ class HostQuarantine:
         self._verify_hosts = tuple(verify_hosts)
         # The set of remote runner names out of the verify pool: benched for
         # a RunnerUnavailable (tracked below) or quarantined for verdict
-        # divergence by the drift detective or the land-time cross-check
-        # (untracked).  Additive across submissions; the dedup'd L1
-        # escalation in DriftDetector is the durable cross-restart
-        # protection.  None-safe: empty here so bare-worker tests that don't
-        # set up remotes stay green.
+        # divergence by the land-time cross-check (untracked).  The drift
+        # check benches no host.  None-safe: empty here so bare-worker tests
+        # that don't set up remotes stay green.
         #
         # RESTART RE-TRUST WINDOW: an injected *quarantine* is owned by
         # the harness for the PROCESS lifetime (task 6670, PRD
         # plans/remote-task-leg-verify-prd.md decision 4, §12 Q4), shared by
         # reference with the task path's HostPool, so it survives an
         # in-process worker rebuild; the RU tracker below stays this worker's.
-        # It still resets to empty on a process restart: a remote that
-        # diverged (remote PASS / local FAIL) becomes re-eligible then.  The
-        # dedup'd L1 blocking escalation (submitted by DriftDetector before
-        # quarantine) is the cross-restart guard: an open
-        # verify_drift_divergence L1 halts the merge queue across restart via
-        # the normal EscalationQueue gate, so the re-trusted remote's verdict
-        # is never authoritative for real merges until the escalation is
-        # resolved.  Rely on that coupling rather than persisting the set.
+        # It still resets to empty on a process restart and nothing persists
+        # it, so a remote the cross-check quarantined (remote PASS / local
+        # FAIL) is eligible again after a restart.
         self._runner_quarantine: set[str] = set() if quarantine is None else quarantine
         # Task 6670: the harness's reader of task-path holds per remote host,
         # shown as task_held_by on the snapshot's host rows, and its hook for
@@ -204,7 +197,7 @@ class HostQuarantine:
     ) -> _Allocator:
         """A *factory* allocator over *remotes* sharing the quarantine set BY REFERENCE.
 
-        HostAllocator-driven (RunnerUnavailable) and DriftDetector-driven
+        HostAllocator-driven (RunnerUnavailable) and cross-check divergence
         quarantines then share one source of truth, and a bench here stops
         ``acquire_remote`` handing the host out with no allocator rebuild.
         """
@@ -421,10 +414,10 @@ class HostQuarantine:
         )
 
     def quarantine_divergent(self, name: str) -> None:
-        """Take *name* out of the pool for a verdict divergence: the detective-control sink.
+        """Take *name* out of the pool for a verdict divergence: the cross-check's sink.
 
-        The land-time cross-check and the drift detective call it when a
-        remote's verdict disagrees with the local trust anchor's.  It opens NO
+        The land-time cross-check calls it when a remote's verdict disagrees
+        with the local trust anchor's.  It opens NO
         tracker entry, so the reprobe sweep never re-admits the host on mere
         reachability (Invariant 5): only an operator :meth:`clear` lifts it.
         """
@@ -668,15 +661,15 @@ class HostQuarantine:
            churn for a host that recovers in the same cycle it would have tripped
            the time-based threshold.
 
-        **Correctness invariant (Invariant 5)**: hosts quarantined for verdict
-        divergence — by :class:`DriftDetector`'s sampled parity check OR by the
-        land-time per-land cross-check in the post-merge verify (task 2822 fix
-        b) — go through :meth:`quarantine_divergent`, which adds to the same
-        quarantine set and never to ``self._runner_unavailable``, so
-        tracker-driven candidacy excludes them **by construction** rather than
-        by an explicit skip.  Clearing either on mere SSH reachability would
-        bypass the verdict parity gate; both stay quarantined until an operator
-        re-proves the host and clears it explicitly.
+        **Correctness invariant (Invariant 5)**: a host quarantined for
+        verdict divergence by the land-time per-land cross-check in the
+        post-merge verify (task 2822 fix b) goes through
+        :meth:`quarantine_divergent`, which adds to the same quarantine set and
+        never to ``self._runner_unavailable``, so tracker-driven candidacy
+        excludes it **by construction** rather than by an explicit skip.
+        Clearing it on mere SSH reachability would bypass the verdict parity
+        gate; it stays quarantined until an operator re-proves the host and
+        clears it explicitly.
 
         Runner resolution (:class:`_RunnerLookup`) deliberately uses
         ``getattr`` + a ``quarantined_remote_runners()`` fallback rather than

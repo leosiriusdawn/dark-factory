@@ -545,7 +545,17 @@ async def _run_drift_check(
     warm-seeded where a warm-lane pool is configured, else a cold throwaway
     under its task-3018 lane flock), builds a 2-host pool (local trust-anchor +
     eligible remote), and runs ``DriftDetector.check_env_safely`` and then
-    ``check``.  A divergence escalates; it benches no host.
+    ``check`` with a :class:`_DriftLegProbe`.
+
+    ``check`` records exactly one outcome event.  Agreement is
+    ``verdict_parity_ok``.  A disagreement re-runs the failing leg once on its
+    own host at the same commit, taking that host's slot afresh: a pass there
+    is ``drift_check_flaked``.  A second failure is run at main's tip when main
+    has moved on to a descendant: a pass there is ``drift_check_fixed_since``,
+    anything else ``drift_check_diverged`` with one deduplicated L1 blocking
+    escalation.  A leg without a verdict, a re-run that could not get its host
+    or lane, or no eligible remote is ``drift_check_no_result``; that check
+    stays owed like a deferral.  No outcome benches a host or halts the queue.
 
     Each host slot is released the moment its own leg ends; the rest are
     released before the check returns, and the lane removes its own tree.  The
@@ -566,11 +576,12 @@ async def _run_drift_check(
             (β decision 5), from which both host slots are acquired.
         verifier: The worker's :class:`~orchestrator.merge_lane.ports.VerifyPort`;
             the local trust-anchor runs its scoped verify and unscoped type-checks.
-        on_unavailable: Where the remote leg's RunnerUnavailable is reported
-            (the worker's bench); the check itself stays INCONCLUSIVE.
-        state_path: The persisted :class:`DriftCheckState`, where a deferral is
-            recorded and cleared; None counts nothing.
-        host_settle_secs: How long to wait for both host slots before deferring.
+        on_unavailable: Where a remote leg's or re-run's RunnerUnavailable is
+            reported (the worker's bench); the check itself has no result.
+        state_path: The persisted :class:`DriftCheckState`, where a deferral or
+            a no-result is recorded and cleared; None counts nothing.
+        host_settle_secs: How long to wait for both host slots before
+            deferring, and for a re-run's host slot before giving up on it.
         host_poll_secs: How often to retry the slots while waiting.
     """
     try:
@@ -649,7 +660,8 @@ async def _maybe_run_drift_check(
 
     Firing rule: :meth:`DriftCheckState.is_due` — every
     ``config.verify_drift_check_every_n_lands`` lands, and at every land after a
-    check deferred for want of host slots, until one runs.  A due land while a
+    check that concluded nothing (it deferred, or ran to no result), until one
+    concludes.  A due land while a
     drift check is already in flight (running, or waiting for its slots)
     spawns nothing: that check serves it.  No-op when
     ``config.enabled_verify_runners`` is empty (Lever C off) or when

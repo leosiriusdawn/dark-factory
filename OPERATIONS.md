@@ -2417,8 +2417,9 @@ as `quarantine_class` in the `get_merge_queue()` snapshot (with `kind`,
   starts, it resolves the skew L1s its predecessor left open for every host
   in its `verify_runners` config (a host since removed from config is not
   covered).
-- **`divergence`**: held after a local/remote verdict divergence. It has no
-  stored reason today and is cleared only by an operator.
+- **`divergence`**: held after the land-time cross-check found a local/remote
+  verdict divergence (the drift check never benches a host). It has no stored
+  reason today and is cleared only by an operator.
 
 A skew bench is **sticky** once a host benches a second time on the same
 deployed commit after a passing probe: it is then never re-probed or
@@ -2433,6 +2434,20 @@ L1s, and returns `{host, cleared, quarantine_class, was_sticky}`. A PARKED
 slot is still freed only after a clean probe shows no stale verify running
 there. Like a restart, a clear resets the host's per-commit sticky count, so
 its next skew bench is a first one again.
+
+**Drift-check outcomes** (task 11000). The periodic drift check runs one
+landed commit's full gate on the dispatching host and on a remote. It benches
+no host and never halts the queue. Each check writes one event to `runs.db`:
+`verdict_parity_ok` (the hosts agree), `drift_check_flaked` (the failing leg
+passed its same-commit re-run on its own host), `drift_check_fixed_since`
+(it failed again but passed at main's descendant tip), `drift_check_diverged`
+(it failed both, so one deduplicated L1 `verify_drift_divergence` is filed,
+task `__drift__`), or `drift_check_no_result` (a leg or re-run ended without a
+verdict, or could not get its host; `reason` says which, and the check fires
+again at the next landing). Every `drift_check_*` event carries each run's leg, host,
+sha, verdict, category and completion. A diverged escalation's detail holds two
+failing runs of the same leg and names the host that failed; its suggested
+action re-proves the remote only when the remote is the host that failed.
 
 **When an L1 names the shim** ("the orchestrator shim on the verify host does
 not honour ORCH_GATE_BIN"): the host's `/usr/local/bin/orchestrator` wrapper
