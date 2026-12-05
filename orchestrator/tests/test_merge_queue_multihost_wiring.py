@@ -1013,7 +1013,7 @@ class TestRunDriftCheck:
         eq.submit = MagicMock()
         return eq
 
-    def _drift_allocator(self, *, remote_result=None, quarantine=None):
+    def _drift_allocator(self, *, remote_result=None):
         """The REAL allocator, pre-loaded with the remote leg as a double.
 
         Real, not a double, so the genuine acquire/release/quarantine
@@ -1023,14 +1023,9 @@ class TestRunDriftCheck:
         ``orchestrator.merge_lane.worker.run_scoped_verification``, which conftest's
         autouse fixture already answers with a pass, so the agree/diverge
         matrix is driven entirely by *remote_result*.
-
-        *quarantine* is the same set ``_run_drift_check`` quarantines into, so
-        the allocator honours a host it has just quarantined.
         """
         remote = runner_double('laptop', is_local=False, result=remote_result)
-        return HostAllocator(
-            [remote], quarantine=set() if quarantine is None else quarantine,
-        )
+        return HostAllocator([remote], quarantine=set())
 
     async def test_agree_emits_verdict_parity_ok(self, tmp_path):
         """When local and remote agree, a verdict_parity_ok event is emitted."""
@@ -1041,11 +1036,10 @@ class TestRunDriftCheck:
         git_ops = _make_drift_git_ops(tmp_path)
         eq = self._make_fake_escalation_queue()
         es = _RecordingEventStore()
-        quarantine_set: set[str] = set()
-        allocator = self._drift_allocator(quarantine=quarantine_set)
+        allocator = self._drift_allocator()
 
         await _run_drift_check(
-            git_ops, req, 'abc123', eq, es, quarantine_set.add,
+            git_ops, req, 'abc123', eq, es,
             allocator=allocator,
             verifier=PRODUCTION_VERIFIER,
         )
@@ -1077,7 +1071,7 @@ class TestRunDriftCheck:
         run_scoped = AsyncMock(return_value=real_verify_result(True))
         with patch('orchestrator.merge_lane.worker.run_scoped_verification', new=run_scoped):
             await _run_drift_check(
-                git_ops, req, 'abc123', None, None, set().add,
+                git_ops, req, 'abc123', None, None,
                 allocator=allocator,
                 verifier=PRODUCTION_VERIFIER,
             )
@@ -1099,8 +1093,8 @@ class TestRunDriftCheck:
             f'got the scoped spec {run_scoped.await_args.kwargs["task_files"]!r}'
         )
 
-    async def test_diverge_submits_escalation_and_quarantines(self, tmp_path):
-        """When local passes but remote fails (divergence), escalation submitted + remote quarantined."""
+    async def test_diverge_submits_escalation_and_keeps_the_remote(self, tmp_path):
+        """When local passes but remote fails (divergence), escalation submitted; nothing benched."""
         from orchestrator.merge_lane.drift import _run_drift_check
 
         config = probe_free_orch_config(verify_runners=[_make_runner_cfg('laptop')])
@@ -1108,25 +1102,20 @@ class TestRunDriftCheck:
         git_ops = _make_drift_git_ops(tmp_path)
         eq = self._make_fake_escalation_queue()
         es = _RecordingEventStore()
-        quarantine_set: set[str] = set()
 
         fail_result = VerifyResult(
             passed=False, test_output='FAIL', lint_output='', type_output='', summary='fail',
         )
-        allocator = self._drift_allocator(
-            remote_result=fail_result, quarantine=quarantine_set,
-        )
+        allocator = self._drift_allocator(remote_result=fail_result)
 
         await _run_drift_check(
-            git_ops, req, 'abc123', eq, es, quarantine_set.add,
+            git_ops, req, 'abc123', eq, es,
             allocator=allocator,
             verifier=PRODUCTION_VERIFIER,
         )
 
-        # Remote must be quarantined in the shared set
-        assert 'laptop' in quarantine_set
-        # Escalation must have been submitted
         assert eq.submit.called
+        assert allocator.acquire_remote() is not None, 'a divergence must not bench the remote'
 
 def _drift_gate_worker():
     """A minimal SpeculativeMergeWorker-like mock carrying the land hook's drift attrs.

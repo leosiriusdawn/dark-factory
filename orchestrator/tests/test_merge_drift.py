@@ -452,7 +452,7 @@ class TestDriftCheckFullGateSpecNoDerivation:
             ),
         ):
             await _run_drift_check(
-                git_ops, req, 'commit-sha', None, event_store, set().add,
+                git_ops, req, 'commit-sha', None, event_store,
                 allocator=allocator,
                 verifier=PRODUCTION_VERIFIER,
             )
@@ -640,7 +640,7 @@ class TestDriftCheckEnvDivergenceWiring:
             ),
         ):
             await _run_drift_check(
-                git_ops, req, 'commit-sha', escalation_queue, event_store, set().add,
+                git_ops, req, 'commit-sha', escalation_queue, event_store,
                 allocator=allocator, verifier=PRODUCTION_VERIFIER,
             )
         return event_store, escalation_queue, local_seam, remote_seam
@@ -705,15 +705,10 @@ class TestDriftCheckEnvDivergenceWiring:
     ) -> None:
         """Fail-safe: env drift must not bench a verify host.
 
-        quarantine_set alone would NOT discriminate here — it is fed only by
-        detector.check()'s result, so a check_env that quarantined the remote
-        would leave it empty anyway (check() would then find no eligible
-        remote and go INCONCLUSIVE).  Mutation-tested: adding a quarantine
-        call to check_env leaves the set assertion green.  The load-bearing
-        assertion is that verdict_parity_ok is STILL emitted, which is only
-        possible if the remote was still eligible when check() ran.
+        The load-bearing assertion is that verdict_parity_ok is STILL emitted,
+        which is only possible if the remote was still eligible when check()
+        ran.
         """
-        quarantine_set: set[str] = set()
         from orchestrator.merge_lane.drift import _run_drift_check
         from orchestrator.verify_runner import HostAllocator
 
@@ -754,10 +749,9 @@ class TestDriftCheckEnvDivergenceWiring:
         ):
             await _run_drift_check(
                 git_ops, req, 'commit-sha', _RecordingEscalationQueue(),
-                event_store, quarantine_set.add, allocator=allocator, verifier=PRODUCTION_VERIFIER,
+                event_store, allocator=allocator, verifier=PRODUCTION_VERIFIER,
             )
         from orchestrator.event_store import EventType
-        assert quarantine_set == set()
         assert EventType.verify_env_divergence in event_store.types(), (
             'the env check must actually have fired, or the no-quarantine '
             'assertion below is vacuous'
@@ -859,7 +853,7 @@ class TestDriftCheckEnvDivergenceWiring:
         ):
             await _run_drift_check(
                 git_ops, req, 'commit-sha', _RecordingEscalationQueue(), event_store,
-                set().add, allocator=allocator, verifier=PRODUCTION_VERIFIER,
+                allocator=allocator, verifier=PRODUCTION_VERIFIER,
             )
 
         assert local_seam.issued == [], (
@@ -934,7 +928,7 @@ class TestEnvCheckCannotBreakVerdictDriftCheck:
         ):
             await _run_drift_check(
                 git_ops, req, 'commit-sha', _RecordingEscalationQueue(),
-                event_store, set().add, allocator=allocator, verifier=PRODUCTION_VERIFIER,
+                event_store, allocator=allocator, verifier=PRODUCTION_VERIFIER,
             )
 
         assert EventType.verdict_parity_ok in event_store.types(), (
@@ -987,7 +981,7 @@ class TestEnvCheckCannotBreakVerdictDriftCheck:
         ):
             await _run_drift_check(
                 git_ops, req, 'commit-sha', _RecordingEscalationQueue(),
-                _RecordingEventStore(), set().add, allocator=allocator, verifier=PRODUCTION_VERIFIER,
+                _RecordingEventStore(), allocator=allocator, verifier=PRODUCTION_VERIFIER,
             )
 
         env_warnings = [
@@ -1128,7 +1122,7 @@ class TestDriftCheckHoldsLaneLease:
             'orchestrator.merge_lane.worker.run_scoped_verification', _reaping_scoped,
         ):
             await _run_drift_check(
-                drift_git_ops, req, head, None, None, set().add, allocator=allocator,
+                drift_git_ops, req, head, None, None, allocator=allocator,
                 verifier=PRODUCTION_VERIFIER,
             )
 
@@ -1184,7 +1178,6 @@ class _DriftScene:
     allocator: HostAllocator
     event_store: _RecordingEventStore
     throwaway_worktree: Path
-    quarantined: list[str] = dataclasses.field(default_factory=list)
 
     @classmethod
     def build(
@@ -1221,7 +1214,7 @@ class _DriftScene:
 
     def run(self, verifier: FakeVerifier, **options: Any) -> Coroutine[Any, Any, None]:
         return _run_drift_check(
-            self.git_ops, self.req, 'drift-sha', None, self.event_store, self.quarantined.append,
+            self.git_ops, self.req, 'drift-sha', None, self.event_store,
             verifier=verifier, allocator=self.allocator, **options,
         )
 
@@ -1525,7 +1518,7 @@ class _WarmDriftScene:
 
         verifier = FakeVerifier(default=delegates_to(_record_leg))
         await _run_drift_check(
-            self.git_ops, self.req, self.head, None, self.event_store, set().add,
+            self.git_ops, self.req, self.head, None, self.event_store,
             verifier=verifier, allocator=self.allocator,
             state_path=self.state_path, host_settle_secs=0,
         )
@@ -1788,7 +1781,6 @@ class TestDriftLegsMapFlakesAgainstTheEffectiveModuleSet:
         )
         assert parity[0]['passed'] is True
         assert parity[0]['local_category'] == 'merge_flake_suppressed'
-        assert scene.quarantined == []
 
     @_TOUCHED_SETS
     async def test_both_legs_run_the_whole_registry(
@@ -1803,7 +1795,7 @@ class TestDriftLegsMapFlakesAgainstTheEffectiveModuleSet:
         assert {vc.prefix for vc in spec.verify_commands} == registry
         assert {mc.prefix for mc in verifier.verify_calls[0].module_configs} == registry
 
-    async def test_genuine_red_still_diverges_and_quarantines_the_remote(
+    async def test_genuine_red_still_diverges_and_keeps_the_laptop_in_the_pool(
         self, tmp_path: Path,
     ) -> None:
         scene = _full_breadth_scene(tmp_path, [_ESCALATION_MC])
@@ -1812,4 +1804,7 @@ class TestDriftLegsMapFlakesAgainstTheEffectiveModuleSet:
         rerun_modules = [awaited.args[2].prefix for awaited in rerun_engine.await_args_list]
         assert rerun_modules == ['orchestrator'], 'the isolated re-run must decide the verdict'
         assert scene.parity_events() == 0
-        assert scene.quarantined == ['laptop']
+        laptop = scene.allocator.acquire_remote()
+        assert laptop is not None and laptop.runner is scene.remote, (
+            'a drift divergence must leave the laptop to take the next merge verify'
+        )

@@ -5710,13 +5710,6 @@ class TestDriftDetectorAgree:
         await detector.check('sha1', _make_spec())
         escalation_queue.submit.assert_not_called()
 
-    async def test_agree_does_not_quarantine_remote(self):
-        from orchestrator.verify_runner import DriftDetector
-        pool, _, remote_fake = _make_drift_pool()
-        detector = DriftDetector(pool)
-        await detector.check('sha1', _make_spec())
-        assert pool.is_quarantined('laptop') is False
-
     # -- task 4188: verify categories surfaced on the AGREE result AND event --
 
     @pytest.mark.parametrize(
@@ -5771,7 +5764,11 @@ class TestDriftDetectorAgree:
 
 @pytest.mark.asyncio
 class TestDriftDetectorDivergence:
-    """DriftDetector.check(): diverge path — local FAIL / remote PASS → DIVERGE + escalation + quarantine."""
+    """DriftDetector.check(): diverge path — local FAIL / remote PASS → DIVERGE + escalation.
+
+    A divergence benches no host: the remote stays in the pool and takes the
+    next check (task 11000).
+    """
 
     async def test_diverge_returns_diverge_verdict(self):
         from orchestrator.verify_runner import DriftDetector, DriftVerdict
@@ -5851,17 +5848,27 @@ class TestDriftDetectorDivergence:
         esc = escalation_queue.submit.call_args[0][0]
         assert 'mydivergesha' in esc.summary
 
-    async def test_diverge_quarantines_remote(self):
+    @pytest.mark.parametrize(
+        'local_passed', [False, True], ids=['local-fails', 'remote-fails'],
+    )
+    async def test_diverge_keeps_the_remote_in_the_pool(self, local_passed):
+        """After a divergence the laptop is still eligible and the next check reaches it."""
         from orchestrator.verify_runner import DriftDetector
-        pool, _, _ = _make_drift_pool(
-            local_result=_make_fail_result(), remote_result=_make_pass_result()
+        pool, _, remote_fake = _make_drift_pool(
+            local_result=_make_pass_result() if local_passed else _make_fail_result(),
+            remote_result=_make_fail_result() if local_passed else _make_pass_result(),
         )
         escalation_queue = MagicMock()
-        escalation_queue.has_open_l1 = MagicMock(return_value=False)
+        escalation_queue.has_open_l1 = MagicMock(side_effect=[False, True])
         escalation_queue.make_id = MagicMock(return_value='esc-__drift__-1')
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
+
         await detector.check('sha1', _make_spec())
-        assert pool.is_quarantined('laptop') is True
+        assert pool.eligible_remote() is remote_fake
+        await detector.check('sha1', _make_spec())
+
+        assert remote_fake.run_merge_verify.await_count == 2
+        escalation_queue.submit.assert_called_once()
 
     async def test_diverge_emits_no_verdict_parity_ok_event(self):
         from orchestrator.verify_runner import DriftDetector
@@ -5877,7 +5884,7 @@ class TestDriftDetectorDivergence:
         event_store.emit.assert_not_called()
 
     async def test_diverge_local_pass_remote_fail_returns_diverge(self):
-        """Local PASS / remote FAIL also yields DIVERGE + quarantine + escalation."""
+        """Local PASS / remote FAIL also yields DIVERGE + escalation."""
         from orchestrator.verify_runner import DriftDetector, DriftVerdict
         pool, _, _ = _make_drift_pool(
             local_result=_make_pass_result(), remote_result=_make_fail_result()
@@ -5888,7 +5895,6 @@ class TestDriftDetectorDivergence:
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
         result = await detector.check('sha_local_pass', _make_spec())
         assert result.verdict == DriftVerdict.DIVERGE
-        assert pool.is_quarantined('laptop') is True
         escalation_queue.submit.assert_called_once()
 
     # -- task 4188: verify categories surfaced on the DIVERGE artifacts --
@@ -5986,7 +5992,7 @@ class TestDriftDetectorDedup:
         return pool, local_fake, remote_fake
 
     async def test_dedup_skips_submit_when_open_l1_exists(self):
-        """has_open_l1 True → submit NOT called; quarantine still happens."""
+        """has_open_l1 True → submit NOT called."""
         from orchestrator.verify_runner import DriftDetector
         pool, _, _ = self._make_diverge_pool()
         escalation_queue = MagicMock()
@@ -5995,15 +6001,18 @@ class TestDriftDetectorDedup:
         await detector.check('sha1', _make_spec())
         escalation_queue.submit.assert_not_called()
 
-    async def test_dedup_still_quarantines_when_open_l1_exists(self):
-        """Even when deduped, the remote runner must be quarantined."""
+    async def test_a_deduped_divergence_still_reaches_the_remote_next_time(self):
+        """With the L1 open, a repeat divergence submits nothing and benches nothing."""
         from orchestrator.verify_runner import DriftDetector
-        pool, _, _ = self._make_diverge_pool()
+        pool, _, remote_fake = self._make_diverge_pool()
         escalation_queue = MagicMock()
         escalation_queue.has_open_l1 = MagicMock(return_value=True)
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
         await detector.check('sha1', _make_spec())
-        assert pool.is_quarantined('laptop') is True
+        await detector.check('sha1', _make_spec())
+        assert pool.eligible_remote() is remote_fake
+        assert remote_fake.run_merge_verify.await_count == 2
+        escalation_queue.submit.assert_not_called()
 
     async def test_dedup_still_returns_diverge_when_open_l1_exists(self):
         """Return DIVERGE regardless of dedup state."""
@@ -6077,15 +6086,6 @@ class TestDriftDetectorInconclusive:
         await detector.check('sha1', _make_spec())
         event_store.emit.assert_not_called()
 
-    async def test_runner_unavailable_does_not_quarantine_remote(self):
-        """A closed/flaky laptop must not quarantine itself via transport failure."""
-        from orchestrator.verify_runner import DriftDetector, RunnerUnavailable
-        pool, _, remote_fake = _make_drift_pool()
-        remote_fake.run_merge_verify = AsyncMock(side_effect=RunnerUnavailable('flaky'))
-        detector = DriftDetector(pool)
-        await detector.check('sha1', _make_spec())
-        assert pool.is_quarantined('laptop') is False
-
     async def test_single_local_pool_returns_inconclusive(self):
         """Pool with only local runner (no eligible remote) → INCONCLUSIVE."""
         from orchestrator.verify_runner import DriftDetector, DriftVerdict, VerifyRunnerPool
@@ -6143,15 +6143,6 @@ class TestDriftDetectorInconclusive:
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
         await detector.check('sha1', _make_spec())
         escalation_queue.submit.assert_not_called()
-
-    async def test_local_runner_unavailable_does_not_quarantine_remote(self):
-        """Local transport failure must not quarantine the remote runner."""
-        from orchestrator.verify_runner import DriftDetector, RunnerUnavailable
-        pool, local_fake, _ = _make_drift_pool()
-        local_fake.run_merge_verify = AsyncMock(side_effect=RunnerUnavailable('local flaky'))
-        detector = DriftDetector(pool)
-        await detector.check('sha1', _make_spec())
-        assert pool.is_quarantined('laptop') is False
 
     # -- task 4188: categories stay empty when nothing was compared --
 
