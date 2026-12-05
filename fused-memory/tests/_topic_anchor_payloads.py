@@ -28,7 +28,8 @@ def canonical_payload(
     a scroll payload is a FULL raw Qdrant payload, not a Mem0 *search item*, so
     the ``fused_memory/utils/mem0_content_keys.py::MEM0_CONTENT_KEYS`` fallback order ('data' -> 'memory' -> 'content')
     is what turns it into text. Crucially it carries NO ``store_score`` — see
-    TestTopicPinScoreContract for why that absence is load-bearing.
+    ``tests/test_topic_anchor.py::TestTopicPinScoreContract`` for why that absence
+    is load-bearing.
     """
     metadata: dict = {
         'canonical': True,
