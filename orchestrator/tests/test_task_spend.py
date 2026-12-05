@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 
 import pytest
+from shared.task_statuses import TaskStatus
 
 from orchestrator.run_store import TaskResultRecord
 from orchestrator.task_spend import (
@@ -15,7 +16,6 @@ from orchestrator.task_spend import (
     spend_class,
 )
 from orchestrator.workflow_types import SHUTDOWN_DRAIN_CANCEL_REASON, WorkflowOutcome
-from shared.task_statuses import TaskStatus
 
 _NON_DONE_OUTCOMES = tuple(o for o in WorkflowOutcome if o is not WorkflowOutcome.DONE)
 _UNLANDED_LIVE_STATUSES = (TaskStatus.IN_PROGRESS, TaskStatus.PENDING, TaskStatus.BLOCKED)
