@@ -29,6 +29,9 @@
 # by 2 and test_info_l2_never_gates.py by 1, so 1,880 in 442.  Re-measured over
 # main 873e979e48: main added one sleep in test_main_ticket_janitor_wiring.py, so
 # 1,881 in 443.  Task 11733 removed that sleep, and with it that file's entry.
+# Task 4852 made the one sleep in fused-memory/tests/server/test_grouped_read.py
+# a zero-sleep yield when moving it to test_grouped_read_cost.py, and removed
+# that file's entry.
 TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     # orchestrator/tests
     'orchestrator/tests/test_merge_queue_request_liveness.py': 46,
@@ -295,7 +298,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'fused-memory/tests/arm_harness/_fakes.py': 1,
     'fused-memory/tests/middleware/test_dead_letter_escalator.py': 1,
     'fused-memory/tests/reconciliation/test_status_snapshot_extraction.py': 1,
-    'fused-memory/tests/server/test_grouped_read.py': 1,
     'fused-memory/tests/server/test_write_triage_judged_attach.py': 1,
     'fused-memory/tests/test_async_httpx_leak_isolation.py': 1,
     'fused-memory/tests/test_audit_duplicate_memories.py': 1,
