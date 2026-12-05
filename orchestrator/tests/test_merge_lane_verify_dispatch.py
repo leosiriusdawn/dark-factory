@@ -35,6 +35,7 @@ from _merge_lane_fakes import (
     raises,
 )
 from _orch_helpers import wait_responsive
+from shared.merge_evidence import Evidence, MergeEvidenceViolation
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, MergeVerifyLeaseContended
@@ -59,6 +60,7 @@ from orchestrator.merge_lane.halt import HaltState
 from orchestrator.merge_lane.inflight_verify import InflightVerifyCall, PlannedChainBuild
 from orchestrator.merge_lane.intake import MERGE_LANES
 from orchestrator.merge_lane.main_health_probe import MainHealthProbeHandles
+from orchestrator.merge_lane.observation import skipped_facts
 from orchestrator.merge_lane.remerge_base import DispatchAnchor, RemergeClaim
 from orchestrator.merge_lane.speculation_controller import PermitLedger
 from orchestrator.merge_lane.typecheck_coverage import TypecheckCoverage
@@ -725,6 +727,15 @@ async def _launched(entry: InflightEntry | NoHost) -> InflightEntry:
     return entry
 
 
+def test_an_empty_slot_warns_and_publishes_no_verdict_facts(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+        InflightEntrySlot().publish_verdict_facts(skipped_facts(host='local'))
+
+    [record] = [r for r in caplog.records if 'verdict facts' in r.getMessage()]
+    assert record.levelno == logging.WARNING
+    assert record.name == 'orchestrator.merge_lane'
+
+
 _DEAD_LINK = 'd' * 40
 _INTO_REMERGE = ('note_transition', ItemLifecycleState.DISPATCHING, ItemLifecycleState.MERGING)
 _OUT_OF_REMERGE = ('note_transition', ItemLifecycleState.MERGING, ItemLifecycleState.DISPATCHING)
@@ -810,6 +821,51 @@ class TestDispatch:
         assert entry.verify_task is not None and entry.verify_task.result().outcome is None
         assert 'remerge' not in scene.ports.names()
         assert ('deep_chain_placement', 0) in scene.ports.calls
+
+    async def test_a_local_pass_publishes_pass_facts_from_the_leases_host(self, scene: _Scene) -> None:
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        item = await scene.merged_item()
+        scene.ports.main = item.base_sha
+
+        entry = await _launched(await dispatcher.dispatch(item))
+
+        assert entry.verdict_facts is not None
+        assert entry.verdict_facts.evidence is Evidence.PASS
+        assert entry.verdict_facts.host == scene.hosts.acquired[0].name
+
+    async def test_a_red_publishes_red_facts(self, scene: _Scene) -> None:
+        dispatcher = scene.dispatcher(FakeVerifier(fails(category='test_failure', summary='2 failed')))
+        item = await scene.merged_item()
+        scene.ports.main = item.base_sha
+
+        entry = await _launched(await dispatcher.dispatch(item))
+
+        assert entry.verdict_facts is not None
+        assert entry.verdict_facts.evidence is Evidence.RED
+
+    async def test_a_verify_that_raises_publishes_no_facts(self, scene: _Scene) -> None:
+        dispatcher = scene.dispatcher(FakeVerifier(raises(RuntimeError('verifier broke'))))
+        item = await scene.merged_item()
+        scene.ports.main = item.base_sha
+
+        entry = await _launched(await dispatcher.dispatch(item))
+
+        assert entry.verdict_facts is None
+
+    async def test_verdict_facts_are_published_once_naming_the_task(self, scene: _Scene) -> None:
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        scene.ports.abandoned = True
+        entry = await dispatcher.dispatch(await scene.merged_item())
+        assert isinstance(entry, InflightEntry) and entry.verdict_facts is None
+        slot = InflightEntrySlot(entry=entry)
+        facts = skipped_facts(host='local')
+
+        slot.publish_verdict_facts(facts)
+
+        assert entry.verdict_facts == facts
+        with pytest.raises(MergeEvidenceViolation, match='vd-1'):
+            slot.publish_verdict_facts(skipped_facts(host='elsewhere'))
+        assert entry.verdict_facts == facts
 
     async def test_a_dead_base_straggler_is_voided_and_remerged_instead_of_verified(
         self, scene: _Scene,
