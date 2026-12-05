@@ -29,10 +29,10 @@ from pathlib import Path
 
 
 @dataclass
-class _Worktree:
+class _WorktreeUse:
+    done_at: float | None
+    provisioned_this_use: bool
     users: int = 0
-    done_at: float | None = None
-    held: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -44,7 +44,7 @@ class PreprovisionCoalescer:
             raise ValueError(f'ttl must be non-negative, got {ttl!r}')
         self._ttl = ttl
         self._clock = clock
-        self._worktrees: dict[str, _Worktree] = {}
+        self._worktrees: dict[str, _WorktreeUse] = {}
 
     def __len__(self) -> int:
         return len(self._worktrees)
@@ -58,46 +58,48 @@ class PreprovisionCoalescer:
         self, worktree: Path, provision: Callable[[], Awaitable[bool]],
     ) -> bool:
         """Run *provision* unless this use already has; True when skipped."""
-        with self._use(worktree) as entry:
-            if entry.held:
+        with self._use(worktree) as use:
+            if use.provisioned_this_use:
                 return True
-            async with entry.lock:
-                if entry.held:
+            async with use.lock:
+                if use.provisioned_this_use:
                     return True
                 ok = await provision()
-                entry.done_at = self._clock()
-                entry.held = True
+                use.done_at = self._clock()
+                use.provisioned_this_use = True
                 return ok
 
     @contextlib.contextmanager
-    def _use(self, worktree: Path) -> Iterator[_Worktree]:
+    def _use(self, worktree: Path) -> Iterator[_WorktreeUse]:
         # No await between the lookup and the count update, so this is atomic
         # under asyncio's cooperative scheduling without a guard lock.
-        entry = self._worktrees.setdefault(str(Path(worktree).resolve()), _Worktree())
-        if entry.users == 0:
-            self._begin_use(entry)
-        entry.users += 1
+        key = str(Path(worktree).resolve())
+        use = self._worktrees.get(key)
+        if use is None or use.users == 0:
+            use = self._begin_use(key, use)
+        use.users += 1
         try:
-            yield entry
+            yield use
         finally:
-            entry.users -= 1
-            if entry.users == 0:
-                entry.held = False
+            use.users -= 1
+            if use.users == 0:
                 self._evict_idle()
 
-    def _begin_use(self, entry: _Worktree) -> None:
-        # A lock per use is never bound to an earlier event loop, and no
-        # provision can be in flight on an entry nobody holds.
-        entry.held = self._fresh(entry)
-        entry.lock = asyncio.Lock()
+    def _begin_use(self, key: str, last: _WorktreeUse | None) -> _WorktreeUse:
+        # A record per use: its lock is never bound to an earlier event loop,
+        # and no provision can be in flight on a worktree nobody holds.
+        done_at = None if last is None else last.done_at
+        use = _WorktreeUse(done_at=done_at, provisioned_this_use=self._fresh(done_at))
+        self._worktrees[key] = use
+        return use
 
-    def _fresh(self, entry: _Worktree) -> bool:
-        return entry.done_at is not None and self._clock() - entry.done_at < self._ttl
+    def _fresh(self, done_at: float | None) -> bool:
+        return done_at is not None and self._clock() - done_at < self._ttl
 
     def _evict_idle(self) -> None:
         stale = [
-            key for key, entry in self._worktrees.items()
-            if entry.users == 0 and not self._fresh(entry)
+            key for key, use in self._worktrees.items()
+            if use.users == 0 and not self._fresh(use.done_at)
         ]
         for key in stale:
             del self._worktrees[key]
