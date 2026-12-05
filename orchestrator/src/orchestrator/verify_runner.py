@@ -3754,7 +3754,6 @@ class DriftCheckResult:
                    as 'merge_flake_suppressed' marks an arm whose verdict came
                    from a sentinel path rather than a clean first-pass run.
     escalated:     True when a new divergence escalation was submitted.
-    quarantined:   True when the remote runner was quarantined.
     """
     merge_sha: str
     verdict: DriftVerdict
@@ -3765,7 +3764,6 @@ class DriftCheckResult:
     local_category: str = ''
     remote_category: str = ''
     escalated: bool = False
-    quarantined: bool = False
 
 
 @dataclass(frozen=True)
@@ -3828,7 +3826,7 @@ class DriftDetector:
     PRD §8 / §B B4/B5 (task ι).
 
     On agree  → emit EventType.verdict_parity_ok (no escalation).
-    On diverge → dedup'd L1 blocking escalation + quarantine the remote runner.
+    On diverge → dedup'd L1 blocking escalation; no host is benched.
     On inconclusive (no eligible remote, or a runner raised RunnerUnavailable)
     → no verdict; a remote's RunnerUnavailable is reported to the pool's
     ``on_unavailable`` sink so the merge worker benches it by kind.
@@ -3884,7 +3882,7 @@ class DriftDetector:
         - AGREE   → emit verdict_parity_ok event (None-safe), whose data carries
           merge_sha, local_runner, remote_runner, passed, and both arms'
           local_category / remote_category ('' for a clean, sentinel-free arm).
-        - DIVERGE → dedup'd L1 escalation (None-safe) + quarantine remote.
+        - DIVERGE → dedup'd L1 escalation (None-safe); both hosts stay in the pool.
         - INCONCLUSIVE → no verdict side-effects; a remote RunnerUnavailable is
           reported through ``pool.report_unavailable``.
         """
@@ -3938,7 +3936,7 @@ class DriftDetector:
                 remote_category=remote_category,
             )
 
-        # Diverge — dedup'd escalation + quarantine.
+        # Diverge — dedup'd escalation.
         escalated = False
         if self._escalation_queue is not None and not self._escalation_queue.has_open_l1(_DRIFT_SENTINEL):
             from escalation.models import Escalation
@@ -3978,13 +3976,10 @@ class DriftDetector:
                     f'A remote PASS / local FAIL split can land unverified code on main.'
                     f'{suppression_note}'
                 ),
-                suggested_action='Re-prove laptop env via run_verdict_parity; call pool.clear_quarantine after parity is restored.',
+                suggested_action='Re-prove laptop env via run_verdict_parity.',
             )
             self._escalation_queue.submit(esc)
             escalated = True
-
-        # Quarantine unconditionally (even if the escalation was deduped).
-        self._pool.quarantine(remote.name)
 
         return DriftCheckResult(
             merge_sha=merge_sha,
@@ -3994,7 +3989,6 @@ class DriftDetector:
             local_category=local_category,
             remote_category=remote_category,
             escalated=escalated,
-            quarantined=True,
         )
 
     async def _run_legs(

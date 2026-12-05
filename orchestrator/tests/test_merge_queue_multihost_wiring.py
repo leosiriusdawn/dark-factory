@@ -1004,7 +1004,7 @@ class TestColdShadowVerifyLocalOnly:
 
 @pytest.mark.asyncio
 class TestRunDriftCheck:
-    """_run_drift_check: agree → verdict_parity_ok; diverge → escalation + quarantine."""
+    """_run_drift_check: agree → verdict_parity_ok; diverge → escalation, no host benched."""
 
     def _make_fake_escalation_queue(self):
         eq = MagicMock()

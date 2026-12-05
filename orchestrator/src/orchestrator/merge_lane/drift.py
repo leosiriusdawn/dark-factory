@@ -23,7 +23,7 @@ import asyncio
 import dataclasses
 import json
 import logging
-from collections.abc import Callable, Coroutine
+from collections.abc import Coroutine
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -69,10 +69,9 @@ _DRIFT_HOST_POLL_SECS = 5.0
 # ``verify_drift_check_every_n_lands`` (default 20) — which is exactly why the
 # drift check has NEVER fired in any runs.db.  Persisting the counter to
 # ``project_root/data/orchestrator/drift_check_state.json`` makes the cadence
-# survive restarts.  The runner quarantine set is deliberately NOT persisted:
-# the dedup'd open L1 verify_drift_divergence escalation is the cross-restart
-# guard (see merge_lane/host_quarantine.py::HostQuarantine.__init__ RESTART
-# RE-TRUST WINDOW note).
+# survive restarts.  The drift check benches no host, so it has no host state
+# to carry across a restart; an open verify_drift_divergence L1 only dedups
+# the next divergence's escalation.
 # ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
@@ -314,7 +313,6 @@ async def _run_drift_legs(
     merge_commit: str,
     escalation_queue: Any,
     event_store: EventStore | None,
-    quarantine: Callable[[str], None],
     *,
     verifier: VerifyPort,
     on_unavailable: RunnerUnavailableSink | None,
@@ -363,15 +361,7 @@ async def _run_drift_legs(
         task_id=req.task_id,
     )
     await detector.check_env_safely(req.config.verify_env_probes)
-    # Capture the eligible remote BEFORE check() so we can propagate its
-    # name even after the pool quarantines it (eligible_remote() returns
-    # None after quarantine).
-    eligible_before = pool.eligible_remote()
-    result = await detector.check(
-        merge_commit, spec, on_leg_done=held.release_leg,
-    )
-    if result.quarantined and eligible_before is not None:
-        quarantine(eligible_before.name)
+    await detector.check(merge_commit, spec, on_leg_done=held.release_leg)
 
 
 async def _run_drift_check_once(
@@ -380,7 +370,6 @@ async def _run_drift_check_once(
     merge_commit: str,
     escalation_queue: Any,
     event_store: EventStore | None,
-    quarantine: Callable[[str], None],
     *,
     verifier: VerifyPort,
     allocator: HostAllocator,
@@ -406,7 +395,7 @@ async def _run_drift_check_once(
             _report_drift_start(req, merge_commit, _record_drift_start(state_path))
             await _run_drift_legs(
                 wt, leases, held, req, merge_commit,
-                escalation_queue, event_store, quarantine,
+                escalation_queue, event_store,
                 verifier=verifier, on_unavailable=on_unavailable,
             )
     except WarmSeedUnavailable as unseeded:
@@ -422,7 +411,6 @@ async def _run_drift_check(
     merge_commit: str,
     escalation_queue: Any,
     event_store: EventStore | None,
-    quarantine: Callable[[str], None],
     *,
     verifier: VerifyPort,
     allocator: HostAllocator,
@@ -439,10 +427,8 @@ async def _run_drift_check(
     leg's lane (:func:`~orchestrator.merge_lane.liveness.drift_check_lane`:
     warm-seeded where a warm-lane pool is configured, else a cold throwaway
     under its task-3018 lane flock), builds a 2-host pool (local trust-anchor +
-    eligible remote), runs ``DriftDetector.check_env_safely`` and then
-    ``check``, and hands any quarantined remote name to *quarantine* (the
-    lane's ``HostQuarantine.quarantine_divergent``, which takes it out of the
-    shared set the allocator dispatches from).
+    eligible remote), and runs ``DriftDetector.check_env_safely`` and then
+    ``check``.  A divergence escalates; it benches no host.
 
     Each host slot is released the moment its own leg ends; the rest are
     released before the check returns, and the lane removes its own tree.  The
@@ -459,8 +445,6 @@ async def _run_drift_check(
         merge_commit: The just-landed merge commit SHA.
         escalation_queue: Live escalation queue (None-safe: passed to DriftDetector).
         event_store: Optional event store (None-safe: passed to DriftDetector).
-        quarantine: The divergence sink; a quarantined remote name is handed
-            to it so subsequent dispatches skip the diverged remote.
         allocator: Worker-lifetime :class:`~orchestrator.verify_runner.HostAllocator`
             (β decision 5), from which both host slots are acquired.
         verifier: The worker's :class:`~orchestrator.merge_lane.ports.VerifyPort`;
@@ -474,7 +458,7 @@ async def _run_drift_check(
     """
     try:
         deferral = await _run_drift_check_once(
-            git_ops, req, merge_commit, escalation_queue, event_store, quarantine,
+            git_ops, req, merge_commit, escalation_queue, event_store,
             verifier=verifier, allocator=allocator, on_unavailable=on_unavailable,
             state_path=state_path,
             host_settle_secs=host_settle_secs, host_poll_secs=host_poll_secs,
@@ -586,7 +570,6 @@ async def _maybe_run_drift_check(
     return _spawn_drift_task(worker, _run_drift_check(
         git_ops, req, merge_commit,
         worker._escalation_queue, worker._event_store,
-        worker._host_quarantine.quarantine_divergent,
         verifier=verifier,
         allocator=worker._ensure_host_allocator(req.config),
         on_unavailable=worker.bench_unavailable_runner,
