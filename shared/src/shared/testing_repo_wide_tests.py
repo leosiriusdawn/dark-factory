@@ -1,4 +1,4 @@
-"""Which test modules read the repository beyond their own imports, and whether each is a guard-family member.
+"""Which test modules read the repository beyond their own imports, whether each is a guard-family member, and whether each tree-walker carries a sweep ceiling.
 
 A REPO-WIDE test module is one that walks the tree, shells out to git, anchors
 on the repo root, or names a committed doc or config file.  Such a module's
@@ -6,7 +6,11 @@ outcome can change on a diff that touches nothing it imports, so task-role
 verify must run it on every production diff in its leg.  That is what
 membership of the whole-tree guard family buys
 (``shared/src/shared/whole_tree_guard_family.py``).  The census here fails every
-repo-wide test module that is not a member.
+repo-wide test module that is not a member.  It also fails every
+:attr:`RepoWideSignal.TREE_WALK` module whose timeout is not spelled through a
+registered SPELLED_THROUGH ceiling anchor (:func:`sweep_ceiling_constants`),
+because enrolment sets no timeout and a sweep would otherwise run at the
+ordinary default.
 
 PROVENANCE.  The signature is the "sig09" one from the test-selection seat M2
 of plans/portfolio-review-2026-11-01 (§2.1), adapted from a text regex to the
@@ -276,7 +280,7 @@ def _repo_wide_modules(constants: frozenset[str]) -> Callable[[str, ast.Module],
 
 
 def judge_repo_wide_family(root: Path, floors: RepoWideFloors) -> RepoWideVerdict:
-    """Judge every collectable test module under *root*: each repo-wide one must be a guard-family member.
+    """Judge every collectable test module under *root*: each repo-wide one must be a guard-family member, and each tree-walker must carry a sweep ceiling.
 
     One read and parse per file, through
     ``shared.testing_timeout_markers.scan_python_tree``.  The check that asserts
