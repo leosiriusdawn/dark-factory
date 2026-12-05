@@ -183,10 +183,12 @@ from fused_memory.server.grouped_read import (
     # loss without being one.
     AMENDMENT_KIND,
     CONTESTED_METADATA_KEY,
+    GROUPING_SKIPPED_KEY,
     PARENT_ID_KEY,
     SIGHTING_KIND,
     group_memory_document,
     group_search_results,
+    grouping_skipped_marker,
 )
 from fused_memory.server.guard_excerpt import excerpt_fields
 from fused_memory.server.manifest_root import resolve_manifest_root
@@ -4753,7 +4755,9 @@ def create_mcp_server(
             to, and a child-only match is replaced by that canonical. So a
             search with limit=10 can legitimately return FEWER than 10 top-level
             results, and a matched child's id/body is found INSIDE its parent's
-            entry, not beside it.
+            entry, not beside it.  Above GROUPED_SEARCH_HIT_CEILING (100) hits,
+            results are returned UNGROUPED (children appear as their own hits)
+            and the reply carries 'grouping_skipped': {'hit_count', 'ceiling'}.
 
             A result carrying children gains a 'grouped' block:
             {'amendments': [{'id','content','created_at','kind'}],
@@ -4895,6 +4899,8 @@ def create_mcp_server(
                 )
                 grouped_results = [r.model_dump() for r in results]
             response: dict[str, Any] = {'results': grouped_results}
+            if (skipped := grouping_skipped_marker(len(results))) is not None:
+                response[GROUPING_SKIPPED_KEY] = skipped
             response['task_facts'] = await task_facts_field(
                 results, project_id=project_id, reader=_task_facts_reader, known_projects=_kp,
             )

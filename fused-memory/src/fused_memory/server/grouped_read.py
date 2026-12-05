@@ -180,6 +180,15 @@ PARENT_UNAVAILABLE_KEY = 'parent_unavailable'
 #: ``task_curator``: ``Semaphore(10)``).
 _MAX_CONCURRENT_GROUP_READS = 10
 
+#: Above this many hits, :func:`group_search_results` returns the list UNGROUPED
+#: at zero backend reads.  Grouping costs one child count per Mem0 hit, so the
+#: caller's ``limit`` sets its price; at the ceiling the worst case is ten waves
+#: of :data:`_MAX_CONCURRENT_GROUP_READS`.
+GROUPED_SEARCH_HIT_CEILING = 100
+
+#: The reply key carrying :func:`grouping_skipped_marker`.
+GROUPING_SKIPPED_KEY = 'grouping_skipped'
+
 
 async def _bounded_gather(coros: Iterable[Awaitable[Any]]) -> list:
     """:func:`gather_collect` with a ceiling on how many run AT ONCE.
@@ -203,6 +212,19 @@ async def _bounded_gather(coros: Iterable[Awaitable[Any]]) -> list:
             return await coro
 
     return await gather_collect(_run(coro) for coro in coros)
+
+
+def grouping_skipped_marker(hit_count: int) -> dict[str, int] | None:
+    """The ``grouping_skipped`` value for *hit_count* hits, or ``None`` when they are grouped.
+
+    The single home of the ceiling test: :func:`group_search_results` enforces
+    it and the search tool reports it.  An ungrouped list is a superset of the
+    grouped one, so skipping loses no content, but an unmarked skipped reply
+    would read as a childless one.
+    """
+    if hit_count <= GROUPED_SEARCH_HIT_CEILING:
+        return None
+    return {'hit_count': hit_count, 'ceiling': GROUPED_SEARCH_HIT_CEILING}
 
 
 def is_contested_child(meta: Mapping[str, Any] | None) -> bool:
@@ -303,9 +325,8 @@ async def build_grouped_document(
     under-report a fan-out wider than the scroll limit.
 
     COST ORDERING (mirrors task 3197's delete gate, for the same reason): the
-    un-kinded TOTAL child count runs FIRST and short-circuits on zero, so the
-    common path — every canonical on today's corpus, where ``parent_id`` has
-    zero live footprint — pays one cheap exact count and issues no scroll at
+    un-kinded TOTAL child count runs FIRST and short-circuits on zero, so a
+    childless canonical pays one cheap exact count and issues no scroll at
     all.  The detail reads are paid only when they buy something the total
     cannot: the per-kind split and the child bodies the entries need, and they
     then run CONCURRENTLY with each other (they share no data dependency).
@@ -713,6 +734,9 @@ async def group_search_results(
     * Every child that IS swallowed is first pinned into its parent's block
       with its full body (:func:`_pin_matched_child`), so a suppressed child's
       text is never lost from the response.
+    * Above :data:`GROUPED_SEARCH_HIT_CEILING` hits the list is returned
+      UNGROUPED, at zero backend reads; the caller reports that with
+      :func:`grouping_skipped_marker`.
 
     The list only ever shrinks, and survivors keep their relative order.
 
@@ -724,6 +748,8 @@ async def group_search_results(
     """
     _require_positive_text_cap(amendment_text_chars)
     hits = list(results)
+    if grouping_skipped_marker(len(hits)) is not None:
+        return [hit.model_dump() for hit in hits]
     # NON-EMPTY is part of "usable id" everywhere in this module: mem0 hits are
     # built with ``id=item.get('id', '')``, so '' is reachable, and it is not an
     # identity — treating it as one would make two id-less hits the same hit.
