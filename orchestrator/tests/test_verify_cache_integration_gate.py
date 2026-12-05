@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
+from _offline_lane_red_path_fixtures import lane_test_timeout
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
 from _verify_cache_fixtures import (
     LOG_MODES,
@@ -19,7 +20,13 @@ from _verify_cache_fixtures import (
     row_units,
     units_by_id,
 )
-from _verify_cache_gate_fixture import KEYED_MODULES, KEYED_UNITS, NEVER_MODULE, GateWorkspace
+from _verify_cache_gate_fixture import (
+    KEYED_MODULES,
+    KEYED_UNITS,
+    NEVER_MODULE,
+    GateLane,
+    GateWorkspace,
+)
 from _verify_cache_remote_host import LAPTOP, shipped_view
 
 from orchestrator import verify_plan
@@ -497,3 +504,104 @@ async def test_row_24_green_evicted_between_ship_and_answer_is_no_verdict_and_ne
     assert evicted.key not in {candidate.key for candidate in reshipped.candidates}
     assert units_by_id(result)[_ALPHA_TEST].outcome is UnitOutcome.RAN_GREEN
     assert 'test' in gate.ran_legs('alpha')
+
+
+_BETA_TEST = 'module:beta:test'
+_KILL_SWITCH_TASK_FILES = ['alpha/tests/test_alpha.py', 'beta/tests/test_beta.py']
+#: Launches a row makes beyond its lane drives' own bound: each verify's module sessions, leg
+#: shells and git reads, and each drive's audit-run interpreters and module sessions (detect and confirm).
+_SPAWNS_PER_VERIFY = 12
+_AUDIT_SPAWNS_PER_DRIVE = 8
+
+
+def _audit_row_timeout(*, drives: int, verifies: int) -> int:
+    return lane_test_timeout(drives, extra_spawns=drives * _AUDIT_SPAWNS_PER_DRIVE + verifies * _SPAWNS_PER_VERIFY)
+
+
+@pytest.fixture
+def lane(gate: GateWorkspace) -> GateLane:
+    return GateLane.build(gate)
+
+
+def _ran_under_the_kill_switch(gate: GateWorkspace, result: VerifyResult) -> None:
+    assert result.passed, result.summary
+    units = units_by_id(result)
+    for unit_id in KEYED_UNITS:
+        assert units[unit_id].outcome is UnitOutcome.RAN_GREEN, unit_id
+        assert 'verify cache disabled until' in (units[unit_id].reason or ''), units[unit_id].reason
+    for module in KEYED_MODULES:
+        assert gate.ran_legs(module) == _ALL_LEGS, module
+
+
+@pytest.mark.timeout(_audit_row_timeout(drives=2, verifies=2))
+@pytest.mark.asyncio
+async def test_row_12_audit_leak_evicts_and_files_fix_task(gate, lane):
+    leaked = (await gate.entries(await gate.recorded_gate()))[_ALPHA_TEST]
+    gate.flag('alpha', 'red')
+    landing, l1 = await gate.land()
+    assert landing.passed, landing.summary
+    assert units_by_id(landing)[_ALPHA_TEST].outcome is UnitOutcome.CACHE_HIT
+    assert leaked.entry_id in _entry_ids(await gate.registry.consumed_for(l1)).values()
+
+    await lane.audit_pass()
+
+    assert await gate.registry.candidates([_ALPHA_TEST], per_unit=16) == ()
+    assert (await gate.registry.policy_state()).streak == 1
+    assert lane.filed == []
+
+    await lane.audit_pass(minutes=30)
+
+    (fix_task,) = lane.filed
+    for named in (_ALPHA_TEST, leaked.key, f'entry {leaked.entry_id}', l1):
+        assert named in fix_task['details'], fix_task['details']
+
+
+@pytest.mark.timeout(_audit_row_timeout(drives=2, verifies=5))
+@pytest.mark.asyncio
+async def test_row_13_streak_disables_and_files_l2(gate, lane):
+    await gate.recorded_gate()
+    gate.flag('alpha', 'red')
+    await gate.land()
+    await lane.audit_pass()
+    assert (await gate.registry.policy_state()).streak == 1
+    gate.flags(alpha='green', beta='red')
+    landing, _l2 = await gate.land()
+    assert landing.passed, landing.summary
+    units = units_by_id(landing)
+    assert (units[_ALPHA_TEST].outcome, units[_BETA_TEST].outcome) == (UnitOutcome.RAN_GREEN, UnitOutcome.CACHE_HIT)
+
+    await lane.audit_pass()
+
+    state = await gate.registry.policy_state()
+    assert state.disabled_until is not None and state.disabled_until > datetime.now(UTC)
+    assert state.reason and _ALPHA_TEST in state.reason and _BETA_TEST in state.reason, state.reason
+    assert len(lane.blockers()) == 1
+    gate.flag('beta', 'green')
+    _ran_under_the_kill_switch(gate, await gate.task(_KILL_SWITCH_TASK_FILES))
+    _ran_under_the_kill_switch(gate, await gate.merge())
+
+
+@pytest.mark.timeout(_audit_row_timeout(drives=2, verifies=2))
+@pytest.mark.asyncio
+async def test_row_14_non_attributable_audit_red(gate, lane):
+    await gate.recorded_gate()
+    gate.commit('alpha/src/alpha/a.py', 'def f():\n    return 1  # edited\n')
+    landing, _l1 = await gate.land()
+    _every_keyed_unit_ran(gate, landing)
+    recorded = await gate.entries(landing)
+    assert set(recorded) >= KEYED_UNITS
+    gate.control.write_text('red\n')
+
+    await lane.audit_pass()
+
+    assert await gate.entries(landing) == recorded
+    state = await gate.registry.policy_state()
+    assert (state.streak, state.disabled_until) == (0, None)
+    assert lane.blockers() == []
+    assert lane.filed == []
+
+    await lane.audit_pass(minutes=30)
+
+    (fix_task,) = lane.filed
+    assert 'test_control' in fix_task['details'], fix_task['details']
+    assert 'verify-cache leak' not in fix_task['details'], fix_task['details']
