@@ -147,7 +147,7 @@ class TestGetNodeText:
         """get_node_text uses ro_query (read-only path) and never calls graph.query."""
         graph = make_graph_mock([['Node', 'Summary']])
         backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
-        await assert_ro_query_only(backend, graph, 'get_node_text', 'uuid-1', group_id='test')
+        await assert_ro_query_only(graph, backend.get_node_text('uuid-1', group_id='test'))
 
 
 class TestGetEdgeText:
@@ -187,7 +187,7 @@ class TestGetEdgeText:
         """get_edge_text uses ro_query (read-only path) and never calls graph.query."""
         graph = make_graph_mock([['edge-name', 'Some fact']])
         backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
-        await assert_ro_query_only(backend, graph, 'get_edge_text', 'edge-uuid-1', group_id='test')
+        await assert_ro_query_only(graph, backend.get_edge_text('edge-uuid-1', group_id='test'))
 
 
 # ---------------------------------------------------------------------------
@@ -326,7 +326,7 @@ class TestListIndices:
         """list_indices uses ro_query (read-only path) and never calls graph.query."""
         graph = make_graph_mock([], header=LIVE_INDEXES_HEADER)
         backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
-        await assert_ro_query_only(backend, graph, 'list_indices', group_id='test')
+        await assert_ro_query_only(graph, backend.list_indices(group_id='test'))
         cypher = extract_cypher(graph.ro_query.call_args)
         assert 'db.indexes' in cypher
 
@@ -1406,7 +1406,7 @@ class TestNodeCount:
             await backend.node_count('some_graph')
 
     @pytest.mark.asyncio
-    async def test_raises_when_driver_explicitly_none(self, mock_config):
+    async def test_raises_when_client_set_but_no_driver_attached(self, mock_config):
         """Raises RuntimeError when no driver attached (client is set but driver is not)."""
         backend = GraphitiBackend(mock_config)
         backend.client = MagicMock()
