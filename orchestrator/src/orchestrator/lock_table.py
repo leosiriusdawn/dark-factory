@@ -274,9 +274,15 @@ class ModuleLockTable:
         )
 
     def _requester_built_on(
-        self, task_id: str, named: Iterable[Edge] = (),
+        self, task_id: str, named: Iterable[AttemptId] = (),
     ) -> frozenset[AttemptId]:
-        return self._built_on_closure((*self._edges.get(task_id, ()), *named))
+        """Every attempt *task_id*'s request is built on: its recorded edges' and the *named* ones, transitively.
+
+        The one spelling the acquires and :meth:`admits` share, so the read
+        and the acquire of a claim cannot disagree on it.
+        """
+        own = (edge.built_on for edge in self._edges.get(task_id, ()))
+        return self._closure_from((*own, *named))
 
     def _refusing_counts(self, task_id: str, modules: Iterable[str]) -> dict[str, _KeyCount]:
         """``{normalized key: count}`` for each of *modules* on which *task_id*'s acquire would be refused by a holder."""
@@ -1186,7 +1192,7 @@ class ModuleLockTable:
         if not self._admits(
             task_id,
             normalized,
-            built_on=self._requester_built_on(task_id, named),
+            built_on=self._requester_built_on(task_id, (edge.built_on for edge in named)),
             admitted_parks=admitted_parks,
         ):
             return False
@@ -1251,11 +1257,10 @@ class ModuleLockTable:
         """Whether :meth:`try_acquire` with edges to *built_on* would admit *modules* now. A READ."""
         depth = self._config.lock_depth
         normalized = list({normalize_lock(m, depth) for m in modules})
-        own = (edge.built_on for edge in self._edges.get(task_id, ()))
         return self._admits(
             task_id,
             normalized,
-            built_on=self._closure_from((*built_on, *own)),
+            built_on=self._requester_built_on(task_id, built_on),
             admitted_parks=admitted_parks,
         )
 
