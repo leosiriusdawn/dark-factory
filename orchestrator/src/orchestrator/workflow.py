@@ -54,10 +54,13 @@ from shared.cli_invoke import (
 from shared.config_dir import TaskConfigDir
 from shared.cost_store import CostStore
 from shared.declared_checks import declared_checks
+from shared.dependency_ref import DependencyRef
+from shared.mcp_envelope import tool_write_failure
 from shared.mcp_post import open_mcp_client, post_mcp_tool_call
 from shared.prompt_artifact import PromptArtifactStore, default_artifacts_root
 from shared.quality_series.rows import CharterClass
 from shared.task_claimant import compose_claimant_run_id
+from shared.task_fields import dependency_ids
 from shared.task_metadata import RetryLedger, RoutingDecisionMirror, RoutingState
 from shared.task_statuses import TaskStatus
 from shared.task_text_fingerprint import (
@@ -143,6 +146,7 @@ from orchestrator.delivered_checks import (
     DeliveredChecksBlock,
     gate_mark_done_on_delivered_checks,
 )
+from orchestrator.dependency_verdict import task_external_deps
 from orchestrator.dispatch_base import (
     MergerDisposition,
     find_base_conflict,
@@ -5768,7 +5772,7 @@ class TaskWorkflow:
 
     async def _exit_requeued(
         self, reason: str, *, detail: str, api_error_status: int | None,
-        requeue_cause: RequeueCause,
+        requeue_cause: RequeueCause, counts_against_requeue_cap: bool = True,
     ) -> WorkflowOutcome:
         """Exit the slot REQUEUED with *api_error_status* and *requeue_cause*
         on the TerminalReport.
@@ -5776,7 +5780,8 @@ class TaskWorkflow:
         Writes ``pending`` first via :meth:`_repend_for_requeue` and returns its
         terminal override verbatim when the row turned out to be terminal. A
         5xx status routes the requeue to the scheduler's transient lane; None
-        keeps it on the genuine, cap-counted lane.
+        keeps it on the genuine, cap-counted lane. *counts_against_requeue_cap*
+        False takes the history-only lane instead, which moves neither counter.
         """
         repend_outcome = await self._repend_for_requeue()
         if repend_outcome is not None:
@@ -5793,6 +5798,7 @@ class TaskWorkflow:
             blocked_from_phase=self.machine.state,
             api_error_status=api_error_status,
             requeue_cause=requeue_cause,
+            counts_against_requeue_cap=counts_against_requeue_cap,
         )
         return WorkflowOutcome.REQUEUED
 
@@ -5804,9 +5810,10 @@ class TaskWorkflow:
         ``_drive()``'s ``except WarmLaneRequeue`` clause,
         ``_handle_soft_cancel``'s spurious-wakeup fallback (PRD γ3 / D6), and
         :meth:`_exit_requeued`, shared by ``_requeue_on_server_error`` (PRD γ /
-        task 3316, contract C2) and the review arm's transient reviewer-error
-        requeue (task 3321). The first three historically returned
-        ``WorkflowOutcome.REQUEUED`` with NO status write.
+        task 3316, contract C2), the review arm's transient reviewer-error
+        requeue (task 3321) and ``_handle_blocking_dep_report``'s
+        non-terminal-dependency requeue (task 7710). The first three
+        historically returned ``WorkflowOutcome.REQUEUED`` with NO status write.
         Leaving the row ``in-progress`` there is not merely imprecise: the
         harness's slot ``finally`` nulls the claimant immediately afterwards,
         producing exactly the ``(in-progress, NULL claimant)`` shape
@@ -5816,8 +5823,7 @@ class TaskWorkflow:
         open. Ordering therefore matters: the write must land BEFORE the
         caller returns. Same helper-per-family precedent as
         ``_requeue_on_lock_conflict`` above; the write itself is the one
-        already used by ``_plan()``'s plan-lock requeue and the
-        blocking-dependency requeue.
+        already used by ``_plan()``'s plan-lock requeue.
 
         SCOPE — the membership is a claim about SLOT EXITS, not about the literal
         ``return WorkflowOutcome.REQUEUED`` population, which is larger.  The
@@ -8221,9 +8227,12 @@ class TaskWorkflow:
         Caller has already verified the artifact exists.
 
         - If the named dep is non-terminal: register the Taskmaster
-          dependency, clear the artifact, and return REQUEUED.  Status
-          stays ``pending`` — the scheduler's dep-check keeps the task
-          from dispatching until the dep is ``done``/``cancelled``.
+          dependency, clear the artifact, and exit REQUEUED through
+          :meth:`_exit_requeued`, which writes ``pending`` — the scheduler's
+          dep-check keeps the task from dispatching until the dep is
+          ``done``/``cancelled``.  The requeue counts against the retry cap
+          unless the dependency is newly registered: a refused write, or a
+          dependency already on the task at dispatch, cannot hold the task.
         - If the dep is already terminal: a race occurred (dep landed
           between architect-start and report).  Rebase onto current
           main, clear the artifact, and return ``None`` so the caller
@@ -8281,14 +8290,46 @@ class TaskWorkflow:
                 )
             return None
 
-        # Non-terminal dep — register the Taskmaster dependency.
         logger.info(
             'Task %s: architect reported blocking dependency on task %s '
             '(status=%s); registering dep and requeueing — reason: %s',
             self.task_id, dep_id, dep_status, reason[:200],
         )
+        not_new = self._why_dependency_not_new(dep_id)
+        failure = await self._register_blocking_dependency(dep_id)
+        self.artifacts.clear_blocking_dependency()
+        if failure is not None:
+            registration = f'not registered: {failure}'
+        elif not_new is not None:
+            registration = not_new
+        else:
+            registration = 'registered'
+        return await self._exit_requeued(
+            RequeueCause.ARCHITECT_BLOCKING_DEPENDENCY.value,
+            detail=(
+                f'depends_on_task_id={dep_id} status={dep_status} '
+                f'registration={registration}\n'
+                f'reason: {reason[:1500]}'
+            ),
+            api_error_status=None,
+            requeue_cause=RequeueCause.ARCHITECT_BLOCKING_DEPENDENCY,
+            counts_against_requeue_cap=failure is not None or not_new is not None,
+        )
+
+    def _why_dependency_not_new(self, dep_id: str) -> str | None:
+        """None iff *dep_id* names a dependency this task did not carry at dispatch, else why not."""
+        reported = DependencyRef.parse(dep_id)
+        if reported is None:
+            return 'unrecognised dependency spelling'
+        declared = (*dependency_ids(self.task), *task_external_deps(self.task))
+        if reported in {DependencyRef.parse(spelling) for spelling in declared}:
+            return 'already declared at dispatch'
+        return None
+
+    async def _register_blocking_dependency(self, dep_id: str) -> str | None:
+        """Make this task depend on *dep_id*; None iff the write landed, else why not."""
         try:
-            await self.scheduler.dispatch_tool(
+            body = await self.scheduler.dispatch_tool(
                 'add_dependency',
                 {
                     'id': self.task_id,
@@ -8297,16 +8338,21 @@ class TaskWorkflow:
                 },
                 timeout=15,
             )
-        except Exception as exc:  # best-effort, log and proceed
+        except Exception as exc:
             logger.warning(
                 'Task %s: add_dependency(%s -> %s) failed: %s — proceeding '
                 'with requeue anyway',
                 self.task_id, self.task_id, dep_id, exc,
             )
-
-        self.artifacts.clear_blocking_dependency()
-        await self.scheduler.set_task_status(self.task_id, 'pending')
-        return WorkflowOutcome.REQUEUED
+            return f'add_dependency raised: {exc!r}'
+        failure = tool_write_failure(body)
+        if failure is not None:
+            logger.warning(
+                'Task %s: add_dependency(%s -> %s) did not land: %s — '
+                'proceeding with requeue anyway',
+                self.task_id, self.task_id, dep_id, failure,
+            )
+        return failure
 
     async def _route_task_verdict_report(
         self, *, merge_phase: bool = False,
