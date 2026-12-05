@@ -1960,7 +1960,7 @@ def _collectable_test_sources(trees: tuple[str, ...]) -> Iterator[str | None]:
 
 def _every_leg(
     module_configs: dict[str, ModuleConfig], root_config: OrchestratorConfig,
-) -> dict[str, tuple[int | None, tuple[str, ...]]]:
+) -> dict[str, tuple[float | None, tuple[str, ...]]]:
     """Each leg's verify budget and the trees its test command runs, by leg name."""
     root_budget = root_config.verify_command_timeout_secs
     history_command = root_config.merge_gate_history_test_command
