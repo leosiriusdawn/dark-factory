@@ -1940,6 +1940,7 @@
     "orchestrator/tests/_unreadable_head.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_verify_boundary_harness.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_verify_cache_fixtures.py": {"patch_targets": [], "private_reads": 1},
+    "orchestrator/tests/_verify_cache_gate_fixture.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_verify_host_drive.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_verify_task_cli.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_workflow_helpers.py": {"patch_targets": [], "private_reads": 1},
