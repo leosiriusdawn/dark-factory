@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import sqlite3
 import subprocess
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -325,6 +326,119 @@ async def test_none_fields_returns_the_unprojected_rows(projection_stack):
     omitted = await projection_stack.interceptor.get_tasks(projection_stack.root)
 
     assert explicit == omitted
+
+
+# ── The projection runs in SQL: exactness and the malformed-metadata gate ──
+
+_EDGE_METADATA_TEXT = (
+    '{"prd_path": "plans/e.md", "flag": true, "off": false, "nothing": null,'
+    ' "nested": {"a": [1, {"b": "c"}], "d": {}}, "quoted": "say \\"hi\\" \\u00e9 ☃",'
+    ' "real": 0.12345678901234568, "negzero": -0.0, "huge": 1e300,'
+    ' "bigint": 12345678901234567890, "files": ["a.py"], "unrequested": 1}'
+)
+
+_EXACTNESS_PROJECTIONS: list[list[str]] = [
+    ['id', 'metadata.prd_path', 'metadata.flag'],
+    [
+        'title', 'status', 'priority', 'dependencies', 'updatedAt',
+        'metadata.files', 'metadata.prd_path', 'metadata.flag', 'metadata.off',
+        'metadata.nothing', 'metadata.nested', 'metadata.quoted', 'metadata.real',
+        'metadata.negzero', 'metadata.huge', 'metadata.bigint', 'metadata.absent',
+    ],
+    ['id', 'created_at', 'created_at_source'],
+    ['metadata'],
+    ['id', 'status'],
+]
+
+
+async def _seed_exactness_population(stack: ProjectionStack) -> None:
+    edge = await stack.seed('pending', {'prd_path': 'x'})
+    stack.corrupt(edge, _EDGE_METADATA_TEXT)
+    await stack.seed('done', {'prd_path': 'plans/plain.md', 'other': 1})
+    await stack.seed('pending', None)
+    unparseable = await stack.seed('done', {'prd_path': 'y'})
+    stack.corrupt(unparseable, 'not json {')
+    not_an_object = await stack.seed('pending', {'prd_path': 'z'})
+    stack.corrupt(not_an_object, '[1, 2]')
+    duplicated = await stack.seed('blocked', {'prd_path': 'w'})
+    stack.corrupt(duplicated, '{"prd_path": "first", "flag": 1, "prd_path": "last"}')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('statuses', [None, ['pending', 'done']])
+@pytest.mark.parametrize('fields', _EXACTNESS_PROJECTIONS)
+async def test_a_projected_read_equals_the_projection_of_the_unprojected_rows(
+    projection_stack, fields, statuses,
+):
+    await _seed_exactness_population(projection_stack)
+    projection = parse_task_projection(fields)
+    assert projection is not None
+
+    unprojected = (await projection_stack.interceptor.get_tasks(
+        projection_stack.root, statuses=statuses,
+    ))['tasks']
+    projected = (await projection_stack.interceptor.get_tasks(
+        projection_stack.root, statuses=statuses, fields=fields,
+    ))['tasks']
+
+    assert json.dumps(projected) == json.dumps([projection.apply(row) for row in unprojected])
+
+
+@pytest.mark.asyncio
+async def test_unprojected_rows_still_carry_the_created_at_pair(projection_stack):
+    await _seed_exactness_population(projection_stack)
+
+    rows = (await projection_stack.interceptor.get_tasks(projection_stack.root))['tasks']
+
+    assert rows
+    assert all(tuple(row) == TASK_ROW_KEYS for row in rows)
+
+
+_BACKEND_LOGGER = 'fused_memory.backends.sqlite_task_backend'
+
+
+def _malformed_metadata_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        record.getMessage() for record in caplog.records
+        if record.name == _BACKEND_LOGGER
+        and record.levelno == logging.WARNING
+        and 'malformed metadata JSON' in record.getMessage()
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('raw', ['not json {', '[1, 2]'])
+async def test_a_projection_naming_no_metadata_never_reads_a_malformed_row(
+    projection_stack, caplog, raw,
+):
+    task_id = await projection_stack.seed('pending', {'prd_path': 'p'})
+    projection_stack.corrupt(task_id, raw)
+
+    with caplog.at_level(logging.WARNING, logger=_BACKEND_LOGGER):
+        result = await projection_stack.interceptor.get_tasks(
+            projection_stack.root, fields=['id', 'status'],
+        )
+
+    assert result['tasks'] == [{'id': task_id, 'status': 'pending'}]
+    assert _malformed_metadata_warnings(caplog) == []
+
+
+@pytest.mark.asyncio
+async def test_a_projection_naming_a_metadata_key_still_warns_on_a_malformed_row(
+    projection_stack, caplog,
+):
+    task_id = await projection_stack.seed('pending', {'prd_path': 'p'})
+    projection_stack.corrupt(task_id, 'not json {')
+
+    with caplog.at_level(logging.WARNING, logger=_BACKEND_LOGGER):
+        result = await projection_stack.interceptor.get_tasks(
+            projection_stack.root, fields=['metadata.prd_path'],
+        )
+
+    assert result['tasks'] == [{'id': task_id, 'metadata': {}}]
+    warnings = _malformed_metadata_warnings(caplog)
+    assert len(warnings) == 1
+    assert f'id={task_id} ' in warnings[0]
 
 
 # ── MCP tool face: boundary rows 1–3 (plans/dashboard-prd-lanes-prd.md §6) ──
