@@ -585,14 +585,9 @@ def module_level_timeout_arguments(source: str | None) -> tuple[ast.expr, ...]:
         tree = ast.parse(source)
     except (SyntaxError, ValueError):
         return ()
-    arguments: list[ast.expr] = []
-    for element in pytestmark_elements(tree.body):
-        if not isinstance(element, ast.Call) or marker_name(element) != 'timeout':
-            continue
-        if element.args:
-            arguments.append(element.args[0])
-            continue
-        keyword_value = next((keyword.value for keyword in element.keywords if keyword.arg == 'timeout'), None)
-        if keyword_value is not None:
-            arguments.append(keyword_value)
-    return tuple(arguments)
+    timeout_calls = (
+        element
+        for element in pytestmark_elements(tree.body)
+        if isinstance(element, ast.Call) and marker_name(element) == 'timeout'
+    )
+    return tuple(arg for call in timeout_calls if (arg := _timeout_call_arg(call)) is not None)
