@@ -417,8 +417,9 @@ any worktree, branch, or agent is created. Deterministic tasks
 small state machine with no git/agent involvement at all (§3.8). Everything
 else builds a `TaskWorkflow`, scheduled under a semaphore bounding total
 concurrent tasks (`max_concurrent_tasks`; the shipped package defaults
-(`orchestrator/src/orchestrator/defaults.yaml`) set 24 for every project,
-over a bare-schema fallback of 3).
+(`orchestrator/src/orchestrator/defaults.yaml`) set 24, over a bare-schema
+fallback of 3, and each project's own config may override it, as this
+repo's does).
 
 ### 3.5 PLAN / EXECUTE / VERIFY / REVIEW / MERGE (`TaskWorkflow._drive`)
 
