@@ -487,11 +487,11 @@ type_check_command: "uv run --project shared pyright scripts/"
 # (2) THE SIZING ARITHMETIC (task 11916). W = 1757.71s, run 8 of (1), the
 # worst GREEN run on record, never the mean. The key declares the larger of
 # the two gated floors (see the RAISE-TOGETHER RULE); at this W that is
-# MIN_MODULE_BUDGET_SECS = min_budget(W) = 3500, not the FAMILY-CEILING FLOOR
-# stated just above the key, min_leg_budget_for_family(W) = 3000. The ~2.6x
+# MIN_MODULE_BUDGET_SECS = min_budget(W) = 3500, not the CEILING FLOOR
+# stated just above the key, min_leg_budget_for_ceiling(W, ceiling) = 3000. The ~2.6x
 # multiple below is this family's sizing habit, not a gate; 3500 is ~2.0x W.
 # HISTORY (task 11825): W = 1219.31s (run 7) sized the key at 2500 through
-# the family floor, which was the larger one at that W.
+# the ceiling floor, which was the larger one at that W.
 # HISTORY (task 3458): W = 930.59s (run 4), the largest wall-clock of
 # the five runs that recorded one; run 3 recorded only a pytest-internal
 # duration (310.33s pytest, no wall-clock captured), well under W either way,
@@ -551,7 +551,7 @@ type_check_command: "uv run --project shared pyright scripts/"
 # (1)) moves W, re-record MEASURED_SUITE_WORST_SECS in
 # tests/scripts/test_scripts_module_config.py and, in the SAME commit, raise
 # the value declared below to the larger of the two gated floors,
-# max(min_leg_budget_for_family(W), MIN_MODULE_BUDGET_SECS).
+# max(min_leg_budget_for_ceiling(W, ceiling), MIN_MODULE_BUDGET_SECS).
 # MIN_MODULE_BUDGET_SECS follows BY DERIVATION (min_budget: ~2x the worst run,
 # floored to the nearest 100s), so it is not a separate thing to raise. Never
 # quietly widen one without the other; that guard exists specifically to make
@@ -569,11 +569,11 @@ type_check_command: "uv run --project shared pyright scripts/"
 # declared / measurement-derived floor / strictly below the root ceiling /
 # honoured by the real verify._resolve_verify_timeout resolver), by
 # test_scripts_module_cold_verify_falls_through_to_the_root_cold_ceiling
-# (point (5) above), and, for the FAMILY-CEILING FLOOR below, by
-# tests/scripts/test_module_verify_budgets.py::test_every_leg_running_the_family_outlasts_its_ceiling.
+# (point (5) above), and, for the CEILING FLOOR below, by
+# tests/scripts/test_module_verify_budgets.py::test_every_leg_outlasts_the_longest_ceiling_its_tests_carry.
 #
-# FAMILY-CEILING FLOOR (task 11825). This leg runs whole-tree guard family
-# members, whose per-test ceiling is
+# CEILING FLOOR (task 11825; generalised by task 9396). This leg runs tests
+# holding the sweep ceiling, the longest anchored per-test ceiling they spell:
 # shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT.
 # A budget below W + that ceiling kills the leg before a member's backstop
 # fires, turning an attributable hang into a retried infra_timeout. min_budget(W)
@@ -582,5 +582,5 @@ type_check_command: "uv run --project shared pyright scripts/"
 # W: this floor binds only while W is below about that ceiling plus 100s, and
 # min_budget binds above it. Paragraph (2) holds the arithmetic at the current
 # W. Gated by
-# tests/scripts/test_module_verify_budgets.py::test_every_leg_running_the_family_outlasts_its_ceiling.
+# tests/scripts/test_module_verify_budgets.py::test_every_leg_outlasts_the_longest_ceiling_its_tests_carry.
 verify_command_timeout_secs: 3500

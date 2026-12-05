@@ -59,7 +59,14 @@ type_check_command: "uv run --directory fused-memory pyright src/ tests/ scripts
 # (2) SIZING. W = 1695.08s, the WORST run, never the mean.
 #     B ~= 2.6 x W = 4407.2 -> rounded up to 4500.
 # Guard (b)'s floor is min_budget(1695.08) = 3300; guard (c)'s ceiling is the
-# repo-root 7200. Max-not-mean is forced by recorded evidence:
+# repo-root 7200.
+#     RE-DERIVED by task 9396: the verify archive's worst green run of this
+#     verbatim test_command is 2363.17s (task 11882 attempt-1, task role,
+#     2026-11-27; `scripts/timeout_headroom_selfcheck.py --dry-run`), so
+#     W = 2363.17 and B = max(min_budget(W) = 4700,
+#     min_leg_budget_for_ceiling(W, 1440) = 3900) = 4700. 1440 is the longest
+#     anchored ceiling this leg's tests hold,
+#     shared/src/shared/testing_ceiling_anchors.py::MAGICMOCK_REPO_SCAN_TEST_TIMEOUT. Max-not-mean is forced by recorded evidence:
 # scripts/orchestrator.yaml logs a ~3x spread (310.33s -> 914.61s) for a
 # BYTE-IDENTICAL command on a BYTE-IDENTICAL tree — host load at measurement
 # time, not suite variance. This module's own load-band p50s span ~2x.
@@ -69,15 +76,15 @@ type_check_command: "uv run --directory fused-memory pyright src/ tests/ scripts
 # 930.59, and scripts/orchestrator.yaml states it kept the multiple identical
 # across the two on purpose. The 600s floor is not binding here.
 #
-# (4) WHAT THIS ACTUALLY BUYS: 7200s -> 4500s, a 1.6x narrowing. It does NOT
+# (4) WHAT THIS ACTUALLY BUYS: 7200s -> 4700s, a 1.5x narrowing. It does NOT
 # make the suite faster and does not detect suite growth.
 #
 # (4a) COUNT THE RETRIES. config.verify_timeout_retries defaults to 2 and the
 # repo-root yaml does not override it, and verify.py's attempt loop re-runs a
 # PURE TIMEOUT failure — so on the TASK path a hang here costs up to
-# 3 x 4500s = ~225 minutes, not ~75, against up to 3 x 7200s = ~6 hours without
+# 3 x 4700s = ~235 minutes, not ~75, against up to 3 x 7200s = ~6 hours without
 # this declaration. The merge-verify and background paths pass max_retries=0
-# and pay 4500s once. Full statement of the mechanism in shared/orchestrator.yaml
+# and pay 4700s once. Full statement of the mechanism in shared/orchestrator.yaml
 # paragraph (4a). The suite budget is not the hang guard: the per-test cap
 # (test_command's `--timeout=300`, thread method per pyproject.toml) ends the
 # session on an in-test hang, and the census window shows no pure suite hang —
@@ -91,18 +98,20 @@ type_check_command: "uv run --directory fused-memory pyright src/ tests/ scripts
 # (6) verify_cold_command_timeout_secs is DELIBERATELY LEFT UNSET: no build step
 # whose cold cost would justify a separate cold budget. Per
 # verify._resolve_verify_timeout, an unset module cold knob does NOT inherit the
-# 4500 below — it falls through to the repo-root verify_cold_command_timeout_secs
+# 4700 below — it falls through to the repo-root verify_cold_command_timeout_secs
 # (10800), and on a MERGE-cold verify falls through first to
 # config.merge_verify_cold_command_timeout_secs (7200, shipped by the
 # package-bundled orchestrator/src/orchestrator/defaults.yaml and not overridden
 # by the root yaml). Gated by assertion (f) of the guard below.
 #
-# (7) RAISE THEM TOGETHER. If this suite grows enough to approach 4500s,
+# (7) RAISE THEM TOGETHER. If this suite grows enough to approach 4700s,
 # RE-MEASURE and raise this value,
 # MEASURED_MODULE_SUITE_WORST_SECS['fused-memory'] in
 # tests/scripts/test_module_verify_budgets.py, and the family-band figure in
 # shared/orchestrator.yaml paragraph (3) — never quietly widen one.
 #
 # (8) GATED BY tests/scripts/test_module_verify_budgets.py::
-# test_module_carries_its_own_measured_verify_budget[fused-memory].
-verify_command_timeout_secs: 4500
+# test_module_carries_its_own_measured_verify_budget[fused-memory] and, for
+# min_leg_budget_for_ceiling(W, the longest ceiling the leg holds),
+# test_every_leg_outlasts_the_longest_ceiling_its_tests_carry.
+verify_command_timeout_secs: 4700

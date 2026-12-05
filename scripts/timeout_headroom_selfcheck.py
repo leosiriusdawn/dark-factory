@@ -12,10 +12,12 @@ Two checks, each judged from the durable verify archive alone:
   timings tables remote runners ship back for their legs: those rows are
   judged with the local ones, and each anchor's worst is also reported per
   runner.
-* LEG BUDGET.  Every registered verify leg whose tree holds a whole-tree guard
-  family member must declare ``verify_command_timeout_secs >=
-  min_leg_budget_for_ceiling(W, WHOLE_TREE_SCAN_TEST_TIMEOUT)``, W being the leg's longest green ``test``
-  command in the archive, of any role and any command.  The recorded W lives in
+* LEG BUDGET.  Every registered verify leg whose collectable tests spell an
+  anchored ceiling must declare ``verify_command_timeout_secs >=
+  min_leg_budget_for_ceiling(W, ceiling)``, the ceiling being the longest one
+  they spell (``shared.testing_ceiling_anchors.longest_spelled_ceiling``) and W
+  the leg's longest green ``test`` command in the archive, of any role and any
+  command.  The recorded W lives in
   ``tests/scripts/test_module_verify_budgets.py`` and is cited, never read.
 
 Each breach is one :class:`Finding`, filed as an ``escalate_info`` in the
@@ -33,7 +35,7 @@ import math
 import subprocess
 import sys
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from enum import Enum, StrEnum
@@ -43,6 +45,7 @@ from typing import Any
 from dashboard.config import DashboardConfig
 from junit_case_marks import CaseMarks, Unresolved
 from orchestrator.config import load_config
+from orchestrator.verify_plan import FileKind, classify_file
 from shared.junit_cases import CaseOutcome, JunitCase
 from shared.mcp_post import mcp_server_base
 from shared.mcp_session import SyncMcpSession
@@ -51,6 +54,8 @@ from shared.safe_io import atomic_write_text
 from shared.testing_ceiling_anchors import (
     CeilingAnchor,
     evidence_floor_secs,
+    longest_spelled_ceiling,
+    min_leg_budget_for_ceiling,
     registered_anchors,
     required_ceiling_secs,
 )
@@ -463,7 +468,26 @@ def judge_legs(
 
 
 def _judge_leg(prefix: str, budget: int, held: CeilingAnchor | None, worst_run: GreenRun | None) -> LegReport:
-    raise NotImplementedError
+    if held is None:
+        return LegReport(prefix, budget, None, worst_run, None, LegStatus.NO_ANCHORED_CEILING, None)
+    if worst_run is None:
+        return LegReport(prefix, budget, held, None, None, LegStatus.NO_RUN, None)
+    required = min_leg_budget_for_ceiling(worst_run.seconds, held.ceiling_secs)
+    if budget >= required:
+        return LegReport(prefix, budget, held, worst_run, required, LegStatus.OK, None)
+    finding = Finding(
+        LegEvidence(
+            prefix=prefix,
+            budget_secs=budget,
+            held_anchor_id=held.anchor_id,
+            held_ceiling_secs=held.ceiling_secs,
+            observed_worst_green_secs=worst_run.seconds,
+            required_budget_secs=required,
+            recorded_worst_home=RECORDED_LEG_WORST_HOME,
+            worst_run=worst_run,
+        )
+    )
+    return LegReport(prefix, budget, held, worst_run, required, LegStatus.BREACH, finding)
 
 
 # ---------------------------------------------------------------------------
@@ -657,7 +681,12 @@ def _anchor_line(report: AnchorReport) -> str:
 
 def _leg_line(report: LegReport) -> str:
     worst = 'no green run' if report.worst_run is None else f'W {report.worst_run.seconds:.2f}s'
-    return f'leg {report.prefix}: budget {report.budget_secs}s, {worst}, needs {report.required_budget_secs}: {report.status}'
+    held = report.held_ceiling
+    holds = 'no anchored ceiling' if held is None else f'holds {held.anchor_id} {held.ceiling_secs:g}s'
+    return (
+        f'leg {report.prefix}: budget {report.budget_secs}s, {worst}, {holds}, '
+        f'needs {report.required_budget_secs}: {report.status}'
+    )
 
 
 def run(config: RunConfig, ports: Ports, now: datetime, *, legs: LegFacts) -> RunResult:
@@ -865,7 +894,20 @@ def registered_leg_budgets(project_root: Path) -> dict[str, int]:
 
 def leg_ceilings(project_root: Path, prefixes: Iterable[str]) -> dict[str, CeilingAnchor | None]:
     """The longest anchored ceiling each of *prefixes*' collectable tests holds, None for a leg holding none."""
-    raise NotImplementedError
+    return {prefix: longest_spelled_ceiling(_collectable_test_sources(project_root, prefix)) for prefix in prefixes}
+
+
+def _collectable_test_sources(project_root: Path, prefix: str) -> Iterator[str | None]:
+    for path in _git(project_root, 'ls-files', '-z', '--', f'{prefix}/*.py').split('\0'):
+        if path and classify_file(path, None) is FileKind.COLLECTABLE_TEST:
+            yield _source_or_none(project_root / path)
+
+
+def _source_or_none(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding='utf-8')
+    except (OSError, UnicodeDecodeError):
+        return None
 
 
 def read_leg_facts(project_root: Path) -> LegFacts:

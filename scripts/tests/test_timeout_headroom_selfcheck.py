@@ -368,7 +368,7 @@ def test_a_leg_finding_cites_the_recorded_figure_without_reading_it() -> None:
 
 def _any_findings() -> list[selfcheck.Finding]:
     anchor_finding = _report(_observation(550.75)).finding
-    leg_finding = _legs({'shared': 100}, {'shared'}, {'shared': _green('shared', 655.5)})['shared'].finding
+    leg_finding = _legs({'shared': 100}, {'shared': _LONGER}, {'shared': _green('shared', 655.5)})['shared'].finding
     assert anchor_finding is not None
     assert leg_finding is not None
     return [anchor_finding, leg_finding]
@@ -653,7 +653,7 @@ def test_the_dry_run_report_names_the_ceiling_each_leg_holds(tmp_path: Path) -> 
     result = _selfcheck_run(root, _Escalations(), dry_run=True, legs=legs)
 
     assert result.report is not None, result.failure
-    lines = result.report.lines()
+    lines = result.lines()
     (judged,) = [line for line in lines if line.startswith('leg tests/scripts:')]
     assert 'holds longer 1440s' in judged
     (unjudged,) = [line for line in lines if line.startswith('leg cockpit:')]
