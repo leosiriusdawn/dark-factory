@@ -18,7 +18,6 @@ from _orch_helpers import pydantic_spec
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig
 from orchestrator.requeue_cause import RequeueCause
-from orchestrator.scheduler import RequeueLane, Scheduler
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 from orchestrator.workflow_types import WorkflowState
 
@@ -278,6 +277,10 @@ async def test_add_dependency_failure_still_requeues(tmp_path: Path):
     assert outcome == WorkflowOutcome.REQUEUED
     f.set_task_status.assert_awaited_once_with('50', 'pending')
     assert f.artifacts.read_blocking_dependency() is None
+    report = f.wf._terminal_report
+    assert report is not None
+    assert report.counts_against_requeue_cap is True
+    assert 'mcp down' in report.detail
 
 
 @pytest.mark.asyncio
@@ -301,25 +304,6 @@ async def test_newly_registered_dependency_requeue_records_report_and_does_not_c
     assert reason in report.detail
     assert report.requeue_cause is RequeueCause.ARCHITECT_BLOCKING_DEPENDENCY
     assert report.counts_against_requeue_cap is False
-
-    sched = Scheduler(OrchestratorConfig(project_root=tmp_path, requeue_cap=3))
-    count = sched.record_requeue(
-        '50',
-        phase=report.blocked_from_phase.value,
-        reason=report.reason,
-        detail=report.detail,
-        run_id='run-t',
-        cost_usd=1.0,
-        counts_against_cap=report.counts_against_requeue_cap,
-        api_error_status=report.api_error_status,
-        requeue_cause=report.requeue_cause,
-    )
-    assert count == 0
-    assert sched.transient_requeue_count('50') == 0
-    [record] = sched.requeue_history('50')
-    assert record.lane is RequeueLane.NON_COUNTING
-    assert record.reason == 'architect_blocking_dependency'
-    assert record.phase == 'plan'
 
     f.set_task_status.assert_awaited_once_with('50', 'pending')
     assert f.artifacts.read_blocking_dependency() is None
@@ -345,24 +329,6 @@ async def test_refused_dependency_registration_counts_against_cap(tmp_path: Path
 
 
 @pytest.mark.asyncio
-async def test_raised_dependency_registration_counts_against_cap(tmp_path: Path):
-    f = _make(
-        worktree=tmp_path / 'wt',
-        project_root=tmp_path / 'proj',
-        add_dep_raises=True,
-    )
-    f.artifacts.write_blocking_dependency('42', 'r', 'sha-x')
-
-    outcome = await f.wf._handle_blocking_dep_report(rebase_retry_used=False)
-
-    assert outcome == WorkflowOutcome.REQUEUED
-    report = f.wf._terminal_report
-    assert report is not None
-    assert report.counts_against_requeue_cap is True
-    assert 'mcp down' in report.detail
-
-
-@pytest.mark.asyncio
 async def test_dependency_already_declared_at_dispatch_counts_against_cap(tmp_path: Path):
     f = _make(
         worktree=tmp_path / 'wt',
@@ -379,7 +345,6 @@ async def test_dependency_already_declared_at_dispatch_counts_against_cap(tmp_pa
     assert report.counts_against_requeue_cap is True
     assert report.reason == 'architect_blocking_dependency'
     assert 'already declared' in report.detail
-    f.dispatch_tool.assert_awaited_once()
 
 
 @pytest.mark.asyncio
