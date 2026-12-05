@@ -15,7 +15,7 @@ from typing import Any
 from shared.built_on_edge import EdgeKind
 from shared.task_fields import train_id
 
-from orchestrator.attempt_register import AttemptId, AttemptState
+from orchestrator.attempt_register import AttemptId, AttemptRegister, AttemptState
 from orchestrator.delivered_checks import ChecksAtCommit
 from orchestrator.lock_table import Edge
 
@@ -24,6 +24,8 @@ __all__ = [
     'ClaimFacts',
     'PlannedEdge',
     'QueuedWorkRefusal',
+    'RememberedRefusals',
+    'RequeueStreaks',
     'SealedHolder',
     'UnfinishedDependency',
     'dependency_start_refusal',
@@ -173,3 +175,111 @@ def dependency_start_refusal(
     if any(verdict is not ChecksAtCommit.PASSED for verdict in verdicts):
         return QueuedWorkRefusal.DEPENDENCY_CHECK_UNREAD
     return None
+
+
+@dataclass(frozen=True)
+class _Remembered:
+    reason: StrEnum
+    moment: int
+    retry_at: float | None
+
+
+class RememberedRefusals:
+    """Refused starts, each kept until one attempt it was built on changes state (PRD 5.5).
+
+    Keyed by (task, set of attempts): a different set is a different start.
+    A transient refusal also lapses at its ``retry_at``.  In memory only;
+    dropped at a restart (PRD 5.8).
+    """
+
+    def __init__(self) -> None:
+        self._entries: dict[tuple[str, frozenset[AttemptId]], _Remembered] = {}
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def remember(
+        self,
+        task_id: str,
+        attempts: frozenset[AttemptId],
+        reason: StrEnum,
+        *,
+        moment: int,
+        retry_at: float | None = None,
+    ) -> None:
+        self._entries[(task_id, attempts)] = _Remembered(reason, moment, retry_at)
+
+    def refusal(
+        self,
+        task_id: str,
+        attempts: frozenset[AttemptId],
+        *,
+        register: AttemptRegister,
+        now: float,
+    ) -> StrEnum | None:
+        """The remembered reason while it still holds, else None; an entry that no longer holds is dropped."""
+        key = (task_id, attempts)
+        entry = self._entries.get(key)
+        if entry is None:
+            return None
+        if _still_holds(entry, attempts, register=register, now=now):
+            return entry.reason
+        del self._entries[key]
+        return None
+
+    def forget(self, task_id: str) -> None:
+        self._entries = {key: entry for key, entry in self._entries.items() if key[0] != task_id}
+
+
+def _still_holds(
+    entry: _Remembered, attempts: frozenset[AttemptId], *, register: AttemptRegister, now: float,
+) -> bool:
+    if entry.retry_at is not None and now >= entry.retry_at:
+        return False
+    return all(
+        register.state(attempt) is AttemptState.SEALED
+        and not register.resubmitted_since(attempt, entry.moment)
+        for attempt in attempts
+    )
+
+
+class RequeueStreaks:
+    """The storm escape (PRD 5.4): uncounted requeues in a row, and the tasks they escaped.
+
+    A task whose streak reaches the threshold is escaped, offered only
+    ordinary starts until it next starts.  The threshold is passed per note,
+    so a reload applies.  In memory only; dropped at a restart (PRD 5.8).
+    """
+
+    def __init__(self) -> None:
+        self._counts: dict[str, int] = {}
+        self._escaped: set[str] = set()
+
+    def note(self, task_id: str, threshold: int) -> bool:
+        """Count one uncounted requeue; True exactly when it escapes the task."""
+        count = self._counts.get(task_id, 0) + 1
+        self._counts[task_id] = count
+        if task_id in self._escaped or count < threshold:
+            return False
+        self._escaped.add(task_id)
+        return True
+
+    def break_row(self, task_id: str) -> None:
+        """A counted requeue: the row starts again, and an escape stays."""
+        if task_id not in self._escaped:
+            self._counts.pop(task_id, None)
+
+    def started(self, task_id: str) -> bool:
+        """The task started: clear its count and its escape; True when that ended an escape."""
+        self._counts.pop(task_id, None)
+        if task_id not in self._escaped:
+            return False
+        self._escaped.discard(task_id)
+        return True
+
+    def escaped(self, task_id: str) -> bool:
+        return task_id in self._escaped
+
+    def forget(self, task_id: str) -> None:
+        self._counts.pop(task_id, None)
+        self._escaped.discard(task_id)
