@@ -2540,3 +2540,71 @@ class TestAcquireLocalWhenFree:
         assert alloc.is_busy('local') and alloc.free_host_count() == 0
         await alloc.release(handed)
         assert alloc.free_host_count() == 1
+
+
+@pytest.mark.asyncio
+class TestHostAllocatorAcquireNamedRemote:
+    """acquire_remote(name=...) takes one named remote's slot or nothing (task 11000).
+
+    A drift re-run must run on the host that failed, so it cannot take
+    whichever remote happens to be free first.
+    """
+
+    def _make_allocator(self, *, b=None, quarantine=None):
+        from orchestrator.verify_runner import HostAllocator
+        remote_b = b if b is not None else _FakeRemoteRunner('b')
+        return HostAllocator([_FakeRemoteRunner('a'), remote_b], quarantine=quarantine or set())
+
+    async def test_a_named_remote_is_acquired_while_an_earlier_one_is_free(self):
+        alloc = self._make_allocator()
+
+        lease = alloc.acquire_remote(name='b')
+
+        assert lease is not None and lease.name == 'b' and lease.is_local is False
+        assert alloc.is_busy('b') is True
+        assert alloc.is_busy('a') is False
+
+    async def test_a_busy_named_remote_is_not_swapped_for_a_free_one(self):
+        alloc = self._make_allocator()
+        assert alloc.acquire_remote(name='b') is not None
+
+        assert alloc.acquire_remote(name='b') is None
+        assert alloc.is_busy('a') is False
+
+    async def test_a_quarantined_named_remote_is_not_acquired(self):
+        alloc = self._make_allocator(quarantine={'b'})
+
+        assert alloc.acquire_remote(name='b') is None
+        assert alloc.is_busy('a') is False
+
+    async def test_a_parked_named_remote_is_not_acquired(self):
+        remote_b = _FakeRemoteRunnerCancellable('b', cancel_rc=1, probe_sequence=[False] * 20)
+        alloc = self._make_allocator(b=remote_b)
+        lease_a = alloc.acquire_remote()
+        lease_b = alloc.acquire_remote()
+        assert lease_a is not None and lease_b is not None and lease_b.name == 'b'
+
+        async def noop_sleep(_: float) -> None:
+            pass
+
+        assert await alloc.cancel_and_release(lease_b, sleep=noop_sleep, max_attempts=2) is False
+        await alloc.release(lease_a)
+        assert alloc.is_parked('b') is True
+
+        assert alloc.acquire_remote(name='b') is None
+        assert alloc.is_busy('a') is False
+
+    async def test_no_name_keeps_the_first_free_order(self):
+        alloc = self._make_allocator()
+
+        first = alloc.acquire_remote()
+        second = alloc.acquire_remote()
+
+        assert first is not None and first.name == 'a'
+        assert second is not None and second.name == 'b'
+
+    async def test_an_unknown_name_acquires_nothing(self):
+        alloc = self._make_allocator()
+
+        assert alloc.acquire_remote(name='nowhere') is None
+        assert alloc.free_host_count() == 3
