@@ -327,34 +327,22 @@ def select_canonical_payload(
     return survivors[0]
 
 
-def _reconciliation_attr(memory_service: Any, attr: str) -> Any:
-    """Hop config -> reconciliation -> *attr*, tolerating a break at any hop.
+def resolve_topic_anchor_enabled(reconciliation_cfg: object) -> bool:
+    """Whether the topic pin is enabled, read LIVE off the reconciliation config.
 
-    Same shape as ``near_duplicate_guard._reconciliation_attr``: every hop uses
-    ``getattr(..., None)`` so a missing attribute, a ``None`` config, or a
-    ``None`` reconciliation section yields ``None`` rather than raising.
-    """
-    config = getattr(memory_service, 'config', None)
-    reconciliation = getattr(config, 'reconciliation', None)
-    return getattr(reconciliation, attr, None)
-
-
-def resolve_topic_anchor_enabled(memory_service: Any) -> bool:
-    """Whether the topic pin is enabled, read LIVE off the shared config object.
-
-    Returns ``reconciliation.topic_anchored_recall_enabled`` iff the leaf is a
-    real ``bool`` — otherwise :data:`_DEFAULT_TOPIC_ANCHOR_ENABLED`.  The
-    ``isinstance(value, bool)`` guard excludes a missing/``None`` config hop,
-    a wrongly-typed leaf (``1`` and ``'true'`` are NOT bools), and any attribute
-    an unspecced test double might auto-generate — so a non-configuration can
-    never read as a configured flag.
+    Returns ``topic_anchored_recall_enabled`` iff the leaf is a real ``bool`` —
+    otherwise :data:`_DEFAULT_TOPIC_ANCHOR_ENABLED`.  The ``isinstance(value,
+    bool)`` guard excludes a ``None`` config, a missing leaf, a wrongly-typed
+    leaf (``1`` and ``'true'`` are NOT bools), and any attribute an unspecced
+    test double might auto-generate — so a non-configuration can never read as
+    a configured flag.
 
     Called PER SEARCH and never captured at construction.  That live read is
     the whole justification for the knob's GREEN-TIER (hot-reloadable)
     classification in ``config/reload.py``: a value captured at construction
     would not observe an in-place reload and would have to stay restart-only.
     """
-    value = _reconciliation_attr(memory_service, 'topic_anchored_recall_enabled')
+    value = getattr(reconciliation_cfg, 'topic_anchored_recall_enabled', None)
     if isinstance(value, bool):
         return value
     return _DEFAULT_TOPIC_ANCHOR_ENABLED

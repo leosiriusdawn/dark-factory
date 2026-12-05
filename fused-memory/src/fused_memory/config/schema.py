@@ -2462,7 +2462,7 @@ class ReconciliationConfig(BaseModel):
     # match -- so at limit=5 the window fills with siblings and the record that
     # answers the question never appears. Same ownership note as the near-dup fields
     # above: enforced in the SERVICE read path (services/topic_anchor.py::
-    # resolve_topic_anchor_enabled + the anchoring block in MemoryService.search),
+    # resolve_topic_anchor_enabled + services/topic_anchor.py::apply_topic_anchor),
     # colocated on ReconciliationConfig because it is the retrieval-side counterpart
     # to the same duplicate-accretion problem Stage-1 consolidation creates, NOT
     # because the reconciliation subsystem executes it. Read live per
