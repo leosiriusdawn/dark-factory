@@ -7,6 +7,8 @@ facts the scheduler gathers at its claim and its read step.
 
 from __future__ import annotations
 
+from enum import StrEnum
+
 import pytest
 
 from orchestrator.attempt_register import AttemptId, AttemptOrigin, AttemptRegister, AttemptState
@@ -17,6 +19,8 @@ from orchestrator.queued_work_claim import (
     ClaimFacts,
     PlannedEdge,
     QueuedWorkRefusal,
+    RememberedRefusals,
+    RequeueStreaks,
     SealedHolder,
     UnfinishedDependency,
     dependency_start_refusal,
@@ -234,3 +238,149 @@ class TestDependencyStartRefusal:
             'dependency_check_unread', 'not_code_task', 'has_milestone', 'train_member',
             'built_on_requester', 'holds_keys', 'storm_escape', 'remembered_refusal',
         }
+
+
+class _Reason(StrEnum):
+    """A reason of the recorder's own, as T5 records its base refusals."""
+
+    BASE_CONFLICT = 'base_conflict'
+
+
+class TestRememberedRefusals:
+    def _sealed(self, register: AttemptRegister, *task_ids: str) -> frozenset[AttemptId]:
+        attempts = frozenset(register.create(task_id, AttemptOrigin.CLAIM) for task_id in task_ids)
+        for attempt in attempts:
+            register.seal(attempt)
+        return attempts
+
+    def test_a_refusal_holds_while_every_attempt_stays_sealed(self):
+        register = AttemptRegister()
+        attempts = self._sealed(register, 'S1', 'S2')
+        memory = RememberedRefusals()
+        memory.remember('N', attempts, _Reason.BASE_CONFLICT, moment=register.moment)
+
+        assert memory.refusal('N', attempts, register=register, now=0.0) is _Reason.BASE_CONFLICT
+        assert memory.refusal('N', attempts, register=register, now=1e9) is _Reason.BASE_CONFLICT
+
+    def test_a_resubmitted_attempt_voids_it(self):
+        register = AttemptRegister()
+        attempts = self._sealed(register, 'S1', 'S2')
+        memory = RememberedRefusals()
+        memory.remember('N', attempts, Refusal.REMEMBERED_REFUSAL, moment=register.moment)
+        s1 = min(attempts)
+
+        register.work(s1)
+        assert memory.refusal('N', attempts, register=register, now=0.0) is None
+        register.seal(s1)
+        assert memory.refusal('N', attempts, register=register, now=0.0) is None
+
+    def test_an_ended_attempt_voids_it(self):
+        register = AttemptRegister()
+        attempts = self._sealed(register, 'S')
+        memory = RememberedRefusals()
+        memory.remember('N', attempts, _Reason.BASE_CONFLICT, moment=register.moment)
+
+        register.end(min(attempts))
+
+        assert memory.refusal('N', attempts, register=register, now=0.0) is None
+
+    def test_a_different_set_of_attempts_is_a_different_start(self):
+        register = AttemptRegister()
+        both = self._sealed(register, 'S1', 'S2')
+        memory = RememberedRefusals()
+        memory.remember('N', frozenset({min(both)}), _Reason.BASE_CONFLICT, moment=register.moment)
+
+        assert memory.refusal('N', both, register=register, now=0.0) is None
+        assert memory.refusal('M', frozenset({min(both)}), register=register, now=0.0) is None
+
+    def test_a_transient_refusal_lapses_at_its_retry_time(self):
+        register = AttemptRegister()
+        attempts = self._sealed(register, 'S')
+        memory = RememberedRefusals()
+        memory.remember('N', attempts, _Reason.BASE_CONFLICT, moment=register.moment, retry_at=100.0)
+
+        assert memory.refusal('N', attempts, register=register, now=99.0) is _Reason.BASE_CONFLICT
+        assert memory.refusal('N', attempts, register=register, now=100.0) is None
+
+    def test_forget_drops_the_tasks_entries(self):
+        register = AttemptRegister()
+        attempts = self._sealed(register, 'S')
+        memory = RememberedRefusals()
+        memory.remember('N', attempts, _Reason.BASE_CONFLICT, moment=register.moment)
+        memory.remember('M', attempts, _Reason.BASE_CONFLICT, moment=register.moment)
+
+        memory.forget('N')
+
+        assert memory.refusal('N', attempts, register=register, now=0.0) is None
+        assert memory.refusal('M', attempts, register=register, now=0.0) is _Reason.BASE_CONFLICT
+
+    def test_a_stale_entry_is_dropped_when_found(self):
+        register = AttemptRegister()
+        attempts = self._sealed(register, 'S')
+        memory = RememberedRefusals()
+        memory.remember('N', attempts, _Reason.BASE_CONFLICT, moment=register.moment)
+        register.end(min(attempts))
+        assert memory.refusal('N', attempts, register=register, now=0.0) is None
+
+        assert len(memory) == 0
+
+
+class TestRequeueStreaks:
+    def test_the_threshold_th_uncounted_requeue_in_a_row_trips_once(self):
+        streaks = RequeueStreaks()
+
+        assert [streaks.note('N', 3) for _ in range(5)] == [False, False, True, False, False]
+        assert streaks.escaped('N')
+        assert not streaks.escaped('M')
+
+    def test_a_counted_requeue_breaks_the_row(self):
+        streaks = RequeueStreaks()
+        streaks.note('N', 3)
+        streaks.note('N', 3)
+
+        streaks.break_row('N')
+
+        assert [streaks.note('N', 3) for _ in range(3)] == [False, False, True]
+
+    def test_a_counted_requeue_does_not_end_an_escape(self):
+        streaks = RequeueStreaks()
+        for _ in range(3):
+            streaks.note('N', 3)
+
+        streaks.break_row('N')
+
+        assert streaks.escaped('N')
+
+    def test_a_start_ends_an_escape_and_clears_the_count(self):
+        streaks = RequeueStreaks()
+        for _ in range(3):
+            streaks.note('N', 3)
+
+        assert streaks.started('N') is True
+        assert not streaks.escaped('N')
+        assert streaks.started('N') is False
+        assert [streaks.note('N', 3) for _ in range(3)] == [False, False, True]
+
+    def test_a_start_while_not_escaped_reports_no_escape_ended(self):
+        streaks = RequeueStreaks()
+        streaks.note('N', 3)
+
+        assert streaks.started('N') is False
+
+    def test_a_threshold_lowered_below_the_count_trips_on_the_next_note(self):
+        streaks = RequeueStreaks()
+        for _ in range(4):
+            assert not streaks.note('N', 9)
+
+        assert streaks.note('N', 2) is True
+        assert streaks.escaped('N')
+
+    def test_forget_drops_the_tasks_streak(self):
+        streaks = RequeueStreaks()
+        for _ in range(3):
+            streaks.note('N', 3)
+
+        streaks.forget('N')
+
+        assert not streaks.escaped('N')
+        assert [streaks.note('N', 3) for _ in range(3)] == [False, False, True]
