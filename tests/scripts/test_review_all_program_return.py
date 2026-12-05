@@ -238,7 +238,11 @@ def test_a_cancel_lead_action_carries_its_children_map(reader: Any) -> None:
     assert check.ok, check.rejections
     cancel = check.value.lead_actions[-1]
     assert cancel.op is state.LeadActionOp.CANCEL
-    assert cancel.children == CANCEL_CHILDREN
+    assert cancel.children == {'105': {'action': 'repoint', 'onto': (101,)}, '106': {'action': 'keep'}}
+    with pytest.raises(TypeError):
+        cancel.children['107'] = {'action': 'keep'}
+    with pytest.raises(TypeError):
+        cancel.children['106']['action'] = 'moot'
     assert cancel.target == (101,)
     assert all(action.children is None for action in check.value.lead_actions[:-1])
 

@@ -1687,7 +1687,7 @@ def _children_map(value: Any, field: str, rejections: list[Rejection]) -> Any:
     not_objects = sorted(key for key, entry in value.items() if not isinstance(entry, Mapping))
     if not_objects:
         return _reject(rejections, field, f'the dispositions of {not_objects} are not objects')
-    return value
+    return _frozen(value)
 
 
 _LEAD_ACTION_FIELDS = _record(

@@ -108,19 +108,24 @@ def _xref_entries(ret: state.PrdReturn, return_name: str) -> list[_Entry]:
     ]
 
 
-def _target_json(target: Any) -> Any:
-    return list(target) if isinstance(target, tuple) else target
+def _plain_json(value: Any) -> Any:
+    """A validated field as ``json.dumps`` takes it: the inverse of ``state.py::_frozen``."""
+    if isinstance(value, Mapping):
+        return {key: _plain_json(entry) for key, entry in value.items()}
+    if isinstance(value, tuple):
+        return [_plain_json(entry) for entry in value]
+    return value
 
 
 def _children_json(action: state.LeadAction) -> dict[str, Any]:
-    return {} if action.children is None else {'children': dict(action.children)}
+    return {} if action.children is None else {'children': _plain_json(action.children)}
 
 
 def _action_entries(ret: state.PrdReturn, return_name: str) -> list[_Entry]:
     """One ``action`` entry per lead action; ``home_writer.stamp`` mints its id."""
     return [
         (state.LedgerOp.ACTION, {
-            'lead_op': str(action.op), 'task': action.task, 'target': _target_json(action.target),
+            'lead_op': str(action.op), 'task': action.task, 'target': _plain_json(action.target),
             'text': action.text, 'needs_human': action.needs_human, 'return': return_name,
             **_children_json(action),
         })
