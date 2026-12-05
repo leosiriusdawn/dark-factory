@@ -250,3 +250,29 @@ async def test_row_19_kill_switch_honoured_everywhere(gate):
         for unit_id in KEYED_UNITS:
             assert units[unit_id].outcome is not UnitOutcome.CACHE_HIT, unit_id
             assert 'verify cache disabled until' in (units[unit_id].reason or ''), units[unit_id].reason
+
+
+@pytest.mark.asyncio
+async def test_row_7_flake_suppressed_green_not_recorded(gate):
+    gate.arm_flaky()
+
+    result = await gate.merge()
+
+    assert result.passed, result.summary
+    assert result.flake_suppression is not None
+    assert await gate.registry.candidates([*sorted(KEYED_UNITS), keys.TREE_UNIT_ID], per_unit=16) == ()
+
+
+@pytest.mark.asyncio
+async def test_row_8_truncated_session_not_recorded(gate):
+    gate.arm_truncation()
+
+    result = await gate.merge_unrecorded(gate.access())
+    outcome = await gate.record_outcome(result)
+
+    assert result.passed, result.summary
+    recorded = {entry.unit_id for entry in outcome.recorded}
+    assert _ALPHA_TEST not in recorded
+    assert await gate.registry.candidates([_ALPHA_TEST], per_unit=16) == ()
+    assert set(module_units('beta')) <= recorded
+    assert _ALPHA_TEST in outcome.reason and 'collected' in outcome.reason, outcome.reason
