@@ -5490,69 +5490,20 @@ class TestRenderParityReport:
 
 
 # ---------------------------------------------------------------------------
-# ι step-1: VerifyRunnerPool quarantine — pool-level runner quarantine
+# ι step-1: VerifyRunnerPool runner lookup
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-class TestVerifyRunnerPoolQuarantine:
-    """VerifyRunnerPool: quarantine(name) drops a runner from eligible dispatch."""
+class TestVerifyRunnerPoolRunnerLookup:
+    """VerifyRunnerPool: local_runner and eligible_remote name the pool's two kinds of host."""
 
-    def _make_fake_runner(self, name, result=None):
+    def _make_fake_runner(self, name):
         fake = MagicMock(spec=VerifyRunner)
         fake.name = name
         fake.is_local = (name == 'local')
-        fake.run_merge_verify = AsyncMock(return_value=result or _make_pass_result())
         return fake
 
-    async def test_quarantine_sets_is_quarantined_true(self):
-        from orchestrator.verify_runner import VerifyRunnerPool
-        local_fake = self._make_fake_runner('local')
-        laptop_fake = self._make_fake_runner('laptop')
-        pool = VerifyRunnerPool([local_fake, laptop_fake])
-        pool.quarantine('laptop')
-        assert pool.is_quarantined('laptop') is True
-
-    async def test_is_quarantined_false_for_non_quarantined(self):
-        from orchestrator.verify_runner import VerifyRunnerPool
-        local_fake = self._make_fake_runner('local')
-        laptop_fake = self._make_fake_runner('laptop')
-        pool = VerifyRunnerPool([local_fake, laptop_fake])
-        assert pool.is_quarantined('laptop') is False
-
-    async def test_dispatch_routes_to_local_when_remote_quarantined(self):
-        """After quarantine('laptop'), dispatch runs local, not laptop."""
-        from orchestrator.verify_runner import VerifyRunnerPool
-        local_result = _make_pass_result(summary='local result')
-        local_fake = self._make_fake_runner('local', local_result)
-        laptop_fake = self._make_fake_runner('laptop', _make_pass_result(summary='laptop result'))
-        pool = VerifyRunnerPool([local_fake, laptop_fake])
-        pool.quarantine('laptop')
-        result = await pool.dispatch('sha1', _make_spec())
-        assert result is local_result
-        local_fake.run_merge_verify.assert_awaited_once()
-        laptop_fake.run_merge_verify.assert_not_awaited()
-
-    async def test_eligible_remote_returns_none_when_quarantined(self):
-        """eligible_remote() returns None when the remote is quarantined."""
-        from orchestrator.verify_runner import VerifyRunnerPool
-        local_fake = self._make_fake_runner('local')
-        laptop_fake = self._make_fake_runner('laptop')
-        pool = VerifyRunnerPool([local_fake, laptop_fake])
-        pool.quarantine('laptop')
-        assert pool.eligible_remote() is None
-
-    async def test_eligible_remote_returns_runner_after_clear_quarantine(self):
-        """eligible_remote() returns the runner after clear_quarantine."""
-        from orchestrator.verify_runner import VerifyRunnerPool
-        local_fake = self._make_fake_runner('local')
-        laptop_fake = self._make_fake_runner('laptop')
-        pool = VerifyRunnerPool([local_fake, laptop_fake])
-        pool.quarantine('laptop')
-        pool.clear_quarantine('laptop')
-        assert pool.eligible_remote() is laptop_fake
-
-    async def test_local_runner_property_returns_is_local_runner(self):
+    def test_local_runner_property_returns_is_local_runner(self):
         """pool.local_runner returns the runner with is_local=True."""
         from orchestrator.verify_runner import VerifyRunnerPool
         local_fake = self._make_fake_runner('local')
@@ -5560,39 +5511,13 @@ class TestVerifyRunnerPoolQuarantine:
         pool = VerifyRunnerPool([local_fake, laptop_fake])
         assert pool.local_runner is local_fake
 
-    async def test_quarantine_is_idempotent(self):
-        """Quarantining the same runner twice doesn't cause errors."""
+    def test_eligible_remote_is_the_first_non_local_runner(self):
         from orchestrator.verify_runner import VerifyRunnerPool
         local_fake = self._make_fake_runner('local')
         laptop_fake = self._make_fake_runner('laptop')
-        pool = VerifyRunnerPool([local_fake, laptop_fake])
-        pool.quarantine('laptop')
-        pool.quarantine('laptop')
-        assert pool.is_quarantined('laptop') is True
-
-    async def test_clear_quarantine_removes_quarantine(self):
-        """clear_quarantine('laptop') makes is_quarantined('laptop') False."""
-        from orchestrator.verify_runner import VerifyRunnerPool
-        local_fake = self._make_fake_runner('local')
-        laptop_fake = self._make_fake_runner('laptop')
-        pool = VerifyRunnerPool([local_fake, laptop_fake])
-        pool.quarantine('laptop')
-        pool.clear_quarantine('laptop')
-        assert pool.is_quarantined('laptop') is False
-
-    async def test_dispatch_routes_to_local_when_remote_first_and_quarantined(self):
-        """[remote, local] ordering + quarantined remote → dispatch uses local (not runners[0])."""
-        from orchestrator.verify_runner import VerifyRunnerPool
-        local_result = _make_pass_result(summary='local result')
-        local_fake = self._make_fake_runner('local', local_result)
-        remote_fake = self._make_fake_runner('remote')  # is_local=False (name != 'local')
-        # Adversarial ordering: remote is at index 0; old fallback would return runners[0] = remote.
-        pool = VerifyRunnerPool([remote_fake, local_fake])
-        pool.quarantine('remote')
-        result = await pool.dispatch('sha1', _make_spec())
-        assert result is local_result
-        local_fake.run_merge_verify.assert_awaited_once()
-        remote_fake.run_merge_verify.assert_not_awaited()
+        desk_fake = self._make_fake_runner('desk')
+        pool = VerifyRunnerPool([local_fake, laptop_fake, desk_fake])
+        assert pool.eligible_remote() is laptop_fake
 
 
 # ---------------------------------------------------------------------------
@@ -6113,16 +6038,6 @@ class TestDriftDetectorInconclusive:
         await detector.check('sha1', _make_spec())
         escalation_queue.submit.assert_not_called()
 
-    async def test_quarantined_remote_pool_returns_inconclusive(self):
-        """Pool with remote already quarantined → no eligible remote → INCONCLUSIVE."""
-        from orchestrator.verify_runner import DriftDetector, DriftVerdict
-        pool, _, _ = _make_drift_pool()
-        pool.quarantine('laptop')
-        escalation_queue = MagicMock()
-        detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        result = await detector.check('sha1', _make_spec())
-        assert result.verdict == DriftVerdict.INCONCLUSIVE
-
     async def test_local_runner_unavailable_returns_inconclusive(self):
         """Local RunnerUnavailable → INCONCLUSIVE (symmetric with remote, no false alarm)."""
         from orchestrator.verify_runner import DriftDetector, DriftVerdict, RunnerUnavailable
@@ -6527,14 +6442,6 @@ class TestDriftDetectorCheckEnvFaithful:
         await detector.check_env(_ENV_PROBE_SPECS, local_run=local_run)
         escalation_queue.submit.assert_not_called()
 
-    async def test_matching_probes_do_not_quarantine_remote(self):
-        from orchestrator.verify_runner import DriftDetector
-        pool, local_run, _ = _make_env_drift_pool()
-        detector = DriftDetector(pool)
-        await detector.check_env(_ENV_PROBE_SPECS, local_run=local_run)
-        assert pool.is_quarantined('laptop') is False
-        assert pool.eligible_remote() is not None
-
     async def test_rust_toolchain_absent_on_both_hosts_is_not_drift(self):
         """Neither fake host has rustc/cargo/sccache; that must read as parity."""
         from orchestrator.verify_runner import DriftDetector, DriftVerdict
@@ -6702,21 +6609,6 @@ class TestDriftDetectorCheckEnvDivergence:
         second = await detector.check_env(_ENV_PROBE_SPECS, local_run=local_run)
         assert len(_diverging_events(event_store, EventType.verify_env_divergence)) == 2
         assert second.verdict == DriftVerdict.DIVERGE
-
-    async def test_divergence_does_not_quarantine_the_remote(self):
-        """FAIL-SAFE, not fail-closed: env drift alarms, it never benches a host.
-
-        Asserted as an explicit negative because auto-benching a verify host
-        over a cosmetic probe difference is the failure mode this design
-        deliberately refuses.
-        """
-        from orchestrator.verify_runner import DriftDetector
-        pool, local_run, _ = self._diverged()
-        pool.quarantine = MagicMock(side_effect=AssertionError('check_env must not quarantine'))
-        detector = DriftDetector(pool, event_store=MagicMock(), escalation_queue=_FakeEscQueue())
-        await detector.check_env(_ENV_PROBE_SPECS, local_run=local_run)
-        assert pool.is_quarantined('laptop') is False
-        assert pool.eligible_remote() is not None
 
     async def test_open_verdict_drift_l1_does_not_suppress_the_env_escalation(self):
         """Namespace isolation, direction 1.
@@ -7005,7 +6897,7 @@ class TestDriftDetectorCheckEnvInconclusive:
         assert remote_fake.probe_run.issued == []
 
     async def test_no_eligible_remote_is_inconclusive(self):
-        """Lever C off, or the remote already quarantined by the verdict path."""
+        """Lever C off: the pool has no remote runner."""
         from orchestrator.verify_runner import DriftDetector, DriftVerdict, VerifyRunnerPool
         local_fake = MagicMock(spec=VerifyRunner)
         local_fake.name = 'local'
@@ -7019,15 +6911,6 @@ class TestDriftDetectorCheckEnvInconclusive:
         assert result.unavailable_reason is None
         event_store.emit.assert_not_called()
         assert queue.submitted == []
-
-    async def test_remote_quarantined_by_verdict_path_is_inconclusive(self):
-        """Concrete form of the above: check() benched the remote first."""
-        from orchestrator.verify_runner import DriftDetector, DriftVerdict
-        pool, local_run, _ = _make_env_drift_pool()
-        pool.quarantine('laptop')
-        detector = DriftDetector(pool, event_store=MagicMock(), escalation_queue=_FakeEscQueue())
-        result = await detector.check_env(_ENV_PROBE_SPECS, local_run=local_run)
-        assert result.verdict == DriftVerdict.INCONCLUSIVE
 
     async def test_no_local_runner_is_inconclusive(self):
         from orchestrator.verify_runner import DriftDetector, DriftVerdict, VerifyRunnerPool
@@ -7087,15 +6970,6 @@ class TestDriftDetectorCheckEnvInconclusive:
         result = await detector.check_env(_ENV_PROBE_SPECS, local_run=local_run)
         assert result.verdict == DriftVerdict.INCONCLUSIVE
         assert result.unavailable_reason == 'local seam down'
-
-    async def test_inconclusive_does_not_quarantine(self):
-        from orchestrator.verify_runner import DriftDetector, RunnerUnavailable
-        pool, local_run, _ = _make_env_drift_pool(
-            remote_raises=RunnerUnavailable('laptop unreachable')
-        )
-        detector = DriftDetector(pool, event_store=MagicMock(), escalation_queue=_FakeEscQueue())
-        await detector.check_env(_ENV_PROBE_SPECS, local_run=local_run)
-        assert pool.is_quarantined('laptop') is False
 
 
 class TestEnvDriftCheckResultUnavailableReasonInvariant:
@@ -7380,7 +7254,6 @@ class TestDriftDetectorCheckEnvUnreachableRemote:
         assert unbindable.is_faithful is True
         event_store.emit.assert_not_called()
         assert queue.submitted == []
-        assert pool.is_quarantined('laptop') is False
         assert unbindable.unavailable_reason is not None
         assert 'unix_listener: cannot bind to path' in unbindable.unavailable_reason
         assert 'laptop.local' in unbindable.unavailable_reason

@@ -2874,30 +2874,11 @@ class VerifyRunnerPool:
         # task-1920: thread archive_root into RemoteRunner.run_merge_verify so failed
         # remote-verify stderr is archived beside local merge-verify logs for triage.
         self._archive_root = archive_root
-        # ι: quarantine set — names of runners dropped from eligible dispatch.
-        # Local (is_local) is the trust anchor and is never quarantined.
-        self._quarantined: set[str] = set()
         self._on_unavailable = on_unavailable
         self._verify_cache_registry = verify_cache_registry
         self._remote_cache = (
             None if verify_cache_modes is None else RemoteCache.of(verify_cache_registry, verify_cache_modes)
         )
-
-    # ------------------------------------------------------------------
-    # ι: quarantine API
-    # ------------------------------------------------------------------
-
-    def quarantine(self, name: str) -> None:
-        """Mark runner *name* as quarantined; idempotent."""
-        self._quarantined.add(name)
-
-    def clear_quarantine(self, name: str) -> None:
-        """Remove runner *name* from quarantine; idempotent."""
-        self._quarantined.discard(name)
-
-    def is_quarantined(self, name: str) -> bool:
-        """Return True if runner *name* is currently quarantined."""
-        return name in self._quarantined
 
     def report_unavailable(self, name: str, exc: RunnerUnavailable) -> None:
         """Hand runner *name*'s RunnerUnavailable to this pool's *on_unavailable* sink."""
@@ -2910,21 +2891,16 @@ class VerifyRunnerPool:
         return self._local
 
     def eligible_remote(self) -> VerifyRunner | None:
-        """First non-local runner that is not quarantined, or None."""
-        for runner in self._runners:
-            if not runner.is_local and runner.name not in self._quarantined:
-                return runner
-        return None
+        """The first non-local runner, or None."""
+        return next((runner for runner in self._runners if not runner.is_local), None)
 
     def _select_runner(self) -> VerifyRunner:
-        """Prefer-remote: return the first non-quarantined non-local runner; fall back to local or runners[0].
+        """Prefer-remote: the first non-local runner; else local, else runners[0].
 
         The K-permit free/busy refinement (load-based selection) is ζ.
         RemoteRunner.is_local is False, so it is selected over LocalRunner.
-        Quarantined non-local runners are skipped; local is the trust anchor.
-        Delegates to eligible_remote() to avoid duplicating the quarantine predicate,
-        then falls back to self._local rather than self._runners[0] so the quarantine
-        invariant holds regardless of pool construction order.
+        Falls back to self._local rather than self._runners[0] so the choice
+        holds regardless of pool construction order.
         """
         eligible = self.eligible_remote()
         if eligible is not None:
@@ -3772,9 +3748,8 @@ class EnvDriftCheckResult:
 
     Sibling of DriftCheckResult, and deliberately a SEPARATE type: the two
     checks answer different questions (do the hosts AGREE? vs are the hosts
-    the SAME?) and, crucially, have different remedies.  DriftCheckResult
-    carries a `quarantined` flag; this one does not, because env divergence
-    never benches a host — see check_env's fail-safe note.
+    the SAME?) and, crucially, have different remedies.  Neither benches a
+    host — see check_env's fail-safe note.
 
     Fields
     ------
@@ -4080,9 +4055,8 @@ class DriftDetector:
         :meth:`check_env_safely` logs once at INFO; every other INCONCLUSIVE
         carries None.
         INCONCLUSIVE covers every reason the check could not be TAKEN — no
-        probes declared, no local runner, no eligible remote (including one
-        the verdict path just quarantined), a remote that is not a
-        RemoteRunner, or a transport failure (an UNREACHABLE host, which ssh
+        probes declared, no local runner, no eligible remote, a remote that
+        is not a RemoteRunner, or a transport failure (an UNREACHABLE host, which ssh
         reports as rc=255 and ``RemoteRunner.env_probe_run`` converts into
         RunnerUnavailable) — never a finding about the hosts.  Alarming on any
         of those would train operators to ignore the alarm, and here it would
@@ -4103,13 +4077,11 @@ class DriftDetector:
 
         FAIL-SAFE, NOT FAIL-CLOSED
         --------------------------
-        This method NEVER calls ``self._pool.quarantine``, unlike ``check()``.
-        A verdict split can land unverified code on main, so benching the
-        remote is proportionate there.  A probe-version skew is a loud
-        operator signal, and auto-benching a verify host over a cosmetic
-        difference would cost more than the divergence it reports.  Whether
-        env drift should ever quarantine is an operator policy decision, not
-        one for this detector to make silently.
+        This method benches no host.  A probe-version skew is a loud operator
+        signal, and auto-benching a verify host over a cosmetic difference
+        would cost more than the divergence it reports.  Whether env drift
+        should ever quarantine is an operator policy decision, not one for
+        this detector to make silently.
         """
         # Validate the SELECTION before anything else, including before the
         # no-probes guard.  An unknown or empty `dimensions` is a caller error,
@@ -4134,8 +4106,7 @@ class DriftDetector:
         local = self._pool.local_runner
         remote = self._pool.eligible_remote()
         if local is None or remote is None:
-            # Lever C not configured, or the verdict path already quarantined
-            # the remote.  Mirrors check()'s same-shaped guard.
+            # Lever C not configured.  Mirrors check()'s same-shaped guard.
             return inconclusive
 
         # Duck-typed rather than a Protocol method: env_probe_run is a
@@ -4292,10 +4263,7 @@ class DriftDetector:
             self._escalation_queue.submit(esc)
             escalated = True
 
-        # NO self._pool.quarantine call here — see this method's docstring.
-        # check() quarantines because a verdict split can land unverified code
-        # on main; a probe-version skew does not, and benching a verify host
-        # over a cosmetic difference would cost more than the finding.
+        # No host is benched here — see this method's docstring.
         return EnvDriftCheckResult(
             verdict=DriftVerdict.DIVERGE,
             is_faithful=False,
@@ -4307,10 +4275,6 @@ class DriftDetector:
 
     async def check_env_safely(self, probes: Sequence[EnvProbeConfig]) -> None:
         """:meth:`check_env` over ``config.verify_env_probes``, for the land-hook drift path.
-
-        Call it BEFORE :meth:`check`: ``check`` quarantines the remote on
-        verdict divergence, after which there is no eligible remote and the
-        env check could only ever report INCONCLUSIVE.
 
         Never raises.  The verdict check that follows is the load-bearing
         alarm, and this is a newer detective in front of it, so any failure
@@ -4691,9 +4655,9 @@ class HostAllocator:
 
     Shared quarantine
     -----------------
-    The quarantine set is passed by reference so HostAllocator-driven
-    (RunnerUnavailable) and DriftDetector-driven quarantines share one
-    source of truth with the lane's quarantine set
+    The quarantine set is passed by reference so RunnerUnavailable benches and
+    the land-time cross-check's divergence quarantine share one source of
+    truth with the lane's quarantine set
     (``merge_lane/host_quarantine.py::HostQuarantine``).
     ``clear_quarantine(name)`` discards from this same set; because it is
     shared by reference the host immediately becomes acquire_remote()-eligible
@@ -4892,8 +4856,7 @@ class HostAllocator:
     def clear_quarantine(self, name: str) -> None:
         """Remove a host from the shared quarantine set (idempotent).
 
-        Mirrors :meth:`VerifyRunnerPool.clear_quarantine`.  Because the
-        quarantine set is shared by reference with
+        Because the quarantine set is shared by reference with
         ``merge_lane/host_quarantine.py::HostQuarantine``, discarding *name* here immediately makes the
         host eligible for :meth:`acquire_remote` again — no restart required.
 
@@ -4951,13 +4914,11 @@ class HostAllocator:
     def is_quarantined(self, name: str) -> bool:
         """Return True if host *name* is currently quarantined.
 
-        Mirrors :meth:`VerifyRunnerPool.is_quarantined`.  Because the
-        quarantine set is shared **by reference** with
+        Because the quarantine set is shared **by reference** with
         ``merge_lane/host_quarantine.py::HostQuarantine``, this reflects every writer of that set — not
-        just :meth:`quarantine_and_release`, but also the DriftDetector-driven
-        verdict-divergence quarantines and the land-time per-land cross-check,
-        which add names to the worker's set directly without going through the
-        allocator.
+        just :meth:`quarantine_and_release`, but also the land-time per-land
+        cross-check, which adds names to the worker's set directly without
+        going through the allocator.
 
         A name this allocator does not manage returns its membership in the
         shared set rather than raising — the read is pure set membership, not
