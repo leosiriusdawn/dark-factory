@@ -155,6 +155,18 @@ class TestBuildGroupedDocument:
             'TypeError comparing None to str'
         )
 
+    @pytest.mark.asyncio
+    async def test_children_of_no_listed_kind_still_yield_an_empty_block(self):
+        """A non-zero total is children that EXIST, whatever kind they are."""
+        service = stub_service([], counts={TOTAL_COUNT_KEY: 2})
+
+        block = await build_grouped_document(service, PROJECT_ID, CANONICAL_ID)
+
+        assert block == {'amendments': [], 'amendment_count': 0, 'sighting_count': 0}, (
+            'A parent that demonstrably has children must not read as childless '
+            f'(None) just because none is an amendment or a sighting, got {block!r}'
+        )
+
 
 class TestGroupSearchResults:
     """List-level collapse: children fold into their parent's grouped hit."""
