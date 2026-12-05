@@ -235,6 +235,8 @@ SKILLS_CONSUMING_TESTS = (
     "tests/scripts/test_merge_marker_search_snippets.py",
     # Reads skills/unblock/SKILL.md and skills/unblock-low-risk/SKILL.md to mirror DEFECT_TEST_RULE (task 7047).
     "tests/scripts/test_defect_rule_mirror.py",
+    # Reads skills/cancel-with-children/SKILL.md to pin its decision table to the shared render (task 8146).
+    "tests/scripts/test_cancel_with_children_skill.py",
 )
 
 
