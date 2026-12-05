@@ -5886,11 +5886,10 @@ class TestDriftDetectorDivergence:
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
         await detector.check('mydivergesha', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         esc = escalation_queue.submit.call_args[0][0]
-        assert "remote_category='merge_flake_suppressed'" in esc.detail
-        # Regression guard: the pre-existing detail content survives.
-        assert "merge_sha='mydivergesha'" in esc.detail
-        assert "local_runner='local'" in esc.detail
-        assert "remote_runner='laptop'" in esc.detail
+        assert 'merge_flake_suppressed' in esc.detail
+        assert 'mydivergesha' in esc.detail
+        assert 'local' in esc.detail
+        assert 'laptop' in esc.detail
         # The operator footnote fires when an arm IS suppressed.  Pinned by the
         # stable function identifier it names, not by its prose wording.
         assert 'apply_merge_flake_suppression' in esc.detail
@@ -5906,8 +5905,8 @@ class TestDriftDetectorDivergence:
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
         await detector.check('divergesha', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         esc = escalation_queue.submit.call_args[0][0]
-        assert "local_category='merge_flake_suppressed'" in esc.detail
-        assert "remote_category='test_failure'" in esc.detail
+        assert 'merge_flake_suppressed' in esc.detail
+        assert 'test_failure' in esc.detail
 
     async def test_diverge_escalation_detail_carries_categories_when_neither_suppressed(self):
         """Always-populated at the escalation artifact, including the '' arm."""
@@ -5920,8 +5919,7 @@ class TestDriftDetectorDivergence:
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
         await detector.check('divergesha', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         esc = escalation_queue.submit.call_args[0][0]
-        assert "local_category='test_failure'" in esc.detail
-        assert "remote_category=''" in esc.detail
+        assert 'test_failure' in esc.detail
         # ...and the suppression footnote is omitted entirely, so it never
         # dilutes the artifact with guidance irrelevant to this divergence.
         assert 'apply_merge_flake_suppression' not in esc.detail
@@ -6087,6 +6085,21 @@ class TestDriftDetectorConclusion:
         )
         assert 'test_failure' in esc.detail
         assert 'lint_error' in esc.detail
+
+    @pytest.mark.parametrize('failing_host', ['local', 'laptop'])
+    async def test_the_escalation_names_the_host_that_failed_twice(self, failing_host):
+        from orchestrator.verify_runner import DriftDetector
+        pool, local_fake, remote_fake = _make_drift_pool()
+        failing_fake = local_fake if failing_host == 'local' else remote_fake
+        failing_fake.run_merge_verify = AsyncMock(return_value=_make_fail_result(category='test_failure'))
+        queue = _drift_queue()
+        detector = DriftDetector(pool, escalation_queue=queue)
+
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
+
+        [esc] = [call.args[0] for call in queue.submit.call_args_list]
+        assert failing_host in esc.summary
+        assert ('run_verdict_parity' in esc.suggested_action) is (failing_host == 'laptop')
 
     async def test_an_incomplete_first_leg_is_no_result_and_reruns_nothing(self):
         from orchestrator.verify_runner import DriftDetector, DriftVerdict

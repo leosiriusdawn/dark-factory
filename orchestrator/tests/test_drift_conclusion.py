@@ -16,6 +16,7 @@ from orchestrator.drift_conclusion import (
     DriftLegRun,
     DriftOutcome,
     conclude,
+    divergence_escalation,
 )
 from orchestrator.verify import VerifyResult
 
@@ -283,3 +284,78 @@ async def test_a_same_commit_pass_is_decided_before_main_tip_is_asked(failing):
     assert finding.outcome is DriftOutcome.FLAKED
     assert finding.tip_run is None
     assert probe.tip_calls == []
+
+
+def _diverged(failing: DriftLeg, *, passing_category: str = '') -> DriftFinding:
+    """A DIVERGED finding whose failing leg failed at the checked commit, its re-run and the tip."""
+    passing = _result(passed=True, category=passing_category, incomplete_causes=[])
+    local, remote = _first_runs({failing: FAIL, _other(failing): passing})
+    return DriftFinding(
+        DriftOutcome.DIVERGED,
+        SHA,
+        local,
+        remote,
+        rerun=_run(failing, _result(passed=False, category='lint_error', incomplete_causes=[])),
+        tip_run=_run(failing, _result(passed=False, category='type_error', incomplete_causes=[]), sha=TIP),
+    )
+
+
+@pytest.mark.parametrize('failing', list(DriftLeg))
+def test_the_divergence_escalation_names_the_host_that_failed_and_how(failing):
+    esc = divergence_escalation(_diverged(failing), escalation_id='esc-__drift__-1')
+
+    host = HOSTS[failing]
+    for text in (esc.summary, esc.detail, esc.suggested_action):
+        assert host in text
+    for text in (esc.summary, esc.detail):
+        assert 'test_failure' in text
+        assert 'completed' in text
+
+
+@pytest.mark.parametrize('failing', list(DriftLeg))
+def test_the_divergence_escalation_detail_names_every_run(failing):
+    finding = _diverged(failing)
+
+    detail = divergence_escalation(finding, escalation_id='esc-__drift__-1').detail
+
+    for run in (finding.local, finding.remote, finding.rerun, finding.tip_run):
+        assert run is not None
+        assert run.host in detail
+        assert run.sha in detail
+        assert str(run.passed) in detail
+        assert run.category in detail
+
+
+@pytest.mark.parametrize(('failing', 'names_parity'), [
+    (DriftLeg.REMOTE, True),
+    (DriftLeg.LOCAL, False),
+])
+def test_only_a_failing_remote_is_sent_to_re_prove_its_environment(failing, names_parity):
+    action = divergence_escalation(_diverged(failing), escalation_id='esc-__drift__-1').suggested_action
+
+    assert ('run_verdict_parity' in action) is names_parity
+    assert 'clear_quarantine' not in action
+
+
+@pytest.mark.parametrize('failing', list(DriftLeg))
+def test_the_divergence_escalation_keeps_its_routing(failing):
+    esc = divergence_escalation(_diverged(failing), escalation_id='esc-__drift__-1')
+
+    assert esc.id == 'esc-__drift__-1'
+    assert esc.task_id == '__drift__'
+    assert esc.category == 'verify_drift_divergence'
+    assert esc.level == 1
+    assert esc.severity == 'blocking'
+    assert esc.agent_role == 'orchestrator-drift-detector'
+
+
+@pytest.mark.parametrize(('passing_category', 'footnoted'), [
+    ('merge_flake_suppressed', True),
+    ('', False),
+], ids=['suppressed_green', 'clean_green'])
+def test_the_flake_suppression_footnote_appears_only_for_a_suppressed_run(passing_category, footnoted):
+    finding = _diverged(DriftLeg.LOCAL, passing_category=passing_category)
+
+    detail = divergence_escalation(finding, escalation_id='esc-__drift__-1').detail
+
+    assert ('apply_merge_flake_suppression' in detail) is footnoted
