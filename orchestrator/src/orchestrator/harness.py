@@ -367,6 +367,7 @@ from orchestrator.workflow import (
     WorkflowOutcome,
     build_workflow,
 )
+from orchestrator.workflow_types import SHUTDOWN_DRAIN_CANCEL_REASON
 from orchestrator.worktree_identity import identities_match, read_worktree_title
 from orchestrator.zero_progress_requeue import (
     ZeroProgressRequeueTracker,
@@ -11209,7 +11210,11 @@ class Harness:
                 steward_cost_usd=steward_cost,
                 steward_invocations=steward_invocations,
                 completed_at=datetime.now(UTC).isoformat(),
-                block_reason=terminal_report.reason,
+                block_reason=(
+                    self._attributed_cancel_reason(assignment.task_id, lease)
+                    if terminal_report.hard_cancelled
+                    else terminal_report.reason
+                ),
                 block_detail=terminal_report.detail,
                 # REVIEW-CYCLE-1 fix: block_phase comes from blocked_from_phase
                 # (the PRE-block WORKING phase), NOT terminal_report.phase (the
@@ -11331,20 +11336,8 @@ class Harness:
                 task_id=assignment.task_id,
                 title=assignment.task.get('title', ''),
                 outcome=WorkflowOutcome.CANCELLED,
-                # Ladder: stamped cause → drain → honest residue.  Never a
-                # guess that an unattributed cancel "must have been" a drain.
-                block_reason=(
-                    (
-                        self._cancel_causes().pop(assignment.task_id, None)
-                        if self._owns_slot(assignment.task_id, lease)
-                        # Force-released (task 6660): only the watcher's
-                        # hard-cancel leads there, and the cause registry may
-                        # hold a re-dispatch's entry by now.
-                        else 'terminal_status_cancel'
-                    )
-                    or ('shutdown_drain' if getattr(self, '_draining', False)
-                        else 'cancelled_unattributed')
-                ),
+                completed_at=datetime.now(UTC).isoformat(),
+                block_reason=self._attributed_cancel_reason(assignment.task_id, lease),
                 block_phase=_block_phase,
             )
             # Task 3172: emit on the cancel path too.  Before this, the emit
@@ -15620,6 +15613,26 @@ class Harness:
         """True while *lease* is *task_id*'s registered slot, i.e. not force-released."""
         return self._slot_lease_registry().get(task_id) is lease
 
+    def _attributed_cancel_reason(self, task_id: str, lease: SlotLease) -> str:
+        """Why this harness hard-cancelled *task_id*'s slot (task 3172 ladder).
+
+        Stamped cause, then the shutdown drain, then the honest residue: never
+        a guess that an unattributed cancel "must have been" a drain.  The
+        stamped cause is consumed once, so a re-dispatch cannot inherit it.  A
+        force-released slot (task 6660) is reached only through the watcher's
+        hard-cancel, and the registry may hold a re-dispatch's entry by now.
+        """
+        stamped = (
+            self._cancel_causes().pop(task_id, None)
+            if self._owns_slot(task_id, lease)
+            else 'terminal_status_cancel'
+        )
+        if stamped:
+            return stamped
+        if getattr(self, '_draining', False):
+            return SHUTDOWN_DRAIN_CANCEL_REASON
+        return 'cancelled_unattributed'
+
     async def _force_release_wedged_slot(self, task_id: str, status: str, polls: int) -> None:
         """Release the slot and module locks of a terminal task whose workflow
         never ended after its hard-cancel.
@@ -15745,8 +15758,9 @@ class Harness:
 
         ``reason`` (task 3172) records WHY, stamped into
         ``_workflow_cancel_causes`` immediately before ``task.cancel()`` and
-        consumed once by ``_run_slot``'s ``except asyncio.CancelledError``
-        handler, which surfaces it as the synthetic report's ``block_reason``.
+        consumed once by :meth:`_attributed_cancel_reason` on either exit of
+        ``_run_slot`` (a cancel run() caught itself, or one landing outside
+        it), which surfaces it as the report's ``block_reason``.
         Idempotent under the repeated at/above-threshold polls the
         terminal-status watcher makes.
 
@@ -15757,7 +15771,8 @@ class Harness:
         - ``'terminal_status_cancel'``   — the terminal-status watcher.
         - ``'action_teardown:<action>'`` — escalation-action teardown
           (restart / park / abandon).
-        - ``'shutdown_drain'``          — ``run()``'s finally drained the slot.
+        - ``SHUTDOWN_DRAIN_CANCEL_REASON`` (``'shutdown_drain'``) —
+          ``run()``'s finally drained the slot.
         - ``'cancelled_unattributed'``  — the honest residue.  A NEW cancel
           source that does not register itself here lands in this bucket; that
           is a signal to add a member above, never something to guess about.
