@@ -4,7 +4,11 @@ that run the real verify-cache entry points against it."""
 from __future__ import annotations
 
 import resource
+import sqlite3
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -17,10 +21,13 @@ from _verify_cache_fixtures import (
     entries_for,
     gate_code,
     head_of,
+    merge_gate,
     merge_pool,
     module_units,
     pin_interpreter,
     ran_legs,
+    record_run,
+    task_verify,
     use_real_legs,
 )
 from _verify_cache_plugin_fixture import plugin_seed_files
@@ -28,7 +35,8 @@ from _verify_cache_plugin_fixture import plugin_seed_files
 from orchestrator.config import ModuleConfig, OrchestratorConfig, VerifyCacheConfig, load_config
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.verify import VerifyResult
-from orchestrator.verify_cache.registry import Entry, Registry, registry_db_path
+from orchestrator.verify_cache.registry import Entry, PolicyState, Registry, registry_db_path
+from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.verify_evidence import Leg
 from orchestrator.verify_runner import build_merge_verify_spec
 
@@ -42,7 +50,11 @@ INTERPRETER = '3.13.9.final.0'
 ROOT_CONFIG = 'dark-factory-orchestrator.yaml'
 
 _LEGS = frozenset(leg.value for leg in Leg)
+#: The markers file, as a leg command names it.
+_MARKERS = f'"${MARKERS_ENV}"'
 _GREEN = 'green\n'
+#: How long a verify waits on a registry another connection holds before calling it unavailable.
+_LOCKED_BUSY_TIMEOUT_MS = 50
 
 
 def uv_lock(revision: int = 1) -> str:
@@ -63,11 +75,10 @@ def package_lock(pyright: str = '1.1.400') -> str:
 
 
 def _module_config(prefix: str, *, never: bool = False) -> str:
-    marker = f'"${MARKERS_ENV}"'
     return (
         f'test_command: pytest {prefix}/tests -q\n'
-        f"lint_command: 'echo {prefix}:lint >> {marker}'\n"
-        f"type_check_command: 'echo {prefix}:type >> {marker}'\n"
+        f"lint_command: 'echo {prefix}:lint >> {_MARKERS}'\n"
+        f"type_check_command: 'echo {prefix}:type >> {_MARKERS}'\n"
         + ('verify_cache: never\n' if never else '')
     )
 
@@ -133,7 +144,8 @@ _ROOT_FILES = {
     ROOT_CONFIG: (
         'project_root: "${PROJECT_ROOT:.}"\n'
         'merge_verify_workspace: true\nmerge_verify_breadth: full\nverify_cold_preprovision_command: ""\n'
-        'test_command: pytest\nlint_command: ruff check\ntype_check_command: pyright\n'
+        f"test_command: pytest\nlint_command: 'echo root:lint >> {_MARKERS}'\n"
+        f"type_check_command: 'echo root:type >> {_MARKERS}'\n"
     ),
     'plans/x.yaml': 'x: 1\n',
     'plans/alpha_flag.txt': _GREEN,
@@ -215,6 +227,42 @@ class GateWorkspace:
         config = self.config(modes)
         pool = merge_pool(self.repo, config, self.modules, self.registry, self.store, code=self.code)
         return await pool.dispatch(head_of(self.repo), build_merge_verify_spec(config, self.modules, None))
+
+    async def merge_unrecorded(self, access: CacheAccess, modes: VerifyCacheConfig = ON_MODES) -> VerifyResult:
+        """A merge gate at HEAD deciding through *access*, with no pool to consume or record."""
+        clear_markers(self.markers)
+        return await merge_gate(self.repo, self.config(modes), self.modules, access)
+
+    async def task(self, task_files: list[str], modes: VerifyCacheConfig = ON_MODES) -> VerifyResult:
+        """A task verify of *task_files* at HEAD, as the workflow runs one, deciding against the registry."""
+        clear_markers(self.markers)
+        (self.repo / '.task').mkdir(exist_ok=True)
+        return await task_verify(
+            self.repo, self.config(modes), self.modules, CacheAccess(self.registry, self.code), task_files,
+        )
+
+    async def record(self, result: VerifyResult) -> dict[str, Entry]:
+        """Record a green task verify's admitted greens, as the workflow does."""
+        return await record_run(self.registry, result)
+
+    @contextmanager
+    def locked_registry(self) -> Iterator[CacheAccess]:
+        """A cache access whose every registry read meets the registry file held locked by another connection."""
+        with closing(sqlite3.connect(self.registry.path, isolation_level=None)) as holder:
+            holder.execute('PRAGMA locking_mode=EXCLUSIVE')
+            holder.execute('BEGIN EXCLUSIVE')
+            yield CacheAccess(Registry(self.registry.path, busy_timeout_ms=_LOCKED_BUSY_TIMEOUT_MS), self.code)
+
+    async def disable(self, until: datetime, reason: str) -> None:
+        """Trip the kill switch until *until*, through the registry's own writer."""
+        now = datetime.now(UTC)
+        await self.registry.write_policy_state(PolicyState(
+            disabled_until=until, reason=reason, streak=2, leaks=('leak-1', 'leak-2'), updated_at=now,
+        ))
+
+    def flag(self, module: str, value: str) -> None:
+        """Commit *module*'s data flag, which its flag test requires to read ``green``."""
+        self.commit(f'plans/{module}_flag.txt', f'{value}\n')
 
     async def merge_on_own_time(self, modes: VerifyCacheConfig = ON_MODES) -> tuple[VerifyResult, float]:
         """:meth:`merge`, and the CPU seconds its legs spent."""

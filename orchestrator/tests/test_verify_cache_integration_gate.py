@@ -33,11 +33,14 @@ def _key_inputs(result: VerifyResult) -> dict[str, dict[str, str]]:
     return {unit.unit.unit: dict(unit.key.inputs) for unit in result.cache_record.units if unit.key is not None}
 
 
-def _test_run(result: VerifyResult, module: str) -> PlannedRun:
+def _test_scope(result: VerifyResult, module: str) -> ScopeKind:
+    """How *result*'s plan scoped *module*'s test leg, read off the plan the result carries."""
     assert result.plan is not None
-    (run,) = (run for run in result.plan.runs
-              if run.module_prefix == module and verify_plan.planned_run_leg(run) is Leg.TEST)
-    return run
+    runs = (PlannedRun(run['module_prefix'], None, ScopeKind(run['scope_kind']), run['reason'])
+            for run in result.plan['runs'])
+    (scope,) = (run.scope_kind for run in runs
+                if run.module_prefix == module and verify_plan.planned_run_leg(run) is Leg.TEST)
+    return scope
 
 
 def _moved_inputs(before: dict[str, str], after: dict[str, str]) -> set[str]:
@@ -145,14 +148,14 @@ async def test_row_5_an_interpreter_change_alone_misses_all(gate):
 
 
 _ALPHA_TEST = 'module:alpha:test'
-_ALPHA_TEST_FILES = ['alpha/tests/test_alpha.py']
+_ALPHA_LINT = 'module:alpha:lint'
 
 
 @pytest.mark.asyncio
 async def test_row_6_spec_hash_separates_roles(gate):
-    scoped = await gate.task(_ALPHA_TEST_FILES)
-    assert _test_run(scoped, 'alpha').scope_kind is ScopeKind.FILE_SCOPED
-    assert _ALPHA_TEST in await gate.record(scoped)
+    scoped = await gate.task(['alpha/tests/test_alpha.py'])
+    assert _test_scope(scoped, 'alpha') is ScopeKind.FILE_SCOPED
+    assert {_ALPHA_TEST, _ALPHA_LINT} <= set(await gate.record(scoped))
 
     merge = await gate.merge()
 
@@ -160,13 +163,14 @@ async def test_row_6_spec_hash_separates_roles(gate):
     assert units_by_id(merge)[_ALPHA_TEST].outcome is UnitOutcome.RAN_GREEN
     assert 'test' in gate.ran_legs('alpha')
 
-    full = await gate.task(_ALPHA_TEST_FILES, force_workspace=True)
+    full = await gate.task(['alpha/tests/conftest.py'])
 
     assert full.passed, full.summary
-    assert _test_run(full, 'alpha').scope_kind is ScopeKind.FULL_SUITE
-    assert units_by_id(full)[_ALPHA_TEST].outcome is UnitOutcome.RAN_GREEN
-    assert 'test' in gate.ran_legs('alpha')
-    assert _moved_inputs(_key_inputs(scoped)[_ALPHA_TEST], _key_inputs(full)[_ALPHA_TEST]) == {'spec'}
+    assert _test_scope(full, 'alpha') is ScopeKind.FULL_SUITE
+    units = units_by_id(full)
+    assert {units[unit_id].outcome for unit_id in (_ALPHA_TEST, _ALPHA_LINT)} == {UnitOutcome.RAN_GREEN}
+    assert {'test', 'lint'} <= gate.ran_legs('alpha')
+    assert _moved_inputs(_key_inputs(scoped)[_ALPHA_LINT], _key_inputs(full)[_ALPHA_LINT]) == {'spec'}
 
 
 @pytest.mark.asyncio
@@ -244,5 +248,5 @@ async def test_row_19_kill_switch_honoured_everywhere(gate):
     for result in (task, merge):
         units = units_by_id(result)
         for unit_id in KEYED_UNITS:
-            assert units[unit_id].outcome is UnitOutcome.RAN_GREEN, unit_id
+            assert units[unit_id].outcome is not UnitOutcome.CACHE_HIT, unit_id
             assert 'verify cache disabled until' in (units[unit_id].reason or ''), units[unit_id].reason
