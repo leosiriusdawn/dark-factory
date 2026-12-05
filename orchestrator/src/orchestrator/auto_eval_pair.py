@@ -10,11 +10,16 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 from shared.task_metadata import DoneProvenance
 from shared.task_statuses import TaskStatus
+
+from orchestrator.merge_lane.landing_evidence import Containment, classify_containment
+
+if TYPE_CHECKING:
+    from orchestrator.git_ops import GitOps
 
 _IN_FLIGHT: frozenset[str] = frozenset({
     TaskStatus.IN_PROGRESS,
@@ -90,3 +95,26 @@ class PartnerLanding:
             f'auto-eval pair: partner task {self.partner_id} landed as {self.commit} '
             f'(done_provenance kind={self.kind}); task {task_id}\'s branch adds nothing beyond main'
         )
+
+
+_ADDS_NOTHING_BY_CONTAINMENT: Mapping[Containment, bool | None] = {
+    Containment.CONTAINED: True,
+    Containment.NOT_CONTAINED: False,
+    Containment.UNKNOWN: None,
+}
+
+
+async def branch_adds_nothing(git_ops: GitOps, branch: str) -> bool | None:
+    """Whether *branch* carries nothing main lacks; ``None`` when git cannot say.
+
+    An absent branch carries nothing. Otherwise every commit the branch has
+    beyond main must already be on main by patch id.
+    """
+    tip = await git_ops.resolve_branch_sha(branch)
+    if tip is None:
+        return True
+    main_sha = await git_ops.resolve_branch_sha(git_ops.config.main_branch)
+    if main_sha is None:
+        return None
+    containment = await classify_containment(git_ops, tip=tip, target=main_sha)
+    return _ADDS_NOTHING_BY_CONTAINMENT[containment]
