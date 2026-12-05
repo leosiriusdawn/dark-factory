@@ -28,7 +28,7 @@ from shared.defects import (
     issue_kind_of,
     mint_review_ref,
 )
-from shared.mcp_envelope import parse_tool_result, write_failure_reason
+from shared.mcp_envelope import tool_write_failure
 
 from orchestrator.defect_records import readable_records
 from orchestrator.review_issue_contract import IssueField
@@ -157,13 +157,6 @@ def _arguments(project_root: str, task_id: str, event: ReviewDefectEvent) -> dic
     return arguments
 
 
-def _failure_of(body: object) -> str | None:
-    reply, envelope_error = parse_tool_result(body, None, dict)
-    if envelope_error is not None:
-        return f'reply was not a tool result: {envelope_error}'
-    return write_failure_reason(reply)
-
-
 async def _send_one(
     dispatch: DefectToolDispatch, project_root: str, task_id: str, event: ReviewDefectEvent,
 ) -> DefectWrite:
@@ -173,7 +166,7 @@ async def _send_one(
     except Exception as exc:
         failure: str | None = f'{type(exc).__name__}: {exc}'
     else:
-        failure = _failure_of(body)
+        failure = tool_write_failure(body)
     return DefectWrite(tool=tool, ref=event.ref, failure=failure)
 
 
