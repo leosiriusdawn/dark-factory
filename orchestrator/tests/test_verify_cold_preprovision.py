@@ -13,6 +13,10 @@ The fix: when ``config.verify_cold_preprovision_command`` is non-empty,
 ``_run_cmd`` BEFORE the concurrent test/lint/type gather, gated on ``is_cold``,
 so the venv is populated before the racing commands spawn.
 
+Each test gets a fresh ``verify._PREPROVISION_COALESCER``; the ``expired_ttl``
+fixture installs one whose done markers are always stale, so only a worktree
+held in use by a running verify can coalesce (task 12725).
+
 These tests reuse test_verify_sequential_lint_first.py's
 ``patch('orchestrator.verify._run_cmd', side_effect=fake_cmd)`` seam: fake_cmd
 records every ``(cmd, cwd)`` in invocation order and returns
@@ -32,6 +36,7 @@ import pytest
 
 from orchestrator import verify
 from orchestrator.config import OrchestratorConfig
+from orchestrator.verify_preprovision_coalescer import PreprovisionCoalescer
 from orchestrator.verify_runner import (
     MergeVerifySpec,
     UnscopedTypecheckSpec,
@@ -97,24 +102,13 @@ def _make_warm_worktree(tmp_path: Path) -> Path:
 
 
 @pytest.fixture(autouse=True)
-def _reset_preprovision_guard():
-    """Clear the module-level coalescing guard so each test is hermetic.
+def _fresh_preprovision_coalescer(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(verify, '_PREPROVISION_COALESCER', PreprovisionCoalescer())
 
-    The guard is keyed by resolved worktree path and pytest ``tmp_path`` is
-    unique per test, so keys never collide — but clearing keeps tests
-    independent regardless of ordering.  Tolerant of the guard not existing yet
-    (the RED steps before the impl lands) via ``getattr`` so those tests fail on
-    their own assertion, not a fixture AttributeError.
-    """
-    def _clear() -> None:
-        for name in ('_PREPROVISION_LOCKS', '_PREPROVISION_DONE'):
-            obj = getattr(verify, name, None)
-            if obj is not None:
-                obj.clear()
 
-    _clear()
-    yield
-    _clear()
+@pytest.fixture
+def expired_ttl(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(verify, '_PREPROVISION_COALESCER', PreprovisionCoalescer(ttl=0.0))
 
 
 class TestColdPreprovisionCore:
@@ -266,6 +260,24 @@ class TestColdPreprovisionCoalesce:
         # Each call still ran its own three checks (2 calls × 3 legs = 6).
         assert len([c for c in invoked if _is_check(c)]) == 6, invoked
         assert all(r.passed for r in results), results
+
+
+class TestColdResetStillReprovisions:
+    """Once nothing holds a worktree in use, an expired marker re-provisions, so
+    a warm-lane path reset in place to cold gets a fresh install."""
+
+    @pytest.mark.asyncio
+    async def test_sequential_verifies_after_ttl_each_provision(
+        self, tmp_path: Path, expired_ttl: None,
+    ):
+        config = _make_config(tmp_path, preprovision=PROVISION_CMD)
+        invoked: list[tuple[str, Path]] = []
+        with patch('orchestrator.verify._run_cmd', side_effect=_spy(invoked)):
+            await verify.run_verification(tmp_path, config, is_merge_verify=True)
+            await verify.run_verification(tmp_path, config, is_merge_verify=True)
+
+        provisions = [c for (c, _) in invoked if _is_provision(c)]
+        assert provisions == [PROVISION_CMD, PROVISION_CMD], invoked
 
 
 class TestRemoteMergeVerifyLegUsesDispatcherPreprovision:
