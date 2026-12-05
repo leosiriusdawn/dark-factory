@@ -298,7 +298,6 @@ class TestLifecycleRegistryRunWiring:
     the SAME instance, with the patched methods, is what run() awaits.
     """
 
-    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_start_all_awaited_during_startup(self, tmp_path: Path) -> None:
         h, _mock_mcp = _make_run_wired_harness(tmp_path)
@@ -312,7 +311,6 @@ class TestLifecycleRegistryRunWiring:
 
         h._lifecycle.start_all.assert_awaited_once()
 
-    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_stop_all_awaited_in_finally(self, tmp_path: Path) -> None:
         h, _mock_mcp = _make_run_wired_harness(tmp_path)
@@ -326,7 +324,6 @@ class TestLifecycleRegistryRunWiring:
 
         h._lifecycle.stop_all.assert_awaited_once()
 
-    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_start_all_awaited_before_dismiss_stale_escalations(
         self, tmp_path: Path,
