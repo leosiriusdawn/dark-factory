@@ -18,14 +18,17 @@ kwargs-capture pattern that step reuses).
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from _dispatch_argv import UNCALLED_BUILTINS, assert_uncalled_builtins_denied, claude_argv
 from _git_fixtures import LIB_FUNCTION_SEED, seed_repo
 from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler, fixed_prompt
 
 from orchestrator.agents.invoke import AgentResult
+from orchestrator.agents.resettled_adjudicator import RESETTLED_ADJUDICATOR
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.agents.roles import (
     MERGER,
@@ -35,6 +38,7 @@ from orchestrator.agents.roles import (
     AgentRole,
     reviewers_for,
 )
+from orchestrator.agents.triage import TRIAGE
 from orchestrator.agents.write_set import compute_write_set
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -287,6 +291,42 @@ class TestInverseCapabilityInvariant:
             f'which no family in its mcp_families={sorted(role.mcp_families)!r} '
             'serves.'
         )
+
+
+class TestEveryRoleDeniesTheUncalledBuiltins:
+    """Construction appends the six built-ins no dispatched role calls to
+    every role's disallowed_tools (task 10451)."""
+
+    def test_a_bare_role_denies_all_six(self):
+        role = AgentRole(name='probe', system_prompt='x')
+
+        assert set(role.disallowed_tools) == UNCALLED_BUILTINS
+
+    def test_a_role_own_denies_come_first_in_order(self):
+        role = AgentRole(name='probe', system_prompt='x', disallowed_tools=['Edit', 'Write'])
+
+        assert role.disallowed_tools[:2] == ['Edit', 'Write']
+        assert set(role.disallowed_tools[2:]) == UNCALLED_BUILTINS
+        assert len(role.disallowed_tools) == 2 + len(UNCALLED_BUILTINS)
+
+    def test_dataclasses_replace_adds_no_duplicate(self):
+        role = AgentRole(name='probe', system_prompt='x', disallowed_tools=['Edit'])
+
+        for copy in (
+            dataclasses.replace(role),
+            dataclasses.replace(role, disallowed_tools=role.disallowed_tools),
+        ):
+            assert copy.disallowed_tools == role.disallowed_tools
+
+    @pytest.mark.parametrize(
+        'role',
+        [*ROLES.values(), TRIAGE, RESETTLED_ADJUDICATOR],
+        ids=[*ROLES, TRIAGE.name, RESETTLED_ADJUDICATOR.name],
+    )
+    def test_every_shipped_role_denies_all_six(self, role):
+        missing = sorted(UNCALLED_BUILTINS - set(role.disallowed_tools))
+
+        assert not missing, f'{role.name}: disallowed_tools lacks {missing!r}'
 
 
 # ---------------------------------------------------------------------------
@@ -741,3 +781,35 @@ class TestInvokeScopesSelfContainedRolesStrictly:
             'strip a granted tool. Got '
             f"strict_mcp_config={call_kwargs['strict_mcp_config']!r}."
         )
+
+
+def _roles_invoke_dispatches() -> list:
+    """Every role object TaskWorkflow._invoke dispatches, once each.
+
+    The reviewer rosters of different briefings share a role name but not a
+    prompt, so each keeps its own id.
+    """
+    labelled = [
+        *((key, role) for key, role in ROLES.items() if key not in {'steward', 'deep_reviewer'}),
+        *(
+            (f'{briefing.value}/{role.name}', role)
+            for briefing in ReviewBriefing for role in reviewers_for(briefing)
+        ),
+        (RESETTLED_ADJUDICATOR.name, RESETTLED_ADJUDICATOR),
+    ]
+    unique = {id(role): pytest.param(role, id=label) for label, role in labelled}
+    return list(unique.values())
+
+
+@pytest.mark.asyncio
+class TestInvokeArgvDeniesTheUncalledBuiltins:
+    """The deny reaches the CLI argv TaskWorkflow._invoke's kwargs render to,
+    not only the role attribute (task 10451)."""
+
+    @pytest.mark.parametrize('role', _roles_invoke_dispatches())
+    async def test_dispatched_argv_denies_the_uncalled_builtins(
+        self, role, config, git_ops, task_assignment,
+    ):
+        call_kwargs, _workflow, _cwd = await _invoke_probe(role, config, git_ops, task_assignment)
+
+        assert_uncalled_builtins_denied(claude_argv(call_kwargs), role.name)
