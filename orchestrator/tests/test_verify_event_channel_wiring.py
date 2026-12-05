@@ -8,81 +8,38 @@ channel DF hands them.
 
 from __future__ import annotations
 
-import json
 import shlex
 import tempfile
 from pathlib import Path
-from typing import Literal
 
 import pytest
+from _verify_leg_scripts import (
+    FIXTURES,
+    POOL,
+    SLOT_FATAL,
+    Role,
+    record_channel,
+    side_file,
+    verify,
+    verify_modules,
+    write_leg,
+)
 
-from orchestrator.config import ModuleConfig, OrchestratorConfig
-from orchestrator.verify import VerifyResult, run_full_verification, run_verification
+from orchestrator.verify import VerifyResult
 from orchestrator.verify_categories import FailureCategory
 from orchestrator.verify_classify import classify_failure
 from orchestrator.verify_cmd import ToolKind
 from orchestrator.verify_event_channel import VERIFY_EVENT_LOG_ENV
 from orchestrator.verify_runner import result_from_dict, result_to_dict
 
-FIXTURES = Path(__file__).parent / 'fixtures' / 'reify_verify_event_channel'
-SLOT_FATAL = shlex.quote(str(FIXTURES / 'slot_timeout-fatal.events.jsonl'))
-POOL = shlex.quote(str(FIXTURES / 'run_all-pool.events.jsonl'))
 FATAL_SENTINEL = (FIXTURES / 'slot_timeout-fatal.stderr.txt').read_text().rstrip('\n')
 ORDINARY_FAILURE = 'FAILED tests/test_x.py::test_y - AssertionError'
 ENV_TRANSIENT_LINE = '=== INTERRUPTED (worktree removed) ==='
-
-Role = Literal['merge', 'task', 'background']
 
 
 @pytest.fixture(autouse=True)
 def _no_ambient_channel(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(VERIFY_EVENT_LOG_ENV, raising=False)
-
-
-def write_leg(worktree: Path, name: str, body: str) -> None:
-    (worktree / name).write_text('#!/usr/bin/env bash\n' + body)
-
-
-def record_channel(side_file: str) -> str:
-    """Leg lines writing the channel path, then its first line, to ``side_file``."""
-    return (
-        f'printf "%s\\n" "${{{VERIFY_EVENT_LOG_ENV}:-}}" > {side_file}\n'
-        f'head -n1 "${{{VERIFY_EVENT_LOG_ENV}}}" >> {side_file} 2>/dev/null || true\n'
-    )
-
-
-def side_file(worktree: Path, name: str) -> tuple[str, dict[str, object] | None]:
-    lines = (worktree / name).read_text().splitlines()
-    first_record = json.loads(lines[1]) if len(lines) > 1 else None
-    return lines[0], first_record
-
-
-def orchestrator_config(
-    worktree: Path, verify_env: dict[str, str] | None = None,
-) -> OrchestratorConfig:
-    return OrchestratorConfig(
-        project_root=worktree,
-        verify_admission_enabled=False,
-        verify_use_cgroup_scope=False,
-        verify_cold_preprovision_command='',
-        verify_env=verify_env or {},
-    )
-
-
-async def verify(
-    worktree: Path, *, lint: bool = False, role: Role = 'task',
-    verify_env: dict[str, str] | None = None,
-) -> VerifyResult:
-    config = orchestrator_config(worktree, verify_env)
-    module = ModuleConfig(
-        prefix='__fallback__',
-        test_command='bash ./test_leg.sh',
-        lint_command='bash ./lint_leg.sh' if lint else None,
-        type_check_command=None,
-    )
-    return await run_verification(
-        worktree, config, module, allow_cold_cache=False, max_retries=0, role=role,
-    )
 
 
 pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.medium]
@@ -243,16 +200,6 @@ def test_a_payload_without_run_all_failed_members_reads_as_absent() -> None:
 
 RUN_ALL_FAILS = f'cat {POOL} >> "${VERIFY_EVENT_LOG_ENV}"\nexit 1\n'
 NO_RUN_ALL_FAILS = f'echo {shlex.quote(ORDINARY_FAILURE)}\nexit 1\n'
-
-
-async def verify_modules(worktree: Path, legs: dict[str, str]) -> VerifyResult:
-    for prefix, body in legs.items():
-        (worktree / prefix).mkdir()
-        (worktree / prefix / 'orchestrator.yaml').write_text(
-            f'test_command: bash ./{prefix}_leg.sh\n',
-        )
-        write_leg(worktree, f'{prefix}_leg.sh', body)
-    return await run_full_verification(worktree, orchestrator_config(worktree))
 
 
 @pytest.mark.parametrize(
