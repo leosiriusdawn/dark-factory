@@ -1231,7 +1231,9 @@ class CancelChildrenGate:
         parent = await reader.get_task(request.task_id, request.project_root, request.tag)
         status = parent.get('status')
         if status == TaskStatus.CANCELLED and request.carries_dispositions:
-            return await self._late(request, parent, reader=reader, writer=writer)
+            return await self._late(
+                request, parent, reader=reader, writer=writer, transition=transition,
+            )
         if status == TaskStatus.CANCELLED or (status == TaskStatus.DONE and not request.reopens):
             return await transition(None)
         family, stamped = await self._family_and_stamped(request, reader)
@@ -1286,9 +1288,12 @@ class CancelChildrenGate:
         *,
         reader: TaskBackendProtocol,
         writer: TaskWriter,
+        transition: Transition,
     ) -> dict[str, Any]:
         """PRD §4.9: dispositions for a parent already cancelled. Only the subset named is
-        executed (no coverage), and the parent's own transition is never re-entered."""
+        executed (no coverage). A follow-up holder's own transition then runs with no plan,
+        after the child writes and never around them, so ``release_holder`` finishes a
+        release that stopped partway."""
         family, stamped = await self._family_and_stamped(request, reader)
         verdict = coverage(request, family, stamped=stamped.keys())
         if not isinstance(verdict, Covered | Undispositioned):
@@ -1309,7 +1314,12 @@ class CancelChildrenGate:
             result['superseded_by_stamped'] = await _stamp_superseded_by(
                 request, parent, writer,
             )
-        return result
+        if not is_holder(parent):
+            return result
+        released = await transition(None)
+        if write_failure_reason(released) is not None:
+            return {**released, **executed_fields(executed)}
+        return {**released, **result}
 
     async def verify(self, plan: CancelPlan, reader: TaskBackendProtocol) -> dict[str, Any] | None:
         """The second enforcement point, under the parent's write lock: every live child,
