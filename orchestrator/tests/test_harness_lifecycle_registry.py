@@ -33,9 +33,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _escalation_server_capture import create_server_kwargs
-from _fake_verify_scope_reaper import (
-    no_leftover_verify_scopes as no_leftover_verify_scopes,
-)
+from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
 from _flake_ledger_seed import seed_occurrence
 from _startup_harness import journal_merge_request, merge_lane_harness_factory
 from escalation.categories import EscalationCategory

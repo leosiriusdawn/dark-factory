@@ -19,10 +19,11 @@ from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
 
 from orchestrator.harness import Harness, HarnessReport
 
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.medium, pytest.mark.usefixtures('no_leftover_verify_scopes')]
 
 # ---------------------------------------------------------------------------
 # Shared fixture

@@ -46,6 +46,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
 from escalation.queue import EscalationQueue
 from shared.project_layout import escalation_queue_dir
 
@@ -333,6 +334,7 @@ class TestRetryCapUsesRequeueHistoryAccessor:
 # (e) Startup: finish_startup() precedes the first acquire_next() (step-11/12)
 # ---------------------------------------------------------------------------
 
+@pytest.mark.usefixtures('no_leftover_verify_scopes')
 class TestFinishStartupCalledBeforeFirstAcquireNext:
     """(e) ``scheduler.finish_startup()`` is invoked after the startup
     reconcile sweeps and strictly before the first ``acquire_next()`` call."""

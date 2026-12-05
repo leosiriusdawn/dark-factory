@@ -26,6 +26,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
 from _orch_helpers import _init_harness_state_for_test
 from _roles_helpers import tool_is_granted
 from escalation import watcher
@@ -2430,6 +2431,7 @@ def _make_run_wired_harness(tmp_path: Path) -> tuple:
     return h, parent
 
 
+@pytest.mark.usefixtures('no_leftover_verify_scopes')
 class TestWatcherSupervisorRunWiring:
     """Behavioral run()-lifecycle test replacing the brittle source-guard meta-tests.
 

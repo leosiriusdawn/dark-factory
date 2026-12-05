@@ -16,6 +16,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
 from _harness_mock_rig import make_harness_with_mocks as _make_harness_with_mocks
 from _harness_mock_rig import query_events as _query_events
 from _orch_helpers import HermeticMcpSession
@@ -751,6 +752,7 @@ class TestSchedulerPauseEscalation:
         assert [e.id for e in queue.get_pending() if e.task_id == '__scheduler__'] == [stale.id]
 
 
+@pytest.mark.usefixtures('no_leftover_verify_scopes')
 class TestHarnessIdleWhilePaused:
     """The main run loop must idle (not exit 0) while the scheduler is paused.
 
@@ -858,6 +860,7 @@ class TestHarnessIdleWhilePaused:
         )
 
 
+@pytest.mark.usefixtures('no_leftover_verify_scopes')
 class TestHarnessRunForever:
     """The main run loop defaults to running forever (idle + poll on drain).
 
