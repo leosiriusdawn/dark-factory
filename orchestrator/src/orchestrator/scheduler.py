@@ -1714,7 +1714,6 @@ class Scheduler:
         self._tip_checks = TipChecks(
             str(config.project_root),
             config.git.branch_prefix,
-            config.delivered_checks.check_timeout_secs,
         )
         self.lock_table = ModuleLockTable(
             config,
@@ -7087,7 +7086,11 @@ class Scheduler:
         """*dependency*'s checks at its branch tip; PASSED without git while the delivered-check gate is off."""
         if not self.config.delivered_checks.enabled:
             return ChecksAtCommit.PASSED
-        return await self._tip_checks.verdict(str(dependency['id']), dependency.get('metadata'))
+        return await self._tip_checks.verdict(
+            str(dependency['id']),
+            dependency.get('metadata'),
+            check_timeout_secs=self.config.delivered_checks.check_timeout_secs,
+        )
 
     def _is_sealed(self, task_id: str) -> bool:
         attempt = self._attempts.current(task_id)

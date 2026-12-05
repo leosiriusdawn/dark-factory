@@ -48,7 +48,7 @@ def repo(tmp_path: Path) -> MarkerRepo:
 
 
 def _tip_checks(repo: MarkerRepo, runner: _CountingRunner) -> TipChecks:
-    return TipChecks(repo.root, 'task/', 30.0, runner=runner)
+    return TipChecks(repo.root, 'task/', runner=runner)
 
 
 def _checking(*checks: dict) -> dict:
@@ -59,18 +59,18 @@ def _checking(*checks: dict) -> dict:
 async def test_no_declared_checks_pass_with_no_git(repo: MarkerRepo, metadata: dict | None) -> None:
     runner = _CountingRunner()
 
-    assert await _tip_checks(repo, runner).verdict('P', metadata) is ChecksAtCommit.PASSED
+    assert await _tip_checks(repo, runner).verdict('P', metadata, check_timeout_secs=30.0) is ChecksAtCommit.PASSED
     assert runner.calls == 0
 
 
 async def test_a_check_present_at_the_tip_passes(repo: MarkerRepo) -> None:
-    verdict = await _tip_checks(repo, _CountingRunner()).verdict('P', _checking(grep_check(MARKER_TOKEN)))
+    verdict = await _tip_checks(repo, _CountingRunner()).verdict('P', _checking(grep_check(MARKER_TOKEN)), check_timeout_secs=30.0)
 
     assert verdict is ChecksAtCommit.PASSED
 
 
 async def test_a_pattern_absent_at_the_tip_fails(repo: MarkerRepo) -> None:
-    verdict = await _tip_checks(repo, _CountingRunner()).verdict('P', _checking(grep_check('NOT_IN_THE_TREE')))
+    verdict = await _tip_checks(repo, _CountingRunner()).verdict('P', _checking(grep_check('NOT_IN_THE_TREE')), check_timeout_secs=30.0)
 
     assert verdict is ChecksAtCommit.FAILED
 
@@ -80,12 +80,12 @@ async def test_a_script_check_is_never_run(repo: MarkerRepo) -> None:
     install_delivered_check_script(repo.root, 'checks/probe.sh', f'#!/bin/sh\ntouch {ran}\n')
     metadata = _checking(grep_check(MARKER_TOKEN), script_check('probe', 'checks/probe.sh'))
 
-    assert await _tip_checks(repo, _CountingRunner()).verdict('P', metadata) is ChecksAtCommit.SCRIPT_KIND
+    assert await _tip_checks(repo, _CountingRunner()).verdict('P', metadata, check_timeout_secs=30.0) is ChecksAtCommit.SCRIPT_KIND
     assert not ran.exists()
 
 
 async def test_a_task_with_no_branch_is_errored(repo: MarkerRepo) -> None:
-    verdict = await _tip_checks(repo, _CountingRunner()).verdict('Q', _checking(grep_check(MARKER_TOKEN)))
+    verdict = await _tip_checks(repo, _CountingRunner()).verdict('Q', _checking(grep_check(MARKER_TOKEN)), check_timeout_secs=30.0)
 
     assert verdict is ChecksAtCommit.ERRORED
 
@@ -96,8 +96,8 @@ class TestKeptByTaskTipAndDescriptor:
         tip_checks = _tip_checks(repo, runner)
         metadata = _checking(grep_check(MARKER_TOKEN))
 
-        assert await tip_checks.verdict('P', metadata) is ChecksAtCommit.PASSED
-        assert await tip_checks.verdict('P', metadata) is ChecksAtCommit.PASSED
+        assert await tip_checks.verdict('P', metadata, check_timeout_secs=30.0) is ChecksAtCommit.PASSED
+        assert await tip_checks.verdict('P', metadata, check_timeout_secs=30.0) is ChecksAtCommit.PASSED
         assert runner.greps == 1
 
     async def test_a_kept_failure_is_served_again(self, repo: MarkerRepo) -> None:
@@ -105,27 +105,27 @@ class TestKeptByTaskTipAndDescriptor:
         tip_checks = _tip_checks(repo, runner)
         metadata = _checking(grep_check('NOT_IN_THE_TREE'))
 
-        assert await tip_checks.verdict('P', metadata) is ChecksAtCommit.FAILED
-        assert await tip_checks.verdict('P', metadata) is ChecksAtCommit.FAILED
+        assert await tip_checks.verdict('P', metadata, check_timeout_secs=30.0) is ChecksAtCommit.FAILED
+        assert await tip_checks.verdict('P', metadata, check_timeout_secs=30.0) is ChecksAtCommit.FAILED
         assert runner.greps == 1
 
     async def test_a_new_commit_on_the_branch_runs_the_check_again(self, repo: MarkerRepo) -> None:
         runner = _CountingRunner()
         tip_checks = _tip_checks(repo, runner)
         metadata = _checking(grep_check('ADDED_LATER'))
-        assert await tip_checks.verdict('P', metadata) is ChecksAtCommit.FAILED
+        assert await tip_checks.verdict('P', metadata, check_timeout_secs=30.0) is ChecksAtCommit.FAILED
 
         repo.commit_on('task/P', MARKER_PATH, 'ADDED_LATER\n')
 
-        assert await tip_checks.verdict('P', metadata) is ChecksAtCommit.PASSED
+        assert await tip_checks.verdict('P', metadata, check_timeout_secs=30.0) is ChecksAtCommit.PASSED
         assert runner.greps == 2
 
     async def test_an_edited_descriptor_runs_again_at_the_same_tip(self, repo: MarkerRepo) -> None:
         runner = _CountingRunner()
         tip_checks = _tip_checks(repo, runner)
-        assert await tip_checks.verdict('P', _checking(grep_check('NOT_IN_THE_TREE'))) is ChecksAtCommit.FAILED
+        assert await tip_checks.verdict('P', _checking(grep_check('NOT_IN_THE_TREE')), check_timeout_secs=30.0) is ChecksAtCommit.FAILED
 
-        assert await tip_checks.verdict('P', _checking(grep_check(MARKER_TOKEN))) is ChecksAtCommit.PASSED
+        assert await tip_checks.verdict('P', _checking(grep_check(MARKER_TOKEN)), check_timeout_secs=30.0) is ChecksAtCommit.PASSED
         assert runner.greps == 2
 
     async def test_an_errored_verdict_is_not_kept(self, repo: MarkerRepo) -> None:
@@ -133,6 +133,6 @@ class TestKeptByTaskTipAndDescriptor:
         tip_checks = _tip_checks(repo, runner)
         metadata = _checking(grep_check(MARKER_TOKEN))
 
-        assert await tip_checks.verdict('P', metadata) is ChecksAtCommit.ERRORED
-        assert await tip_checks.verdict('P', metadata) is ChecksAtCommit.PASSED
+        assert await tip_checks.verdict('P', metadata, check_timeout_secs=30.0) is ChecksAtCommit.ERRORED
+        assert await tip_checks.verdict('P', metadata, check_timeout_secs=30.0) is ChecksAtCommit.PASSED
         assert runner.greps == 2

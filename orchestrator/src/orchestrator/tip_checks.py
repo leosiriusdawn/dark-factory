@@ -36,29 +36,35 @@ class TipChecks:
         self,
         project_root: str | Path,
         branch_prefix: str,
-        check_timeout_secs: float,
         *,
         runner: _Runner = git_ops._run,
     ) -> None:
         self._project_root = Path(project_root)
         self._branch_prefix = branch_prefix
-        self._check_timeout_secs = check_timeout_secs
         self._runner = runner
         self._kept: dict[tuple[str, str, str], ChecksAtCommit] = {}
 
-    async def verdict(self, task_id: str, metadata: Mapping[str, Any] | None) -> ChecksAtCommit:
+    async def verdict(
+        self, task_id: str, metadata: Mapping[str, Any] | None, *, check_timeout_secs: float,
+    ) -> ChecksAtCommit:
         """*task_id*'s declared checks at its branch tip. Never raises."""
         declared = declared_checks(metadata)
         if declared.is_empty:
             return ChecksAtCommit.PASSED
         try:
-            return await self._read(task_id, metadata, [*declared.checks, *declared.unreadable])
+            return await self._read(
+                task_id, metadata, [*declared.checks, *declared.unreadable], check_timeout_secs,
+            )
         except Exception:
             logger.warning('reading the checks of %s at its branch tip raised', task_id, exc_info=True)
             return ChecksAtCommit.ERRORED
 
     async def _read(
-        self, task_id: str, metadata: Mapping[str, Any] | None, declared: list[object],
+        self,
+        task_id: str,
+        metadata: Mapping[str, Any] | None,
+        declared: list[object],
+        check_timeout_secs: float,
     ) -> ChecksAtCommit:
         tip = await self._tip(task_id)
         if tip is None:
@@ -71,7 +77,7 @@ class TipChecks:
             metadata,
             commit=tip,
             project_root=self._project_root,
-            check_timeout_secs=self._check_timeout_secs,
+            check_timeout_secs=check_timeout_secs,
             runner=self._runner,
         )
         if verdict is not ChecksAtCommit.ERRORED:

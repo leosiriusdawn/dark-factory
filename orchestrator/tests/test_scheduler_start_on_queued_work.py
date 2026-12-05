@@ -358,6 +358,31 @@ class TestRow43ADependencysChecksAtItsTip:
         assert evaluations == [repo.tip_sha, moved]
         assert rig.scheduler.queued_work_refusal('D') is None
 
+    async def test_a_reloaded_check_timeout_reaches_the_next_tip_read(
+        self, tmp_path, monkeypatch, repo,
+    ):
+        timeouts: list[float] = []
+        real = tip_checks.evaluate_delivered_checks_at
+
+        async def recording(metadata, *, check_timeout_secs, **kwargs):
+            timeouts.append(check_timeout_secs)
+            return await real(metadata, check_timeout_secs=check_timeout_secs, **kwargs)
+
+        monkeypatch.setattr(tip_checks, 'evaluate_delivered_checks_at', recording)
+        rig = build_rig(tmp_path, monkeypatch, project_root=repo.root)
+        rig.sealed('P', 'p.py')
+        self._offer(rig, grep_check(ABSENT_TOKEN), 'D')
+        started_with = rig.scheduler.config.delivered_checks.check_timeout_secs
+
+        assert await rig.scheduler.acquire_next() is None
+
+        reloaded = started_with + 17.0
+        rig.scheduler.config.delivered_checks.check_timeout_secs = reloaded
+        repo.commit_on('task/P', 'src/added.py', f'{ABSENT_TOKEN}\n')
+        await rig.scheduler.acquire_next()
+
+        assert timeouts == [started_with, reloaded]
+
     async def test_a_check_passing_at_the_tip_starts_and_is_kept_for_that_tip(
         self, tmp_path, monkeypatch, repo, evaluations,
     ):
