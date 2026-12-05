@@ -171,6 +171,7 @@ _ALPHA_LINT = 'module:alpha:lint'
 
 @pytest.mark.asyncio
 async def test_row_6_spec_hash_separates_roles(gate):
+    """Mutation check: a constant spec hash in verify_cache/keys.py::module_unit_keys turns its same-role leg red."""
     scoped = await gate.task(['alpha/tests/test_alpha.py'])
     assert _test_scope(scoped, 'alpha') is ScopeKind.FILE_SCOPED
     assert {_ALPHA_TEST, _ALPHA_LINT} <= set(await gate.record(scoped))
@@ -272,6 +273,7 @@ async def test_row_19_kill_switch_honoured_everywhere(gate):
 
 @pytest.mark.asyncio
 async def test_row_7_flake_suppressed_green_not_recorded(gate):
+    """Mutation check: verify_cache/policy.py::admissible admitting every leg turns this red."""
     gate.arm_flaky()
 
     result = await gate.merge()
@@ -364,6 +366,7 @@ async def test_row_18_new_test_always_runs(gate):
 
 @pytest.mark.asyncio
 async def test_row_20_branch_edited_test_ignores_mains_recording(gate):
+    """Mutation check: verify_cache/keys.py::test_unit_key pinning no test-file or conftest oid (no A4) turns this red."""
     await gate.record_tests()
     await gate.record(await gate.task([_ALPHA_C]))
     await gate.recorded_gate()
@@ -424,6 +427,7 @@ async def test_row_21_remote_green_recorded_then_replayed_and_consumed(gate):
 
 @pytest.mark.asyncio
 async def test_row_22a_local_green_replays_on_a_remote_whose_keyed_inputs_agree(gate):
+    """Mutation check: keying each unit by the checkout that verified it (verify_cache/toolchain.py::read_toolchain) turns this red."""
     recorded = await gate.entries(await gate.recorded_gate())
     gate.commit(*_BETA_EDIT)
     merge_sha = head_of(gate.repo)
@@ -477,6 +481,7 @@ async def test_row_23_log_role_runs_every_unit_on_the_remote_and_consumes_nothin
 
 @pytest.mark.asyncio
 async def test_row_24_green_evicted_between_ship_and_answer_is_no_verdict_and_never_reshipped(gate):
+    """Mutation check: verify_cache/remote_view.py::RemoteCache.settle skipping its consume_replayed re-read turns this red."""
     evicted = (await gate.entries(await gate.recorded_gate()))[_ALPHA_TEST]
     gate.commit(*_BETA_EDIT)
     remote = gate.remote()
@@ -559,6 +564,7 @@ async def test_row_12_audit_leak_evicts_and_files_fix_task(gate, lane):
 @pytest.mark.timeout(_audit_row_timeout(drives=2, verifies=5))
 @pytest.mark.asyncio
 async def test_row_13_streak_disables_and_files_l2(gate, lane):
+    """Mutation check: verify_cache/audit.py::_next_state never tripping the disable turns this red."""
     await gate.recorded_gate()
     gate.flag('alpha', 'red')
     await gate.land()
