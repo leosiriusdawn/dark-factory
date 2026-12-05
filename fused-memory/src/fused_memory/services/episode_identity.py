@@ -361,6 +361,72 @@ class IdentityCounts:
     repair_streaks: Mapping[str, int]
 
 
+_EDGE_END_ATTRS: tuple[tuple[str, str], ...] = (
+    ('source', 'source_node_uuid'), ('target', 'target_node_uuid'),
+)
+
+
+@dataclass(frozen=True)
+class _TaskLabelledEnd:
+    """One edge end whose node name is a canonical task label, with the referents its edge's fact cites."""
+
+    edge_uuid: str
+    which_end: str
+    endpoint_uuid: str
+    endpoint_name: str
+    referent: Referent
+    other_referent: Referent | None
+    cited: frozenset[Referent]
+
+
+def _finding_for(
+    end: _TaskLabelledEnd,
+    check: str,
+    *,
+    group_id: str,
+    declared: frozenset[Referent],
+    declared_names: tuple[str, ...],
+    ambiguous: frozenset[Referent],
+    source: str,
+) -> ReferentFinding:
+    """The *check* finding for *end*; it names a target only when exactly one candidate survives."""
+    candidates = _candidate_targets(
+        referents=declared,
+        cited=end.cited,
+        endpoint=end.referent,
+        other_endpoint=end.other_referent,
+        ambiguous=ambiguous,
+        source=source,
+    )
+    resolvable = len(candidates) == 1
+    return ReferentFinding(
+        edge_uuid=end.edge_uuid,
+        which_end=end.which_end,
+        group_id=group_id,
+        project_id=group_id,
+        check=check,
+        old_endpoint_uuid=end.endpoint_uuid,
+        old_endpoint_name=end.endpoint_name,
+        endpoint_referent=end.referent,
+        referent_set=declared_names,
+        cited=tuple(r.node_name for r in sorted(end.cited, key=_referent_sort_key)),
+        intended_referent=candidates[0] if resolvable else None,
+        resolvable=resolvable,
+        reason='' if resolvable else _unresolvable_reason(
+            candidates,
+            pool=_candidate_pool(
+                referents=declared, cited=end.cited, endpoint=end.referent,
+                ambiguous=ambiguous, source=source,
+            ),
+            cited=end.cited,
+            endpoint=end.referent,
+            other_endpoint=end.other_referent,
+            ambiguous=ambiguous,
+            source=source,
+        ),
+    )
+
+
 class EpisodeIdentityReconciler:
     """Runs the identity passes over one episode write and owns their counters."""
 
@@ -905,638 +971,176 @@ class EpisodeIdentityReconciler:
         content: str = '', referent_source: str = 'derived',
         ambiguous: ReferentSet | None = None,
     ) -> ReferentStats:
-        """Verify each edge hangs off a node this write is actually ABOUT.
-
-        The write-time verification sub-pass (task 3671, PRD leaf zeta). Leaf
-        gamma resolves WHICH referents a write is about and leaf epsilon threads
-        that set through the durable queue to ``_execute_graphiti_write``; this
-        pass closes the loop by walking the committed episode's edges and asking,
-        per endpoint, whether the node the edge landed on is one of them.
-
-        DETECTS AND RECORDS ONLY — it performs no writes of any kind. The repair
-        (``ensure_entity_node`` -> ``reassign_edge`` -> ``refresh_entity_summary``)
-        and the repair-storm streak escalation are leaf ETA's; this pass's output
-        is the structured evidence eta acts on. A finding whose correct target
-        cannot be determined is RECORDED and LEFT ALONE, never guessed at.
-
-        RUNS LAST in ``run()``, and that ordering is
-        load-bearing in one direction: any repair eta performs, and the
-        ``new_endpoint_uuid`` this pass resolves, must describe POST-normalization
-        topology. Minting a 'Task N' node before ``_normalize_task_node_names``
-        ran would create exactly the duplicate that pass exists to collapse.
-
-        The DETECTION verdict, by contrast, is deliberately invariant across that
-        normalization, because endpoint names are keyed through
-        :func:`~fused_memory.utils.canonical_labels.parse_node_name` rather than
-        compared as raw strings: ``parse_node_name('task #3127')`` and
-        ``parse_node_name('Task 3127')`` yield the IDENTICAL frozen
-        :class:`Referent`. That is what makes the in-memory ``result.nodes`` names
-        sufficient even though a rename or merge may have just moved out from
-        under them — and it is why this pass costs zero extra backend round-trips
-        on the clean path, rather than one ``get_node_text`` per endpoint
-        serialized inside the per-group identity lock.
-
-        Runs INSIDE ``identity_lock`` (see ``_execute_graphiti_write``), so
-        no wrongly-attached state is ever externally visible between the write
-        and its verification.
-
-        THE C' POST-LLM VETO FOLDS IN HERE; it is not a second mechanism, and its
-        absence is not an oversight. Post-write, "extracted Task N was merged onto
-        the Task M node" is observationally IDENTICAL to "an edge about Task M is
-        attached to a Task N node" — which the checks below already detect. A
-        separate veto would be two sites that must agree byte-for-byte, the INV-5
-        lockstep duplication utils/canonical_labels.py exists to prevent. The PRD
-        says so outright: it is "not a distinct leaf".
-
-        SET MEMBERSHIP: an endpoint whose parsed referent is not in *referents* is
-        a node this write never declared itself to be about. This catches the
-        dominant measured live shape, whose defining signature is that the
-        landed-on number is never named by the fact at all.
-
-        This arm carries ONE GUARD of its own: an endpoint whose project
-        qualifier names no project the constructor's ``known_projects=`` registered is skipped
-        rather than checked, and counted in
-        :attr:`ReferentStats.endpoints_unregistered_qualifier` so the skip is
-        legible as a skip and never as an agreement. The guard is fail-closed on
-        an empty registry and does not apply to the pairing arm; the reasoning
-        is at the guard itself.
-
-        PER-EDGE PAIRING: if the edge's own FACT cites at least one task
-        referent and the endpoint's referent is not among them, the fact talks
-        about ``Task M`` while the edge landed on ``Task N``. This is what
-        catches mode (iii), where BOTH numbers are legitimately declared and
-        membership therefore cannot fire — the live case being an episode that
-        minted 'Task 3074' and 'Task 3075' 60us apart. Resolved decision 7:
-        neither check alone is sufficient, so both run.
-
-        The two are ORDERED, not additive. Membership is evaluated first and
-        wins the label, so an endpoint failing both is reported exactly ONCE.
-
-        RESOLVABILITY is decided by :func:`_candidate_targets`, whose rule
-        reproduces every row of the PRD's boundary-test sketch. Exactly one
-        surviving candidate means the correct target is determined; zero or more
-        than one means it is not, and the finding is recorded with
-        ``resolvable=False`` and a reason rather than dropped or guessed at.
-
-        AMBIGUITY IS A SEPARATE INPUT, NOT SOMETHING THE DECODED SET IMPLIES.
-        Gamma routes a number claimed by BOTH a bare own-project mention and a
-        foreign-qualified reference in the same content to
-        ``LabelScan.ambiguous`` and EXCLUDES it from ``.referents`` — "recorded,
-        not guessed". A consumer reading the decoded set alone therefore cannot
-        tell an AMBIGUOUS endpoint from a genuine conflation: both are simply
-        non-members. An endpoint in the ambiguity set is still DETECTED and
-        RECORDED (it really is outside the declared set), but never made
-        ``resolvable``: the PRD's boundary row is "treated as undeclared;
-        recorded, not guessed". The veto itself lives in
-        :func:`_candidate_pool` beside its two siblings, so all three read at
-        ONE site (INV-5).
-
-        THE SET IS READ OFF THE WIRE, NOT RE-DERIVED (task 5262).
-        ``DecodedReferents.to_wire`` carries ``.ambiguous`` as a third key, so the
-        *ambiguous* argument IS the producer's own answer and this pass simply
-        believes it. That removes a SECOND SCAN SITE — the lockstep duplication
-        gamma's own comment flags canonical_labels as existing to prevent — and
-        it removes a real drift window, not a theoretical one: the producer
-        scans at ENQUEUE and now narrows with the project registry, this pass
-        runs at DEQUEUE across a durable queue, and a restart that changed the
-        registry between them would leave a re-derivation disagreeing with the
-        producer about which endpoints were contested.
-
-        ``None`` — the row carried no such key, so it was enqueued before task
-        5262 — is the ONLY case that re-derives, and it re-derives PERMISSIVELY
-        (no ``known_project_ids``), because that is what reproduces the
-        pre-change producer exactly. ``()`` is NOT ``None``: it means the
-        producer found nothing ambiguous, which is believed rather than
-        re-checked. The fallback scan is ONE per episode, after the edgeless
-        early-out, so even a legacy row pays for it only when there is
-        something to check.
-
-        An EMPTY *referents* makes the whole pass a no-op, honouring the contract
-        ``resolve_referents`` publishes in its own docstring ("an EMPTY
-        ``.referents`` carries nothing to test membership against, so a downstream
-        verifier must no-op on it regardless of ``.source``") and the PRD's
-        ``source='none'`` boundary row ("no repair attempted").
-
-        Args:
-            result: The value returned by ``add_episode`` (typically an
-                AddEpisodeResults object). ``None``, edgeless, and
-                missing-attribute results are all handled the same way the
-                sibling post-write sweeps handle them.
-            group_id: The project graph this episode was written to.
-            referents: The referent set leaf epsilon decoded off the queue
-                payload — what this write DECLARED itself to be about.
-            content: The episode body, threaded from ``payload['content']``.
-                Read ONLY on the ``ambiguous is None`` legacy path, to re-derive
-                the pre-change producer's ambiguity set; a row that carries the
-                wire key never scans it. Defaults to ``''`` — no content, no
-                ambiguity — which is the pre-threading behaviour exactly.
-            referent_source: The ``ReferentSource`` leaf epsilon decoded
-                alongside *referents*, one of :data:`REFERENT_SOURCES`. Read only
-                by :func:`_candidate_pool`, to decide whether the
-                whole-declared-set fallback is licensed. Defaults to
-                ``'derived'``, the source on which that rule is unchanged.
-            ambiguous: The PRODUCER's ambiguity set, read off the wire. ``()``
-                means the producer found nothing ambiguous and is BELIEVED;
-                ``None`` means the row carried no such key and is answered with
-                the permissive re-derivation from *content*. Defaults to
-                ``None``, so a caller predating task 5262 keeps re-deriving.
-                See the AMBIGUITY paragraphs above for why the two are not
-                interchangeable.
-
-        Returns:
-            A :class:`ReferentStats` recording what was walked and every finding.
-            All-zero with no findings means "every checkable endpoint agreed".
+        """Record each edge end of *write* that hangs off a task node the write
+        does not declare itself to be about; nothing is written to the graph. An
+        end fails set membership when its referent is not in *referents*, and
+        otherwise fails per-edge pairing when its edge's fact cites another
+        declared referent but not the end's own. An undeclared end whose project
+        qualifier names no registered project is counted and skipped instead. A
+        finding names its target only when exactly one candidate survives.
+        ``ambiguous=None`` re-derives the ambiguity set from *content*, while
+        ``()`` is believed. Empty *referents* or an edgeless write is a no-op.
+        Why the rules are shaped this way:
+        ``plans/review-all-s26-memory-service-write-path-and-graph-client-prd.md``
+        §Rationale rehomed, and the per-rule test classes of
+        ``fused-memory/tests/test_referent_verification.py``.
         """
         stats = ReferentStats()
-        if not referents:
+        if not referents or not write.edges:
             return stats
-        edges = write.edges
-        if not edges:
-            return stats
+        ambiguous_referents = self._ambiguity_set(ambiguous, content=content, group_id=group_id)
+        endpoints = self._walk_edge_endpoints(
+            write, self._index_nodes(write), stats, group_id=group_id,
+        )
+        findings = self._verification_findings(
+            endpoints, stats, group_id=group_id, referents=referents,
+            ambiguous=ambiguous_referents, referent_source=referent_source,
+        )
+        stats.findings.extend(
+            await self._with_intended_endpoint_uuids(findings, group_id=group_id)
+        )
+        await self._record_findings(
+            stats.findings, group_id=group_id, episode_uuid=write.episode_uuid or '',
+        )
+        return stats
 
-        # THE PRODUCER'S AMBIGUITY SET, PREFERRED OFF THE WIRE (task 5262).
-        # `.ambiguous` is `DecodedReferents.to_wire`'s third key, so the set that
-        # decided what γ excluded from `.referents` arrives here verbatim
-        # instead of being reconstructed. That removes the SECOND SCAN SITE
-        # γ's own comment flags as the INV-5 lockstep duplication
-        # canonical_labels exists to prevent.
-        #
-        # IT IS ALSO THE RESOLUTION OF THE QUEUE-CROSSING DRIFT. The producer
-        # scans at ENQUEUE, this pass runs at DEQUEUE on the far side of a
-        # durable SQLite queue, and the producer now narrows its scan with the
-        # project registry. A restart that changes `DASHBOARD_KNOWN_PROJECT_ROOTS`
-        # between the two would silently desynchronize any re-derivation —
-        # VETO 1 would then fail to fire where the producer said it should, and
-        # an AMBIGUOUS endpoint would reach eta as a destructive repair
-        # instruction. Threading the RESULT makes the two sets incapable of
-        # disagreeing at all, which is strictly stronger than narrowing both in
-        # lockstep.
-        #
-        # `None` IS NOT `()`, and collapsing them into a truthiness test
-        # reopens exactly that drift. `None` means the row carried no
-        # 'ambiguous' key — i.e. it was enqueued by pre-task-5262 code, whose
-        # producer scanned PERMISSIVELY — so only a PERMISSIVE re-derivation
-        # (no `known_project_ids`) reproduces that producer byte-for-byte. `()`
-        # means the producer told us nothing was ambiguous, which must be
-        # BELIEVED: re-deriving there would scan with whatever registry happens
-        # to be live now and could manufacture an ambiguity the producer never
-        # saw.
-        #
-        # BOTH ARMS GO THROUGH `local_referent`, for the same reason the
-        # endpoint parse below does: `scan_content` preserves the qualifier it
-        # read, so a self-qualified ambiguous mention ('dark_factory:2500')
-        # would otherwise compare unequal to the locally-classified endpoint
-        # referent and the veto would silently miss. The wire carries that
-        # spelling verbatim, so the normalization is needed on the wire arm too
-        # and not merely inherited from the old one.
-        if ambiguous is not None:
-            ambiguous_referents = frozenset(
-                local_referent(ref, group_id=group_id) for ref in ambiguous
-            )
-        else:
-            ambiguous_referents = frozenset(
-                local_referent(ref, group_id=group_id)
-                for ref in scan_content(content, group_id=group_id).ambiguous
-            ) if content else frozenset()
+    @staticmethod
+    def _ambiguity_set(
+        ambiguous: ReferentSet | None, *, content: str, group_id: str,
+    ) -> frozenset[Referent]:
+        """The ambiguous referents, each localised to *group_id*: the producer's
+        *ambiguous* when it sent one, even ``()``, and otherwise a permissive
+        scan of *content*.
+        """
+        if ambiguous is None:
+            ambiguous = scan_content(content, group_id=group_id).ambiguous if content else ()
+        return frozenset(local_referent(ref, group_id=group_id) for ref in ambiguous)
 
-        # The episode's own node names, which is all the detection needs — see
-        # the parse_node_name invariance note above. Same defensive
-        # `getattr(..., '') or ''` idiom the sibling sweeps use, since a mocked
-        # or partially-populated result must degrade rather than raise inside an
-        # already-committed write's critical section.
+    @staticmethod
+    def _index_nodes(write: EpisodeWriteResult) -> dict[str, str]:
+        """The name of each node of *write* that has both a uuid and a name, keyed by uuid."""
         names_by_uuid: dict[str, str] = {}
         for node in write.nodes:
             node_uuid = getattr(node, 'uuid', '') or ''
             node_name = getattr(node, 'name', '') or ''
             if node_uuid and node_name:
                 names_by_uuid[node_uuid] = node_name
+        return names_by_uuid
 
-        # Membership is tested on Referent OBJECTS (frozen => hashable, equality
-        # on the (kind, project_id, number) triple), never on rendered names.
-        # `referent_names` is the human-readable rendering carried on the record.
-        referent_set = frozenset(referents)
-        referent_names = tuple(r.node_name for r in referents)
-
-        for edge in edges:
+    @staticmethod
+    def _walk_edge_endpoints(
+        write: EpisodeWriteResult, names_by_uuid: Mapping[str, str], stats: ReferentStats,
+        *, group_id: str,
+    ) -> list[_TaskLabelledEnd]:
+        """Every end of *write*'s edges whose node name is a task label, counted
+        into *stats*; an edge with such an end has its fact scanned once,
+        permissively, for the referents both its ends are judged against.
+        """
+        task_ends: list[_TaskLabelledEnd] = []
+        for edge in write.edges:
             stats.edges_scanned += 1
             edge_uuid = getattr(edge, 'uuid', '') or ''
-            # BOTH ends are resolved before EITHER is checked: the candidate
-            # rule needs the OTHER end's referent (a target equal to it would be
-            # the self-loop `reassign_edge` refuses), which is only knowable once
-            # both names are parsed.
-            ends: list[tuple[str, str, str, Referent | None]] = []
-            for which_end, attr in (
-                ('source', 'source_node_uuid'), ('target', 'target_node_uuid'),
-            ):
-                endpoint_uuid = getattr(edge, attr, '') or ''
-                endpoint_name = names_by_uuid.get(endpoint_uuid, '')
-                if not endpoint_name:
-                    # This episode's result does not name the node this edge end
-                    # points at, so its name is unknown and it cannot be checked.
-                    # COUNTED rather than skipped silently: a check that did not
-                    # run is not a check that passed.
-                    stats.endpoints_unresolved += 1
-                # THROUGH `local_referent`, never a bare `parse_node_name`.
-                # The parser preserves the qualifier it read, so in group
-                # 'dark_factory' an endpoint node named 'dark_factory:3127'
-                # parses FOREIGN while `scan_content` and `resolve_referents`
-                # both answer the LOCAL 'Task 3127' for that same spelling.
-                # Comparing the two directly made a self-qualified endpoint
-                # unequal to the very referent the write DECLARED itself to be
-                # about: set-membership fired, and the corroboration veto could
-                # not save it either, because `endpoint in cited` compares a
-                # foreign-qualified endpoint against a locally-classified
-                # citation. The self-qualified reclassification is
-                # SOURCE-INVARIANT by contract (referent_resolution's module
-                # docstring) and this is its fourth consumer.
-                ends.append((
-                    which_end,
-                    endpoint_uuid,
-                    endpoint_name,
-                    _endpoint_referent(endpoint_name, group_id=group_id),
-                ))
-
-            if all(end[3] is None for end in ends):
-                # Neither end is a canonical task label, so neither citation
-                # rule below is reachable and the scan would produce a value
-                # nothing reads. This is the ~99% shape, and skipping it here is
-                # the whole point of computing the scan AFTER the ends rather
-                # than before them: the pass runs SERIALIZED inside the
-                # per-group `identity_lock` critical section that every
-                # other same-group write queues behind, so a regex pass per edge
-                # is charged to that queue. `endpoints_unresolved` has already
-                # been counted above; the loop below would `continue` on every
-                # end anyway, so this is an efficiency short-circuit and not a
-                # coverage one.
+            endpoint_uuids = [getattr(edge, attr, '') or '' for _, attr in _EDGE_END_ATTRS]
+            endpoint_names = [names_by_uuid.get(uuid, '') for uuid in endpoint_uuids]
+            stats.endpoints_unresolved += endpoint_names.count('')
+            parsed = [_endpoint_referent(name, group_id=group_id) for name in endpoint_names]
+            if all(referent is None for referent in parsed):
                 continue
-
-            # Scanned AT MOST ONCE PER EDGE, and only once an endpoint is a task
-            # label — never once per endpoint. The FACT is what pairing reads —
-            # not the episode content — because the fact is the per-edge
-            # assertion whose subject must match the endpoint it landed on; the
-            # episode body is about the write as a whole and cannot discriminate
-            # between two edges of the same episode.
-            #
-            # Computed HERE, after both ends are parsed and before either is
-            # checked, so the single scan still serves both endpoints: hoisting
-            # it into the endpoint loop below would scan a two-task-endpoint
-            # edge twice, which is the property the original eager placement
-            # bought and this deferral must not give back.
-            #
-            # PERMISSIVE mode (no `known_project_ids`) ON PURPOSE, and now a
-            # DELIBERATE ASYMMETRY rather than a shared default: the three
-            # producer call sites DO narrow with `self._known_projects`
-            # (task 5262). Threading it here too would DROP a foreign reference
-            # the fact genuinely makes — turning a true negative into a false
-            # pairing finding. Narrowing is right for the producer, which is
-            # deciding what a write is ABOUT and must not mint a referent out
-            # of 'localhost:6379'; it is wrong here, where the question is
-            # whether this edge's fact NAMES the node the edge landed on, and a
-            # citation is evidence whether or not the factory knows that
-            # project.
-            #
-            # `scan.refs` already excludes `scan.ambiguous`, so nothing further
-            # is filtered out here: an ambiguous reference is deliberately
-            # invisible to this check rather than evidence for it.
             cited = frozenset(
-                scan_content(
-                    getattr(edge, 'fact', '') or '', group_id=group_id,
-                ).refs
+                scan_content(getattr(edge, 'fact', '') or '', group_id=group_id).refs
             )
-            # The referents this edge's fact names that the write also DECLARED
-            # itself to be about — i.e. the concrete alternatives this edge
-            # could actually belong on. Computed once per edge, beside `cited`,
-            # because both endpoints test against it.
-            cited_declared = cited & referent_set
-            # The same citations rendered for the RECORD, so a finding carries
-            # the evidence that decided it and not merely the declared set it
-            # was compared against. Sorted through `_referent_sort_key`, the
-            # single site for that rule, and for the reason it documents:
-            # `cited` is a frozenset, whose iteration order is not stable across
-            # processes under hash randomization.
-            #
-            # LAZY and memoized per EDGE, for the same reason the scan above is
-            # deferred and in the same critical section. Its only reader is the
-            # `ReferentFinding(...)` site below — the ~0.2% path — so paying a
-            # sort plus a rendering on every task-labelled edge that produces no
-            # finding is the identical waste deferring the scan just removed,
-            # charged to the same serialized per-group `identity_lock`
-            # queue. `None` is the sentinel rather than a falsy default because
-            # `()` is a LEGITIMATE computed value (a fact citing nothing), and
-            # per-edge rather than per-endpoint so both ends of one edge still
-            # share ONE rendering.
-            cited_names: tuple[str, ...] | None = None
-
-            for index, end in enumerate(ends):
-                which_end, endpoint_uuid, endpoint_name, endpoint_referent = end
-                if endpoint_referent is None:
-                    # Unresolvable (counted above), not a task label at all
-                    # ('MergeWorker'), or a name that merely MENTIONS one
-                    # ('Task 42 orchestrator' — parse_node_name is anchored).
+            for index, (which_end, _) in enumerate(_EDGE_END_ATTRS):
+                referent = parsed[index]
+                if referent is None:
                     continue
                 stats.endpoints_checked += 1
-                # `1 - index` is the other end of a two-element list.
-                other_referent = ends[1 - index][3]
-                # ORDERED, NOT ADDITIVE. Membership is evaluated FIRST and
-                # wins the label, so an endpoint failing BOTH checks reports the
-                # stronger, more specific signal exactly once. Two findings
-                # naming the same (edge_uuid, which_end) would hand eta two
-                # repair instructions for one edge end that it would have to
-                # reconcile before acting, and would double-count in iota's
-                # rate. "Both checks run" is a coverage claim, not a licence to
-                # emit two findings for one wrong endpoint.
-                #
-                # `if cited_declared` on the pairing arm is LOAD-BEARING, not a
-                # micro-optimization: a fact citing no task number is
-                # UNINFORMATIVE about which node its edge belongs on, never
-                # contradictory (resolved decision 8; gamma's
-                # `_conflicting_referents` choice 4, one level down). A scanner
-                # blind spot — bare digits, a reference by title, a hard-wrapped
-                # qualified ref — must never manufacture evidence for
-                # destructive edge surgery.
-                #
-                # The guard is the DECLARATION-CORROBORATED citation, not merely
-                # a non-empty one, because per-edge pairing is a discriminator
-                # AMONG DECLARED REFERENTS (resolved decision 7; the PRD's mode
-                # (iii) row repairs to `Task 3075`, itself declared) — not a
-                # general "does the fact mention some other number" test. Two
-                # consequences make that fail-closed. An endpoint reaching this
-                # arm is itself declared (membership passed), so it ALREADY
-                # satisfies the PRD's first postcondition; and a citation
-                # outside the declared set can never become a target anyway
-                # (`_candidate_pool`'s intersection rule forbids it). Firing
-                # there would emit a finding unactionable BY CONSTRUCTION —
-                # polluting the rate leaf iota samples and raising an operator
-                # WARNING for an endpoint with no observable defect. Same
-                # rationale as the empty-scan guard it subsumes (non-empty
-                # `cited_declared` implies non-empty `cited`), one step out.
-                #
-                # Because this arm is only reached when the endpoint's referent
-                # IS declared and is NOT cited, a non-empty `cited_declared`
-                # necessarily names a DIFFERENT declared referent — exactly the
-                # mode (iii) shape. It also means the pool on this arm is
-                # `cited & referents`, which never contains the endpoint, so
-                # `_candidate_targets`' endpoint subtraction is now unreachable
-                # from EITHER arm. It is retained deliberately as a structural
-                # invariant at the single site that decides targets, so a future
-                # third check cannot reintroduce a self-targeting repair.
-                #
-                # The MEMBERSHIP arm carries the SAME fail-closed principle, but
-                # one layer down, in `_candidate_pool`: a fact that cites the
-                # endpoint it landed on corroborates that attachment, so it never
-                # falls back to the declared set for a target. That guard lives
-                # with the evidence rule rather than here so both arms read ONE
-                # site (INV-5) — see `_candidate_pool` for why the dominant
-                # `source='metadata'` write shape depends on it.
-                if endpoint_referent not in referent_set:
-                    if (
-                        endpoint_referent.project_id
-                        and endpoint_referent.project_id
-                        not in self._known_projects
-                    ):
-                        # RESTORES cancelled task 3335's guard-3 protection
-                        # class in zeta's own idiom. Guard 3 died silently in
-                        # the 3666 cherry-pick, and it is NOT portable: it asked
-                        # whether the episode touched a node named 'Task N',
-                        # while zeta inverts the direction and starts FROM an
-                        # endpoint. So the class is restored, not the code.
-                        #
-                        # A qualified name whose project this instance has never
-                        # heard of is far likelier to be a host:port, a version
-                        # string or some other colon-shaped literal than a
-                        # genuine cross-project reference — and this arm's
-                        # target comes from the DECLARED set, so acting on one
-                        # repoints a real edge onto a name nothing corroborates.
-                        # The permissive scan is currently the ONLY thing
-                        # protecting the live reify node 'localhost:3939';
-                        # narrowing the producer (task 3881) would convert it
-                        # from protected to repairable, which is why this guard
-                        # is prerequisite to that narrowing.
-                        #
-                        # FAIL-CLOSED ON AN EMPTY REGISTRY, on purpose, matching
-                        # `ReferentFinding.resolvable` defaulting to False: a
-                        # service constructed with `known_projects={}` is a real
-                        # configuration, and "permissive until populated" would
-                        # leave it open. The registry arrives through the
-                        # constructor's `known_projects=`, which is the
-                        # injection point to look at if this ever skips more
-                        # than expected.
-                        #
-                        # CONFINED TO THE MEMBERSHIP ARM. The pairing arm fires
-                        # only when the endpoint IS declared, where the write
-                        # itself vouched for the qualifier and it therefore
-                        # carries no such signal. An own-project endpoint can
-                        # never reach here at all: `local_referent` reclassifies
-                        # a SELF-qualified spelling to the bare local referent,
-                        # so its project_id is '' by the time this reads it.
-                        #
-                        # WHY A COUNT IS THE WHOLE STATS RECORD HERE, where the
-                        # sibling plausibility guard refuses to be folded into
-                        # `_candidate_pool` precisely to avoid "erasing the
-                        # evidence that a junk referent was declared at all".
-                        # The discriminator is WHERE THE EVIDENCE LIVES. There
-                        # it is the DECLARED referent set: in-episode, and gone
-                        # the moment this pass returns, so a record is the only
-                        # copy. Here it is the ENDPOINT'S OWN NAME, already
-                        # durable in the graph and re-read by every later scan
-                        # — skipping it erases nothing and defers nothing.
-                        #
-                        # A `ReferentFinding` is also not a neutral note: it is
-                        # eta's work queue, and its refusals land in
-                        # `flagged_unrepairable` on the operator surface. Filing
-                        # one would ASSERT the conflation this guard exists
-                        # because we do not believe, so a fleet of host:port
-                        # endpoints would read there as a scanner regression.
-                        # The count carries the one thing a caller cannot
-                        # re-derive — whether this guard fired at all, which is
-                        # the question whose answer is actionable (an
-                        # under-populated registry; remedy the constructor's `known_projects=`).
-                        # The per-endpoint identity rides the INFO line below.
-                        # If an operator ever needs to act per ENDPOINT rather
-                        # than per registry, widen this stats record; do not
-                        # fabricate a finding to carry it.
-                        stats.endpoints_unregistered_qualifier += 1
-                        logger.info(
-                            'Referent verification skipped an endpoint whose '
-                            'project qualifier is not a known project: %s',
-                            {
-                                'edge_uuid': edge_uuid,
-                                'which_end': which_end,
-                                'endpoint_name': endpoint_name,
-                                'qualifier': endpoint_referent.project_id,
-                            },
-                        )
-                        continue
-                    check = 'set-membership'
-                elif cited_declared and endpoint_referent not in cited:
-                    check = 'per-edge-pairing'
-                else:
-                    continue
-
-                candidates = _candidate_targets(
-                    referents=referent_set,
-                    cited=cited,
-                    endpoint=endpoint_referent,
-                    other_endpoint=other_referent,
-                    ambiguous=ambiguous_referents,
-                    source=referent_source,
-                )
-                resolvable = len(candidates) == 1
-                if cited_names is None:
-                    cited_names = tuple(
-                        r.node_name
-                        for r in sorted(cited, key=_referent_sort_key)
-                    )
-                stats.findings.append(ReferentFinding(
+                task_ends.append(_TaskLabelledEnd(
                     edge_uuid=edge_uuid,
                     which_end=which_end,
-                    # ONE value fills both, and this is the ONLY site that
-                    # constructs a finding: this pass is handed a group_id and
-                    # no Scope, so the pair is ALIASED here by construction.
-                    # See the `project_id` field docs for why the record keeps
-                    # them apart anyway — the argument is about the durable row,
-                    # not about this call.
-                    group_id=group_id,
-                    project_id=group_id,
-                    check=check,
-                    old_endpoint_uuid=endpoint_uuid,
-                    old_endpoint_name=endpoint_name,
-                    endpoint_referent=endpoint_referent,
-                    referent_set=referent_names,
-                    cited=cited_names,
-                    intended_referent=candidates[0] if resolvable else None,
-                    resolvable=resolvable,
-                    reason='' if resolvable else _unresolvable_reason(
-                        candidates,
-                        pool=_candidate_pool(
-                            referents=referent_set, cited=cited,
-                            endpoint=endpoint_referent,
-                            ambiguous=ambiguous_referents, source=referent_source,
-                        ),
-                        cited=cited,
-                        endpoint=endpoint_referent,
-                        other_endpoint=other_referent,
-                        ambiguous=ambiguous_referents,
-                        source=referent_source,
-                    ),
+                    endpoint_uuid=endpoint_uuids[index],
+                    endpoint_name=endpoint_names[index],
+                    referent=referent,
+                    other_referent=parsed[1 - index],
+                    cited=cited,
                 ))
+        return task_ends
 
-        # SECOND PASS, deliberately: the lookup below is deferred to the
-        # findings alone so the ~99.8% clean path issues ZERO extra queries
-        # inside the per-group identity lock. One query per DISTINCT intended
-        # referent, cached for this call.
+    def _verification_findings(
+        self, endpoints: list[_TaskLabelledEnd], stats: ReferentStats, *, group_id: str,
+        referents: ReferentSet, ambiguous: frozenset[Referent], referent_source: str,
+    ) -> list[ReferentFinding]:
+        """One finding per end that fails set membership or, being declared,
+        per-edge pairing; an undeclared end whose qualifier names no registered
+        project is counted in *stats* and logged at INFO instead.
+        """
+        declared = frozenset(referents)
+        declared_names = tuple(r.node_name for r in referents)
+        findings: list[ReferentFinding] = []
+        for end in endpoints:
+            if end.referent not in declared:
+                qualifier = end.referent.project_id
+                if qualifier and qualifier not in self._known_projects:
+                    stats.endpoints_unregistered_qualifier += 1
+                    logger.info(
+                        'Referent verification skipped an endpoint whose '
+                        'project qualifier is not a known project: %s',
+                        {
+                            'edge_uuid': end.edge_uuid,
+                            'which_end': end.which_end,
+                            'endpoint_name': end.endpoint_name,
+                            'qualifier': qualifier,
+                        },
+                    )
+                    continue
+                check = 'set-membership'
+            elif end.cited & declared and end.referent not in end.cited:
+                check = 'per-edge-pairing'
+            else:
+                continue
+            findings.append(_finding_for(
+                end, check, group_id=group_id, declared=declared,
+                declared_names=declared_names, ambiguous=ambiguous, source=referent_source,
+            ))
+        return findings
+
+    async def _with_intended_endpoint_uuids(
+        self, findings: list[ReferentFinding], *, group_id: str,
+    ) -> list[ReferentFinding]:
+        """*findings*, each one that names a target stamped with that node's uuid
+        and whether its lookup degraded; one lookup per distinct target name.
+        """
         lookup_by_name: dict[str, tuple[str | None, bool]] = {}
-        for index, finding in enumerate(stats.findings):
+        stamped: list[ReferentFinding] = []
+        for finding in findings:
             if finding.intended_referent is None:
+                stamped.append(finding)
                 continue
             name = finding.intended_referent.node_name
             if name not in lookup_by_name:
                 lookup_by_name[name] = await self._intended_endpoint_uuid(
                     name, group_id=group_id,
                 )
-            # The DEGRADATION is cached with the uuid, not re-derived: two
-            # findings pointing at the same intended referent share one lookup,
-            # so they must share its verdict too — a second finding reading
-            # `degraded=False` off a lookup that never re-ran would be exactly
-            # the drift caching exists to avoid.
             endpoint_uuid, degraded = lookup_by_name[name]
-            # `dataclasses.replace`, never mutation: the record is frozen
-            # because it is evidence for destructive edge surgery.
-            stats.findings[index] = dataclasses.replace(
-                finding,
-                new_endpoint_uuid=endpoint_uuid,
-                uuid_lookup_degraded=degraded,
-            )
+            stamped.append(dataclasses.replace(
+                finding, new_endpoint_uuid=endpoint_uuid, uuid_lookup_degraded=degraded,
+            ))
+        return stamped
 
-        # THE CAP IS ON THE LOG AND ON NOTHING ELSE. Both counters below, the
-        # durable row below them and `stats.findings` stay outside it entirely,
-        # so suppression costs leaf iota no rate signal, leaf eta no finding and
-        # the replay pass no diagnosis — see `_REFERENT_FINDING_WARN_CAP`.
+    async def _record_findings(
+        self, findings: list[ReferentFinding], *, group_id: str, episode_uuid: str,
+    ) -> None:
+        """Count every finding, log it (corroborated ones at INFO, the rest at
+        WARNING up to a per-episode cap, then one storm line), and journal the
+        resolvable ones in a single batch.
+        """
         warned = 0
         suppressed = 0
-        # Collected here, written ONCE below the loop — see the journal block
-        # further down for why the batch and not a row per finding.
-        to_journal: list[dict[str, Any]] = []
-        for finding in stats.findings:
-            # The two INV-2 surfaces no consumer has to parse a log for: the
-            # process-lifetime counter leaf iota reads, and the return value
-            # leaf eta reads in-process inside this same critical section.
+        for finding in findings:
             self._referent_finding_counts[finding.check] += 1
             if not finding.resolvable:
                 self._referent_finding_counts['unresolvable'] += 1
             if finding.corroborated:
-                # ALONGSIDE the check bucket, never instead of it: leaf iota
-                # SUBTRACTS this axis from the membership rate, which needs the
-                # denominator to still be there. See REFERENT_FINDING_AXES.
                 self._referent_finding_counts['corroborated'] += 1
-            # THE THIRD INV-2 SURFACE, and the only one that outlives the
-            # process. The two above are in-memory: a finding fully diagnosed
-            # here and not repairable by eta left NOTHING a later pass could
-            # act on.
-            #
-            # ABOVE THE CAP, alongside the counters, because the cap is a log
-            # VOLUME policy; a suppressed finding is still a diagnosis that has
-            # to survive, and putting the write below it would discard exactly
-            # the rows a storm makes most worth keeping.
-            #
-            # AFTER THE SECOND PASS, because that pass rebuilds each resolvable
-            # finding by `dataclasses.replace` to stamp `new_endpoint_uuid` and
-            # `uuid_lookup_degraded`; a row written earlier would persist a
-            # payload missing the target the replay pass exists to act on.
-            #
-            # RESOLVABLE ONLY. The journal's sole declared consumer is the
-            # phase-5 replay pass, which can act on nothing that names no
-            # intended referent — an unresolvable row would be a permanent
-            # backlog entry nothing could ever drain, and that case is already
-            # served by the returned stats, the 'unresolvable' counter and the
-            # WARNING below. Widening it is a one-predicate change if phase 5
-            # ever wants the operator history.
-            #
-            # COLLECTED HERE, COMMITTED ONCE below the loop.
-            if finding.resolvable:
-                to_journal.append(finding.to_dict())
-            # WARNING, not DEBUG — but NOT WARNING for every finding.
-            #
-            # WARNING is right for the shape this pass exists to catch. The task
-            # calls out today's `logger.debug`-only ReconcileStats shape as
-            # unacceptable here, and a misattached edge is a correctness defect
-            # an operator should see.
-            #
-            # INFO is right for a CORROBORATED finding, and that is the other
-            # half of the same rule. A fact that names the very node its edge
-            # landed on is evidence the attachment is CORRECT:
-            # `_candidate_pool`'s veto has already emptied its pool, so there is
-            # nothing to act on, and the dominant legitimate write shape
-            # produces it routinely (`resolve_referents` derives
-            # `source='metadata'` from an agent's ambient task_id — "an agent
-            # working on task 3668 legitimately writes memories about Task
-            # 2500"). Warning about it is exactly the alert fatigue the pairing
-            # arm's `cited_declared` narrowing already refused to create; this
-            # is the membership arm keeping the same discipline the only way
-            # open to it, since the PRD requires the finding be RECORDED.
-            #
-            # DEMOTED, NOT DROPPED. Discarding the line would be a fail-soft
-            # path with nothing to hear it (INV-4); one level down, the evidence
-            # is still there for anyone who goes looking.
-            #
-            # PER FINDING, never per episode: one episode routinely carries both
-            # shapes, and an episode-level rule would swallow the defect.
-            #
-            # This line is the OPERATOR surface ONLY — it carries the structured
-            # payload for legibility, but nothing parses it. The machine
-            # surfaces are the counters above and `stats.findings`, and NEITHER
-            # is affected by this level: a corroborated finding is counted and
-            # returned in full regardless.
-            #
-            # CAPPED, and only on the warn-level half. One episode can carry
-            # hundreds of edges, and `replay_from_store` re-writing a backlog
-            # multiplies that across every episode in the queue — an unbounded
-            # per-finding warning turns the surface that exists to make a defect
-            # VISIBLE into the surface that buries every other line an operator
-            # needs. Corroborated findings are demoted before the cap is
-            # applied, so the budget is spent on findings that indicate a defect
-            # rather than on the dominant legitimate ambient-task shape.
-            if finding.corroborated:
                 level = logging.INFO
             elif warned < _REFERENT_FINDING_WARN_CAP:
                 level = logging.WARNING
@@ -1544,64 +1148,16 @@ class EpisodeIdentityReconciler:
             else:
                 suppressed += 1
                 continue
-            # THE PAYLOAD IS BUILT INSIDE THE LEVEL GUARD. `%s`-style lazy
-            # formatting defers the STRING rendering, never the `to_dict()`
-            # call that produces the argument — so an unguarded emission
-            # allocates a dict per finding even on a process where the level is
-            # off. `isEnabledFor` is what makes the uncapped INFO half above
-            # genuinely free when nobody asked for it (precedent:
-            # `orchestrator/src/orchestrator/scheduler.py::
-            # Scheduler._phase_select_scored`), which matters here because that
-            # half is the DOMINANT shape and this loop runs serialized inside
-            # the per-group identity lock.
-            #
-            # THE BUDGET IS DELIBERATELY OUTSIDE THE GUARD. `warned` and
-            # `suppressed` are a per-episode log-VOLUME policy, not a record of
-            # what a particular handler happened to keep; deciding them on
-            # handler configuration would make the aggregate line below count
-            # differently on two processes reading the same episode, and would
-            # silently uncap the log the moment a handler was reconfigured.
             if logger.isEnabledFor(level):
-                logger.log(
-                    level, 'Referent verification finding: %s',
-                    finding.to_dict(),
-                )
+                logger.log(level, 'Referent verification finding: %s', finding.to_dict())
 
+        to_journal = [finding.to_dict() for finding in findings if finding.resolvable]
         if to_journal:
-            # ONE COMMIT PER EPISODE, not one per finding. Every commit is a
-            # `synchronous=FULL` fsync (~1-5 ms, and up to the journal's 5000 ms
-            # busy_timeout under contention) taken while the per-group identity
-            # lock serializes same-group writes, and the loop above has NO
-            # ceiling on its findings — the warn cap is a log policy. Per
-            # finding, a storm episode of 50-100 misattached ends would hold
-            # that lock for 50-500 ms of fsyncs; batched, the whole episode
-            # costs one. The ~99.8% clean path never reaches this line at all.
-            #
-            # NO GUARD HERE: `log_referent_findings` is fire-and-forget by
-            # contract, so the already-committed episode write cannot be lost to
-            # a journal fault (one guard, at one site). A `None` journal is
-            # skipped silently because the counters remain the unconditional
-            # INV-4 escape — a warning for an unconfigured journal would be a
-            # storm, not a signal.
-            #
-            # An unreadable episode uuid journals as `''` rather than raising:
-            # a row that cannot name its episode is still a diagnosis worth
-            # keeping.
             await self._write_journal.log_referent_findings(
-                to_journal,
-                group_id=group_id,
-                episode_uuid=write.episode_uuid or '',
+                to_journal, group_id=group_id, episode_uuid=episode_uuid,
             )
 
         if suppressed:
-            # THE TRUNCATION ANNOUNCES ITSELF rather than the log simply
-            # stopping. A silently shortened log is a fail-soft path with
-            # nothing to hear it, which is exactly what INV-4 forbids: the
-            # counter is the MACHINE half of that escape and this line is the
-            # OPERATOR half, and a storm is precisely the condition in which the
-            # operator half matters most. It carries the size of the storm and
-            # its per-check shape, so what the suppressed lines would have shown
-            # in aggregate is still legible.
             logger.warning(
                 'Referent verification finding storm: %d further finding(s) '
                 'suppressed from this episode after the first %d were logged '
@@ -1611,12 +1167,10 @@ class EpisodeIdentityReconciler:
                 suppressed,
                 _REFERENT_FINDING_WARN_CAP,
                 {
-                    check: sum(1 for f in stats.findings if f.check == check)
+                    check: sum(1 for f in findings if f.check == check)
                     for check in REFERENT_CHECKS
                 },
             )
-
-        return stats
 
     async def _intended_endpoint_uuid(
         self, name: str, *, group_id: str
