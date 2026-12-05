@@ -527,7 +527,7 @@ def _ran_under_the_kill_switch(gate: GateWorkspace, result: VerifyResult) -> Non
     assert result.passed, result.summary
     units = units_by_id(result)
     for unit_id in KEYED_UNITS:
-        assert units[unit_id].outcome is UnitOutcome.RAN_GREEN, unit_id
+        assert units[unit_id].outcome is UnitOutcome.UNAVAILABLE, unit_id
         assert 'verify cache disabled until' in (units[unit_id].reason or ''), units[unit_id].reason
     for module in KEYED_MODULES:
         assert gate.ran_legs(module) == _ALL_LEGS, module

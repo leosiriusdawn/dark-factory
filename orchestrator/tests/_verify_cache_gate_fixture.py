@@ -5,16 +5,22 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
 import resource
+import shlex
 import sqlite3
+import sys
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 from _git_fixtures import RepoSeed, build_repo
+from _lane_episode_fakes import Clock, FakeLedgerClient
+from _offline_lane_drive import await_lane_passes
 from _verify_cache_fixtures import (
     MARKERS_ENV,
     ON_MODES,
@@ -37,10 +43,25 @@ from _verify_cache_fixtures import (
 from _verify_cache_plugin_fixture import plugin_seed_files
 from _verify_cache_remote_host import RemoteHost
 from df_verify_cache_plugin import ENFORCE_ENV
+from escalation.models import Escalation
+from escalation.queue import EscalationQueue
 
-from orchestrator.config import ModuleConfig, OrchestratorConfig, VerifyCacheConfig, load_config
+from orchestrator.config import (
+    FusedMemoryConfig,
+    GitConfig,
+    LaneCommand,
+    ModuleConfig,
+    OrchestratorConfig,
+    VerifyCacheConfig,
+    load_config,
+)
 from orchestrator.event_store import EventStore, EventType
+from orchestrator.git_ops import GitOps
+from orchestrator.offline_lane import OfflineLaneWorker
+from orchestrator.offline_lane_pass import lane_pass_outcome_hooks
 from orchestrator.verify import VerifyResult
+from orchestrator.verify_cache.audit_hook import AUDIT_ESCALATION_SENTINEL
+from orchestrator.verify_cache.audit_run import AUDIT_COMMAND
 from orchestrator.verify_cache.record_run import run_record
 from orchestrator.verify_cache.recorder import RecordOutcome, VerifyEvidenceRef, record_greens
 from orchestrator.verify_cache.registry import Entry, PolicyState, Registry, registry_db_path
@@ -272,6 +293,11 @@ class GateWorkspace:
         pool = merge_pool(self.repo, self.config(modes), self.modules, self.registry, self.store, code=self.code)
         return await self.dispatch(pool, modes)
 
+    async def land(self, modes: VerifyCacheConfig = ON_MODES) -> tuple[VerifyResult, str]:
+        """Land HEAD: a merge gate through the pool, which records what that landing consumed; its result and sha."""
+        sha = head_of(self.repo)
+        return await self.merge(modes), sha
+
     async def dispatch(self, pool: VerifyRunnerPool, modes: VerifyCacheConfig = ON_MODES) -> VerifyResult:
         """A merge gate at HEAD through *pool*."""
         clear_markers(self.markers)
@@ -378,7 +404,15 @@ class GateWorkspace:
 
     def flag(self, module: str, value: str) -> None:
         """Commit *module*'s data flag, which its flag test requires to read ``green``."""
-        self.commit(f'plans/{module}_flag.txt', f'{value}\n')
+        self.flags(**{module: value})
+
+    def flags(self, **values: str) -> None:
+        """Commit each named module's data flag, all in one commit."""
+        paths = [f'plans/{module}_flag.txt' for module in values]
+        for path, value in zip(paths, values.values(), strict=True):
+            (self.repo / path).write_text(f'{value}\n')
+        workspace_git(self.repo, 'add', *paths)
+        workspace_git(self.repo, 'commit', '-q', '-m', f'flags {values}')
 
     async def merge_on_own_time(self, modes: VerifyCacheConfig = ON_MODES) -> tuple[VerifyResult, float]:
         """:meth:`merge`, and the CPU seconds its legs spent."""
@@ -417,3 +451,70 @@ class GateWorkspace:
 
     async def entries(self, result: VerifyResult) -> dict[str, Entry]:
         return await entries_for(self.registry, result)
+
+
+#: The project a lane pass files its flake-ledger rows under.
+_LANE_PROJECT_ID = 'verify_cache_gate'
+#: Above every audit row's timeout, so only the merge-landed trigger arms a pass.
+_LANE_POLL_OUT_OF_REACH_SECS = 3600.0
+
+
+def audit_lane_command() -> LaneCommand:
+    """Production's verify-cache-audit command, under this interpreter and without the test
+    process's own ORCH_* settings, which would otherwise outrank the audited tree's config."""
+    unset = ' '.join(f'-u {name}' for name in sorted(os.environ) if name.startswith('ORCH_'))
+    return LaneCommand(
+        name=AUDIT_COMMAND, cwd='.', fix_task_priority='high',
+        command=(
+            f'env {unset} DF_VERIFY_CACHE=off PROJECT_ROOT="$PWD" {shlex.quote(sys.executable)} '
+            f'-m orchestrator.cli verify-cache audit-run --config {ROOT_CONFIG}'
+        ),
+    )
+
+
+@dataclass(frozen=True)
+class GateLane:
+    """The offline lane auditing the gate workspace's main: a real worker running the audit
+    command, its red passes handed to the production pass-outcome hooks."""
+
+    repo: Path
+    worker: OfflineLaneWorker
+    client: FakeLedgerClient
+    queue: EscalationQueue
+    clock: Clock
+
+    @classmethod
+    def build(cls, gate: GateWorkspace) -> GateLane:
+        scratch = gate.repo.parent
+        config = OrchestratorConfig(
+            project_root=gate.repo,
+            git=GitConfig(
+                main_branch='main', worktree_dir='.worktrees', push_after_advance=False,
+                offline_lane_legacy_numeric_enabled=False, offline_lane_commands=[audit_lane_command()],
+                offline_lane_poll_interval_secs=_LANE_POLL_OUT_OF_REACH_SECS,
+            ),
+            fused_memory=FusedMemoryConfig(project_id=_LANE_PROJECT_ID),
+        )
+        client, queue, clock = FakeLedgerClient([]), EscalationQueue(scratch / 'escalations'), Clock()
+        worker = OfflineLaneWorker(
+            GitOps(config.git, gate.repo), config, lock_path=scratch / 'offline_lane.lock',
+            task_client=client, escalation_queue=queue,
+            pass_outcome_hooks=lane_pass_outcome_hooks(config, queue), now=clock,
+        )
+        return cls(gate.repo, worker, client, queue, clock)
+
+    async def audit_pass(self, *, minutes: float = 30) -> None:
+        """One full lane pass at main's head, *minutes* after the last, as a landing triggers it."""
+        self.clock.advance(minutes=minutes)
+        head = head_of(self.repo)
+        await self.worker.on_post_merge('5658', head, head)
+        await await_lane_passes(self.worker, 1)
+
+    @property
+    def filed(self) -> list[dict[str, Any]]:
+        """The arguments of every fix task the lane filed."""
+        return self.client.submitted
+
+    def blockers(self) -> list[Escalation]:
+        """The pending kill-switch blockers the audit filed."""
+        return self.queue.get_by_task(AUDIT_ESCALATION_SENTINEL, status='pending', level=2)
