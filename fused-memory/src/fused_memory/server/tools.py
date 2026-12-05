@@ -4951,7 +4951,7 @@ def create_mcp_server(
                     extra={'project_id': project_id},
                 )
                 search_summary = fallback_search_summary(
-                    len(results), failed_stores=degraded_stores,
+                    len(grouped_results), failed_stores=degraded_stores,
                 )
             await _log_read(
                 operation='search',
