@@ -31,7 +31,6 @@ from _merge_lane_fakes import (
     merge_through_lane,
     raises,
     running_lane,
-    slot_states,
     times_out,
 )
 from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, wait_responsive
@@ -57,7 +56,6 @@ _DEEP = MergeDeepConfig(
 )
 _BATCHES = ('H', 'K', 'S', 'F1', 'F2')
 _FAILING_ID = 'tests/test_solo.py::test_breaks'
-_POLL_SECS = 0.02
 
 
 def _rows(store: EventStore) -> list[dict[str, Any]]:
@@ -68,9 +66,19 @@ def _facts(row: dict[str, Any]) -> VerdictFacts:
     return VerdictFacts.from_event_data(row['data']['facts'])
 
 
-async def _until(predicate: Callable[[], bool]) -> None:
-    while not predicate():
-        await asyncio.sleep(_POLL_SECS)
+class _HeldRemote(FakeRemoteRunner):
+    """A ``FakeRemoteRunner`` that sets *cancelled* when the lane cancels its verify."""
+
+    def __init__(self, name: str, *, release: asyncio.Event, entered: asyncio.Event) -> None:
+        super().__init__(name, release=release, entered=entered)
+        self.cancelled = asyncio.Event()
+
+    async def run_merge_verify(self, merge_sha: str, spec: Any) -> VerifyResult:
+        try:
+            return await super().run_merge_verify(merge_sha, spec)
+        except asyncio.CancelledError:
+            self.cancelled.set()
+            raise
 
 
 class _Host:
@@ -79,7 +87,7 @@ class _Host:
     def __init__(self, name: str) -> None:
         self.entered = asyncio.Event()
         self.release = asyncio.Event()
-        self.runner = FakeRemoteRunner(name, release=self.release, entered=self.entered)
+        self.runner = _HeldRemote(name, release=self.release, entered=self.entered)
 
     async def wait_entered(self, label: str) -> None:
         await wait_responsive(
@@ -266,8 +274,7 @@ async def test_a_verify_cancelled_by_its_sole_waiter_writes_no_row(tmp_path: Pat
         await host.wait_entered('the verify under way on the held host')
         req.result.cancel()
         await wait_responsive(
-            _until(lambda: slot_states(lane).get('held') == 'free'),
-            label="the abandoned verify handed its lease back",
+            host.runner.cancelled.wait(), label="the lane cancelled the abandoned verify",
         )
         host.release.set()
 
