@@ -114,7 +114,7 @@ class TestResolveEntityByName:
         """resolve_entity_by_name uses ro_query (read-only path) and never calls graph.query."""
         graph = make_graph_mock([['uuid-alice', 'Alice']])
         backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
-        await assert_ro_query_only(backend, graph, 'resolve_entity_by_name', 'Alice', group_id='test')
+        await assert_ro_query_only(graph, backend.resolve_entity_by_name('Alice', group_id='test'))
 
 
 # ---------------------------------------------------------------------------
@@ -197,7 +197,7 @@ class TestGetNodesByExactName:
         """Uses ro_query (read-only path) — graph.query must never be called."""
         graph = make_graph_mock([['u-115', 'Task 115', 'summary', ['Entity']]])
         backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
-        await assert_ro_query_only(backend, graph, 'get_nodes_by_exact_name', 'Task 115', group_id='test')
+        await assert_ro_query_only(graph, backend.get_nodes_by_exact_name('Task 115', group_id='test'))
         cypher = extract_cypher(graph.ro_query.call_args)
         assert 'MATCH (n:Entity {name: $name})' in cypher
 
@@ -336,7 +336,9 @@ class TestGetValidEdgesForNode:
         """Uses ro_query (read-only) — graph.query must NOT be called."""
         graph = make_graph_mock([])
         backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
-        await assert_ro_query_only(backend, graph, 'get_valid_edges_for_node', 'node-uuid-1', group_id='test')
+        await assert_ro_query_only(
+            graph, backend.get_valid_edges_for_node('node-uuid-1', group_id='test'),
+        )
 
     @pytest.mark.asyncio
     async def test_cypher_has_no_with_distinct_dedup_is_uuid_keyed(

@@ -850,8 +850,8 @@ class TestFindDuplicateEntityNodes:
         ])
         backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await assert_ro_query_only(
-            backend, graph, 'find_duplicate_entity_nodes',
-            'orchestrator-reify.service', group_id='test',
+            graph,
+            backend.find_duplicate_entity_nodes('orchestrator-reify.service', group_id='test'),
         )
 
     @pytest.mark.asyncio

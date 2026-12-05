@@ -1226,11 +1226,7 @@ class TestFindEntityNodesByNameSubstring:
         backend = make_backend(mock_config, graph_access=FakeGraphAccess({'home': graph}))
 
         await assert_ro_query_only(
-            backend,
-            graph,
-            'find_entity_nodes_by_name_substring',
-            '605',
-            group_id='home',
+            graph, backend.find_entity_nodes_by_name_substring('605', group_id='home'),
         )
 
 
