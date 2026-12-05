@@ -58,7 +58,7 @@ A superseder that is not `pending` cannot take items. Do not fold into it: keep 
 
 ## Step 4 — work bottom-up
 
-A `fold` or `moot` candidate whose row says `has_live_children` is refused until its own children are decided. Run this skill on that child first, with its own map, then come back. Never `fold` or `moot` an `in-progress` child out from under its agent: keep it, or ask.
+A `fold` or `moot` candidate whose row says `has_live_children` is refused until its own children are decided. Run this skill on that child first, with its own map, then come back. For a `fold` child, run it as `/cancel-with-children <child> superseded by <into>`, so the child's own cancel records in `superseded_by` where its scope went. Never `fold` or `moot` an `in-progress` child out from under its agent: keep it, or ask.
 
 ## Step 5 — one call, then read the result
 

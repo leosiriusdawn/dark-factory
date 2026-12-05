@@ -317,7 +317,7 @@ completes one of them fully:
 2. **`~/.claude/skills/<name>/` symlinks** — the newer, self-contained Skill
    directory mechanism (a `SKILL.md` plus `references/`/`scripts/` living
    together in one folder, matched as a directory rather than a single
-   file). `setup-host.sh` wires exactly five this way: `factory-init`,
+   file). `setup-host.sh` §8 wires these this way: `factory-init`,
    `prd`, `hotspot-survey`, `review-all`, `cancel-with-children`.
 
 Both are idempotent `ln -sfn` symlinks back into this repo's `skills/`
@@ -329,11 +329,12 @@ all — `escalation-watcher-auto` and `unblock-auto` are sub-agent-only,
 launched internally by the orchestrator and by `/escalation-watcher`
 respectively.
 
-Confirm the wiring landed:
+Confirm the wiring landed, from the checkout root. The second line lists
+every skill directory linked into this checkout:
 
 ```bash
 ls -la ~/.claude/commands/ | grep -E 'orchestrate|review|unblock|reflect|merge-queue'
-ls -la ~/.claude/skills/ | grep -E 'factory-init|prd|hotspot-survey|review-all|cancel-with-children'
+ls -la ~/.claude/skills/ | grep -F -- "-> $PWD/skills/"
 ```
 
 ## 9. Onboard your first project — `/factory-init`
