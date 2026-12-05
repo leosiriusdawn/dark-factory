@@ -1,0 +1,204 @@
+"""Boundary rows 36–42 of plans/cancel-with-children-prd.md §6: the cancel-children gate meets the follow-up holder.
+
+A follow-up holder's held follow-ups are settled by the holder's release, not by a disposition
+(PRD §4.3, "Held follow-ups of a follow-up holder"), and a late call on a holder honours
+``release_holder`` (PRD §4.9). Every row drives the public MCP tools against the real stack
+_fm_cancel_children_stack builds; nothing private is patched.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+import pytest_asyncio
+from _fm_cancel_children_stack import Stack, StackBuilder, StackFactory
+from shared.cancel_dispositions import InvalidEntries, KeepEntry, parse_entries
+from shared.followup_hold_records import (
+    FOLLOWUP_HOLD_METADATA_KEY,
+    FOLLOWUP_HOLDER_METADATA_KEY,
+    FollowupHold,
+    FollowupHolder,
+    PromotionCause,
+)
+
+pytestmark = pytest.mark.medium
+
+_MINTED_AT = '2026-12-01T00:00:00+00:00'
+_HELD_AT = '2026-12-02T00:00:00+00:00'
+
+
+@pytest_asyncio.fixture
+async def build_stack(tmp_path: Path) -> AsyncIterator[StackBuilder]:
+    """StackFactory.build; every stack built is closed at teardown."""
+    factory = StackFactory(tmp_path)
+    try:
+        yield factory.build
+    finally:
+        await factory.close()
+
+
+async def _seed_holder(stack: Stack) -> str:
+    marker = FollowupHolder(project_id=stack.project_id, minted_at=_MINTED_AT)
+    return await stack.seed(
+        'pending', 'Follow-up holder', {FOLLOWUP_HOLDER_METADATA_KEY: marker.model_dump(mode='json')},
+    )
+
+
+async def _seed_held(stack: Stack, holder: str, title: str) -> str:
+    record = FollowupHold(holder=int(holder), held_at=_HELD_AT)
+    return await stack.seed(
+        'pending', title,
+        {'source': 'agent-followup', FOLLOWUP_HOLD_METADATA_KEY: record.model_dump(mode='json', exclude_none=True)},
+        dependencies=[holder],
+    )
+
+
+async def _seed_unheld(stack: Stack, holder: str) -> str:
+    return await stack.seed('pending', 'D', dependencies=[holder])
+
+
+def _dependencies(task: dict[str, Any]) -> list[str]:
+    return [str(dependency) for dependency in task.get('dependencies') or ()]
+
+
+def _hold_record(task: dict[str, Any]) -> FollowupHold:
+    return FollowupHold.model_validate((task.get('metadata') or {})[FOLLOWUP_HOLD_METADATA_KEY])
+
+
+async def _assert_promoted_by_release(stack: Stack, task_id: str, holder: str) -> None:
+    task = await stack.read(task_id)
+    assert holder not in _dependencies(task), task
+    promoted = _hold_record(task).promoted
+    assert promoted is not None, task
+    assert promoted.by == PromotionCause.HUMAN
+    assert promoted.ref == 'release_holder'
+
+
+async def _assert_held(stack: Stack, task_id: str, holder: str) -> None:
+    task = await stack.read(task_id)
+    assert holder in _dependencies(task), task
+    assert _hold_record(task).promoted is None, task
+
+
+async def _assert_kept_for(stack: Stack, task_id: str, holder: str) -> None:
+    task = await stack.read(task_id)
+    entries = parse_entries((task.get('metadata') or {}).get('cancel_dispositions'))
+    assert not isinstance(entries, InvalidEntries), entries
+    assert [(type(entry), entry.parent) for entry in entries] == [(KeepEntry, stack.ref(holder))]
+
+
+async def _would_refuse_rows(stack: Stack) -> list[dict[str, Any]]:
+    return await stack.journal_rows('cancel_children_would_refuse')
+
+
+async def _status(stack: Stack, task_id: str) -> str:
+    return (await stack.read(task_id))['status']
+
+
+async def _cancel(stack: Stack, task_id: str, **args: Any) -> dict[str, Any]:
+    return await stack.call('set_task_status', id=task_id, status='cancelled', **args)
+
+
+# Rows 36–40: a holder's held follow-ups are in V but not in L (PRD §4.3).
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('enforce', [True, False])
+async def test_a_holder_release_promotes_its_held_followups_without_dispositions(
+    build_stack: StackBuilder, enforce: bool,
+) -> None:
+    stack = await build_stack(enforce=enforce)
+    holder = await _seed_holder(stack)
+    held = [await _seed_held(stack, holder, 'H1'), await _seed_held(stack, holder, 'H2')]
+
+    result = await _cancel(stack, holder, release_holder=True)
+
+    assert 'error' not in result, result
+    assert 'executed' not in result, result
+    assert await _status(stack, holder) == 'cancelled'
+    for task_id in held:
+        await _assert_promoted_by_release(stack, task_id, holder)
+    assert await _would_refuse_rows(stack) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('enforce', [True, False])
+async def test_an_unreleased_holder_cancel_is_refused_by_holder_protection(
+    build_stack: StackBuilder, enforce: bool,
+) -> None:
+    stack = await build_stack(enforce=enforce)
+    holder = await _seed_holder(stack)
+    held = [await _seed_held(stack, holder, 'H1'), await _seed_held(stack, holder, 'H2')]
+
+    result = await _cancel(stack, holder)
+
+    assert result.get('error') == 'followup_holder_protected', result
+    assert result['held_count'] == 2
+    assert result['attempted_status'] == 'cancelled'
+    assert await _status(stack, holder) == 'pending'
+    for task_id in held:
+        await _assert_held(stack, task_id, holder)
+    assert await _would_refuse_rows(stack) == []
+
+
+@pytest.mark.asyncio
+async def test_get_cancel_children_on_a_holder_lists_only_its_unheld_children(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack()
+    holder = await _seed_holder(stack)
+    await _seed_held(stack, holder, 'H')
+    unheld = await _seed_unheld(stack, holder)
+
+    view = await stack.call('get_cancel_children', id=holder)
+
+    assert [row['id'] for row in view['children']] == [int(unheld)], view
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('enforce', [True, False])
+async def test_a_holders_unheld_dependent_still_needs_a_disposition(
+    build_stack: StackBuilder, enforce: bool,
+) -> None:
+    stack = await build_stack(enforce=enforce)
+    holder = await _seed_holder(stack)
+    held = await _seed_held(stack, holder, 'H')
+    unheld = await _seed_unheld(stack, holder)
+
+    result = await _cancel(stack, holder, release_holder=True)
+
+    if enforce:
+        assert result.get('error') == 'cancel_children_undispositioned', result
+        assert result['undispositioned'] == [unheld]
+        assert [row['id'] for row in result['children']] == [int(unheld)]
+        assert await _status(stack, holder) == 'pending'
+        await _assert_held(stack, held, holder)
+    else:
+        assert 'error' not in result, result
+        assert await _status(stack, holder) == 'cancelled'
+        [row] = await _would_refuse_rows(stack)
+        assert json.loads(row['params'])['undispositioned'] == [unheld]
+        await _assert_promoted_by_release(stack, held, holder)
+
+
+@pytest.mark.asyncio
+async def test_a_holder_release_with_a_map_stamps_the_unheld_child_and_promotes_the_held(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack(enforce=True)
+    holder = await _seed_holder(stack)
+    held = await _seed_held(stack, holder, 'H')
+    unheld = await _seed_unheld(stack, holder)
+
+    result = await _cancel(stack, holder, release_holder=True, children={unheld: {'action': 'keep'}})
+
+    assert 'error' not in result, result
+    assert result['executed'] == [{'child': unheld, 'action': 'keep', 'outcome': 'stamped'}]
+    assert await _status(stack, holder) == 'cancelled'
+    await _assert_kept_for(stack, unheld, holder)
+    assert holder in _dependencies(await stack.read(unheld))
+    await _assert_promoted_by_release(stack, held, holder)
