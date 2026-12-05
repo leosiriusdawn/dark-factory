@@ -123,7 +123,6 @@ def _build_dirty_tree_startup_harness(
 class TestHarnessSingletonIntegration:
     """Tests that Harness.run() acquires and releases the lock."""
 
-    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_dirty_tree_starts_and_escalates(self, mock_orch_config, tmp_path):
         """Dirty tree no longer refuses to start (task 2380).
@@ -148,7 +147,6 @@ class TestHarnessSingletonIntegration:
         # replacing the old top-of-run() RuntimeError refusal.
         escalation_mock.assert_awaited_once_with(False)
 
-    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_dirty_tree_escalation_fault_does_not_abort_startup(self, mock_orch_config, tmp_path):
         """A fault filing the dirty-tree escalation must not abort startup.

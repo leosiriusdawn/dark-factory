@@ -2637,7 +2637,6 @@ class TestReconcileStrandedInProgress:
 # Harness.run() call-order test
 # ---------------------------------------------------------------------------
 
-@pytest.mark.host
 @pytest.mark.asyncio
 async def test_harness_run_invokes_reconcile_before_scheduler_loop(
     tmp_path: Path,

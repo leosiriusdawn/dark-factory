@@ -22,7 +22,7 @@ import pytest
 
 from orchestrator.harness import Harness
 
-pytestmark = pytest.mark.host
+pytestmark = pytest.mark.medium
 
 
 @pytest.fixture

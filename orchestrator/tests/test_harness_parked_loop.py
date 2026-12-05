@@ -35,7 +35,7 @@ from orchestrator.service_restart import StaleServiceRestartCoordinator
 from orchestrator.slot_lease import SlotLease
 from orchestrator.workflow import WorkflowOutcome
 
-pytestmark = pytest.mark.host
+pytestmark = pytest.mark.medium
 
 _TICK = 0.01
 _FORCE_FIRE_AFTER_SECS = 900.0
