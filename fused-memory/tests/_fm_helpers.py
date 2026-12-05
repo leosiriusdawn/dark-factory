@@ -28,7 +28,7 @@ import subprocess
 import sys
 import threading
 import types
-from collections.abc import Iterator
+from collections.abc import Awaitable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -274,29 +274,17 @@ async def identity_lock_held_by_another_task(graphiti, group_id: str):
         await holder
 
 
-async def assert_ro_query_only(
-    backend,
-    make_graph_mock_fn,
-    rows: list[list],
-    method_name: str,
-    *args,
-    **kwargs,
-) -> MagicMock:
-    """Assert that a backend method uses ro_query and never calls query.
+async def assert_ro_query_only(graph, call: Awaitable[object]) -> None:
+    """Await *call*, then assert it read *graph* through ro_query alone.
 
-    Creates a graph mock via *make_graph_mock_fn*, wires it into
-    *backend._driver._get_graph*, invokes the named method, then asserts:
+    *call* is the backend method call under test, made on a backend whose
+    graph provider serves *graph* for the group the method resolves.  Asserts:
       - graph.ro_query was awaited exactly once
       - graph.query was not awaited at all
-
-    Returns the graph mock so callers can add additional assertions.
     """
-    graph = make_graph_mock_fn(rows)
-    backend._driver._get_graph = MagicMock(return_value=graph)
-    await getattr(backend, method_name)(*args, **kwargs)
+    await call
     graph.ro_query.assert_awaited_once()
     graph.query.assert_not_awaited()
-    return graph
 
 
 _REBUILD_DETAIL_NO_ERROR = object()  # sentinel — distinguishes "error not provided" from None
