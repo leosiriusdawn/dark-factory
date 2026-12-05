@@ -253,8 +253,9 @@ class RequeueStreaks:
     """The storm escape (PRD 5.4): uncounted requeues in a row, and the tasks they escaped.
 
     A task whose streak reaches the threshold is escaped, offered only
-    ordinary starts until it next starts.  The threshold is passed per note,
-    so a reload applies.  In memory only; dropped at a restart (PRD 5.8).
+    ordinary starts until it next starts.  A counted requeue breaks the row;
+    a start does not, unless it ends an escape.  The threshold is passed per
+    note, so a reload applies.  In memory only; dropped at a restart (PRD 5.8).
     """
 
     def __init__(self) -> None:
@@ -276,11 +277,15 @@ class RequeueStreaks:
             self._counts.pop(task_id, None)
 
     def started(self, task_id: str) -> bool:
-        """The task started: clear its count and its escape; True when that ended an escape."""
-        self._counts.pop(task_id, None)
+        """The task started; True when that ended its escape, which also clears its count.
+
+        A start while not escaped keeps the row, because an abandoned start is
+        itself start-then-requeue (PRD 5.4, row 15).
+        """
         if task_id not in self._escaped:
             return False
         self._escaped.discard(task_id)
+        self._counts.pop(task_id, None)
         return True
 
     def escaped(self, task_id: str) -> bool:

@@ -9194,7 +9194,8 @@ class Scheduler:
         At ``early_start.requeue_streak_alert`` in a row, read live so a
         reload applies, the task is offered only ordinary starts until it
         next starts, and one escalation names it.  A counted requeue
-        (:meth:`record_requeue`) breaks the row.
+        (:meth:`record_requeue`) breaks the row; the starts between these
+        requeues do not.
         Callers: this file's widening refused only by sealed attempts
         (:meth:`handle_blast_radius_expansion`), T5's abandon and T6's return.
         """
