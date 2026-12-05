@@ -5,11 +5,13 @@ result into the shared wire value ``shared/merge_evidence.py::VerdictFacts``:
 total and pure, and holding no lane state. The verify hands those facts to a
 per-dispatch ``VerdictSink``; on the lane that sink is a ``VerdictCapture``,
 which keeps the one verdict it was handed until the lane takes the verdict.
-``merge_observation_data`` is the single constructor of the row's data.
+``merge_observation_data`` is the single constructor of the row's data, and
+``write_merge_observation`` writes the row.
 """
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -23,6 +25,7 @@ from shared.merge_evidence import (
     VerdictFacts,
 )
 
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.merge_lane.tested_tree import TestedTree
 from orchestrator.merge_lane.types import MergeOutcome
 from orchestrator.merge_lane.verify_failure_outcome import infra_red
@@ -37,6 +40,7 @@ __all__ = [
     'merge_observation_data',
     'skipped_facts',
     'verdict_facts',
+    'write_merge_observation',
 ]
 
 #: Takes one verify's facts and the final result they were read from; set per dispatch.
@@ -196,3 +200,30 @@ def merge_observation_data(
         'tree': None if tree is None else tree.to_wire(),
         'facts': facts.to_event_data(),
     }
+
+
+def write_merge_observation(
+    event_store: EventStore | None,
+    *,
+    task_id: str,
+    request_id: str,
+    merge_commit: str,
+    tree: TestedTree | None,
+    facts: VerdictFacts,
+) -> str | None:
+    """Write one ``merge_observation`` row keyed on *task_id*, the owner; its observation id, or None with no store."""
+    if event_store is None:
+        return None
+    observation_id = uuid.uuid4().hex
+    event_store.emit(
+        EventType.merge_observation,
+        task_id=task_id,
+        data=merge_observation_data(
+            observation_id=observation_id,
+            request_id=request_id,
+            merge_commit=merge_commit,
+            tree=tree,
+            facts=facts,
+        ),
+    )
+    return observation_id

@@ -43,7 +43,7 @@ from orchestrator.merge_lane.liveness import (
     release_chain_build_lane,
 )
 from orchestrator.merge_lane.no_progress_abort import NoProgressAbort, emit_no_progress_abort
-from orchestrator.merge_lane.observation import VerdictCapture
+from orchestrator.merge_lane.observation import VerdictCapture, write_merge_observation
 from orchestrator.merge_lane.ports import ClockPort
 from orchestrator.merge_lane.shadow import (
     _alarm_warm_shadow_unparseable,
@@ -559,7 +559,8 @@ class InflightVerifyRun:
         return _Verdict(out)
 
     def _record_verdict(self, out: MergeOutcome | None) -> None:
-        """Publish the verdict's facts on the entry; a record never fails the verify."""
+        """Publish the verdict's facts on the entry and write its ``merge_observation``
+        row; a record never fails the verify."""
         try:
             facts = self._verdicts.verdict_of(out, host=self._lease.name)
             if facts is None:
@@ -568,12 +569,21 @@ class InflightVerifyRun:
                     self._req.task_id, self._req.request_id, self._merge_commit,
                 )
                 return
+            entry = self._slot.entry if self._slot is not None else None
             if self._slot is not None:
                 self._slot.publish_verdict_facts(facts)
+            write_merge_observation(
+                self._lane.event_store(),
+                task_id=self._req.task_id,
+                request_id=self._req.request_id,
+                merge_commit=self._merge_commit,
+                tree=entry.tree if entry is not None else None,
+                facts=facts,
+            )
         except Exception:
             logger.exception(
-                'Task %s: verdict facts not recorded for request %s; the entry carries none',
-                self._req.task_id, self._req.request_id,
+                'Task %s: verdict facts not recorded for request %s (merge %s)',
+                self._req.task_id, self._req.request_id, self._merge_commit,
             )
 
     # ── the three abort triggers ────────────────────────────────────────
