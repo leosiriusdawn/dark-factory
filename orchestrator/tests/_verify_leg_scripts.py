@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import shlex
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.verify import VerifyResult, run_full_verification, run_verification
@@ -43,7 +43,7 @@ def side_file(worktree: Path, name: str) -> tuple[str, dict[str, object] | None]
 
 
 def orchestrator_config(
-    worktree: Path, verify_env: dict[str, str] | None = None,
+    worktree: Path, verify_env: dict[str, str] | None = None, **overrides: Any,
 ) -> OrchestratorConfig:
     return OrchestratorConfig(
         project_root=worktree,
@@ -51,22 +51,26 @@ def orchestrator_config(
         verify_use_cgroup_scope=False,
         verify_cold_preprovision_command='',
         verify_env=verify_env or {},
+        **overrides,
     )
 
 
 async def verify(
-    worktree: Path, *, lint: bool = False, role: Role = 'task',
-    verify_env: dict[str, str] | None = None,
+    worktree: Path, *, lint: bool = False, type_check: bool = False, role: Role = 'task',
+    is_merge_verify: bool = False, verify_env: dict[str, str] | None = None,
+    **config_overrides: Any,
 ) -> VerifyResult:
-    config = orchestrator_config(worktree, verify_env)
+    """One module whose test leg is ``test_leg.sh``, plus ``lint_leg.sh`` / ``type_leg.sh``."""
+    config = orchestrator_config(worktree, verify_env, **config_overrides)
     module = ModuleConfig(
         prefix='__fallback__',
         test_command='bash ./test_leg.sh',
         lint_command='bash ./lint_leg.sh' if lint else None,
-        type_check_command=None,
+        type_check_command='bash ./type_leg.sh' if type_check else None,
     )
     return await run_verification(
         worktree, config, module, allow_cold_cache=False, max_retries=0, role=role,
+        is_merge_verify=is_merge_verify,
     )
 
 
