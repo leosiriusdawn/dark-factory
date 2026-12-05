@@ -16,9 +16,12 @@ strictly ADD-ONLY: no code path in this task edits a canonical's text.
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock
+import copy
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _fm_helpers import install_identity_mocks
+from _mem0_record_shapes import mem0_record, raw_record
 
 from fused_memory.backends.mem0_client import MEM0_MANAGED_METADATA_KEYS
 from fused_memory.memory_metadata import (
@@ -61,6 +64,25 @@ from server.grouped_read_doubles import (
     stub_service,
     two_amendments_three_sightings,
 )
+
+#: Where a search entry carries what only a store's RANKING stamps: a key path
+#: from the entry down.  A promoted parent was never ranked, so these are the
+#: only fields it may differ from the same record reached as a direct hit.
+_RANKING_DERIVED_PATHS = (
+    ('relevance_score',),
+    ('metadata', 'store_rank'),
+    ('metadata', 'store_score'),
+)
+
+
+def _without_ranking(entry: dict) -> dict:
+    unranked = copy.deepcopy(entry)
+    for *parents, leaf in _RANKING_DERIVED_PATHS:
+        node = unranked
+        for key in parents:
+            node = node[key]
+        node.pop(leaf, None)
+    return unranked
 
 
 class TestBuildGroupedDocument:
@@ -535,8 +557,8 @@ class TestNeverSuppressCarveOuts:
                 'checked against it, so it must survive rather than vanish'
             )
 
-    def test_the_three_existing_carve_outs_still_short_circuit_first(self):
-        """Cheapest and most specific first — their behaviour is unchanged."""
+    def test_each_existing_carve_out_wins_over_a_representing_block(self):
+        """Each of the three carve-outs returns False even when the block lists the child."""
         represented = self._block(
             amendments=[{'id': AMEND_1, 'content': 'a correction'}], amendment_count=1
         )
@@ -683,7 +705,7 @@ class TestSuppressionRequiresRepresentation:
         )
 
     @pytest.mark.asyncio
-    async def test_matched_amendment_beyond_the_cap_is_pinned_not_swallowed(self):
+    async def test_matched_amendment_beyond_the_cap_is_swallowed_but_pinned(self):
         """(a) The cap-sized digest sample excludes the match — pin it, don't lose it."""
         service = stub_service(self._fifty_amendments())
         matched_id = self._matched_amendment_id()
@@ -1280,58 +1302,95 @@ class TestIdLessHitsNeverCollapse:
 
 
 class TestPromotedParentMetadataShape:
-    """One canonical, ONE wire shape — however it was reached.
+    """One canonical, one wire shape apart from ranking — however it was reached.
 
-    A direct search hit's ``metadata`` is mem0-normalized
-    (``MemoryService._search_mem0`` forwards ``item['metadata']``), while
-    ``get_memory_by_id`` returns the FULL raw Qdrant payload.  An upward-resolved
-    parent must not therefore leak mem0-owned keys (``hash``/``user_id``/``role``
-    …) or duplicate the body inside ``metadata``.
+    A direct search hit is built from mem0's processed search item, while
+    ``get_memory_by_id`` returns the FULL raw Qdrant payload.  An
+    upward-resolved parent must not therefore leak mem0-owned keys
+    (``hash``/``user_id``/``role`` …) or duplicate the body inside
+    ``metadata``.  It differs from the direct hit only in the fields a store's
+    ranking stamps, because a promoted parent was never ranked.
     """
 
     _CUSTOM = {'category': 'observations_and_summaries', 'kind': 'canonical', 'topic': 'merge-lane'}
 
+    #: The stored Qdrant payload both arms read back.
+    _PAYLOAD = {
+        'data': 'the canonical claim',
+        'hash': 'deadbeef',
+        'user_id': 'dark_factory',
+        'agent_id': 'claude-task-7',
+        'created_at': '2026-08-01T00:00:00+00:00',
+        'updated_at': '2026-08-02T00:00:00+00:00',
+        'task_id': '3137',
+        **_CUSTOM,
+    }
+
+    _CHILD_PAYLOAD = {
+        'data': 'a correction',
+        'hash': 'cafef00d',
+        'user_id': 'dark_factory',
+        'created_at': '2026-08-03T00:00:00+00:00',
+        'category': 'observations_and_summaries',
+        'parent_id': CANONICAL_ID,
+        'kind': AMENDMENT_KIND,
+    }
+
     def _raw_record(self) -> dict:
         """A parent record as ``get_memory_by_id`` really returns it."""
-        return {
-            'id': CANONICAL_ID,
-            'content': 'the canonical claim',
-            'metadata': {
-                'data': 'the canonical claim',
-                'hash': 'deadbeef',
-                'user_id': 'dark_factory',
-                'created_at': '2026-08-01T00:00:00+00:00',
-                'updated_at': '2026-08-02T00:00:00+00:00',
-                **self._CUSTOM,
-            },
-        }
+        return raw_record(self._PAYLOAD, memory_id=CANONICAL_ID)
+
+    @pytest.fixture
+    def service(self, mock_config, build_memory_service):
+        """A real MemoryService whose Mem0 search returns what each test stores."""
+        svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
+        svc.graphiti.search = AsyncMock(return_value=[])
+        svc.graphiti.search_nodes = AsyncMock(return_value=[])
+        install_identity_mocks(svc.graphiti)
+        svc.mem0.scroll_by_metadata = AsyncMock(return_value=[])
+        return svc
+
+    @staticmethod
+    async def _searched(service, items: list[tuple[str, dict, float]]) -> list[MemoryResult]:
+        """``MemoryService.search`` over mem0 search items built from stored payloads."""
+        service.mem0.search = AsyncMock(return_value={'results': [
+            {**mem0_record(payload, memory_id=memory_id), 'score': score}
+            for memory_id, payload, score in items
+        ]})
+        return await service.search(query='the claim', project_id=PROJECT_ID, stores=['mem0'])
 
     @pytest.mark.asyncio
-    async def test_promoted_parent_metadata_matches_the_direct_hit_shape(self):
-        upward_service = stub_service(
-            two_amendments_three_sightings(), parents={CANONICAL_ID: self._raw_record()}
+    async def test_promoted_parent_metadata_matches_the_direct_hit_shape(self, service):
+        child_item = (AMEND_1, self._CHILD_PAYLOAD, 0.81)
+        direct_hits = await self._searched(
+            service, [(CANONICAL_ID, self._PAYLOAD, 0.83), child_item]
         )
-        direct_service = stub_service(two_amendments_three_sightings())
+        upward_hits = await self._searched(service, [child_item])
 
-        promoted = (
-            await group_search_results(upward_service, PROJECT_ID, [child_search_hit(AMEND_1, 0.77)])
-        )[0]
-        # The SAME record arriving as a direct hit: _search_mem0 hands over
-        # mem0's already-normalized metadata, i.e. the custom half.
         direct = (
             await group_search_results(
-                direct_service,
+                stub_service(two_amendments_three_sightings()), PROJECT_ID, direct_hits
+            )
+        )[0]
+        promoted = (
+            await group_search_results(
+                stub_service(
+                    two_amendments_three_sightings(), parents={CANONICAL_ID: self._raw_record()}
+                ),
                 PROJECT_ID,
-                [search_hit(CANONICAL_ID, 'the canonical claim', 0.77, metadata=dict(self._CUSTOM))],
+                upward_hits,
             )
         )[0]
 
-        assert promoted['metadata'] == direct['metadata'], (
-            'An upward-resolved parent must carry the SAME metadata as the same '
-            f'record arriving as a direct hit, got {promoted["metadata"]!r} vs '
-            f'{direct["metadata"]!r}'
+        assert (direct['id'], promoted['id']) == (CANONICAL_ID, CANONICAL_ID), (
+            'PRECONDITION: both arms must end in the canonical, reached once directly '
+            f'and once upward, got {direct["id"]!r} and {promoted["id"]!r}'
         )
-        assert promoted['metadata'] == self._CUSTOM
+        assert _without_ranking(promoted) == _without_ranking(direct), (
+            'An upward-resolved parent must carry the SAME wire shape as the same '
+            'stored record arriving as a direct hit, apart from ranking fields, got '
+            f'{_without_ranking(promoted)!r} vs {_without_ranking(direct)!r}'
+        )
 
     @pytest.mark.asyncio
     async def test_mem0_managed_keys_never_leak_to_the_wire(self):
