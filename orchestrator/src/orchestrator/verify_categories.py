@@ -59,6 +59,17 @@ class FailureCategory(StrEnum):
     NONE = ''
 
 
+class IncompleteRunCause(StrEnum):
+    """Why a run produced no verdict."""
+
+    TIMED_OUT = 'timed_out'
+    KILLED = 'killed'
+    ABORTED = 'aborted'
+    WORKER_DIED = 'worker_died'
+    MEMBER_KILLED = 'member_killed'
+    RUN_INTERRUPTED = 'run_interrupted'
+
+
 class RetryKind(Enum):
     """How ``run_verification`` recovers from a given category, if at all.
 
