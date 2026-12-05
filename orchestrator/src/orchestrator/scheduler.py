@@ -1606,6 +1606,7 @@ class Scheduler:
     # tests/test_scheduler_tick_phases.py.
     _TICK_PHASE_ORDER: tuple[str, ...] = (
         'backfill_dep_status',
+        'unfinished_dep_graph',
         'backfill_terminal_dep_records',
         'stale_sweep',
         'cooldown_gc',
@@ -5967,13 +5968,20 @@ class Scheduler:
         ``_iter_pending_deps_in`` (task 2124) for all three inner passes
         (degraded-bump, recovered-clear, still-missing-bump) — CONSUMED
         here, not re-collapsed into a hand loop. Always continues.
-
-        Then builds the pass's unfinished-dependency graph from the completed
-        statuses, so a done dependency the fetch left out is not unfinished to
-        the lock table's count or to the claim.
         """
         read = await self._read_dep_statuses(ctx.tasks, ctx.status_map)
         self._apply_dep_statuses(ctx.tasks, read, ctx.status_map)
+        return _CONTINUE
+
+    async def _phase_unfinished_dep_graph(self, ctx: TickContext) -> object:
+        """Build the pass's unfinished-dependency graph from the completed statuses.
+
+        Reads: ``ctx.tasks_by_id`` and ``ctx.status_map`` as
+        ``backfill_dep_status`` completed it, so a done dependency the fetch
+        left out is not unfinished. Writes: ``self._unfinished_deps``, which
+        the lock table's count, ``queued_work_reads`` and the claim read.
+        Always continues.
+        """
         self._unfinished_deps = UnfinishedDependencyGraph.of(ctx.tasks_by_id, ctx.status_map)
         return _CONTINUE
 

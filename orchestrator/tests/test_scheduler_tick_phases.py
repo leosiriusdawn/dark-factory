@@ -274,6 +274,31 @@ class TestBackfillDepStatusPhase:
         assert scheduler._streak_local_backfill.counts[('T', '9')] == 1
 
 
+class TestUnfinishedDepGraphPhase:
+    """Isolation test for the unfinished_dep_graph phase: the pass's graph, from the completed statuses."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('dependency_status', 'unfinished'),
+        [('in-progress', True), ('done', False)],
+        ids=['unfinished', 'done-though-the-fetch-left-it-out'],
+    )
+    async def test_phase_builds_the_graph_from_the_status_map(
+        self, scheduler: Scheduler, dependency_status, unfinished,
+    ):
+        dependent = {'id': 'D', 'status': 'pending', 'dependencies': ['P']}
+        ctx = TickContext(
+            tasks=[dependent],
+            status_map={'D': 'pending', 'P': dependency_status},
+            tasks_by_id={'D': dependent},
+        )
+
+        result = await scheduler._phase_unfinished_dep_graph(ctx)
+
+        assert result is _CONTINUE
+        assert scheduler._depends_on('D', 'P') is unfinished
+
+
 class TestPolicySelectionPrepPhases:
     """Isolation tests for the Policy/selection-prep phases (external_dep_policy,
     delivered_check_gate, stamp_milestone, override_snapshot_gc, reserve_now,
@@ -349,6 +374,7 @@ class TestPolicySelectionPrepPhases:
             tasks_by_id={'D': dependent, 'P': dependency},
         )
         await scheduler._phase_backfill_dep_status(ctx)
+        await scheduler._phase_unfinished_dep_graph(ctx)
         return ctx
 
     @pytest.mark.asyncio
@@ -976,6 +1002,11 @@ class TestTickPhaseOrderLiteral:
         assert order.index('delivered_check_gate') < order.index('queued_work_reads')
         assert order.index('queued_work_reads') < order.index('build_candidates')
         assert order.index('queued_work_reads') < order.index('select_pins')
+        # (8) the pass's unfinished-dependency graph is built once, from the
+        # status map backfill_dep_status completed, before anything reads it.
+        assert order.count('unfinished_dep_graph') == 1
+        assert order.index('unfinished_dep_graph') == order.index('backfill_dep_status') + 1
+        assert order.index('unfinished_dep_graph') < order.index('queued_work_reads')
 
         # Every label genuinely drives dispatch — it maps to a real
         # coroutine method on Scheduler, not just a decorative string.
