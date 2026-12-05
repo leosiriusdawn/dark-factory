@@ -7,6 +7,7 @@ rebases + retries the architect when the named dep is already terminal.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -16,7 +17,19 @@ from _orch_helpers import pydantic_spec
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig
+from orchestrator.requeue_cause import RequeueCause
+from orchestrator.scheduler import RequeueLane, Scheduler
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
+from orchestrator.workflow_types import WorkflowState
+
+
+def _tool_reply(payload: dict) -> dict:
+    """A JSON-RPC body whose tool reply is *payload*, as ``dispatch_tool`` returns it."""
+    return {
+        'jsonrpc': '2.0',
+        'id': 1,
+        'result': {'content': [{'type': 'text', 'text': json.dumps(payload)}]},
+    }
 
 
 @dataclass
@@ -37,6 +50,7 @@ def _make(
     task_id: str = '50',
     dep_status: str = 'pending',
     add_dep_raises: bool = False,
+    add_dep_reply: dict | None = None,
     rebase_succeeds: bool = True,
 ) -> _Fixture:
     """Build a TaskWorkflow + handles to the AsyncMock objects.
@@ -66,7 +80,11 @@ def _make(
     if add_dep_raises:
         dispatch_tool = AsyncMock(side_effect=RuntimeError('mcp down'))
     else:
-        dispatch_tool = AsyncMock(return_value={})
+        if add_dep_reply is None:
+            add_dep_reply = _tool_reply(
+                {'id': task_id, 'dependency_id': '42', 'message': 'Added dependency'},
+            )
+        dispatch_tool = AsyncMock(return_value=add_dep_reply)
 
     scheduler = MagicMock()
     scheduler.get_status = get_status
@@ -257,3 +275,85 @@ async def test_add_dependency_failure_still_requeues(tmp_path: Path):
     assert outcome == WorkflowOutcome.REQUEUED
     f.set_task_status.assert_awaited_once_with('50', 'pending')
     assert f.artifacts.read_blocking_dependency() is None
+
+
+@pytest.mark.asyncio
+async def test_newly_registered_dependency_requeue_records_report_and_does_not_count(
+    tmp_path: Path,
+):
+    reason = 'Task 149 moves BEGIN into helper 111'
+    f = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj')
+    f.artifacts.write_blocking_dependency('42', reason, 'sha-x')
+
+    outcome = await f.wf._handle_blocking_dep_report(rebase_retry_used=False)
+
+    assert outcome == WorkflowOutcome.REQUEUED
+    report = f.wf._terminal_report
+    assert report is not None
+    assert report.outcome is WorkflowOutcome.REQUEUED
+    assert report.reason == 'architect_blocking_dependency'
+    assert report.phase is WorkflowState.PLAN
+    assert report.blocked_from_phase is WorkflowState.PLAN
+    assert '42' in report.detail
+    assert reason in report.detail
+    assert report.requeue_cause is RequeueCause.ARCHITECT_BLOCKING_DEPENDENCY
+    assert report.counts_against_requeue_cap is False
+
+    sched = Scheduler(OrchestratorConfig(project_root=tmp_path, requeue_cap=3))
+    count = sched.record_requeue(
+        '50',
+        phase=report.blocked_from_phase.value,
+        reason=report.reason,
+        detail=report.detail,
+        run_id='run-t',
+        cost_usd=1.0,
+        counts_against_cap=report.counts_against_requeue_cap,
+        api_error_status=report.api_error_status,
+        requeue_cause=report.requeue_cause,
+    )
+    assert count == 0
+    assert sched.transient_requeue_count('50') == 0
+    [record] = sched.requeue_history('50')
+    assert record.lane is RequeueLane.NON_COUNTING
+    assert record.reason == 'architect_blocking_dependency'
+    assert record.phase == 'plan'
+
+    f.set_task_status.assert_awaited_once_with('50', 'pending')
+    assert f.artifacts.read_blocking_dependency() is None
+
+
+@pytest.mark.asyncio
+async def test_refused_dependency_registration_counts_against_cap(tmp_path: Path):
+    f = _make(
+        worktree=tmp_path / 'wt',
+        project_root=tmp_path / 'proj',
+        add_dep_reply=_tool_reply({'error': 'dependency_cycle', 'error_type': 'DependencyCycle'}),
+    )
+    f.artifacts.write_blocking_dependency('42', 'r', 'sha-x')
+
+    outcome = await f.wf._handle_blocking_dep_report(rebase_retry_used=False)
+
+    assert outcome == WorkflowOutcome.REQUEUED
+    report = f.wf._terminal_report
+    assert report is not None
+    assert report.counts_against_requeue_cap is True
+    assert report.reason == 'architect_blocking_dependency'
+    assert 'DependencyCycle' in report.detail
+
+
+@pytest.mark.asyncio
+async def test_raised_dependency_registration_counts_against_cap(tmp_path: Path):
+    f = _make(
+        worktree=tmp_path / 'wt',
+        project_root=tmp_path / 'proj',
+        add_dep_raises=True,
+    )
+    f.artifacts.write_blocking_dependency('42', 'r', 'sha-x')
+
+    outcome = await f.wf._handle_blocking_dep_report(rebase_retry_used=False)
+
+    assert outcome == WorkflowOutcome.REQUEUED
+    report = f.wf._terminal_report
+    assert report is not None
+    assert report.counts_against_requeue_cap is True
+    assert 'mcp down' in report.detail
