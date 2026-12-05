@@ -24,16 +24,11 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _fm_helpers import install_identity_mocks
+from _topic_anchor_payloads import CANONICAL_BODY, CANONICAL_ID, TOPIC, canonical_payload
 
 from fused_memory.models.enums import SourceStore
 
 _PROJECT_ID = 'dark_factory'
-_TOPIC = 'harness-layout-gate-decision-rule'
-_CANONICAL_ID = 'canonical-0001'
-_CANONICAL_BODY = (
-    'The consolidated canonical for the harness layout gate decision rule, '
-    'carrying every claim the narrow siblings each carry only one of.'
-)
 _QUERY = 'which harness layout does the gate decision rule accept'
 
 
@@ -56,7 +51,7 @@ def service(mock_config, build_memory_service):
     return svc
 
 
-def _sibling(n: int, *, topic: str | None = _TOPIC, category: str = 'procedural_knowledge') -> dict:
+def _sibling(n: int, *, topic: str | None = TOPIC, category: str = 'procedural_knowledge') -> dict:
     """One narrow sibling as Mem0Backend.search really returns it.
 
     ``score`` is the raw COSINE; ``_search_mem0`` moves it to
@@ -75,42 +70,13 @@ def _sibling(n: int, *, topic: str | None = _TOPIC, category: str = 'procedural_
     }
 
 
-def _canonical_payload(
-    id_: str = _CANONICAL_ID,
-    *,
-    topic: str = _TOPIC,
-    category: str = 'procedural_knowledge',
-    **extra: object,
-) -> dict:
-    """The raw scroll dict get_memories_by_metadata returns.
-
-    NOTE the body sits under the raw payload key ``'data'``, NOT ``'memory'``:
-    a scroll payload is a FULL raw Qdrant payload, not a Mem0 *search item*, so
-    the ``fused_memory/utils/mem0_content_keys.py::MEM0_CONTENT_KEYS`` fallback order ('data' -> 'memory' -> 'content')
-    is what turns it into text. Crucially it carries NO ``store_score`` — see
-    TestTopicPinScoreContract for why that absence is load-bearing.
-    """
-    metadata: dict = {
-        'canonical': True,
-        'topic': topic,
-        'category': category,
-        'data': _CANONICAL_BODY,
-    }
-    metadata.update(extra)
-    return {
-        'id': id_,
-        'created_at': '2026-08-09T00:00:00+00:00',
-        'metadata': metadata,
-    }
-
-
 def _seed(service, *, siblings: int = 9, scroll: list[dict] | None = None) -> None:
     """Nine tight siblings in the store, one canonical reachable only by scroll."""
     service.mem0.search = AsyncMock(
         return_value={'results': [_sibling(n) for n in range(1, siblings + 1)]}
     )
     service.mem0.scroll_by_metadata = AsyncMock(
-        return_value=[_canonical_payload()] if scroll is None else scroll
+        return_value=[canonical_payload()] if scroll is None else scroll
     )
 
 
@@ -130,7 +96,7 @@ class TestPromotingTopicPin:
             limit=5,
         )
 
-        assert results[0].id == _CANONICAL_ID
+        assert results[0].id == CANONICAL_ID
         assert results[0].topic_anchored is True
         assert results[0].source_store is SourceStore.mem0
 
@@ -152,7 +118,7 @@ class TestPromotingTopicPin:
             limit=5,
         )
 
-        assert results[0].content == _CANONICAL_BODY
+        assert results[0].content == CANONICAL_BODY
 
     @pytest.mark.asyncio
     async def test_window_stays_exactly_limit_and_displaces_the_last_sibling(self, service):
@@ -191,7 +157,7 @@ class TestPromotingTopicPin:
             limit=5,
         )
 
-        assert [r.id for r in results].count(_CANONICAL_ID) == 1
+        assert [r.id for r in results].count(CANONICAL_ID) == 1
 
     @pytest.mark.asyncio
     async def test_lookup_is_made_once_with_the_write_side_filter_shape(self, service):
@@ -213,7 +179,7 @@ class TestPromotingTopicPin:
 
         assert service.mem0.scroll_by_metadata.await_count == 1
         _scope, filters, _limit = service.mem0.scroll_by_metadata.await_args.args
-        assert filters == {'topic': _TOPIC, 'canonical': True}
+        assert filters == {'topic': TOPIC, 'canonical': True}
 
 
 class TestTopicPinDedupeAndMoveToFront:
@@ -228,12 +194,12 @@ class TestTopicPinDedupeAndMoveToFront:
         long and general where every sibling is narrow and tight.
         """
         return {
-            'id': _CANONICAL_ID,
-            'memory': _CANONICAL_BODY,
+            'id': CANONICAL_ID,
+            'memory': CANONICAL_BODY,
             'score': round(0.89 - 0.01 * n, 4),
             'metadata': {
                 'category': 'procedural_knowledge',
-                'topic': _TOPIC,
+                'topic': TOPIC,
                 'canonical': True,
             },
         }
@@ -251,16 +217,16 @@ class TestTopicPinDedupeAndMoveToFront:
             *[_sibling(n) for n in range(1, 9)],
             self._canonical_as_search_hit(),
         ]})
-        service.mem0.scroll_by_metadata = AsyncMock(return_value=[_canonical_payload()])
+        service.mem0.scroll_by_metadata = AsyncMock(return_value=[canonical_payload()])
 
         results = await service.search(
             query=_QUERY, project_id=_PROJECT_ID,
             categories=['procedural_knowledge'], stores=['mem0'], limit=10,
         )
 
-        assert [r.id for r in results].count(_CANONICAL_ID) == 1
+        assert [r.id for r in results].count(CANONICAL_ID) == 1
         assert len(results) == 9, 'a duplicate insert would make this 10'
-        assert results[0].id == _CANONICAL_ID
+        assert results[0].id == CANONICAL_ID
         assert results[0].topic_anchored is True
 
     @pytest.mark.asyncio
@@ -274,7 +240,7 @@ class TestTopicPinDedupeAndMoveToFront:
             *[_sibling(n) for n in range(1, 9)],
             self._canonical_as_search_hit(),
         ]})
-        service.mem0.scroll_by_metadata = AsyncMock(return_value=[_canonical_payload()])
+        service.mem0.scroll_by_metadata = AsyncMock(return_value=[canonical_payload()])
 
         results = await service.search(
             query=_QUERY, project_id=_PROJECT_ID,
@@ -302,7 +268,7 @@ class TestTopicPinDedupeAndMoveToFront:
             _sibling(4), _sibling(5),
         ]
         service.mem0.search = AsyncMock(return_value={'results': hits})
-        service.mem0.scroll_by_metadata = AsyncMock(return_value=[_canonical_payload()])
+        service.mem0.scroll_by_metadata = AsyncMock(return_value=[canonical_payload()])
 
         results = await service.search(
             query=_QUERY, project_id=_PROJECT_ID,
@@ -311,7 +277,7 @@ class TestTopicPinDedupeAndMoveToFront:
 
         assert len(results) == 5
         assert [r.id for r in results] == [
-            _CANONICAL_ID, 'sibling-1', 'sibling-2', 'sibling-4', 'sibling-5',
+            CANONICAL_ID, 'sibling-1', 'sibling-2', 'sibling-4', 'sibling-5',
         ]
 
     @pytest.mark.asyncio
@@ -319,7 +285,7 @@ class TestTopicPinDedupeAndMoveToFront:
         """A move-to-front must not otherwise perturb the ranking."""
         hits = [*[_sibling(n) for n in range(1, 4)], self._canonical_as_search_hit(n=4)]
         service.mem0.search = AsyncMock(return_value={'results': hits})
-        service.mem0.scroll_by_metadata = AsyncMock(return_value=[_canonical_payload()])
+        service.mem0.scroll_by_metadata = AsyncMock(return_value=[canonical_payload()])
 
         results = await service.search(
             query=_QUERY, project_id=_PROJECT_ID,
@@ -327,7 +293,7 @@ class TestTopicPinDedupeAndMoveToFront:
         )
 
         assert [r.id for r in results] == [
-            _CANONICAL_ID, 'sibling-1', 'sibling-2', 'sibling-3',
+            CANONICAL_ID, 'sibling-1', 'sibling-2', 'sibling-3',
         ]
 
     @pytest.mark.asyncio
@@ -339,7 +305,7 @@ class TestTopicPinDedupeAndMoveToFront:
             _sibling(3, topic='topic-a'),
         ]})
         # Both topic lookups resolve to the SAME canonical record.
-        service.mem0.scroll_by_metadata = AsyncMock(return_value=[_canonical_payload()])
+        service.mem0.scroll_by_metadata = AsyncMock(return_value=[canonical_payload()])
 
         results = await service.search(
             query=_QUERY, project_id=_PROJECT_ID,
@@ -347,8 +313,8 @@ class TestTopicPinDedupeAndMoveToFront:
         )
 
         assert service.mem0.scroll_by_metadata.await_count == 2
-        assert [r.id for r in results].count(_CANONICAL_ID) == 1
-        assert results[0].id == _CANONICAL_ID
+        assert [r.id for r in results].count(CANONICAL_ID) == 1
+        assert results[0].id == CANONICAL_ID
 
     @pytest.mark.asyncio
     async def test_two_topics_with_distinct_canonicals_pin_both(self, service):
@@ -358,8 +324,8 @@ class TestTopicPinDedupeAndMoveToFront:
             _sibling(2, topic='topic-b'),
         ]})
         service.mem0.scroll_by_metadata = AsyncMock(side_effect=[
-            [_canonical_payload('canonical-a', topic='topic-a')],
-            [_canonical_payload('canonical-b', topic='topic-b')],
+            [canonical_payload('canonical-a', topic='topic-a')],
+            [canonical_payload('canonical-b', topic='topic-b')],
         ])
 
         results = await service.search(
@@ -400,7 +366,7 @@ class TestTopicPinScoreContract:
             # A sibling that IS a genuine near-duplicate of the pending write.
             hits[0] = {**hits[0], 'score': 0.97}
         service.mem0.search = AsyncMock(return_value={'results': hits})
-        service.mem0.scroll_by_metadata = AsyncMock(return_value=[_canonical_payload()])
+        service.mem0.scroll_by_metadata = AsyncMock(return_value=[canonical_payload()])
         return await service.search(
             query=_QUERY, project_id=_PROJECT_ID,
             categories=['procedural_knowledge'], stores=['mem0'], limit=5,
@@ -532,7 +498,7 @@ class TestTopicPinFailOpenAndGating:
         other non-canonical scroll row.  The fail-open band is not the mechanism
         here, and pinning a log line would freeze the wrong contract.
         """
-        malformed = _canonical_payload()
+        malformed = canonical_payload()
         malformed['metadata']['category'] = ['procedural_knowledge']
         _seed(service, scroll=[malformed])
 
@@ -632,7 +598,7 @@ class TestTopicPinFailOpenAndGating:
         )
 
         assert service.mem0.scroll_by_metadata.await_count == 1
-        assert results[0].id == _CANONICAL_ID
+        assert results[0].id == CANONICAL_ID
         assert results[0].topic_anchored is True
 
 
@@ -651,7 +617,7 @@ class TestPinnedAnchorWireShape:
     """
 
     _MANAGED_NOISE = {
-        'data': _CANONICAL_BODY,
+        'data': CANONICAL_BODY,
         'hash': 'ab' * 16,
         'user_id': _PROJECT_ID,
         'agent_id': 'claude-interactive',
@@ -674,12 +640,12 @@ class TestPinnedAnchorWireShape:
         service.mem0.search = AsyncMock(return_value={'results': [
             _sibling(1),
             {
-                'id': _CANONICAL_ID,
-                'memory': _CANONICAL_BODY,
+                'id': CANONICAL_ID,
+                'memory': CANONICAL_BODY,
                 'score': 0.61,
                 'metadata': {
                     'category': 'procedural_knowledge',
-                    'topic': _TOPIC,
+                    'topic': TOPIC,
                     'canonical': True,
                 },
             },
@@ -689,11 +655,11 @@ class TestPinnedAnchorWireShape:
             query=_QUERY, project_id=_PROJECT_ID,
             categories=['procedural_knowledge'], stores=['mem0'], limit=5,
         )
-        direct_hit = next(r for r in direct if r.id == _CANONICAL_ID)
+        direct_hit = next(r for r in direct if r.id == CANONICAL_ID)
 
         service.mem0.search = AsyncMock(return_value={'results': [_sibling(1)]})
         service.mem0.scroll_by_metadata = AsyncMock(
-            return_value=[_canonical_payload(**self._MANAGED_NOISE)]
+            return_value=[canonical_payload(**self._MANAGED_NOISE)]
         )
         anchored = await service.search(
             query=_QUERY, project_id=_PROJECT_ID,
@@ -701,7 +667,7 @@ class TestPinnedAnchorWireShape:
         )
 
         pin = anchored[0]
-        assert pin.id == _CANONICAL_ID
+        assert pin.id == CANONICAL_ID
         assert pin.topic_anchored is True
         assert set(pin.metadata) == set(direct_hit.metadata) - {'store_rank', 'store_score'}
 
@@ -710,7 +676,7 @@ class TestPinnedAnchorWireShape:
         """No hash/user_id/role leak, and no second copy of the body."""
         service.mem0.search = AsyncMock(return_value={'results': [_sibling(1)]})
         service.mem0.scroll_by_metadata = AsyncMock(
-            return_value=[_canonical_payload(**self._MANAGED_NOISE)]
+            return_value=[canonical_payload(**self._MANAGED_NOISE)]
         )
 
         results = await service.search(
@@ -723,10 +689,10 @@ class TestPinnedAnchorWireShape:
         # The body is carried ONCE, as content — not duplicated into metadata,
         # which would work against this arm's measured tokens/query budget on
         # the hottest read path in the system.
-        assert pin.content == _CANONICAL_BODY
-        assert _CANONICAL_BODY not in str(pin.metadata)
+        assert pin.content == CANONICAL_BODY
+        assert CANONICAL_BODY not in str(pin.metadata)
         # The custom half survives intact: stripping is scoped to mem0's keys.
-        assert pin.metadata['topic'] == _TOPIC
+        assert pin.metadata['topic'] == TOPIC
         assert pin.metadata['canonical'] is True
         assert pin.category is not None and pin.category.value == 'procedural_knowledge'
         assert pin.created_at == '2026-08-09T00:00:00+00:00'
@@ -751,7 +717,7 @@ class TestAnchorTopicsComeFromTheReturnedWindow:
             _sibling(6, topic='topic-b'),
         ]})
         service.mem0.scroll_by_metadata = AsyncMock(
-            return_value=[_canonical_payload('canonical-b', topic='topic-b')]
+            return_value=[canonical_payload('canonical-b', topic='topic-b')]
         )
 
         results = await service.search(
@@ -771,7 +737,7 @@ class TestAnchorTopicsComeFromTheReturnedWindow:
             *[_sibling(n, topic=None) for n in range(2, 7)],
         ]})
         service.mem0.scroll_by_metadata = AsyncMock(
-            return_value=[_canonical_payload('canonical-b', topic='topic-b')]
+            return_value=[canonical_payload('canonical-b', topic='topic-b')]
         )
 
         results = await service.search(
@@ -810,7 +776,7 @@ class TestAnchorLookupsAreConcurrent:
         async def _blocking_scroll(_scope, filters, _limit):
             await barrier.wait()
             topic = filters['topic']
-            return [_canonical_payload(f'canonical-{topic}', topic=topic)]
+            return [canonical_payload(f'canonical-{topic}', topic=topic)]
 
         service.mem0.search = AsyncMock(return_value={
             'results': [_sibling(n, topic=t) for n, t in enumerate(topics, start=1)]
@@ -857,7 +823,7 @@ class TestFailOpenLeavesNoPartialPin:
             canonical_a,
         ]})
         service.mem0.scroll_by_metadata = AsyncMock(side_effect=[
-            [_canonical_payload('canonical-a', topic='topic-a')],
+            [canonical_payload('canonical-a', topic='topic-a')],
             TimeoutError('qdrant scroll'),
         ])
 
@@ -915,7 +881,7 @@ class TestAnchorTopicsOptOut:
             categories=['procedural_knowledge'], stores=['mem0'], limit=5,
         )
 
-        assert results[0].id == _CANONICAL_ID
+        assert results[0].id == CANONICAL_ID
 
     @pytest.mark.asyncio
     async def test_opt_out_preserves_the_rank_five_hit_the_pin_would_evict(self, service):
