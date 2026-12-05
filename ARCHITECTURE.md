@@ -247,11 +247,12 @@ default `.worktrees`), alongside ephemeral merge/probe/sweep worktrees
 default off and are not enabled for this project.
 
 An OS-level write sandbox for the implementer, debugger and simple_task
-agents is **enabled on this fleet** (`SandboxConfig`,
-`agents/sandbox_dispatch.py`), with `backend: landlock` pinned in each
-project's config. The shipped default stays off, so enablement is explicit
-per-project config. Status and census: `docs/sandbox-fleet-status.md`; what
-it does not cover: §9. This is separate from fused-memory's reconciliation
+agents is **enabled per project** (`SandboxConfig`,
+`agents/sandbox_dispatch.py`). The shipped default stays off: a project that
+declares a `sandbox:` block pins `backend: landlock`, and one that declares
+none inherits `enabled: false` and runs those roles unconfined. Which
+projects are which is the census in `docs/sandbox-fleet-status.md`; what it
+does not cover: §9. This is separate from fused-memory's reconciliation
 confinement (`reconciliation/sandbox_guard.py`), which is likewise enabled
 and fail-closed in production.
 
@@ -810,9 +811,10 @@ matter most for reasoning about safety:
   (`_mark_blocked`, `_finalise_merged_done`, `DeterministicRunner`) — no
   other agent can unilaterally declare a task's fate.
 - **`sandboxed=True`** is set on `implementer`, `debugger` and
-  `simple_task`. For those roles it is an OS-enforced write boundary on this
-  fleet (Landlock; `docs/sandbox-fleet-status.md`), not just a scope
-  declaration. §9 lists what it does not cover.
+  `simple_task`. For those roles it is an OS-enforced write boundary in
+  every project that enables the sandbox (Landlock; census:
+  `docs/sandbox-fleet-status.md`), not just a scope declaration. §9 lists
+  what it does not cover.
 
 | Role | Stage | Purpose | Model / effort / budget / turns |
 |---|---|---|---|
@@ -1194,9 +1196,11 @@ Being direct about what's built but not (yet) turned on, so you don't assume
 a defense is active when it isn't:
 
 - **The OS sandbox confines writes only, and only for three roles.**
-  `implementer`, `debugger` and `simple_task` run under Landlock on this
-  fleet, with the whole worktree as their write scope. Reads and network are
-  unscoped, and `merger`, `steward` and `architect` Bash are not confined
+  `implementer`, `debugger` and `simple_task` run under Landlock in
+  projects that enable it (the census lists which; a project without a
+  `sandbox:` block runs them unconfined), with the whole worktree as their
+  write scope. Reads and network are unscoped, and `merger`, `steward` and
+  `architect` Bash are not confined
   (`plans/os-sandbox-worktree-containment-prd.md` §"Out of scope
   (explicit)"). A landlock backend that fails its probe refuses
   sandboxed-role dispatches rather than running them unconfined;
