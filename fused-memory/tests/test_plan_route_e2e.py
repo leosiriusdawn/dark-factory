@@ -269,6 +269,13 @@ class TestTheLunaRouteRidesThePlanRoute:
 _CLOCK_START = datetime(2026, 11, 24, 12, 0, tzinfo=UTC).timestamp()
 _CAPPED = 'plan_route_capped'
 
+#: Production's per-attempt budget.
+_ATTEMPT_BUDGET_SECONDS: float = QueueConfig.model_fields['write_timeout_seconds'].default
+
+#: The liveness bound of a wait on one queue attempt: the budget cancels any
+#: longer attempt, so the attempt has an outcome well before this expires.
+_ATTEMPT_WAIT_SECONDS = 2 * _ATTEMPT_BUDGET_SECONDS
+
 _GraphitiStandIn = Callable[[MemoryService], Coroutine[Any, Any, None]]
 
 
@@ -313,13 +320,18 @@ async def _routed_service(
     clock: FakeClock, graphiti_stand_in: _GraphitiStandIn, build_memory_service: Any,
 ) -> AsyncIterator[MemoryService]:
     """A MemoryService over a real queue and journal on *clock*, whose graphiti
-    calls the plan proxy through *graphiti_stand_in*."""
+    calls the plan proxy through *graphiti_stand_in*.
+
+    The queue runs production's attempt budget: on the frozen *clock* a
+    transient retry never comes due, so a budget a loaded host outlasts
+    would wedge the write."""
     from fused_memory.services.write_journal import WriteJournal
 
     routed = endpoints.config()
     config.llm = routed.llm
     config.embedder = routed.embedder
     config.plan_route = PlanRouteConfig(proxy_url=endpoints.proxy.base_url)
+    config.queue.write_timeout_seconds = _ATTEMPT_BUDGET_SECONDS
     journal = WriteJournal(tmp_path / 'wj_plan_route')
     await journal.initialize()
     svc = build_memory_service(
@@ -374,13 +386,6 @@ def _queue_rows(tmp_path: Path) -> list[dict]:
         conn.row_factory = sqlite3.Row
         return [dict(row) for row in conn.execute('SELECT * FROM write_queue')]
 
-
-#: Production's per-attempt budget.
-_ATTEMPT_BUDGET_SECONDS: float = QueueConfig.model_fields['write_timeout_seconds'].default
-
-#: The liveness bound of a wait on one queue attempt: the budget cancels any
-#: longer attempt, so the attempt has an outcome well before this expires.
-_ATTEMPT_WAIT_SECONDS = 2 * _ATTEMPT_BUDGET_SECONDS
 
 _UNATTEMPTED = frozenset({WriteQueueStatus.PENDING, WriteQueueStatus.IN_FLIGHT})
 
