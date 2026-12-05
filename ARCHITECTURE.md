@@ -485,9 +485,12 @@ For a normal task, `TaskWorkflow._drive()`
    read-only and submits a verdict via a stdio verdict-tools MCP. Blocking
    issues trigger a bounded replan/amendment cycle (`max_review_cycles`/
    `max_amendment_rounds`). Independently, every `review.interval` merges
-   (default 40), a `ReviewCheckpoint` runs `deep_reviewer` across recently-
-   merged modules for cross-task integration issues, filing its own
-   tasks/escalations if it finds any. Before its Phase 1 verification the
+   (default 40), a `ReviewCheckpoint` runs `deep_reviewer` across
+   recently-merged modules for cross-task integration issues, filing its own
+   tasks/escalations if it finds any. The merge count lives in the
+   orchestrator process's memory
+   (`orchestrator/src/orchestrator/review_checkpoint.py::ReviewCheckpoint.should_trigger`),
+   so a restart resets it; task 5343 tracks deriving it from run events. Before its Phase 1 verification the
    checkpoint runs any project-declared `review.pre_test_commands` (e.g.
    rebuilding the frontend bundles e2e tests serve) in the main checkout,
    fail-soft: a failed or timed-out command is reported to the reviewer and
