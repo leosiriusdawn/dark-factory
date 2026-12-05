@@ -26,6 +26,8 @@ from orchestrator.agents import sandbox_dispatch
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.agents.sandbox_git_config import sandbox_git_config_env
 
+pytestmark = pytest.mark.medium
+
 
 def _git_ok(repo: Path, *args: str) -> None:
     assert_isolated_git_repo(repo)
@@ -171,6 +173,7 @@ _REPO_CONFIG = ['true', 'true']
 _SANDBOX_CONFIG = ['false', 'false']
 
 
+@pytest.mark.spawns_agent_cli
 class TestSandboxedDispatchGitConfig:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

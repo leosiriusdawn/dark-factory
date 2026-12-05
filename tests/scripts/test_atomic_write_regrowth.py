@@ -9,9 +9,9 @@ survivor rather than a fresh hand-rolled copy.
 
 WHY IT LIVES HERE AND NOT IN A PACKAGE SUITE (task 3388).  ``CONTRIBUTING.md``
 §2, "Where repo-wide gates live", places a gate by what it reads: one that walks
-the shared ``first_party_tree`` parse lives in ``shared/tests``, and a sweep
+the shared ``first_party_tree`` parse lives in ``tests/repo_guards``, and a sweep
 that brings its own reader lives here.  This guard brings its own reader, and
-its ``_SRC_TREES`` is not ``shared/tests/silent_fallthrough_scan.py::SCOPE_ROOTS``:
+its ``_SRC_TREES`` is not ``tests/repo_guards/silent_fallthrough_scan.py::SCOPE_ROOTS``:
 it adds ``fused-memory/scripts`` and scans the test directories inside
 ``scripts``, which ``iter_first_party_files`` excludes.  So it cannot share
 that parse without changing what it detects.  It was born in
@@ -58,18 +58,23 @@ this file: all three commands there are directory-wide.
 
 SCOPE LIMIT, stated because a green run here must not be over-read: relocating
 this guard did NOT make ``shared/tests`` standalone-runnable, and was not meant
-to — ``shared/tests`` deliberately hosts the whole-tree source gates and
-presumes a full checkout (``CONTRIBUTING.md`` §2, "Where repo-wide gates live").
+to.  The whole-tree source gates now live in ``tests/repo_guards``
+(``CONTRIBUTING.md`` §2, "Where repo-wide gates live"), but other shared tests
+still read outside their package.
 """
 import ast
 import functools
 import re
-from collections.abc import Iterator
+import unicodedata
+from collections.abc import Collection, Iterator
 from pathlib import Path
 from typing import NamedTuple
 
 import pytest
 from shared.testing_xdist_groups import single_xdist_group
+from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 # tests/scripts/<file>.py and shared/tests/<file>.py are both exactly two levels
 # below the repo root, so this constant carried over verbatim from the guard's
@@ -142,14 +147,18 @@ _ALLOWED_RENAMERS = {
         'THE consolidated implementation — the one blessed home for this pattern.',
     ('shared/src/shared/safe_io.py', 'load_json_or_warn'):
         'Quarantine rename of a corrupt file (<name>.corrupt); not a write path.',
-    ('orchestrator/src/orchestrator/session_registry.py', '_atomic_write_text'):
-        'DELIBERATE EXCEPTION to task 3223, not an oversight. The module is '
-        'invoked by absolute path from skills/spawn/spawn-claude.sh under an '
-        'interpreter with no venv/install/workspace packages, so its docstring '
-        "declares it stdlib-only; a module-scope `from shared import safe_io` "
-        'made it unimportable there (ModuleNotFoundError) and silently broke '
-        'the spawn hook. Pinned by test_session_registry.py::'
-        'TestStdlibOnlySelfContainment. Do not "finish" this migration.',
+    ('orchestrator/src/orchestrator/fleet_files.py', 'atomic_write_text'):
+        'DELIBERATE EXCEPTION to task 3223, not an oversight. fleet_files is '
+        'imported at module scope by session_registry.py, which '
+        'skills/spawn/spawn-claude.sh runs by absolute path under an '
+        'interpreter with no venv/install/workspace packages; a module-scope '
+        '`from shared import safe_io` once made session_registry unimportable '
+        'there (ModuleNotFoundError) and silently broke the spawn hook. Pinned '
+        'by test_session_registry.py::TestStdlibOnlySelfContainment. Whether to '
+        'delegate to shared.safe_io stays open under ticket '
+        'tkt_0RW29CREM5XVXNE710FGF4W5MA. Task 9778 (S19 theta-1) later moves '
+        'this module, and this key, to shared/src/shared/session/fleet_files.py. '
+        'Do not "finish" this migration here.',
     ('orchestrator/src/orchestrator/session_hooks.py', '_run_install'):
         'Out of task 3223 enumerated scope; left alone deliberately.',
     ('escalation/src/escalation/queue.py', 'EscalationQueue._atomic_write_path'):
@@ -157,6 +166,23 @@ _ALLOWED_RENAMERS = {
         'on (its durable= flag became fsync=); a follow-up may migrate it.',
     ('escalation/src/escalation/queue.py', 'EscalationQueue._archive_resolved'):
         'Moves a resolved file into the dated archive dir; not a write path.',
+    ('orchestrator/src/orchestrator/git_ops.py', 'GitOps._rename_unregistered'):
+        'MOVES an existing worktree DIRECTORY into quarantine_base (task 4845): '
+        'the dir git no longer lists as a worktree, so `git worktree move` '
+        'refuses it. There is no content to write, only a tree to relink, and '
+        'os.rename is chosen so a cross-device destination fails rather than '
+        'copying a warm lane build tree.',
+    ('orchestrator/src/orchestrator/rebase_recovery.py', '_move_aside'):
+        'MOVES an interrupted rebase/merge/am state out of a git dir into a '
+        'quarantine specimen (task 10991). There is no content to write, and a '
+        'rename changes no ref, HEAD, index or working tree, which is why it '
+        'is used instead of an abort.',
+    ('orchestrator/src/orchestrator/pytest_temp_root.py', '_claim_if_stale'):
+        'MOVES an existing stale pytest temp-root DIRECTORY to a unique '
+        '.reaping-<uuid> sibling as an atomic CLAIM so exactly one concurrent '
+        'leg removes it (task 12088). No content to write; the rename is the '
+        'operation. Same class as EventQueue.replay_dead_letters / '
+        'GitOps._rename_unregistered.',
     ('escalation/src/escalation/sweep.py', '_atomic_move'):
         'Out of task 3223 enumerated scope; moves an existing file, does not write.',
     ('orchestrator/src/orchestrator/digest.py', 'write_digest_entry'):
@@ -318,7 +344,7 @@ _ALLOWED_RENAMERS = {
         'second one. Added by task 6151.',
     ('scripts/dashboard-watchdog.py', 'save_state'):
         'STDLIB-ONLY STANDALONE ENTRYPOINT — the same constraint already '
-        'recorded above for session_registry._atomic_write_text, so that '
+        'recorded above for fleet_files.atomic_write_text, so that '
         'argument is not restated. This is a ``#!/usr/bin/env python3`` '
         'systemd/cron oneshot; verified by reading its imports (contextlib, '
         'json, os, subprocess, sys, tempfile, time, urllib) that it pulls in '
@@ -327,12 +353,6 @@ _ALLOWED_RENAMERS = {
         'This is NOT a blanket \'scripts/ cannot import shared\': '
         'scripts/legibility/census.py does exactly that, via a '
         '__file__-relative sys.path insert.',
-    ('scripts/legibility/census.py', 'advance_census_state'):
-        'Out of task 3223 enumerated scope; left alone deliberately. '
-        'mkstemp(prefix=\'.census-state-\') + os.replace. This module is '
-        'census-state.json\'s SOLE writer, so a migration must keep its '
-        'atomicity: the census trigger reads that file every night, and a '
-        'torn write would read as malformed and fail the trigger safe.',
     ('scripts/legibility/codebook.py', 'dump'):
         'Out of task 3223 enumerated scope; left alone deliberately. '
         'mkstemp(prefix=\'.codebook-\') + os.replace of a canonical '
@@ -351,7 +371,7 @@ _ALLOWED_RENAMERS = {
         'rather than a str already in memory.',
     ('scripts/_watchdog_state.py', 'atomic_write_json'):
         'STDLIB-ONLY STANDALONE ENTRYPOINT — as dashboard-watchdog.save_state '
-        'above, and session_registry._atomic_write_text before it. A flat '
+        'above, and fleet_files.atomic_write_text before it. A flat '
         'stdlib sibling that scripts/orchestrator-watchdog.py, a '
         '``#!/usr/bin/env python3`` systemd/cron oneshot, imports from its own '
         'directory; verified by reading both files\' imports that they are '
@@ -384,7 +404,7 @@ _ALLOWED_RENAMERS = {
     ('scripts/render_systemd_unit.py', 'main'):
         'STDLIB-ONLY STANDALONE ENTRYPOINT — the class of dashboard-watchdog.'
         'save_state and _watchdog_state.atomic_write_json above, and of '
-        'session_registry._atomic_write_text before them, but under a HARDER '
+        'fleet_files.atomic_write_text before them, but under a HARDER '
         'constraint than any of them: setup-host.sh invokes it as bare '
         '``python3 <abs path>`` (never ``uv run``) while BOOTSTRAPPING the '
         'host, so at that moment there is no venv and no workspace install for '
@@ -432,6 +452,27 @@ _ALLOWED_RENAMERS = {
         'back only because whether the fixture should keep mirroring the shell '
         'idiom is a test-design call for that follow-up and not for a merge '
         'resolution.',
+    # --- task 7045
+    ('shared/src/shared/_pytest_inject/_df_defect_plugin.py', '_write_atomically'):
+        'STDLIB-ONLY INJECTED PLUGIN — the class of fleet_files.atomic_write_text, '
+        'dashboard-watchdog.save_state and render_systemd_unit.main above, so '
+        'that argument is not restated. verify loads this module into TARGET '
+        'projects\' pytest runs via ``-p _df_defect_plugin``, merging only its '
+        'own directory onto PYTHONPATH (orchestrator/src/orchestrator/'
+        'verify_cmd.py::with_defect_plugin, verify.py::_target_subprocess_env). '
+        'Those targets have no ``shared`` install, so the plugin may import '
+        'stdlib and pytest only and ``shared.safe_io.atomic_write_text`` cannot '
+        'resolve there (plans/defect-tests-prd.md decision 19). It writes the '
+        '``<junit>.tests.json`` collection map and the ``--df-defect-outcomes`` '
+        'file from one designated writer via mkstemp + os.replace, so a '
+        'consumer (verify.py::_archive_junit_report, ζ1, client-feed) never '
+        'reads a torn map. shared/tests/test_df_defect_plugin.py pins the '
+        'stdlib-only import set: every run puts an unimportable ``shared`` '
+        'ahead of the plugin directory on PYTHONPATH (TestTargetsWithoutShared). '
+        'The name is not one '
+        'test_atomic_write_text_helpers_only_delegate inspects, so this entry '
+        'silences no delegate check. A migration candidate only if targets ever '
+        'gain ``shared``. Added by task 7045.',
 }
 
 
@@ -504,8 +545,7 @@ def _find_renamers_in_tree(tree: ast.AST) -> list[str]:
     every detector semantic below.
 
     Split out so the batch scan can parse each file ONCE and hand the same tree
-    to both AST tests — see :func:`_scan_source_trees` for the measurement that
-    made that worth doing.
+    to both AST tests — see :func:`_scan_source_trees` for why that matters.
     """
     found: list[str] = []
 
@@ -605,39 +645,61 @@ class _ScannedModule(NamedTuple):
     write_helpers: tuple[tuple[str, bool], ...]
 
 
+# Sound: between a dot and an attribute name Python allows only whitespace, a line continuation,
+# or (inside brackets) newlines and comments; the write-helper finder matches only (_)atomic_write_text defs.
+# A comment runs to its newline, so the gap splits one way only and the search cannot backtrack exponentially.
+_MAY_RENAME_OR_DEFINE_A_WRITER = re.compile(r'\.(?:\s|\\|#[^\n]*\n)*(?:replace|rename)\b|atomic_write_text')
+
+
+def _scan_module(relpath: str, source: str) -> _ScannedModule:
+    """The facts *source* contributes; it is parsed only when it could hold one.
+
+    The source is read as the parser reads identifiers, under NFKC, as
+    ``orchestrator/tests/_tree_scan.py::ParsedModule.may_name`` does.
+    """
+    names_text = source if source.isascii() else unicodedata.normalize('NFKC', source)
+    if not _MAY_RENAME_OR_DEFINE_A_WRITER.search(names_text):
+        return _ScannedModule(relpath, (), ())
+    tree = ast.parse(source)
+    return _ScannedModule(relpath, tuple(_find_renamers_in_tree(tree)), tuple(_find_write_helpers(source, tree)))
+
+
 @functools.cache
 def _scan_source_trees() -> tuple[_ScannedModule, ...]:
-    """Parse every file in ``_SRC_TREES`` exactly ONCE and cache the derived facts.
+    """Scan every file in ``_SRC_TREES`` once and cache the derived facts.
 
-    WHY THIS EXISTS AND WHY IT CACHES FACTS RATHER THAN TREES — measured on
-    this worktree, because the answer is not the obvious one.  Walking and
-    reading the six trees is 509 files / 21.2 MB / 0.36s; ``ast.parse``-ing
-    the same 509 files is 10.05s.  So the dominant cost was never the I/O the
-    ``_read_tree`` cache above removes — it was the two AST tests each parsing
-    the whole corpus.  They now share one pass, which is worth ~10s of this
-    module's wall clock against ~1s for de-duplicating the reads.  Under
-    ``-n auto --dist loadgroup`` the cache is per worker, so the pass is shared
-    only because both tests carry ``_SWEEP_GROUP_NAME``.
+    Parsing, not reading, dominates this guard's cost, so each file is parsed
+    at most once for both AST tests, and a file that cannot hold a finding is
+    not parsed at all (:func:`_scan_module`).  Under ``-n auto --dist
+    loadgroup`` the cache is per worker, so the pass is shared only because
+    both tests carry ``_SWEEP_GROUP_NAME``.
 
-    Caching the parsed trees instead would save the same 10s and retain
-    352.5 MB (tracemalloc, same 509 files) for the rest of the pytest session,
-    on a box this suite already shares with concurrent verify legs.  The
-    per-file facts below are a few KB.  Re-measure before trading that back.
+    It caches facts rather than trees: the parsed trees would stay resident
+    for the rest of the pytest session, hundreds of MB on a box this suite
+    shares with concurrent verify legs, while the facts are a few KB.
     """
-    scanned = []
-    for relpath, source in _walk_trees(_SRC_TREES):
-        tree = ast.parse(source)
-        scanned.append(
-            _ScannedModule(
-                relpath,
-                tuple(_find_renamers_in_tree(tree)),
-                tuple(_find_write_helpers(source, tree)),
-            )
-        )
-    return tuple(scanned)
+    return tuple(_scan_module(relpath, source) for relpath, source in _walk_trees(_SRC_TREES))
 
 
 _SWEEP_GROUP_NAME = 'atomic_write_regrowth_sweep'
+
+
+def _unapproved_renamers_failure(unapproved: Collection[tuple[str, str]]) -> str:
+    offenders = sorted(unapproved)
+    this_file = Path(__file__).resolve().relative_to(_REPO_ROOT).as_posix()
+    return '\n'.join([
+        f'{len(offenders)} new hand-rolled rename-into-place site(s):',
+        *(f'  {file}::{qualname}' for file, qualname in offenders),
+        'Fix each site one of two ways:',
+        '  1. Write through shared.safe_io.atomic_write_text (shared/src/shared/safe_io.py) instead of '
+        'renaming a temp file into place by hand; nothing else to edit.',
+        '  2. If the site cannot (it moves an existing file rather than writing one, say), add its key '
+        f'and the reason to _ALLOWED_RENAMERS in {this_file}:',
+        *(
+            f"    {(file, qualname)!r}: '<why this site cannot use atomic_write_text>',"
+            for file, qualname in offenders
+        ),
+    ])
 
 
 def _iter_source_files():
@@ -663,6 +725,43 @@ def _iter_source_files():
 #: deleting the assertion, which would restore the vacuity it exists to prevent.
 _DELEGATE_CONTROL = 'shared/src/shared/prompt_artifact.py::_atomic_write_text'
 
+_REGROWN = (
+    'import json, os\n'
+    'def _save_raw(self, state):\n'
+    '    tmp = self._path.with_suffix(".json.tmp")\n'
+    '    tmp.write_text(json.dumps(state), encoding="utf-8")\n'
+    '    os.replace(str(tmp), str(self._path))\n'
+)
+_OS_RENAME_VARIANT = (
+    'import os\n'
+    'class S:\n'
+    '    def _write(self, path, text):\n'
+    '        os.rename(tmp, path)\n'
+)
+_PATH_METHOD_VARIANT = (
+    'def _write(path, text):\n'
+    '    tmp = path.with_suffix(".tmp")\n'
+    '    tmp.write_text(text)\n'
+    '    tmp.rename(path)\n'
+)
+_PATH_REPLACE_VARIANT = (
+    'def _write(path, text):\n'
+    '    tmp.replace(path)\n'
+)
+_NESTED = (
+    'import os\n'
+    'class S:\n'
+    '    def _persist(self, payload):\n'
+    '        def _write():\n'
+    '            os.replace(tmp, self._path)\n'
+    '        return _write\n'
+)
+_LAMBDA_BODY = (
+    'def outer(dest):\n'
+    '    f = lambda p: p.replace(dest)\n'
+    '    return f\n'
+)
+
 
 class TestNoRegrownAtomicWriters:
     """The consolidated pattern cannot silently re-duplicate."""
@@ -674,39 +773,14 @@ class TestNoRegrownAtomicWriters:
         every other test in this class pass vacuously.  The sample below is
         the exact shape task 3223 removed from five call sites.
         """
-        regrown = (
-            'import json, os\n'
-            'def _save_raw(self, state):\n'
-            '    tmp = self._path.with_suffix(".json.tmp")\n'
-            '    tmp.write_text(json.dumps(state), encoding="utf-8")\n'
-            '    os.replace(str(tmp), str(self._path))\n'
-        )
-        assert _find_renamers(regrown) == ['_save_raw']
-
-        os_rename_variant = (
-            'import os\n'
-            'class S:\n'
-            '    def _write(self, path, text):\n'
-            '        os.rename(tmp, path)\n'
-        )
-        assert _find_renamers(os_rename_variant) == ['S._write']
+        assert _find_renamers(_REGROWN) == ['_save_raw']
+        assert _find_renamers(_OS_RENAME_VARIANT) == ['S._write']
 
         # Path-method spellings: the hole that let digest.write_digest_entry,
         # rereview.atomic_write_json and service_restart sit unseen by an
         # os.replace-only scan.
-        path_method_variant = (
-            'def _write(path, text):\n'
-            '    tmp = path.with_suffix(".tmp")\n'
-            '    tmp.write_text(text)\n'
-            '    tmp.rename(path)\n'
-        )
-        assert _find_renamers(path_method_variant) == ['_write']
-
-        path_replace_variant = (
-            'def _write(path, text):\n'
-            '    tmp.replace(path)\n'
-        )
-        assert _find_renamers(path_replace_variant) == ['_write']
+        assert _find_renamers(_PATH_METHOD_VARIANT) == ['_write']
+        assert _find_renamers(_PATH_REPLACE_VARIANT) == ['_write']
 
     def test_detector_attributes_a_rename_to_its_innermost_function(self):
         """A rename in a closure names the CLOSURE, not the chain enclosing it.
@@ -726,22 +800,8 @@ class TestNoRegrownAtomicWriters:
         NOWHERE.  A narrowing that loses a site is worse than the duplication
         it removes.
         """
-        nested = (
-            'import os\n'
-            'class S:\n'
-            '    def _persist(self, payload):\n'
-            '        def _write():\n'
-            '            os.replace(tmp, self._path)\n'
-            '        return _write\n'
-        )
-        assert _find_renamers(nested) == ['S._persist._write']
-
-        lambda_body = (
-            'def outer(dest):\n'
-            '    f = lambda p: p.replace(dest)\n'
-            '    return f\n'
-        )
-        assert _find_renamers(lambda_body) == ['outer']
+        assert _find_renamers(_NESTED) == ['S._persist._write']
+        assert _find_renamers(_LAMBDA_BODY) == ['outer']
 
         # A nested class's METHOD gets its own qualname; a rename in the class
         # BODY executes in the enclosing function's frame and stays there.
@@ -780,6 +840,41 @@ class TestNoRegrownAtomicWriters:
         )
         assert _find_renamers(prose_only) == []
 
+    @pytest.mark.parametrize('source', [
+        pytest.param(_REGROWN, id='regrown'),
+        pytest.param(_OS_RENAME_VARIANT, id='os-rename'),
+        pytest.param(_PATH_METHOD_VARIANT, id='path-rename'),
+        pytest.param(_PATH_REPLACE_VARIANT, id='path-replace'),
+        pytest.param(_NESTED, id='nested'),
+        pytest.param(_LAMBDA_BODY, id='lambda-body'),
+        pytest.param('import os\ndef w(a, b):\n    os . replace(a, b)\n', id='whitespace-around-the-dot'),
+        pytest.param('import os\ndef w(a, b):\n    os.\\\n        replace(a, b)\n', id='line-continuation'),
+        pytest.param('import os\ndef w(a, b):\n    (os.  # why\n     replace)(a, b)\n', id='comment-in-brackets'),
+        pytest.param('import os\ndef w(a, b):\n    os.\uff52eplace(a, b)\n', id='nfkc-spelling'),
+        pytest.param('def _atomic_write_text(path, text):\n    path.write_text(text)\n', id='write-helper'),
+    ])
+    def test_the_parse_prefilter_keeps_every_site_the_detector_finds(self, source):
+        unfiltered = _ScannedModule(
+            'x.py', tuple(_find_renamers(source)), tuple(_find_write_helpers(source, ast.parse(source))),
+        )
+        assert unfiltered.renamers or unfiltered.write_helpers
+        assert _scan_module('x.py', source) == unfiltered
+
+    def test_an_unapproved_renamer_failure_names_both_fixes(self):
+        unapproved = {('orchestrator/src/orchestrator/x.py', 'C._write'), ('fused-memory/src/fused_memory/y.py', '_spool')}
+
+        message = _unapproved_renamers_failure(unapproved)
+
+        assert 'shared.safe_io.atomic_write_text' in message
+        assert any(
+            'tests/scripts/test_atomic_write_regrowth.py' in line and '_ALLOWED_RENAMERS' in line
+            for line in message.splitlines()
+        ), message
+        entry_lines = [line.strip() for line in message.splitlines() if line.strip().startswith('(')]
+        entries = ast.literal_eval('{' + ''.join(entry_lines) + '}')
+        assert set(entries) == unapproved
+        assert all(isinstance(reason, str) for reason in entries.values())
+
     @pytest.mark.xdist_group(_SWEEP_GROUP_NAME)
     def test_no_unapproved_renamers_in_source_trees(self):
         """Every rename-into-place in a ``_SRC_TREES`` tree is a known, reasoned survivor."""
@@ -790,13 +885,7 @@ class TestNoRegrownAtomicWriters:
         }
 
         unapproved = actual - set(_ALLOWED_RENAMERS)
-        assert not unapproved, (
-            'New hand-rolled rename-into-place found:\n  '
-            + '\n  '.join(f'{f}::{q}' for f, q in sorted(unapproved))
-            + '\nUse shared.safe_io.atomic_write_text instead. If this site '
-            'genuinely cannot (it moves an existing file rather than writing '
-            'one, say), add it to _ALLOWED_RENAMERS with the reason.'
-        )
+        assert not unapproved, _unapproved_renamers_failure(unapproved)
 
         # HARD assert on stale entries, kept rather than downgraded to a
         # warning, for the same reason as the is_dir assert above: repo-level,
@@ -831,7 +920,7 @@ class TestNoRegrownAtomicWriters:
         {memory_eval_limits,memory_eval_metrics,prompt_artifact}.py).  The other
         three are skipped by construction rather than overlooked —
         shared/src/shared/safe_io.py::atomic_write_text is the blessed
-        implementation (skipped by path), and session_registry's and
+        implementation (skipped by path), and fleet_files's and
         bake_off_storage_shape's copies are allowlisted exceptions (skipped by
         _ALLOWED_RENAMERS).  Merging main back in then added a SEVENTH name and
         a THIRD such exception, scripts/census_tagger_debris.py::
@@ -855,9 +944,10 @@ class TestNoRegrownAtomicWriters:
             for name, delegates in module.write_helpers:
                 if (module.relpath, name) in _ALLOWED_RENAMERS:
                     # Same documented exceptions as the sibling guard above.
-                    # session_registry in particular MUST keep an inlined body:
-                    # it is stdlib-only so spawn-claude.sh can run it with no
-                    # venv, and importing shared makes it unimportable there.
+                    # fleet_files in particular MUST keep an inlined body: it
+                    # is stdlib-only so spawn-claude.sh can run session_registry
+                    # (which imports it) with no venv, and importing shared
+                    # made that unimportable there.
                     continue
                 checked.append(f'{module.relpath}::{name}')
                 if not delegates:
@@ -1014,14 +1104,13 @@ def test_atomic_write_guard_does_not_scan_sibling_package_trees():
 
     (b) This test pins ONE file, not ``shared/tests`` as a whole.  It does NOT
     establish that shared's suite is standalone-runnable, and it is not meant
-    to: ``shared/tests`` deliberately hosts the whole-tree source gates, which
-    name sibling trees by design, and presumes a full checkout
-    (``CONTRIBUTING.md`` §2, "Where repo-wide gates live").
+    to: the whole-tree source gates, which name sibling trees by design, live
+    in ``tests/repo_guards`` (``CONTRIBUTING.md`` §2, "Where repo-wide gates
+    live"), but other shared tests still read outside their package.
 
     WHY THE NARROW FORM.  A walk of ``shared/tests/**/*.py`` asserting the
-    whole directory names no sibling tree would be red forever: the whole-tree
-    source gates that live there name sibling trees on purpose, and each is
-    load-bearing where it sits.  The fence's purpose is SPOT: the atomic-write
+    whole directory names no sibling tree would fence more than this guard's
+    one home.  The fence's purpose is SPOT: the atomic-write
     guard has one home, this module, so ``test_safe_io.py`` must not fork a
     second sweep.
     """
@@ -1046,7 +1135,7 @@ def test_atomic_write_guard_does_not_scan_sibling_package_trees():
         + '\nThe atomic-write anti-regrowth guard lives in '
         'tests/scripts/test_atomic_write_regrowth.py; extend it there rather than '
         'forking a second sweep into safe_io\'s unit suite. A new gate over the '
-        'shared first_party_tree parse belongs beside that fixture in shared/tests '
+        'shared first_party_tree parse belongs beside that fixture in tests/repo_guards '
         '(CONTRIBUTING.md §2, "Where repo-wide gates live"). If the '
         'literal is genuinely PROSE rather than a scan root, write it as prose: '
         'the predicate only flags a bare path with no whitespace in it.'
@@ -1164,7 +1253,7 @@ def test_every_fenced_package_tests_dir_is_a_required_pointer_tree():
 #: beside the symbol — so the check would fail on its own definition site.
 #:
 #: Backticks are optional and the gaps span newlines AND the ``#`` of a wrapped
-#: comment: session_registry.py wraps the phrase across a line break inside a
+#: comment: fleet_files.py wraps the phrase across a line break inside a
 #: docstring (pure whitespace), while test_safe_io.py's pointer wraps inside a
 #: ``#`` comment block.  A plain ``\s+`` matches the first and silently misses
 #: the second — measured, when this module's own pointer went unseen — so a
@@ -1255,7 +1344,7 @@ def test_allowlist_pointers_resolve_to_the_guard_module():
     # means the matcher regressed, not that the docs got tidy.
     assert pointers, (
         'The pointer sweep matched nothing. Real pointers exist (orchestrator '
-        'session_registry.py and test_session_registry.py both carry one), so '
+        'fleet_files.py and test_fleet_files.py both carry one), so '
         'an empty result means _POINTER_RE stopped matching or '
         '_iter_pointer_candidates stopped walking — not that the repo is clean.'
     )

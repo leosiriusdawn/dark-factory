@@ -17,6 +17,9 @@ Row groups:
   worker, rows 6, 7, 9, 12, 14, 20, 28, 32, 48.
 * D, ``TestThroughTheTaskWorkflow``: through a real TaskWorkflow, rows 10, 13,
   16, 17, 22, 26, 30, 31.
+* ``TestTaskVerifyLanes``: lane facts and the degraded-lane alarm across the
+  laptop CLI, the dispatcher and the harness; its row numbers are
+  ``plans/task-verify-lanes-prd.md``'s, not the above.
 
 Rows 8a, 27, 29, 33, 35-47 and 49-51 are the dispatcher's own race and stay
 with ``test_task_verify_host_race.py``.
@@ -26,7 +29,7 @@ Three PRD-text drifts are asserted as shipped:
 * Row 3: the CLI's exit 1 is RunnerUnavailable kind ``gate``, not
   ``transport``.  ``remote_gate.py::classify_remote_exit`` (the 6565 Q1
   ruling) keeps ``transport`` for ssh's own 255 and a spawn failure.
-* Row 32: readmission goes through ``SpeculativeMergeWorker.readmit_host``,
+* Row 32: readmission goes through ``merge_lane/host_quarantine.py::HostQuarantine.readmit_host``,
   which replaced ``_readmit_probed_host`` (task 5290).
 * Row 25: the per-module override refusal is logged once per dispatcher, at
   the first dispatch that meets it (``TaskVerifyDispatcher._warn_once``), not
@@ -42,11 +45,13 @@ import logging
 import os
 import shlex
 import subprocess
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from _escalation_server_capture import create_server_kwargs
 from _host_health_helpers import transport_down
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT, wait_responsive
 from _task_verify_integration_rig import (
@@ -75,9 +80,11 @@ from _workflow_helpers import (
 )
 from _xdist_crash_fixtures import XDIST_WORKER_CRASH_OUTPUT
 
+from orchestrator.cold_fallback import ColdFallbackSite, ShortfallReason, cold_fallback_sentinel
 from orchestrator.config import load_config
 from orchestrator.event_store import EventType
 from orchestrator.remote_gate import local_gate_identity
+from orchestrator.task_verify_lane import LANE_ROOT_MARKER
 from orchestrator.task_verify_run import prepare_task_verify_worktree
 from orchestrator.task_verify_spec import (
     build_task_verify_spec,
@@ -100,6 +107,7 @@ from orchestrator.workflow_types import TerminalReport, WorkflowOutcome, Workflo
 pytestmark = [
     pytest.mark.asyncio,
     pytest.mark.usefixtures('code_default_config', _derive_meta_root_like_production.__name__),
+    pytest.mark.medium,
 ]
 
 _CLI_TIMEOUT = pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
@@ -311,7 +319,7 @@ class TestLaptopCli:
             call = scene.start([scene.module(MODULE, test='sleep 300')])
             request_id = await scene.laptop.until_verifying('verify-task')
             pgf = pgid_file(scene.laptop_worktree_base, request_id)
-            worktree = await scene.until_recorded_cold_worktree(pgf, watching=call)
+            worktree = await scene.until_recorded_cold_worktree(request_id, watching=call)
             pgid = int(pgf.read_text().strip())
 
             call.cancel()
@@ -1128,3 +1136,83 @@ async def _stage_the_race(flow: WorkflowScene, stage: str) -> tuple[dict[str, Tu
     await flow.until(lambda: flow.merge_base.paused.is_set(), what='the scope re-derive to pause')
     assert scene.pool.holders() == {LAPTOP: f'task:{WORKFLOW_TASK_ID}'}
     return {}, {'local-holder': local_holder}
+
+
+# ---------------------------------------------------------------------------
+# Task-verify lanes (plans/task-verify-lanes-prd.md)
+# ---------------------------------------------------------------------------
+
+
+def _one_lane_under(lane_root: Path) -> dict[str, Any]:
+    """The laptop yaml's git keys for one task-verify lane under *lane_root*."""
+    return {'task_verify_lanes': 1, 'task_verify_lane_root': str(lane_root)}
+
+
+def _lane_facts(sidecar: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        sidecar['remote_runner'], sidecar['host_lane'], sidecar['host_lane_kept'],
+        sidecar['host_lane_note'],
+    )
+
+
+class TestTaskVerifyLanes:
+    """The laptop's lane facts on the workstation's dispatch record, and the alarm they feed."""
+
+    @_CLI_TIMEOUT
+    async def test_lanes_row21_the_second_dispatch_into_a_lane_reports_its_build_directory_kept(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        lane_root = tmp_path / 'lanes'
+        async with open_scene(
+            tmp_path, monkeypatch, laptop_git=_one_lane_under(lane_root), **_REMOTE_MINE,
+        ) as scene:
+            lane_root.mkdir()
+            (lane_root / LANE_ROOT_MARKER).write_text(str(scene.repo.resolve()))
+            keeps_a_build_dir = scene.module(
+                MODULE, test='top=$(git rev-parse --show-toplevel) && mkdir -p "$top/target"',
+            )
+
+            first = await scene.call([keeps_a_build_dir], attempt_id=1)
+            second = await scene.call([keeps_a_build_dir], attempt_id=2)
+
+            assert first.passed, first.summary
+            assert second.passed, second.summary
+            assert _lane_facts(scene.sidecar(1)) == (LAPTOP, '_task-verify-0', False, '')
+            assert _lane_facts(scene.sidecar(2)) == (LAPTOP, '_task-verify-0', True, '')
+            for attempt_id in (1, 2):
+                sidecar = scene.sidecar(attempt_id)
+                assert sidecar['decision'] == 'remote'
+                datetime.fromisoformat(sidecar['recorded_at'])
+
+    @_CLI_TIMEOUT
+    async def test_lanes_a_lane_root_without_its_marker_files_one_l1_at_the_first_dispatch_and_the_second_appends(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        lane_root = tmp_path / 'lanes'
+        async with open_scene(
+            tmp_path, monkeypatch, laptop_git=_one_lane_under(lane_root), **_REMOTE_MINE,
+        ) as scene:
+            lane_root.mkdir()
+            await create_server_kwargs(scene.harness)
+
+            first = await scene.call([scene.module(MODULE)], attempt_id=1)
+
+            assert first.passed, first.summary
+            [alarm] = scene.escalations('cold_build_fallback')
+            assert alarm.task_id == cold_fallback_sentinel(
+                ColdFallbackSite.TASK_VERIFY_LANE, ShortfallReason.LANE_ROOT_UNAVAILABLE,
+            )
+            assert alarm.level == 1
+            assert LAPTOP in alarm.detail
+
+            second = await scene.call([scene.module(MODULE)], attempt_id=2)
+
+            assert second.passed, second.summary
+            for attempt_id in (1, 2):
+                assert _lane_facts(scene.sidecar(attempt_id)) == (
+                    LAPTOP, '', False, 'lane_root_unavailable',
+                )
+            [appended] = scene.escalations('cold_build_fallback')
+            assert (appended.id, appended.dedupe_count) == (alarm.id, 1)
+            assert scene.escalations('infra_issue') == []
+            assert len(scene.events(EventType.cold_build_fallback)) == 2

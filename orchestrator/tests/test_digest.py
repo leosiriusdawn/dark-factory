@@ -5,6 +5,7 @@ Task 1327 — AFK hardening: Per-N-escalation digest + EWA escalation/done trip.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import re
@@ -27,8 +28,10 @@ from orchestrator.lane_record_divergence import (
     DivergenceStreak,
     LaneDivergence,
 )
+from orchestrator.park_stop_trip import PARK_STOP_TRIP_SPEC, park_stop_escalation
 from orchestrator.run_store import RunStore
 from orchestrator.starvation_watchdog import STARVATION_WATCHDOG_ROLE
+from orchestrator.trip_escalation import TripFiling, TripVerdict
 
 
 class TestUpdateEwa:
@@ -847,11 +850,38 @@ class TestRenderDigestMarkdown:
         assert 'pending' in md
         assert 'dismissed' in md
 
-    def test_tasks_done_section(self) -> None:
-        """Tasks done in window count is rendered."""
+    def test_landings_section_renders_the_landing_count(self) -> None:
+        inputs = dataclasses.replace(_make_digest_inputs(), landings_count=3)
+        md = digest.render_digest_markdown(inputs)
+        assert '## Landings in window\n3\n' in md
+        assert '## Tasks done in window' not in md
+
+    def test_former_count_is_rendered_only_under_its_label_in_the_ewa_section(self) -> None:
+        inputs = dataclasses.replace(_make_digest_inputs(), landings_count=3)
+        md = digest.render_digest_markdown(inputs)
+        labelled = [line for line in md.splitlines() if digest.DONE_RUNS_LABEL in line]
+        assert len(labelled) == 1
+        assert labelled[0].rstrip().endswith(': 5')
+        ewa_section = md.split('## EWA\n', 1)[1].split('\n## ', 1)[0]
+        assert labelled[0] in ewa_section.splitlines()
+
+    def test_unreadable_landings_render_unavailable_never_zero(self) -> None:
         md = digest.render_digest_markdown(_make_digest_inputs())
-        assert '## Tasks done in window' in md
-        assert '## Tasks done in window\n5\n' in md  # done_count anchored to section header
+        section = md.split('## Landings in window\n', 1)[1].split('\n\n', 1)[0]
+        assert section.startswith('_unavailable')
+        assert section.strip() != '0'
+
+    def test_rollup_column_is_cost_per_done_run(self) -> None:
+        rollup = digest.ModelRoleRollup(rows=[digest.ModelRoleRow(
+            model='opus', role='implementer', invocation_count=1, done_count=1,
+            blocked_count=0, done_rate=1.0, blocked_rate=0.0, capped_count=0,
+            cap_hit_rate=0.0, total_cost_usd=2.5, cost_per_done=2.5,
+        )])
+        inputs = dataclasses.replace(_make_digest_inputs(), model_role_rollup=rollup)
+        md = digest.render_digest_markdown(inputs)
+        header = next(line for line in md.splitlines() if line.startswith('| model | role |'))
+        assert header.rstrip().endswith(f'| {digest.PER_DONE_RUN_LABEL} |')
+        assert '$/done' not in md
 
     def test_cost_section(self) -> None:
         """Cost section includes watcher and total figures for window and 24h."""
@@ -1504,3 +1534,99 @@ class TestCountsTowardEwaNumerator:
     def test_every_other_role_counts(self, role: str) -> None:
         assert digest.counts_toward_ewa_numerator(_escalation_by(role, 0)) is True
 
+
+    @pytest.mark.parametrize('level', [0, 1])
+    def test_the_ewa_detectors_own_trip_report_is_an_observation_not_a_fault(
+        self, level: int,
+    ) -> None:
+        esc = _escalation_by(digest.EWA_RATE_TRIP_ROLE, level)
+        assert digest.counts_toward_ewa_numerator(esc) is False
+
+    @pytest.mark.defect('explore:20261204T182500:1')
+    @pytest.mark.parametrize('filing', [TripFiling.TRIP, TripFiling.STREAK])
+    def test_a_park_stop_trip_record_is_an_observation_not_a_fault(
+        self, filing: TripFiling,
+    ) -> None:
+        record = park_stop_escalation(
+            escalation_id='esc-park-stop-1',
+            verdict=TripVerdict(
+                filing,
+                suppressed_in_window=(3 if filing is TripFiling.STREAK else 0),
+                spec=PARK_STOP_TRIP_SPEC,
+            ),
+            facts={'blocked_in_window': 15, 'window_secs': 3600.0, 'threshold': 15},
+            filing_claimant_run_id=None,
+        )
+        assert digest.counts_toward_ewa_numerator(record) is False
+
+
+# ---------------------------------------------------------------------------
+# The structured facts an EWA trip escalation carries (task 4687)
+# ---------------------------------------------------------------------------
+
+
+def _tripping_inputs(**changes: object) -> digest.DigestInputs:
+    inputs = _make_digest_inputs(tripped=True, submissions_in_step=60)
+    return dataclasses.replace(inputs, ewa_value=30.5, ewa_threshold=24.6, **changes)
+
+
+class TestEwaRateTripFacts:
+    def test_the_facts_are_the_numbers_the_digest_renders(self) -> None:
+        assert digest.ewa_rate_trip_facts(_tripping_inputs()) == {
+            'ewa': 30.5,
+            'threshold': 24.6,
+            'ratio': 12.0,
+            'window_secs': 86399.0,
+            'dones_in_window': 5,
+            'submissions_in_step': 60,
+            'dominant_category': {
+                'category': 'infra_issue', 'count': 3, 'total': 6, 'top_cause': None,
+            },
+        }
+
+    def test_the_dominant_categorys_top_cause_is_carried(self) -> None:
+        stats = dataclasses.replace(
+            _make_digest_inputs().escalation_stats,
+            category_cause_counts={('infra_issue', 'warm_lane_steal_failed'): 2},
+        )
+
+        facts = digest.ewa_rate_trip_facts(_tripping_inputs(escalation_stats=stats))
+
+        assert facts['dominant_category'] is not None
+        assert facts['dominant_category']['top_cause'] == {
+            'cause': 'warm_lane_steal_failed', 'count': 2,
+        }
+
+    def test_a_window_without_dones_divides_by_one(self) -> None:
+        assert digest.ewa_rate_trip_facts(_tripping_inputs(done_count=0))['ratio'] == 60.0
+
+    def test_an_empty_window_has_no_dominant_category(self) -> None:
+        facts = digest.ewa_rate_trip_facts(
+            _tripping_inputs(escalation_stats=digest.EscalationStats()),
+        )
+        assert facts['dominant_category'] is None
+
+    def test_the_ratio_is_the_statistics_own_step_ratio(self) -> None:
+        facts = digest.ewa_rate_trip_facts(_tripping_inputs())
+        assert digest.update_ewa(
+            prev_ewa=0.0, escalations_in_step=60, done_in_step=5, alpha=1.0,
+        ) == facts['ratio']
+
+
+class TestCategoryShareFacts:
+    @pytest.mark.parametrize('share', [
+        digest.CategoryShare(category='infra_issue', count=3, total=6),
+        digest.CategoryShare(
+            category='retry_cap_exhausted', count=3, total=4,
+            top_cause=digest.CauseShare(cause='warm_lane_steal_failed', count=3),
+        ),
+        digest.CategoryShare(
+            category='retry_cap_exhausted', count=3, total=4,
+            top_cause=digest.CauseShare(cause='warm_lane_steal_failed', count=2),
+        ),
+    ], ids=['no-cause', 'unanimous-cause', 'partial-cause'])
+    def test_a_share_round_trips_through_its_facts(self, share: digest.CategoryShare) -> None:
+        restored = digest.CategoryShare.from_facts(share.to_facts())
+
+        assert restored == share
+        assert str(restored) == str(share)

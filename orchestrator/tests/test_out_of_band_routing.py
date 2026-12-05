@@ -32,16 +32,27 @@ from _orch_helpers import (
 from _recording_event_store import _RecordingEventStore
 from escalation.models import Escalation
 
-from orchestrator.config import OrchestratorConfig, TranscriptArchiveConfig
-from orchestrator.event_store import EventType
+from orchestrator.agents.prompt_digest import digest_for_role
+from orchestrator.agents.roles import DEEP_REVIEWER, STEWARD
+from orchestrator.agents.triage import TRIAGE
+from orchestrator.config import EffortConfig, OrchestratorConfig, TranscriptArchiveConfig
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.review_checkpoint import ReviewCheckpoint
 from orchestrator.routing import RoleDefaults, RoutingDecision
 from orchestrator.routing_dispatch import resolve_and_record_route
 from orchestrator.verify import VerifyResult
 
+pytestmark = pytest.mark.medium
+
 
 def _routing_entries(rec: _RecordingEventStore) -> list[dict]:
     return [entry for (etype, entry) in rec.events if etype == EventType.routing_decision]
+
+
+def _single_row(store: EventStore, event_type: EventType) -> dict:
+    rows = store.fetch_events_by_type(event_type)
+    assert len(rows) == 1, rows
+    return rows[0]
 
 
 def _stub_result():
@@ -105,6 +116,7 @@ class TestStewardMainAdoptsResolveRoute:
         mock_helper.assert_awaited_once()
         hk = mock_helper.call_args.kwargs
         assert hk['role_name'] == 'steward'
+        assert hk['system_prompt'] == STEWARD.system_prompt
         assert hk['task_metadata'] == {'dispatch_count': 2}
         assert hk['task_id'] == '42'
         # The enforced lifetime-capped cap is threaded to the helper so the
@@ -142,6 +154,7 @@ class TestStewardMainAdoptsResolveRoute:
         # suggestion, task η amendment).
         assert data['applied_budget_usd'] == pytest.approx(3.0)
         assert data['budget_usd_advisory'] is True
+        assert data['prompt_digest'] == digest_for_role('steward', STEWARD.system_prompt)
 
     async def test_model_override_wins_boundary_test_9(self, make_steward) -> None:
         rec = _RecordingEventStore()
@@ -158,6 +171,28 @@ class TestStewardMainAdoptsResolveRoute:
 
         assert mock_iwcr.call_args.kwargs['model'] == 'haiku'
         assert _routing_entries(rec)[0]['data']['source_layer'] == 'metadata_override'
+
+    async def test_routing_decision_phase_matches_invocation_end(
+        self, make_steward, tmp_path: Path,
+    ) -> None:
+        # Driven through _handle_escalation, not _invoke_with_session: the
+        # steward's invocation_end row is emitted by _handle_escalation after
+        # the invoke returns, so only this entry point writes both rows.
+        store = EventStore(tmp_path / 'runs.db', 'run-test')
+        task = {'id': '42', 'title': 't', 'description': 'd'}
+        steward = make_steward(task=task, event_store=store)
+        steward.escalation_queue.get.return_value = _mk_escalation(
+            status='resolved', resolution='fixed',
+        )
+
+        with patch('orchestrator.steward.invoke_with_cap_retry',
+                   new=AsyncMock(return_value=_stub_result())):
+            await steward._handle_escalation(_mk_escalation())
+
+        decision = _single_row(store, EventType.routing_decision)
+        end = _single_row(store, EventType.invocation_end)
+        assert decision['phase'] == 'escalated'
+        assert decision['phase'] == end['phase']
 
 
 @pytest.mark.asyncio
@@ -201,6 +236,7 @@ class TestStewardTriageAdoptsResolveRoute:
 
         mock_helper.assert_awaited_once()
         assert mock_helper.call_args.kwargs['role_name'] == 'triage'
+        assert mock_helper.call_args.kwargs['system_prompt'] == TRIAGE.system_prompt
 
         kwargs = mock_iwcr.call_args.kwargs
         assert kwargs['model'] == 'sonnet'
@@ -222,6 +258,24 @@ class TestStewardTriageAdoptsResolveRoute:
         assert len(entries) == 1
         assert entries[0]['data']['role'] == 'triage'
         assert entries[0]['data']['model'] == 'sonnet'
+        assert entries[0]['data']['prompt_digest'] == digest_for_role(
+            'triage', TRIAGE.system_prompt,
+        )
+
+    async def test_routing_decision_carries_escalated_phase(
+        self, make_steward, tmp_path: Path,
+    ) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-test')
+        task = {'id': '42', 'title': 't', 'description': 'd'}
+        steward = make_steward(task=task, event_store=store)
+
+        with patch('orchestrator.steward.invoke_with_cap_retry',
+                   new=AsyncMock(return_value=_stub_result())):
+            await steward._pre_triage_suggestions(self._esc())
+
+        decision = _single_row(store, EventType.routing_decision)
+        assert decision['role'] == 'triage'
+        assert decision['phase'] == 'escalated'
 
 
 # ---------------------------------------------------------------------------
@@ -309,6 +363,9 @@ class TestDeepReviewerAdoptsResolveRoute:
         mock_helper.assert_awaited_once()
         hk = mock_helper.call_args.kwargs
         assert hk['role_name'] == 'deep_reviewer'
+        assert hk['system_prompt'] == DEEP_REVIEWER.system_prompt
+        # The layer-4 effort base is kept in lockstep with the config field default.
+        assert hk['role_defaults'].effort == EffortConfig().deep_reviewer
         # Project-level: no task identity flows into resolution / no mirror sink.
         assert hk.get('task_id') is None
         assert hk.get('task_metadata') is None
@@ -341,6 +398,9 @@ class TestDeepReviewerAdoptsResolveRoute:
         # Stock config, no override, no rule → config-layer resolution == pre-η.
         assert entries[0]['data']['model'] == 'opus'
         assert entries[0]['data']['source_layer'] == 'config'
+        assert entries[0]['data']['prompt_digest'] == digest_for_role(
+            'deep_reviewer', DEEP_REVIEWER.system_prompt,
+        )
         # Byte-equivalence: the resolved invoke values equal config.*.deep_reviewer.
         kwargs = mock_iwcr.call_args.kwargs
         assert kwargs['model'] == 'opus'
@@ -507,6 +567,7 @@ class TestUnblockAutoAdoptsResolveRoute:
         mock_helper.assert_awaited_once()
         hk = mock_helper.call_args.kwargs
         assert hk['role_name'] == 'unblock_auto'
+        assert hk['system_prompt'] == mock_iwcr.call_args.kwargs['system_prompt']
         assert hk['task_id'] == '55'
         # Best-effort fetched task metadata flows into resolution (override/tier).
         assert hk['task_metadata'] == {'dispatch_count': 1}
@@ -545,6 +606,9 @@ class TestUnblockAutoAdoptsResolveRoute:
         assert data['source_layer'] == 'role_default'
         assert data['model'] == 'sonnet'
         assert entries[0]['task_id'] == '55'
+        assert data['prompt_digest'] == digest_for_role(
+            'unblock_auto', mock_iwcr.call_args.kwargs['system_prompt'],
+        )
 
         # Byte-equivalence: the resolved invoke values equal ua_cfg.*.
         kwargs = mock_iwcr.call_args.kwargs
@@ -603,6 +667,26 @@ class TestUnblockAutoAdoptsResolveRoute:
         entries = _routing_entries(rec)
         assert len(entries) == 1
         assert entries[0]['data']['source_layer'] == 'role_default'
+
+    async def test_routing_decision_phase_matches_invocation_end(
+        self, tmp_path: Path,
+    ) -> None:
+        wt = tmp_path / 'wt'
+        wt.mkdir()
+        store = EventStore(tmp_path / 'runs.db', 'run-test')
+        scheduler = MagicMock()
+        scheduler.get_task = AsyncMock(return_value={'metadata': {}})
+        scheduler.update_task = AsyncMock()
+
+        with patch('orchestrator.dry_run_unblock.invoke_with_cap_retry',
+                   new=AsyncMock(return_value=_stub_result())):
+            await _run_unblock(config=_unblock_config(), scheduler=scheduler,
+                               event_store=store, worktree=wt)
+
+        decision = _single_row(store, EventType.routing_decision)
+        end = _single_row(store, EventType.invocation_end)
+        assert decision['phase'] == 'blocked'
+        assert decision['phase'] == end['phase']
 
 
 # ---------------------------------------------------------------------------
@@ -687,6 +771,7 @@ class TestBoundaryTest9CombinedOverrides:
         rec = _RecordingEventStore()
         decision = await resolve_and_record_route(
             role_name='deep_reviewer',
+            system_prompt=DEEP_REVIEWER.system_prompt,
             role_defaults=RoleDefaults('opus', 'high', 10.0, 50),
             config=_review_config(),
             task_id='42',
@@ -779,6 +864,7 @@ async def test_cross_site_byte_equivalence_at_stock_config(
     rec = _RecordingEventStore()
     decision = await resolve_and_record_route(
         role_name=role_name,
+        system_prompt=f'{role_name} system prompt',
         role_defaults=role_defaults,
         config=config_factory(),
         event_store=rec,

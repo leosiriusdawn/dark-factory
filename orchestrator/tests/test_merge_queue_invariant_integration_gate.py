@@ -100,6 +100,7 @@ from typing import Any, Literal
 from unittest.mock import MagicMock, patch
 
 import pytest
+from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
     FakeVerifier,
     VerifyScript,
@@ -116,7 +117,7 @@ from test_merge_queue_concurrent_verify import (
     _make_branch_with_file,
 )
 
-from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import AdvanceOutcome, GitOps, MergeResult, _run
 from orchestrator.merge_lane import MergeLane, WaiterRecord
@@ -133,6 +134,8 @@ from orchestrator.merge_lane.worker import (
 )
 from orchestrator.verify_runner import RunnerUnavailable
 
+pytestmark = pytest.mark.medium
+
 _STOP_TIMEOUT = 30.0
 
 #: Poll ceiling for a state the lane reaches on its own (a verify entering, a
@@ -140,28 +143,12 @@ _STOP_TIMEOUT = 30.0
 _SETTLE_TIMEOUT = 30.0
 
 
-# ── Repo seeding ──────────────────────────────────────────────────────────────
-
-
-async def _setup_repo(repo: Path) -> None:
-    """Initialise a git repo with a single commit (README.md) on main."""
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
-
-
 # ── Fixtures ──────────────────────────────────────────────────────────────────
 
 
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_repo(repo))
-    return repo
+    return seed_repo(tmp_path / 'repo')
 
 
 @pytest.fixture
@@ -277,7 +264,7 @@ class _FakeEscalationQueue:
         self._seq = 0
         self.submitted: list = []
 
-    def has_open_l1(self, task_id: str) -> bool:  # noqa: ARG002
+    def has_open_l1(self, task_id: str) -> bool:
         return self._open_l1
 
     def make_id(self, task_id: str) -> str:
@@ -411,6 +398,10 @@ class TestScenario1SpeculativeCascade:
         self, git_ops: GitOps, config: OrchestratorConfig,
     ) -> None:
         """N fails permanently (local, parked); N+1 (remote) survives via cascade."""
+        # Deep chains off (task 8527): under the operational yaml's chain_cap the
+        # head, alone in the verify frontier, would chain the follower into one
+        # tip verify, and this cascade needs the follower verifying on its own.
+        config = config.model_copy(update={'merge_deep': MergeDeepConfig(chain_cap=0)})
         head_gate = asyncio.Event()
         follower_release = asyncio.Event()
         follower_entered = asyncio.Event()
@@ -438,10 +429,17 @@ class TestScenario1SpeculativeCascade:
             await _until(lambda: 'casc1-a' in verifier.verified, what="N's verify to enter")
             await asyncio.wait_for(follower_entered.wait(), timeout=_SETTLE_TIMEOUT)
 
+            # Only N's gate opens, so N+1's verify is still running on its
+            # remote host when the cascade reaches it. A verdict reached first
+            # would have freed that host already (task 8526).
             head_gate.set()
-            # Release N+1's gate too, so the (possibly still-running) gated
-            # task can unblock even if cancel() arrives slightly late.
-            follower_release.set()
+            try:
+                await _until(
+                    lambda: gated_remote.cancel_verify.called,
+                    what="the cascade to cancel N+1's running remote verify",
+                )
+            finally:
+                follower_release.set()
 
             outcome_a = await wait_responsive(
                 req_a.result, label='casc1-a (N, head) outcome after head-failure cascade',
@@ -540,7 +538,7 @@ class TestScenario234VerifierLifecycleFaults:
         })
 
         async with _running_lane(git_ops, verifier=verifier) as (lane, queue):
-            lane.VERIFY_ABANDON_POLL_SECS = 0.02
+            lane.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
             req = await _submitted(git_ops, config, 'halt3', 'halt3.py', 'h = 1\n')
             await queue.put(req)
             await _until(lambda: 'halt3' in verifier.verified, what='the verify to enter')
@@ -588,7 +586,7 @@ class TestScenario234VerifierLifecycleFaults:
         })
 
         async with _running_lane(git_ops, verifier=verifier) as (lane, queue):
-            lane.VERIFY_ABANDON_POLL_SECS = 0.02
+            lane.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
             req = await _submitted(git_ops, config, 'drop4', 'drop4.py', 'd = 1\n')
             await queue.put(req)
             await _until(lambda: 'drop4' in verifier.verified, what='the verify to enter')
@@ -843,17 +841,20 @@ class TestScenario8CasRetryTipCarry:
         advance_calls: list[str] = []
 
         async def _fake_advance(sha: str, worktree: Path, **kwargs: Any) -> AdvanceOutcome:
-            # Call 1 forces the replace-only rebuild; call 2 lands. The
-            # fabricated advanced_sha is deliberate: it is not a real git
+            # Call 1 forces the replace-only rebuild, here of the rebased
+            # head the gate dispatches (task 8525); call 2 lands. The rebased
+            # commit is main itself: a real commit the dispatch can build a
+            # worktree on, already based on main, so it is not re-merged. The
+            # fabricated landed sha is deliberate: it is not a real git
             # object, so the equivalence gate's own tip resolution fails open
             # and cannot mask a dropped merged_branch_tip.
             advance_calls.append(sha)
             if len(advance_calls) == 1:
                 return AdvanceOutcome(
                     'rebased_pending_reverify',
-                    advanced_sha='f' * 40,
-                    rebased_from=base_sha,
-                    rebased_onto='e' * 40,
+                    advanced_sha=base_sha,
+                    rebased_from='e' * 40,
+                    rebased_onto=base_sha,
                 )
             return AdvanceOutcome('advanced', advanced_sha='a' * 40)
 
@@ -1087,6 +1088,10 @@ class TestB8MidPipelineCensus:
         self, git_ops: GitOps, config: OrchestratorConfig,
     ) -> None:
         """Two-item cascade sampled mid-verify, then drained to quiescence."""
+        # Deep chains off (task 8527): under the operational yaml's chain_cap the
+        # head, alone in the verify frontier, would chain the follower into one
+        # tip verify, and this cascade needs the follower verifying on its own.
+        config = config.model_copy(update={'merge_deep': MergeDeepConfig(chain_cap=0)})
         head_gate = asyncio.Event()
         follower_release = asyncio.Event()
         follower_entered = asyncio.Event()

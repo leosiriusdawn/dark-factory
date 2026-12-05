@@ -3,6 +3,7 @@
 import contextlib
 import json
 import logging
+import re
 import subprocess
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -11,6 +12,9 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 import pytest_asyncio
+from _clip_assertions import assert_elided
+from _code_writer_links import assert_writes_c5
+from _count_call_spelling import non_keyword_count_calls
 from _flag_for_stage2_pool_fake import LiveFlagPool
 from _fm_git_repos import init_ab_commit_repo, init_merge_history_repo
 from _fm_helpers import (
@@ -26,12 +30,17 @@ from _fused_memory_tool_surface import (
     registered_fused_memory_tools,
 )
 from _tool_surface_classification import assert_tool_surface_classified
+from df_pytest_child_env import workspace_child_env
+from reconciliation._preservation_specimen_history import unresolved_passes
 from reconciliation.harness_fixtures import make_harness
+from reconciliation.stage_fixtures import make_configured_task_knowledge_sync_stage
+from reconciliation.stage_fixtures import mock_stage_deps as _mock_stage_deps
 from shared.cli_invoke import AgentResult, AllAccountsCappedException
 from shared.task_claimant import DEFAULT_CLAIMANT_HEARTBEAT_TTL
 
 import fused_memory.reconciliation.stages.base as base_module
 from fused_memory.config.schema import ReconciliationConfig
+from fused_memory.models.invocation_ledger import InvocationLedger, LedgerRole
 from fused_memory.models.reconciliation import (
     EventSource,
     EventType,
@@ -48,6 +57,7 @@ from fused_memory.reconciliation.cli_stage_runner import (
     DISALLOW_CONSOLIDATION_PROPOSALS,
     DISALLOW_ESCALATION_MERGE_LANE_CONTROL,
     DISALLOW_ESCALATION_READS,
+    DISALLOW_ESCALATION_RUNTIME_READS,
     DISALLOW_ESCALATION_WRITES,
     DISALLOW_FUSED_MEMORY_CONTROL_PLANE_WRITES,
     DISALLOW_MEMORY_WRITES,
@@ -65,7 +75,15 @@ from fused_memory.reconciliation.cli_stage_runner import (
 from fused_memory.reconciliation.consolidation_auto_executor import (
     auto_consolidation_initial_stats,
 )
+from fused_memory.reconciliation.consolidation_auto_switches import AutoMode
 from fused_memory.reconciliation.live_workflow_section import NO_PER_TASK_SIGNAL_TOKEN
+from fused_memory.reconciliation.preservation_specimen_guard import (
+    CANDIDATE_TASK_IDS_STAT,
+    PRESERVATION_SUPPRESSION_STORM_THRESHOLD_PER_CYCLE,
+    UNRESOLVED_CORROBORATION_STREAK_THRESHOLD,
+    UNRESOLVED_CORROBORATION_SUBJECT,
+    UNRESOLVED_TASK_IDS_STAT,
+)
 from fused_memory.reconciliation.prompts import (
     ESCALATION_BOUNDARY_NOTE,
     FLAG_FOR_STAGE2_MARKER_KIND,
@@ -107,10 +125,13 @@ from fused_memory.reconciliation.task_filter import (
     MAX_CANCELLED_TASKS_RETAINED,
     MAX_DONE_TASKS_RETAINED,
     FilteredTaskTree,
+    TaskTreeUnavailableReason,
     filter_task_tree,
     format_task_list,
     id_key,
 )
+
+pytestmark = pytest.mark.medium
 
 _MOCK_TYPES = (AsyncMock, MagicMock)
 
@@ -133,61 +154,6 @@ def _extract_section(payload: str, header: str) -> str:
 def _scope(project_id: str, project_root: str) -> ProjectScope:
     """Build a ProjectScope from raw strings — DRYs the many test call sites."""
     return ProjectScope(ProjectId(project_id), ProjectRoot(project_root))
-
-
-def _mock_stage_deps() -> dict:
-    """Keyword deps for constructing any stage subclass in a unit test.
-
-    THE construction for the plain default case — no pre-configured mock returns,
-    no ``tmp_path`` root, the ``test_project`` / ``/tmp/test`` scope.  Every
-    ``mock_deps`` fixture in this module that wanted exactly that dict now returns
-    this helper, so a change to BaseStage's constructor signature lands in one
-    place for all of them.
-
-    Fixtures that legitimately differ still build their own dict and are NOT
-    covered by that claim: the ones that stub ``memory_service`` return values
-    (``count_memories_by_metadata``, ``delete_memory``, ``search``), the ones that
-    root ``explore_codebase_root`` at a ``tmp_path``, and the ones that need a
-    non-default scope (``reify``, ``origin``).  Reach for this helper when the
-    plain construction is what you want; don't bend a variant fixture into it.
-    """
-    return {
-        'memory_service': AsyncMock(),
-        'taskmaster': AsyncMock(),
-        'journal': AsyncMock(),
-        'config': ReconciliationConfig(enabled=True, explore_codebase_root='/tmp/test'),
-        'scope': _scope('test_project', '/tmp/test'),
-    }
-
-
-def make_configured_task_knowledge_sync_stage(
-    deps: dict, *, project_id: str, project_root: str, run_id: str = 'test-run'
-) -> "TaskKnowledgeSync":
-    """Create a TaskKnowledgeSync stage with _current_run_id pre-populated.
-
-    Using this helper instead of inline setup ensures _current_run_id is always
-    set, preventing the RuntimeError guard from firing unexpectedly.
-
-    The default run_id='test-run' is intentional: it matches the run_id written
-    into test flag objects so that flags are not excluded by the run-partition
-    filter (only the relevant scope/task filters are exercised).  Pass a
-    different run_id to tests that specifically need to control partition
-    boundaries or that construct their own flags with a custom run_id.
-
-    Args:
-        deps: Keyword dependencies dict (memory_service, taskmaster, journal, config).
-        project_id: Project identifier string (e.g. 'reify', 'dark_factory').
-        project_root: Absolute path to the project root (e.g. '/home/leo/src/reify').
-        run_id: Value for _current_run_id; defaults to 'test-run'.
-
-    Returns:
-        A TaskKnowledgeSync instance ready for use in assemble_payload() tests.
-    """
-    stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **deps)
-    stage.scope = _scope(project_id, stage.scope.project_root)
-    stage.scope = _scope(stage.scope.project_id, project_root)
-    stage._current_run_id = run_id
-    return stage
 
 
 _TKS_LOGGER = 'fused_memory.reconciliation.stages.task_knowledge_sync'
@@ -218,12 +184,12 @@ class TestMockTypesConstant:
 #     to — never an arbitrary per-task query, so it answers no existence
 #     question either.
 #   - merge_* (except merge_relane, denied by DISALLOW_ESCALATION_MERGE_LANE_CONTROL) / *_scheduler / *_merge_queue / *_warm_worktree / release_workflow /
-#     reload_config / get_task_runtime_state — orchestrator control-plane and
-#     merge-lane surface, unrelated to the escalation-record question.
+#     reload_config — orchestrator control-plane and merge-lane surface,
+#     unrelated to the escalation-record question.
 #
 # This is the reviewed-safe half of the classification asserted by
-# test_every_escalation_server_tool_is_classified; the denied half is
-# DISALLOW_ESCALATION_READS plus DISALLOW_ESCALATION_WRITES. Adding a name here is a decision that the tool
+# test_every_escalation_server_tool_is_classified; the denied half is every
+# DISALLOW_ESCALATION_* bucket in that test's map. Adding a name here is a decision that the tool
 # cannot mislead a stage about the reconciliation queue — not a formality.
 _REVIEWED_STAGE_SAFE = {
     # amend_escalation (task 4886) acts on a record the caller already holds
@@ -246,7 +212,6 @@ _REVIEWED_STAGE_SAFE = {
     'mcp__escalation__declare_pin',
     'mcp__escalation__get_merge_halt_status',
     'mcp__escalation__get_merge_queue',
-    'mcp__escalation__get_task_runtime_state',
     'mcp__escalation__halt_merge_queue',
     'mcp__escalation__halt_scheduler',
     'mcp__escalation__merge_cancel',
@@ -534,6 +499,7 @@ class TestDisallowedToolLists:
             registered,
             {
                 'DISALLOW_ESCALATION_READS': DISALLOW_ESCALATION_READS,
+                'DISALLOW_ESCALATION_RUNTIME_READS': DISALLOW_ESCALATION_RUNTIME_READS,
                 'DISALLOW_ESCALATION_WRITES': DISALLOW_ESCALATION_WRITES,
                 'DISALLOW_ESCALATION_MERGE_LANE_CONTROL': DISALLOW_ESCALATION_MERGE_LANE_CONTROL,
                 '_REVIEWED_STAGE_SAFE': _REVIEWED_STAGE_SAFE,
@@ -543,7 +509,11 @@ class TestDisallowedToolLists:
                 '(cli_stage_runner.py) if a stage must not call it — the default for '
                 'anything that READS per-task escalation state, since a stage is wired '
                 'to the reconciliation queue and would read a categorical [] as proof '
-                'of absence — or to DISALLOW_ESCALATION_WRITES if it FILES an '
+                'of absence — or to DISALLOW_ESCALATION_RUNTIME_READS if, with no '
+                'orchestrator harness attached, it answers a silent empty-but-live '
+                'result instead of an error (a runtime read that fails loudly '
+                'standalone, like get_merge_queue, is reviewed-safe) — or to '
+                'DISALLOW_ESCALATION_WRITES if it FILES an '
                 'escalation (denied in Stage 1/3, kept by Stage 2 for FIX D), or to '
                 '_REVIEWED_STAGE_SAFE here once you have confirmed it is harmless '
                 'against that store.'
@@ -1104,8 +1074,8 @@ class TestStage1LedgerPresenceWiring:
         )
 
     def test_stage1_prompt_checks_ledger_for_stage2_summary(self):
-        """The actionable Stage-2-summary reconstruct-trigger decision must be keyed
-        to stage='task_knowledge_sync' (the summary Stage 2 writes).
+        """The actionable Stage-2-summary presence decision must be keyed to
+        stage='task_knowledge_sync' (the summary Stage 2 writes).
 
         Asserts the semantic stage-key token rather than the full multi-line call
         signature, so harmless prompt rewording (whitespace, argument order,
@@ -1117,13 +1087,14 @@ class TestStage1LedgerPresenceWiring:
 
         assert "stage='task_knowledge_sync'" in STAGE1_SYSTEM_PROMPT, (
             "Stage 1 must key a presence check on stage='task_knowledge_sync' "
-            'for the Stage-2-summary reconstruct-trigger decision.'
+            'for the Stage-2-summary presence decision.'
         )
 
     def test_stage1_prompt_checks_ledger_for_own_prior_run_summary(self):
         """Stage 1 also audits its OWN prior-run summary (written deterministically
-        by write_stage1_cycle_summary, never LLM-reconstructed) via
-        stage='memory_consolidator' — a presence audit, not a reconstruction trigger.
+        by write_stage1_cycle_summary, never LLM-authored) via
+        stage='memory_consolidator' — a presence audit that only informs the cycle
+        report and never raises a finding.
 
         Asserts the semantic stage-key token rather than the full call signature
         (see test_stage1_prompt_checks_ledger_for_stage2_summary); the two distinct
@@ -2291,13 +2262,15 @@ class TestProjectIdValidation(BaseStageValidationTest):
             # Always present (task 2943): streak accounting runs on every full
             # cycle; 0 here because no standing decision suppressed anything.
             'entity_standing_decision_max_suppression_streak': 0,
-            # Always present (task 4223): the preservation-specimen guard runs
-            # ABOVE the remediation early-return, so all three keys are on EVERY
-            # report. All stay empty here — no flag was emitted, so the guard
-            # short-circuits before any corroboration read.
+            # Always present (tasks 4223, 5464): the preservation-specimen guard
+            # runs ABOVE the remediation early-return, so all five keys are on
+            # EVERY report. All stay empty here — no flag was emitted, so the
+            # guard short-circuits before any corroboration read.
             'preservation_specimen_suppressed': 0,
             'preservation_specimen_unresolved': 0,
             'preservation_specimen_citations': {},
+            'preservation_specimen_candidate_task_ids': [],
+            'preservation_specimen_unresolved_task_ids': [],
             # Always present (task 4874): the live-workflow citation guard runs
             # ABOVE the remediation early-return; 0 with no flag emitted.
             'stage1_live_workflow_citation_contradictions': 0,
@@ -2383,8 +2356,9 @@ class TestProjectIdValidation(BaseStageValidationTest):
             'unlanded_path_check_flags_emitted': 0,
             # The auto-consolidation post-step's keys (task 5240). This bare
             # AsyncMock memory's enabled_projects contains nothing, so the
-            # post-step stops at its project gate.
+            # post-step stops at its project gate and publishes that mode.
             **auto_consolidation_initial_stats(),
+            'auto_consolidation_mode': AutoMode.unstaged.value,
             'auto_consolidations_skipped_project': 1,
             # THIRTEEN keys from the two stale-edge sweeps, not the four this
             # task added (task 4386).  The count is what needs explaining: the
@@ -2516,13 +2490,15 @@ class TestProjectIdValidation(BaseStageValidationTest):
             # Always present (task 2943): streak accounting runs on every full
             # cycle; 0 here because no standing decision suppressed anything.
             'entity_standing_decision_max_suppression_streak': 0,
-            # Always present (task 4223): the preservation-specimen guard runs
-            # ABOVE the remediation early-return, so all three keys are on EVERY
-            # report. All stay empty here — no flag was emitted, so the guard
-            # short-circuits before any corroboration read.
+            # Always present (tasks 4223, 5464): the preservation-specimen guard
+            # runs ABOVE the remediation early-return, so all five keys are on
+            # EVERY report. All stay empty here — no flag was emitted, so the
+            # guard short-circuits before any corroboration read.
             'preservation_specimen_suppressed': 0,
             'preservation_specimen_unresolved': 0,
             'preservation_specimen_citations': {},
+            'preservation_specimen_candidate_task_ids': [],
+            'preservation_specimen_unresolved_task_ids': [],
             # Always present (task 4874): the live-workflow citation guard runs
             # ABOVE the remediation early-return; 0 with no flag emitted.
             'stage1_live_workflow_citation_contradictions': 0,
@@ -2608,8 +2584,9 @@ class TestProjectIdValidation(BaseStageValidationTest):
             'unlanded_path_check_flags_emitted': 0,
             # The auto-consolidation post-step's keys (task 5240). This bare
             # AsyncMock memory's enabled_projects contains nothing, so the
-            # post-step stops at its project gate.
+            # post-step stops at its project gate and publishes that mode.
             **auto_consolidation_initial_stats(),
+            'auto_consolidation_mode': AutoMode.unstaged.value,
             'auto_consolidations_skipped_project': 1,
             # THIRTEEN keys from the two stale-edge sweeps, not the four this
             # task added (task 4386).  The count is what needs explaining: the
@@ -2969,9 +2946,7 @@ class TestProactiveSampling:
 
     # --- Step 10: 'Your Task' section includes proactive step ---
 
-    @pytest.mark.asyncio
-    async def test_payload_your_task_includes_proactive_step(self, mock_deps, watermark):
-        """The 'Your Task' section in the payload includes a proactive spot-check instruction."""
+    async def _payload_with_active_tasks(self, mock_deps, watermark) -> str:
         stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='test_project', project_root='/tmp/test_project')
         mock_deps['taskmaster'].get_tasks.return_value = {
             'tasks': [
@@ -2979,8 +2954,12 @@ class TestProactiveSampling:
                 self._make_task(2, 'blocked'),
             ]
         }
+        return await stage.assemble_payload([], watermark, [])
 
-        payload = await stage.assemble_payload([], watermark, [])
+    @pytest.mark.asyncio
+    async def test_payload_your_task_includes_proactive_step(self, mock_deps, watermark):
+        """The 'Your Task' section in the payload includes a proactive spot-check instruction."""
+        payload = await self._payload_with_active_tasks(mock_deps, watermark)
 
         # The 'Your Task' section should instruct the agent to review the proactive sample
         assert 'Proactive Task Sample' in payload
@@ -2990,6 +2969,16 @@ class TestProactiveSampling:
         assert proactive_step_count >= 1, (
             "The 'Your Task' instruction section should reference the Proactive Task Sample"
         )
+
+    @pytest.mark.asyncio
+    async def test_payload_spells_count_gate_with_keyword_filters(self, mock_deps, watermark):
+        payload = await self._payload_with_active_tasks(mock_deps, watermark)
+
+        offending = non_keyword_count_calls(payload)
+        assert offending == [], (
+            f'Stage 2 payload spells count_memories_by_metadata positionally: {offending}'
+        )
+        assert 'count_memories_by_metadata(' in payload[payload.index('## Your Task'):]
 
     # --- Step: lazy iterable acceptance (task-709) ---
 
@@ -3309,6 +3298,63 @@ class TestRunIdValidation(BaseStageValidationTest):
         assert f'run_id: {run_id_value}' in captured_kwargs['payload']
 
 
+class TestStageInvocationLedger(BaseStageValidationTest):
+    """Each stage hands its run's ledger keys to its CLI call and reports its tokens (task 10414)."""
+
+    _STAGES = [
+        pytest.param(MemoryConsolidator, StageId.memory_consolidator, id='stage1'),
+        pytest.param(TaskKnowledgeSync, StageId.task_knowledge_sync, id='stage2'),
+        pytest.param(IntegrityCheck, StageId.integrity_check, id='stage3'),
+    ]
+
+    async def _run_capturing(self, stage) -> tuple[dict, StageReport]:
+        captured: dict = {}
+
+        async def capture_run_stage_via_cli(**kwargs):
+            captured.update(kwargs)
+            return StageResult(
+                success=True,
+                report={'summary': 'ok'},
+                tokens_used=1500,
+                cache_read_tokens=50000,
+                cache_create_tokens=4000,
+            )
+
+        with self._patch_stage(stage, cli_side_effect=capture_run_stage_via_cli):
+            report = await stage.run(
+                events=[],
+                watermark=Watermark(project_id=stage.project_id),
+                prior_reports=[],
+                run_id='run-l',
+            )
+        return captured, report
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(('stage_cls', 'stage_id'), _STAGES)
+    async def test_stage_passes_its_ledger_and_reports_its_tokens(
+        self, mock_deps, stage_cls, stage_id,
+    ):
+        store = MagicMock(name='cost_store')
+        stage = stage_cls(stage_id, **mock_deps, cost_store=store)
+
+        captured, report = await self._run_capturing(stage)
+
+        assert captured['ledger'] == InvocationLedger(
+            store, LedgerRole.for_stage(stage_id), 'run-l', stage.project_id,
+        )
+        assert report.tokens_used == 1500
+        assert report.cache_read_tokens == 50000
+        assert report.cache_create_tokens == 4000
+
+    @pytest.mark.asyncio
+    async def test_stage_without_store_passes_no_ledger(self, mock_deps):
+        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
+
+        captured, _report = await self._run_capturing(stage)
+
+        assert captured['ledger'] is None
+
+
 class TestStage2GuardrailProjectIdGating:
     """Tests that the contamination guardrail is injected only for the
     autopilot_video project, not for other projects like dark_factory.
@@ -3522,75 +3568,37 @@ class TestTierConfig:
 
 
 class TestProjectIdGuidelineConstants:
-    """_PROJECT_ID_GUIDELINE template and per-stage constants in prompts/__init__.py."""
+    """PROJECT_ID_GUIDELINE, the one project_id guideline every stage shares."""
 
-    def test_template_exists(self):
-        """_PROJECT_ID_GUIDELINE exists in prompts/__init__.py."""
-        from fused_memory.reconciliation.prompts import _PROJECT_ID_GUIDELINE
-        assert isinstance(_PROJECT_ID_GUIDELINE, str)
+    PREVIOUSLY_LISTED_TOOLS = (
+        'search', 'get_entity', 'get_episodes', 'get_status', 'add_memory',
+        'delete_memory', 'update_edge', 'update_memory', 'redact_episode_content',
+        'delete_episode', 'get_tasks', 'get_task', 'set_task_status', 'submit_task',
+        'resolve_ticket', 'update_task', 'remove_task', 'add_dependency',
+        'remove_dependency',
+    )
 
-    def test_template_has_tools_placeholder(self):
-        """_PROJECT_ID_GUIDELINE contains a {tools} placeholder."""
-        from fused_memory.reconciliation.prompts import _PROJECT_ID_GUIDELINE
-        assert '{tools}' in _PROJECT_ID_GUIDELINE
+    def test_guideline_formats_its_project_id_placeholder(self):
+        from fused_memory.reconciliation.prompts import PROJECT_ID_GUIDELINE
 
-    def test_template_has_double_brace_project_id(self):
-        """_PROJECT_ID_GUIDELINE escapes project_id as {{project_id}} so it survives .format(tools=...)."""
-        from fused_memory.reconciliation.prompts import _PROJECT_ID_GUIDELINE
-        # After formatting with tools, the {project_id} placeholder must survive
-        formatted = _PROJECT_ID_GUIDELINE.format(tools='search')
-        assert '{project_id}' in formatted
+        assert isinstance(PROJECT_ID_GUIDELINE, str)
+        assert '{project_id}' in PROJECT_ID_GUIDELINE
+        assert 'project_id="p"' in PROJECT_ID_GUIDELINE.format(project_id='p')
 
-    def test_stage1_constant_exists(self):
-        """_STAGE1_PROJECT_ID_GUIDELINE exists in prompts/__init__.py."""
-        from fused_memory.reconciliation.prompts import _STAGE1_PROJECT_ID_GUIDELINE
-        assert isinstance(_STAGE1_PROJECT_ID_GUIDELINE, str)
+    def test_guideline_names_no_tool(self):
+        from fused_memory.reconciliation.prompts import PROJECT_ID_GUIDELINE
 
-    def test_stage2_constant_exists(self):
-        """_STAGE2_PROJECT_ID_GUIDELINE exists in prompts/__init__.py."""
-        from fused_memory.reconciliation.prompts import _STAGE2_PROJECT_ID_GUIDELINE
-        assert isinstance(_STAGE2_PROJECT_ID_GUIDELINE, str)
+        for name in self.PREVIOUSLY_LISTED_TOOLS:
+            assert re.search(rf'\b{name}\b', PROJECT_ID_GUIDELINE) is None, name
 
-    def test_stage3_constant_exists(self):
-        """_STAGE3_PROJECT_ID_GUIDELINE exists in prompts/__init__.py."""
-        from fused_memory.reconciliation.prompts import _STAGE3_PROJECT_ID_GUIDELINE
-        assert isinstance(_STAGE3_PROJECT_ID_GUIDELINE, str)
+    def test_guideline_points_task_tools_at_project_root(self):
+        from fused_memory.reconciliation.prompts import PROJECT_ID_GUIDELINE
 
-    def test_stage1_constant_has_project_id_placeholder(self):
-        """_STAGE1_PROJECT_ID_GUIDELINE contains {project_id} placeholder."""
-        from fused_memory.reconciliation.prompts import _STAGE1_PROJECT_ID_GUIDELINE
-        assert '{project_id}' in _STAGE1_PROJECT_ID_GUIDELINE
-
-    def test_stage2_constant_has_project_id_placeholder(self):
-        """_STAGE2_PROJECT_ID_GUIDELINE contains {project_id} placeholder."""
-        from fused_memory.reconciliation.prompts import _STAGE2_PROJECT_ID_GUIDELINE
-        assert '{project_id}' in _STAGE2_PROJECT_ID_GUIDELINE
-
-    def test_stage3_constant_has_project_id_placeholder(self):
-        """_STAGE3_PROJECT_ID_GUIDELINE contains {project_id} placeholder."""
-        from fused_memory.reconciliation.prompts import _STAGE3_PROJECT_ID_GUIDELINE
-        assert '{project_id}' in _STAGE3_PROJECT_ID_GUIDELINE
-        """Stage 1 guideline does not include task write tools (Stage 1 is memory-only)."""
-        from fused_memory.reconciliation.prompts import _STAGE1_PROJECT_ID_GUIDELINE
-        assert 'get_tasks' not in _STAGE1_PROJECT_ID_GUIDELINE
-        assert 'set_task_status' not in _STAGE1_PROJECT_ID_GUIDELINE
-        assert 'add_task' not in _STAGE1_PROJECT_ID_GUIDELINE
-        assert 'submit_task' not in _STAGE1_PROJECT_ID_GUIDELINE
-        assert 'resolve_ticket' not in _STAGE1_PROJECT_ID_GUIDELINE
-
-    def test_stage3_does_not_include_write_tools(self):
-        """Stage 3 guideline does not include write tools (Stage 3 is read-only)."""
-        from fused_memory.reconciliation.prompts import _STAGE3_PROJECT_ID_GUIDELINE
-        assert 'add_memory' not in _STAGE3_PROJECT_ID_GUIDELINE
-        assert 'delete_memory' not in _STAGE3_PROJECT_ID_GUIDELINE
-        assert 'set_task_status' not in _STAGE3_PROJECT_ID_GUIDELINE
-        assert 'add_task' not in _STAGE3_PROJECT_ID_GUIDELINE
-        assert 'submit_task' not in _STAGE3_PROJECT_ID_GUIDELINE
-        assert 'resolve_ticket' not in _STAGE3_PROJECT_ID_GUIDELINE
+        assert 'project_root' in PROJECT_ID_GUIDELINE
 
 
 class TestStagePayloadProjectIdGuideline:
-    """All three stages include the per-stage project_id guideline in their assembled payload."""
+    """All three stages include the shared PROJECT_ID_GUIDELINE, filled in, in their payload footer."""
 
     @pytest.fixture
     def memory_mock(self):
@@ -3615,32 +3623,11 @@ class TestStagePayloadProjectIdGuideline:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        'stage_class,stage_id,expected_guideline_import,extra_setup,expected_tools,excluded_tools',
+        'stage_class,stage_id,extra_setup',
         [
-            (
-                'MemoryConsolidator',
-                StageId.memory_consolidator,
-                '_STAGE1_PROJECT_ID_GUIDELINE',
-                'limits',
-                ['add_memory'],                          # Stage 1 has memory write access
-                ['get_tasks', 'set_task_status', 'add_task', 'submit_task', 'resolve_ticket'],  # Stage 1 has no task tools
-            ),
-            (
-                'TaskKnowledgeSync',
-                StageId.task_knowledge_sync,
-                '_STAGE2_PROJECT_ID_GUIDELINE',
-                'taskmaster',
-                ['submit_task', 'resolve_ticket', 'set_task_status'],  # Stage 2 has full MCP access
-                [],
-            ),
-            (
-                'IntegrityCheck',
-                StageId.integrity_check,
-                '_STAGE3_PROJECT_ID_GUIDELINE',
-                None,
-                ['get_tasks'],                           # Stage 3 reads tasks
-                ['add_memory', 'delete_memory', 'set_task_status', 'add_task', 'submit_task', 'resolve_ticket'],  # read-only
-            ),
+            ('MemoryConsolidator', StageId.memory_consolidator, 'limits'),
+            ('TaskKnowledgeSync', StageId.task_knowledge_sync, 'taskmaster'),
+            ('IntegrityCheck', StageId.integrity_check, None),
         ],
     )
     async def test_stage_payload_contains_project_id_guideline(
@@ -3648,20 +3635,13 @@ class TestStagePayloadProjectIdGuideline:
         mock_deps_for_stage,
         stage_class,
         stage_id,
-        expected_guideline_import,
         extra_setup,
-        expected_tools,
-        excluded_tools,
     ):
-        """Each stage's assembled payload contains the per-stage project_id guideline
-        with the project_id correctly interpolated, and with the correct tool list."""
-        from fused_memory.reconciliation import prompts as prompts_module
+        """Each stage's payload carries the guideline with its project_id filled in,
+        and its system prompt carries it raw, with the {project_id} placeholder."""
+        from fused_memory.reconciliation.prompts import PROJECT_ID_GUIDELINE
 
-        guideline_template = getattr(prompts_module, expected_guideline_import)
         project_id = 'test_proj'
-        expected_guideline = guideline_template.format(project_id=project_id)
-
-        # Build stage instance
         cls_map = {
             'MemoryConsolidator': MemoryConsolidator,
             'TaskKnowledgeSync': TaskKnowledgeSync,
@@ -3678,30 +3658,10 @@ class TestStagePayloadProjectIdGuideline:
             stage._current_run_id = 'test-run'
             mock_deps_for_stage['taskmaster'].get_tasks.return_value = {'tasks': []}
 
-        watermark = Watermark(project_id=project_id)
-        payload = await stage.assemble_payload([], watermark, [])
+        payload = await stage.assemble_payload([], Watermark(project_id=project_id), [])
 
-        assert expected_guideline in payload, (
-            f'{stage_class} payload missing per-stage project_id guideline.\n'
-            f'Expected: {expected_guideline!r}\n'
-            f'Payload snippet: {payload[-500:]!r}'
-        )
-
-        # Verify stage-specific tool names appear in the guideline within the payload
-        for tool in expected_tools:
-            assert tool in payload, (
-                f'{stage_class} payload guideline missing expected tool {tool!r}. '
-                f'Payload: {payload[-300:]!r}'
-            )
-
-        # Verify excluded tools are not in the guideline portion of the payload
-        # (they may appear elsewhere in the payload's task/memory data, so we check
-        # that the guideline constant itself doesn't include them)
-        for tool in excluded_tools:
-            assert tool not in expected_guideline, (
-                f'{stage_class} guideline should NOT include {tool!r} but does: '
-                f'{expected_guideline!r}'
-            )
+        assert PROJECT_ID_GUIDELINE.format(project_id=project_id) in payload
+        assert PROJECT_ID_GUIDELINE in stage.get_system_prompt()
 
     @pytest.mark.asyncio
     async def test_stage2_payload_contains_project_root_instruction(
@@ -4819,30 +4779,30 @@ class TestRunStageCapHandling:
 
 
 # ---------------------------------------------------------------------------
-# _RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS: canonical minutes-scale override
+# RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS: canonical minutes-scale override
 # forwarded to invoke_with_cap_retry (task 1401); single value pin lives here.
 # ---------------------------------------------------------------------------
 
 
 class TestCliStageRunnerCapWaitSanityBound:
-    """_RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS is the single canonical constant
+    """RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS is the single canonical constant
     imported by all three stage runners and forwarded to invoke_with_cap_retry;
     prevents stalling the reconciliation queue under cap."""
 
     def test_constant_importable_and_minutes_scale(self):
-        """(a) _RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS is importable from
+        """(a) RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS is importable from
         fused_memory.reconciliation and pinned to the documented 30-min policy."""
         from fused_memory.reconciliation import (
-            _RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS,
+            RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS,
         )
 
-        assert _RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS == 1800.0
+        assert RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS == 1800.0
 
     @pytest.mark.asyncio
     async def test_run_stage_via_cli_forwards_cap_wait_sanity_secs(self, tmp_path):
-        """(b) run_stage_via_cli forwards cap_wait_sanity_secs=_RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS."""
+        """(b) run_stage_via_cli forwards cap_wait_sanity_secs=RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS."""
         from fused_memory.reconciliation import (
-            _RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS,
+            RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS,
         )
 
         config = ReconciliationConfig(
@@ -4865,7 +4825,7 @@ class TestCliStageRunnerCapWaitSanityBound:
                 config=config,
                 mcp_config={'mcpServers': {}},
             )
-        assert mock.call_args.kwargs['cap_wait_sanity_secs'] == _RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS
+        assert mock.call_args.kwargs['cap_wait_sanity_secs'] == RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS
 
 
 # ---------------------------------------------------------------------------
@@ -5011,16 +4971,13 @@ class TestFormatFlaggedFirstItemEdgeCase:
         ):
             text = _format_flagged(items)
 
-        # The LLM must see SOMETHING about the item — not just a footer
-        assert '… [item truncated]' in text, (
-            f'Expected truncation marker in text; got first 200 chars: {text[:200]!r}'
-        )
+        assert text.startswith('- ')
+        assert_elided(text[len('- '):], json.dumps(items[0]))
         # No "... and N more" footer when there are no additional items to report
         assert '... and ' not in text, (
             f'Unexpected "... and N more" footer for single-item list; text: {text[:200]!r}'
         )
-        # Text must not exceed the budget by more than the marker length
-        assert len(text) <= _FLAGGED_ITEMS_CHAR_BUDGET + len('… [item truncated]') + 10, (
+        assert len(text) <= _FLAGGED_ITEMS_CHAR_BUDGET, (
             f'Text too long: {len(text)} chars; expected ≤ {_FLAGGED_ITEMS_CHAR_BUDGET}'
         )
         # A truncation warning must still be emitted
@@ -5046,9 +5003,8 @@ class TestFormatFlaggedFirstItemEdgeCase:
         ):
             text = _format_flagged(items)
 
-        assert '… [item truncated]' in text, (
-            'Expected truncation marker for oversized first item'
-        )
+        first_line = text.splitlines()[0]
+        assert_elided(first_line[len('- '):], json.dumps(items[0]))
         # The second item was not rendered; the footer should note it
         assert '... and 1 more (truncated: char budget)' in text, (
             f'Expected "... and 1 more" footer; got last 200 chars: {text[-200:]!r}'
@@ -5121,6 +5077,11 @@ class TestFormatFlaggedFirstItemEdgeCase:
         assert rec.total == rec.rendered + rec.dropped, (
             f'total={rec.total} must equal rendered={rec.rendered} + dropped={rec.dropped}'
         )
+
+    def test_budget_too_small_for_the_marker_raises(self):
+        """A budget that cannot hold the counted marker is refused, not rendered as a footer-only body."""
+        with pytest.raises(ValueError, match='elision marker'):
+            _format_flagged([{'description': 'y' * 100}], budget_chars=10)
 
 
 # ---------------------------------------------------------------------------
@@ -5621,6 +5582,58 @@ class TestBriefingKnownGapsRefresh:
             )
 
         # Second invocation must not call add_task again
+        mock_deps['taskmaster'].add_task.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_an_unavailable_injected_tree_does_not_suppress_the_dedup_fetch(
+        self, mock_deps, tmp_path, caplog,
+    ):
+        """An unknown injected tree is not 'no pending tasks': the hook fetches its own tree to dedup."""
+        scripts_dir = tmp_path / 'scripts'
+        scripts_dir.mkdir()
+        (scripts_dir / 'refresh_briefing_known_gaps.py').write_text(
+            'import json, sys\n'
+            "print(json.dumps([{'task_id': '1751', 'title': 'Foo', 'subproject': 'bar', 'what': 'gap'}]))\n"
+            'sys.exit(1)\n'
+        )
+        (tmp_path / 'review').mkdir()
+        (tmp_path / 'review' / 'briefing.yaml').write_text('')
+
+        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
+        stage.scope = _scope('reify', str(tmp_path))
+        stage.filtered_task_tree = FilteredTaskTree(
+            unavailable_reason=TaskTreeUnavailableReason.fetch_error,
+        )
+        mock_deps['taskmaster'].get_tasks.return_value = {
+            'tasks': [
+                {
+                    'id': '9001',
+                    'status': 'pending',
+                    'title': 'Refresh briefing: remove task 1751 from known_gaps',
+                },
+            ],
+        }
+
+        with (
+            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
+            patch(
+                'fused_memory.reconciliation.stages.base.run_stage_via_cli',
+                new=AsyncMock(return_value=StageResult(success=True, report={'summary': 'ok'})),
+            ),
+            caplog.at_level(logging.INFO, logger=_TKS_LOGGER),
+        ):
+            await stage.run(
+                events=[],
+                watermark=Watermark(project_id='reify'),
+                prior_reports=[],
+                run_id='test-run-unavailable-tree',
+            )
+
+        queued_records = [
+            r for r in caplog.records
+            if r.name == _TKS_LOGGER and r.getMessage() == 'briefing_refresh_tasks_queued'
+        ]
+        assert [getattr(r, 'skipped_ids', None) for r in queued_records] == [['1751']]
         mock_deps['taskmaster'].add_task.assert_not_called()
 
     @pytest.mark.asyncio
@@ -10317,6 +10330,10 @@ class TestTrackFlagPersistence:
 
         assert result == {'flag-A': 3}  # 2 prior + 1 (this cycle)
         memory_service.add_memory.assert_awaited_once()
+        # C5: a flag marker has no subject task, and names no task status.
+        assert_writes_c5(
+            memory_service.add_memory.await_args.kwargs, project_id='reify', subject=None,
+        )
 
     @pytest.mark.asyncio
     async def test_count_called_with_metadata_filter_for_flag_id(self):
@@ -10460,6 +10477,8 @@ class TestWriteEscalationMarkers:
         assert meta.get('source') == 'stage2_escalation_marker'
         assert meta.get('flag_id') == 'flag-Y'
         assert meta.get('run_id') == 'run-7'
+        # C5: a flag marker has no subject task, and names no task status.
+        assert_writes_c5(call.kwargs, project_id='proj', subject=None)
 
     @pytest.mark.asyncio
     async def test_write_failure_logs_warning_does_not_raise(self, caplog):
@@ -12772,10 +12791,6 @@ def stage2_guard_mock_deps():
     write_journal_mock.get_ops_by_causation = AsyncMock(return_value=[])
     journal_mock = MagicMock()
     journal_mock.write_journal = write_journal_mock
-    # Task 2744: BaseStage.run now records/clears a per-stage CLI session on the
-    # run row around the stage subprocess; these must be awaitable on the mock.
-    journal_mock.record_run_session = AsyncMock()
-    journal_mock.clear_run_session = AsyncMock()
     return {
         'memory_service': AsyncMock(),
         'taskmaster': AsyncMock(),
@@ -14522,7 +14537,7 @@ class TestRenderLiveWorkflowSectionCorroborationGate:
         only signals asserting liveness are the lingering worktree + the
         (monkeypatched) project-wide orchestrator lock.
         """
-        import subprocess  # noqa: PLC0415 — module-local per this file's convention
+        import subprocess  # module-local per this file's convention
 
         old_ts = (self._NOW - timedelta(hours=48)).isoformat()
 
@@ -14727,7 +14742,7 @@ class TestRenderLiveWorkflowSectionPendingPureGate:
         must drop. Pass *worktree_for_branch* to additionally register a live
         worktree for that branch.
         """
-        import subprocess  # noqa: PLC0415 — module-local per this file's convention
+        import subprocess  # module-local per this file's convention
 
         def side_effect(args, **kwargs):
             if '--porcelain' in args:
@@ -15145,108 +15160,48 @@ class TestMemoryConsolidatorMem0ResultsKeyWarns:
         )
 
 
-class TestIntegrityCheckBlockedSnapshotWiring:
-    """IntegrityCheck.run() must apply filter_blocked_snapshot_findings and
-    surface report.stats['blocked_snapshot_findings_dropped'].
-
-    Mirrors TestIntegrityCheckRecordTaskDumpSpotCheck's mock_deps fixture and
-    the test_stage1.py TestStaleCountSnapshotCorrectionWiring pattern.
-
-    RED until step-6 wires filter_blocked_snapshot_findings into run() and
-    sets the stat.
-    """
+class TestIntegrityCheckTaskCountSnapshotWiring:
+    """IntegrityCheck.run() drops task-count snapshot findings for every
+    project and surfaces report.stats['task_count_snapshot_findings_dropped'].
+    'reify' is used because it once kept a snapshot (task 10081)."""
 
     @pytest.fixture
-    def config(self):
-        return ReconciliationConfig(enabled=True, explore_codebase_root='/tmp/test')
-
-    @pytest.fixture
-    def mock_deps(self, config):
+    def mock_deps(self):
         return {
             'memory_service': AsyncMock(),
             'taskmaster': AsyncMock(),
             'journal': AsyncMock(),
-            'config': config,
-            'scope': _scope('test_project', '/tmp/test'),
+            'config': ReconciliationConfig(enabled=True, explore_codebase_root='/tmp/test'),
+            'scope': _scope('reify', '/tmp/test'),
         }
 
-    @pytest.mark.asyncio
-    async def test_snapshot_finding_dropped_and_benign_survives_for_blocked_project(
-        self, mock_deps
-    ):
-        """Snapshot missing_knowledge finding is DROPPED and benign finding SURVIVES
-        for project_id='autopilot_video'; stat is set to 1.
-
-        RED: run() does not yet apply the filter or set the stat.
-        """
+    @staticmethod
+    async def _run(mock_deps, items_flagged: list[dict]) -> StageReport:
         stage = IntegrityCheck(StageId.integrity_check, **mock_deps)
-        stage.scope = _scope('autopilot_video', stage.scope.project_root)
         stage.filtered_task_tree = None
-
-        snapshot_flag = {
-            'task_id': None,
-            'flag_type': 'missing_knowledge',
-            'category': 'missing_knowledge',
-            'description': 'autopilot_video has no task-count snapshot temporal_fact edge',
-            'suggested_action': 'Add a count snapshot temporal_fact for autopilot_video',
-            'actionable': False,
-        }
-        benign_flag = {
-            'task_id': '42',
-            'flag_type': 'missing_deliverable',
-            'category': 'missing_deliverable',
-            'description': 'task 42 has no design doc',
-            'suggested_action': 'Add a design doc',
-            'actionable': True,
-        }
-
         base_report = StageReport(
             stage=StageId.integrity_check,
             started_at=datetime.now(UTC),
             completed_at=datetime.now(UTC),
-            items_flagged=[snapshot_flag, benign_flag],
+            items_flagged=items_flagged,
             stats={},
         )
-
         with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await stage.run(
+            return await stage.run(
                 events=[],
-                watermark=Watermark(project_id='autopilot_video'),
+                watermark=Watermark(project_id='reify'),
                 prior_reports=[],
-                run_id='run-1840',
+                run_id='run-task-count-snapshot',
             )
 
-        categories = [f.get('category') for f in report.items_flagged]
-        assert 'missing_knowledge' not in categories, (
-            "Snapshot missing_knowledge finding must be DROPPED for autopilot_video; "
-            f"got items_flagged={report.items_flagged!r}"
-        )
-        assert 'missing_deliverable' in categories, (
-            "Benign missing_deliverable finding must SURVIVE the snapshot filter; "
-            f"got items_flagged={report.items_flagged!r}"
-        )
-        assert report.stats.get('blocked_snapshot_findings_dropped') == 1, (
-            "run() must set report.stats['blocked_snapshot_findings_dropped'] = 1; "
-            f"got stats={report.stats!r}. RED: stat not yet surfaced."
-        )
-
     @pytest.mark.asyncio
-    async def test_both_findings_survive_for_non_blocked_project(self, mock_deps):
-        """For project_id='reify' (not in blocked set), BOTH findings survive;
-        blocked_snapshot_findings_dropped == 0.
-
-        RED: run() does not yet apply the filter or set the stat.
-        """
-        stage = IntegrityCheck(StageId.integrity_check, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.filtered_task_tree = None
-
+    async def test_snapshot_finding_is_dropped_and_counted(self, mock_deps):
         snapshot_flag = {
             'task_id': None,
             'flag_type': 'missing_knowledge',
             'category': 'missing_knowledge',
             'description': 'reify has no task-count snapshot temporal_fact edge',
-            'suggested_action': 'Add a count snapshot',
+            'suggested_action': 'Add a count snapshot temporal_fact for reify',
             'actionable': False,
         }
         benign_flag = {
@@ -15258,38 +15213,33 @@ class TestIntegrityCheckBlockedSnapshotWiring:
             'actionable': True,
         }
 
-        base_report = StageReport(
-            stage=StageId.integrity_check,
-            started_at=datetime.now(UTC),
-            completed_at=datetime.now(UTC),
-            items_flagged=[snapshot_flag, benign_flag],
-            stats={},
-        )
+        report = await self._run(mock_deps, [snapshot_flag, benign_flag])
 
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await stage.run(
-                events=[],
-                watermark=Watermark(project_id='reify'),
-                prior_reports=[],
-                run_id='run-1840',
-            )
+        assert [f['category'] for f in report.items_flagged] == ['missing_deliverable']
+        assert report.stats['task_count_snapshot_findings_dropped'] == 1
 
-        assert len(report.items_flagged) == 2, (
-            "Both findings must survive for non-blocked project 'reify'; "
-            f"got items_flagged={report.items_flagged!r}"
-        )
-        assert report.stats.get('blocked_snapshot_findings_dropped') == 0, (
-            "run() must set report.stats['blocked_snapshot_findings_dropped'] = 0 "
-            "when no flags are dropped; "
-            f"got stats={report.stats!r}"
-        )
+    @pytest.mark.asyncio
+    async def test_stat_is_zero_with_no_snapshot_finding(self, mock_deps):
+        benign_flag = {
+            'task_id': '42',
+            'flag_type': 'missing_deliverable',
+            'category': 'missing_deliverable',
+            'description': 'task 42 has no design doc',
+            'suggested_action': 'Add a design doc',
+            'actionable': True,
+        }
+
+        report = await self._run(mock_deps, [benign_flag])
+
+        assert report.items_flagged == [benign_flag]
+        assert report.stats['task_count_snapshot_findings_dropped'] == 0
 
 
 class TestIntegrityCheckContaminationCeilingWiring:
     """IntegrityCheck.run() must apply filter_contamination_ceiling_findings and
     surface report.stats['contamination_ceiling_findings_dropped'] (task 2826).
 
-    Mirrors TestIntegrityCheckBlockedSnapshotWiring's mock_deps fixture and the
+    Mirrors TestIntegrityCheckTaskCountSnapshotWiring's mock_deps fixture and the
     patch.object(BaseStage, 'run', ...) pattern — the new gate is wired into the
     same IntegrityCheck.run() override.
 
@@ -15426,84 +15376,15 @@ class TestIntegrityCheckContaminationCeilingWiring:
         )
 
 
-class TestIntegrityCheckSnapshotStatEdgeWiring:
-    """IntegrityCheck.run() applies filter_snapshot_stat_edge_findings for every
-    project and surfaces report.stats['snapshot_stat_edge_findings_dropped']
-    (task 3487). Mirrors TestIntegrityCheckContaminationCeilingWiring."""
-
-    @pytest.fixture
-    def config(self):
-        return ReconciliationConfig(enabled=True, explore_codebase_root='/tmp/test')
-
-    @pytest.fixture
-    def mock_deps(self, config):
-        return {
-            'memory_service': AsyncMock(),
-            'taskmaster': AsyncMock(),
-            'journal': AsyncMock(),
-            'config': config,
-            'scope': _scope('dark_factory', '/tmp/test'),
-        }
-
-    async def _run(self, mock_deps, flags):
-        stage = IntegrityCheck(StageId.integrity_check, **mock_deps)
-        stage.filtered_task_tree = None
-        base_report = StageReport(
-            stage=StageId.integrity_check,
-            started_at=datetime.now(UTC),
-            completed_at=datetime.now(UTC),
-            items_flagged=flags,
-            stats={},
-        )
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            return await stage.run(
-                events=[],
-                watermark=Watermark(project_id='dark_factory'),
-                prior_reports=[],
-                run_id='run-3487',
-            )
-
-    @pytest.mark.asyncio
-    async def test_stat_edge_finding_dropped_for_a_non_blocked_project(self, mock_deps):
-        stat_edge_flag = {
-            'task_id': None,
-            'flag_type': 'stats_mismatch',
-            'category': 'memory_stale',
-            'description': 'Stage 2 reported task_count_snapshot_mem0_written=1 but no '
-                           'Graphiti temporal_facts edge exists',
-            'suggested_action': 'Investigate the rejected write',
-            'actionable': False,
-        }
-        benign_flag = {
-            'task_id': '42',
-            'flag_type': 'missing_deliverable',
-            'category': 'missing_deliverable',
-            'description': 'task 42 has no design doc',
-            'suggested_action': 'Add a design doc',
-            'actionable': True,
-        }
-
-        report = await self._run(mock_deps, [stat_edge_flag, benign_flag])
-
-        assert report.items_flagged == [benign_flag]
-        assert report.stats['snapshot_stat_edge_findings_dropped'] == 1
-
-    @pytest.mark.asyncio
-    async def test_stat_is_zero_with_no_flags(self, mock_deps):
-        report = await self._run(mock_deps, [])
-
-        assert report.stats['snapshot_stat_edge_findings_dropped'] == 0
-
-
 class TestIntegrityCheckPhantomTaskCreationWiring:
     """IntegrityCheck.run() must apply filter_false_phantom_task_creation_flags
     and surface report.stats['phantom_task_creation_findings_dropped'] (task-2525
     step-5).
 
-    Mirrors TestIntegrityCheckBlockedSnapshotWiring's mock_deps fixture and
+    Mirrors TestIntegrityCheckTaskCountSnapshotWiring's mock_deps fixture and
     patch.object(BaseStage, 'run', ...) pattern — the new gate is wired into
     the same IntegrityCheck.run() override, immediately after the existing
-    filter_blocked_snapshot_findings block.
+    filter_task_count_snapshot_findings block.
 
     RED until step-6 wires filter_false_phantom_task_creation_flags into
     run() and sets the stat.
@@ -15768,7 +15649,7 @@ class TestTaskKnowledgeSyncDeterministicCycleSummaryWrite:
 
     @pytest.mark.asyncio
     async def test_remediation_mode_stamps_stage2_summary_remediation_true_stage1_absent(
-        self, mock_deps, ledger_store, mock_config,
+        self, build_memory_service, mock_deps, ledger_store, mock_config,
     ):
         """End-to-end disambiguation (task 2652): a Stage-2-only remediation
         pass (``TaskKnowledgeSync.run()`` with ``remediation_mode=True``)
@@ -15780,7 +15661,6 @@ class TestTaskKnowledgeSyncDeterministicCycleSummaryWrite:
         report present=True/remediation=True for Stage 2 and present=False
         for Stage 1 — the exact shape Stage 3's Stage-2-only remediation run
         exception must special-case rather than flag as a genuine bug."""
-        from fused_memory.services.memory_service import MemoryService
 
         run_id = 'run-d1-remediation-disambiguation'
         remediation_report = StageReport(
@@ -15803,8 +15683,7 @@ class TestTaskKnowledgeSyncDeterministicCycleSummaryWrite:
         with patch.object(BaseStage, 'run', new=AsyncMock(return_value=remediation_report)):
             await stage.run(events=[], watermark=watermark, prior_reports=[], run_id=run_id)
 
-        presence_service = MemoryService(mock_config)
-        presence_service.set_recon_ledger(ledger_store)
+        presence_service = build_memory_service(mock_config, recon_ledger=ledger_store)
 
         stage2_presence = await presence_service.get_cycle_summary_presence(
             project_id='reify', run_id=run_id, stage='task_knowledge_sync',
@@ -15824,14 +15703,13 @@ class TestTaskKnowledgeSyncDeterministicCycleSummaryWrite:
 
     @pytest.mark.asyncio
     async def test_full_cycle_stamps_stage2_summary_remediation_false(
-        self, mock_deps, ledger_store, mock_config,
+        self, build_memory_service, mock_deps, ledger_store, mock_config,
     ):
         """Anti-inversion: a full-cycle run (``remediation_mode=False``, the
         default) writes the Stage 2 cycle_summary row with
         ``remediation=False`` — not True and not absent — so a genuinely
         missing Stage 1 summary alongside it is still flagged as a real bug
         by Stage 3, not suppressed."""
-        from fused_memory.services.memory_service import MemoryService
 
         run_id = 'run-d1-full-cycle-remediation-false'
         full_report = StageReport(
@@ -15854,8 +15732,7 @@ class TestTaskKnowledgeSyncDeterministicCycleSummaryWrite:
         with patch.object(BaseStage, 'run', new=AsyncMock(return_value=full_report)):
             await stage.run(events=[], watermark=watermark, prior_reports=[], run_id=run_id)
 
-        presence_service = MemoryService(mock_config)
-        presence_service.set_recon_ledger(ledger_store)
+        presence_service = build_memory_service(mock_config, recon_ledger=ledger_store)
 
         stage2_presence = await presence_service.get_cycle_summary_presence(
             project_id='reify', run_id=run_id, stage='task_knowledge_sync',
@@ -16387,6 +16264,7 @@ class TestReconPoolMapImportOrder:
             capture_output=True,
             text=True,
             timeout=60,
+            env=workspace_child_env(),
         )
         assert result.returncode == 0, (
             'importing reconciliation.stages.memory_consolidator before '
@@ -18765,6 +18643,8 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
 
         assert report.stats['preservation_specimen_suppressed'] == 0
         assert report.stats['preservation_specimen_unresolved'] == 0
+        assert report.stats[CANDIDATE_TASK_IDS_STAT] == []
+        assert report.stats[UNRESOLVED_TASK_IDS_STAT] == []
 
     @pytest.mark.asyncio
     async def test_stats_are_present_and_zero_on_a_quiet_remediation_pass(self, mock_deps):
@@ -18784,6 +18664,8 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
 
         assert report.stats['preservation_specimen_suppressed'] == 0
         assert report.stats['preservation_specimen_unresolved'] == 0
+        assert report.stats[CANDIDATE_TASK_IDS_STAT] == []
+        assert report.stats[UNRESOLVED_TASK_IDS_STAT] == []
 
     @pytest.mark.asyncio
     async def test_unresolved_corroboration_is_counted_and_keeps_the_flag(self, mock_deps):
@@ -18864,6 +18746,8 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
         # Pre-inited above the early return, so the key is never conditionally
         # absent — the always-present convention the sibling stats follow.
         assert report.stats['preservation_specimen_citations'] == {}
+        assert report.stats[CANDIDATE_TASK_IDS_STAT] == []
+        assert report.stats[UNRESOLVED_TASK_IDS_STAT] == []
 
     @pytest.mark.asyncio
     async def test_guard_failure_on_a_remediation_pass_is_also_swallowed(self, mock_deps):
@@ -18913,6 +18797,123 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
         pending = queue.get_by_task('3105', status='pending', level=1)
         assert len(pending) == 1
         assert pending[0].category == 'reconciliation_preservation_specimen_storm'
+
+    # ── Both disclosures on both pass classes (task 5464) ─────────────────────
+
+    @staticmethod
+    def _wire_queue(stage, tmp_path):
+        from escalation.queue import EscalationQueue
+
+        queue = EscalationQueue(tmp_path / 'escalations')
+        stage._escalation_queue = queue
+        return queue
+
+    @staticmethod
+    def _degraded_memory(stage):
+        """Both corroboration channels fail, so task 3105 is left unresolved."""
+        stage.memory.get_memories_by_metadata = AsyncMock(side_effect=TimeoutError('down'))
+        stage.memory.get_entity = AsyncMock(side_effect=RuntimeError('also down'))
+
+    @staticmethod
+    def _pending_unresolved(queue):
+        return queue.get_by_task(UNRESOLVED_CORROBORATION_SUBJECT, status='pending', level=1)
+
+    @pytest.mark.asyncio
+    async def test_storm_escalation_filed_on_a_remediation_pass(self, mock_deps, tmp_path):
+        """The guard runs on remediation passes, so its storm escape must too."""
+        stage = self._make_stage(mock_deps)
+        self._corroborating_memory(stage)
+        queue = self._wire_queue(stage, tmp_path)
+        stage.remediation_findings = [{'description': 'fix me'}]
+
+        n = PRESERVATION_SUPPRESSION_STORM_THRESHOLD_PER_CYCLE + 1
+        storm_flags = [self._stranded_flag(flag_type=f'task_stranded_v{i}') for i in range(n)]
+        base_report = self._make_base_report(storm_flags)
+
+        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
+            await stage.run(
+                events=[], watermark=Watermark(project_id='p'), prior_reports=[],
+                run_id='r-5464-storm-remediation',
+            )
+
+        pending = queue.get_by_task('3105', status='pending', level=1)
+        assert len(pending) == 1
+        assert pending[0].category == 'reconciliation_preservation_specimen_storm'
+
+    @pytest.mark.asyncio
+    async def test_unresolved_disclosure_filed_on_a_remediation_pass(self, mock_deps, tmp_path):
+        """Persistent blindness is reported on a remediation pass, from the stage's journal."""
+        stage = self._make_stage(mock_deps)
+        self._degraded_memory(stage)
+        queue = self._wire_queue(stage, tmp_path)
+        stage.remediation_findings = [{'description': 'fix me'}]
+        stage.journal.get_recent_runs = AsyncMock(
+            return_value=unresolved_passes(
+                '3105', project_id='p', count=UNRESOLVED_CORROBORATION_STREAK_THRESHOLD - 1,
+            ),
+        )
+        base_report = self._make_base_report([self._stranded_flag()])
+
+        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
+            await stage.run(
+                events=[], watermark=Watermark(project_id='p'), prior_reports=[],
+                run_id='r-5464-unresolved-remediation',
+            )
+
+        assert len(self._pending_unresolved(queue)) == 1
+
+    @pytest.mark.asyncio
+    async def test_single_unresolved_pass_files_nothing(self, mock_deps, tmp_path):
+        """One degraded pass is disclosed in the stats, not as a pending L1."""
+        stage = self._make_stage(mock_deps)
+        self._degraded_memory(stage)
+        queue = self._wire_queue(stage, tmp_path)
+        stage.journal.get_recent_runs = AsyncMock(return_value=[])
+        base_report = self._make_base_report([self._stranded_flag()])
+
+        with self._full_cycle(base_report):
+            report = await stage.run(
+                events=[], watermark=Watermark(project_id='p'), prior_reports=[],
+                run_id='r-5464-single-blip',
+            )
+
+        assert self._pending_unresolved(queue) == []
+        assert report.stats['preservation_specimen_unresolved'] == 1
+
+    @pytest.mark.asyncio
+    async def test_observation_stats_record_the_degraded_pass(self, mock_deps):
+        """What a later pass reads back to measure persistence."""
+        stage = self._make_stage(mock_deps)
+        self._degraded_memory(stage)
+        base_report = self._make_base_report([self._stranded_flag()])
+
+        with self._full_cycle(base_report):
+            report = await stage.run(
+                events=[], watermark=Watermark(project_id='p'), prior_reports=[],
+                run_id='r-5464-observation',
+            )
+
+        assert report.stats[CANDIDATE_TASK_IDS_STAT] == ['3105']
+        assert report.stats[UNRESOLVED_TASK_IDS_STAT] == ['3105']
+
+    @pytest.mark.asyncio
+    async def test_guard_failure_on_a_remediation_pass_files_nothing(self, mock_deps, tmp_path):
+        """No result, no disclosure: the escape is gated on the guard having answered."""
+        stage = self._make_stage(mock_deps)
+        queue = self._wire_queue(stage, tmp_path)
+        stage.remediation_findings = [{'description': 'fix me'}]
+        base_report = self._make_base_report([self._stranded_flag()])
+
+        with (
+            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
+            patch(self._GUARD, new=AsyncMock(side_effect=RuntimeError('guard exploded'))),
+        ):
+            await stage.run(
+                events=[], watermark=Watermark(project_id='p'), prior_reports=[],
+                run_id='r-5464-boom-remediation',
+            )
+
+        assert queue.get_pending() == []
 
 
 class TestTypedAbsenceReachesEveryPrompt:

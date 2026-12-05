@@ -71,8 +71,16 @@ dev = [
 ]
 
 [tool.pytest.ini_options]
-markers = ["integration: live CLI tests requiring OAuth accounts (deselect: -m 'not integration')"]
-addopts = "-m 'not integration'"
+markers = [
+    "integration: live CLI tests requiring OAuth accounts (deselect: -m 'not integration')",
+    "defect(ref): this test reproduces the declared defect <ref>; the binding is read statically by shared/src/shared/defect_enumerator.py (plans/defect-tests-prd.md decision 8). Not deselected by default.",
+    "criterion(id): this test evidences acceptance criterion <id> (plans/client-feed-prd.md §7.7). Not deselected by default.",
+    "timing(reason): a deadline, grace period or timeout is the behaviour under test, named by reason=; the timing-dependence lint (fused-memory/scripts/_timing_dependence.py) accepts a real sleep, an elapsed-vs-literal assert or a literal wait deadline only under it. Not deselected by default.",
+    "medium: test cost class medium; definition and lanes: df_pytest_cost_class.py / docs/test-cost-classes.md",
+    "large: test cost class large; definition and lanes: df_pytest_cost_class.py / docs/test-cost-classes.md",
+    "host: test cost class host; definition and lanes: df_pytest_cost_class.py / docs/test-cost-classes.md",
+]
+addopts = "-m 'not integration and not large and not host'"
 asyncio_mode = "auto"
 filterwarnings = [
     # Sync def under an @pytest.mark.asyncio mark: mark mismatch (same entry as orchestrator/pyproject.toml).
@@ -111,9 +119,10 @@ filterwarnings = [
 #
 # 420 IS DERIVED FROM MEASUREMENT. The worst per-test wall clock of an UNMARKED
 # test, across every suite and both inifile-resolution modes under real fleet
-# load, measured 45.48s (orchestrator/tests/test_hard_v2_fixture_pool.py,
-# root-bound); times the 8x headroom factor whose rationale is
-# orchestrator/tests/_orch_helpers.py::UNDER_LOAD_HEADROOM_FACTOR = 363.84,
+# load, is recorded at
+# shared/src/shared/testing_ceiling_anchors.py::INI_DEFAULT_MEASURED_WORST_SECS;
+# times the 8x headroom factor whose rationale is
+# shared/src/shared/testing_timeout_headroom.py::UNDER_LOAD_HEADROOM_FACTOR,
 # rounded up to a whole minute = 420. Marked tests are excluded by design,
 # including the slower repo-wide scans in
 # fused-memory/tests/test_check_bare_magicmock_config.py, which carry their own
@@ -135,7 +144,9 @@ timeout_method = "signal"
 include = ["src", "tests"]
 # ".." LAST (mirrors tests/conftest.py's sys.path.append): resolves the repo-root
 # df_pytest_isolation module without letting project dirs shadow their own src/.
-extraPaths = ["src", "tests", ".."]
+# "tests/cross_suite_helpers" mirrors the insertion tests/conftest.py makes for
+# the helpers tests/repo_guards/ shares (task 5654).
+extraPaths = ["src", "tests", "tests/cross_suite_helpers", ".."]
 pythonVersion = "3.11"
 typeCheckingMode = "basic"
 # Task 3367 / esc-3359-1: pins pyright's interpreter to THIS worktree's own

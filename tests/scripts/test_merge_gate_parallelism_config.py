@@ -3,8 +3,9 @@
 Task 5408. Four of the nine discovered module configs ran their pytest leg
 single-process at the merge role while ``orchestrator`` and ``fused-memory``
 had carried ``-n auto --dist loadgroup`` in their own addopts for some time.
-Task 5408 brought four onto that same footing and task 5470 brought in a fifth,
-``tests/scripts``. This guard pins those five, and pins the exclusions that
+Task 5408 brought four onto that same footing, task 5470 brought in a fifth,
+``tests/scripts``, and task 11846 a sixth, ``client-feed``. This guard pins
+those six, and pins the exclusions that
 were left serial DELIBERATELY, so a later reader cannot tell a ruled-out module
 from a forgotten one.
 
@@ -48,8 +49,11 @@ import pytest
 # insertion this directory relies on under --import-mode=importlib.
 import verify_command_invariants as vci
 from orchestrator.config import ModuleConfig
+from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from orchestrator import verify_cmd
+
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -62,7 +66,7 @@ REPO_ROOT = pathlib.Path(__file__).parents[2]
 # flags. `scripts` and `tests/scripts` are absent on purpose and are covered
 # separately (PARALLEL_TEST_COMMAND_LEGS): neither has a pyproject.toml of its
 # own, so their flags live on their test_command instead.
-PARALLEL_ADDOPTS_MEMBERS = ('dashboard', 'escalation', 'cockpit')
+PARALLEL_ADDOPTS_MEMBERS = ('dashboard', 'escalation', 'cockpit', 'client-feed')
 
 # The spelling every parallel module shares, copied from
 # `fused-memory/pyproject.toml::[tool.pytest.ini_options]` so all of them read
@@ -77,7 +81,7 @@ DIST_VALUE = 'loadgroup'
 # `test_pytest_workspace_collection.py::_FLAT_DESELECT_RE` claims to
 # understand, and a richer expression there is REJECTED at parse time rather
 # than approximated.
-COCKPIT_MARKER_EXPRESSION = 'not smoke'
+COCKPIT_MARKER_EXPRESSION = 'not smoke and not large and not host'
 
 
 def _pyproject(member: str) -> dict:
@@ -116,7 +120,7 @@ def _declared_addopts(member: str) -> str:
 def _addopts(member: str) -> str:
     """*member*'s addopts, asserted PRESENT.
 
-    The asserting entry point, for the three members this file pins by name. A
+    The asserting entry point, for the members PARALLEL_ADDOPTS_MEMBERS names. A
     missing addopts key there is the defect, not an absence to tolerate.
     """
     addopts = _declared_addopts(member)
@@ -943,6 +947,7 @@ def test_pyright_long_pole_modules_pass_threads_eight(
     )
 
 
+@pytest.mark.large
 @pytest.mark.xdist_group(PYRIGHT_PROBE_GROUP)
 @pytest.mark.timeout(300)
 def test_the_configured_pyright_actually_accepts_threads_eight(
@@ -981,6 +986,7 @@ def test_the_configured_pyright_actually_accepts_threads_eight(
     )
 
 
+@pytest.mark.large
 @pytest.mark.xdist_group(PYRIGHT_PROBE_GROUP)
 @pytest.mark.timeout(300)
 def test_pyright_refuses_threads_together_with_stats(

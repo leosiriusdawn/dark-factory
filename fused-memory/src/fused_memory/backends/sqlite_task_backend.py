@@ -33,12 +33,15 @@ from shared.defects import (
     DeclareEvent,
     OutcomeEvent,
 )
+from shared.dependency_cycle import cycle_closed_by_edge
 from shared.elision import elide_at_word
 from shared.project_id import normalize_project_id
 from shared.project_layout import tasks_db
 from shared.sqlite_column_migration import add_column_if_missing
+from shared.task_created_at import CreatedAtSource
 from shared.task_metadata import (
     _WHOLE_METADATA_FIELD,
+    GATE_EPISODE_STAMP_KEYS,
     SchemaWarning,
     apply_migrations,
     parse_metadata,
@@ -46,6 +49,8 @@ from shared.task_metadata import (
 from shared.task_metadata_wire import coerce_task_metadata
 from shared.task_statuses import TERMINAL, TaskStatus
 from shared.task_store_schema import TASK_STORE_DDL
+from shared.task_tags import DEFAULT_TAG
+from shared.task_timestamp import format_task_timestamp
 
 from fused_memory.backends.defect_records import (
     DEFECT_RECORD_KEYS,
@@ -59,13 +64,16 @@ from fused_memory.backends.metadata_lookup import (
     validate_metadata_lookup,
 )
 from fused_memory.backends.task_backend_errors import (
+    INVALID_TASK_ID,
     AppendUnsupportedFieldError,
     DefectRecordsWriteAuthorityError,
     DeferralWriteAuthorityError,
+    DependencyCycle,
     DoneProvenanceWriteAuthorityError,
     DuplicateCandidateKeyError,
     MetadataNotAnObjectError,
     MetadataTooDeepError,
+    NoFieldsToUpdateError,
     StatusWriteAuthorityError,
     TaskmasterError,
     TaskNotFoundError,
@@ -73,6 +81,7 @@ from fused_memory.backends.task_backend_errors import (
 from fused_memory.backends.task_backend_types import (
     AddTaskResult,
     DefectWriteResult,
+    DependencyFact,
     DependencyResult,
     GetTasksResult,
     MetadataLookupResult,
@@ -80,10 +89,14 @@ from fused_memory.backends.task_backend_types import (
     RemoveTaskResult,
     SetTaskStatusResult,
     StatusWriteNotPersistedResult,
+    TaskFactsRow,
     UpdateTaskResult,
     ValidateDependenciesResult,
 )
-from fused_memory.backends.task_projection import parse_task_projection
+from fused_memory.backends.task_projection import (
+    SCHEMA_OPTIONAL_ROW_KEYS,
+    parse_task_projection,
+)
 from fused_memory.backends.task_text_markup_gate import refuse_leaked_task_text
 from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.middleware.candidate_key import compute_candidate_key
@@ -114,7 +127,11 @@ logger = logging.getLogger(__name__)
 #       plans/scheduler-dispatch-scoring-and-lock-layer-prd.md §C1). No
 #       column or index change — a pure metadata back-fill. See
 #       ``_migrate_v4_to_v5``.
-_SCHEMA_VERSION = 5
+#   v6: + created_at / created_at_source columns (task 8558, PRD
+#       plans/instruments-honesty-prd.md decision 3); stamped by add_task,
+#       backfilled only by scripts/backfill_task_created_at.py. See
+#       ``_migrate_v5_to_v6``.
+_SCHEMA_VERSION = 6
 
 # Per-process dedup set for the malformed-metadata WARNING below.  `_row_to_task`
 # is invoked once per row on every `get_tasks` / `get_task` call, so a project
@@ -136,8 +153,6 @@ _warned_malformed_task_ids: set[tuple[str, str, int]] = set()
 # key, same growth bound, same "restart re-emits" discipline.
 _warned_machine_authored_task_ids: set[tuple[str, str, int]] = set()
 
-
-DEFAULT_TAG = 'master'
 
 _PROMPT_TITLE_MAX = 200
 
@@ -205,20 +220,15 @@ class _StatusWriteNotPersisted(Exception):
 
 
 def task_timestamp_now() -> str:
-    """The current UTC instant in the task store's timestamp format.
+    """The current UTC instant in the task store's timestamp form.
 
-    Exactly ``%Y-%m-%dT%H:%M:%S.mmmZ`` — millisecond precision, literal ``Z``
-    suffix — matching the Taskmaster ``updatedAt`` format, which is the shape
-    every timestamp this store writes must carry: ``updated_at``,
-    ``heartbeat_at``, and ``metadata.pending_since``.
+    The form itself lives in ``shared/src/shared/task_timestamp.py::format_task_timestamp``.
 
-    PUBLIC because that format is a CONTRACT, not an implementation detail.
+    PUBLIC because that form is a CONTRACT, not an implementation detail.
     ``TaskInterceptor``'s CSV ``set_task_status`` branch computes one value
     here and threads it through ``pending_since_now`` so a whole batch lands
     on one instant (task 3816, PRD §C1 rule 5); it must not substitute its own
-    ``datetime.now(UTC).isoformat()`` helper, whose offset-suffixed
-    microsecond shape would give the live-stamped and the back-filled
-    populations two incommensurable string shapes for one column.
+    ``datetime.now(UTC).isoformat()`` helper.
 
     ONE clock reading, deliberately: composing the value from two
     ``datetime.now(UTC)`` calls can straddle a second boundary and emit a
@@ -226,8 +236,7 @@ def task_timestamp_now() -> str:
     milliseconds from the next second), which the anchor's
     monotone-non-decreasing invariant cannot tolerate.
     """
-    reading = datetime.now(UTC)
-    return reading.strftime('%Y-%m-%dT%H:%M:%S.') + f'{reading.microsecond // 1000:03d}Z'
+    return format_task_timestamp(datetime.now(UTC))
 
 
 def _parse_task_id(raw: str | int) -> int:
@@ -238,16 +247,16 @@ def _parse_task_id(raw: str | int) -> int:
     """
     s = str(raw).strip()
     if not s:
-        raise TaskmasterError('INVALID_TASK_ID', f'empty task id: {raw!r}')
+        raise TaskmasterError(INVALID_TASK_ID, f'empty task id: {raw!r}')
     if '.' in s:
         raise TaskmasterError(
-            'INVALID_TASK_ID', f'dotted task ids are not supported: {raw!r}',
+            INVALID_TASK_ID, f'dotted task ids are not supported: {raw!r}',
         )
     try:
         return int(s)
     except ValueError as exc:
         raise TaskmasterError(
-            'INVALID_TASK_ID', f'non-numeric task id: {raw!r}',
+            INVALID_TASK_ID, f'non-numeric task id: {raw!r}',
         ) from exc
 
 
@@ -358,6 +367,11 @@ async def _migrate(
       ``metadata.pending_since`` back-fill (task 3816). Gated on a RE-READ of
       ``PRAGMA user_version``, not on the local ``version``, because the
       preceding step is self-gating (see the dispatch below).
+    * v5 → v6: see :func:`_migrate_v5_to_v6` — add ``created_at`` /
+      ``created_at_source`` (task 8558). Only a store that reached v5 is
+      stamped 6. A store the self-gating v3 → v4 step held below v4 still
+      gains both columns, unstamped, because ``add_task`` names them on every
+      INSERT; its version catches up through this ladder once the index lands.
 
     Each ALTER step is column-presence-guarded, so a fresh DB whose
     ``TASK_STORE_DDL`` already created every column runs all steps as no-op
@@ -463,6 +477,13 @@ async def _migrate(
 
     if version >= 4 and version < 5:
         await _migrate_v4_to_v5(conn)
+        version = 5
+
+    if version == 5:
+        await _migrate_v5_to_v6(conn)
+    else:
+        await _add_created_at_columns(conn)
+        await conn.commit()
 
 
 async def _migrate_v1_to_v2(conn: aiosqlite.Connection) -> None:
@@ -747,8 +768,9 @@ async def _migrate_v3_to_v4(
                     mode='merge',
                     project_root=project_root, tag=group['tag'], task_id=cancel_id,
                 )
-                # Leaving deferred drops its record (plans/deferral-flip-condition-prd.md decision 4).
-                new_metadata = _metadata_without_keys(new_metadata, _CLEARABLE_AUDIT_KEYS)
+                # Leaving deferred drops its record (plans/deferral-flip-condition-prd.md decision 4),
+                # and entering cancelled ends a gate episode (middleware/gate_stamp_lifecycle.py).
+                new_metadata = _metadata_without_keys(new_metadata, _STATUS_CLEARABLE_KEYS)
                 await conn.execute(
                     "UPDATE tasks SET status = 'cancelled', updated_at = ?, "
                     "metadata = ? WHERE tag = ? AND id = ?",
@@ -1049,6 +1071,31 @@ async def _migrate_v4_to_v5(conn: aiosqlite.Connection) -> None:
     )
 
     await conn.execute('PRAGMA user_version = 5')
+    await conn.commit()
+
+
+async def _add_created_at_columns(conn: aiosqlite.Connection) -> None:
+    """Add the nullable ``created_at`` / ``created_at_source`` pair; never commits."""
+    await add_column_if_missing(conn, 'tasks', 'created_at', 'TEXT')
+    await add_column_if_missing(conn, 'tasks', 'created_at_source', 'TEXT')
+
+
+async def _migrate_v5_to_v6(conn: aiosqlite.Connection) -> None:
+    """v5 -> v6 (task 8558, PRD plans/instruments-honesty-prd.md decision 3):
+    add the ``created_at`` / ``created_at_source`` columns.
+
+    Adds whichever column is missing, then stamps ``user_version = 6``. No
+    row gains a value here: a pre-existing row reads NULL until
+    ``scripts/backfill_task_created_at.py`` fills it, because this open-time
+    step is lazy per store and must not reach into another store's runs.db.
+
+    IMPORTANT: never short-circuit to just stamping the version.
+    ``TASK_STORE_DDL`` uses ``CREATE TABLE IF NOT EXISTS`` and never adds
+    columns to an existing table, so a v5 production store would silently
+    keep missing columns forever if this step only stamped the version.
+    """
+    await _add_created_at_columns(conn)
+    await conn.execute('PRAGMA user_version = 6')
     await conn.commit()
 
 
@@ -1416,7 +1463,7 @@ def _row_to_task(row: aiosqlite.Row, dependencies: list[int], *, project_root: s
             metadata = {}
 
     row_keys = row.keys()
-    return {
+    task: dict[str, Any] = {
         'id': str(row['id']),
         'title': row['title'],
         'description': row['description'] or '',
@@ -1435,6 +1482,12 @@ def _row_to_task(row: aiosqlite.Row, dependencies: list[int], *, project_root: s
         'heartbeat_at': row['heartbeat_at'] if 'heartbeat_at' in row_keys else None,
         'candidate_key': row['candidate_key'] if 'candidate_key' in row_keys else None,
     }
+    # Omitted, not None, on a connection whose v6 ALTER never landed: None is
+    # reserved for a migrated row the backfill has not reached yet.
+    for key in SCHEMA_OPTIONAL_ROW_KEYS:
+        if key in row_keys:
+            task[key] = row[key]
+    return task
 
 
 def _updated_task_response(
@@ -1463,7 +1516,7 @@ _METADATA_KEY_PATH = """('$."' || :key || '"')"""
 
 
 def _metadata_lookup_sql(status_count: int | None) -> str:
-    """The one statement behind ``find_tasks_by_metadata``: counts and page, one snapshot.
+    """The one statement behind ``find_tasks_by_metadata``: counts, page, rows and edges, one snapshot.
 
     ``status_count`` is the number of ``:s0, :s1, ...`` status parameters, or
     ``None`` for every status. ``doc`` is the metadata only when it is a JSON
@@ -1511,7 +1564,12 @@ page AS (
 )
 SELECT stats.total, stats.tasks_with_key, stats.malformed_ids,
        page.id, page.title, page.status, page.priority, page.updated_at,
-       CASE WHEN :include_value THEN t.metadata -> {path} END AS value_json
+       CASE WHEN :include_value THEN t.metadata -> {path} END AS value_json,
+       CASE WHEN :include_rows THEN t.metadata END AS metadata_json,
+       CASE WHEN :include_rows THEN (
+           SELECT json_group_array(d.depends_on) FROM dependencies AS d
+           WHERE d.tag = :tag AND d.task_id = page.id
+       ) END AS dependencies_json
 FROM stats
 LEFT JOIN page ON 1
 LEFT JOIN tasks AS t ON t.tag = :tag AND t.id = page.id
@@ -1526,7 +1584,9 @@ def _json_value_type(value: str | int | None) -> str | None:
     return 'text' if isinstance(value, str) else 'integer'
 
 
-def _metadata_lookup_row(row: aiosqlite.Row, *, include_value: bool) -> MetadataLookupRow:
+def _metadata_lookup_row(
+    row: aiosqlite.Row, *, include_value: bool, include_rows: bool,
+) -> MetadataLookupRow:
     out: MetadataLookupRow = {
         'task_id': int(row['id']),
         'title': row['title'],
@@ -1536,11 +1596,28 @@ def _metadata_lookup_row(row: aiosqlite.Row, *, include_value: bool) -> Metadata
     }
     if include_value:
         out['matched_value'] = json.loads(row['value_json'])
+    if include_rows:
+        out['metadata'] = json.loads(row['metadata_json'])
+        out['dependencies'] = sorted(json.loads(row['dependencies_json']))
     return out
 
 
 _ReadAll = Callable[[str, Iterable[Any]], Awaitable[Iterable[aiosqlite.Row]]]
 """Run one SELECT and return every row: ``AtomicConnection.read_all`` or ``execute_fetchall``."""
+
+
+def _int_task_ids(ids: Iterable[str]) -> list[int]:
+    """The numeric ids among *ids*; a non-numeric id is dropped, so it reads as an unknown task."""
+    int_ids: list[int] = []
+    for raw_id in ids:
+        with contextlib.suppress(ValueError, TypeError):
+            int_ids.append(int(raw_id))
+    return int_ids
+
+
+def _stored_status(status: str | None) -> str:
+    """A ``NULL`` status (defensive; unreachable via normal writes) reads as ``'unknown'``."""
+    return status if status is not None else 'unknown'
 
 
 async def _read_status_map(
@@ -1568,12 +1645,7 @@ async def _read_status_map(
         ``'unknown'``.
     """
     if ids is not None:
-        if not ids:
-            return {}
-        int_ids: list[int] = []
-        for raw_id in ids:
-            with contextlib.suppress(ValueError, TypeError):
-                int_ids.append(int(raw_id))
+        int_ids = _int_task_ids(ids)
         if not int_ids:
             return {}
         placeholders = ','.join('?' * len(int_ids))
@@ -1583,9 +1655,82 @@ async def _read_status_map(
         sql = 'SELECT id, status FROM tasks WHERE tag = ?'
         params = (tag,)
     rows = await read_all(sql, params)
+    return {str(row['id']): _stored_status(row['status']) for row in rows}
+
+
+async def _read_status_counts(read_all: _ReadAll, tag: str) -> dict[str, int]:
+    """``{status: n}`` for *tag* from one GROUP BY, keyed as :func:`_read_status_map` reports them.
+
+    A ``NULL`` group and a literal ``'unknown'`` group land on one key, so
+    their counts add rather than overwrite.
+    """
+    rows = await read_all(
+        'SELECT status, COUNT(*) AS n FROM tasks WHERE tag = ? GROUP BY status', (tag,),
+    )
+    counts: dict[str, int] = {}
+    for row in rows:
+        status = _stored_status(row['status'])
+        counts[status] = counts.get(status, 0) + row['n']
+    return counts
+
+
+def _done_provenance_text_sql(field: str) -> str:
+    """``metadata.done_provenance.<field>`` when it is a JSON string, else ``NULL``.
+
+    The nested CASE keeps JSON functions off malformed rows, as in
+    :func:`_metadata_lookup_sql`.
+    """
+    path = f"'$.done_provenance.{field}'"
+    return (
+        f"CASE WHEN json_valid(metadata) THEN "
+        f"CASE WHEN json_type(metadata, {path}) = 'text' THEN metadata ->> {path} END END"
+    )
+
+
+_TASK_FACTS_SQL = f"""
+SELECT id, title, status,
+       {_done_provenance_text_sql('kind')} AS done_kind,
+       {_done_provenance_text_sql('commit')} AS done_commit
+FROM tasks WHERE tag = ? AND id IN ({{placeholders}})
+"""
+
+_TASK_FACT_DEPENDENCIES_SQL = """
+SELECT d.task_id, d.depends_on, t.id AS dep_row, t.status AS dep_status
+FROM dependencies d LEFT JOIN tasks t ON t.tag = d.tag AND t.id = d.depends_on
+WHERE d.tag = ? AND d.task_id IN ({placeholders})
+ORDER BY d.task_id, d.depends_on
+"""
+
+
+def _text_or_none(value: str | None) -> str | None:
+    return (value or '').strip() or None
+
+
+async def _read_task_facts(
+    read_all: _ReadAll, tag: str, int_ids: list[int],
+) -> dict[str, TaskFactsRow]:
+    """The rows behind :meth:`SqliteTaskBackend.get_task_facts`, two SELECTs through *read_all*."""
+    placeholders = ','.join('?' * len(int_ids))
+    params = (tag, *int_ids)
+    task_rows = await read_all(_TASK_FACTS_SQL.format(placeholders=placeholders), params)
+    dependency_rows = await read_all(
+        _TASK_FACT_DEPENDENCIES_SQL.format(placeholders=placeholders), params,
+    )
+    dependencies: dict[int, list[DependencyFact]] = {}
+    for row in dependency_rows:
+        dependencies.setdefault(row['task_id'], []).append({
+            'id': str(row['depends_on']),
+            'status': None if row['dep_row'] is None else _stored_status(row['dep_status']),
+        })
     return {
-        str(row['id']): (row['status'] if row['status'] is not None else 'unknown')
-        for row in rows
+        str(row['id']): {
+            'status': _stored_status(row['status']),
+            'title': row['title'],
+            'dependencies': dependencies.get(row['id'], []),
+            'done_provenance_kind': _text_or_none(row['done_kind']),
+            'done_provenance_commit': _text_or_none(row['done_commit']),
+        }
+        for row in task_rows
     }
 
 
@@ -1629,6 +1774,38 @@ async def _fetch_task_dependencies(read_all: _ReadAll, tag: str, tid: int) -> li
         (tag, tid),
     )
     return [row['depends_on'] for row in rows]
+
+
+async def _refuse_missing_or_self_dependency(
+    conn: aiosqlite.Connection, tag: str, tid: int, deps: Sequence[int], operation: str,
+) -> None:
+    """Refuse a dependency of *tid* on a task absent from *tag*, or on *tid* itself."""
+    for dep in deps:
+        cursor = await conn.execute('SELECT id FROM tasks WHERE tag = ? AND id = ?', (tag, dep))
+        if (await cursor.fetchone()) is None:
+            raise TaskmasterError('TASKMASTER_TOOL_ERROR', f'No tasks found for ID(s): {dep}')
+        if dep == tid:
+            raise TaskmasterError(
+                'TASKMASTER_TOOL_ERROR', f'{operation}: task cannot depend on itself',
+            )
+
+
+async def _refuse_cycle_closing_edges(
+    conn: aiosqlite.Connection, tag: str, tid: int, deps: Sequence[int], operation: str,
+) -> None:
+    """Raise :class:`DependencyCycle` for the first of *deps* whose edge from *tid* closes a cycle.
+
+    Walks one load of the tag's whole edge table. Call it only AFTER the unit's
+    first write: that write opens the transaction, so no other connection can
+    commit into the walk (shared/src/shared/async_sqlite_base.py::AtomicConnection.write).
+    """
+    if not deps:
+        return
+    edges = await _fetch_dependencies(conn.execute_fetchall, tag)
+    for dep in deps:
+        cycle = cycle_closed_by_edge(tid, dep, lambda task: edges.get(task, ()))
+        if cycle is not None:
+            raise DependencyCycle(operation, cycle)
 
 
 class SqliteTaskBackend:
@@ -2032,17 +2209,20 @@ class SqliteTaskBackend:
         offset: int = 0,
         tag: str | None = None,
         include_value: bool = False,
+        include_rows: bool = False,
     ) -> MetadataLookupResult:
         """One page of the tasks whose top-level ``metadata[key]`` matches *value*.
 
         ``value=None`` matches presence; a str or int matches a scalar by
-        equality or a list by membership. The page and its counts come from
-        one statement on the cached read access, and a store
-        error raises rather than reading as no match. Semantics:
+        equality or a list by membership. The page, its counts and, with
+        ``include_rows``, each row's metadata and dependencies come from one
+        statement on the cached read access, and a store error raises rather
+        than reading as no match. Semantics:
         ``plans/task-metadata-lookup-prd.md`` decisions 5-7.
         """
         validate_metadata_lookup(
-            key=key, value=value, statuses=statuses, include_value=include_value,
+            key=key, value=value, statuses=statuses,
+            include_value=include_value, include_rows=include_rows,
             limit=limit, offset=offset,
         )
         await self.ensure_connected()
@@ -2051,7 +2231,8 @@ class SqliteTaskBackend:
             return {'results': [], 'total': 0, 'tasks_with_key': 0, 'malformed_metadata_ids': []}
         params: dict[str, Any] = {
             'tag': tag, 'key': key, 'value': value, 'vtype': _json_value_type(value),
-            'limit': limit, 'offset': offset, 'include_value': include_value,
+            'limit': limit, 'offset': offset,
+            'include_value': include_value, 'include_rows': include_rows,
         }
         params.update({f's{i}': status for i, status in enumerate(statuses or [])})
         sql = _metadata_lookup_sql(None if statuses is None else len(statuses))
@@ -2060,7 +2241,7 @@ class SqliteTaskBackend:
         counts = rows[0]
         return {
             'results': [
-                _metadata_lookup_row(row, include_value=include_value)
+                _metadata_lookup_row(row, include_value=include_value, include_rows=include_rows)
                 for row in rows if row['id'] is not None
             ],
             'total': counts['total'],
@@ -2091,6 +2272,26 @@ class SqliteTaskBackend:
         tag = tag or DEFAULT_TAG
         access = await self._get_read_access(project_root)
         return await _fetch_dependencies(access.read_all, tag)
+
+    async def get_task_facts(
+        self, ids: Sequence[str], project_root: str,
+    ) -> dict[str, TaskFactsRow]:
+        """Status, title, local dependencies and done provenance of *ids*, keyed by ``str(id)``.
+
+        Presence is existence: an unknown or non-numeric id is omitted, as in
+        :meth:`get_statuses_raw`. A dependency whose task row is gone
+        (``remove_tasks`` leaves those dangling) has status ``None``. Only the
+        local ``dependencies`` table is read; cross-project
+        ``metadata.external_deps`` are out of scope. The two SELECTs are not
+        one snapshot: see :func:`_fetch_dependencies`' "Intra-call read skew"
+        note. Contract: plans/live-task-facts-at-recall-prd.md C1.
+        """
+        await self.ensure_connected()
+        int_ids = _int_task_ids(ids)
+        if not int_ids:
+            return {}
+        access = await self._get_read_access(project_root)
+        return await _read_task_facts(access.read_all, DEFAULT_TAG, int_ids)
 
     async def get_statuses_raw(
         self,
@@ -2137,6 +2338,18 @@ class SqliteTaskBackend:
         await self.ensure_connected()
         access = await self._get_read_access(project_root)
         return await _read_status_map(access.read_all, tag or DEFAULT_TAG, ids)
+
+    async def get_status_counts(
+        self, project_root: str, tag: str | None = None,
+    ) -> dict[str, int]:
+        """``{status: n}`` from one GROUP BY on the cached read access.
+
+        A ``NULL`` status counts as ``'unknown'``; a status with no tasks is
+        absent rather than ``0``.
+        """
+        await self.ensure_connected()
+        access = await self._get_read_access(project_root)
+        return await _read_status_counts(access.read_all, tag or DEFAULT_TAG)
 
     async def get_statuses(
         self,
@@ -2523,9 +2736,9 @@ class SqliteTaskBackend:
     ) -> SetTaskStatusResult | StatusWriteNotPersistedResult:
         """Atomically update ``status`` AND merge ``audit_fields`` into metadata.
 
-        ``clear_keys`` (a subset of ``_CLEARABLE_AUDIT_KEYS``) are removed from
+        ``clear_keys`` (a subset of ``_STATUS_CLEARABLE_KEYS``) are removed from
         the resulting blob in the same transaction: leaving ``deferred`` drops
-        its record.
+        its record, and a terminal crossing drops the gate-episode stamps.
 
         The sole atomic status+audit writer (task 2649). Calling
         ``stamp_audit_metadata`` followed by ``set_task_status`` — the
@@ -2567,10 +2780,10 @@ class SqliteTaskBackend:
         :meth:`stamp_audit_metadata`, kept off the 12-method contract so
         other callers do not treat it as sanctioned public surface.
         """
-        if unclearable := clear_keys - _CLEARABLE_AUDIT_KEYS:
+        if unclearable := clear_keys - _STATUS_CLEARABLE_KEYS:
             raise ValueError(
                 f'set_status_and_stamp_audit cannot clear {sorted(unclearable)}; '
-                f'clearable keys are {sorted(_CLEARABLE_AUDIT_KEYS)}'
+                f'clearable keys are {sorted(_STATUS_CLEARABLE_KEYS)}'
             )
         await self.ensure_connected()
         tag = tag or DEFAULT_TAG
@@ -2847,7 +3060,7 @@ class SqliteTaskBackend:
 
         In enforce-mode, a second, authoritative pass decides whether to
         raise. ``incoming_keys`` — the top-level keys the CURRENT write
-        actually supplied (``None`` means "unknown/whole-blob", e.g.
+        changes (``None`` means "unknown/whole-blob", e.g.
         ``add_task``, which enforces every field) — scopes the raise to
         findings the write is responsible for (task 2401): a warning whose
         ``field`` is in ``incoming_keys``, or the whole-blob sentinel
@@ -2969,12 +3182,13 @@ class SqliteTaskBackend:
                 # BEFORE _validate_metadata_on_write deliberately: that call
                 # must see the blob that is actually persisted, or enforce-mode
                 # validates a different value than the one on disk. One hoisted
-                # `now` is bound to BOTH the anchor and the INSERT's
-                # updated_at, so a freshly inserted pending row satisfies
-                # `pending_since == updated_at` exactly -- the same identity the
-                # one-shot v4->v5 back-fill establishes for the legacy
-                # population, rather than two `task_timestamp_now()` calls a millisecond
-                # apart. `candidate_key` above stays on the pre-stamp value: it
+                # `now` is bound to the anchor and to the INSERT's updated_at
+                # and created_at, so a freshly inserted pending row satisfies
+                # `pending_since == updated_at == created_at` exactly, rather
+                # than three `task_timestamp_now()` calls a millisecond apart;
+                # the first equality is the identity the one-shot v4->v5
+                # back-fill establishes for the legacy population.
+                # `candidate_key` above stays on the pre-stamp value: it
                 # keys off title + metadata['files'] only — neither stripped
                 # key participates, so the strip below cannot move it.
                 #
@@ -3041,14 +3255,15 @@ class SqliteTaskBackend:
                     """
                         INSERT INTO tasks (tag, id, title, description,
                                            details, test_strategy, status, priority,
-                                           metadata, updated_at, candidate_key)
-                        VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?)
+                                           metadata, updated_at, candidate_key,
+                                           created_at, created_at_source)
+                        VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?)
                         """,
                     (
                         tag, next_id, title,
                         description or '', details or '',
                         status, priority or 'medium', metadata, now,
-                        candidate_key,
+                        candidate_key, now, CreatedAtSource.STAMPED.value,
                     ),
                 )
                 if self._after_insert_fault_hook is not None:
@@ -3145,7 +3360,7 @@ class SqliteTaskBackend:
         # carry the STORED done_provenance through verbatim, which can only
         # be judged against the row, so _assert_passthrough_only_keys
         # checks it inside the transaction below. The same floor, from the
-        # same table (_PASSTHROUGH_ONLY_METADATA_KEYS), covers the two defect
+        # same table (_PASSTHROUGH_ONLY_REFUSALS), covers the two defect
         # keys, whose only writers are declare_defect / record_defect_outcome. The gate reads the RAW
         # metadata_mode because _resolve_metadata_mode can itself raise, and
         # resolving first would change which error a bad call surfaces.
@@ -3185,7 +3400,7 @@ class SqliteTaskBackend:
             parsed_metadata = strip_machine_authored_metadata(
                 parsed_metadata, project_root=project_root, task_ref=task_id,
             )
-        # Third pre-connection floor, and the last one: reject an append=True
+        # Third pre-connection floor: reject an append=True
         # write aimed at a REPLACE-ONLY column. Placed here deliberately —
         # after the two write-authority floors and BEFORE _resolve_metadata_mode
         # and ensure_connected() — so the rejection precedes existence and
@@ -3219,7 +3434,9 @@ class SqliteTaskBackend:
         #   visible in ``get_task`` and cheap to re-derive, unlike the multi-KB
         #   authored prose the repros destroyed. That is a decision, not an
         #   oversight — widening the guard to a list-valued parameter with
-        #   different merge semantics is a separate call.
+        #   different merge semantics is a separate call. Each new entry must
+        #   exist, must not be the task itself, and must not close a local
+        #   cycle (DependencyCycle, path named; qualified deps are not walked).
         # Validate the metadata_mode VALUE unconditionally — a bad value should
         # always raise immediately, even if no metadata is supplied in this
         # call. But scope the bare-append=False rejection (the task-2180
@@ -3232,6 +3449,13 @@ class SqliteTaskBackend:
         resolved_mode = _resolve_metadata_mode(
             metadata_mode, append, metadata_present=metadata is not None,
         )
+
+        # Last pre-connection floor (task 4867), after every refusal of a
+        # supplied-but-wrong argument: with no mutating argument there is
+        # nothing to be wrong, and a bad ``status`` or ``metadata_mode`` is
+        # the more specific mistake to report. Before ensure_connected() so a
+        # fieldless call never reaches the row, never bumps ``updated_at``.
+        _refuse_update_with_no_mutating_field(task_id, arguments_as_received)
 
         await self.ensure_connected()
         tag = tag or DEFAULT_TAG
@@ -3248,11 +3472,8 @@ class SqliteTaskBackend:
                     'TASKMASTER_TOOL_ERROR',
                     f'No tasks found for ID(s): {task_id}',
                 )
-            passed_through: frozenset[str] = frozenset()
             if metadata_mode == 'replace' and parsed_metadata is not None:
-                passed_through = _assert_passthrough_only_keys(
-                    row['metadata'], parsed_metadata, task_id,
-                )
+                _assert_passthrough_only_keys(row['metadata'], parsed_metadata, task_id)
 
             # Build the SET clause from non-None structured fields plus
             # the prompt-derived details path.
@@ -3347,28 +3568,21 @@ class SqliteTaskBackend:
                 # enforce-mode's raise propagates out of this `async with
                 # self._write_unit(...)`, rolling back the UPDATE below.
                 #
-                # incoming_keys (task 2401, fix b): the top-level keys of THIS
-                # write's own payload — not the post-merge blob — so enforce
-                # mode only blocks on findings this write is responsible for.
-                # An untouched legacy field (e.g. a pre-existing
-                # done_provenance missing the now-required kind) is tolerated
-                # rather than permanently blocking every future patch to the
-                # row. Under replace, a done_provenance or defect key the
-                # passthrough check admitted is not this write's responsibility
-                # either: the caller had to send it back unchanged. The same holds for an
-                # admitted echo of metadata.deferral, which
-                # _assert_deferral_unchanged checks against the stored row in
-                # every mode.
-                deferral_echoed = _assert_deferral_unchanged(
-                    row['metadata'], parsed_metadata, new_metadata, task_id,
+                # incoming_keys (tasks 2401 and 5281): only the payload keys
+                # whose value this write CHANGES, so enforce mode blocks on
+                # findings this write is responsible for. An untouched or
+                # echoed-verbatim legacy field (e.g. a JSON-bool milestone,
+                # esc-4528-2) is tolerated rather than locking the row.
+                stored_blob = coerce_task_metadata(row['metadata'])
+                written_blob = coerce_task_metadata(new_metadata)
+                _assert_deferral_unchanged(
+                    stored_blob, parsed_metadata, written_blob, task_id,
                 )
-                incoming_keys = set(incoming_metadata)
-                incoming_keys.difference_update(passed_through)
-                if deferral_echoed:
-                    incoming_keys.discard('deferral')
                 await self._validate_metadata_on_write(
                     new_metadata, project_root=project_root, tag=tag, task_id=tid,
-                    incoming_keys=incoming_keys,
+                    incoming_keys=_keys_changed_by_write(
+                        stored_blob, incoming_metadata, written_blob,
+                    ),
                 )
                 set_columns.append('metadata = ?')
                 set_values.append(new_metadata)
@@ -3421,8 +3635,9 @@ class SqliteTaskBackend:
                             candidate_key=new_candidate_key,
                         )
 
-            # updated_at always advances, even on a no-op write — matches
-            # the original behaviour and avoids surprising "stale" reads.
+            # updated_at always advances on a write that supplies a mutating
+            # field, even one whose values equal the stored ones; a call that
+            # supplies none never gets here (_refuse_update_with_no_mutating_field).
             set_columns.append('updated_at = ?')
             set_values.append(task_timestamp_now())
 
@@ -3461,8 +3676,20 @@ class SqliteTaskBackend:
                 ) from exc
 
             # Dependencies: replace-mode only. Empty list clears all deps.
+            # Runs after the UPDATE above, the unit's first write, as the
+            # cycle walk requires. An entry already stored is exempt from the
+            # existence check: remove_tasks leaves rows pointing AT a removed
+            # task, and writing such a list back adds no new edge.
             if dependencies is not None:
                 parsed_deps: list[int] = [_parse_task_id(raw) for raw in dependencies]
+                stored_deps = set(
+                    await _fetch_task_dependencies(conn.execute_fetchall, tag, tid),
+                )
+                await _refuse_missing_or_self_dependency(
+                    conn, tag, tid,
+                    [dep for dep in parsed_deps if dep not in stored_deps],
+                    'update_task',
+                )
                 await conn.execute(
                     'DELETE FROM dependencies WHERE tag = ? AND task_id = ?',
                     (tag, tid),
@@ -3473,6 +3700,7 @@ class SqliteTaskBackend:
                         '(tag, task_id, depends_on) VALUES (?, ?, ?)',
                         (tag, tid, dep),
                     )
+                await _refuse_cycle_closing_edges(conn, tag, tid, parsed_deps, 'update_task')
 
             refreshed_cursor = await conn.execute(
                 'SELECT * FROM tasks WHERE tag = ? AND id = ?',
@@ -3562,9 +3790,22 @@ class SqliteTaskBackend:
         off the 12-method contract prevents other callers from treating it as
         sanctioned public surface.
         """
-        await self.ensure_connected()
         tag = tag or DEFAULT_TAG
         tid = _parse_task_id(task_id)
+        # Same caller -> store metadata boundary as the three above, so the
+        # same sanitizer (task 3816 review remediation). Privileged and
+        # interceptor-only, so the stakes are lower than the public
+        # writers — applied anyway so the authority rule is UNIFORMLY
+        # enforced from one implementation rather than being a per-site
+        # judgement call. Emptiness is judged on the SANITISED dict (task
+        # 4867): fields that are all stripped write nothing, so refuse before
+        # the connection and the row, as update_task does.
+        sanitized_fields = strip_machine_authored_metadata(
+            fields, project_root=project_root, tag=tag, task_id=tid,
+        )
+        if not sanitized_fields:
+            raise NoFieldsToUpdateError('stamp_audit_metadata', task_id)
+        await self.ensure_connected()
         async with self._write_unit(project_root) as conn:
             cursor = await conn.execute(
                 'SELECT metadata FROM tasks WHERE tag = ? AND id = ?',
@@ -3576,15 +3817,6 @@ class SqliteTaskBackend:
                     'TASKMASTER_TOOL_ERROR',
                     f'No tasks found for ID(s): {task_id}',
                 )
-            # Same caller -> store metadata boundary as the three above, so the
-            # same sanitizer (task 3816 review remediation). Privileged and
-            # interceptor-only, so the stakes are lower than the public
-            # writers — applied anyway so the authority rule is UNIFORMLY
-            # enforced from one implementation rather than being a per-site
-            # judgement call.
-            sanitized_fields = strip_machine_authored_metadata(
-                fields, project_root=project_root, tag=tag, task_id=tid,
-            )
             new_metadata = _merge_metadata(
                 row['metadata'], json.dumps(sanitized_fields),
                 mode='merge',
@@ -3631,7 +3863,6 @@ class SqliteTaskBackend:
         await self.ensure_connected()
         tag = tag or DEFAULT_TAG
         tid = _parse_task_id(task_id)
-        absent = object()
         async with self._write_unit(project_root) as conn:
             cursor = await conn.execute(
                 'SELECT * FROM tasks WHERE tag = ? AND id = ?',
@@ -3658,7 +3889,8 @@ class SqliteTaskBackend:
             incoming = cast(dict[str, Any], strip_machine_authored_metadata(
                 {
                     key: value for key, value in metadata.items()
-                    if stored.get(key, absent) != value or key not in _MACHINE_AUTHORED_METADATA_KEYS
+                    if not _json_identical(stored.get(key, _ABSENT), value)
+                    or key not in _MACHINE_AUTHORED_METADATA_KEYS
                 },
                 project_root=project_root, tag=tag, task_id=tid,
             ))
@@ -3668,7 +3900,7 @@ class SqliteTaskBackend:
                 **{key: stored[key] for key in _MACHINE_AUTHORED_METADATA_KEYS if key in stored},
             }
             new_metadata = json.dumps(new_blob)
-            _assert_deferral_unchanged(row['metadata'], incoming, new_metadata, task_id)
+            _assert_deferral_unchanged(stored, incoming, new_blob, task_id)
             stored_files, new_files = _files_for_key(row['metadata']), _files_for_key(new_metadata)
             if stored_files != new_files:
                 raise ValueError(
@@ -3681,9 +3913,7 @@ class SqliteTaskBackend:
             )
             await self._validate_metadata_on_write(
                 new_metadata, project_root=project_root, tag=tag, task_id=tid,
-                incoming_keys={
-                    key for key, value in new_blob.items() if stored.get(key, absent) != value
-                },
+                incoming_keys=_keys_changed_by_write(stored, new_blob, new_blob),
             )
             set_columns = ['metadata = ?', 'updated_at = ?']
             set_values: list[Any] = [new_metadata, task_timestamp_now()]
@@ -3797,12 +4027,16 @@ class SqliteTaskBackend:
 
         * **Bare integer** (e.g. ``"3"``): the traditional integer-table path.
           Both the dependent task and the target must exist in this project.
+          An edge that would close a cycle is refused with
+          :class:`DependencyCycle`, path named, walked over the local
+          dependencies table at every status.
         * **Qualified** (e.g. ``"dark_factory:13"``): cross-project dependency
           stored in the dependent task's ``metadata.external_deps`` list.
           The foreign target is **not** verified at write time (lenient write —
           the target may be filed later or live in another project).
           ``'-'`` in the project_id portion is normalised to ``'_'`` before
-          storing.
+          storing. Qualified deps are not walked for cycles: the cycle rule
+          covers the local graph only.
         """
         await self.ensure_connected()
         tag = tag or DEFAULT_TAG
@@ -3861,27 +4095,20 @@ class SqliteTaskBackend:
         dep_tid = _parse_task_id(depends_on)
 
         async with self._write_unit(project_root) as conn:
-            # Verify both endpoints exist before inserting.
-            for tid_check in (tid, dep_tid):
-                cursor = await conn.execute(
-                    'SELECT id FROM tasks WHERE tag = ? AND id = ?',
-                    (tag, tid_check),
-                )
-                if (await cursor.fetchone()) is None:
-                    raise TaskmasterError(
-                        'TASKMASTER_TOOL_ERROR',
-                        f'No tasks found for ID(s): {tid_check}',
-                    )
-            if tid == dep_tid:
-                raise TaskmasterError(
-                    'TASKMASTER_TOOL_ERROR',
-                    'add_dependency: task cannot depend on itself',
-                )
+            cursor = await conn.execute(
+                'SELECT id FROM tasks WHERE tag = ? AND id = ?', (tag, tid),
+            )
+            if (await cursor.fetchone()) is None:
+                raise TaskmasterError('TASKMASTER_TOOL_ERROR', f'No tasks found for ID(s): {tid}')
+            await _refuse_missing_or_self_dependency(
+                conn, tag, tid, (dep_tid,), 'add_dependency',
+            )
             await conn.execute(
                 'INSERT OR IGNORE INTO dependencies '
                 '(tag, task_id, depends_on) VALUES (?, ?, ?)',
                 (tag, tid, dep_tid),
             )
+            await _refuse_cycle_closing_edges(conn, tag, tid, (dep_tid,), 'add_dependency')
         return {
             'id': str(tid),
             'dependency_id': str(dep_tid),
@@ -4129,6 +4356,29 @@ def _resolve_metadata_mode(
 
 _REPLACE_ONLY_FIELDS: tuple[str, ...] = ('title', 'description', 'priority')
 
+# The update_task parameters that make a call a write. ``status`` is absent
+# because it is refused unconditionally; ``task_id``, ``project_root``,
+# ``tag``, ``append`` and ``metadata_mode`` only steer how a write is applied.
+_MUTATING_UPDATE_FIELDS: tuple[str, ...] = (
+    'prompt', 'metadata', 'title', 'description', 'details', 'priority',
+    'dependencies',
+)
+
+
+def _refuse_update_with_no_mutating_field(
+    task_id: str, arguments: Mapping[str, object],
+) -> None:
+    """Raise :class:`NoFieldsToUpdateError` when every mutating argument is ``None``.
+
+    Keyed on the supplied arguments, never on which columns the write would
+    set: ``dependencies=[]`` writes outside the column list and
+    ``metadata='{}'`` is a real write, and both are not ``None``. A name in
+    ``_MUTATING_UPDATE_FIELDS`` missing from *arguments* raises ``KeyError``,
+    so the constant and the update_task signature cannot drift apart silently.
+    """
+    if all(arguments[name] is None for name in _MUTATING_UPDATE_FIELDS):
+        raise NoFieldsToUpdateError('update_task', task_id, _MUTATING_UPDATE_FIELDS)
+
 
 def _reject_append_on_replace_only_fields(
     append: bool | None,
@@ -4284,7 +4534,7 @@ def _metadata_object_or_raise(metadata: str | dict, task_id: str | None) -> dict
     return loaded
 
 
-_PASSTHROUGH_ONLY_METADATA_KEYS: Mapping[str, Callable[[str], TaskmasterError]] = (
+_PASSTHROUGH_ONLY_REFUSALS: Mapping[str, Callable[[str], TaskmasterError]] = (
     MappingProxyType(
         {
             'done_provenance': DoneProvenanceWriteAuthorityError,
@@ -4302,18 +4552,57 @@ set_task_status (and the privileged stamp_audit_metadata seam) writes
 defect keys (``fused_memory/backends/defect_records.py``).
 """
 
+PASSTHROUGH_ONLY_METADATA_KEYS: frozenset[str] = frozenset(_PASSTHROUGH_ONLY_REFUSALS)
+"""The key names of :data:`_PASSTHROUGH_ONLY_REFUSALS`, for callers outside this backend."""
+
 
 def _refuse_passthrough_only_keys(incoming: dict, task_id: str) -> None:
     """update_task's pre-connect floor outside replace: any carried key is refused, echo included."""
-    for key, refusal in _PASSTHROUGH_ONLY_METADATA_KEYS.items():
+    for key, refusal in _PASSTHROUGH_ONLY_REFUSALS.items():
         if key in incoming:
             raise refusal(task_id)
 
 
+_ABSENT = object()
+
+
+def _json_identical(a: object, b: object) -> bool:
+    """Whether two metadata values are the same JSON, the one identity rule for stored vs written.
+
+    Key order and whitespace do not count, so a get_task -> json.dumps echo stays
+    identical. JSON type DOES count (86400 vs 86400.0, 1 vs true): Python ``==``
+    conflates them, and strict fields such as Recurrence.interval_secs exist to
+    tell them apart. :data:`_ABSENT` is identical only to itself.
+    """
+    if a is _ABSENT or b is _ABSENT:
+        return a is b
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
+def _keys_changed_by_write(
+    stored: dict | None, incoming: dict, new: dict | None,
+) -> set[str]:
+    """The keys *incoming* carried whose value in the written blob differs from the stored row's.
+
+    *stored* and *new* are the decoded blobs, ``None`` when unreadable
+    (:func:`shared.task_metadata_wire.coerce_task_metadata`). Identity is
+    :func:`_json_identical`. An unreadable blob makes every carried key
+    changed. Only carried keys count, so the result is never wider than the
+    payload: a key a merge normalised but the caller did not send is not this
+    write's responsibility.
+    """
+    if stored is None or new is None:
+        return set(incoming)
+    return {
+        key for key in incoming
+        if not _json_identical(stored.get(key, _ABSENT), new.get(key, _ABSENT))
+    }
+
+
 def _assert_passthrough_only_keys(
     stored_raw: str | None, incoming: dict, task_id: str,
-) -> frozenset[str]:
-    """Refuse a whole-blob replace that would move any :data:`_PASSTHROUGH_ONLY_METADATA_KEYS` key.
+) -> None:
+    """Refuse a whole-blob replace that would move any key of :data:`_PASSTHROUGH_ONLY_REFUSALS`.
 
     The contract: update_task may never ADD, CHANGE or REMOVE one of those
     keys. Under metadata_mode='replace' the payload must carry the stored
@@ -4330,10 +4619,10 @@ def _assert_passthrough_only_keys(
     rolls back with nothing written. The caller's own copy of the stored
     value is never trusted.
 
-    Identity is JSON VALUE equality (deep ``==`` on the parsed values), not
-    byte identity: inner key order and whitespace do not survive a
-    get_task -> json.dumps round trip, which is exactly how a
-    read-modify-write caller builds its payload.
+    Identity is :func:`_json_identical`, not byte identity: inner key order
+    and whitespace do not survive a get_task -> json.dumps round trip, which
+    is exactly how a read-modify-write caller builds its payload, while a
+    change of JSON type is a change.
 
     ``incoming`` is always a JSON object: update_task's non-object floor
     (:func:`_metadata_object_or_raise`) guarantees it, and rewrite_audit_trail
@@ -4344,10 +4633,6 @@ def _assert_passthrough_only_keys(
       one omitting them is the corrupt-row repair replace mode exists for.
     * Otherwise each key's presence and value must match the stored row
       exactly: an ADD, a CHANGE and a drop-by-omission are all refused.
-
-    Returns the keys the payload carried and that were admitted as a
-    passthrough — the licence update_task needs to exclude them from
-    enforce-mode responsibility.
     """
     try:
         stored = json.loads(stored_raw) if stored_raw is not None else None
@@ -4355,15 +4640,13 @@ def _assert_passthrough_only_keys(
         stored = None
     if not isinstance(stored, dict):
         _refuse_passthrough_only_keys(incoming, task_id)
-        return frozenset()
-    absent = object()
-    for key, refusal in _PASSTHROUGH_ONLY_METADATA_KEYS.items():
-        if stored.get(key, absent) != incoming.get(key, absent):
+        return
+    for key, refusal in _PASSTHROUGH_ONLY_REFUSALS.items():
+        if not _json_identical(stored.get(key, _ABSENT), incoming.get(key, _ABSENT)):
             raise refusal(task_id)
-    return frozenset(key for key in _PASSTHROUGH_ONLY_METADATA_KEYS if key in incoming)
 
 
-_CLEARABLE_AUDIT_KEYS: frozenset[str] = frozenset({'deferral'})
+_STATUS_CLEARABLE_KEYS: frozenset[str] = frozenset({'deferral'}) | GATE_EPISODE_STAMP_KEYS
 
 
 def _metadata_without_keys(blob_json: str, keys: frozenset[str]) -> str:
@@ -4379,17 +4662,13 @@ def _metadata_without_keys(blob_json: str, keys: frozenset[str]) -> str:
     return json.dumps({k: v for k, v in blob.items() if k not in keys})
 
 
-def _deferral_slice(blob_json: str | None, absent: object) -> object:
-    try:
-        blob = json.loads(blob_json) if blob_json is not None else None
-    except (TypeError, ValueError):
-        blob = None
-    return blob.get('deferral', absent) if isinstance(blob, dict) else absent
+def _deferral_slice(blob: dict | None) -> object:
+    return blob.get('deferral', _ABSENT) if blob is not None else _ABSENT
 
 
 def _assert_deferral_unchanged(
-    stored_raw: str | None, incoming: dict | None, new_blob_json: str, task_id: str,
-) -> bool:
+    stored: dict | None, incoming: dict | None, new: dict | None, task_id: str,
+) -> None:
     """Refuse a metadata write that would add, alter or remove ``metadata.deferral``.
 
     The status choke point is the record's only writer
@@ -4398,20 +4677,17 @@ def _assert_deferral_unchanged(
     a ``deferral`` the payload carries must equal the stored value (additive's
     OLD-wins merge would otherwise drop an alteration silently), and the blob
     about to be written must carry exactly the stored record (a replace that
-    omits it would otherwise remove it). Identity is JSON value equality, as in
-    :func:`_assert_passthrough_only_keys`; a corrupt or absent stored
-    blob holds no record.
-
-    Returns True when the payload carried the key as an admitted echo.
+    omits it would otherwise remove it). *stored* and *new* are the decoded
+    blobs, as for :func:`_keys_changed_by_write`. Identity is
+    :func:`_json_identical`; an unreadable or absent stored blob holds no
+    record.
     """
-    absent = object()
-    stored = _deferral_slice(stored_raw, absent)
-    carried = incoming.get('deferral', absent) if incoming is not None else absent
-    if carried is not absent and carried != stored:
+    stored_deferral = _deferral_slice(stored)
+    carried = incoming.get('deferral', _ABSENT) if incoming is not None else _ABSENT
+    if carried is not _ABSENT and not _json_identical(carried, stored_deferral):
         raise DeferralWriteAuthorityError(task_id)
-    if _deferral_slice(new_blob_json, absent) != stored:
+    if not _json_identical(_deferral_slice(new), stored_deferral):
         raise DeferralWriteAuthorityError(task_id)
-    return carried is not absent
 
 
 def _merge_metadata(

@@ -7,28 +7,35 @@ from dataclasses import asdict, dataclass, fields
 from datetime import UTC, datetime
 from enum import StrEnum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict
 
-# Cost primitives (the USD/1M fallback rate + the PriceEntry-or-dict accessor)
-# have a SINGLE home in agents.invoke (task 2459); this module imports them from
-# agents.invoke rather than re-declaring them, so the three-way copy can never
-# drift (reviewer: code-reuse). resolve_cost_usd below mirrors invoke's Invariant-P5 policy.
-# agents.invoke has no import cycle back to evals (it reaches only
-# config/fm_retry/shared.*), so a module-level import is safe.
-from orchestrator.agents.invoke import _FALLBACK_PRICE, _rate
+from shared.vllm_bridge_route import BridgeSettings
+
+# The per-token cost formula and its primitives have a SINGLE home in
+# agents.token_pricing, a leaf module that invoke._estimate_cost prices through
+# too, so runtime and eval figures cannot drift apart.
+from orchestrator.agents.token_pricing import FALLBACK_PRICE, TokenUsage, price_tokens
+from orchestrator.config import ENV_OVERRIDE_ROLES
+from orchestrator.routing import configured_model
 from orchestrator.shadow_types import ReferenceKind
+from orchestrator.workflow_types import WorkflowOutcome
 
-from .measurement import UnmeasuredRecord
+from .cell_sandbox import CellSandbox
+from .measurement import UnmeasuredRecord, workflow_invocation_errors
 from .plan_predicates import is_scorable_plan
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterable, Mapping
 
     # TYPE_CHECKING only, deliberately: this module must not gain a RUNTIME
     # import of orchestrator.artifacts. read_decline_artifacts below reaches
     # the readers by getattr, so it needs the NAME for the signature and
     # nothing at import time.
     from orchestrator.artifacts import TaskArtifacts
+    from orchestrator.config import ModelsConfig
+    from orchestrator.review_outcome import ReviewRoundCounts
+    from orchestrator.routing import DispatchedRoute
+    from orchestrator.workflow import FailedInvocation, InvocationUsage
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +60,6 @@ DECLINE_READERS: Mapping[str, str] = MappingProxyType({
     'unactionable': 'read_unactionable_task',
     'ready_to_merge': 'read_ready_to_merge',
 })
-_DECLINE_READERS = DECLINE_READERS
 
 # The five EXPLICIT plan-tools decline exits (plan_tools._report_* →
 # artifacts.TaskArtifacts.write_*), in the fixed order that breaks a
@@ -74,10 +80,66 @@ class RoleUnderTest(StrEnum):
     END_TO_END = 'end_to_end'
 
 
+class EndpointKind(StrEnum):
+    """Who serves the candidate's model, as its config builder declares it.
+
+    Orthogonal to the harness, which ``EvalConfig.backend`` records.
+    """
+
+    NATIVE_ANTHROPIC = 'native_anthropic'
+    """Anthropic's own API serves the model."""
+    SELF_HOSTED_VLLM = 'self_hosted_vllm'
+    """A vLLM server we run, whether a workstation or a RunPod pod."""
+    VENDOR_CLOUD = 'vendor_cloud'
+    """A third-party model vendor's hosted API, metered or subscription, whichever harness drives it."""
+
+
 # The roles an OFAT candidate can vary; END_TO_END is a methodology stage.
 CANDIDATE_ROLES: frozenset[RoleUnderTest] = frozenset({
     RoleUnderTest.IMPLEMENTER, RoleUnderTest.ARCHITECT, RoleUnderTest.JUDGE,
 })
+
+# Per role under test, the workflow roles whose spend is the candidate's.
+CANDIDATE_WORKFLOW_ROLES: Mapping[RoleUnderTest, frozenset[str]] = MappingProxyType({
+    RoleUnderTest.IMPLEMENTER: frozenset({'implementer', 'debugger'}),
+    RoleUnderTest.ARCHITECT: frozenset({'architect'}),
+    RoleUnderTest.JUDGE: frozenset({'judge'}),
+    RoleUnderTest.END_TO_END: frozenset({'architect', 'implementer', 'debugger'}),
+})
+
+
+class DispatchRecord(TypedDict):
+    """The persisted, JSON-safe form of one distinct route a role ran on."""
+
+    model: str
+    served_model_id: str | None
+    source_layer: str
+    rule_id: str | None
+    # The model the cell config seats for the role (routing.configured_model);
+    # None: the config seats none.
+    configured_model: str | None
+    # The decision's rejected reasons; forensic only, nothing parses them.
+    rejected: list[str]
+
+
+class ReviewRoundRecord(TypedDict):
+    """The persisted, JSON-safe counts of one decided review round."""
+
+    blocking: int
+    suggestions: int
+
+
+class RoleUsage(TypedDict):
+    """The persisted, JSON-safe usage of one workflow role, or of several roles summed."""
+
+    invocations: int
+    turns: int
+    input_tokens: int
+    output_tokens: int
+    cache_read_tokens: int
+    cache_create_tokens: int
+    cost_usd: float
+    cost_source: str
 
 
 @dataclass
@@ -95,16 +157,41 @@ class EvalMetrics:
 
     # Efficiency
     cost_usd: float = 0.0
-    # Cost provenance (Invariant P5): one of 'price_table' | 'cli' |
-    # 'unpriced_proxy' | 'mixed'. The first three are what
-    # :func:`resolve_cost_usd` resolves for a SINGLE invocation's spend.
-    # 'mixed' is producible only by the ARCHITECT path, whose cost_usd is a
-    # TWO-COMPONENT sum (architect spend + plan-judge spend): when those two
-    # components' sources disagree, :func:`compose_cost_source` says so rather
-    # than letting one label silently describe both. Defaults to 'cli' (the
+    # Cost provenance (Invariant P5): one of 'price_table' |
+    # 'price_table_no_cache_rate' | 'cli' | 'unpriced_proxy' | 'mixed'. The
+    # first four are what :func:`resolve_cost_usd` resolves for a SINGLE
+    # invocation's spend. 'price_table_no_cache_rate' is a listed model whose
+    # entry lacks a cache rate its tokens needed: the figure prices those cache
+    # tokens at input_per_1m in place of the missing rate, which over-states
+    # cache reads and under-states a provider's surcharged cache writes.
+    # 'mixed' labels a sum whose components' sources disagree, rather than
+    # letting one label silently describe them all: the ARCHITECT path's
+    # two-component sum (architect spend + plan-judge spend, see
+    # :func:`compose_cost_source`), and a workflow cell whose roles resolved
+    # differently (see :func:`summarize_cost_sources`). Defaults to 'cli' (the
     # trustworthy native-cloud source) so a result JSON persisted before this
     # field existed reads back sanely.
     cost_source: str = 'cli'
+    # True when the cell config's env_overrides point the Claude CLI at a
+    # non-Anthropic base URL (is_proxied_endpoint). On an architect cell that env
+    # is the architect's, and resolve_cost_usd never takes its CLI cost figure.
+    # On a workflow cell it reaches only config.py::ENV_OVERRIDE_ROLES; each
+    # role's own trust is role_cli_cost_untrusted, so cost_usd can hold other
+    # roles' trusted CLI figures. Legacy cells stored this as 'is_local_model'
+    # (results.py legacy rule).
+    cli_cost_untrusted: bool = False
+    # The declared EvalConfig.endpoint_kind of the config whose env the cell's
+    # workflow ran under, which is not always the labelled candidate: run_eval's
+    # implementer config (on a judge cell, the pinned implementer, not the judge
+    # candidate), run_end_to_end's impl_config (not the architect), and the
+    # architect config on an architect cell. None for a cell recorded before
+    # task 9970.
+    endpoint_kind: EndpointKind | None = None
+    # What shared.vllm_bridge did to this cell's claude calls (task 9969; bridge_stamps). None:
+    # not recorded (a cell from before these fields, the architect path, or an unreadable record).
+    bridged: bool | None = None
+    stream_forced_off: bool | None = None
+    output_cap: int | None = None
     workflow_duration_ms: int = 0
     turns_used: int = 0
     iterations: int = 0          # implementer re-invocations
@@ -136,16 +223,17 @@ class EvalMetrics:
     # Quality signals
     review_blocking_issues: int = 0
     review_suggestions: int = 0
+    # One entry per decided review round, in order, and the implementer amendment
+    # passes, suggestion- or blocker-driven. None means not recorded: a cell before
+    # task 9921, an architect cell, or a collection that raised. The two counts
+    # above stay final-round.
+    review_rounds: list[ReviewRoundRecord] | None = None
+    amendment_rounds: int | None = None
     lines_changed: int = 0
     files_changed: int = 0
 
     # Inference speed
     tokens_per_second: float = 0.0       # output_tokens / generation_seconds
-    # True when env_overrides has ANTHROPIC_BASE_URL — i.e. a PROXIED endpoint.
-    # Repurposed by Invariant P5 as the cost-source signal: a proxied endpoint's
-    # CLI cost is untrustworthy, so an unlisted model there resolves to
-    # 'unpriced_proxy' (see resolve_cost_usd) rather than the raw CLI number.
-    is_local_model: bool = False
 
     # Derived
     composite_score: float = 0.0
@@ -289,6 +377,27 @@ class EvalMetrics:
     # The key is written unconditionally; see docs/eval-replay-frame.md.
     replay_frame: str | None = None
 
+    # What this cell's sandboxed agents ran under (evals/cell_sandbox.py::CellSandbox).
+    # None means an architect cell, whose agents are all unsandboxed roles, or a
+    # cell recorded before task 9849. Since that task an architect cell of a
+    # fixture from another project does run with that project's agent env
+    # (evals/fixture_agent_env.py).
+    sandbox_backend: CellSandbox | None = None
+
+    # Per role, the distinct routes its invocations ran on. None means not
+    # recorded (a cell before task 8499, or summarising the routes failed);
+    # off_pin_roles reads it.
+    dispatched_models: dict[str, list[DispatchRecord]] | None = None
+
+    # Per workflow role, what its invocations spent, each role priced at its own
+    # model (role_usage). None means not recorded: a cell before task 9968, the
+    # architect path, or a failed collection. See docs/plan-scoring-and-judge.md
+    # "Workflow cells: per-role usage (task 9968)".
+    role_usage: dict[str, RoleUsage] | None = None
+    # The sum of role_usage over the roles whose spend is the candidate's
+    # (candidate_usage); None exactly when role_usage is.
+    candidate_usage: RoleUsage | None = None
+
     # Live shadow eval (plans/live-shadow-eval-prd.md C1/C4): the shadow_cells row
     # is the record's home and this is its pointer. None on every non-shadow cell
     # and on every result persisted before these fields existed.
@@ -298,6 +407,8 @@ class EvalMetrics:
     def __post_init__(self) -> None:
         if self.reference_kind is not None:
             self.reference_kind = ReferenceKind(self.reference_kind)
+        if self.endpoint_kind is not None:
+            self.endpoint_kind = EndpointKind(self.endpoint_kind)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -333,6 +444,119 @@ def terminal_kind_of(metrics: dict[str, Any]) -> str | None:
     Pure: no I/O, no mutation.
     """
     return metrics.get('terminal_kind')
+
+
+def dispatched_models(
+    routes: Iterable[DispatchedRoute], models: ModelsConfig,
+) -> dict[str, list[DispatchRecord]]:
+    """Per role, the distinct :class:`DispatchRecord` of *routes*, in first-dispatch
+    order, each stamped with the model *models* seats for that role."""
+    by_role: dict[str, list[DispatchRecord]] = {}
+    for route in routes:
+        record = DispatchRecord(
+            model=route.decision.model,
+            served_model_id=route.served_model_id,
+            source_layer=route.decision.source_layer,
+            rule_id=route.decision.rule_id,
+            configured_model=configured_model(route.role_name, models),
+            rejected=list(route.decision.rejected),
+        )
+        records = by_role.setdefault(route.role_name, [])
+        if record not in records:
+            records.append(record)
+    return by_role
+
+
+def review_round_records(rounds: Iterable[ReviewRoundCounts]) -> list[ReviewRoundRecord]:
+    """The persisted form of each decided review round's counts, in order."""
+    return [
+        ReviewRoundRecord(blocking=r.blocking, suggestions=r.suggestions) for r in rounds
+    ]
+
+
+class ReviewRoundStamps(TypedDict):
+    """The :class:`EvalMetrics` fields that record a workflow cell's review rounds and amendments."""
+
+    review_rounds: list[ReviewRoundRecord]
+    amendment_rounds: int
+
+
+def review_round_stamps(
+    rounds: tuple[ReviewRoundCounts, ...], amendment_rounds: int,
+) -> ReviewRoundStamps:
+    """The review-round fields of a workflow cell with these decided *rounds* and *amendment_rounds*.
+
+    Raises TypeError unless *rounds* is a tuple and *amendment_rounds* an int.
+    """
+    if not isinstance(rounds, tuple):
+        raise TypeError(f'not a tuple of review rounds: {rounds!r}')
+    if not isinstance(amendment_rounds, int):
+        raise TypeError(f'not an amendment count: {amendment_rounds!r}')
+    return ReviewRoundStamps(
+        review_rounds=review_round_records(rounds), amendment_rounds=amendment_rounds,
+    )
+
+
+def off_pin_roles(dispatched: Mapping[str, list[DispatchRecord]] | None) -> list[str] | None:
+    """THE consumer accessor for :attr:`EvalMetrics.dispatched_models`.
+
+    In an eval cell the config pins a role's model only through its ModelsConfig
+    seat, so the off-pin roles are the sorted roles with a seat that ran any model
+    other than the seated one. A role with no seat (e.g.
+    agents/resettled_adjudicator.py::RESETTLED_ADJUDICATOR) runs its role
+    default and is never off-pin. ``None`` when the dispatches were not
+    recorded.
+    """
+    if dispatched is None:
+        return None
+    return sorted(
+        role for role, records in dispatched.items()
+        if any(
+            record['configured_model'] is not None
+            and record['model'] != record['configured_model']
+            for record in records
+        )
+    )
+
+
+class BridgeStamps(TypedDict):
+    """The :class:`EvalMetrics` fields that record what shared.vllm_bridge did to a cell."""
+
+    bridged: bool
+    stream_forced_off: bool
+    output_cap: int | None
+
+
+def bridge_stamps(settings: BridgeSettings | None) -> BridgeStamps:
+    """The bridge fields of a cell whose workflow's combined bridge settings are *settings*.
+
+    Raises TypeError for anything that is neither a BridgeSettings nor None.
+    """
+    if settings is None:
+        return BridgeStamps(bridged=False, stream_forced_off=False, output_cap=None)
+    if not isinstance(settings, BridgeSettings):
+        raise TypeError(f'not a BridgeSettings: {settings!r}')
+    return BridgeStamps(
+        bridged=True, stream_forced_off=settings.stream_forced_off, output_cap=settings.output_cap,
+    )
+
+
+class TaintStamps(TypedDict):
+    """The :class:`EvalMetrics` fields that record which of a cell's invocations were refused."""
+
+    invocation_errors: list[UnmeasuredRecord] | None
+    cap_tainted: bool
+
+
+def workflow_taint_stamps(failures: tuple[FailedInvocation, ...]) -> TaintStamps:
+    """The taint fields of a workflow cell whose failed invocations are *failures*.
+
+    Raises TypeError for anything that is not a tuple.
+    """
+    if not isinstance(failures, tuple):
+        raise TypeError(f'not a tuple of failed invocations: {failures!r}')
+    records = workflow_invocation_errors(failures)
+    return TaintStamps(invocation_errors=records or None, cap_tainted=bool(records))
 
 
 def _parse_terminal_stamp(value: object) -> datetime | None:
@@ -470,7 +694,7 @@ def read_decline_artifacts(
             continue
         try:
             artifact = reader()
-        except Exception as exc:                       # noqa: BLE001
+        except Exception as exc:
             logger.warning(
                 'decline artifact %s unreadable (%s): %s', kind,
                 type(exc).__name__, exc,
@@ -529,6 +753,12 @@ def is_null_work(m: EvalMetrics) -> bool:
     )
 
 
+def reached_done(outcome: str) -> bool:
+    """Did the cell's workflow reach DONE? The one predicate the persisted composite
+    and the report's hard gate both read."""
+    return outcome == WorkflowOutcome.DONE.value
+
+
 def compute_composite(m: EvalMetrics) -> float:
     """Pure quality score bounded to 0..1.
 
@@ -542,6 +772,9 @@ def compute_composite(m: EvalMetrics) -> float:
     in result JSON) but no longer gates the composite. It was previously a
     multiplier, but local models that write correct code without updating
     plan.json status fields would get score 0 despite T/T/T gates.
+
+    The cell's outcome is not an input: its persisting caller applies
+    :func:`reached_done` as the outcome gate.
     """
     if not m.tests_pass:
         return 0.0
@@ -572,6 +805,7 @@ def blend_composite(
     tests_pass: bool | None,
     plan_only: bool = False,
     no_plan: bool = False,
+    unfinished: bool = False,
     weights: dict[str, float] = DEFAULT_COMPOSITE_WEIGHTS,
 ) -> float:
     """The C4 efficiency-adjusted ``composite``: *quality* blended with
@@ -608,6 +842,12 @@ def blend_composite(
     it as ``plan_only and not produced_a_plan(m)``, so it is never ``True`` on
     the workflow path — where the plan-production question does not exist.
 
+    **unfinished** (task 9919) gates beside *no_plan*: a workflow cell whose run
+    did not reach DONE (blocked, cancelled, timeout) produced no finished answer,
+    so it gates like a failing trial. Ungated, its tree's passing verify plus up
+    to 0.4 of efficiency credit let it outrank a done cell. The caller computes
+    it, as it does *no_plan*.
+
     *quality* is the pure :func:`compute_composite` score; *cost_score* and
     *latency_score* are per-fixture NORMALIZED efficiency scores in ``[0, 1]``
     (``1.0`` == the cheapest / fastest run of the fixture — see
@@ -631,11 +871,11 @@ def blend_composite(
     this function stays PURE over floats + bools and never sees a metrics dict.
     """
     # The two hard gates, as one parallel pair — not one gate plus a special
-    # case. Left: the workflow path's answer was wrong. Right: the plan-only
-    # path's answer was nothing.
+    # case. Left: the workflow path's answer was wrong. Right: there was no
+    # answer (no plan, or a workflow that never reached DONE).
     if not plan_only and not tests_pass:
         return 0.0
-    if no_plan:
+    if no_plan or unfinished:
         return 0.0
     blended = (
         weights['quality'] * quality
@@ -652,9 +892,10 @@ def is_proxied_endpoint(env_overrides: dict[str, str] | None) -> bool:
     apart from a native-cloud one, and THREE sites key on it: ``runner
     .build_eval_orch_config`` (which seeds :func:`claude_endpoint_price_table`
     into ``config.prices`` for a proxied candidate, task 2820),
-    ``runner.collect_metrics`` and ``architect_eval.invoke_architect`` (both of
-    which pass it to :func:`resolve_cost_usd` as the do-not-trust-the-CLI-cost
-    flag).
+    ``runner.collect_metrics`` (per role, through
+    :func:`role_cli_cost_untrusted`) and ``architect_eval.invoke_architect``
+    (both of which pass it to :func:`resolve_cost_usd` as the
+    do-not-trust-the-CLI-cost flag).
     Those three MUST agree — a seeded price table beside a "native, trust the
     CLI figure" flag would resolve one candidate's cost two different ways — so
     the predicate gets ONE home rather than three copies a future change to the
@@ -666,52 +907,55 @@ def is_proxied_endpoint(env_overrides: dict[str, str] | None) -> bool:
     return bool((env_overrides or {}).get('ANTHROPIC_BASE_URL'))
 
 
-# ``_FALLBACK_PRICE`` (the DEFINED, logged degradation rate used only for a
-# PROXIED endpoint whose model is unlisted — Invariant P5 / the
-# loud-over-silent-degradation norm) and ``_rate`` (the PriceEntry-or-dict
-# accessor) are imported from agents.invoke at the top of this module — a single
-# home so the copy cannot drift (reviewer: code-reuse).
 def resolve_cost_usd(
-    input_tokens: int,
-    output_tokens: int,
+    usage: TokenUsage,
     *,
     model: str,
     prices: dict[str, Any] | None,
     cli_cost_usd: float,
-    is_local_model: bool,
+    cli_cost_untrusted: bool,
 ) -> tuple[float, str]:
-    """Resolve ``(cost_usd, cost_source)`` for a run, per Invariant P5.
+    """Resolve ``(cost_usd, cost_source)`` for one invocation's *usage*, per Invariant P5.
 
-    ``cost_source`` ∈ ``{'price_table', 'cli', 'unpriced_proxy'}``:
+    ``cost_source`` ∈ ``{'price_table', 'price_table_no_cache_rate', 'cli',
+    'unpriced_proxy'}``:
 
-    - **price_table** — the run's *model* is listed in *prices*: cost is the
-      token-weighted price-table figure ``(in*input_per_1m +
-      out*output_per_1m)/1e6`` (the identical formula
-      ``invoke._estimate_cost`` uses). This wins even for a proxied endpoint —
-      a listed price is always preferred to the (proxy-untrustworthy) CLI
-      number.
-    - **cli** — a NATIVE cloud endpoint (``is_local_model=False``) whose model
+    - **price_table** — the run's *model* is listed in *prices*: cost prices
+      all four token counts through ``agents.token_pricing.price_tokens``, the
+      formula ``invoke._estimate_cost`` uses. This wins even for a proxied
+      endpoint — a listed price is always preferred to the
+      (proxy-untrustworthy) CLI number.
+    - **price_table_no_cache_rate** — listed, but the entry lacks a cache rate
+      that nonzero cache tokens needed. Those tokens are priced at
+      input_per_1m in place of the missing rate, and a WARNING names the
+      missing keys.
+    - **cli** — a NATIVE cloud endpoint (``cli_cost_untrusted=False``) whose model
       is unlisted: the CLI's own ``cli_cost_usd`` is trustworthy for the real
       Anthropic API, so it is used verbatim.
-    - **unpriced_proxy** — a PROXIED endpoint (``is_local_model=True`` —
+    - **unpriced_proxy** — a PROXIED endpoint (``cli_cost_untrusted=True`` —
       ``ANTHROPIC_BASE_URL`` set) whose model is unlisted: the CLI cost is
       WRONG for a proxied endpoint, so emit a loud WARNING (mirroring task
-      2459) and fall back to a DEFINED ``_FALLBACK_PRICE`` figure — never a
+      2459) and price the usage at the DEFINED ``FALLBACK_PRICE`` — never a
       silent or raw-CLI number.
 
-    Pure: no I/O, no config access; *prices* is passed in by the caller.
-    Accepts ``PriceEntry`` objects and plain dicts interchangeably (via
-    :func:`_rate`), exactly as invoke.py does.
+    Pure apart from logging: no I/O, no config access; *prices* is passed in
+    by the caller, and ``PriceEntry`` objects and plain dicts are accepted
+    interchangeably.
     """
     entry = prices.get(model) if prices else None
     if entry is not None:
-        cost = (
-            input_tokens * _rate(entry, 'input_per_1m')
-            + output_tokens * _rate(entry, 'output_per_1m')
-        ) / 1_000_000
-        return cost, 'price_table'
+        priced = price_tokens(entry, usage)
+        if not priced.defaulted_rates:
+            return priced.cost_usd, 'price_table'
+        logger.warning(
+            'Price entry for model %r has no %s; its cache tokens were priced '
+            'at input_per_1m in place of the missing rate (add the rate to '
+            'config.prices to silence)',
+            model, ', '.join(sorted(priced.defaulted_rates)),
+        )
+        return priced.cost_usd, 'price_table_no_cache_rate'
 
-    if not is_local_model:
+    if not cli_cost_untrusted:
         # Native cloud endpoint — the CLI's own cost figure is trustworthy.
         return cli_cost_usd, 'cli'
 
@@ -721,13 +965,9 @@ def resolve_cost_usd(
         'No configured price for proxied-endpoint model %r; the CLI cost is '
         'unreliable for a proxied endpoint, falling back to $%.2f/1M input, '
         '$%.2f/1M output (add it to config.prices to silence)',
-        model, _FALLBACK_PRICE['input_per_1m'], _FALLBACK_PRICE['output_per_1m'],
+        model, FALLBACK_PRICE['input_per_1m'], FALLBACK_PRICE['output_per_1m'],
     )
-    cost = (
-        input_tokens * _FALLBACK_PRICE['input_per_1m']
-        + output_tokens * _FALLBACK_PRICE['output_per_1m']
-    ) / 1_000_000
-    return cost, 'unpriced_proxy'
+    return price_tokens(FALLBACK_PRICE, usage).cost_usd, 'unpriced_proxy'
 
 
 def compose_cost_source(primary: str, *, secondary_cost_usd: float) -> str:
@@ -762,14 +1002,14 @@ def compose_cost_source(primary: str, *, secondary_cost_usd: float) -> str:
       judge leaves it ``'cli'``, byte-identical to what already landed.
     - they DISAGREE — ``'mixed'``.
 
-    ``'mixed'`` is deliberately the SAME label
-    ``composite_report.py::_summarize_cost_source`` already emits for
-    the structurally identical situation one aggregation level up ("this figure
-    blends more than one distinct cost source, so no single source honestly
-    labels it"). Reusing the word keeps ONE vocabulary across the cell and the
-    report row, needs zero report-side change (a single distinct cell label
-    passes straight through ``_summarize_cost_source``), and means an operator
-    reading ``mixed`` need not learn which level produced it.
+    ``'mixed'`` is deliberately the SAME label :func:`summarize_cost_sources`
+    emits for the structurally identical situation across a workflow cell's
+    roles and across a report row's trials ("this figure blends more than one
+    distinct cost source, so no single source honestly labels it"). Reusing the
+    word keeps ONE vocabulary across the cell and the report row, needs zero
+    report-side change (a single distinct cell label passes straight through
+    ``summarize_cost_sources``), and means an operator reading ``mixed`` need
+    not learn which level produced it.
 
     The second component's source is ``'cli'`` BY CONSTRUCTION (the judge's
     native-cloud opus call), so it is NOT a parameter: a ``secondary=`` keyword
@@ -783,3 +1023,110 @@ def compose_cost_source(primary: str, *, secondary_cost_usd: float) -> str:
     if secondary_cost_usd <= 0.0:
         return primary
     return primary if primary == 'cli' else 'mixed'
+
+
+def summarize_cost_sources(sources: Iterable[str]) -> str:
+    """One label for a figure that sums components of these cost *sources*.
+
+    Exactly one distinct source is that source, more than one is ``'mixed'``, and
+    none is ``'cli'``.
+    """
+    distinct = set(sources)
+    if not distinct:
+        return 'cli'
+    if len(distinct) == 1:
+        return next(iter(distinct))
+    return 'mixed'
+
+
+def role_cli_cost_untrusted(
+    role_name: str,
+    *,
+    env_overrides: Mapping[str, str] | None,
+    role_env_overrides: Mapping[str, Mapping[str, str]],
+) -> bool:
+    """Whether the env workflow.py::TaskWorkflow._build_agent_env gives *role_name*
+    points it at a proxied endpoint, whose CLI cost figure is untrusted."""
+    cell_env = (env_overrides or {}) if role_name in ENV_OVERRIDE_ROLES else {}
+    return is_proxied_endpoint({**cell_env, **role_env_overrides.get(role_name, {})})
+
+
+def role_usage(
+    usages: tuple[InvocationUsage, ...],
+    *,
+    prices: dict[str, Any] | None,
+    env_overrides: Mapping[str, str] | None,
+    role_env_overrides: Mapping[str, Mapping[str, str]],
+) -> dict[str, RoleUsage]:
+    """Per role, in first-dispatch order, what its *usages* spent, each model's share
+    priced at that model by :func:`resolve_cost_usd`.
+
+    Raises TypeError for anything that is not a tuple.
+    """
+    if not isinstance(usages, tuple):
+        raise TypeError(f'not a tuple of invocation usages: {usages!r}')
+    by_route: dict[tuple[str, str], list[InvocationUsage]] = {}
+    for usage in usages:
+        by_route.setdefault((usage.route.role_name, usage.route.decision.model), []).append(usage)
+    shares: dict[str, list[RoleUsage]] = {}
+    for (role, model), group in by_route.items():
+        untrusted = role_cli_cost_untrusted(
+            role, env_overrides=env_overrides, role_env_overrides=role_env_overrides,
+        )
+        shares.setdefault(role, []).append(
+            _priced_share(group, model=model, prices=prices, cli_cost_untrusted=untrusted),
+        )
+    return {role: sum_role_usage(records) for role, records in shares.items()}
+
+
+def _priced_share(
+    group: list[InvocationUsage],
+    *,
+    model: str,
+    prices: dict[str, Any] | None,
+    cli_cost_untrusted: bool,
+) -> RoleUsage:
+    tokens = TokenUsage(
+        input_tokens=sum(usage.tokens.input_tokens for usage in group),
+        output_tokens=sum(usage.tokens.output_tokens for usage in group),
+        cache_read_tokens=sum(usage.tokens.cache_read_tokens for usage in group),
+        cache_create_tokens=sum(usage.tokens.cache_create_tokens for usage in group),
+    )
+    cost_usd, cost_source = resolve_cost_usd(
+        tokens,
+        model=model,
+        prices=prices,
+        cli_cost_usd=sum((usage.cli_cost_usd for usage in group), 0.0),
+        cli_cost_untrusted=cli_cost_untrusted,
+    )
+    return RoleUsage(
+        invocations=len(group),
+        turns=sum(usage.turns for usage in group),
+        input_tokens=tokens.input_tokens,
+        output_tokens=tokens.output_tokens,
+        cache_read_tokens=tokens.cache_read_tokens,
+        cache_create_tokens=tokens.cache_create_tokens,
+        cost_usd=cost_usd,
+        cost_source=cost_source,
+    )
+
+
+def sum_role_usage(records: Iterable[RoleUsage]) -> RoleUsage:
+    """Every count and cost of *records* added up, labelled by :func:`summarize_cost_sources`."""
+    rows = list(records)
+    return RoleUsage(
+        invocations=sum(row['invocations'] for row in rows),
+        turns=sum(row['turns'] for row in rows),
+        input_tokens=sum(row['input_tokens'] for row in rows),
+        output_tokens=sum(row['output_tokens'] for row in rows),
+        cache_read_tokens=sum(row['cache_read_tokens'] for row in rows),
+        cache_create_tokens=sum(row['cache_create_tokens'] for row in rows),
+        cost_usd=sum((row['cost_usd'] for row in rows), 0.0),
+        cost_source=summarize_cost_sources(row['cost_source'] for row in rows),
+    )
+
+
+def candidate_usage(by_role: Mapping[str, RoleUsage], role: RoleUnderTest) -> RoleUsage:
+    """The summed usage of the workflow roles whose spend is *role*'s candidate's."""
+    candidate_roles = CANDIDATE_WORKFLOW_ROLES[role]
+    return sum_role_usage(usage for name, usage in by_role.items() if name in candidate_roles)

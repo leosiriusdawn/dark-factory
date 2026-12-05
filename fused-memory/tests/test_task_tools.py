@@ -10,8 +10,16 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 import yaml
+from reconciliation.harness_fixtures import open_harness
+from shared.filing_origin import FILED_FROM_PROJECT_KEY
+from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
+from fused_memory.middleware.cross_project_provenance import cross_project_line
+from fused_memory.middleware.task_text_write_guard import text_fp_of
+from fused_memory.reconciliation.active_runs import ActiveRunRegistry
 from fused_memory.server.tools import create_mcp_server
+
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 _TOOLS_LOGGER = 'fused_memory.server.tools'
 
@@ -191,6 +199,7 @@ async def test_update_task_param_forwarding(
         'dependencies': None,
         'agent_id': None,
         'client_op_id': None,
+        'expected_text_fp': None,
     }
     expected_kwargs = {**base_kwargs, **expected_overrides}
     task_interceptor.update_task.assert_called_once_with(**expected_kwargs)
@@ -553,9 +562,9 @@ async def test_update_task_null_metadata_reads_as_omitted_at_mcp_surface(
 ):
     """Through the MCP tool, a 'null' metadata payload is decoded to an
     omitted metadata argument (task 6130): the call writes no metadata, so the
-    stored blob, done_provenance included, is left untouched."""
-    from fused_memory.middleware.task_interceptor import interceptor_write_succeeded
-
+    stored blob, done_provenance included, is left untouched. With no other
+    field it is a fieldless call, which task 4867 refuses instead of
+    reporting a success that wrote nothing."""
     server, interceptor = real_task_stack
     root = str(tmp_path)
     before = await _seed_task_with_done_provenance(interceptor, root)
@@ -563,7 +572,7 @@ async def test_update_task_null_metadata_reads_as_omitted_at_mcp_surface(
     result = await server._tool_manager.call_tool(
         'update_task', {'id': '1', 'project_root': root, 'metadata': 'null'},
     )
-    assert interceptor_write_succeeded(result), result
+    assert result['error_type'] == 'NoFieldsToUpdateError', result
     assert (await interceptor.get_task('1', root))['metadata'] == before
 
 
@@ -776,6 +785,36 @@ async def test_update_task_status_none_still_allowed(
     task_interceptor.update_task.assert_called_once()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'ignored_arguments',
+    [{}, {'append': True}, {'metadata_mode': 'merge'}, {'tag': 'master'}],
+    ids=['bare', 'append-only', 'metadata_mode-only', 'tag-only'],
+)
+async def test_update_task_with_no_mutating_field_returns_typed_error(
+    real_task_stack, tmp_path, ignored_arguments,
+):
+    """Task 4867: a fieldless update_task reports failure, never ``updated``.
+
+    esc-3147-7 and esc-3671-7 came from a misnamed ``metadata`` argument being
+    dropped, so the call wrote nothing and still reported success. The
+    refusal reaches callers as the same ``error_type`` dict every other raw
+    backend refusal uses, through the real tool, interceptor and backend. No
+    task is created: the refusal is a floor that precedes the row lookup.
+    """
+    server, _interceptor = real_task_stack
+
+    result = await server._tool_manager.call_tool(
+        'update_task',
+        {'id': '1', 'project_root': str(tmp_path), **ignored_arguments},
+    )
+
+    assert result['error_type'] == 'NoFieldsToUpdateError', result
+    assert result['error'].startswith('TASKMASTER_TOOL_ERROR: '), result
+    assert 'metadata' in result['error'], result
+    assert 'updated' not in result, result
+
+
 # ------------------------------------------------------------------
 # Defensive tool registration (always registered, even without Taskmaster)
 # ------------------------------------------------------------------
@@ -919,6 +958,7 @@ async def test_set_task_status_accepts_merge_deferred(
         deferral=None,
         expected_stamped_at=None,
         restamp_only=False,
+        release_holder=False,
     )
 
 
@@ -1021,7 +1061,121 @@ async def test_update_task_accepts_agent_id_and_forwards_existing_kwargs_unchang
         dependencies=None,
         agent_id='recon-stage-7',
         client_op_id=None,
+        expected_text_fp=None,
     )
+
+
+@pytest.mark.asyncio
+async def test_update_task_forwards_expected_text_fp_verbatim(
+    mcp_server_with_tasks, task_interceptor,
+):
+    await mcp_server_with_tasks._tool_manager.call_tool(
+        'update_task',
+        {
+            'id': '1',
+            'project_root': '/project',
+            'details': 'New body.',
+            'expected_text_fp': 'tfp:abc',
+        },
+    )
+
+    _, kwargs = task_interceptor.update_task.call_args
+    assert kwargs['expected_text_fp'] == 'tfp:abc'
+
+
+async def _real_backend_task(real_task_stack, tmp_path, details: str):
+    from _fm_git_repos import _init_git_repo
+
+    server, interceptor = real_task_stack
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    _init_git_repo(repo)
+    root = str(repo)
+    await interceptor.taskmaster.add_task(
+        project_root=root, title='T', description='Summary.', details=details,
+    )
+
+    async def read() -> dict:
+        return await server._tool_manager.call_tool(
+            'get_task', {'id': '1', 'project_root': root},
+        )
+
+    async def write(**params: object) -> dict:
+        return await server._tool_manager.call_tool(
+            'update_task',
+            {
+                'id': '1', 'project_root': root,
+                'agent_id': 'recon-stage-task_knowledge_sync', **params,
+            },
+        )
+
+    return read, write
+
+
+@pytest.mark.asyncio
+async def test_two_recon_writers_on_one_read_cannot_clobber_each_other(
+    real_task_stack, tmp_path,
+):
+    """Task 4650's user-observable signal: two writers compose against the
+    same read; the first lands and reads back, the second is refused instead
+    of overwriting it, and lands only after re-reading."""
+    read, write = await _real_backend_task(real_task_stack, tmp_path, 'Original body.')
+
+    token_a = (await read())['task_text_fp']
+    token_b = (await read())['task_text_fp']
+
+    landed_a = await write(details='Body from writer A.', expected_text_fp=token_a)
+    assert landed_a['text_verified'] is True, landed_a
+
+    refused_b = await write(details='Body from writer B.', expected_text_fp=token_b)
+    assert refused_b['error_type'] == 'TaskTextBaseStale', refused_b
+    assert (await read())['details'] == 'Body from writer A.'
+
+    reread = await read()
+    landed_b = await write(
+        details=reread['details'] + ' Amended by writer B.',
+        expected_text_fp=reread['task_text_fp'],
+    )
+    assert landed_b['text_verified'] is True, landed_b
+    assert (await read())['details'] == 'Body from writer A. Amended by writer B.'
+
+
+@pytest.mark.asyncio
+async def test_a_recon_append_onto_description_hears_the_backend_floor_first(
+    real_task_stack, tmp_path,
+):
+    read, write = await _real_backend_task(real_task_stack, tmp_path, 'Original body.')
+
+    refused = await write(description='More summary.', append=True)
+
+    assert refused['error_type'] == 'AppendUnsupportedFieldError', refused
+    assert (await read())['description'] == 'Summary.'
+
+
+@pytest.mark.asyncio
+async def test_a_recon_details_append_reads_back_verified_on_the_real_backend(
+    real_task_stack, tmp_path,
+):
+    read, write = await _real_backend_task(real_task_stack, tmp_path, 'Original body.')
+
+    landed = await write(details='Appended section.', append=True)
+
+    assert landed['text_verified'] is True, landed
+    assert (await read())['details'] == 'Original body.\n\nAppended section.'
+
+
+@pytest.mark.asyncio
+async def test_a_recon_trimming_replace_reads_back_verified_on_the_real_backend(
+    real_task_stack, tmp_path,
+):
+    read, write = await _real_backend_task(
+        real_task_stack, tmp_path, 'Para A. Para B is a false premise.',
+    )
+
+    landed = await write(details='Para A.', expected_text_fp=(await read())['task_text_fp'])
+
+    assert landed['text_verified'] is True, landed
+    assert (await read())['details'] == 'Para A.'
 
 
 # ------------------------------------------------------------------
@@ -1817,7 +1971,7 @@ async def test_resolve_ticket_idempotent_passthrough_strips_whitespace(
 
     The MCP wire schema enforces ``ticket: str``, so int passthrough is
     only meaningful at the interceptor layer; it's covered by the
-    ``_looks_like_task_id`` unit tests in test_task_interceptor.py.
+    ``looks_like_task_id`` unit tests in shared/tests/test_task_submit.py.
     """
     from unittest.mock import AsyncMock
     task_interceptor.resolve_ticket = AsyncMock()
@@ -2108,6 +2262,33 @@ async def test_get_task_stamps_project_id(mcp_server_with_tasks, task_intercepto
     assert result.get('id') == 1654
     assert result.get('title') == 'real df task'
     assert result.get('status') == 'done'
+
+
+@pytest.mark.asyncio
+async def test_get_task_carries_the_task_text_fingerprint(
+    mcp_server_with_tasks, task_interceptor,
+):
+    row = {'id': '4650', 'description': 'Summary.', 'details': 'Body.', 'status': 'pending'}
+    task_interceptor.get_task = AsyncMock(return_value=row)
+
+    result = await mcp_server_with_tasks._tool_manager.call_tool(
+        'get_task', {'id': '4650', 'project_root': '/project'},
+    )
+
+    assert result['task_text_fp'] == text_fp_of(row)
+
+
+@pytest.mark.asyncio
+async def test_get_task_error_carries_no_task_text_fingerprint(
+    mcp_server_with_tasks, task_interceptor,
+):
+    task_interceptor.get_task = AsyncMock(return_value={'error': 'Task 4650 not found'})
+
+    result = await mcp_server_with_tasks._tool_manager.call_tool(
+        'get_task', {'id': '4650', 'project_root': '/project'},
+    )
+
+    assert 'task_text_fp' not in result
 
 
 @pytest.mark.asyncio
@@ -3672,3 +3853,114 @@ async def test_client_op_id_defaults_to_none_when_omitted(
         f'{tool_name} must forward client_op_id=None when omitted; '
         f'got {kwargs.get("client_op_id")!r}'
     )
+
+
+# ------------------------------------------------------------------
+# submit_task cross-project provenance stamp (task 4868)
+#
+# A reconciliation run of one project filing into another names its origin
+# through the run its _causation_id carries; the boundary stamps
+# metadata.filed_from_project and opens the description with a line naming
+# both projects, so the filing never reads as the target project's own
+# (the task-3057 defect).
+# ------------------------------------------------------------------
+
+_RECON_STARTED_AT = '2026-12-05T00:00:00+00:00'
+_REIFY_RECON_PROSE = 'Filed by reify reconciliation Stage 2 (run run-reify) from Stage 1 finding f-1'
+_STAMP_KNOWN = {'dark_factory': '/srv/dark-factory', 'reify': '/srv/reify'}
+
+
+@pytest.mark.asyncio
+async def test_submit_task_stamps_another_projects_recon_filing_end_to_end(
+    real_task_stack, tmp_path,
+):
+    _server, interceptor = real_task_stack
+    root = str(tmp_path)
+    harness_dir = tmp_path / 'recon'
+    harness_dir.mkdir()
+    registry = ActiveRunRegistry()
+
+    async with open_harness(harness_dir, taskmaster=None, active_runs=registry) as harness:
+        server = create_mcp_server(
+            AsyncMock(),
+            task_interceptor=interceptor,
+            reconciliation_harness=harness,
+            known_projects={'dark_factory': root, 'reify': '/srv/reify'},
+        )
+        with registry.track('run-reify', 'reify', _RECON_STARTED_AT):
+            submitted = await server._tool_manager.call_tool(
+                'submit_task',
+                {
+                    'project_root': root,
+                    'planning_mode': True,
+                    'agent_id': 'recon-stage-task_knowledge_sync',
+                    'title': 'T',
+                    'description': _REIFY_RECON_PROSE,
+                    'metadata': {'_causation_id': 'run-reify', 'execution_class': 'code_tdd'},
+                },
+            )
+
+    assert submitted.get('status') == 'deferred', f'got {submitted!r}'
+    task = await interceptor.get_task(submitted['task_id'], root)
+    assert task['description'] == (
+        cross_project_line('reify', 'dark_factory') + '\n\n' + _REIFY_RECON_PROSE
+    )
+    assert task['metadata'][FILED_FROM_PROJECT_KEY] == 'reify'
+
+
+@pytest.mark.asyncio
+async def test_submit_task_forwards_a_recon_filing_into_its_own_project_unchanged(
+    task_interceptor, tmp_path,
+):
+    task_interceptor.submit_task = AsyncMock(return_value={'ticket': 'tkt_x'})
+    registry = ActiveRunRegistry()
+
+    async with open_harness(tmp_path, taskmaster=None, active_runs=registry) as harness:
+        server = create_mcp_server(
+            AsyncMock(),
+            task_interceptor=task_interceptor,
+            reconciliation_harness=harness,
+            known_projects=_STAMP_KNOWN,
+        )
+        with registry.track('run-df', 'dark_factory', _RECON_STARTED_AT):
+            result = await server._tool_manager.call_tool(
+                'submit_task',
+                {
+                    'project_root': _STAMP_KNOWN['dark_factory'],
+                    'agent_id': 'recon-stage-task_knowledge_sync',
+                    'title': 'T',
+                    'description': 'Own work',
+                    'metadata': {'_causation_id': 'run-df', 'execution_class': 'code_tdd'},
+                },
+            )
+
+    assert 'error' not in result, f'got {result!r}'
+    kwargs = task_interceptor.submit_task.call_args.kwargs
+    assert kwargs['description'] == 'Own work'
+    assert FILED_FROM_PROJECT_KEY not in kwargs['metadata']
+
+
+@pytest.mark.asyncio
+async def test_submit_task_without_reconciliation_stamps_a_declared_origin(task_interceptor):
+    task_interceptor.submit_task = AsyncMock(return_value={'ticket': 'tkt_x'})
+    server = create_mcp_server(
+        AsyncMock(), task_interceptor=task_interceptor, known_projects=_STAMP_KNOWN,
+    )
+
+    result = await server._tool_manager.call_tool(
+        'submit_task',
+        {
+            'project_root': _STAMP_KNOWN['dark_factory'],
+            'agent_id': 'claude-interactive',
+            'title': 'T',
+            'description': 'Work from reify',
+            'metadata': {FILED_FROM_PROJECT_KEY: 'reify'},
+        },
+    )
+
+    assert 'error' not in result, f'got {result!r}'
+    kwargs = task_interceptor.submit_task.call_args.kwargs
+    assert kwargs['description'] == (
+        cross_project_line('reify', 'dark_factory') + '\n\nWork from reify'
+    )
+    assert kwargs['metadata'][FILED_FROM_PROJECT_KEY] == 'reify'

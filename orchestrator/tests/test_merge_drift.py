@@ -25,18 +25,30 @@ import asyncio
 import dataclasses
 import json
 import logging
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Iterable
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from _merge_lane_fakes import FakeVerifier, hangs_until
+from _drift_lanes import registered_drift_lanes
+from _git_fixtures import seed_repo
+from _lane_test_helpers import get_head
+from _merge_lane_fakes import FakeVerifier, VerifyScript, delegates_to, hangs_until
 from _orch_helpers import wait_responsive
+from _seed_script_stubs import (
+    CURRENT_LOCKING_SEED_SCRIPT,
+    commit_seed_script,
+    make_seed_test_repo,
+    seed_default_warm_base,
+    warm_pool_git_config,
+)
+from _verify_artifact_fixtures import registry_config
 
-from orchestrator.config import GitConfig, OrchestratorConfig, VerifyRunnerConfig
+from orchestrator import verify
+from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig, VerifyRunnerConfig
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps, WorktreeKind
 from orchestrator.merge_lane.drift import (
     DriftCheckState,
     _load_drift_check_state,
@@ -47,6 +59,8 @@ from orchestrator.merge_lane.drift import (
 from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_runner import HostAllocator
+
+pytestmark = pytest.mark.medium
 
 # Lever C explicitly OFF for the drift tests that are not about it (task 4537).
 #
@@ -66,6 +80,15 @@ from orchestrator.verify_runner import HostAllocator
 # "no probes" out loud keeps them hermetic on purpose and by construction — the
 # guard order in check_env makes an empty list return before it touches a host.
 _LEVER_C_OFF: list = []
+
+
+def _no_pool_git_ops(throwaway: Path) -> MagicMock:
+    """A GitOps double on a host with no warm-lane pool, minting *throwaway* cold."""
+    git_ops = MagicMock()
+    git_ops.pool_in_use = MagicMock(return_value=False)
+    git_ops.create_ephemeral_verify_worktree = AsyncMock(return_value=throwaway)
+    git_ops.cleanup_merge_worktree = AsyncMock()
+    return git_ops
 
 
 def test_merge_drift_exports_moved_public_symbols() -> None:
@@ -369,11 +392,7 @@ class TestDriftCheckFullGateSpecNoDerivation:
         from orchestrator.merge_lane.drift import _run_drift_check
         from orchestrator.verify_runner import HostAllocator
 
-        git_ops = MagicMock()
-        git_ops.create_ephemeral_verify_worktree = AsyncMock(
-            return_value=Path('/repo/_throwaway')
-        )
-        git_ops.cleanup_merge_worktree = AsyncMock()
+        git_ops = _no_pool_git_ops(Path('/repo/_throwaway'))
 
         req = MagicMock()
         req.task_id = 'task-drift-fullgate'
@@ -424,7 +443,7 @@ class TestDriftCheckFullGateSpecNoDerivation:
             ),
             # A full-gate drift spec must NOT derive/scope task_files at all.
             patch(
-                'orchestrator.merge_lane.worker._derive_task_files_from_git',
+                'orchestrator.merge_lane.post_merge_verify._derive_task_files_from_git',
                 derive_spy,
             ),
             patch(
@@ -433,7 +452,7 @@ class TestDriftCheckFullGateSpecNoDerivation:
             ),
         ):
             await _run_drift_check(
-                git_ops, req, 'commit-sha', None, event_store, set(),
+                git_ops, req, 'commit-sha', None, event_store, set().add,
                 allocator=allocator,
                 verifier=PRODUCTION_VERIFIER,
             )
@@ -579,11 +598,7 @@ class TestDriftCheckEnvDivergenceWiring:
         from orchestrator.merge_lane.drift import _run_drift_check
         from orchestrator.verify_runner import HostAllocator
 
-        git_ops = MagicMock()
-        git_ops.create_ephemeral_verify_worktree = AsyncMock(
-            return_value=Path('/repo/_throwaway')
-        )
-        git_ops.cleanup_merge_worktree = AsyncMock()
+        git_ops = _no_pool_git_ops(Path('/repo/_throwaway'))
 
         req = MagicMock()
         req.task_id = 'task-env-drift'
@@ -625,7 +640,7 @@ class TestDriftCheckEnvDivergenceWiring:
             ),
         ):
             await _run_drift_check(
-                git_ops, req, 'commit-sha', escalation_queue, event_store, set(),
+                git_ops, req, 'commit-sha', escalation_queue, event_store, set().add,
                 allocator=allocator, verifier=PRODUCTION_VERIFIER,
             )
         return event_store, escalation_queue, local_seam, remote_seam
@@ -702,11 +717,7 @@ class TestDriftCheckEnvDivergenceWiring:
         from orchestrator.merge_lane.drift import _run_drift_check
         from orchestrator.verify_runner import HostAllocator
 
-        git_ops = MagicMock()
-        git_ops.create_ephemeral_verify_worktree = AsyncMock(
-            return_value=Path('/repo/_throwaway')
-        )
-        git_ops.cleanup_merge_worktree = AsyncMock()
+        git_ops = _no_pool_git_ops(Path('/repo/_throwaway'))
         req = MagicMock()
         req.task_id = 'task-env-drift-noquarantine'
         req.task_files = None
@@ -743,7 +754,7 @@ class TestDriftCheckEnvDivergenceWiring:
         ):
             await _run_drift_check(
                 git_ops, req, 'commit-sha', _RecordingEscalationQueue(),
-                event_store, quarantine_set, allocator=allocator, verifier=PRODUCTION_VERIFIER,
+                event_store, quarantine_set.add, allocator=allocator, verifier=PRODUCTION_VERIFIER,
             )
         from orchestrator.event_store import EventType
         assert quarantine_set == set()
@@ -809,11 +820,7 @@ class TestDriftCheckEnvDivergenceWiring:
         from orchestrator.merge_lane.drift import _run_drift_check
         from orchestrator.verify_runner import HostAllocator
 
-        git_ops = MagicMock()
-        git_ops.create_ephemeral_verify_worktree = AsyncMock(
-            return_value=Path('/repo/_throwaway')
-        )
-        git_ops.cleanup_merge_worktree = AsyncMock()
+        git_ops = _no_pool_git_ops(Path('/repo/_throwaway'))
 
         req = MagicMock()
         req.task_id = 'task-env-drift-no-local-spawn'
@@ -852,7 +859,7 @@ class TestDriftCheckEnvDivergenceWiring:
         ):
             await _run_drift_check(
                 git_ops, req, 'commit-sha', _RecordingEscalationQueue(), event_store,
-                set(), allocator=allocator, verifier=PRODUCTION_VERIFIER,
+                set().add, allocator=allocator, verifier=PRODUCTION_VERIFIER,
             )
 
         assert local_seam.issued == [], (
@@ -890,11 +897,7 @@ class TestEnvCheckCannotBreakVerdictDriftCheck:
         from orchestrator.merge_lane.drift import _run_drift_check
         from orchestrator.verify_runner import DriftDetector, HostAllocator
 
-        git_ops = MagicMock()
-        git_ops.create_ephemeral_verify_worktree = AsyncMock(
-            return_value=Path('/repo/_throwaway')
-        )
-        git_ops.cleanup_merge_worktree = AsyncMock()
+        git_ops = _no_pool_git_ops(Path('/repo/_throwaway'))
 
         req = MagicMock()
         req.task_id = 'task-env-check-blast-radius'
@@ -931,7 +934,7 @@ class TestEnvCheckCannotBreakVerdictDriftCheck:
         ):
             await _run_drift_check(
                 git_ops, req, 'commit-sha', _RecordingEscalationQueue(),
-                event_store, set(), allocator=allocator, verifier=PRODUCTION_VERIFIER,
+                event_store, set().add, allocator=allocator, verifier=PRODUCTION_VERIFIER,
             )
 
         assert EventType.verdict_parity_ok in event_store.types(), (
@@ -948,11 +951,7 @@ class TestEnvCheckCannotBreakVerdictDriftCheck:
         from orchestrator.merge_lane.drift import _run_drift_check
         from orchestrator.verify_runner import DriftDetector, HostAllocator
 
-        git_ops = MagicMock()
-        git_ops.create_ephemeral_verify_worktree = AsyncMock(
-            return_value=Path('/repo/_throwaway')
-        )
-        git_ops.cleanup_merge_worktree = AsyncMock()
+        git_ops = _no_pool_git_ops(Path('/repo/_throwaway'))
 
         req = MagicMock()
         req.task_id = 'task-env-check-logged'
@@ -988,7 +987,7 @@ class TestEnvCheckCannotBreakVerdictDriftCheck:
         ):
             await _run_drift_check(
                 git_ops, req, 'commit-sha', _RecordingEscalationQueue(),
-                _RecordingEventStore(), set(), allocator=allocator, verifier=PRODUCTION_VERIFIER,
+                _RecordingEventStore(), set().add, allocator=allocator, verifier=PRODUCTION_VERIFIER,
             )
 
         env_warnings = [
@@ -1033,27 +1032,9 @@ class TestEnvCheckCannotBreakVerdictDriftCheck:
 # ---------------------------------------------------------------------------
 
 
-async def _setup_drift_repo(repo: Path) -> None:
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
-
-
-async def _drift_head_sha(repo: Path) -> str:
-    rc, out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=repo)
-    assert rc == 0
-    return out.strip()
-
-
 @pytest.fixture
 def drift_git_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_drift_repo(repo))
-    return repo
+    return seed_repo(tmp_path / 'repo')
 
 
 @pytest.fixture
@@ -1112,7 +1093,7 @@ class TestDriftCheckHoldsLaneLease:
         from orchestrator.merge_lane.drift import _run_drift_check
         from orchestrator.verify_runner import HostAllocator
 
-        head = await _drift_head_sha(drift_git_ops.project_root)
+        head = await get_head(drift_git_ops.project_root)
         recorded: list[tuple[str, bool, Path]] = []
 
         pass_result = VerifyResult(
@@ -1147,7 +1128,7 @@ class TestDriftCheckHoldsLaneLease:
             'orchestrator.merge_lane.worker.run_scoped_verification', _reaping_scoped,
         ):
             await _run_drift_check(
-                drift_git_ops, req, head, None, None, set(), allocator=allocator,
+                drift_git_ops, req, head, None, None, set().add, allocator=allocator,
                 verifier=PRODUCTION_VERIFIER,
             )
 
@@ -1202,18 +1183,25 @@ class _DriftScene:
     remote: MagicMock
     allocator: HostAllocator
     event_store: _RecordingEventStore
+    throwaway_worktree: Path
+    quarantined: list[str] = dataclasses.field(default_factory=list)
 
     @classmethod
     def build(
-        cls, tmp_path: Path, *, remote_verify: AsyncMock | None = None, **config: Any,
+        cls,
+        tmp_path: Path,
+        *,
+        remote_verify: AsyncMock | None = None,
+        registry: Iterable[ModuleConfig] = (),
+        **config: Any,
     ) -> _DriftScene:
-        git_ops = MagicMock()
-        git_ops.create_ephemeral_verify_worktree = AsyncMock(return_value=tmp_path / '_throwaway')
-        git_ops.cleanup_merge_worktree = AsyncMock()
+        throwaway_worktree = tmp_path / '_throwaway'
+        git_ops = _no_pool_git_ops(throwaway_worktree)
         req = MagicMock()
         req.task_id = 'task-6648-drift'
         req.module_configs = []
-        req.config = OrchestratorConfig(
+        req.config = registry_config(
+            registry,
             project_root=tmp_path,
             verify_runners=[
                 VerifyRunnerConfig(
@@ -1229,11 +1217,11 @@ class _DriftScene:
         remote.is_local = False
         remote.run_merge_verify = remote_verify or AsyncMock(return_value=_PASS)
         allocator = HostAllocator([remote], quarantine=set())
-        return cls(git_ops, req, remote, allocator, _RecordingEventStore())
+        return cls(git_ops, req, remote, allocator, _RecordingEventStore(), throwaway_worktree)
 
     def run(self, verifier: FakeVerifier, **options: Any) -> Coroutine[Any, Any, None]:
         return _run_drift_check(
-            self.git_ops, self.req, 'drift-sha', None, self.event_store, set(),
+            self.git_ops, self.req, 'drift-sha', None, self.event_store, self.quarantined.append,
             verifier=verifier, allocator=self.allocator, **options,
         )
 
@@ -1349,6 +1337,8 @@ class TestDriftCheckDefersWhenAHostSlotIsBusy:
         assert verifier.entered_count == 0
         (deferral,) = _deferrals(scene)
         assert deferral['merge_sha'] == 'drift-sha'
+        assert deferral['cause'] == 'host_slots_busy'
+        assert deferral['detail'] is None
         assert deferral['consecutive_deferrals'] == 1
         assert deferral['hosts'] == scene.allocator.host_states()
         assert {h['name']: h['slot_state'] for h in deferral['hosts']}['laptop'] == 'busy'
@@ -1477,6 +1467,148 @@ class TestDriftCheckDefersWhenAHostSlotIsBusy:
 
 
 # ---------------------------------------------------------------------------
+# task 11479: the local leg runs warm wherever a pool is configured
+#
+# Real git plus the reify seed-script stubs, a real HostAllocator with a
+# 'laptop' double, and the local leg observed through the injected VerifyPort.
+# ---------------------------------------------------------------------------
+
+
+@dataclasses.dataclass
+class _WarmDriftScene:
+    """``_run_drift_check`` over a REAL GitOps with a spec warm-lane pool configured."""
+
+    git_ops: GitOps
+    repo: Path
+    head: str
+    req: MagicMock
+    remote: MagicMock
+    allocator: HostAllocator
+    event_store: _RecordingEventStore
+    state_path: Path
+
+    @classmethod
+    async def build(cls, tmp_path: Path, *, warm_base: bool) -> _WarmDriftScene:
+        repo = make_seed_test_repo(tmp_path, warm_base=warm_base)
+        await commit_seed_script(repo, CURRENT_LOCKING_SEED_SCRIPT)
+        req = MagicMock()
+        req.task_id = 'task-11479-drift'
+        req.module_configs = []
+        req.config = OrchestratorConfig(
+            project_root=repo,
+            verify_runners=[
+                VerifyRunnerConfig(
+                    name='laptop', ssh_host='laptop.local', git_remote='origin',
+                    df_checkout_path='/df',
+                ),
+            ],
+            verify_env_probes=_LEVER_C_OFF,
+        )
+        remote = MagicMock()
+        remote.name = 'laptop'
+        remote.is_local = False
+        remote.run_merge_verify = AsyncMock(return_value=_PASS)
+        return cls(
+            GitOps(warm_pool_git_config(), repo, merge_spec_warm_lane_pool_size=1),
+            repo, await get_head(repo), req, remote,
+            HostAllocator([remote], quarantine=set()), _RecordingEventStore(),
+            tmp_path / 'drift_check_state.json',
+        )
+
+    async def run(self) -> tuple[FakeVerifier, list[tuple[Path, bool]]]:
+        """One drift check; returns its verifier and (worktree, seeded) per local leg."""
+        legs: list[tuple[Path, bool]] = []
+
+        async def _record_leg(worktree: Path, *_args: Any, **_options: Any) -> VerifyResult:
+            legs.append((worktree, (worktree / 'target' / 'seeded.bin').exists()))
+            return _PASS
+
+        verifier = FakeVerifier(default=delegates_to(_record_leg))
+        await _run_drift_check(
+            self.git_ops, self.req, self.head, None, self.event_store, set().add,
+            verifier=verifier, allocator=self.allocator,
+            state_path=self.state_path, host_settle_secs=0,
+        )
+        return verifier, legs
+
+    def slots(self) -> set[str]:
+        return {h['slot_state'] for h in self.allocator.host_states()}
+
+
+@pytest.mark.asyncio
+class TestDriftCheckLocalLegRunsWarm:
+    """With a pool configured the local leg verifies in a CoW-seeded
+    ``_driftcheck-<hex>`` tree, or the check defers; it never builds cold."""
+
+    async def test_seedable_local_leg_verifies_in_a_seeded_drift_lane(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = await _WarmDriftScene.build(tmp_path, warm_base=True)
+
+        _verifier, legs = await scene.run()
+
+        ((wt, seeded),) = legs
+        assert wt.name.startswith(WorktreeKind.DRIFT_CHECK.value)
+        assert seeded, 'the local leg must verify a CoW-seeded target/'
+        assert scene.event_store.types().count(EventType.verdict_parity_ok) == 1
+        assert scene.event_store.data_for(EventType.drift_check_deferred) == []
+        assert _load_drift_check_state(scene.state_path).consecutive_deferrals == 0
+        assert scene.slots() == {'free'}
+        assert not wt.exists()
+
+    async def test_unseedable_lane_defers_without_running_or_building_anything(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = await _WarmDriftScene.build(tmp_path, warm_base=False)
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
+            verifier, _legs = await scene.run()
+
+        assert verifier.entered_count == 0, 'no local leg may run, warm or cold'
+        scene.remote.run_merge_verify.assert_not_awaited()
+        (deferral,) = scene.event_store.data_for(EventType.drift_check_deferred)
+        assert deferral['cause'] == 'no_warm_lane'
+        assert 'warm base not resolvable' in deferral['detail']
+        assert deferral['consecutive_deferrals'] == 1
+        assert deferral['merge_sha'] == scene.head
+        assert {h['slot_state'] for h in deferral['hosts']} == {'free'}, (
+            'the deferral must be reported after the check released its own slots'
+        )
+        (logged,) = _deferral_logs(caplog, logging.INFO)
+        assert deferral['detail'] in logged, 'the INFO line must say why no lane was seeded'
+        assert _load_drift_check_state(scene.state_path).consecutive_deferrals == 1
+        assert scene.slots() == {'free'}
+        assert registered_drift_lanes(scene.repo) == [], 'no residue left'
+
+    async def test_back_to_back_no_warm_lane_deferrals_count_up(
+        self, tmp_path: Path,
+    ) -> None:
+        """A check that never got its lane never started, so it must not clear the count."""
+        scene = await _WarmDriftScene.build(tmp_path, warm_base=False)
+
+        await scene.run()
+        await scene.run()
+
+        deferrals = scene.event_store.data_for(EventType.drift_check_deferred)
+        assert [d['consecutive_deferrals'] for d in deferrals] == [1, 2]
+        assert _load_drift_check_state(scene.state_path).consecutive_deferrals == 2
+
+    async def test_a_no_warm_lane_deferral_re_arms_once_a_seed_is_available(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = await _WarmDriftScene.build(tmp_path, warm_base=False)
+        await scene.run()
+        assert _load_drift_check_state(scene.state_path).consecutive_deferrals == 1
+
+        seed_default_warm_base(scene.repo)
+        _verifier, legs = await scene.run()
+
+        ((_wt, seeded),) = legs
+        assert seeded
+        assert _load_drift_check_state(scene.state_path).consecutive_deferrals == 0
+
+
+# ---------------------------------------------------------------------------
 # task 6648: the land hook re-arms a deferred check and runs one at a time
 # ---------------------------------------------------------------------------
 
@@ -1561,3 +1693,123 @@ class TestDriftCheckLandHookReArmsAndCoalesces:
                 worker, MagicMock(), req, 'sha', verifier=PRODUCTION_VERIFIER,
             )
             assert spawned is None
+
+
+# ---------------------------------------------------------------------------
+# task 9922: both drift legs and the local flake gate share the effective
+# merge module set
+#
+# At merge_verify_breadth='full' the local leg's run executes every registered
+# module, so a red in a module the landing task did not touch must still map
+# to its subproject for the isolated re-run to confirm it as a flake.
+# ---------------------------------------------------------------------------
+
+_ORCH_MC = ModuleConfig(prefix='orchestrator', test_command='uv run --directory orchestrator pytest tests/')
+_ESCALATION_MC = ModuleConfig(prefix='escalation', test_command='uv run --directory escalation pytest tests/')
+_DRIFT_REGISTRY = [_ESCALATION_MC, _ORCH_MC]
+
+# Module-relative, as pytest prints it from the orchestrator module dir.
+_OBSERVED_FLAKE_FILE = 'tests/test_merge_gate_rerun_end_to_end.py'
+_OBSERVED_FLAKE_ID = (
+    f'{_OBSERVED_FLAKE_FILE}::test_merge_gate_reruns_xdist_loadgroup_failures_by_their_plain_node_ids'
+)
+
+_TOUCHED_SETS = pytest.mark.parametrize(
+    'touched', [[_ESCALATION_MC], []], ids=['task-without-orchestrator', 'zero-module'],
+)
+
+
+def _failing_local_result(node_id: str) -> VerifyResult:
+    """A local-leg merge-verify red naming exactly *node_id*, in the
+    ``FAILED <nodeid>`` shape the flake gate recovers ids from.
+    """
+    return VerifyResult(
+        passed=False,
+        test_output=f'FAILED {node_id}\n',
+        lint_output='',
+        type_output='',
+        summary='Failures: tests failed',
+        category='test_failure',
+        cause_hint='AssertionError: boom',
+        failing_leg_categories=['test_failure'],
+    )
+
+
+_GENUINE_RERUN_RED = VerifyResult(
+    passed=False, test_output='FAILED again\n', lint_output='', type_output='',
+    summary='Failures: tests failed', category='test_failure',
+)
+
+
+def _full_breadth_scene(tmp_path: Path, touched: list[ModuleConfig]) -> _DriftScene:
+    """A drift scene over the two-module registry whose landing task touched *touched*.
+
+    The observed test file is materialized in the orchestrator module of the
+    throwaway worktree, because the flake gate maps an id to its subproject by
+    probing the file on disk.
+    """
+    scene = _DriftScene.build(
+        tmp_path, registry=_DRIFT_REGISTRY, merge_verify_breadth='full',
+    )
+    scene.req.module_configs = list(touched)
+    flake_file = scene.throwaway_worktree / 'orchestrator' / _OBSERVED_FLAKE_FILE
+    flake_file.parent.mkdir(parents=True, exist_ok=True)
+    flake_file.write_text('def test_x():\n    pass\n')
+    return scene
+
+
+async def _run_with_isolated_rerun(scene: _DriftScene, rerun: VerifyResult) -> AsyncMock:
+    """Run the drift check with a local red naming the observed id, re-run as *rerun*.
+
+    Returns the isolated re-run engine, so a caller can see which module it ran.
+    """
+    verifier = FakeVerifier(VerifyScript(result=_failing_local_result(_OBSERVED_FLAKE_ID)))
+    rerun_engine = AsyncMock(return_value=rerun)
+    with patch.object(verify, 'run_verification', new=rerun_engine):
+        await scene.run(verifier)
+    return rerun_engine
+
+
+@pytest.mark.asyncio
+class TestDriftLegsMapFlakesAgainstTheEffectiveModuleSet:
+    """The drift check's local flake gate maps ids against every module the run covered."""
+
+    @_TOUCHED_SETS
+    async def test_untouched_module_flake_is_suppressed_and_the_legs_agree(
+        self, tmp_path: Path, touched: list[ModuleConfig],
+    ) -> None:
+        scene = _full_breadth_scene(tmp_path, touched)
+        await _run_with_isolated_rerun(scene, _PASS)
+
+        parity = scene.event_store.data_for(EventType.verdict_parity_ok)
+        assert len(parity) == 1, (
+            f'a re-run-green red in the untouched orchestrator module must be '
+            f'suppressed so the legs agree; events: {scene.event_store.types()}'
+        )
+        assert parity[0]['passed'] is True
+        assert parity[0]['local_category'] == 'merge_flake_suppressed'
+        assert scene.quarantined == []
+
+    @_TOUCHED_SETS
+    async def test_both_legs_run_the_whole_registry(
+        self, tmp_path: Path, touched: list[ModuleConfig],
+    ) -> None:
+        scene = _full_breadth_scene(tmp_path, touched)
+        verifier = FakeVerifier()
+        await scene.run(verifier)
+
+        spec = scene.remote.run_merge_verify.await_args.args[1]
+        registry = {mc.prefix for mc in _DRIFT_REGISTRY}
+        assert {vc.prefix for vc in spec.verify_commands} == registry
+        assert {mc.prefix for mc in verifier.verify_calls[0].module_configs} == registry
+
+    async def test_genuine_red_still_diverges_and_quarantines_the_remote(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = _full_breadth_scene(tmp_path, [_ESCALATION_MC])
+        rerun_engine = await _run_with_isolated_rerun(scene, _GENUINE_RERUN_RED)
+
+        rerun_modules = [awaited.args[2].prefix for awaited in rerun_engine.await_args_list]
+        assert rerun_modules == ['orchestrator'], 'the isolated re-run must decide the verdict'
+        assert scene.parity_events() == 0
+        assert scene.quarantined == ['laptop']

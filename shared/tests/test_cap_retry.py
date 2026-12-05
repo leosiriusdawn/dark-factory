@@ -22,11 +22,13 @@ from _usage_gate_test_helpers import scripted_invoke
 
 import shared.cli_invoke as cli_invoke_module
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
+from shared.claude_endpoint import ClaudeEndpoint
 from shared.cli_invoke import (
     _CAP_HIT_COOLDOWN_SECS,
     _MAX_CAP_COOLDOWN_SECS,
     CAP_HIT_RESUME_PROMPT,
     CRASH_RECOVERY_RESUME_PROMPT,
+    PROGRESS_TIMEOUT_RESUME_PROMPT,
     AgentResult,
     AllAccountsCappedException,
     invoke_with_cap_retry,
@@ -51,6 +53,8 @@ from shared.usage_gate import (
     SessionBudgetExhausted,
     UsageGate,
 )
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -96,6 +100,14 @@ def make_cap_result(
 ) -> AgentResult:
     """A genuine cap: the CLI reports it as a failed turn carrying the banner."""
     return make_result(success=False, output=output, session_id=session_id, **kw)
+
+
+def make_auth_rejected_result(status: int) -> AgentResult:
+    """A provider's rejection of the presented credential: an HTTP status, no turn, no cost."""
+    return make_result(
+        success=False, output='Error: Turn execution failed',
+        api_error_status=status, cost_usd=0.0, turns=0, duration_ms=3000,
+    )
 
 
 def _mock_gate(**overrides) -> MagicMock:
@@ -369,25 +381,29 @@ class TestCapRetryFailover:
         assert mock_inv.await_count == 2
         assert got.success is True
 
-    async def test_token_written_to_config_dir_on_each_retry(self):
-        """config_dir.write_credentials called with each token on retry."""
+    async def test_each_retry_dispatches_its_token_with_the_same_config_dir(self):
+        """Each retry hands invoke its own account token and the same config dir."""
         gate = _mock_gate(
             account_count=2,
             before_invoke=AsyncMock(side_effect=['tok-a', 'tok-b']),
             detect_cap_hit=MagicMock(side_effect=[True, False]),
             active_account_name='acct-b',
         )
-        config_dir = MagicMock()
+        config_dir = MagicMock(spec=TaskConfigDir)
         config_dir.path = '/tmp/test-config'
         result = make_result()
         with (
-            patch(_INVOKE_PATCH, new_callable=AsyncMock, side_effect=[make_cap_result(), result]),
+            patch(
+                _INVOKE_PATCH, new_callable=AsyncMock, side_effect=[make_cap_result(), result],
+            ) as mock_inv,
             patch(_SLEEP_PATCH, new_callable=AsyncMock),
         ):
             await invoke_with_cap_retry(gate, 'lbl', config_dir=config_dir, prompt='hi')
-        assert config_dir.write_credentials.call_count == 2
-        config_dir.write_credentials.assert_any_call('tok-a')
-        config_dir.write_credentials.assert_any_call('tok-b')
+        dispatched = [
+            (call.kwargs['oauth_token'], call.kwargs['config_dir'])
+            for call in mock_inv.await_args_list
+        ]
+        assert dispatched == [('tok-a', '/tmp/test-config'), ('tok-b', '/tmp/test-config')]
 
     async def test_account_name_changes_between_retries(self):
         """After failover, account_name reflects the new account."""
@@ -1662,24 +1678,27 @@ class TestCapRetryEdgeCases:
         # detect_cap_hit called exactly twice (once per loop iteration)
         assert gate.detect_cap_hit.call_count == 2
 
-    async def test_config_dir_none_no_write_credentials(self):
-        """config_dir=None -> write_credentials never called."""
+    async def test_config_dir_none_dispatches_with_config_dir_none(self):
+        """config_dir=None -> the gated dispatch carries config_dir=None."""
         gate = _mock_gate(before_invoke=AsyncMock(return_value='tok'))
         result = make_result()
-        with patch(_INVOKE_PATCH, new_callable=AsyncMock, return_value=result):
+        with patch(_INVOKE_PATCH, new_callable=AsyncMock, return_value=result) as mock_inv:
             await invoke_with_cap_retry(gate, 'lbl', prompt='hi')
-        # No config_dir => no crash, no write_credentials call
+        [dispatch] = mock_inv.await_args_list
+        assert dispatch.kwargs['config_dir'] is None
 
-    async def test_no_gate_no_config_dir_write(self):
-        """oauth_token is None (no gate) -> config_dir.write_credentials not called."""
-        config_dir = MagicMock()
+    async def test_no_gate_dispatches_config_dir_without_a_token(self):
+        """No gate -> the dispatch carries the config dir path and no token."""
+        config_dir = MagicMock(spec=TaskConfigDir)
         config_dir.path = '/tmp/test'
         result = make_result()
-        with patch(_INVOKE_PATCH, new_callable=AsyncMock, return_value=result):
+        with patch(_INVOKE_PATCH, new_callable=AsyncMock, return_value=result) as mock_inv:
             await invoke_with_cap_retry(
                 None, 'lbl', config_dir=config_dir, prompt='hi',
             )
-        config_dir.write_credentials.assert_not_called()
+        [dispatch] = mock_inv.await_args_list
+        assert dispatch.kwargs['config_dir'] == '/tmp/test'
+        assert not dispatch.kwargs.get('oauth_token')
 
     async def test_invoke_kwargs_mutated_correctly(self):
         """invoke_kwargs: resume_session_id added/removed, prompt swapped."""
@@ -1964,7 +1983,7 @@ class TestAllAccountsCappedException:
 
     def test_default_constants_accessible(self):
         """Module-level defaults are accessible from cli_invoke."""
-        from shared.cli_invoke import _DEFAULT_CAP_WAIT_SANITY_SECS  # noqa: PLC0415
+        from shared.cli_invoke import _DEFAULT_CAP_WAIT_SANITY_SECS
         assert _DEFAULT_CAP_WAIT_SANITY_SECS == 14 * 86400  # 1_209_600
 
 
@@ -3175,6 +3194,162 @@ class TestNonPoolBackendFailureSkipsHeuristicNet:
         assert gate.active_account_name == 'b'
 
 
+@pytest.mark.asyncio
+class TestNonPoolBackendAuthRejectionIsTerminal:
+    """A 401/403 from a backend that does not spend the leased Claude token
+    rejects that backend's own credential, so it is returned terminally and the
+    pool is untouched. pi spends the token, so its rejection still marks the
+    account and fails over."""
+
+    @pytest.mark.parametrize('status', [401, 403])
+    @pytest.mark.parametrize('backend', ['zcode', 'mimo', 'codex', 'gemini'])
+    async def test_rejection_is_returned_without_touching_the_pool(self, backend, status):
+        gate = make_gate(['a', 'b'], wait_for_reset=False)
+        cli = scripted_invoke(make_auth_rejected_result(status), make_result(output='complete'))
+        with patch(_SLEEP_PATCH, new_callable=AsyncMock) as mock_sleep:
+            got = await invoke_with_cap_retry(
+                gate, 'lbl', invoke_fn=cli, backend=backend,
+                park_on_frozen_pool=False, prompt='hi',
+            )
+
+        assert len(cli.calls) == 1
+        assert got.success is False
+        assert got.api_error_status == status
+        assert gate.auth_failed_account_names == ()
+        assert gate.active_account_name == 'a'
+        assert gate.is_paused is False
+        mock_sleep.assert_not_awaited()
+
+    async def test_pi_rejection_still_marks_the_leased_account_and_fails_over(self):
+        gate = make_gate(['a', 'b'], wait_for_reset=False)
+        cli = scripted_invoke(make_auth_rejected_result(401), make_result(output='complete'))
+        with patch(_SLEEP_PATCH, new_callable=AsyncMock):
+            got = await invoke_with_cap_retry(
+                gate, 'lbl', invoke_fn=cli, backend='pi',
+                park_on_frozen_pool=False, prompt='hi',
+            )
+
+        assert got.success is True
+        assert [c['oauth_token'] for c in cli.calls] == ['fake-token-a', 'fake-token-b']
+        assert gate.auth_failed_account_names == ('a',)
+
+
+_ENDPOINT_ROUTES = [
+    pytest.param(
+        {'env_overrides': {'ANTHROPIC_BASE_URL': 'http://127.0.0.1:8317', 'ANTHROPIC_AUTH_TOKEN': 'proxy-key'}},
+        id='env-base-url-and-token',
+    ),
+    pytest.param({'env_overrides': {'ANTHROPIC_BASE_URL': 'http://127.0.0.1:8317'}}, id='env-base-url-only'),
+    pytest.param({'env_overrides': {'ANTHROPIC_AUTH_TOKEN': 'proxy-key'}}, id='env-token-only'),
+    pytest.param(
+        {'endpoint': ClaudeEndpoint(base_url='http://127.0.0.1:8317', auth_token='proxy-key')},
+        id='endpoint-kwarg',
+    ),
+]
+
+
+@pytest.mark.asyncio
+class TestEndpointRoutedClaudeLeavesThePoolAlone:
+    """A claude invocation sent to an explicit endpoint (``endpoint=``, or an
+    endpoint variable in ``env_overrides``) presents that endpoint's
+    credential, not the leased account's, so the endpoint's verdicts are never
+    the account's: a 401/403 is terminal, a cap is waited out on the same
+    account, and an instant failure never trips the heuristic net."""
+
+    @pytest.mark.defect('explore:20261202T072310:3')
+    @pytest.mark.parametrize('status', [401, 403])
+    @pytest.mark.parametrize('route', _ENDPOINT_ROUTES)
+    async def test_endpoint_rejection_is_terminal_and_leaves_the_pool_alone(self, route, status):
+        gate = make_gate(['a', 'b'], wait_for_reset=False)
+        cli = scripted_invoke(make_auth_rejected_result(status), make_result(output='complete'))
+        with patch(_SLEEP_PATCH, new_callable=AsyncMock) as mock_sleep:
+            got = await invoke_with_cap_retry(
+                gate, 'lbl', invoke_fn=cli, backend='claude',
+                park_on_frozen_pool=False, prompt='hi', **route,
+            )
+
+        assert len(cli.calls) == 1
+        for key, value in route.items():
+            assert cli.calls[0][key] == value
+        assert got.success is False
+        assert got.api_error_status == status
+        assert gate.auth_failed_account_names == ()
+        assert gate.active_account_name == 'a'
+        assert gate.is_paused is False
+        mock_sleep.assert_not_awaited()
+
+    async def test_plain_claude_rejection_still_fails_over(self):
+        """Env overrides that select no endpoint leave the verdict the account's."""
+        gate = make_gate(['a', 'b'], wait_for_reset=False)
+        cli = scripted_invoke(make_auth_rejected_result(401), make_result(output='complete'))
+        with patch(_SLEEP_PATCH, new_callable=AsyncMock):
+            got = await invoke_with_cap_retry(
+                gate, 'lbl', invoke_fn=cli, backend='claude',
+                park_on_frozen_pool=False, prompt='hi',
+                env_overrides={'CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR': '1'},
+            )
+
+        assert got.success is True
+        assert [c['oauth_token'] for c in cli.calls] == ['fake-token-a', 'fake-token-b']
+        assert gate.auth_failed_account_names == ('a',)
+
+    @pytest.mark.parametrize('route', _ENDPOINT_ROUTES)
+    async def test_endpoint_routed_pi_rejection_still_fails_over(self, route):
+        """pi is not route-checked: it is not known to honour the endpoint variables."""
+        gate = make_gate(['a', 'b'], wait_for_reset=False)
+        cli = scripted_invoke(make_auth_rejected_result(401), make_result(output='complete'))
+        with patch(_SLEEP_PATCH, new_callable=AsyncMock):
+            got = await invoke_with_cap_retry(
+                gate, 'lbl', invoke_fn=cli, backend='pi',
+                park_on_frozen_pool=False, prompt='hi', **route,
+            )
+
+        assert got.success is True
+        assert [c['oauth_token'] for c in cli.calls] == ['fake-token-a', 'fake-token-b']
+        assert gate.auth_failed_account_names == ('a',)
+
+    @pytest.mark.parametrize('route', _ENDPOINT_ROUTES)
+    async def test_endpoint_cap_is_waited_out_on_the_same_account(self, route):
+        gate = make_gate(['a', 'b'], wait_for_reset=False)
+        cli = scripted_invoke(make_cap_result(), make_result(output='complete'))
+        with patch(_SLEEP_PATCH, new_callable=AsyncMock) as mock_sleep:
+            got = await invoke_with_cap_retry(
+                gate, 'lbl', invoke_fn=cli, backend='claude',
+                park_on_frozen_pool=False, prompt='hi', **route,
+            )
+
+        assert got.success is True
+        assert [c['oauth_token'] for c in cli.calls] == ['fake-token-a', 'fake-token-a']
+        assert mock_sleep.await_count == 1
+        assert gate.active_account_name == 'a'
+        assert gate.soonest_resets_at is None
+        assert gate.is_paused is False
+
+    @pytest.mark.parametrize('route', _ENDPOINT_ROUTES)
+    async def test_endpoint_instant_failure_skips_the_heuristic_net(self, route):
+        gate = make_gate(['a', 'b'], wait_for_reset=False)
+        cli = scripted_invoke(
+            make_result(
+                success=False, output='claude: unexpected failure',
+                cost_usd=0.0, turns=0, duration_ms=800,
+            ),
+            make_result(output='complete'),
+        )
+        with patch(_SLEEP_PATCH, new_callable=AsyncMock) as mock_sleep:
+            got = await invoke_with_cap_retry(
+                gate, 'lbl', invoke_fn=cli, backend='claude',
+                park_on_frozen_pool=False, prompt='hi', **route,
+            )
+
+        assert len(cli.calls) == 1
+        assert got.success is False
+        assert got.output == 'claude: unexpected failure'
+        assert gate.active_account_name == 'a'
+        assert gate.is_paused is False
+        assert gate.soonest_resets_at is None
+        mock_sleep.assert_not_awaited()
+
+
 # ===================================================================
 # TestVestigialParamsRemoved  (step-1 regression guard)
 # ===================================================================
@@ -3789,6 +3964,94 @@ class TestCapRetryResumeDeliversPrompt:
         first = mock_inv.call_args_list[0]
         assert first.kwargs.get('prompt') == CRASH_RECOVERY_RESUME_PROMPT
         assert first.kwargs.get('resume_session_id') == 'sess-x'
+
+
+# ===================================================================
+# TestCapRetryResumePrompt  (task 3985)
+# ===================================================================
+
+
+@pytest.mark.asyncio
+class TestCapRetryResumePrompt:
+    """resume_prompt names the continuation a caller-initiated resume's first
+    dispatch sends in place of ``prompt``; ``prompt`` stays the real briefing
+    for any fresh fallback.
+    """
+
+    async def test_resume_prompt_replaces_prompt_on_caller_resume(self):
+        gate = _mock_gate(
+            account_count=1,
+            detect_cap_hit=MagicMock(return_value=False),
+            active_account_name='acct',
+        )
+        with (
+            patch(_INVOKE_PATCH, new_callable=AsyncMock, side_effect=[make_result()]) as mock_inv,
+            patch(_SLEEP_PATCH, new_callable=AsyncMock),
+        ):
+            await invoke_with_cap_retry(
+                gate, 'lbl',
+                prompt='REAL TASK PROMPT',
+                resume_session_id='sess-x',
+                resume_prompt=PROGRESS_TIMEOUT_RESUME_PROMPT,
+            )
+        first = mock_inv.call_args_list[0]
+        assert first.kwargs.get('prompt') == PROGRESS_TIMEOUT_RESUME_PROMPT
+        assert first.kwargs.get('resume_session_id') == 'sess-x'
+
+    async def test_resume_prompt_fresh_fallback_restores_real_prompt(self):
+        gate = _mock_gate(
+            account_count=1,
+            before_invoke=AsyncMock(side_effect=['tok', 'tok']),
+            detect_cap_hit=MagicMock(return_value=False),
+            active_account_name='acct',
+        )
+        with (
+            patch(
+                _INVOKE_PATCH, new_callable=AsyncMock,
+                side_effect=[measured_resume_rejection('sess-1'), make_result()],
+            ) as mock_inv,
+            patch(_SLEEP_PATCH, new_callable=AsyncMock),
+        ):
+            await invoke_with_cap_retry(
+                gate, 'lbl',
+                prompt='REAL TASK PROMPT',
+                resume_session_id='sess-1',
+                resume_prompt='CONTINUE-X',
+            )
+        second = mock_inv.call_args_list[1]
+        assert second.kwargs.get('prompt') == 'REAL TASK PROMPT'
+        assert 'resume_session_id' not in second.kwargs
+
+    async def test_resume_prompt_with_resume_delivers_prompt_raises(self):
+        gate = _mock_gate(account_count=1, active_account_name='acct')
+        with (
+            patch(_INVOKE_PATCH, new_callable=AsyncMock) as mock_inv,
+            patch(_SLEEP_PATCH, new_callable=AsyncMock),
+            pytest.raises(ValueError, match='resume_prompt'),
+        ):
+            await invoke_with_cap_retry(
+                gate, 'lbl',
+                prompt='REAL TASK PROMPT',
+                resume_session_id='sess-x',
+                resume_delivers_prompt=True,
+                resume_prompt='X',
+            )
+        mock_inv.assert_not_awaited()
+
+    async def test_blank_resume_prompt_raises(self):
+        gate = _mock_gate(account_count=1, active_account_name='acct')
+        with (
+            patch(_INVOKE_PATCH, new_callable=AsyncMock) as mock_inv,
+            patch(_SLEEP_PATCH, new_callable=AsyncMock),
+            pytest.raises(ValueError, match='lbl resume_prompt'),
+        ):
+            await invoke_with_cap_retry(
+                gate, 'lbl',
+                prompt='REAL TASK PROMPT',
+                resume_session_id='sess-x',
+                resume_prompt='   ',
+            )
+        mock_inv.assert_not_awaited()
 
 
 # ===================================================================

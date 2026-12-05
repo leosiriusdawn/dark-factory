@@ -89,6 +89,7 @@ from shared.project_layout import tasks_db
 from shared.tasks_db_readonly import connect_ro
 
 from fused_memory.backends.falkor_read_only import ReadOnlyGraphReader
+from fused_memory.config.checkout_anchor import resolve_data_dir
 from fused_memory.models.enums import MemoryCategory
 from fused_memory.services.completion_claim_gate import (
     UNRESOLVABLE,
@@ -1002,7 +1003,7 @@ def _load_config(config_path: str | None = None) -> Any:
     (config/schema.py:2047) — so this script does not invent a second
     config-resolution path that could drift from the server's.
     """
-    from fused_memory.config.schema import FusedMemoryConfig  # noqa: PLC0415
+    from fused_memory.config.schema import FusedMemoryConfig
 
     if config_path:
         os.environ['CONFIG_PATH'] = str(config_path)
@@ -1148,7 +1149,7 @@ def _read_ticket_rows_readonly(
 
 
 async def _build_ticket_probe(
-    db_path: Path, refs: Iterable[str]
+    db_path: Path | None, refs: Iterable[str]
 ) -> Callable[[str], dict[str, Any] | None | Any]:
     """Build the ticket probe, probing store AVAILABILITY exactly once.
 
@@ -1171,6 +1172,12 @@ async def _build_ticket_probe(
     registry as a side effect of opening it — a write, in a script whose whole
     premise is that it performs none.
     """
+    if db_path is None:
+        logger.warning(
+            'no ticket db path; every ticket claim is UNVERIFIABLE (never a mismatch)'
+        )
+        return lambda _ref: UNRESOLVABLE
+
     rows: dict[str, dict[str, Any] | None] = {}
     available = False
     try:
@@ -1257,7 +1264,7 @@ def _build_commit_probe(
     miss only when all of them answered. Delegating keeps the sweep and the
     write path on one definition of "this commit does not exist".
     """
-    from fused_memory.services.completion_claim_gate import (  # noqa: PLC0415
+    from fused_memory.services.completion_claim_gate import (
         make_registry_commit_probe,
     )
 
@@ -1275,7 +1282,7 @@ def _default_project_roots() -> dict[str, str]:
     claim against the wrong tree.
     """
     try:
-        from fused_memory.models.scope import (  # noqa: PLC0415
+        from fused_memory.models.scope import (
             build_known_projects_map,
         )
 
@@ -1378,7 +1385,7 @@ async def _run(
                 project_roots, refs_by_project
             ),
             ticket_probe=await _build_ticket_probe(
-                Path(_default_ticket_db_path(args.config)), ticket_refs
+                _default_ticket_db_path(args.config), ticket_refs
             ),
             commit_probe=_build_commit_probe(project_roots),
         )
@@ -1518,11 +1525,12 @@ def vars_of(finding: Finding) -> dict[str, Any]:
     }
 
 
-def _default_ticket_db_path(config_path: str | None = None) -> str:
-    """The shared tickets.db path, best effort.
+def _default_ticket_db_path(config_path: str | None = None) -> Path | None:
+    """The shared tickets.db path as the server resolves it, or ``None``.
 
-    Missing is a NORMAL outcome here, not an error: it lands every ticket claim
-    on UNVERIFIABLE via :func:`_build_ticket_probe`.
+    ``None`` means the config could not be loaded, so no path is known; the
+    caller lands every ticket claim on UNVERIFIABLE via
+    :func:`_build_ticket_probe` rather than guessing a path.
 
     *config_path* is threaded EXPLICITLY rather than inherited from the
     ``CONFIG_PATH`` env var :func:`_load_config` sets: that side effect only
@@ -1532,15 +1540,10 @@ def _default_ticket_db_path(config_path: str | None = None) -> str:
     dir.
     """
     try:
-        config = _load_config(config_path)
-        recon = getattr(config, 'reconciliation', None)
-        data_dir = getattr(recon, 'data_dir', None) if recon else None
-        # tickets.db is a sibling of reconciliation.db inside the recon data
-        # dir — the construction at server/main.py:1546.
-        return str(Path(data_dir or './data') / 'tickets.db')
+        return resolve_data_dir(_load_config(config_path)) / 'tickets.db'
     except Exception:
         logger.warning('could not resolve the ticket db path', exc_info=True)
-    return str(Path('./data') / 'tickets.db')
+        return None
 
 
 def main() -> int:

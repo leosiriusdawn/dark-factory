@@ -302,7 +302,7 @@ filing.* The ledger never marks a task done, never blocks one, never reprioritis
 task's lifecycle belongs to the orchestrator; the ledger only observes it.
 
 **"Removing the test from the ledger" is the ledger's act, not the agent's.** The de-flake task's
-text (`flake_ledger.py::RESPONSIBILITY_REMOVE_FROM_LEDGER`) tells the agent the ledger closes the cycle
+text (`flake_ledger.py::RESPONSIBILITY_KEEP_NODE_ID_STABLE`) tells the agent the ledger closes the cycle
 itself once it observes the task `done`. The agent cannot do it: the ledger is the main checkout's
 `data/orchestrator/runs.db` (`flake_ledger.py::ledger_db_path`), outside the task worktree the agent
 works in, and the agent's own task is not `done` while it runs. The close is `resolve_debt`'s, on a
@@ -310,9 +310,23 @@ live read of the owner; it stamps the task's merge commit from that read (`metad
 and a `done` task with no recorded commit still resolves, so the commit is never a precondition.
 Today the close is lazy only: `open_debt` makes it at the next suppression of the same test, which a
 real fix prevents, so a fixed test's row stays open until task θ (3792) lands the eager periodic
-sweep. The agent's duty is the same either way: keep the test's pytest node-id byte-identical, since
+sweep. (Amended 2026-11-24: the eager close landed separately as task 8409,
+`flake_debt_drain.py::DebtResolutionSweep`, hourly; 3792 keeps the health classes.) The agent's duty is the same either way: keep the test's pytest node-id byte-identical, since
 `flake_debt.test_id` is the primary key and a renamed, parametrized or re-classed test orphans the row
-and hides a recurrence.
+and hides a recurrence. (Amended 2026-12-04, task 12682 from esc-12570-1: any task can rename a test
+while its debt row is open, not only the owner; task 8031's commit 5113eb84ff renamed 12570's test. By
+decision the ledger neither detects nor carries such a rename. The orphaned row closes once its owner
+is `done`, because the close is keyed on the owner task, not on the id still collecting:
+`orchestrator/src/orchestrator/flake_debt_drain.py::DebtResolutionSweep` resolves every owned open row
+through `flake_ledger.py::resolve_debt`. A cancelled owner leaves it open for good, breaching the
+invariant above for that row: only `open_debt` replaces an owner, on a suppression of the same id, and
+a renamed-away id gets no more of them. So the owner of a renamed-away test finishes on the successor test,
+as 12570 did, rather than cancelling. A recurrence under the new id still opens a row and files a
+de-flake task for it, so the invariant holds for the new row. What is lost is cycle continuity: the new
+row starts at cycle 1, with no `regressed_after_resolution` report and no carried prior resolving
+commit. Revisit on §11 Q2's trigger: when a rename is observed to hide a recurrence. Nothing in the
+ledger observes that, so re-run the vanished-id census in task 12682's step-1 commit message when κ
+(3794) decides §11 Q2.)
 
 ### 5.10 Chronic 3-in-20 is retired as a gate, repurposed as severity
 
@@ -340,6 +354,7 @@ first-class feed into the ledger without dark-factory reading reify's JSONL at a
 | **`await_preexisting_main_hotfix`'s wait-state instruction** | Owned by task **3774** (pending). See §7 — the fence is reciprocal and already written on 3774's side. |
 | **A quarantine lane** (known-flaky tests excluded from the merge gate entirely) | Considered and **held**: highest damage-limitation, highest rot risk. Revisit only with ledger data in hand — which this PRD produces. |
 | **A dashboard surface** | The operator read path here is the CLI report (task ι) plus the task tree and L2 queue. A dashboard panel would be a second consumer of the same tables and belongs to a dashboard PRD. |
+| **Quarantining a defect-marked test** | A defect-marked test (`plans/defect-tests-prd.md`) is ineligible for any quarantine lane, this held one included, should it ever be revisited. Ledger suppression does not shrink the defect keep-ratchet: a suppressed flake still counts as a kept defect test. |
 | **Pruning `flake_occurrence`** | Consistent with `events`, which is also unpruned (§4). Named as accepted debt in §11, not silently inherited. |
 
 ---
@@ -555,13 +570,21 @@ flake_ledger:
 1. **`flake_occurrence` growth.** Unbounded, exactly like `events` (§4: nothing in `runs.db` is
    pruned). **Suggested resolution:** ship unbounded and consistent; revisit repo-wide when `events`
    retention is addressed, not as a bespoke policy for one table. Decide during θ if the row rate
-   surprises.
+   surprises. **Decided by θ (task 3792):** `flake_occurrence` ships unbounded, consistent with
+   `events`; retention is revisited repo-wide. The health sweep
+   (`orchestrator/src/orchestrator/flake_health.py::FlakeHealthSweep`) reads occurrences only inside
+   its windows and under the report's row cap, so the table's growth does not grow a pass.
 2. **`test_id` normalisation across producers.** A pytest node-id and a reify script-suite test name
    are both `test_id`s. **Suggested resolution:** store verbatim as observed; normalise only if the
-   recurrence trigger is observed to miss a chain. Decide during κ.
+   recurrence trigger is observed to miss a chain. Decide during κ. A renamed test is the limiting case
+   of this question; §5.9's 2026-12-04 amendment applies the same rule to it.
 3. **Exact gate-blind window/threshold.** The §10 defaults are first estimates with a
    minimum-observations floor. **Suggested resolution:** ship, then re-derive from real
-   `unconfirmable` counts after ~30 days, alongside T's own re-derivation (§5.6).
+   `unconfirmable` counts after ~30 days, alongside T's own re-derivation (§5.6). **Decided by θ
+   (task 3792):** the §10 defaults ship as written, minimum-observations floor included, in
+   `orchestrator/src/orchestrator/config.py::FlakeLedgerConfig`; every leaf is green-tier, and they
+   are re-derived after ~30 days live alongside T. The sweep that acts on them is
+   `orchestrator/src/orchestrator/flake_health.py::FlakeHealthSweep`.
 4. **Whether `ChronicFlakeConfig.ledger_relpath` is deleted or deprecated-in-place.** **Suggested
    resolution:** deprecate in place (leave the field, stop reading it) so no client project's config
    fails validation on upgrade. Decide during κ.

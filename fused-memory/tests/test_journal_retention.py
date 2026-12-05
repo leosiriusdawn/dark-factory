@@ -13,7 +13,8 @@ from fused_memory.services.journal_retention import (
     TABLES_WITHOUT_RETENTION,
     prune_every_table_at_startup,
 )
-from fused_memory.services.write_journal import WriteJournal
+from fused_memory.services.rejected_writes import RejectingGate, SubmittedWrite
+from fused_memory.services.write_journal import Mem0WriteMethod, WriteJournal
 
 _LONG_AGO = '2000-01-01T00:00:00+00:00'
 
@@ -76,6 +77,7 @@ async def _seed_one_row_per_table(journal: WriteJournal) -> dict[str, tuple[str,
     intent_id = str(uuid.uuid4())
     await journal.log_mem0_intent(
         intent_id=intent_id, write_op_id=str(uuid.uuid4()), content='c', payload_digest=None,
+        write_method=Mem0WriteMethod.ADD,
     )
     await journal.resolve_mem0_intent(intent_id, 'completed')
     client_op_id = str(uuid.uuid4())
@@ -114,6 +116,7 @@ async def test_the_sweep_ages_out_mem0_intents_and_idempotent_ops_at_their_confi
     intent_id = str(uuid.uuid4())
     await journal.log_mem0_intent(
         intent_id=intent_id, write_op_id=str(uuid.uuid4()), content='c', payload_digest=None,
+        write_method=Mem0WriteMethod.ADD,
     )
     await journal.resolve_mem0_intent(intent_id, 'completed')
     _backdate(journal, 'mem0_intents', 'id', intent_id,
@@ -183,6 +186,29 @@ async def test_write_ops_and_backend_ops_share_one_deadline(journal, monkeypatch
         f'a between-batches deadline check allows: {result}'
     )
     assert _row_count(journal, 'backend_ops') == 2
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_write_is_never_aged_out(journal):
+    await journal.log_rejected_write(
+        SubmittedWrite(
+            content='c', category='procedural_knowledge', metadata=None,
+            project_id='p', agent_id='a', session_id=None,
+        ).rejected(RejectingGate.TOPIC_CLUSTER, {'error_type': 'ProceduralKnowledgeKnownTopicClusterWriteRejected'}),
+    )
+    _backdate(journal, 'rejected_writes', 'gate', RejectingGate.TOPIC_CLUSTER.value)
+    shortest = 0.001
+
+    await prune_every_table_at_startup(journal, WriteJournalConfig(
+        read_retention_days=shortest,
+        search_retention_days=shortest,
+        write_retention_days=shortest,
+        referent_findings_retention_days=shortest,
+        mem0_intents_retention_days=shortest,
+        idempotent_ops_retention_days=shortest,
+    ))
+
+    assert _row_count(journal, 'rejected_writes') == 1
 
 
 @pytest.mark.asyncio

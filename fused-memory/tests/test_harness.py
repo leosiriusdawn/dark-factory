@@ -7,11 +7,13 @@ import logging
 import sqlite3
 import uuid
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import DEFAULT, AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 import pytest_asyncio
+from _code_writer_links import assert_writes_c5, structural_task_links, subject_task
 from _fm_helpers import LoopFreedomProbe
 from _qdrant_responses import missing_collection_404
 from qdrant_client.http.exceptions import UnexpectedResponse
@@ -24,11 +26,16 @@ from reconciliation.harness_fixtures import (
     open_journal,
     stub_stage_runs,
 )
+from reconciliation.legacy_drains import drain_unattributed
 from shared.config_dir import TaskConfigDir
 from shared.project_layout import escalation_queue_dir
 from shared.scheduler_state import SchedulerStateSnapshot
 from shared.testing import make_gate_mock
+from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
+from fused_memory.config.schema import TaskmasterConfig
+from fused_memory.memory_metadata import RECONCILIATION_COMPLETION_ECHO_MARKER
+from fused_memory.models.invocation_ledger import LedgerRole
 from fused_memory.models.reconciliation import (
     AssembledPayload,
     EventSource,
@@ -37,18 +44,32 @@ from fused_memory.models.reconciliation import (
     ReconciliationRun,
     RunStatus,
     RunType,
+    StageId,
     StageReport,
 )
-from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope, Scope
+from fused_memory.models.scope import (
+    KNOWN_PROJECT_ROOTS_ENV,
+    ProjectId,
+    ProjectRoot,
+    ProjectScope,
+    Scope,
+)
 from fused_memory.reconciliation.cli_stage_runner import (
     recon_archive_root,
     recon_config_base_dir,
-    run_config_dir_path,
 )
 from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.reconciliation.harness import BacklogIterator
 from fused_memory.reconciliation.known_projects_section import render_known_projects_section
-from fused_memory.reconciliation.task_count_snapshot_cadence import SNAPSHOT_WRITTEN_STAT_KEY
+from fused_memory.reconciliation.stages.base import BaseStage
+from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
+from fused_memory.reconciliation.stages.task_knowledge_sync import IntegrityCheck
+from fused_memory.reconciliation.task_filter import (
+    ACTIVE_TASK_TREE_HEADER,
+    TaskTreeUnavailableReason,
+)
+
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 
 def _async_is_live(result: bool):
@@ -89,9 +110,14 @@ async def journal(tmp_path):
         yield j
 
 
+@pytest.fixture
+def event_buffer_db_path(tmp_path) -> Path:
+    return tmp_path / 'harness_eb.db'
+
+
 @pytest_asyncio.fixture
-async def event_buffer(tmp_path):
-    async with open_event_buffer(tmp_path / 'harness_eb.db') as b:
+async def event_buffer(event_buffer_db_path):
+    async with open_event_buffer(event_buffer_db_path) as b:
         yield b
 
 
@@ -128,7 +154,7 @@ async def test_drain_clears_buffer(event_buffer):
     await event_buffer.push(_make_event())
     await event_buffer.push(_make_event())
 
-    events = await event_buffer.drain('test-project')
+    events = await event_buffer.drain('test-project', run_id='R1')
     assert len(events) == 2
 
     # Should be empty now
@@ -580,7 +606,7 @@ async def test_harness_construction_has_no_vestigial_stages(
         ),
         patch(
             'fused_memory.reconciliation.harness.create_escalation_server',
-            return_value=MagicMock(run_http_async=AsyncMock()),
+            return_value=MagicMock(),
         ),
         patch('fused_memory.reconciliation.harness._sleep', AsyncMock()),
         patch('fused_memory.reconciliation.harness.HAS_ESCALATION', True),
@@ -1175,10 +1201,9 @@ class TestStage2LedgerWriteMissingPredicate:
     """`_stage2_ledger_write_missing(report)` is a pure, synchronous
     predicate — no harness/journal/ledger fixtures needed (task 3732).
 
-    Mirrors TestStage1LedgerWriteMissingPredicate above one-for-one: the
-    Stage 2 backstop must inherit the same three structural properties —
-    `== 0` (never `!= 1`) keying, exclusion of the arm's own degraded synth,
-    and non-StageReport tolerance.
+    Mirrors TestStage1LedgerWriteMissingPredicate above: the Stage 2
+    backstop must inherit the same structural properties — `== 0` (never
+    `!= 1`) keying and non-StageReport tolerance.
     """
 
     @staticmethod
@@ -1214,17 +1239,6 @@ class TestStage2LedgerWriteMissingPredicate:
         from fused_memory.reconciliation.harness import _stage2_ledger_write_missing
 
         report = self._report()
-        assert _stage2_ledger_write_missing(report) is False
-
-    def test_degraded_backstop_synth_is_excluded(self):
-        """The degraded-synth arm's own row must never re-trigger the
-        write-recovered arm — the two arms can never double-process."""
-        from fused_memory.reconciliation.harness import _stage2_ledger_write_missing
-
-        report = self._report(
-            stage2_cycle_summary_ledger_written=0,
-            stage2_cycle_summary_degraded_backstop=True,
-        )
         assert _stage2_ledger_write_missing(report) is False
 
     def test_confirmed_write_recovery_is_excluded(self):
@@ -2087,8 +2101,7 @@ class TestStage1CycleSummaryRemediationBackstop:
         remediation driver. The finally-block backstop must still fire and
         stamp the breadcrumb even though _run_remediation_pass completes
         normally instead of raising, and even though this except branch
-        builds a differently-shaped `_error` record (`'deferred': True`, no
-        `error_type` of a raising exception)."""
+        writes the deferral variant of the `_error` record (`'deferred': True`)."""
         import json
 
         from shared.cli_invoke import AllAccountsCappedException
@@ -2131,12 +2144,11 @@ class TestStage1CycleSummaryRemediationBackstop:
 # Task 3732: harness-level backstop for the STAGE 2 cycle_summary write —
 # the arm missing from _ensure_stage1_cycle_summary's Stage-1-only coverage.
 #
-# Deliberately NARROWER than Stage 1's: both arms are hard-gated on the
-# task_knowledge_sync key being PRESENT in run.stage_reports, so a run whose
-# Stage 2 never produced a report can never have a row synthesized for it
-# (there is no Stage-2 analogue of Stage 1's arm 1 raise-path synthesis).
-#
-# RED — no _ensure_stage2_cycle_summary yet.
+# Deliberately NARROWER than Stage 1's: its one arm, the write-recovered
+# re-attempt, is hard-gated on the task_knowledge_sync key being PRESENT in
+# run.stage_reports, so a run whose Stage 2 never produced a report can never
+# have a row synthesized for it (there is no Stage-2 analogue of Stage 1's
+# arm 1 raise-path synthesis).
 # ---------------------------------------------------------------------------
 
 
@@ -2211,10 +2223,6 @@ class TestStage2CycleSummaryHarnessBackstop:
             '_reattempt_cycle_summary_write'
         )
         assert stage2_report.stats.get('stage2_cycle_summary_write_recovered_backstop') is True
-        assert 'stage2_cycle_summary_degraded_backstop' not in stage2_report.stats, (
-            'the write-recovered arm must never stamp the degraded-synth marker — '
-            'the two arms self-identify with distinct markers'
-        )
 
     @pytest.mark.asyncio
     async def test_write_returns_false_stamps_marker_false_not_true(
@@ -2426,9 +2434,7 @@ class TestStage2CycleSummaryHarnessBackstop:
         # this test keeps reaching the ledger's ON CONFLICT path, which is the
         # idempotency it exists to pin.
         stage2_report.stats.pop('stage2_cycle_summary_write_recovered_backstop', None)
-        await harness._ensure_stage2_cycle_summary(
-            run, run.id, 'test-project', run.started_at,
-        )
+        await harness._ensure_stage2_cycle_summary(run, run.id, 'test-project')
 
         assert await self._count_cycle_summary_rows(ledger_store, run.id) == 1, (
             'the upsert is idempotent on its 5-part identity — a re-attempt '
@@ -2562,16 +2568,12 @@ class TestStage2CycleSummaryHarnessBackstop:
             'row — synthesizing one would fabricate a cycle that did not happen'
         )
 
-    # -- degraded-synth arm --------------------------------------------------
+    # -- non-StageReport entry -----------------------------------------------
     #
-    # The one remaining shape where Stage 2 demonstrably produced a report yet
-    # no faithful re-attempt is possible: the entry survives only as a plain
-    # dict. run.stage_reports is typed dict[str, StageReport | dict], and
-    # journal.py reconstructs StageReport(**v) only when
-    # isinstance(v, dict) and 'stage' in v — so a run read back from the
-    # journal can carry one (task 2717's resume path, retired by task 5514,
-    # was the production route that did). A row is honest (Stage 2 ran); its real numbers are not
-    # recoverable, so the row is zeroed and self-identifies.
+    # No driver records a non-StageReport task_knowledge_sync entry: both
+    # run_full_cycle and _run_remediation_pass assign stage.run()'s
+    # StageReport under that key. The backstop must stay inert on any other
+    # shape rather than synthesize a row for it.
 
     @staticmethod
     def _run_with_stage2_entry(entry, **extra_reports) -> ReconciliationRun:
@@ -2579,9 +2581,9 @@ class TestStage2CycleSummaryHarnessBackstop:
 
         The backstop reads only run.stage_reports and run.run_type and keys
         its write on the run_id it is handed, so it is invoked directly here
-        rather than through a driver — the plain-dict entry shape cannot be
-        produced by a live in-process stage.run() at all (it arises from a
-        journal round-trip).
+        rather than through a driver — no driver records a non-StageReport
+        entry, so the helper builds one by hand to pin that the method stays
+        inert on it.
         """
         run = ReconciliationRun(
             id=str(uuid.uuid4()),
@@ -2595,51 +2597,11 @@ class TestStage2CycleSummaryHarnessBackstop:
         return run
 
     @pytest.mark.asyncio
-    async def test_unusable_dict_report_writes_degraded_row(
+    async def test_non_stagereport_entry_synthesizes_nothing(
         self, journal, event_buffer, mock_memory_service, ledger_store
     ):
-        """Uses a REAL ledger store (no patch) so the persisted row itself is
-        the assertion target."""
-        mock_memory_service.recon_ledger = ledger_store
-        mock_memory_service.get_memories_by_metadata = AsyncMock(return_value=[])
-        harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-
-        run = self._run_with_stage2_entry({'items_flagged': []})
-        anchor = datetime(2026, 8, 10, 9, 0, 0, tzinfo=UTC)
-        await harness._ensure_stage2_cycle_summary(
-            run, run.id, 'test-project', anchor,
-        )
-
-        record = await ledger_store.get_by_identity(
-            'test-project', 'cycle_summary',
-            flag_type='task_knowledge_sync', run_id=run.id,
-        )
-        assert record is not None, (
-            'a Stage 2 that ran but survives only as an unusable dict must still '
-            'leave an honest, degraded ledger row'
-        )
-        payload = json.loads(record.payload_json)
-        assert payload['llm_calls'] == 0
-        assert payload['tokens_used'] == 0
-        assert payload['items_flagged_count'] == 0
-        assert payload['stats'].get('stage2_cycle_summary_degraded_backstop') is True, (
-            'the synthesized row MUST self-identify — a consumer summing '
-            'llm_calls/tokens has to be able to filter it out or it undercounts'
-        )
-        assert 'stage2_cycle_summary_write_recovered_backstop' not in payload['stats'], (
-            'the degraded arm must never stamp the write-recovered marker'
-        )
-        assert datetime.fromisoformat(payload['started_at']) == anchor, (
-            "the anchor must be the cycle's own start, not a fabricated stage start"
-        )
-
-    @pytest.mark.asyncio
-    async def test_degraded_arm_stamps_error_breadcrumb(
-        self, journal, event_buffer, mock_memory_service, ledger_store
-    ):
-        """When the run already carries an _error record, the degraded arm
-        stamps its outcome there — the same place operators already look for
-        a failed cycle's diagnosis (mirrors the Stage 1 arm's breadcrumb)."""
+        """Uses the REAL ledger store and the REAL writer (no patch), so the
+        absence of a persisted row is the assertion target."""
         mock_memory_service.recon_ledger = ledger_store
         mock_memory_service.get_memories_by_metadata = AsyncMock(return_value=[])
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
@@ -2647,227 +2609,19 @@ class TestStage2CycleSummaryHarnessBackstop:
         run = self._run_with_stage2_entry(
             {'items_flagged': []}, _error={'error_type': 'RuntimeError'},
         )
+        await harness._ensure_stage2_cycle_summary(run, run.id, 'test-project')
 
-        await harness._ensure_stage2_cycle_summary(
-            run, run.id, 'test-project', datetime.now(UTC),
+        record = await ledger_store.get_by_identity(
+            'test-project', 'cycle_summary',
+            flag_type='task_knowledge_sync', run_id=run.id,
         )
-
-        err = run.stage_reports.get('_error')
+        assert record is None, (
+            "the Stage 2 backstop only re-attempts a real StageReport's failed "
+            'write and never synthesizes a row'
+        )
+        err = run.stage_reports['_error']
         assert isinstance(err, dict)
-        assert err['stage2_cycle_summary_backstop_written'] is True
-
-    @staticmethod
-    def _assert_authoritative_row_intact(record) -> dict:
-        """Shared survival assertions for 'the degraded arm must never
-        clobber an existing authoritative row' — reused by the plain
-        never-clobbers test below and by the second-cancellation skip test
-        further down, which must exercise the identical criteria."""
-        assert record is not None
-        payload = json.loads(record.payload_json)
-        assert payload['llm_calls'] == 9 and payload['tokens_used'] == 900, (
-            'the degraded arm must never overwrite an authoritative row with zeros'
-        )
-        assert 'stage2_cycle_summary_degraded_backstop' not in payload['stats'], (
-            'the pre-existing honest row must survive unstamped'
-        )
-        return payload
-
-    @pytest.mark.asyncio
-    async def test_degraded_arm_never_clobbers_an_existing_authoritative_row(
-        self, journal, event_buffer, mock_memory_service, ledger_store
-    ):
-        """Unlike the write-recovered arm, this arm has NO evidence Stage 2's
-        own write failed — it fires on the SHAPE of the stage_reports entry
-        alone. The ledger upsert is last-write-wins on the 5-part identity, so
-        firing blind over a Stage 2 that DID write its row would replace real
-        llm_calls/tokens with zeros: strictly worse than doing nothing. The arm
-        must read the row back first and skip."""
-        from fused_memory.reconciliation.stages.task_knowledge_sync import (
-            write_stage2_cycle_summary,
-        )
-
-        mock_memory_service.recon_ledger = ledger_store
-        mock_memory_service.get_memories_by_metadata = AsyncMock(return_value=[])
-        harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-
-        run = self._run_with_stage2_entry({'items_flagged': []})
-
-        # An authoritative row for this identity already exists — Stage 2's own
-        # in-stage write landed it before the entry decayed to a plain dict.
-        written = await write_stage2_cycle_summary(
-            mock_memory_service,
-            'test-project',
-            self._stage2_report(stage2_cycle_summary_ledger_written=1),
-            run.id,
-        )
-        assert written is True
-
-        await harness._ensure_stage2_cycle_summary(
-            run, run.id, 'test-project', datetime.now(UTC),
-        )
-
-        record = await ledger_store.get_by_identity(
-            'test-project', 'cycle_summary',
-            flag_type='task_knowledge_sync', run_id=run.id,
-        )
-        self._assert_authoritative_row_intact(record)
-        assert run.stage_reports.get('_error') is None
-
-    # -- ordering: the clobber-guard read must not outrun the shield --------
-    #
-    # asyncio.shield() only protects a write once its coroutine exists as its
-    # own Task. If the skip_if_row_exists identity read is awaited UNSHIELDED
-    # ahead of the shielded write, a second cancellation arriving while that
-    # read is in flight raises CancelledError before the write coroutine is
-    # ever created — so no degraded row lands at all, silently, because the
-    # caller swallows BaseException.
-
-    @staticmethod
-    async def _drive_degraded_arm_cancelling_first_identity_read(
-        harness, run, run_id, project_id, anchor, ledger_store,
-    ) -> bool:
-        """Run the degraded arm inside asyncio.create_task with
-        ledger_store.get_by_identity patched so its FIRST call cancels the
-        driving task and yields once before delegating to the real
-        implementation — simulating a SECOND cancellation arriving while
-        the clobber-guard identity read is in flight (mirrors the
-        outer_task_ref / self-cancelling-mock rig in
-        test_cancellation_cleanup_shielded_from_second_cancel below).
-        Restores get_by_identity before returning.
-
-        Returns `injection_fired`: True iff the first-call injection
-        actually ran. Callers MUST assert this — otherwise no cancellation
-        was ever delivered and the rest of the test silently exercises a
-        healthy task rather than the ordering invariant it exists to
-        cover.
-        """
-        outer_task_ref: list = [None]
-        original_get_by_identity = ledger_store.get_by_identity
-        first_call = [True]
-
-        async def self_cancelling_get_by_identity(*args, **kwargs):
-            if first_call[0]:
-                first_call[0] = False
-                outer_task_ref[0].cancel()
-                await asyncio.sleep(0)
-            return await original_get_by_identity(*args, **kwargs)
-
-        ledger_store.get_by_identity = self_cancelling_get_by_identity
-
-        outer_task = asyncio.create_task(
-            harness._ensure_stage2_cycle_summary(run, run_id, project_id, anchor)
-        )
-        outer_task_ref[0] = outer_task
-
-        with contextlib.suppress(asyncio.CancelledError):
-            await outer_task
-
-        ledger_store.get_by_identity = original_get_by_identity
-        return not first_call[0]
-
-    @pytest.mark.asyncio
-    async def test_degraded_arm_lands_its_row_despite_a_second_cancellation_during_the_identity_read(
-        self, journal, event_buffer, mock_memory_service, ledger_store
-    ):
-        """The clobber-guard identity read must not run ahead of the shield —
-        the shield exists precisely to guarantee this row lands even when the
-        harness task is already being cancelled a second time while the read
-        is in flight. Simulated by cancelling the driving task from inside
-        ledger_store.get_by_identity's first call."""
-        mock_memory_service.recon_ledger = ledger_store
-        mock_memory_service.get_memories_by_metadata = AsyncMock(return_value=[])
-        harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-
-        run = self._run_with_stage2_entry({'items_flagged': []})
-        anchor = datetime.now(UTC)
-
-        injection_fired = await self._drive_degraded_arm_cancelling_first_identity_read(
-            harness, run, run.id, 'test-project', anchor, ledger_store,
-        )
-        assert injection_fired, (
-            'the clobber-guard read never ran — this test no longer '
-            'exercises the cancellation ordering'
-        )
-
-        async def _read_degraded_row():
-            return await ledger_store.get_by_identity(
-                'test-project', 'cycle_summary',
-                flag_type='task_knowledge_sync', run_id=run.id,
-            )
-
-        # Give any shield-wrapped inner Task time to complete the write.
-        record = await _poll_until(_read_degraded_row)
-        assert record is not None, (
-            'the clobber-guard identity read must not run ahead of the '
-            'shield — the shield exists precisely to guarantee this row '
-            'lands even when the harness task is already being cancelled a '
-            'second time while the read is in flight'
-        )
-        payload = json.loads(record.payload_json)
-        assert payload['llm_calls'] == 0
-        assert payload['tokens_used'] == 0
-        assert payload['stats'].get('stage2_cycle_summary_degraded_backstop') is True
-
-    @pytest.mark.asyncio
-    async def test_degraded_arm_still_skips_an_existing_row_under_a_second_cancellation(
-        self, journal, event_buffer, mock_memory_service, ledger_store
-    ):
-        """Guards against 'fixing' the ordering by writing before reading:
-        even under the same second-cancellation-during-the-read injection as
-        the sibling test above, a pre-existing authoritative row must still
-        be skipped and the writer must never be invoked. Passes both before
-        and after the ordering fix by design — it is the guard that stops
-        step-2 from being 'fixed' by writing before reading."""
-        from fused_memory.reconciliation.stages.task_knowledge_sync import (
-            write_stage2_cycle_summary,
-        )
-
-        mock_memory_service.recon_ledger = ledger_store
-        mock_memory_service.get_memories_by_metadata = AsyncMock(return_value=[])
-        harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-
-        run = self._run_with_stage2_entry({'items_flagged': []})
-        anchor = datetime.now(UTC)
-
-        # An authoritative row for this identity already exists — Stage 2's
-        # own in-stage write landed it before the entry decayed to a plain dict.
-        written = await write_stage2_cycle_summary(
-            mock_memory_service,
-            'test-project',
-            self._stage2_report(stage2_cycle_summary_ledger_written=1),
-            run.id,
-        )
-        assert written is True
-
-        with patch(
-            'fused_memory.reconciliation.harness.write_stage2_cycle_summary',
-            AsyncMock(return_value=True),
-        ) as mock_write:
-            injection_fired = await self._drive_degraded_arm_cancelling_first_identity_read(
-                harness, run, run.id, 'test-project', anchor, ledger_store,
-            )
-
-            async def _write_invoked():
-                return mock_write.await_count > 0
-
-            # Give any shield-wrapped inner Task time to complete. Unlike
-            # the sibling test above, the passing case never satisfies this
-            # predicate — polling still buys an early exit if a regression
-            # makes the closure call the writer, so that surfaces fast
-            # instead of relying solely on the row-content check below.
-            await _poll_until(_write_invoked, attempts=20, interval=0.01)
-
-        assert injection_fired, (
-            'the clobber-guard read never ran — this test no longer '
-            'exercises the cancellation ordering'
-        )
-        mock_write.assert_not_awaited()
-
-        record = await ledger_store.get_by_identity(
-            'test-project', 'cycle_summary',
-            flag_type='task_knowledge_sync', run_id=run.id,
-        )
-        self._assert_authoritative_row_intact(record)
+        assert 'stage2_cycle_summary_backstop_written' not in err
 
 
 # ---------------------------------------------------------------------------
@@ -2876,17 +2630,19 @@ class TestStage2CycleSummaryHarnessBackstop:
 #
 # Stage 3's presence check is LEDGER-PRIMARY (get_cycle_summary_presence ->
 # ReconLedgerStore.get_by_identity), and its prompt rules
-# `ledger_available:true, present:false` GENUINELY ABSENT ->
-# missing_knowledge / actionable / reconstruct — which _maybe_remediate turns
-# into a real Stage 1 + Stage 2 LLM pass. Today the re-attempt that would have
-# landed the row runs in the driver's `finally`, i.e. AFTER Stage 3 and after
-# remediation, so a transient in-stage write failure burns a whole remediation
-# pass for a row that was there for the taking.
+# `present:false, expected:true` (reason='missing') GENUINELY ABSENT ->
+# missing_knowledge / actionable / carry_forward_ledger_write_gap — which
+# _maybe_remediate turns into a real Stage 1 + Stage 2 LLM pass. Before task
+# 4186 the re-attempt that would have landed the row ran in the driver's
+# `finally`, i.e. AFTER Stage 3 and after remediation, so a transient
+# in-stage write failure burned a whole remediation pass for a row that was
+# there for the taking.
 #
 # These tests observe the ledger AT STAGE 3'S DISPATCH — the exact row the
 # production presence check would see — rather than asserting on call order.
 #
-# RED — the flush does not exist yet, so Stage 3 observes None.
+# The flush lives in run_full_cycle and _run_remediation_pass via
+# _flush_cycle_summaries.
 # ---------------------------------------------------------------------------
 
 
@@ -2990,7 +2746,8 @@ class TestPreStage3CycleSummaryFlush:
         assert observed[0] is not None, (
             "the write-recovered re-attempt must land the Stage 2 cycle_summary row "
             "BEFORE Stage 3 is dispatched — Stage 3's ledger-primary presence check "
-            'reads present:false as genuine absence and files a reconstruct finding'
+            'reads present:false as genuine absence and files an actionable '
+            'missing_knowledge finding'
         )
 
         payload = json.loads(observed[0].payload_json)
@@ -3081,10 +2838,10 @@ class TestPreStage3CycleSummaryFlush:
         self, journal, event_buffer, mock_memory_service, ledger_store
     ):
         """The negative control: the flush must not SUPPRESS a genuine
-        reconstruct. When the transient fault has not cleared, the re-attempt
-        fails too, Stage 3 still observes absence, and the driver's finally
-        still gets a last-chance attempt — now separated from the flush by a
-        whole Stage-3 turn.
+        missing-row finding. When the transient fault has not cleared, the
+        re-attempt fails too, Stage 3 still observes absence, and the driver's
+        finally still gets a last-chance attempt — now separated from the flush
+        by a whole Stage-3 turn.
         """
         from fused_memory.models.reconciliation import StageId
 
@@ -3118,7 +2875,7 @@ class TestPreStage3CycleSummaryFlush:
         assert run.status == RunStatus.completed
         assert observed == [None], (
             'a genuinely lost row must still reach Stage 3 as ABSENT so the '
-            'reconstruct ruling still fires — the flush reorders the existing '
+            'missing-row ruling still fires — the flush reorders the existing '
             're-attempt, it must never manufacture presence'
         )
         assert stage2_report.stats.get(
@@ -4989,6 +4746,67 @@ async def test_make_stages_returns_clean_instances(journal, event_buffer, mock_m
 
 
 @pytest.mark.asyncio
+async def test_make_stages_hands_the_cost_store_to_every_stage(
+    journal, event_buffer, mock_memory_service,
+):
+    """Every stage's CLI call carries the harness's invocations ledger store (task 10414)."""
+    from fused_memory.models.reconciliation import Watermark
+    from fused_memory.reconciliation.cli_stage_runner import StageResult
+
+    store = MagicMock(name='cost_store')
+    harness = make_harness(
+        journal=journal,
+        event_buffer=event_buffer,
+        memory_service=mock_memory_service,
+        taskmaster=AsyncMock(),
+        cost_store=store,
+    )
+    ledgers = []
+
+    async def capture_run_stage_via_cli(**kwargs):
+        ledgers.append(kwargs['ledger'])
+        return StageResult(success=True, report={'summary': 'ok'})
+
+    stages = harness._make_stages(_scope('test-project', '/tmp/test-project'))
+    for stage in stages:
+        with (
+            patch.object(stage, 'assemble_payload', AsyncMock(return_value='payload')),
+            patch(
+                'fused_memory.reconciliation.stages.base.run_stage_via_cli',
+                side_effect=capture_run_stage_via_cli,
+            ),
+        ):
+            await stage.run(
+                events=[],
+                watermark=Watermark(project_id='test-project'),
+                prior_reports=[],
+                run_id='run-h',
+            )
+
+    assert [ledger.cost_store for ledger in ledgers] == [store] * len(stages)
+    assert [ledger.role for ledger in ledgers] == [
+        LedgerRole.for_stage(stage.stage_id) for stage in stages
+    ]
+
+
+def test_harness_builds_its_judge_with_the_cost_store(journal, event_buffer, mock_memory_service):
+    """The judge writes its LLM call to the harness's invocations ledger (task 10414)."""
+    store = MagicMock(name='cost_store')
+
+    with patch('fused_memory.reconciliation.harness.Judge') as judge_cls:
+        make_harness(
+            journal=journal,
+            event_buffer=event_buffer,
+            memory_service=mock_memory_service,
+            taskmaster=AsyncMock(),
+            config=make_harness_config(judge_enabled=True),
+            cost_store=store,
+        )
+
+    assert judge_cls.call_args.kwargs['cost_store'] is store
+
+
+@pytest.mark.asyncio
 async def test_cancellation_cleanup_failure_preserves_cancelled_error(
     journal,
     event_buffer,
@@ -5060,7 +4878,7 @@ async def test_run_full_cycle_cancelled_marks_failed_and_restores_events(
     """Under the default config, a mid-cycle CancelledError ends the run
     `failed` with a CancelledError `_error` record, re-buffers its drained
     events and GCs its config dir, while the completed stage's report stays
-    persisted. Nothing writes 'interrupted' (task 5514)."""
+    persisted."""
     import asyncio
 
     harness = _make_test_harness(journal, event_buffer, mock_memory_service)
@@ -5213,8 +5031,8 @@ async def _poll_until(predicate, *, attempts=200, interval=0.01):
     """Poll an async zero-arg *predicate* (bounded: up to `attempts` tries,
     `interval` seconds apart — a 2s ceiling at the defaults) instead of a
     fixed sleep. Shared by the module-level second-cancellation tests below
-    and by `TestStage2CycleSummaryHarnessBackstop` (task 4431 amendment —
-    each previously defined its own copy of this helper): a shield's
+    (task 4431 amendment — each previously defined its own copy of this
+    helper): a shield's
     detached inner Task can finish its write AFTER `await outer_task`
     returns, and fused-memory's pytest timeout_method="thread" hard-exits
     the worker at 60s, so these tests must self-bound rather than guess a
@@ -5236,10 +5054,7 @@ async def _drive_cancelling_first_stage_report_write(
     `journal.update_run_stage_reports`'s first call — the shared rig behind
     the second-cancellation tests below, which differ in which driver
     `make_task` invokes (`run_full_cycle` vs `_run_remediation_pass`) and in
-    their post-hoc assertions. Mirrors
-    `TestStage2CycleSummaryHarnessBackstop._drive_degraded_arm_cancelling_first_identity_read`
-    for the finally-block persistence write instead of the clobber-guard
-    identity read.
+    their post-hoc assertions.
 
     `stage_entered` is the caller's `asyncio.Event`, set by whichever stage
     the caller made slow — used to race against `outer_task` so the first
@@ -5652,14 +5467,19 @@ def _remediation_pass_under_test(harness):
     )
 
 
-def _assert_run_failure_record(err, *, error_type, failed_stage, message, errorname, errorcode):
+def _assert_run_failure_record(
+    err, *, error_type, failed_stage, message, errorname, errorcode, message_in_traceback=True,
+):
     """Every key is read by indexing, so a missing sqlite key fails even when
-    the expected value is None."""
+    the expected value is None. A driver that records its own message instead
+    of the exception's passes message_in_traceback=False."""
     assert err['error_type'] == error_type
+    assert err['error_message'] == message
     assert err['failed_stage'] == failed_stage
     assert err['traceback'], 'the failure record must carry the traceback'
     assert error_type in err['traceback']
-    assert message in err['traceback']
+    if message_in_traceback:
+        assert message in err['traceback']
     assert err['sqlite_errorname'] == errorname
     assert err['sqlite_errorcode'] == errorcode
 
@@ -5802,14 +5622,85 @@ async def test_remediation_pass_cancellation_terminalises_row_as_failed(
 
     row = await _settled_remediation_row(journal)
     assert row.status == 'failed'
-    err = row.stage_reports['_error']
-    assert err['error_type'] == 'CancelledError'
-    assert err['failed_stage'] == 'task_knowledge_sync'
-    assert err['traceback']
-    assert err['sqlite_errorname'] is None
+    _assert_run_failure_record(
+        row.stage_reports['_error'],
+        error_type='CancelledError', failed_stage='task_knowledge_sync',
+        message='Remediation pass cancelled (shutdown, timeout or external cancellation)',
+        message_in_traceback=False, errorname=None, errorcode=None,
+    )
     assert 'memory_consolidator' in row.stage_reports
     assert row.id not in {r.id for r in await journal.get_running_runs()}
-    assert row.id not in {r.id for r in await journal.get_interrupted_runs()}
+
+
+@pytest.mark.asyncio
+async def test_run_full_cycle_cancellation_records_traceback_and_sqlite_classification(
+    journal, event_buffer, mock_memory_service,
+):
+    """A cancelled full cycle records the same failure evidence as the
+    remediation pass, traceback and sqlite classification included."""
+    harness = _make_test_harness(journal, event_buffer, mock_memory_service)
+    await event_buffer.push(_make_event())
+    stage_entered = asyncio.Event()
+    harness.stages[0].run = _stalling_stage_run(stage_entered)
+    _mock_stage_run(harness.stages[1])
+    _mock_stage_run(harness.stages[2])
+
+    outer_task = asyncio.create_task(harness.run_full_cycle('test-project', 'buffer_size:1'))
+    await _cancel_once_entered(outer_task, stage_entered)
+    with pytest.raises(asyncio.CancelledError):
+        await outer_task
+
+    [row] = await journal.get_recent_runs('test-project', limit=1)
+    assert row.run_type == 'full'
+    assert row.status == 'failed'
+    _assert_run_failure_record(
+        row.stage_reports['_error'],
+        error_type='CancelledError', failed_stage='memory_consolidator',
+        message='Run cancelled (timeout or external cancellation)',
+        message_in_traceback=False, errorname=None, errorcode=None,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('drive', 'run_type'),
+    [
+        pytest.param(
+            lambda harness: harness.run_full_cycle('test-project', 'buffer_size:1'), 'full',
+            id='full_cycle',
+        ),
+        pytest.param(_remediation_pass_under_test, 'remediation', id='remediation_pass'),
+    ],
+)
+async def test_all_accounts_capped_deferral_records_traceback_and_sqlite_classification(
+    journal, event_buffer, mock_memory_service, drive, run_type,
+):
+    """An AllAccountsCapped deferral, in either driver, records the same
+    classified failure evidence as any other run-ending exception, plus its
+    ``deferred`` marker."""
+    from shared.cli_invoke import AllAccountsCappedException
+
+    harness = _make_test_harness(journal, event_buffer, mock_memory_service)
+    await event_buffer.push(_make_event())
+    harness.stages[0].run = _raising_stage_run(
+        lambda: AllAccountsCappedException(retries=3, elapsed_secs=1.0, label='stage'),
+    )
+    _mock_stage_run(harness.stages[1])
+    _mock_stage_run(harness.stages[2])
+
+    await drive(harness)
+
+    [row] = await journal.get_recent_runs('test-project', limit=1)
+    assert row.run_type == run_type
+    assert row.status == 'failed'
+    err = row.stage_reports['_error']
+    assert err['deferred'] is True
+    _assert_run_failure_record(
+        err,
+        error_type='AllAccountsCappedException', failed_stage='memory_consolidator',
+        message='stage: all accounts capped after 3 retries (1.0s elapsed)',
+        errorname=None, errorcode=None,
+    )
 
 
 @pytest.mark.asyncio
@@ -6497,9 +6388,7 @@ async def test_shielded_stage_report_persistence_still_propagates_cancellation(
     second cancellation (see the two tests above), but the cancellation
     ITSELF must still win.
 
-    Passes both BEFORE and AFTER the task-4431 shield fix by design, the
-    same shape as task 4128's
-    `TestStage2CycleSummaryHarnessBackstop.test_degraded_arm_still_skips_an_existing_row_under_a_second_cancellation`:
+    Passes both BEFORE and AFTER the task-4431 shield fix by design:
     asyncio.shield alone never suppresses the outer task's own
     cancellation, only an added `except BaseException` around it would —
     so this test's job is to keep failing that hypothetical future change,
@@ -7137,6 +7026,7 @@ class TestHarnessFetchFilteredTaskTree:
         assert result.done_count == 2
         assert len(result.done_tasks) == 2  # main's FilteredTaskTree retains done task dicts
         assert result.cancelled_count == 1
+        assert result.unavailable_reason is None
         harness.taskmaster.get_tasks.assert_called_once_with(project_root='/abs/path')  # type: ignore[union-attr,attr-defined]
 
     @pytest.mark.asyncio
@@ -7162,6 +7052,7 @@ class TestHarnessFetchFilteredTaskTree:
         assert isinstance(result, FilteredTaskTree)
         assert result.active_tasks == []
         assert result.total_count == 0
+        assert result.unavailable_reason is TaskTreeUnavailableReason.fetch_error
 
         # Must have logged a warning containing BOTH the project_root and exception message
         assert any(
@@ -7191,6 +7082,7 @@ class TestHarnessFetchFilteredTaskTree:
 
         assert isinstance(result, FilteredTaskTree)
         assert result.active_tasks == []
+        assert result.unavailable_reason is TaskTreeUnavailableReason.taskmaster_disabled
 
     @pytest.mark.asyncio
     async def test_returns_empty_when_empty_project_root(
@@ -7208,6 +7100,7 @@ class TestHarnessFetchFilteredTaskTree:
 
         assert isinstance(result, FilteredTaskTree)
         assert result.active_tasks == []
+        assert result.unavailable_reason is TaskTreeUnavailableReason.empty_project_root
         harness.taskmaster.get_tasks.assert_not_called()  # type: ignore[union-attr,attr-defined]
 
     @pytest.mark.asyncio
@@ -7241,6 +7134,7 @@ class TestHarnessFetchFilteredTaskTree:
         assert isinstance(result, FilteredTaskTree)
         assert result.active_tasks == []
         assert result.total_count == 0
+        assert result.unavailable_reason is TaskTreeUnavailableReason.non_absolute_project_root
 
         # (b) taskmaster.get_tasks must NOT be called (pre-check short-circuit)
         harness.taskmaster.get_tasks.assert_not_called()  # type: ignore[union-attr,attr-defined]
@@ -7742,6 +7636,112 @@ class TestHarnessFetchFilteredTaskTree:
         assert result_b.active_tasks == []
         assert result_b.done_count == 0
         assert result_b.cancelled_count == 0
+
+
+def _empty_stage_report(stage_id: StageId) -> StageReport:
+    now = datetime.now(UTC)
+    return StageReport(stage=stage_id, started_at=now, completed_at=now)
+
+
+async def _stage2_payload_after_full_cycle(
+    journal, event_buffer, memory_service, monkeypatch, taskmaster,
+) -> str:
+    """The real Stage 2 payload that run_full_cycle assembles, with no stage reaching an LLM."""
+    payloads: dict[StageId, str] = {}
+
+    async def canned_run(self, events, watermark, prior_reports, run_id, model=None, **_kw):
+        return _empty_stage_report(self.stage_id)
+
+    async def assemble_then_report(self, events, watermark, prior_reports, run_id, **_kw):
+        payloads[self.stage_id] = await self.assemble_payload(events, watermark, prior_reports)
+        return _empty_stage_report(self.stage_id)
+
+    monkeypatch.setattr(MemoryConsolidator, 'run', canned_run)
+    monkeypatch.setattr(IntegrityCheck, 'run', canned_run)
+    monkeypatch.setattr(BaseStage, 'run', assemble_then_report)
+
+    harness = make_harness(
+        journal=journal,
+        event_buffer=event_buffer,
+        memory_service=memory_service,
+        taskmaster=taskmaster,
+        config=make_harness_config(judge_enabled=False),
+        known_projects={'test-project': '/tmp/test-project'},
+    )
+    await harness.run_full_cycle('test-project', 'test-trigger', events=[_make_event()])
+    return payloads[StageId.task_knowledge_sync]
+
+
+async def _stage2_payload_after_failed_fetch(
+    journal, event_buffer, memory_service, monkeypatch, reason: TaskTreeUnavailableReason,
+) -> str:
+    taskmaster = None
+    if reason is TaskTreeUnavailableReason.fetch_error:
+        taskmaster = AsyncMock()
+        taskmaster.get_tasks.side_effect = RuntimeError('connection refused')
+        taskmaster.get_statuses_fresh.return_value = {}
+    return await _stage2_payload_after_full_cycle(
+        journal, event_buffer, memory_service, monkeypatch, taskmaster,
+    )
+
+
+_PUBLICLY_REACHABLE_FETCH_FAILURES = [
+    TaskTreeUnavailableReason.taskmaster_disabled,
+    TaskTreeUnavailableReason.fetch_error,
+]
+
+
+class TestFailedTreeFetchReachesStagesAsUnavailable:
+    """A failed task-tree fetch reaches Stage 2 as 'unavailable', never as an empty project.
+
+    Only taskmaster_disabled and fetch_error are reachable through run_full_cycle:
+    ProjectScope rejects an empty or relative root before any fetch, so the other two
+    reasons are pinned in TestHarnessFetchFilteredTaskTree.
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('reason', _PUBLICLY_REACHABLE_FETCH_FAILURES)
+    async def test_stage2_task_tree_slots_say_unavailable(
+        self, journal, event_buffer, mock_memory_service, monkeypatch, reason,
+    ):
+        payload = await _stage2_payload_after_failed_fetch(
+            journal, event_buffer, mock_memory_service, monkeypatch, reason,
+        )
+
+        notice = f'Task tree unavailable: {reason.value}'
+        assert f'{ACTIVE_TASK_TREE_HEADER}\n{notice}\n' in payload
+        assert '0 active shown' not in payload
+        assert f'### Recently Completed Tasks\n{notice}\n' in payload
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('reason', _PUBLICLY_REACHABLE_FETCH_FAILURES)
+    async def test_stage2_tree_sample_sections_say_unavailable(
+        self, journal, event_buffer, mock_memory_service, monkeypatch, reason,
+    ):
+        payload = await _stage2_payload_after_failed_fetch(
+            journal, event_buffer, mock_memory_service, monkeypatch, reason,
+        )
+
+        notice = f'Task tree unavailable: {reason.value}'
+        assert f'### Proactive Task Sample\n{notice}' in payload
+        assert f'### Done-Task Completion-Memory Audit\n{notice}' in payload
+        assert '### Proactive Task Sample (0 tasks)' not in payload
+        assert '(0 since last cycle)' not in payload
+
+    @pytest.mark.asyncio
+    async def test_a_fetched_empty_project_still_renders_an_empty_sample(
+        self, journal, event_buffer, mock_memory_service, monkeypatch,
+    ):
+        taskmaster = AsyncMock()
+        taskmaster.get_tasks.return_value = {'tasks': []}
+        taskmaster.get_statuses_fresh.return_value = {}
+
+        payload = await _stage2_payload_after_full_cycle(
+            journal, event_buffer, mock_memory_service, monkeypatch, taskmaster,
+        )
+
+        assert '### Proactive Task Sample (0 tasks)' in payload
+        assert 'Task tree unavailable' not in payload
 
 
 # ── Tests for task 455: harness wires filtered_task_tree into stages ──────────
@@ -10087,7 +10087,7 @@ async def test_recover_predecessor_runs_does_not_clobber_a_run_its_own_coroutine
 
 @pytest.mark.asyncio
 async def test_recover_stale_runs_restores_pre_upgrade_unattributed_drained_events(
-    journal, event_buffer, mock_memory_service,
+    journal, event_buffer, event_buffer_db_path, mock_memory_service,
 ):
     """Amendment regression (task 2711 review finding #1): events drained by
     a pre-task-2711 process carry NULL drained_by_run_id, since only current
@@ -10117,12 +10117,12 @@ async def test_recover_stale_runs_restores_pre_upgrade_unattributed_drained_even
         await event_buffer.push(e)
     await event_buffer.drain(project_id, run_id=run_x.id)
 
-    # Pre-task-2711 leftovers: drained with no run_id, simulating the old
-    # code that never stamped drained_by_run_id.
+    # Pre-task-2711 leftovers, seeded as a pre-task-2711 process left them:
+    # drained with no drained_by_run_id stamp.
     legacy_events = [_make_event(project_id), _make_event(project_id)]
     for e in legacy_events:
         await event_buffer.push(e)
-    await event_buffer.drain(project_id)
+    assert drain_unattributed(event_buffer_db_path, project_id) == 2
 
     # Concurrent run Y — still running, owned by the live instance; its
     # (attributed) drained events must survive X's recovery.
@@ -10369,239 +10369,6 @@ async def test_recover_predecessor_runs_skips_null_instance(
     harness._escalate.assert_not_called()
 
 
-# ── Startup recovery of legacy interrupted runs (task 5514) ───────────────────
-
-
-async def _persist_legacy_interrupted_run(
-    journal,
-    event_buffer,
-    *,
-    dead_pred_iid: str | None,
-    hold_lock: bool,
-    project_id: str = 'test-project',
-    run_id: str = 'run-legacy-interrupted',
-) -> ReconciliationRun:
-    """Persist an ``interrupted`` run (the status a pre-5514 process wrote)
-    owned by ``dead_pred_iid``, with Stage 1 already reported, a session
-    snapshot, and two events drained under its run id. With ``hold_lock`` the
-    dead owner still holds a fresh lock (the hard-stop shape); without it no
-    lock row exists (the clean-stop shape).
-    """
-    from fused_memory.models.reconciliation import StageId
-
-    assert event_buffer.instance_id != dead_pred_iid
-
-    stage1_report = StageReport(
-        stage=StageId.memory_consolidator,
-        started_at=datetime.now(UTC),
-        completed_at=datetime.now(UTC),
-        items_flagged=[],
-        stats={},
-        llm_calls=1,
-        tokens_used=10,
-    )
-    run = ReconciliationRun(
-        id=run_id,
-        project_id=project_id,
-        run_type=RunType.full,
-        trigger_reason='unit-test',
-        started_at=datetime.now(UTC),
-        status=RunStatus.interrupted,
-        stage_reports={'memory_consolidator': stage1_report},
-        instance_id=dead_pred_iid,
-    )
-    await journal.start_run(run)
-    await journal.update_run_stage_reports(run_id, {'memory_consolidator': stage1_report})
-    await journal.record_run_session(
-        run_id, session_id='S', stage_cursor='task_knowledge_sync',
-    )
-    await journal.complete_run(run_id, 'interrupted')
-
-    for _ in range(2):
-        await event_buffer.push(_make_event(project_id))
-    await event_buffer.drain(project_id, run_id=run_id)
-    if not hold_lock:
-        return run
-
-    # Dead predecessor's surviving lock: acquire as this instance then rewrite
-    # instance_id/heartbeat_at so it corroborates the run's claimed owner and is
-    # fresh enough to escape the stale-lock sweep.
-    acquired = await event_buffer.mark_run_active(project_id)
-    assert acquired is True
-    fresh_heartbeat = datetime.now(UTC).isoformat()
-    async with event_buffer._require_access().write() as db:
-        await db.execute(
-            'UPDATE reconciliation_locks SET instance_id = ?, heartbeat_at = ? '
-            'WHERE project_id = ?',
-            (dead_pred_iid, fresh_heartbeat, project_id),
-        )
-    return run
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('lock_state', ['released', 'held_by_dead_owner', 'null_instance'])
-async def test_run_loop_startup_recovers_legacy_interrupted_runs(
-    journal, event_buffer, mock_memory_service, lock_state,
-):
-    """Task 7040: harness startup converts every legacy 'interrupted' row to
-    failed, whatever its owner, lock state or age: its drained events are
-    buffered again, its config dir is GC'd, a dead owner's lock is released,
-    and nothing is resumed."""
-    project_id = 'test-project'
-    dead_iid = None if lock_state == 'null_instance' else 'dead-pred'
-    run = await _persist_legacy_interrupted_run(
-        journal, event_buffer,
-        dead_pred_iid=dead_iid,
-        hold_lock=lock_state == 'held_by_dead_owner',
-    )
-    config_dir = run_config_dir_path(journal.data_dir, run.id)
-    config_dir.mkdir(parents=True)
-    (config_dir / 'settings.json').write_text('{}')
-
-    harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-    harness._start_escalation_server = AsyncMock()
-    harness._stop_escalation_server = AsyncMock()
-    if harness.judge is not None:
-        harness.judge.initialize = AsyncMock()
-    harness.buffer.get_active_projects = AsyncMock(return_value=[])
-    fired = _witness(harness.buffer, 'get_active_projects')
-
-    await _drive_run_loop_until(harness, fired)
-
-    after = await journal.get_run(run.id)
-    assert after is not None
-    assert after.status == RunStatus.failed
-    assert after.stage_reports['_error']['error_type'] == 'LegacyInterruptedRunRecovery'
-    assert await event_buffer.get_drained_events(project_id, run.id) == []
-    assert await event_buffer.count_buffered(project_id) == 2
-    assert not config_dir.exists()
-    assert await event_buffer.get_lock_holder_instance_id(project_id) != 'dead-pred'
-    assert [r.id for r in await journal.get_recent_runs(project_id, limit=10)] == [run.id]
-
-
-@pytest.mark.asyncio
-async def test_run_loop_startup_recovers_a_dead_owners_running_and_interrupted_rows(
-    journal, event_buffer, mock_memory_service,
-):
-    """A dead owner that left both a 'running' and an 'interrupted' row on one
-    project, still holding its lock, has both rows recovered at startup.
-
-    This pins the pass order behaviourally: the legacy sweep releases the
-    dead owner's lock, so had it run before the predecessor pass, the
-    'running' row would have lost its corroborating lock and been left to the
-    age reaper."""
-    project_id = 'test-project'
-    interrupted = await _persist_legacy_interrupted_run(
-        journal, event_buffer, dead_pred_iid='dead-pred', hold_lock=True,
-    )
-    running = ReconciliationRun(
-        id='run-dead-pred-running',
-        project_id=project_id,
-        run_type=RunType.full,
-        trigger_reason='unit-test',
-        started_at=datetime.now(UTC),
-        status=RunStatus.running,
-        instance_id='dead-pred',
-    )
-    await journal.start_run(running)
-
-    harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-    harness._start_escalation_server = AsyncMock()
-    harness._stop_escalation_server = AsyncMock()
-    if harness.judge is not None:
-        harness.judge.initialize = AsyncMock()
-    harness.buffer.get_active_projects = AsyncMock(return_value=[])
-    fired = _witness(harness.buffer, 'get_active_projects')
-
-    await _drive_run_loop_until(harness, fired)
-
-    for run_id, error_type in (
-        (running.id, 'PredecessorRunRecovery'),
-        (interrupted.id, 'LegacyInterruptedRunRecovery'),
-    ):
-        after = await journal.get_run(run_id)
-        assert after is not None
-        assert after.status == RunStatus.failed, run_id
-        assert after.stage_reports['_error']['error_type'] == error_type
-    assert await event_buffer.get_lock_holder_instance_id(project_id) != 'dead-pred'
-
-
-@pytest.mark.asyncio
-async def test_legacy_interrupted_sweep_isolates_a_row_whose_recovery_raises(
-    journal, event_buffer, mock_memory_service, caplog,
-):
-    """A row whose recovery raises is logged by run id and stays
-    'interrupted' for the next startup's sweep, and the sweep still recovers
-    the other rows rather than aborting the backlog into _start_up's guard."""
-    run_ids = {}
-    for project_id in ('project-a', 'project-b'):
-        run = await _persist_legacy_interrupted_run(
-            journal, event_buffer, dead_pred_iid='dead-pred', hold_lock=False,
-            project_id=project_id, run_id=f'run-legacy-{project_id}',
-        )
-        run_ids[project_id] = run.id
-
-    real_complete = journal.complete_run_if_status
-    failed_run_ids: list[str] = []
-
-    async def complete_failing_first_row(run_id, **kwargs):
-        if run_id in run_ids.values() and not failed_run_ids:
-            failed_run_ids.append(run_id)
-            raise sqlite3.OperationalError('database is locked')
-        return await real_complete(run_id, **kwargs)
-
-    journal.complete_run_if_status = AsyncMock(side_effect=complete_failing_first_row)
-    harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-    harness._start_escalation_server = AsyncMock()
-    harness._stop_escalation_server = AsyncMock()
-    if harness.judge is not None:
-        harness.judge.initialize = AsyncMock()
-    harness.buffer.get_active_projects = AsyncMock(return_value=[])
-    fired = _witness(harness.buffer, 'get_active_projects')
-
-    with caplog.at_level(logging.WARNING):
-        await _drive_run_loop_until(harness, fired)
-
-    [stranded_id] = failed_run_ids
-    for project_id, run_id in run_ids.items():
-        after = await journal.get_run(run_id)
-        assert after is not None
-        if run_id == stranded_id:
-            assert after.status == RunStatus.interrupted
-        else:
-            assert after.status == RunStatus.failed
-            assert await event_buffer.count_buffered(project_id) == 2
-    assert any(
-        r.levelno >= logging.WARNING and stranded_id in r.getMessage()
-        for r in caplog.records
-    )
-    assert '_recover_legacy_interrupted_runs at startup failed' not in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_run_loop_survives_a_failing_legacy_interrupted_sweep(
-    journal, event_buffer, mock_memory_service, caplog,
-):
-    """A legacy-interrupted sweep that raises at startup is logged, and the
-    loop still goes on to discover projects."""
-    harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-    harness._start_escalation_server = AsyncMock()
-    harness._stop_escalation_server = AsyncMock()
-    if harness.judge is not None:
-        harness.judge.initialize = AsyncMock()
-    journal.get_interrupted_runs = AsyncMock(side_effect=RuntimeError('journal exploded'))
-    harness.buffer.get_active_projects = AsyncMock(return_value=[])
-    fired = _witness(harness.buffer, 'get_active_projects')
-
-    with caplog.at_level(logging.WARNING):
-        await _drive_run_loop_until(harness, fired)
-
-    journal.get_interrupted_runs.assert_awaited()
-    assert harness.buffer.get_active_projects.await_count >= 1
-    assert '_recover_legacy_interrupted_runs at startup failed' in caplog.text
-    assert 'journal exploded' in caplog.text
-
-
 # ── Tests for AllAccountsCappedException deferral in run_full_cycle ────
 
 
@@ -10715,7 +10482,7 @@ async def test_backlog_iterator_run_hard_binds_via_known_projects(
 
     captured: dict = {}
 
-    def fake_assembler_factory(memory_service, taskmaster, config, project_root=''):
+    def fake_assembler_factory(memory_service, taskmaster, config, project_root='', *, known_projects):
         captured['project_root'] = project_root
         inst = MagicMock()
         inst.assemble = AsyncMock(return_value=AssembledPayload(events=[]))
@@ -10745,6 +10512,35 @@ async def test_backlog_iterator_run_hard_binds_via_known_projects(
     )
 
 
+@pytest.mark.asyncio
+async def test_backlog_iterator_hands_the_harness_registry_to_the_assembler(
+    journal, event_buffer, mock_memory_service
+):
+    """The assembler reads live task facts against the harness's project registry."""
+    registry = {
+        'autopilot_video': '/home/leo/src/autopilot-video',
+        'dark_factory': '/home/leo/src/dark-factory',
+    }
+    harness = _make_harness_with_known_projects(journal, event_buffer, mock_memory_service, registry)
+    await event_buffer.push(_make_event('dark_factory'))
+    captured: dict = {}
+
+    def fake_assembler_factory(memory_service, taskmaster, config, project_root='', *, known_projects):
+        captured['known_projects'] = known_projects
+        inst = MagicMock()
+        inst.assemble = AsyncMock(return_value=AssembledPayload(events=[]))
+        return inst
+
+    with patch(
+        'fused_memory.reconciliation.context_assembler.ContextAssembler',
+        side_effect=fake_assembler_factory,
+    ):
+        iterator = BacklogIterator(harness.config, harness.journal, harness.buffer, harness)
+        await iterator.run('dark_factory')
+
+    assert dict(captured['known_projects']) == dict(harness.known_projects) == registry
+
+
 # ── Tests for Task 927: BacklogIterator project_root fallback ─────────
 
 
@@ -10772,7 +10568,7 @@ async def test_backlog_iterator_uses_harness_project_root_when_events_lack_overr
     captured: dict = {}
 
     # Stub ContextAssembler: records project_root kwarg; assemble returns events=[] to exit loop
-    def fake_assembler_factory(memory_service, taskmaster, config, project_root=''):
+    def fake_assembler_factory(memory_service, taskmaster, config, project_root='', *, known_projects):
         captured['project_root'] = project_root
         inst = MagicMock()
         inst.assemble = AsyncMock(return_value=AssembledPayload(events=[]))
@@ -10831,7 +10627,7 @@ async def test_backlog_iterator_registry_wins_regardless_of_mixed_event_payloads
 
     captured: dict = {}
 
-    def fake_assembler_factory(memory_service, taskmaster, config, project_root=''):
+    def fake_assembler_factory(memory_service, taskmaster, config, project_root='', *, known_projects):
         captured['project_root'] = project_root
         inst = MagicMock()
         inst.assemble = AsyncMock(return_value=AssembledPayload(events=[]))
@@ -10879,7 +10675,7 @@ async def test_known_project_roots_wins_over_event_payload_in_backlog_iterator(
 
     captured: dict = {}
 
-    def fake_assembler_factory(memory_service, taskmaster, config, project_root=''):
+    def fake_assembler_factory(memory_service, taskmaster, config, project_root='', *, known_projects):
         captured['project_root'] = project_root
         inst = MagicMock()
         inst.assemble = AsyncMock(return_value=AssembledPayload(events=[]))
@@ -10907,11 +10703,11 @@ async def test_known_project_roots_wins_over_event_payload_in_backlog_iterator(
     )
 
 
-def _one_event_per_chunk_assembler(memory_service, taskmaster, config, project_root=''):
+def _one_event_per_chunk_assembler(memory_service, taskmaster, config, project_root='', *, known_projects):
     """A ContextAssembler stand-in whose every chunk is the oldest peeked event."""
     inst = MagicMock()
 
-    async def assemble(peeked, watermark, project_id):
+    async def assemble(peeked, project_id):
         if not peeked:
             return AssembledPayload(events=[])
         return AssembledPayload(events=[peeked[0]], events_remaining=len(peeked) - 1)
@@ -11046,18 +10842,6 @@ async def test_backlog_iterator_budget_yield_stops_after_one_chunk(
             status=RunStatus.completed,
         )
 
-    def fake_assembler_factory(memory_service, taskmaster, config, project_root=''):
-        inst = MagicMock()
-
-        async def fake_assemble(peeked, watermark, project_id):
-            if not peeked:
-                return AssembledPayload(events=[])
-            # One-event-per-chunk, mirrors production token-budget chunking.
-            return AssembledPayload(events=[peeked[0]], events_remaining=len(peeked) - 1)
-
-        inst.assemble = fake_assemble
-        return inst
-
     # Fake clock: `start` reads 0.0; the next read (the between-chunks check
     # after chunk 1) reads 200.0 — comfortably past the 100s budget.
     time_values = iter([0.0, 200.0])
@@ -11081,7 +10865,7 @@ async def test_backlog_iterator_budget_yield_stops_after_one_chunk(
         patch.object(harness, 'run_full_cycle', side_effect=fake_run_full_cycle),
         patch(
             'fused_memory.reconciliation.context_assembler.ContextAssembler',
-            side_effect=fake_assembler_factory,
+            side_effect=_one_event_per_chunk_assembler,
         ),
     ):
         iterator = BacklogIterator(
@@ -11222,18 +11006,6 @@ async def test_backlog_iterator_budget_bounds_chunks_and_converges_across_invoca
             status=RunStatus.completed,
         )
 
-    def fake_assembler_factory(memory_service, taskmaster, config, project_root=''):
-        inst = MagicMock()
-
-        async def fake_assemble(peeked, watermark, project_id):
-            if not peeked:
-                return AssembledPayload(events=[])
-            # One-event-per-chunk, mirrors production token-budget chunking.
-            return AssembledPayload(events=[peeked[0]], events_remaining=len(peeked) - 1)
-
-        inst.assemble = fake_assemble
-        return inst
-
     restore_calls: list[str] = []
     original_restore = event_buffer.restore_drained
 
@@ -11265,7 +11037,7 @@ async def test_backlog_iterator_budget_bounds_chunks_and_converges_across_invoca
         patch.object(harness, 'run_full_cycle', side_effect=fake_run_full_cycle),
         patch(
             'fused_memory.reconciliation.context_assembler.ContextAssembler',
-            side_effect=fake_assembler_factory,
+            side_effect=_one_event_per_chunk_assembler,
         ),
         caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.harness'),
     ):
@@ -11918,6 +11690,36 @@ class TestReplayDeferredWritesCompletionSummaryDedup:
             f'Expected an INFO log mentioning task 517 but got: '
             f'{[r.message for r in caplog.records]}'
         )
+
+    @pytest.mark.asyncio
+    async def test_a_replayed_completion_echo_keeps_its_task_link(
+        self, journal, event_buffer, mock_memory_service
+    ):
+        """C5: a deferred completion echo replays verbatim and still links its task."""
+        mock_memory_service.search = AsyncMock(return_value=[])
+        harness = _make_test_harness(journal, event_buffer, mock_memory_service)
+        content = "Task 'Wire the census' completed. Added the census module"
+        await event_buffer.defer_write(
+            'test-project',
+            content,
+            'observations_and_summaries',
+            {
+                **RECONCILIATION_COMPLETION_ECHO_MARKER,
+                'task_id': '4102',
+                '_deferred': True,
+                '_causation_id': 'run-1',
+            },
+            agent_id='targeted-reconciliation',
+        )
+
+        await harness._replay_deferred_writes(ProjectId('test-project'))
+
+        mock_memory_service.add_memory.assert_awaited_once()
+        replayed = mock_memory_service.add_memory.call_args.kwargs
+        assert replayed['content'] == content
+        assert structural_task_links(replayed, project_id='test-project') == {
+            subject_task('test-project', '4102'),
+        }
 
     @pytest.mark.asyncio
     async def test_no_transition_bypasses_dedup(
@@ -12651,7 +12453,7 @@ class TestUnknownProjectError:
         Any existing or future ``except ValueError`` callsite (test code, callers
         of ``_known_project_root_for``) must continue to match after step-20.
         """
-        from fused_memory.reconciliation.harness import UnknownProjectError  # noqa: F401
+        from fused_memory.reconciliation.harness import UnknownProjectError
 
         assert issubclass(UnknownProjectError, ValueError) is True, (
             'UnknownProjectError must subclass ValueError for backward-compat '
@@ -12832,25 +12634,14 @@ class TestKnownProjectsInjection:
     """Tests for the known_projects DI kwarg on ReconciliationHarness (task 1164)."""
 
     def test_harness_accepts_known_projects_kwarg_and_uses_it(
-        self, journal, event_buffer, mock_memory_service, monkeypatch
+        self, journal, event_buffer, mock_memory_service, tmp_path, monkeypatch
     ):
-        """Injected known_projects dict wins; build_known_projects_map is NOT called.
-
-        Patching build_known_projects_map to raise proves that the DI path skips
-        the env-var-consulting factory entirely — not just that the result differs.
-        """
-
-        def _must_not_be_called(*args, **kwargs):
-            raise AssertionError(
-                "build_known_projects_map must not be called when known_projects is injected"
-            )
-
-        monkeypatch.setattr(
-            'fused_memory.reconciliation.harness.build_known_projects_map',
-            _must_not_be_called,
-        )
-
+        """An injected registry wins over the configured one, and is copied."""
+        env_root = tmp_path / 'Env-Proj'
+        env_root.mkdir()
+        monkeypatch.setenv(KNOWN_PROJECT_ROOTS_ENV, str(env_root))
         injected = {'pid_a': '/path/a', 'pid_b': '/path/b'}
+
         harness = make_harness(
             journal=journal,
             event_buffer=event_buffer,
@@ -12858,27 +12649,34 @@ class TestKnownProjectsInjection:
             taskmaster=None,
             known_projects=injected,
         )
-        # The harness stores a defensive copy equal to the injected dict.
-        assert harness._known_projects == {'pid_a': '/path/a', 'pid_b': '/path/b'}
+        injected['pid_c'] = '/path/c'
 
-    def test_harness_default_known_projects_kwarg_falls_back_to_build_known_projects_map(
-        self, journal, event_buffer, mock_memory_service
+        assert harness.known_projects == {'pid_a': '/path/a', 'pid_b': '/path/b'}
+
+    def test_harness_without_known_projects_derives_the_configured_registry(
+        self, journal, event_buffer, mock_memory_service, tmp_path, monkeypatch
     ):
-        """When known_projects kwarg is omitted, harness falls back to build_known_projects_map.
-
-        This verifies back-compat: all existing tests that construct ReconciliationHarness
-        without the kwarg continue to get the env-derived map.
-        """
-        from fused_memory.models.scope import build_known_projects_map
+        """Omitting the kwarg registers taskmaster.project_root plus the env roots."""
+        primary = tmp_path / 'Primary-Proj'
+        env_root = tmp_path / 'Env-Proj'
+        primary.mkdir()
+        env_root.mkdir()
+        monkeypatch.setenv(KNOWN_PROJECT_ROOTS_ENV, str(env_root))
+        config = make_harness_config()
+        config.taskmaster = TaskmasterConfig(project_root=str(primary))
 
         harness = make_harness(
             journal=journal,
             event_buffer=event_buffer,
             memory_service=mock_memory_service,
             taskmaster=None,
+            config=config,
         )
-        expected = build_known_projects_map(harness._project_root)
-        assert harness._known_projects == expected
+
+        assert harness.known_projects == {
+            'primary_proj': str(primary.resolve()),
+            'env_proj': str(env_root.resolve()),
+        }
 
 
 # ── Deferred-write ordering tests (task 1474) ──────────────────────────────
@@ -16106,6 +15904,7 @@ class TestIntegrityGateInputParityWithRenderer:
         import uuid as _uuid
 
         import fused_memory.reconciliation.harness as harness_module
+        import fused_memory.services.live_workflow_detector as live_workflow_detector
         from fused_memory.reconciliation.harness import (
             _INTEGRITY_FINDING_RECURRENCE_THRESHOLD,
         )
@@ -16121,23 +15920,25 @@ class TestIntegrityGateInputParityWithRenderer:
 
         monkeypatch.setattr(harness_module, 'is_workflow_live_for_task', fake_is_live)
 
-        # Pin the two on-disk corroboration inputs to their empty forms. Every
-        # case in this class rests on "no scheduler/orchestrator signal can
-        # corroborate" — but _make_test_harness hard-codes project_root to the
-        # shared, pytest-unmanaged /tmp/test-project, so leaving these real would
-        # make the premise depend on that directory happening not to exist on the
-        # machine. A stale /tmp/test-project/data/orchestrator/scheduler_state.json
-        # dropped by any other process or developer would flip `corroborated` and
-        # break test_uncorroborated_in_progress_cited_task_escalates for reasons
-        # having nothing to do with the code under test. Stub values mirror the
-        # real absent-file returns exactly: read_scheduler_state's
+        # Pin the two on-disk corroboration inputs to their empty forms, on the
+        # live_workflow_detector module whose read_corroboration_inputs reads
+        # them. Every case in this class rests on "no scheduler/orchestrator
+        # signal can corroborate" — but _make_test_harness hard-codes
+        # project_root to the shared, pytest-unmanaged /tmp/test-project, so
+        # leaving these real would make the premise depend on that directory
+        # happening not to exist on the machine. A stale
+        # /tmp/test-project/data/orchestrator/scheduler_state.json dropped by
+        # any other process or developer would flip `corroborated` and break
+        # test_uncorroborated_in_progress_cited_task_escalates for reasons
+        # having nothing to do with the code under test. Stub values are what
+        # the detector's readers yield for an absent file:
         # SchedulerStateSnapshot.empty() and orchestrator_started_at's None
         # for an absent/unparseable lock.
         monkeypatch.setattr(
-            harness_module, 'read_scheduler_state',
+            live_workflow_detector, 'read_scheduler_state_strict',
             lambda _root: SchedulerStateSnapshot.empty(),
         )
-        monkeypatch.setattr(harness_module, 'orchestrator_started_at', lambda _root: None)
+        monkeypatch.setattr(live_workflow_detector, 'orchestrator_started_at', lambda _root: None)
 
         n_seed = max(1, _INTEGRITY_FINDING_RECURRENCE_THRESHOLD - 2)
         base_time = datetime.now(UTC) - timedelta(minutes=n_seed + 1)
@@ -16700,7 +16501,7 @@ class TestRemediationSnapshotClockPinnedToTreeRead:
         Verbatim reuse of the setup
         TestIntegrityGateInputParityWithRenderer._run_gate uses —
         _make_queued_test_harness, the
-        read_scheduler_state/orchestrator_started_at empty-form stubs (so
+        read_scheduler_state_strict/orchestrator_started_at empty-form stubs (so
         neither of the other two corroboration signals can fire), and the
         recurrence-threshold journal seeding loop — but calls
         `_run_remediation_pass` directly instead of `run_full_cycle`, so the
@@ -16719,6 +16520,7 @@ class TestRemediationSnapshotClockPinnedToTreeRead:
         import uuid as _uuid
 
         import fused_memory.reconciliation.harness as harness_module
+        import fused_memory.services.live_workflow_detector as live_workflow_detector
         from fused_memory.reconciliation.harness import (
             _INTEGRITY_FINDING_RECURRENCE_THRESHOLD,
             TierConfig,
@@ -16743,15 +16545,16 @@ class TestRemediationSnapshotClockPinnedToTreeRead:
 
         monkeypatch.setattr(harness_module, 'is_workflow_live_for_task', _fake_is_live)
 
-        # Pin the two on-disk corroboration inputs to their empty forms — see
+        # Pin the two on-disk corroboration inputs to their empty forms, on the
+        # live_workflow_detector module — see
         # TestIntegrityGateInputParityWithRenderer._run_gate for why these
         # must be stubbed rather than left real (shared, pytest-unmanaged
         # /tmp/test-project root).
         monkeypatch.setattr(
-            harness_module, 'read_scheduler_state',
+            live_workflow_detector, 'read_scheduler_state_strict',
             lambda _root: SchedulerStateSnapshot.empty(),
         )
-        monkeypatch.setattr(harness_module, 'orchestrator_started_at', lambda _root: None)
+        monkeypatch.setattr(live_workflow_detector, 'orchestrator_started_at', lambda _root: None)
 
         # Seed threshold-1 prior completed runs carrying the finding; together
         # with this remediation run's own persisted S3 report, the persistence
@@ -17842,12 +17645,12 @@ class TestHarnessCheckGraphitiQueueHealth:
         )
 
     @pytest.mark.asyncio
-    async def test_returns_none_when_durable_queue_is_none(
+    async def test_returns_none_when_memory_has_no_durable_queue(
         self, journal, event_buffer, mock_memory_service
     ):
-        """_check_graphiti_queue_health returns None when durable_queue is None — no exception."""
+        """_check_graphiti_queue_health returns None for a memory without a durable_queue — no exception."""
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        harness.memory.durable_queue = None
+        del harness.memory.durable_queue
 
         result = await harness._check_graphiti_queue_health(ProjectId('test_project'))
 
@@ -18539,7 +18342,7 @@ class TestHarnessIndexHealthStartupSweep:
         silently stopped running — the exact 'regression to invisible' the
         cadence-half wiring test (TestFullCycleWiringIndexHealth) exists to
         prevent.  Mirrors the sibling one-shot startup contract test
-        (test_run_loop_survives_a_failing_legacy_interrupted_sweep), including
+        (test_run_loop_recovers_predecessor_runs_once_at_startup_before_reaper_ticks), including
         its raise, which also pins that the startup guard around the sweep
         cannot crash run_loop.
         """
@@ -18570,7 +18373,6 @@ class TestHarnessIndexHealthStartupSweep:
             side_effect=sweep_side_effect
         )
         harness._recover_predecessor_runs = AsyncMock(return_value=None)
-        harness._recover_legacy_interrupted_runs = AsyncMock(return_value=None)
         harness._recover_stale_runs = AsyncMock(side_effect=stale_runs_side_effect)
         harness._start_escalation_server = AsyncMock()
         harness._stop_escalation_server = AsyncMock()
@@ -18599,13 +18401,13 @@ class TestHarnessIndexHealthStartupSweep:
 
 
 @contextlib.contextmanager
-def _real_metadata_read_raising(harness, config, scroll_failure: BaseException):
+def _real_metadata_read_raising(
+    harness, config, build_memory_service, scroll_failure: BaseException,
+):
     """Route ``harness.memory.get_memories_by_metadata`` through a REAL
     MemoryService and Mem0Backend whose Qdrant scroll raises *scroll_failure*.
     """
-    from fused_memory.services.memory_service import MemoryService
-
-    real_svc = MemoryService(config)
+    real_svc = build_memory_service(config)
     client = AsyncMock()
     client.scroll = AsyncMock(side_effect=scroll_failure)
     with patch.object(real_svc.mem0, '_get_async_qdrant', AsyncMock(return_value=client)):
@@ -18786,7 +18588,7 @@ class TestHarnessReconcileStatusCorrection:
         # (2) the corrected content must NOT match the count-snapshot regex —
         # it must survive strip_snapshot_lines / filter_stale_count_snapshot_corrections
         # when it re-enters a future Stage 1 payload.
-        from fused_memory.reconciliation.task_filter import is_count_snapshot
+        from fused_memory.reconciliation.recon_prose_grammar import is_count_snapshot
         assert not is_count_snapshot(add_kwargs['content']), (
             f"Corrected memory content must not match the count-snapshot regex; "
             f"got {add_kwargs['content']!r}"
@@ -18864,11 +18666,44 @@ class TestHarnessReconcileStatusCorrection:
         )
 
         # The functionally meaningful census fields must survive removal of
-        # the citation. (Deliberately not locking the surrounding prose here
-        # — that would make the test brittle to harmless rephrasing.)
-        assert 'done=' in content
-        assert 'total=' in content
-        assert 'active=' in content
+        # the citation, as structured metadata rather than prose (C5).
+        metadata = harness.memory.add_memory.call_args.kwargs['metadata']
+        assert metadata['task_count_done'] == 2
+        assert metadata['task_count_total'] == 5
+        assert metadata['active_tasks'] == [3, 4, 5]
+
+    @pytest.mark.asyncio
+    async def test_superseding_write_names_no_task_status(
+        self, journal, event_buffer, mock_memory_service
+    ):
+        """C5: the census record has no subject task, so it links none, and its
+        text names no task status; the counts live only in its metadata."""
+        harness = _make_test_harness(journal, event_buffer, mock_memory_service)
+        cached_memory = {
+            'id': 'stale-memory-id',
+            'created_at': '2026-06-30T00:00:00+00:00',
+            'metadata': {
+                'kind': 'project_status_correction',
+                'task_count_done': 1,
+                'task_count_total': 3,
+                'active_tasks': [2, 3],
+            },
+        }
+        harness.memory.get_memories_by_metadata = AsyncMock(return_value=[cached_memory])
+        harness.memory.add_memory = AsyncMock(return_value={'status': 'created'})
+        harness.memory.delete_memory = AsyncMock(return_value={'status': 'deleted'})
+
+        await harness._reconcile_status_correction(
+            'test-project', {'1': 'done', '2': 'done', '3': 'pending'}
+        )
+
+        written = harness.memory.add_memory.call_args.kwargs
+        assert_writes_c5(written, project_id='test-project', subject=None)
+        assert written['metadata']['kind'] == 'project_status_correction'
+        assert written['metadata']['supersedes'] == ['stale-memory-id']
+        assert written['metadata']['task_count_done'] == 2
+        assert written['metadata']['task_count_total'] == 3
+        assert written['metadata']['active_tasks'] == [3]
 
     @pytest.mark.asyncio
     async def test_query_exception_fails_open(
@@ -18932,7 +18767,8 @@ class TestHarnessReconcileStatusCorrection:
 
     @pytest.mark.asyncio
     async def test_missing_collection_reads_as_no_prior_corrections_via_the_primitive(
-        self, journal, event_buffer, mock_memory_service, mock_config, caplog
+        self, journal, event_buffer, mock_memory_service, mock_config, caplog,
+        build_memory_service,
     ):
         """A project whose Qdrant collection was never provisioned holds no
         prior corrections: the plain found=False record, with no write and no
@@ -18949,7 +18785,7 @@ class TestHarnessReconcileStatusCorrection:
         missing = missing_collection_404(collection)
 
         with (
-            _real_metadata_read_raising(harness, mock_config, missing),
+            _real_metadata_read_raising(harness, mock_config, build_memory_service, missing),
             caplog.at_level(logging.INFO),
         ):
             result = await harness._reconcile_status_correction(
@@ -18972,7 +18808,8 @@ class TestHarnessReconcileStatusCorrection:
 
     @pytest.mark.asyncio
     async def test_non_missing_collection_failure_still_errors_via_the_primitive(
-        self, journal, event_buffer, mock_memory_service, mock_config, caplog
+        self, journal, event_buffer, mock_memory_service, mock_config, caplog,
+        build_memory_service,
     ):
         """Boundary: ONLY the missing-collection 404 degrades.  A 500 from the
         same client is a real backend failure and must keep surfacing as an
@@ -18982,7 +18819,7 @@ class TestHarnessReconcileStatusCorrection:
         failure = UnexpectedResponse(500, 'Internal Server Error', b'boom', httpx.Headers())
 
         with (
-            _real_metadata_read_raising(harness, mock_config, failure),
+            _real_metadata_read_raising(harness, mock_config, build_memory_service, failure),
             caplog.at_level(logging.INFO),
         ):
             result = await harness._reconcile_status_correction(
@@ -19861,300 +19698,6 @@ class TestFullCycleWiringIndexHealth:
         )
 
 
-# ---------------------------------------------------------------------------
-# _maybe_escalate_stale_task_count_snapshot — task 2278 step-9/10
-# ---------------------------------------------------------------------------
-
-
-def _snapshot_stage_reports(stat: int | None, key: str = SNAPSHOT_WRITTEN_STAT_KEY) -> dict:
-    """Build a stage_reports dict carrying (or omitting) the freshness stat.
-
-    Raw-dict shape (not a StageReport model) — extract_snapshot_written
-    handles both, and the raw shape keeps these test doubles lightweight.
-
-    *key* selects the stat spelling. It survives the task-3488 retirement of
-    the pre-rename alias for exactly one caller — _make_prior_run, used by
-    TestPreRenameJournalRowIsNoLongerHonored to build a fixture carrying the
-    old spelling, in order to assert it is now read as UNKNOWN rather than as
-    a miss. Every other caller takes the default.
-    """
-    if stat is None:
-        return {}
-    return {'task_knowledge_sync': {'stats': {key: stat}}}
-
-
-def _make_current_run(run_id: str, stat: int | None) -> ReconciliationRun:
-    """Build a real ReconciliationRun (not a SimpleNamespace stand-in) so it
-    type-checks against _maybe_escalate_stale_task_count_snapshot's ``run:
-    ReconciliationRun`` parameter — mirrors the ``_make_fake_rfc`` convention
-    used elsewhere in this file.
-    """
-    return ReconciliationRun(
-        id=run_id,
-        project_id='test-project',
-        run_type=RunType.full,
-        trigger_reason='test',
-        started_at=datetime.now(UTC),
-        stage_reports=_snapshot_stage_reports(stat),
-    )
-
-
-def _make_prior_run(
-    run_id: str, run_type: str, status: str, stat: int | None, *, offset_seconds: int,
-    key: str = SNAPSHOT_WRITTEN_STAT_KEY,
-) -> ReconciliationRun:
-    """Build a real ReconciliationRun for prior-run journal fixtures (see
-    _make_current_run for why this isn't a SimpleNamespace)."""
-    return ReconciliationRun(
-        id=run_id,
-        project_id='test-project',
-        run_type=RunType(run_type),
-        trigger_reason='test',
-        started_at=datetime.now(UTC) - timedelta(seconds=offset_seconds),
-        status=RunStatus(status),
-        stage_reports=_snapshot_stage_reports(stat, key),
-    )
-
-
-class TestMaybeEscalateStaleTaskCountSnapshot:
-    """_maybe_escalate_stale_task_count_snapshot(project_id, run_id, run).
-
-    Escalates category 'recon_stale_task_count_snapshot' after 2+ consecutive
-    full-cycle CONFIRMED misses, filtering prior runs to run_type=='full' AND
-    status=='completed' so remediation/targeted/failed runs neither count
-    toward nor reset the streak.
-    """
-
-    @staticmethod
-    def _escalate_call_category_and_finding(mock_escalate):
-        call = mock_escalate.call_args
-        category = call.args[0] if len(call.args) >= 1 else call.kwargs.get('category')
-        run_id = call.args[1] if len(call.args) >= 2 else call.kwargs.get('run_id')
-        finding = call.kwargs.get('finding')
-        return category, run_id, finding
-
-    @pytest.mark.asyncio
-    async def test_two_consecutive_full_cycle_misses_escalates(
-        self, journal, event_buffer, mock_memory_service,
-    ):
-        """(a) current miss + 1 prior full/completed miss -> streak 2 -> escalate."""
-        harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        project_id = 'test-project'
-        run_id = 'run-current'
-        run = _make_current_run(run_id, 0)
-        harness.journal.get_recent_runs = AsyncMock(return_value=[
-            _make_prior_run('run-prior-1', 'full', 'completed', 0, offset_seconds=100),
-        ])
-        harness._escalate = MagicMock()
-
-        await harness._maybe_escalate_stale_task_count_snapshot(project_id, run_id, run)
-
-        harness._escalate.assert_called_once()
-        category, esc_run_id, finding = self._escalate_call_category_and_finding(harness._escalate)
-        assert category == 'recon_stale_task_count_snapshot'
-        assert esc_run_id == run_id
-        assert finding['affected_ids'] == [f'task_count_snapshot:{project_id}']
-
-    @pytest.mark.asyncio
-    async def test_single_miss_below_threshold_not_called(
-        self, journal, event_buffer, mock_memory_service,
-    ):
-        """(b) current miss + no prior full-cycle misses -> streak 1 -> NOT called."""
-        harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        run = _make_current_run('run-current', 0)
-        harness.journal.get_recent_runs = AsyncMock(return_value=[])
-        harness._escalate = MagicMock()
-
-        await harness._maybe_escalate_stale_task_count_snapshot('test-project', 'run-current', run)
-
-        harness._escalate.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_current_written_not_called(
-        self, journal, event_buffer, mock_memory_service,
-    ):
-        """(c) current cycle wrote the snapshot -> NOT called, regardless of priors."""
-        harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        run = _make_current_run('run-current', 1)
-        harness.journal.get_recent_runs = AsyncMock(return_value=[
-            _make_prior_run('run-prior-1', 'full', 'completed', 0, offset_seconds=100),
-        ])
-        harness._escalate = MagicMock()
-
-        await harness._maybe_escalate_stale_task_count_snapshot('test-project', 'run-current', run)
-
-        harness._escalate.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_current_stat_absent_not_called(
-        self, journal, event_buffer, mock_memory_service,
-    ):
-        """(d) current cycle's stat is absent (unknown) -> NOT called.
-
-        Deliberately NOT parametrized over both stat spellings: ``stat=None``
-        makes _snapshot_stage_reports return an EMPTY dict, so no stat key of
-        either spelling is ever read on the current run, and the early return
-        happens before the priors matter.
-        """
-        harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        run = _make_current_run('run-current', None)
-        harness.journal.get_recent_runs = AsyncMock(return_value=[
-            _make_prior_run('run-prior-1', 'full', 'completed', 0, offset_seconds=100),
-        ])
-        harness._escalate = MagicMock()
-
-        await harness._maybe_escalate_stale_task_count_snapshot('test-project', 'run-current', run)
-
-        harness._escalate.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_blocked_project_not_called_despite_long_streak(
-        self, journal, event_buffer, mock_memory_service,
-    ):
-        """(e) is_snapshot_write_blocked project (know_live) -> NOT called.
-
-        Also asserts the efficiency fix (amendment round, reviewer finding):
-        the blocked check short-circuits BEFORE the journal read, so a
-        blocked project's cycle never issues a get_recent_runs query or
-        rebuilds/sorts a prior-flags list that evaluate_snapshot_cadence
-        would discard anyway.
-
-        Deliberately NOT parametrized over both stat spellings: that same
-        short-circuit returns before any stat is read, so the key never
-        participates in the outcome.
-        """
-        harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        run = _make_current_run('run-current', 0)
-        harness.journal.get_recent_runs = AsyncMock(return_value=[
-            _make_prior_run('run-prior-1', 'full', 'completed', 0, offset_seconds=100),
-            _make_prior_run('run-prior-2', 'full', 'completed', 0, offset_seconds=200),
-        ])
-        harness._escalate = MagicMock()
-
-        await harness._maybe_escalate_stale_task_count_snapshot('know_live', 'run-current', run)
-
-        assert harness._escalate.call_count == 0
-        harness.journal.get_recent_runs.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_remediation_run_interleaved_ignored_still_escalates(
-        self, journal, event_buffer, mock_memory_service,
-    ):
-        """(f1) A remediation-run miss interleaved with a full-run miss is ignored
-        (not counted), but the full-run miss still contributes -> streak 2 -> escalate."""
-        harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        run = _make_current_run('run-current', 0)
-        harness.journal.get_recent_runs = AsyncMock(return_value=[
-            _make_prior_run('run-prior-remediation', 'remediation', 'completed', 0, offset_seconds=50),
-            _make_prior_run('run-prior-full', 'full', 'completed', 0, offset_seconds=100),
-        ])
-        harness._escalate = MagicMock()
-
-        await harness._maybe_escalate_stale_task_count_snapshot('test-project', 'run-current', run)
-
-        harness._escalate.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_remediation_run_only_does_not_reach_threshold(
-        self, journal, event_buffer, mock_memory_service,
-    ):
-        """(f2) Only a remediation-run miss in history (no full-cycle prior) ->
-        filtered out entirely -> streak 1 -> NOT called."""
-        harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        run = _make_current_run('run-current', 0)
-        harness.journal.get_recent_runs = AsyncMock(return_value=[
-            _make_prior_run('run-prior-remediation', 'remediation', 'completed', 0, offset_seconds=50),
-        ])
-        harness._escalate = MagicMock()
-
-        await harness._maybe_escalate_stale_task_count_snapshot('test-project', 'run-current', run)
-
-        harness._escalate.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_failed_full_run_skipped_streak_bridges_to_next_completed(
-        self, journal, event_buffer, mock_memory_service,
-    ):
-        """(g) A failed full run is skipped (not counted, not a reset); the
-        streak bridges across it to the next completed full run's miss."""
-        harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        run = _make_current_run('run-current', 0)
-        harness.journal.get_recent_runs = AsyncMock(return_value=[
-            _make_prior_run('run-prior-failed', 'full', 'failed', 0, offset_seconds=50),
-            _make_prior_run('run-prior-completed', 'full', 'completed', 0, offset_seconds=100),
-        ])
-        harness._escalate = MagicMock()
-
-        await harness._maybe_escalate_stale_task_count_snapshot('test-project', 'run-current', run)
-
-        harness._escalate.assert_called_once()
-
-
-class TestPreRenameJournalRowIsNoLongerHonored:
-    """A pre-rename journal row must resolve as UNKNOWN, not as a miss — task 3488.
-
-    This class pins the DELIBERATE post-retirement contract END TO END: a
-    pre-rename prior row plus a confirmed current miss must flow all the way
-    through _maybe_escalate_stale_task_count_snapshot without escalating.
-    That wiring — streak stops -> _escalate not called — is what this test
-    uniquely covers.
-
-    It is NOT the primary guard on extract_snapshot_written itself. That is
-    test_pre_rename_key_0_is_unknown_on_stage_report (and its raw-dict twin)
-    in tests/reconciliation/test_task_count_snapshot_cadence.py, which catch
-    a re-introduced legacy-key fallback — or a `.get(...) or ...` chain that
-    recreates it — at the unit level, without standing up a harness, a
-    journal double and two ReconciliationRun models.
-
-    Direction matters, and it is fail-SAFE. A pre-rename blob now reads
-    None, and compute_snapshot_miss_streak STOPS on unknown rather than
-    counting it — so retirement can under-escalate by at most one cycle and
-    can never over-escalate. That is the safe side of a guard whose job is
-    to notice an absence.
-
-    Retirement was gated on a measurement, not an assumption: at the time
-    the alias was deleted, all 24 in-window full+completed pre-rename rows
-    (my_solar_challenge 11, pump_web_ui 13) carried value 1, and a value of
-    1 is indistinguishable from unknown to the streak — both break the loop.
-    Value 0 is the only value where the fallback could change a streak, and
-    no in-window row carried it. See task 3488 / esc-3488-2.
-
-    The fixture uses the RAW LITERAL pre-rename spelling rather than a
-    constant: the constant is gone, and the literal is what real journal
-    blobs actually contain, which makes this a true regression guard rather
-    than a tautology over a symbol.
-    """
-
-    @pytest.mark.asyncio
-    async def test_legacy_keyed_prior_miss_no_longer_tips_the_streak(
-        self, journal, event_buffer, mock_memory_service,
-    ):
-        """Current run is a CONFIRMED miss under the new key; the single
-        prior full+completed run carries ONLY the pre-rename spelling, also
-        with value 0.
-
-        Before retirement the legacy 0 resolved False, the streak reached
-        1 (prior) + 1 (current) == TASK_COUNT_SNAPSHOT_MISS_THRESHOLD and
-        the escalation FIRED. After retirement the prior row is unknown, the
-        streak stops at 1 < 2, and nothing fires.
-        """
-        harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        run = _make_current_run('run-current', 0)
-        harness.journal.get_recent_runs = AsyncMock(return_value=[
-            _make_prior_run(
-                'run-prior-pre-rename', 'full', 'completed', 0,
-                offset_seconds=100, key='task_count_snapshot_written',
-            ),
-        ])
-        harness._escalate = MagicMock()
-
-        await harness._maybe_escalate_stale_task_count_snapshot(
-            'test-project', 'run-current', run,
-        )
-
-        harness._escalate.assert_not_called()
-
-
 # ── Tests for Task 2417: reconciliation freshness pre-check wiring ───────
 
 
@@ -20744,9 +20287,9 @@ async def test_run_full_cycle_attributes_drained_events_to_run_id(
         f'2 events it drained via buffer.drain(); restore_drained(run_id=run_a.id) '
         f'restored {restored_a}'
     )
-    # Drain them back out (no run_id — mirrors an untracked legacy drain) so
-    # the next scenario starts from an empty 'buffered' set.
-    await event_buffer.drain('test-project')
+    # Drain them back out so the next scenario starts from an empty
+    # 'buffered' set.
+    await event_buffer.drain('test-project', run_id='scenario-a-cleanup')
 
     # (b) Iterator-fed path: events pre-drained by the caller must be
     # attributed via buffer.mark_drained_run_id(project_id, event_ids, run_id).
@@ -20756,8 +20299,9 @@ async def test_run_full_cycle_attributes_drained_events_to_run_id(
     pre_drained = [_make_event(), _make_event()]
     for e in pre_drained:
         await event_buffer.push(e)
-    # Pre-drain with no run_id, so only run_full_cycle can attribute them.
-    await event_buffer.drain('test-project')
+    # Pre-drained under another run's id, as BacklogIterator's drain_by_ids
+    # does; run_full_cycle must re-attribute them to its own run.
+    await event_buffer.drain('test-project', run_id='pre-drain-chunk')
 
     run_b = await harness.run_full_cycle(
         'test-project', 'backlog_chunk:1:2', events=pre_drained,
@@ -21669,12 +21213,12 @@ def _orch_finding(**over) -> dict:
 
 
 def _wire_orchestrator_queue(harness, tmp_path, monkeypatch, *, live=True):
-    """Point 'test-project' at *tmp_path* and force the orchestrator-liveness gate."""
+    """Point 'test-project' at *tmp_path* and force the orchestrator-lock gate."""
     import fused_memory.reconciliation.harness as _h
 
     harness._known_projects = dict(harness._known_projects)
     harness._known_projects['test-project'] = str(tmp_path)
-    monkeypatch.setattr(_h, 'is_orchestrator_live_for', lambda _root: live)
+    monkeypatch.setattr(_h, 'is_orchestrator_lock_held', lambda _root: live)
     return escalation_queue_dir(tmp_path)
 
 
@@ -21719,13 +21263,17 @@ def _promote_like_orphan_reaper(queue, esc_id) -> str:
     """Simulate `orchestrator/harness.py::Harness._reap_orphan_l0_escalations` promotion.
 
     orchestrator is not a fused-memory dependency, so the record it builds is
-    reproduced here: a NEW L1 with a prefixed summary and a suffixed detail,
-    and the original L0 dismissed.
+    reproduced here. The shape's single home is
+    `orchestrator/src/orchestrator/l0_promotion.py::promote_l0_to_l1`: a NEW L1
+    carrying the L0's finding behind a prefixed summary, a detail with a
+    provenance line and the reaper's branch note appended, and the original L0
+    dismissed with a resolution naming the L1.
     """
     from escalation.models import Escalation  # type: ignore[import-untyped]
 
     esc = queue.get(esc_id)
     promoted_id = queue.make_id(esc.task_id)
+    why = f'orphan L0 for task_id={esc.task_id} (no active workflow)'
     queue.submit(Escalation(
         id=promoted_id,
         task_id=esc.task_id,
@@ -21734,20 +21282,77 @@ def _promote_like_orphan_reaper(queue, esc_id) -> str:
         category=esc.category,
         summary=f'Orphan L0 (900s old, no active workflow): {esc.summary}',
         detail=(
-            (esc.detail or '')
-            + '\n\n[note] originating worktree may be reaped; branch=task/'
-            + esc.task_id
+            f'{esc.detail}\n\n[promoted from {esc.id}: {why}]'
+            f'\n\n[note] originating worktree may be reaped; branch=task/{esc.task_id}'
         ),
-        suggested_action='manual_intervention',
+        suggested_action=esc.suggested_action or 'manual_intervention',
+        workflow_state=esc.workflow_state,
         level=1,
+        options=list(esc.options),
+        evidence=list(esc.evidence),
+        root_cause=esc.root_cause,
+        project_id=esc.project_id,
     ))
     queue.resolve(
         esc_id,
-        f'Auto-promoted to level 1 — orphan L0 for task_id={esc.task_id}',
+        f'Auto-promoted to level 1 as {promoted_id} — {why}',
         dismiss=True,
         resolved_by='harness-orphan-reaper',
     )
     return promoted_id
+
+
+def _promote_like_info_l0_router(queue, esc_id) -> str:
+    """Simulate `orchestrator/escalation_router.py::_promote`, the curator-refusal fallback.
+
+    orchestrator is not a fused-memory dependency, so its close is reproduced
+    here: the L0 dismissed by the router with no resolution class, and a NEW L1
+    whose detail is the L0's followed by the router's `[info-l0-router]` block.
+    """
+    from escalation.models import Escalation
+
+    esc = queue.get(esc_id)
+    promoted_id = queue.make_id(esc.task_id)
+    queue.resolve(
+        esc_id,
+        f'Promoted by the info-L0 router (orphan-reaper) to {promoted_id}: ticket_refused',
+        dismiss=True,
+        resolved_by='info-l0-router',
+    )
+    queue.submit(Escalation(
+        id=promoted_id,
+        task_id=esc.task_id,
+        agent_role='harness-info-l0-router',
+        severity=esc.severity,
+        category=esc.category,
+        summary=f'Info note not converted to a task (ticket_refused): {esc.summary}'[:200],
+        detail=(
+            (esc.detail or esc.summary)
+            + '\n\n[info-l0-router] This info note was not converted to a task: '
+            'ticket_refused (curator ticket tkt_1: duplicate).'
+        ),
+        suggested_action='convert_to_task',
+        level=1,
+    ))
+    return promoted_id
+
+
+def _convert_like_info_l0_router(queue, esc_id, converted_task_id='9001') -> None:
+    """Simulate `orchestrator/escalation_router.py::_close_converted`.
+
+    orchestrator is not a fused-memory dependency, so the close it makes once
+    the curator converts an info L0 to a task is reproduced here.
+    """
+    from escalation.disposition import ConvertViaCurator
+
+    queue.resolve(
+        esc_id,
+        'converted — closed by the info-L0 router (orphan-reaper, exit orphan): '
+        f'converted:{converted_task_id}',
+        dismiss=True,
+        resolved_by='info-l0-router',
+        resolution_class=ConvertViaCurator.resolution_class,
+    )
 
 
 def test_file_finding_task_escalation_lands_a_record_on_the_real_task(
@@ -21830,22 +21435,19 @@ def test_routed_record_is_invisible_to_the_orchestrator_l1_guards(
 
     `EscalationQueue.has_open_l1` is LEVEL-1-ONLY
     (`escalation/queue.py::EscalationQueue.has_open_l1`, which delegates to
-    `get_by_task(task_id, status='pending', level=1)`), and the orchestrator
-    reads it UNCATEGORIZED — i.e. "is a human already on this task?" — at a
-    spread of guards that divert or suppress real work: the external-dep,
-    cross-repo and substrate-flip block-and-escalate paths in
-    `orchestrator/harness.py`, plus TWO sites in `orchestrator/workflow.py`. That population is enumerated authoritatively,
+    `get_by_task(task_id, status='pending', level=1)`), and the orchestrator's
+    guards that divert real work — "is a human already on this task?" — read
+    pending LEVEL-1 records only.
+    That population is enumerated authoritatively,
     in `path::symbol` form, in the `FINDING_TASK_ESCALATION_LEVEL` comment block
     of `fused_memory/reconciliation/finding_task_escalation.py` — read it there
     rather than restating it here, and do not reintroduce bare line pins
     (CLAUDE.md: cite as `path/to/module.py::symbol`, never `module.py:1234`).
-    Deliberately a POINTER and not a summary-with-names: an earlier revision
-    named one of the two workflow.py sites and read as if that were the whole
-    set, which is how the block's own list came to be missing one (see the
-    correction note in it).
+    Deliberately a POINTER and not a summary-with-names: a summary here would
+    read as the whole set and drift from the block's list.
 
-    A recon-authored L1 would answer YES to every one of them, turning a
-    PASSIVE observation into a gate on dispatch. The two assertions below are
+    A recon-authored L1 sitting on the task could answer YES to them, turning
+    a PASSIVE observation into a gate on dispatch. The two assertions below are
     together the executable proof that the collision class is closed WITHOUT
     sacrificing the acceptance criterion — the record is still on the task's
     own ladder, it simply is not an L1.
@@ -21863,10 +21465,10 @@ def test_routed_record_is_invisible_to_the_orchestrator_l1_guards(
 
     queue = EscalationQueue(queue_dir)
 
-    # (1) Invisible to every uncategorized L1 guard above.
+    # (1) Invisible to every level-1 guard above.
     assert queue.has_open_l1('4458') is False, (
         'a routed recon finding must NOT register as an open L1 — that is the '
-        'signal every uncategorized orchestrator guard reads as "a human is '
+        'signal every orchestrator level-1 guard reads as "a human is '
         'handling this task"'
     )
 
@@ -22174,6 +21776,114 @@ def test_resolved_prior_record_does_not_suppress_a_refile(
     assert [e.id for e in EscalationQueue(queue_dir).get_pending()] == [second]
 
 
+def test_router_converted_prior_record_holds_back_the_refile(
+    journal, event_buffer, mock_memory_service, tmp_path, monkeypatch,
+):
+    """Dedupe matrix (e): a router conversion is not an adjudication.
+
+    The curator already turned the finding into a task, so refiling it every
+    cycle would only mint one L0 plus one curator ticket per cycle (task 7894).
+    """
+    from escalation.queue import EscalationQueue
+
+    harness = _make_test_harness(journal, event_buffer, mock_memory_service)
+    queue_dir = _wire_orchestrator_queue(harness, tmp_path, monkeypatch)
+
+    first = harness._file_finding_task_escalation('test-project', 'run-1', _orch_finding(), 4)
+    assert first
+    _convert_like_info_l0_router(EscalationQueue(queue_dir), first)
+
+    second = harness._file_finding_task_escalation('test-project', 'run-2', _orch_finding(), 5)
+
+    assert second is None, f'a freshly converted finding must not refile, got {second!r}'
+    assert _routed_records(queue_dir) == []
+    converted = EscalationQueue(queue_dir).get(first)
+    assert converted is not None and converted.refiles_suppressed == 1, (
+        'the held-back refile must leave the INV-4 storm counter on the converted record'
+    )
+
+
+def test_conversion_of_one_finding_does_not_hold_back_a_distinct_one(
+    journal, event_buffer, mock_memory_service, tmp_path, monkeypatch,
+):
+    """The conversion hold is keyed on the finding fingerprint, not on the task."""
+    from escalation.queue import EscalationQueue
+
+    harness = _make_test_harness(journal, event_buffer, mock_memory_service)
+    queue_dir = _wire_orchestrator_queue(harness, tmp_path, monkeypatch)
+
+    first = harness._file_finding_task_escalation('test-project', 'run-1', _orch_finding(), 4)
+    assert first
+    _convert_like_info_l0_router(EscalationQueue(queue_dir), first)
+
+    distinct = harness._file_finding_task_escalation(
+        'test-project', 'run-2', _orch_finding_b(), 4,
+    )
+
+    assert distinct and distinct != first, (
+        f'a conversion of another finding must not hold this one back, got {distinct!r}'
+    )
+
+
+def test_conversion_older_than_the_recurrence_window_does_not_hold_back_the_refile(
+    journal, event_buffer, mock_memory_service, tmp_path, monkeypatch,
+):
+    """Past the window a persisting finding refiles, and the curator judges it again."""
+    from escalation.queue import EscalationQueue
+
+    harness = _make_test_harness(journal, event_buffer, mock_memory_service)
+    queue_dir = _wire_orchestrator_queue(harness, tmp_path, monkeypatch)
+
+    first = harness._file_finding_task_escalation('test-project', 'run-1', _orch_finding(), 4)
+    assert first
+    _convert_like_info_l0_router(EscalationQueue(queue_dir), first)
+    archived = next(queue_dir.rglob(f'{first}.json'))
+    data = json.loads(archived.read_text())
+    data['resolved_at'] = (datetime.now(UTC) - timedelta(hours=25)).isoformat()
+    archived.write_text(json.dumps(data, indent=2))
+
+    second = harness._file_finding_task_escalation('test-project', 'run-2', _orch_finding(), 5)
+
+    assert second and second != first, (
+        f'a conversion older than the recurrence window must not hold back a refile, '
+        f'got {second!r}'
+    )
+
+
+@pytest.mark.parametrize(
+    'promote',
+    [_promote_like_orphan_reaper, _promote_like_info_l0_router],
+    ids=['orphan-reaper', 'info-l0-router-refusal'],
+)
+def test_promotion_is_not_a_conversion(
+    promote, journal, event_buffer, mock_memory_service, tmp_path, monkeypatch,
+):
+    """A promoted and then adjudicated finding refiles: promotion never stamps 'converted'.
+
+    The dismissed L0 carries no 'converted' class, and the promoted L1's
+    suffixed detail carries no readable fingerprint, so neither holds it back.
+    Both promoters a routed L0 can meet are run: the orphan reaper (router
+    off) and the info-L0 router's fallback after a curator refusal (router on,
+    the default).
+    """
+    from escalation.queue import EscalationQueue
+
+    harness = _make_test_harness(journal, event_buffer, mock_memory_service)
+    queue_dir = _wire_orchestrator_queue(harness, tmp_path, monkeypatch)
+    queue = EscalationQueue(queue_dir)
+
+    first = harness._file_finding_task_escalation('test-project', 'run-1', _orch_finding(), 4)
+    assert first
+    promoted = promote(queue, first)
+    queue.resolve(promoted, 'adjudicated by operator')
+
+    after = harness._file_finding_task_escalation('test-project', 'run-2', _orch_finding(), 5)
+
+    assert after and after not in (first, promoted), (
+        f'an adjudicated promotion must let the refile through, got {after!r}'
+    )
+
+
 def test_dead_orchestrator_files_nothing_and_creates_no_queue_directory(
     journal, event_buffer, mock_memory_service, tmp_path, monkeypatch,
 ):
@@ -22469,6 +22179,53 @@ async def test_two_persistent_findings_on_one_task_in_one_cycle_yield_two_record
         and e.summary.startswith('Persistently unresolved after remediation')
     }
     assert routed_fps == recon_fps, (routed_fps, recon_fps)
+
+
+@pytest.mark.asyncio
+async def test_converted_routed_record_is_not_refiled_by_the_next_cycle(
+    journal, event_buffer, mock_memory_service, tmp_path, monkeypatch,
+):
+    """The task-7894 loop, end to end: no refile once the router has converted.
+
+    After the port-8103 watcher closes the recon-queue twin, `_escalate` is
+    quiet for the recurrence window but the routed filer is called again on
+    every cycle. Without the conversion hold each such cycle files one more
+    routed L0, which the info-L0 router hands to the curator again.
+    """
+    from escalation.queue import EscalationQueue
+
+    from fused_memory.reconciliation.harness import (
+        _INTEGRITY_FINDING_RECURRENCE_THRESHOLD,
+    )
+
+    harness, recon_queue = _make_queued_test_harness(
+        journal, event_buffer, mock_memory_service, tmp_path, subdir='recon-esc',
+    )
+    orch_queue_dir = _wire_orchestrator_queue(harness, tmp_path, monkeypatch)
+    _wire_remediation_tree(harness, ['4458'])
+    finding = _orch_finding()
+
+    await _drive_cycle(
+        harness, journal, event_buffer, finding,
+        n_seed=max(1, _INTEGRITY_FINDING_RECURRENCE_THRESHOLD - 2),
+    )
+
+    routed = _routed_records(orch_queue_dir)
+    twins = [e for e in recon_queue.get_pending() if e.category == 'recon_integrity_issue']
+    assert len(routed) == 1, [e.id for e in routed]
+    assert len(twins) == 1, [e.id for e in twins]
+
+    recon_queue.resolve(
+        twins[0].id, 'closed by the watcher', dismiss=True, resolved_by='escalation-watcher',
+    )
+    _convert_like_info_l0_router(EscalationQueue(orch_queue_dir), routed[0].id)
+
+    await _drive_cycle(harness, journal, event_buffer, finding, n_seed=0)
+
+    assert _routed_records(orch_queue_dir) == [], (
+        'the next cycle refiled a finding the info-L0 router had just converted: '
+        f'{[e.id for e in _routed_records(orch_queue_dir)]}'
+    )
 
 
 # The four tests below are the VOLUME-PARITY guarantee made executable. Each

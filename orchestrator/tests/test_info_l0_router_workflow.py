@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _curator_fake import FakeCurator
+from _info_l0_router_fixtures import disposition_rows, reaper_harness, router_reaper_config
 from _orch_helpers import wait_responsive
 from _workflow_helpers import (
     AgentStub,
@@ -29,8 +31,7 @@ from test_workflow_escalated_steward_stall import _wire_resolve_callback
 
 from orchestrator.config import GitConfig, OrchestratorConfig, TimeoutsConfig, UnblockAutoConfig
 from orchestrator.escalation_router import ROUTER_ID, hold_note, read_hold
-from orchestrator.event_store import EventStore, EventType
-from orchestrator.harness import Harness
+from orchestrator.event_store import EventStore
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome, WorkflowState
 from orchestrator.workflow_types import (
@@ -41,6 +42,8 @@ from orchestrator.workflow_types import (
     StewardResolved,
     TerminalReport,
 )
+
+pytestmark = pytest.mark.medium
 
 TASK_ID = '42'
 
@@ -72,11 +75,14 @@ def _assignment() -> TaskAssignment:
     )
 
 
-def _workflow(tmp_path: Path, *, router_enabled: bool) -> tuple[TaskWorkflow, EscalationQueue]:
+def _workflow(
+    tmp_path: Path, *, router_enabled: bool, queue: EscalationQueue | None = None,
+    steward_factory: type | None = None,
+) -> tuple[TaskWorkflow, EscalationQueue]:
     config = _config(tmp_path, router_enabled=router_enabled)
     workflow, _scheduler, queue = _build_workflow_with_escalation(
         config, _make_git_ops(config.project_root), _assignment(), AgentStub(), tmp_path,
-        spawn_merge_worker=False,
+        spawn_merge_worker=False, steward_factory=steward_factory, queue=queue,
     )
     return workflow, queue
 
@@ -329,6 +335,185 @@ class TestTheWaitHoldsWhileAStewardIsLive:
         assert workflow._steward_wait_expired is True
 
 
+class _StallingQueue(EscalationQueue):
+    """An escalation queue that runs a one-shot hook at the start of its next pending-L0 scan."""
+
+    on_next_pending_l0_scan: Callable[[], None] | None = None
+
+    def get_by_task(
+        self, task_id: str, status: str | None = None, level: int | None = None,
+        agent_role: str | None = None,
+    ) -> list[Escalation]:
+        hook = self.on_next_pending_l0_scan
+        if hook is not None and status == 'pending' and level == 0:
+            self.on_next_pending_l0_scan = None
+            hook()
+        return super().get_by_task(task_id, status=status, level=level, agent_role=agent_role)
+
+
+def _deadline_straddling_steward(
+    queue: _StallingQueue, *, settle_now: asyncio.Event, hook: Callable[[], None], stops: list[str],
+) -> type:
+    """A live steward that settles the blocking L0, arms *hook*, then settles the rest once *settle_now* is set."""
+
+    class _Steward:
+        def __init__(self, wt_path, cfg_dir):
+            self._loop: asyncio.Task | None = None
+
+        def set_outcome_channel(self, channel: asyncio.Queue) -> None:
+            pass
+
+        def set_wip_probe(self, probe) -> None:
+            pass
+
+        async def start(self) -> None:
+            self._loop = asyncio.create_task(self._handle_l0s())
+
+        async def _handle_l0s(self) -> None:
+            for esc in queue.get_by_task(TASK_ID, status='pending', level=0):
+                if esc.severity == 'blocking':
+                    queue.resolve(esc.id, 'steward settled it', resolved_by='steward')
+            queue.on_next_pending_l0_scan = hook
+            await settle_now.wait()
+            for esc in queue.get_by_task(TASK_ID, status='pending', level=0):
+                queue.resolve(esc.id, 'steward settled the note', resolved_by='steward')
+
+        async def stop(self) -> None:
+            stops.append(_info_note_status(queue))
+            assert self._loop is not None
+            self._loop.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._loop
+
+    return _Steward
+
+
+@contextlib.contextmanager
+def _jumpable_loop_clock() -> Iterator[Callable[[float], None]]:
+    """Let the running loop's ``time()`` jump ahead for the block; yields ``jump(seconds)``.
+
+    A jump makes every timer it passes due on the loop's next turn, as a real
+    stall that long would, without spending the wall-clock time.
+    """
+    loop = asyncio.get_running_loop()
+    if 'time' in vars(loop):
+        raise RuntimeError(f'{loop!r} already carries an instance-level time() override')
+    own_time = loop.time
+    jumped = 0.0
+
+    def jumped_time() -> float:
+        return own_time() + jumped
+
+    def jump(seconds: float) -> None:
+        nonlocal jumped
+        jumped += seconds
+
+    loop.time = jumped_time
+    try:
+        yield jump
+    finally:
+        del loop.time
+
+
+StallHookFactory = Callable[
+    [asyncio.AbstractEventLoop, asyncio.Event, Callable[[], None]], Callable[[], None],
+]
+
+
+def _release_then_stall(settle_now: asyncio.Event, stall: Callable[[], None]) -> Callable[[], None]:
+    def release_then_stall() -> None:
+        settle_now.set()
+        stall()
+
+    return release_then_stall
+
+
+def _stall_in_the_turn_after_the_scan(
+    loop: asyncio.AbstractEventLoop, settle_now: asyncio.Event, stall: Callable[[], None],
+) -> Callable[[], None]:
+    """Release the steward and stall the loop one turn later, once the wait has suspended."""
+    release_then_stall = _release_then_stall(settle_now, stall)
+
+    def hook() -> None:
+        loop.call_soon(release_then_stall)
+
+    return hook
+
+
+def _stall_inside_the_scan(
+    loop: asyncio.AbstractEventLoop, settle_now: asyncio.Event, stall: Callable[[], None],
+) -> Callable[[], None]:
+    """Release the steward, then stall the loop inside the scan itself, before the wait has yielded."""
+    return _release_then_stall(settle_now, stall)
+
+
+async def _wait_through_a_loop_stall(
+    tmp_path: Path, *, hook_for: StallHookFactory,
+) -> tuple[TaskWorkflow, EscalationQueue, Escalation, Escalation, list[str]]:
+    """run()'s ESCALATED sequence, with *hook_for*'s stall injected into the wait's next L0 scan.
+
+    The stall jumps the loop's clock past the wait's whole window.
+    """
+    config = _config(tmp_path, router_enabled=True)
+    past_the_window = config.timeouts.steward + config.steward_completion_timeout + 0.1
+    queue = _StallingQueue(tmp_path / 'escalation_queue')
+    settle_now = asyncio.Event()
+    stops: list[str] = []
+    with _jumpable_loop_clock() as jump_clock:
+        hook = hook_for(asyncio.get_running_loop(), settle_now, lambda: jump_clock(past_the_window))
+        workflow, _ = _workflow(
+            tmp_path, router_enabled=True, queue=queue,
+            steward_factory=_deadline_straddling_steward(
+                queue, settle_now=settle_now, hook=hook, stops=stops,
+            ),
+        )
+        _wire_resolve_callback(queue, workflow)
+        blocking = _submit(queue, severity='blocking')
+        info = _submit(queue, severity='info')
+        worktree = tmp_path / 'wt'
+        worktree.mkdir()
+        workflow.worktree = worktree
+        await workflow._ensure_steward_started()
+        try:
+            await workflow._wait_for_resolution()
+        finally:
+            steward_still_live = workflow._steward
+            observed_stops = list(stops)
+            if steward_still_live is not None:
+                await steward_still_live.stop()
+    return workflow, queue, blocking, info, observed_stops
+
+
+@pytest.mark.asyncio
+@pytest.mark.timing(reason='a loop stall past the wait deadline is the behaviour under test')
+class TestALoopStallAtTheDeadlineIsNotAGiveUp:
+    """A settle already due when the wait's deadline fires counts, however long the loop stalls."""
+
+    async def test_a_settle_due_in_the_turn_the_deadline_fires_is_a_clear_not_a_give_up(
+        self, tmp_path: Path,
+    ):
+        workflow, queue, blocking, info, stops = await _wait_through_a_loop_stall(
+            tmp_path, hook_for=_stall_in_the_turn_after_the_scan,
+        )
+
+        assert stops == []
+        assert _status(queue, info) == 'resolved'
+        assert _status(queue, blocking) == 'resolved'
+        assert workflow._steward_wait_expired is False
+
+    async def test_a_loop_stall_inside_the_waits_own_scan_still_runs_the_settle_already_due(
+        self, tmp_path: Path,
+    ):
+        workflow, queue, blocking, info, stops = await _wait_through_a_loop_stall(
+            tmp_path, hook_for=_stall_inside_the_scan,
+        )
+
+        assert stops == []
+        assert _status(queue, info) == 'resolved'
+        assert _status(queue, blocking) == 'resolved'
+        assert workflow._steward_wait_expired is False
+
+
 def _finalizer_workflow(
     tmp_path: Path, *, router_enabled: bool = True,
 ) -> tuple[TaskWorkflow, EscalationQueue, FakeCurator, list[str]]:
@@ -387,12 +572,6 @@ def _current(queue: EscalationQueue, esc: Escalation) -> Escalation:
     return current
 
 
-def _dispositions(workflow: TaskWorkflow) -> list[dict]:
-    store = workflow.event_store
-    assert store is not None
-    return [row['data'] for row in store.fetch_events_by_type(EventType.info_l0_dispositioned)]
-
-
 def _unrouted_info_notes(queue: EscalationQueue) -> list[Escalation]:
     return [
         e for e in queue.get_by_task(TASK_ID, status='pending', level=0)
@@ -403,22 +582,11 @@ def _unrouted_info_notes(queue: EscalationQueue) -> list[Escalation]:
 async def _reaper_l1s_after_aging(config: MagicMock, queue: EscalationQueue) -> list[Escalation]:
     """One orphan-reaper pass over *queue*'s directory with every note past a
     zero-second orphan timeout; returns the verbatim promotions it filed."""
-    config.orphan_l0_timeout_secs = 0.0
-    config.orphan_l0_dispatch_freshness_secs = 120.0
-    config.info_l0_router_enabled = True
-    config.info_l0_router_ticket_timeout_secs = 900.0
-    config.info_l0_router_max_conversions_per_sweep = 20
-    with (
-        patch('orchestrator.harness.McpLifecycle'),
-        patch('orchestrator.harness.Scheduler'),
-        patch('orchestrator.harness.BriefingAssembler'),
-    ):
-        harness = Harness(config)
-    harness.scheduler.is_actively_held = MagicMock(return_value=False)
-    harness.scheduler.get_task = AsyncMock(return_value={'status': 'done', 'metadata': {}})
-    harness.scheduler.dispatch_tool = FakeCurator()
     reaper_queue = EscalationQueue(queue.queue_dir)
-    harness._escalation_queue = reaper_queue
+    harness = reaper_harness(
+        router_reaper_config(config, orphan_timeout_secs=0.0), reaper_queue,
+        curator=FakeCurator(), task_row={'status': 'done', 'metadata': {}},
+    )
     await harness._reap_orphan_l0_escalations()
     return [
         e for e in reaper_queue.get_pending()
@@ -463,7 +631,7 @@ class TestExitFinalizerRoutesInfoNotes:
         assert hold is not None and hold.ticket == 'tkt_1'
         assert len(curator.calls_named('submit_task')) == 1
         assert _current(queue, observation).resolution_class == 'observation-consumed'
-        rows = _dispositions(workflow)
+        rows = disposition_rows(workflow.event_store)
         assert sorted(r['class'] for r in rows) == ['convert-pending', 'observation-consumed']
         assert {(r['by'], r['exit_kind']) for r in rows} == {('workflow-finalizer', exit_kind)}
         assert await _reaper_l1s_after_aging(mock_orch_config, queue) == []
@@ -476,7 +644,7 @@ class TestExitFinalizerRoutesInfoNotes:
 
         after = _current(queue, note)
         assert (after.status, after.triaged_by) == ('pending', None)
-        (row,) = _dispositions(workflow)
+        (row,) = disposition_rows(workflow.event_store)
         assert (row['class'], row['by'], row['exit_kind']) == ('defer', 'workflow-finalizer', 'requeued')
         assert curator.calls == []
 
@@ -501,7 +669,7 @@ class TestExitFinalizerRoutesInfoNotes:
 
         assert report.outcome == WorkflowOutcome.DONE
         assert read_hold(_current(queue, note)) is not None
-        (row,) = _dispositions(workflow)
+        (row,) = disposition_rows(workflow.event_store)
         assert (row['class'], row['by'], row['exit_kind']) == (
             'convert-pending', 'workflow-finalizer', 'cancelled',
         )
@@ -518,7 +686,7 @@ class TestExitFinalizerNoOps:
 
         assert _current(queue, note).status == 'pending'
         assert curator.calls == []
-        assert _dispositions(workflow) == []
+        assert disposition_rows(workflow.event_store) == []
 
     async def test_with_the_router_disabled_the_note_is_left_alone(self, tmp_path: Path):
         workflow, queue, curator, _cleanups = _finalizer_workflow(tmp_path, router_enabled=False)
@@ -528,7 +696,7 @@ class TestExitFinalizerNoOps:
 
         assert _current(queue, note).status == 'pending'
         assert curator.calls == []
-        assert _dispositions(workflow) == []
+        assert disposition_rows(workflow.event_store) == []
 
     async def test_a_held_note_is_left_for_the_reaper(self, tmp_path: Path):
         workflow, queue, curator, _cleanups = _finalizer_workflow(tmp_path)

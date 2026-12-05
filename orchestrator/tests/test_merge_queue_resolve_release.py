@@ -19,23 +19,29 @@ Steps covered:
 These real-git cases observe the lane through an injected ``VerifyPort``
 rather than a patch of ``run_scoped_verification``.  What that does and
 does NOT stub of the post-merge gate chain is stated once, with the
-measurement behind it, in ``_merge_lane_verifier_doubles.py``'s module
-docstring.
+measurement behind it, in
+``orchestrator/tests/_merge_lane_fakes.py::FakeVerifier``'s docstring.
 """
 
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from _merge_lane_fakes import lane_scene_config, main_health_probe_spawned
-from _merge_lane_verifier_doubles import ScriptedVerifier
+from _git_fixtures import seed_repo
+from _merge_lane_fakes import (
+    FakeVerifier,
+    fails,
+    hangs_until,
+    lane_scene_config,
+    main_health_probe_spawned,
+)
 from _merge_worker_drive import HEAVY_BARRIER_TEST_TIMEOUT, stop_merge_worker
 from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, wait_responsive
-from _verify_result_doubles import fake_verify_result
 
 # Reuse the γ harness two-host fakes (established cross-test-module import
 # pattern — see test_concurrent_verify_boundary.py / test_merge_speculation.py).
@@ -45,7 +51,7 @@ from test_merge_queue_concurrent_verify import (
 )
 
 from orchestrator.config import GitConfig, OrchestratorConfig
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.worker import (
     DecidedItem,
@@ -57,29 +63,18 @@ from orchestrator.merge_lane.worker import (
     SpeculativeMergeWorker,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Fixtures + helpers (per-file duplication convention — see
 # test_merge_queue_concurrent_verify.py / test_merge_queue_finalize_head_visibility.py)
 # ---------------------------------------------------------------------------
 
 
-async def _setup_repo(repo: Path) -> None:
-    """Initialise a bare git repository with a single commit on main."""
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
-
-
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
     """Create a temporary git repository with an initial commit."""
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_repo(repo))
-    return repo
+    return seed_repo(tmp_path / 'repo')
 
 
 @pytest.fixture
@@ -394,7 +389,7 @@ async def _drive_verifier_loop_blocking_get(
 
 @pytest.mark.asyncio
 class TestDispatchErrorChokepoint:
-    """DISPATCH path fault injection: _dispatch_item raises.
+    """DISPATCH path fault injection: VerifyDispatcher.dispatch raises.
 
     RED until step-4 GREEN routes both dispatch except-handlers through
     _resolve_and_release. RED marker: the chokepoint spy call count is 0
@@ -420,10 +415,10 @@ class TestDispatchErrorChokepoint:
         item.permit = permit
         calls = _spy_on_resolve_and_release(worker)
 
-        async def _raising_dispatch(_item: Any) -> Any:
+        async def _raising_dispatch(item: Any) -> Any:
             raise Exception('boom')
 
-        worker._dispatch_item = _raising_dispatch  # type: ignore[method-assign]
+        worker.verify_dispatch.dispatch = _raising_dispatch
 
         depth0 = worker.snapshot()['speculation']['slot_available']
 
@@ -453,7 +448,7 @@ class TestDispatchErrorChokepoint:
     async def test_dispatch_cancelled_error_propagates_and_skips_chokepoint(
         self, git_ops: GitOps, config: OrchestratorConfig,
     ) -> None:
-        """CancelledError from _dispatch_item must propagate out of
+        """CancelledError from VerifyDispatcher.dispatch must propagate out of
         _verifier_loop untouched; the chokepoint must never see it.
         """
         q: asyncio.Queue[MergeRequest] = asyncio.Queue()
@@ -465,10 +460,10 @@ class TestDispatchErrorChokepoint:
         worker._register_owned_merge_worktree(item.merge_wt)
         calls = _spy_on_resolve_and_release(worker)
 
-        async def _cancelling_dispatch(_item: Any) -> Any:
+        async def _cancelling_dispatch(item: Any) -> Any:
             raise asyncio.CancelledError()
 
-        worker._dispatch_item = _cancelling_dispatch  # type: ignore[method-assign]
+        worker.verify_dispatch.dispatch = _cancelling_dispatch
 
         worker._verifier_queue.put_nowait(item)
         worker._verifier_queue.put_nowait(None)
@@ -499,10 +494,10 @@ class TestDispatchErrorChokepoint:
         item.permit = permit
         calls = _spy_on_resolve_and_release(worker)
 
-        async def _raising_dispatch(_item: Any) -> Any:
+        async def _raising_dispatch(item: Any) -> Any:
             raise Exception('boom')
 
-        worker._dispatch_item = _raising_dispatch  # type: ignore[method-assign]
+        worker.verify_dispatch.dispatch = _raising_dispatch
 
         # Simulate the waiter detaching before the dispatch error fires.
         assert req.result.cancel()
@@ -539,7 +534,7 @@ def _make_decided_item_and_entry(
 ) -> tuple[DecidedItem, InflightEntry]:
     """Build a DECIDED DecidedItem (immediate_outcome set, no real merge)
     and its passthrough InflightEntry (verify_task=None, lease=None,
-    merge_wt=None) — the shape _dispatch_item returns for conflict /
+    merge_wt=None) — the shape VerifyDispatcher.dispatch returns for conflict /
     already_merged / skip_verify items.
     """
     immediate_outcome = MergeOutcome('blocked', reason='decided-elsewhere')
@@ -587,13 +582,13 @@ class TestPassthroughFinalizeErrorChokepoint:
         item, entry = _make_decided_item_and_entry(req, was_speculative=True)
         calls = _spy_on_resolve_and_release(worker)
 
-        async def _passthrough_dispatch(_item: Any) -> Any:
+        async def _passthrough_dispatch(item: Any) -> Any:
             return entry
 
         async def _raising_finalize(_entry: Any) -> Any:
             raise Exception('boom')
 
-        worker._dispatch_item = _passthrough_dispatch  # type: ignore[method-assign]
+        worker.verify_dispatch.dispatch = _passthrough_dispatch
         worker._finalize_inflight = _raising_finalize  # type: ignore[method-assign]
 
         depth0 = worker.snapshot()['speculation']['slot_available']
@@ -640,13 +635,13 @@ class TestPassthroughFinalizeErrorChokepoint:
         item, entry = _make_decided_item_and_entry(req, was_speculative=True)
         calls = _spy_on_resolve_and_release(worker)
 
-        async def _passthrough_dispatch(_item: Any) -> Any:
+        async def _passthrough_dispatch(item: Any) -> Any:
             return entry
 
         async def _cancelling_finalize(_entry: Any) -> Any:
             raise asyncio.CancelledError()
 
-        worker._dispatch_item = _passthrough_dispatch  # type: ignore[method-assign]
+        worker.verify_dispatch.dispatch = _passthrough_dispatch
         worker._finalize_inflight = _cancelling_finalize  # type: ignore[method-assign]
 
         with pytest.raises(asyncio.CancelledError):
@@ -706,7 +701,7 @@ class TestFinalizeHeadErrorChokepoint:
             permit=permit,
         )
 
-        async def _dispatch_returns_entry(_item: Any) -> Any:
+        async def _dispatch_returns_entry(item: Any) -> Any:
             return entry
 
         async def _raising_finalize(_entry: Any) -> Any:
@@ -721,7 +716,7 @@ class TestFinalizeHeadErrorChokepoint:
             worker._speculation_ledger.release(_entry.permit)
             raise Exception('boom')
 
-        worker._dispatch_item = _dispatch_returns_entry  # type: ignore[method-assign]
+        worker.verify_dispatch.dispatch = _dispatch_returns_entry
         worker._finalize_inflight = _raising_finalize  # type: ignore[method-assign]
 
         class _StubAllocator:
@@ -811,13 +806,13 @@ class TestFinalizeHeadErrorChokepoint:
             was_speculative=True,
         )
 
-        async def _dispatch_returns_entry(_item: Any) -> Any:
+        async def _dispatch_returns_entry(item: Any) -> Any:
             return entry
 
         async def _cancelling_finalize(_entry: Any) -> Any:
             raise asyncio.CancelledError()
 
-        worker._dispatch_item = _dispatch_returns_entry  # type: ignore[method-assign]
+        worker.verify_dispatch.dispatch = _dispatch_returns_entry
         worker._finalize_inflight = _cancelling_finalize  # type: ignore[method-assign]
 
         class _StubAllocator:
@@ -868,12 +863,13 @@ class TestCascadeErrorChokepoint:
 
     Routes the cascade except-handler through _resolve_and_release(_entry,
     outcome, chain_failed=True, cancel_lease=True). Task 2160/η removed the
-    release_resources=not _entry_released guard: the in-body release (lease
-    cancel_and_release + ledger.release(_entry.permit)) still runs before
-    _remerge is called, but the except handler now ALWAYS routes through
-    the chokepoint afterward — safe because every release it performs is
-    independently idempotent (permit.released flag, lease FREE-check), so a
-    repeat is a silent no-op rather than requiring the old boolean guard.
+    release_resources=not _entry_released guard: the except handler ALWAYS
+    routes through the chokepoint. For a follower stacked on the failed head,
+    only its lease is released in-body (cancel_and_release); its merge
+    worktree and permit stay with the entry until _park_for_reanchor (task
+    11002) moves them to the parked item. So when that park raises, the
+    chokepoint is the first and only release of the worktree and permit, and
+    a repeat of the lease release is a silent no-op (lease FREE-check).
     """
 
     async def test_cascade_remerge_error_routes_through_chokepoint(
@@ -882,12 +878,14 @@ class TestCascadeErrorChokepoint:
         git_repo: Path,
         git_config: GitConfig,
         config: OrchestratorConfig,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Scenario A: in-body release already ran BEFORE _remerge raises →
-        chokepoint invoked unconditionally (no release_resources flag
-        anymore); the in-body release already freed the permit/lease/
-        worktree, and the chokepoint's own release attempt is a safe,
-        idempotent no-op — only resolve req_b and flag the chain failed.
+        """Scenario A: a dead-chained follower's park raises → chokepoint
+        invoked unconditionally (no release_resources flag anymore). Only
+        the lease was released in-body, so for the lease the chokepoint is
+        an idempotent no-op; for the merge worktree and permit it is the
+        first and only release. It also resolves req_b and flags the chain
+        failed.
 
         Adapted from TestCascadeErrorContainment
         .test_cascade_remerge_error_does_not_kill_verifier_loop
@@ -896,18 +894,12 @@ class TestCascadeErrorChokepoint:
         """
         gate_a_release = asyncio.Event()
         gate_a_entered = asyncio.Event()
-        _local_calls: list[int] = [0]
-
-        async def _gated_local(*args: Any, **kwargs: Any) -> MagicMock:
-            call = _local_calls[0]
-            _local_calls[0] += 1
-            if call == 0:
-                # N's verify: gate and fail.
-                gate_a_entered.set()
-                await gate_a_release.wait()
-                return fake_verify_result(passed=False, summary='test_failure')
-            # Any subsequent call (req_c's local verify) passes immediately.
-            return fake_verify_result(passed=True)
+        # N's verify gates and fails; any later call (req_c's local verify)
+        # passes immediately.
+        verifier = FakeVerifier(sequence=[dataclasses.replace(
+            fails(category='test_failure', summary='test_failure'),
+            release=gate_a_release, entered=gate_a_entered,
+        )])
 
         gate_b_release = asyncio.Event()
         gate_b_entered = asyncio.Event()
@@ -920,7 +912,7 @@ class TestCascadeErrorChokepoint:
 
         q: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(
-            git_ops, q, verifier=ScriptedVerifier(_gated_local),
+            git_ops, q, verifier=verifier,
         )
         _inject_two_host_allocator(worker, gated_remote)
         calls = _spy_on_resolve_and_release(worker)
@@ -940,18 +932,21 @@ class TestCascadeErrorChokepoint:
             config=config, result=event_loop.create_future(), lane='normal',
         )
 
-        # ── Inject killer: _remerge raises RuntimeError for req_b's task_id ─
-        _original_remerge = worker._remerge
+        # ── Inject killer: the cascade's park of req_b raises RuntimeError ─
+        # req_b is stacked on the failed head, so the cascade parks it to
+        # re-anchor at its own dispatch (task 11002) instead of re-merging it:
+        # the park is the per-follower step a fault inside the cascade hits.
+        _original_park = worker._park_for_reanchor
 
-        async def _killer_remerge(req: Any, started_mono: Any, claim: Any = None) -> Any:
-            if req.task_id == 'rrcas-b':
+        def _killer_park(entry: Any, site: Any) -> Any:
+            if entry.item.request.task_id == 'rrcas-b':
                 raise RuntimeError(
                     'Failed to create merge worktree: '
                     '/repo/.worktrees/rrcas-b No space left on device'
                 )
-            return await _original_remerge(req, started_mono, claim=claim)
+            return _original_park(entry, site)
 
-        worker._remerge = _killer_remerge  # type: ignore[method-assign]
+        monkeypatch.setattr(worker, '_park_for_reanchor', _killer_park)
 
         worker_task = asyncio.create_task(worker.run())
         try:
@@ -970,7 +965,7 @@ class TestCascadeErrorChokepoint:
                 label='rrcas-b: remote verify entered',
             )
 
-            # N fails → head-failure cascade fires → _killer_remerge raises for N+1.
+            # N fails → head-failure cascade fires → _killer_park raises for N+1.
             gate_a_release.set()
 
             outcome_a = await wait_responsive(
@@ -1049,8 +1044,8 @@ class TestCascadeErrorChokepoint:
         )
         assert 'release_resources' not in calls[0]['kwargs'], (
             f"release_resources no longer exists (task 2160/η: always-release "
-            f"contract; in-body release already ran before _remerge raised, so "
-            f"this call is a safe idempotent no-op), got "
+            f"contract; the chokepoint releases whatever the in-body path left), "
+            f"got "
             f"kwargs={calls[0]['kwargs']!r}"
         )
         assert calls[0]['kwargs'].get('cancel_lease') is True, (
@@ -1059,8 +1054,8 @@ class TestCascadeErrorChokepoint:
         entry_arg = calls[0]['args'][0]
         assert entry_arg.item.request.task_id == 'rrcas-b'
         assert entry_arg.merge_wt is not None and not entry_arg.merge_wt.exists(), (
-            'downstream merge worktree must be cleaned (by the in-body release; '
-            'the chokepoint must not need to touch it again)'
+            'downstream merge worktree must be cleaned by the chokepoint '
+            '(_resolve_and_release is its only release when the park raises)'
         )
         assert str(entry_arg.merge_wt.resolve()) not in (
             worker.snapshot()['owned_merge_worktrees']
@@ -1072,6 +1067,7 @@ class TestCascadeErrorChokepoint:
         git_repo: Path,
         git_config: GitConfig,
         config: OrchestratorConfig,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Regression (task 2160/η step-9): reproduces the remote-lease
         cascade double-cancel that η step-8 reintroduced (reviewer_comprehensive
@@ -1079,11 +1075,11 @@ class TestCascadeErrorChokepoint:
 
         The cascade's in-body release (~:8302-8303) already runs
         ``await _allocator.cancel_and_release(_entry.lease)`` BEFORE
-        ``_remerge`` is called. ``HostAllocator.cancel_and_release`` is NOT
+        the follower is parked. ``HostAllocator.cancel_and_release`` is NOT
         idempotent for a REMOTE lease: it unconditionally re-issues
         ``lease.runner.cancel_verify()`` BEFORE any FREE-check
         (verify_runner.py:2306) — only the nested ``release()`` FREE-checks,
-        and that runs AFTER the RPC. So when ``_remerge`` then raises and the
+        and that runs AFTER the RPC. So when the park then raises and the
         except handler routes through the chokepoint with
         ``cancel_lease=True``, a naive unconditional chokepoint release
         re-issues a SECOND ``cancel_and_release`` on the SAME
@@ -1103,18 +1099,12 @@ class TestCascadeErrorChokepoint:
         """
         gate_a_release = asyncio.Event()
         gate_a_entered = asyncio.Event()
-        _local_calls: list[int] = [0]
-
-        async def _gated_local(*args: Any, **kwargs: Any) -> MagicMock:
-            call = _local_calls[0]
-            _local_calls[0] += 1
-            if call == 0:
-                # N's verify: gate and fail.
-                gate_a_entered.set()
-                await gate_a_release.wait()
-                return fake_verify_result(passed=False, summary='test_failure')
-            # Any subsequent call (req_c's local verify) passes immediately.
-            return fake_verify_result(passed=True)
+        # N's verify gates and fails; any later call (req_c's local verify)
+        # passes immediately.
+        verifier = FakeVerifier(sequence=[dataclasses.replace(
+            fails(category='test_failure', summary='test_failure'),
+            release=gate_a_release, entered=gate_a_entered,
+        )])
 
         gate_b_release = asyncio.Event()
         gate_b_entered = asyncio.Event()
@@ -1138,7 +1128,7 @@ class TestCascadeErrorChokepoint:
 
         q: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(
-            git_ops, q, verifier=ScriptedVerifier(_gated_local),
+            git_ops, q, verifier=verifier,
         )
         _inject_two_host_allocator(worker, gated_remote)
         calls = _spy_on_resolve_and_release(worker)
@@ -1155,18 +1145,21 @@ class TestCascadeErrorChokepoint:
             config=config, result=event_loop.create_future(), lane='normal',
         )
 
-        # ── Inject killer: _remerge raises RuntimeError for req_b's task_id ─
-        _original_remerge = worker._remerge
+        # ── Inject killer: the cascade's park of req_b raises RuntimeError ─
+        # req_b is stacked on the failed head, so the cascade parks it to
+        # re-anchor at its own dispatch (task 11002) instead of re-merging it:
+        # the park is the per-follower step a fault inside the cascade hits.
+        _original_park = worker._park_for_reanchor
 
-        async def _killer_remerge(req: Any, started_mono: Any, claim: Any = None) -> Any:
-            if req.task_id == 'rrcdc-b':
+        def _killer_park(entry: Any, site: Any) -> Any:
+            if entry.item.request.task_id == 'rrcdc-b':
                 raise RuntimeError(
                     'Failed to create merge worktree: '
                     '/repo/.worktrees/rrcdc-b No space left on device'
                 )
-            return await _original_remerge(req, started_mono, claim=claim)
+            return _original_park(entry, site)
 
-        worker._remerge = _killer_remerge  # type: ignore[method-assign]
+        monkeypatch.setattr(worker, '_park_for_reanchor', _killer_park)
 
         worker_task = asyncio.create_task(worker.run())
         try:
@@ -1185,7 +1178,7 @@ class TestCascadeErrorChokepoint:
                 label='rrcdc-b: remote verify entered',
             )
 
-            # N fails → head-failure cascade fires → _killer_remerge raises for N+1.
+            # N fails → head-failure cascade fires → _killer_park raises for N+1.
             gate_a_release.set()
 
             outcome_a = await wait_responsive(
@@ -1291,16 +1284,10 @@ class TestCascadeErrorChokepoint:
         """
         gate_a_release = asyncio.Event()
         gate_a_entered = asyncio.Event()
-        _local_calls: list[int] = [0]
-
-        async def _gated_local(*args: Any, **kwargs: Any) -> MagicMock:
-            call = _local_calls[0]
-            _local_calls[0] += 1
-            if call == 0:
-                gate_a_entered.set()
-                await gate_a_release.wait()
-                return fake_verify_result(passed=False, summary='test_failure')
-            return fake_verify_result(passed=True)
+        verifier = FakeVerifier(sequence=[dataclasses.replace(
+            fails(category='test_failure', summary='test_failure'),
+            release=gate_a_release, entered=gate_a_entered,
+        )])
 
         gate_b_release = asyncio.Event()
         gate_b_entered = asyncio.Event()
@@ -1313,7 +1300,7 @@ class TestCascadeErrorChokepoint:
 
         q: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(
-            git_ops, q, verifier=ScriptedVerifier(_gated_local),
+            git_ops, q, verifier=verifier,
         )
         allocator = _inject_two_host_allocator(worker, gated_remote)
         calls = _spy_on_resolve_and_release(worker)
@@ -1471,10 +1458,7 @@ class TestCascadeErrorChokepoint:
         gate_b_release = asyncio.Event()
         gate_b_entered = asyncio.Event()
 
-        async def _gated_local(*args: Any, **kwargs: Any) -> MagicMock:
-            gate_a_entered.set()
-            await gate_a_release.wait()
-            return fake_verify_result(passed=True)
+        verifier = FakeVerifier(hangs_until(gate_a_release, entered=gate_a_entered))
 
         gated_remote = _gated_runner(
             gate_b_release, gate_b_entered, passed=True, name='laptop',
@@ -1485,10 +1469,10 @@ class TestCascadeErrorChokepoint:
 
         q: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(
-            git_ops, q, verifier=ScriptedVerifier(_gated_local),
+            git_ops, q, verifier=verifier,
         )
         _inject_two_host_allocator(worker, gated_remote)
-        worker.VERIFY_ABANDON_POLL_SECS = 0.01  # fast abort-poll for determinism
+        worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.01  # fast abort-poll for determinism
         calls = _spy_on_resolve_and_release(worker)
 
         loop = asyncio.get_running_loop()

@@ -15,14 +15,22 @@ the module docstring and ``plans/cross-graph-entity-leak-prd.md`` decision 5.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from _fm_helpers import extract_cypher, extract_params
+from _fm_helpers import extract_cypher, extract_params, identity_lock_held_by_another_task
+from _graph_access_fake import FakeGraphAccess, HangingRawGraph, with_backend_budgets
 from _relates_to_doubles import EdgeFixture, answer_edge_read, written_edge_properties
+from shared.testing_virtual_clock import virtual_clock_test
 
-from fused_memory.backends.graphiti_client import NodeNotFoundError
+from fused_memory.backends.graph_access import GraphHandle
+from fused_memory.backends.graphiti_client import (
+    IdentityLockBusy,
+    IdentityLockReentry,
+    NodeNotFoundError,
+)
 from fused_memory.maintenance import cross_graph_move
 from fused_memory.maintenance.cross_graph_move import (
     CreateResult,
@@ -193,12 +201,15 @@ def _compact_reply(cell) -> list:
 
 
 class TestReadCompactVectorTransport:
-    """_read_compact_vector(falkor_client, *, group_id, cypher) raw-reply parsing."""
+    """_read_compact_vector(graph, *, cypher, op) raw-reply parsing."""
 
-    def _client_returning(self, reply) -> MagicMock:
-        client = MagicMock()
-        client.execute_command = AsyncMock(return_value=reply)
-        return client
+    def _raw_returning(self, reply) -> MagicMock:
+        raw = MagicMock()
+        raw.execute_command = AsyncMock(return_value=reply)
+        return raw
+
+    def _graph_over(self, raw: MagicMock, group_id: str) -> GraphHandle:
+        return FakeGraphAccess({group_id: raw}).graph(group_id)
 
     @pytest.mark.asyncio
     async def test_returns_exact_bracketed_token_string(self):
@@ -207,17 +218,17 @@ class TestReadCompactVectorTransport:
         Uses the full-precision recorded fixture tokens, so a regression that
         (say) round-tripped a token through float() would alter the returned
         string and fail here. Also asserts the raw `--compact` command is
-        issued verbatim against the given group_id/cypher.
+        issued verbatim against the given graph/cypher.
         """
         cypher = 'MATCH (n:Entity {uuid: \'x\'}) RETURN n.name_embedding'
         reply = _compact_reply([
             _VALUE_VECTORF32_TAG,
             [b'0.5', b'0.10000000149011611938', b'-0.987654321098765432'],
         ])
-        client = self._client_returning(reply)
+        raw = self._raw_returning(reply)
 
         out = await cross_graph_move._read_compact_vector(
-            client, group_id=SOURCE_GRAPH_FIXTURE, cypher=cypher,
+            self._graph_over(raw, SOURCE_GRAPH_FIXTURE), cypher=cypher, op='test',
         )
 
         # (a) exact bracketed token string, byte-for-byte the --compact fixture.
@@ -228,7 +239,7 @@ class TestReadCompactVectorTransport:
             == EXPECTED_VECF32_LITERAL_FIXTURE
         )
         # It issued the raw GRAPH.RO_QUERY ... --compact command as given.
-        client.execute_command.assert_awaited_once_with(
+        raw.execute_command.assert_awaited_once_with(
             'GRAPH.RO_QUERY', SOURCE_GRAPH_FIXTURE, cypher, '--compact',
         )
 
@@ -236,30 +247,30 @@ class TestReadCompactVectorTransport:
     async def test_str_tokens_are_materialized_without_float_coercion(self):
         """Non-bytes (str) tokens pass through via str(v), never float()-coerced."""
         reply = _compact_reply([_VALUE_VECTORF32_TAG, ['0.5', '0.10000000149011611938']])
-        client = self._client_returning(reply)
+        raw = self._raw_returning(reply)
 
         out = await cross_graph_move._read_compact_vector(
-            client, group_id=SOURCE_GRAPH_FIXTURE, cypher='RETURN n.name_embedding',
+            self._graph_over(raw, SOURCE_GRAPH_FIXTURE), cypher='RETURN n.name_embedding', op='test',
         )
 
         assert out == '[0.5, 0.10000000149011611938]'
 
     @pytest.mark.asyncio
     async def test_non_vectorf32_scalar_type_raises_naming_group_id_and_cypher(self):
-        """A non-VECTORF32 scalar-type tag raises ValueError citing group_id + cypher.
+        """A non-VECTORF32 scalar-type tag raises ValueError citing the graph + cypher.
 
         Guards the scalar-type constant (_VALUE_VECTORF32): a wrong tag, or a
         genuinely wrong-typed column, must fail loudly with a diagnostic
-        naming both the group_id and the cypher rather than mis-parsing.
+        naming both the graph and the cypher rather than mis-parsing.
         """
         cypher = 'RETURN e.fact_embedding'
         # scalar_type 10 (e.g. VALUE_ARRAY) != VECTORF32 -> type check fires.
         reply = _compact_reply([10, [b'not', b'a', b'vector']])
-        client = self._client_returning(reply)
+        raw = self._raw_returning(reply)
 
         with pytest.raises(ValueError) as excinfo:
             await cross_graph_move._read_compact_vector(
-                client, group_id='know_live', cypher=cypher,
+                self._graph_over(raw, 'know_live'), cypher=cypher, op='test',
             )
 
         msg = str(excinfo.value)
@@ -280,10 +291,10 @@ class TestReadCompactVectorTransport:
         missing vector.
         """
         reply = _compact_reply([_VALUE_NULL_TAG, None])
-        client = self._client_returning(reply)
+        raw = self._raw_returning(reply)
 
         out = await cross_graph_move._read_compact_vector(
-            client, group_id=SOURCE_GRAPH_FIXTURE, cypher='RETURN n.name_embedding',
+            self._graph_over(raw, SOURCE_GRAPH_FIXTURE), cypher='RETURN n.name_embedding', op='test',
         )
 
         assert out is None
@@ -295,17 +306,17 @@ class TestReadCompactVectorTransport:
 
         A transient race (the source row deleted between an earlier
         existence check and this read) or an unexpected reply shape must
-        surface as a hard, diagnosable failure naming group_id/cypher --
+        surface as a hard, diagnosable failure naming the graph/cypher --
         consistent with the non-VECTORF32 path just above -- rather than an
         undiagnosable IndexError from indexing an empty rows list.
         """
         cypher = 'RETURN n.name_embedding'
         reply = ['header', [], 'stats']  # zero rows
-        client = self._client_returning(reply)
+        raw = self._raw_returning(reply)
 
         with pytest.raises(ValueError) as excinfo:
             await cross_graph_move._read_compact_vector(
-                client, group_id=SOURCE_GRAPH_FIXTURE, cypher=cypher,
+                self._graph_over(raw, SOURCE_GRAPH_FIXTURE), cypher=cypher, op='test',
             )
 
         msg = str(excinfo.value)
@@ -387,7 +398,7 @@ class TestMoveEntityAcrossGraphsNodeCore:
         read_params = extract_params(source_mock.ro_query.call_args_list[0])
         assert read_params.get('uuid') == NODE_UUID_FIXTURE
         fake_read_compact.assert_awaited_once()
-        assert fake_read_compact.call_args.kwargs.get('group_id') == SOURCE_GRAPH_FIXTURE
+        assert fake_read_compact.call_args.args[0].name == SOURCE_GRAPH_FIXTURE
 
         # (b) issues a CREATE against target_graph carrying the byte-exact
         # vecf32 literal plus the node's uuid/name/group_id params.
@@ -470,7 +481,7 @@ class TestMoveEntityAcrossGraphsEdges:
         # fact_embedding is read via the raw transport for the node AND the edge
         assert fake_read_compact.await_count == 2
         edge_embed_call = fake_read_compact.call_args_list[1]
-        assert edge_embed_call.kwargs.get('group_id') == SOURCE_GRAPH_FIXTURE
+        assert edge_embed_call.args[0].name == SOURCE_GRAPH_FIXTURE
         assert EDGE_UUID_FIXTURE in edge_embed_call.kwargs.get('cypher', '')
 
         # target.query is called twice: (1) node CREATE, (2) edge CREATE
@@ -1134,7 +1145,7 @@ class TestMergeForeignDuplicate:
         assert create_written['fact'] == 'Alice is related to Carol.'
 
         fake_read_compact.assert_awaited_once()
-        assert fake_read_compact.call_args.kwargs.get('group_id') == WRONG_GRAPH_FIXTURE
+        assert fake_read_compact.call_args.args[0].name == WRONG_GRAPH_FIXTURE
         assert UNIQUE_WRONG_EDGE_UUID_FIXTURE in fake_read_compact.call_args.kwargs.get('cypher', '')
 
         # (b) the wrong-graph-copy DETACH DELETE runs strictly AFTER the
@@ -1365,7 +1376,7 @@ class TestCreateMovedNode:
         read_params = extract_params(source_mock.ro_query.call_args_list[0])
         assert read_params.get('uuid') == NODE_UUID_FIXTURE
         fake_read_compact.assert_awaited_once()
-        assert fake_read_compact.call_args.kwargs.get('group_id') == SOURCE_GRAPH_FIXTURE
+        assert fake_read_compact.call_args.args[0].name == SOURCE_GRAPH_FIXTURE
 
         # CREATEs the node in target with the byte-exact vecf32 literal and
         # the rewritten group_id -- never the source's original group_id.
@@ -2053,7 +2064,7 @@ class TestRecreateSubgraphRelationships:
             if EDGE_UUID_FIXTURE in c.kwargs.get('cypher', '')
         ]
         assert len(embed_calls) == 1
-        assert embed_calls[0].kwargs.get('group_id') == SOURCE_GRAPH_FIXTURE
+        assert embed_calls[0].args[0].name == SOURCE_GRAPH_FIXTURE
 
         # the incident MENTIONS link is also recreated.
         mention_create_calls = [
@@ -2323,7 +2334,7 @@ class TestRecreateSubgraphRelationships:
         assert written['group_id'] == WRONG_GRAPH_FIXTURE
 
         fake_read_compact.assert_awaited_once()
-        assert fake_read_compact.call_args.kwargs.get('group_id') == WRONG_GRAPH_FIXTURE
+        assert fake_read_compact.call_args.args[0].name == WRONG_GRAPH_FIXTURE
         assert UNIQUE_WRONG_EDGE_UUID_FIXTURE in fake_read_compact.call_args.kwargs.get('cypher', '')
 
         # no DETACH DELETE of the wrong copy in this phase.
@@ -3007,3 +3018,337 @@ class TestRecreateSubgraphRelationships:
 
         target_mock.query.assert_not_awaited()
         fake_read_compact.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# Every public function's raw Cypher runs under the backend's named budgets.
+# ---------------------------------------------------------------------------
+
+_READ_S = 0.05
+_WRITE_S = 0.08
+
+
+class TestCrossGraphMoveIsBudgeted:
+    """Over graphs that never answer, each public function's first call fails on its own named budget."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('call', 'op', 'budget'),
+        [
+            pytest.param(
+                lambda g: move_entity_across_graphs(
+                    g, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, TARGET_GRAPH_FIXTURE,
+                ),
+                'move_entity_across_graphs', _READ_S, id='move_entity_across_graphs',
+            ),
+            pytest.param(
+                lambda g: create_moved_node(
+                    g, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, TARGET_GRAPH_FIXTURE,
+                ),
+                'create_moved_node', _READ_S, id='create_moved_node',
+            ),
+            pytest.param(
+                lambda g: create_moved_episode(
+                    g, MOVED_EPISODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, TARGET_GRAPH_FIXTURE,
+                ),
+                'create_moved_episode', _READ_S, id='create_moved_episode',
+            ),
+            pytest.param(
+                lambda g: delete_source_node(g, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE),
+                'delete_source_node', _WRITE_S, id='delete_source_node',
+            ),
+            pytest.param(
+                lambda g: delete_source_episode(
+                    g, MOVED_EPISODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE,
+                ),
+                'delete_source_episode', _WRITE_S, id='delete_source_episode',
+            ),
+            pytest.param(
+                lambda g: merge_foreign_duplicate(
+                    g, NODE_UUID_FIXTURE, WRONG_GRAPH_FIXTURE, HOME_GRAPH_FIXTURE,
+                ),
+                'merge_foreign_duplicate', _READ_S, id='merge_foreign_duplicate',
+            ),
+            pytest.param(
+                lambda g: recreate_subgraph_relationships(
+                    g, [_move_spec(NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, TARGET_GRAPH_FIXTURE)],
+                ),
+                'recreate_subgraph_relationships', _READ_S, id='recreate_subgraph_relationships',
+            ),
+        ],
+    )
+    async def test_a_hanging_graph_fails_on_the_functions_budget(
+        self, mock_config, make_backend, make_graph_driver, call, op, budget,
+    ):
+        config = with_backend_budgets(mock_config, read_s=_READ_S, write_s=_WRITE_S)
+        backend = make_backend(config, driver=make_graph_driver({
+            SOURCE_GRAPH_FIXTURE: HangingRawGraph(),
+            TARGET_GRAPH_FIXTURE: HangingRawGraph(),
+        }))
+
+        with pytest.raises(TimeoutError) as raised:
+            await asyncio.wait_for(call(backend), timeout=5.0)
+
+        assert str(raised.value) == f'Graphiti {op} timed out after {budget}s'
+
+
+# ---------------------------------------------------------------------------
+# task 9194: every public mutator holds the identity lock of each graph it touches
+# ---------------------------------------------------------------------------
+
+_HANG_GUARD_S = 5
+
+_THREE_GRAPH_SPECS = [
+    _move_spec('n1', 'g_a', 'g_b'),
+    _merge_spec('n2', 'g_b', 'g_a'),
+    _move_spec('n3', 'g_a', 'g_c'),
+]
+
+_PATH_SHAPED_GRAPH = '-home-leo-src-dark-factory'
+
+_LOCKED_MUTATORS = [
+    pytest.param(
+        lambda g: create_moved_node(g, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, TARGET_GRAPH_FIXTURE),
+        (SOURCE_GRAPH_FIXTURE, TARGET_GRAPH_FIXTURE), id='create_moved_node',
+    ),
+    pytest.param(
+        lambda g: move_entity_across_graphs(
+            g, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, TARGET_GRAPH_FIXTURE,
+        ),
+        (SOURCE_GRAPH_FIXTURE, TARGET_GRAPH_FIXTURE), id='move_entity_across_graphs',
+    ),
+    pytest.param(
+        lambda g: create_moved_episode(
+            g, MOVED_EPISODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, TARGET_GRAPH_FIXTURE,
+        ),
+        (SOURCE_GRAPH_FIXTURE, TARGET_GRAPH_FIXTURE), id='create_moved_episode',
+    ),
+    pytest.param(
+        lambda g: merge_foreign_duplicate(g, NODE_UUID_FIXTURE, WRONG_GRAPH_FIXTURE, HOME_GRAPH_FIXTURE),
+        (WRONG_GRAPH_FIXTURE, HOME_GRAPH_FIXTURE), id='merge_foreign_duplicate',
+    ),
+    pytest.param(
+        lambda g: delete_source_node(g, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE),
+        (SOURCE_GRAPH_FIXTURE,), id='delete_source_node',
+    ),
+    pytest.param(
+        lambda g: delete_source_episode(g, MOVED_EPISODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE),
+        (SOURCE_GRAPH_FIXTURE,), id='delete_source_episode',
+    ),
+    pytest.param(
+        lambda g: recreate_subgraph_relationships(g, _THREE_GRAPH_SPECS),
+        ('g_a', 'g_b', 'g_c'), id='recreate_subgraph_relationships',
+    ),
+]
+
+
+def _untouched_graph() -> MagicMock:
+    raw = MagicMock()
+    raw.query = AsyncMock()
+    raw.ro_query = AsyncMock()
+    raw.execute_command = AsyncMock()
+    return raw
+
+
+def _backend_over(make_backend, config, graphs: dict):
+    return make_backend(config, graph_access=FakeGraphAccess(graphs))
+
+
+def _every_lock_test_graph() -> dict:
+    names = (SOURCE_GRAPH_FIXTURE, TARGET_GRAPH_FIXTURE, 'g_a', 'g_b', 'g_c')
+    return {name: _untouched_graph() for name in names}
+
+
+_PATH_SHAPED_SOURCE_MUTATORS = [
+    pytest.param(
+        lambda g: create_moved_node(g, NODE_UUID_FIXTURE, _PATH_SHAPED_GRAPH, 'dark_factory'),
+        id='create_moved_node',
+    ),
+    pytest.param(
+        lambda g: move_entity_across_graphs(g, NODE_UUID_FIXTURE, _PATH_SHAPED_GRAPH, 'dark_factory'),
+        id='move_entity_across_graphs',
+    ),
+    pytest.param(
+        lambda g: create_moved_episode(
+            g, MOVED_EPISODE_UUID_FIXTURE, _PATH_SHAPED_GRAPH, 'dark_factory',
+        ),
+        id='create_moved_episode',
+    ),
+    pytest.param(
+        lambda g: merge_foreign_duplicate(g, NODE_UUID_FIXTURE, _PATH_SHAPED_GRAPH, 'dark_factory'),
+        id='merge_foreign_duplicate',
+    ),
+    pytest.param(
+        lambda g: recreate_subgraph_relationships(g, [
+            _move_spec('n1', 'g_a', 'dark_factory'),
+            _move_spec('n2', _PATH_SHAPED_GRAPH, 'dark_factory'),
+        ]),
+        id='recreate_subgraph_relationships',
+    ),
+]
+
+_PATH_SHAPED_SOURCE_DELETES = [
+    pytest.param(
+        lambda g: delete_source_node(g, NODE_UUID_FIXTURE, _PATH_SHAPED_GRAPH),
+        id='delete_source_node',
+    ),
+    pytest.param(
+        lambda g: delete_source_episode(g, MOVED_EPISODE_UUID_FIXTURE, _PATH_SHAPED_GRAPH),
+        id='delete_source_episode',
+    ),
+]
+
+
+class TestEveryCrossGraphMutatorHoldsItsGraphsIdentityLocks:
+    """C6 / row 14: each public mutator holds GraphitiBackend.identity_locks over
+    every graph it touches, bounded by identity_lock.acquire_timeout_seconds.
+
+    Runs on the virtual clock, so a bounded wait never expires under host load.
+    """
+
+    @virtual_clock_test
+    @pytest.mark.parametrize(('call', 'touched'), _LOCKED_MUTATORS)
+    async def test_a_busy_graph_refuses_before_any_graph_is_touched(
+        self, mock_config, make_backend, call, touched,
+    ):
+        graphs = _every_lock_test_graph()
+        backend = _backend_over(make_backend, mock_config, graphs)
+        backend.config.identity_lock.acquire_timeout_seconds = 0.01
+        last = sorted(touched)[-1]
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with identity_lock_held_by_another_task(backend, last):
+                with pytest.raises(IdentityLockBusy) as exc_info:
+                    await call(backend)
+
+        assert exc_info.value.group_id == last
+        for raw in graphs.values():
+            raw.query.assert_not_awaited()
+            raw.ro_query.assert_not_awaited()
+
+    @virtual_clock_test
+    @pytest.mark.parametrize(('call', 'touched'), _LOCKED_MUTATORS)
+    async def test_re_entry_under_a_touched_graphs_hold_raises(
+        self, mock_config, make_backend, call, touched,
+    ):
+        backend = _backend_over(make_backend, mock_config, _every_lock_test_graph())
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with backend.identity_lock(touched[0], timeout=None):
+                with pytest.raises(IdentityLockReentry):
+                    await call(backend)
+
+    @virtual_clock_test
+    async def test_two_spellings_of_one_graph_take_its_lock_once(self, mock_config, make_backend):
+        held_during_reads: list[bool] = []
+
+        async def empty_read(*_args):
+            held_during_reads.append(backend.identity_lock_held('know_live'))
+            return MagicMock(result_set=[])
+
+        graphs = {'know-live': _untouched_graph(), 'know_live': _untouched_graph()}
+        for raw in graphs.values():
+            raw.ro_query = AsyncMock(side_effect=empty_read)
+        backend = _backend_over(make_backend, mock_config, graphs)
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            with pytest.raises(NodeNotFoundError):
+                await create_moved_node(backend, NODE_UUID_FIXTURE, 'know-live', 'know_live')
+
+        assert held_during_reads and all(held_during_reads)
+
+    @virtual_clock_test
+    async def test_opposite_order_moves_serialize_without_interleaving(
+        self, mock_config, make_backend,
+    ):
+        reaches: list[str] = []
+
+        async def already_moved(cypher, *_params):
+            task = asyncio.current_task()
+            reaches.append(task.get_name() if task else '?')
+            await asyncio.sleep(0)
+            if 'n.summary' in cypher:
+                return MagicMock(result_set=[])
+            return MagicMock(result_set=[[NODE_UUID_FIXTURE, 'Alice', '2026-01-01T00:00:00+00:00']])
+
+        graphs = {'g_a': _untouched_graph(), 'g_b': _untouched_graph()}
+        for raw in graphs.values():
+            raw.ro_query = AsyncMock(side_effect=already_moved)
+        backend = _backend_over(make_backend, mock_config, graphs)
+        backend.config.identity_lock.acquire_timeout_seconds = 30
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with identity_lock_held_by_another_task(backend, 'g_a'):
+                p = asyncio.create_task(
+                    create_moved_node(backend, NODE_UUID_FIXTURE, 'g_a', 'g_b'), name='P',
+                )
+                q = asyncio.create_task(
+                    create_moved_node(backend, NODE_UUID_FIXTURE, 'g_b', 'g_a'), name='Q',
+                )
+                for _ in range(5):
+                    await asyncio.sleep(0)
+                assert reaches == []
+                async with backend.identity_lock('g_b', timeout=0.01):
+                    pass
+            results = await asyncio.gather(p, q)
+
+        assert all(isinstance(r, CreateResult) for r in results)
+        assert reaches == ['P', 'P', 'Q', 'Q']
+
+    @virtual_clock_test
+    @pytest.mark.parametrize('call', _PATH_SHAPED_SOURCE_MUTATORS)
+    async def test_a_path_shaped_graph_leaves_the_canonical_graphs_lock_in_force(
+        self, mock_config, make_backend, call,
+    ):
+        graphs = {name: _untouched_graph() for name in (_PATH_SHAPED_GRAPH, 'dark_factory', 'g_a')}
+        backend = _backend_over(make_backend, mock_config, graphs)
+        backend.config.identity_lock.acquire_timeout_seconds = 0.01
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with identity_lock_held_by_another_task(backend, 'dark_factory'):
+                with pytest.raises(IdentityLockBusy) as exc_info:
+                    await call(backend)
+
+        assert exc_info.value.group_id == 'dark_factory'
+        for raw in graphs.values():
+            raw.query.assert_not_awaited()
+            raw.ro_query.assert_not_awaited()
+
+    @virtual_clock_test
+    async def test_a_move_out_of_a_path_shaped_graph_holds_its_canonical_target(
+        self, mock_config, make_backend,
+    ):
+        held_during_reads: list[bool] = []
+
+        async def already_moved(cypher, *_params):
+            held_during_reads.append(backend.identity_lock_held('dark_factory'))
+            if 'n.summary' in cypher:
+                return MagicMock(result_set=[])
+            return MagicMock(result_set=[[NODE_UUID_FIXTURE, 'Alice', '2026-01-01T00:00:00+00:00']])
+
+        graphs = {_PATH_SHAPED_GRAPH: _untouched_graph(), 'dark_factory': _untouched_graph()}
+        for raw in graphs.values():
+            raw.ro_query = AsyncMock(side_effect=already_moved)
+        backend = _backend_over(make_backend, mock_config, graphs)
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            result = await create_moved_node(
+                backend, NODE_UUID_FIXTURE, _PATH_SHAPED_GRAPH, 'dark_factory',
+            )
+
+        assert isinstance(result, CreateResult)
+        assert held_during_reads and all(held_during_reads)
+
+    @virtual_clock_test
+    @pytest.mark.parametrize('call', _PATH_SHAPED_SOURCE_DELETES)
+    async def test_a_delete_from_a_path_shaped_graph_completes(
+        self, mock_config, make_backend, call,
+    ):
+        source = _untouched_graph()
+        backend = _backend_over(make_backend, mock_config, {_PATH_SHAPED_GRAPH: source})
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            await call(backend)
+
+        source.query.assert_awaited_once()
+        assert 'DETACH DELETE' in extract_cypher(source.query.call_args)

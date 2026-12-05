@@ -8,7 +8,8 @@ stack_train_branches also reports each member's tip from just before
 stacking, and
 GitOps.restore_pre_stack_tip puts a member back on it (task 4953).  A
 requeued member resumed through GitOps._reuse_warm_lane is un-stacked first
-(task 6219).
+(task 6219).  GitOps.own_delta_upstream names where a still-stacked branch's
+own delta starts without moving the branch or its record (task 6300).
 
 Real temp git repositories throughout.  Members live at
 ``git_ops.worktree_base / <id>`` on branch ``task/<id>``, the layout
@@ -31,6 +32,8 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
+from _git_fault_shim import fail_git
+from _seed_script_stubs import seed_default_warm_base
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.branch_stack import (
@@ -43,6 +46,8 @@ from orchestrator.branch_stack import (
 )
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps, WorktreeInfo, _run
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Helpers (copied locally from test_git_ops_train_solo.py, per-file convention)
@@ -427,6 +432,95 @@ class TestUnstackFromUnlandedBase:
 
 
 # ---------------------------------------------------------------------------
+# GitOps.own_delta_upstream: a still-stacked anchor's own delta (task 6300)
+# ---------------------------------------------------------------------------
+
+
+async def _stack_x_on_still_stacked_m(repo: Repo) -> None:
+    """A train [M, X] formed before task 6133: X stacked onto task/M while
+    task/M still carries the commits of its never-landed base task/P."""
+    await _stack_p_and_m(repo)
+    await _add_member(repo.git_ops, 'X', 'main', {'x.txt': 'x\n'})
+    await _git(repo.wt('X'), 'rebase', 'task/M')
+    await repo.ledger.record('task/X', await repo.sha('task/M'))
+
+
+@pytest.mark.asyncio
+class TestOwnDeltaUpstream:
+    async def test_a_still_stacked_anchors_solo_carries_only_its_own_delta(
+        self, repo: Repo,
+    ) -> None:
+        await _stack_x_on_still_stacked_m(repo)
+
+        upstream = await repo.git_ops.own_delta_upstream('task/M')
+
+        assert upstream is not None and upstream != 'main'
+        solo = await repo.git_ops.materialize_member_solo('M', upstream)
+        assert solo is not None
+        try:
+            assert await _diff_vs_main(repo.root, '_solo-M') == {'m.txt'}
+        finally:
+            await repo.git_ops.cleanup_merge_worktree(solo.path)
+
+    async def test_reading_it_moves_neither_the_anchor_nor_its_record(
+        self, repo: Repo,
+    ) -> None:
+        await _stack_x_on_still_stacked_m(repo)
+        m_before = await repo.sha('task/M')
+
+        await repo.git_ops.own_delta_upstream('task/M')
+
+        assert await repo.sha('task/M') == m_before
+        assert await repo.ledger.base_of('task/M') == await repo.sha('task/P')
+        solo = await repo.git_ops.materialize_member_solo('X', 'task/M')
+        assert solo is not None
+        try:
+            assert await _diff_vs_main(repo.root, '_solo-X') == {'x.txt'}
+        finally:
+            await repo.git_ops.cleanup_merge_worktree(solo.path)
+
+    async def test_a_branch_with_no_record_starts_at_main(self, repo: Repo) -> None:
+        await _add_p_and_m(repo)
+
+        assert await repo.git_ops.own_delta_upstream('task/M') == 'main'
+
+    async def test_a_branch_whose_base_landed_starts_at_main(self, repo: Repo) -> None:
+        await _stack_p_and_m(repo)
+        await _git(repo.root, 'merge', '--no-ff', '-m', 'land P', 'task/P')
+
+        assert await repo.git_ops.own_delta_upstream('task/M') == 'main'
+
+    async def test_a_stack_replayed_onto_main_starts_above_the_replayed_base(
+        self, repo: Repo,
+    ) -> None:
+        await _stack_p_and_m(repo)
+        await repo.advance_main({'unrelated.txt': 'main moved\n'})
+        await _git(repo.wt('M'), 'rebase', 'main')
+
+        upstream = await repo.git_ops.own_delta_upstream('task/M')
+
+        assert upstream is not None and upstream != 'main'
+        solo = await repo.git_ops.materialize_member_solo('M', upstream)
+        assert solo is not None
+        try:
+            assert await _diff_vs_main(repo.root, '_solo-M') == {'m.txt'}
+        finally:
+            await repo.git_ops.cleanup_merge_worktree(solo.path)
+
+    async def test_a_failed_git_read_answers_none(
+        self, repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        await _stack_p_and_m(repo)
+        m_before = await repo.sha('task/M')
+        shim = tmp_path / 'shim'
+        _fail_git(monkeypatch, shim, 'cherry')
+
+        assert await repo.git_ops.own_delta_upstream('task/M') is None
+        assert (shim / 'matched').exists()
+        assert await repo.sha('task/M') == m_before
+
+
+# ---------------------------------------------------------------------------
 # stack_train_branches reports each member's pre-stack tip (task 4953)
 # ---------------------------------------------------------------------------
 
@@ -646,16 +740,6 @@ class TestRestorePreStackTip:
 # ---------------------------------------------------------------------------
 
 
-def _seed_warm_base(root: Path) -> None:
-    """Copy of test_git_ops.py::_seed_default_warm_base: a non-empty warm base
-    and the ``.pool-root`` sentinel, so acquire_warm_lane's base-health gate
-    and create-once mount guard admit."""
-    base = root / '.worktrees' / '_merge-verify' / 'target'
-    base.mkdir(parents=True, exist_ok=True)
-    (base / '.keep').write_text('warm base sentinel\n')
-    (root / '.worktrees' / '.pool-root').touch()
-
-
 async def _commit_warm_lane_scripts(root: Path) -> None:
     """Commit the seed-warm-lane.sh stub test_git_ops.py::_add_warm_lane_scripts
     uses, plus a .gitignore that keeps the seeded target/ out of every commit."""
@@ -677,7 +761,7 @@ async def warm_repo(tmp_path: Path) -> Repo:
     await _init_repo(root)
     await _commit_files(root, {'shared.txt': 'v0\n', 'other.txt': 'v0\n'}, 'initial')
     await _commit_warm_lane_scripts(root)
-    _seed_warm_base(root)
+    seed_default_warm_base(root)
     cfg = GitConfig(
         main_branch='main',
         branch_prefix='task/',
@@ -797,6 +881,56 @@ class TestRequeueReuseUnstacks:
         assert await _rev_parse(lane, 'HEAD') == tip_before
         await _assert_clean_and_not_rebasing(lane)
         assert await warm_repo.ledger.base_of('task/M') == p_tip
+
+    async def test_registered_cold_worktree_requeue_resumes_on_own_delta(
+        self, repo: Repo,
+    ) -> None:
+        await _stack_p_and_m(repo)
+        await repo.advance_main({'unrelated.txt': 'main moved\n'})
+
+        info = await repo.git_ops.create_worktree('M')
+
+        assert info.path == repo.wt('M')
+        await _assert_resumed_on_own_delta(repo)
+
+    async def test_registered_cold_worktree_with_an_unreadable_record_stays_on_its_old_base(
+        self, repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        await _stack_p_and_m(repo)
+        tip_before = await repo.sha('task/M')
+        p_tip = await repo.sha('task/P')
+        main_sha = await repo.advance_main({'unrelated.txt': 'main moved\n'})
+        fail_git(
+            monkeypatch, tmp_path / 'shim' / 'bin',
+            'for-each-ref*refs/dark-factory/stack-base/*',
+        )
+
+        info = await repo.git_ops.create_worktree('M')
+
+        monkeypatch.undo()
+        assert info.path == repo.wt('M')
+        assert await repo.sha('task/M') == tip_before
+        assert not await repo.git_ops.is_ancestor(main_sha, 'task/M')
+        await _assert_clean_and_not_rebasing(repo.wt('M'))
+        assert await repo.ledger.base_of('task/M') == p_tip
+
+    async def test_registered_cold_train_successor_is_rebased_onto_its_predecessor_and_recorded(
+        self, repo: Repo,
+    ) -> None:
+        await _stack_p_and_m(repo)
+        await repo.git_ops.forget_stack_bases(['M'])
+        p_tip = await _commit_files(repo.wt('P'), {'p_more.txt': 'p\n'}, 'P moves on')
+
+        info = await repo.git_ops.create_worktree(
+            'M', train={'id': 'T', 'order': 1, 'members': ['P', 'M']},
+        )
+
+        assert info.path == repo.wt('M')
+        assert await repo.git_ops.is_ancestor(p_tip, 'task/M')
+        assert await _diff_vs_main(repo.root, 'task/M') == {
+            'shared.txt', 'p_only.txt', 'p_more.txt', 'm.txt',
+        }
+        assert await repo.ledger.base_of('task/M') == p_tip
 
     async def test_cold_reattach_of_a_train_successor_keeps_its_stack(
         self, repo: Repo,

@@ -100,6 +100,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
+from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.middleware import recon_write_policy
 from fused_memory.middleware.task_interceptor import TaskInterceptor
@@ -114,6 +115,8 @@ from fused_memory.reconciliation.summary_pool import write_cycle_summary
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.write_journal import WriteJournal
+
+pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
 # Recon-stage agent_id used throughout this suite's interceptor/journal
 # scenarios — matches test_recon_write_policy.py's AGENT_ID so the
@@ -840,12 +843,14 @@ class TestDedupExemptPermission:
         }, f'Expected the exact DedupExemptNotPermitted dict, got {result!r}'
         mock_service.add_system_record.assert_not_called()
 
-    async def test_recon_stage_agent_permitted_fresh_point_every_call(self, mock_config) -> None:
+    async def test_recon_stage_agent_permitted_fresh_point_every_call(
+        self, mock_config, build_memory_service,
+    ) -> None:
         """A recon-stage agent_id is permitted, and calling
         add_system_record twice routes through mem0.add_system_record
         BOTH times — never the dedup mem0.add path — proving a fresh
         point lands on every call, not just the first."""
-        service = await self._drive_fresh_point_routing(mock_config)
+        service = await self._drive_fresh_point_routing(mock_config, build_memory_service)
 
         assert service.mem0.add_system_record.await_count == 2, (  # type: ignore[attr-defined]
             'Expected mem0.add_system_record to be awaited once per call '
@@ -873,11 +878,10 @@ class TestDedupExemptPermission:
         )
         return mock_service, result
 
-    async def _drive_fresh_point_routing(self, mock_config) -> MemoryService:
+    async def _drive_fresh_point_routing(self, mock_config, build_memory_service) -> MemoryService:
         """A real MemoryService with mem0 mocked; call the real
         add_system_record producer TWICE as a recon-stage caller."""
-        service = MemoryService(mock_config)
-        service.mem0 = AsyncMock()
+        service = build_memory_service(mock_config, mem0=AsyncMock())
         service.mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
         service.mem0.add = AsyncMock(return_value={'results': [{'id': 'dedup-1'}]})
 

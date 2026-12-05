@@ -648,9 +648,15 @@ def _stub_patch_content_contained(monkeypatch: pytest.MonkeyPatch, stub: object)
 
 
 def _make_orch_config(tmp_path: Path):
-    """Create a minimal OrchestratorConfig without a git remote."""
+    """Create a minimal OrchestratorConfig without a git remote.
+
+    The narrow merge gate is pinned off, so intake reads no git to classify a
+    request's lane, whatever gate the ambient ``ORCH_CONFIG_PATH`` enables.
+    """
     from orchestrator.config import OrchestratorConfig  # type: ignore[reportMissingImports]
-    return OrchestratorConfig(project_root=tmp_path)
+    config = OrchestratorConfig(project_root=tmp_path)
+    config.narrow_merge_gate = type(config.narrow_merge_gate)()
+    return config
 
 
 def _make_registry():
@@ -3678,10 +3684,10 @@ class _B9GitOpsSpy:
     async def resolve_branch_sha(self, branch: str) -> str | None:
         return self._tip if branch == self._branch_full else None
 
-    async def is_ancestor(self, ancestor: str, descendant: str) -> bool:  # noqa: ARG002
+    async def is_ancestor(self, ancestor: str, descendant: str) -> bool:
         return False  # never already-merged -> skip the fast-path
 
-    async def find_inflight_merge_worktree(self, branch: str) -> Path | None:  # noqa: ARG002
+    async def find_inflight_merge_worktree(self, branch: str) -> Path | None:
         if self._scratch.exists():
             return self._scratch
         return None
@@ -4394,6 +4400,7 @@ class _RaceQueue(EscalationQueue):
             'Auto-dismissed: stale L0 swept on requeue',
             dismiss=True,
             resolved_by='orchestrator-auto-dismiss',
+            resolution_class='benign',
         )
         return esc_id
 

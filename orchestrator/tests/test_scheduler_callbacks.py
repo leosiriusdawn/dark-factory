@@ -18,17 +18,15 @@ Covers:
 
 from __future__ import annotations
 
-import asyncio
 import dataclasses
-import time
 from datetime import UTC, datetime, timedelta
-from unittest.mock import ANY, AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 from _workflow_helpers import FakeScheduler
+from escalation.models import ParkStopTripFacts
 
 from orchestrator.config import OrchestratorConfig, StarvationWatchdogConfig
-from orchestrator.pause_policy import PauseClass
 from orchestrator.scheduler import Scheduler, SchedulerCallbacks
 
 
@@ -49,6 +47,7 @@ class TestSchedulerCallbacksDataclass:
         assert callbacks.suppress_blocked_write is None
         assert callbacks.read_already_landed_tick_view is None
         assert callbacks.read_pending_escalations_by_task is None
+        assert callbacks.allowance_reserve_refusal is None
 
     def test_field_set_is_exact(self):
         field_names = {f.name for f in dataclasses.fields(SchedulerCallbacks)}
@@ -65,6 +64,7 @@ class TestSchedulerCallbacksDataclass:
             'suppress_blocked_write',
             'read_already_landed_tick_view',
             'read_pending_escalations_by_task',
+            'allowance_reserve_refusal',
         }
 
     def test_is_frozen(self):
@@ -77,7 +77,7 @@ class TestSchedulerConstructorCallbacks:
     """(b) Scheduler(config, callbacks=...) construction with/without callbacks."""
 
     def test_constructs_with_callbacks(self):
-        async def on_trip(reason: str, pause_class: PauseClass) -> None:
+        def on_trip(facts: ParkStopTripFacts) -> None:
             pass
 
         callbacks = SchedulerCallbacks(on_park_stop_trip=on_trip)
@@ -96,7 +96,7 @@ class TestConstructorInjectedHooksFire:
     @pytest.mark.asyncio
     async def test_on_park_stop_trip_fires(self, monkeypatch):
         """A constructor-injected on_park_stop_trip fires at the trip threshold."""
-        spy = AsyncMock()
+        spy = MagicMock()
         config = OrchestratorConfig(
             max_per_module=1,
             # task 4481: pin the trip ON rather than inheriting it.  This test
@@ -117,10 +117,10 @@ class TestConstructorInjectedHooksFire:
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock)
 
         await scheduler.set_task_status('1', 'blocked')
-        # Yield to the event loop so the ensure_future'd callback can execute.
-        await asyncio.sleep(0)
 
-        spy.assert_called_once_with(ANY, PauseClass.PARK_STOP)
+        spy.assert_called_once_with(
+            {'blocked_in_window': 1, 'window_secs': 3600.0, 'threshold': 1},
+        )
 
     @pytest.mark.asyncio
     async def test_suppress_blocked_write_consulted(self):
@@ -330,11 +330,12 @@ class TestWorkflowCancelGraceAndActivelyHeld:
         assert scheduler.workflow_cancel_recent('T1') is True
 
     def test_workflow_cancel_recent_false_after_grace_elapses(self):
-        scheduler = Scheduler(OrchestratorConfig())
-        # Tiny grace window so the test doesn't need to sleep 30s.
-        scheduler._RECONCILE_CANCEL_GRACE_S = 0.01
+        clock = {'t': 1000.0}
+        scheduler = Scheduler(OrchestratorConfig(), time_source=lambda: clock['t'])
         scheduler.note_workflow_cancelled('T1')
-        time.sleep(0.05)
+        clock['t'] = 1029.0
+        assert scheduler.workflow_cancel_recent('T1') is True
+        clock['t'] = 1030.0
         assert scheduler.workflow_cancel_recent('T1') is False
 
     def test_clear_workflow_cancel_makes_it_false_immediately(self):
@@ -419,22 +420,18 @@ class TestMergePhaseGraceTracking:
         assert scheduler.merge_phase_grace_active(0.0) is False
         assert scheduler.merge_phase_grace_active(-5.0) is False
 
-    def test_grace_auto_expires_past_grace_window(self, monkeypatch):
-        scheduler = Scheduler(OrchestratorConfig())
+    def test_grace_auto_expires_past_grace_window(self):
         clock = {'t': 1000.0}
-        # scheduler.py stamps via ``time.monotonic()`` — patch the shared
-        # module attribute so the stamp and the read use the same fake clock.
-        monkeypatch.setattr(time, 'monotonic', lambda: clock['t'])
+        scheduler = Scheduler(OrchestratorConfig(), time_source=lambda: clock['t'])
         scheduler.note_merge_phase_entered('T1')  # stamped at t=1000
         clock['t'] = 1000.0 + 50.0  # 50s elapsed, within a 100s grace
         assert scheduler.merge_phase_grace_active(100.0) is True
         clock['t'] = 1000.0 + 150.0  # 150s elapsed, past a 100s grace
         assert scheduler.merge_phase_grace_active(100.0) is False
 
-    def test_grace_active_if_any_tracked_task_is_fresh(self, monkeypatch):
-        scheduler = Scheduler(OrchestratorConfig())
+    def test_grace_active_if_any_tracked_task_is_fresh(self):
         clock = {'t': 1000.0}
-        monkeypatch.setattr(time, 'monotonic', lambda: clock['t'])
+        scheduler = Scheduler(OrchestratorConfig(), time_source=lambda: clock['t'])
         scheduler.note_merge_phase_entered('OLD')  # stamped at t=1000
         clock['t'] = 1000.0 + 500.0
         scheduler.note_merge_phase_entered('FRESH')  # stamped at t=1500

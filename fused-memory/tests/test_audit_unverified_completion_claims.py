@@ -20,8 +20,11 @@ from _fm_helpers import load_script_module
 from shared.project_layout import tasks_db
 from shared.task_store_schema import TASK_STORE_DDL
 from shared.tasks_db_readonly import TaskDbProblem, TaskDbUnreadable
+from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.backends.falkor_read_only import RO_COMMAND
+
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 SCRIPT_PATH = (
     Path(__file__).parent.parent / 'scripts' / 'audit_unverified_completion_claims.py'
@@ -1700,6 +1703,10 @@ class TestProbeBuilders:
         # TicketStore.initialize() would have mkdir'd and CREATE TABLE'd here.
         assert not db_path.exists()
 
+    async def test_ticket_probe_without_a_db_path_is_unresolvable(self) -> None:
+        probe = await _mod._build_ticket_probe(None, ['tkt_ANY'])
+        assert probe('tkt_ANY') is UNRESOLVABLE
+
     async def test_ticket_probe_unopenable_db_is_unresolvable(self, tmp_path) -> None:
         """A corrupt/foreign file is an unreadable registry, not a fabrication."""
         db_path = tmp_path / 'tickets.db'
@@ -1717,7 +1724,7 @@ class TestProbeBuilders:
         no longer goes through TicketStore, so schema agreement is exactly what
         could silently drift.
         """
-        from fused_memory.middleware.ticket_store import TicketStore  # noqa: PLC0415
+        from fused_memory.middleware.ticket_store import TicketStore
 
         db_path = tmp_path / 'tickets.db'
         store = TicketStore(db_path)
@@ -1755,7 +1762,7 @@ class TestProbeBuilders:
         every store with, so this test fails if the read's SQL ever drifts from
         the schema the backend writes — the silent-all-unverifiable regression.
         """
-        import sqlite3  # noqa: PLC0415
+        import sqlite3
 
         root = tmp_path / 'proj'
         db_path = tasks_db(root)
@@ -1852,3 +1859,21 @@ class TestProbeBuilders:
             {'reify': str(reify_root), 'dark_factory': str(df_root)}
         )
         assert probe(df_sha, 'reify') is True
+
+
+class TestDefaultTicketDbPath:
+    @pytest.mark.defect('explore:20261202T072310:4')
+    def test_failing_config_load_resolves_no_ticket_db_path(self, tmp_path) -> None:
+        bad = tmp_path / 'bad.yaml'
+        bad.write_text('reconciliation:\n  data_dir: [1, 2]\n')
+        assert _mod._default_ticket_db_path(str(bad)) is None
+
+    def test_loaded_config_resolves_ticket_db_via_resolve_data_dir(
+        self, tmp_path
+    ) -> None:
+        cfg = tmp_path / 'config.yaml'
+        cfg.write_text(f'reconciliation:\n  data_dir: {tmp_path / "recon"}\n')
+        assert (
+            _mod._default_ticket_db_path(str(cfg))
+            == tmp_path / 'recon' / 'tickets.db'
+        )

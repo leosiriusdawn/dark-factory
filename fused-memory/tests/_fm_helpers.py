@@ -36,18 +36,23 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+from _queued_write_fixtures import envelope, episode_write, insert_raw_row
 from openai import RateLimitError
 from pydantic import BaseModel
 from shared.project_layout import tasks_db
 
 from fused_memory.backends.graphiti_client import (
     INCOMPLETE_KINDS,
+    GraphitiBackend,
     PagedRead,
     ReadCompleteness,
 )
+from fused_memory.backends.llm_token_usage import measure_llm_tokens
+from fused_memory.services.durable_queue import WORKER_TASK_NAME_PREFIX, DurableWriteQueue
 
 if TYPE_CHECKING:
-    from fused_memory.services.durable_queue import DurableWriteQueue
+    from fused_memory.middleware.ticket_store import FailOpenMode
+    from fused_memory.services.memory_service import MemoryService
 
 # Constants for the process lifetime — lifted out of pydantic_spec (task 1426)
 # to avoid re-computing BaseModel reflection on every call.
@@ -152,8 +157,6 @@ class MockEdge:
 
     fact: str
     uuid: str = ''
-    source_node: MockNode | None = None
-    target_node: MockNode | None = None
     source_node_uuid: str = ''
     target_node_uuid: str = ''
     episodes: list[str] = field(default_factory=list)
@@ -164,6 +167,8 @@ class MockEdge:
     # tests can express that signature (task 4714).
     expired_at: Any = None
     created_at: Any = None
+    # EntityEdge.group_id: the graph partition the edge is stored under (= project_id).
+    group_id: str | None = None
 
 
 @dataclass
@@ -201,19 +206,18 @@ class MockAddEpisodeResult:
 def install_identity_mocks(mock_graphiti: MagicMock) -> None:
     """Stub GraphitiBackend's write-time-identity primitives (task 2198/α) onto a mock.
 
-    ``MemoryService._execute_graphiti_write`` (task 2202/β) wraps its
-    add_episode + _reconcile_episode_identity critical section in
-    ``async with self.graphiti._identity_lock_for(group_id):``. A bare
-    ``MagicMock()._identity_lock_for(...)`` returns a non-async-context-manager
-    child mock, which breaks that ``async with`` for every test that builds
-    ``svc.graphiti = MagicMock()``. Call this immediately after constructing
-    such a mock (before returning it from a fixture) to install:
+    MemoryService's identity mutators hold ``self.graphiti.identity_lock(...)``.
+    On a bare ``MagicMock`` that hold is a mock that serializes nothing, so a
+    test of the lock would pass vacuously. Call this immediately after
+    constructing such a mock (before returning it from a fixture) to install:
 
       - ``_identity_lock_for``: a real lazy per-group_id ``asyncio.Lock``
-        registry (same group_id -> same Lock instance across calls),
-        mirroring the production contract at graphiti_client.py:255. A
-        sync callable (matching the real sync accessor) so
-        ``async with mock_graphiti._identity_lock_for(gid):`` works.
+        registry (same group_id -> same Lock instance across calls), mirroring
+        ``GraphitiBackend._identity_lock_for``, so a test can probe
+        ``mock_graphiti._identity_lock_for(gid).locked()``.
+      - ``identity_lock``, ``identity_lock_held`` and ``identity_locks``: the
+        REAL GraphitiBackend methods bound over that registry, so the mock
+        serializes, refuses re-entry and times out exactly as production does.
       - ``_resolve_or_create_entity``: an ``AsyncMock(return_value=None)`` —
         the no-op default (0 exact-name matches), since most callers only
         need the awaited call to not raise. Tests that care about
@@ -233,7 +237,42 @@ def install_identity_mocks(mock_graphiti: MagicMock) -> None:
         return lock
 
     mock_graphiti._identity_lock_for = MagicMock(side_effect=_lock_for)
+    mock_graphiti.identity_lock = functools.partial(GraphitiBackend.identity_lock, mock_graphiti)
+    mock_graphiti.identity_lock_held = functools.partial(
+        GraphitiBackend.identity_lock_held, mock_graphiti,
+    )
+    mock_graphiti.identity_locks = functools.partial(GraphitiBackend.identity_locks, mock_graphiti)
     mock_graphiti._resolve_or_create_entity = AsyncMock(return_value=None)
+
+
+@contextlib.asynccontextmanager
+async def identity_lock_held_by_another_task(graphiti, group_id: str):
+    """Hold ``graphiti.identity_lock(group_id)`` in a separate task for the body.
+
+    *graphiti* is a real GraphitiBackend or a mock prepared by
+    ``install_identity_mocks``. The hold is unbounded and released on exit.
+    If the holder fails before it holds the lock, its own exception is raised
+    here. Never enter this while the calling task holds the same group: the
+    holder inherits that hold (D8) and raises ``IdentityLockReentry``.
+    """
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def hold():
+        async with graphiti.identity_lock(group_id, timeout=None):
+            entered.set()
+            await release.wait()
+
+    holder = asyncio.create_task(hold())
+    entering = asyncio.create_task(entered.wait())
+    await asyncio.wait({holder, entering}, return_when=asyncio.FIRST_COMPLETED)
+    if not entered.is_set():
+        entering.cancel()
+        await holder
+    try:
+        yield
+    finally:
+        release.set()
+        await holder
 
 
 async def assert_ro_query_only(
@@ -730,7 +769,7 @@ def resolve_xdist_worker_id(request_or_session: pytest.FixtureRequest | pytest.S
 # Shared durable-queue retry-budget factory (task 4847)
 # ---------------------------------------------------------------------------
 
-def make_retry_budget_queue(tmp_path, execute, **overrides) -> 'DurableWriteQueue':
+def make_retry_budget_queue(tmp_path, execute, **overrides) -> DurableWriteQueue:
     """A DurableWriteQueue with plain budget 5, extended transient budget 12,
     sub-second backoff, and no ``transient_error_names=`` override, so the
     shipped DEFAULT_TRANSIENT_ERROR_NAMES decides which budget applies.
@@ -738,10 +777,6 @@ def make_retry_budget_queue(tmp_path, execute, **overrides) -> 'DurableWriteQueu
     The single definition that keeps task 3585's and task 3586's attempt
     counts comparable. *overrides* replace any constructor keyword.
     """
-    # Lazy: the fused_memory.services package eagerly loads MemoryService
-    # (~4s in a fresh process), and conftest imports this module every session.
-    from fused_memory.services.durable_queue import DurableWriteQueue
-
     # Annotated: without it pyright joins the heterogeneous literal values into
     # a single narrow type and rejects the ** unpacking below.
     kwargs: dict[str, Any] = dict(
@@ -757,6 +792,40 @@ def make_retry_budget_queue(tmp_path, execute, **overrides) -> 'DurableWriteQueu
     )
     kwargs.update(overrides)
     return DurableWriteQueue(**kwargs)
+
+
+async def seed_queue_store(
+    data_dir,
+    *,
+    pending: int = 0,
+    in_flight: int = 0,
+    dead: int = 0,
+    group_id: str = 'test',
+) -> None:
+    """Leave the queue store under *data_dir* holding the rows a previous process wrote.
+
+    Each row is an ``add_episode`` in *group_id* named ``<status>-<n>``.
+    """
+    queue = DurableWriteQueue(data_dir=data_dir, execute_write=MagicMock())
+    await queue.initialize()
+    await queue.close()
+    db_path = pathlib.Path(data_dir) / 'write_queue.db'
+    seeded = (('pending', pending), ('in_flight', in_flight), ('dead', dead))
+    for status, count in seeded:
+        for n in range(count):
+            write = episode_write(envelope=envelope(group_id=group_id), name=f'{status}-{n}')
+            await insert_raw_row(
+                db_path,
+                group_id=group_id,
+                operation='add_episode',
+                payload_text=write.to_json(),
+                status=status,
+            )
+
+
+def durable_queue_worker_tasks() -> list[asyncio.Task]:
+    """The running loop's DurableWriteQueue worker tasks, found by their asyncio name."""
+    return [t for t in asyncio.all_tasks() if t.get_name().startswith(WORKER_TASK_NAME_PREFIX)]
 
 
 # ---------------------------------------------------------------------------
@@ -922,6 +991,122 @@ def _make_rate_limit_error(
     response = httpx.Response(429, request=request)
     body = {'message': message, 'type': 'insufficient_quota', 'param': None, 'code': code}
     return RateLimitError(message, response=response, body=body)
+
+
+def make_insufficient_quota_error(
+    message: str = (
+        'You have no credits remaining. Please add credits to your account to continue.'
+    ),
+    *,
+    with_code: bool = True,
+    code: str = 'insufficient_quota',
+    error_type: str | None = 'insufficient_quota',
+) -> RateLimitError:
+    """Build the 2026-11-19 incident's openai.RateLimitError: credits exhausted.
+
+    ``with_code=False`` drops ``code`` and keeps only ``type`` — the shape
+    syslog carried during the incident. ``code='credit_balance_exhausted'``
+    is the live deployment's shape: its 429 body carries that code with type
+    ``insufficient_quota``. ``error_type=None`` drops ``type`` so ``code``
+    alone carries the signal.
+    """
+    request = httpx.Request('POST', 'https://api.openai.com/v1/embeddings')
+    response = httpx.Response(429, request=request)
+    body: dict[str, Any] = {'message': message, 'param': None}
+    if error_type is not None:
+        body['type'] = error_type
+    if with_code:
+        body['code'] = code
+    return RateLimitError(message, response=response, body=body)
+
+
+PLAN_PROXY_TEST_URL = 'http://127.0.0.1:8317/v1'
+
+
+def make_usage_limit_reached_error(
+    message: str = 'The usage limit has been reached for this ChatGPT plan.',
+    *,
+    base_url: str = PLAN_PROXY_TEST_URL,
+) -> RateLimitError:
+    """Build the openai.RateLimitError a capped ChatGPT plan proxy answers with.
+
+    The request goes to *base_url*'s ``/responses``, and the 429 body names
+    ``usage_limit_reached`` under both ``type`` and ``code``.
+    """
+    request = httpx.Request('POST', f'{base_url.rstrip("/")}/responses')
+    response = httpx.Response(429, request=request)
+    body = {'type': 'usage_limit_reached', 'code': 'usage_limit_reached', 'message': message}
+    return RateLimitError(message, response=response, body=body)
+
+
+def make_transient_rate_limit_error() -> RateLimitError:
+    """Build a real openai.RateLimitError for a transient too-many-requests 429."""
+    message = 'Rate limit reached for requests'
+    request = httpx.Request('POST', 'https://api.openai.com/v1/embeddings')
+    response = httpx.Response(429, request=request)
+    body = {'message': message, 'type': 'requests', 'param': None, 'code': 'rate_limit_exceeded'}
+    return RateLimitError(message, response=response, body=body)
+
+
+def mock_memory_backends(svc: 'MemoryService') -> 'MemoryService':
+    """Stub Graphiti/Mem0 on *svc* so tests never hit real FalkorDB/Qdrant.
+
+    The shared definition of a mocked MemoryService for suites that run a
+    real DurableWriteQueue against it: a backend that grows a new method is
+    taught about here once. Callers override individual stubs (for example
+    ``svc.mem0.add.side_effect``) after calling it.
+    """
+    svc.graphiti = MagicMock()
+    svc.graphiti.initialize = AsyncMock()
+    svc.graphiti.add_episode = AsyncMock(return_value=None)
+    svc.graphiti.close = AsyncMock()
+    svc.graphiti._require_client = MagicMock()
+    # A bare MagicMock probe yields an AsyncMock usage that the real WriteJournal
+    # rejects, dropping the graphiti backend_ops row; this one measures nothing.
+    svc.graphiti.token_probe = lambda: measure_llm_tokens(None)
+
+    svc.mem0 = MagicMock()
+    svc.mem0.search = AsyncMock(return_value={'results': []})
+    svc.mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
+    svc.mem0.get_all = AsyncMock(return_value={'results': []})
+    svc.mem0.delete = AsyncMock(return_value={'message': 'deleted'})
+    svc.mem0.close = AsyncMock()
+    return svc
+
+
+def mock_search_backends(svc: 'MemoryService') -> 'MemoryService':
+    """Stub every backend read ``MemoryService.search`` awaits, each answering empty.
+
+    The shared definition of a MemoryService driven through its public
+    ``search`` seam: a read the search path grows is taught about here once.
+    Callers seed the hits under test (for example ``svc.mem0.search``) after
+    calling it.
+    """
+    svc.graphiti = MagicMock()
+    svc.graphiti.search = AsyncMock(return_value=[])
+    svc.graphiti.search_nodes = AsyncMock(return_value=[])
+    svc.graphiti.get_node_names_by_uuids = AsyncMock(return_value={})
+    install_identity_mocks(svc.graphiti)
+
+    svc.mem0 = MagicMock()
+    svc.mem0.search = AsyncMock(return_value={'results': []})
+    svc.mem0.scroll_by_metadata = AsyncMock(return_value=[])
+    return svc
+
+
+def wrap_like_graphiti(inner: BaseException) -> Exception:
+    """Re-raise *inner* the way graphiti_core's OpenAI clients wrap a 429.
+
+    graphiti_core/llm_client/openai_base_client.py does
+    ``raise RateLimitError from e``, so the returned exception carries the
+    structured provider fields only on ``__cause__``.
+    """
+    from graphiti_core.llm_client.errors import RateLimitError as GraphitiRateLimitError
+
+    try:
+        raise GraphitiRateLimitError from inner
+    except GraphitiRateLimitError as wrapped:
+        return wrapped
 
 
 # ---------------------------------------------------------------------------
@@ -1177,7 +1362,7 @@ def lease_dir_fixture(tmp_path, monkeypatch):
     case is one of the behaviours under test.
 
     Activation is by import, per module
-    (``from _fm_helpers import lease_dir_fixture  # noqa: F401``), and NEVER
+    (``from _fm_helpers import lease_dir_fixture as lease_dir_fixture``), and NEVER
     from conftest.py: an autouse fixture there would apply to every test in
     the package, redirecting the ``-m integration`` lane away from the
     directory the live cron reads and silently disabling the guard task 4775
@@ -1339,10 +1524,10 @@ class FakeMemoryLookup:
 
     Deliberately exposes NO ``get_memory``: ``citation_repair`` reads the
     replacement's fingerprint off the raw Qdrant payload this returns, not
-    through ``MemoryService.get_memory`` (whose mem0 fingerprint is
-    structurally ``{category: None, agent_id: None, ...}`` — see
-    ``citation_repair._fingerprint_from_record``). A test that needs to pin
-    that non-call subclasses this and adds a recording ``get_memory``.
+    through ``MemoryService.get_memory`` (for why, see
+    ``fused_memory/reconciliation/citation_repair.py::_fingerprint_from_record``).
+    A test that needs to pin that non-call subclasses this and adds a
+    recording ``get_memory``.
     """
 
     def __init__(self, memories: dict[str, Any] | None = None):
@@ -1366,6 +1551,8 @@ async def seed_resolved_ticket(
     latency_s: float,
     resolved_at: datetime,
     reason: str | None = None,
+    model_verdict: bool = False,
+    fail_open_mode: 'FailOpenMode | None' = None,
 ) -> str:
     """Submit and resolve one ticket, then pin its age and resolve latency.
 
@@ -1376,7 +1563,10 @@ async def seed_resolved_ticket(
     import aiosqlite
 
     ticket_id = await store.submit(project_id, '{}')
-    await store.mark_resolved(ticket_id, status=status, task_id='1', reason=reason)
+    await store.mark_resolved(
+        ticket_id, status=status, task_id='1', reason=reason, model_verdict=model_verdict,
+        fail_open_mode=fail_open_mode,
+    )
     created_at = resolved_at - timedelta(seconds=latency_s)
     async with aiosqlite.connect(str(db_path), timeout=5) as db:
         await db.execute(

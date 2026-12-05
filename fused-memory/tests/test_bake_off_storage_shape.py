@@ -40,8 +40,14 @@ import uuid
 from collections.abc import Container
 from pathlib import Path
 
+import pytest
 from _fm_helpers import lease_isolated_monkeypatch, load_script_module
 from _fm_qdrant_live import QDRANT_URL, qdrant_skipif
+from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+
+from fused_memory.config.schema import QueueConfig
+
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'bake_off_storage_shape.py'
 
@@ -67,8 +73,6 @@ def _mod() -> types.ModuleType:
 # synthetic fixtures in tmp_path.  No network, no Qdrant.
 
 import json  # noqa: E402
-
-import pytest  # noqa: E402
 
 # Lease-dir isolation (task 4775), autouse for every test in this module:
 # see _fm_helpers.py::lease_dir_fixture.
@@ -172,7 +176,7 @@ class TestLoadE2Fixtures:
         assert len({d.distractor_id for d in slab}) == 300
         # A distractor must never be topic-anchorable, or it stops being a
         # distractor and starts being a right answer for the pin to find.
-        from fused_memory.memory_metadata import RESERVED_VOCABULARY_KEYS  # noqa: PLC0415
+        from fused_memory.memory_metadata import RESERVED_VOCABULARY_KEYS
         for d in slab:
             assert not (RESERVED_VOCABULARY_KEYS & set(d.raw))
 
@@ -294,9 +298,9 @@ class TestDefaultFixturePaths:
         entirely and import THAT — and require the defaults to follow it.
         Only a `__file__`-derived path can.
         """
-        import importlib.util  # noqa: PLC0415
-        import shutil  # noqa: PLC0415
-        import sys  # noqa: PLC0415
+        import importlib.util
+        import shutil
+        import sys
 
         (tmp_path / 'scripts').mkdir()
         relocated = tmp_path / 'scripts' / SCRIPT_PATH.name
@@ -404,9 +408,9 @@ class TestLoadRegrowthInjections:
         fixtures: a path baked in at author time works only from the tree it
         was written in.
         """
-        import importlib.util  # noqa: PLC0415
-        import shutil  # noqa: PLC0415
-        import sys  # noqa: PLC0415
+        import importlib.util
+        import shutil
+        import sys
 
         (tmp_path / 'scripts').mkdir()
         relocated = tmp_path / 'scripts' / SCRIPT_PATH.name
@@ -946,7 +950,7 @@ class TestMaterializeStatusQuoArm:
 
     def test_carries_no_reserved_vocabulary_key_at_all(self):
         """The α records genuinely have no `metadata` key — arm (a) reproduces that."""
-        from fused_memory.memory_metadata import RESERVED_VOCABULARY_KEYS  # noqa: PLC0415
+        from fused_memory.memory_metadata import RESERVED_VOCABULARY_KEYS
 
         for record in _knowledge(_arm('status_quo')):
             assert not (RESERVED_VOCABULARY_KEYS & set(record.metadata))
@@ -1058,7 +1062,7 @@ class TestMaterializeBGroupedArm:
         Canonicality is expressed by the `canonical` key, not by a `kind` —
         this test pins that the arm does not conflate the two.
         """
-        from fused_memory.memory_metadata import KIND_REGISTRY  # noqa: PLC0415
+        from fused_memory.memory_metadata import KIND_REGISTRY
 
         for record in _knowledge(_arm('b_grouped')):
             kind = record.metadata.get('kind')
@@ -1077,7 +1081,7 @@ class TestMaterializeBGroupedArm:
         A short hex id or a bare hex32 would trip `invalid_parent_id_shape`,
         so the arm cannot mint ids casually.
         """
-        import uuid  # noqa: PLC0415
+        import uuid
 
         seen = set()
         for record in _knowledge(_arm('b_grouped')):
@@ -1109,7 +1113,7 @@ class TestDistractorSlabIsSharedAndInert:
     def test_distractors_are_never_topic_anchorable(self):
         """A distractor carrying a `topic` would stop being a distractor and
         start being a right answer for the pin to find."""
-        from fused_memory.memory_metadata import RESERVED_VOCABULARY_KEYS  # noqa: PLC0415
+        from fused_memory.memory_metadata import RESERVED_VOCABULARY_KEYS
 
         for shape in _mod().ARM_SHAPES:
             for record in _distractors(_arm(shape)):
@@ -1220,20 +1224,18 @@ class TestBetaVocabularyConformance:
     """
 
     def test_no_arm_emits_a_fatal_metadata_violation(self):
-        from fused_memory.memory_metadata import validate_memory_metadata  # noqa: PLC0415
+        from fused_memory.memory_metadata import validate_memory_metadata
 
         for shape in _mod().ARM_SHAPES:
             for record in _arm(shape):
-                violations = validate_memory_metadata(
-                    dict(record.metadata), enforce_kind_registry=True
-                )
+                violations = validate_memory_metadata(dict(record.metadata))
                 fatal = [v for v in violations if v.fatal]
                 assert not fatal, f'{shape}/{record.record_id}: {fatal}'
 
     def test_every_topic_matches_the_shared_slug_shape(self):
         """PRD D4's one-namespace rule, pinned mechanically rather than by
         convention — the slugs come verbatim from E1's registry."""
-        from fused_memory.memory_metadata import (  # noqa: PLC0415
+        from fused_memory.memory_metadata import (
             TOPIC_SLUG_MAX_LEN,
             TOPIC_SLUG_RE,
         )
@@ -2294,7 +2296,7 @@ def _available_estimators():
         import tiktoken  # type: ignore[reportMissingImports]  # noqa: PLC0415
 
         encoding = tiktoken.get_encoding('cl100k_base')
-    except Exception:  # noqa: BLE001 — absent OR unable to fetch its BPE file
+    except Exception:  # absent OR unable to fetch its BPE file
         return estimators
     estimators.append(
         (mod.TIKTOKEN_ESTIMATOR_NAME, lambda text: len(encoding.encode(text)))
@@ -2313,7 +2315,7 @@ class TestResolveTokenEstimator:
         assert isinstance(encode('some text'), int)
 
     def test_names_tiktoken_when_tiktoken_is_importable(self, monkeypatch):
-        import sys  # noqa: PLC0415
+        import sys
 
         mod = _mod()
         monkeypatch.setitem(sys.modules, 'tiktoken', _fake_tiktoken())
@@ -2329,7 +2331,7 @@ class TestResolveTokenEstimator:
     def test_falls_back_to_the_character_proxy_when_tiktoken_is_absent(
         self, monkeypatch
     ):
-        import sys  # noqa: PLC0415
+        import sys
 
         mod = _mod()
         monkeypatch.setitem(sys.modules, 'tiktoken', None)  # forces ImportError
@@ -2350,7 +2352,7 @@ class TestResolveTokenEstimator:
         """tiktoken imports fine but fetches its BPE file from the network on
         first `get_encoding`. On an offline box that raises — and a cost
         metric must not take the whole bake-off down with it."""
-        import sys  # noqa: PLC0415
+        import sys
 
         mod = _mod()
         monkeypatch.setitem(
@@ -2367,7 +2369,7 @@ class TestResolveTokenEstimator:
     def test_resolution_is_not_cached_across_calls(self, monkeypatch):
         """A cached resolution would make the report state whichever
         estimator the FIRST caller in the process happened to get."""
-        import sys  # noqa: PLC0415
+        import sys
 
         mod = _mod()
         monkeypatch.setitem(sys.modules, 'tiktoken', _fake_tiktoken())
@@ -2567,7 +2569,7 @@ class TestTheCharProxyNameIsTrueOfItsArithmetic:
         `context_assembler.estimate_tokens` with no test noticing.  Asserted
         by VALUE — introspecting the function object would only restate the
         import."""
-        from fused_memory.reconciliation.context_assembler import (  # noqa: PLC0415
+        from fused_memory.reconciliation.context_assembler import (
             estimate_tokens,
         )
 
@@ -2681,7 +2683,7 @@ class TestGuardAdequacyUsesTheRealSelector:
     """A reimplemented selector would measure this file, not the guard."""
 
     def test_it_delegates_to_near_duplicate_guard(self, monkeypatch):
-        from fused_memory.server import near_duplicate_guard  # noqa: PLC0415
+        from fused_memory.server import near_duplicate_guard
 
         seen = {}
 
@@ -2710,9 +2712,9 @@ class TestGuardAdequacyUsesTheRealSelector:
         guard_adequacy report `guard_matched: False` for every arm in the
         program rather than raising.
         """
-        from fused_memory.models.enums import MemoryCategory, SourceStore  # noqa: PLC0415
-        from fused_memory.models.memory import MemoryResult  # noqa: PLC0415
-        from fused_memory.server import near_duplicate_guard  # noqa: PLC0415
+        from fused_memory.models.enums import MemoryCategory, SourceStore
+        from fused_memory.models.memory import MemoryResult
+        from fused_memory.server import near_duplicate_guard
 
         captured = []
         monkeypatch.setattr(
@@ -2761,7 +2763,7 @@ class TestGuardThresholdIsNotHardcodedTwice:
     """0.92 lives in near_duplicate_guard. A copy here would drift silently."""
 
     def test_the_default_threshold_comes_from_the_guard_module(self):
-        from fused_memory.server.near_duplicate_guard import (  # noqa: PLC0415
+        from fused_memory.server.near_duplicate_guard import (
             _DEFAULT_NEAR_DUP_THRESHOLD,
         )
 
@@ -2780,7 +2782,7 @@ class TestGuardThresholdIsNotHardcodedTwice:
         assert _mod().resolve_guard_threshold(service) == 0.77
 
     def test_no_memory_service_falls_back_to_the_module_default(self):
-        from fused_memory.server.near_duplicate_guard import (  # noqa: PLC0415
+        from fused_memory.server.near_duplicate_guard import (
             _DEFAULT_NEAR_DUP_THRESHOLD,
         )
 
@@ -2864,7 +2866,7 @@ class TestDropCollectionsNeverAbandonsTheRemainingNames:
 
     @staticmethod
     def _fake_qdrant(monkeypatch, *, fails_on: Container[str] = frozenset()):
-        import qdrant_client  # noqa: PLC0415
+        import qdrant_client
 
         state = {'attempted': [], 'closed': 0}
 
@@ -3173,7 +3175,7 @@ class TestMaxLexicalRatio:
         """SequenceMatcher is order-sensitive; a one-directional ruler would
         put a pair in the paraphrase band or not depending on which id sorted
         first, which is not a property of the pair."""
-        import difflib  # noqa: PLC0415
+        import difflib
 
         mod = _mod()
         left, right = 'the merge worker retries twice', 'retries twice worker'
@@ -4432,8 +4434,10 @@ class _FakeConfig(types.SimpleNamespace):
         return copy.deepcopy(self) if deep else copy.copy(self)
 
 
-def _driver_config() -> _FakeConfig:
+def _driver_config(recon_dir: Path) -> _FakeConfig:
     return _FakeConfig(
+        reconciliation=types.SimpleNamespace(data_dir=str(recon_dir)),
+        taskmaster=None,
         mem0=types.SimpleNamespace(
             collection_prefix='fused',  # the DEFAULT — nothing under it is reapable
             qdrant_url='http://localhost:6333',
@@ -4445,11 +4449,11 @@ def _driver_config() -> _FakeConfig:
                 openai=types.SimpleNamespace(api_key='sk-fake-must-be-cleared'),
             ),
         ),
-        # The SHARED durable-write-queue path, as it comes out of the schema:
-        # relative, so from the repo root it resolves onto the live server's
+        # The SHARED durable-write-queue path, as the schema yields it:
+        # anchored at the checkout, so from every cwd it is the live server's
         # own queue DB.  The driver must repoint it at a per-run temp dir
         # before `MemoryService.initialize()` can attach to it.
-        queue=types.SimpleNamespace(data_dir='./data/queue'),
+        queue=types.SimpleNamespace(data_dir=QueueConfig().data_dir),
     )
 
 
@@ -4549,8 +4553,9 @@ class _FakeMemoryService:
     add_returns_no_id_on: int | None = None
     add_ticks: int = 1
 
-    def __init__(self, config):
+    def __init__(self, config, *, write_journal, **_collaborators):
         self.config = config
+        self.write_journal = write_journal
         self.mem0 = _FakeMem0(
             config=config,
             search_raises_on=type(self).search_raises_on,
@@ -4573,6 +4578,7 @@ class _FakeMemoryService:
 
     async def close(self):
         self.closed = True
+        await self.write_journal.close()
 
 
 class _DropRecorder:
@@ -4591,6 +4597,7 @@ class _DropRecorder:
 
 def _install_driver_doubles(
     monkeypatch,
+    tmp_path,
     *,
     search_raises_on: int | None = None,
     add_returns_no_id_on: int | None = None,
@@ -4605,14 +4612,14 @@ def _install_driver_doubles(
     script's OWN qdrant seam — the alternative, a fake QdrantClient, would
     test qdrant_client's import machinery rather than the driver's teardown.
     """
-    import fused_memory.config.schema as schema_mod  # noqa: PLC0415
-    import fused_memory.services.memory_service as service_mod  # noqa: PLC0415
+    import fused_memory.config.schema as schema_mod
+    import fused_memory.services.memory_service as service_mod
 
     _FakeMemoryService.instances = []
     _FakeMemoryService.search_raises_on = search_raises_on
     _FakeMemoryService.add_returns_no_id_on = add_returns_no_id_on
     _FakeMemoryService.add_ticks = add_ticks
-    monkeypatch.setattr(schema_mod, 'FusedMemoryConfig', _driver_config)
+    monkeypatch.setattr(schema_mod, 'FusedMemoryConfig', lambda: _driver_config(tmp_path / 'recon'))
     monkeypatch.setattr(service_mod, 'MemoryService', _FakeMemoryService)
     drops = _DropRecorder()
     monkeypatch.setattr(_mod(), 'drop_collections', drops)
@@ -4682,7 +4689,7 @@ def _record_driver_run(run_kwargs: dict, directory: Path) -> _DriverRun:
     # reaper reads never enter `acquisitions`.
     reaper = mod.load_cleanup_script()
     with lease_isolated_monkeypatch(reaper, directory / 'leases') as (mp, lease_dirs):
-        drops = _install_driver_doubles(mp)
+        drops = _install_driver_doubles(mp, directory)
         resolve, seed_arm, fetch_arm = mod.load_cleanup_script, mod.seed_arm, mod.fetch_arm
         mkdtemp, load_injections = tempfile.mkdtemp, mod.load_regrowth_injections
 
@@ -4720,7 +4727,7 @@ def _record_driver_run(run_kwargs: dict, directory: Path) -> _DriverRun:
         mp.setattr(tempfile, 'mkdtemp', _record_mkdtemp)
         mp.setattr(mod, 'fetch_arm', _capture_probe_hits)
         mp.setattr(mod, 'load_regrowth_injections', _record_injection_load)
-        caller_config = _driver_config()
+        caller_config = _driver_config(directory / 'recon')
 
         report = asyncio.run(mod.run_bake_off(config=caller_config, **run_kwargs))
 
@@ -4833,7 +4840,7 @@ class TestEphemeralCollectionIdentity:
         """Derived through Scope, not string-formatted here: Scope canonicalizes
         the project_id (lowercase, '-'->'_'), so a hand-built name would differ
         from the collection mem0 actually writes to and the reap would miss."""
-        from fused_memory.models.scope import Scope  # noqa: PLC0415
+        from fused_memory.models.scope import Scope
 
         mod = _mod()
 
@@ -4951,11 +4958,11 @@ class TestRunBakeOffWiring:
         assert small_run.leases_after == []
 
     @pytest.mark.asyncio
-    async def test_the_lease_is_released_when_the_run_raises(self, monkeypatch):
+    async def test_the_lease_is_released_when_the_run_raises(self, monkeypatch, tmp_path):
         """A failed bake-off must not hold the cron off — the case a TTL
         would exist to bound, and the reason none is needed."""
         mod = _mod()
-        _install_driver_doubles(monkeypatch)
+        _install_driver_doubles(monkeypatch, tmp_path)
         reaper = mod.load_cleanup_script()
 
         async def _initialize_explodes(self):
@@ -4977,8 +4984,8 @@ class TestRunBakeOffWiring:
         The temp queue directory is the run's FIRST acquisition, and the
         service is built right after it — both before the `with`.  A
         `load_cleanup_script()` evaluated in the `with` header therefore sits
-        in the one unprotected window: `_load_sibling_script` raises
-        `FixtureError` when the spec cannot be built, and that raise would
+        in the one unprotected window: a sibling whose body raises on first
+        load propagates out of `load_script`, and that raise would
         leak the queue directory and skip `close()` on a half-built service.
         (It is unreachable TODAY only because `ephemeral_collection_prefix()`
         has already cached the module — an accident of ordering, not a
@@ -5024,13 +5031,13 @@ class TestRunBakeOffWiring:
         assert config.embedder.providers.openai.api_key is None
 
     def test_it_never_attaches_to_the_shared_durable_write_queue(
-        self, small_run, six_arm_run,
+        self, small_run, six_arm_run, tmp_path,
     ):
-        """The data-loss guard at bake_off_storage_shape.py:2947-2967.
+        """The data-loss guard in bake_off_storage_shape.py::run_bake_off.
 
-        `config.queue.data_dir` comes out of the schema RELATIVE
-        (`./data/queue`), so run from the repo root — the natural cwd — an
-        un-repointed run initialises the live server's own queue DB:
+        `config.queue.data_dir` comes out of the schema anchored at the
+        checkout, so from every cwd an un-repointed run initialises the live
+        server's own queue DB:
         `_recover_in_flight()` flips the other process's in-flight rows back
         to pending, workers drain real user writes through the backend whose
         prefix was just repointed at `_test_e2_bakeoff_*`, and the
@@ -5039,10 +5046,10 @@ class TestRunBakeOffWiring:
         artifact and the logs.
 
         Deleting the two repoint lines broke no test in this suite until this
-        one existed, which is what `_driver_config`'s `./data/queue` was put
-        there for.
+        one existed, which is what `_driver_config`'s shared queue path was
+        put there for.
         """
-        shared = _driver_config().queue.data_dir
+        shared = _driver_config(tmp_path / 'recon').queue.data_dir
         runs = (small_run, six_arm_run)
 
         # Read at `initialize()`, not after the run: the repoint has to have
@@ -5077,7 +5084,7 @@ class TestRunBakeOffWiring:
         assert attached[0] != attached[1]
 
     @pytest.mark.asyncio
-    async def test_a_failed_initialize_still_tears_the_run_down(self, monkeypatch):
+    async def test_a_failed_initialize_still_tears_the_run_down(self, monkeypatch, tmp_path):
         """The queue temp dir and the service were acquired OUTSIDE the
         `try:`/`finally:` that cleans them up, so the one failure mode the
         temp dir exists for — `initialize()` raising, which is exactly what an
@@ -5096,7 +5103,7 @@ class TestRunBakeOffWiring:
         path too.
         """
         mod = _mod()
-        drops = _install_driver_doubles(monkeypatch)
+        drops = _install_driver_doubles(monkeypatch, tmp_path)
 
         async def _initialize_explodes(self):
             raise RuntimeError('qdrant unreachable')
@@ -5218,7 +5225,7 @@ class TestRunBakeOffWiring:
 
     @pytest.mark.asyncio
     async def test_a_failed_seed_leaves_no_write_in_flight_past_teardown(
-        self, monkeypatch,
+        self, monkeypatch, tmp_path,
     ):
         """An orphan write can recreate the collection teardown just dropped.
 
@@ -5238,7 +5245,7 @@ class TestRunBakeOffWiring:
         """
         mod = _mod()
         drops = _install_driver_doubles(
-            monkeypatch, add_returns_no_id_on=1, add_ticks=5,
+            monkeypatch, tmp_path, add_returns_no_id_on=1, add_ticks=5,
         )
 
         with pytest.raises(mod.SeedingError):
@@ -5343,12 +5350,12 @@ class TestRunBakeOffWiring:
 
     @pytest.mark.asyncio
     async def test_the_collections_are_dropped_even_when_a_query_raises(
-        self, monkeypatch,
+        self, monkeypatch, tmp_path,
     ):
         """The failure that leaks is the mid-run one; a `finally` is the only
         thing that reaches it."""
         mod = _mod()
-        drops = _install_driver_doubles(monkeypatch, search_raises_on=2)
+        drops = _install_driver_doubles(monkeypatch, tmp_path, search_raises_on=2)
         expected = set(mod.ephemeral_collections(suffix='utest').values())
 
         with pytest.raises(RuntimeError, match='qdrant went away'):
@@ -5379,12 +5386,12 @@ class TestRunBakeOffWiring:
 
     @pytest.mark.asyncio
     async def test_a_second_run_does_not_re_audit_the_same_alpha_fixture(
-        self, monkeypatch,
+        self, monkeypatch, tmp_path,
     ):
         """cluster_limit does not shrink the audit: it sweeps the whole alpha
         fixture, so every run of the same fixture would otherwise repay it."""
         mod = _mod()
-        _install_driver_doubles(monkeypatch)
+        _install_driver_doubles(monkeypatch, tmp_path)
         calls = _count_detector_calls(monkeypatch, mod)
 
         first = await mod.run_bake_off(**_SIX_ARM_RUN)
@@ -5435,7 +5442,7 @@ class TestRegrowthPassKey:
         lowercases and `-`->`_`s.  A key that canonicalized DIFFERENTLY would
         name a collection under one spelling and be swept under another —
         i.e. a collection the teardown cannot find, which is the leak."""
-        from fused_memory.models.scope import Scope  # noqa: PLC0415
+        from fused_memory.models.scope import Scope
 
         mod = _mod()
 
@@ -5542,10 +5549,10 @@ class TestRunBakeOffRegrowthWiring:
 
     @pytest.mark.asyncio
     async def test_the_injected_collections_are_dropped_when_a_query_raises(
-        self, monkeypatch,
+        self, monkeypatch, tmp_path,
     ):
         mod = _mod()
-        drops = _install_driver_doubles(monkeypatch, search_raises_on=2)
+        drops = _install_driver_doubles(monkeypatch, tmp_path, search_raises_on=2)
         expected = set(
             mod.ephemeral_collections(suffix='utest').values()
         ) | _regrowth_collection_names(mod, suffix='utest')
@@ -5576,7 +5583,7 @@ class TestRunBakeOffRegrowthWiring:
 
     @pytest.mark.asyncio
     async def test_a_subset_that_retains_no_injection_is_not_published_as_probed(
-        self, monkeypatch,
+        self, monkeypatch, tmp_path,
     ):
         """The live and replay paths must decide this from the SAME value.
 
@@ -5596,7 +5603,7 @@ class TestRunBakeOffRegrowthWiring:
         test is unreachable through it.
         """
         mod = _mod()
-        drops = _install_driver_doubles(monkeypatch)
+        drops = _install_driver_doubles(monkeypatch, tmp_path)
         monkeypatch.setattr(mod, 'load_regrowth_injections', lambda *a, **k: [])
         monkeypatch.setattr(
             mod, 'cross_validate_regrowth_injections', lambda **k: None,
@@ -6385,7 +6392,7 @@ class TestReadPathPromote:
         assert, and it is what stops a future positional argument from
         silently re-pointing an existing call site.
         """
-        import inspect  # noqa: PLC0415
+        import inspect
         mod = _mod()
         seeded, hits = _full_window_arm(n=5)
 
@@ -9033,7 +9040,7 @@ def _record_main_leg(extra_argv: tuple[str, ...], directory: Path) -> _MainLeg:
     json_out = directory / 'report.json'
     reaper = mod.load_cleanup_script()
     with lease_isolated_monkeypatch(reaper, directory / 'leases') as (mp, lease_dirs):
-        _install_driver_doubles(mp)
+        _install_driver_doubles(mp, directory)
         real = mod.run_bake_off
 
         async def _spy(**kwargs):
@@ -9084,7 +9091,7 @@ class TestMain:
         """Ordering matters as much as the code: a fixture checked AFTER
         seeding would leave three live collections behind on every typo."""
         mod = _mod()
-        drops = _install_driver_doubles(monkeypatch)
+        drops = _install_driver_doubles(monkeypatch, tmp_path)
         json_out, md_out = tmp_path / 'report.json', tmp_path / 'report.md'
 
         code = mod.main([
@@ -9106,7 +9113,7 @@ class TestMain:
         a claim pointing at a missing cluster surfaces deep in the metrics as
         a silently-zero recall indistinguishable from a retrieval miss."""
         mod = _mod()
-        drops = _install_driver_doubles(monkeypatch)
+        drops = _install_driver_doubles(monkeypatch, tmp_path)
         bad_claims = tmp_path / 'claims.jsonl'
         bad_claims.write_text(json.dumps({
             'claim_id': 'ghost-01', 'cluster_id': 'no-such-cluster',
@@ -9129,7 +9136,7 @@ class TestMain:
         self, monkeypatch, tmp_path, capsys,
     ):
         mod = _mod()
-        _install_driver_doubles(monkeypatch)
+        _install_driver_doubles(monkeypatch, tmp_path)
 
         code = mod.main([
             '--query-set', str(tmp_path / 'absent.jsonl'),
@@ -9195,7 +9202,7 @@ async def test_a_live_two_cluster_run_reports_completely_and_leaves_nothing(
     The timeout covers five seed+fetch passes rather than three: the probe
     adds one live seeding and one live fetch per injection mode.
     """
-    from qdrant_client import QdrantClient  # noqa: PLC0415
+    from qdrant_client import QdrantClient
 
     mod = _mod()
     suffix = f'live_{worker_id}'

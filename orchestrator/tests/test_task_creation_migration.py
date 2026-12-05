@@ -10,11 +10,16 @@ Covers two scopes:
 
 from __future__ import annotations
 
+import re
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
 from _orch_helpers import pydantic_spec
+from shared.agent_filing_sources import AgentFilingSource
 from shared.followup_items import FOLLOWUP_ITEMS_METADATA_KEY, FOLLOWUP_ITEMS_REFUSED_ERROR
+from shared.task_metadata import HUMAN_CURATOR_GATE_KEY
 
 from orchestrator.agents.roles import (
     _FOLLOWUP_FILING_INSTRUCTIONS,
@@ -156,32 +161,6 @@ class TestFollowupFilingPrompts:
         assert 'Call `resolve_ticket`' not in IMPLEMENTER.system_prompt
 
 
-class TestOperationalAskRouting:
-    """The follow-up block names the real entry point for operational asks.
-
-    An operational ask is filed with ``submit_task`` plus
-    ``metadata.execution_class='operational'``, which the submit boundary
-    turns into a deterministic, born-at-L2 human gate.
-    """
-
-    def test_operational_asks_are_filed_with_execution_class(self):
-        assert '"execution_class": "operational"' in _FOLLOWUP_FILING_INSTRUCTIONS, (
-            'the follow-up block must show the execution_class metadata key: '
-            'the old carve-out sent operational asks away from the only '
-            'working filing path without naming an entry point, so they were '
-            "dropped — the dead end that stranded esc-5984-2's post-merge check"
-        )
-
-    def test_operational_route_points_at_the_authoring_reference(self):
-        doc = 'docs/task-authoring.md'
-        assert doc in _FOLLOWUP_FILING_INSTRUCTIONS, (
-            f'the operational-ask route must cite {doc}, the home of its rationale'
-        )
-        assert (Path(__file__).resolve().parents[2] / doc).is_file(), (
-            f'{doc} is cited by _FOLLOWUP_FILING_INSTRUCTIONS but does not exist'
-        )
-
-
 class TestFollowupBundlingPrompt:
     """Architect and implementer filers send one bundle per area (plans/follow-up-filing-shape-prd.md §3).
 
@@ -200,6 +179,10 @@ class TestFollowupBundlingPrompt:
 
     def test_a_bundle_refusal_is_named_as_correctable(self):
         assert f'`{FOLLOWUP_ITEMS_REFUSED_ERROR}`' in _FOLLOWUP_FILING_INSTRUCTIONS
+
+    def test_the_architect_and_implementer_prompts_stamp_the_filers_project(self):
+        for role in (ARCHITECT, IMPLEMENTER):
+            assert '"filed_from_project":' in role.system_prompt
 
     def test_steward_and_deep_reviewer_keep_their_templates(self):
         for role in (STEWARD, DEEP_REVIEWER):
@@ -286,6 +269,68 @@ _PHASE1_RESULT = VerifyResult(
 # ---------------------------------------------------------------------------
 
 
+_AUTHORING_DOC = 'docs/task-authoring.md'
+
+# Tokens only the routing rubric renders, so each one fails at a filing site
+# that stops rendering it ('gitignored' and the authoring doc also appear
+# elsewhere in the role prompts, so they are checked on the bare helper only).
+_ROUTING_RUBRIC_TOKENS = (
+    '"execution_class": "operational"',
+    '"execution_class": "decision"',
+    f'"{HUMAN_CURATOR_GATE_KEY}": true',
+)
+
+
+def _review_checkpoint_prompt() -> str:
+    return _make_review_checkpoint()._build_prompt(
+        mode='focused',
+        phase1=_PHASE1_RESULT,
+        modules=['orchestrator'],
+        briefing_content='',
+        review_id='REV-TEST',
+    )
+
+
+_FILING_SITE_RENDERERS: dict[str, Callable[[], str]] = {
+    'architect': lambda: ARCHITECT.system_prompt,
+    'implementer': lambda: IMPLEMENTER.system_prompt,
+    'steward': lambda: STEWARD.system_prompt,
+    'deep_reviewer': lambda: DEEP_REVIEWER.system_prompt,
+    'review_checkpoint': _review_checkpoint_prompt,
+}
+
+
+class TestRoutingRubricAtEveryFilingSite:
+    """Every submit_task filing site renders the routing rubric.
+
+    An operational ask is filed with ``metadata.execution_class='operational'``,
+    human-only work with ``'decision'`` (plus ``human_curator_gate`` when a
+    curation is the deliverable), and the submit boundary turns both into a
+    deterministic, born-at-L2 human gate. A site that names no entry point
+    strands the ask: the old carve-out did, and esc-5984-2's post-merge check
+    was dropped.
+    """
+
+    @pytest.mark.parametrize('token', _ROUTING_RUBRIC_TOKENS)
+    @pytest.mark.parametrize('site', _FILING_SITE_RENDERERS)
+    def test_site_renders_the_routing_rubric(self, site: str, token: str):
+        assert token in _FILING_SITE_RENDERERS[site](), (
+            f'{site} does not render the routing rubric token {token!r}'
+        )
+
+
+def test_every_filing_site_stamps_an_agent_filing_source():
+    """The prompt templates' metadata.source values are exactly the set the submit boundary routes on."""
+    agent_sources = {source.value for source in AgentFilingSource}
+    stamped: set[str] = set()
+    for site, render in _FILING_SITE_RENDERERS.items():
+        found = set(re.findall(r'"source": "([^"]+)"', render()))
+        assert found, f'{site}: renders no metadata.source'
+        assert found <= agent_sources, f'{site}: {found - agent_sources} is not an AgentFilingSource'
+        stamped |= found
+    assert stamped == agent_sources
+
+
 class TestHelperIndentationAlignment:
     """Verify that multiline metadata and extra_submit_guidance align properly with caller_indent."""
 
@@ -298,6 +343,7 @@ class TestHelperIndentationAlignment:
             step_label='a',
             extra_submit_guidance='Line1\nLine2',
             caller_indent='   ',
+            defects=None,
         )
         # After 3-space caller_indent, "b": 2} continuation must sit at column 6
         # (same column as 'metadata=' which is at '   ' + '   metadata=').
@@ -344,6 +390,7 @@ class TestSubmitOnlyHelper:
             outcome_target='SENTINEL_OUTCOME_XYZ',
             step_label='1',
             project_root_expr='"/tmp"',
+            defects=None,
         )
         assert 'submit_task' in result
         # outcome_target should appear at least twice (error-shape + success path).
@@ -354,11 +401,24 @@ class TestSubmitOnlyHelper:
         # tool for other reasons fires-and-forgets.
         assert 'Do NOT call `resolve_ticket`' in result
 
+    def test_helper_renders_the_routing_rubric(self):
+        result = submit_only_instructions(
+            '{"source": "X"}',
+            outcome_target='t',
+            defects=None,
+        )
+        for token in (*_ROUTING_RUBRIC_TOKENS, 'gitignored', _AUTHORING_DOC):
+            assert token in result, f'the routing rubric token {token!r} is not rendered by the helper'
+        assert (Path(__file__).resolve().parents[2] / _AUTHORING_DOC).is_file(), (
+            f'{_AUTHORING_DOC} is cited by the routing rubric but does not exist'
+        )
+
     def test_helper_applies_caller_indent(self):
         result = submit_only_instructions(
             '{"source": "X"}',
             outcome_target='t',
             caller_indent='   ',
+            defects=None,
         )
         # Every non-empty line should start with the indent.
         for line in result.splitlines():

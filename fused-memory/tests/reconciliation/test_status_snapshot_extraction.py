@@ -28,6 +28,7 @@ import time
 from pathlib import Path
 
 import pytest
+from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.reconciliation.status_snapshot_extraction import (
     _ENUM_PREP_WORDS,
@@ -48,6 +49,8 @@ from reconciliation.plural_enum_shapes import (
     PRECISION_GUARD_SHAPES,
     SUBJECT_POSITIVE_SHAPES,
 )
+
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 
 def test_extraction_module_imports_nothing_from_the_sweep():
@@ -277,7 +280,7 @@ class TestExtractSnapshotEdgeTaskIds:
         cancelled, the over-selection direction the module docstring
         forbids. Same hazard, and the same copula-only remedy, as task
         2824's transitive-verb caveat on
-        task_filter.PRESENT_TENSE_COMPLETION_RE.
+        recon_prose_grammar.PRESENT_TENSE_COMPLETION_RE.
 
         Note the last case is the false-positive twin of
         test_unblocked_is_not_a_blocked_marker: that test only exercises

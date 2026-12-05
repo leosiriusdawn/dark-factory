@@ -230,10 +230,9 @@ async def _collect_snapshots(
     """Every root's unit, through the collector *projection* names."""
     if projection is TasksProjection.CENSUS:
         return await collect_census_snapshots(client, config, now=now)
-    _, snapshots = await collect_tasks_with_counts(
+    return await collect_tasks_with_counts(
         client, config, resolve_external=True, now=now,
     )
-    return snapshots
 
 
 @router.get('/api/v2/dashboard/tasks')
@@ -265,9 +264,9 @@ async def api_tasks(
       outage. The no-root-measured conjunct is why the test is *not* the
       tighter ``len(offline) == total_roots``: the handler's own budget caps
       how many roots can even reach the offline state. In the hang case each
-      root burns up to ``_TASKS_PER_PROJECT_BUDGET`` before ``wait_for`` cuts
+      root burns up to ``TASKS_PER_PROJECT_BUDGET`` before ``wait_for`` cuts
       it, and a cut root lands in ``degraded``, not ``offline`` — so with
-      ``_TASKS_TOTAL_BUDGET / _TASKS_PER_PROJECT_BUDGET`` under three, at most
+      ``_TASKS_TOTAL_BUDGET / TASKS_PER_PROJECT_BUDGET`` under three, at most
       a couple of roots per render can ever be marked offline. Requiring ALL
       of them to be would have made this flag unreachable on a nine-root
       config for the most likely total outage, leaving the payload to say
@@ -276,8 +275,8 @@ async def api_tasks(
     - ``TASKS_OFFLINE_PROJECTS`` — the roots whose fetch DEMONSTRABLY failed.
       Non-empty with ``TASKS_OFFLINE`` false is the normal partial case.
     - ``TASKS_COUNT_UNKNOWN_PROJECTS`` — roots whose ACTIVE rows loaded fine
-      but whose census has NO value to show: the compact status map did not
-      load and there is no last good one, so the census is UNKNOWN. Neither
+      but whose census has NO value to show: the status-count read failed
+      and there is no last good census, so the census is UNKNOWN. Neither
       offline nor degraded: without a list of their own they would render as a
       healthy project with a confident "0 done".
     - ``TASKS_COUNT_STALE_PROJECTS`` — roots whose row read did not fail and
@@ -385,10 +384,12 @@ async def api_tasks(
     # made a healthy root read as a contract break: _validated swapped it for
     # an unknown unit and classify listed it in TASKS_OFFLINE_PROJECTS.
     #
-    # The fan-out spends TWO bounded operations per project: one `statuses`-
-    # narrowed active fetch and one compact get_statuses walk, concurrent and
-    # under one TTL. The third slot in task_snapshot.PER_PROJECT_MCP_CALLS is
-    # the terminal window, which only the `?terminal=` request spends.
+    # The fan-out spends the unit's two stages per project
+    # (task_snapshot.UNIT_MCP_STAGES): a `statuses`-narrowed active fetch beside
+    # one get_status_counts, then one ids-filtered get_statuses for the tasks
+    # those rows reference, all under one TTL. The last stage in
+    # task_snapshot.PER_PROJECT_MCP_STAGES is the terminal window, which only
+    # the `?terminal=` request spends.
     render_at = clock()
     snapshots = await _collect_snapshots(
         projection, http_client, config, now=render_at,

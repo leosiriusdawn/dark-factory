@@ -30,8 +30,11 @@ from orchestrator.agents.roles import IMPLEMENTER
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventType
+from orchestrator.merge_lane.gates import PlanFilesTouchedResult
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
+
+pytestmark = pytest.mark.medium
 
 _TASK_ID = '5730'
 _WIP_SHA = 'abc123def4567890abc123def4567890abc12345'
@@ -68,10 +71,14 @@ def _make_workflow(tmp_path: Path, *, event_store: _RecordingEventStore | None =
     git_ops = MagicMock()
     git_ops.has_uncommitted_work = AsyncMock(return_value=False)
     git_ops.get_commit_subjects = AsyncMock(return_value=[])
+    git_ops.own_delta_cut = AsyncMock(return_value=None)
 
     briefing = MagicMock()
 
-    async def render_implementer(plan, *, rebase_notice=None, task_id=None, wip_notice=None):
+    async def render_implementer(
+        plan, *, rebase_notice=None, task_id=None, wip_notice=None, scope_drift=None,
+        rulings=(),
+    ):
         return f"analysis={plan['analysis']} wip={[c['sha'] for c in wip_notice or []]}"
 
     briefing.build_implementer_prompt = AsyncMock(side_effect=render_implementer)
@@ -370,7 +377,7 @@ _PLAN_RENDERING_SITES = {
     ),
     'tightening': _PlanRenderingSite(
         'build_plan_tightening_prompt', _positional_plan, lambda wf: None,
-        lambda wf: wf._try_narrow_plan(['unused.py']),
+        lambda wf: wf._try_narrow_plan(PlanFilesTouchedResult(not_touched=['unused.py'])),
     ),
     'amender': _PlanRenderingSite(
         'build_amender_prompt', _keyword_plan, _amendable,
@@ -379,20 +386,34 @@ _PLAN_RENDERING_SITES = {
 }
 
 
-async def _rendered_plans(
-    tmp_path: Path, site: _PlanRenderingSite, between_builds: Callable[[TaskArtifacts], None],
-) -> list[dict]:
+async def _render_calls(
+    tmp_path: Path, *,
+    briefing_method: str,
+    arrange: Callable[[TaskWorkflow], None],
+    drive: Callable[[TaskWorkflow], Awaitable[object]],
+    between_builds: Callable[[TaskArtifacts], None],
+) -> list[Any]:
     wf = _make_workflow(tmp_path)
     _write_two_step_plan(wf)
-    site.arrange(wf)
+    arrange(wf)
     render = AsyncMock(return_value='PROMPT')
-    setattr(wf.briefing, site.briefing_method, render)
+    setattr(wf.briefing, briefing_method, render)
     wf._invoke = _invoke_building_twice(wf, between_builds)  # type: ignore[method-assign]
 
     with contextlib.suppress(_BuiltTwice):
-        await site.drive(wf)
+        await drive(wf)
 
-    return [site.rendered_plan(call) for call in render.call_args_list]
+    return render.call_args_list
+
+
+async def _rendered_plans(
+    tmp_path: Path, site: _PlanRenderingSite, between_builds: Callable[[TaskArtifacts], None],
+) -> list[dict]:
+    calls = await _render_calls(
+        tmp_path, briefing_method=site.briefing_method, arrange=site.arrange,
+        drive=site.drive, between_builds=between_builds,
+    )
+    return [site.rendered_plan(call) for call in calls]
 
 
 @pytest.mark.asyncio

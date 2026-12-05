@@ -53,6 +53,11 @@ from fused_memory.models.scope import KNOWN_PROJECT_ROOTS_ENV
 from fused_memory.reconciliation.journal import ReconciliationJournal
 from fused_memory.reconciliation.targeted import TargetedReconciler
 
+pytestmark = pytest.mark.medium
+
+_DEADLOCK_GUARD_S = 30.0
+"""Bounds a wait that only a deadlock in the code under test would outlast."""
+
 
 @pytest_asyncio.fixture
 async def build_stack(tmp_path: Path) -> AsyncIterator[StackBuilder]:
@@ -619,6 +624,7 @@ async def _sweeping_reconciler(stack: Stack, tmp_path: Path) -> TargetedReconcil
     await journal.initialize()
     reconciler = TargetedReconciler(
         AsyncMock(), stack.backend, journal, stack.config, event_buffer=stack.event_buffer,
+        usage_gate=None,
     )
     reconciler.task_interceptor = stack.interceptor
     return reconciler
@@ -1149,10 +1155,10 @@ async def test_a_concurrent_identical_retry_waits_and_replays(build_stack: Stack
     assert holding.done(), 'the first call finished without reaching the held stamp'
     assert journal.hits(op) == [False, False]
     second = asyncio.create_task(_cancel(stack, family.parent, **call))
-    await asyncio.wait_for(journal.wait_for_lookups(op, 3), timeout=30)
+    await asyncio.wait_for(journal.wait_for_lookups(op, 3), timeout=_DEADLOCK_GUARD_S)
     release.set()
     first_result, second_result = await asyncio.wait_for(
-        asyncio.gather(first, second), timeout=30,
+        asyncio.gather(first, second), timeout=_DEADLOCK_GUARD_S,
     )
 
     assert 'error' not in first_result, first_result
@@ -1331,15 +1337,15 @@ async def test_a_late_call_does_not_hold_the_project_write_lock(build_stack: Sta
                 superseded_by=[int(late.superseder)],
                 agent_id=_CANCELLER,
             ),
-            stack.interceptor.update_task(late.unrelated, stack.root, title='X renamed'),
+            stack.interceptor.update_task(late.unrelated, stack.root, priority='critical'),
         ),
-        timeout=30,
+        timeout=_DEADLOCK_GUARD_S,
     )
 
     _assert_late(result, late.parent)
     assert result['superseded_by_stamped'] is True
     assert 'error' not in renamed, renamed
-    assert (await stack.read(late.unrelated))['title'] == 'X renamed'
+    assert (await stack.read(late.unrelated))['priority'] == 'critical'
 
 
 @pytest.mark.asyncio

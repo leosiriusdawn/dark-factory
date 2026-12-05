@@ -4,21 +4,25 @@ import asyncio
 import itertools
 import json
 import uuid
+from collections.abc import AsyncIterator
+from dataclasses import replace
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import pytest_asyncio
 from _clip_assertions import assert_elided
+from _out_of_band_task_writes import write_task_out_of_band
+from _task_facts_store import TaskFactsStore, open_task_facts_store
 
 from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.models.memory import MemoryCategory, MemoryResult, SourceStore
 from fused_memory.models.reconciliation import (
+    ContextFetchFailure,
     ContextItem,
     EventSource,
     EventType,
     ReconciliationEvent,
-    Watermark,
 )
 from fused_memory.reconciliation.context_assembler import (
     ContextAssembler,
@@ -28,11 +32,15 @@ from fused_memory.reconciliation.context_assembler import (
     estimate_tokens,
     format_event,
 )
+from fused_memory.reconciliation.stage1_payload_format import format_context_items
+from fused_memory.utils.validation import canonicalize_project_id
+
+DEFAULT_PROJECT = 'test-project'
 
 
 def _make_event(
     event_type: EventType = EventType.memory_added,
-    project_id: str = 'test-project',
+    project_id: str = DEFAULT_PROJECT,
     payload: dict | None = None,
     timestamp: datetime | None = None,
 ) -> ReconciliationEvent:
@@ -60,10 +68,6 @@ def _make_memory_result(
     )
 
 
-def _make_watermark() -> Watermark:
-    return Watermark(project_id='test-project')
-
-
 def _make_config(**overrides: int) -> ReconciliationConfig:
     return ReconciliationConfig.model_validate(overrides)
 
@@ -87,12 +91,17 @@ def _make_assembler(
     taskmaster=None,
     config=None,
     project_root='/test',
+    known_projects=None,
 ):
     return ContextAssembler(
         memory_service=memory_service or AsyncMock(search=AsyncMock(return_value=[])),
         taskmaster=taskmaster,
         config=config or _make_config(),
         project_root=project_root,
+        known_projects=(
+            {canonicalize_project_id(DEFAULT_PROJECT): project_root}
+            if known_projects is None else known_projects
+        ),
     )
 
 
@@ -135,9 +144,8 @@ async def test_budget_stops_accumulation(mock_memory):
     assembler = _make_assembler(memory_service=mock_memory, config=config)
 
     events = [_make_event(payload={'content_preview': f'content {i}'}) for i in range(10)]
-    watermark = _make_watermark()
 
-    result = await assembler.assemble(events, watermark, 'test-project')
+    result = await assembler.assemble(events, 'test-project')
 
     assert len(result.events) < len(events)
     assert result.events_remaining > 0
@@ -152,7 +160,7 @@ async def test_payload_states_the_budget_it_was_assembled_under(mock_memory, tok
     assembler = _make_assembler(memory_service=mock_memory, config=config)
     events = [_make_event(payload={'content_preview': f'content {i}'}) for i in range(10)]
 
-    result = await assembler.assemble(events, _make_watermark(), 'test-project')
+    result = await assembler.assemble(events, 'test-project')
 
     assert result.token_budget == token_budget
     assert (result.events_remaining > 0) == (token_budget == 1_450)
@@ -164,9 +172,8 @@ async def test_all_events_fit_when_under_budget(mock_memory):
     assembler = _make_assembler(memory_service=mock_memory, config=_make_config())
 
     events = [_make_event() for _ in range(5)]
-    watermark = _make_watermark()
 
-    result = await assembler.assemble(events, watermark, 'test-project')
+    result = await assembler.assemble(events, 'test-project')
 
     assert len(result.events) == 5
     assert result.events_remaining == 0
@@ -176,9 +183,8 @@ async def test_all_events_fit_when_under_budget(mock_memory):
 async def test_empty_events():
     """Empty event list returns empty payload."""
     assembler = _make_assembler()
-    watermark = _make_watermark()
 
-    result = await assembler.assemble([], watermark, 'test-project')
+    result = await assembler.assemble([], 'test-project')
 
     assert len(result.events) == 0
     assert len(result.context_items) == 0
@@ -201,9 +207,8 @@ async def test_context_deduplication(mock_memory):
         _make_event(payload={'content_preview': 'event 1'}),
         _make_event(payload={'content_preview': 'event 2'}),
     ]
-    watermark = _make_watermark()
 
-    result = await assembler.assemble(events, watermark, 'test-project')
+    result = await assembler.assemble(events, 'test-project')
 
     assert len(result.events) == 2
     # The shared result should appear only once in context_items
@@ -229,9 +234,8 @@ async def test_memory_added_searches_by_preview(mock_memory):
             },
         ),
     ]
-    watermark = _make_watermark()
 
-    await assembler.assemble(events, watermark, 'test-project')
+    await assembler.assemble(events, 'test-project')
 
     mock_memory.search.assert_called_once()
     call_kwargs = mock_memory.search.call_args
@@ -270,9 +274,8 @@ async def test_task_status_changed_fetches_task(mock_memory, mock_taskmaster):
             payload={'task_id': '42', 'old_status': 'in-progress', 'new_status': 'done'},
         ),
     ]
-    watermark = _make_watermark()
 
-    result = await assembler.assemble(events, watermark, 'test-project')
+    result = await assembler.assemble(events, 'test-project')
 
     mock_taskmaster.get_task.assert_called_once()
     # Should have task context + memory hint search results
@@ -293,9 +296,8 @@ async def test_memory_deleted_searches_references(mock_memory):
             payload={'memory_id': 'mem-123', 'store': 'mem0'},
         ),
     ]
-    watermark = _make_watermark()
 
-    await assembler.assemble(events, watermark, 'test-project')
+    await assembler.assemble(events, 'test-project')
 
     mock_memory.search.assert_called_once()
     call_args = mock_memory.search.call_args
@@ -315,9 +317,8 @@ async def test_episode_added_searches_by_preview(mock_memory):
             payload={'content_preview': 'refactored the auth module'},
         ),
     ]
-    watermark = _make_watermark()
 
-    await assembler.assemble(events, watermark, 'test-project')
+    await assembler.assemble(events, 'test-project')
 
     mock_memory.search.assert_called_once()
 
@@ -334,9 +335,8 @@ async def test_context_fetch_failure_includes_event(mock_memory):
     events = [
         _make_event(payload={'content_preview': 'something'}),
     ]
-    watermark = _make_watermark()
 
-    result = await assembler.assemble(events, watermark, 'test-project')
+    result = await assembler.assemble(events, 'test-project')
 
     assert len(result.events) == 1
     assert len(result.context_items) == 0
@@ -361,9 +361,8 @@ async def test_batch_processing(mock_memory):
     assembler = _make_assembler(memory_service=mock_memory, config=config)
 
     events = [_make_event(payload={'content_preview': f'event {i}'}) for i in range(7)]
-    watermark = _make_watermark()
 
-    result = await assembler.assemble(events, watermark, 'test-project')
+    result = await assembler.assemble(events, 'test-project')
 
     assert len(result.events) == 7
     assert call_count == 7  # one search per event
@@ -380,9 +379,8 @@ async def test_task_event_without_taskmaster(mock_memory):
             payload={'task_id': '42', 'old_status': 'pending', 'new_status': 'done'},
         ),
     ]
-    watermark = _make_watermark()
 
-    result = await assembler.assemble(events, watermark, 'test-project')
+    result = await assembler.assemble(events, 'test-project')
 
     assert len(result.events) == 1
     assert len(result.context_items) == 0
@@ -399,9 +397,8 @@ async def test_memory_added_without_preview(mock_memory):
             payload={'category': 'observations_and_summaries'},
         ),
     ]
-    watermark = _make_watermark()
 
-    result = await assembler.assemble(events, watermark, 'test-project')
+    result = await assembler.assemble(events, 'test-project')
 
     assert len(result.events) == 1
     assert len(result.context_items) == 0
@@ -423,9 +420,8 @@ async def test_first_event_always_included_even_if_over_budget(mock_memory):
         _make_event(payload={'content_preview': 'something'}),
         _make_event(payload={'content_preview': 'something else'}),
     ]
-    watermark = _make_watermark()
 
-    result = await assembler.assemble(events, watermark, 'test-project')
+    result = await assembler.assemble(events, 'test-project')
 
     # First event should be included even though it blows the budget
     assert len(result.events) >= 1
@@ -466,8 +462,7 @@ class TestContextAssemblerCancellation:
         The production path:
           mock_memory.search raises CancelledError
           → _ctx_memory_added calls self.memory.search → CancelledError propagates
-          → _fetch_context's ``except Exception`` does NOT catch BaseException subclasses
-            that are not Exception (i.e., CancelledError bypasses the except-clause)
+          → _fetch_context does not catch it
           → asyncio.gather(return_exceptions=True) captures it as a value in batch_contexts
           → the buggy ``isinstance(ctx_result, BaseException)`` guard converts it to []
             (current behaviour: assemble() returns normally — test DID NOT RAISE)
@@ -482,10 +477,9 @@ class TestContextAssemblerCancellation:
                 payload={'content_preview': 'some content'},
             ),
         ]
-        watermark = _make_watermark()
 
         with pytest.raises(asyncio.CancelledError):
-            await assembler.assemble(events, watermark, 'test-project')
+            await assembler.assemble(events, 'test-project')
 
     @pytest.mark.asyncio
     async def test_cancelled_error_propagates_alongside_exception(self, mock_memory):
@@ -499,8 +493,7 @@ class TestContextAssemblerCancellation:
         cancellation check.
 
         Patches assembler._fetch_context via patch.object to emit a RuntimeError for
-        event_one and a CancelledError for event_two — bypassing _fetch_context's
-        internal ``except Exception`` wrapper and forcing the exact mix into
+        event_one and a CancelledError for event_two, forcing the exact mix into
         batch_contexts (in deterministic slot order, since gather preserves input-order
         in its result list regardless of scheduling) that the propagation pass must
         handle correctly.
@@ -530,10 +523,9 @@ class TestContextAssemblerCancellation:
                     payload={'content_preview': 'event two'},
                 ),
             ]
-            watermark = _make_watermark()
 
             with pytest.raises(asyncio.CancelledError):
-                await assembler.assemble(events, watermark, 'test-project')
+                await assembler.assemble(events, 'test-project')
             assert call_count == 2, (
                 'mixed-batch scenario requires both tasks to dispatch — '
                 'the RuntimeError/CancelledError ordering premise was not exercised'
@@ -549,8 +541,7 @@ class TestContextAssemblerCancellation:
         BaseException)``), a RuntimeError would be re-raised by Pass 1 instead of
         being swallowed by Pass 2 and degraded to an event-only entry.
 
-        Directly patches assembler._fetch_context — bypassing _fetch_context's own
-        ``except Exception`` wrapper (lines 221-225) — so the RuntimeError lands in
+        Directly patches assembler._fetch_context so the RuntimeError lands in
         batch_contexts exactly as the Pass 1 guard sees it.  assemble() must return
         normally with all events present in degraded event-only mode and no context
         items.
@@ -571,10 +562,9 @@ class TestContextAssemblerCancellation:
             )
             for i in range(3)
         ]
-        watermark = _make_watermark()
 
         with patch.object(assembler, '_fetch_context', new=patched_fetch_context):
-            result = await assembler.assemble(events, watermark, 'test-project')
+            result = await assembler.assemble(events, 'test-project')
 
         assert len(result.events) == 3, 'all events must appear in degraded event-only payload'
         assert len(result.context_items) == 0, 'no context items expected when every fetch fails'
@@ -618,13 +608,12 @@ class TestContextAssemblerCancellation:
             )
             for i in range(12)
         ]
-        watermark = _make_watermark()
 
         with (
             patch.object(assembler, '_fetch_context', new=patched_fetch_context),
             pytest.raises(asyncio.CancelledError),
         ):
-            await assembler.assemble(events, watermark, 'test-project')
+            await assembler.assemble(events, 'test-project')
 
         assert call_count >= 11, (
             'first batch (calls 1-10) must complete before the second batch '
@@ -663,7 +652,6 @@ class TestContextAssemblerCancellation:
                 payload={'content_preview': 'some content'},
             ),
         ]
-        watermark = _make_watermark()
 
         async def _mock_gather_collect(coros):
             # Return KeyboardInterrupt() as a value — bypasses asyncio task re-raise.
@@ -681,7 +669,7 @@ class TestContextAssemblerCancellation:
             ),
             pytest.raises(TypeError),
         ):
-            await assembler.assemble(events, watermark, 'test-project')
+            await assembler.assemble(events, 'test-project')
 
 
 # ── _format_task display_id ──────────────────────────────────────────
@@ -744,7 +732,7 @@ async def _memory_context(mock_memory, body: str) -> str:
     assembler = _make_assembler(memory_service=mock_memory)
     events = [_make_event(payload={'content_preview': 'anything'})]
 
-    result = await assembler.assemble(events, _make_watermark(), 'test-project')
+    result = await assembler.assemble(events, 'test-project')
 
     return _memory_body(result.context_items[memory.id].formatted)
 
@@ -778,7 +766,7 @@ async def test_assembled_task_context_carries_the_elision_markers(mock_memory, m
         payload={'task_id': '42', 'old_status': 'in-progress', 'new_status': 'done'},
     )]
 
-    result = await assembler.assemble(events, _make_watermark(), 'test-project')
+    result = await assembler.assemble(events, 'test-project')
 
     task_line = _desc_line(result.context_items['task:42'].formatted)
     assert_elided(task_line.removeprefix('  desc: '), desc)
@@ -803,7 +791,7 @@ async def test_assembled_context_renders_typical_long_records_whole(mock_memory,
         payload={'task_id': '42', 'old_status': 'in-progress', 'new_status': 'done'},
     )]
 
-    result = await assembler.assemble(events, _make_watermark(), 'test-project')
+    result = await assembler.assemble(events, 'test-project')
 
     assert _desc_line(result.context_items['task:42'].formatted) == f'  desc: {desc}'
     assert _memory_body(result.context_items[hinted.id].formatted) == hinted.content
@@ -867,7 +855,7 @@ async def test_shipped_budget_holds_a_measured_backlog_chunk(
         memory_service=mock_memory, taskmaster=mock_taskmaster, config=budget_home(mock_config),
     )
 
-    result = await assembler.assemble(_measured_backlog_chunk(), _make_watermark(), 'test-project')
+    result = await assembler.assemble(_measured_backlog_chunk(), 'test-project')
 
     assert len(result.events) == _MEASURED_CHUNK_EVENTS, (
         f'only {len(result.events)} of {_MEASURED_CHUNK_EVENTS} measured events fit '
@@ -907,9 +895,8 @@ async def test_ctx_task_event_subtask_uses_qualified_id(mock_memory, mock_taskma
             payload={'task_id': '450.2', 'old_status': 'pending', 'new_status': 'in-progress'},
         ),
     ]
-    watermark = _make_watermark()
 
-    result = await assembler.assemble(events, watermark, 'test-project')
+    result = await assembler.assemble(events, 'test-project')
 
     # ContextItem key must be the qualified ID
     assert 'task:450.2' in result.context_items
@@ -966,9 +953,8 @@ async def test_assemble_subtask_event_qualified_id_end_to_end(
             },
         ),
     ]
-    watermark = _make_watermark()
 
-    result = await assembler.assemble(events, watermark, 'test-project')
+    result = await assembler.assemble(events, 'test-project')
 
     # The assembled payload must include the event
     assert len(result.events) == 1
@@ -1030,13 +1016,12 @@ async def test_ctx_task_event_logs_warning_when_memory_search_fails_for_hint_que
             payload={'task_id': '99', 'old_status': 'pending', 'new_status': 'in-progress'},
         ),
     ]
-    watermark = _make_watermark()
 
     with caplog.at_level(
         logging.WARNING,
         logger='fused_memory.reconciliation.context_assembler',
     ):
-        result = await assembler.assemble(events, watermark, 'test-project')
+        result = await assembler.assemble(events, 'test-project')
 
     # (a) Assembler does not raise; event is still included.
     assert len(result.events) == 1, 'Expected the event to be included even when hint search fails'
@@ -1114,7 +1099,6 @@ async def _assemble_task_event(assembler, task_id: str = '42'):
                 payload={'task_id': task_id, 'old_status': 'in-progress', 'new_status': 'done'},
             ),
         ],
-        _make_watermark(),
         'test-project',
     )
 
@@ -1355,3 +1339,213 @@ async def test_hint_journalling_does_not_lift_the_three_query_cap(
     assert [json.loads(r['params'])['query'] for r in rows] == ['q1', 'q2', 'q3'], (
         'Expected the first three hint queries only'
     )
+
+
+# ---------------------------------------------------------------------------
+# task 5370 (S8-24): a failed context fetch is recorded, not just emptied
+# ---------------------------------------------------------------------------
+
+
+class TestAFailedContextFetchIsRecorded:
+    """INV-11: an event whose context could not be fetched is not an event with none.
+
+    The payload still carries the event with empty context (degrade, never
+    drop), and names it in ``context_fetch_failures`` so the consumer can tell
+    "unknown" from "nothing related".
+    """
+
+    @staticmethod
+    def _task_event():
+        return _make_event(event_type=EventType.task_status_changed, payload={'task_id': '42'})
+
+    @pytest.mark.asyncio
+    async def test_a_raising_task_fetch_is_recorded_beside_a_healthy_event(
+        self, mock_memory, mock_taskmaster,
+    ):
+        mock_memory.search = AsyncMock(return_value=[_make_memory_result()])
+        mock_taskmaster.get_task = AsyncMock(side_effect=RuntimeError('taskmaster down'))
+        healthy = _make_event(payload={'content_preview': 'something'})
+        failing = self._task_event()
+        assembler = _make_assembler(memory_service=mock_memory, taskmaster=mock_taskmaster)
+
+        result = await assembler.assemble([healthy, failing], 'test-project')
+
+        [failure] = result.context_fetch_failures
+        assert isinstance(failure, ContextFetchFailure)
+        assert (failure.event_id, failure.event_type) == (failing.id, 'task_status_changed')
+        assert 'RuntimeError' in failure.error
+        assert [e.id for e in result.events] == [healthy.id, failing.id]
+        assert len(result.context_items) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_huge_error_body_is_clipped_before_it_reaches_the_prompt(
+        self, mock_memory, mock_taskmaster,
+    ):
+        mock_taskmaster.get_task = AsyncMock(
+            side_effect=RuntimeError('stderr: ' + 'x' * 50_000),
+        )
+        assembler = _make_assembler(memory_service=mock_memory, taskmaster=mock_taskmaster)
+
+        result = await assembler.assemble([self._task_event()], 'test-project')
+
+        [failure] = result.context_fetch_failures
+        assert failure.error.startswith('RuntimeError: stderr: ')
+        assert len(failure.error) < 500
+
+    @pytest.mark.asyncio
+    async def test_a_raising_memory_search_is_recorded(self, mock_memory):
+        mock_memory.search = AsyncMock(side_effect=RuntimeError('search failed'))
+        event = _make_event(payload={'content_preview': 'something'})
+        assembler = _make_assembler(memory_service=mock_memory)
+
+        result = await assembler.assemble([event], 'test-project')
+
+        [failure] = result.context_fetch_failures
+        assert (failure.event_id, failure.event_type) == (event.id, 'memory_added')
+
+    @pytest.mark.asyncio
+    async def test_every_event_of_an_all_failing_batch_is_recorded(self, mock_memory):
+        async def raising_fetch_context(event, project_id):
+            raise RuntimeError('per-event failure')
+
+        events = [_make_event(payload={'content_preview': f'event {i}'}) for i in range(3)]
+        assembler = _make_assembler(memory_service=mock_memory)
+
+        with patch.object(assembler, '_fetch_context', new=raising_fetch_context):
+            result = await assembler.assemble(events, 'test-project')
+
+        assert [f.event_id for f in result.context_fetch_failures] == [e.id for e in events]
+
+    @pytest.mark.asyncio
+    async def test_a_healthy_assembly_records_nothing(self, mock_memory, mock_taskmaster):
+        mock_memory.search = AsyncMock(return_value=[_make_memory_result()])
+        events = [_make_event(payload={'content_preview': 'something'}), self._task_event()]
+        assembler = _make_assembler(memory_service=mock_memory, taskmaster=mock_taskmaster)
+
+        result = await assembler.assemble(events, 'test-project')
+
+        assert result.context_fetch_failures == ()
+
+    @pytest.mark.asyncio
+    async def test_a_deferred_event_is_not_recorded(self, mock_memory, mock_taskmaster):
+        """Only an event in the chunk carries its failure; a deferred one is re-fetched later."""
+        mock_memory.search = AsyncMock(
+            return_value=[_make_memory_result(content='x' * 2000) for _ in range(5)],
+        )
+        mock_taskmaster.get_task = AsyncMock(side_effect=RuntimeError('taskmaster down'))
+        assembler = _make_assembler(
+            memory_service=mock_memory, taskmaster=mock_taskmaster,
+            config=_make_config(token_budget=1_500),
+        )
+        events = [_make_event(payload={'content_preview': 'something'}), self._task_event()]
+
+        result = await assembler.assemble(events, 'test-project')
+
+        assert result.events_remaining == 1, 'the failing event must have been deferred'
+        assert result.context_fetch_failures == ()
+
+    @pytest.mark.asyncio
+    async def test_an_event_type_with_no_handler_is_not_a_failure(self, mock_memory):
+        event = _make_event(event_type=EventType.deferral_restamped)
+        assembler = _make_assembler(memory_service=mock_memory)
+
+        result = await assembler.assemble([event], 'test-project')
+
+        assert [e.id for e in result.events] == [event.id]
+        assert result.context_fetch_failures == ()
+
+
+
+# ── Live task facts block (plans/live-task-facts-at-recall-prd.md B11) ──
+
+@pytest_asyncio.fixture
+async def task_store(tmp_path) -> AsyncIterator[TaskFactsStore]:
+    async with open_task_facts_store(tmp_path, canonicalize_project_id(DEFAULT_PROJECT)) as opened:
+        yield opened
+
+
+def _searching(*results: MemoryResult) -> AsyncMock:
+    return AsyncMock(search=AsyncMock(return_value=list(results)))
+
+
+async def _assemble_over(store: TaskFactsStore, memory, event: ReconciliationEvent, **assembler_kwargs):
+    assembler = _make_assembler(memory, store.backend, project_root=store.root, **assembler_kwargs)
+    return await assembler.assemble([event], DEFAULT_PROJECT)
+
+
+def _block(payload, event: ReconciliationEvent) -> str:
+    item = payload.context_items[f'task-facts:{event.id}']
+    assert item.source == 'task'
+    assert item.formatted.startswith('**Live task status**')
+    return item.formatted
+
+
+class TestLiveTaskFactsBlock:
+    @pytest.mark.asyncio
+    async def test_a_mentioned_task_gets_its_live_status_and_survives_stage1_formatting(self, task_store):
+        done = await task_store.add('Ship the fix', status='done')
+        event = _make_event(payload={'content_preview': 'the fix'})
+        memory = _searching(_make_memory_result(content=f'Task {done} remains pending'))
+
+        payload = await _assemble_over(task_store, memory, event)
+
+        [line] = [ln for ln in _block(payload, event).splitlines() if '(done)' in ln]
+        assert f'{done} "Ship the fix" (done)' in line
+        assert line in format_context_items(payload.context_items)[0]
+
+    @pytest.mark.asyncio
+    async def test_results_naming_no_task_add_no_block(self, task_store):
+        results = [_make_memory_result(content='Leo prefers small commits') for _ in range(2)]
+        event = _make_event(payload={'content_preview': 'commits'})
+
+        payload = await _assemble_over(task_store, _searching(*results), event)
+
+        assert set(payload.context_items) == {r.id for r in results}
+
+    @pytest.mark.asyncio
+    async def test_a_task_event_gets_one_block_over_all_its_hint_searches(self, task_store):
+        hinted = await task_store.add('Hinted task')
+        write_task_out_of_band(
+            task_store.root, hinted,
+            metadata=json.dumps({'memory_hints': {'queries': ['first', 'second']}}),
+        )
+        first = await task_store.add('Found by the first hint', status='in-progress')
+        second = await task_store.add('Found by the second hint', status='done')
+        event = _make_event(EventType.task_created, payload={'task_id': hinted})
+        memory = AsyncMock(search=AsyncMock(side_effect=[
+            [_make_memory_result(content=f'Task {first} still needs review')],
+            [_make_memory_result(content=f'Task {second} is blocked')],
+        ]))
+
+        payload = await _assemble_over(task_store, memory, event)
+
+        assert [key for key in payload.context_items if key.startswith('task-facts:')] == [
+            f'task-facts:{event.id}',
+        ]
+        block = _block(payload, event)
+        assert f'{first} "Found by the first hint" (in-progress)' in block
+        assert f'{second} "Found by the second hint" (done)' in block
+
+    @pytest.mark.asyncio
+    async def test_the_registry_reaches_the_read_of_a_foreign_project(self, task_store, tmp_path):
+        reify = replace(task_store, project_id='reify', root=str(tmp_path / 'reify'))
+        cancelled = await reify.add('Reify cleanup', status='cancelled')
+        event = _make_event(payload={'content_preview': 'reify'})
+        memory = _searching(_make_memory_result(content=f'Reify task {cancelled} was cancelled'))
+
+        payload = await _assemble_over(
+            task_store, memory, event, known_projects={**task_store.known_projects, **reify.known_projects},
+        )
+
+        assert f'reify:{cancelled} "Reify cleanup" (cancelled)' in _block(payload, event)
+
+    @pytest.mark.asyncio
+    async def test_no_task_store_says_it_could_not_check(self):
+        event = _make_event(payload={'content_preview': 'the fix'})
+        memory = _searching(_make_memory_result(content='Task 31 remains pending'))
+
+        payload = await _make_assembler(memory, None).assemble([event], DEFAULT_PROJECT)
+
+        [line] = [ln for ln in _block(payload, event).splitlines() if 'could not check' in ln]
+        assert '31' in line
+        assert 'no task store configured' in line

@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _fm_polling import poll_until_dead
+from _queued_write_fixtures import queued
 from reconciliation.harness_fixtures import (
     make_harness,
     make_harness_config,
@@ -18,6 +19,8 @@ from fused_memory.reconciliation.backlog_policy import BacklogPolicy
 from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.durable_queue import DurableWriteQueue
+
+pytestmark = pytest.mark.medium
 
 # ── helpers ────────────────────────────────────────────────────────────────
 
@@ -100,16 +103,11 @@ class TestGetQueueStatsConsistencyWithDeadLetters:
             write_timeout_seconds=2.0,
         )
         await q.initialize()
+        await q.start()
         try:
             for i in range(2):
-                await q.enqueue(
-                    group_id='proj_a', operation='add_episode',
-                    payload={'content': f'a{i}', 'group_id': 'proj_a', 'name': f'a{i}'},
-                )
-            await q.enqueue(
-                group_id='proj_b', operation='add_episode',
-                payload={'content': 'b0', 'group_id': 'proj_b', 'name': 'b0'},
-            )
+                await q.enqueue(queued('add_episode', {'content': f'a{i}', 'group_id': 'proj_a', 'name': f'a{i}'}, group_id='proj_a'))
+            await q.enqueue(queued('add_episode', {'content': 'b0', 'group_id': 'proj_b', 'name': 'b0'}, group_id='proj_b'))
             await poll_until_dead(q, expected_dead=3)
 
             svc = AsyncMock()
@@ -230,16 +228,11 @@ class TestGetQueueStatsDeadByOperation:
             write_timeout_seconds=2.0,
         )
         await q.initialize()
+        await q.start()
         try:
             for i in range(2):
-                await q.enqueue(
-                    group_id='proj_a', operation='add_episode',
-                    payload={'content': f'a{i}', 'group_id': 'proj_a', 'name': f'a{i}'},
-                )
-            await q.enqueue(
-                group_id='proj_b', operation='add_memory_graphiti',
-                payload={'content': 'b0', 'group_id': 'proj_b'},
-            )
+                await q.enqueue(queued('add_episode', {'content': f'a{i}', 'group_id': 'proj_a', 'name': f'a{i}'}, group_id='proj_a'))
+            await q.enqueue(queued('add_memory_graphiti', {'content': 'b0', 'group_id': 'proj_b'}, group_id='proj_b'))
             await poll_until_dead(q, expected_dead=3)
 
             svc = AsyncMock()
@@ -284,6 +277,7 @@ class TestGetQueueStatsDeadByOperation:
             write_timeout_seconds=2.0,
         )
         await q.initialize()
+        await q.start()
         try:
             svc = AsyncMock()
             svc.durable_queue = q
