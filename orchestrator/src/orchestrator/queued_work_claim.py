@@ -1,8 +1,16 @@
-"""The scheduler's decision of whether, and on what attempts, a pending task may start on queued work.
+"""Whether, and on what attempts, a pending task may start on queued work: the decision and what it remembers.
 
-``plans/start-on-queued-work-prd.md`` sections 5.3 and 5.4.  The scheduler
-gathers the facts at its claim and its read step and passes them in as frozen
-values; this module decides, and holds no scheduler state.
+``plans/start-on-queued-work-prd.md`` sections 5.3 to 5.5.  It holds three things:
+
+- the decision itself, :func:`plan_built_on` and :func:`dependency_start_refusal`,
+  pure functions of the frozen facts the scheduler gathers at its claim and its
+  read step;
+- two in-memory stores the scheduler owns and consults across passes:
+  :class:`RememberedRefusals` and :class:`RequeueStreaks`, the storm escape;
+- :func:`storm_escape_l1`, the escalation a storm escape files.
+
+Nothing here reads the lock table, the register or the task store: the
+scheduler passes in what each call needs.
 """
 
 from __future__ import annotations
