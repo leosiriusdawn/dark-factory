@@ -341,8 +341,8 @@ MEASURED_MODULE_SUITE_WORST_SECS: dict[str, float] = {
     'orchestrator': 4626.166946739017,
     # NON-MODULE LEGS (NON_MODULE_LEGS), judged only by
     # test_every_leg_outlasts_the_longest_ceiling_its_tests_carry; see CAVEATS.
-    FALLBACK_LEG: 7033.842506135814,
-    MERGE_HISTORY_LEG: 520.95,
+    '__fallback__': 7033.842506135814,
+    'merge-gate-history': 520.95,
 }
 
 # Single, EXPLICIT, documented exception to assertions (b) and (c) below —
