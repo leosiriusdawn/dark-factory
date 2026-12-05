@@ -804,12 +804,13 @@ the `before_done` sub-paths, the pure gate's proof ladder) is documented in
 
 ## 4. Agent roles
 
-All roles are declared in one registry
+Most roles are declared in one registry
 (`orchestrator/src/orchestrator/agents/roles.py`, `ROLES`), each an
 `AgentRole` dataclass carrying its allowed MCP tool families, model, effort,
-budget, and turn cap. `AgentRole.__post_init__` enforces at import time that
-a role's `mcp_families` and `allowed_tools` stay consistent. Two invariants
-matter most for reasoning about safety:
+budget, and turn cap; the table below marks the ones defined elsewhere.
+`AgentRole.__post_init__` enforces at import time that a role's
+`mcp_families` and `allowed_tools` stay consistent. Two invariants matter
+most for reasoning about safety:
 
 - **Only `steward` may call `set_task_status`.** Every other role reaches
   `done`/`blocked`/etc. indirectly, through the workflow's own choke points
@@ -826,14 +827,15 @@ matter most for reasoning about safety:
 | `architect` | PLAN | Explores the codebase, verifies premises, builds the TDD plan | opus / xhigh / $15 / 180 |
 | `implementer` | EXECUTE | RED test → GREEN implementation → commit, per plan step; sandboxed | sonnet / xhigh / $10 / 80 (routed to opus above ~12 steps or ~3 modules) |
 | `debugger` | VERIFY failure loop | Fixes test/lint/typecheck failures with minimal changes; sandboxed | sonnet / xhigh / $5 / 50 |
-| `reviewer_comprehensive` | REVIEW | Sole reviewer: test quality, reuse, architecture, performance, robustness; read-only | opus / high / $5 / 30 (config resolves `reviewer_comprehensive` → the `reviewer` config key) |
+| `reviewer_comprehensive` | REVIEW | Sole reviewer: test quality, reuse, architecture, performance, robustness; read-only | opus / xhigh / $12 / 90 (config resolves `reviewer_comprehensive` → the `reviewer` config key) |
+| `resettled_adjudicator` (defined in `agents/resettled_adjudicator.py`, outside `ROLES`) | REVIEW amendment rounds while `suppress_resettled_review_suggestions` is on (shipped default true); `workflow.py::TaskWorkflow._adjudicate_resettled` | Classification only, no tools: per current-round review suggestion, whether it re-flags one a prior round resolved; fails safe to emitting it | sonnet / high / $2 / 30 / 1200s (no `defaults.yaml` row: its `AgentRole` literals, copied from the reviewer builder, plus workflow's role-default effort) |
 | `judge` | Post-EXECUTE-iteration, evals only (never in production) | Read-only completion verdict on the diff vs. the plan | sonnet / medium / $0.50 / 15 |
 | `merger` | Merge-conflict resolution | Conservative conflict resolution with a drop-aware protocol | opus / xhigh / $5 / 50 |
 | `steward` | ESCALATED (persistent, per task) | L0 escalation handling; the only role that may set task status | opus / high / $5 / 100 |
 | `deep_reviewer` | ReviewCheckpoint (every ~40 merges) | Cross-task integration review; can file its own tasks/escalations | opus / xhigh / $15 / 100 |
 | `simple_task` | Fast path (`complexity='simple'`) | Single-agent explore → plan → implement → commit; sandboxed | sonnet / high / $2.50 / 50 |
-| `triage` (defined in `agents/triage.py`, outside `ROLES`) | Steward pre-triage of large suggestion batches | ACCEPT/SKIP classification of review suggestions | sonnet / medium / $2 / 25 |
-| `module_tagger` (no `AgentRole`) | Pre-dispatch batch | Predicts `metadata.files` for module-lock prediction | haiku / medium / $2 / 30 |
+| `triage` (defined in `agents/triage.py`, outside `ROLES`) | Fallback only: steward pre-triage of a `review_suggestions` escalation of ≥ `suggestion_triage_threshold` (10) suggestions, filed only when curator intake does not take the batch (`workflow.py::TaskWorkflow._escalate_suggestions`) | ACCEPT/SKIP classification of review suggestions | sonnet / medium / $2 / 25 |
+| `module_tagger` (no `AgentRole`) | Retired: disabled at every production call site by `harness.py::_MODULE_TAGGER_ENABLED` (False); deletion pending per `plans/module-tagger-retirement-prd.md` | Predicts `metadata.files` for module-lock prediction | haiku / medium / $2 / 30 |
 | `unblock_auto` (skill-level) | `/unblock-low-risk`, watcher dry-run | Read-only, risk-labelled fix proposal | sonnet / high / $5 / 50 / 1200s |
 | `escalation-watcher-auto` (skill-level) | L1 rotations | Triage loop over pending escalations; rotates on a time/count limit | sonnet / high / $40 per rotation / 400 turns |
 
