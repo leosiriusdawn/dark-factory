@@ -1833,8 +1833,12 @@ class TestDriftLegsMapFlakesAgainstTheEffectiveModuleSet:
         rerun_engine = await _run_with_isolated_rerun(scene, _GENUINE_RERUN_RED)
 
         rerun_modules = [awaited.args[2].prefix for awaited in rerun_engine.await_args_list]
-        assert rerun_modules == ['orchestrator'], 'the isolated re-run must decide the verdict'
+        assert rerun_modules == ['orchestrator', 'orchestrator'], (
+            'the isolated re-run must decide the verdict of the first local leg '
+            'and of its same-commit drift re-run alike'
+        )
         assert scene.parity_events() == 0
+        assert _outcomes(scene) == [EventType.drift_check_diverged]
         laptop = scene.allocator.acquire_remote()
         assert laptop is not None and laptop.runner is scene.remote, (
             'a drift divergence must leave the laptop to take the next merge verify'

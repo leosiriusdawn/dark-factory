@@ -272,12 +272,15 @@ def _make_drift_git_ops(tmp_path):
     """``git_ops_mock_for_verify`` whose throwaway worktree is a real directory.
 
     The drift detective runs its verify body under a lane lease keyed to the
-    throwaway checkout, so the path it is handed has to exist on disk.
+    throwaway checkout, so the path it is handed has to exist on disk.  Main
+    does not descend from the checked commit, so a confirmed divergence runs
+    no leg at a main tip.
     """
     mock = git_ops_mock_for_verify()
     throwaway = tmp_path / '_merge-throwaway'
     throwaway.mkdir(exist_ok=True)
     mock.create_ephemeral_verify_worktree = AsyncMock(return_value=throwaway)
+    mock.is_ancestor_checked = AsyncMock(return_value=False)
     return mock
 
 

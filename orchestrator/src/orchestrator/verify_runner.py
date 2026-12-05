@@ -3748,6 +3748,7 @@ class DriftCheckResult:
                    as 'merge_flake_suppressed' marks an arm whose verdict came
                    from a sentinel path rather than a clean first-pass run.
     escalated:     True when a new divergence escalation was submitted.
+    reason:        Why a NO_RESULT outcome concluded nothing; None otherwise.
     """
     merge_sha: str
     verdict: DriftVerdict
@@ -3759,6 +3760,7 @@ class DriftCheckResult:
     local_category: str = ''
     remote_category: str = ''
     escalated: bool = False
+    reason: NoResultReason | None = None
 
 
 @dataclass(frozen=True)
@@ -3861,7 +3863,8 @@ def _check_result(finding: DriftFinding, escalated: bool) -> DriftCheckResult:
     local, remote = finding.local, finding.remote
     if verdict is DriftVerdict.INCONCLUSIVE or local is None or remote is None:
         return DriftCheckResult(
-            merge_sha=finding.merge_sha, verdict=DriftVerdict.INCONCLUSIVE, outcome=finding.outcome,
+            merge_sha=finding.merge_sha, verdict=DriftVerdict.INCONCLUSIVE,
+            outcome=finding.outcome, reason=finding.reason,
         )
     return DriftCheckResult(
         merge_sha=finding.merge_sha,
