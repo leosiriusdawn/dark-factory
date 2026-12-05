@@ -58,7 +58,7 @@ class ScanBlocker(StrEnum):
 
 
 class MergeEvidenceViolation(ValueError):
-    """A value breaks a "set exactly when" invariant; the message names it and the values."""
+    """A verdict-facts invariant is broken; the message names it and the values."""
 
     def __init__(self, invariant: str, what: str, values: str) -> None:
         super().__init__(f'{invariant}: {what} ({values})')

@@ -43,6 +43,7 @@ from orchestrator.merge_lane.liveness import (
     release_chain_build_lane,
 )
 from orchestrator.merge_lane.no_progress_abort import NoProgressAbort, emit_no_progress_abort
+from orchestrator.merge_lane.observation import VerdictCapture
 from orchestrator.merge_lane.ports import ClockPort
 from orchestrator.merge_lane.shadow import (
     _alarm_warm_shadow_unparseable,
@@ -276,6 +277,7 @@ class InflightVerifyRun:
         self._apply_target(self._resolve_target())
         self._warm_capture: list[VerifyResult] = []
         self._final_result: VerifyResult | None = None
+        self._verdicts = VerdictCapture(self._req.request_id)
         self._attempt0_shadow: dict[str, str] = {}
         self._spec_warm = False
         self._verify_wt = (
@@ -428,6 +430,7 @@ class InflightVerifyRun:
         budgets = lane.retry_budgets()
         warm = self._is_warm_path
         self._final_result = None
+        self._verdicts = VerdictCapture(self._req.request_id)
         return lane.post_merge_verify(
             lane.git_ops(), self._req, self._merge_wt,
             timeouts=budgets.timeouts,
@@ -436,6 +439,7 @@ class InflightVerifyRun:
             max_enospc=budgets.max_enospc,
             merge_sha=self._merge_commit,
             on_result=functools.partial(self._capture_result, warm=warm),
+            verdict_sink=self._verdicts,
             shadow_baseline_sink=self._attempt0_shadow if warm else None,
             keep_worktrees=lane.worktrees.owned(),
             runner=None if self._lease.is_local else self._lease.runner,
@@ -548,10 +552,29 @@ class InflightVerifyRun:
         ephemeral worktree. Only a pass adopts: a low-disk skip does not, and
         an exception never reaches here."""
         out = verify_task.result()
+        self._record_verdict(out)
         self._lane.custody.note_verify_completed(out, self._slot, self._lease)
         self._chain_adopting = self._chain is not None and out is None
         self._verify_wt_handed_on = True
         return _Verdict(out)
+
+    def _record_verdict(self, out: MergeOutcome | None) -> None:
+        """Publish the verdict's facts on the entry; a record never fails the verify."""
+        try:
+            facts = self._verdicts.verdict_of(out, host=self._lease.name)
+            if facts is None:
+                logger.warning(
+                    'Task %s: no verdict facts reached the lane for request %s (merge %s)',
+                    self._req.task_id, self._req.request_id, self._merge_commit,
+                )
+                return
+            if self._slot is not None:
+                self._slot.publish_verdict_facts(facts)
+        except Exception:
+            logger.exception(
+                'Task %s: verdict facts not recorded for request %s; the entry carries none',
+                self._req.task_id, self._req.request_id,
+            )
 
     # ── the three abort triggers ────────────────────────────────────────
 
