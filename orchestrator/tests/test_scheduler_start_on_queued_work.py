@@ -11,6 +11,7 @@ on unless a case says off.
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 from _delivered_check_fixtures import (
@@ -37,6 +38,7 @@ from orchestrator.event_store import EventType
 from orchestrator.lock_table import EdgeKind
 from orchestrator.pin_reservation import Blocker, BlockerKind
 from orchestrator.queued_work_claim import QueuedWorkRefusal
+from orchestrator.scheduler import BlastRadiusResult
 
 pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.asyncio]
 
@@ -493,3 +495,87 @@ class TestTodaysDependencyAnswersKept:
             if event['task_id'] == 'D'
         ]
         assert [data['reason'] for data in expired] == ['deps_unsatisfied']
+
+
+class _Clock:
+    """A monotonic clock a test moves by hand."""
+
+    def __init__(self) -> None:
+        self.now = 1_000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class TestRow33AWideningOntoAKeySealedAttemptsHold:
+    """N runs on a.py and its refined plan also needs *onto*; who holds *onto* decides whether the requeue counts."""
+
+    async def _widen(self, rig: Rig, onto: str) -> BlastRadiusResult:
+        rig.scheduler.get_task = AsyncMock(return_value=running('N', 'a.py'))
+        rig.scheduler.update_task = AsyncMock(return_value=True)
+        return await rig.scheduler.handle_blast_radius_expansion(
+            'N', ['a.py'], ['a.py', onto], persist_files=['a.py', onto],
+        )
+
+    async def test_a_key_only_sealed_attempts_hold_requeues_without_a_count(self, tmp_path, monkeypatch):
+        clock = _Clock()
+        rig = build_rig(tmp_path, monkeypatch, time_source=clock)
+        rig.sealed('S', 'g.py')
+        await dispatch(rig, pending('N', 'a.py'), running('S', 'g.py'))
+        attempt = rig.scheduler.attempts.current('N')
+        assert attempt is not None
+
+        result = await self._widen(rig, 'g.py')
+
+        assert result == BlastRadiusResult(applied=False, counts_against_requeue_cap=False)
+        rig.scheduler.set_task_status.assert_awaited_with('N', 'pending')
+        assert not rig.scheduler.lock_table.is_held('N')
+        assert rig.scheduler.attempts.state(attempt) is AttemptState.ENDED
+
+        clock.now += 1_000_000
+        await dispatch(rig, pending('N', 'a.py', 'g.py'), running('S', 'g.py'))
+
+        assert _built_on(rig, 'N') == [('S', LOCK)]
+
+    @pytest.mark.parametrize('holders', ['writer', 'writer-and-sealed'])
+    async def test_a_key_a_writer_holds_counts(self, tmp_path, monkeypatch, holders):
+        rig = build_rig(tmp_path, monkeypatch)
+        rig.writer('W', 'two.py')
+        if holders == 'writer-and-sealed':
+            rig.sealed('S', 'two.py')
+        else:
+            rig.writer('V', 'two.py')
+        await dispatch(rig, pending('N', 'a.py'))
+
+        result = await self._widen(rig, 'two.py')
+
+        assert not result.applied
+        assert result.counts_against_requeue_cap is True
+
+    async def test_with_the_switch_off_a_sealed_holders_key_counts(self, tmp_path, monkeypatch):
+        rig = build_rig(tmp_path, monkeypatch, switch=False)
+        rig.sealed('S', 'g.py')
+        await dispatch(rig, pending('N', 'a.py'))
+
+        result = await self._widen(rig, 'g.py')
+
+        assert not result.applied
+        assert result.counts_against_requeue_cap is True
+
+    def test_an_applied_result_cannot_be_uncounted(self):
+        with pytest.raises(ValueError, match='counts'):
+            BlastRadiusResult(applied=True, counts_against_requeue_cap=False)
+
+    async def test_a_live_slot_widen_takes_the_free_keys_and_names_the_sealed_one(
+        self, tmp_path, monkeypatch,
+    ):
+        rig = build_rig(tmp_path, monkeypatch)
+        rig.sealed('S', 'g.py')
+        await dispatch(rig, pending('N', 'a.py'))
+
+        taken = await rig.scheduler.acquire_uncontested('N', ['a.py', 'f.py', 'g.py'], reason='execute_widen')
+
+        assert 'f.py' in taken.acquired and 'g.py' not in taken.acquired
+        assert taken.contested == (Blocker('g.py', 'S', SEALED),)
+        assert rig.scheduler.lock_table.is_held('N')
+        rig.scheduler.set_task_status.assert_not_awaited()
