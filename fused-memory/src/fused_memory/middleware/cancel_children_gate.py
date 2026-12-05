@@ -405,7 +405,7 @@ async def child_row(
     task = await reader.get_task(str(relative.task_id), relative.project_root, tag)
     metadata = raw_metadata_dict(task.get('metadata'), source='cancel_children_gate')
     declared = extract_files(metadata)
-    missing = _missing_from_main(relative.project_root, declared)
+    missing = await asyncio.to_thread(_missing_from_main, relative.project_root, declared)
     escalation_id = metadata.get('escalation_id')
     if isinstance(relative.key, ExternalChild):
         superseder_refs = {qualified_task_ref(family.project_id, s) for s in superseded_by}
