@@ -372,11 +372,26 @@ class TestRequeueStreaks:
         assert streaks.started('N') is False
         assert [streaks.note('N', 3) for _ in range(3)] == [False, False, True]
 
-    def test_a_start_while_not_escaped_reports_no_escape_ended(self):
+    def test_a_start_while_not_escaped_keeps_the_row(self):
         streaks = RequeueStreaks()
         streaks.note('N', 3)
 
         assert streaks.started('N') is False
+        assert streaks.streak('N') == 1
+        assert not streaks.escaped('N')
+
+    def test_starts_between_uncounted_requeues_do_not_break_the_row(self):
+        streaks = RequeueStreaks()
+
+        notes = [streaks.note('N', 3)]
+        streaks.started('N')
+        notes.append(streaks.note('N', 3))
+        streaks.started('N')
+        notes.append(streaks.note('N', 3))
+
+        assert notes == [False, False, True]
+        assert streaks.escaped('N')
+        assert streaks.streak('N') == 3
 
     def test_a_threshold_lowered_below_the_count_trips_on_the_next_note(self):
         streaks = RequeueStreaks()

@@ -509,15 +509,16 @@ class _Clock:
         return self.now
 
 
+async def _widen(rig: Rig, files: list[str], *onto: str) -> BlastRadiusResult:
+    """N runs on *files* and its refined plan also needs *onto*."""
+    rig.scheduler.get_task = AsyncMock(return_value=running('N', *files))
+    rig.scheduler.update_task = AsyncMock(return_value=True)
+    widened = [*files, *onto]
+    return await rig.scheduler.handle_blast_radius_expansion('N', files, widened, persist_files=widened)
+
+
 class TestRow33AWideningOntoAKeySealedAttemptsHold:
     """N runs on a.py and its refined plan also needs *onto*; what refuses *onto* decides whether the requeue counts."""
-
-    async def _widen(self, rig: Rig, *onto: str) -> BlastRadiusResult:
-        rig.scheduler.get_task = AsyncMock(return_value=running('N', 'a.py'))
-        rig.scheduler.update_task = AsyncMock(return_value=True)
-        return await rig.scheduler.handle_blast_radius_expansion(
-            'N', ['a.py'], ['a.py', *onto], persist_files=['a.py', *onto],
-        )
 
     async def test_a_key_only_sealed_attempts_hold_requeues_without_a_count(self, tmp_path, monkeypatch):
         clock = _Clock()
@@ -529,7 +530,7 @@ class TestRow33AWideningOntoAKeySealedAttemptsHold:
         status_writes = AsyncMock()
         monkeypatch.setattr(rig.scheduler, 'set_task_status', status_writes)
 
-        result = await self._widen(rig, 'g.py')
+        result = await _widen(rig, ['a.py'], 'g.py')
 
         assert result == BlastRadiusResult(applied=False, counts_against_requeue_cap=False)
         status_writes.assert_awaited_with('N', 'pending')
@@ -547,7 +548,7 @@ class TestRow33AWideningOntoAKeySealedAttemptsHold:
         rig.writer('V', 'two.py')
         await dispatch(rig, pending('N', 'a.py'))
 
-        result = await self._widen(rig, 'two.py')
+        result = await _widen(rig, ['a.py'], 'two.py')
 
         assert not result.applied
         assert result.counts_against_requeue_cap is True
@@ -558,7 +559,7 @@ class TestRow33AWideningOntoAKeySealedAttemptsHold:
         rig.writer('W', 'w.py')
         await dispatch(rig, pending('N', 'a.py'))
 
-        result = await self._widen(rig, 'g.py', 'w.py')
+        result = await _widen(rig, ['a.py'], 'g.py', 'w.py')
 
         assert not result.applied
         assert result.counts_against_requeue_cap is True
@@ -572,7 +573,7 @@ class TestRow33AWideningOntoAKeySealedAttemptsHold:
         rig.sealed('S', 'two.py')
         await dispatch(rig, pending('N', 'a.py'))
 
-        result = await self._widen(rig, 'two.py')
+        result = await _widen(rig, ['a.py'], 'two.py')
 
         assert result == BlastRadiusResult(applied=False, counts_against_requeue_cap=False)
 
@@ -581,7 +582,7 @@ class TestRow33AWideningOntoAKeySealedAttemptsHold:
         rig.sealed('S', 'g.py')
         await dispatch(rig, pending('N', 'a.py'))
 
-        result = await self._widen(rig, 'g.py')
+        result = await _widen(rig, ['a.py'], 'g.py')
 
         assert not result.applied
         assert result.counts_against_requeue_cap is True
@@ -710,6 +711,43 @@ class TestRow15TheStormEscape:
 
         assert rig.scheduler.attempts.current('D') is None
         assert rig.scheduler.queued_work_refusal('D') is QueuedWorkRefusal.STORM_ESCAPE
+
+
+class TestRow15TheStormEscapeOverRealCycles:
+    """Each uncounted requeue follows a start, so the starts between them must not break the row."""
+
+    async def test_three_widenings_onto_sealed_keys_escape_the_task(self, tmp_path, monkeypatch):
+        clock = _Clock()
+        rig = build_rig(tmp_path, monkeypatch, time_source=clock)
+        rig.scheduler.config.early_start.requeue_streak_alert = 3
+        rig.scheduler.escalation_queue = EscalationQueue(tmp_path / 'escalations')
+        sealed_keys = {'S1': 'g.py', 'S2': 'h.py', 'S3': 'i.py'}
+        for holder, key in sealed_keys.items():
+            rig.sealed(holder, key)
+        holders = [running(holder, key) for holder, key in sealed_keys.items()]
+        files = ['a.py']
+
+        for earlier, key in enumerate(sealed_keys.values()):
+            await dispatch(rig, pending('N', *files), *holders)
+            assert _built_on(rig, 'N') == [(built_on, LOCK) for built_on in list(sealed_keys)[:earlier]]
+            assert _storm_escalations(rig) == []
+
+            result = await _widen(rig, files, key)
+
+            assert result == BlastRadiusResult(applied=False, counts_against_requeue_cap=False)
+            rig.scheduler.record_requeue(
+                'N', phase='plan', reason='lock conflict', detail='', run_id='run-1', cost_usd=0.0,
+                counts_against_cap=result.counts_against_requeue_cap,
+            )
+            clock.now += 1_000_000
+            files = [*files, key]
+
+        offer(rig.scheduler, pending('N', *files), *holders)
+        assert await rig.scheduler.acquire_next() is None
+
+        assert rig.scheduler.queued_work_refusal('N') is QueuedWorkRefusal.STORM_ESCAPE
+        [escalation] = _storm_escalations(rig)
+        assert escalation.level == 1 and '3' in escalation.summary
 
 
 class _BaseRefusal(StrEnum):
