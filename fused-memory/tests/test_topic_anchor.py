@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _topic_anchor_payloads import CANONICAL_BODY, CANONICAL_ID, TOPIC, canonical_payload
+from shared.testing_virtual_clock import virtual_clock_test
 
 from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.models.memory import MemoryResult
@@ -862,9 +863,14 @@ class TestAnchorLookupsAreConcurrent:
     ``_MAX_ANCHOR_TOPICS`` round-trips of latency on the hottest read path.
     """
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_lookups_overlap_in_flight(self):
-        """A barrier only every lookup in flight at once can release; wait_for bounds a deadlock."""
+        """A barrier only every lookup in flight at once can release.
+
+        On the virtual clock a serialized implementation deadlocks at the
+        barrier, the idle loop jumps to the ``wait_for`` deadline, and the test
+        fails with a TimeoutError instead of hanging the suite.
+        """
         topics = ['topic-a', 'topic-b', 'topic-c']
         barrier = asyncio.Barrier(len(topics))
         calls: list[str] = []
