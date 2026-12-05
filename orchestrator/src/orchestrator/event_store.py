@@ -328,6 +328,13 @@ class EventType(StrEnum):
     # HostAllocator.host_states(), cause a DriftDeferralCause value and detail
     # the cause's own report (why no warm lane could be seeded), else null.
     drift_check_deferred = 'drift_check_deferred'
+    # A drift check's other outcomes (task 11000).  Producer:
+    # verify_runner.py::DriftDetector.check; payload
+    # drift_conclusion.py::DriftFinding.event_data, diverged adding `escalated`.
+    drift_check_diverged = 'drift_check_diverged'
+    drift_check_flaked = 'drift_check_flaked'
+    drift_check_fixed_since = 'drift_check_fixed_since'
+    drift_check_no_result = 'drift_check_no_result'
     # Land-time remote-green cross-check (task 2822, fix b) telemetry. The
     # AGREE case reuses verdict_parity_ok above; these two give the divergence
     # and local-infra-inconclusive outcomes their own auditable types.

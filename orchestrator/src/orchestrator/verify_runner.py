@@ -66,6 +66,15 @@ from shared.git_async import run_git
 from orchestrator import flake_ledger, verify
 from orchestrator.config import EnvProbeConfig, ModuleConfig, VerifyCacheConfig, VerifyHostPolicy
 from orchestrator.deployed_sha import DeployedSha, resolve_code_checkout
+from orchestrator.drift_conclusion import (
+    DivergenceProbe,
+    DriftFinding,
+    DriftLeg,
+    DriftLegRun,
+    DriftOutcome,
+    NoResultReason,
+    conclude,
+)
 from orchestrator.event_store import EventType
 from orchestrator.leg_timings import LegCaseTimings, case_timings_from_wire, case_timings_of
 from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts, RunnerReason
@@ -3720,7 +3729,9 @@ class DriftCheckResult:
     Fields
     ------
     merge_sha:     The SHA that was checked.
-    verdict:       AGREE / DIVERGE / INCONCLUSIVE.
+    verdict:       The first runs' comparison: AGREE, DIVERGE (whatever the
+                   re-run concluded), or INCONCLUSIVE when there was none.
+    outcome:       What the check concluded (drift_conclusion.DriftOutcome).
     local_passed:  bool verdict from the local runner (None when INCONCLUSIVE).
     remote_passed: bool verdict from the remote runner (None when INCONCLUSIVE).
     local_category:  VerifyResult.category from the local runner, defaulting to ''.
@@ -3738,6 +3749,7 @@ class DriftCheckResult:
     """
     merge_sha: str
     verdict: DriftVerdict
+    outcome: DriftOutcome
     local_passed: bool | None = None
     remote_passed: bool | None = None
     # Field order mirrors ParityRow (local_passed, remote_passed, local_category,
@@ -3800,20 +3812,82 @@ class EnvDriftCheckResult:
             )
 
 
+_OUTCOME_EVENTS: dict[DriftOutcome, EventType] = {
+    DriftOutcome.AGREED: EventType.verdict_parity_ok,
+    DriftOutcome.DIVERGED: EventType.drift_check_diverged,
+    DriftOutcome.FLAKED: EventType.drift_check_flaked,
+    DriftOutcome.FIXED_SINCE: EventType.drift_check_fixed_since,
+    DriftOutcome.NO_RESULT: EventType.drift_check_no_result,
+}
+
+_FIRST_RUN_VERDICTS: dict[DriftOutcome, DriftVerdict] = {
+    DriftOutcome.AGREED: DriftVerdict.AGREE,
+    DriftOutcome.DIVERGED: DriftVerdict.DIVERGE,
+    DriftOutcome.FLAKED: DriftVerdict.DIVERGE,
+    DriftOutcome.FIXED_SINCE: DriftVerdict.DIVERGE,
+    DriftOutcome.NO_RESULT: DriftVerdict.INCONCLUSIVE,
+}
+
+
+def _no_result(merge_sha: str, reason: NoResultReason) -> DriftFinding:
+    return DriftFinding(DriftOutcome.NO_RESULT, merge_sha, local=None, remote=None, reason=reason)
+
+
+def _outcome_event_data(finding: DriftFinding, escalated: bool) -> dict[str, Any]:
+    if finding.outcome is not DriftOutcome.AGREED:
+        data = finding.event_data()
+        if finding.outcome is DriftOutcome.DIVERGED:
+            data['escalated'] = escalated
+        return data
+    local, remote = finding.local, finding.remote
+    assert local is not None and remote is not None
+    # verdict_parity_ok's drift-detective payload, unchanged.  Both *_category
+    # keys are emitted UNCONDITIONALLY ('' for a clean arm) so a consumer never
+    # has to tell an absent key apart from a clean result.
+    return {
+        'merge_sha': finding.merge_sha,
+        'local_runner': local.host,
+        'remote_runner': remote.host,
+        'passed': local.passed,
+        'local_category': local.category,
+        'remote_category': remote.category,
+    }
+
+
+def _check_result(finding: DriftFinding, escalated: bool) -> DriftCheckResult:
+    verdict = _FIRST_RUN_VERDICTS[finding.outcome]
+    local, remote = finding.local, finding.remote
+    if verdict is DriftVerdict.INCONCLUSIVE or local is None or remote is None:
+        return DriftCheckResult(
+            merge_sha=finding.merge_sha, verdict=DriftVerdict.INCONCLUSIVE, outcome=finding.outcome,
+        )
+    return DriftCheckResult(
+        merge_sha=finding.merge_sha,
+        verdict=verdict,
+        outcome=finding.outcome,
+        local_passed=local.passed,
+        remote_passed=remote.passed,
+        local_category=local.category,
+        remote_category=remote.category,
+        escalated=escalated,
+    )
+
+
 class DriftDetector:
     """Periodically checks that local + remote return the same verdict for a merge SHA.
 
-    PRD §8 / §B B4/B5 (task ι).
-
-    On agree  → emit EventType.verdict_parity_ok (no escalation).
-    On diverge → dedup'd L1 blocking escalation; no host is benched.
-    On inconclusive (no eligible remote, or a runner raised RunnerUnavailable)
-    → no verdict; a remote's RunnerUnavailable is reported to the pool's
-    ``on_unavailable`` sink so the merge worker benches it by kind.
+    PRD §8 / §B B4/B5 (task ι); outcomes per task 11000.
 
     The detector runs the two legs itself, concurrently (not via
     run_verdict_parity), so it can distinguish RunnerUnavailable (transport ≠
-    divergence, Invariant 5) from a genuine two-verdict disagreement.
+    divergence, Invariant 5) from a genuine two-verdict disagreement.  It hands
+    the legs to drift_conclusion.conclude, which re-runs a failing leg on its
+    own host before a disagreement counts, and records one event per outcome:
+    agreement → verdict_parity_ok; flaked / fixed since / diverged / no result
+    → drift_check_*.  Only a confirmed divergence files the dedup'd L1
+    blocking escalation, and no outcome benches a host.  A remote's
+    RunnerUnavailable is reported to the pool's ``on_unavailable`` sink so the
+    merge worker benches it by kind.
     """
 
     def __init__(
@@ -3847,129 +3921,99 @@ class DriftDetector:
         merge_sha: str,
         spec: MergeVerifySpec,
         *,
+        probe: DivergenceProbe,
         on_leg_done: Callable[[VerifyRunner], Awaitable[None]] | None = None,
     ) -> DriftCheckResult:
-        """Run *merge_sha* on both runners at once and compare verdicts.
+        """Run *merge_sha* on both runners at once, conclude, and record the outcome.
 
-        *on_leg_done* is awaited once per leg, with that leg's runner, as soon
-        as the leg ends (pass, fail or raise), so a caller can free that host
-        while the other leg still runs.  A remote RunnerUnavailable is reported
-        before its leg's *on_leg_done*.  A leg is never cancelled because its
-        sibling failed; an unexpected leg exception is raised once both legs
-        have ended.
+        *probe* re-runs a failing leg on its own host (drift_conclusion.conclude).
+        *on_leg_done* is awaited once per first leg, with that leg's runner, as
+        soon as the leg ends (pass, fail or raise), so a caller can free that
+        host while the other leg still runs.  A remote RunnerUnavailable is
+        reported before its leg's *on_leg_done*.  A leg is never cancelled
+        because its sibling failed; an unexpected leg exception is raised once
+        both legs have ended.
 
-        Returns DriftCheckResult.  Side-effects:
-        - AGREE   → emit verdict_parity_ok event (None-safe), whose data carries
-          merge_sha, local_runner, remote_runner, passed, and both arms'
-          local_category / remote_category ('' for a clean, sentinel-free arm).
-        - DIVERGE → dedup'd L1 escalation (None-safe); both hosts stay in the pool.
-        - INCONCLUSIVE → no verdict side-effects; a remote RunnerUnavailable is
-          reported through ``pool.report_unavailable``.
+        Side-effects, None-safe: one outcome event (verdict_parity_ok keeps its
+        {merge_sha, local_runner, remote_runner, passed, local_category,
+        remote_category} payload; drift_check_* carry
+        DriftFinding.event_data), and on DIVERGED alone the dedup'd L1
+        escalation.  No eligible remote or a RunnerUnavailable leg is
+        NO_RESULT; a remote RunnerUnavailable is also reported through
+        ``pool.report_unavailable``.
         """
         local = self._pool.local_runner
         remote = self._pool.eligible_remote()
         if local is None or remote is None:
-            return DriftCheckResult(merge_sha=merge_sha, verdict=DriftVerdict.INCONCLUSIVE)
+            return self._report(_no_result(merge_sha, NoResultReason.NO_ELIGIBLE_REMOTE))
 
         results = await self._run_legs(local, remote, merge_sha, spec, on_leg_done)
         if results is None:
             # No verdict ≠ divergence (Invariant 5): a closed/flaky host must
             # never raise a false drift alarm.
-            return DriftCheckResult(merge_sha=merge_sha, verdict=DriftVerdict.INCONCLUSIVE)
+            return self._report(_no_result(merge_sha, NoResultReason.RUNNER_UNAVAILABLE))
         local_result, remote_result = results
-
-        local_passed = local_result.passed
-        remote_passed = remote_result.passed
-        # Same defensive getattr form run_verdict_parity uses: merge_drift wraps
-        # this whole check in a broad `except Exception`, so a bare .category
-        # AttributeError against an odd result object would silently kill the
-        # detective control rather than degrade one telemetry field.
-        local_category = getattr(local_result, 'category', '')
-        remote_category = getattr(remote_result, 'category', '')
-
-        if local_passed == remote_passed:
-            # Agree — emit verdict_parity_ok event.
-            if self._event_store is not None:
-                from orchestrator.event_store import EventType
-                self._event_store.emit(
-                    EventType.verdict_parity_ok,
-                    task_id=self._task_id,
-                    data={
-                        'merge_sha': merge_sha,
-                        'local_runner': local.name,
-                        'remote_runner': remote.name,
-                        'passed': local_passed,
-                        # Emitted UNCONDITIONALLY ('' for a clean arm) so the
-                        # payload shape is uniform across every drift parity
-                        # event -- a consumer never has to tell an absent key
-                        # apart from a clean result.
-                        'local_category': local_category,
-                        'remote_category': remote_category,
-                    },
-                )
-            return DriftCheckResult(
-                merge_sha=merge_sha,
-                verdict=DriftVerdict.AGREE,
-                local_passed=local_passed,
-                remote_passed=remote_passed,
-                local_category=local_category,
-                remote_category=remote_category,
-            )
-
-        # Diverge — dedup'd escalation.
-        escalated = False
-        if self._escalation_queue is not None and not self._escalation_queue.has_open_l1(_DRIFT_SENTINEL):
-            from escalation.models import Escalation
-            # Explain the suppression sentinel ONLY when an arm actually carries it.
-            # The structured local_category=/remote_category= echo below stays
-            # unconditional (that is the task's always-populated contract); it is
-            # just this ~40-word operator footnote that would otherwise dilute
-            # every divergence escalation with hypothetical guidance.
-            # The literal is matched, not imported: the only cycle-safe home for a
-            # shared constant is verify.py, which this task does not own.  A rename
-            # there degrades to "footnote not shown" -- never to a lost signal, since
-            # the raw category is still echoed verbatim in the structured fields.
-            suppression_note = ''
-            if 'merge_flake_suppressed' in (local_category, remote_category):
-                suppression_note = (
-                    ' A category of "merge_flake_suppressed" on either arm means that '
-                    "arm's green came from an isolated flake-suppression rerun "
-                    '(verify.apply_merge_flake_suppression), not a clean first-pass '
-                    'run -- weigh that when deciding which host is wrong.'
-                )
-            esc = Escalation(
-                id=self._escalation_queue.make_id(_DRIFT_SENTINEL),
-                task_id=_DRIFT_SENTINEL,
-                agent_role='orchestrator-drift-detector',
-                severity='blocking',
-                level=1,
-                category='verify_drift_divergence',
-                summary=(
-                    f'Drift detected for {merge_sha}: '
-                    f'local={local_passed} remote={remote_passed}'
-                ),
-                detail=(
-                    f'merge_sha={merge_sha!r} local_runner={local.name!r} '
-                    f'({local_passed}, local_category={local_category!r}) '
-                    f'remote_runner={remote.name!r} '
-                    f'({remote_passed}, remote_category={remote_category!r}). '
-                    f'A remote PASS / local FAIL split can land unverified code on main.'
-                    f'{suppression_note}'
-                ),
-                suggested_action='Re-prove laptop env via run_verdict_parity.',
-            )
-            self._escalation_queue.submit(esc)
-            escalated = True
-
-        return DriftCheckResult(
-            merge_sha=merge_sha,
-            verdict=DriftVerdict.DIVERGE,
-            local_passed=local_passed,
-            remote_passed=remote_passed,
-            local_category=local_category,
-            remote_category=remote_category,
-            escalated=escalated,
+        finding = await conclude(
+            merge_sha,
+            DriftLegRun.of(DriftLeg.LOCAL, local.name, merge_sha, local_result),
+            DriftLegRun.of(DriftLeg.REMOTE, remote.name, merge_sha, remote_result),
+            probe=probe,
         )
+        return self._report(finding)
+
+    def _report(self, finding: DriftFinding) -> DriftCheckResult:
+        """Record *finding*: escalate a confirmed divergence, then emit its outcome event."""
+        escalated = finding.outcome is DriftOutcome.DIVERGED and self._escalate(finding)
+        if self._event_store is not None:
+            self._event_store.emit(
+                _OUTCOME_EVENTS[finding.outcome],
+                task_id=self._task_id,
+                data=_outcome_event_data(finding, escalated),
+            )
+        return _check_result(finding, escalated)
+
+    def _escalate(self, finding: DriftFinding) -> bool:
+        """File the divergence escalation unless one is already open; True when filed."""
+        if self._escalation_queue is None or self._escalation_queue.has_open_l1(_DRIFT_SENTINEL):
+            return False
+        from escalation.models import Escalation
+        runs = [run for run in (finding.local, finding.remote, finding.rerun, finding.tip_run) if run]
+        suppression_note = ''
+        if any(run.category == 'merge_flake_suppressed' for run in runs):
+            suppression_note = (
+                ' A category of "merge_flake_suppressed" on a run means that '
+                "run's green came from an isolated flake-suppression rerun "
+                '(verify.apply_merge_flake_suppression), not a clean first-pass '
+                'run -- weigh that when deciding which host is wrong.'
+            )
+        local, remote = finding.local, finding.remote
+        assert local is not None and remote is not None
+        self._escalation_queue.submit(Escalation(
+            id=self._escalation_queue.make_id(_DRIFT_SENTINEL),
+            task_id=_DRIFT_SENTINEL,
+            agent_role='orchestrator-drift-detector',
+            severity='blocking',
+            level=1,
+            category='verify_drift_divergence',
+            summary=(
+                f'Drift detected for {finding.merge_sha}: '
+                f'local={local.passed} remote={remote.passed}'
+            ),
+            detail=(
+                f'merge_sha={finding.merge_sha!r} local_runner={local.host!r} '
+                f'({local.passed}, local_category={local.category!r}) '
+                f'remote_runner={remote.host!r} '
+                f'({remote.passed}, remote_category={remote.category!r}). Runs: '
+                + '; '.join(
+                    f'{run.leg} on {run.host} at {run.sha}: passed={run.passed} '
+                    f'category={run.category!r}'
+                    for run in runs
+                )
+                + f'.{suppression_note}'
+            ),
+            suggested_action='Re-prove laptop env via run_verdict_parity.',
+        ))
+        return True
 
     async def _run_legs(
         self,
