@@ -5,17 +5,20 @@ named ``test_row_<N>_<scenario>``."""
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 import pytest_asyncio
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
-from _verify_cache_fixtures import module_units, row_units, units_by_id
+from _verify_cache_fixtures import LOG_MODES, module_units, row_units, units_by_id
 from _verify_cache_gate_fixture import KEYED_MODULES, KEYED_UNITS, NEVER_MODULE, GateWorkspace
 
+from orchestrator import verify_plan
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_cache import keys
-from orchestrator.verify_evidence import UnitOutcome
+from orchestrator.verify_evidence import Leg, UnitOutcome
+from orchestrator.verify_plan import PlannedRun, ScopeKind
 
 pytestmark = [pytest.mark.medium, pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)]
 
@@ -28,6 +31,17 @@ def _key_inputs(result: VerifyResult) -> dict[str, dict[str, str]]:
     """The inputs of every keyed unit *result* settled, by unit id."""
     assert result.cache_record is not None
     return {unit.unit.unit: dict(unit.key.inputs) for unit in result.cache_record.units if unit.key is not None}
+
+
+def _test_run(result: VerifyResult, module: str) -> PlannedRun:
+    assert result.plan is not None
+    (run,) = (run for run in result.plan.runs
+              if run.module_prefix == module and verify_plan.planned_run_leg(run) is Leg.TEST)
+    return run
+
+
+def _moved_inputs(before: dict[str, str], after: dict[str, str]) -> set[str]:
+    return {name for name in before.keys() | after.keys() if before.get(name) != after.get(name)}
 
 
 def _every_keyed_unit_ran(gate: GateWorkspace, result: VerifyResult) -> None:
@@ -127,6 +141,108 @@ async def test_row_5_an_interpreter_change_alone_misses_all(gate):
     _every_keyed_unit_ran(gate, result)
     before, after = _key_inputs(first), _key_inputs(result)
     for unit_id in KEYED_UNITS:
-        moved = {name for name in before[unit_id].keys() | after[unit_id].keys()
-                 if before[unit_id].get(name) != after[unit_id].get(name)}
-        assert moved == {'toolchain.interpreter'}, (unit_id, moved)
+        assert _moved_inputs(before[unit_id], after[unit_id]) == {'toolchain.interpreter'}, unit_id
+
+
+_ALPHA_TEST = 'module:alpha:test'
+_ALPHA_TEST_FILES = ['alpha/tests/test_alpha.py']
+
+
+@pytest.mark.asyncio
+async def test_row_6_spec_hash_separates_roles(gate):
+    scoped = await gate.task(_ALPHA_TEST_FILES)
+    assert _test_run(scoped, 'alpha').scope_kind is ScopeKind.FILE_SCOPED
+    assert _ALPHA_TEST in await gate.record(scoped)
+
+    merge = await gate.merge()
+
+    assert merge.passed, merge.summary
+    assert units_by_id(merge)[_ALPHA_TEST].outcome is UnitOutcome.RAN_GREEN
+    assert 'test' in gate.ran_legs('alpha')
+
+    full = await gate.task(_ALPHA_TEST_FILES, force_workspace=True)
+
+    assert full.passed, full.summary
+    assert _test_run(full, 'alpha').scope_kind is ScopeKind.FULL_SUITE
+    assert units_by_id(full)[_ALPHA_TEST].outcome is UnitOutcome.RAN_GREEN
+    assert 'test' in gate.ran_legs('alpha')
+    assert _moved_inputs(_key_inputs(scoped)[_ALPHA_TEST], _key_inputs(full)[_ALPHA_TEST]) == {'spec'}
+
+
+@pytest.mark.asyncio
+async def test_row_9_log_mode_runs_anyway(gate):
+    recorded = await gate.entries(await gate.recorded_gate())
+    gate.commit('beta/src/beta/__init__.py', 'B = 2\n')
+
+    result = await gate.merge(LOG_MODES)
+
+    assert result.passed, result.summary
+    units = units_by_id(result)
+    for unit_id in module_units('alpha'):
+        assert units[unit_id].outcome is UnitOutcome.WOULD_HIT
+        assert units[unit_id].evidence_event_id == recorded[unit_id].evidence_event_id
+    assert gate.ran_legs('alpha') == _ALL_LEGS
+
+
+@pytest.mark.asyncio
+async def test_row_9_a_log_mode_verdict_comes_from_the_run_not_the_entry(gate):
+    await gate.recorded_gate()
+    gate.flag('alpha', 'red')
+
+    result = await gate.merge(LOG_MODES)
+
+    assert not result.passed
+    assert units_by_id(result)[_ALPHA_TEST].outcome is UnitOutcome.RAN_RED
+
+
+@pytest.mark.asyncio
+async def test_row_10_registry_unavailable(gate):
+    await gate.recorded_gate()
+
+    with gate.locked_registry() as locked:
+        result = await gate.merge_unrecorded(locked)
+
+    assert result.passed, result.summary
+    units = units_by_id(result)
+    for unit_id in KEYED_UNITS:
+        assert units[unit_id].outcome is UnitOutcome.UNAVAILABLE
+        assert 'locked' in (units[unit_id].reason or ''), units[unit_id].reason
+    for module in (*KEYED_MODULES, NEVER_MODULE):
+        assert gate.ran_legs(module) == _ALL_LEGS, module
+
+
+@pytest.mark.asyncio
+async def test_row_11_guard_module_never_hits(gate):
+    never_recorded = [*sorted(_NEVER_UNITS), keys.TREE_UNIT_ID]
+    for gate_number in (1, 2):
+        result = await gate.merge()
+
+        assert result.passed, result.summary
+        units = units_by_id(result)
+        assert {units[unit_id].outcome for unit_id in _NEVER_UNITS} == {UnitOutcome.RAN_GREEN}, gate_number
+        assert gate.ran_legs(NEVER_MODULE) == _ALL_LEGS, gate_number
+        assert await gate.registry.candidates(never_recorded, per_unit=16) == (), gate_number
+    assert {units[unit_id].outcome for unit_id in KEYED_UNITS} == {UnitOutcome.CACHE_HIT}
+
+
+@pytest.mark.asyncio
+async def test_row_19_kill_switch_honoured_everywhere(gate):
+    task_files = ['alpha/tests/test_alpha.py', 'beta/tests/test_beta.py']
+    task_recorded = await gate.record(await gate.task(task_files))
+    assert set(task_recorded) >= KEYED_UNITS
+    await gate.recorded_gate()
+    gate.commit('plans/x.yaml', 'x: 2\n')
+    await gate.disable(datetime.now(UTC) + timedelta(days=1), 'two attributable leaks')
+
+    task = await gate.task(task_files)
+    task_ran = {module: gate.ran_legs(module) for module in KEYED_MODULES}
+    merge = await gate.merge()
+    merge_ran = {module: gate.ran_legs(module) for module in KEYED_MODULES}
+
+    assert task.passed and merge.passed, (task.summary, merge.summary)
+    assert task_ran == merge_ran == dict.fromkeys(KEYED_MODULES, _ALL_LEGS)
+    for result in (task, merge):
+        units = units_by_id(result)
+        for unit_id in KEYED_UNITS:
+            assert units[unit_id].outcome is UnitOutcome.RAN_GREEN, unit_id
+            assert 'verify cache disabled until' in (units[unit_id].reason or ''), units[unit_id].reason
