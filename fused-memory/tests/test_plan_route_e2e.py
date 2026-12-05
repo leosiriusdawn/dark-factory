@@ -473,13 +473,12 @@ class TestACappedPlanThroughMemoryService:
         ) as svc:
             await _add_a_graphiti_write(svc)
 
-            await poll_until(lambda: _parked(svc), message='nothing parked')
+            parked = await _parked_by_its_attempt(tmp_path, 'nothing parked')
             assert endpoints.api_llm_requests() == []
 
             capped = (await svc.get_status())['plan_route']
             assert capped['state'] == 'capped'
             assert capped['parked_items'] >= 1
-            parked = _parked_row(tmp_path)
             assert parked['next_retry_at'] == _epoch(capped['capped_since']) + _interval(svc)
             assert parked['attempts'] == 0
             assert (await _counts(svc)).get('dead', 0) == 0
@@ -504,14 +503,17 @@ class TestACappedPlanThroughMemoryService:
             )
             assert confirmed['id'] == page['id']
             assert _ONE_WRITE_WAITING in confirmed['detail'].splitlines()
-            await poll_until(lambda: _parked(svc), message='the failed probe did not re-park')
-            assert _parked_row(tmp_path)['next_retry_at'] == clock() + _interval(svc)
+            reparked = await _parked_by_its_attempt(tmp_path, 'the failed probe did not re-park')
+            assert reparked['next_retry_at'] == clock() + _interval(svc)
             assert _proxy_chats(endpoints) == 2
             assert len(_capped_records(root)) == 1
 
             endpoints.uncap()
             clock.advance(_interval(svc))
-            await poll_until(lambda: _drained(svc), message='the parked write never drained')
+            await poll_until(
+                lambda: _drained(svc), timeout=_ATTEMPT_WAIT_SECONDS,
+                message='the parked write never drained',
+            )
 
             assert (await svc.get_status())['plan_route']['state'] == 'ok'
             assert _proxy_chats(endpoints) == 3
@@ -533,7 +535,7 @@ class TestACappedPlanThroughMemoryService:
             build_memory_service=build_memory_service,
         ) as svc:
             await _add_a_graphiti_write(svc)
-            await poll_until(lambda: _parked(svc), message='nothing parked')
+            await _parked_by_its_attempt(tmp_path, 'nothing parked')
             root = _primary_root(svc)
             [page] = await poll_until(
                 lambda: _capped_records(root) or None, message='no plan_route_capped page was filed',
@@ -576,13 +578,12 @@ class TestACappedPlanThroughMemoryService:
         ) as svc:
             await _add_a_graphiti_write(svc)
 
-            await poll_until(lambda: _parked(svc), message='nothing parked')
+            parked = await _parked_by_its_attempt(tmp_path, 'nothing parked')
             root = _primary_root(svc)
             [page] = await poll_until(
                 lambda: _capped_records(root) or None, message='no plan_route_capped page was filed',
             )
             assert page['level'] == 2
-            parked = _parked_row(tmp_path)
             assert parked['next_retry_at'] == _CLOCK_START + _interval(svc)
             detail = page['detail'].splitlines()
             assert _ONE_WRITE_WAITING in detail
@@ -594,13 +595,14 @@ class TestACappedPlanThroughMemoryService:
                 lambda: _refreshed(root, page), message='a due ungated cap did not refresh the page',
             )
 
-            assert _parked_row(tmp_path)['next_retry_at'] == clock() + _interval(svc)
+            reparked = await _parked_by_its_attempt(tmp_path, 'the due re-probe did not re-park')
+            assert reparked['next_retry_at'] == clock() + _interval(svc)
             assert _proxy_chats(endpoints) == 2
 
             endpoints.uncap()
             clock.advance(_interval(svc))
             await poll_until(
-                lambda: _recovered_and_drained(svc),
+                lambda: _recovered_and_drained(svc), timeout=_ATTEMPT_WAIT_SECONDS,
                 message='the landed write did not drain the queue and clear the route',
             )
 
