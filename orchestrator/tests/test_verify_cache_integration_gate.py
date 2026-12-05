@@ -276,3 +276,84 @@ async def test_row_8_truncated_session_not_recorded(gate):
     assert await gate.registry.candidates([_ALPHA_TEST], per_unit=16) == ()
     assert set(module_units('beta')) <= recorded
     assert _ALPHA_TEST in outcome.reason and 'collected' in outcome.reason, outcome.reason
+
+
+_ALPHA_C = 'alpha/src/alpha/c.py'
+
+
+@pytest.mark.asyncio
+async def test_row_15_covered_file_change_reruns_only_dependents(gate):
+    await gate.record_tests()
+    await gate.recorded_gate()
+    (recording_row,) = gate.events()
+    gate.commit('alpha/src/alpha/b.py', 'def g():\n    return 2  # edited\n')
+
+    result = await gate.merge()
+
+    assert result.passed, result.summary
+    assert 't2' in gate.ran_tests('alpha')
+    assert 't1' not in gate.ran_tests('alpha')
+    assert gate.hits(result, 'alpha')['t1'] == recording_row['id']
+
+
+@pytest.mark.asyncio
+async def test_row_16_observed_repo_read_keyed(gate):
+    await gate.record_tests()
+    await gate.recorded_gate()
+    gate.commit('plans/x.yaml', 'x: 2\n')
+
+    result = await gate.merge()
+
+    assert result.passed, result.summary
+    assert 't3' in gate.ran_tests('alpha')
+    assert not {'t1', 't2'} & gate.ran_tests('alpha')
+    assert {'t1', 't2'} <= set(gate.hits(result, 'alpha'))
+
+
+@pytest.mark.asyncio
+async def test_row_17_unkeyable_read_without_marker_fails(gate):
+    gate.add_unmarked_git_test()
+
+    result = await gate.task([_ALPHA_C], gate.enforcing())
+
+    assert not result.passed
+    failed = [line for line in result.test_output.splitlines() if line.startswith('FAILED')]
+    assert any('::test_t4' in line for line in failed), failed
+    assert not any('::test_control' in line for line in failed), failed
+    assert 'repo_state' in result.test_output
+    assert {'t4', 'control'} <= gate.ran_tests('alpha')
+
+
+@pytest.mark.asyncio
+async def test_row_18_new_test_always_runs(gate):
+    await gate.record_tests()
+    await gate.recorded_gate()
+    gate.add_new_test()
+
+    result = await gate.merge()
+
+    assert result.passed, result.summary
+    assert 't5' in gate.ran_tests('alpha')
+    assert 't5' not in gate.hits(result, 'alpha')
+    assert not any(nodeid.endswith('::test_t5') for nodeid in await gate.registry.test_recordings('alpha'))
+    await gate.record_tests()
+    assert any(nodeid.endswith('::test_t5') for nodeid in await gate.registry.test_recordings('alpha'))
+
+
+@pytest.mark.asyncio
+async def test_row_20_branch_edited_test_ignores_mains_recording(gate):
+    await gate.record_tests()
+    await gate.record(await gate.task([_ALPHA_C]))
+    await gate.recorded_gate()
+    gate.edit_t1_to_call_c()
+    gate.commit(_ALPHA_C, 'def h():\n    return 3  # edited\n')
+
+    task = await gate.task([_ALPHA_C])
+    task_ran = gate.ran_tests('alpha')
+    merge = await gate.merge()
+
+    assert task.passed and merge.passed, (task.summary, merge.summary)
+    assert 't1' in task_ran
+    assert 't1' in gate.ran_tests('alpha')
+    assert 't1' not in gate.hits(task, 'alpha')
+    assert 't1' not in gate.hits(merge, 'alpha')
