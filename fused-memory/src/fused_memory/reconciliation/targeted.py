@@ -9,6 +9,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from shared.cancel_dispositions import (
+    CALLER_ACTIONS,
+    CHILD_CANCELLING_ACTIONS,
+    CancelDispositionEntryVariant,
+)
 from shared.task_claimant import DEFAULT_CLAIMANT_HEARTBEAT_TTL, has_live_claimant
 from shared.task_fields import dependency_ids as task_dependency_ids
 
@@ -20,6 +25,7 @@ from fused_memory.memory_metadata import (
     is_reconciliation_completion_echo,
     normalize_supersedes,
 )
+from fused_memory.middleware.cancel_children_gate import disposition_for_parent
 from fused_memory.middleware.metadata_dict import raw_metadata_dict
 from fused_memory.middleware.task_interceptor import (
     _extract_metadata_files,
@@ -34,7 +40,7 @@ from fused_memory.models.reconciliation import (
     RunType,
     VerificationVerdict,
 )
-from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
+from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope, resolve_project_id
 from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.reconciliation.journal import ReconciliationJournal
 from fused_memory.reconciliation.recon_prose_grammar import (
@@ -288,6 +294,7 @@ class TargetedReconciler:
         task_before: dict,
         project_root: str,
         reopen_reason: str | None = None,
+        cancel_cause: CancelDispositionEntryVariant | None = None,
     ) -> dict:
         """Run targeted reconciliation for a single task state transition.
 
@@ -296,6 +303,8 @@ class TargetedReconciler:
         auto-cancels a descendant with ``reopen_reason="parent_cancelled:<A>"``,
         the resulting transition fires this handler again on the descendant,
         and the guard short-circuits to prevent redundant re-sweep.
+        ``cancel_cause`` is the cancel-children entry a fold/moot executor stamped
+        on this task; it reaches ``_on_task_cancelled``'s structured guard.
         """
         run_id = str(uuid_mod.uuid4())
         start = datetime.now(UTC)
@@ -339,6 +348,7 @@ class TargetedReconciler:
                 handler_kwargs: dict[str, Any] = {}
                 if transition == 'cancelled':
                     handler_kwargs['reopen_reason'] = reopen_reason
+                    handler_kwargs['cancel_cause'] = cancel_cause
                 result = await handler(
                     task_id, scope, task_before, run_id,
                     **handler_kwargs,
@@ -1249,6 +1259,7 @@ class TargetedReconciler:
         run_id: str,
         *,
         reopen_reason: str | None = None,
+        cancel_cause: CancelDispositionEntryVariant | None = None,
     ) -> dict:
         """Task cancelled. Flag subtasks; sweep top-level dep-tree for orphans.
 
@@ -1284,6 +1295,10 @@ class TargetedReconciler:
             reopen_reason
             and reopen_reason.startswith(_PARENT_CANCELLED_REOPEN_PREFIX)
         ):
+            return result
+        # A fold/moot executed by the cancel-children gate: the gate proved this
+        # child had no live children, so there is nothing to sweep.
+        if cancel_cause is not None and cancel_cause.action in CHILD_CANCELLING_ACTIONS:
             return result
 
         # Flag subtasks for review (preserved behaviour — out of sweep scope).
@@ -1422,6 +1437,22 @@ class TargetedReconciler:
             is_dependent = parent_id_str in deps
             if not is_spawn_from_parent and not is_dependent:
                 continue  # leave: unrelated top-level task
+
+            stamped = (
+                disposition_for_parent(
+                    metadata, resolve_project_id(project_root), int(parent_id_str),
+                )
+                if parent_id_str.isdecimal()
+                else None
+            )
+            if stamped is not None and stamped.action in CALLER_ACTIONS:
+                actions.append({
+                    'type': 'descendant_skipped_dispositioned',
+                    'task_id': tid,
+                    'parent_id': parent_id_str,
+                    'action': stamped.action.value,
+                })
+                continue
 
             declared_files = _extract_metadata_files(t)
             missing = (
