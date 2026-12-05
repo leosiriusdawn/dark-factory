@@ -5,6 +5,7 @@ import concurrent.futures
 import contextlib
 import errno
 import fnmatch
+import functools
 import gzip
 import hashlib
 import json
@@ -34,7 +35,17 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, TypedDict, TypeVar, assert_never
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Literal,
+    NamedTuple,
+    Protocol,
+    TypedDict,
+    TypeVar,
+    assert_never,
+    cast,
+)
 
 if TYPE_CHECKING:
     from shared.psi import PsiSample
@@ -7928,6 +7939,19 @@ async def _flock_slot(role: str, config: OrchestratorConfig) -> AsyncIterator[bo
 # Coalesces the cold pre-provision per worktree use; the rule lives in its module.
 _PREPROVISION_COALESCER = PreprovisionCoalescer()
 
+_VerifyEntry = TypeVar('_VerifyEntry', bound=Callable[..., Awaitable[Any]])
+
+
+def _holding_worktree_in_use(verify_entry: _VerifyEntry) -> _VerifyEntry:
+    """Hold *worktree* in use for the call, so no verify sharing it re-runs the cold pre-provision under it."""
+
+    @functools.wraps(verify_entry)
+    async def holding(worktree: Path, *args: Any, **kwargs: Any) -> Any:
+        with _PREPROVISION_COALESCER.in_use(worktree):
+            return await verify_entry(worktree, *args, **kwargs)
+
+    return cast(_VerifyEntry, holding)
+
 
 async def _preprovision_shared_venv(
     worktree: Path,
@@ -8056,6 +8080,7 @@ def _log_event_channel(label: str, channel: VerifyEventChannel) -> None:
         )
 
 
+@_holding_worktree_in_use
 async def run_verification(
     worktree: Path,
     config: OrchestratorConfig,
@@ -10182,6 +10207,7 @@ async def _run_narrow_gate(
     return replace(result, plan=plan_dict, narrow_gate=decision.resolution)
 
 
+@_holding_worktree_in_use
 async def run_scoped_verification(
     worktree: Path,
     config: OrchestratorConfig,
