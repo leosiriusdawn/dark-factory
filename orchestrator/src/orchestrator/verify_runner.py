@@ -4729,12 +4729,16 @@ class HostAllocator:
             return HostLease(name=self._local_name, runner=runner, is_local=True)
         return None
 
-    def acquire_remote(self) -> HostLease | None:
-        """Acquire the first FREE, non-quarantined, non-PARKED remote slot."""
-        for name, runner in self._remote_runners.items():
-            if self._is_acquirable(name):
-                self._slots[name] = _SLOT_BUSY
-                return HostLease(name=name, runner=runner, is_local=False)
+    def acquire_remote(self, *, name: str | None = None) -> HostLease | None:
+        """Acquire the first FREE, non-quarantined, non-PARKED remote slot.
+
+        *name* restricts the scan to that one remote, so a drift re-run runs
+        on the host that failed or not at all.
+        """
+        for remote_name, runner in self._remote_runners.items():
+            if name in (None, remote_name) and self._is_acquirable(remote_name):
+                self._slots[remote_name] = _SLOT_BUSY
+                return HostLease(name=remote_name, runner=runner, is_local=False)
         return None
 
     async def acquire(
