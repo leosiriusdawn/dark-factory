@@ -548,6 +548,44 @@ class TestTelemetryFaultCannotBreakSearch:
         )
         assert summary.get('results') == [], f'RED: got {summary!r}'
 
+    @pytest.mark.asyncio
+    async def test_the_fallback_counts_what_the_caller_was_shown(
+        self, write_journal, monkeypatch
+    ):
+        """A fold shortens the payload, so the raw hit count would over-report it."""
+        import fused_memory.server.tools as tools_mod
+
+        async def _fold_into_one(_service, _project_id, _results, **_kwargs):
+            return [
+                {
+                    'id': _RESULT_A_ID,
+                    'content': 'canonical body',
+                    'source_store': 'mem0',
+                    'relevance_score': 0.91,
+                    'metadata': {},
+                    'topic_anchored': False,
+                }
+            ]
+
+        def _boom(*_args, **_kwargs):
+            raise ValueError('summariser exploded')
+
+        monkeypatch.setattr(tools_mod, 'group_search_results', _fold_into_one)
+        monkeypatch.setattr(tools_mod, 'summarize_search_results', _boom)
+        _, server = _make_server(write_journal)
+
+        result = await server._tool_manager.call_tool(
+            'search', {'query': _LONG_QUERY, 'project_id': _PROJECT_ID}
+        )
+
+        assert len(result['results']) == 1, f'PRECONDITION: one grouped entry, got {result!r}'
+        summary = (await _one_search_row(write_journal))['result_summary']
+        assert summary.get('count') == 1, (
+            'The fallback row must count the payload the caller received, not the '
+            f'two raw hits it was grouped from, got {summary!r}'
+        )
+        assert summary.get('telemetry_error') is True, f'got {summary!r}'
+
 
 # ── Item (5): journal drops are visible to a reader ─────────────────
 
