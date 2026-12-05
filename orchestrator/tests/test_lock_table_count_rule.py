@@ -497,6 +497,106 @@ class TestReservationColumn:
         assert rig.table.held_modules('R') == {'two.py'}
 
 
+class TestAdmits:
+    """``admits`` answers whether an acquire built on the given attempts would be admitted now, and changes nothing."""
+
+    def _unchanged(self, rig: _Rig, before: tuple) -> None:
+        assert (rig.table.snapshot_held_by_task(), rig.table.snapshot_built_on()) == before
+
+    def _state(self, rig: _Rig) -> tuple:
+        return (rig.table.snapshot_held_by_task(), rig.table.snapshot_built_on())
+
+    def test_a_sealed_holder_refuses_unless_the_request_is_built_on_it(self):
+        rig = _Rig()
+        rig.sealed('S', 'a.py')
+        rig.claim('N')
+        before = self._state(rig)
+
+        assert not rig.table.admits('N', ['a.py'])
+        assert rig.table.admits('N', ['a.py'], built_on={rig.current('S')})
+        self._unchanged(rig, before)
+        assert not rig.table.is_held('N')
+        assert rig.table.built_on_of('N') == ()
+
+    def test_a_writer_still_refuses(self):
+        rig = _Rig()
+        rig.sealed('S', 'a.py')
+        rig.writer('W', 'b.py')
+        rig.claim('N')
+
+        assert not rig.table.admits('N', ['a.py', 'b.py'], built_on={rig.current('S')})
+
+    def test_an_attempt_reached_through_the_named_attempts_edges_counts_as_built_on(self):
+        rig = _Rig()
+        rig.sealed('S', 's.py')
+        rig.sealed('M', 'a.py', built_on=('S',))
+        rig.claim('N')
+
+        assert not rig.table.admits('N', ['s.py'])
+        assert rig.table.admits('N', ['a.py', 's.py'], built_on={rig.current('M')})
+
+    def test_a_one_holder_reservation_still_refuses(self):
+        rig = _Rig()
+        rig.sealed('S', 'a.py')
+        rig.table.install_parks('P', ['a.py'], PIN)
+        rig.claim('T')
+
+        assert not rig.table.admits('T', ['a.py'], built_on={rig.current('S')})
+
+    def test_admitted_parks_waives_a_park_as_the_acquire_does(self):
+        rig = _Rig()
+        rig.table.install_parks('P', ['a.py'], PIN)
+        rig.claim('T')
+        before = self._state(rig)
+
+        assert not rig.table.admits('T', ['a.py'])
+        assert rig.table.admits('T', ['a.py'], admitted_parks=frozenset({'P'}))
+        self._unchanged(rig, before)
+        assert rig.table.try_acquire('T', ['a.py'], admitted_parks=frozenset({'P'}))
+
+    def test_keys_are_normalized_as_the_acquire_normalizes_them(self):
+        rig = _Rig()
+        rig.sealed('S', 'a.py')
+        rig.claim('N')
+
+        assert not rig.table.admits('N', ['./a.py'])
+        assert rig.table.admits('N', ['./a.py'], built_on={rig.current('S')})
+
+
+class TestLeadsToTask:
+    def test_a_task_built_on_another_leads_to_it(self):
+        rig = _Rig()
+        rig.sealed('S', 's.py')
+        assert rig.built_on('N', 'n.py', on=('S',))
+
+        assert rig.table.leads_to_task('N', 'S')
+        assert not rig.table.leads_to_task('S', 'N')
+
+    def test_it_leads_through_any_number_of_steps(self):
+        rig = _Rig()
+        rig.sealed('S', 's.py')
+        rig.sealed('N', 'n.py', built_on=('S',))
+        assert rig.built_on('M', 'm.py', on=('N',))
+
+        assert rig.table.leads_to_task('M', 'S')
+
+    def test_an_unrelated_holder_does_not_lead_to_it(self):
+        rig = _Rig()
+        rig.sealed('S', 's.py')
+        rig.writer('W', 'w.py')
+        assert rig.built_on('N', 'n.py', on=('S',))
+
+        assert not rig.table.leads_to_task('N', 'W')
+
+    def test_a_task_with_no_edges_leads_nowhere(self):
+        rig = _Rig()
+        rig.sealed('S', 's.py')
+        rig.writer('W', 'w.py')
+
+        assert not rig.table.leads_to_task('W', 'S')
+        assert not rig.table.leads_to_task('X', 'S')
+
+
 class _LimitReadFails(OrchestratorConfig):
     """Fails the holder-limit read for ``broken.py``, as a malformed module config would."""
 
