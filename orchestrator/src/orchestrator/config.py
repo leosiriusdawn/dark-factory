@@ -370,7 +370,13 @@ class EffortConfig(BaseModel):
 
 
 class TimeoutsConfig(BaseModel):
-    """Wall-clock timeout (seconds) per agent role.
+    """Per-role watchdog ceiling (seconds) for one agent invocation.
+
+    For a role dispatched through ``workflow.py::TaskWorkflow._invoke`` it is a
+    wall-clock limit only until the first assistant turn; after that it is the
+    floor of the no-new-turn idle window (see ``working_idle_secs``).
+    ``steward`` and ``triage``, which ``steward.py::TaskSteward`` invokes
+    without that window, keep it as a flat wall-clock limit.
 
     Note: ``steward`` here is the *per-invocation* wall-clock limit for a
     single ``invoke_agent`` call.  It is intentionally decoupled from

@@ -214,7 +214,12 @@ suggestion_triage_threshold: 10
 # progress extension (see timeouts.working_idle_secs).
 invocation_timeout: 7200.0
 
-# Per-role wall-clock timeout (seconds)
+# Per-role watchdog ceilings (seconds). For a role dispatched through
+# workflow.py::TaskWorkflow._invoke, a value is a wall-clock kill only until
+# the first assistant turn; after that it is the floor of the no-new-turn idle
+# window (see working_idle_secs below), capped by invocation_timeout above.
+# steward and triage, which steward.py::TaskSteward invokes with
+# timeout_seconds only, keep it as a flat wall-clock limit.
 timeouts:
   architect: 2400
   implementer: 1200
