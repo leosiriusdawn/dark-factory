@@ -338,12 +338,12 @@ def reexport_names_in_tree(tree: ast.Module) -> list[str]:
 # cubically in file size (2,800 lines = 0.31s; 21,550 lines = 247s), so the
 # whole 22-path cluster costs ~330s+ at 7.0.1 against 9.52s at 6.2.0, unloaded.
 # Under verify load multiply that by the tree-scan sweeps' measured ~4.8x
-# inflation (plans/pytest-per-test-timeout-measurement-2026-09-17.md), which
-# puts 7.x past the ceiling. The ratchet carries the sweep ceiling,
-# shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT;
+# inflation (orchestrator/tests/test_whole_tree_scan_timeout_guard.py's module
+# docstring), which puts 7.x past the ceiling. The ratchet carries the sweep
+# ceiling, shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT;
 # exceeding it fails the ratchet test, and only once complexipy's Rust call
-# returns, because signal cannot interrupt it sooner (the same corpus holds
-# that mechanism and the thread-era history).
+# returns, because signal cannot interrupt it sooner (that docstring holds the
+# signal mechanism and the thread-era history).
 #
 # The tuples are the source of truth; the human-readable specifier is derived
 # from them, so the message and the check can never disagree. The same string

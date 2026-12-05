@@ -62,7 +62,9 @@ __all__ = [
 # shared/src/shared/testing_repo_wide_tests.py::judge_repo_wide_family (every
 # tree-walking module outside orchestrator) and
 # orchestrator/tests/test_whole_tree_scan_timeout_guard.py (its private
-# sweepers and the shared tree pass's builder).  Raising it is also a budget
+# sweepers and the shared tree pass's builder), whose module docstring holds
+# what a breach costs, the thread-era os._exit history and the measured ~4.8x
+# load inflation.  Raising it is also a budget
 # change for every leg whose tests hold it (min_leg_budget_for_ceiling, gated
 # by tests/scripts/test_module_verify_budgets.py).  Value history:
 # plans/pytest-per-test-timeout-measurement-2026-09-17.md.
