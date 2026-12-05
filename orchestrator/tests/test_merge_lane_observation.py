@@ -13,9 +13,19 @@ from pathlib import Path
 
 import pytest
 from _xdist_crash_fixtures import XDIST_Q_TRUNCATED_OUTPUT
+from shared.merge_evidence import (
+    Check,
+    CheckKind,
+    Evidence,
+    FailingChecks,
+    NoEvidence,
+    ScanBlocker,
+    VerdictFacts,
+)
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.flake_ledger import FlakeCallSite, FlakeSuppression, FlakeVerdict
+from orchestrator.merge_lane import tested_tree
 from orchestrator.merge_lane.observation import (
     VerdictCapture,
     VerdictDeliveredTwice,
@@ -23,7 +33,6 @@ from orchestrator.merge_lane.observation import (
     skipped_facts,
     verdict_facts,
 )
-from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember
 from orchestrator.merge_lane.types import MergeOutcome
 from orchestrator.narrow_gate_class import MergeGateResolution
 from orchestrator.verify import VerifyResult, confirm_merge_verify_flake_suppressible
@@ -40,15 +49,6 @@ from orchestrator.verify_runner import (
     UNSCOPED_TYPECHECK_FAILED_CATEGORY,
     UNSCOPED_TYPECHECK_TIMEOUT_CATEGORY,
     make_flock_contention_result,
-)
-from shared.merge_evidence import (
-    Check,
-    CheckKind,
-    Evidence,
-    FailingChecks,
-    NoEvidence,
-    ScanBlocker,
-    VerdictFacts,
 )
 
 ID_X = 'orchestrator/tests/test_a.py::test_x'
@@ -380,7 +380,9 @@ class TestSkippedAndCapture:
 
 class TestObservationData:
     def test_the_row_carries_the_tree_and_the_facts(self) -> None:
-        tree = TestedTree('base0', 'base0', (TreeMember('req-1', '11', 'm1', 'tip1', True),))
+        tree = tested_tree.TestedTree(
+            'base0', 'base0', (tested_tree.TreeMember('req-1', '11', 'm1', 'tip1', True),),
+        )
         facts = _facts(_result(test_output=_failed_lines(ID_X)))
 
         data = merge_observation_data(
