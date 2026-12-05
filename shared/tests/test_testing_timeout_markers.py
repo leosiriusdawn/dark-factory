@@ -262,7 +262,7 @@ def test_a_site_names_the_constant_its_argument_is_spelled_through() -> None:
         def test_bare() -> None:
             pass
 
-        @pytest.mark.timeout(whole_tree_guard_family.WHOLE_TREE_SCAN_TEST_TIMEOUT)
+        @pytest.mark.timeout(testing_ceiling_anchors.WHOLE_TREE_SCAN_TEST_TIMEOUT)
         def test_dotted() -> None:
             pass
 

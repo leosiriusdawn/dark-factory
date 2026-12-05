@@ -29,7 +29,7 @@ from _tree_scan import (
 import orchestrator.merge_lane as merge_lane
 import orchestrator.merge_lane.worker as mq
 
-# The family mark and shared group: shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_SCAN_TEST_TIMEOUT, _tree_scan.py.
+# The family marker and shared group: shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_GUARD_MARKER, _tree_scan.py.
 pytestmark = [
     pytest.mark.whole_tree_guard,
     pytest.mark.xdist_group(TREE_PASS_XDIST_GROUP),

@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 from _ast_guard import parse_python_module
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shared.testing_code_writer_contract import (
     WRITE_TOOLS,
     CensusKey,
@@ -25,9 +26,8 @@ from shared.testing_code_writer_contract import (
     judge_census,
     write_sites,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-# The family mark: shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_SCAN_TEST_TIMEOUT.
+# The family mark: shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT.
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 TESTS_DIR = Path(__file__).resolve().parent

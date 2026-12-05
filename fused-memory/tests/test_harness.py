@@ -31,7 +31,7 @@ from shared.config_dir import TaskConfigDir
 from shared.project_layout import escalation_queue_dir
 from shared.scheduler_state import SchedulerStateSnapshot
 from shared.testing import make_gate_mock
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.memory_metadata import RECONCILIATION_COMPLETION_ECHO_MARKER

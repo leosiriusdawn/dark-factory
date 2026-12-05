@@ -16,7 +16,7 @@ from orchestrator.decision_registry import DecisionRecord, normalize_escalations
 from orchestrator.session_records import SessionRecord, Status
 from shared.project_id import fold_project_token
 from shared.task_statuses import TERMINAL
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from sitting import ledger as ledger_mod
 from sitting import preparation as prep_mod
 from sitting import prepare_sitting as mod

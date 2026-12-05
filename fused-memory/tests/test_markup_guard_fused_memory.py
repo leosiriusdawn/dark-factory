@@ -65,11 +65,11 @@ from shared.mcp_markup_middleware import (
     MarkupGuardMiddleware,
     RepairPolicy,
 )
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shared.toolcall_markup import (
     CANONICAL_OPENER_PREFIX,
     closer_for,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.server.boundary_guards import boundary_guard_chain, install_boundary_guards
 from fused_memory.server.main import _install_safe_tool_wrapper

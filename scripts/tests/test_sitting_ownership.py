@@ -9,7 +9,7 @@ import pytest
 from orchestrator.session_records import SessionRecord, Status
 from shared.task_deferral import CarriedByDeferral, UntilConditionDeferral, record_to_json
 from shared.task_statuses import ACTIVE, TERMINAL
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from sitting import ownership as mod
 from sitting.inventory import OpenItem, escalation_key
 

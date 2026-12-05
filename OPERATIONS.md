@@ -6118,7 +6118,7 @@ claim the timer is armed; `scripts/user_timers.py check` answers that.
 - **Check 2, leg budget.** A registered verify leg whose tracked tree holds a
   whole-tree guard family member must declare a `verify_command_timeout_secs`
   of at least
-  `shared/src/shared/whole_tree_guard_family.py::min_leg_budget_for_family(W)`.
+  `shared/src/shared/testing_ceiling_anchors.py::min_leg_budget_for_ceiling(W, ceiling)`.
   W is the leg's longest green `test` command in the archived summaries. A leg
   with no green run is reported `no_run` and is not judged.
 - **Where findings go.** Each breach is one `escalate_info` (`risk_identified`,

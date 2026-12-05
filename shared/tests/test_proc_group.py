@@ -42,7 +42,7 @@ from shared.proc_group import (
     terminate_process_group,
     unified_cgroup_path,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 

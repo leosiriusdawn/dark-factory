@@ -39,7 +39,7 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 # Importable because scripts/tests/conftest.py appends REPO_ROOT to sys.path.
 # Functions only -- importing one of that module's FIXTURES into a test module

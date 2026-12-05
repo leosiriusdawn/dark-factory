@@ -18,7 +18,7 @@ from typing import Any
 
 import pytest
 from _fm_helpers import load_script_module
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.config.schema import FusedMemoryConfig, ReconciliationConfig
 from fused_memory.reconciliation.cli_stage_runner import (

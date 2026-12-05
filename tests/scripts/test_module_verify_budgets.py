@@ -124,11 +124,8 @@ from module_budget_family import (
 )
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.verify_plan import FileKind, classify_file
-from shared.whole_tree_guard_family import (
-    WHOLE_TREE_SCAN_TEST_TIMEOUT,
-    is_whole_tree_guard_module,
-    min_leg_budget_for_family,
-)
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT, min_leg_budget_for_ceiling
+from shared.whole_tree_guard_family import is_whole_tree_guard_module
 
 from orchestrator import verify
 
@@ -1917,7 +1914,7 @@ def test_every_leg_running_the_family_outlasts_its_ceiling(
     """A whole-tree guard member's per-test ceiling must be able to fire before verify kills its leg.
 
     A leg whose tracked tree holds a collectable member must budget at least
-    ``min_leg_budget_for_family(W)``, whichever run collects the member (task-role family
+    ``min_leg_budget_for_ceiling(W)``, whichever run collects the member (task-role family
     or merge-gate suite), W being its recorded worst green run: a hang starting as late
     as W must still reach WHOLE_TREE_SCAN_TEST_TIMEOUT, or it surfaces as a retried,
     unattributed infra_timeout (task 8402). It lives here because this file alone holds
@@ -1936,12 +1933,12 @@ def test_every_leg_running_the_family_outlasts_its_ceiling(
         worst = MEASURED_MODULE_SUITE_WORST_SECS.get(prefix)
         if worst is None and prefix in published:
             worst = published[prefix].worst
-        floor = None if worst is None else min_leg_budget_for_family(worst)
+        floor = None if worst is None else min_leg_budget_for_ceiling(worst, WHOLE_TREE_SCAN_TEST_TIMEOUT)
         if budget is None or floor is None or budget < floor:
             failures.append(
                 f'{prefix}: verify_command_timeout_secs={budget}, W={worst}, '
                 f'WHOLE_TREE_SCAN_TEST_TIMEOUT={WHOLE_TREE_SCAN_TEST_TIMEOUT}, '
-                f'min_leg_budget_for_family(W)={floor}'
+                f'min_leg_budget_for_ceiling(W)={floor}'
             )
 
     missing = FAMILY_RUNNING_LEGS_FLOOR - family_running
@@ -1952,7 +1949,7 @@ def test_every_leg_running_the_family_outlasts_its_ceiling(
     )
     assert not failures, (
         'every leg running a whole-tree guard family member must budget at least '
-        'min_leg_budget_for_family(W), so the per-test ceiling fires before verify '
+        'min_leg_budget_for_ceiling(W), so the per-test ceiling fires before verify '
         'kills the leg. Raise the leg budget to the derived floor; never lower the '
         'ceiling, whose floor is '
         'orchestrator/tests/test_whole_tree_scan_timeout_guard.py::_ABSOLUTE_FLOOR_SECONDS.\n'

@@ -574,7 +574,7 @@ type_check_command: "uv run --project shared pyright scripts/"
 #
 # FAMILY-CEILING FLOOR (task 11825). This leg runs whole-tree guard family
 # members, whose per-test ceiling is
-# shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_SCAN_TEST_TIMEOUT.
+# shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT.
 # A budget below W + that ceiling kills the leg before a member's backstop
 # fires, turning an attributable hang into a retried infra_timeout. min_budget(W)
 # is ~2W, rounded DOWN to the 100s, and this floor ~W + that ceiling, rounded

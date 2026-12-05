@@ -23,7 +23,7 @@ import pytest_asyncio
 from _fm_helpers import mock_memory_backends
 from _fm_polling import poll_until
 from _queued_write_fixtures import insert_raw_row, queued
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.middleware import dead_letter_escalator
 from fused_memory.middleware.dead_letter_escalator import (

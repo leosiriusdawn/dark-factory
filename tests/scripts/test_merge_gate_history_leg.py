@@ -51,7 +51,7 @@ from git_history_census import (
 )
 from orchestrator.config import ModuleConfig, OrchestratorConfig, _discover_module_configs
 from orchestrator.pytest_markers import locate_pytest_config, resolve_marker_expression
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from orchestrator import verify_cmd
 

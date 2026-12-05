@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 from cli_subprocess_timeout import cli_timeout_from_env
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from source_measures import PSEUDO_MEMBERS
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]

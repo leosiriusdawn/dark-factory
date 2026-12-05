@@ -19,6 +19,10 @@ from pathlib import Path
 
 import pytest
 import yaml
+from shared.testing_ceiling_anchors import (
+    WHOLE_TREE_SCAN_TEST_TIMEOUT,
+    WHOLE_TREE_SCAN_TIMEOUT_NAME,
+)
 from shared.testing_timeout_markers import (
     InversionVerdict,
     SweepFloors,
@@ -27,10 +31,6 @@ from shared.testing_timeout_markers import (
     judge_inversion_band,
     scan_timeout_marker_sites,
     verify_cli_timeout,
-)
-from shared.whole_tree_guard_family import (
-    WHOLE_TREE_SCAN_TEST_TIMEOUT,
-    WHOLE_TREE_SCAN_TIMEOUT_NAME,
 )
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]

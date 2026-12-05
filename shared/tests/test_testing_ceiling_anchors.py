@@ -11,6 +11,8 @@ import shared.testing_ceiling_anchors as anchors_module
 import shared.whole_tree_guard_family as family_module
 from shared.testing_ceiling_anchors import (
     MAGICMOCK_REPO_SCAN_TEST_TIMEOUT,
+    WHOLE_TREE_SCAN_TEST_TIMEOUT,
+    WHOLE_TREE_SCAN_TIMEOUT_NAME,
     CeilingAnchor,
     Population,
     PopulationKind,
@@ -22,10 +24,6 @@ from shared.testing_ceiling_anchors import (
 )
 from shared.testing_timeout_headroom import UNDER_LOAD_HEADROOM_FACTOR
 from shared.testing_timeout_markers import SiteKind, TimeoutSite
-from shared.whole_tree_guard_family import (
-    WHOLE_TREE_SCAN_TEST_TIMEOUT,
-    WHOLE_TREE_SCAN_TIMEOUT_NAME,
-)
 
 _SHARED_PYPROJECT = Path(__file__).resolve().parent.parent / 'pyproject.toml'
 
@@ -288,3 +286,15 @@ def test_the_longest_spelled_ceiling_is_the_largest_registered_anchor_any_site_s
 )
 def test_sources_spelling_no_registered_ceiling_hold_none(sources: tuple[str | None, ...]) -> None:
     assert longest_spelled_ceiling(sources) is None
+
+
+def test_the_leg_floor_never_shrinks_as_the_worst_green_run_or_the_ceiling_grows() -> None:
+    worsts = [0.0, 296.88, 397.47, 930.59, 1695.08, 4626.17]
+    ceilings = [300, 1200, 1440]
+
+    for ceiling in ceilings:
+        floors = [min_leg_budget_for_ceiling(worst, ceiling) for worst in worsts]
+        assert floors == sorted(floors)
+    for worst in worsts:
+        floors = [min_leg_budget_for_ceiling(worst, ceiling) for ceiling in ceilings]
+        assert floors == sorted(floors)

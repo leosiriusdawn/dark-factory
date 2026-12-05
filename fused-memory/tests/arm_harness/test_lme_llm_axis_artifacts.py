@@ -13,7 +13,7 @@ marker, so the merge lane's default selection runs them.
 
 
 import pytest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from arm_harness._lme_artifacts import REPO_ROOT, git
 from fused_memory.arm_harness.arm_spec import LlmArmSpec, load_arm_spec

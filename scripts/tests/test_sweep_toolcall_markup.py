@@ -35,7 +35,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 # shared/src bootstrap, same idiom and same precedence argument as
 # scripts/scan_task_toolcall_leaks.py:113-115. Needed HERE, independently of

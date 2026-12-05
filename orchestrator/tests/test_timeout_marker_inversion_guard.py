@@ -77,7 +77,7 @@ from shared.testing_timeout_markers import (
     verify_cli_timeout,
 )
 
-# The family mark and shared group: shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_SCAN_TEST_TIMEOUT, _tree_scan.py.
+# The family marker and shared group: shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_GUARD_MARKER, _tree_scan.py.
 # WHOLE_TREE_SCAN_TEST_TIMEOUT sits at or above the inversion band's OPEN upper
 # edge, VERIFY_CLI_PER_TEST_TIMEOUT, so this module does not flag its own mark.
 pytestmark = [

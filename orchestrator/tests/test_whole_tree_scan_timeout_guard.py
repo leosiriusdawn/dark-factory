@@ -89,15 +89,18 @@ from _tree_scan import (
 )
 from shared.governed_exceptions import Debt, TicketRef, governed_exceptions
 from shared.pytest_mark_grammar import marker_name, pytestmark_elements, scope_binding
-from shared.testing_ceiling_anchors import WHOLE_TREE_FAMILY_MEASURED_WORST_SECS
-from shared.testing_timeout_headroom import UNDER_LOAD_HEADROOM_FACTOR
-from shared.testing_timeout_markers import SiteKind, timeout_marker_sites
-from shared.whole_tree_guard_family import (
+from shared.testing_ceiling_anchors import (
+    WHOLE_TREE_SCAN_MEASURED_WORST_SECS,
     WHOLE_TREE_SCAN_TEST_TIMEOUT,
     WHOLE_TREE_SCAN_TIMEOUT_NAME,
-    is_whole_tree_guard_module,
-    module_level_timeout_arguments,
 )
+from shared.testing_timeout_headroom import UNDER_LOAD_HEADROOM_FACTOR
+from shared.testing_timeout_markers import (
+    SiteKind,
+    module_level_timeout_arguments,
+    timeout_marker_sites,
+)
+from shared.whole_tree_guard_family import is_whole_tree_guard_module
 
 from orchestrator.pytest_markers import module_level_marker_names
 
@@ -159,8 +162,8 @@ OUTSIDE_THE_SHARED_PASS_DECLARATION = governed_exceptions(
     default_covers=1,
 )
 
-# ABSOLUTE floor in seconds: the family's recorded worst case,
-# shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_FAMILY_MEASURED_WORST_SECS,
+# ABSOLUTE floor in seconds: the sweep population's recorded worst case,
+# shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_MEASURED_WORST_SECS,
 # times UNDER_LOAD_HEADROOM_FACTOR, rounded up to a whole minute.  Deliberately
 # independent of PYPROJECT_DEFAULT_TIMEOUT, and never-narrow.
 #
@@ -174,7 +177,7 @@ OUTSIDE_THE_SHARED_PASS_DECLARATION = governed_exceptions(
 # derivation was dropped when the ini default was raised 60 -> 300 (for
 # host-contention reasons of its own), because carrying the multiple forward
 # would have set the family ceiling to 1500s on no measurement at all.
-_ABSOLUTE_FLOOR_SECONDS = 1200
+_ABSOLUTE_FLOOR_SECONDS = 1020
 
 # Resolved from _orch_helpers' shared anchor, which is itself resolved from
 # THAT file and never from the process CWD: merge-verify runs pytest from the
@@ -275,7 +278,7 @@ class TestTimeoutConstants:
     def test_whole_tree_scan_timeout_clears_default_with_margin(self) -> None:
         """``WHOLE_TREE_SCAN_TEST_TIMEOUT`` must clear the default several times over.
 
-        Measured basis: ``WHOLE_TREE_FAMILY_MEASURED_WORST_SECS``, whose corpus is the
+        Measured basis: ``WHOLE_TREE_SCAN_MEASURED_WORST_SECS``, whose corpus is the
         task 6556 addendum of plans/pytest-per-test-timeout-measurement-2026-09-17.md.
 
         The floor clears 8 x the anchor, and the constant clears both the floor
@@ -302,12 +305,12 @@ class TestTimeoutConstants:
         """
         assert (
             _ABSOLUTE_FLOOR_SECONDS
-            >= WHOLE_TREE_FAMILY_MEASURED_WORST_SECS * UNDER_LOAD_HEADROOM_FACTOR
+            >= WHOLE_TREE_SCAN_MEASURED_WORST_SECS * UNDER_LOAD_HEADROOM_FACTOR
         ), (
             f'the absolute floor ({_ABSOLUTE_FLOOR_SECONDS}s) no longer clears '
             f'{UNDER_LOAD_HEADROOM_FACTOR}x the measured-under-load worst case '
-            f'({WHOLE_TREE_FAMILY_MEASURED_WORST_SECS}s = '
-            f'{WHOLE_TREE_FAMILY_MEASURED_WORST_SECS * UNDER_LOAD_HEADROOM_FACTOR}s). '
+            f'({WHOLE_TREE_SCAN_MEASURED_WORST_SECS}s = '
+            f'{WHOLE_TREE_SCAN_MEASURED_WORST_SECS * UNDER_LOAD_HEADROOM_FACTOR}s). '
             'Either a slower measurement has landed or the floor was lowered; '
             'raise the floor rather than relaxing this arithmetic.'
         )
@@ -322,7 +325,7 @@ class TestTimeoutConstants:
             f'({PYPROJECT_DEFAULT_TIMEOUT}s, asserted separately below) -- so '
             'the likeliest cause of this failure is the constant being lowered '
             'by hand. The family ceiling must stay anchored to the measured '
-            f'cost ({WHOLE_TREE_FAMILY_MEASURED_WORST_SECS}s under load, with worker '
+            f'cost ({WHOLE_TREE_SCAN_MEASURED_WORST_SECS}s under load, with worker '
             'deaths at loadavg 250-423), not to whichever '
             'setting it happens to clear -- pin it explicitly rather than '
             'lowering this floor.'
@@ -883,7 +886,7 @@ def test_ceiling_resolves_the_sanctioned_constant_name() -> None:
     """The house spelling resolves to the constant's real runtime value."""
     source = (
         'import pytest\n'
-        'from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT\n'
+        'from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT\n'
         'pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)\n'
     )
     assert _module_level_timeout_ceiling(source) == float(WHOLE_TREE_SCAN_TEST_TIMEOUT)
@@ -1037,7 +1040,7 @@ def _synthetic_scanner(mark_lines: str) -> str:
         'import ast\n'
         'import pytest\n'
         'from pathlib import Path\n'
-        'from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT\n'
+        'from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT\n'
         f'{mark_lines}'
         '\n'
         '_TESTS_DIR = Path(__file__).parent\n'
@@ -1277,7 +1280,7 @@ def test_sub_ceiling_marks_are_read_below_module_level(
     'source',
     [
         pytest.param(
-            'import pytest\nfrom shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT\n'
+            'import pytest\nfrom shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT\n'
             '@pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)\ndef test_a():\n    pass\n',
             id='at-the-ceiling-by-name',
         ),
@@ -1325,9 +1328,9 @@ def _synthetic_consumer(mark_lines: str) -> str:
     """A shared-pass consumer module whose module-level marks are *mark_lines*."""
     return (
         'import pytest\n'
-        'import shared.whole_tree_guard_family as family\n'
+        'import shared.testing_ceiling_anchors as family\n'
         'from _tree_scan import TREE_PASS_XDIST_GROUP\n'
-        'from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT\n'
+        'from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT\n'
         f'{mark_lines}'
         '\n'
         'def test_projects_facts(tree_pass) -> None:\n'
@@ -1380,7 +1383,7 @@ def _synthetic_builder(mark_lines: str) -> str:
     return (
         'import pytest\n'
         'from _tree_scan import TREE_PASS_XDIST_GROUP\n'
-        'from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT\n'
+        'from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT\n'
         f'{mark_lines}'
         '\n'
         'def test_builds_the_pass(request) -> None:\n'
@@ -1644,7 +1647,7 @@ _TIMEOUT_MARK_REMEDY = (
     'timeout mark AT THE FAMILY CEILING (no mark at all or one pinned lower) '
     'or the module-level pytest.mark.whole_tree_guard enrolment marker. For a '
     'shared-pass consumer, make the module-level pytestmark\n\n'
-    '    from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT\n'
+    '    from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT\n'
     '    from _tree_scan import TREE_PASS_XDIST_GROUP\n\n'
     '    pytestmark = [\n'
     '        pytest.mark.whole_tree_guard,\n'
@@ -1654,7 +1657,7 @@ _TIMEOUT_MARK_REMEDY = (
     'A sanctioned private sweeper needs only the marker and the timeout entry. These modules '
     'ast.parse() every *.py in a tree, privately or as the item billed the '
     'shared pass; under `-n auto` that has been MEASURED at up to '
-    f'{WHOLE_TREE_FAMILY_MEASURED_WORST_SECS}s under load, against the per-test '
+    f'{WHOLE_TREE_SCAN_MEASURED_WORST_SECS}s under load, against the per-test '
     f'default in {ORCH_PYPROJECT.name}. With timeout_method = "signal" a breach '
     'fails that one item, with its own traceback: a false red on a '
     'healthy-but-slow guard, which the ceiling exists to prevent.\n\n'

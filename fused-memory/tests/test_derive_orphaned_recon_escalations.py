@@ -26,7 +26,7 @@ import pytest
 from _fm_helpers import load_script_module
 from escalation.models import RESOLUTION_CLASSES, Escalation
 from escalation.queue import EscalationQueue
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
 from fused_memory.reconciliation.orphaned_recon_escalation_sweep import (

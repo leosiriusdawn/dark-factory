@@ -52,7 +52,7 @@ from typing import Any
 
 import pytest
 from orchestrator.config import ModuleConfig
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from verify_command_invariants import (
     PYRIGHT,
     anchor_split,

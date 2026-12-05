@@ -21,8 +21,8 @@ from _store_mutation_preflight_contract import (
     fail_closed_records,
     neutralise_fixture,
 )
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shared.testing_streams import StdoutWithAFailingFlush
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.config.schema import WriteTriageProjectCalibration
 from fused_memory.utils.store_mutation_preflight import StoreMutationUnavailable

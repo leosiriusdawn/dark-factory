@@ -34,8 +34,8 @@ import pytest
 from _fm_helpers import load_script_module
 from _fm_qdrant_live import QDRANT_URL, qdrant_skipif
 from shared.cli_boundary import EXIT_STDOUT_FAILED, run_cli
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shared.testing_streams import closed_pipe_stdout
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.eval import retrieval_probe, topic_registry
 

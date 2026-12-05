@@ -5,14 +5,14 @@ collection (``_tree_scan.py::builder_first``), and under ``--dist loadgroup``
 xdist sends a group's items to its worker in collection order, so on the
 group's worker nothing has built the pass when this test starts.  Its first
 assertion re-proves that ordering on every run.  Sizing:
-``shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_SCAN_TEST_TIMEOUT``.
+``shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT``.
 """
 from __future__ import annotations
 
 import pytest
 from _tree_pass_workers import tree_pass_already_built, tree_pass_for
 from _tree_scan import TREE_PASS_XDIST_GROUP, analyses_requested_by
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 pytestmark = [
     pytest.mark.whole_tree_guard,

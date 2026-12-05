@@ -21,7 +21,7 @@ import pathlib
 import subprocess
 
 import pytest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from systemd_unit_invariants import (
     FACTORY_INIT_REFERENCE,
     NON_UNIT_PATHSPECS,

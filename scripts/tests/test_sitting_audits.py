@@ -22,7 +22,7 @@ from orchestrator.decision_registry import (
     reopen_decision,
     write_decision,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from sitting import audits as mod
 from sitting import inventory
 from sitting.fleet_state import Window

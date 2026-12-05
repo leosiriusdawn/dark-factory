@@ -14,7 +14,7 @@ Two checks, each judged from the durable verify archive alone:
   runner.
 * LEG BUDGET.  Every registered verify leg whose tree holds a whole-tree guard
   family member must declare ``verify_command_timeout_secs >=
-  min_leg_budget_for_family(W)``, W being the leg's longest green ``test``
+  min_leg_budget_for_ceiling(W, WHOLE_TREE_SCAN_TEST_TIMEOUT)``, W being the leg's longest green ``test``
   command in the archive, of any role and any command.  The recorded W lives in
   ``tests/scripts/test_module_verify_budgets.py`` and is cited, never read.
 
@@ -50,18 +50,16 @@ from shared.mcp_session import SyncMcpSession
 from shared.project_layout import default_project_root
 from shared.safe_io import atomic_write_text
 from shared.testing_ceiling_anchors import (
+    WHOLE_TREE_SCAN_TEST_TIMEOUT,
     CeilingAnchor,
     evidence_floor_secs,
+    min_leg_budget_for_ceiling,
     registered_anchors,
     required_ceiling_secs,
 )
 from shared.testing_timeout_headroom import UNDER_LOAD_HEADROOM_FACTOR
 from shared.testing_timeout_markers import TimeoutSite
-from shared.whole_tree_guard_family import (
-    WHOLE_TREE_SCAN_TEST_TIMEOUT,
-    is_whole_tree_guard_module,
-    min_leg_budget_for_family,
-)
+from shared.whole_tree_guard_family import is_whole_tree_guard_module
 from verify_budget_census import Corpus, load_records, sanitise_prefix
 from verify_log_junits import JunitCorpus, JunitRun, TreeSource, read_runs
 
@@ -468,7 +466,7 @@ def _judge_leg(prefix: str, budget: int, in_family: bool, worst_run: GreenRun | 
         return LegReport(prefix, budget, False, worst_run, None, LegStatus.NOT_IN_FAMILY, None)
     if worst_run is None:
         return LegReport(prefix, budget, True, None, None, LegStatus.NO_RUN, None)
-    required = min_leg_budget_for_family(worst_run.seconds)
+    required = min_leg_budget_for_ceiling(worst_run.seconds, WHOLE_TREE_SCAN_TEST_TIMEOUT)
     if budget >= required:
         return LegReport(prefix, budget, True, worst_run, required, LegStatus.OK, None)
     finding = Finding(
@@ -828,7 +826,7 @@ def _body(finding: Finding) -> _Body:
     return _Body(
         summary=(
             f'Verify leg {evidence.prefix} budgets {evidence.budget_secs}s, below '
-            f'min_leg_budget_for_family({green.seconds:.2f}s) = {evidence.required_budget_secs}s'
+            f'min_leg_budget_for_ceiling({green.seconds:.2f}s, {evidence.family_ceiling_secs}s) = {evidence.required_budget_secs}s'
         ),
         remedy=(
             f"Raise {evidence.prefix}/orchestrator.yaml's verify_command_timeout_secs to at least "

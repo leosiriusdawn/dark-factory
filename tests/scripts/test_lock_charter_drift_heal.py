@@ -30,8 +30,8 @@ import lock_charter_sibling
 import pytest
 from shared.locking import EXTENSIONLESS_FILENAMES, FILE_EXTENSIONS
 from shared.task_statuses import ACTIVE
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shared.testing_mcp_stub import StubMcpServer
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 

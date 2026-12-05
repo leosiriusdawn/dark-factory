@@ -51,8 +51,8 @@ from inline_suppression_kinds import KIND_SPECS, Kind
 from inline_suppression_scan import scan_tree
 from shared.governed_exceptions import INLINE_MARKER_FORMS, Policy
 from shared.ratchet import BASELINE_README, SCHEMA_VERSION, load
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shared.testing_xdist_groups import single_xdist_group
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 

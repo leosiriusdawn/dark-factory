@@ -254,7 +254,7 @@ def test_an_enrolled_repo_wide_module_is_not_an_offender(
     pytest.param(('pytestmark = pytest.mark.timeout(1200)',), id='literal'),
     pytest.param(
         (
-            'from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT',
+            'from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT',
             'pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)',
         ),
         id='the-sweep-ceiling-constant',
@@ -347,7 +347,7 @@ def test_a_sweep_below_its_file_floor_cannot_report_a_clean_tree(two_file_tree: 
 # tree must carry a registered sweep ceiling of its own.
 # ---------------------------------------------------------------------------
 
-_SWEEP_CEILING_IMPORT = 'from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT'
+_SWEEP_CEILING_IMPORT = 'from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT'
 _GIT_ONLY_BODY = (
     '\n\n'
     'import subprocess\n\n'
@@ -375,7 +375,7 @@ def test_an_enrolled_tree_walker_without_a_timeout_is_unceilinged(tmp_path: Path
     ),
     pytest.param(
         (
-            'import shared.whole_tree_guard_family as family',
+            'import shared.testing_ceiling_anchors as family',
             'pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(family.WHOLE_TREE_SCAN_TEST_TIMEOUT)]',
         ),
         id='dotted-sweep-ceiling',

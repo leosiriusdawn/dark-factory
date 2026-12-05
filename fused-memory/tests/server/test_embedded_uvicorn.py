@@ -19,7 +19,7 @@ from _embedded_uvicorn_fixtures import (
     uvicorn_logger_states,
     uvicorn_loggers_set_to,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from starlette.applications import Starlette
 
 import fused_memory

@@ -17,15 +17,16 @@ from escalation.queue import EscalationQueue
 from fake_git_cat_file import install_fake_cat_file
 from shared.junit_cases import CaseOutcome, CaseTimingTable, JunitCase
 from shared.testing_ceiling_anchors import (
+    WHOLE_TREE_SCAN_TEST_TIMEOUT,
     CeilingAnchor,
     Population,
     PopulationKind,
     evidence_floor_secs,
+    min_leg_budget_for_ceiling,
     registered_anchors,
 )
 from shared.testing_timeout_headroom import UNDER_LOAD_HEADROOM_FACTOR
 from shared.testing_timeout_markers import SiteKind, TimeoutSite
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT, min_leg_budget_for_family
 from verify_budget_census import Corpus, Record, RecordPath, sanitise_prefix
 from verify_log_junits import JunitRun, TreeRef, TreeSource
 
@@ -285,7 +286,7 @@ def _legs(budgets: dict[str, int], family: set[str], worst: dict[str, selfcheck.
 
 
 def test_a_family_leg_breaches_iff_its_budget_is_below_the_family_floor_of_its_worst() -> None:
-    floor = min_leg_budget_for_family(655.5)
+    floor = min_leg_budget_for_ceiling(655.5, WHOLE_TREE_SCAN_TEST_TIMEOUT)
     reports = _legs(
         {'shared': floor - 100, 'escalation': floor},
         {'shared', 'escalation'},
@@ -332,7 +333,7 @@ def test_a_leg_finding_cites_the_recorded_figure_without_reading_it() -> None:
         'tests/scripts/test_module_verify_budgets.py::MEASURED_MODULE_SUITE_WORST_SECS'
     )
     assert record['evidence']['observed_worst_green_secs'] == 655.5
-    assert record['evidence']['required_budget_secs'] == min_leg_budget_for_family(655.5)
+    assert record['evidence']['required_budget_secs'] == min_leg_budget_for_ceiling(655.5, WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
 
 # ---------------------------------------------------------------------------
@@ -407,7 +408,7 @@ def test_a_finding_whose_slot_is_not_one_file_name_component_is_refused_at_const
 _NOW = datetime(2026, 11, 22, 1, 30, tzinfo=UTC)
 _FAMILY_MODULE = """
     import pytest
-    from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+    from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
     pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
@@ -544,7 +545,7 @@ def test_a_breach_with_no_history_files_exactly_one_escalate_info_in_its_slot(tm
 
     assert result.ok
     (finding,) = result.findings
-    assert finding.subject == 'whole_tree_family'
+    assert finding.subject == 'whole_tree_scan'
     filed = [args for tool, args in escalations.calls if tool == 'escalate_info']
     assert len(filed) == 1
     (args,) = filed
@@ -568,13 +569,13 @@ def test_a_breach_on_a_remote_runner_is_filed_once_in_the_anchors_unchanged_slot
 
     assert result.ok, result.failure
     assert result.filed == (local_slot,)
-    assert local_slot == 'timeout-headroom:per_test_headroom:whole_tree_family:1200'
+    assert local_slot == 'timeout-headroom:per_test_headroom:whole_tree_scan:1200'
     (args,) = [args for tool, args in escalations.calls if tool == 'escalate_info']
     evidence = args['evidence']
     assert isinstance(evidence, list)
     assert 'runner laptop' in evidence[0]['observation']
     stamp = json.loads(_config(root).stamp_path.read_text(encoding='utf-8'))
-    (anchor,) = [entry for entry in stamp['report']['anchors'] if entry['anchor_id'] == 'whole_tree_family']
+    (anchor,) = [entry for entry in stamp['report']['anchors'] if entry['anchor_id'] == 'whole_tree_scan']
     assert [(row['runner'], row['seconds']) for row in anchor['worst_by_runner']] == [('laptop', 200.0)]
 
 
@@ -595,7 +596,7 @@ def test_the_corpus_tally_counts_remote_runs_and_runs_cut_coarser_than_the_read_
     assert corpus.record()['remote_runs'] == {'laptop': 1}
     assert corpus.record()['coarse_runs'] == coarse_runs
     lines = result.lines()
-    (anchor_line,) = [line for line in lines if line.startswith('anchor whole_tree_family:')]
+    (anchor_line,) = [line for line in lines if line.startswith('anchor whole_tree_scan:')]
     assert 'per runner: local 60.0s, laptop 200.0s' in anchor_line
     (corpus_line,) = [line for line in lines if line.startswith('read ')]
     assert 'remote runs: laptop 1' in corpus_line
@@ -670,7 +671,7 @@ def test_a_completed_run_writes_the_stamp(tmp_path: Path) -> None:
     assert stamp['ok'] is True
     assert stamp['measured_at'] == _NOW.isoformat()
     assert {entry['anchor_id'] for entry in stamp['report']['anchors']} == {
-        'whole_tree_family',
+        'whole_tree_scan',
         'bare_magicmock_repo_scan',
         'ini_default',
     }
@@ -761,7 +762,7 @@ def test_main_dry_run_prints_the_structured_report(
     printed = json.loads(capsys.readouterr().out)
     assert printed['ok'] is True
     assert printed['dry_run'] is True
-    assert [finding['subject'] for finding in printed['findings']] == ['whole_tree_family']
+    assert [finding['subject'] for finding in printed['findings']] == ['whole_tree_scan']
     assert [leg['prefix'] for leg in printed['report']['legs']] == ['pkg']
     assert not _config(root).stamp_path.exists()
 

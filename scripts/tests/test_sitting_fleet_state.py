@@ -17,8 +17,8 @@ from escalation.shadow_ruling import ShadowRuling, agreement_report
 from fake_systemctl import install_fake_systemctl, systemctl_calls
 from landing_history import landing_repo
 from orchestrator.decision_registry import DecisionRecord, normalize_escalations_dir
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shared.testing_landing_history import LandingRepo, record_merge_done, record_train
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from sitting import fleet_state as mod
 from sitting import inventory, payloads
 from sitting.payloads import AgreedMarker, PreparedMarker

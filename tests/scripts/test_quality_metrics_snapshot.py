@@ -46,7 +46,7 @@ from quality_snapshot_fixtures import (
     write_files,
 )
 from quality_snapshot_identity import below_run_id_and_cost
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from df_pytest_child_env import workspace_child_env
 
