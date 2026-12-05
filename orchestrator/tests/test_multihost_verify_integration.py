@@ -62,6 +62,7 @@ from typing import Any, ClassVar, assert_type
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _drift_probes import ReplayProbe
 from _gate_fixtures import gated_remote_runner
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
@@ -776,7 +777,7 @@ class TestDriftDivergenceAlarm:
         )
 
         # --- First check → DIVERGE ---
-        result1 = await detector.check(sha, _make_spec())
+        result1 = await detector.check(sha, _make_spec(), probe=ReplayProbe(pool, _make_spec()))
 
         assert result1.verdict == DriftVerdict.DIVERGE, (
             f'expected DIVERGE, got {result1.verdict}'
@@ -792,7 +793,7 @@ class TestDriftDivergenceAlarm:
 
         # --- Second check with dedup flag set → no second submit, laptop reached ---
         esc_queue.open_l1 = True
-        result2 = await detector.check(sha, _make_spec())
+        result2 = await detector.check(sha, _make_spec(), probe=ReplayProbe(pool, _make_spec()))
 
         assert result2.verdict == DriftVerdict.DIVERGE, (
             'the second check must run the laptop leg again, not find no remote'
@@ -1043,7 +1044,7 @@ async def run_window_comparison(
         # Call check on every SHA so at least one verdict_parity_ok is emitted.
         # Both runners share no verdict_map → always return True → AGREE.
         for sha in multihost_run.advance_order:
-            await detector.check(sha, _make_spec())
+            await detector.check(sha, _make_spec(), probe=ReplayProbe(multihost_pool, _make_spec()))
 
     drift_escalation_count = len(esc_queue.submitted)
 

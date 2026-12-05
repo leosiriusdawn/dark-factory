@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 import pytest
+from _drift_probes import UncalledProbe
 from _gate_fixtures import RecordingEvents, is_tag_listing, is_tag_push, without_push_ssh_config
 from _task_verify_fixtures import task_verify_spec
 from click.testing import CliRunner
@@ -1569,7 +1570,7 @@ async def test_inv2_a_drift_check_reports_the_unusable_remote_and_stays_inconclu
         on_unavailable=lambda name, exc: benched.append(f'{name}:{exc.kind}'),
     )
 
-    result = await DriftDetector(pool).check('mergesha', _spec())
+    result = await DriftDetector(pool).check('mergesha', _spec(), probe=UncalledProbe())
 
     assert result.verdict == DriftVerdict.INCONCLUSIVE
     assert benched == ['laptop:gate']

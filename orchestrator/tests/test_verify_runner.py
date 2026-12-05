@@ -12,6 +12,7 @@ from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _drift_probes import ReplayProbe, UncalledProbe
 from _gate_fixtures import (
     TEST_CODE_CHECKOUT,
     TEST_DEPLOYED_SHA,
@@ -35,6 +36,7 @@ from shared.junit_cases import CaseOutcome, CaseTimingTable, JunitCase
 from shared.testing_virtual_clock import virtual_clock_test
 
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
+from orchestrator.drift_conclusion import DriftLeg, DriftOutcome
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.leg_timings import JunitReportRef, LegCaseTimings
 from orchestrator.merge_lane.gates import PostMergePyrightResult
@@ -5576,7 +5578,7 @@ class TestDriftDetectorAgree:
         event_store = MagicMock()
         escalation_queue = MagicMock()
         detector = DriftDetector(pool, event_store=event_store, escalation_queue=escalation_queue, task_id='t')
-        result = await detector.check('abc123', _make_spec())
+        result = await detector.check('abc123', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         assert result.verdict == DriftVerdict.AGREE
 
     async def test_both_fail_returns_agree_verdict(self):
@@ -5585,7 +5587,7 @@ class TestDriftDetectorAgree:
             local_result=_make_fail_result(), remote_result=_make_fail_result()
         )
         detector = DriftDetector(pool, event_store=MagicMock(), escalation_queue=MagicMock(), task_id='t')
-        result = await detector.check('abc123', _make_spec())
+        result = await detector.check('abc123', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         assert result.verdict == DriftVerdict.AGREE
 
     async def test_agree_result_carries_local_remote_passed(self):
@@ -5594,7 +5596,7 @@ class TestDriftDetectorAgree:
             local_result=_make_pass_result(), remote_result=_make_pass_result()
         )
         detector = DriftDetector(pool, event_store=MagicMock(), escalation_queue=MagicMock())
-        result = await detector.check('sha1', _make_spec())
+        result = await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         assert result.local_passed is True
         assert result.remote_passed is True
 
@@ -5604,7 +5606,7 @@ class TestDriftDetectorAgree:
         pool, _, _ = _make_drift_pool()
         event_store = MagicMock()
         detector = DriftDetector(pool, event_store=event_store, task_id='t')
-        await detector.check('mysha', _make_spec())
+        await detector.check('mysha', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         assert event_store.emit.call_count == 1
         call_args = event_store.emit.call_args
         assert call_args[0][0] == EventType.verdict_parity_ok
@@ -5614,7 +5616,7 @@ class TestDriftDetectorAgree:
         pool, _, _ = _make_drift_pool()
         event_store = MagicMock()
         detector = DriftDetector(pool, event_store=event_store)
-        await detector.check('mysha', _make_spec())
+        await detector.check('mysha', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         data = event_store.emit.call_args[1]['data']
         assert data['merge_sha'] == 'mysha'
 
@@ -5623,7 +5625,7 @@ class TestDriftDetectorAgree:
         pool, _, _ = _make_drift_pool()
         event_store = MagicMock()
         detector = DriftDetector(pool, event_store=event_store)
-        await detector.check('sha1', _make_spec())
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         data = event_store.emit.call_args[1]['data']
         assert data['local_runner'] == 'local'
         assert data['remote_runner'] == 'laptop'
@@ -5635,7 +5637,7 @@ class TestDriftDetectorAgree:
         )
         event_store = MagicMock()
         detector = DriftDetector(pool, event_store=event_store)
-        await detector.check('sha1', _make_spec())
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         data = event_store.emit.call_args[1]['data']
         assert data['passed'] is True
 
@@ -5647,7 +5649,7 @@ class TestDriftDetectorAgree:
         )
         event_store = MagicMock()
         detector = DriftDetector(pool, event_store=event_store)
-        await detector.check('sha_both_fail', _make_spec())
+        await detector.check('sha_both_fail', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         data = event_store.emit.call_args[1]['data']
         assert data['passed'] is False
 
@@ -5656,7 +5658,7 @@ class TestDriftDetectorAgree:
         pool, _, _ = _make_drift_pool()
         escalation_queue = MagicMock()
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        await detector.check('sha1', _make_spec())
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         escalation_queue.submit.assert_not_called()
 
     # -- task 4188: verify categories surfaced on the AGREE result AND event --
@@ -5693,7 +5695,7 @@ class TestDriftDetectorAgree:
         pool, _, _ = _make_drift_pool(local_result=local_result, remote_result=remote_result)
         event_store = MagicMock()
         detector = DriftDetector(pool, event_store=event_store)
-        result = await detector.check('sha1', _make_spec())
+        result = await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
 
         assert result.verdict == DriftVerdict.AGREE
         assert result.local_category == expected_local
@@ -5728,7 +5730,7 @@ class TestDriftDetectorDivergence:
         escalation_queue.has_open_l1 = MagicMock(return_value=False)
         escalation_queue.make_id = MagicMock(return_value='esc-__drift__-1')
         detector = DriftDetector(pool, escalation_queue=escalation_queue, task_id='t')
-        result = await detector.check('divergesha', _make_spec())
+        result = await detector.check('divergesha', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         assert result.verdict == DriftVerdict.DIVERGE
 
     async def test_diverge_submits_escalation(self):
@@ -5740,7 +5742,7 @@ class TestDriftDetectorDivergence:
         escalation_queue.has_open_l1 = MagicMock(return_value=False)
         escalation_queue.make_id = MagicMock(return_value='esc-__drift__-1')
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        await detector.check('divergesha', _make_spec())
+        await detector.check('divergesha', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         escalation_queue.submit.assert_called_once()
 
     async def test_diverge_escalation_task_id_is_sentinel(self):
@@ -5752,7 +5754,7 @@ class TestDriftDetectorDivergence:
         escalation_queue.has_open_l1 = MagicMock(return_value=False)
         escalation_queue.make_id = MagicMock(return_value='esc-__drift__-1')
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        await detector.check('sha1', _make_spec())
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         esc = escalation_queue.submit.call_args[0][0]
         assert esc.task_id == '__drift__'
 
@@ -5765,7 +5767,7 @@ class TestDriftDetectorDivergence:
         escalation_queue.has_open_l1 = MagicMock(return_value=False)
         escalation_queue.make_id = MagicMock(return_value='esc-__drift__-1')
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        await detector.check('sha1', _make_spec())
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         esc = escalation_queue.submit.call_args[0][0]
         assert esc.level == 1
         assert esc.severity == 'blocking'
@@ -5779,7 +5781,7 @@ class TestDriftDetectorDivergence:
         escalation_queue.has_open_l1 = MagicMock(return_value=False)
         escalation_queue.make_id = MagicMock(return_value='esc-__drift__-1')
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        await detector.check('sha1', _make_spec())
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         esc = escalation_queue.submit.call_args[0][0]
         assert esc.category == 'verify_drift_divergence'
         assert esc.agent_role == 'orchestrator-drift-detector'
@@ -5793,7 +5795,7 @@ class TestDriftDetectorDivergence:
         escalation_queue.has_open_l1 = MagicMock(return_value=False)
         escalation_queue.make_id = MagicMock(return_value='esc-__drift__-1')
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        await detector.check('mydivergesha', _make_spec())
+        await detector.check('mydivergesha', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         esc = escalation_queue.submit.call_args[0][0]
         assert 'mydivergesha' in esc.summary
 
@@ -5812,11 +5814,12 @@ class TestDriftDetectorDivergence:
         escalation_queue.make_id = MagicMock(return_value='esc-__drift__-1')
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
 
-        await detector.check('sha1', _make_spec())
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         assert pool.eligible_remote() is remote_fake
-        await detector.check('sha1', _make_spec())
+        awaits_after_first_check = remote_fake.run_merge_verify.await_count
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
 
-        assert remote_fake.run_merge_verify.await_count == 2
+        assert remote_fake.run_merge_verify.await_count > awaits_after_first_check
         escalation_queue.submit.assert_called_once()
 
     async def test_diverge_emits_no_verdict_parity_ok_event(self):
@@ -5829,8 +5832,8 @@ class TestDriftDetectorDivergence:
         escalation_queue.make_id = MagicMock(return_value='esc-__drift__-1')
         event_store = MagicMock()
         detector = DriftDetector(pool, event_store=event_store, escalation_queue=escalation_queue)
-        await detector.check('sha1', _make_spec())
-        event_store.emit.assert_not_called()
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
+        assert EventType.verdict_parity_ok not in [event for event, _ in _emitted(event_store)]
 
     async def test_diverge_local_pass_remote_fail_returns_diverge(self):
         """Local PASS / remote FAIL also yields DIVERGE + escalation."""
@@ -5842,7 +5845,7 @@ class TestDriftDetectorDivergence:
         escalation_queue.has_open_l1 = MagicMock(return_value=False)
         escalation_queue.make_id = MagicMock(return_value='esc-__drift__-2')
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        result = await detector.check('sha_local_pass', _make_spec())
+        result = await detector.check('sha_local_pass', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         assert result.verdict == DriftVerdict.DIVERGE
         escalation_queue.submit.assert_called_once()
 
@@ -5862,7 +5865,7 @@ class TestDriftDetectorDivergence:
             remote_result=_make_pass_result(category='merge_flake_suppressed'),
         )
         detector = DriftDetector(pool, escalation_queue=self._diverge_queue())
-        result = await detector.check('divergesha', _make_spec())
+        result = await detector.check('divergesha', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         assert result.verdict == DriftVerdict.DIVERGE
         assert result.local_category == 'test_failure'
         assert result.remote_category == 'merge_flake_suppressed'
@@ -5881,7 +5884,7 @@ class TestDriftDetectorDivergence:
         )
         escalation_queue = self._diverge_queue()
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        await detector.check('mydivergesha', _make_spec())
+        await detector.check('mydivergesha', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         esc = escalation_queue.submit.call_args[0][0]
         assert "remote_category='merge_flake_suppressed'" in esc.detail
         # Regression guard: the pre-existing detail content survives.
@@ -5901,7 +5904,7 @@ class TestDriftDetectorDivergence:
         )
         escalation_queue = self._diverge_queue()
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        await detector.check('divergesha', _make_spec())
+        await detector.check('divergesha', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         esc = escalation_queue.submit.call_args[0][0]
         assert "local_category='merge_flake_suppressed'" in esc.detail
         assert "remote_category='test_failure'" in esc.detail
@@ -5915,7 +5918,7 @@ class TestDriftDetectorDivergence:
         )
         escalation_queue = self._diverge_queue()
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        await detector.check('divergesha', _make_spec())
+        await detector.check('divergesha', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         esc = escalation_queue.submit.call_args[0][0]
         assert "local_category='test_failure'" in esc.detail
         assert "remote_category=''" in esc.detail
@@ -5947,7 +5950,7 @@ class TestDriftDetectorDedup:
         escalation_queue = MagicMock()
         escalation_queue.has_open_l1 = MagicMock(return_value=True)
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        await detector.check('sha1', _make_spec())
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         escalation_queue.submit.assert_not_called()
 
     async def test_a_deduped_divergence_still_reaches_the_remote_next_time(self):
@@ -5957,8 +5960,8 @@ class TestDriftDetectorDedup:
         escalation_queue = MagicMock()
         escalation_queue.has_open_l1 = MagicMock(return_value=True)
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        await detector.check('sha1', _make_spec())
-        await detector.check('sha1', _make_spec())
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         assert pool.eligible_remote() is remote_fake
         assert remote_fake.run_merge_verify.await_count == 2
         escalation_queue.submit.assert_not_called()
@@ -5970,7 +5973,7 @@ class TestDriftDetectorDedup:
         escalation_queue = MagicMock()
         escalation_queue.has_open_l1 = MagicMock(return_value=True)
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        result = await detector.check('sha1', _make_spec())
+        result = await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         assert result.verdict == DriftVerdict.DIVERGE
 
     async def test_no_dedup_submits_when_no_open_l1(self):
@@ -5981,7 +5984,7 @@ class TestDriftDetectorDedup:
         escalation_queue.has_open_l1 = MagicMock(return_value=False)
         escalation_queue.make_id = MagicMock(return_value='esc-__drift__-1')
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        await detector.check('sha1', _make_spec())
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         escalation_queue.submit.assert_called_once()
 
     async def test_has_open_l1_called_with_drift_sentinel(self):
@@ -5991,8 +5994,139 @@ class TestDriftDetectorDedup:
         escalation_queue = MagicMock()
         escalation_queue.has_open_l1 = MagicMock(return_value=True)
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        await detector.check('sha1', _make_spec())
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         escalation_queue.has_open_l1.assert_called_with(_DRIFT_SENTINEL)
+
+
+# ---------------------------------------------------------------------------
+# task 11000: DriftDetector concludes through drift_conclusion; one event per outcome
+# ---------------------------------------------------------------------------
+
+
+def _emitted(event_store):
+    """Every (event_type, kwargs) a MagicMock event store was handed, in order."""
+    return [(call.args[0], call.kwargs) for call in event_store.emit.call_args_list]
+
+
+def _drift_queue(*, open_l1=False):
+    queue = MagicMock()
+    queue.has_open_l1 = MagicMock(return_value=open_l1)
+    queue.make_id = MagicMock(return_value='esc-__drift__-1')
+    return queue
+
+
+@pytest.mark.asyncio
+class TestDriftDetectorConclusion:
+    """DriftDetector.check() re-runs a failing leg before it escalates, and records every outcome."""
+
+    async def test_check_requires_a_probe(self):
+        from orchestrator.verify_runner import DriftDetector
+        pool, _, _ = _make_drift_pool()
+        with pytest.raises(TypeError):
+            await DriftDetector(pool).check('sha1', _make_spec())  # type: ignore[call-arg]
+
+    async def test_agreement_concludes_agreed_without_a_rerun(self):
+        from orchestrator.verify_runner import DriftDetector, DriftVerdict
+        pool, _, _ = _make_drift_pool()
+        event_store = MagicMock()
+        result = await DriftDetector(pool, event_store=event_store).check(
+            'sha1', _make_spec(), probe=UncalledProbe(),
+        )
+        assert result.outcome is DriftOutcome.AGREED
+        assert result.verdict == DriftVerdict.AGREE
+        assert [event for event, _ in _emitted(event_store)] == [EventType.verdict_parity_ok]
+
+    async def test_a_divergence_whose_rerun_passes_flaked_and_escalates_nothing(self):
+        from orchestrator.verify_runner import DriftDetector, DriftVerdict
+        pool, local_fake, _ = _make_drift_pool()
+        local_fake.run_merge_verify = AsyncMock(
+            side_effect=[_make_fail_result(category='test_failure'), _make_pass_result()],
+        )
+        event_store, queue = MagicMock(), _drift_queue()
+        probe = ReplayProbe(pool, _make_spec())
+        detector = DriftDetector(pool, event_store=event_store, escalation_queue=queue, task_id='t')
+
+        result = await detector.check('sha1', _make_spec(), probe=probe)
+
+        assert probe.calls == [(DriftLeg.LOCAL, 'sha1')]
+        assert result.outcome is DriftOutcome.FLAKED
+        assert result.verdict == DriftVerdict.DIVERGE
+        assert result.escalated is False
+        queue.submit.assert_not_called()
+        [(event_type, kwargs)] = _emitted(event_store)
+        assert event_type == EventType.drift_check_flaked
+        assert kwargs['task_id'] == 't'
+        assert kwargs['data']['rerun']['passed'] is True
+
+    @pytest.mark.parametrize('open_l1', [False, True], ids=['files', 'deduped'])
+    async def test_a_confirmed_divergence_emits_diverged_and_escalates_once(self, open_l1):
+        from orchestrator.verify_runner import DriftDetector, DriftVerdict
+        pool, local_fake, _ = _make_drift_pool()
+        local_fake.run_merge_verify = AsyncMock(side_effect=[
+            _make_fail_result(category='test_failure'), _make_fail_result(category='lint_error'),
+        ])
+        event_store, queue = MagicMock(), _drift_queue(open_l1=open_l1)
+        detector = DriftDetector(pool, event_store=event_store, escalation_queue=queue, task_id='t')
+
+        result = await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
+
+        assert result.outcome is DriftOutcome.DIVERGED
+        assert result.verdict == DriftVerdict.DIVERGE
+        assert result.escalated is not open_l1
+        [(event_type, kwargs)] = _emitted(event_store)
+        assert event_type == EventType.drift_check_diverged
+        assert kwargs['task_id'] == 't'
+        assert kwargs['data']['escalated'] is not open_l1
+        queue.has_open_l1.assert_called_with('__drift__')
+        if open_l1:
+            queue.submit.assert_not_called()
+            return
+        [esc] = [call.args[0] for call in queue.submit.call_args_list]
+        assert (esc.level, esc.severity, esc.category, esc.task_id) == (
+            1, 'blocking', 'verify_drift_divergence', '__drift__',
+        )
+        assert 'test_failure' in esc.detail
+        assert 'lint_error' in esc.detail
+
+    async def test_an_incomplete_first_leg_is_no_result_and_reruns_nothing(self):
+        from orchestrator.verify_runner import DriftDetector, DriftVerdict
+        pool, _, _ = _make_drift_pool(
+            local_result=_make_fail_result(category='infra_kill', incomplete_causes=['killed']),
+        )
+        event_store, queue = MagicMock(), _drift_queue()
+        detector = DriftDetector(pool, event_store=event_store, escalation_queue=queue)
+
+        result = await detector.check('sha1', _make_spec(), probe=UncalledProbe())
+
+        assert result.outcome is DriftOutcome.NO_RESULT
+        assert result.verdict == DriftVerdict.INCONCLUSIVE
+        [(event_type, kwargs)] = _emitted(event_store)
+        assert event_type == EventType.drift_check_no_result
+        assert kwargs['data']['reason'] == 'leg_incomplete'
+        assert kwargs['data']['local']['incomplete_causes'] == ['killed']
+        queue.submit.assert_not_called()
+
+    async def test_a_failure_the_main_tip_fixed_emits_fixed_since_and_escalates_nothing(self):
+        from orchestrator.verify_runner import DriftDetector, DriftVerdict
+        pool, local_fake, _ = _make_drift_pool()
+
+        async def _local(sha, _spec):
+            return _make_pass_result() if sha == 'tip-sha' else _make_fail_result(category='test_failure')
+
+        local_fake.run_merge_verify = AsyncMock(side_effect=_local)
+        event_store, queue = MagicMock(), _drift_queue()
+        probe = ReplayProbe(pool, _make_spec(), tip='tip-sha')
+        detector = DriftDetector(pool, event_store=event_store, escalation_queue=queue)
+
+        result = await detector.check('sha1', _make_spec(), probe=probe)
+
+        assert probe.calls == [(DriftLeg.LOCAL, 'sha1'), (DriftLeg.LOCAL, 'tip-sha')]
+        assert result.outcome is DriftOutcome.FIXED_SINCE
+        assert result.verdict == DriftVerdict.DIVERGE
+        [(event_type, kwargs)] = _emitted(event_store)
+        assert event_type == EventType.drift_check_fixed_since
+        assert kwargs['data']['tip_run']['sha'] == 'tip-sha'
+        queue.submit.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -6012,7 +6146,7 @@ class TestDriftDetectorInconclusive:
         escalation_queue = MagicMock()
         event_store = MagicMock()
         detector = DriftDetector(pool, event_store=event_store, escalation_queue=escalation_queue)
-        result = await detector.check('sha1', _make_spec())
+        result = await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         assert result.verdict == DriftVerdict.INCONCLUSIVE
 
     async def test_runner_unavailable_submits_no_escalation(self):
@@ -6022,18 +6156,39 @@ class TestDriftDetectorInconclusive:
         remote_fake.run_merge_verify = AsyncMock(side_effect=RunnerUnavailable('gone'))
         escalation_queue = MagicMock()
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        await detector.check('sha1', _make_spec())
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         escalation_queue.submit.assert_not_called()
 
-    async def test_runner_unavailable_emits_no_event(self):
-        """Transport failure must not emit verdict_parity_ok."""
+    async def test_runner_unavailable_emits_one_no_result_event(self):
+        """Transport failure emits drift_check_no_result, never verdict_parity_ok (task 11000)."""
         from orchestrator.verify_runner import DriftDetector, RunnerUnavailable
-        pool, _, remote_fake = _make_drift_pool()
+        benched: list[str] = []
+        pool, _, remote_fake = _make_drift_pool(on_unavailable=lambda name, _exc: benched.append(name))
         remote_fake.run_merge_verify = AsyncMock(side_effect=RunnerUnavailable('gone'))
         event_store = MagicMock()
-        detector = DriftDetector(pool, event_store=event_store)
-        await detector.check('sha1', _make_spec())
-        event_store.emit.assert_not_called()
+        detector = DriftDetector(pool, event_store=event_store, task_id='t')
+        await detector.check('sha1', _make_spec(), probe=UncalledProbe())
+        [(event_type, kwargs)] = _emitted(event_store)
+        assert event_type == EventType.drift_check_no_result
+        assert kwargs['task_id'] == 't'
+        assert kwargs['data']['reason'] == 'runner_unavailable'
+        assert benched == ['laptop']
+
+    async def test_a_pool_without_a_remote_emits_one_no_result_event(self):
+        from orchestrator.verify_runner import DriftDetector
+        local_fake = MagicMock(spec=VerifyRunner)
+        local_fake.name = 'local'
+        local_fake.is_local = True
+        local_fake.run_merge_verify = AsyncMock(return_value=_make_pass_result())
+        pool = VerifyRunnerPool([local_fake])
+        event_store = MagicMock()
+        result = await DriftDetector(pool, event_store=event_store).check(
+            'sha1', _make_spec(), probe=UncalledProbe(),
+        )
+        assert result.outcome is DriftOutcome.NO_RESULT
+        [(event_type, kwargs)] = _emitted(event_store)
+        assert event_type == EventType.drift_check_no_result
+        assert kwargs['data']['reason'] == 'no_eligible_remote'
 
     async def test_single_local_pool_returns_inconclusive(self):
         """Pool with only local runner (no eligible remote) → INCONCLUSIVE."""
@@ -6046,7 +6201,7 @@ class TestDriftDetectorInconclusive:
         escalation_queue = MagicMock()
         event_store = MagicMock()
         detector = DriftDetector(pool, event_store=event_store, escalation_queue=escalation_queue)
-        result = await detector.check('sha1', _make_spec())
+        result = await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         assert result.verdict == DriftVerdict.INCONCLUSIVE
 
     async def test_single_local_pool_no_escalation(self):
@@ -6059,7 +6214,7 @@ class TestDriftDetectorInconclusive:
         pool = VerifyRunnerPool([local_fake])
         escalation_queue = MagicMock()
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        await detector.check('sha1', _make_spec())
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         escalation_queue.submit.assert_not_called()
 
     async def test_local_runner_unavailable_returns_inconclusive(self):
@@ -6070,7 +6225,7 @@ class TestDriftDetectorInconclusive:
         escalation_queue = MagicMock()
         event_store = MagicMock()
         detector = DriftDetector(pool, event_store=event_store, escalation_queue=escalation_queue)
-        result = await detector.check('sha1', _make_spec())
+        result = await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         assert result.verdict == DriftVerdict.INCONCLUSIVE
 
     async def test_local_runner_unavailable_submits_no_escalation(self):
@@ -6080,7 +6235,7 @@ class TestDriftDetectorInconclusive:
         local_fake.run_merge_verify = AsyncMock(side_effect=RunnerUnavailable('local gone'))
         escalation_queue = MagicMock()
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        await detector.check('sha1', _make_spec())
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         escalation_queue.submit.assert_not_called()
 
     # -- task 4188: categories stay empty when nothing was compared --
@@ -6097,7 +6252,7 @@ class TestDriftDetectorInconclusive:
         )
         remote_fake.run_merge_verify = AsyncMock(side_effect=RunnerUnavailable('host down'))
         detector = DriftDetector(pool)
-        result = await detector.check('sha1', _make_spec())
+        result = await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         assert result.verdict == DriftVerdict.INCONCLUSIVE
         assert result.local_category == ''
         assert result.remote_category == ''
@@ -6152,7 +6307,7 @@ class TestDriftDetectorConcurrentLegs:
 
         local_fake.run_merge_verify = _gated_verify(local_gate, _make_pass_result())
         remote_fake.run_merge_verify = AsyncMock(side_effect=_remote)
-        check = asyncio.create_task(DriftDetector(pool).check('sha1', _make_spec()))
+        check = asyncio.create_task(DriftDetector(pool).check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec())))
         try:
             await wait_responsive(
                 remote_started.wait(), timeout=_LEG_WAIT_SECS, label='remote leg started',
@@ -6171,7 +6326,7 @@ class TestDriftDetectorConcurrentLegs:
         event_store = MagicMock()
         detector = DriftDetector(pool, event_store=event_store, escalation_queue=MagicMock())
         check = asyncio.create_task(
-            detector.check('sha1', _make_spec(), on_leg_done=recorder)
+            detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()), on_leg_done=recorder)
         )
         try:
             await wait_responsive(
@@ -6207,7 +6362,7 @@ class TestDriftDetectorConcurrentLegs:
         event_store, escalation_queue = MagicMock(), MagicMock()
         detector = DriftDetector(pool, event_store=event_store, escalation_queue=escalation_queue)
         check = asyncio.create_task(
-            detector.check('sha1', _make_spec(), on_leg_done=recorder)
+            detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()), on_leg_done=recorder)
         )
         try:
             await wait_responsive(
@@ -6221,7 +6376,7 @@ class TestDriftDetectorConcurrentLegs:
         assert log.index(('bench', 'laptop')) < log.index(('done', 'laptop'))
         assert log.index(('local finished',)) < log.index(('done', 'local'))
         assert result.verdict == DriftVerdict.INCONCLUSIVE
-        event_store.emit.assert_not_called()
+        assert [event for event, _ in _emitted(event_store)] == [EventType.drift_check_no_result]
         escalation_queue.submit.assert_not_called()
 
     async def test_unavailable_local_still_lets_the_remote_leg_finish_and_benches_nothing(self):
@@ -6235,7 +6390,7 @@ class TestDriftDetectorConcurrentLegs:
         remote_fake.run_merge_verify = _gated_verify(remote_gate, _make_pass_result())
         recorder = _LegDoneRecorder()
         check = asyncio.create_task(
-            DriftDetector(pool).check('sha1', _make_spec(), on_leg_done=recorder)
+            DriftDetector(pool).check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()), on_leg_done=recorder)
         )
         try:
             await wait_responsive(
@@ -6258,7 +6413,7 @@ class TestDriftDetectorConcurrentLegs:
         remote_fake.run_merge_verify = _gated_verify(remote_gate, _make_pass_result())
         recorder = _LegDoneRecorder()
         check = asyncio.create_task(
-            DriftDetector(pool).check('sha1', _make_spec(), on_leg_done=recorder)
+            DriftDetector(pool).check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()), on_leg_done=recorder)
         )
         try:
             await wait_responsive(
@@ -6673,7 +6828,7 @@ class TestDriftDetectorCheckEnvDivergence:
             level=1,
         ))
         detector = DriftDetector(pool, event_store=MagicMock(), escalation_queue=queue)
-        await detector.check('sha1', _make_spec())
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         assert [e.task_id for e in queue.submitted] == [_ENV_DRIFT_SENTINEL, _DRIFT_SENTINEL]
 
 
