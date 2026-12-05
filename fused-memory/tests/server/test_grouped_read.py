@@ -392,6 +392,28 @@ class TestNeverSuppressCarveOuts:
         )
 
     @pytest.mark.asyncio
+    async def test_child_whose_parent_lookup_failed_is_unavailable_not_unresolved(self):
+        """Not knowing whether the parent exists is not a dangling pointer."""
+        service = stub_service([], parent_errors={CANONICAL_ID: TimeoutError('qdrant timed out')})
+        hits = [child_search_hit(AMEND_1, 0.8)]
+
+        grouped = await group_search_results(service, PROJECT_ID, hits)
+
+        assert [r['id'] for r in grouped] == [AMEND_1], (
+            f'A child whose parent lookup FAILED must survive as the only entry, got {grouped!r}'
+        )
+        entry = grouped[0]
+        assert entry['content'] == 'a correction', 'The surviving child keeps its OWN content'
+        assert entry[PARENT_UNAVAILABLE_KEY] is True, (
+            f'A FAILED parent lookup must be its own marker, got {entry!r}'
+        )
+        assert entry['error_type'] == 'TimeoutError'
+        assert PARENT_UNRESOLVED_KEY not in entry, (
+            'A lookup that failed must NOT be reported as a confirmed miss — that '
+            f'would fabricate a dangling-pointer fault, got {entry!r}'
+        )
+
+    @pytest.mark.asyncio
     async def test_resolvable_parent_does_not_stamp_parent_unresolved(self):
         """Fault-only loudness: the marker appears only on the fault path."""
         service = stub_service(

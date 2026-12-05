@@ -75,6 +75,7 @@ def stub_service(
     parents: dict | None = None,
     scroll_error: Exception | None = None,
     count_errors: dict | None = None,
+    parent_errors: dict | None = None,
 ) -> AsyncMock:
     """AsyncMock service dispatching the three Mem0 read primitives over *children*.
 
@@ -82,7 +83,8 @@ def stub_service(
     ``TOTAL_COUNT_KEY`` for the un-kinded total) so a test can model a scroll
     bounded below the exact count.  *count_errors* raises per count filter,
     keyed the same way, so a test can fault ONE of the counts.  *parents* maps
-    memory id → raw record for ``get_memory_by_id``.
+    memory id → raw record for ``get_memory_by_id``, and *parent_errors* maps
+    memory id → the exception ``get_memory_by_id`` raises for it.
     """
     service = AsyncMock()
 
@@ -103,6 +105,8 @@ def stub_service(
         return matched[:limit]
 
     def _get_by_id(*, project_id: str, memory_id: str):
+        if parent_errors is not None and memory_id in parent_errors:
+            raise parent_errors[memory_id]
         return (parents or {}).get(memory_id)
 
     service.count_memories_by_metadata = AsyncMock(side_effect=_count)
