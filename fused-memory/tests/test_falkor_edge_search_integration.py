@@ -18,7 +18,7 @@ import copy
 import math
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, replace
-from typing import TypeVar
+from typing import Any, TypeVar
 
 import pytest
 import pytest_asyncio
@@ -860,7 +860,8 @@ def node_fulltext_leg(group_id: str, limit: int) -> NodeSearchLeg:
     )
 
 
-EmbeddingFreeLeg = Callable[[str], Callable[[GraphDriver], Awaitable[list[EntityEdge] | list[EntityNode]]]]
+# Edge legs return EntityEdges and node legs EntityNodes; every assertion reads only uuid and model_dump.
+EmbeddingFreeLeg = Callable[[str], Callable[[GraphDriver], Awaitable[list[Any]]]]
 
 EMBEDDING_FREE_LEGS: dict[str, EmbeddingFreeLeg] = {
     'edge_fulltext': lambda group_id: bm25_leg(group_id, 1000),
@@ -875,7 +876,7 @@ EMBEDDING_FREE_LEGS: dict[str, EmbeddingFreeLeg] = {
 def embeddings_in(replies: list[list[dict]]) -> list[tuple[str, str]]:
     """``(key, record uuid)`` for every embedding a reply record's ``attributes`` carries."""
     return [
-        (key, record.get('uuid'))
+        (key, record['uuid'])
         for records in replies
         for record in records
         for key in EMBEDDING_KEYS
