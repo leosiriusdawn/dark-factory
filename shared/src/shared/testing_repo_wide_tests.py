@@ -226,6 +226,8 @@ class RepoWideVerdict:
     offenders: tuple[RepoWideModule, ...]
     offender_failure: str | None
     census_failure: str | None
+    unceilinged_sweepers: tuple[RepoWideModule, ...] = ()
+    sweep_ceiling_failure: str | None = None
 
 
 def _is_collectable_test_module(module: str) -> bool:

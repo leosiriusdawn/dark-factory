@@ -39,6 +39,11 @@ def test_every_repo_wide_test_module_is_a_guard_family_member() -> None:
     assert failure is None, failure
 
 
+def test_every_tree_walking_module_carries_a_registered_sweep_ceiling() -> None:
+    failure = _verdict().sweep_ceiling_failure
+    assert failure is None, failure
+
+
 def test_the_repo_wide_census_is_not_vacuous() -> None:
     failure = _verdict().census_failure
     assert failure is None, failure
