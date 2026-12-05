@@ -202,3 +202,47 @@ async def test_a_holder_release_with_a_map_stamps_the_unheld_child_and_promotes_
     await _assert_kept_for(stack, unheld, holder)
     assert holder in _dependencies(await stack.read(unheld))
     await _assert_promoted_by_release(stack, held, holder)
+
+
+# Rows 41–42: a late call on a holder honours release_holder (PRD §4.9).
+
+
+async def _partly_released_holder(stack: Stack) -> tuple[str, str, str]:
+    """A holder cancelled by a direct store write, standing for a release that stopped partway:
+    its held follow-up is still held, and its unheld dependent is undispositioned."""
+    holder = await _seed_holder(stack)
+    held = await _seed_held(stack, holder, 'H')
+    unheld = await _seed_unheld(stack, holder)
+    await stack.backend.set_task_status(holder, 'cancelled', stack.root)
+    return holder, held, unheld
+
+
+@pytest.mark.asyncio
+async def test_a_late_call_with_release_holder_finishes_the_release(build_stack: StackBuilder) -> None:
+    stack = await build_stack(enforce=True)
+    holder, held, unheld = await _partly_released_holder(stack)
+
+    result = await _cancel(stack, holder, release_holder=True, children={unheld: {'action': 'keep'}})
+
+    assert 'error' not in result, result
+    assert result['late_disposition'] is True, result
+    assert result['no_op'] is True, result
+    assert result['executed'] == [{'child': unheld, 'action': 'keep', 'outcome': 'stamped'}]
+    await _assert_kept_for(stack, unheld, holder)
+    await _assert_promoted_by_release(stack, held, holder)
+    assert await _status(stack, holder) == 'cancelled'
+
+
+@pytest.mark.asyncio
+async def test_a_late_call_without_release_holder_leaves_the_held_followups_held(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack(enforce=True)
+    holder, held, unheld = await _partly_released_holder(stack)
+
+    result = await _cancel(stack, holder, children={unheld: {'action': 'keep'}})
+
+    assert 'error' not in result, result
+    assert result['late_disposition'] is True, result
+    await _assert_kept_for(stack, unheld, holder)
+    await _assert_held(stack, held, holder)
