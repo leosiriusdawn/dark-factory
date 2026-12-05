@@ -48,7 +48,8 @@ def _make(
     worktree: Path,
     project_root: Path,
     task_id: str = '50',
-    dep_status: str = 'pending',
+    task: dict | None = None,
+    dep_status: str | None = 'pending',
     add_dep_raises: bool = False,
     add_dep_reply: dict | None = None,
     rebase_succeeds: bool = True,
@@ -62,7 +63,9 @@ def _make(
     """
     assignment = MagicMock()
     assignment.task_id = task_id
-    assignment.task = {'id': task_id, 'title': 'T', 'description': 'd'}
+    assignment.task = (
+        task if task is not None else {'id': task_id, 'title': 'T', 'description': 'd'}
+    )
     assignment.modules = ['mod_a']
 
     _spec = pydantic_spec(OrchestratorConfig)
@@ -357,3 +360,44 @@ async def test_raised_dependency_registration_counts_against_cap(tmp_path: Path)
     assert report is not None
     assert report.counts_against_requeue_cap is True
     assert 'mcp down' in report.detail
+
+
+@pytest.mark.asyncio
+async def test_dependency_already_declared_at_dispatch_counts_against_cap(tmp_path: Path):
+    f = _make(
+        worktree=tmp_path / 'wt',
+        project_root=tmp_path / 'proj',
+        task={'id': '50', 'title': 'T', 'description': 'd', 'dependencies': ['42']},
+    )
+    f.artifacts.write_blocking_dependency('42', 'r', 'sha-x')
+
+    outcome = await f.wf._handle_blocking_dep_report(rebase_retry_used=False)
+
+    assert outcome == WorkflowOutcome.REQUEUED
+    report = f.wf._terminal_report
+    assert report is not None
+    assert report.counts_against_requeue_cap is True
+    assert report.reason == 'architect_blocking_dependency'
+    assert 'already declared' in report.detail
+    f.dispatch_tool.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_external_dependency_already_declared_counts_against_cap(tmp_path: Path):
+    f = _make(
+        worktree=tmp_path / 'wt',
+        project_root=tmp_path / 'proj',
+        task={
+            'id': '50', 'title': 'T', 'description': 'd',
+            'metadata': {'external_deps': ['reify:7']},
+        },
+        dep_status=None,
+    )
+    f.artifacts.write_blocking_dependency('reify:7', 'r', 'sha-x')
+
+    outcome = await f.wf._handle_blocking_dep_report(rebase_retry_used=False)
+
+    assert outcome == WorkflowOutcome.REQUEUED
+    report = f.wf._terminal_report
+    assert report is not None
+    assert report.counts_against_requeue_cap is True
