@@ -33,6 +33,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _escalation_server_capture import create_server_kwargs
+from _fake_verify_scope_reaper import (
+    no_leftover_verify_scopes as no_leftover_verify_scopes,
+)
 from _flake_ledger_seed import seed_occurrence
 from _startup_harness import journal_merge_request, merge_lane_harness_factory
 from escalation.categories import EscalationCategory
@@ -288,6 +291,7 @@ def _make_run_wired_harness(tmp_path: Path) -> tuple[Harness, MagicMock]:
     return h, mock_mcp
 
 
+@pytest.mark.usefixtures('no_leftover_verify_scopes')
 class TestLifecycleRegistryRunWiring:
     """run() awaits start_all() during startup and stop_all() in the finally.
 
