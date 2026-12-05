@@ -26,7 +26,6 @@ from collections.abc import Sequence
 from typing import NamedTuple
 
 import pytest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from silent_fallthrough_scan import (
     KNOWN_VALUE_ERROR_RESOLVERS,
     ParsedFile,
@@ -35,7 +34,7 @@ from silent_fallthrough_scan import (
     find_violations_in_tree,
 )
 
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 # ---------------------------------------------------------------------------
 # Helpers

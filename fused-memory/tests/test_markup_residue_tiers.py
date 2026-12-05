@@ -37,14 +37,13 @@ from fastmcp.exceptions import ToolError
 from shared.markup_residue_custody import RESIDUE_UNPRESERVED_LOG_EVENT
 from shared.mcp_markup_middleware import MARKUP_RECURRENCE_ROUTING
 from shared.toolcall_markup import CANONICAL_OPENER_PREFIX, closer_for
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.server.boundary_guards import install_boundary_guards
 from fused_memory.server.markup_guard import ResidueTier
 from fused_memory.server.markup_residue_spool import MarkupResidueSpool
 from fused_memory.server.tools import create_mcp_server
 
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
+pytestmark = [pytest.mark.whole_tree_guard]
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 

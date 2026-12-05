@@ -13,13 +13,12 @@ import os
 
 import pytest
 from _census_helpers import census_lines
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.middleware.deterministic_task_guard import (
     deterministic_task_error,
 )
 
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
+pytestmark = [pytest.mark.whole_tree_guard]
 
 _SOURCE = 'deterministic_task_guard'
 

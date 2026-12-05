@@ -10,10 +10,9 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from verify_host_trial_stores import LOCK_CONFLICT_REASONS
 
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
+pytestmark = [pytest.mark.whole_tree_guard]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PRODUCER = REPO_ROOT / 'orchestrator' / 'src' / 'orchestrator' / 'workflow.py'

@@ -55,6 +55,7 @@ from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from orchestrator import verify_cmd
 
+# Sweeps every gate package test tree through merge_gate_history sweep(); carries the sweep ceiling by need (task 9396).
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 REPO_ROOT = Path(__file__).parents[2]

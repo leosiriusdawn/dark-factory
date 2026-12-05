@@ -15,6 +15,7 @@ import pytest
 from shared.testing_repo_wide_tests import RepoWideFloors, RepoWideVerdict, judge_repo_wide_family
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
+# Sweeps every fused-memory test module through judge_repo_wide_family; carries the sweep ceiling by need (task 9396).
 pytestmark = [
     pytest.mark.whole_tree_guard,
     pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),

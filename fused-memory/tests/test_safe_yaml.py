@@ -16,7 +16,6 @@ from pathlib import Path
 import pytest
 import yaml
 from _ast_guard import parse_python_module
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.utils.safe_yaml import (
     SAFE_YAML_LOADER,
@@ -25,7 +24,7 @@ from fused_memory.utils.safe_yaml import (
     resolve_safe_yaml_loader,
 )
 
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
+pytestmark = [pytest.mark.whole_tree_guard]
 
 CONFIG_DIR = Path(__file__).resolve().parents[1] / 'config'
 

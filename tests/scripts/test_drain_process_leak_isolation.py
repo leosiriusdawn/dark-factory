@@ -43,7 +43,6 @@ from nested_pytest_session import (
     run_nested_pytest,
 )
 from shared.testing_own_time import OwnTimeClock, wait_on_own_time
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 import df_pytest_isolation
 from df_pytest_isolation import (
@@ -66,7 +65,7 @@ from df_pytest_isolation import (
     wait_proof_grace_secs,
 )
 
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 # NOT `from df_pytest_isolation import _df_no_leaked_drain_processes`. Importing
 # a FIXTURE into a test module binds it as a module-scoped fixture that SHADOWS

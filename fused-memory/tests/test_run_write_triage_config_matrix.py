@@ -24,9 +24,8 @@ from typing import Any
 
 import pytest
 from _fm_helpers import load_script_module
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
+pytestmark = [pytest.mark.whole_tree_guard]
 
 PACKAGE = Path(__file__).resolve().parent.parent
 SCRIPTS = PACKAGE / 'scripts'

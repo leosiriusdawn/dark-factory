@@ -38,7 +38,6 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 # The repo's session-isolated subprocess runner (task 3798, THIRD DEFENCE), a
 # documented drop-in for `subprocess.run(cmd, env=..., capture_output=True,
@@ -49,7 +48,7 @@ from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 # directory.
 from df_pytest_isolation import run_in_new_session
 
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 SELFTEST_SH = Path(__file__).parent / "test_remove_lms_dropin.sh"
 

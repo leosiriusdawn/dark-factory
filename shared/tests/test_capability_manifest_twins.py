@@ -12,9 +12,8 @@ from capability_manifest_twins import check_md_twin, md_twin_path, unmentioned_l
 from pydantic import ValidationError
 
 from shared.capability_manifest import load_capability_manifest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
+pytestmark = [pytest.mark.whole_tree_guard]
 
 
 class TestMdTwinPath:

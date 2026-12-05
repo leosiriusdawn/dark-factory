@@ -28,9 +28,8 @@ symlinks are removed. The orchestrator module config
 import pathlib
 
 import pytest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
+pytestmark = [pytest.mark.whole_tree_guard]
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 

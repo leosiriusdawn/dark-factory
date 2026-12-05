@@ -43,11 +43,10 @@ from pathlib import Path
 import pytest
 from _fm_helpers import lease_isolated_monkeypatch, load_script_module
 from _fm_qdrant_live import QDRANT_URL, qdrant_skipif
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.config.schema import QueueConfig
 
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'bake_off_storage_shape.py'
 

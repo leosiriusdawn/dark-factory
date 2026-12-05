@@ -35,7 +35,6 @@ import pytest_asyncio
 from _distinct_git_repo import init_distinct_git_repo
 from _out_of_band_task_writes import write_task_out_of_band
 from _task_facts_rows import task_facts_rows
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import TaskmasterConfig
@@ -44,7 +43,7 @@ from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.server.tools import create_mcp_server
 from server.pre_write_reads import reads_before
 
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 # An applied-work completion claim naming task 5422 — the esc-5603-1 shape.
 _APPLIED_CONTENT = "task 5422's de-flake fix has been applied"

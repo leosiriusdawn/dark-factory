@@ -17,7 +17,6 @@ from typing import Any
 import pytest
 import pytest_asyncio
 from _fm_git_repos import _init_git_repo
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.backends.task_backend_types import AddTaskResult
@@ -28,7 +27,7 @@ from fused_memory.models.reconciliation import EventType
 from fused_memory.models.scope import resolve_project_id
 from fused_memory.reconciliation.event_buffer import EventBuffer
 
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 SUCCESSOR_SOURCE = 'host-half-successor'
 SUCCESSOR_LOGGER = 'fused_memory.middleware.host_half_successor'

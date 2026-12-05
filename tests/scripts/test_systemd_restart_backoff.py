@@ -29,6 +29,7 @@ from systemd_unit_invariants import (
     restart_directive,
 )
 
+# Sweeps every tracked file through discover_units_declaring_a_restart_cap; carries the sweep ceiling by need (task 9396).
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]

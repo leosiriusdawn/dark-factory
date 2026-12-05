@@ -27,6 +27,7 @@ from shared.whole_tree_guard_family import (
 )
 
 # One xdist worker pays for the cached sweep once, under -n auto --dist loadgroup.
+# Sweeps every fused-memory test module through scan_timeout_marker_sites; carries the sweep ceiling by need (task 9396).
 pytestmark = [
     pytest.mark.whole_tree_guard,
     pytest.mark.xdist_group('timeout_marker_inversion_guard'),

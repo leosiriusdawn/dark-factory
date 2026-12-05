@@ -22,9 +22,8 @@ from pathlib import Path
 import pytest
 import transcript_secret_sweep as sweep
 from shared.secret_env import is_secret_env_name
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 SCRIPT = SCRIPTS_DIR / 'deploy' / 'install_laptop_transcript_secret_sweep.sh'

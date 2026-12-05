@@ -23,11 +23,10 @@ import check_network_exposure as exposure
 import pytest
 import yaml
 from setup_host_sections import checker_repo, run_section, slice_section, usage_error_checker
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shell_sections import stub_bin_dir, write_stub
 from systemd_unit_parity import parse_unit_directives
 
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 COMPOSE_PATH = REPO_ROOT / "fused-memory" / "docker" / "docker-compose.yml"

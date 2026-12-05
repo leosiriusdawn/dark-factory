@@ -30,7 +30,6 @@ from shared.async_sqlite_base import CheckpointResult
 from shared.git_async import GitResult, run_git
 from shared.task_metadata import DoneProvenance
 from shared.task_statuses import TaskStatus
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.backends.sqlite_task_backend import _merge_metadata, _resolve_metadata_mode
 from fused_memory.backends.task_backend_errors import DependencyCycle, TaskmasterError
@@ -62,7 +61,7 @@ from fused_memory.reconciliation.consolidation_gate import (
 )
 from fused_memory.reconciliation.event_buffer import EventBuffer
 
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 _DONE_PROVENANCE_LOGGER = 'fused_memory.middleware.done_provenance'
 

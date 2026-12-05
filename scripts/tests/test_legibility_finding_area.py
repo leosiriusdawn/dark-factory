@@ -8,9 +8,8 @@ from pathlib import Path
 
 import pytest
 from legibility import finding_area
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
+pytestmark = [pytest.mark.whole_tree_guard]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 

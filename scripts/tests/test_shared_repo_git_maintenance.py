@@ -28,9 +28,8 @@ import shared_repo_git_maintenance as maintenance
 from committed_git_repo import committed_repo
 from git_repo_probe import git as _git
 from git_repo_probe import loose_count as _loose_count
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 NICED_GIT = ["-n", "19", "ionice", "-c3", "git"]
 

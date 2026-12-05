@@ -37,7 +37,6 @@ from shared.uuid_prefix_guard import (
     ResolverUnavailable,
     UuidPrefixGuardMiddleware,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.server import markup_guard
@@ -49,7 +48,7 @@ from fused_memory.server.unknown_argument_guard import UnknownArgumentMiddleware
 from fused_memory.services.write_journal import WriteJournal
 from fused_memory.utils.validation import validate_full_uuid
 
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
+pytestmark = [pytest.mark.whole_tree_guard]
 
 _PROJECT_ID = 'dark_factory'
 _PROJECT_ROOT = '/project'

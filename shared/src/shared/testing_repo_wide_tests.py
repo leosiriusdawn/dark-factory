@@ -28,13 +28,19 @@ from __future__ import annotations
 
 import ast
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
-from shared.testing_timeout_markers import TreeScan, scan_python_tree
+from shared.testing_ceiling_anchors import PopulationKind, registered_anchors
+from shared.testing_timeout_markers import (
+    SiteKind,
+    TreeScan,
+    scan_python_tree,
+    timeout_marker_sites,
+)
 from shared.whole_tree_guard_family import WHOLE_TREE_GUARD_MARKER, is_whole_tree_guard_ast
 
 __all__ = [
@@ -47,6 +53,7 @@ __all__ = [
     'RepoWideVerdict',
     'judge_repo_wide_family',
     'repo_wide_signals',
+    'sweep_ceiling_constants',
 ]
 
 
@@ -197,6 +204,7 @@ class RepoWideModule(NamedTuple):
     module: str
     signals: frozenset[RepoWideSignal]
     is_member: bool
+    carries_a_sweep_ceiling: bool = False
 
 
 @dataclass(frozen=True)
@@ -226,8 +234,8 @@ class RepoWideVerdict:
     offenders: tuple[RepoWideModule, ...]
     offender_failure: str | None
     census_failure: str | None
-    unceilinged_sweepers: tuple[RepoWideModule, ...] = ()
-    sweep_ceiling_failure: str | None = None
+    unceilinged_sweepers: tuple[RepoWideModule, ...]
+    sweep_ceiling_failure: str | None
 
 
 def _is_collectable_test_module(module: str) -> bool:
@@ -235,12 +243,36 @@ def _is_collectable_test_module(module: str) -> bool:
     return name.startswith('test_') or name.endswith('_test.py')
 
 
-def _repo_wide_module(module: str, tree: ast.Module) -> Iterator[RepoWideModule]:
-    if not _is_collectable_test_module(module):
-        return
-    signals = repo_wide_signals(tree)
-    if signals:
-        yield RepoWideModule(module, signals, is_whole_tree_guard_ast(tree))
+_CEILING_SITE_KINDS = frozenset({SiteKind.MODULE_PYTESTMARK, SiteKind.CLASS_DECORATOR, SiteKind.CLASS_PYTESTMARK})
+
+
+def sweep_ceiling_constants() -> frozenset[str]:
+    """The constant names of every registered SPELLED_THROUGH ceiling anchor: the sanctioned sweep ceilings."""
+    return frozenset(
+        anchor.population.constant
+        for anchor in registered_anchors()
+        if anchor.population.kind is PopulationKind.SPELLED_THROUGH and anchor.population.constant
+    )
+
+
+def _carries_a_sweep_ceiling(tree: ast.Module, constants: frozenset[str]) -> bool:
+    return any(
+        site.kind in _CEILING_SITE_KINDS and site.constant in constants
+        for site in timeout_marker_sites(tree, {})
+    )
+
+
+def _repo_wide_modules(constants: frozenset[str]) -> Callable[[str, ast.Module], Iterator[RepoWideModule]]:
+    def extract(module: str, tree: ast.Module) -> Iterator[RepoWideModule]:
+        if not _is_collectable_test_module(module):
+            return
+        signals = repo_wide_signals(tree)
+        if signals:
+            yield RepoWideModule(
+                module, signals, is_whole_tree_guard_ast(tree), _carries_a_sweep_ceiling(tree, constants),
+            )
+
+    return extract
 
 
 def judge_repo_wide_family(root: Path, floors: RepoWideFloors) -> RepoWideVerdict:
@@ -252,8 +284,14 @@ def judge_repo_wide_family(root: Path, floors: RepoWideFloors) -> RepoWideVerdic
     read fewer files than the floor, because the absence would then prove
     nothing.
     """
-    scan = scan_python_tree(root, _repo_wide_module)
+    constants = sweep_ceiling_constants()
+    scan = scan_python_tree(root, _repo_wide_modules(constants))
     offenders = tuple(module for module in scan.items if not module.is_member)
+    unceilinged = tuple(
+        module
+        for module in scan.items
+        if RepoWideSignal.TREE_WALK in module.signals and not module.carries_a_sweep_ceiling
+    )
     census_failure = _census_failure(scan, floors)
     unread = census_failure if scan.examined < floors.test_files else None
     return RepoWideVerdict(
@@ -263,6 +301,30 @@ def judge_repo_wide_family(root: Path, floors: RepoWideFloors) -> RepoWideVerdic
         offenders=offenders,
         offender_failure=unread or _offender_failure(scan.root, offenders),
         census_failure=census_failure,
+        unceilinged_sweepers=unceilinged,
+        sweep_ceiling_failure=unread or _sweep_ceiling_failure(scan.root, unceilinged, constants),
+    )
+
+
+def _sweep_ceiling_failure(
+    root: Path, unceilinged: tuple[RepoWideModule, ...], constants: frozenset[str],
+) -> str | None:
+    if not unceilinged:
+        return None
+    listing = '\n  '.join(module.module for module in unceilinged)
+    return (
+        f'{len(unceilinged)} test module(s) under {root} walk a tree '
+        f'[{RepoWideSignal.TREE_WALK}] without a registered sweep ceiling. Enrolment in '
+        'the whole-tree guard family sets no timeout, so such a module would run at the '
+        'ordinary default. Bind a timeout spelled through one of the registered sweep '
+        f'ceilings ({", ".join(sorted(constants))}) at module level, or on the class '
+        'holding the sweep, e.g.\n\n'
+        '    pytestmark = [pytest.mark.whole_tree_guard, '
+        'pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]\n\n'
+        'Spell it through the name: a literal at the same value is not counted. The '
+        'ceilings and their measurements: '
+        'shared/src/shared/testing_ceiling_anchors.py::registered_anchors.'
+        f'\n\nOffending modules:\n  {listing}'
     )
 
 

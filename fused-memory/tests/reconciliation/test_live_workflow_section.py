@@ -23,7 +23,6 @@ from pathlib import Path
 
 import pytest
 from _fm_git_repos import _init_git_repo
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.models.reconciliation import Watermark
 from fused_memory.models.scope import ProjectRoot
@@ -46,7 +45,7 @@ from reconciliation.stage_fixtures import (
     mock_stage_deps,
 )
 
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 NOW = datetime(2026, 9, 1, 12, 0, 0, tzinfo=UTC)
 #: Outside the detector's recent-commit window, so a commit here is not live.

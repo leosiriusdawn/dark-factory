@@ -8,7 +8,6 @@ import subprocess
 import pytest
 from _census_helpers import census_lines
 from _fm_git_repos import _init_git_repo
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.middleware.gitignored_deliverable_guard import (
     GitignoredDeliverableFinding,
@@ -20,7 +19,7 @@ from fused_memory.middleware.gitignored_deliverable_guard import (
     make_gitignore_probe,
 )
 
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 
 def _require_git() -> None:

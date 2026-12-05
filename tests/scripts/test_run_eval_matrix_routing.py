@@ -16,7 +16,6 @@ script lives in test_quiet_grep_sweep.py.
 from __future__ import annotations
 
 import pytest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shell_sections import (
     REPO_ROOT,
     run_with_preamble,
@@ -25,7 +24,7 @@ from shell_sections import (
     write_stub,
 )
 
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 RUN_EVAL_MATRIX_PATH = REPO_ROOT / "scripts" / "run_eval_matrix.sh"
 

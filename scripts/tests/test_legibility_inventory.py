@@ -29,11 +29,10 @@ from pathlib import Path
 
 import pytest
 from legibility import inventory as mod
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from orchestrator import session_records
 
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 # Repo root from scripts/tests/ — the same parents[2] derivation
 # scripts/tests/conftest.py already uses.

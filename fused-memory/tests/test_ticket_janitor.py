@@ -28,7 +28,6 @@ from _fm_helpers import LoopFreedomProbe, seed_resolved_ticket
 from _swallowed_failure_log import swallowed_causes
 from escalation.queue import EscalationQueue
 from shared.project_layout import escalation_queue_dir
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.middleware import ticket_janitor
 from fused_memory.middleware.curation_deferral import (
@@ -50,7 +49,7 @@ from fused_memory.middleware.ticket_store import (
     TicketStore,
 )
 
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
+pytestmark = [pytest.mark.whole_tree_guard]
 
 
 @pytest_asyncio.fixture

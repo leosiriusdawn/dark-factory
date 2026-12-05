@@ -10,7 +10,6 @@ import json
 from typing import Any
 
 import pytest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from verify_budget_census_fixture import (
     FULL_SUITE,
     command_entry,
@@ -21,7 +20,7 @@ from verify_budget_census_fixture import (
     write_worktree_record,
 )
 
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 # "Whatever the start instant reads" — a sentinel, because `None` is itself a
 # MEANINGFUL end reading here (a degraded component) and cannot double as the

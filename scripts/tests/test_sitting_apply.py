@@ -32,7 +32,6 @@ from orchestrator.decision_registry import (
     write_decision,
 )
 from shared.mcp_session import SyncMcpSession
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from sitting import apply as mod
 from sitting import audits, payloads, prepare_sitting
 from sitting import ledger as ledger_mod
@@ -43,7 +42,7 @@ from sitting_escalation_servers import RecordingToolCaller, ServedQueue, serve_p
 
 from escalation import policy_state
 
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 STEP_NAMES = ['stamp_triage', 'resolve_issue', 'update_task', 'close_decision', 'add_memory', 'add_memory']
 

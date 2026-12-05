@@ -24,9 +24,8 @@ from laptop_battery_guard import (
     read_batteries,
 )
 from laptop_battery_guard_fixtures import power_supply, write_shims
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 THRESHOLDS = Thresholds(floor_percent=10, warn_margin_percent=5)
 
