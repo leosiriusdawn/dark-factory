@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from shared import testing_ceiling_anchors
 from shared.testing_ceiling_anchors import (
     MAGICMOCK_REPO_SCAN_TEST_TIMEOUT,
     WHOLE_TREE_SCAN_TEST_TIMEOUT,
@@ -106,9 +107,6 @@ def test_registered_anchor_ids_are_unique() -> None:
     assert len(ids) == len(set(ids)), ids
 
 
-_ANCHORS_MODULE = 'shared/src/shared/testing_ceiling_anchors.py'
-
-
 def test_the_whole_tree_scan_anchor_reads_the_sweep_ceiling_and_its_spelling() -> None:
     anchor = _by_id()['whole_tree_scan']
 
@@ -116,7 +114,15 @@ def test_the_whole_tree_scan_anchor_reads_the_sweep_ceiling_and_its_spelling() -
     assert anchor.population == Population(
         PopulationKind.SPELLED_THROUGH, constant=WHOLE_TREE_SCAN_TIMEOUT_NAME
     )
-    assert anchor.provenance == f'{_ANCHORS_MODULE}::WHOLE_TREE_SCAN_MEASURED_WORST_SECS'
+
+
+@pytest.mark.parametrize('anchor', registered_anchors(), ids=lambda anchor: anchor.anchor_id)
+def test_every_anchor_provenance_cites_the_constant_holding_its_recorded_worst(
+    anchor: CeilingAnchor,
+) -> None:
+    symbol = anchor.provenance.rpartition('::')[2]
+
+    assert getattr(testing_ceiling_anchors, symbol, None) == anchor.measured_worst_secs, anchor.provenance
 
 
 def test_the_bare_magicmock_anchor_is_spelled_through_its_own_ceiling() -> None:
