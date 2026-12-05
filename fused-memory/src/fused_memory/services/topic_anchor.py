@@ -1,4 +1,4 @@
-"""Topic-anchored canonical recall: pure selectors for the promoting topic pin (task 3111).
+"""Topic-anchored canonical recall: the promoting topic pin and its pure selectors (task 3111).
 
 THE RETRIEVAL INVERSION THIS FIXES
 ----------------------------------
@@ -54,12 +54,13 @@ Do not "simplify" that choice back into an argument.  Re-opening the arm
 selection means re-running 4004's measurement, not re-reasoning from the
 prose above.
 
-THIS MODULE IS PURE AND SYNCHRONOUS
------------------------------------
-Mirroring ``server/near_duplicate_guard.py``: every function here is a pure
-selector over already-fetched data.  The CALLER owns the backend round-trip
-and the fail-open.  This module must NEVER import ``memory_service`` (import
-cycle) — ``MemoryResult`` is imported under ``TYPE_CHECKING`` only.
+THE SELECTORS ARE PURE; ``apply_topic_anchor`` IS THE ONE ASYNC ENTRY POINT
+---------------------------------------------------------------------------
+Mirroring ``server/near_duplicate_guard.py``, the selectors here are pure,
+synchronous functions over already-fetched data.  ``apply_topic_anchor`` is the
+pin itself: the caller injects the canonical lookup, and the function owns the
+fan-out, the fail-open band and the all-or-nothing result.  This module must
+NEVER import ``memory_service`` (import cycle).
 
 NEVER STAMP A SCORE ONTO A PINNED RESULT
 ----------------------------------------
@@ -90,17 +91,18 @@ on most queries.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+import logging
+from collections.abc import Awaitable
+from typing import Any, Protocol
 
+from fused_memory.backends.mem0_client import split_managed_metadata
 from fused_memory.canonical_marker import is_canonical
 from fused_memory.models.enums import SourceStore
+from fused_memory.models.memory import MemoryResult, mem0_category, mem0_hit_attribution
+from fused_memory.utils.async_utils import gather_collect
+from fused_memory.utils.mem0_content_keys import mem0_payload_text
 
-if TYPE_CHECKING:
-    # MemoryResult under TYPE_CHECKING only, matching near_duplicate_guard.py.
-    # models.enums is a leaf module and safe to import for real; models.memory
-    # is not imported at runtime so this module stays importable from anywhere
-    # in the service layer without risking a cycle.
-    from fused_memory.models.memory import MemoryResult
+logger = logging.getLogger(__name__)
 
 # Blast-radius caps, NOT tuning knobs — deliberately not config leaves.
 # MemoryService.search is on the hot path for every agent read, so the cost
@@ -133,6 +135,17 @@ _UNDATED = ''
 #: ships ON: it is a strict no-op wherever stamping coverage is absent (see the
 #: honesty caveat above), so an unconfigured deployment pays nothing for it.
 _DEFAULT_TOPIC_ANCHOR_ENABLED = True
+
+#: Raised by a programming or wiring bug rather than a backend fault, so the pin
+#: re-raises them instead of failing open behind a WARNING.  The same band as
+#: the near-duplicate pre-check in ``server/tools.py``.
+_WIRING_BUGS = (TypeError, AttributeError, NameError)
+
+
+class CanonicalLookup(Protocol):
+    """Reads the raw scroll payloads matching *filters*, at most *limit* of them."""
+
+    def __call__(self, filters: dict, *, limit: int) -> Awaitable[list[dict]]: ...
 
 
 def extract_anchor_topics(
@@ -269,9 +282,9 @@ def select_canonical_payload(
         # payloads with no read-time schema enforcement, and ``x in some_set``
         # evaluates ``hash(x)`` — so a bare membership test raises TypeError on
         # an unhashable list/dict value.  That is NOT a fail-open here: the
-        # caller's two-tier band deliberately RE-RAISES TypeError
-        # (``memory_service.search``; identically ``server/tools.py`` for
-        # the near-duplicate pre-check), so an unguarded read converts ONE
+        # two-tier band in ``apply_topic_anchor`` deliberately RE-RAISES
+        # TypeError (identically ``server/tools.py`` for the near-duplicate
+        # pre-check), so an unguarded read converts ONE
         # malformed canonical into a hard failure of every category-scoped
         # AGENT search in the system.  (Not of procedural_knowledge writes: that
         # pre-check opts out of anchoring and never reaches this selector.)
@@ -345,3 +358,120 @@ def resolve_topic_anchor_enabled(memory_service: Any) -> bool:
     if isinstance(value, bool):
         return value
     return _DEFAULT_TOPIC_ANCHOR_ENABLED
+
+
+async def apply_topic_anchor(
+    results: list[MemoryResult],
+    *,
+    limit: int,
+    lookup: CanonicalLookup,
+    include_planned: bool,
+    categories: list[str] | None,
+) -> list[MemoryResult]:
+    """The ``limit``-long window of *results*, each in-window topic's canonical pinned first.
+
+    Pins land in topic-rank order and evict the lowest-ranked hits; a canonical
+    already among *results* is moved, not rebuilt.  ``TypeError``,
+    ``AttributeError`` and ``NameError`` propagate; any other failure is logged
+    at WARNING with the topic set and returns ``results[:limit]`` unpinned.
+    Never mutates *results* or any element of it.  Rationale:
+    ``tests/test_topic_anchor.py``.
+    """
+    window = results[:limit]
+    topics = extract_anchor_topics(window, max_topics=_MAX_ANCHOR_TOPICS)
+    if not topics:
+        return window
+    try:
+        payload_sets = await _lookup_canonicals(topics, lookup)
+        pinned = _pin_canonicals(
+            results, payload_sets, include_planned=include_planned, categories=categories,
+        )
+    except _WIRING_BUGS:
+        raise
+    except Exception:
+        logger.warning(
+            'topic-anchored recall failed for topics %s; returning un-pinned results',
+            topics,
+            exc_info=True,
+        )
+        return window
+    return pinned[:limit]
+
+
+async def _lookup_canonicals(topics: list[str], lookup: CanonicalLookup) -> list[list[dict]]:
+    """Each topic's canonical scroll payloads, looked up concurrently, in topic order.
+
+    Raises the first lookup's exception, so the caller's band classifies it.
+    """
+    payload_sets = await gather_collect(
+        lookup({'topic': topic, 'canonical': True}, limit=_ANCHOR_SCROLL_LIMIT)
+        for topic in topics
+    )
+    for payloads in payload_sets:
+        if isinstance(payloads, Exception):
+            raise payloads
+    return payload_sets
+
+
+def _pin_canonicals(
+    results: list[MemoryResult],
+    payload_sets: list[list[dict]],
+    *,
+    include_planned: bool,
+    categories: list[str] | None,
+) -> list[MemoryResult]:
+    """A new list: the selected canonicals in topic order, then the rest of *results*."""
+    pins: list[MemoryResult] = []
+    rest = list(results)
+    for canonical in _distinct_canonicals(
+        payload_sets, include_planned=include_planned, categories=categories,
+    ):
+        canonical_id = canonical.get('id', '')
+        existing = next((i for i, r in enumerate(rest) if r.id == canonical_id), None)
+        if existing is None:
+            pins.append(_anchor_from_payload(canonical))
+        else:
+            pins.append(rest.pop(existing).model_copy(update={'topic_anchored': True}))
+    return [*pins, *rest]
+
+
+def _distinct_canonicals(
+    payload_sets: list[list[dict]],
+    *,
+    include_planned: bool,
+    categories: list[str] | None,
+) -> list[dict]:
+    """The canonical each topic's payloads select, in topic order, each id once."""
+    allowed_categories = set(categories) if categories else None
+    selected: dict[Any, dict] = {}
+    for payloads in payload_sets:
+        canonical = select_canonical_payload(
+            payloads, allowed_categories=allowed_categories, include_planned=include_planned,
+        )
+        if canonical is not None:
+            selected.setdefault(canonical.get('id', ''), canonical)
+    return list(selected.values())
+
+
+def _anchor_from_payload(canonical: dict) -> MemoryResult:
+    """A canonical's raw scroll payload as a pinned Mem0 hit.
+
+    Carries the custom half of the payload as metadata, the same wire shape a
+    direct hit has, and no ``store_score``: the pin is by order only.
+    """
+    payload_meta = canonical.get('metadata') or {}
+    managed, custom = split_managed_metadata(dict(payload_meta))
+    created_at = canonical.get('created_at')
+    if not isinstance(created_at, str):
+        created_at = managed.get('created_at')
+    return MemoryResult(
+        id=canonical.get('id', ''),
+        content=mem0_payload_text(payload_meta),
+        category=mem0_category(custom),
+        source_store=SourceStore.mem0,
+        relevance_score=0.0,
+        metadata=custom,
+        created_at=created_at if isinstance(created_at, str) else None,
+        **mem0_hit_attribution(managed, custom),
+        topic_anchored=True,
+    )

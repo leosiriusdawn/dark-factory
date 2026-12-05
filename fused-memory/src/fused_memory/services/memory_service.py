@@ -74,6 +74,7 @@ from fused_memory.models.memory import (
     MemoryResult,
     ReadRouteResult,
     graphiti_hit_attribution,
+    mem0_category,
     mem0_hit_attribution,
     render_add_memory_message,
 )
@@ -322,22 +323,6 @@ def _decode_mem0_tombstone(record: ReconLedgerRecord) -> dict | None:
         'tombstone_created_at': record.created_at,
         'tombstone_expires_at': record.expires_at,
     }
-
-
-def _mem0_category(meta: dict) -> MemoryCategory | None:
-    """The MemoryCategory a raw Mem0 payload declares, or ``None``.
-
-    ``None`` for an absent key AND for an unrecognised value: a payload's
-    ``category`` is a plain string with no read-time schema enforcement, so an
-    unknown value degrades to "no category" rather than raising mid-search.
-    Shared by ``_search_mem0`` and the topic-anchored pin so both paths agree
-    on what an unrecognised category means (INV-5).
-    """
-    if 'category' not in meta:
-        return None
-    with contextlib.suppress(ValueError):
-        return MemoryCategory(meta['category'])
-    return None
 
 
 # Canonical stage -> recon_pool map for per-cycle reconciliation summaries
@@ -4295,7 +4280,7 @@ class MemoryService:
                     pinned.insert(pin_at, MemoryResult(
                         id=canonical_id,
                         content=mem0_payload_text(payload_meta),
-                        category=_mem0_category(custom),
+                        category=mem0_category(custom),
                         source_store=SourceStore.mem0,
                         relevance_score=0.0,
                         metadata=custom,
@@ -4449,7 +4434,7 @@ class MemoryService:
             if meta.get('planned') is True and not include_planned:
                 continue
 
-            category = _mem0_category(meta)
+            category = mem0_category(meta)
 
             # Rank over SURVIVORS only (task 3658) — a result skipped above must
             # not consume a rank, since RRF maps rank directly to score.
