@@ -2322,57 +2322,54 @@ _FIVE_TASKS = [
 ]
 
 
-@pytest.mark.asyncio
-async def test_get_tasks_pagination_slices_and_reports_metadata(
-    mcp_server_with_tasks, task_interceptor
-):
-    """get_tasks with page_size slices the task list and attaches a pagination envelope.
+def _page_seam(tasks: list[dict], total: int) -> AsyncMock:
+    return AsyncMock(return_value={'tasks': tasks, 'total': total})
 
-    Provenance stamps (project_id, project_root) must survive pagination.
-    Three sub-scenarios in one fixture setup:
-      (a) first page  → tasks 1-2, has_more=True
-      (b) last page   → task 5 only, has_more=False
-      (c) beyond end  → empty list, returned=0, has_more=False
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('offset', 'page', 'has_more'),
+    [(0, _FIVE_TASKS[:2], True), (4, _FIVE_TASKS[4:], False), (10, [], False)],
+)
+async def test_get_tasks_pagination_reads_its_window_from_the_page_seam(
+    mcp_server_with_tasks, task_interceptor, offset, page, has_more,
+):
+    """get_tasks with page_size asks get_task_page for the window and wraps it unchanged.
+
+    The store applies the window, so the unpaged get_tasks read is never
+    made. Provenance stamps (project_id, project_root) and the pagination
+    envelope survive; the page seam's total is not copied to the top level.
     """
     task_interceptor.get_tasks = AsyncMock(return_value={'tasks': list(_FIVE_TASKS)})
+    task_interceptor.get_task_page = _page_seam(list(page), 5)
 
-    # (a) First page: offset=0, page_size=2
     result = await mcp_server_with_tasks._tool_manager.call_tool(
         'get_tasks',
-        {'project_root': '/home/leo/src/dark-factory', 'page_size': 2, 'offset': 0},
+        {
+            'project_root': '/home/leo/src/dark-factory', 'page_size': 2, 'offset': offset,
+            'statuses': ['pending'], 'fields': ['id', 'title'],
+        },
     )
-    assert result.get('tasks') == _FIVE_TASKS[:2], f'Expected first 2 tasks, got: {result.get("tasks")}'
-    assert result.get('pagination') == {
-        'total': 5,
-        'offset': 0,
-        'page_size': 2,
-        'returned': 2,
-        'has_more': True,
-    }, f'Unexpected pagination dict: {result.get("pagination")}'
-    # Provenance stamps must survive pagination
-    assert result.get('project_id') == 'dark_factory'
-    assert result.get('project_root') == '/home/leo/src/dark-factory'
 
-    # (b) Last item: offset=4, page_size=2 → only task 5
-    task_interceptor.get_tasks = AsyncMock(return_value={'tasks': list(_FIVE_TASKS)})
-    result2 = await mcp_server_with_tasks._tool_manager.call_tool(
-        'get_tasks',
-        {'project_root': '/home/leo/src/dark-factory', 'page_size': 2, 'offset': 4},
-    )
-    assert result2.get('tasks') == _FIVE_TASKS[4:], f'Expected last task, got: {result2.get("tasks")}'
-    assert result2['pagination']['returned'] == 1
-    assert result2['pagination']['has_more'] is False
-    assert result2['pagination']['total'] == 5
-
-    # (c) Past end: offset=10
-    task_interceptor.get_tasks = AsyncMock(return_value={'tasks': list(_FIVE_TASKS)})
-    result3 = await mcp_server_with_tasks._tool_manager.call_tool(
-        'get_tasks',
-        {'project_root': '/home/leo/src/dark-factory', 'page_size': 2, 'offset': 10},
-    )
-    assert result3.get('tasks') == [], f'Expected empty list, got: {result3.get("tasks")}'
-    assert result3['pagination']['returned'] == 0
-    assert result3['pagination']['has_more'] is False
+    task_interceptor.get_task_page.assert_awaited_once()
+    kwargs = task_interceptor.get_task_page.call_args.kwargs
+    assert kwargs['limit'] == 2
+    assert kwargs['offset'] == offset
+    assert kwargs['statuses'] == ['pending']
+    assert kwargs['fields'] == ['id', 'title']
+    task_interceptor.get_tasks.assert_not_awaited()
+    assert result == {
+        'tasks': page,
+        'project_id': 'dark_factory',
+        'project_root': '/home/leo/src/dark-factory',
+        'pagination': {
+            'total': 5,
+            'offset': offset,
+            'page_size': 2,
+            'returned': len(page),
+            'has_more': has_more,
+        },
+    }
 
 
 @pytest.mark.asyncio
@@ -2446,7 +2443,7 @@ async def test_get_tasks_status_filter_forwarded_and_composes(
     """get_tasks tool: statuses forwarded to interceptor; composes with pagination; validation.
 
     (a) statuses=['pending'] forwarded as kwarg; result tasks + provenance stamps pass through.
-    (b) statuses=['pending'] + page_size=1 → pagination slices the already-filtered list.
+    (b) statuses=['pending'] + page_size=1 → get_task_page windows the filtered population.
     (c) no statuses (default) → interceptor called with statuses=None, full result returned.
     (d) statuses=[] → forwarded as-is (NOT a ValidationError).
     (e) statuses='done' (non-list) → ValidationError, interceptor NOT awaited.
@@ -2468,12 +2465,17 @@ async def test_get_tasks_status_filter_forwarded_and_composes(
     assert result_a.get('project_id') == 'dark_factory', f'Missing project_id: {result_a}'
     assert result_a.get('project_root') == '/home/leo/src/dark-factory', f'Missing project_root: {result_a}'
 
-    # (b) Compose: statuses + page_size → pagination slices the already-filtered list
+    # (b) Compose: statuses + page_size → the page seam windows the filtered population
     task_interceptor.get_tasks = AsyncMock(return_value={'tasks': list(_PENDING_TASKS)})
+    task_interceptor.get_task_page = _page_seam(_PENDING_TASKS[:1], 2)
     result_b = await mcp_server_with_tasks._tool_manager.call_tool(
         'get_tasks',
         {'project_root': '/home/leo/src/dark-factory', 'statuses': ['pending'], 'page_size': 1},
     )
+    kwargs_b = task_interceptor.get_task_page.call_args.kwargs
+    assert (kwargs_b['statuses'], kwargs_b['limit'], kwargs_b['offset']) == (['pending'], 1, 0)
+    task_interceptor.get_tasks.assert_not_awaited()
+    assert 'total' not in result_b
     assert result_b.get('tasks') == _PENDING_TASKS[:1], (
         f'Expected first 1 task from filtered list, got: {result_b.get("tasks")}'
     )

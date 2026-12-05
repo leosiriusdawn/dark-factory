@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import re
 import sqlite3
 import subprocess
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -439,6 +440,94 @@ async def test_a_projection_naming_a_metadata_key_still_warns_on_a_malformed_row
     warnings = _malformed_metadata_warnings(caplog)
     assert len(warnings) == 1
     assert f'id={task_id} ' in warnings[0]
+
+
+# ── The windowed page seam: get_task_page ───────────────────────────────
+
+
+def _page_readers(stack: ProjectionStack) -> tuple[Any, Any]:
+    return stack.backend, stack.interceptor
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('limit', 'offset'), [(1, 0), (7, 3), (40, 25), (100, 0)])
+@pytest.mark.parametrize('fields', [None, ['id', 'status', 'metadata.prd_path']])
+async def test_a_page_is_the_window_of_the_unpaged_read(projection_stack, fields, limit, offset):
+    await projection_stack.bulk_seed(60)
+    statuses = ['done', 'pending']
+    unpaged = (await projection_stack.interceptor.get_tasks(
+        projection_stack.root, statuses=statuses, fields=fields,
+    ))['tasks']
+
+    for reader in _page_readers(projection_stack):
+        page = await reader.get_task_page(
+            projection_stack.root, statuses=statuses, fields=fields,
+            limit=limit, offset=offset,
+        )
+        assert page == {'tasks': unpaged[offset:offset + limit], 'total': len(unpaged)}
+
+
+@pytest.mark.asyncio
+async def test_a_page_past_the_end_is_empty_and_still_reports_the_total(projection_stack):
+    seeded = await projection_stack.bulk_seed(9)
+    done = [task_id for task_id, status in seeded if status == 'done']
+
+    for reader in _page_readers(projection_stack):
+        page = await reader.get_task_page(
+            projection_stack.root, statuses=['done'], limit=5, offset=50,
+        )
+        assert page == {'tasks': [], 'total': len(done)}
+
+
+@pytest.mark.asyncio
+async def test_an_empty_statuses_list_pages_nothing(projection_stack):
+    await projection_stack.bulk_seed(3)
+
+    for reader in _page_readers(projection_stack):
+        page = await reader.get_task_page(
+            projection_stack.root, statuses=[], limit=5, offset=0,
+        )
+        assert page == {'tasks': [], 'total': 0}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fields', [None, ['metadata.prd_path']])
+async def test_only_malformed_metadata_inside_the_window_is_decoded(
+    projection_stack, caplog, fields,
+):
+    inside = await projection_stack.seed('pending', {'prd_path': 'a'})
+    await projection_stack.seed('pending', {'prd_path': 'b'})
+    outside = await projection_stack.seed('pending', {'prd_path': 'c'})
+    projection_stack.corrupt(inside, 'not json {')
+    projection_stack.corrupt(outside, '[1, 2]')
+
+    with caplog.at_level(logging.WARNING, logger=_BACKEND_LOGGER):
+        page = await projection_stack.interceptor.get_task_page(
+            projection_stack.root, fields=fields, limit=2, offset=0,
+        )
+
+    assert page['total'] == 3
+    assert page['tasks'][0]['id'] == inside
+    assert page['tasks'][0]['metadata'] == {}
+    warnings = _malformed_metadata_warnings(caplog)
+    assert len(warnings) == 1
+    assert f'id={inside} ' in warnings[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('limit', 'offset', 'named'),
+    [(0, 0, '0'), (-3, 0, '-3'), (5, -1, '-1'), (True, 0, 'True'), (5, '2', "'2'")],
+)
+async def test_an_invalid_window_reaching_the_backend_raises_naming_the_value(
+    projection_stack, limit, offset, named,
+):
+    await projection_stack.seed('pending')
+
+    with pytest.raises(ValueError, match=re.escape(named)):
+        await projection_stack.backend.get_task_page(
+            projection_stack.root, limit=limit, offset=offset,
+        )
 
 
 # ── MCP tool face: boundary rows 1–3 (plans/dashboard-prd-lanes-prd.md §6) ──
