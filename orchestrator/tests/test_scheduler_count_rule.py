@@ -1,14 +1,13 @@
 """The Scheduler's answers under the one count rule (start on queued work, PRD section 5.1).
 
-``plans/start-on-queued-work-prd.md`` section 8 rows 1-7, 12, 24 and 38 at the
-scheduler boundary, and row 8 only as a guard until a caller passes the sealed
-set: the attempt register the Scheduler owns says who is sealed, the lock table
+``plans/start-on-queued-work-prd.md`` section 8 rows 1-8, 12, 24 and 38 at the
+scheduler boundary: the attempt register the Scheduler owns says who is sealed, the lock table
 counts writers, sealed holders refuse a start that is not built on them, a
 dependent does not count against its dependency (answered from the tick's task
 records), and the lock event and blocker payloads name what a task is built on
-and who is sealed.  Attempts are created and sealed through
-``Scheduler.attempts`` and edges are named through the lock table, because the
-claim that computes them is a later task's.
+and who is sealed.  Holders are set up by creating and sealing attempts
+through ``Scheduler.attempts`` and naming edges through the lock table; the
+claim that computes them is test_scheduler_start_on_queued_work.py's.
 
 The Scheduler runs on the code defaults: pydantic-settings would otherwise merge
 the operational yaml's own ``module_overrides`` into the test's holder limits.
@@ -47,7 +46,6 @@ class TestRow2AWriterRefuses:
     async def test_a_dispatched_working_holder_refuses_a_start(self, tmp_path, monkeypatch):
         rig = build_rig(tmp_path, monkeypatch)
         await dispatch(rig, pending('W', 'a.py'))
-        rig.claim('W')
         offer(rig.scheduler, running('W', 'a.py'), pending('N', 'a.py'))
 
         assert await rig.scheduler.acquire_next() is None
@@ -74,12 +72,9 @@ class TestRow5AWorkingTaskBuiltOnASealedOne:
 
 
 class TestRow8EveryUnfinishedDependencyMustBeSealed:
-    """A guard for now, not row 8 itself: no scheduler caller passes ``sealed_dependencies`` yet.
+    """Row 8 through the dependency gate: one sealed dependency and one working one do not start D.
 
-    D waits on its in-progress dependencies whether or not one is sealed.  Row
-    8's scheduler half arrives with the claim of start-on-queued-work T4, the
-    first caller that passes the sealed set; the verdict half is
-    test_dependency_verdict.py's.
+    The verdict half is test_dependency_verdict.py's.
     """
 
     async def test_one_sealed_dependency_and_one_working_does_not_start(self, tmp_path, monkeypatch):
@@ -135,19 +130,7 @@ def _reserved_two_holder_key(rig: Rig) -> None:
 
 
 class TestRow12ASealedHolderUnderAReservation:
-    async def test_a_third_task_is_refused_by_the_sealed_holder(self, tmp_path, monkeypatch):
-        rig = build_rig(tmp_path, monkeypatch)
-        _reserved_two_holder_key(rig)
-        offer(
-            rig.scheduler,
-            running('S', 'two.py'),
-            pending('P', 'two.py', priority='medium'),
-            pending('T', 'two.py'),
-        )
-
-        assert await rig.scheduler.acquire_next() is None
-        assert not rig.scheduler.lock_table.is_held('T')
-        assert rig.scheduler.lock_table.blockers('T', ['two.py']) == [Blocker('two.py', 'S', SEALED)]
+    """The claim half of row 12 is test_scheduler_start_on_queued_work.py's."""
 
     async def test_the_reservation_owner_builds_on_the_sealed_holder(self, tmp_path, monkeypatch):
         rig = build_rig(tmp_path, monkeypatch)
@@ -264,6 +247,7 @@ class TestRelease:
 
 
 async def test_pin_blocked_names_a_sealed_holder(tmp_path):
+    """W writes b.py, so the pin stays blocked though it could be built on H."""
     world = park_world(tmp_path, pinned=('P1',), early_start=EarlyStartConfig(enabled=True))
     attempts = world.scheduler.attempts
     attempts.create('H', AttemptOrigin.CLAIM)
@@ -271,15 +255,21 @@ async def test_pin_blocked_names_a_sealed_holder(tmp_path):
     holder = attempts.current('H')
     assert holder is not None
     attempts.seal(holder)
+    attempts.create('W', AttemptOrigin.CLAIM)
+    assert world.scheduler.lock_table.try_acquire('W', ['b.py'])
     world.scheduler.get_tasks = AsyncMock(return_value=[
-        make_task('P1', 'medium', ['a.py']),
+        make_task('P1', 'medium', ['a.py', 'b.py']),
         make_task('H', 'low', ['a.py'], status='in-progress'),
+        make_task('W', 'low', ['b.py'], status='in-progress'),
     ])
 
     assert await world.scheduler.acquire_next() is None
 
     assert [data['blockers'] for data in event_data_for(world.store, 'pin_blocked', 'P1')] == [
-        [{'module': 'a.py', 'owner': 'H', 'kind': 'sealed'}],
+        [
+            {'module': 'a.py', 'owner': 'H', 'kind': 'sealed'},
+            {'module': 'b.py', 'owner': 'W', 'kind': 'held'},
+        ],
     ]
 
 
