@@ -1300,6 +1300,30 @@ class TestLocalRunnerBundle:
         assert result.category == UNSCOPED_TYPECHECK_TIMEOUT_CATEGORY
         assert result.timed_out is True
 
+    @pytest.mark.parametrize(('timed_out', 'expected_causes'), [
+        (True, ['timed_out']),
+        (False, []),
+    ])
+    async def test_unscoped_sentinel_says_whether_the_gate_completed(
+        self, timed_out, expected_causes,
+    ):
+        """A timed-out gate reached no verdict; a gate with findings did (task 11000)."""
+        gate = MagicMock(
+            broken=True,
+            timed_out=timed_out,
+            timed_out_subprojects=['src/a'] if timed_out else [],
+            failing_subprojects=['src/a'],
+            detail='' if timed_out else 'type error line 10',
+        )
+        runner = _make_local_runner(
+            run_scoped=AsyncMock(return_value=_make_pass_result()),
+            run_unscoped=AsyncMock(return_value=gate),
+        )
+
+        result = await runner.run_merge_verify('abc123', _make_spec())
+
+        assert result.incomplete_causes == expected_causes
+
     async def test_scoped_called_with_correct_kwargs(self):
         run_scoped = AsyncMock(return_value=_make_pass_result())
         run_unscoped = AsyncMock(return_value=MagicMock(broken=False))
