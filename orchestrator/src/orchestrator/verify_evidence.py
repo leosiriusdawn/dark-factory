@@ -202,6 +202,15 @@ def module_leg_name(module_prefix: str | None, leg: str) -> str:
     return f'module:{module_prefix or GLOBAL_MODULE}:{leg}'
 
 
+def module_leg_of(unit_name: str) -> tuple[str, Leg] | None:
+    """The module (GLOBAL_MODULE for the global commands) and leg of a ``module_leg_name``; None for any other name."""
+    head, _, leg = unit_name.rpartition(':')
+    kind, _, prefix = head.partition(':')
+    if kind != 'module' or not prefix or leg not in {member.value for member in Leg}:
+        return None
+    return prefix, Leg(leg)
+
+
 def per_test_unit_id(nodeid: str) -> str:
     """The unit name of one recorded test, by its repo nodeid."""
     return f'test:{nodeid}'
