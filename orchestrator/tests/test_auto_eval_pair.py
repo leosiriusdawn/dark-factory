@@ -9,8 +9,10 @@ histories.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from _landing_git_scenarios import (
@@ -20,7 +22,13 @@ from _landing_git_scenarios import (
     build_unlanded_branch,
 )
 
-from orchestrator.auto_eval_pair import AutoEvalPair, PartnerLanding, branch_adds_nothing
+from orchestrator.auto_eval_pair import (
+    AutoEvalPair,
+    AutoEvalPairGate,
+    PartnerLanding,
+    ResumeHold,
+    branch_adds_nothing,
+)
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps
 
@@ -201,3 +209,133 @@ class TestBranchAddsNothing:
         scenario = build_unlanded_branch(repo)
 
         assert await branch_adds_nothing(git_ops, scenario.branch) is False
+
+
+_ORIGINAL_ROW = _row('7', {'auto_eval_pair': '9'})
+_REDO_ROW = _row('9', {'auto_eval_redo': True, 'auto_eval_pair': '7'})
+_MERGED_PARTNER = _done_row({'kind': 'merged', 'commit': 'c0ffee'})
+
+
+class _FakePorts:
+    """The gate's four ports, each an AsyncMock that records its awaits."""
+
+    def __init__(
+        self,
+        *,
+        rows: Mapping[str, Mapping[str, Any] | None] | None = None,
+        adds_nothing: bool | None = True,
+        block: object | None = None,
+    ) -> None:
+        rows = dict(rows or {})
+        self.read_task = AsyncMock(side_effect=lambda tid: rows.get(tid))
+        self.branch_adds_nothing = AsyncMock(return_value=adds_nothing)
+        self.delivered_checks_block = AsyncMock(return_value=block)
+        self.mark_found_on_main = AsyncMock(return_value=True)
+
+    def gate(self) -> AutoEvalPairGate:
+        return AutoEvalPairGate(
+            read_task=self.read_task,
+            branch_adds_nothing=self.branch_adds_nothing,
+            delivered_checks_block=self.delivered_checks_block,
+            mark_found_on_main=self.mark_found_on_main,
+        )
+
+
+@pytest.mark.asyncio
+class TestDispatchHold:
+    async def test_unpaired_task_is_not_held_and_reads_nothing(self) -> None:
+        ports = _FakePorts()
+
+        assert await ports.gate().dispatch_hold(_row('5', {}), {}) is False
+        ports.read_task.assert_not_awaited()
+
+    async def test_original_is_held_by_a_pending_redo_without_a_read(self) -> None:
+        ports = _FakePorts()
+
+        assert await ports.gate().dispatch_hold(_ORIGINAL_ROW, {'9': 'pending'}) is True
+        ports.read_task.assert_not_awaited()
+
+    async def test_redo_is_not_held_by_a_blocked_original(self) -> None:
+        ports = _FakePorts()
+
+        assert await ports.gate().dispatch_hold(_REDO_ROW, {'7': 'blocked'}) is False
+
+    async def test_partner_of_a_merged_half_is_closed_found_on_main(self) -> None:
+        ports = _FakePorts(rows={'9': _MERGED_PARTNER}, adds_nothing=True, block=None)
+
+        withheld = await ports.gate().dispatch_hold(_ORIGINAL_ROW, {})
+
+        assert withheld is True
+        ports.mark_found_on_main.assert_awaited_once()
+        task_id, sha, note, _reason = ports.mark_found_on_main.await_args.args
+        assert (task_id, sha) == ('7', 'c0ffee')
+        assert '9' in note
+        assert 'c0ffee' in note
+
+    @pytest.mark.parametrize('adds_nothing', [False, None], ids=['adds-something', 'unreadable'])
+    async def test_landed_partner_does_not_close_a_branch_that_may_add_work(
+        self, adds_nothing: bool | None
+    ) -> None:
+        ports = _FakePorts(rows={'9': _MERGED_PARTNER}, adds_nothing=adds_nothing)
+
+        assert await ports.gate().dispatch_hold(_ORIGINAL_ROW, {}) is False
+        ports.mark_found_on_main.assert_not_awaited()
+
+    async def test_capability_guard_refusal_dispatches_without_a_close(self) -> None:
+        ports = _FakePorts(rows={'9': _MERGED_PARTNER}, block=object())
+
+        assert await ports.gate().dispatch_hold(_ORIGINAL_ROW, {}) is False
+        ports.mark_found_on_main.assert_not_awaited()
+        ports.branch_adds_nothing.assert_not_awaited()
+
+    async def test_cancelled_partner_does_not_hold(self) -> None:
+        ports = _FakePorts(rows={'9': _row('9', {}, status='cancelled')})
+
+        assert await ports.gate().dispatch_hold(_ORIGINAL_ROW, {}) is False
+        ports.mark_found_on_main.assert_not_awaited()
+
+    async def test_partner_read_as_infra_hold_holds_without_a_close(self) -> None:
+        ports = _FakePorts(rows={'9': _row('9', {}, status='infra-hold')})
+
+        assert await ports.gate().dispatch_hold(_ORIGINAL_ROW, {}) is True
+        ports.mark_found_on_main.assert_not_awaited()
+
+    async def test_unreadable_partner_fails_open(self) -> None:
+        ports = _FakePorts(rows={'9': None})
+
+        assert await ports.gate().dispatch_hold(_ORIGINAL_ROW, {}) is False
+
+    async def test_done_partner_in_the_status_map_is_still_read_and_closed(self) -> None:
+        ports = _FakePorts(rows={'9': _MERGED_PARTNER})
+
+        assert await ports.gate().dispatch_hold(_ORIGINAL_ROW, {'9': 'done'}) is True
+        ports.read_task.assert_awaited_once_with('9')
+        ports.mark_found_on_main.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+class TestResumeHold:
+    async def test_original_with_a_pending_redo_is_held(self) -> None:
+        ports = _FakePorts(rows={'9': _row('9', {}, status='pending')})
+
+        hold = await ports.gate().resume_hold(_ORIGINAL_ROW)
+
+        assert hold == ResumeHold(task_id='7', partner_id='9', partner_status='pending')
+        assert '9' in hold.note()
+        assert 'pending' in hold.note()
+
+    async def test_original_with_a_blocked_redo_is_not_held(self) -> None:
+        ports = _FakePorts(rows={'9': _row('9', {}, status='blocked')})
+
+        assert await ports.gate().resume_hold(_ORIGINAL_ROW) is None
+
+    async def test_redo_with_a_blocked_original_is_not_held(self) -> None:
+        ports = _FakePorts(rows={'7': _row('7', {}, status='blocked')})
+
+        assert await ports.gate().resume_hold(_REDO_ROW) is None
+
+    async def test_unpaired_task_is_not_held_and_reads_nothing(self) -> None:
+        ports = _FakePorts()
+
+        assert await ports.gate().resume_hold(_row('5', {})) is None
+        ports.read_task.assert_not_awaited()
