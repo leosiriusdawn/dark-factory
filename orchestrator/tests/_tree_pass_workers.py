@@ -348,3 +348,13 @@ def _share_mismatch(assigned: Mapping[str, tuple[Path, ...]], reply: object) -> 
         if covered != list(paths):
             return f'{name!r}: {len(covered)} paths answered, not exactly its {len(paths)} assigned'
     return None
+
+
+def tree_pass_already_built(config: object) -> bool:
+    """Whether *config*'s stash already holds this session's tree pass."""
+    raise NotImplementedError
+
+
+def tree_pass_for(config: object, items: Iterable[object]) -> TreePass:
+    """*config*'s stashed tree pass, built from *items* by :func:`pass_requested_by` on first use."""
+    raise NotImplementedError
