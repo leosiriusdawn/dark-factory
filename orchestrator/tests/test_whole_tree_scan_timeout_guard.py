@@ -1,5 +1,4 @@
-"""Meta-guard: every whole-tree AST-scanning test in this directory must carry a
-module-level ``pytest.mark.timeout`` (task 4215).
+"""Meta-guard: every whole-tree AST-scanning test in this directory carries the sweep ceiling, and enrols (task 4215).
 
 THE FAILURE MODE, END TO END.  Whole-tree guard tests under ``orchestrator/tests/``
 sweep the ENTIRE repo -- ``rglob('*.py')`` over ~500 files -- and ``ast.parse``
@@ -40,12 +39,15 @@ THE FIX the pyproject itself sanctions ("Slow tests opt out with
 uses, and recomputes the census from source on every run so the Nth new guard
 is caught at commit time rather than by another false red in verify.
 
-THE CENSUS is every module that sweeps a tree for ``*.py`` itself plus every
+THE CENSUS is every module that sweeps a tree for ``*.py`` itself, every
 module that consumes the one shared tree pass ``_tree_scan.py`` provides, and
-each of them must be a member of the family task-role verify runs.  A consumer
-carries the mark because the shared pass is billed to whichever consumer item
-first requests it, and pins the shared xdist group so that only one worker
-parses.
+the pass's builder ``test_tree_pass_build.py``.  Each of them enrols in the
+family task-role verify runs (the module-level ``pytest.mark.whole_tree_guard``
+marker).  Only the private sweepers, the builder and test_merge_lane_ratchet.py
+carry the sweep ceiling: the builder is collected first
+(``conftest.py::pytest_collection_modifyitems``) and is the one item billed the
+pass, so a consumer only projects facts and runs at the default.  Every
+consumer pins the shared xdist group so that only one worker parses.
 
 NOT widening the global ``timeout`` *as the remedy for THIS hazard*: doing it
 for that reason would blunt the hang-catching ceiling for the other ~16000
@@ -55,12 +57,11 @@ shifting victim -- and the per-module marks stayed, because a sweep's cost and
 a host's contention are separate things to size against.)
 
 WHERE THE RATIONALE LIVES.  The mechanism is restated here because this is the
-module a failing run points at, but the CANONICAL home -- the derivation of the
-ceiling, the full measurement record, and the escalation references -- is the
-``WHOLE_TREE_SCAN_TEST_TIMEOUT`` comment in
-``shared/src/shared/whole_tree_guard_family.py``.  The modules that carry the
-mark point THERE rather than repeating it, so retuning the ceiling or switching
-``timeout_method`` is one edit plus this file, not one per member.
+module a failing run points at.  Membership's home is
+``shared/src/shared/whole_tree_guard_family.py``; the ceiling's sizing, its
+measured anchor and the value history are at
+``shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT``
+and in plans/pytest-per-test-timeout-measurement-2026-09-17.md.
 """
 from __future__ import annotations
 

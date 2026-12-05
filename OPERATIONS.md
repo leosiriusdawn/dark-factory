@@ -6115,12 +6115,20 @@ claim the timer is armed; `scripts/user_timers.py check` answers that.
   anchor's constant, or the unmarked tests for the ini default. The worst
   member's per-test total must not exceed the ceiling divided by
   `shared/src/shared/testing_timeout_headroom.py::UNDER_LOAD_HEADROOM_FACTOR`.
-- **Check 2, leg budget.** A registered verify leg whose tracked tree holds a
-  whole-tree guard family member must declare a `verify_command_timeout_secs`
-  of at least
+- **Check 2, leg budget.** A registered verify leg whose collectable tests
+  spell an anchored ceiling must declare a `verify_command_timeout_secs` of at
+  least
   `shared/src/shared/testing_ceiling_anchors.py::min_leg_budget_for_ceiling(W, ceiling)`.
-  W is the leg's longest green `test` command in the archived summaries. A leg
-  with no green run is reported `no_run` and is not judged.
+  The ceiling is the longest one the leg's tests hold
+  (`shared/src/shared/testing_ceiling_anchors.py::longest_spelled_ceiling`),
+  and each report line names it. W is the leg's longest green `test` command
+  in the archived summaries. A leg with no green run is reported `no_run`; a
+  leg holding no anchored ceiling is reported `no_anchored_ceiling`. Neither
+  is judged. The merge gate's
+  `tests/scripts/test_module_verify_budgets.py::test_every_leg_outlasts_the_longest_ceiling_its_tests_carry`
+  applies the same floor. It also covers the repo-root fallback chain and the
+  merge-history leg. The fallback chain is a recorded exception
+  (`LEGS_SHORT_OF_THEIR_CEILING`, esc-9396-1).
 - **Where findings go.** Each breach is one `escalate_info` (`risk_identified`,
   agent role `timeout-headroom-selfcheck`). Its opaque `task_id` slot is
   `timeout-headroom:<kind>:<subject>:<bound>`, where `<kind>` is
