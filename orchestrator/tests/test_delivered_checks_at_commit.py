@@ -83,14 +83,25 @@ async def test_an_unreadable_entry_fails(repo: MarkerRepo) -> None:
     assert await _evaluate(repo, metadata) is ChecksAtCommit.FAILED
 
 
-async def test_a_commit_git_cannot_resolve_fails(repo: MarkerRepo) -> None:
+async def test_a_commit_git_cannot_resolve_is_errored(repo: MarkerRepo) -> None:
     metadata = {'delivered_checks': [grep_check(MARKER_TOKEN)]}
 
-    assert await _evaluate(repo, metadata, commit='f' * 40) is ChecksAtCommit.FAILED
+    assert await _evaluate(repo, metadata, commit='f' * 40) is ChecksAtCommit.ERRORED
 
 
-@pytest.mark.timing(reason='check_timeout_secs bounds a hung delivered check; ERRORED/timeout must read as FAILED')
-async def test_a_check_that_outruns_its_timeout_fails(repo: MarkerRepo) -> None:
+async def test_a_failed_check_outranks_an_errored_one(repo: MarkerRepo) -> None:
+    metadata = {'delivered_checks': [grep_check('NOT_ANYWHERE_IN_THE_TREE'), _path(MARKER_PATH)]}
+
+    async def _runner(argv, **kwargs) -> tuple[int, str, str]:
+        if 'grep' in argv:
+            return (1, '', '')
+        return (128, '', 'fatal: transient')
+
+    assert await _evaluate(repo, metadata, runner=_runner) is ChecksAtCommit.FAILED
+
+
+@pytest.mark.timing(reason='check_timeout_secs bounds a hung delivered check; a timeout must read as ERRORED, never PASSED')
+async def test_a_check_that_outruns_its_timeout_is_errored(repo: MarkerRepo) -> None:
     async def _hung_runner(argv, **_kwargs) -> tuple[int, str, str]:
         await asyncio.Event().wait()
         return (0, '', '')
@@ -99,4 +110,4 @@ async def test_a_check_that_outruns_its_timeout_fails(repo: MarkerRepo) -> None:
 
     verdict = await _evaluate(repo, metadata, check_timeout_secs=0.05, runner=_hung_runner)
 
-    assert verdict is ChecksAtCommit.FAILED
+    assert verdict is ChecksAtCommit.ERRORED
