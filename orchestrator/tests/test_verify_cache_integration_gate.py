@@ -300,6 +300,10 @@ async def test_row_15_covered_file_change_reruns_only_dependents(gate):
 async def test_row_16_observed_repo_read_keyed(gate):
     await gate.record_tests()
     await gate.recorded_gate()
+    gate.commit('alpha/src/alpha/b.py', 'def g():\n    return 2  # edited\n')
+    decided_test_by_test = await gate.merge()
+    assert decided_test_by_test.passed, decided_test_by_test.summary
+    assert 't1' in gate.hits(decided_test_by_test, 'alpha')
     gate.commit('plans/x.yaml', 'x: 2\n')
 
     result = await gate.merge()

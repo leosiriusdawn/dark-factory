@@ -3,6 +3,8 @@ that run the real verify-cache entry points against it."""
 
 from __future__ import annotations
 
+import contextlib
+import io
 import resource
 import sqlite3
 from collections.abc import Iterator
@@ -28,17 +30,20 @@ from _verify_cache_fixtures import (
     ran_legs,
     record_run,
     task_verify,
+    units_by_id,
     use_real_legs,
 )
 from _verify_cache_plugin_fixture import plugin_seed_files
+from df_verify_cache_plugin import ENFORCE_ENV
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig, VerifyCacheConfig, load_config
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.verify import VerifyResult
+from orchestrator.verify_cache.record_run import run_record
 from orchestrator.verify_cache.recorder import RecordOutcome, VerifyEvidenceRef, record_greens
 from orchestrator.verify_cache.registry import Entry, PolicyState, Registry, registry_db_path
 from orchestrator.verify_cache.replay import CacheAccess
-from orchestrator.verify_evidence import Leg
+from orchestrator.verify_evidence import Leg, module_leg_name
 from orchestrator.verify_runner import build_merge_verify_spec
 
 #: The workspace members, whose units the cache keys and records.
@@ -98,27 +103,40 @@ def _leg_conftest(prefix: str) -> str:
 def _test_prelude(prefix: str) -> str:
     """A test module's head: the repo root, and ``_ran(name)`` leaving ``<prefix>:<name>`` in the markers file."""
     return (
-        'import os\nimport sys\nfrom pathlib import Path\n\nimport pytest\n\n'
+        'import os\nimport subprocess\nimport sys\nfrom pathlib import Path\n\nimport pytest\n\n'
         'ROOT = Path(__file__).resolve().parents[2]\n\n\n'
         f"def _ran(name):\n    with open(os.environ['{MARKERS_ENV}'], 'a') as markers:\n"
         f"        markers.write(f'{prefix}:{{name}}\\n')\n\n\n"
     )
 
 
-def _alpha_tests(control: Path) -> str:
-    """alpha's tests: t1 runs a.f, t2 runs b.g, t3 reads plans/x.yaml, flag reads
-    plans/alpha_flag.txt, and the repo_state control reads *control*, outside the repo."""
+_ALPHA_T1 = "def test_t1():\n    _ran('t1')\n    assert alpha.a.f() == 1\n"
+_ALPHA_T1_CALLS_C = _ALPHA_T1 + '    assert alpha.c.h() == 3\n'
+#: A test reading repository state it cannot key: it spawns git in the repo, with no repo_state mark.
+_ALPHA_T4 = (
+    "def test_t4():\n    _ran('t4')\n"
+    "    subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=ROOT, check=True, capture_output=True)\n"
+)
+_ALPHA_T5 = "def test_t5():\n    _ran('t5')\n"
+
+
+def _alpha_tests(control: Path, *, t1: str = _ALPHA_T1, extra: tuple[str, ...] = ()) -> str:
+    """alpha's tests: *t1* (by default it runs a.f), t2 runs b.g, t3 reads plans/x.yaml, flag
+    reads plans/alpha_flag.txt, the repo_state control reads *control*, outside the repo; then *extra*."""
+    tests = (
+        t1,
+        "def test_t2():\n    _ran('t2')\n    assert alpha.b.g() == 2\n",
+        "def test_t3():\n    _ran('t3')\n    assert (ROOT / 'plans' / 'x.yaml').read_text()\n",
+        f"def test_flag():\n    _ran('flag')\n    assert (ROOT / 'plans' / 'alpha_flag.txt').read_text() == {_GREEN!r}\n",
+        f"@pytest.mark.repo_state\ndef test_control():\n    _ran('control')\n    assert CONTROL.read_text() == {_GREEN!r}\n",
+        *extra,
+    )
     return (
         _test_prelude('alpha')
         + "sys.path.insert(0, str(ROOT / 'alpha' / 'src'))\n\n"
         'import alpha.a  # noqa: E402\nimport alpha.b  # noqa: E402\nimport alpha.c  # noqa: E402\n\n'
         f'CONTROL = Path({str(control)!r})\n\n\n'
-        "def test_t1():\n    _ran('t1')\n    assert alpha.a.f() == 1\n\n\n"
-        "def test_t2():\n    _ran('t2')\n    assert alpha.b.g() == 2\n\n\n"
-        "def test_t3():\n    _ran('t3')\n    assert (ROOT / 'plans' / 'x.yaml').read_text()\n\n\n"
-        f"def test_flag():\n    _ran('flag')\n    assert (ROOT / 'plans' / 'alpha_flag.txt').read_text() == {_GREEN!r}\n\n\n"
-        '@pytest.mark.repo_state\n'
-        f"def test_control():\n    _ran('control')\n    assert CONTROL.read_text() == {_GREEN!r}\n"
+        + '\n\n'.join(tests)
     )
 
 
@@ -269,17 +287,52 @@ class GateWorkspace:
             evidence=VerifyEvidenceRef(41, 'r', head_of(self.repo), result.passed),
         )
 
+    async def record_tests(self) -> None:
+        """Record every recordable module's tests at HEAD, as the lane's record-run command does."""
+        report = io.StringIO()
+        with contextlib.redirect_stdout(report):
+            rc = await run_record(self.repo, self.config(), self.repo.parent / 'record-logs', self.registry)
+        assert rc == 0, report.getvalue()
+
+    def ran_tests(self, module: str) -> set[str]:
+        """Which of *module*'s tests ran since the last verify started, by name (``t1``, ``flag``...)."""
+        return {name for marker in ran_legs(self.markers) for prefix, _, name in [marker.partition(':')]
+                if prefix == module and name not in _LEGS}
+
+    @staticmethod
+    def hits(result: VerifyResult, module: str) -> dict[str, int]:
+        """The evidence each replayed test of *module* cites, by test name; empty with no tally."""
+        tally = units_by_id(result)[module_leg_name(module, Leg.TEST)].tests
+        return {} if tally is None else {hit.nodeid.rpartition('::test_')[2]: hit.evidence_event_id for hit in tally.hits}
+
+    def enforcing(self) -> OrchestratorConfig:
+        """The loaded config, its legs failing a test that reads repository state without the repo_state mark."""
+        return self.config().model_copy(update={'verify_env': {ENFORCE_ENV: '1'}})
+
+    def add_unmarked_git_test(self) -> None:
+        self._commit_alpha_tests(extra=(_ALPHA_T4,))
+
+    def add_new_test(self) -> None:
+        self._commit_alpha_tests(extra=(_ALPHA_T5,))
+
+    def edit_t1_to_call_c(self) -> None:
+        self._commit_alpha_tests(t1=_ALPHA_T1_CALLS_C)
+
+    def _commit_alpha_tests(self, *, t1: str = _ALPHA_T1, extra: tuple[str, ...] = ()) -> None:
+        self.commit('alpha/tests/test_alpha.py', _alpha_tests(self.control, t1=t1, extra=extra))
+
     def arm_flaky(self) -> None:
         self.commit('alpha/tests/test_flaky.py', _FLAKY_TEST)
 
     def arm_truncation(self) -> None:
         self.commit('alpha/tests/conftest.py', _leg_conftest('alpha') + _TRUNCATING_HOOK)
 
-    async def task(self, task_files: list[str], modes: VerifyCacheConfig = ON_MODES) -> VerifyResult:
-        """A task verify of *task_files* at HEAD, as the workflow runs one, deciding against the registry."""
+    async def task(self, task_files: list[str], config: OrchestratorConfig | None = None) -> VerifyResult:
+        """A task verify of *task_files* at HEAD under *config* (the loaded one, cache on), as the
+        workflow runs one, deciding against the registry."""
         clear_markers(self.markers)
         (self.repo / '.task').mkdir(exist_ok=True)
-        return await task_verify(self.repo, self.config(modes), self.modules, self.access(), task_files)
+        return await task_verify(self.repo, config or self.config(), self.modules, self.access(), task_files)
 
     async def record(self, result: VerifyResult) -> dict[str, Entry]:
         """Record a green task verify's admitted greens, as the workflow does."""
@@ -314,7 +367,7 @@ class GateWorkspace:
         """A green merge gate at HEAD that recorded every keyed unit's green."""
         result = await self.merge(modes)
         assert result.passed, result.summary
-        assert set(await self.entries(result)) == KEYED_UNITS
+        assert set(await self.entries(result)) >= KEYED_UNITS
         return result
 
     def commit(self, path: str, text: str) -> None:
