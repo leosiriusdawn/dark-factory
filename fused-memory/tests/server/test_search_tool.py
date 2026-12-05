@@ -19,6 +19,7 @@ from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.memory_service import SearchResults
+from server.grouped_read_doubles import childless_read_service
 
 _PROJECT_ID = 'dark_factory'
 
@@ -29,7 +30,7 @@ class TestSearchToolDegradedSurfacing:
     @pytest.mark.asyncio
     async def test_degraded_search_includes_degraded_keys(self):
         """When service.search returns degraded=True, response has degraded=True and failed_stores."""
-        mock_service = AsyncMock()
+        mock_service = childless_read_service()
         mock_service.search = AsyncMock(
             return_value=SearchResults([], degraded=True, failed_stores=['mem0'])
         )
@@ -59,7 +60,7 @@ class TestSearchToolDegradedSurfacing:
 
         Fault-only loudness: happy-path MCP response shape unchanged.
         """
-        mock_service = AsyncMock()
+        mock_service = childless_read_service()
         mock_service.search = AsyncMock(
             return_value=SearchResults([], degraded=False, failed_stores=[])
         )
@@ -96,7 +97,7 @@ class TestSearchToolDegradedSurfacing:
             'project_id': 'dark_factory',
             'error': 'boom',
         }]
-        mock_service = AsyncMock()
+        mock_service = childless_read_service()
         mock_service.search = AsyncMock(
             return_value=SearchResults(
                 [],
@@ -124,7 +125,7 @@ class TestSearchToolDegradedSurfacing:
     async def test_clean_search_omits_failed_store_diagnostics_key(self):
         """Fault-only loudness: a clean (non-degraded) response must NOT contain
         the 'failed_store_diagnostics' key."""
-        mock_service = AsyncMock()
+        mock_service = childless_read_service()
         mock_service.search = AsyncMock(
             return_value=SearchResults([], degraded=False, failed_stores=[])
         )
@@ -143,7 +144,7 @@ class TestSearchToolDegradedSurfacing:
     @pytest.mark.asyncio
     async def test_plain_list_back_compat_does_not_add_degraded_keys(self):
         """When service.search returns a plain list (back-compat), response has no degraded keys."""
-        mock_service = AsyncMock()
+        mock_service = childless_read_service()
         mock_service.search = AsyncMock(return_value=[])
         server = create_mcp_server(mock_service)
 
@@ -274,10 +275,9 @@ class TestSearchToolGroupedReads:
     @pytest.mark.asyncio
     async def test_childless_results_are_byte_identical_to_today(self):
         """Zero-child corpus (today's fleet): no grouped key anywhere."""
-        mock_service = AsyncMock()
+        mock_service = childless_read_service()
         plain = _hit('44444444-4444-4444-8444-444444444444', 'a plain memory', 0.5, {})
         mock_service.search = AsyncMock(return_value=SearchResults([plain]))
-        mock_service.count_memories_by_metadata = AsyncMock(return_value=0)
         server = create_mcp_server(mock_service)
 
         result = await server._tool_manager.call_tool(
@@ -301,7 +301,7 @@ class TestSearchToolGroupedReads:
         This is the fault the grouping layer handles ITSELF; the tool-level
         fallback is exercised separately below, because nothing here reaches it.
         """
-        mock_service = AsyncMock()
+        mock_service = childless_read_service()
         plain = _hit('44444444-4444-4444-8444-444444444444', 'a plain memory', 0.5, {})
         mock_service.search = AsyncMock(return_value=SearchResults([plain]))
         mock_service.count_memories_by_metadata = AsyncMock(
@@ -335,10 +335,9 @@ class TestSearchToolGroupedReads:
         calls — the belt-and-braces path is otherwise untestable, and untested
         belt-and-braces is just an untested branch.
         """
-        mock_service = AsyncMock()
+        mock_service = childless_read_service()
         plain = _hit('44444444-4444-4444-8444-444444444444', 'a plain memory', 0.5, {})
         mock_service.search = AsyncMock(return_value=SearchResults([plain]))
-        mock_service.count_memories_by_metadata = AsyncMock(return_value=0)
 
         async def _boom(*args, **kwargs):
             raise RuntimeError('grouping exploded')

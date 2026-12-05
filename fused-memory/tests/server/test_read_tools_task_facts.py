@@ -20,6 +20,7 @@ from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.memory_service import MemoryService, SearchResults
+from server.grouped_read_doubles import childless_read_service
 
 PROJECT = 'dark_factory'
 NO_STORE = {'unavailable': 'no task store configured'}
@@ -39,10 +40,8 @@ def _served(store: TaskFactsStore, service: Any) -> FastMCP:
 
 
 def _search_service(results: SearchResults) -> AsyncMock:
-    service = AsyncMock()
+    service = childless_read_service()
     service.search = AsyncMock(return_value=results)
-    service.count_memories_by_metadata = AsyncMock(return_value=0)
-    service.get_memories_by_metadata = AsyncMock(return_value=[])
     return service
 
 

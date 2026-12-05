@@ -28,6 +28,19 @@ SIGHT_3 = '33333333-3333-4333-8333-333333333333'
 TOTAL_COUNT_KEY = '__total__'
 
 
+def childless_read_service() -> AsyncMock:
+    """An AsyncMock service whose read-tool probes answer "nothing there".
+
+    A bare AsyncMock answers the child-count probe with a truthy mock, which
+    drives the search and get_memory_by_id tools down the has-children path.
+    """
+    service = AsyncMock()
+    service.count_memories_by_metadata = AsyncMock(return_value=0)
+    service.get_memories_by_metadata = AsyncMock(return_value=[])
+    service.get_mem0_deletion_tombstone = AsyncMock(return_value=None)
+    return service
+
+
 def child_row(
     memory_id: str,
     parent_id: str,

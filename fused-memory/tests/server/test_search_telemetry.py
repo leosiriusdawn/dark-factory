@@ -21,6 +21,7 @@ from fused_memory.models.memory import MemoryResult
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.memory_service import SearchResults
 from fused_memory.services.write_journal import WriteJournal
+from server.grouped_read_doubles import childless_read_service
 
 _PROJECT_ID = 'dark_factory'
 
@@ -75,17 +76,13 @@ def _two_results() -> list[MemoryResult]:
 
 def _make_server(write_journal, *, results=None, raises: Exception | None = None):
     """create_mcp_server over a mocked service and a REAL journal."""
-    mock_service = AsyncMock()
+    mock_service = childless_read_service()
     if raises is not None:
         mock_service.search = AsyncMock(side_effect=raises)
     else:
         mock_service.search = AsyncMock(
             return_value=results if results is not None else SearchResults(_two_results())
         )
-    # Grouping (task 3129) runs at this boundary and asks the service how many
-    # children a hit has; 0 keeps the grouped payload equal to the base entries
-    # so these tests isolate TELEMETRY rather than re-testing grouped_read.
-    mock_service.count_memories_by_metadata = AsyncMock(return_value=0)
     return mock_service, create_mcp_server(mock_service, None, write_journal)
 
 
