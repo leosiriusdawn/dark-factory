@@ -73,6 +73,7 @@ class TestPlanBuiltOn:
         plan = plan_built_on(ClaimFacts('N', sealed_holders=(_holder(second), _holder(first))))
 
         assert plan == BuiltOnPlan((PlannedEdge(first, LOCK), PlannedEdge(second, LOCK)))
+        assert isinstance(plan, BuiltOnPlan)
         assert not plan.ordinary
         assert plan.attempts == frozenset({first, second})
 
