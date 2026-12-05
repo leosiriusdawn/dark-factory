@@ -51,12 +51,14 @@ from shared.cancel_dispositions import (
     stamp_entry,
     with_entry,
 )
+from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY
 from shared.mcp_envelope import write_failure_reason
 from shared.task_statuses import ACTIVE, TERMINAL, TaskStatus
 
 from fused_memory.backends.metadata_lookup import DEFAULT_LOOKUP_LIMIT
 from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
 from fused_memory.backends.task_backend_types import MetadataLookupRow
+from fused_memory.middleware.followup_hold import held_by, is_holder
 from fused_memory.middleware.lock_charter_guard import extract_files
 from fused_memory.middleware.metadata_dict import raw_metadata_dict
 from fused_memory.models.scope import known_project_roots_from_env, resolve_project_id
@@ -67,6 +69,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _LIVE_STATUSES = sorted(status.value for status in ACTIVE)
+_HELD_FIELDS = ('id', 'status', 'dependencies', f'metadata.{FOLLOWUP_HOLD_METADATA_KEY}')
 LOOKUP_PAGE = 2 * DEFAULT_LOOKUP_LIMIT
 
 
@@ -159,12 +162,14 @@ def _same_disposition(
 
 @dataclass(frozen=True)
 class Relative:
-    """A task related to the parent, of any status, and where it lives."""
+    """A task related to the parent, of any status, and where it lives; ``held`` when it is
+    parked behind the parent as the parent's held follow-up."""
 
     key: ChildKey
     relation: ChildRelation
     status: str | None
     project_root: str
+    held: bool = False
 
     @property
     def task_id(self) -> int:
@@ -205,7 +210,9 @@ class Family:
 
     @property
     def live(self) -> tuple[Relative, ...]:
-        return tuple(relative for relative in self.relatives if relative.live)
+        """The live children a cancel must disposition; a held follow-up is settled by its
+        holder's release instead (PRD §4.3)."""
+        return tuple(relative for relative in self.relatives if relative.live and not relative.held)
 
     def task_is_live(self, task: int) -> bool:
         """A local task's liveness from the store, relative or only stamped (PRD §4.3's V)."""
@@ -310,6 +317,17 @@ async def _external_dependents(
     return tuple(found), checked
 
 
+async def _held_behind(
+    reader: TaskBackendProtocol, project_root: str, parent_id: int, tag: str | None,
+) -> frozenset[int]:
+    """The follow-ups parked behind the parent: none unless the parent is a follow-up holder."""
+    parent = await reader.get_task(str(parent_id), project_root, tag)
+    if not is_holder(parent):
+        return frozenset()
+    rows = (await reader.get_tasks(project_root, tag, statuses=_LIVE_STATUSES, fields=_HELD_FIELDS))['tasks']
+    return frozenset(int(str(row['id'])) for row in rows if held_by(row) == parent_id)
+
+
 def _relation(spawned: bool, dependent: bool) -> ChildRelation:
     if spawned and dependent:
         return ChildRelation.BOTH
@@ -339,8 +357,9 @@ async def enumerate_family(
     known_roots: Mapping[str, str],
     read_live_children: bool = True,
 ) -> Family:
-    """The parent's relatives of every status, read fresh from the store; without
-    read_live_children the family cannot say which tasks have live children."""
+    """The parent's relatives of every status, read fresh from the store, a holder's held
+    follow-ups marked held; without read_live_children the family cannot say which tasks
+    have live children."""
     project_id = resolve_project_id(project_root)
     spawned = await _spawned_from(reader, project_root, parent_id, tag)
     edges = await reader.get_dependency_edges(project_root, tag)
@@ -351,12 +370,14 @@ async def enumerate_family(
         if task.isdecimal()
     }
     dependents = {task for task, deps in depends_on.items() if parent_id in deps}
+    held = await _held_behind(reader, project_root, parent_id, tag)
     local = tuple(
         Relative(
             key=task,
             relation=_relation(task in spawned, task in dependents),
             status=statuses.get(task, spawned.get(task)),
             project_root=project_root,
+            held=task in held,
         )
         for task in sorted(set(spawned) | dependents)
         if task != parent_id
