@@ -22,6 +22,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
 from _git_fixtures import seed_repo
 
 from orchestrator.config import OrchestratorConfig
@@ -236,6 +237,7 @@ def _neutralise_heavy_startup(harness: Harness) -> None:
     harness._enforce_cost_ceilings = AsyncMock()
 
 
+@pytest.mark.usefixtures('no_leftover_verify_scopes')
 class TestInteractiveReaperStartupSweep:
     """An unconditional interactive-worktree reaper sweep runs once at
     ``run()`` startup, independent of the ``warm_lane_gc_enabled``
@@ -271,7 +273,6 @@ class TestInteractiveReaperStartupSweep:
             until_idle=True,
         )
 
-    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_startup_sweep_runs_once_when_gc_enabled(
         self, tmp_path: Path, monkeypatch,
@@ -289,7 +290,6 @@ class TestInteractiveReaperStartupSweep:
 
         mock_pass.assert_awaited_once()
 
-    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_startup_sweep_runs_even_when_gc_disabled(
         self, tmp_path: Path, monkeypatch,

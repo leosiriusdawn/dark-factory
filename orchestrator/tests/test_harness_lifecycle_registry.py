@@ -33,6 +33,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _escalation_server_capture import create_server_kwargs
+from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
 from _flake_ledger_seed import seed_occurrence
 from _startup_harness import journal_merge_request, merge_lane_harness_factory
 from escalation.categories import EscalationCategory
@@ -288,6 +289,7 @@ def _make_run_wired_harness(tmp_path: Path) -> tuple[Harness, MagicMock]:
     return h, mock_mcp
 
 
+@pytest.mark.usefixtures('no_leftover_verify_scopes')
 class TestLifecycleRegistryRunWiring:
     """run() awaits start_all() during startup and stop_all() in the finally.
 
@@ -298,7 +300,6 @@ class TestLifecycleRegistryRunWiring:
     the SAME instance, with the patched methods, is what run() awaits.
     """
 
-    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_start_all_awaited_during_startup(self, tmp_path: Path) -> None:
         h, _mock_mcp = _make_run_wired_harness(tmp_path)
@@ -312,7 +313,6 @@ class TestLifecycleRegistryRunWiring:
 
         h._lifecycle.start_all.assert_awaited_once()
 
-    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_stop_all_awaited_in_finally(self, tmp_path: Path) -> None:
         h, _mock_mcp = _make_run_wired_harness(tmp_path)
@@ -326,7 +326,6 @@ class TestLifecycleRegistryRunWiring:
 
         h._lifecycle.stop_all.assert_awaited_once()
 
-    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_start_all_awaited_before_dismiss_stale_escalations(
         self, tmp_path: Path,

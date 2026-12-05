@@ -15,6 +15,7 @@ from typing import cast
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
+from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
 from _harness_store_paths import point_harness_stores_at
 from _landing_evidence_helpers import landing_reject_rows, stub_landing_commit_check
 from _orch_helpers import (
@@ -2637,7 +2638,7 @@ class TestReconcileStrandedInProgress:
 # Harness.run() call-order test
 # ---------------------------------------------------------------------------
 
-@pytest.mark.host
+@pytest.mark.usefixtures('no_leftover_verify_scopes')
 @pytest.mark.asyncio
 async def test_harness_run_invokes_reconcile_before_scheduler_loop(
     tmp_path: Path,

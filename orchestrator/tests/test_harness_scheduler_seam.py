@@ -46,6 +46,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
 from escalation.queue import EscalationQueue
 from shared.project_layout import escalation_queue_dir
 
@@ -54,6 +55,8 @@ from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness, TaskReport
 from orchestrator.run_store import RunStore
 from orchestrator.workflow import WorkflowOutcome
+
+pytestmark = pytest.mark.medium
 
 _HARNESS_SRC_PATH = Path(__file__).parent.parent / 'src' / 'orchestrator' / 'harness.py'
 
@@ -331,11 +334,11 @@ class TestRetryCapUsesRequeueHistoryAccessor:
 # (e) Startup: finish_startup() precedes the first acquire_next() (step-11/12)
 # ---------------------------------------------------------------------------
 
+@pytest.mark.usefixtures('no_leftover_verify_scopes')
 class TestFinishStartupCalledBeforeFirstAcquireNext:
     """(e) ``scheduler.finish_startup()`` is invoked after the startup
     reconcile sweeps and strictly before the first ``acquire_next()`` call."""
 
-    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_finish_startup_precedes_first_acquire_next(
         self, tmp_path: Path, mock_orch_config,

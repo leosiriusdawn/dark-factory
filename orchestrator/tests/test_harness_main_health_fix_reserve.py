@@ -31,7 +31,7 @@ from shared.psi import PsiSample
 from orchestrator.config import PsiAdmissionConfig
 from orchestrator.run_slots import DispatchScope
 
-pytestmark = pytest.mark.host
+pytestmark = pytest.mark.medium
 
 _LONG_POLL = 3600.0
 _GENERAL_SLOTS = 18
