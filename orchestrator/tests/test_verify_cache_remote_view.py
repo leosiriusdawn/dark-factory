@@ -31,11 +31,13 @@ from _verify_cache_fixtures import (
     clear_markers,
     commit_edit,
     entries_for,
+    gate_code,
     head_of,
     merge_pool,
     module_legs,
     module_units,
     outcomes_of,
+    pin_interpreter,
     ran_legs,
     record_run,
     row_units,
@@ -402,17 +404,10 @@ def seam(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, markers: Path) -> None
     use_real_legs(tmp_path, monkeypatch, markers)
 
 
-async def _gate_code() -> str:
-    """The code identity a runner keys under: this gate checkout's HEAD, so both hosts' keys can be equal."""
-    code = (await CacheAccess.on_runner()).orchestrator_code
-    assert isinstance(code, str), code
-    return code
-
-
 async def _recorded_then_beta_edited(repo, modules, registry, store) -> dict[str, Entry]:
     """Every unit's green recorded by a local merge gate at HEAD, then a beta-only commit."""
     config = cache_config(repo, _BOTH_ON)
-    pool = merge_pool(repo, config, modules, registry, store, code=await _gate_code())
+    pool = merge_pool(repo, config, modules, registry, store, code=await gate_code())
     first = await pool.dispatch(head_of(repo), build_merge_verify_spec(config, modules, None))
     assert first.passed, first.summary
     recorded = await entries_for(registry, first)
@@ -502,7 +497,7 @@ class TestTheRunnerDecidesAgainstTheShippedView:
     async def test_a_task_runner_replays_alpha_from_an_on_view(self, repo, modules, registry, markers):
         config = cache_config(repo, _BOTH_ON)
         (repo / '.task').mkdir()
-        access = CacheAccess(registry, await _gate_code())
+        access = CacheAccess(registry, await gate_code())
         recorded = await record_run(registry, await task_verify(repo, config, modules, access, _TASK_FILES))
         assert module_units('alpha') <= set(recorded)
         commit_edit(repo, 'beta/src/beta/__init__.py', 'B = 2\n')
@@ -897,18 +892,6 @@ def laptop_checkout(repo: Path, tmp_path: Path) -> Path:
     return checkout
 
 
-def _pin_interpreter(checkout: Path, version_info: str) -> None:
-    """Give *checkout* a venv of interpreter *version_info*, excluded so its working copy stays clean."""
-    exclude = Path(workspace_git(checkout, 'rev-parse', '--path-format=absolute', '--git-path', 'info/exclude'))
-    exclude.parent.mkdir(parents=True, exist_ok=True)
-    with exclude.open('a') as excluded:
-        excluded.write('.venv/\n')
-    (checkout / '.venv').mkdir()
-    (checkout / '.venv' / 'pyvenv.cfg').write_text(
-        f'home = /usr/bin\nimplementation = CPython\nversion_info = {version_info}\n',
-    )
-
-
 def _remote_pool(
     laptop: _Laptop, repo: Path, registry: Registry, store: EventStore, modes: VerifyCacheConfig,
 ) -> VerifyRunnerPool:
@@ -980,7 +963,7 @@ class TestARemoteMergeGateThroughTheRealRemoteRunner:
         self, repo, modules, registry, store, laptop_checkout,
     ):
         await _recorded_then_beta_edited(repo, modules, registry, store)
-        _pin_interpreter(laptop_checkout, '3.99.0.final.0')
+        pin_interpreter(laptop_checkout, '3.99.0.final.0')
         merge_sha = head_of(repo)
         pool = _remote_pool(_Laptop(laptop_checkout, VerifyCacheConfig()), repo, registry, store, _BOTH_ON)
 
@@ -1246,7 +1229,7 @@ async def _task_green_recorded_then_beta_edited(
     """Every unit's green recorded by a local task verify, then a beta-only commit and the spec of its tip."""
     config = cache_config(repo, _BOTH_ON)
     (repo / '.task').mkdir()
-    access = CacheAccess(registry, await _gate_code())
+    access = CacheAccess(registry, await gate_code())
     recorded = await record_run(registry, await task_verify(repo, config, modules, access, _TASK_FILES))
     assert module_units('alpha') <= set(recorded)
     commit_edit(repo, 'beta/src/beta/__init__.py', 'B = 2\n')

@@ -8,6 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+import pytest_asyncio
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
 from _verify_cache_fixtures import module_units, row_units, units_by_id
 from _verify_cache_gate_fixture import KEYED_MODULES, NEVER_MODULE, GateWorkspace
@@ -21,9 +22,9 @@ _KEYED_UNITS = frozenset(unit_id for module in KEYED_MODULES for unit_id in modu
 _NEVER_UNITS = frozenset(module_units(NEVER_MODULE))
 
 
-@pytest.fixture
-def gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> GateWorkspace:
-    return GateWorkspace.build(tmp_path, monkeypatch)
+@pytest_asyncio.fixture
+async def gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> GateWorkspace:
+    return await GateWorkspace.build(tmp_path, monkeypatch)
 
 
 @pytest.mark.asyncio
@@ -33,6 +34,8 @@ async def test_row_1_first_gate_records(gate):
     assert result.passed, result.summary
     units = units_by_id(result)
     assert {units[unit_id].outcome for unit_id in _KEYED_UNITS | _NEVER_UNITS} == {UnitOutcome.RAN_GREEN}
+    for module in (*KEYED_MODULES, NEVER_MODULE):
+        assert gate.ran_legs(module) == {'test', 'lint', 'type'}, module
     assert set(await gate.entries(result)) == _KEYED_UNITS
     live = await gate.registry.candidates(sorted(_KEYED_UNITS), per_unit=16)
     assert sorted(candidate.unit_id for candidate in live) == sorted(_KEYED_UNITS)

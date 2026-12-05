@@ -228,6 +228,25 @@ def head_of(repo: Path) -> str:
     return workspace_git(repo, 'rev-parse', 'HEAD')
 
 
+def pin_interpreter(checkout: Path, version_info: str) -> None:
+    """Give *checkout* a venv of interpreter *version_info*, excluded so its working copy stays clean."""
+    exclude = Path(workspace_git(checkout, 'rev-parse', '--path-format=absolute', '--git-path', 'info/exclude'))
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    with exclude.open('a') as excluded:
+        excluded.write('.venv/\n')
+    (checkout / '.venv').mkdir(exist_ok=True)
+    (checkout / '.venv' / 'pyvenv.cfg').write_text(
+        f'home = /usr/bin\nimplementation = CPython\nversion_info = {version_info}\n',
+    )
+
+
+async def gate_code() -> str:
+    """The code identity a runner keys under: this gate checkout's HEAD, so both hosts' keys can be equal."""
+    code = (await CacheAccess.on_runner()).orchestrator_code
+    assert isinstance(code, str), code
+    return code
+
+
 def row_units(row: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     return {unit['unit']: unit for unit in row['data']['units']}
 
