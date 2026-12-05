@@ -154,12 +154,13 @@ def dependency_start_refusal(
     tip_checks: Mapping[str, ChecksAtCommit],
     *,
     deterministic: bool,
+    escaped: bool = False,
 ) -> QueuedWorkRefusal | None:
     """Why *task* may not start on its *sealed_dependencies*, or None when it may (PRD 5.3, 5.4).
 
-    It must be a code task with no milestone outside any train, and every
+    It must be a code task with no milestone outside any train, every
     sealed dependency's checks must read PASSED at its branch tip in
-    *tip_checks*.  First match wins.
+    *tip_checks*, and it must not be *escaped*.  First match wins.
     """
     if deterministic:
         return QueuedWorkRefusal.NOT_CODE_TASK
@@ -174,6 +175,8 @@ def dependency_start_refusal(
         return QueuedWorkRefusal.DEPENDENCY_CHECK_FAILED
     if any(verdict is not ChecksAtCommit.PASSED for verdict in verdicts):
         return QueuedWorkRefusal.DEPENDENCY_CHECK_UNREAD
+    if escaped:
+        return QueuedWorkRefusal.STORM_ESCAPE
     return None
 
 

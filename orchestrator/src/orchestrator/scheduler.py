@@ -16,6 +16,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
+from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -28,6 +29,7 @@ from typing import (
 
 from shared import safe_io
 from shared.account_reserve import WorkClass
+from shared.built_on_edge import EdgeKind
 from shared.capability_manifest import CHECK_SUBJECT_FIELD
 from shared.cli_invoke import is_server_error_status
 from shared.declared_checks import declared_checks
@@ -87,7 +89,7 @@ from orchestrator.already_landed_tick_view import (
     PendingEscalationsByTask,
 )
 from orchestrator.anchor_coverage_gate import AnchorCoverageGate
-from orchestrator.attempt_register import AttemptId, AttemptOrigin, AttemptRegister
+from orchestrator.attempt_register import AttemptId, AttemptOrigin, AttemptRegister, AttemptState
 from orchestrator.blocker_liveness import LockWorld
 from orchestrator.config import (
     DEFAULT_TIER,
@@ -101,6 +103,7 @@ from orchestrator.config import (
 )
 from orchestrator.delivered_check_owner import derive_check_owner
 from orchestrator.delivered_checks import (
+    ChecksAtCommit,
     DeliveredCheckResult,
     descriptor_digest,
     run_delivered_check,
@@ -108,6 +111,7 @@ from orchestrator.delivered_checks import (
 from orchestrator.dependency_verdict import (
     DepKind,
     DepState,
+    DepsVerdict,
     UnfinishedDependencyGraph,
     deps_verdict,
     task_external_deps,
@@ -153,6 +157,7 @@ from orchestrator.queued_work_claim import (
     RequeueStreaks,
     SealedHolder,
     UnfinishedDependency,
+    dependency_start_refusal,
     plan_built_on,
 )
 from orchestrator.recovery_emission import (
@@ -210,6 +215,7 @@ from orchestrator.task_priority import TaskPriority
 from orchestrator.task_status import ACTIVE_TASK_STATUSES, TERMINAL_STATUSES
 from orchestrator.time_sources import resolve_monotonic_time_source, resolve_wall_time_source
 from orchestrator.timed_gates import timed_gates
+from orchestrator.tip_checks import TipChecks
 from orchestrator.work_product import (
     BranchWork,
     WorkProductProbe,
@@ -1255,6 +1261,11 @@ class TickContext:
     ``reserve_holds`` names, by task id, the tasks the allowance reserve held
     back this tick (:meth:`Scheduler._dispatch_eligibility`). Only dispatch is
     held: the landed consults still see them (:meth:`landed_consult_tasks`).
+
+    ``sealed_tasks`` and ``tip_checks`` are the reads a start on queued work
+    decides on (:meth:`Scheduler._phase_queued_work_reads`): the tasks whose
+    live attempt is sealed, and each sealed dependency's checks at its branch
+    tip.  Both stay empty with ``early_start.enabled`` off.
     """
 
     tasks: list[dict]
@@ -1280,6 +1291,8 @@ class TickContext:
     dropped_at_confirmation: set[str] = field(default_factory=set)
     tasks_read_at: datetime | None = None
     reserve_holds: dict[str, ReserveHold] = field(default_factory=dict)
+    sealed_tasks: frozenset[str] = frozenset()
+    tip_checks: dict[str, ChecksAtCommit] = field(default_factory=dict)
 
     def tier_of(self, task_id: str, task: dict) -> str:
         """*task_id*'s tier this tick: its effective priority, else its own ``priority`` coerced."""
@@ -1301,6 +1314,10 @@ class TickContext:
 # `TickOutcome(assignment=None)` (idle tick) since `None` is itself a valid
 # terminal value — this sentinel disambiguates continue-vs-terminate.
 _CONTINUE = object()
+
+# The default of the dispatch gates' tip_checks input: no sealed dependency's
+# checks read, so no start on queued work is admitted.
+_NO_TIP_CHECKS: Mapping[str, ChecksAtCommit] = MappingProxyType({})
 
 
 @dataclass(frozen=True)
@@ -1583,6 +1600,7 @@ class Scheduler:
         'redispatch_stranded_blocked',
         'external_dep_policy',
         'delivered_check_gate',
+        'queued_work_reads',
         'drain_park_eviction',
         'park_gc',
         'stamp_milestone',
@@ -1681,6 +1699,11 @@ class Scheduler:
         self._remembered_refusals = RememberedRefusals()
         self._requeue_streaks = RequeueStreaks()
         self._queued_work_refusals: dict[str, QueuedWorkRefusal] = {}
+        self._tip_checks = TipChecks(
+            str(config.project_root),
+            config.git.branch_prefix,
+            config.delivered_checks.check_timeout_secs,
+        )
         self.lock_table = ModuleLockTable(
             config,
             wall_time_source=self._wall_now,
@@ -4962,6 +4985,8 @@ class Scheduler:
         delivered_check_cache: dict[str, bool] | None = None,
         terminal_dep_records: dict[str, dict] | None = None,
         deferred_terminal_deps: Collection[str] = frozenset(),
+        sealed_dependencies: frozenset[str] = frozenset(),
+        tip_checks: Mapping[str, ChecksAtCommit] = _NO_TIP_CHECKS,
     ) -> DispatchEligibility:
         """Whether *task* is a dispatch candidate: not started, through :meth:`_passes_dispatch_gates`, and not held by the allowance reserve.
 
@@ -4984,6 +5009,8 @@ class Scheduler:
             delivered_check_cache=delivered_check_cache,
             terminal_dep_records=terminal_dep_records,
             deferred_terminal_deps=deferred_terminal_deps,
+            sealed_dependencies=sealed_dependencies,
+            tip_checks=tip_checks,
         )
         if not eligible:
             return DispatchEligibility(False, signal)
@@ -5022,6 +5049,8 @@ class Scheduler:
         delivered_check_cache: dict[str, bool] | None = None,
         terminal_dep_records: dict[str, dict] | None = None,
         deferred_terminal_deps: Collection[str] = frozenset(),
+        sealed_dependencies: frozenset[str] = frozenset(),
+        tip_checks: Mapping[str, ChecksAtCommit] = _NO_TIP_CHECKS,
     ) -> tuple[bool, str | None]:
         """Check whether *task* passes every dispatch gate but the started check.
 
@@ -5035,22 +5064,22 @@ class Scheduler:
         the responsibility of :meth:`_gc_expired_cooldowns`, which is called
         once per tick from :meth:`acquire_next` before any dispatch loop.
 
-        *tasks_by_id* is forwarded to :meth:`_deps_satisfied` to enable the
+        *tasks_by_id* is forwarded to ``deps_verdict`` to enable the
         intra-train merge-deferred allowance (PRD § 9.3).  When ``None``
         (the default), the allowance is disabled — behaviour is identical to
         today.  Both ``acquire_next`` call sites pass the per-tick snapshot.
 
         *external_status_cache* and *external_resolver_failed* are forwarded
-        to :meth:`_deps_satisfied` for the cross-project external dep gate.
+        to ``deps_verdict`` for the cross-project external dep gate.
         When both default (``None``/``False``), the external gate is skipped —
         behaviour is byte-identical to the pre-external-dep implementation.
 
-        *delivered_check_cache* is forwarded to :meth:`_deps_satisfied` for
+        *delivered_check_cache* is forwarded to ``deps_verdict`` for
         the delivered-check dep-gate (capability-delivered-checks PRD, task
         delta).  When ``None`` (the default), the gate is skipped —
         byte-identical to the pre-delivered-check implementation.
 
-        *terminal_dep_records* is forwarded to :meth:`_deps_satisfied` as the
+        *terminal_dep_records* is forwarded to ``deps_verdict`` as the
         additive fallback source for a TERMINAL dep missing from
         *tasks_by_id* (task 2692, δ/ε follow-up — the active-only
         ``get_tasks`` fetch excludes done/cancelled producers). When ``None``
@@ -5062,6 +5091,10 @@ class Scheduler:
         Park GC evaluates the same three caches through
         ``dependency_verdict.py::deps_verdict`` (task 6518), so it and
         dispatch read one dependency predicate.
+
+        *sealed_dependencies* and *tip_checks* admit a start on queued work
+        (:meth:`_dependencies_admit_start`); their defaults give today's
+        dependency answer.
 
         Returns ``(True, signal_label)`` when all gates pass.
         Returns ``(False, None)`` when any gate fails.  ``signal_label`` is
@@ -5098,14 +5131,16 @@ class Scheduler:
         cooldown_deadline = self._requeue_until.get(tid)
         if cooldown_deadline is not None and self._time_source() < cooldown_deadline:
             return False, None
-        if not self._deps_satisfied(
+        verdict = deps_verdict(
             task, status_map, tasks_by_id,
             external_status_cache=external_status_cache,
             external_resolver_failed=external_resolver_failed,
             delivered_check_cache=delivered_check_cache,
             terminal_dep_records=terminal_dep_records,
             deferred_terminal_deps=deferred_terminal_deps,
-        ):
+            sealed_dependencies=sealed_dependencies,
+        )
+        if not self._dependencies_admit_start(task, tid, verdict, tip_checks):
             return False, None
         signal_label = self._dispatch_cooldown_signal(task)
         if self._dispatch_cooldown_active(tid, signal_label):
@@ -5123,6 +5158,30 @@ class Scheduler:
             )
             return False, None
         return True, signal_label
+
+    def _dependencies_admit_start(
+        self, task: dict, tid: str, verdict: DepsVerdict, tip_checks: Mapping[str, ChecksAtCommit],
+    ) -> bool:
+        """Whether *verdict* lets *task* start: satisfied, or waiting only on sealed dependencies it may be built on."""
+        if verdict.satisfied:
+            return True
+        return bool(verdict.sealed_dependencies) and self._dependency_start_refusal(
+            task, tid, verdict.sealed_dependencies, tip_checks,
+        ) is None
+
+    def _dependency_start_refusal(
+        self,
+        task: dict,
+        tid: str,
+        sealed_dependencies: frozenset[str],
+        tip_checks: Mapping[str, ChecksAtCommit],
+    ) -> QueuedWorkRefusal | None:
+        """Why *task* may not start on its *sealed_dependencies*: ``queued_work_claim.py::dependency_start_refusal`` on this scheduler's facts."""
+        return dependency_start_refusal(
+            task, sealed_dependencies, tip_checks,
+            deterministic=self.is_deterministic(task),
+            escaped=self._requeue_streaks.escaped(tid),
+        )
 
     def _bump_skip_and_maybe_park(
         self,
@@ -6961,6 +7020,67 @@ class Scheduler:
             )
             return {}
 
+    async def _phase_queued_work_reads(self, ctx: TickContext) -> object:
+        """The reads a start on queued work decides on (plans/start-on-queued-work-prd.md 5.3, 5.4).
+
+        Reads: ``ctx.tasks``, ``ctx.tasks_by_id``.  Writes:
+        ``ctx.sealed_tasks``, ``ctx.tip_checks``, and the refusal
+        :meth:`queued_work_refusal` reports for each pending task whose
+        unfinished dependencies are all sealed.  With ``early_start.enabled``
+        off it reads nothing.  A raise degrades to empty reads with a
+        WARNING, so no task starts on a sealed dependency this pass.  Always
+        continues.
+        """
+        if not self.config.early_start.enabled:
+            return _CONTINUE
+        try:
+            await self._read_queued_work(ctx)
+        except Exception:
+            logger.warning(
+                'Start-on-queued-work reads raised; no task starts on a sealed '
+                'dependency this pass',
+                exc_info=True,
+            )
+            ctx.sealed_tasks, ctx.tip_checks = frozenset(), {}
+        return _CONTINUE
+
+    async def _read_queued_work(self, ctx: TickContext) -> None:
+        """Fill ``ctx.sealed_tasks`` and ``ctx.tip_checks``, then record each waiting dependent's refusal."""
+        ctx.sealed_tasks = frozenset(task_id for task_id in ctx.tasks_by_id if self._is_sealed(task_id))
+        waiting = self._waiting_on_sealed(ctx.tasks, ctx.sealed_tasks)
+        for dependency in sorted(frozenset().union(*waiting.values())):
+            ctx.tip_checks[dependency] = await self._tip_verdict(ctx.tasks_by_id[dependency])
+        for task_id, dependencies in waiting.items():
+            reason = self._dependency_start_refusal(
+                ctx.tasks_by_id[task_id], task_id, dependencies, ctx.tip_checks,
+            )
+            if reason is None:
+                self._queued_work_refusals.pop(task_id, None)
+            else:
+                self._note_queued_work_refusal(task_id, reason)
+
+    def _waiting_on_sealed(self, tasks: list[dict], sealed: frozenset[str]) -> dict[str, frozenset[str]]:
+        """Each pending task whose unfinished dependencies are all in *sealed*, with those dependencies."""
+        waiting: dict[str, frozenset[str]] = {}
+        for task in tasks:
+            if task.get('status') != TaskStatus.PENDING:
+                continue
+            task_id = str(task.get('id'))
+            dependencies = self._unfinished_deps.unfinished_deps.get(task_id, frozenset())
+            if dependencies and dependencies <= sealed:
+                waiting[task_id] = dependencies
+        return waiting
+
+    async def _tip_verdict(self, dependency: dict) -> ChecksAtCommit:
+        """*dependency*'s checks at its branch tip; PASSED without git while the delivered-check gate is off."""
+        if not self.config.delivered_checks.enabled:
+            return ChecksAtCommit.PASSED
+        return await self._tip_checks.verdict(str(dependency['id']), dependency.get('metadata'))
+
+    def _is_sealed(self, task_id: str) -> bool:
+        attempt = self._attempts.current(task_id)
+        return attempt is not None and self._attempts.state(attempt) is AttemptState.SEALED
+
     async def _phase_stamp_milestone(self, ctx: TickContext) -> object:
         """Stamp the frozen-once ``milestone_deps_satisfied_at`` anchor.
 
@@ -7682,7 +7802,7 @@ class Scheduler:
         return True, signal
 
     def _tick_eligibility(self, ctx: TickContext, task: dict, tid: str) -> DispatchEligibility:
-        """:meth:`_dispatch_eligibility` with this tick's caches; a reserve hold is recorded in ``ctx.reserve_holds``."""
+        """:meth:`_dispatch_eligibility` with this tick's caches and queued-work reads; a reserve hold is recorded in ``ctx.reserve_holds``."""
         verdict = self._dispatch_eligibility(
             task, tid, ctx.status_map, ctx.tasks_by_id,
             external_status_cache=ctx.external_cache,
@@ -7690,6 +7810,8 @@ class Scheduler:
             delivered_check_cache=ctx.delivered_check_cache,
             terminal_dep_records=ctx.terminal_dep_records,
             deferred_terminal_deps=ctx.deferred_terminal_deps,
+            sealed_dependencies=ctx.sealed_tasks,
+            tip_checks=ctx.tip_checks,
         )
         if verdict.reserve_hold is not None:
             ctx.reserve_holds[tid] = verdict.reserve_hold
@@ -8126,7 +8248,11 @@ class Scheduler:
     async def _judge_claimed_row(
         self, ctx: TickContext, task_id: str, snapshot_row: dict,
     ) -> _ConfirmedClaim | _DispatchRefusal:
-        """The store's verdict on a claimed winner.  The fresh dependency statuses overlay the tick's status map; every other gate input is the tick's."""
+        """The store's verdict on a claimed winner.  The fresh dependency statuses overlay the tick's status map; every other gate input is the tick's.
+
+        Only the dependencies the claim was built on may still be unfinished,
+        so a dependency the re-read row gained refuses it, sealed or not.
+        """
         refreshed = await self._refresh_dispatch_row(snapshot_row)
         if isinstance(refreshed, TaskReadFailed):
             logger.warning(
@@ -8148,6 +8274,8 @@ class Scheduler:
                 delivered_check_cache=ctx.delivered_check_cache,
                 terminal_dep_records=ctx.terminal_dep_records,
                 deferred_terminal_deps=ctx.deferred_terminal_deps,
+                sealed_dependencies=self._claimed_dependencies(task_id),
+                tip_checks=ctx.tip_checks,
             )
         if not passes:
             logger.info(
@@ -8157,6 +8285,14 @@ class Scheduler:
             )
             return _DispatchRefusal.NO_LONGER_DISPATCHABLE
         return _ConfirmedClaim(fresh, signal)
+
+    def _claimed_dependencies(self, task_id: str) -> frozenset[str]:
+        """The dependencies *task_id*'s claim was built on: its DEPENDENCY edges' tasks."""
+        return frozenset(
+            edge.built_on.task_id
+            for edge in self.lock_table.built_on_of(task_id)
+            if edge.kind is EdgeKind.DEPENDENCY
+        )
 
     def _note_park_refusal(
         self, ctx: TickContext, task_id: str, modules: list[str], tier: str

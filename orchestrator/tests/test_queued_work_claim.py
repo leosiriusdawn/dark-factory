@@ -232,6 +232,17 @@ class TestDependencyStartRefusal:
 
         assert dependency_start_refusal(_task(), sealed, checks, deterministic=False) is refusal
 
+    def test_an_escaped_task_is_refused_once_everything_else_passes(self):
+        sealed = frozenset({'P'})
+        passed, failed = {'P': ChecksAtCommit.PASSED}, {'P': ChecksAtCommit.FAILED}
+
+        assert dependency_start_refusal(
+            _task(), sealed, passed, deterministic=False, escaped=True,
+        ) is Refusal.STORM_ESCAPE
+        assert dependency_start_refusal(
+            _task(), sealed, failed, deterministic=False, escaped=True,
+        ) is Refusal.DEPENDENCY_CHECK_FAILED
+
     def test_the_wire_values(self):
         assert {refusal.value for refusal in QueuedWorkRefusal} == {
             'dependency_not_sealed', 'dependency_script_check', 'dependency_check_failed',
