@@ -5207,10 +5207,11 @@ class OrchestratorConfig(BaseSettings):
     strict_mcp_config: bool = Field(
         default=False,
         description=(
-            'Scope every TaskWorkflow agent invocation to ONLY the orchestrator-built '
-            'mcp_config (--strict-mcp-config), ignoring the ambient project .mcp.json. '
-            'False in production (argv unchanged); EVAL_PROFILE sets it True so an eval '
-            'agent cannot reach live escalation / task DB / fused-memory (task 4757).'
+            'Scope every orchestrator role invocation (TaskWorkflow, steward, review '
+            'checkpoint) to ONLY the orchestrator-built mcp_config (--strict-mcp-config), '
+            'ignoring the ambient project .mcp.json. Code default False; a project opts in '
+            'in its own yaml. EVAL_PROFILE sets it True so an eval agent cannot reach live '
+            'escalation / task DB / fused-memory (task 4757).'
         ),
     )
 

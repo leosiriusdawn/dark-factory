@@ -20,6 +20,7 @@ from shared.cli_invoke import (
     invoke_with_cap_retry,
 )
 
+from orchestrator.agents.invocation_scope import invocation_scope
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.agents.roles import (
     DEEP_REVIEW_DEFECT_FILING,
@@ -362,6 +363,7 @@ class ReviewCheckpoint:
                 allowed_tools=DEEP_REVIEWER.allowed_tools or None,
                 disallowed_tools=DEEP_REVIEWER.disallowed_tools or None,
                 mcp_config=mcp_config,
+                strict_mcp_config=invocation_scope(self.config, DEEP_REVIEWER).strict_mcp_config,
                 effort=decision.effort,
                 backend=backend,
                 work_class=WorkClass(
