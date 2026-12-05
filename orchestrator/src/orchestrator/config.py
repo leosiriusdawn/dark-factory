@@ -1466,6 +1466,15 @@ class EarlyStartConfig(BaseModel):
         ge=1,
         description='Unknown answers in a row to the landed question after which one escalation is raised.',
     )
+    requeue_streak_alert: int = Field(
+        default=3,
+        ge=1,
+        description=(
+            'A task requeued without a count this many times in a row is offered only '
+            'ordinary starts until it next starts, with one escalation '
+            '(plans/start-on-queued-work-prd.md section 5.4).'
+        ),
+    )
 
 
 class SpeculationProbeConfig(BaseModel):
