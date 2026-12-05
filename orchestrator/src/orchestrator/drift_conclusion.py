@@ -154,7 +154,9 @@ async def conclude(
     """Conclude one drift check from its first two legs.
 
     A disagreement re-runs the failing leg once on its own host at
-    *merge_sha*: a pass there FLAKED, a completed failure DIVERGED.
+    *merge_sha*: a pass there FLAKED. A second completed failure is then
+    run at the main tip when that tip descends from *merge_sha*: a pass
+    there FIXED_SINCE, anything else DIVERGED.
     """
     found = functools.partial(DriftFinding, merge_sha=merge_sha, local=local, remote=remote)
     if not (local.completed and remote.completed):
@@ -169,4 +171,12 @@ async def conclude(
         return found(DriftOutcome.NO_RESULT, rerun=rerun, reason=NoResultReason.RERUN_INCOMPLETE)
     if rerun.passed:
         return found(DriftOutcome.FLAKED, rerun=rerun)
-    return found(DriftOutcome.DIVERGED, rerun=rerun)
+    tip_run = await _run_at_descendant_tip(probe, failing)
+    if tip_run is not None and tip_run.passed:
+        return found(DriftOutcome.FIXED_SINCE, rerun=rerun, tip_run=tip_run)
+    return found(DriftOutcome.DIVERGED, rerun=rerun, tip_run=tip_run)
+
+
+async def _run_at_descendant_tip(probe: DivergenceProbe, failing: DriftLegRun) -> DriftLegRun | None:
+    tip = await probe.descendant_tip(failing.sha)
+    return None if tip is None else await _run_again(probe, failing, tip)
