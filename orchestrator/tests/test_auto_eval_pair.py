@@ -1,16 +1,30 @@
 """Tests for ``orchestrator.auto_eval_pair``: the auto-eval original/redo pair rule.
 
 The pure rule (who holds whom, and what counts as a landed partner) is tested
-directly on ``AutoEvalPair`` and ``PartnerLanding``.
+directly on ``AutoEvalPair`` and ``PartnerLanding``. ``branch_adds_nothing`` is
+tested against real git repositories built by ``_landing_git_scenarios``,
+because what it answers is defined by what git does to rebased and merged
+histories.
 """
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
+from _landing_git_scenarios import (
+    LandingRepo,
+    build_merged_landing,
+    build_rebased_landing,
+    build_unlanded_branch,
+)
 
-from orchestrator.auto_eval_pair import AutoEvalPair, PartnerLanding
+from orchestrator.auto_eval_pair import AutoEvalPair, PartnerLanding, branch_adds_nothing
+from orchestrator.config import GitConfig
+from orchestrator.git_ops import GitOps
+
+pytestmark = pytest.mark.medium
 
 
 def _row(task_id: str, metadata: object, status: str = 'pending') -> dict[str, Any]:
@@ -124,3 +138,66 @@ def test_partner_landing_note_names_partner_and_commit() -> None:
 
     assert '9' in note
     assert 'abc123' in note
+
+
+@pytest.fixture
+def git_repo(tmp_path: Path) -> Path:
+    """A temporary git repository with an initial commit on ``main``."""
+    root = tmp_path / 'repo'
+    root.mkdir()
+    repo = LandingRepo.init(root)
+    repo.git('config', 'user.email', 'test@test.com')
+    repo.git('config', 'user.name', 'Test')
+    repo.commit('chore: initial commit', {'README.md': '# Test\n'})
+    return root
+
+
+@pytest.fixture
+def git_config() -> GitConfig:
+    return GitConfig(
+        main_branch='main',
+        branch_prefix='task/',
+        remote='origin',
+        worktree_dir='.worktrees',
+        push_after_advance=False,
+    )
+
+
+@pytest.fixture
+def git_ops(git_config: GitConfig, git_repo: Path) -> GitOps:
+    return GitOps(git_config, git_repo)
+
+
+@pytest.fixture
+def repo(git_repo: Path) -> LandingRepo:
+    return LandingRepo(git_repo)
+
+
+@pytest.mark.asyncio
+class TestBranchAddsNothing:
+    async def test_absent_branch_adds_nothing(self, git_ops: GitOps) -> None:
+        assert await branch_adds_nothing(git_ops, 'task/2667') is True
+
+    async def test_merged_branch_adds_nothing(self, git_ops: GitOps, repo: LandingRepo) -> None:
+        scenario = build_merged_landing(repo)
+
+        assert await branch_adds_nothing(git_ops, scenario.branch) is True
+
+    async def test_rebased_branch_whose_patches_are_on_main_adds_nothing(
+        self, git_ops: GitOps, repo: LandingRepo
+    ) -> None:
+        scenario = build_rebased_landing(repo)
+
+        assert await branch_adds_nothing(git_ops, scenario.branch) is True
+
+    async def test_branch_at_main_with_no_commits_of_its_own_adds_nothing(
+        self, git_ops: GitOps, repo: LandingRepo
+    ) -> None:
+        repo.git('branch', 'task/2667', 'main')
+
+        assert await branch_adds_nothing(git_ops, 'task/2667') is True
+
+    async def test_unlanded_branch_adds_something(self, git_ops: GitOps, repo: LandingRepo) -> None:
+        scenario = build_unlanded_branch(repo)
+
+        assert await branch_adds_nothing(git_ops, scenario.branch) is False
