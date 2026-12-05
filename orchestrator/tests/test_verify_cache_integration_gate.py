@@ -11,14 +11,25 @@ from pathlib import Path
 import pytest
 import pytest_asyncio
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
-from _verify_cache_fixtures import LOG_MODES, module_units, row_units, units_by_id
+from _verify_cache_fixtures import (
+    LOG_MODES,
+    ON_MODES,
+    head_of,
+    module_units,
+    row_units,
+    units_by_id,
+)
 from _verify_cache_gate_fixture import KEYED_MODULES, KEYED_UNITS, NEVER_MODULE, GateWorkspace
+from _verify_cache_remote_host import LAPTOP, shipped_view
 
 from orchestrator import verify_plan
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_cache import keys
+from orchestrator.verify_cache.modes import CacheMode
+from orchestrator.verify_cache.registry import Entry
 from orchestrator.verify_evidence import Leg, UnitOutcome
 from orchestrator.verify_plan import PlannedRun, ScopeKind
+from orchestrator.verify_runner import RunnerUnavailable
 
 pytestmark = [pytest.mark.medium, pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)]
 
@@ -361,3 +372,126 @@ async def test_row_20_branch_edited_test_ignores_mains_recording(gate):
     assert 't1' in gate.ran_tests('alpha')
     assert 't1' not in gate.hits(task, 'alpha')
     assert 't1' not in gate.hits(merge, 'alpha')
+
+
+#: The dispatcher's modes for a remote gate: the merge role and its remote replay both on.
+_REMOTE_ON = ON_MODES.model_copy(update={'remote_task_mode': CacheMode.ON, 'remote_merge_mode': CacheMode.ON})
+#: R's own host modes, which a shipped view's mode overrides.
+_HOST_ON = ON_MODES
+_BETA_EDIT = ('beta/src/beta/__init__.py', 'B = 2\n')
+
+
+def _entry_ids(entries: tuple[Entry, ...] | list[Entry]) -> dict[str, int]:
+    return {entry.unit_id: entry.entry_id for entry in entries}
+
+
+def _alpha_entry_ids(recorded: dict[str, Entry]) -> dict[str, int]:
+    return {unit_id: recorded[unit_id].entry_id for unit_id in module_units('alpha')}
+
+
+@pytest.mark.asyncio
+async def test_row_21_remote_green_recorded_then_replayed_and_consumed(gate):
+    pool = gate.remote_pool(gate.remote(), _REMOTE_ON)
+    first = await gate.dispatch(pool)
+    assert first.passed, first.summary
+    first_entries = await gate.entries(first)
+    gate.commit(*_BETA_EDIT)
+    merge_sha = head_of(gate.repo)
+
+    result = await gate.dispatch(pool)
+
+    assert result.passed, result.summary
+    first_row, row = gate.events()
+    assert (first_row['data']['runner'], row['data']['runner']) == (LAPTOP, LAPTOP)
+    units = row_units(row)
+    for unit_id in module_units('alpha'):
+        assert units[unit_id]['outcome'] == 'cache_hit'
+        assert units[unit_id]['evidence_event_id'] == first_entries[unit_id].evidence_event_id == first_row['id']
+    assert _entry_ids(await gate.registry.consumed_for(merge_sha)) == _alpha_entry_ids(first_entries)
+    assert not gate.ran_legs('alpha')
+    assert gate.ran_legs('beta') == _ALL_LEGS
+    recorded = await gate.entries(result)
+    for unit_id in module_units('beta'):
+        assert (recorded[unit_id].evidence_event_id, recorded[unit_id].sha) == (row['id'], merge_sha)
+
+
+@pytest.mark.asyncio
+async def test_row_22a_local_green_replays_on_a_remote_whose_keyed_inputs_agree(gate):
+    recorded = await gate.entries(await gate.recorded_gate())
+    gate.commit(*_BETA_EDIT)
+    merge_sha = head_of(gate.repo)
+
+    result = await gate.dispatch(gate.remote_pool(gate.remote(), _REMOTE_ON))
+
+    assert result.passed, result.summary
+    units = units_by_id(result)
+    for unit_id in module_units('alpha'):
+        assert units[unit_id].outcome is UnitOutcome.CACHE_HIT
+        assert units[unit_id].evidence_event_id == recorded[unit_id].evidence_event_id
+    assert not gate.ran_legs('alpha')
+    assert _entry_ids(await gate.registry.consumed_for(merge_sha)) == _alpha_entry_ids(recorded)
+
+
+@pytest.mark.asyncio
+async def test_row_22b_local_green_misses_on_a_remote_whose_interpreter_differs(gate):
+    await gate.recorded_gate()
+    gate.commit(*_BETA_EDIT)
+    merge_sha = head_of(gate.repo)
+
+    result = await gate.dispatch(gate.remote_pool(gate.remote(interpreter='3.99.0.final.0'), _REMOTE_ON))
+
+    assert result.passed, result.summary
+    assert {units_by_id(result)[unit_id].outcome for unit_id in module_units('alpha')} == {UnitOutcome.RAN_GREEN}
+    assert gate.ran_legs('alpha') == _ALL_LEGS
+    assert await gate.registry.consumed_for(merge_sha) == ()
+    assert len(await gate.registry.candidates([_ALPHA_TEST], per_unit=16)) == 2
+
+
+@pytest.mark.asyncio
+async def test_row_23_log_role_runs_every_unit_on_the_remote_and_consumes_nothing(gate):
+    recorded = await gate.entries(await gate.recorded_gate())
+    gate.commit(*_BETA_EDIT)
+    merge_sha = head_of(gate.repo)
+    logging_role = _REMOTE_ON.model_copy(update={'merge_mode': CacheMode.LOG})
+
+    result = await gate.dispatch(gate.remote_pool(gate.remote(modes=_HOST_ON), logging_role))
+
+    _every_keyed_unit_ran(gate, result)
+    local_row, row = gate.events()
+    assert local_row['data']['runner'] != row['data']['runner'] == LAPTOP
+    units = row_units(row)
+    for unit_id in module_units('alpha'):
+        assert units[unit_id]['outcome'] == 'would_hit'
+        assert units[unit_id]['evidence_event_id'] == recorded[unit_id].evidence_event_id == local_row['id']
+    assert await gate.registry.consumed_for(merge_sha) == ()
+
+
+@pytest.mark.asyncio
+async def test_row_24_green_evicted_between_ship_and_answer_is_no_verdict_and_never_reshipped(gate):
+    evicted = (await gate.entries(await gate.recorded_gate()))[_ALPHA_TEST]
+    gate.commit(*_BETA_EDIT)
+    remote = gate.remote()
+
+    async def evict_once() -> None:
+        remote.before_answer = None
+        await gate.registry.evict_key(evicted.key, 'row 24: evicted between ship and answer')
+
+    remote.before_answer = evict_once
+    pool = gate.remote_pool(remote, _REMOTE_ON)
+
+    with pytest.raises(RunnerUnavailable) as raised:
+        await gate.dispatch(pool)
+
+    assert raised.value.kind == 'no_verdict'
+    assert _ALPHA_TEST in str(raised.value) and evicted.key in str(raised.value)
+    shipped = shipped_view(remote.commands[0])
+    assert shipped is not None and evicted.candidate in shipped.candidates
+
+    result = await gate.dispatch(pool)
+
+    assert result.passed, result.summary
+    reshipped = shipped_view(remote.commands[-1])
+    assert reshipped is not None
+    assert evicted.key not in {candidate.key for candidate in reshipped.candidates}
+    assert units_by_id(result)[_ALPHA_TEST].outcome is UnitOutcome.RAN_GREEN
+    assert 'test' in gate.ran_legs('alpha')
