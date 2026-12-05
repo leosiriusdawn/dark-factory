@@ -24,6 +24,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+#### The `/cancel-with-children` skill and its prose sites (task 8146)
+
+A new skill, `skills/cancel-with-children/SKILL.md`, cancels a task together
+with a disposition for every live child: it reads `get_cancel_children`,
+decides each child with the decision table, and makes one
+`set_task_status(<id>, 'cancelled', children=..., superseded_by=...)` call, or
+`resolve_issue(action='abandon', ...)` when an L2 holds the task. Its `--late`
+mode resolves a cancel-children residue record, followed by `close_only`.
+`setup-host.sh` §8 wires it into `~/.claude/skills` (re-run it on an existing
+host). Contract: `plans/cancel-with-children-prd.md` §4.13, §4.15 and §5.
+
+- The skill's table is rendered from
+  `shared/src/shared/cancel_dispositions.py::DECISION_TABLE` and pinned to that
+  render by `tests/scripts/test_cancel_with_children_skill.py`.
+- Recon Stage 2 renders the shared cancel-children rules inside its Authority
+  Model, lists `get_cancel_children` among its tools, and points every cancel
+  instruction, in the system prompt and the user payload, at those rules. The
+  blanket "update dependent tasks" instruction is gone.
+- The escalation-watcher's supersession carve-out cancels through the skill,
+  and `irreversible_deletion` narrows to cancels that lose content (D7). A
+  `scope_violation` residue record is resolved with the skill's `--late` mode,
+  then `close_only`.
+- A review-all `cancel` lead action may carry `children`; the clerk passes it,
+  with `target` as `superseded_by`, in one `set_task_status`.
+
 #### The later gates age a task from its first-eligible stamp (task 9934)
 
 The scheduler keeps each task's first-eligible stamp in a new `first_eligible`
