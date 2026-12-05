@@ -124,7 +124,11 @@ from orchestrator.verify_cancel import (
     SSH_SERVER_ALIVE_INTERVAL,
     start_stdin_heartbeat,
 )
-from orchestrator.verify_categories import FailureCategory, _assert_sentinels_disjoint
+from orchestrator.verify_categories import (
+    FailureCategory,
+    IncompleteRunCause,
+    _assert_sentinels_disjoint,
+)
 from orchestrator.verify_evidence import verify_event_fields
 from orchestrator.verify_spec_shared import (
     VerifyCommand,
@@ -1033,6 +1037,7 @@ class LocalRunner:
                 summary=summary,
                 timed_out=timed_out,
                 category=category,
+                incomplete_causes=[IncompleteRunCause.TIMED_OUT] if timed_out else [],
                 # Task ε: carry the merge-flake observation through this FRESH
                 # result.  The scoped red WAS observed (and possibly suppressed),
                 # so the observation must still reach the dispatcher's recorder
