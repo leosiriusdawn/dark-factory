@@ -1137,6 +1137,8 @@ def make_steward(tmp_path: Path):
       - ``timeouts.steward`` / ``steward_completion_timeout`` — the
         spawn/completion-timeout path
       - ``fused_memory.url`` / ``fused_memory.project_id``
+      - ``strict_mcp_config`` = False, the code default (unassigned, a truthy
+        Mock would reach the dispatch kwargs through ``invocation_scope``)
       - ``stamp_stock_routing_config(config)`` — real ``routing.*`` containers, so
         anything NOT patching the invoke seam reaches the real ``resolve_route``
         (which does membership/dict ops a bare ``MagicMock`` cannot satisfy)
@@ -1217,6 +1219,7 @@ def make_steward(tmp_path: Path):
         config.steward_completion_timeout = 300.0
         config.fused_memory.url = 'http://localhost:8002'
         config.fused_memory.project_id = 'dark_factory'
+        config.strict_mcp_config = False
         # Real routing.* containers: anything not patching the invoke seam reaches
         # the real resolve_route, which does membership/dict ops a bare MagicMock
         # child cannot satisfy.  Stock values => byte-equivalent role_default routes.
