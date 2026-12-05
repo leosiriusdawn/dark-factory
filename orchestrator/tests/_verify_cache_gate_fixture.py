@@ -35,6 +35,7 @@ from _verify_cache_plugin_fixture import plugin_seed_files
 from orchestrator.config import ModuleConfig, OrchestratorConfig, VerifyCacheConfig, load_config
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.verify import VerifyResult
+from orchestrator.verify_cache.recorder import RecordOutcome, VerifyEvidenceRef, record_greens
 from orchestrator.verify_cache.registry import Entry, PolicyState, Registry, registry_db_path
 from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.verify_evidence import Leg
@@ -120,6 +121,29 @@ def _alpha_tests(control: Path) -> str:
         f"def test_control():\n    _ran('control')\n    assert CONTROL.read_text() == {_GREEN!r}\n"
     )
 
+
+#: An alpha test red on its first run in the checkout and green on its isolated re-run:
+#: the mark it leaves beside itself is untracked, so no key sees it.
+_FLAKY_TEST = (
+    'from pathlib import Path\n\n'
+    "_MARK = Path(__file__).with_name('.flaky.ran')\n\n\n"
+    'def test_flaky():\n    first = not _MARK.exists()\n    _MARK.touch()\n'
+    "    assert not first, 'red on its first run, green on its isolated re-run'\n"
+)
+
+#: Once junitxml has written its report, drop the first testcase from it: the session exits 0
+#: with one test fewer in its junit than pytest collected.
+_TRUNCATING_HOOK = (
+    '\n\ndef pytest_unconfigure(config):\n'
+    '    import xml.etree.ElementTree as ElementTree\n\n'
+    "    xmlpath = getattr(config.option, 'xmlpath', None)\n"
+    '    if not xmlpath or not os.path.exists(xmlpath):\n        return\n'
+    '    report = ElementTree.parse(xmlpath)\n'
+    "    for suite in report.iter('testsuite'):\n"
+    "        case = suite.find('testcase')\n"
+    '        if case is not None:\n            suite.remove(case)\n            break\n'
+    '    report.write(xmlpath)\n'
+)
 
 _BETA_TESTS = (
     _test_prelude('beta')
@@ -233,13 +257,29 @@ class GateWorkspace:
         clear_markers(self.markers)
         return await merge_gate(self.repo, self.config(modes), self.modules, access)
 
+    def access(self) -> CacheAccess:
+        """How a local verify reaches the registry, under the gate's code identity."""
+        return CacheAccess(self.registry, self.code)
+
+    async def record_outcome(self, result: VerifyResult) -> RecordOutcome:
+        """Record *result*'s admitted greens through the real recorder, keeping what it said."""
+        assert result.cache_record is not None
+        return await record_greens(
+            self.registry, result.cache_record, flake_suppressed=result.flake_suppression is not None,
+            evidence=VerifyEvidenceRef(41, 'r', head_of(self.repo), result.passed),
+        )
+
+    def arm_flaky(self) -> None:
+        self.commit('alpha/tests/test_flaky.py', _FLAKY_TEST)
+
+    def arm_truncation(self) -> None:
+        self.commit('alpha/tests/conftest.py', _leg_conftest('alpha') + _TRUNCATING_HOOK)
+
     async def task(self, task_files: list[str], modes: VerifyCacheConfig = ON_MODES) -> VerifyResult:
         """A task verify of *task_files* at HEAD, as the workflow runs one, deciding against the registry."""
         clear_markers(self.markers)
         (self.repo / '.task').mkdir(exist_ok=True)
-        return await task_verify(
-            self.repo, self.config(modes), self.modules, CacheAccess(self.registry, self.code), task_files,
-        )
+        return await task_verify(self.repo, self.config(modes), self.modules, self.access(), task_files)
 
     async def record(self, result: VerifyResult) -> dict[str, Entry]:
         """Record a green task verify's admitted greens, as the workflow does."""
