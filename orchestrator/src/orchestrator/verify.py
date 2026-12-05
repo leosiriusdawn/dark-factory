@@ -8,6 +8,7 @@ import fnmatch
 import functools
 import gzip
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -7944,6 +7945,12 @@ _VerifyEntry = TypeVar('_VerifyEntry', bound=Callable[..., Awaitable[Any]])
 
 def _holding_worktree_in_use(verify_entry: _VerifyEntry) -> _VerifyEntry:
     """Hold *worktree* in use for the call, so no verify sharing it re-runs the cold pre-provision under it."""
+    first = next(iter(inspect.signature(verify_entry).parameters), None)
+    if first != 'worktree':
+        raise TypeError(
+            '_holding_worktree_in_use needs a first parameter named worktree; '
+            f'{verify_entry.__qualname__} starts with {first!r}'
+        )
 
     @functools.wraps(verify_entry)
     async def holding(worktree: Path, *args: Any, **kwargs: Any) -> Any:

@@ -391,6 +391,13 @@ class TestInUseWorktreeNeverReprovisions:
         assert [c for (c, _) in invoked if _is_provision(c)] == [PROVISION_CMD], invoked
         assert result.passed
 
+    def test_holding_rejects_an_entry_point_whose_first_parameter_is_not_worktree(self):
+        async def run_from_root(project_root: Path) -> None:
+            return None
+
+        with pytest.raises(TypeError, match=r"run_from_root starts with 'project_root'"):
+            verify._holding_worktree_in_use(run_from_root)
+
 
 class TestRemoteMergeVerifyLegUsesDispatcherPreprovision:
     """Task 6127: the remote ``verify-merge`` leg ran the HOST's pre-provision
