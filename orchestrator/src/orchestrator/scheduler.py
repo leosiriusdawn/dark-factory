@@ -1184,16 +1184,26 @@ class BlastRadiusResult:
       re-pended, and the locks released;
     - not ``applied``, with ``repend_error``: the pending write died, and the
       locks are deliberately still held.
+
+    ``counts_against_requeue_cap`` is False for a requeue only sealed
+    attempts refused (plans/start-on-queued-work-prd.md 5.4, row 33): the
+    task starts built on them next time, so the requeue is not a failure.
     """
 
     applied: bool
     repend_error: Exception | None = None
+    counts_against_requeue_cap: bool = True
 
     def __post_init__(self) -> None:
         if self.applied and self.repend_error is not None:
             raise ValueError(
                 'an applied refinement writes no pending row, so it cannot '
                 f'carry a re-pend error: {self.repend_error!r}'
+            )
+        if self.applied and not self.counts_against_requeue_cap:
+            raise ValueError(
+                'an applied refinement requeues nothing, so it cannot be an '
+                'uncounted requeue (counts_against_requeue_cap=False)'
             )
 
 
@@ -9087,7 +9097,9 @@ class Scheduler:
             logger.info(f'Task {task_id} expanded to modules: {needed}')
             return BlastRadiusResult(applied=True)
 
-        # Can't acquire — reset task
+        # Can't acquire — reset task.  Read what refused it now, before any
+        # await lets the lock table move.
+        sealed_only = self._refused_only_by_sealed(task_id, additional)
         logger.warning(
             f'Task {task_id} needs modules {needed} but locks unavailable. Requeuing.'
         )
@@ -9125,7 +9137,23 @@ class Scheduler:
         # stuck-lock hazard: contract C5 / task 3818, written up in
         # orchestrator/tests/test_lock_release_single_writer_guard.py.
         self.release(task_id, requeued=True)
+        if sealed_only:
+            self.note_uncounted_requeue(task_id)
+            return BlastRadiusResult(applied=False, counts_against_requeue_cap=False)
         return BlastRadiusResult(applied=False)
+
+    def _refused_only_by_sealed(self, task_id: str, modules: list[str]) -> bool:
+        """Whether every blocker of *task_id* on *modules* is a sealed attempt, and there is one."""
+        blockers = self.lock_table.blockers(task_id, modules)
+        return bool(blockers) and all(blocker.kind is BlockerKind.SEALED for blocker in blockers)
+
+    def note_uncounted_requeue(self, task_id: str) -> None:
+        """Count one requeue of *task_id* that does not count against its cap toward the storm escape (PRD 5.4).
+
+        Callers: this file's widening refused only by sealed attempts
+        (:meth:`handle_blast_radius_expansion`), T5's abandon and T6's return.
+        """
+        self._requeue_streaks.note(task_id, self.config.early_start.requeue_streak_alert)
 
     def _arm_requeue_cooldown(self, task_id: str, armed_n: int | None) -> None:
         """Write *task_id*'s re-dispatch cooldown deadline and snapshot meta.

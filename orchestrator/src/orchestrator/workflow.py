@@ -5682,6 +5682,7 @@ class TaskWorkflow:
             # harness's retry-cap block_phase semantics.
             blocked_from_phase=self.machine.state,
             requeue_cause=RequeueCause.MODULE_LOCK_CONFLICT,
+            counts_against_requeue_cap=conflict.counts_against_requeue_cap,
         )
         return WorkflowOutcome.REQUEUED
 

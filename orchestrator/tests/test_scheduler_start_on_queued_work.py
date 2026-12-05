@@ -508,13 +508,13 @@ class _Clock:
 
 
 class TestRow33AWideningOntoAKeySealedAttemptsHold:
-    """N runs on a.py and its refined plan also needs *onto*; who holds *onto* decides whether the requeue counts."""
+    """N runs on a.py and its refined plan also needs *onto*; what refuses *onto* decides whether the requeue counts."""
 
-    async def _widen(self, rig: Rig, onto: str) -> BlastRadiusResult:
+    async def _widen(self, rig: Rig, *onto: str) -> BlastRadiusResult:
         rig.scheduler.get_task = AsyncMock(return_value=running('N', 'a.py'))
         rig.scheduler.update_task = AsyncMock(return_value=True)
         return await rig.scheduler.handle_blast_radius_expansion(
-            'N', ['a.py'], ['a.py', onto], persist_files=['a.py', onto],
+            'N', ['a.py'], ['a.py', *onto], persist_files=['a.py', *onto],
         )
 
     async def test_a_key_only_sealed_attempts_hold_requeues_without_a_count(self, tmp_path, monkeypatch):
@@ -524,11 +524,13 @@ class TestRow33AWideningOntoAKeySealedAttemptsHold:
         await dispatch(rig, pending('N', 'a.py'), running('S', 'g.py'))
         attempt = rig.scheduler.attempts.current('N')
         assert attempt is not None
+        status_writes = AsyncMock()
+        monkeypatch.setattr(rig.scheduler, 'set_task_status', status_writes)
 
         result = await self._widen(rig, 'g.py')
 
         assert result == BlastRadiusResult(applied=False, counts_against_requeue_cap=False)
-        rig.scheduler.set_task_status.assert_awaited_with('N', 'pending')
+        status_writes.assert_awaited_with('N', 'pending')
         assert not rig.scheduler.lock_table.is_held('N')
         assert rig.scheduler.attempts.state(attempt) is AttemptState.ENDED
 
@@ -537,20 +539,40 @@ class TestRow33AWideningOntoAKeySealedAttemptsHold:
 
         assert _built_on(rig, 'N') == [('S', LOCK)]
 
-    @pytest.mark.parametrize('holders', ['writer', 'writer-and-sealed'])
-    async def test_a_key_a_writer_holds_counts(self, tmp_path, monkeypatch, holders):
+    async def test_a_full_key_writers_hold_counts(self, tmp_path, monkeypatch):
         rig = build_rig(tmp_path, monkeypatch)
         rig.writer('W', 'two.py')
-        if holders == 'writer-and-sealed':
-            rig.sealed('S', 'two.py')
-        else:
-            rig.writer('V', 'two.py')
+        rig.writer('V', 'two.py')
         await dispatch(rig, pending('N', 'a.py'))
 
         result = await self._widen(rig, 'two.py')
 
         assert not result.applied
         assert result.counts_against_requeue_cap is True
+
+    async def test_a_writer_among_the_refusers_counts(self, tmp_path, monkeypatch):
+        rig = build_rig(tmp_path, monkeypatch)
+        rig.sealed('S', 'g.py')
+        rig.writer('W', 'w.py')
+        await dispatch(rig, pending('N', 'a.py'))
+
+        result = await self._widen(rig, 'g.py', 'w.py')
+
+        assert not result.applied
+        assert result.counts_against_requeue_cap is True
+
+    async def test_a_writer_that_leaves_room_beside_a_sealed_holder_does_not_count(
+        self, tmp_path, monkeypatch,
+    ):
+        """On a two-holder key only the sealed holder refuses: built on it, N would fit beside the writer."""
+        rig = build_rig(tmp_path, monkeypatch)
+        rig.writer('W', 'two.py')
+        rig.sealed('S', 'two.py')
+        await dispatch(rig, pending('N', 'a.py'))
+
+        result = await self._widen(rig, 'two.py')
+
+        assert result == BlastRadiusResult(applied=False, counts_against_requeue_cap=False)
 
     async def test_with_the_switch_off_a_sealed_holders_key_counts(self, tmp_path, monkeypatch):
         rig = build_rig(tmp_path, monkeypatch, switch=False)
@@ -562,7 +584,7 @@ class TestRow33AWideningOntoAKeySealedAttemptsHold:
         assert not result.applied
         assert result.counts_against_requeue_cap is True
 
-    def test_an_applied_result_cannot_be_uncounted(self):
+    async def test_an_applied_result_cannot_be_uncounted(self):
         with pytest.raises(ValueError, match='counts'):
             BlastRadiusResult(applied=True, counts_against_requeue_cap=False)
 
@@ -572,10 +594,12 @@ class TestRow33AWideningOntoAKeySealedAttemptsHold:
         rig = build_rig(tmp_path, monkeypatch)
         rig.sealed('S', 'g.py')
         await dispatch(rig, pending('N', 'a.py'))
+        status_writes = AsyncMock()
+        monkeypatch.setattr(rig.scheduler, 'set_task_status', status_writes)
 
         taken = await rig.scheduler.acquire_uncontested('N', ['a.py', 'f.py', 'g.py'], reason='execute_widen')
 
         assert 'f.py' in taken.acquired and 'g.py' not in taken.acquired
         assert taken.contested == (Blocker('g.py', 'S', SEALED),)
         assert rig.scheduler.lock_table.is_held('N')
-        rig.scheduler.set_task_status.assert_not_awaited()
+        status_writes.assert_not_awaited()
