@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
+from _dispatch_argv import assert_uncalled_builtins_denied, claude_argv
 from _orch_helpers import make_mock_gate as _make_gate  # centralized factory (task 1458)
 from _steward_helpers import _make_escalation, _make_result, _sole_invocation_end_data
 from escalation import archive
@@ -4000,3 +4001,44 @@ class TestCappedEscalationIsTerminal:
             f'entry into it; got {len(idle_lines)} lines'
         )
         assert idle_lines[0].levelno == logging.WARNING
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('strict', [True, False])
+class TestStewardDispatchArgv:
+    """Both steward call sites render to an argv that denies the uncalled
+    built-ins and follows config.strict_mcp_config (task 10451)."""
+
+    async def test_steward_session_argv(self, make_steward, strict):
+        steward = make_steward(config_overrides={'strict_mcp_config': strict})
+        with patch(
+            'orchestrator.steward.invoke_with_cap_retry', new_callable=AsyncMock,
+            return_value=_make_result(session_id='sess-x'),
+        ) as mock_iwcr:
+            await steward._invoke_with_session(
+                prompt='p',
+                cwd=steward.worktree,
+                mcp_config={'mcpServers': {
+                    'fused-memory': {'type': 'http', 'url': 'http://127.0.0.1:1/mcp'},
+                }},
+                per_invocation_budget=3.0,
+                escalation=_make_escalation(),
+            )
+
+        argv = claude_argv(mock_iwcr.call_args.kwargs)
+        assert_uncalled_builtins_denied(argv, 'steward')
+        assert ('--strict-mcp-config' in argv) is strict
+
+    async def test_pre_triage_argv(self, make_steward, strict):
+        steward = make_steward(config_overrides={'strict_mcp_config': strict})
+        with patch(
+            'orchestrator.steward.invoke_agent', new_callable=AsyncMock,
+            return_value=_make_result(),
+        ) as mock_invoke:
+            await steward._pre_triage_suggestions(
+                TestPreTriageSuggestionsPath._esc_with_suggestions(12),
+            )
+
+        argv = claude_argv(mock_invoke.call_args.kwargs)
+        assert_uncalled_builtins_denied(argv, 'triage')
+        assert ('--strict-mcp-config' in argv) is strict
