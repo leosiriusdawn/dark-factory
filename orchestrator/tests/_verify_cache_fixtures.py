@@ -28,7 +28,7 @@ from orchestrator.event_store import EventStore
 from orchestrator.merge_lane.gates import PostMergePyrightResult
 from orchestrator.verify import VerifyResult, run_scoped_verification
 from orchestrator.verify_cache.modes import CacheMode, VerifyRole
-from orchestrator.verify_cache.recorder import VerifyEvidenceRef, record_greens
+from orchestrator.verify_cache.recorder import RecordOutcome, VerifyEvidenceRef, record_greens
 from orchestrator.verify_cache.registry import Entry, Registry
 from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.verify_evidence import Leg, UnitOutcome, VerifyUnit, module_leg_name
@@ -171,14 +171,22 @@ async def task_verify(
     )
 
 
-async def record_run(registry: Registry, result: VerifyResult, *, event_id: int = 41) -> dict[str, Entry]:
-    """Record *result*'s admitted greens as the dispatcher would, citing verify event *event_id*."""
-    assert result.passed, result.summary
+async def record_outcome(
+    registry: Registry, result: VerifyResult, *, event_id: int = 41, sha: str = 'sha-first',
+) -> RecordOutcome:
+    """Record *result*'s admitted greens through the real recorder as the dispatcher would,
+    citing verify event *event_id* at *sha*; what the recorder said."""
     assert result.cache_record is not None
-    outcome = await record_greens(
-        registry, result.cache_record, flake_suppressed=False,
-        evidence=VerifyEvidenceRef(event_id, 'r', 'sha-first', True),
+    return await record_greens(
+        registry, result.cache_record, flake_suppressed=result.flake_suppression is not None,
+        evidence=VerifyEvidenceRef(event_id, 'r', sha, result.passed),
     )
+
+
+async def record_run(registry: Registry, result: VerifyResult, *, event_id: int = 41) -> dict[str, Entry]:
+    """:func:`record_outcome` of a green *result*: the entries it recorded, by unit id."""
+    assert result.passed, result.summary
+    outcome = await record_outcome(registry, result, event_id=event_id)
     return {entry.unit_id: entry for entry in outcome.recorded}
 
 

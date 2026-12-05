@@ -5,13 +5,14 @@ named ``test_row_<N>_<scenario>``."""
 
 from __future__ import annotations
 
+import math
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 import pytest_asyncio
-from _offline_lane_red_path_fixtures import lane_test_timeout
-from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
+from _offline_lane_red_path_fixtures import COMMIT_SPAWNS, DRIVE_BOUND_SECS, SETUP_SPAWNS
+from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT, required_timeout_secs
 from _verify_cache_fixtures import (
     LOG_MODES,
     ON_MODES,
@@ -26,16 +27,16 @@ from _verify_cache_gate_fixture import (
     NEVER_MODULE,
     GateLane,
     GateWorkspace,
+    replayed_tests,
 )
 from _verify_cache_remote_host import LAPTOP, shipped_view
 
-from orchestrator import verify_plan
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_cache import keys
 from orchestrator.verify_cache.modes import CacheMode
 from orchestrator.verify_cache.registry import Entry
-from orchestrator.verify_evidence import Leg, UnitOutcome
-from orchestrator.verify_plan import PlannedRun, ScopeKind
+from orchestrator.verify_evidence import UnitOutcome
+from orchestrator.verify_plan import ScopeKind
 from orchestrator.verify_runner import RunnerUnavailable
 
 pytestmark = [pytest.mark.medium, pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)]
@@ -52,12 +53,11 @@ def _key_inputs(result: VerifyResult) -> dict[str, dict[str, str]]:
 
 
 def _test_scope(result: VerifyResult, module: str) -> ScopeKind:
-    """How *result*'s plan scoped *module*'s test leg, read off the plan the result carries."""
+    """How *result*'s plan scoped *module*'s test leg, read off ``VerifyPlan.to_dict``'s shape,
+    where a run's reason prefix is its only record of its leg."""
     assert result.plan is not None
-    runs = (PlannedRun(run['module_prefix'], None, ScopeKind(run['scope_kind']), run['reason'])
-            for run in result.plan['runs'])
-    (scope,) = (run.scope_kind for run in runs
-                if run.module_prefix == module and verify_plan.planned_run_leg(run) is Leg.TEST)
+    (scope,) = (ScopeKind(run['scope_kind']) for run in result.plan['runs']
+                if run['module_prefix'] == module and run['reason'].startswith('pytest:'))
     return scope
 
 
@@ -248,27 +248,29 @@ async def test_row_11_guard_module_never_hits(gate):
     assert {units[unit_id].outcome for unit_id in KEYED_UNITS} == {UnitOutcome.CACHE_HIT}
 
 
+_KILL_SWITCH_TASK_FILES = ['alpha/tests/test_alpha.py', 'beta/tests/test_beta.py']
+
+
+def _ran_under_the_kill_switch(gate: GateWorkspace, result: VerifyResult) -> None:
+    assert result.passed, result.summary
+    units = units_by_id(result)
+    for unit_id in KEYED_UNITS:
+        assert units[unit_id].outcome is UnitOutcome.UNAVAILABLE, unit_id
+        assert 'verify cache disabled until' in (units[unit_id].reason or ''), units[unit_id].reason
+    for module in KEYED_MODULES:
+        assert gate.ran_legs(module) == _ALL_LEGS, module
+
+
 @pytest.mark.asyncio
 async def test_row_19_kill_switch_honoured_everywhere(gate):
-    task_files = ['alpha/tests/test_alpha.py', 'beta/tests/test_beta.py']
-    task_recorded = await gate.record(await gate.task(task_files))
+    task_recorded = await gate.record(await gate.task(_KILL_SWITCH_TASK_FILES))
     assert set(task_recorded) >= KEYED_UNITS
     await gate.recorded_gate()
     gate.commit('plans/x.yaml', 'x: 2\n')
     await gate.disable(datetime.now(UTC) + timedelta(days=1), 'two attributable leaks')
 
-    task = await gate.task(task_files)
-    task_ran = {module: gate.ran_legs(module) for module in KEYED_MODULES}
-    merge = await gate.merge()
-    merge_ran = {module: gate.ran_legs(module) for module in KEYED_MODULES}
-
-    assert task.passed and merge.passed, (task.summary, merge.summary)
-    assert task_ran == merge_ran == dict.fromkeys(KEYED_MODULES, _ALL_LEGS)
-    for result in (task, merge):
-        units = units_by_id(result)
-        for unit_id in KEYED_UNITS:
-            assert units[unit_id].outcome is not UnitOutcome.CACHE_HIT, unit_id
-            assert 'verify cache disabled until' in (units[unit_id].reason or ''), units[unit_id].reason
+    _ran_under_the_kill_switch(gate, await gate.task(_KILL_SWITCH_TASK_FILES))
+    _ran_under_the_kill_switch(gate, await gate.merge())
 
 
 @pytest.mark.asyncio
@@ -313,7 +315,7 @@ async def test_row_15_covered_file_change_reruns_only_dependents(gate):
     assert result.passed, result.summary
     assert 't2' in gate.ran_tests('alpha')
     assert 't1' not in gate.ran_tests('alpha')
-    assert gate.hits(result, 'alpha')['t1'] == recording_row['id']
+    assert replayed_tests(result, 'alpha')['t1'] == recording_row['id']
 
 
 @pytest.mark.asyncio
@@ -323,7 +325,7 @@ async def test_row_16_observed_repo_read_keyed(gate):
     gate.commit('alpha/src/alpha/b.py', 'def g():\n    return 2  # edited\n')
     decided_test_by_test = await gate.merge()
     assert decided_test_by_test.passed, decided_test_by_test.summary
-    assert 't1' in gate.hits(decided_test_by_test, 'alpha')
+    assert 't1' in replayed_tests(decided_test_by_test, 'alpha')
     gate.commit('plans/x.yaml', 'x: 2\n')
 
     result = await gate.merge()
@@ -331,7 +333,7 @@ async def test_row_16_observed_repo_read_keyed(gate):
     assert result.passed, result.summary
     assert 't3' in gate.ran_tests('alpha')
     assert not {'t1', 't2'} & gate.ran_tests('alpha')
-    assert {'t1', 't2'} <= set(gate.hits(result, 'alpha'))
+    assert {'t1', 't2'} <= set(replayed_tests(result, 'alpha'))
 
 
 @pytest.mark.asyncio
@@ -358,7 +360,7 @@ async def test_row_18_new_test_always_runs(gate):
 
     assert result.passed, result.summary
     assert 't5' in gate.ran_tests('alpha')
-    assert 't5' not in gate.hits(result, 'alpha')
+    assert 't5' not in replayed_tests(result, 'alpha')
     assert not any(nodeid.endswith('::test_t5') for nodeid in await gate.registry.test_recordings('alpha'))
     await gate.record_tests()
     assert any(nodeid.endswith('::test_t5') for nodeid in await gate.registry.test_recordings('alpha'))
@@ -380,8 +382,8 @@ async def test_row_20_branch_edited_test_ignores_mains_recording(gate):
     assert task.passed and merge.passed, (task.summary, merge.summary)
     assert 't1' in task_ran
     assert 't1' in gate.ran_tests('alpha')
-    assert 't1' not in gate.hits(task, 'alpha')
-    assert 't1' not in gate.hits(merge, 'alpha')
+    assert 't1' not in replayed_tests(task, 'alpha')
+    assert 't1' not in replayed_tests(merge, 'alpha')
 
 
 #: The dispatcher's modes for a remote gate: the merge role and its remote replay both on.
@@ -401,7 +403,7 @@ def _alpha_entry_ids(recorded: dict[str, Entry]) -> dict[str, int]:
 
 @pytest.mark.asyncio
 async def test_row_21_remote_green_recorded_then_replayed_and_consumed(gate):
-    pool = gate.remote_pool(gate.remote(), _REMOTE_ON)
+    pool = gate.remote_pool(gate.add_remote_host(), _REMOTE_ON)
     first = await gate.dispatch(pool)
     assert first.passed, first.summary
     first_entries = await gate.entries(first)
@@ -432,7 +434,7 @@ async def test_row_22a_local_green_replays_on_a_remote_whose_keyed_inputs_agree(
     gate.commit(*_BETA_EDIT)
     merge_sha = head_of(gate.repo)
 
-    result = await gate.dispatch(gate.remote_pool(gate.remote(), _REMOTE_ON))
+    result = await gate.dispatch(gate.remote_pool(gate.add_remote_host(), _REMOTE_ON))
 
     assert result.passed, result.summary
     units = units_by_id(result)
@@ -449,7 +451,7 @@ async def test_row_22b_local_green_misses_on_a_remote_whose_interpreter_differs(
     gate.commit(*_BETA_EDIT)
     merge_sha = head_of(gate.repo)
 
-    result = await gate.dispatch(gate.remote_pool(gate.remote(interpreter='3.99.0.final.0'), _REMOTE_ON))
+    result = await gate.dispatch(gate.remote_pool(gate.add_remote_host(interpreter='3.99.0.final.0'), _REMOTE_ON))
 
     assert result.passed, result.summary
     assert {units_by_id(result)[unit_id].outcome for unit_id in module_units('alpha')} == {UnitOutcome.RAN_GREEN}
@@ -465,7 +467,7 @@ async def test_row_23_log_role_runs_every_unit_on_the_remote_and_consumes_nothin
     merge_sha = head_of(gate.repo)
     logging_role = _REMOTE_ON.model_copy(update={'merge_mode': CacheMode.LOG})
 
-    result = await gate.dispatch(gate.remote_pool(gate.remote(modes=_HOST_ON), logging_role))
+    result = await gate.dispatch(gate.remote_pool(gate.add_remote_host(modes=_HOST_ON), logging_role))
 
     assert result.passed, result.summary
     for module in KEYED_MODULES:
@@ -484,7 +486,7 @@ async def test_row_24_green_evicted_between_ship_and_answer_is_no_verdict_and_ne
     """Mutation check: verify_cache/remote_view.py::RemoteCache.settle skipping its consume_replayed re-read turns this red."""
     evicted = (await gate.entries(await gate.recorded_gate()))[_ALPHA_TEST]
     gate.commit(*_BETA_EDIT)
-    remote = gate.remote()
+    remote = gate.add_remote_host()
 
     async def evict_once() -> None:
         remote.before_answer = None
@@ -512,15 +514,23 @@ async def test_row_24_green_evicted_between_ship_and_answer_is_no_verdict_and_ne
 
 
 _BETA_TEST = 'module:beta:test'
-_KILL_SWITCH_TASK_FILES = ['alpha/tests/test_alpha.py', 'beta/tests/test_beta.py']
-#: Launches a row makes beyond its lane drives' own bound: each verify's module sessions, leg
-#: shells and git reads, and each drive's audit-run interpreters and module sessions (detect and confirm).
-_SPAWNS_PER_VERIFY = 12
-_AUDIT_SPAWNS_PER_DRIVE = 8
+#: What one verify-cache audit-run sub-run may cost: the CLI's import and one traced pytest session
+#: per module. Measured at 17 to 33 s a sub-run, three audit rows on three workers at load-per-core 9
+#: (2026-12-05); priced at three times the worst.
+_AUDIT_SUB_RUN_SECS = 100
+#: Sub-runs one lane pass makes: the detection, then its confirm.
+_AUDIT_SUB_RUNS_PER_PASS = 2
+#: What one merge gate or task verify of the workspace may cost: a pytest session and two leg shells per module.
+_VERIFY_SECS = 60
 
 
-def _audit_row_timeout(*, drives: int, verifies: int) -> int:
-    return lane_test_timeout(drives, extra_spawns=drives * _AUDIT_SPAWNS_PER_DRIVE + verifies * _SPAWNS_PER_VERIFY)
+def _audit_row_timeout(*, passes: int, verifies: int) -> int:
+    """An audit row's ``pytest.mark.timeout``, on the 60 s grid: its lane passes' own launches, as
+    _offline_lane_red_path_fixtures.py::lane_test_timeout prices them, plus the audit sub-runs and
+    verifies the row waits on, priced by what they cost rather than by their spawns."""
+    work = passes * (DRIVE_BOUND_SECS + _AUDIT_SUB_RUNS_PER_PASS * _AUDIT_SUB_RUN_SECS) + verifies * _VERIFY_SECS
+    bill = required_timeout_secs(work, SETUP_SPAWNS + COMMIT_SPAWNS * passes)
+    return max(VERIFY_CLI_PER_TEST_TIMEOUT, math.ceil(bill / 60) * 60)
 
 
 @pytest.fixture
@@ -528,17 +538,7 @@ def lane(gate: GateWorkspace) -> GateLane:
     return GateLane.build(gate)
 
 
-def _ran_under_the_kill_switch(gate: GateWorkspace, result: VerifyResult) -> None:
-    assert result.passed, result.summary
-    units = units_by_id(result)
-    for unit_id in KEYED_UNITS:
-        assert units[unit_id].outcome is UnitOutcome.UNAVAILABLE, unit_id
-        assert 'verify cache disabled until' in (units[unit_id].reason or ''), units[unit_id].reason
-    for module in KEYED_MODULES:
-        assert gate.ran_legs(module) == _ALL_LEGS, module
-
-
-@pytest.mark.timeout(_audit_row_timeout(drives=2, verifies=2))
+@pytest.mark.timeout(_audit_row_timeout(passes=2, verifies=2))
 @pytest.mark.asyncio
 async def test_row_12_audit_leak_evicts_and_files_fix_task(gate, lane):
     leaked = (await gate.entries(await gate.recorded_gate()))[_ALPHA_TEST]
@@ -561,7 +561,7 @@ async def test_row_12_audit_leak_evicts_and_files_fix_task(gate, lane):
         assert named in fix_task['details'], fix_task['details']
 
 
-@pytest.mark.timeout(_audit_row_timeout(drives=2, verifies=5))
+@pytest.mark.timeout(_audit_row_timeout(passes=2, verifies=5))
 @pytest.mark.asyncio
 async def test_row_13_streak_disables_and_files_l2(gate, lane):
     """Mutation check: verify_cache/audit.py::_next_state never tripping the disable turns this red."""
@@ -587,7 +587,7 @@ async def test_row_13_streak_disables_and_files_l2(gate, lane):
     _ran_under_the_kill_switch(gate, await gate.merge())
 
 
-@pytest.mark.timeout(_audit_row_timeout(drives=2, verifies=2))
+@pytest.mark.timeout(_audit_row_timeout(passes=2, verifies=2))
 @pytest.mark.asyncio
 async def test_row_14_non_attributable_audit_red(gate, lane):
     await gate.recorded_gate()
@@ -610,4 +610,4 @@ async def test_row_14_non_attributable_audit_red(gate, lane):
 
     (fix_task,) = lane.filed
     assert 'test_control' in fix_task['details'], fix_task['details']
-    assert 'verify-cache leak' not in fix_task['details'], fix_task['details']
+    assert not [entry.key for entry in recorded.values() if entry.key in fix_task['details']], fix_task['details']

@@ -34,6 +34,7 @@ from _verify_cache_fixtures import (
     module_units,
     pin_interpreter,
     ran_legs,
+    record_outcome,
     record_run,
     task_verify,
     units_by_id,
@@ -63,7 +64,7 @@ from orchestrator.verify import VerifyResult
 from orchestrator.verify_cache.audit_hook import AUDIT_ESCALATION_SENTINEL
 from orchestrator.verify_cache.audit_run import AUDIT_COMMAND
 from orchestrator.verify_cache.record_run import run_record
-from orchestrator.verify_cache.recorder import RecordOutcome, VerifyEvidenceRef, record_greens
+from orchestrator.verify_cache.recorder import RecordOutcome
 from orchestrator.verify_cache.registry import Entry, PolicyState, Registry, registry_db_path
 from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.verify_evidence import Leg, module_leg_name
@@ -82,7 +83,9 @@ _LEGS = frozenset(leg.value for leg in Leg)
 #: The markers file, as a leg command names it.
 _MARKERS = f'"${MARKERS_ENV}"'
 _GREEN = 'green\n'
-#: How long a verify waits on a registry another connection holds before calling it unavailable.
+#: The busy timeout row 10's registry handle sets. It does not bound the handle's first statement:
+#: verify_cache/registry.py::_open issues ``PRAGMA journal_mode=WAL`` before ``busy_timeout``, so
+#: ``sqlite3.connect``'s default 5 s timeout governs that wait, and row 10 sits through it.
 _LOCKED_BUSY_TIMEOUT_MS = 50
 #: A remote host whose own config leaves the cache off: it acts only under the view it is shipped.
 _HOST_OFF = VerifyCacheConfig()
@@ -247,6 +250,12 @@ def gate_seed(control: Path) -> RepoSeed:
     return RepoSeed(files=tuple(files.items()), message='verify cache integration gate workspace')
 
 
+def replayed_tests(result: VerifyResult, module: str) -> dict[str, int]:
+    """The evidence each replayed test of *module* cites in *result*, by test name; empty with no tally."""
+    tally = units_by_id(result)[module_leg_name(module, Leg.TEST)].tests
+    return {} if tally is None else {hit.nodeid.rpartition('::test_')[2]: hit.evidence_event_id for hit in tally.hits}
+
+
 def children_cpu_seconds() -> float:
     """The CPU time this process's reaped children (and theirs) have spent, user plus system."""
     usage = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -304,9 +313,9 @@ class GateWorkspace:
         spec = build_merge_verify_spec(self.config(modes), self.modules, None)
         return await pool.dispatch(head_of(self.repo), spec)
 
-    def remote(self, *, interpreter: str = INTERPRETER, modes: VerifyCacheConfig = _HOST_OFF) -> RemoteHost:
-        """Host R: a second checkout of the repo, outside it, running under *interpreter* and
-        verifying under the loaded config with its own host *modes*."""
+    def add_remote_host(self, *, interpreter: str = INTERPRETER, modes: VerifyCacheConfig = _HOST_OFF) -> RemoteHost:
+        """Create host R: a second checkout of the repo, outside it, running under *interpreter* and
+        verifying under the loaded config with its own host *modes*. A workspace has room for one."""
         checkout = self.repo.parent / 'remote'
         workspace_git(self.repo, 'worktree', 'add', '-q', '--detach', str(checkout))
         pin_interpreter(checkout, interpreter)
@@ -314,10 +323,7 @@ class GateWorkspace:
 
     def remote_pool(self, host: RemoteHost, modes: VerifyCacheConfig) -> VerifyRunnerPool:
         """A pool of *host* alone, shipping it views of the registry and recording into it under the dispatcher's *modes*."""
-        return VerifyRunnerPool(
-            [host.runner(self.repo)], event_store=self.store, task_id='5658',
-            verify_cache_registry=self.registry, verify_cache_modes=modes,
-        )
+        return host.pool(self.repo, self.registry, self.store, modes, task_id='5658')
 
     async def merge_unrecorded(self, access: CacheAccess, modes: VerifyCacheConfig = ON_MODES) -> VerifyResult:
         """A merge gate at HEAD deciding through *access*, with no pool to consume or record."""
@@ -330,11 +336,7 @@ class GateWorkspace:
 
     async def record_outcome(self, result: VerifyResult) -> RecordOutcome:
         """Record *result*'s admitted greens through the real recorder, keeping what it said."""
-        assert result.cache_record is not None
-        return await record_greens(
-            self.registry, result.cache_record, flake_suppressed=result.flake_suppression is not None,
-            evidence=VerifyEvidenceRef(41, 'r', head_of(self.repo), result.passed),
-        )
+        return await record_outcome(self.registry, result, sha=head_of(self.repo))
 
     async def record_tests(self) -> None:
         """Record every recordable module's tests at HEAD, as the lane's record-run command does."""
@@ -347,12 +349,6 @@ class GateWorkspace:
         """Which of *module*'s tests ran since the last verify started, by name (``t1``, ``flag``...)."""
         return {name for marker in ran_legs(self.markers) for prefix, _, name in [marker.partition(':')]
                 if prefix == module and name not in _LEGS}
-
-    @staticmethod
-    def hits(result: VerifyResult, module: str) -> dict[str, int]:
-        """The evidence each replayed test of *module* cites, by test name; empty with no tally."""
-        tally = units_by_id(result)[module_leg_name(module, Leg.TEST)].tests
-        return {} if tally is None else {hit.nodeid.rpartition('::test_')[2]: hit.evidence_event_id for hit in tally.hits}
 
     def enforcing(self) -> OrchestratorConfig:
         """The loaded config, its legs failing a test that reads repository state without the repo_state mark."""

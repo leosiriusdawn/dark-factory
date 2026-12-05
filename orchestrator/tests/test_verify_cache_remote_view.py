@@ -99,7 +99,6 @@ from orchestrator.verify_runner import (
     MergeVerifySpec,
     RunnerUnavailable,
     UnscopedTypecheckSpec,
-    VerifyRunnerPool,
     build_merge_verify_spec,
     result_to_json,
     run_merge_verify_on_worktree,
@@ -836,16 +835,6 @@ def laptop_checkout(repo: Path, tmp_path: Path) -> Path:
     return checkout
 
 
-def _remote_pool(
-    laptop: RemoteHost, repo: Path, registry: Registry, store: EventStore, modes: VerifyCacheConfig,
-) -> VerifyRunnerPool:
-    """A pool of R alone, deciding through and recording into *registry* under the dispatcher's *modes*."""
-    return VerifyRunnerPool(
-        [laptop.runner(repo)], event_store=store, task_id='9123',
-        verify_cache_registry=registry, verify_cache_modes=modes,
-    )
-
-
 def _dispatcher_spec(repo: Path, modules: list[ModuleConfig]) -> MergeVerifySpec:
     return build_merge_verify_spec(cache_config(repo, _BOTH_ON), modules, None)
 
@@ -861,7 +850,7 @@ class TestARemoteMergeGateThroughTheRealRemoteRunner:
     async def test_a_never_cache_module_is_neither_recorded_nor_replayed_remotely(
         self, repo, never_modules, registry, store, laptop_checkout, markers,
     ):
-        pool = _remote_pool(RemoteHost(laptop_checkout, VerifyCacheConfig()), repo, registry, store, _BOTH_ON)
+        pool = RemoteHost(laptop_checkout, VerifyCacheConfig()).pool(repo, registry, store, _BOTH_ON, task_id='9123')
         first = await pool.dispatch(head_of(repo), _dispatcher_spec(repo, never_modules))
         assert first.passed, first.summary
         assert await registry.candidates(_NEVER_CACHED, per_unit=16) == ()

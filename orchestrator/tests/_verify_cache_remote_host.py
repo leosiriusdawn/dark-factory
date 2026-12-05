@@ -11,12 +11,15 @@ from _gate_fixtures import gate_argv, gated_remote_runner
 from _verify_cache_fixtures import cache_config, clean_unscoped_gate, workspace_git
 
 from orchestrator.config import OrchestratorConfig, VerifyCacheConfig
+from orchestrator.event_store import EventStore
 from orchestrator.task_verify_run import run_task_verify_on_worktree
 from orchestrator.task_verify_spec import task_spec_from_json
 from orchestrator.verify import VerifyResult
+from orchestrator.verify_cache.registry import Registry
 from orchestrator.verify_cache.remote_view import ShippedView
 from orchestrator.verify_runner import (
     RemoteRunner,
+    VerifyRunnerPool,
     result_to_json,
     run_merge_verify_on_worktree,
     spec_from_json,
@@ -53,6 +56,15 @@ class RemoteHost:
 
     def runner(self, dispatcher_repo: Path) -> RemoteRunner:
         return gated_remote_runner(LAPTOP, 'laptop.local', 'origin', str(dispatcher_repo), run=self.run)
+
+    def pool(
+        self, dispatcher_repo: Path, registry: Registry, store: EventStore, modes: VerifyCacheConfig, *, task_id: str,
+    ) -> VerifyRunnerPool:
+        """A pool of this host alone, shipping it views of *registry* and recording into it under the dispatcher's *modes*."""
+        return VerifyRunnerPool(
+            [self.runner(dispatcher_repo)], event_store=store, task_id=task_id,
+            verify_cache_registry=registry, verify_cache_modes=modes,
+        )
 
     async def run(self, argv: list[str], *, cwd: Any = None) -> tuple[int, str, str]:
         if argv[:2] == ['git', 'push']:
