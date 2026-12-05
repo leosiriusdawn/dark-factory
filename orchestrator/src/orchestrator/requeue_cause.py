@@ -53,5 +53,8 @@ class RequeueCause(StrEnum):
     REVIEWER_TRANSIENT = 'reviewer_transient'
     """A reviewer failed transiently, so the review round was requeued."""
 
+    ARCHITECT_BLOCKING_DEPENDENCY = 'architect_blocking_dependency'
+    """The architect named an unfinished task this one must wait for."""
+
     UNCLASSIFIED = 'unclassified'
     """A REQUEUED exit whose producer stamps no cause."""
