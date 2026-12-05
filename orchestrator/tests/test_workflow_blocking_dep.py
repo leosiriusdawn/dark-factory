@@ -401,3 +401,43 @@ async def test_external_dependency_already_declared_counts_against_cap(tmp_path:
     report = f.wf._terminal_report
     assert report is not None
     assert report.counts_against_requeue_cap is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('declared', 'reported'),
+    [
+        ({'metadata': {'external_deps': ['dark_factory:13']}}, 'dark-factory:13'),
+        ({'metadata': {'external_deps': ['reify:7']}}, 'Reify:07'),
+        ({'dependencies': [42]}, '042'),
+    ],
+)
+async def test_dependency_declared_under_another_spelling_counts_against_cap(
+    tmp_path: Path, declared: dict, reported: str,
+):
+    f = _make(
+        worktree=tmp_path / 'wt',
+        project_root=tmp_path / 'proj',
+        task={'id': '50', 'title': 'T', 'description': 'd', **declared},
+    )
+    f.artifacts.write_blocking_dependency(reported, 'r', 'sha-x')
+
+    await f.wf._handle_blocking_dep_report(rebase_retry_used=False)
+
+    report = f.wf._terminal_report
+    assert report is not None
+    assert report.counts_against_requeue_cap is True
+    assert 'already declared' in report.detail
+
+
+@pytest.mark.asyncio
+async def test_unrecognised_dependency_spelling_counts_against_cap(tmp_path: Path):
+    f = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj')
+    f.artifacts.write_blocking_dependency('the helpers task', 'r', 'sha-x')
+
+    await f.wf._handle_blocking_dep_report(rebase_retry_used=False)
+
+    report = f.wf._terminal_report
+    assert report is not None
+    assert report.counts_against_requeue_cap is True
+    assert 'unrecognised' in report.detail
