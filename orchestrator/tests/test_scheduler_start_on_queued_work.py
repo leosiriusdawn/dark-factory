@@ -10,7 +10,16 @@ on unless a case says off.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
+from _delivered_check_fixtures import (
+    MARKER_TOKEN,
+    MarkerRepo,
+    grep_check,
+    install_delivered_check_script,
+    script_check,
+)
 from _queued_work_rig import (
     Rig,
     acquired_rows,
@@ -22,6 +31,7 @@ from _queued_work_rig import (
     store_rows,
 )
 
+from orchestrator import tip_checks
 from orchestrator.attempt_register import AttemptState
 from orchestrator.event_store import EventType
 from orchestrator.lock_table import EdgeKind
@@ -214,3 +224,272 @@ class TestRow38TheSwitchOff:
 
         assert rig.scheduler.lock_table.blockers('N', ['f.py']) == [Blocker('f.py', 'S', HELD)]
         assert rig.scheduler.queued_work_refusal('N') is None
+
+
+ABSENT_TOKEN = 'EARLY_START_ABSENT_TOKEN_V1'
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> MarkerRepo:
+    """``main`` plus ``task/P``, whose tip carries :data:`MARKER_TOKEN`."""
+    return MarkerRepo(tmp_path / 'repo', 'task/P')
+
+
+@pytest.fixture
+def evaluations(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Every commit a dependency's checks were evaluated at, through the real evaluation."""
+    seen: list[str] = []
+    real = tip_checks.evaluate_delivered_checks_at
+
+    async def counting(metadata, *, commit, **kwargs):
+        seen.append(commit)
+        return await real(metadata, commit=commit, **kwargs)
+
+    monkeypatch.setattr(tip_checks, 'evaluate_delivered_checks_at', counting)
+    return seen
+
+
+def _sealed_dependency(task_id: str, *files: str, checks: tuple[dict, ...] = ()) -> dict:
+    task = running(task_id, *files)
+    if checks:
+        task['metadata']['delivered_checks'] = list(checks)
+    return task
+
+
+def _dependent(task_id: str, *files: str, on: tuple[str, ...], **metadata: object) -> dict:
+    task = pending(task_id, *files)
+    task['dependencies'] = list(on)
+    task['metadata'].update(metadata)
+    return task
+
+
+class TestRows6And7AStartBuiltOnASealedDependency:
+    async def test_row_6_the_only_unfinished_dependency_is_sealed(self, tmp_path, monkeypatch):
+        rig = build_rig(tmp_path, monkeypatch)
+        rig.sealed('P', 'p.py')
+
+        await dispatch(rig, _dependent('D', 'd.py', on=('P',)), _sealed_dependency('P', 'p.py'))
+
+        assert _built_on(rig, 'D') == [('P', DEPENDENCY)]
+        assert acquired_rows(rig.store, 'D')[-1]['built_on'] == [{'task_id': 'P', 'kind': 'dependency'}]
+
+    async def test_row_7_a_sealed_dependency_and_a_sealed_holder(self, tmp_path, monkeypatch):
+        rig = build_rig(tmp_path, monkeypatch)
+        rig.sealed('P', 'p.py')
+        rig.sealed('S', 'f.py')
+
+        await dispatch(
+            rig,
+            _dependent('D', 'f.py', on=('P',)),
+            _sealed_dependency('P', 'p.py'),
+            running('S', 'f.py'),
+        )
+
+        assert _built_on(rig, 'D') == [('P', DEPENDENCY), ('S', LOCK)]
+
+
+class TestRow8EveryUnfinishedDependencySealed:
+    async def test_a_working_dependency_holds_the_dependent_until_it_seals(self, tmp_path, monkeypatch):
+        rig = build_rig(tmp_path, monkeypatch)
+        rig.sealed('P1', 'p1.py')
+        rig.writer('P2', 'p2.py')
+        tasks = (_sealed_dependency('P1', 'p1.py'), _sealed_dependency('P2', 'p2.py'))
+        offer(rig.scheduler, _dependent('D', 'd.py', on=('P1', 'P2')), *tasks)
+
+        assert await rig.scheduler.acquire_next() is None
+        assert rig.scheduler.attempts.current('D') is None
+
+        rig.seal('P2')
+        await dispatch(rig, _dependent('D', 'd.py', on=('P1', 'P2')), *tasks)
+
+        assert _built_on(rig, 'D') == [('P1', DEPENDENCY), ('P2', DEPENDENCY)]
+
+
+class TestRow9AScriptCheckOnASealedDependency:
+    async def test_the_dependent_is_refused_and_the_script_never_runs(
+        self, tmp_path, monkeypatch, repo,
+    ):
+        ran = tmp_path / 'script-ran'
+        install_delivered_check_script(repo.root, 'scripts/cap.sh', f'#!/bin/sh\ntouch {ran}\n')
+        rig = build_rig(tmp_path, monkeypatch, project_root=repo.root)
+        rig.sealed('P', 'p.py')
+        offer(
+            rig.scheduler,
+            _dependent('D', 'd.py', on=('P',)),
+            _sealed_dependency('P', 'p.py', checks=(script_check('cap', 'scripts/cap.sh'),)),
+        )
+
+        assert await rig.scheduler.acquire_next() is None
+
+        assert rig.scheduler.attempts.current('D') is None
+        assert rig.scheduler.queued_work_refusal('D') is QueuedWorkRefusal.DEPENDENCY_SCRIPT_CHECK
+        assert not ran.exists()
+
+
+class TestRow43ADependencysChecksAtItsTip:
+    def _offer(self, rig: Rig, check: dict, *dependents: str) -> None:
+        offer(
+            rig.scheduler,
+            *(_dependent(task_id, f'{task_id.lower()}.py', on=('P',)) for task_id in dependents),
+            _sealed_dependency('P', 'p.py', checks=(check,)),
+        )
+
+    async def test_a_check_failing_at_the_tip_refuses_until_the_tip_moves(
+        self, tmp_path, monkeypatch, repo, evaluations,
+    ):
+        rig = build_rig(tmp_path, monkeypatch, project_root=repo.root)
+        rig.sealed('P', 'p.py')
+        self._offer(rig, grep_check(ABSENT_TOKEN), 'D')
+
+        assert await rig.scheduler.acquire_next() is None
+        assert rig.scheduler.attempts.current('D') is None
+        assert rig.scheduler.queued_work_refusal('D') is QueuedWorkRefusal.DEPENDENCY_CHECK_FAILED
+        assert evaluations == [repo.tip_sha]
+
+        moved = repo.commit_on('task/P', 'src/added.py', f'{ABSENT_TOKEN}\n')
+        assignment = await rig.scheduler.acquire_next()
+
+        assert assignment is not None and assignment.task_id == 'D'
+        assert _built_on(rig, 'D') == [('P', DEPENDENCY)]
+        assert evaluations == [repo.tip_sha, moved]
+        assert rig.scheduler.queued_work_refusal('D') is None
+
+    async def test_a_check_passing_at_the_tip_starts_and_is_kept_for_that_tip(
+        self, tmp_path, monkeypatch, repo, evaluations,
+    ):
+        rig = build_rig(tmp_path, monkeypatch, project_root=repo.root)
+        rig.sealed('P', 'p.py')
+        self._offer(rig, grep_check(MARKER_TOKEN), 'D')
+
+        first = await rig.scheduler.acquire_next()
+
+        assert first is not None and first.task_id == 'D'
+        assert _built_on(rig, 'D') == [('P', DEPENDENCY)]
+
+        self._offer(rig, grep_check(MARKER_TOKEN), 'E')
+        second = await rig.scheduler.acquire_next()
+
+        assert second is not None and second.task_id == 'E'
+        assert _built_on(rig, 'E') == [('P', DEPENDENCY)]
+        assert evaluations == [repo.tip_sha]
+
+    async def test_an_unreadable_tip_refuses_as_unread(self, tmp_path, monkeypatch, repo):
+        rig = build_rig(tmp_path, monkeypatch, project_root=repo.root)
+        rig.sealed('Q', 'q.py')
+        offer(
+            rig.scheduler,
+            _dependent('D', 'd.py', on=('Q',)),
+            _sealed_dependency('Q', 'q.py', checks=(grep_check(MARKER_TOKEN),)),
+        )
+
+        assert await rig.scheduler.acquire_next() is None
+
+        assert rig.scheduler.queued_work_refusal('D') is QueuedWorkRefusal.DEPENDENCY_CHECK_UNREAD
+
+    async def test_with_the_delivered_check_kill_switch_off_the_tip_is_not_read(
+        self, tmp_path, monkeypatch, repo, evaluations,
+    ):
+        rig = build_rig(tmp_path, monkeypatch, project_root=repo.root)
+        rig.scheduler.config.delivered_checks.enabled = False
+        rig.sealed('P', 'p.py')
+        self._offer(rig, grep_check(ABSENT_TOKEN), 'D')
+
+        assignment = await rig.scheduler.acquire_next()
+
+        assert assignment is not None and assignment.task_id == 'D'
+        assert evaluations == []
+
+
+class TestADependentThatMayNotStartOnASealedDependency:
+    @pytest.mark.parametrize(
+        ('metadata', 'reason'),
+        [
+            ({'milestone': {'mode': 'dated', 'at': '2026-01-01T00:00:00+00:00'}}, QueuedWorkRefusal.HAS_MILESTONE),
+            ({'task_kind': 'deterministic'}, QueuedWorkRefusal.NOT_CODE_TASK),
+            ({'train': {'id': 'train-1'}}, QueuedWorkRefusal.TRAIN_MEMBER),
+        ],
+        ids=['milestone', 'deterministic', 'train-member'],
+    )
+    async def test_it_is_refused_with_its_reason(self, tmp_path, monkeypatch, metadata, reason):
+        rig = build_rig(tmp_path, monkeypatch)
+        rig.sealed('P', 'p.py')
+        offer(rig.scheduler, _dependent('D', 'd.py', on=('P',), **metadata), _sealed_dependency('P', 'p.py'))
+
+        assert await rig.scheduler.acquire_next() is None
+
+        assert rig.scheduler.attempts.current('D') is None
+        assert rig.scheduler.queued_work_refusal('D') is reason
+
+
+@pytest.mark.real_dispatch_row_refresh
+class TestTheConfirmationOfAStartOnASealedDependency:
+    @pytest.mark.parametrize('sealed', [True, False], ids=['sealed', 'not-sealed'])
+    async def test_a_dependency_the_row_gained_refuses_the_start(
+        self, tmp_path, monkeypatch, sealed,
+    ):
+        """The re-read row also depends on Q, which the claim did not build on."""
+        rig = build_rig(tmp_path, monkeypatch)
+        rig.sealed('P', 'p.py')
+        snapshot = [_dependent('D', 'd.py', on=('P',)), _sealed_dependency('P', 'p.py')]
+        if sealed:
+            rig.sealed('Q', 'q.py')
+            snapshot.append(_sealed_dependency('Q', 'q.py'))
+        offer(rig.scheduler, *snapshot)
+        store_rows(
+            rig.scheduler,
+            _dependent('D', 'd.py', on=('P', 'Q')),
+            statuses={'P': 'in-progress', 'Q': 'in-progress' if sealed else 'pending'},
+        )
+        before = rig.scheduler.attempts.moment
+
+        assert await rig.scheduler.acquire_next() is None
+
+        assert rig.scheduler.attempts.moment > before
+        assert rig.scheduler.attempts.current('D') is None
+        assert not rig.scheduler.lock_table.is_held('D')
+
+    async def test_a_dependency_done_by_the_re_read_still_dispatches(self, tmp_path, monkeypatch):
+        rig = build_rig(tmp_path, monkeypatch)
+        rig.sealed('P', 'p.py')
+        offer(rig.scheduler, _dependent('D', 'd.py', on=('P',)), _sealed_dependency('P', 'p.py'))
+        store_rows(rig.scheduler, _dependent('D', 'd.py', on=('P',)), statuses={'P': 'done'})
+
+        assignment = await rig.scheduler.acquire_next()
+
+        assert assignment is not None and assignment.task_id == 'D'
+
+
+class TestTodaysDependencyAnswersKept:
+    async def test_with_the_switch_off_a_dependent_waits_on_its_sealed_dependency(
+        self, tmp_path, monkeypatch, repo, evaluations,
+    ):
+        rig = build_rig(tmp_path, monkeypatch, switch=False, project_root=repo.root)
+        rig.sealed('P', 'p.py')
+        offer(
+            rig.scheduler,
+            _dependent('D', 'd.py', on=('P',)),
+            _sealed_dependency('P', 'p.py', checks=(grep_check(MARKER_TOKEN),)),
+        )
+
+        assert await rig.scheduler.acquire_next() is None
+
+        assert rig.scheduler.attempts.current('D') is None
+        assert rig.scheduler.queued_work_refusal('D') is None
+        assert evaluations == []
+
+    async def test_park_gc_expires_the_park_of_a_dependent_of_a_sealed_dependency(
+        self, tmp_path, monkeypatch,
+    ):
+        rig = build_rig(tmp_path, monkeypatch)
+        rig.sealed('P', 'p.py')
+        rig.scheduler.lock_table.install_parks('D', ['d.py'], 'high')
+        offer(rig.scheduler, _dependent('D', 'd.py', on=('P',)), _sealed_dependency('P', 'p.py'))
+
+        await rig.scheduler.acquire_next()
+
+        expired = [
+            event['data']
+            for event in rig.store.fetch_events_by_type(EventType.reservation_expired)
+            if event['task_id'] == 'D'
+        ]
+        assert [data['reason'] for data in expired] == ['deps_unsatisfied']
