@@ -32,6 +32,7 @@ from fused_memory.services.provider_billing import (
 )
 
 pytestmark = [
+    pytest.mark.whole_tree_guard,
     pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),
     pytest.mark.skipif(
         not _folded_escalation.HAS_ESCALATION,

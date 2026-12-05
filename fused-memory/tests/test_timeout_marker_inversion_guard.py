@@ -28,6 +28,7 @@ from shared.whole_tree_guard_family import (
 
 # One xdist worker pays for the cached sweep once, under -n auto --dist loadgroup.
 pytestmark = [
+    pytest.mark.whole_tree_guard,
     pytest.mark.xdist_group('timeout_marker_inversion_guard'),
     pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),
     pytest.mark.medium,

@@ -17,7 +17,7 @@ import test_merge_state_vocabulary_consistency as merge_state_vocabulary_consist
 from shared.governed_exceptions import Debt, Policy, TaskRef, governed_exceptions
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 SIZE_CEILING_EXEMPT_LIST = governed_exceptions(
     'scripts.merge_lane_cluster.SIZE_CEILING_EXEMPT',

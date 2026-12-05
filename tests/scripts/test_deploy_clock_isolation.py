@@ -59,7 +59,7 @@ from df_pytest_isolation import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 # NOT `from df_pytest_isolation import _df_deploy_clocks_unwritten`. Importing a
 # fixture into a TEST module binds it as a module-scoped fixture that SHADOWS

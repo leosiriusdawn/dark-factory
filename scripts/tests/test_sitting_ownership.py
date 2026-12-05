@@ -13,7 +13,7 @@ from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from sitting import ownership as mod
 from sitting.inventory import OpenItem, escalation_key
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 NOW = datetime(2026, 9, 26, 5, 30, tzinfo=UTC)
 QUEUE = '/src/dark-factory/data/escalations'

@@ -53,7 +53,7 @@ from fused_memory.server.write_triage import (
 from fused_memory.services.memory_service import RRF_K, SearchResults
 from server.write_triage_harness import configure_triage_config, search_candidate
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 _PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 _SHIPPED_CONFIG = _PACKAGE_ROOT / 'config' / 'config.yaml'

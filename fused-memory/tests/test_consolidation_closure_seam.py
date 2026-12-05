@@ -27,7 +27,7 @@ from fused_memory.models.scope import resolve_project_id
 from fused_memory.reconciliation.consolidation_gate import GATE_METADATA_KEY
 from fused_memory.reconciliation.event_buffer import EventBuffer
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 _TOPIC = 'seam-demo-topic'
 _PROJECT_ROOT = '/tmp/seam-demo'

@@ -33,6 +33,7 @@ from orchestrator.verify_plan import (
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT, is_whole_tree_guard_module
 
 pytestmark = [
+    pytest.mark.whole_tree_guard,
     pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),
     pytest.mark.xdist_group('test_task_role_floor_narrows_every_leg'),
     pytest.mark.medium,

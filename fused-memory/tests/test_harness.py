@@ -69,7 +69,7 @@ from fused_memory.reconciliation.task_filter import (
     TaskTreeUnavailableReason,
 )
 
-pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 
 def _async_is_live(result: bool):

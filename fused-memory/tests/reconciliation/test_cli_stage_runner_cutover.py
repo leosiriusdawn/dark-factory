@@ -17,7 +17,7 @@ from fused_memory.reconciliation.cli_stage_runner import (
 )
 from fused_memory.utils.clip_disclosure import TRUNCATION_FACTS_KEY, elision_marker
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 
 class TestFindingItemSchemaShape:

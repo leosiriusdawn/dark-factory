@@ -21,7 +21,7 @@ from fused_memory.models.memory import MemoryResult
 from fused_memory.server.task_facts_reply import task_facts_field, written_task_facts
 from server.task_facts_harness import NO_STORE, task_facts_store_fixture, without_read_at
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 PROJECT = 'dark_factory'
 

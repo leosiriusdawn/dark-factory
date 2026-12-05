@@ -23,7 +23,7 @@ from fused_memory.server.grouped_read import CONTESTED_METADATA_KEY
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.memory_service import SearchResults
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 _PROJECT_ID = 'dark_factory'
 

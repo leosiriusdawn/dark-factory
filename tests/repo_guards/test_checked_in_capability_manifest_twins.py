@@ -11,7 +11,7 @@ from capability_manifest_corpus import REPO_ROOT, discover_manifests, missing_fr
 from capability_manifest_twins import check_md_twin
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 _DISCOVERED = discover_manifests()
 _SIDECARS = _DISCOVERED or []

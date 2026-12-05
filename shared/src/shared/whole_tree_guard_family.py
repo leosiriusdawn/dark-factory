@@ -1,10 +1,11 @@
-"""The whole-tree guard family: its per-test ceiling and its membership predicate.
+"""The whole-tree guard family: its enrolment marker, its membership predicate, and its per-test ceiling.
 
-A test module is a MEMBER iff its module-level ``pytestmark`` carries
-``pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)``, bare or dotted.  Task-role
-verify runs the touched tests plus this family
-(``orchestrator/src/orchestrator/verify_plan.py::whole_tree_guard_family``), so
-the one mark both sizes a tree-sweeping test's ceiling and enrols it in the run.
+A test module is a MEMBER iff its module-level ``pytestmark`` carries the
+``pytest.mark.whole_tree_guard`` enrolment marker (:data:`WHOLE_TREE_GUARD_MARKER`).
+Task-role verify runs the touched tests plus this family
+(``orchestrator/src/orchestrator/verify_plan.py::whole_tree_guard_family``).
+Membership and the per-test ceiling are separate axes: enrolling sets no
+timeout.
 
 Pure stdlib plus ``shared.pytest_mark_grammar``, which owns the reading of
 ``pytestmark`` syntax.  Nothing here raises.
@@ -17,7 +18,11 @@ import math
 
 from shared.pytest_mark_grammar import marker_name, pytestmark_elements
 
+#: The module-level marker that enrols a test module in the family.
+WHOLE_TREE_GUARD_MARKER = 'whole_tree_guard'
+
 __all__ = [
+    'WHOLE_TREE_GUARD_MARKER',
     'WHOLE_TREE_SCAN_TEST_TIMEOUT',
     'WHOLE_TREE_SCAN_TIMEOUT_NAME',
     'is_whole_tree_guard_ast',
@@ -141,10 +146,10 @@ __all__ = [
 # Raising this ceiling is therefore also a budget change for those legs.
 WHOLE_TREE_SCAN_TEST_TIMEOUT = 1200
 
-#: The spelling that admits a module to the family.  Membership is decided by
-#: this NAME, never by the mark's value: a literal equal to the ceiling today
-#: would silently part from it on the next retune, while every module spelled
-#: through the name moves with it.
+#: The spelling a timeout mark binds this ceiling through.  Censuses read the
+#: ceiling by this NAME, never by the mark's value: a literal equal to the
+#: ceiling today would silently part from it on the next retune, while every
+#: module spelled through the name moves with it.
 WHOLE_TREE_SCAN_TIMEOUT_NAME = 'WHOLE_TREE_SCAN_TEST_TIMEOUT'
 
 
@@ -191,23 +196,31 @@ def module_level_timeout_arguments(source: str | None) -> tuple[ast.expr, ...]:
     return () if tree is None else _timeout_arguments(tree)
 
 
-def is_whole_tree_guard_ast(tree: ast.Module) -> bool:
-    """True iff the parsed module *tree*'s module-level timeout mark is spelled via the family name.
+def _names_the_enrolment_marker(element: ast.expr) -> bool:
+    if marker_name(element) == WHOLE_TREE_GUARD_MARKER:
+        return True
+    bare = element.func if isinstance(element, ast.Call) else element
+    return (
+        isinstance(bare, ast.Attribute)
+        and bare.attr == WHOLE_TREE_GUARD_MARKER
+        and isinstance(bare.value, ast.Name)
+        and bare.value.id == 'mark'
+    )
 
-    The bare name and a dotted ``<module>.WHOLE_TREE_SCAN_TEST_TIMEOUT`` both
-    count; a numeric literal never does, whatever its value.
+
+def is_whole_tree_guard_ast(tree: ast.Module) -> bool:
+    """True iff the parsed module *tree*'s module-level ``pytestmark`` carries the enrolment marker.
+
+    Both ``pytest.mark.whole_tree_guard`` and the ``from pytest import mark``
+    spelling ``mark.whole_tree_guard`` count; a marker on a class or function
+    does not.
     """
-    for argument in _timeout_arguments(tree):
-        if isinstance(argument, ast.Name) and argument.id == WHOLE_TREE_SCAN_TIMEOUT_NAME:
-            return True
-        if isinstance(argument, ast.Attribute) and argument.attr == WHOLE_TREE_SCAN_TIMEOUT_NAME:
-            return True
-    return False
+    return any(_names_the_enrolment_marker(element) for element in pytestmark_elements(tree.body))
 
 
 def is_whole_tree_guard_module(source: str | None) -> bool:
     """:func:`is_whole_tree_guard_ast` over module *source*; unparseable or absent source is no member."""
-    if not source or WHOLE_TREE_SCAN_TIMEOUT_NAME not in source:
+    if not source or WHOLE_TREE_GUARD_MARKER not in source:
         return False
     tree = _parse(source)
     return tree is not None and is_whole_tree_guard_ast(tree)

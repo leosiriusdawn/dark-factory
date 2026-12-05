@@ -17,6 +17,7 @@ from shared.testing_repo_wide_tests import RepoWideFloors, RepoWideVerdict, judg
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 pytestmark = [
+    pytest.mark.whole_tree_guard,
     pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),
     pytest.mark.xdist_group('test_repo_wide_guard_family'),
     pytest.mark.medium,

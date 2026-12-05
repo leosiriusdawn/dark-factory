@@ -22,7 +22,7 @@ from shared.verify_scope_tag import (
 )
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 _INSTANCE = '0123456789ab'
 _TAG_SHAPE = re.compile(r'^[a-z0-9-]+-[0-9a-f]{8}$')

@@ -43,7 +43,7 @@ from laptop_battery_guard_fixtures import write_shims
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from socket_activation import socket_activated
 
-pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 DEPLOY = Path(__file__).resolve().parents[1] / "deploy"
 PRUNER = DEPLOY / "build_cache_store_prune.py"

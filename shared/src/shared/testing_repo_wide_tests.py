@@ -34,9 +34,8 @@ from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
-import shared.whole_tree_guard_family as whole_tree_guard_family
 from shared.testing_timeout_markers import TreeScan, scan_python_tree
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TIMEOUT_NAME, is_whole_tree_guard_ast
+from shared.whole_tree_guard_family import WHOLE_TREE_GUARD_MARKER, is_whole_tree_guard_ast
 
 __all__ = [
     'COMMITTED_CONFIG_NAMES',
@@ -291,13 +290,9 @@ def _offender_failure(root: Path, offenders: tuple[RepoWideModule, ...]) -> str 
         'reading the repository beyond its own imports, so task-role verify must '
         'run it on every production diff in its leg, and it runs only the family. '
         'Add, at module level:\n\n'
-        f'    from {whole_tree_guard_family.__name__} import {WHOLE_TREE_SCAN_TIMEOUT_NAME}\n'
-        f'    pytestmark = pytest.mark.timeout({WHOLE_TREE_SCAN_TIMEOUT_NAME})\n\n'
-        'or append that timeout element to an existing pytestmark list. Spell it '
-        'through the name: membership is decided by the name, so a literal at '
-        'the same value does not admit. A module-level timeout already there is '
-        'replaced; a deliberate tight bound moves onto its tests as decorators, '
-        'which win over the module mark. Rationale: '
+        f'    pytestmark = pytest.mark.{WHOLE_TREE_GUARD_MARKER}\n\n'
+        'or put that marker first in an existing pytestmark list. Enrolment sets '
+        'no timeout: the marker only admits the module to the family. Rationale: '
         'shared/src/shared/whole_tree_guard_family.py.'
         f'\n\nOffending modules [signals]:\n  {listing}'
     )

@@ -39,7 +39,7 @@ from fused_memory.models.scope import configured_primary_root
 from fused_memory.services.billing_exhaustion_alarm import ANCHOR_TASK_ID
 from fused_memory.services.memory_service import MemoryService
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 _BILLING = 'provider_billing_exhausted'
 _DEAD_LETTER = 'durable_write_dead_letter'

@@ -35,7 +35,7 @@ from fused_memory.reconciliation.orphaned_recon_escalation_sweep import (
 )
 from fused_memory.utils.target_store_preflight import TargetStoreUnpopulated
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 SCRIPT_PATH = (
     Path(__file__).parent.parent / 'scripts' / 'derive_orphaned_recon_escalations.py'

@@ -49,7 +49,7 @@ from host_pytest_temp_root import listing, seed_dead_session_dirs
 from pytest_config_discovery import discovered_pytest_configs
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 

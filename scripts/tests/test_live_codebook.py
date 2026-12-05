@@ -20,7 +20,7 @@ from legibility import coder, disposition, verdict
 from legibility_task_store_fake import FakeTaskStore
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 # scripts/tests/test_live_codebook.py -> scripts/tests/ -> scripts/ -> repo root
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent

@@ -19,7 +19,7 @@ from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from fused_memory.config.falkordb_endpoints import FALKOR_HOST_ENV, FALKOR_PORT_ENV, FalkorEndpoint
 from fused_memory.config.schema import FusedMemoryConfig
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 THIS_FILE = Path(__file__).resolve()
 FM_ROOT = THIS_FILE.parents[1]

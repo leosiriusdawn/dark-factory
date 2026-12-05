@@ -38,7 +38,7 @@ from legibility_census_scaffold import narrowing, with_seams
 from legibility_task_store_fake import FakeTaskStore
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 _DATE = "2026-08-03"
 _EMPTY_SYNTHESIS = json.dumps(

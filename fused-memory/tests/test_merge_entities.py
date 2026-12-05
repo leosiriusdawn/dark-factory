@@ -34,7 +34,7 @@ from fused_memory.backends.graphiti_client import (
     _MultiTenantFalkorDriver,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 # ---------------------------------------------------------------------------
 # step-1: GraphitiBackend.redirect_node_edges

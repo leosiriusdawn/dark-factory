@@ -9,7 +9,7 @@ from shared.host_half import (
 )
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 #: Task 2901's real metadata.files: a normal task closed found_on_main whose
 #: units and installer landed on main but were never installed on the host.

@@ -17,12 +17,11 @@ from shared.testing_repo_wide_tests import (
 )
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 _NO_FLOORS = RepoWideFloors(test_files=0, repo_wide_modules=0)
 
-_IMPORT_LINE = 'from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT'
-_MARK_LINE = 'pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)'
+_MARK_LINE = 'pytestmark = pytest.mark.whole_tree_guard'
 
 
 def _signals(source: str) -> frozenset[RepoWideSignal]:
@@ -233,18 +232,14 @@ def test_an_unmarked_repo_wide_test_module_is_an_offender(tmp_path: Path) -> Non
     assert failure is not None
     assert 'sub/test_x.py' in failure
     assert str(RepoWideSignal.TREE_WALK) in failure
-    assert _IMPORT_LINE in failure
     assert _MARK_LINE in failure
 
 
 @pytest.mark.parametrize('mark_lines', [
-    pytest.param((_IMPORT_LINE, _MARK_LINE), id='alone'),
-    pytest.param(
-        (_IMPORT_LINE, 'pytestmark = [pytest.mark.slow, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]'),
-        id='inside-a-list',
-    ),
+    pytest.param((_MARK_LINE,), id='alone'),
+    pytest.param(('pytestmark = [pytest.mark.slow, pytest.mark.whole_tree_guard]',), id='inside-a-list'),
 ])
-def test_a_house_marked_repo_wide_module_is_not_an_offender(
+def test_an_enrolled_repo_wide_module_is_not_an_offender(
     tmp_path: Path, mark_lines: tuple[str, ...],
 ) -> None:
     _write(tmp_path, 'test_x.py', _module(*mark_lines))
@@ -256,8 +251,20 @@ def test_a_house_marked_repo_wide_module_is_not_an_offender(
     assert verdict.offender_failure is None
 
 
-def test_a_literal_timeout_at_the_ceiling_is_still_an_offender(tmp_path: Path) -> None:
-    _write(tmp_path, 'test_x.py', _module('pytestmark = pytest.mark.timeout(1200)'))
+@pytest.mark.parametrize('mark_lines', [
+    pytest.param(('pytestmark = pytest.mark.timeout(1200)',), id='literal'),
+    pytest.param(
+        (
+            'from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT',
+            'pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)',
+        ),
+        id='the-sweep-ceiling-constant',
+    ),
+])
+def test_a_timeout_mark_without_the_marker_is_still_an_offender(
+    tmp_path: Path, mark_lines: tuple[str, ...],
+) -> None:
+    _write(tmp_path, 'test_x.py', _module(*mark_lines))
 
     assert [offender.module for offender in _judge(tmp_path).offenders] == ['test_x.py']
 
@@ -299,7 +306,7 @@ def test_a_syntax_error_file_is_examined_but_never_flagged(tmp_path: Path) -> No
 
 @pytest.fixture
 def two_file_tree(tmp_path: Path) -> Path:
-    _write(tmp_path, 'test_wide.py', _module(_IMPORT_LINE, _MARK_LINE))
+    _write(tmp_path, 'test_wide.py', _module(_MARK_LINE))
     _write(tmp_path, 'test_unit.py', 'def test_one() -> None:\n    assert 1\n')
     return tmp_path
 

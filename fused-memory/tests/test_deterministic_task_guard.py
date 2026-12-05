@@ -19,7 +19,7 @@ from fused_memory.middleware.deterministic_task_guard import (
     deterministic_task_error,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 _SOURCE = 'deterministic_task_guard'
 

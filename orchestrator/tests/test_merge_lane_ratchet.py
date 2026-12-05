@@ -118,6 +118,7 @@ from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 # in parallel with the rest of the suite. `xdist_group` is a registered marker;
 # see test_marker_registration_drift.py's allowlist.
 pytestmark = [
+    pytest.mark.whole_tree_guard,
     pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),
     pytest.mark.xdist_group('merge_lane_ratchet'),
     pytest.mark.medium,

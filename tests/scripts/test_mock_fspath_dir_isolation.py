@@ -32,7 +32,7 @@ from df_pytest_isolation import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 # Reached through the module, never imported: importing a fixture into a test
 # module registers it there and would shadow the wiring under test.

@@ -16,7 +16,7 @@ from orchestrator.agents.landlock import SYS_landlock_create_ruleset
 from orchestrator.agents.landlock_exec import LANDLOCK_CREATE_RULESET_VERSION
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 OBSERVER = Path(__file__).resolve().parents[1] / 'deploy' / 'verify_host_observe.py'
 OBSERVE_TIMEOUT = cli_timeout_from_env('VERIFY_HOST_OBSERVE_TEST_TIMEOUT')

@@ -25,7 +25,7 @@ from fused_memory.utils.safe_yaml import (
     resolve_safe_yaml_loader,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 CONFIG_DIR = Path(__file__).resolve().parents[1] / 'config'
 

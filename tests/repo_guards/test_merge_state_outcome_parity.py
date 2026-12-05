@@ -13,7 +13,7 @@ import pytest
 from shared.merge_state import SUBMIT_TERMINAL, MergeSubmitStatus
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _MERGE_TYPES_SOURCE = (

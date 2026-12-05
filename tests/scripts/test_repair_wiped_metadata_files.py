@@ -115,7 +115,7 @@ from tasks_db_schema import columns_outside, introspect, introspect_ddl
 
 from shared import project_layout
 
-pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 # ---------------------------------------------------------------------------
 # Synthetic candidate builder.

@@ -21,6 +21,7 @@ from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from df_pytest_isolation import run_in_new_session
 
 pytestmark = [
+    pytest.mark.whole_tree_guard,
     pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),
     pytest.mark.timing(reason='must-not-hang containment of the walk process group'),
     pytest.mark.medium,

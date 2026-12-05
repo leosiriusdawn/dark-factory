@@ -27,7 +27,7 @@ from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from fused_memory.backends.graphiti_entity_types import TaskEntity, entity_types_for
 from fused_memory.utils.canonical_labels import KIND_LABELS, Referent
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 TASK_LABEL = KIND_LABELS['task']
 DEDUPE_PROMPT = 'dedupe_nodes.nodes'

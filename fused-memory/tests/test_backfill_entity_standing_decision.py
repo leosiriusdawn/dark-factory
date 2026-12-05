@@ -66,7 +66,7 @@ from fused_memory.utils.store_mutation_preflight import (
 )
 from fused_memory.utils.validation import is_full_uuid
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 SCRIPT_PATH = (
     Path(__file__).parent.parent / 'scripts' / 'backfill_entity_standing_decision.py'

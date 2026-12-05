@@ -28,7 +28,7 @@ from fused_memory.arm_harness.probe_set import (
 )
 from fused_memory.backends.falkor_fulltext import build_query
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 CORPUS_SHA = 'b' * 64
 REFERENCE = FrozenReference(

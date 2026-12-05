@@ -20,7 +20,7 @@ from verify_budget_census_fixture import (
     write_worktree_record,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 
 class TestTheSelectorReadsTheCommandsArray:

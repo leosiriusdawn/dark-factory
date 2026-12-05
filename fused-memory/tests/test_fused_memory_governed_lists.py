@@ -27,7 +27,7 @@ from fused_memory.middleware.cancelled_premise_blocklist import load_blocklist
 from fused_memory.middleware.recon_code_fix_premise_guard import load_premise_registry
 from fused_memory.reconciliation import flag_dedup, internal_writers, mem0_tombstone
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 _PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 

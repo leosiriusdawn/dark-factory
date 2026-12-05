@@ -22,7 +22,7 @@ from fused_memory.reconciliation import recon_prose_grammar
 from fused_memory.services import completion_claim_gate, overreach_guard
 from fused_memory.services.overreach_guard import is_guarded_category
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'audit_ruling_overreach.py'
 

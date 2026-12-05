@@ -79,7 +79,7 @@ from fused_memory.server.tool_middleware_bridge import install_tool_middleware
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.write_journal import WriteJournal
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 
 def _leaked(clean: str, param: str, value: str) -> str:

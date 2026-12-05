@@ -107,6 +107,7 @@ from orchestrator.pytest_markers import module_level_marker_names
 # `_THIS_FILE`/`continue` skip-self idiom is spelled out in that test's
 # docstring; skipping itself would exempt the one file most certain to need it.
 pytestmark = [
+    pytest.mark.whole_tree_guard,
     pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),
     pytest.mark.xdist_group(TREE_PASS_XDIST_GROUP),
     pytest.mark.medium,
@@ -620,7 +621,8 @@ def _scanner_offence(name: str, source: str) -> str | None:
 
     The three halves in order: a module-level timeout NAME, a resolvable VALUE
     not below the family ceiling (an unresolvable one is no opinion), and
-    MEMBERSHIP of the family task-role verify enumerates.
+    MEMBERSHIP of the family task-role verify enumerates, which is the
+    module-level ``pytest.mark.whole_tree_guard`` enrolment marker.
     """
     if 'timeout' not in module_level_marker_names(source):
         return f'{name}: no module-level pytestmark timeout'
@@ -632,9 +634,8 @@ def _scanner_offence(name: str, source: str) -> str | None:
         )
     if not is_whole_tree_guard_module(source):
         return (
-            f'{name}: module-level timeout is not spelled '
-            'pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), so verify_plan\'s '
-            'task-role guard family will not run it'
+            f'{name}: no module-level pytest.mark.whole_tree_guard enrolment marker, '
+            "so verify_plan's task-role guard family will not run it"
         )
     return None
 
@@ -961,8 +962,8 @@ def test_a_synthetic_new_scanner_marked_too_tight_is_an_offender() -> None:
 
 
 def test_this_guard_module_is_itself_a_guard_family_member() -> None:
-    """The real-name coupling: this module carries the house mark, so renaming
-    the constant or its spelling in shared.whole_tree_guard_family reds here."""
+    """The real-name coupling: this module carries the enrolment marker, so
+    renaming the marker in shared.whole_tree_guard_family reds here."""
     assert is_whole_tree_guard_module(Path(__file__).read_text(encoding='utf-8')) is True
 
 
@@ -990,8 +991,13 @@ def _synthetic_scanner(mark_lines: str) -> str:
     )
 
 
+_HOUSE_MARKS = (
+    'pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]\n'
+)
+
+
 def test_offence_is_none_for_the_house_spelling() -> None:
-    source = _synthetic_scanner('pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)\n')
+    source = _synthetic_scanner(_HOUSE_MARKS)
     assert _scanner_offence('test_new.py', source) is None
 
 
@@ -1014,6 +1020,10 @@ def test_offence_names_a_ceiling_below_the_family_ceiling() -> None:
 @pytest.mark.parametrize(
     'mark_line',
     [
+        pytest.param(
+            'pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)\n',
+            id='the-ceiling-without-the-marker',
+        ),
         pytest.param('pytestmark = pytest.mark.timeout(1500)\n', id='literal-above-the-ceiling'),
         pytest.param(
             'from somewhere import SOME_OTHER_TIMEOUT\n'
@@ -1024,11 +1034,11 @@ def test_offence_names_a_ceiling_below_the_family_ceiling() -> None:
 )
 def test_offence_names_a_mark_outside_the_guard_family(mark_line: str) -> None:
     """Passing the name and value halves is not enough: task-role verify runs
-    only the family ``is_whole_tree_guard_module`` admits, so a scanner spelled
-    any other way would stop running before the merge gate."""
+    only the family ``is_whole_tree_guard_module`` admits, so a scanner without
+    the enrolment marker would stop running before the merge gate."""
     offence = _scanner_offence('test_new.py', _synthetic_scanner(mark_line))
     assert offence is not None
-    assert 'WHOLE_TREE_SCAN_TEST_TIMEOUT' in offence
+    assert 'pytest.mark.whole_tree_guard' in offence
     assert 'guard family' in offence
 
 
@@ -1414,16 +1424,17 @@ def _stale_allowlist_entries(modules: Mapping[str, _ModuleCensus]) -> list[str]:
 
 _TIMEOUT_MARK_REMEDY = (
     f'Whole-tree guard module(s) under {TESTS_DIR.name}/ lack a module-level '
-    'timeout mark AT THE FAMILY CEILING (no mark at all, one pinned lower, or '
-    'one not spelled via WHOLE_TREE_SCAN_TEST_TIMEOUT). For a shared-pass '
-    'consumer, make the module-level pytestmark\n\n'
+    'timeout mark AT THE FAMILY CEILING (no mark at all or one pinned lower) '
+    'or the module-level pytest.mark.whole_tree_guard enrolment marker. For a '
+    'shared-pass consumer, make the module-level pytestmark\n\n'
     '    from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT\n'
     '    from _tree_scan import TREE_PASS_XDIST_GROUP\n\n'
     '    pytestmark = [\n'
+    '        pytest.mark.whole_tree_guard,\n'
     '        pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),\n'
     '        pytest.mark.xdist_group(TREE_PASS_XDIST_GROUP),\n'
     '    ]\n\n'
-    'A sanctioned private sweeper needs only the timeout entry. These modules '
+    'A sanctioned private sweeper needs only the marker and the timeout entry. These modules '
     'ast.parse() every *.py in a tree, privately or as the item billed the '
     'shared pass; under `-n auto` that has been MEASURED at up to '
     f'{WHOLE_TREE_FAMILY_MEASURED_WORST_SECS}s under load, against the per-test '
@@ -1432,14 +1443,15 @@ _TIMEOUT_MARK_REMEDY = (
     'healthy-but-slow guard, which the ceiling exists to prevent.\n\n'
     'Use WHOLE_TREE_SCAN_TEST_TIMEOUT rather than a hand-picked number: a '
     'smaller literal carries the marker NAME while leaving the test at or under '
-    'the cliff, which is why the value is checked and not just the name. Any '
-    'other spelling, even a larger literal, also leaves the module out of the '
-    'guard family task-role verify runs.'
+    'the cliff, which is why the value is checked and not just the name. '
+    'Without the enrolment marker the module is outside the guard family '
+    'task-role verify runs.'
 )
 _GROUP_PIN_REMEDY = (
     'Shared-pass consumer(s) not pinned to the shared xdist group. Make each '
     'module-level pytestmark\n\n'
-    '    [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),\n'
+    '    [pytest.mark.whole_tree_guard,\n'
+    '     pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),\n'
     '     pytest.mark.xdist_group(TREE_PASS_XDIST_GROUP)]\n\n'
     'so `--dist loadgroup` puts every consumer on one worker and only that '
     'worker parses the tree (_tree_scan.py).'
@@ -1501,8 +1513,9 @@ def test_whole_tree_scanners_carry_module_level_timeout_mark(tree_pass: TreePass
     The MEMBERSHIP half exists because task 7253 (the gate-5702 ruling) narrowed
     the task-role verify floor to the touched tests plus this family, enumerated
     by :func:`shared.whole_tree_guard_family.is_whole_tree_guard_module`. A scanner
-    outside the family -- marked by a literal, or by another constant -- would
-    silently stop running before the merge gate, so membership is not fail-soft.
+    without the module-level ``pytest.mark.whole_tree_guard`` enrolment marker
+    would silently stop running before the merge gate, so membership is not
+    fail-soft.
 
     Why module-level rather than "a timeout mark somewhere in the file": only a
     module-level ``pytestmark`` is a statically sound LOWER BOUND on every

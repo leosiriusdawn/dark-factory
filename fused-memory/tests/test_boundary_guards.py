@@ -49,7 +49,7 @@ from fused_memory.server.unknown_argument_guard import UnknownArgumentMiddleware
 from fused_memory.services.write_journal import WriteJournal
 from fused_memory.utils.validation import validate_full_uuid
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 _PROJECT_ID = 'dark_factory'
 _PROJECT_ROOT = '/project'

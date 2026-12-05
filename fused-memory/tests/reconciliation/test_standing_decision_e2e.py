@@ -63,7 +63,7 @@ from fused_memory.reconciliation.standing_decision_constants import (
 from fused_memory.server.recon_report import ReconReportState
 from reconciliation.consolidator_fixtures import make_consolidator, make_scope
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 #: The migration under certification. ``scripts/`` is not a package, so it is
 #: loaded through the shared helper — the same module object

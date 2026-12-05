@@ -30,6 +30,7 @@ from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from zombie_leader_service import SYS_EXIT, instance_lock
 
 pytestmark = [
+    pytest.mark.whole_tree_guard,
     pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),
     pytest.mark.skipif(
         os.uname().machine not in SYS_EXIT,

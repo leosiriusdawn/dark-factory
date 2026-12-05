@@ -37,7 +37,7 @@ from fused_memory.backends.falkor_indices import (
 )
 from fused_memory.config.falkordb_endpoints import PRODUCTION_FALKORDB
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 SEED = load_script_module(
     Path(__file__).resolve().parents[1] / 'scripts' / 'seed_scratch_reference_graph.py'

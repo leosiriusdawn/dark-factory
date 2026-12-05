@@ -16,7 +16,7 @@ from fused_memory.arm_harness.corpus import (
 from fused_memory.arm_harness.replay_types import ReplayItem
 from fused_memory.arm_harness.transcript_queries import iter_transcript_queries
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 FUSED_MEMORY_ROOT = Path(__file__).parents[2]
 LME_DIR = FUSED_MEMORY_ROOT / 'scripts' / 'local_memory_models_eval'

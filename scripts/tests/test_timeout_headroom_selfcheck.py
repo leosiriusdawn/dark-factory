@@ -29,7 +29,7 @@ from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT, min_leg
 from verify_budget_census import Corpus, Record, RecordPath, sanitise_prefix
 from verify_log_junits import JunitRun, TreeRef, TreeSource
 
-pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 _SPELLED = Population(PopulationKind.SPELLED_THROUGH, constant='BIG')
 _ANCHOR = CeilingAnchor(
@@ -408,7 +408,7 @@ _FAMILY_MODULE = """
     import pytest
     from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-    pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+    pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
     def test_scan() -> None:
         pass

@@ -39,7 +39,7 @@ from fused_memory.backends.llm_token_usage import (
 )
 from fused_memory.config.schema import FusedMemoryConfig, OpenAIProviderConfig
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 SCRIPTS = Path(__file__).parent.parent / 'scripts'
 mod = load_script_module(SCRIPTS / 'replay_overreach_extraction.py', mod_name='replay_overreach_extraction')

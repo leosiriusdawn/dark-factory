@@ -34,7 +34,7 @@ from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLed
 from fused_memory.reconciliation.stages.base import BaseStage
 from reconciliation.consolidator_fixtures import make_consolidator
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 RUNNING = 'dark_factory'
 FT = 'some_recurring_gap'

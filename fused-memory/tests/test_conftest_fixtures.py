@@ -33,7 +33,7 @@ from fused_memory.backends.graphiti_client import (
 )
 from fused_memory.models.scope import KNOWN_PROJECT_ROOTS_ENV
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 CONFTEST_PATH = Path(__file__).parent / 'conftest.py'
 

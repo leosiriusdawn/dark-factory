@@ -73,7 +73,7 @@ from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 # this directory's conftest inserts onto sys.path.
 from toolcall_repair_invariants import assert_repair_invariants
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 # Mirrors tests/repo_guards/conftest.py::REPO_ROOT rather than inventing a
 # second root-finding scheme.

@@ -88,7 +88,7 @@ from fused_memory.middleware.task_curator import (
 )
 from fused_memory.utils.safe_yaml import YamlListFileError
 
-pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 
 async def _prepare_and_curate(

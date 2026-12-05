@@ -23,7 +23,7 @@ from fused_memory.models.scope import (
     resolve_project_id_for_root,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 
 class TestResolveProjectId:
