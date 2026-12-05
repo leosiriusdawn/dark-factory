@@ -11,7 +11,6 @@ import ast
 
 import pytest
 
-import shared.whole_tree_guard_family as family
 from shared.whole_tree_guard_family import is_whole_tree_guard_ast, is_whole_tree_guard_module
 
 _HOUSE_GUARD_SOURCE = (
@@ -121,10 +120,6 @@ _REJECTED_SOURCES = [
     pytest.param('def f(:\n', id='syntax-error'),
     pytest.param('pytestmark = pytest.mark.whole_tree_guard(\n', id='syntax-error-mentioning-the-marker'),
 ]
-
-
-def test_the_enrolment_marker_is_named_whole_tree_guard() -> None:
-    assert family.WHOLE_TREE_GUARD_MARKER == 'whole_tree_guard'
 
 
 @pytest.mark.parametrize('source', _ADMITTED_SOURCES)

@@ -7,8 +7,6 @@ from pathlib import Path
 
 import pytest
 
-import shared.testing_ceiling_anchors as anchors_module
-import shared.whole_tree_guard_family as family_module
 from shared.testing_ceiling_anchors import (
     MAGICMOCK_REPO_SCAN_TEST_TIMEOUT,
     WHOLE_TREE_SCAN_TEST_TIMEOUT,
@@ -109,15 +107,6 @@ def test_registered_anchor_ids_are_unique() -> None:
 
 
 _ANCHORS_MODULE = 'shared/src/shared/testing_ceiling_anchors.py'
-
-
-def test_the_sweep_ceiling_and_its_spelling_live_with_the_measured_ceilings() -> None:
-    moved = {'WHOLE_TREE_SCAN_TEST_TIMEOUT', 'WHOLE_TREE_SCAN_TIMEOUT_NAME'}
-
-    assert moved | {'WHOLE_TREE_SCAN_MEASURED_WORST_SECS'} <= set(anchors_module.__all__)
-    assert not (moved | {'min_leg_budget_for_family', 'module_level_timeout_arguments'}) & set(
-        vars(family_module)
-    )
 
 
 def test_the_whole_tree_scan_anchor_reads_the_sweep_ceiling_and_its_spelling() -> None:

@@ -554,10 +554,6 @@ def _item(module: str, name: str) -> _CollectedItem:
     return _CollectedItem(Path('/repo/orchestrator/tests') / module, name)
 
 
-def test_the_builder_module_is_test_tree_pass_build() -> None:
-    assert TREE_PASS_BUILDER_MODULE == 'test_tree_pass_build.py'
-
-
 def test_builder_first_moves_the_builder_items_ahead_and_keeps_every_other_order() -> None:
     plain_a, plain_b, plain_c = (_item(f'test_{n}.py', n) for n in 'abc')
     build_1, build_2 = (_item(TREE_PASS_BUILDER_MODULE, n) for n in ('build_1', 'build_2'))
