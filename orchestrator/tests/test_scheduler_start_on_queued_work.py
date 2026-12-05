@@ -42,7 +42,7 @@ from orchestrator.pin_reservation import Blocker, BlockerKind
 from orchestrator.queued_work_claim import QueuedWorkRefusal
 from orchestrator.scheduler import BlastRadiusResult
 
-pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.asyncio]
+pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.asyncio, pytest.mark.medium]
 
 LOCK, DEPENDENCY = EdgeKind.LOCK, EdgeKind.DEPENDENCY
 HELD, SEALED, PARKED = BlockerKind.HELD, BlockerKind.SEALED, BlockerKind.PARKED

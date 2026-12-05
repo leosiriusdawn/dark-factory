@@ -21,7 +21,7 @@ from shared.git_async import run_git
 from orchestrator.delivered_checks import ChecksAtCommit
 from orchestrator.tip_checks import TipChecks
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 
 class _CountingRunner:
