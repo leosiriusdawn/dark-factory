@@ -68,7 +68,7 @@ import ast
 import tomllib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 
 import pytest
@@ -87,7 +87,7 @@ from _tree_scan import (
     TreeAnalysis,
     TreePass,
 )
-from shared.governed_exceptions import Debt, TaskRef, TicketRef, governed_exceptions
+from shared.governed_exceptions import Debt, TicketRef, governed_exceptions
 from shared.pytest_mark_grammar import marker_name, pytestmark_elements, scope_binding
 from shared.testing_ceiling_anchors import WHOLE_TREE_FAMILY_MEASURED_WORST_SECS
 from shared.testing_timeout_headroom import UNDER_LOAD_HEADROOM_FACTOR
@@ -102,14 +102,12 @@ from shared.whole_tree_guard_family import (
 from orchestrator.pytest_markers import module_level_marker_names
 
 # This module is ITSELF a member of the family it polices -- its census is a
-# consumer of the shared tree pass, so any of its items may be the one billed
-# the pass -- and it carries the very mark and group it demands instead of
-# exempting itself.  The deliberate omission of the sibling guards'
+# consumer of the shared tree pass -- and it carries the very marker and group
+# it demands of consumers instead of exempting itself.  The deliberate omission of the sibling guards'
 # `_THIS_FILE`/`continue` skip-self idiom is spelled out in that test's
 # docstring; skipping itself would exempt the one file most certain to need it.
 pytestmark = [
     pytest.mark.whole_tree_guard,
-    pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),
     pytest.mark.xdist_group(TREE_PASS_XDIST_GROUP),
     pytest.mark.medium,
 ]
@@ -140,7 +138,7 @@ _PERMANENT_PRIVATE_SWEEPS = MappingProxyType({
 _OUTSIDE_THE_SHARED_PASS = MappingProxyType({
     'test_merge_lane_ratchet.py': (
         'a complexipy whole-repo measurement through _merge_lane_census, not an '
-        'AST sweep of a tree; task 9396 owns its family membership'
+        'AST sweep of a tree, so it keeps the sweep ceiling outside the shared pass'
     ),
 })
 
@@ -157,7 +155,7 @@ OUTSIDE_THE_SHARED_PASS_DECLARATION = governed_exceptions(
     'A whole-tree guard family member that neither sweeps a tree privately nor '
     'consumes the shared tree pass.',
     _OUTSIDE_THE_SHARED_PASS.keys(),
-    default=Debt(TaskRef(9396)),
+    default=Debt(TicketRef('tkt_0RXSG440FT6S04JD15B01ZXSZK')),
     default_covers=1,
 )
 
@@ -590,7 +588,7 @@ def _resolved_seconds(argument: ast.expr) -> float | None:
 
 
 def _timeout_marks_below_ceiling(source: str) -> tuple[tuple[str, float], ...]:
-    """``(qualname, seconds)`` of every class- or test-level timeout mark in *source* below the family ceiling.
+    """``(qualname, seconds)`` of every class- or test-level timeout mark in *source* below the verify CLI default.
 
     Covers test and method decorators, class decorators and a class-body
     ``pytestmark``, in classes at any depth, keyed as
@@ -613,7 +611,7 @@ def _timeout_marks_below_ceiling_in(tree: ast.Module) -> tuple[tuple[str, float]
         for site in timeout_marker_sites(tree, _SANCTIONED_CEILING_SECONDS)
         if site.kind is not SiteKind.MODULE_PYTESTMARK
         and site.seconds is not None
-        and site.seconds < WHOLE_TREE_SCAN_TEST_TIMEOUT
+        and site.seconds < VERIFY_CLI_PER_TEST_TIMEOUT
     )
 
 
@@ -641,19 +639,62 @@ def _scanner_offence(name: str, source: str) -> str | None:
     return None
 
 
+def _spells_the_sweep_ceiling(source: str) -> bool:
+    """Whether *source*'s module-level ``pytestmark`` binds a timeout through ``WHOLE_TREE_SCAN_TEST_TIMEOUT``, bare or dotted."""
+    return any(
+        _trailing_name(argument) == WHOLE_TREE_SCAN_TIMEOUT_NAME
+        for argument in module_level_timeout_arguments(source)
+    )
+
+
 def _consumer_offence(name: str, source: str) -> str | None:
-    """Why the shared-pass consumer *name* (content *source*) breaks the consumer invariant, else None."""
-    raise NotImplementedError
+    """Why the shared-pass consumer *name* (content *source*) breaks the consumer invariant, else None.
+
+    A consumer enrols in the family and runs at the ordinary default: the pass
+    is billed to the builder, so a consumer carrying the sweep ceiling would
+    only delay the attribution of its own hang.  A module-level mark below the
+    verify CLI default narrows every item, any of which may be billed a partial
+    pass in a run that does not select the builder.
+    """
+    if not is_whole_tree_guard_module(source):
+        return (
+            f'{name}: no module-level pytest.mark.whole_tree_guard enrolment marker, '
+            "so verify_plan's task-role guard family will not run it"
+        )
+    if _spells_the_sweep_ceiling(source):
+        return (
+            f'{name}: carries the sweep ceiling WHOLE_TREE_SCAN_TEST_TIMEOUT at module level; '
+            f'only {TREE_PASS_BUILDER_MODULE} is billed the shared pass'
+        )
+    ceiling = _module_level_timeout_ceiling(source)
+    if ceiling is not None and ceiling < VERIFY_CLI_PER_TEST_TIMEOUT:
+        return (
+            f'{name}: module-level timeout pins {ceiling:g}s, below the '
+            f'{VERIFY_CLI_PER_TEST_TIMEOUT}s verify CLI default'
+        )
+    return None
 
 
 def _builder_offence(source: str | None) -> str | None:
     """Why the builder module's *source* (None when absent) cannot be the one item billed the shared pass, else None."""
-    raise NotImplementedError
+    name = TREE_PASS_BUILDER_MODULE
+    if source is None:
+        return f'{name}: missing, so no dedicated item is billed the shared tree pass'
+    if not is_whole_tree_guard_module(source):
+        return f'{name}: no module-level pytest.mark.whole_tree_guard enrolment marker'
+    if not _spells_the_sweep_ceiling(source):
+        return f'{name}: no module-level timeout spelled through WHOLE_TREE_SCAN_TEST_TIMEOUT'
+    group = _module_xdist_group(source)
+    if group != TREE_PASS_XDIST_GROUP:
+        return f'{name}: pins xdist_group {group!r}, not {TREE_PASS_XDIST_GROUP!r}'
+    return None
 
 
 def _builder_offences(modules: Mapping[str, _ModuleCensus]) -> list[str]:
     """(viii) The builder exists, enrols, carries the sweep ceiling and pins the shared group."""
-    raise NotImplementedError
+    builder = modules.get(TREE_PASS_BUILDER_MODULE)
+    offence = _builder_offence(None) if builder is None else builder.offence
+    return [] if offence is None else [offence]
 
 
 # ---------------------------------------------------------------------------
@@ -1176,9 +1217,9 @@ def test_xdist_group_is_none_without_a_module_level_group(source: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# _timeout_marks_below_ceiling(source) -- any consumer item may be the one
-# billed the shared pass, so none may narrow the family ceiling below the
-# module level.
+# _timeout_marks_below_ceiling(source) -- in a run that does not select the
+# builder, any consumer item may be billed a partial pass, so none may narrow
+# itself below the verify CLI default.
 # ---------------------------------------------------------------------------
 
 
@@ -1459,6 +1500,10 @@ def _module_census(module: ParsedModule) -> _ModuleCensus:
     except (UnicodeDecodeError, OSError):
         return _ModuleCensus(readable=False)
     is_family_member = is_whole_tree_guard_module(source)
+    if _census_key(module.path) == TREE_PASS_BUILDER_MODULE:
+        return _ModuleCensus(
+            readable=True, is_family_member=is_family_member, offence=_builder_offence(source),
+        )
     if not module.may_name(*_GLOB_METHODS, _TREE_ANALYSES_NAME, TREE_PASS_FIXTURE):
         return _ModuleCensus(readable=True, is_family_member=is_family_member)
     try:
@@ -1467,16 +1512,26 @@ def _module_census(module: ParsedModule) -> _ModuleCensus:
         return _ModuleCensus(readable=True, is_family_member=is_family_member)
     sweeps = _sweeps_whole_tree_in(tree)
     consumes = _consumes_tree_pass_in(tree)
-    judged = (sweeps or consumes) and module.path.name.startswith('test_')
     return _ModuleCensus(
         readable=True,
         sweeps_privately=sweeps,
         consumes=consumes,
         is_family_member=is_family_member,
-        offence=_scanner_offence(_census_key(module.path), source) if judged else None,
+        offence=_guard_offence(_census_key(module.path), source, sweeps=sweeps, consumes=consumes),
         xdist_group=_module_xdist_group_in(tree) if consumes else None,
         low_timeout_marks=_timeout_marks_below_ceiling_in(tree) if consumes else (),
     )
+
+
+def _guard_offence(name: str, source: str, *, sweeps: bool, consumes: bool) -> str | None:
+    """A private sweeper's :func:`_scanner_offence` or a consumer's :func:`_consumer_offence`; None for anything else."""
+    if not PurePosixPath(name).name.startswith('test_'):
+        return None
+    if sweeps:
+        return _scanner_offence(name, source)
+    if consumes:
+        return _consumer_offence(name, source)
+    return None
 
 
 def _census_key(path: Path) -> str:
@@ -1510,8 +1565,12 @@ def _family(modules: Mapping[str, _ModuleCensus]) -> frozenset[str]:
 
 
 def _family_mark_offences(modules: Mapping[str, _ModuleCensus]) -> list[str]:
-    """(i) Every guard's :func:`_scanner_offence`, so each one is a family member at the ceiling."""
-    return [module.offence for module in modules.values() if module.offence is not None]
+    """(i) Every guard's offence: a private sweeper is a member at the sweep ceiling, a consumer a member at the default."""
+    return [
+        module.offence
+        for name, module in modules.items()
+        if module.offence is not None and name != TREE_PASS_BUILDER_MODULE
+    ]
 
 
 def _ungrouped_consumers(modules: Mapping[str, _ModuleCensus]) -> list[str]:
@@ -1524,7 +1583,7 @@ def _ungrouped_consumers(modules: Mapping[str, _ModuleCensus]) -> list[str]:
 
 
 def _sub_ceiling_marks_in_consumers(modules: Mapping[str, _ModuleCensus]) -> list[str]:
-    """(iii) Class- or test-level timeouts below the ceiling inside a consumer."""
+    """(iii) Class- or test-level timeouts below the verify CLI default inside a consumer."""
     return [
         f'{name}::{qualname}: timeout {seconds:g}s'
         for name, module in modules.items()
@@ -1554,8 +1613,8 @@ def _unsanctioned_private_sweeps(modules: Mapping[str, _ModuleCensus]) -> list[s
 
 
 def _members_outside_the_shared_pass(modules: Mapping[str, _ModuleCensus]) -> list[str]:
-    """(v) Family members that neither consume the pass nor carry a reasoned exemption."""
-    reasoned = _PERMANENT_PRIVATE_SWEEPS.keys() | _OUTSIDE_THE_SHARED_PASS.keys()
+    """(v) Family members that neither consume the pass nor carry a reasoned exemption; the builder builds it."""
+    reasoned = _PERMANENT_PRIVATE_SWEEPS.keys() | _OUTSIDE_THE_SHARED_PASS.keys() | {TREE_PASS_BUILDER_MODULE}
     return [
         f'{name}: is a whole-tree guard family member that does not consume the shared pass'
         for name in sorted(_family(modules) - _consumers(modules) - reasoned)
@@ -1615,10 +1674,10 @@ _GROUP_PIN_REMEDY = (
     'worker parses the tree (_tree_scan.py).'
 )
 _SUB_CEILING_REMEDY = (
-    'Class- or test-level timeout mark(s) below the family ceiling inside a '
-    'shared-pass consumer. Any consumer item may be the one billed the whole '
-    'shared pass, so remove these marks and let the module-level ceiling bound '
-    'every item.'
+    'Class- or test-level timeout mark(s) below the verify CLI default inside a '
+    'shared-pass consumer. In a run that does not select '
+    f'{TREE_PASS_BUILDER_MODULE}, any consumer item may be billed a partial '
+    'pass, so remove these marks and let the default bound every item.'
 )
 _JOIN_THE_PASS_REMEDY = (
     'Whole-tree guard(s) outside the shared tree pass. Declare a TreeAnalysis '
@@ -1649,22 +1708,26 @@ def _failure_report(checks: Iterable[tuple[str, list[str]]]) -> str:
 
 
 def test_whole_tree_scanners_carry_module_level_timeout_mark(tree_pass: TreePass) -> None:
-    """Every whole-tree guard here -- a private ``*.py`` sweeper or a consumer of
-    the shared tree pass -- needs a MODULE-LEVEL timeout mark AT the family
-    ceiling, spelled via ``WHOLE_TREE_SCAN_TEST_TIMEOUT``, and every family
-    member must reach the tree through the shared pass unless an allowlist at
-    the top of this module says why not.
+    """Every private ``*.py`` sweeper here needs the enrolment marker and a
+    MODULE-LEVEL timeout mark AT the family ceiling, spelled via
+    ``WHOLE_TREE_SCAN_TEST_TIMEOUT``; every consumer of the shared tree pass
+    enrols and pins the group but runs at the default, because the pass is
+    billed to the one builder, ``test_tree_pass_build.py``, which carries the
+    ceiling; and every family member reaches the tree through the shared pass
+    unless an allowlist at the top of this module says why not.
 
-    SEVEN CHECKS, liveness first: (vii) the sweep read enough files and found
-    enough guards to mean anything; (i) every guard passes
-    :func:`_scanner_offence`; (ii) every consumer pins the shared xdist group,
-    so one worker parses; (iii) no consumer narrows the ceiling below module
-    level, since any consumer item may be billed the pass; (iv) nothing but
-    ``_tree_scan.py`` and the reasoned exemptions sweeps privately; (v) every
-    family member is a consumer or a reasoned exemption; (vi) no allowlist
-    entry is stale. Consumers are in the census because a guard that joined the
-    pass no longer globs, and would otherwise drop out of the family exactly
-    when it starts bearing the pass's cost.
+    EIGHT CHECKS, liveness first: (vii) the sweep read enough files and found
+    enough guards to mean anything; (i) every sweeper passes
+    :func:`_scanner_offence` and every consumer :func:`_consumer_offence`;
+    (viii) the builder passes :func:`_builder_offence`; (ii) every consumer
+    pins the shared xdist group, so one worker parses; (iii) no consumer
+    narrows an item below the verify CLI default, since a run without the
+    builder bills a consumer item; (iv) nothing but ``_tree_scan.py`` and the
+    reasoned exemptions sweeps privately; (v) every family member is a
+    consumer, the builder or a reasoned exemption; (vi) no allowlist entry is
+    stale. Consumers are in the census because a guard that joined the pass
+    no longer globs, and would otherwise drop out of the family exactly when
+    it starts depending on the pass.
 
     THREE HALVES, applied per guard by :func:`_scanner_offence`. The NAME half
     (:func:`module_level_marker_names`) catches a scanner with no mark; the
@@ -1704,10 +1767,8 @@ def test_whole_tree_scanners_carry_module_level_timeout_mark(tree_pass: TreePass
     skip-self because their forbidden pattern necessarily appears in their own
     detector code, making self-inclusion a guaranteed false positive. The
     opposite holds here: this module genuinely IS a whole-tree guard -- a
-    consumer of the shared pass, so any of its items may be billed the pass --
-    and genuinely IS exposed to the same worker-death cliff, so skipping itself
-    would exempt the one file most certain to need the mark. Its own
-    ``pytestmark`` is at the top of this file.
+    consumer of the shared pass -- so it is held to the consumer invariant it
+    enforces. Its own ``pytestmark`` is at the top of this file.
     """
     census = _tests_tree_census(tree_pass)
     modules = census.modules

@@ -26,7 +26,9 @@ from dataclasses import dataclass
 from importlib.machinery import ModuleSpec
 from pathlib import Path
 from types import ModuleType
+from typing import Protocol
 
+import pytest
 from _tree_scan import (
     AnalysisExtraction,
     FileListing,
@@ -41,12 +43,15 @@ from _tree_scan import (
 
 __all__ = [
     'WORKER_PROCESSES',
+    'HoldsAStash',
     'TreePass',
     'TreePassWorkerError',
     'partition_by_size',
     'pass_requested_by',
     'run_across_workers',
     'serve',
+    'tree_pass_already_built',
+    'tree_pass_for',
 ]
 
 #: At most this many workers, whatever the host: the suite already runs under
@@ -350,11 +355,23 @@ def _share_mismatch(assigned: Mapping[str, tuple[Path, ...]], reply: object) -> 
     return None
 
 
-def tree_pass_already_built(config: object) -> bool:
+class HoldsAStash(Protocol):
+    """What the stash helpers read from a pytest config."""
+
+    @property
+    def stash(self) -> pytest.Stash: ...
+
+
+_TREE_PASS = pytest.StashKey[TreePass]()
+
+
+def tree_pass_already_built(config: HoldsAStash) -> bool:
     """Whether *config*'s stash already holds this session's tree pass."""
-    raise NotImplementedError
+    return _TREE_PASS in config.stash
 
 
-def tree_pass_for(config: object, items: Iterable[object]) -> TreePass:
+def tree_pass_for(config: HoldsAStash, items: Iterable[object]) -> TreePass:
     """*config*'s stashed tree pass, built from *items* by :func:`pass_requested_by` on first use."""
-    raise NotImplementedError
+    if _TREE_PASS not in config.stash:
+        config.stash[_TREE_PASS] = pass_requested_by(items)
+    return config.stash[_TREE_PASS]

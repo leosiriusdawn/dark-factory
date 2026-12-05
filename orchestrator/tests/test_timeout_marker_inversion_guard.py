@@ -76,14 +76,12 @@ from shared.testing_timeout_markers import (
     timeout_marker_sites,
     verify_cli_timeout,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 # The family mark and shared group: shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_SCAN_TEST_TIMEOUT, _tree_scan.py.
 # WHOLE_TREE_SCAN_TEST_TIMEOUT sits at or above the inversion band's OPEN upper
 # edge, VERIFY_CLI_PER_TEST_TIMEOUT, so this module does not flag its own mark.
 pytestmark = [
     pytest.mark.whole_tree_guard,
-    pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),
     pytest.mark.xdist_group(TREE_PASS_XDIST_GROUP),
     pytest.mark.medium,
 ]

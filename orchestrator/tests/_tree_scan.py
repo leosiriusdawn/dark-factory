@@ -425,5 +425,15 @@ def analyses_requested_by(items: Iterable[object]) -> tuple[TreeAnalysis[Any], .
 
 
 def builder_first(items: Iterable[T]) -> list[T]:
-    """*items* with every item of the builder module first, every other item in its original order."""
-    raise NotImplementedError
+    """*items* with every item of the builder module first, every other item in its original order.
+
+    Under ``--dist loadgroup`` xdist sends a group's items to its worker in
+    collection order, so the builder, first in collection, runs first in the
+    shared pass's group and is the one item billed the pass.
+    """
+    return sorted(items, key=lambda item: not _is_the_builder(item))
+
+
+def _is_the_builder(item: object) -> bool:
+    path = getattr(item, 'path', None)
+    return isinstance(path, PurePath) and path.name == TREE_PASS_BUILDER_MODULE
