@@ -10,6 +10,8 @@ Verifies the registry-and-set behaviour without spinning up a real workflow:
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
+from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -19,8 +21,8 @@ from orchestrator.config import OrchestratorConfig
 from orchestrator.harness import Harness, TaskReport
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.slot_lease import SlotLease
-from orchestrator.workflow import WorkflowOutcome
-from orchestrator.workflow_types import WorkflowState
+from orchestrator.workflow import WorkflowMetrics, WorkflowOutcome
+from orchestrator.workflow_types import TerminalReport, WorkflowState
 
 pytestmark = pytest.mark.medium
 
@@ -424,6 +426,16 @@ class TestHardCancelReportCarriesCause:
         assert report.outcome == WorkflowOutcome.CANCELLED
         assert report.block_phase == 'dispatch_setup'
 
+    async def test_report_carries_a_completed_at_stamp(
+        self, harness_for_run_slot: Harness
+    ):
+        """The synthetic report falls inside completed_at-windowed readers."""
+        report = await _drive_cancelled_slot(
+            harness_for_run_slot, '42', reason='terminal_status_cancel'
+        )
+
+        assert datetime.fromisoformat(report.completed_at)
+
 
 @pytest.mark.asyncio
 class TestHardCancelReasonFallbackLadder:
@@ -558,3 +570,175 @@ class TestCancelledReportReachesRunStore:
         assert saved_report.outcome == WorkflowOutcome.CANCELLED
         assert saved_report.block_reason == 'action_teardown:restart'
         assert saved_report.block_phase == WorkflowState.EXECUTE.value
+
+
+# ---------------------------------------------------------------------------
+# Cancel caught INSIDE the workflow — task 8265
+#
+# The production drain's task.cancel() almost always lands inside run()'s
+# CancellationScope, so run() RETURNS a hard-cancelled TerminalReport and the
+# slot takes the normal-return branch, not the CancelledError one above.  The
+# harness, the cancelling actor, must attribute that cancel through the same
+# ladder.
+# ---------------------------------------------------------------------------
+
+
+def _cancelled_terminal_report(*, hard_cancelled: bool) -> TerminalReport:
+    return TerminalReport(
+        outcome=WorkflowOutcome.CANCELLED,
+        reason='',
+        phase=WorkflowState.CANCELLED,
+        detail='',
+        category=None,
+        hard_cancelled=hard_cancelled,
+    )
+
+
+async def _run_slot_over_workflow_run(
+    h: Harness,
+    tid: str,
+    run: Callable[[], Awaitable[TerminalReport]],
+    *,
+    cancel: bool,
+    reason: str | None = None,
+    capture_task: list | None = None,
+) -> TaskReport:
+    """Run a real _run_slot over a workflow whose run() is *run*; return its report.
+
+    The workflow stub carries what the normal-return branch reads to build a
+    TaskReport.  With *cancel*, the slot is hard-cancelled once registered.
+    """
+    assignment = TaskAssignment(task_id=tid, task={'title': 'wedged task'}, modules=[])
+    sem = asyncio.Semaphore(0)
+
+    with patch('orchestrator.harness.build_workflow') as mock_wf_cls:
+        mock_wf = MagicMock()
+        mock_wf._steward = None
+        mock_wf.metrics = WorkflowMetrics()
+        mock_wf.artifacts = None
+        mock_wf.state = WorkflowState.EXECUTE
+        mock_wf.run = run
+        mock_wf_cls.return_value = mock_wf
+
+        wrapper_task = asyncio.create_task(
+            h._run_slot(assignment, SlotLease(assignment.task_id, h.scheduler, sem))
+        )
+        if capture_task is not None:
+            capture_task.append(wrapper_task)
+        if cancel:
+            for _ in range(50):
+                if tid in h._workflow_slot_tasks:
+                    break
+                await asyncio.sleep(0.01)
+            assert tid in h._workflow_slot_tasks
+            if reason is None:
+                h.hard_cancel_workflow(tid)
+            else:
+                h.hard_cancel_workflow(tid, reason=reason)
+
+        done, _ = await asyncio.wait({wrapper_task}, timeout=5.0)
+        assert wrapper_task in done, 'wrapper_task did not finish within 5 s'
+        assert not wrapper_task.cancelled()
+        return _narrow(wrapper_task.result())
+
+
+async def _drive_slot_whose_workflow_catches_the_cancel(
+    h: Harness,
+    tid: str,
+    *,
+    reason: str | None = None,
+    capture_task: list | None = None,
+) -> TaskReport:
+    """Hard-cancel a slot whose run() catches the cancel and returns, as the real one does."""
+
+    async def _run_catching_the_cancel() -> TerminalReport:
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            return _cancelled_terminal_report(hard_cancelled=True)
+        raise AssertionError('the slot was never cancelled')
+
+    return await _run_slot_over_workflow_run(
+        h, tid, _run_catching_the_cancel,
+        cancel=True, reason=reason, capture_task=capture_task,
+    )
+
+
+@pytest.mark.asyncio
+class TestCancelCaughtInsideWorkflowCarriesCause:
+    """A cancel run() caught itself is attributed exactly like one that escaped it."""
+
+    async def test_drain_cancel_reports_shutdown_drain(self, harness_for_run_slot: Harness):
+        harness_for_run_slot._draining = True
+
+        report = await _drive_slot_whose_workflow_catches_the_cancel(harness_for_run_slot, '42')
+
+        assert report.outcome == WorkflowOutcome.CANCELLED
+        assert report.block_reason == 'shutdown_drain'
+
+    async def test_stamped_cause_is_reported_and_consumed(
+        self, harness_for_run_slot: Harness
+    ):
+        harness_for_run_slot._draining = False
+
+        report = await _drive_slot_whose_workflow_catches_the_cancel(
+            harness_for_run_slot, '42', reason='terminal_status_cancel'
+        )
+
+        assert report.block_reason == 'terminal_status_cancel'
+        assert '42' not in harness_for_run_slot._workflow_cancel_causes
+
+    async def test_stamped_cause_wins_over_the_drain_flag(
+        self, harness_for_run_slot: Harness
+    ):
+        harness_for_run_slot._draining = True
+
+        report = await _drive_slot_whose_workflow_catches_the_cancel(
+            harness_for_run_slot, '42', reason='action_teardown:park'
+        )
+
+        assert report.block_reason == 'action_teardown:park'
+
+    async def test_unattributed_cancel_is_labelled_honestly(
+        self, harness_for_run_slot: Harness
+    ):
+        harness_for_run_slot._draining = False
+
+        report = await _drive_slot_whose_workflow_catches_the_cancel(harness_for_run_slot, '42')
+
+        assert report.block_reason == 'cancelled_unattributed'
+
+    async def test_authoritative_cancel_is_not_relabelled_as_a_drain(
+        self, harness_for_run_slot: Harness
+    ):
+        """A CANCELLED exit the harness did not cause keeps the workflow's own reason."""
+        harness_for_run_slot._draining = True
+
+        async def _store_cancelled_run() -> TerminalReport:
+            return _cancelled_terminal_report(hard_cancelled=False)
+
+        report = await _run_slot_over_workflow_run(
+            harness_for_run_slot, '42', _store_cancelled_run, cancel=False
+        )
+
+        assert report.outcome == WorkflowOutcome.CANCELLED
+        assert report.block_reason == ''
+
+    async def test_drain_cause_reaches_the_run_store(self, harness_for_run_slot: Harness):
+        h = harness_for_run_slot
+        h._draining = True
+        captured: list = []
+
+        await _drive_slot_whose_workflow_catches_the_cancel(h, '42', capture_task=captured)
+
+        h._run_store = MagicMock()
+        h._run_id = 'run-1'
+        h.config = MagicMock()
+        h.config.fused_memory.project_id = 'dark_factory'
+
+        h._collect_slot_report([], captured[0])
+
+        h._run_store.save_task_result.assert_called_once()
+        saved_report = h._run_store.save_task_result.call_args.args[1]
+        assert saved_report.block_reason == 'shutdown_drain'
+        assert saved_report.completed_at
