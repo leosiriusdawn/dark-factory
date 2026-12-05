@@ -103,7 +103,7 @@ Schema `review-all-prd-return/1`: one JSON object written by every `/prd` seat a
 - `rulings_in_session` `[{id, question, ruling, options[], consequence}]` — rulings the human made inside a spawned session; appended to `rulings.jsonl` with `ruled_by: human` under a re-minted id.
 - `seam_dependencies` `[{stream, contract}]`.
 - `xrefs` `[{to, text}]`, `to` a stream id, `"program"` or a task id. Never a FILED row.
-- `lead_actions` `[{op, task, target, text, needs_human}]`, `op` ∈ `cancel|edge|note|stamp|repath|release|amend` with the effects in H4.
+- `lead_actions` `[{op, task, target, text, needs_human, children?}]`, `op` ∈ `cancel|edge|note|stamp|repath|release|amend` with the effects in H4; `children` is carried by a `cancel` only.
 - `notes`: at most 600 characters.
 
 **Author pass only:**
@@ -146,7 +146,7 @@ The widening ρ adds to `fused-memory/src/fused_memory/server/tools.py::find_tas
 
 | `op` | Effect, applied by the clerk seat through fused-memory MCP, never by a script |
 |---|---|
-| `cancel` | `target` = subsuming leaf id(s); `set_task_status(cancelled)` with `metadata.x_acceptance_reason = text` (merge, never append). |
+| `cancel` | `target` = subsuming leaf id(s), passed as `superseded_by`; `children` = the disposition map for the task's live children (the `/cancel-with-children` table), passed as `children`; one `set_task_status(cancelled)` carrying both, with `metadata.x_acceptance_reason = text` merged first (merge, never append). A `cancel_children_*` refusal is recorded rejected (task 8146). |
 | `edge` | `add_dependency(id=task, depends_on=target)`; `text` is an optional coordination note appended to details. |
 | `note` | append `text` to the task's details. |
 | `stamp` | merge `target` (keys) into `metadata.x_finding_key`. |

@@ -112,12 +112,17 @@ def _target_json(target: Any) -> Any:
     return list(target) if isinstance(target, tuple) else target
 
 
+def _children_json(action: state.LeadAction) -> dict[str, Any]:
+    return {} if action.children is None else {'children': dict(action.children)}
+
+
 def _action_entries(ret: state.PrdReturn, return_name: str) -> list[_Entry]:
     """One ``action`` entry per lead action; ``home_writer.stamp`` mints its id."""
     return [
         (state.LedgerOp.ACTION, {
             'lead_op': str(action.op), 'task': action.task, 'target': _target_json(action.target),
             'text': action.text, 'needs_human': action.needs_human, 'return': return_name,
+            **_children_json(action),
         })
         for action in ret.lead_actions
     ]

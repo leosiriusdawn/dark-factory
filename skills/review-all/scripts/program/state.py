@@ -216,7 +216,8 @@ LEDGER_OPS: Mapping[LedgerOp, FieldSpec] = types.MappingProxyType({
     LedgerOp.AMEND_PROGRAM: _field_spec(('section', 'value'), ('ruling',), section=ProgramSection),
     LedgerOp.XREF: _field_spec(('from', 'to', 'text', 'return')),
     LedgerOp.ACTION: _field_spec(
-        ('id', 'lead_op', 'task', 'target', 'text', 'needs_human', 'return'), lead_op=LeadActionOp,
+        ('id', 'lead_op', 'task', 'target', 'text', 'needs_human', 'return'), ('children',),
+        lead_op=LeadActionOp,
     ),
     LedgerOp.ACTION_RESULT: _field_spec(
         ('id', 'state', 'batch', 'detail'), state=ActionResultState,
@@ -1512,6 +1513,7 @@ class LeadAction:
     text: str
     needs_human: bool
     target: Any = None
+    children: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -1673,10 +1675,25 @@ _TARGET_CHECKS: Mapping[TargetKind, _FieldCheck] = types.MappingProxyType({
     TargetKind.NONE: _no_target,
 })
 
+def _children_map(value: Any, field: str, rejections: list[Rejection]) -> Any:
+    """A cancel's disposition map, by shape only: an object of objects.
+
+    The dispositions themselves are validated by shared/src/shared/cancel_dispositions.py when
+    the clerk's ``set_task_status(children=...)`` reaches the store; these scripts run without
+    site-packages, so they cannot import it.
+    """
+    if not isinstance(value, Mapping):
+        return _reject(rejections, field, f'expected an object, got {value!r}')
+    not_objects = sorted(key for key, entry in value.items() if not isinstance(entry, Mapping))
+    if not_objects:
+        return _reject(rejections, field, f'the dispositions of {not_objects} are not objects')
+    return value
+
+
 _LEAD_ACTION_FIELDS = _record(
     lambda f: LeadAction(**f),
     {'op': _vocabulary(LeadActionOp), 'task': _INT, 'text': _TEXT, 'needs_human': _BOOL},
-    {'target': _unchecked},
+    {'target': _unchecked, 'children': _children_map},
 )
 
 
@@ -1684,6 +1701,8 @@ def _lead_action(value: Any, field: str, rejections: list[Rejection]) -> Any:
     action = _LEAD_ACTION_FIELDS(value, field, rejections)
     if action is _INVALID:
         return _INVALID
+    if action.children is not None and action.op is not LeadActionOp.CANCEL:
+        return _reject(rejections, f'{field}.children', 'only a cancel carries children')
     target = _TARGET_CHECKS[LEAD_ACTION_TARGETS[action.op]](
         action.target, f'{field}.target', rejections,
     )
