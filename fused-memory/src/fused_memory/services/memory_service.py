@@ -2467,9 +2467,10 @@ class MemoryService:
                 # above — never re-derived, so the durable channel and the
                 # in-process counter cannot disagree. The counter is the
                 # unconditional INV-4 escape (it exists even when
-                # `_write_journal` is None); this row is what gives leaf iota
-                # per-project, time-windowed data, through a journal row that
-                # already exists — no new schema, no new table, no new write.
+                # `_write_journal` is None); this row gives the
+                # referent-declaration rate per project, time-windowed, through
+                # a journal row that already exists — no new schema, no new
+                # table, no new write.
                 payload={
                     'content': value.content[:200],
                     'group_id': group_id,
@@ -2847,8 +2848,9 @@ class MemoryService:
         ``[]`` = considered and none apply, HONOURED as a declaration and
         stamped ``source='declared'`` with an empty set; ``[...]`` = declared.
         The ``[]``/``None`` distinction is the "the agent considered referents
-        and none applied" versus "the agent never looked" signal leaf iota
-        counts, so nothing on this path may collapse one onto the other.
+        and none applied" versus "the agent never looked" signal the
+        referent-declaration counters record, so nothing on this path may
+        collapse one onto the other.
 
         The chain is SHORTER here than at ``add_memory``, and by construction:
         this method takes no ``metadata`` parameter at all, so the ladder is
@@ -3027,8 +3029,9 @@ class MemoryService:
         ``[]`` = considered and none apply, HONOURED as a declaration and
         stamped ``source='declared'`` with an empty set; ``[...]`` = declared.
         The ``[]``/``None`` distinction is the "the agent considered referents
-        and none applied" versus "the agent never looked" signal leaf iota
-        counts, so nothing on this path may collapse one onto the other.
+        and none applied" versus "the agent never looked" signal the
+        referent-declaration counters record, so nothing on this path may
+        collapse one onto the other.
 
         SCOPED TO THE GRAPHITI LEG, and say it plainly because the three
         sentences above read as if it were universal: a declaration is
@@ -3046,12 +3049,11 @@ class MemoryService:
         by leaf zeta. A Mem0-primary write produces no queue row and no edges,
         so there is nothing to stamp it onto and nothing for zeta to check.
         Resolving anyway would compute a set with no destination. The
-        consequence leaf iota must price in: its declaration-rate denominator
-        is "every Graphiti write", NOT "every add_memory call", so the
-        Mem0-primary share of traffic is outside the counter entirely rather
-        than counted as undeclared. Widening that denominator is iota's call to
-        make, and needs a second counting site — it is not a thing this method
-        can fix by moving one call.
+        consequence: the referent-declaration rate's denominator is "every
+        Graphiti write", NOT "every add_memory call", so the Mem0-primary share
+        of traffic is outside the counter entirely rather than counted as
+        undeclared. Widening that denominator needs a second counting site — it
+        is not a thing this method can fix by moving one call.
 
         The tool-boundary ``entities_gate`` shape-checks every declaration but
         conflict-checks only one that will be RECORDED: an explicit
@@ -3895,8 +3897,8 @@ class MemoryService:
             # 3670, PRD leaf epsilon). Threaded even though the PRD named only
             # the two primary write-boundary sites: replayed rows carry real
             # prose whose referents the derived scanner can see, so leaving
-            # them on the absent path would stamp them 'none' and inflate leaf
-            # iota's undeclared bucket with writes that were plainly derivable
+            # them on the absent path would stamp them 'none' and inflate the
+            # undeclared referent bucket with writes that were plainly derivable
             # — a false regression signal in the very counter this task exists
             # to make trustworthy. They also produce real graph edges leaf zeta
             # will want to verify.
