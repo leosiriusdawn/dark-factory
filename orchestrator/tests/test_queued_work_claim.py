@@ -386,6 +386,16 @@ class TestRequeueStreaks:
         assert streaks.note('N', 2) is True
         assert streaks.escaped('N')
 
+    def test_streak_reads_the_current_rows_count(self):
+        streaks = RequeueStreaks()
+        streaks.note('N', 9)
+        streaks.note('N', 9)
+
+        assert streaks.streak('N') == 2
+        streaks.break_row('N')
+        assert streaks.streak('N') == 0
+        assert streaks.streak('M') == 0
+
     def test_forget_drops_the_tasks_streak(self):
         streaks = RequeueStreaks()
         for _ in range(3):

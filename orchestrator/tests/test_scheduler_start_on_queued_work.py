@@ -673,6 +673,30 @@ class TestRow15TheStormEscape:
         assert _built_on(rig, 'N') == [('S', LOCK)]
         assert _storm_escalations(rig) == []
 
+    async def test_a_requeue_that_does_not_count_keeps_the_row(self, tmp_path, monkeypatch):
+        rig = self._rig(tmp_path, monkeypatch)
+        rig.scheduler.note_uncounted_requeue('N')
+        rig.scheduler.note_uncounted_requeue('N')
+        rig.scheduler.record_requeue(
+            'N', phase='plan', reason='lock conflict', detail='', run_id='run-1', cost_usd=0.0,
+            counts_against_cap=False,
+        )
+        rig.scheduler.note_uncounted_requeue('N')
+
+        assert len(_storm_escalations(rig)) == 1
+
+    async def test_clearing_the_requeue_count_drops_the_row(self, tmp_path, monkeypatch):
+        rig = self._rig(tmp_path, monkeypatch)
+        rig.scheduler.note_uncounted_requeue('N')
+        rig.scheduler.note_uncounted_requeue('N')
+        rig.scheduler.clear_requeue_count('N')
+        rig.scheduler.note_uncounted_requeue('N')
+
+        await dispatch(rig, pending('N', 'f.py'), running('S', 'f.py'))
+
+        assert _built_on(rig, 'N') == [('S', LOCK)]
+        assert _storm_escalations(rig) == []
+
     async def test_an_escaped_dependent_of_a_sealed_dependency_is_not_a_candidate(
         self, tmp_path, monkeypatch,
     ):
@@ -696,8 +720,9 @@ class _BaseRefusal(StrEnum):
 
 class TestRememberedStartRefusals:
     def _remember(self, rig: Rig, *built_on: str, retry_after_secs: float | None = None) -> None:
-        attempts = frozenset(rig.scheduler.attempts.current(task_id) for task_id in built_on)
-        assert None not in attempts
+        live = [rig.scheduler.attempts.current(task_id) for task_id in built_on]
+        attempts = frozenset(attempt for attempt in live if attempt is not None)
+        assert len(attempts) == len(built_on), live
         rig.scheduler.remember_start_refusal(
             'N', attempts, _BaseRefusal.BASE_CONFLICT, retry_after_secs=retry_after_secs,
         )

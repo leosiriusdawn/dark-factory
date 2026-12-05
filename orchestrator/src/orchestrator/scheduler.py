@@ -159,6 +159,8 @@ from orchestrator.queued_work_claim import (
     UnfinishedDependency,
     dependency_start_refusal,
     plan_built_on,
+    storm_escape_l1,
+    storm_escape_sentinel,
 )
 from orchestrator.recovery_emission import (
     LeaveReason,
@@ -7881,6 +7883,18 @@ class Scheduler:
             self._last_dispatch_at[task_id] = self._time_source()
         self._dispatched_priority[task_id] = tier
         self._settle_fairness_on_dispatch(task_id, modules, tier)
+        self._settle_queued_work_on_start(task_id)
+
+    def _settle_queued_work_on_start(self, task_id: str) -> None:
+        """*task_id* started: end its storm escape and its escalation, and drop its refusals (PRD 5.4, 5.5)."""
+        if self._requeue_streaks.started(task_id):
+            resolve_sentinel_l1(
+                self.escalation_queue,
+                storm_escape_sentinel(task_id),
+                f'task {task_id} started again, which ends its storm escape',
+            )
+        self._remembered_refusals.forget(task_id)
+        self._queued_work_refusals.pop(task_id, None)
 
     async def _finish_dispatch(
         self, task_id: str, task: dict, modules: list[str], *, tier: str,
@@ -8213,8 +8227,35 @@ class Scheduler:
         self._queued_work_refusals[task_id] = reason
 
     def queued_work_refusal(self, task_id: str) -> QueuedWorkRefusal | None:
-        """Why *task_id* was last refused a start on queued work, or None. A READ."""
+        """Why *task_id* was last refused a start on queued work, or None. A READ.
+
+        Callers: the operator views of T9 (plans/start-on-queued-work-prd.md
+        section 9, "T9. Operator views and the wait report").
+        """
         return self._queued_work_refusals.get(task_id)
+
+    def remember_start_refusal(
+        self,
+        task_id: str,
+        attempts: frozenset[AttemptId],
+        reason: enum.StrEnum,
+        *,
+        retry_after_secs: float | None,
+    ) -> None:
+        """Refuse *task_id*'s start built on exactly *attempts* until one of them changes state (PRD 5.5).
+
+        A transient refusal (*retry_after_secs* set) also lapses once that
+        long has passed.  The task's next start forgets every refusal of it.
+        Callers: T5's base step and abandon, which pass their own *reason*
+        and, for a transient refusal, ``early_start.settle_poll_secs``.
+        """
+        self._remembered_refusals.remember(
+            task_id,
+            attempts,
+            reason,
+            moment=self._attempts.moment,
+            retry_at=None if retry_after_secs is None else self._time_source() + retry_after_secs,
+        )
 
     def _unclaim(self, task_id: str) -> None:
         """Undo a :meth:`_claim` that never became a dispatch: free its keys and its started mark.
@@ -9150,10 +9191,17 @@ class Scheduler:
     def note_uncounted_requeue(self, task_id: str) -> None:
         """Count one requeue of *task_id* that does not count against its cap toward the storm escape (PRD 5.4).
 
+        At ``early_start.requeue_streak_alert`` in a row, read live so a
+        reload applies, the task is offered only ordinary starts until it
+        next starts, and one escalation names it.  A counted requeue
+        (:meth:`record_requeue`) breaks the row.
         Callers: this file's widening refused only by sealed attempts
         (:meth:`handle_blast_radius_expansion`), T5's abandon and T6's return.
         """
-        self._requeue_streaks.note(task_id, self.config.early_start.requeue_streak_alert)
+        if self._requeue_streaks.note(task_id, self.config.early_start.requeue_streak_alert):
+            file_sentinel_l1(
+                self.escalation_queue, storm_escape_l1(task_id, self._requeue_streaks.streak(task_id)),
+            )
 
     def _arm_requeue_cooldown(self, task_id: str, armed_n: int | None) -> None:
         """Write *task_id*'s re-dispatch cooldown deadline and snapshot meta.
@@ -10080,6 +10128,7 @@ class Scheduler:
             lane = RequeueLane.NON_COUNTING
         elif server_error_status is not None:
             lane = RequeueLane.TRANSIENT
+            self._requeue_streaks.break_row(task_id)
             t_count = self._transient_requeue_counts.get(task_id, 0) + 1
             self._transient_requeue_counts[task_id] = t_count
             # Stamp the pending cooldown for THIS requeue (task 3317 / PRD C3).
@@ -10088,6 +10137,7 @@ class Scheduler:
             self._pending_transient_cooldown[task_id] = t_count
         else:
             lane = RequeueLane.GENUINE
+            self._requeue_streaks.break_row(task_id)
             g_count = self._requeue_counts.get(task_id, 0) + 1
             self._requeue_counts[task_id] = g_count
         history.append(
@@ -10127,6 +10177,7 @@ class Scheduler:
         self._requeue_counts.pop(task_id, None)
         self._transient_requeue_counts.pop(task_id, None)
         self._requeue_history.pop(task_id, None)
+        self._requeue_streaks.forget(task_id)
         # Drop any un-armed cooldown stamp too (task 3317): it is keyed off a
         # count that no longer exists, so leaving it would arm a backoff sized
         # from a cleared history.

@@ -18,6 +18,7 @@ from shared.task_fields import train_id
 from orchestrator.attempt_register import AttemptId, AttemptRegister, AttemptState
 from orchestrator.delivered_checks import ChecksAtCommit
 from orchestrator.lock_table import Edge
+from orchestrator.sentinel_l1 import SentinelL1
 
 __all__ = [
     'BuiltOnPlan',
@@ -30,6 +31,8 @@ __all__ = [
     'UnfinishedDependency',
     'dependency_start_refusal',
     'plan_built_on',
+    'storm_escape_l1',
+    'storm_escape_sentinel',
 ]
 
 
@@ -283,6 +286,30 @@ class RequeueStreaks:
     def escaped(self, task_id: str) -> bool:
         return task_id in self._escaped
 
+    def streak(self, task_id: str) -> int:
+        """The uncounted requeues of *task_id* in its current row."""
+        return self._counts.get(task_id, 0)
+
     def forget(self, task_id: str) -> None:
         self._counts.pop(task_id, None)
         self._escaped.discard(task_id)
+
+
+def storm_escape_sentinel(task_id: str) -> str:
+    """The sentinel of *task_id*'s storm-escape escalation: one per task."""
+    return f'__queued_work_requeue_storm__:{task_id}'
+
+
+def storm_escape_l1(task_id: str, streak: int) -> SentinelL1:
+    """The escalation filed when *streak* uncounted requeues in a row escape *task_id* (PRD 5.4)."""
+    return SentinelL1(
+        sentinel=storm_escape_sentinel(task_id),
+        category='risk_identified',
+        summary=f'Task {task_id} went back to pending without a count {streak} times in a row',
+        detail=(
+            f'Task {task_id} is offered only ordinary starts, never a start on queued work, '
+            'until it next starts; that start resolves this escalation '
+            '(plans/start-on-queued-work-prd.md 5.4).'
+        ),
+        suggested_action='find_why_its_starts_on_queued_work_keep_going_back_to_pending',
+    )
