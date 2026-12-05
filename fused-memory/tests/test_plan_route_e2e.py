@@ -7,6 +7,7 @@ may fall back onto the API-key route.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import sqlite3
@@ -40,6 +41,7 @@ from pydantic import BaseModel
 from shared.project_layout import escalation_queue_dir
 from shared.testing_fake_clock import FakeClock
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.write_queue_statuses import WriteQueueStatus
 
 from fused_memory.backends.falkor_server_settings import FalkorServerSettings
 from fused_memory.backends.graphiti_client import build_llm_client
@@ -58,6 +60,7 @@ from fused_memory.config.schema import (
     LLMProvidersConfig,
     OpenAIProviderConfig,
     PlanRouteConfig,
+    QueueConfig,
 )
 from fused_memory.middleware import _folded_escalation
 from fused_memory.models.enums import MemoryCategory, SourceStore
@@ -281,6 +284,17 @@ async def _extract_on_the_plan_route(svc: MemoryService) -> None:
         await http_client.aclose()
 
 
+@pytest.mark.timing(reason='models an extraction slower than the unit-test queue attempt budget')
+def _extract_after(delay: float) -> _GraphitiStandIn:
+    """A stand-in whose plan-route extraction starts *delay* seconds of real loop time late."""
+
+    async def extract(svc: MemoryService) -> None:
+        await asyncio.sleep(delay)
+        await _extract_on_the_plan_route(svc)
+
+    return extract
+
+
 async def _extract_off_the_plan_route(svc: MemoryService) -> None:
     """Stands in for a plan call some site forgot to gate: the same proxy, no gated client."""
     provider = svc.config.llm.providers.openai
@@ -359,6 +373,32 @@ def _queue_rows(tmp_path: Path) -> list[dict]:
     with contextlib.closing(sqlite3.connect(tmp_path / 'queue' / 'write_queue.db')) as conn:
         conn.row_factory = sqlite3.Row
         return [dict(row) for row in conn.execute('SELECT * FROM write_queue')]
+
+
+#: Production's per-attempt budget.
+_ATTEMPT_BUDGET_SECONDS: float = QueueConfig.model_fields['write_timeout_seconds'].default
+
+#: The liveness bound of a wait on one queue attempt: the budget cancels any
+#: longer attempt, so the attempt has an outcome well before this expires.
+_ATTEMPT_WAIT_SECONDS = 2 * _ATTEMPT_BUDGET_SECONDS
+
+_UNATTEMPTED = frozenset({WriteQueueStatus.PENDING, WriteQueueStatus.IN_FLIGHT})
+
+
+def _attempted(tmp_path: Path) -> dict | None:
+    """The write's queue row once its attempt has an outcome, else None."""
+    [row] = _queue_rows(tmp_path)
+    return None if row['status'] in _UNATTEMPTED else row
+
+
+async def _parked_by_its_attempt(tmp_path: Path, message: str) -> dict:
+    """The write's queue row once its attempt parks it; any other outcome fails at once."""
+    row = await poll_until(
+        lambda: _attempted(tmp_path), timeout=_ATTEMPT_WAIT_SECONDS,
+        message=f'{message}: the attempt on the write never had an outcome',
+    )
+    assert row['status'] == WriteQueueStatus.PARKED, f'{message}: {row}'
+    return row
 
 
 def _parked_row(tmp_path: Path) -> dict:
@@ -562,6 +602,29 @@ class TestACappedPlanThroughMemoryService:
             assert _proxy_chats(endpoints) == 3
             assert [r['status'] for r in _capped_records(root)] == ['pending']
             assert endpoints.api_llm_requests() == []
+
+    @pytest.mark.asyncio
+    async def test_an_extraction_slower_than_a_unit_test_budget_still_parks_the_write(
+        self, mock_config: FusedMemoryConfig, tmp_path: Path, endpoints: _Endpoints,
+        build_memory_service: Any,
+    ) -> None:
+        unit_budget = mock_config.queue.write_timeout_seconds
+        endpoints.cap()
+        clock = FakeClock(start=_CLOCK_START)
+        async with _routed_service(
+            mock_config, tmp_path, endpoints,
+            clock=clock, graphiti_stand_in=_extract_after(unit_budget + 0.5),
+            build_memory_service=build_memory_service,
+        ) as svc:
+            await _add_a_graphiti_write(svc)
+
+            parked = await _parked_by_its_attempt(tmp_path, 'nothing parked')
+
+            capped = (await svc.get_status())['plan_route']
+            assert parked['attempts'] == 0
+            assert parked['next_retry_at'] == _epoch(capped['capped_since']) + _interval(svc)
+            assert capped['state'] == 'capped'
+            assert _proxy_chats(endpoints) == 1
 
 
 _RESPONSES = '/responses'
