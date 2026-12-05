@@ -67,6 +67,7 @@ from orchestrator import flake_ledger, verify
 from orchestrator.config import EnvProbeConfig, ModuleConfig, VerifyCacheConfig, VerifyHostPolicy
 from orchestrator.deployed_sha import DeployedSha, resolve_code_checkout
 from orchestrator.drift_conclusion import (
+    DRIFT_ESCALATION_TASK_ID,
     DivergenceProbe,
     DriftFinding,
     DriftLeg,
@@ -74,6 +75,7 @@ from orchestrator.drift_conclusion import (
     DriftOutcome,
     NoResultReason,
     conclude,
+    divergence_escalation,
 )
 from orchestrator.event_store import EventType
 from orchestrator.leg_timings import LegCaseTimings, case_timings_from_wire, case_timings_of
@@ -3691,7 +3693,7 @@ async def run_verdict_parity(
 # ---------------------------------------------------------------------------
 
 # Sentinel task_id used for dedup'd drift escalation (mirrors harness '__scheduler__').
-_DRIFT_SENTINEL = '__drift__'
+_DRIFT_SENTINEL = DRIFT_ESCALATION_TASK_ID
 
 # Sentinel task_id for the dedup'd ENV-drift escalation (task 4537).
 # DELIBERATELY DISTINCT from _DRIFT_SENTINEL above, and not a category
@@ -3976,42 +3978,8 @@ class DriftDetector:
         """File the divergence escalation unless one is already open; True when filed."""
         if self._escalation_queue is None or self._escalation_queue.has_open_l1(_DRIFT_SENTINEL):
             return False
-        from escalation.models import Escalation
-        runs = [run for run in (finding.local, finding.remote, finding.rerun, finding.tip_run) if run]
-        suppression_note = ''
-        if any(run.category == 'merge_flake_suppressed' for run in runs):
-            suppression_note = (
-                ' A category of "merge_flake_suppressed" on a run means that '
-                "run's green came from an isolated flake-suppression rerun "
-                '(verify.apply_merge_flake_suppression), not a clean first-pass '
-                'run -- weigh that when deciding which host is wrong.'
-            )
-        local, remote = finding.local, finding.remote
-        assert local is not None and remote is not None
-        self._escalation_queue.submit(Escalation(
-            id=self._escalation_queue.make_id(_DRIFT_SENTINEL),
-            task_id=_DRIFT_SENTINEL,
-            agent_role='orchestrator-drift-detector',
-            severity='blocking',
-            level=1,
-            category='verify_drift_divergence',
-            summary=(
-                f'Drift detected for {finding.merge_sha}: '
-                f'local={local.passed} remote={remote.passed}'
-            ),
-            detail=(
-                f'merge_sha={finding.merge_sha!r} local_runner={local.host!r} '
-                f'({local.passed}, local_category={local.category!r}) '
-                f'remote_runner={remote.host!r} '
-                f'({remote.passed}, remote_category={remote.category!r}). Runs: '
-                + '; '.join(
-                    f'{run.leg} on {run.host} at {run.sha}: passed={run.passed} '
-                    f'category={run.category!r}'
-                    for run in runs
-                )
-                + f'.{suppression_note}'
-            ),
-            suggested_action='Re-prove laptop env via run_verdict_parity.',
+        self._escalation_queue.submit(divergence_escalation(
+            finding, escalation_id=self._escalation_queue.make_id(_DRIFT_SENTINEL),
         ))
         return True
 

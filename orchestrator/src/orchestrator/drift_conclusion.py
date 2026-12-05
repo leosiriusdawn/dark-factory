@@ -14,7 +14,12 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Protocol
 
+from escalation.models import Escalation
+
 from orchestrator.verify import VerifyResult
+
+# The drift escalation's dedup namespace: one open L1 at a time.
+DRIFT_ESCALATION_TASK_ID = '__drift__'
 
 
 class DriftLeg(StrEnum):
@@ -180,3 +185,71 @@ async def conclude(
 async def _run_at_descendant_tip(probe: DivergenceProbe, failing: DriftLegRun) -> DriftLegRun | None:
     tip = await probe.descendant_tip(failing.sha)
     return None if tip is None else await _run_again(probe, failing, tip)
+
+
+def divergence_escalation(finding: DriftFinding, *, escalation_id: str) -> Escalation:
+    """The L1 escalation for a DIVERGED *finding*, attributed to the host that failed."""
+    failing, passing = _divergent_pair(finding)
+    runs = [run for run in (finding.local, finding.remote, finding.rerun, finding.tip_run) if run]
+    return Escalation(
+        id=escalation_id,
+        task_id=DRIFT_ESCALATION_TASK_ID,
+        agent_role='orchestrator-drift-detector',
+        severity='blocking',
+        level=1,
+        category='verify_drift_divergence',
+        summary=(
+            f'Drift: {failing.host} ({failing.leg}) failed {finding.merge_sha} twice, '
+            f'both runs completed, category {failing.category!r}; {passing.host} passed'
+        ),
+        detail=(
+            f'The {failing.leg} host {failing.host!r} failed the full gate at '
+            f'{finding.merge_sha}, category {failing.category!r}, and failed its '
+            f'same-commit re-run; both runs completed, so each reached a verdict. '
+            f'The {passing.leg} host {passing.host!r} passed. Runs: '
+            + '; '.join(_describe(run) for run in runs)
+            + '.'
+            + _suppression_note(runs)
+        ),
+        suggested_action=_suggested_action(failing, passing),
+    )
+
+
+def _divergent_pair(finding: DriftFinding) -> tuple[DriftLegRun, DriftLegRun]:
+    failing = finding.failing
+    if finding.outcome is not DriftOutcome.DIVERGED or failing is None:
+        raise ValueError(f'divergence_escalation needs a DIVERGED finding, got {finding.outcome}')
+    passing = finding.remote if failing is finding.local else finding.local
+    assert passing is not None
+    return failing, passing
+
+
+def _describe(run: DriftLegRun) -> str:
+    return f'{run.leg} on {run.host} at {run.sha}: passed={run.passed} category={run.category!r}'
+
+
+def _suppression_note(runs: list[DriftLegRun]) -> str:
+    # The literal is matched, not imported: verify.py names this category in a
+    # sentinel path, and a rename there degrades to "footnote not shown", never
+    # to a lost signal, since every run's category is listed verbatim.
+    if not any(run.category == 'merge_flake_suppressed' for run in runs):
+        return ''
+    return (
+        ' A category of "merge_flake_suppressed" means that run\'s green came from '
+        'an isolated flake-suppression rerun (verify.apply_merge_flake_suppression), '
+        'not a clean first-pass run; weigh that when deciding which host is wrong.'
+    )
+
+
+def _suggested_action(failing: DriftLegRun, passing: DriftLegRun) -> str:
+    if failing.leg is DriftLeg.REMOTE:
+        return (
+            f'Re-prove {failing.host} via run_verdict_parity; it stays in the merge '
+            'pool meanwhile.'
+        )
+    return (
+        f'Investigate why {failing.host} fails this commit\'s gate twice where '
+        f'{passing.host} passes. If the failure is real, {passing.host}\'s green was '
+        'false: compare the two hosts\' runs. If it fails only on '
+        f'{failing.host}, fix {failing.host}\'s environment.'
+    )
