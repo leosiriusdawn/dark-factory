@@ -29,7 +29,6 @@ in ``test_orchestrator_restart_config_drift.py``.
 """
 
 import pathlib
-import posixpath
 import re
 import shlex
 import sys
@@ -39,6 +38,7 @@ from typing import NamedTuple
 import pytest
 import verify_command_invariants as vci
 import yaml
+from fleet_chain_suites import fleet_pytest_suite_names
 from orchestrator.config import ModuleConfig, _discover_module_configs
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from verify_budget_census_records import ORCHESTRATOR_BUDGET_CENSUS
@@ -203,65 +203,6 @@ def _discover_per_module_configs() -> dict[str, ModuleConfig]:
 
 def _pytest_segments(cmd: str) -> list[str]:
     return [seg for seg in cmd.split("&&") if "pytest" in seg]
-
-
-#: Shell tokens that end one simple command. ``(`` and ``)`` also open and
-#: close a subshell, whose ``cd`` does not leak past it.
-_SHELL_CLAUSE_ENDS = frozenset({'&&', '||', ';', '|', '(', ')'})
-
-
-def _shell_clauses(cmd: str) -> list[tuple[list[str], str | None]]:
-    """*cmd* as ``(clause tokens, the operator that ended the clause)`` pairs, in order.
-
-    The last clause's operator is ``None``.
-    """
-    lexer = shlex.shlex(cmd, posix=True, punctuation_chars=True)
-    lexer.whitespace_split = True
-    clauses: list[tuple[list[str], str | None]] = []
-    clause: list[str] = []
-    for token in lexer:
-        if token in _SHELL_CLAUSE_ENDS:
-            clauses.append((clause, token))
-            clause = []
-        else:
-            clause.append(token)
-    clauses.append((clause, None))
-    return clauses
-
-
-def _fleet_pytest_suite_names(cmd: str) -> set[str]:
-    """Every test-suite directory the fleet TEST chain runs, keyed as MEASURED_FLEET_SEGMENT_SECS is.
-
-    A suite run from inside a member (``cd <member> && uv run pytest tests/``)
-    is keyed by that member's directory; one run from the repo root by its
-    normalised repo-relative target path (``tests/scripts``).
-
-    Walks the shell clauses, tracking cwd through ``cd`` clauses and keeping a
-    subshell's ``cd`` inside it (the cockpit clause is a presence-guarded
-    subshell). Each pytest clause's targets come from the shared
-    ``vci.positional_targets`` given ``vci.PYTEST_VALUE_FLAGS``, so flags before
-    or between targets, value-taking flags and a missing ``--timeout`` do not
-    change the result. A value-taking flag missing from that set would donate
-    its value as a phantom suite, which the partition guard reports as
-    UNACCOUNTED.
-    :func:`test_fleet_pytest_suite_names_reads_each_chain_shape` pins the shapes.
-    """
-    cwds = ['.']
-    suites: set[str] = set()
-    for clause, ended_by in _shell_clauses(cmd):
-        if len(clause) == 2 and clause[0] == 'cd':
-            cwds[-1] = posixpath.normpath(posixpath.join(cwds[-1], clause[1]))
-        elif vci.PYTEST in clause:
-            targets = vci.positional_targets(
-                shlex.join(clause), vci.PYTEST, value_flags=vci.PYTEST_VALUE_FLAGS
-            )
-            cwd = cwds[-1]
-            suites.update(cwd if cwd != '.' else posixpath.normpath(t) for t in targets)
-        if ended_by == '(':
-            cwds.append(cwds[-1])
-        elif ended_by == ')':
-            cwds.pop()
-    return suites
 
 
 def test_fallback_verify_runs_tests_scripts() -> None:
@@ -948,7 +889,7 @@ def test_fallback_verify_budget_clears_the_measured_fleet_chain_floor() -> None:
         f'below the measured fleet-chain floor of {floor:.2f}s — short by '
         f'{floor - warm:.2f}s (task 3350). That floor sums only '
         f'{len(MEASURED_FLEET_SEGMENT_SECS)} of the '
-        f'{len(_fleet_pytest_suite_names(_fleet_test_command()))} suites the '
+        f'{len(fleet_pytest_suite_names(_fleet_test_command()))} suites the '
         f'chain runs ({", ".join(sorted(MEASURED_FLEET_SEGMENT_SECS))}); '
         f'{", ".join(sorted(UNMEASURED_FLEET_SEGMENTS))} are excluded entirely '
         'because task 3062 attempt-2 timed out at 1800.66s before dashboard even '
@@ -987,7 +928,7 @@ def test_measured_fleet_table_partitions_the_chain_it_measures() -> None:
     test's SCOPE paragraph disclaims; the TYPE-chain pair above coexists the
     same way.
     """
-    chain = _fleet_pytest_suite_names(_fleet_test_command())
+    chain = fleet_pytest_suite_names(_fleet_test_command())
     assert 'orchestrator' in chain, (
         'the fleet test_command parse resolved no orchestrator suite (task 3496) '
         f'— resolved {sorted(chain)}; the raw-command regexes no longer match the '
@@ -1014,7 +955,7 @@ def test_measured_fleet_table_partitions_the_chain_it_measures() -> None:
         'UNMEASURED_FLEET_SEGMENTS; drop an orphan from whichever bucket holds it. '
         'If an UNACCOUNTED name is not a directory, or every real suite shows as '
         'ORPHANED, suspect the parse rather than the tables: '
-        '_fleet_pytest_suite_names, whose shapes '
+        'fleet_chain_suites.fleet_pytest_suite_names, whose shapes '
         'test_fleet_pytest_suite_names_reads_each_chain_shape pins.'
     )
 
@@ -1057,6 +998,12 @@ def test_measured_fleet_table_partitions_the_chain_it_measures() -> None:
             {'shared'},
             id='non-pytest-clause-ignored',
         ),
+        pytest.param(
+            "uv run --directory fused-memory pytest tests/ -m 'reads_git_history' && "
+            'uv run --directory=orchestrator pytest tests/',
+            {'fused-memory', 'orchestrator'},
+            id='uv-directory-runs-the-clause-inside-the-member',
+        ),
     ],
 )
 def test_fleet_pytest_suite_names_reads_each_chain_shape(cmd: str, expected: set[str]) -> None:
@@ -1066,7 +1013,7 @@ def test_fleet_pytest_suite_names_reads_each_chain_shape(cmd: str, expected: set
     HERE, naming the parser, instead of surfacing in the partition guard as
     suites "missing" from tables that are correct.
     """
-    assert _fleet_pytest_suite_names(cmd) == expected
+    assert fleet_pytest_suite_names(cmd) == expected
 
 
 def test_nested_module_configs_are_covered_by_the_per_test_timeout_guard() -> None:

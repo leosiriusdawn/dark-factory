@@ -30,7 +30,7 @@ from shared.testing_timeout_markers import SiteKind, TimeoutSite
 from verify_budget_census import Corpus, Record, RecordPath, sanitise_prefix
 from verify_log_junits import JunitRun, TreeRef, TreeSource
 
-# Sweeps every leg tree through timeout_headroom_selfcheck.family_legs; carries the sweep ceiling by need (task 9396).
+# Sweeps every leg tree through timeout_headroom_selfcheck.leg_ceilings; carries the sweep ceiling by need (task 9396).
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 _SPELLED = Population(PopulationKind.SPELLED_THROUGH, constant='BIG')
@@ -281,34 +281,58 @@ def _green(infix: str, seconds: float) -> selfcheck.GreenRun:
     )
 
 
-def _legs(budgets: dict[str, int], family: set[str], worst: dict[str, selfcheck.GreenRun]) -> dict[str, selfcheck.LegReport]:
-    return {report.prefix: report for report in selfcheck.judge_legs(budgets, frozenset(family), worst)}
+def _ceiling(anchor_id: str, ceiling_secs: float) -> CeilingAnchor:
+    return CeilingAnchor(
+        anchor_id=anchor_id,
+        ceiling_secs=ceiling_secs,
+        measured_worst_secs=100.0,
+        population=Population(PopulationKind.SPELLED_THROUGH, constant=f'{anchor_id.upper()}_TIMEOUT'),
+        provenance=f'pkg/tests/test_x.py::{anchor_id.upper()}',
+    )
 
 
-def test_a_family_leg_breaches_iff_its_budget_is_below_the_family_floor_of_its_worst() -> None:
-    floor = min_leg_budget_for_ceiling(655.5, WHOLE_TREE_SCAN_TEST_TIMEOUT)
+_SWEEP = _ceiling('sweep', 1200)
+_LONGER = _ceiling('longer', 1440)
+
+
+def _legs(
+    budgets: dict[str, int],
+    ceilings: dict[str, CeilingAnchor | None],
+    worst: dict[str, selfcheck.GreenRun],
+) -> dict[str, selfcheck.LegReport]:
+    return {report.prefix: report for report in selfcheck.judge_legs(budgets, ceilings, worst)}
+
+
+def test_a_leg_breaches_iff_its_budget_is_below_the_floor_of_its_worst_and_held_ceiling() -> None:
+    floor = min_leg_budget_for_ceiling(655.5, _LONGER.ceiling_secs)
     reports = _legs(
         {'shared': floor - 100, 'escalation': floor},
-        {'shared', 'escalation'},
+        {'shared': _LONGER, 'escalation': _LONGER},
         {'shared': _green('shared', 655.5), 'escalation': _green('escalation', 655.5)},
     )
 
     assert reports['shared'].status is selfcheck.LegStatus.BREACH
     assert reports['shared'].finding is not None
     assert reports['shared'].required_budget_secs == floor
+    assert reports['shared'].held_ceiling == _LONGER
     assert reports['escalation'].status is selfcheck.LegStatus.OK
     assert reports['escalation'].finding is None
 
 
-def test_a_leg_outside_the_family_never_breaches() -> None:
-    reports = _legs({'cockpit': 10}, set(), {'cockpit': _green('cockpit', 5000.0)})
+def test_a_leg_holding_no_anchored_ceiling_is_never_judged() -> None:
+    reports = _legs(
+        {'cockpit': 10, 'sampler': 10},
+        {'cockpit': None},
+        {'cockpit': _green('cockpit', 5000.0), 'sampler': _green('sampler', 5000.0)},
+    )
 
-    assert reports['cockpit'].status is selfcheck.LegStatus.NOT_IN_FAMILY
-    assert reports['cockpit'].finding is None
+    for prefix in ('cockpit', 'sampler'):
+        assert reports[prefix].status is selfcheck.LegStatus.NO_ANCHORED_CEILING
+        assert (reports[prefix].held_ceiling, reports[prefix].finding) == (None, None)
 
 
-def test_a_family_leg_with_no_green_run_is_reported_no_run_never_zero() -> None:
-    reports = _legs({'tests/scripts': 100}, {'tests/scripts'}, {})
+def test_a_judged_leg_with_no_green_run_is_reported_no_run_never_zero() -> None:
+    reports = _legs({'tests/scripts': 100}, {'tests/scripts': _SWEEP}, {})
 
     report = reports['tests/scripts']
     assert report.status is selfcheck.LegStatus.NO_RUN
@@ -316,13 +340,13 @@ def test_a_family_leg_with_no_green_run_is_reported_no_run_never_zero() -> None:
 
 
 def test_a_leg_is_matched_to_its_runs_through_the_sanitised_infix() -> None:
-    reports = _legs({'tests/scripts': 100}, {'tests/scripts'}, {'tests_scripts': _green('tests_scripts', 300.0)})
+    reports = _legs({'tests/scripts': 100}, {'tests/scripts': _SWEEP}, {'tests_scripts': _green('tests_scripts', 300.0)})
 
     assert reports['tests/scripts'].status is selfcheck.LegStatus.BREACH
 
 
 def test_a_leg_finding_cites_the_recorded_figure_without_reading_it() -> None:
-    reports = _legs({'shared': 100}, {'shared'}, {'shared': _green('shared', 655.5)})
+    reports = _legs({'shared': 100}, {'shared': _LONGER}, {'shared': _green('shared', 655.5)})
 
     finding = reports['shared'].finding
     assert finding is not None
@@ -333,7 +357,8 @@ def test_a_leg_finding_cites_the_recorded_figure_without_reading_it() -> None:
         'tests/scripts/test_module_verify_budgets.py::MEASURED_MODULE_SUITE_WORST_SECS'
     )
     assert record['evidence']['observed_worst_green_secs'] == 655.5
-    assert record['evidence']['required_budget_secs'] == min_leg_budget_for_ceiling(655.5, WHOLE_TREE_SCAN_TEST_TIMEOUT)
+    assert record['evidence']['required_budget_secs'] == min_leg_budget_for_ceiling(655.5, _LONGER.ceiling_secs)
+    assert (record['evidence']['held_anchor_id'], record['evidence']['held_ceiling_secs']) == ('longer', 1440)
 
 
 # ---------------------------------------------------------------------------
@@ -519,7 +544,7 @@ def _minting(tmp_path: Path) -> _Escalations:
     return _Escalations(queue=EscalationQueue(tmp_path / 'escalations'))
 
 
-_NO_LEGS = selfcheck.LegFacts(budgets={}, family=frozenset())
+_NO_LEGS = selfcheck.LegFacts(budgets={}, ceilings={})
 
 
 def _config(root: Path, *, dry_run: bool = False) -> selfcheck.RunConfig:
@@ -607,7 +632,7 @@ def test_a_breaching_leg_whose_prefix_spans_directories_is_filed(tmp_path: Path)
     root = _project(tmp_path, scan_seconds=20.0)
     _leg_summary(root, infix='tests_scripts', seconds=300.0, cmd='pytest tests/scripts')
     escalations = _minting(tmp_path)
-    legs = selfcheck.LegFacts(budgets={'tests/scripts': 100}, family=frozenset({'tests/scripts'}))
+    legs = selfcheck.LegFacts(budgets={'tests/scripts': 100}, ceilings={'tests/scripts': _SWEEP})
 
     result = _selfcheck_run(root, escalations, legs=legs)
 
@@ -618,6 +643,21 @@ def test_a_breaching_leg_whose_prefix_spans_directories_is_filed(tmp_path: Path)
     assert '/' not in slot
     assert escalations.minted == [f'esc-{slot}-1']
     assert finding.record()['evidence']['prefix'] == 'tests/scripts'
+
+
+def test_the_dry_run_report_names_the_ceiling_each_leg_holds(tmp_path: Path) -> None:
+    root = _project(tmp_path, scan_seconds=20.0)
+    _leg_summary(root, infix='tests_scripts', seconds=300.0, cmd='pytest tests/scripts')
+    legs = selfcheck.LegFacts(budgets={'tests/scripts': 100, 'cockpit': 600}, ceilings={'tests/scripts': _LONGER})
+
+    result = _selfcheck_run(root, _Escalations(), dry_run=True, legs=legs)
+
+    assert result.report is not None, result.failure
+    lines = result.report.lines()
+    (judged,) = [line for line in lines if line.startswith('leg tests/scripts:')]
+    assert 'holds longer 1440s' in judged
+    (unjudged,) = [line for line in lines if line.startswith('leg cockpit:')]
+    assert 'no anchored ceiling' in unjudged
 
 
 def test_a_breach_whose_slot_has_history_is_skipped_and_reported(tmp_path: Path) -> None:
@@ -777,11 +817,13 @@ def test_the_legs_adapters_read_this_checkouts_registered_legs(monkeypatch: pyte
     _restore_orch_config_path_after_the_test(monkeypatch, repo_root)
 
     budgets = selfcheck.registered_leg_budgets(repo_root)
-    family = selfcheck.family_legs(repo_root, budgets)
+    ceilings = selfcheck.leg_ceilings(repo_root, budgets)
 
     assert isinstance(budgets['shared'], int)
     assert isinstance(budgets['orchestrator'], int)
-    assert 'shared' in family
+    shared = ceilings['shared']
+    assert shared is not None
+    assert shared.anchor_id == 'whole_tree_scan'
 
 
 def _admitted_site(population: Population) -> TimeoutSite | None:
@@ -800,7 +842,7 @@ def test_every_registered_leg_and_anchor_breach_has_a_slot_the_escalation_server
         report
         for prefix in selfcheck.registered_leg_budgets(_this_checkout())
         for report in selfcheck.judge_legs(
-            {prefix: 1}, frozenset({prefix}), {sanitise_prefix(prefix): _green(sanitise_prefix(prefix), 655.5)}
+            {prefix: 1}, {prefix: _SWEEP}, {sanitise_prefix(prefix): _green(sanitise_prefix(prefix), 655.5)}
         )
     ]
     anchor_reports = [
