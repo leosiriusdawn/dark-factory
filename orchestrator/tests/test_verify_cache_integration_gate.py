@@ -456,7 +456,9 @@ async def test_row_23_log_role_runs_every_unit_on_the_remote_and_consumes_nothin
 
     result = await gate.dispatch(gate.remote_pool(gate.remote(modes=_HOST_ON), logging_role))
 
-    _every_keyed_unit_ran(gate, result)
+    assert result.passed, result.summary
+    for module in KEYED_MODULES:
+        assert gate.ran_legs(module) == _ALL_LEGS, module
     local_row, row = gate.events()
     assert local_row['data']['runner'] != row['data']['runner'] == LAPTOP
     units = row_units(row)

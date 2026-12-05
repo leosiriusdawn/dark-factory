@@ -32,8 +32,10 @@ from _verify_cache_fixtures import (
     task_verify,
     units_by_id,
     use_real_legs,
+    workspace_git,
 )
 from _verify_cache_plugin_fixture import plugin_seed_files
+from _verify_cache_remote_host import RemoteHost
 from df_verify_cache_plugin import ENFORCE_ENV
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig, VerifyCacheConfig, load_config
@@ -44,7 +46,7 @@ from orchestrator.verify_cache.recorder import RecordOutcome, VerifyEvidenceRef,
 from orchestrator.verify_cache.registry import Entry, PolicyState, Registry, registry_db_path
 from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.verify_evidence import Leg, module_leg_name
-from orchestrator.verify_runner import build_merge_verify_spec
+from orchestrator.verify_runner import VerifyRunnerPool, build_merge_verify_spec
 
 #: The workspace members, whose units the cache keys and records.
 KEYED_MODULES = ('alpha', 'beta')
@@ -61,6 +63,8 @@ _MARKERS = f'"${MARKERS_ENV}"'
 _GREEN = 'green\n'
 #: How long a verify waits on a registry another connection holds before calling it unavailable.
 _LOCKED_BUSY_TIMEOUT_MS = 50
+#: A remote host whose own config leaves the cache off: it acts only under the view it is shipped.
+_HOST_OFF = VerifyCacheConfig()
 
 
 def uv_lock(revision: int = 1) -> str:
@@ -265,10 +269,29 @@ class GateWorkspace:
 
     async def merge(self, modes: VerifyCacheConfig = ON_MODES) -> VerifyResult:
         """A merge gate at HEAD through a local pool deciding against, and recording into, the registry."""
+        pool = merge_pool(self.repo, self.config(modes), self.modules, self.registry, self.store, code=self.code)
+        return await self.dispatch(pool, modes)
+
+    async def dispatch(self, pool: VerifyRunnerPool, modes: VerifyCacheConfig = ON_MODES) -> VerifyResult:
+        """A merge gate at HEAD through *pool*."""
         clear_markers(self.markers)
-        config = self.config(modes)
-        pool = merge_pool(self.repo, config, self.modules, self.registry, self.store, code=self.code)
-        return await pool.dispatch(head_of(self.repo), build_merge_verify_spec(config, self.modules, None))
+        spec = build_merge_verify_spec(self.config(modes), self.modules, None)
+        return await pool.dispatch(head_of(self.repo), spec)
+
+    def remote(self, *, interpreter: str = INTERPRETER, modes: VerifyCacheConfig = _HOST_OFF) -> RemoteHost:
+        """Host R: a second checkout of the repo, outside it, running under *interpreter* and
+        verifying under the loaded config with its own host *modes*."""
+        checkout = self.repo.parent / 'remote'
+        workspace_git(self.repo, 'worktree', 'add', '-q', '--detach', str(checkout))
+        pin_interpreter(checkout, interpreter)
+        return RemoteHost(checkout, modes, self.loaded.model_copy(update={'project_root': checkout}))
+
+    def remote_pool(self, host: RemoteHost, modes: VerifyCacheConfig) -> VerifyRunnerPool:
+        """A pool of *host* alone, shipping it views of the registry and recording into it under the dispatcher's *modes*."""
+        return VerifyRunnerPool(
+            [host.runner(self.repo)], event_store=self.store, task_id='5658',
+            verify_cache_registry=self.registry, verify_cache_modes=modes,
+        )
 
     async def merge_unrecorded(self, access: CacheAccess, modes: VerifyCacheConfig = ON_MODES) -> VerifyResult:
         """A merge gate at HEAD deciding through *access*, with no pool to consume or record."""
