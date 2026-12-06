@@ -15,6 +15,11 @@ from _code_writer_links import assert_writes_c5, subject_task
 from _flag_for_stage2_pool_fake import LiveFlagPool
 from _fm_helpers import complete_paged_read, make_8df8_scenario, pydantic_spec
 from _git_root_helper import make_git_root
+from reconciliation.escalation_queue_fixtures import (
+    assert_store_io_off_the_loop,
+    raising_escalation_queue_factory,
+    thread_recording_factory,
+)
 from shared.cli_invoke import AgentResult
 from shared.project_layout import escalation_queue_dir
 from shared.testing import make_gate_mock
@@ -1837,61 +1842,6 @@ async def _taskmaster_rows(journal, action_type: str, operation: str) -> list[di
     return await _journal_rows(journal, action_type, 'taskmaster', operation)
 
 
-def _raising_escalation_queue_factory(stage: str):
-    """An ``escalation_queue_factory`` whose filing raises at *stage*:
-    ``'init'`` (construction raises ``OSError('read-only fs')``) or
-    ``'submit'`` (a real queue whose ``submit`` raises
-    ``RuntimeError('disk full')``)."""
-    from escalation.queue import EscalationQueue
-
-    if stage == 'init':
-        def _unconstructible(_queue_dir: Path) -> EscalationQueue:
-            raise OSError('read-only fs')
-
-        return _unconstructible
-
-    class _DiskFullQueue(EscalationQueue):
-        def submit(self, escalation):
-            raise RuntimeError('disk full')
-
-    return _DiskFullQueue
-
-
-def _thread_recording_factory(threads: list[int]):
-    """An ``escalation_queue_factory`` over the real queue that appends the
-    calling thread's id to *threads* on every store touch: construction,
-    ``make_id``, ``submit`` and ``get_pending``."""
-    from escalation.queue import EscalationQueue
-
-    class _ThreadRecordingQueue(EscalationQueue):
-        def __init__(self, queue_dir: Path):
-            threads.append(threading.get_ident())
-            super().__init__(queue_dir)
-
-        def make_id(self, key: str) -> str:
-            threads.append(threading.get_ident())
-            return super().make_id(key)
-
-        def submit(self, escalation):
-            threads.append(threading.get_ident())
-            return super().submit(escalation)
-
-        def get_pending(self):
-            threads.append(threading.get_ident())
-            return super().get_pending()
-
-    return _ThreadRecordingQueue
-
-
-def _assert_store_io_off_the_loop(threads: list[int], loop_thread: int) -> None:
-    """INV-8: the escalation store was touched, and never on the event-loop thread."""
-    assert threads, 'Expected the injected escalation queue to be used'
-    assert loop_thread not in threads, (
-        f'Escalation-store I/O ran on the event-loop thread {loop_thread}; '
-        f'threads recorded: {threads}'
-    )
-
-
 class TestSweepCancelledDescendants:
     """Auto-sweep dep-tree on task cancellation."""
 
@@ -2962,7 +2912,7 @@ class TestSweepCancelledDescendants:
         self._orchestrator_live(monkeypatch)
         mock_taskmaster.get_tasks = AsyncMock(return_value=self._block_branch_tasks())
         reconciler = make_reconciler(
-            escalation_queue_factory=_raising_escalation_queue_factory(stage),
+            escalation_queue_factory=raising_escalation_queue_factory(stage),
         )
         reconciler.task_interceptor = mock_interceptor
 
@@ -3033,7 +2983,7 @@ class TestSweepCancelledDescendants:
         mock_taskmaster.get_tasks = AsyncMock(return_value=self._block_branch_tasks())
         threads: list[int] = []
         reconciler = make_reconciler(
-            escalation_queue_factory=_thread_recording_factory(threads),
+            escalation_queue_factory=thread_recording_factory(threads),
         )
         reconciler.task_interceptor = mock_interceptor
         loop_thread = threading.get_ident()
@@ -3041,7 +2991,7 @@ class TestSweepCancelledDescendants:
         result = await self._sweep_cancelled_parent(reconciler, tmp_path)
 
         assert len(self._descendant_actions(result, 'descendant_escalated')) == 1, result
-        _assert_store_io_off_the_loop(threads, loop_thread)
+        assert_store_io_off_the_loop(threads, loop_thread)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('tasks_key,orchestrator_live,action_type', [
@@ -6016,7 +5966,7 @@ async def test_unblock_dependent_veto_names_only_the_pinning_escalation(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('escalation_queue_factory', [
-    pytest.param(_raising_escalation_queue_factory('init'), id='construction-raises'),
+    pytest.param(raising_escalation_queue_factory('init'), id='construction-raises'),
     pytest.param(None, id='no-escalation-package'),
 ])
 async def test_unblock_dependent_vetoed_when_escalation_store_unreadable(
@@ -6214,7 +6164,7 @@ async def test_unblock_veto_reads_the_escalation_store_off_the_event_loop(
     """INV-8: the pin-veto index builds its queue (a mkdir) and scans it off
     the shared event loop, not just the scan."""
     threads: list[int] = []
-    reconciler = make_reconciler(escalation_queue_factory=_thread_recording_factory(threads))
+    reconciler = make_reconciler(escalation_queue_factory=thread_recording_factory(threads))
     _wire_mock_interceptor(reconciler)
     loop_thread = threading.get_ident()
 
@@ -6222,7 +6172,7 @@ async def test_unblock_veto_reads_the_escalation_store_off_the_event_loop(
 
     [action] = _dep_actions_for(result, '2')
     assert action['type'] == 'dependent_unblock_applied', action
-    _assert_store_io_off_the_loop(threads, loop_thread)
+    assert_store_io_off_the_loop(threads, loop_thread)
 
 
 @pytest.mark.asyncio
@@ -7367,7 +7317,7 @@ class TestContradictedEscalation:
         """INV-8: the contradicted-verdict filing stays off the shared event loop."""
         threads: list[int] = []
         reconciler = make_reconciler(
-            escalation_queue_factory=_thread_recording_factory(threads),
+            escalation_queue_factory=thread_recording_factory(threads),
         )
         reconciler.verifier.verify = AsyncMock(return_value=_contradicted_result())
         loop_thread = threading.get_ident()
@@ -7379,7 +7329,7 @@ class TestContradictedEscalation:
             if a['type'] == 'verification_contradicted_escalated'
         ]
         assert len(escalated) == 1, result.get('actions')
-        _assert_store_io_off_the_loop(threads, loop_thread)
+        assert_store_io_off_the_loop(threads, loop_thread)
 
     @pytest.mark.asyncio
     async def test_contradicted_escalation_writes_an_escalation_journal_row(
@@ -7465,7 +7415,7 @@ class TestContradictedEscalationFailureContainment:
         stage, raised,
     ):
         reconciler = make_reconciler(
-            escalation_queue_factory=_raising_escalation_queue_factory(stage),
+            escalation_queue_factory=raising_escalation_queue_factory(stage),
         )
         reconciler.verifier.verify = AsyncMock(return_value=_contradicted_result())
 
