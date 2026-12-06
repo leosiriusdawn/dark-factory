@@ -625,3 +625,83 @@ class TestCascadeUnblockOffLoop:
             await asyncio.sleep(0.02)
 
         harness.scheduler.set_task_status.assert_awaited_once_with('3438', 'pending')  # type: ignore[attr-defined]
+
+
+# ---------------------------------------------------------------------------
+# Auto-eval pair — a resume never re-pends a half whose partner must run alone
+# ---------------------------------------------------------------------------
+
+_PAIR_ORIGINAL_META = {'auto_eval_pair': '2700', 'optimistic_path': 'simple_task'}
+_PAIR_REDO_META = {'auto_eval_redo': True, 'auto_eval_pair': '2667'}
+
+
+def _pair_rows(original_status: str, redo_status: str) -> dict[str, dict]:
+    return {
+        '2667': _row(original_status, task_id='2667', metadata=_PAIR_ORIGINAL_META),
+        '2700': _row(redo_status, task_id='2700', metadata=_PAIR_REDO_META),
+    }
+
+
+def _resolve_resume(harness: Harness, queue: EscalationQueue, task_id: str) -> Escalation:
+    """File an L1 for *task_id* and resolve it directly, as an orphan resume."""
+    esc = _make_l1_esc(task_id=task_id, status='pending', resolved_by='')
+    queue.submit(esc)
+    queue.set_resolve_callback(harness._on_escalation_resolved)
+    queue.resolve(esc.id, 'resume it', resolved_by='escalation-watcher-auto', resolution_class='benign')
+    return esc
+
+
+@pytest.mark.asyncio
+class TestAutoEvalPairResume:
+    """The resume seam applies orchestrator.auto_eval_pair's pair rule."""
+
+    @pytest.fixture
+    def queue(self, harness: Harness, tmp_path: Path) -> EscalationQueue:
+        queue = EscalationQueue(tmp_path / 'esc')
+        harness._escalation_queue = queue
+        return queue
+
+    def _wire(self, harness: Harness, rows: dict[str, dict]) -> tuple[AsyncMock, AsyncMock]:
+        set_status = AsyncMock()
+        update_task = AsyncMock(return_value=True)
+        harness.scheduler.get_status = AsyncMock(side_effect=lambda tid: rows[tid]['status'])
+        harness.scheduler.get_task = AsyncMock(side_effect=rows.__getitem__)
+        harness.scheduler.set_task_status = set_status
+        harness.scheduler.update_task = update_task
+        return set_status, update_task
+
+    @pytest.mark.parametrize('redo_status', ['pending', 'in-progress'])
+    async def test_resuming_the_original_of_a_live_pair_does_not_repend_it(
+        self, harness: Harness, queue: EscalationQueue, redo_status: str,
+    ):
+        set_status, update_task = self._wire(harness, _pair_rows('blocked', redo_status))
+
+        esc = _resolve_resume(harness, queue, '2667')
+        await asyncio.gather(*list(harness._background_tasks))
+
+        assert ('2667', 'pending') not in [call.args for call in set_status.await_args_list]
+        update_task.assert_not_awaited()
+        record = queue.get(esc.id)
+        assert record is not None
+        assert record.resolution is not None
+        assert '2700' in record.resolution
+
+    async def test_original_whose_redo_is_blocked_is_repended(
+        self, harness: Harness, queue: EscalationQueue,
+    ):
+        set_status, _ = self._wire(harness, _pair_rows('blocked', 'blocked'))
+
+        _resolve_resume(harness, queue, '2667')
+        await asyncio.gather(*list(harness._background_tasks))
+
+        set_status.assert_awaited_once_with('2667', 'pending')
+
+    async def test_redo_whose_original_is_blocked_is_repended(
+        self, harness: Harness, queue: EscalationQueue,
+    ):
+        set_status, _ = self._wire(harness, _pair_rows('blocked', 'blocked'))
+
+        _resolve_resume(harness, queue, '2700')
+        await asyncio.gather(*list(harness._background_tasks))
+
+        set_status.assert_awaited_once_with('2700', 'pending')
