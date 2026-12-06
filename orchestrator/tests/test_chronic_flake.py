@@ -100,7 +100,9 @@ class TestChronicFlakeConfigDefaults:
 
 
 # Byte-for-byte reify tests/infra/run_all.sh::_ra_flaky_chronic_check echo (reify main 7e64c534ff).
-def _reify_chronic_warning(name: str, *, count: int, window: int, threshold: int) -> str:
+def _reify_chronic_warning(
+    name: str, *, count: int | str, window: int | str, threshold: int
+) -> str:
     return (
         f'WARNING: chronic flaky member {name} (flaky in {count} of last {window} '
         f'recorded runs; N={threshold}) -- run_all.sh serial retry-once is masking it; '
@@ -109,7 +111,7 @@ def _reify_chronic_warning(name: str, *, count: int, window: int, threshold: int
 
 
 _REIFY_WARNING = _reify_chronic_warning('test_pool_x.sh', count=3, window=20, threshold=3)
-_REIFY_HEAD = 'WARNING: chronic flaky member test_pool_x.sh (flaky in 3 of last 20 recorded runs'
+_REIFY_HEAD = _REIFY_WARNING.partition('; N=')[0]
 
 
 class TestParseChronicFlakyMarkers:
@@ -162,13 +164,11 @@ class TestParseChronicFlakyMarkers:
             pytest.param(f'[harness] 2026-06-26T12:00:00 {_REIFY_WARNING}', id='harness-prefixed'),
             pytest.param(f'    {_REIFY_WARNING}', id='indented'),
             pytest.param(
-                'WARNING: chronic flaky member test_pool_x.sh (flaky in abc of last 20 '
-                'recorded runs; N=3)',
+                _reify_chronic_warning('test_pool_x.sh', count='abc', window=20, threshold=3),
                 id='non-digit-count',
             ),
             pytest.param(
-                'WARNING: chronic flaky member test_pool_x.sh (flaky in 3 of last abc '
-                'recorded runs; N=3)',
+                _reify_chronic_warning('test_pool_x.sh', count=3, window='abc', threshold=3),
                 id='non-digit-window',
             ),
             pytest.param(f'{_REIFY_HEAD})', id='threshold-missing'),
