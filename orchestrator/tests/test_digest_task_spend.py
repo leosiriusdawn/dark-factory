@@ -6,11 +6,12 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+from _task_result_rows import result_row
 from shared.task_statuses import TaskStatus
 
 import orchestrator.digest as digest
 from orchestrator.harness import TaskReport
-from orchestrator.run_store import RunStore, TaskResultRecord
+from orchestrator.run_store import RunStore
 from orchestrator.task_spend import SpendClass, TaskSpend, classify_task_spend
 from orchestrator.workflow import WorkflowOutcome
 from orchestrator.workflow_types import SHUTDOWN_DRAIN_CANCEL_REASON
@@ -183,25 +184,17 @@ def _section(markdown: str) -> str:
 
 
 def _breakdown() -> TaskSpend:
-    """$10 of task spend: $4 landed and $1-$2 in each non-landed class."""
-
-    def row(task_id: str, outcome: WorkflowOutcome, cost: float, reason: str = '') -> TaskResultRecord:
-        return TaskResultRecord(
-            run_id='run-1', project_id='dark_factory', task_id=task_id, title=None,
-            outcome=outcome, cost_usd=cost, steward_cost_usd=0.0, steward_invocations=0,
-            duration_ms=0, agent_invocations=0, execute_iterations=0, verify_attempts=0,
-            review_cycles=0, completed_at=None, block_reason=reason, block_phase=None,
-            charter_class=None,
-        )
-
+    """$10 of task spend: $4 done on its attempt and $1-$2 in each other class."""
     return classify_task_spend(
         [
-            row('d1', WorkflowOutcome.DONE, 4.0),
-            row('r1', WorkflowOutcome.CANCELLED, 2.0, SHUTDOWN_DRAIN_CANCEL_REASON),
-            row('md', WorkflowOutcome.MERGE_DEFERRED, 1.0),
-            row('rq', WorkflowOutcome.REQUEUED, 1.0),
-            row('live', WorkflowOutcome.REQUEUED, 1.0),
-            row('gone', WorkflowOutcome.BLOCKED, 1.0),
+            result_row('d1', WorkflowOutcome.DONE, cost=4.0),
+            result_row(
+                'r1', WorkflowOutcome.CANCELLED, cost=2.0, block_reason=SHUTDOWN_DRAIN_CANCEL_REASON
+            ),
+            result_row('md', WorkflowOutcome.MERGE_DEFERRED),
+            result_row('rq', WorkflowOutcome.REQUEUED),
+            result_row('live', WorkflowOutcome.REQUEUED),
+            result_row('gone', WorkflowOutcome.BLOCKED),
         ],
         {'md': TaskStatus.DONE, 'rq': TaskStatus.DONE, 'live': TaskStatus.PENDING},
     )
@@ -214,11 +207,15 @@ class TestTaskSpendSection:
         assert markdown.index('## Cost') < markdown.index(SECTION)
         assert markdown.index(SECTION) < markdown.index('## Parked tasks')
 
-    def test_a_breakdown_renders_total_landed_and_the_non_done_split(self):
+    def test_a_breakdown_renders_total_landed_and_the_done_non_done_split(self):
         section = _section(digest.render_digest_markdown(_inputs(_breakdown())))
 
         assert '$10.00' in section
-        assert '- Landed: $4.00 (40.0%)' in section
+        assert (
+            '- Landed overall (done on this attempt + merge-deferred-then-landed + '
+            'earlier attempts of tasks that landed): $6.00 (60.0%)'
+        ) in section
+        assert '- Done on this attempt: $4.00 (40.0%)' in section
         assert '- Non-done share: $6.00 (60.0%)' in section
         assert '  - discarded: $1.00 (10.0%)' in section
         assert '  - restart overhead: $2.00 (20.0%)' in section
@@ -226,11 +223,11 @@ class TestTaskSpendSection:
         assert '  - earlier attempts of tasks that landed: $1.00 (10.0%)' in section
         assert '  - not landed yet: $1.00 (10.0%)' in section
 
-    def test_every_non_landed_class_gets_one_sub_line(self):
+    def test_every_non_done_class_gets_one_sub_line(self):
         section = _section(digest.render_digest_markdown(_inputs(_breakdown())))
 
         for cls in SpendClass:
-            if cls is SpendClass.LANDED:
+            if cls is SpendClass.DONE:
                 continue
             assert section.count(f'  - {cls.value}: ') == 1
 
@@ -241,6 +238,13 @@ class TestTaskSpendSection:
             section.lower()
         )
         assert 'not recorded' in section
+
+    def test_the_section_says_it_is_a_lower_bound_beside_the_cost_section(self):
+        section = _section(digest.render_digest_markdown(_inputs(_breakdown())))
+
+        assert '- A lower bound, not reconcilable with ## Cost' in section
+        assert "replaces its earlier attempt's row" in section
+        assert 'records $0' in section
 
     def test_unavailable_spend_says_so(self):
         section = _section(digest.render_digest_markdown(_inputs(None)))

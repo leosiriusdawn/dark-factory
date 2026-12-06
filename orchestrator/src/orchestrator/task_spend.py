@@ -24,12 +24,20 @@ from orchestrator.workflow_types import SHUTDOWN_DRAIN_CANCEL_REASON, WorkflowOu
 class SpendClass(enum.Enum):
     """What became of one row's spend; the value is the label a digest renders."""
 
-    LANDED = 'landed'
+    DONE = 'done on this attempt'
     MERGE_DEFERRED_THEN_LANDED = 'merge-deferred-then-landed'
     EARLIER_ATTEMPT_OF_LANDED = 'earlier attempts of tasks that landed'
     RESTART_OVERHEAD = 'restart overhead'
     NOT_LANDED_YET = 'not landed yet'
     DISCARDED = 'discarded'
+
+
+LANDED_CLASSES: tuple[SpendClass, ...] = (
+    SpendClass.DONE,
+    SpendClass.MERGE_DEFERRED_THEN_LANDED,
+    SpendClass.EARLIER_ATTEMPT_OF_LANDED,
+)
+"""The classes whose spend went on a task that landed, on this attempt or a later one."""
 
 
 def _is_drain_cancel(record: TaskResultRecord) -> bool:
@@ -47,7 +55,7 @@ def needs_task_status(record: TaskResultRecord) -> bool:
 def spend_class(record: TaskResultRecord, status: TaskStatus | None) -> SpendClass:
     """Classify *record*; *status* is its task's live status, None when it left the store."""
     if record.outcome is WorkflowOutcome.DONE:
-        return SpendClass.LANDED
+        return SpendClass.DONE
     if _is_drain_cancel(record):
         return SpendClass.RESTART_OVERHEAD
     if status == TaskStatus.DONE and record.outcome is WorkflowOutcome.MERGE_DEFERRED:
@@ -66,6 +74,14 @@ class TaskSpend:
     by_class: tuple[tuple[SpendClass, float], ...]
     row_count: int
 
+    def __post_init__(self) -> None:
+        classes = tuple(cls for cls, _usd in self.by_class)
+        if classes != tuple(SpendClass):
+            raise ValueError(
+                f'TaskSpend.by_class must list every SpendClass once, in enum order: '
+                f'expected {[cls.name for cls in SpendClass]}, got {[cls.name for cls in classes]}'
+            )
+
     @property
     def total_usd(self) -> float:
         return sum(usd for _cls, usd in self.by_class)
@@ -77,8 +93,16 @@ class TaskSpend:
         return self._share_of(self.spend(cls))
 
     @property
+    def landed_usd(self) -> float:
+        return sum(self.spend(cls) for cls in LANDED_CLASSES)
+
+    @property
+    def landed_share(self) -> float | None:
+        return self._share_of(self.landed_usd)
+
+    @property
     def non_done_usd(self) -> float:
-        return self.total_usd - self.spend(SpendClass.LANDED)
+        return self.total_usd - self.spend(SpendClass.DONE)
 
     @property
     def non_done_share(self) -> float | None:

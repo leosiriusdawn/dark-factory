@@ -60,7 +60,13 @@ from orchestrator.lane_record_divergence import LANE_RECORD_DIVERGENCE, LaneDive
 from orchestrator.park_stop_trip import PARK_STOP_TRIP_ROLE
 from orchestrator.run_store import task_results_completed_between
 from orchestrator.starvation_watchdog import STARVATION_WATCHDOG_ROLE
-from orchestrator.task_spend import SpendClass, TaskSpend, classify_task_spend, needs_task_status
+from orchestrator.task_spend import (
+    LANDED_CLASSES,
+    SpendClass,
+    TaskSpend,
+    classify_task_spend,
+    needs_task_status,
+)
 from orchestrator.workflow import WorkflowOutcome
 
 logger = logging.getLogger(__name__)
@@ -1287,20 +1293,27 @@ def _task_spend_breakdown_lines(spend: TaskSpend) -> list[str]:
     def amount(usd: float, share: float | None) -> str:
         return f'${usd:.2f} ({(share or 0.0) * 100:.1f}%)'
 
-    landed = SpendClass.LANDED
+    done = SpendClass.DONE
+    landed_classes = ' + '.join(cls.value for cls in LANDED_CLASSES)
     lines = [
         f'- Task spend (window, runs.db): ${spend.total_usd:.2f} over {spend.row_count} rows',
-        f'- {landed.value.capitalize()}: {amount(spend.spend(landed), spend.share(landed))}',
+        f'- Landed overall ({landed_classes}): {amount(spend.landed_usd, spend.landed_share)}',
+        f'- {done.value.capitalize()}: {amount(spend.spend(done), spend.share(done))}',
         f'- Non-done share: {amount(spend.non_done_usd, spend.non_done_share)}',
     ]
     lines.extend(
         f'  - {cls.value}: {amount(usd, spend.share(cls))}'
         for cls, usd in spend.by_class
-        if cls is not landed
+        if cls is not done
     )
     lines.append(
         '- Restart overhead excludes the agent invocation in flight at each drain: '
         'its cost is not recorded.'
+    )
+    lines.append(
+        '- A lower bound, not reconcilable with ## Cost: a requeue re-dispatched in the '
+        "same run replaces its earlier attempt's row rather than adding to it, and a "
+        'cancel landing outside the workflow run records $0.'
     )
     return lines
 
