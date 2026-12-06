@@ -317,6 +317,7 @@ from orchestrator.startup_steps import (
 )
 from orchestrator.starvation_watchdog import STARVATION_WATCHDOG_ROLE
 from orchestrator.strand_conversion import record_strand_conversion
+from orchestrator.stranded_landing_git_error import StrandedLandingGitErrorEscalator
 from orchestrator.stranded_verified_green import (
     DURABLE_MERGE_FAILURE_STATUSES,
     MERGE_REQUEST_RESUBMIT_GRACE_S,
@@ -2227,6 +2228,11 @@ class Harness:
         # Released at dispatch in _launch_slot; bound and counting unit in the
         # orchestrator/src/orchestrator/landing_reject_emission.py docstring.
         self._landing_rejects = LandingRejectRecorder()
+        # Released at dispatch in _launch_slot; see
+        # orchestrator/src/orchestrator/stranded_landing_git_error.py.
+        self._stranded_landing_git_errors = StrandedLandingGitErrorEscalator(
+            main_branch=self.config.git.main_branch,
+        )
         # Released at dispatch in _launch_slot; bound and WHY in the
         # orchestrator/src/orchestrator/already_landed_abstain_memo.py docstring.
         self._silent_abstains = SilentAbstainMemo()
@@ -7175,7 +7181,9 @@ class Harness:
             # history), uniformly for both sub-cases, refusing an empty
             # marker (the task-1175 shape).  See the caller-enumeration doc's
             # §7 (task 12742).  Every reject is recorded before any revert
-            # (task 4496); none escalates.
+            # (task 4496).  A git_error that persists across sweeps is
+            # escalated on the task by the observe call below (see
+            # orchestrator/src/orchestrator/stranded_landing_git_error.py).
             verdict = await validate_attributed_landing(
                 self.git_ops, tid, branch,
                 landing_sha=report.branch_state.sha,
@@ -7186,9 +7194,14 @@ class Harness:
                 site=LandingRejectSite.reconcile_sweep,
                 task_id=tid, task_status=status,
             )
+            self._stranded_landing_git_errors.observe(
+                verdict, task_id=tid, task_status=status,
+                escalation_queue=self._escalation_queue,
+            )
             if verdict.reason == LandingReason.git_error:
                 # No claim either way, as for an 'errored' delivered-checks
-                # block below: no mark, no revert, retried next sweep.
+                # block below: no mark, no revert, retried next sweep, and
+                # escalated once it persists (stranded_landing_git_error.py).
                 logger.warning(
                     'Reconcile: task %s %s evidence sha %s could not be judged '
                     '(git_error) — leaving it for the next sweep',
@@ -15560,11 +15573,12 @@ class Harness:
         # where a resolving escalation would mis-classify a just-
         # dispatched task as an orphan and double-flip it.
         dispatched_esc_event = self._register_escalation_event(assignment.task_id)
-        # Dispatch ends the episode both landing-reject memos were kept
-        # for, so a reject that brings the task back is re-derived and
-        # re-announces.
+        # Dispatch ends the episode both landing-reject memos and the
+        # git_error count were kept for, so a reject that brings the task
+        # back is re-derived and re-announces, and its git_errors count anew.
         self._landing_rejects.release(assignment.task_id)
         self._silent_abstains.forget(assignment.task_id)
+        self._stranded_landing_git_errors.release(assignment.task_id)
         task = asyncio.create_task(
             self._run_slot(assignment, lease),
             name=f'workflow-{assignment.task_id}',

@@ -126,6 +126,7 @@ class EscalationCategory(StrEnum):
     STASH_FAILED = 'stash_failed'
     STOP_INSTRUCTION = 'stop_instruction'
     STRANDED_BLOCKED = 'stranded_blocked'
+    STRANDED_LANDING_GIT_ERROR = 'stranded_landing_git_error'
     STRANDED_MERGE_FAILED = 'stranded_merge_failed'
     TASK_FAILURE = 'task_failure'
     TICKET_FAILURE = 'ticket_failure'

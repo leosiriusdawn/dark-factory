@@ -39,6 +39,7 @@ from orchestrator.harness import Harness
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
 from orchestrator.recovery_emission import RecoverySweepTally
 from orchestrator.startup_steps import EntryFailures
+from orchestrator.stranded_landing_git_error import CONSECUTIVE_GIT_ERRORS_TO_ESCALATE
 from orchestrator.warm_lane_pool import WarmLanePool
 
 pytestmark = pytest.mark.medium
@@ -670,8 +671,61 @@ class TestReconcileOneStrandedLandingRejectEmission:
         assert len(landing_reject_rows(store)) == 1
 
 
+_ArrangeLanding = Callable[[Harness, str, pytest.MonkeyPatch], None]
 
-_ArrangeEmptyCommit = Callable[[Harness, str, pytest.MonkeyPatch], None]
+_GIT_ERROR_MARKER_SHA = 'c9' * 20
+
+
+def _on_main_git_error(harness: Harness, tid: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    _on_main_landing(harness, tid, monkeypatch, net_diff_empty=None)
+
+
+def _blocked_marker_git_error(
+    harness: Harness, tid: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _marker_landing(harness, tid, _GIT_ERROR_MARKER_SHA, 'blocked', monkeypatch)
+    stub_landing_commit_check(harness.git_ops, merge=True, net_diff_empty=None)
+
+
+@pytest.mark.asyncio
+class TestPersistentLandingGitErrorIsEscalated:
+    @pytest.mark.defect('explore:20261206T004203:1')
+    @pytest.mark.parametrize(('arrange', 'status', 'judged_sha'), [
+        pytest.param(_on_main_git_error, 'in-progress', _RECOVERED_SHA, id='in_progress_on_main'),
+        pytest.param(
+            _blocked_marker_git_error, 'blocked', _GIT_ERROR_MARKER_SHA,
+            id='blocked_merge_marker',
+        ),
+    ])
+    async def test_a_persistent_git_error_files_one_l1_and_neither_marks_nor_reverts(
+        self, harness: Harness, scheduler_double: MagicMock, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch, arrange: _ArrangeLanding, status: str,
+        judged_sha: str,
+    ):
+        """A landing check that returned git_error on every sweep used to leave the task stuck forever with no escalation."""
+        tid = '9040'
+        queue = _bind_queue(harness, tmp_path / 'esc')
+        arrange(harness, tid, monkeypatch)
+
+        for _ in range(CONSECUTIVE_GIT_ERRORS_TO_ESCALATE - 1):
+            await _reconcile_stranded(harness, tid, status)
+        assert queue.get_by_task(tid, status='pending') == []
+
+        await _reconcile_stranded(harness, tid, status)
+
+        [filed] = queue.get_by_task(tid, status='pending')
+        assert filed.category == 'stranded_landing_git_error'
+        assert filed.level == 1
+        assert judged_sha in filed.detail
+        scheduler_double.mark_done.assert_not_called()
+        scheduler_double.set_task_status.assert_not_awaited()
+
+        await _reconcile_stranded(harness, tid, status)
+
+        assert len(queue.get_by_task(tid, status='pending')) == 1
+        assert cast(AsyncMock, harness.git_ops.net_diff_is_empty).await_count == (
+            CONSECUTIVE_GIT_ERRORS_TO_ESCALATE
+        ), 'the filed L1 must pin the task, so the next sweep never re-runs the landing check'
 
 
 @pytest.mark.asyncio
@@ -688,7 +742,7 @@ class TestReconcileSweepDecidesByThePatchIdCommitCheck:
     ])
     async def test_the_reject_row_names_the_merge_marker_method(
         self, harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-        arrange: _ArrangeEmptyCommit, status: str,
+        arrange: _ArrangeLanding, status: str,
     ):
         """Both sub-cases judge their sha by ``validate_attributed_landing`` (task 12742).
 
