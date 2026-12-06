@@ -90,6 +90,7 @@ from orchestrator.already_landed_tick_view import (
 )
 from orchestrator.anchor_coverage_gate import AnchorCoverageGate
 from orchestrator.attempt_register import AttemptId, AttemptOrigin, AttemptRegister, AttemptState
+from orchestrator.auto_eval_pair import AutoEvalPair
 from orchestrator.blocker_liveness import LockWorld
 from orchestrator.config import (
     DEFAULT_TIER,
@@ -887,6 +888,11 @@ class SchedulerCallbacks:
     ``on_park_stop_trip(facts)`` is called synchronously with the trip's
     facts when the park-stop window reaches its threshold, at most once per
     window of evidence; it reports and never pauses (task 4688).
+
+    ``auto_eval_pair_gate(task, status_map)`` answers True to withhold a
+    paired auto-eval task this tick: its partner is in flight, or the partner
+    landed and this task is being closed found_on_main
+    (``orchestrator/src/orchestrator/auto_eval_pair.py::AutoEvalPairGate``).
     """
 
     on_park_stop_trip: Callable[[ParkStopTripFacts], None] | None = None
@@ -904,6 +910,7 @@ class SchedulerCallbacks:
         Callable[[], Awaitable[PendingEscalationsByTask | None]] | None
     ) = None
     allowance_reserve_refusal: ReserveRefusalQuery | None = None
+    auto_eval_pair_gate: Callable[[Mapping[str, Any], Mapping[str, str]], Awaitable[bool]] | None = None
 
 
 _ConsultSnapshotT = TypeVar('_ConsultSnapshotT')
@@ -1624,6 +1631,7 @@ class Scheduler:
         'build_candidates',
         'landed_outbox_gate',
         'already_landed_gate',
+        'auto_eval_pair_gate',
         'starvation',
         'empty_candidate_gate',
         'psi_gate',
@@ -5136,6 +5144,13 @@ class Scheduler:
                 task.get('claimant_run_id'),
             )
             return False, None
+        held_by = self._auto_eval_partner_blocks(task, status_map)
+        if held_by is not None:
+            logger.debug(
+                'Task %s dispatch held: auto-eval partner %s is %s',
+                tid, held_by.partner_id, status_map.get(held_by.partner_id),
+            )
+            return False, None
         if self._deferred_watch_gated(task):
             return False, None
         if self._milestone_time_gated(task, self._wall_now()):
@@ -5170,6 +5185,16 @@ class Scheduler:
             )
             return False, None
         return True, signal_label
+
+    @staticmethod
+    def _auto_eval_partner_blocks(
+        task: Mapping[str, Any], status_map: Mapping[str, str],
+    ) -> AutoEvalPair | None:
+        """*task*'s auto-eval pair when its partner holds it under *status_map*, else None."""
+        pair = AutoEvalPair.of(task)
+        if pair is None or not pair.partner_blocks(status_map.get(pair.partner_id)):
+            return None
+        return pair
 
     def _dependencies_admit_start(
         self, task: dict, tid: str, verdict: DepsVerdict, tip_checks: Mapping[str, ChecksAtCommit],
@@ -6707,6 +6732,10 @@ class Scheduler:
         ``/unblock`` park, whose null claimant is otherwise indistinguishable
         from a crash-strand).
 
+        An auto-eval original or redo whose pair partner holds it
+        (``orchestrator/src/orchestrator/auto_eval_pair.py::AutoEvalPair.partner_blocks``)
+        is skipped too, and is re-pended once the partner leaves flight.
+
         "Pins" is ``recovery_pins.records_pin_blocked_recovery``, shared
         verbatim with the harness blocked arm (task 3541, INV-5).  It
         discriminates three pin classes and one category relaxation: a
@@ -6801,6 +6830,13 @@ class Scheduler:
                 # cheap metadata check runs before any of the pricier checks
                 # below, including the escalation-queue I/O.
                 if (task.get('metadata') or {}).get('task_kind') == 'deterministic':
+                    continue
+                held_by = self._auto_eval_partner_blocks(task, ctx.status_map)
+                if held_by is not None:
+                    logger.debug(
+                        'Task %s: stranded-blocked-redispatch skipped: auto-eval partner %s is %s',
+                        tid, held_by.partner_id, ctx.status_map.get(held_by.partner_id),
+                    )
                     continue
                 # A workflow just cancelled/parked this task; its finally-block
                 # teardown may still be writing state (mirrors Fix #1b gate 4).
@@ -7435,6 +7471,40 @@ class Scheduler:
                 t for t in ctx.candidates
                 if str(t.get('id', '')) not in ctx.gated_ids
             ]
+        return _CONTINUE
+
+    async def _phase_auto_eval_pair_gate(self, ctx: TickContext) -> object:
+        """Auto-eval pair consult-before-dispatch gate, then the gated filter.
+
+        Reads: ``ctx.candidates``, ``ctx.reserve_holds``, ``ctx.status_map``,
+        ``ctx.gated_ids``. Writes: ``ctx.gated_ids`` (unioned),
+        ``ctx.candidates`` (filtered). Consults the injected
+        ``auto_eval_pair_gate`` for every paired task the landed consults saw;
+        unpaired tasks are never consulted. Fails open per candidate, so a
+        raising consult can never abort the tick (PROPERTY 1). Always
+        continues.
+        """
+        hook = self._callbacks.auto_eval_pair_gate
+        if hook is None:
+            return _CONTINUE
+        withheld: set[str] = set()
+        for t in ctx.landed_consult_tasks():
+            if AutoEvalPair.of(t) is None:
+                continue
+            tid = str(t.get('id', ''))
+            try:
+                if await hook(t, ctx.status_map):
+                    withheld.add(tid)
+            except Exception:
+                logger.warning(
+                    'Auto-eval pair gate raised for task_id=%s — failing open '
+                    '(task treated as not-gated, dispatch continues; PROPERTY 1)',
+                    tid,
+                    exc_info=True,
+                )
+        if withheld:
+            ctx.gated_ids |= withheld
+            ctx.candidates = [t for t in ctx.candidates if str(t.get('id', '')) not in withheld]
         return _CONTINUE
 
     async def _phase_starvation(self, ctx: TickContext) -> object:

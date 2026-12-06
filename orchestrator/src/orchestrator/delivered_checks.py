@@ -378,9 +378,12 @@ async def verify_delivered_checks_on_main(
     - ``TaskWorkflow``'s inline ``_mark_member_done`` closure and the
       solo-passer arm of ``TaskWorkflow._attribute_train_failure``;
     - ``merge_queue.reconcile_landed_row`` — the RC-2 crash-window journal
-      recovery.
+      recovery;
+    - ``orchestrator/src/orchestrator/auto_eval_pair.py::AutoEvalPairGate.dispatch_hold``
+      — the auto-eval partner-landed ``found_on_main`` stamp, reached through
+      ``Harness._delivered_checks_block``.
 
-    Those seams span three modules and both free functions and methods, which
+    Those seams span four modules and both free functions and methods, which
     is why the guard is a module-level function rather than a Harness method.
     Deliberately NOT routed: ``TaskWorkflow``'s own post-merge success stamp,
     where the workflow performed the merge itself and holds its own merge SHA —

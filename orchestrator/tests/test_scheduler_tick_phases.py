@@ -1007,6 +1007,12 @@ class TestTickPhaseOrderLiteral:
         assert order.count('unfinished_dep_graph') == 1
         assert order.index('unfinished_dep_graph') == order.index('backfill_dep_status') + 1
         assert order.index('unfinished_dep_graph') < order.index('queued_work_reads')
+        # (9) the auto-eval pair consult (task 12768) runs once, straight after
+        # the already-landed consult, so its gated ids join the same set
+        # before the starvation watchdog and every dispatch loop read it.
+        assert order.count('auto_eval_pair_gate') == 1
+        assert order.index('auto_eval_pair_gate') == order.index('already_landed_gate') + 1
+        assert order.index('auto_eval_pair_gate') < order.index('starvation')
 
         # Every label genuinely drives dispatch — it maps to a real
         # coroutine method on Scheduler, not just a decorative string.

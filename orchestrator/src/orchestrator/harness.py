@@ -109,6 +109,12 @@ from orchestrator.already_landed_tick_view import (
     read_already_landed_tick_view,
 )
 from orchestrator.artifacts import TaskArtifacts
+from orchestrator.auto_eval_pair import (
+    AutoEvalPairGate,
+    ResumeHold,
+    branch_adds_nothing,
+    commit_committed_at,
+)
 from orchestrator.auto_eval_redo import redo_submit_text
 from orchestrator.background_service import (
     DEFAULT_BACKOFF_SECS,
@@ -1830,6 +1836,11 @@ class Harness:
         #   - allowance_reserve_refusal (task 10431): the usage gate's reserve
         #     refusal of a task's class, through the bound method so the gate
         #     built below (and a test-replaced self.usage_gate) is honoured.
+        #   - auto_eval_pair_gate (task 12768): withholds a paired auto-eval task
+        #     while its partner runs, and closes it once the partner landed,
+        #     through the bound method so self._auto_eval_pair_gate (built
+        #     below) is resolved at call time; see
+        #     orchestrator/src/orchestrator/auto_eval_pair.py::AutoEvalPairGate.
         self.scheduler = Scheduler(
             config,
             callbacks=SchedulerCallbacks(
@@ -1846,6 +1857,7 @@ class Harness:
                 read_already_landed_tick_view=self._read_already_landed_tick_view,
                 read_pending_escalations_by_task=self._read_pending_escalations_by_task,
                 allowance_reserve_refusal=self._allowance_reserve_refusal,
+                auto_eval_pair_gate=self._auto_eval_pair_dispatch_hold,
             ),
             override_store=OverrideStore.from_config(config),
             park_eviction_store=ParkEvictionRequestStore.from_config(config),
@@ -1877,6 +1889,21 @@ class Harness:
         # pattern as the adjacent _landed_outbox_gate, but OUT OF SCOPE for
         # task 2235's constructor-seam migration (see task 2313).
         self.scheduler._already_landed_gate = self._already_landed_dispatch_gate
+        # The auto-eval pair rule's ports are late-bound through self, so a
+        # test-replaced self.scheduler or self.git_ops is honoured.
+        self._auto_eval_pair_gate = AutoEvalPairGate(
+            read_task=lambda tid: self.scheduler.get_task(tid),
+            main_sha=lambda: self.git_ops.resolve_branch_sha(self.git_ops.config.main_branch),
+            commit_committed_at=lambda sha: commit_committed_at(self.git_ops, sha),
+            branch_adds_nothing=lambda tid: branch_adds_nothing(
+                self.git_ops, f'{self.git_ops.config.branch_prefix}{tid}',
+            ),
+            delivered_checks_block=lambda tid, md: self._delivered_checks_block(
+                tid, md, site='auto-eval-partner-landed',
+            ),
+            done_flip_vetoed=self._escalation_vetoes_done_flip,
+            mark_found_on_main=self._mark_in_progress_done,
+        )
         # Wire the reclaim-on-exhaustion safety valve callbacks (task 1933).
         # Declared on git_ops with default None (byte-identical when not wired);
         # installed here when the knob is on — mirrors the _on_park_stop_trip /
@@ -11727,9 +11754,13 @@ class Harness:
         A sibling task is submitted via ``submit_task(planning_mode=True)``
         (curator dedupe bypass) with ``metadata.force_full_path=True`` to
         prevent the redo from taking an optimistic path itself, and flipped
-        to pending. Only once that redo exists and is released are the
-        original branch + worktree renamed with a ``-skip-attempt`` suffix,
-        so no failure path leaves the original renamed without a redo.
+        to pending. The original's ``metadata.auto_eval_pair`` back-link is
+        written as soon as the redo is released, so the original side of the
+        pair is visible to the dispatch and resume gates
+        (``orchestrator/src/orchestrator/auto_eval_pair.py``) before the redo
+        can run. Only once that redo exists and is released are the original
+        branch + worktree renamed with a ``-skip-attempt`` suffix, so no
+        failure path leaves the original renamed without a redo.
 
         Then any still-'pending' prior redo siblings sharing the same
         ``spawned_from`` are cancelled (task 2075) so at most one live redo
@@ -11844,6 +11875,22 @@ class Harness:
             )
             return
 
+        # Cross-reference the new id back onto the original task.
+        # ``task_metadata`` is the dispatch-time snapshot, so only the owned
+        # key is written; see
+        # orchestrator/src/orchestrator/workflow.py::TaskWorkflow._stamp_optimistic_path.
+        try:
+            await self.scheduler.update_task(
+                original_id,
+                metadata={'auto_eval_pair': str(new_task_id)},
+                metadata_mode='merge',
+            )
+        except Exception as exc:
+            logger.warning(
+                'Task %s: auto-eval back-link update failed (%s)',
+                original_id, exc,
+            )
+
         # Only now that the redo is released: set the original's worktree +
         # branch aside under new_branch for forensic comparison.
         old_path = self.git_ops.worktree_base / original_id
@@ -11898,22 +11945,6 @@ class Harness:
                     '%s failed (%s) — continuing',
                     original_id, stale_id, exc,
                 )
-
-        # Cross-reference the new id back onto the original task.
-        # ``task_metadata`` is the dispatch-time snapshot, so only the owned
-        # key is written; see
-        # orchestrator/src/orchestrator/workflow.py::TaskWorkflow._stamp_optimistic_path.
-        try:
-            await self.scheduler.update_task(
-                original_id,
-                metadata={'auto_eval_pair': str(new_task_id)},
-                metadata_mode='merge',
-            )
-        except Exception as exc:
-            logger.warning(
-                'Task %s: auto-eval back-link update failed (%s)',
-                original_id, exc,
-            )
 
         # Track for budget accounting.
         self._auto_eval_redo_task_ids.add(str(new_task_id))
@@ -14718,7 +14749,9 @@ class Harness:
             rows = (
                 list(pending_escalations.get(task_id, ()))
                 if pending_escalations is not None
-                else self._read_pending_escalation_rows(self._escalation_queue, task_id)
+                else self._read_pending_escalation_rows(
+                    self._escalation_queue, task_id, site='already-landed dispatch gate',
+                )
             )
             held = self._escalation_hold(task_id, rows, metadata)
             if held is not None:
@@ -14874,9 +14907,9 @@ class Harness:
         return True
 
     def _read_pending_escalation_rows(
-        self, queue: EscalationQueue, task_id: str,
+        self, queue: EscalationQueue, task_id: str, *, site: str,
     ) -> list[Escalation] | None:
-        """The already-landed gate's pending read for one task; ``None`` iff it failed."""
+        """A task's pending escalations for a done-flip veto; ``None`` iff the read failed."""
         try:
             return queue.get_by_task(task_id, status='pending')
         except Exception:
@@ -14897,11 +14930,12 @@ class Harness:
             # unexpected store-implementation fault — neither of which
             # may abort a dispatch tick.
             logger.warning(
-                'already-landed dispatch gate: could not READ the '
+                '%s: could not READ the '
                 'escalation store for task %s — treating as '
                 'store_unavailable and vetoing the auto-done flip '
                 '(never phantom-done on an unreadable store); '
                 'dispatching normally',
+                site,
                 task_id,
                 exc_info=True,
             )
@@ -14922,7 +14956,9 @@ class Harness:
             return None
         return self._escalation_hold(
             task_id,
-            self._read_pending_escalation_rows(self._escalation_queue, task_id),
+            self._read_pending_escalation_rows(
+                self._escalation_queue, task_id, site='already-landed dispatch gate',
+            ),
             metadata,
         )
 
@@ -18739,6 +18775,40 @@ class Harness:
             )
             return GrantDelivery.WRITE_FAILED
 
+    async def _auto_eval_pair_dispatch_hold(
+        self, task: Mapping[str, Any], statuses: Mapping[str, str],
+    ) -> bool:
+        """The scheduler's ``auto_eval_pair_gate`` hook."""
+        return await self._auto_eval_pair_gate.dispatch_hold(task, statuses)
+
+    async def _escalation_vetoes_done_flip(self, task_id: str) -> bool:
+        """See escalation/src/escalation/pins.py::PinReport.vetoes_done_flip."""
+        rows = (
+            self._read_pending_escalation_rows(
+                self._escalation_queue, task_id, site='auto-eval partner-landed close',
+            )
+            if self._escalation_queue is not None
+            else None
+        )
+        return classify_pins(task_id, rows, live_claimant=False).vetoes_done_flip
+
+    def _note_auto_eval_resume_held(self, escalation, hold: ResumeHold) -> None:
+        """Record on the resolving record why its resume did not re-pend; never raises."""
+        if self._escalation_queue is not None:
+            try:
+                self._escalation_queue.patch_resolution_metadata(
+                    escalation.id, append_to_resolution=hold.note(),
+                )
+            except Exception:
+                logger.warning(
+                    'auto-eval pair: failed to note the held resume on %s for task %s',
+                    escalation.id, hold.task_id, exc_info=True,
+                )
+        logger.info(
+            'cascade-unblock: resume of task %s via %s held: auto-eval partner %s is %s',
+            hold.task_id, escalation.id, hold.partner_id, hold.partner_status,
+        )
+
     def _flag_repend_while_paused(self, task_id: str, escalation_id: str) -> None:
         """Mark a resolution that re-pended *task_id* into a paused scheduler; never raises."""
         if not self.scheduler.is_paused:
@@ -18995,6 +19065,13 @@ class Harness:
                 'synchronous wake path owns the re-pend; skipping flip via %s',
                 task_id, status, escalation.resolved_by,
             )
+            return
+
+        # An auto-eval half whose partner must run alone stays blocked; the
+        # stranded sweep re-pends it once the partner leaves flight.
+        hold = await self._auto_eval_pair_gate.resume_hold(_infra_task or {})
+        if hold is not None:
+            self._note_auto_eval_resume_held(escalation, hold)
             return
 
         # Re-block guard (C5/D6): count same-signature re-pends cross-incarnation;
