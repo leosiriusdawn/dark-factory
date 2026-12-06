@@ -18,6 +18,7 @@ from escalation.queue import EscalationQueue
 from orchestrator.merge_lane.landing_evidence import LandingMethod, LandingReason, LandingVerdict
 from orchestrator.stranded_landing_git_error import (
     CONSECUTIVE_GIT_ERRORS_TO_ESCALATE,
+    StrandedGitErrorQueue,
     StrandedLandingGitErrorEscalator,
 )
 
@@ -51,7 +52,7 @@ def _git_error(**overrides: Any) -> LandingVerdict:
 def _observe(
     escalator: StrandedLandingGitErrorEscalator,
     verdict: LandingVerdict,
-    queue: Any,
+    queue: StrandedGitErrorQueue | None,
 ) -> str | None:
     return escalator.observe(
         verdict, task_id=_TID, task_status='in-progress', escalation_queue=queue,
@@ -59,7 +60,8 @@ def _observe(
 
 
 def _observe_git_errors(
-    escalator: StrandedLandingGitErrorEscalator, count: int, queue: Any,
+    escalator: StrandedLandingGitErrorEscalator, count: int,
+    queue: StrandedGitErrorQueue | None,
 ) -> list[str | None]:
     return [_observe(escalator, _git_error(), queue) for _ in range(count)]
 
@@ -83,13 +85,13 @@ def _submit_l1(queue: EscalationQueue, category: str) -> Escalation:
 
 
 class _RaisingQueue:
-    def has_open_l1(self, task_id: str, *, category: str | None = None) -> bool:
+    def has_open_l1(self, task_id: str, *, category: str) -> bool:
         return False
 
     def make_id(self, key: str) -> str:
         return 'esc-x-1'
 
-    def submit(self, escalation: Escalation) -> str:
+    def submit(self, escalation: Escalation) -> object:
         raise OSError('disk full')
 
 
@@ -225,4 +227,6 @@ def test_a_raising_submit_is_logged_and_swallowed(
 
     assert results[-1] is None
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
-    assert any(_TID in r.getMessage() for r in warnings)
+    assert any(
+        r.exc_info and r.exc_info[0] is OSError for r in warnings if _TID in r.getMessage()
+    )
