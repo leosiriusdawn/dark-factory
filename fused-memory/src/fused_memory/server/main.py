@@ -986,6 +986,7 @@ async def run_server():
         curator_usage_gate=curator_usage_gate,
         known_projects=_known_projects_map,
         topic_cluster_store=topic_cluster_store,
+        recon_journal=recon_journal,
         markup_residue_spool=markup_residue_spool,
         embedder_probe=embedder_probe,
     )
