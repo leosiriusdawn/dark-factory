@@ -277,6 +277,7 @@ from fused_memory.services.completion_claim_gate import (
     build_unverified_flag,
     emit_unverified_claim_escalation,
     extract_completion_claims,
+    judged_claims,
     make_registry_commit_probe,
     verify_claims,
 )
@@ -2342,11 +2343,11 @@ def create_mcp_server(
         except is how a gate stops gating without anyone noticing.
         """
         try:
-            claims = extract_completion_claims(
+            claims = judged_claims(extract_completion_claims(
                 content,
                 default_project_id=project_id,
                 known_project_ids=set(_kp),
-            )
+            ))
             if not claims:
                 return None
             statuses = await _claim_task_statuses(claims, project_id)
