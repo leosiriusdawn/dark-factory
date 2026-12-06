@@ -41,7 +41,7 @@ import re
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -68,6 +68,9 @@ from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.intake import MERGE_LANES
 from orchestrator.merge_lane.types import InflightEntry, MergeOutcome, MergeRequest, QueuedBranch
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
+
+if TYPE_CHECKING:
+    from orchestrator.merge_lane.ports import ClockPort
 
 pytestmark = pytest.mark.medium
 
@@ -726,6 +729,26 @@ def _cpu_burning_clock() -> FakeClock:
 def _cpu_idle_clock() -> FakeClock:
     """Lane time for a wedged verify: its process exists, its ticks never move."""
     return FakeClock(tick=_LANE_SECS_PER_READING, cpu_ticks=100, cpu_tick=0)
+
+
+def _no_verify_process(root: Path) -> int | None:
+    return None
+
+
+def _real_content_clock() -> ClockPort:
+    """Production's clock with the real merge-worktree content probe and real time.
+
+    Its CPU fingerprint reads as no process under merge_wt, the truth for these scenes. The real
+    one walks every pid on the host per probe (liveness.py::verify_tree_cpu_ticks), a cost set by
+    the host's process table and load rather than by the scene, which under a 0.2 s budget
+    dominated the scene's real-time window (task 12954).
+    """
+    from orchestrator.merge_lane.liveness import newest_content_mtime
+    from orchestrator.merge_lane.ports import ProductionClock
+
+    return ProductionClock(
+        content_mtime=lambda: newest_content_mtime, cpu_ticks=lambda: _no_verify_process,
+    )
 
 
 def _coasting_remote_lease(never_release: asyncio.Event) -> Any:
