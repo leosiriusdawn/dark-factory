@@ -15,7 +15,6 @@ must mint a 1-member L2 per parent and leave the record pending at L1, for an
 from __future__ import annotations
 
 import ast
-import textwrap
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeGuard
@@ -23,6 +22,7 @@ from typing import Any, TypeGuard
 import pytest
 from _escalation_http import escalation_http_call, escalation_http_rows
 from _escalation_seed import seed_escalation
+from _skill_fences import fenced_blocks
 from shared.cancel_dispositions import ChildRelation, ChildRow, rows_to_json
 from shared.task_statuses import TaskStatus
 
@@ -58,24 +58,6 @@ def _evaluate(node: ast.expr, row: dict[str, Any]) -> Any:
     return eval(code, {'__builtins__': _EVAL_BUILTINS, 'esc': row})
 
 
-def _fenced_blocks(text: str) -> list[tuple[int, str]]:
-    """(first body line number, dedented body) of every fenced block, indented or not."""
-    blocks: list[tuple[int, str]] = []
-    fence, body, start = '', [], 0
-    for number, line in enumerate(text.splitlines(), start=1):
-        stripped = line.strip()
-        if fence:
-            if stripped == fence:
-                blocks.append((start, textwrap.dedent('\n'.join(body))))
-                fence = ''
-            else:
-                body.append(line)
-        elif stripped.startswith('```'):
-            fence, body, start = stripped[:len(stripped) - len(stripped.lstrip('`'))], [], number + 1
-    assert not fence, f'{_SKILL.name}: a fence opened before line {start} never closes'
-    return blocks
-
-
 def _python_module(source: str) -> ast.Module | None:
     try:
         return ast.parse(source)
@@ -94,9 +76,11 @@ def _assigns(statement: ast.stmt, name: str) -> TypeGuard[ast.Assign]:
 
 def _recipe() -> _Recipe:
     candidates = [
-        (start, module)
-        for start, source in _fenced_blocks(_SKILL.read_text(encoding='utf-8'))
-        if (module := _python_module(source)) is not None and module.body and _assigns(module.body[0], _PREDICATE)
+        (block.first_body_line, module)
+        for block in fenced_blocks(_SKILL)
+        if (module := _python_module(block.source())) is not None
+        and module.body
+        and _assigns(module.body[0], _PREDICATE)
     ]
     assert len(candidates) == 1, (
         f'{_SKILL.name}: want exactly one fenced block opening with `{_PREDICATE} = ...`, found '
