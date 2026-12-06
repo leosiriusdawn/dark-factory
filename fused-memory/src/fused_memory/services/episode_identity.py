@@ -985,24 +985,27 @@ class EpisodeIdentityReconciler:
         §Rationale rehomed, and the per-rule test classes of
         ``fused-memory/tests/test_referent_verification.py``.
         """
-        stats = ReferentStats()
         if not referents or not write.edges:
-            return stats
+            return ReferentStats()
         ambiguous_referents = self._ambiguity_set(ambiguous, content=content, group_id=group_id)
-        endpoints = self._walk_edge_endpoints(
-            write, self._index_nodes(write), stats, group_id=group_id,
+        task_ends, unresolved = self._walk_edge_endpoints(
+            write, self._index_nodes(write), group_id=group_id,
         )
-        findings = self._verification_findings(
-            endpoints, stats, group_id=group_id, referents=referents,
+        findings, unregistered_qualifier = self._verification_findings(
+            task_ends, group_id=group_id, referents=referents,
             ambiguous=ambiguous_referents, referent_source=referent_source,
         )
-        stats.findings.extend(
-            await self._with_intended_endpoint_uuids(findings, group_id=group_id)
-        )
+        stamped = await self._with_intended_endpoint_uuids(findings, group_id=group_id)
         await self._record_findings(
-            stats.findings, group_id=group_id, episode_uuid=write.episode_uuid or '',
+            stamped, group_id=group_id, episode_uuid=write.episode_uuid or '',
         )
-        return stats
+        return ReferentStats(
+            edges_scanned=len(write.edges),
+            endpoints_checked=len(task_ends),
+            endpoints_unresolved=unresolved,
+            endpoints_unregistered_qualifier=unregistered_qualifier,
+            findings=stamped,
+        )
 
     @staticmethod
     def _ambiguity_set(
@@ -1029,20 +1032,20 @@ class EpisodeIdentityReconciler:
 
     @staticmethod
     def _walk_edge_endpoints(
-        write: EpisodeWriteResult, names_by_uuid: Mapping[str, str], stats: ReferentStats,
-        *, group_id: str,
-    ) -> list[_TaskLabelledEnd]:
-        """Every end of *write*'s edges whose node name is a task label, counted
-        into *stats*; an edge with such an end has its fact scanned once,
-        permissively, for the referents both its ends are judged against.
+        write: EpisodeWriteResult, names_by_uuid: Mapping[str, str], *, group_id: str,
+    ) -> tuple[list[_TaskLabelledEnd], int]:
+        """Every end of *write*'s edges whose node name is a task label, and how
+        many ends name no node in *names_by_uuid*; an edge with a task-labelled
+        end has its fact scanned once, permissively, for the referents both its
+        ends are judged against.
         """
         task_ends: list[_TaskLabelledEnd] = []
+        unresolved = 0
         for edge in write.edges:
-            stats.edges_scanned += 1
             edge_uuid = getattr(edge, 'uuid', '') or ''
             endpoint_uuids = [getattr(edge, attr, '') or '' for _, attr in _EDGE_END_ATTRS]
             endpoint_names = [names_by_uuid.get(uuid, '') for uuid in endpoint_uuids]
-            stats.endpoints_unresolved += endpoint_names.count('')
+            unresolved += endpoint_names.count('')
             parsed = [_endpoint_referent(name, group_id=group_id) for name in endpoint_names]
             if all(referent is None for referent in parsed):
                 continue
@@ -1053,7 +1056,6 @@ class EpisodeIdentityReconciler:
                 referent = parsed[index]
                 if referent is None:
                     continue
-                stats.endpoints_checked += 1
                 task_ends.append(_TaskLabelledEnd(
                     edge_uuid=edge_uuid,
                     which_end=which_end,
@@ -1063,24 +1065,26 @@ class EpisodeIdentityReconciler:
                     other_referent=parsed[1 - index],
                     cited=cited,
                 ))
-        return task_ends
+        return task_ends, unresolved
 
     def _verification_findings(
-        self, endpoints: list[_TaskLabelledEnd], stats: ReferentStats, *, group_id: str,
+        self, task_ends: list[_TaskLabelledEnd], *, group_id: str,
         referents: ReferentSet, ambiguous: frozenset[Referent], referent_source: str,
-    ) -> list[ReferentFinding]:
+    ) -> tuple[list[ReferentFinding], int]:
         """One finding per end that fails set membership or, being declared,
-        per-edge pairing; an undeclared end whose qualifier names no registered
-        project is counted in *stats* and logged at INFO instead.
+        per-edge pairing, and how many undeclared ends were skipped instead,
+        each logged at INFO, because their qualifier names no registered project.
         """
         declared = frozenset(referents)
         declared_names = tuple(r.node_name for r in referents)
         findings: list[ReferentFinding] = []
-        for end in endpoints:
+        unregistered_qualifier = 0
+        for end in task_ends:
+            cited_declared = end.cited & declared
             if end.referent not in declared:
                 qualifier = end.referent.project_id
                 if qualifier and qualifier not in self._known_projects:
-                    stats.endpoints_unregistered_qualifier += 1
+                    unregistered_qualifier += 1
                     logger.info(
                         'Referent verification skipped an endpoint whose '
                         'project qualifier is not a known project: %s',
@@ -1093,7 +1097,7 @@ class EpisodeIdentityReconciler:
                     )
                     continue
                 check = 'set-membership'
-            elif end.cited & declared and end.referent not in end.cited:
+            elif cited_declared and end.referent not in end.cited:
                 check = 'per-edge-pairing'
             else:
                 continue
@@ -1101,7 +1105,7 @@ class EpisodeIdentityReconciler:
                 end, check, group_id=group_id, declared=declared,
                 declared_names=declared_names, ambiguous=ambiguous, source=referent_source,
             ))
-        return findings
+        return findings, unregistered_qualifier
 
     async def _with_intended_endpoint_uuids(
         self, findings: list[ReferentFinding], *, group_id: str,
