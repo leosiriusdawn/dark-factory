@@ -254,7 +254,7 @@ async def _lane_record(tmp_path: Path, report: str) -> RunRecord:
     return launched.record
 
 
-def _run(module: str, rc: int, ended: audit_run.ModuleEnd, *failures: PytestFailure) -> audit_run.ModuleRun:
+def _run(module: str, rc: int, ended: audit_run.LegEnd, *failures: PytestFailure) -> audit_run.ModuleRun:
     return audit_run.ModuleRun(module, rc, ended, failures, Path(f'/logs/{module}.log'))
 
 
@@ -262,7 +262,7 @@ _FAILED_ONE = PytestFailure('tests/test_a.py::test_one', FailureKind.FAILED, 'As
 
 
 def _leg_run(
-    module: str, leg: verify_evidence.Leg, rc: int, ended: audit_run.ModuleEnd, *tail: str,
+    module: str, leg: verify_evidence.Leg, rc: int, ended: audit_run.LegEnd, *tail: str,
 ) -> audit_run.LegRun:
     return audit_run.LegRun(module, leg, rc, ended, Path(f'/logs/{module}.{leg}.log'), tail)
 
@@ -816,27 +816,27 @@ class TestQualifiedTestId:
 class TestRenderReport:
     def test_red_modules_that_named_their_failures_completed(self):
         lines = audit_run.render_report([
-            _run('alpha', 1, audit_run.ModuleEnd.EXIT, _FAILED_ONE), _run('beta', 0, audit_run.ModuleEnd.EXIT),
+            _run('alpha', 1, audit_run.LegEnd.EXIT, _FAILED_ONE), _run('beta', 0, audit_run.LegEnd.EXIT),
         ], 2.0)
 
         assert lines[-1] == '== 1 failed, 0 errors in 2.0s ==', lines
 
     @pytest.mark.parametrize('run', [
-        _run('alpha', 1, audit_run.ModuleEnd.EXIT),
-        _run('alpha', 2, audit_run.ModuleEnd.EXIT),
-        _run('alpha', 2, audit_run.ModuleEnd.EXIT, _FAILED_ONE),
-        _run('alpha', -9, audit_run.ModuleEnd.TIMEOUT),
-        _run('alpha', 137, audit_run.ModuleEnd.SIGNAL, _FAILED_ONE),
+        _run('alpha', 1, audit_run.LegEnd.EXIT),
+        _run('alpha', 2, audit_run.LegEnd.EXIT),
+        _run('alpha', 2, audit_run.LegEnd.EXIT, _FAILED_ONE),
+        _run('alpha', -9, audit_run.LegEnd.TIMEOUT),
+        _run('alpha', 137, audit_run.LegEnd.SIGNAL, _FAILED_ONE),
     ])
     def test_no_summary_unless_every_module_completed(self, run):
-        lines = audit_run.render_report([run, _run('beta', 0, audit_run.ModuleEnd.EXIT)], 2.0)
+        lines = audit_run.render_report([run, _run('beta', 0, audit_run.LegEnd.EXIT)], 2.0)
 
         assert not _has_summary(lines), lines
 
     def test_a_reason_carries_no_node_id_a_parser_could_lift(self):
         crash = PytestFailure('tests/test_a.py::t', FailureKind.FAILED, "crashed while running 'tests/t.py::x'")
 
-        lines = audit_run.render_report([_run('alpha', 1, audit_run.ModuleEnd.EXIT, crash)], 1.0)
+        lines = audit_run.render_report([_run('alpha', 1, audit_run.LegEnd.EXIT, crash)], 1.0)
 
         assert [f.node_id for f in parse_pytest_failures('\n'.join(lines))] == ['alpha::tests/test_a.py::t']
 
@@ -846,7 +846,7 @@ class TestRenderReport:
             'FAILED tests/t.py::y - echoed by the test\n'
             'ERROR tests/t.py\n'
         )
-        run = _run('alpha', 1, audit_run.ModuleEnd.EXIT, _FAILED_ONE)
+        run = _run('alpha', 1, audit_run.LegEnd.EXIT, _FAILED_ONE)
 
         lines = audit_run.render_report([_with_section(run, section)], 1.0)
 
@@ -855,7 +855,7 @@ class TestRenderReport:
 
     @pytest.mark.asyncio
     async def test_a_quoted_summary_line_never_completes_the_session(self, tmp_path):
-        run = _with_section(_run('alpha', -9, audit_run.ModuleEnd.TIMEOUT, _FAILED_ONE), '== 1 failed in 1.0s ==\n')
+        run = _with_section(_run('alpha', -9, audit_run.LegEnd.TIMEOUT, _FAILED_ONE), '== 1 failed in 1.0s ==\n')
 
         report = '\n'.join(audit_run.render_report([run], 1.0)) + '\n'
 
@@ -864,7 +864,7 @@ class TestRenderReport:
     @pytest.mark.parametrize(('rc', 'failures'), [(0, ()), (1, (_FAILED_ONE,))])
     def test_a_completed_runs_tail_is_never_quoted(self, rc, failures):
         run = audit_run.ModuleRun(
-            'alpha', rc, audit_run.ModuleEnd.EXIT, failures, Path('/logs/alpha.log'), {}, ('== 3 passed in 1.0s ==',),
+            'alpha', rc, audit_run.LegEnd.EXIT, failures, Path('/logs/alpha.log'), {}, ('== 3 passed in 1.0s ==',),
         )
 
         lines = audit_run.render_report([run], 1.0)
@@ -873,24 +873,24 @@ class TestRenderReport:
         assert not [line for line in lines if line.startswith(_QUOTED)], lines
 
     def test_a_no_verdict_run_with_no_tail_renders_no_tail_header(self):
-        lines = audit_run.render_report([_run('alpha', 1, audit_run.ModuleEnd.TIMEOUT)], 1.0)
+        lines = audit_run.render_report([_run('alpha', 1, audit_run.LegEnd.TIMEOUT)], 1.0)
 
         assert _no_verdict_header('alpha') not in lines, lines
         assert not [line for line in lines if line.startswith(_QUOTED)], lines
 
     def test_a_red_completed_leg_counts_in_the_summarys_failed_count(self):
         lines = audit_run.render_report(
-            [_run('beta', 0, audit_run.ModuleEnd.EXIT)], 2.0,
-            leg_runs=[_leg_run('alpha', _LINT, 1, audit_run.ModuleEnd.EXIT, 'Found 1 error.')],
+            [_run('beta', 0, audit_run.LegEnd.EXIT)], 2.0,
+            leg_runs=[_leg_run('alpha', _LINT, 1, audit_run.LegEnd.EXIT, 'Found 1 error.')],
         )
 
         assert f'FAILED {_ALPHA_LINT} - lint_command exited 1: Found 1 error.' in lines, lines
         assert lines[-1] == '== 1 failed, 0 errors in 2.0s ==', lines
 
-    @pytest.mark.parametrize(('rc', 'ended'), [(-9, audit_run.ModuleEnd.TIMEOUT), (137, audit_run.ModuleEnd.SIGNAL)])
+    @pytest.mark.parametrize(('rc', 'ended'), [(-9, audit_run.LegEnd.TIMEOUT), (137, audit_run.LegEnd.SIGNAL)])
     def test_a_leg_ended_by_signal_or_timeout_withholds_the_summary(self, rc, ended):
         lines = audit_run.render_report(
-            [_run('beta', 0, audit_run.ModuleEnd.EXIT)], 2.0, leg_runs=[_leg_run('alpha', _TYPE, rc, ended)],
+            [_run('beta', 0, audit_run.LegEnd.EXIT)], 2.0, leg_runs=[_leg_run('alpha', _TYPE, rc, ended)],
         )
 
         assert not _has_summary(lines), lines
@@ -898,9 +898,9 @@ class TestRenderReport:
 
     @pytest.mark.parametrize('rc', [2, 3, 4, 126, 127])
     def test_a_leg_exit_other_than_violations_found_is_no_verdict(self, rc):
-        run = _leg_run('alpha', _TYPE, rc, audit_run.ModuleEnd.EXIT, 'pyright: configuration error')
+        run = _leg_run('alpha', _TYPE, rc, audit_run.LegEnd.EXIT, 'pyright: configuration error')
 
-        lines = audit_run.render_report([_run('beta', 0, audit_run.ModuleEnd.EXIT)], 2.0, leg_runs=[run])
+        lines = audit_run.render_report([_run('beta', 0, audit_run.LegEnd.EXIT)], 2.0, leg_runs=[run])
 
         assert not run.completed
         assert not run.red
@@ -911,7 +911,7 @@ class TestRenderReport:
     def test_a_long_section_is_cut_and_points_at_the_log(self):
         section = ''.join(f'line {n}\n' for n in range(audit_run.SECTION_MAX_LINES + 5))
 
-        lines = audit_run.render_report([_with_section(_run('alpha', 1, audit_run.ModuleEnd.EXIT, _FAILED_ONE), section)], 1.0)
+        lines = audit_run.render_report([_with_section(_run('alpha', 1, audit_run.LegEnd.EXIT, _FAILED_ONE), section)], 1.0)
 
         quoted = [line for line in lines if line.startswith('#   | ')]
         assert len(quoted) == audit_run.SECTION_MAX_LINES + 1
@@ -1028,7 +1028,7 @@ class TestCommittedLaneEntry:
         orchestrator_id = 'tests/test_config.py::TestLaneCommandConfirmAppendsIds'
         scripts_id = 'scripts/tests/test_offline_lane_soak_report.py'
 
-        selection = audit_run.select_modules(
+        selection = audit_run.select_runs(
             REPO_ROOT, load_config(DF_CONFIG_PATH), [f'orchestrator::{orchestrator_id}', f'scripts::{scripts_id}'],
         )
 
@@ -1048,7 +1048,7 @@ class TestCommittedLaneEntry:
         monkeypatch.setenv('PROJECT_ROOT', str(REPO_ROOT))
         config = load_config(DF_CONFIG_PATH)
 
-        selection = audit_run.select_modules(
+        selection = audit_run.select_runs(
             REPO_ROOT, config, ['orchestrator::__leg__.py::type', 'scripts::__leg__.py::lint'],
         )
 

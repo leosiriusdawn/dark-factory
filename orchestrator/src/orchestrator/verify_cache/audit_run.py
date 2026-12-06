@@ -11,7 +11,7 @@ import asyncio
 import os
 import tempfile
 import time
-from collections.abc import Collection, Mapping, MutableMapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -69,7 +69,7 @@ _QUOTE = '#   | '
 RUNNER_ONLY_ENV = ('PROJECT_ROOT',)
 
 
-class ModuleEnd(StrEnum):
+class LegEnd(StrEnum):
     EXIT = 'exit'
     SIGNAL = 'signal'
     TIMEOUT = 'timeout'
@@ -79,7 +79,7 @@ class ModuleEnd(StrEnum):
 class ModuleRun:
     module: str
     returncode: int
-    ended: ModuleEnd
+    ended: LegEnd
     failures: tuple[PytestFailure, ...]
     log_path: Path
     sections: Mapping[PytestFailure, str] = field(default_factory=dict)
@@ -88,7 +88,7 @@ class ModuleRun:
     @property
     def completed(self) -> bool:
         """Whether the module's pytest session reached a verdict: all passed, or named what failed."""
-        if self.ended is not ModuleEnd.EXIT:
+        if self.ended is not LegEnd.EXIT:
             return False
         return self.returncode == PYTEST_OK or (self.returncode == PYTEST_TESTS_FAILED and bool(self.failures))
 
@@ -105,13 +105,13 @@ class LegRun:
     module: str
     leg: Leg
     returncode: int
-    ended: ModuleEnd
+    ended: LegEnd
     log_path: Path
     output_tail: tuple[str, ...] = ()
 
     @property
     def completed(self) -> bool:
-        return self.ended is ModuleEnd.EXIT and self.returncode in (LEG_CLEAN, LEG_VIOLATIONS_FOUND)
+        return self.ended is LegEnd.EXIT and self.returncode in (LEG_CLEAN, LEG_VIOLATIONS_FOUND)
 
     @property
     def red(self) -> bool:
@@ -135,16 +135,23 @@ def audit_modules(config: OrchestratorConfig) -> tuple[ModuleConfig, ...]:
     return tuple(mc for mc in _by_prefix(config) if mc.test_command)
 
 
+def _leg_command(mc: ModuleConfig, leg: Leg) -> str | None:
+    command: str | None = getattr(mc, COMMAND_FIELD_BY_LEG[leg])
+    return command
+
+
 class AuditLeg(NamedTuple):
     mc: ModuleConfig
     leg: Leg
 
+    @property
+    def node(self) -> LegNode:
+        return LegNode(self.mc.prefix, self.leg)
+
 
 def audit_legs(config: OrchestratorConfig) -> tuple[AuditLeg, ...]:
     """Every lint and type leg the full-breadth merge role runs, in prefix order, lint before type."""
-    return tuple(
-        AuditLeg(mc, leg) for mc in _by_prefix(config) for leg in LEG_NODE_LEGS if getattr(mc, COMMAND_FIELD_BY_LEG[leg])
-    )
+    return tuple(AuditLeg(mc, leg) for mc in _by_prefix(config) for leg in LEG_NODE_LEGS if _leg_command(mc, leg))
 
 
 class UnrunnableReason(StrEnum):
@@ -220,12 +227,12 @@ def _declared_leg(declared: Mapping[str, ModuleConfig], node: LegNode, text: str
     mc = declared.get(node.module)
     if mc is None:
         return Unrunnable(text, UnrunnableReason.NO_SUCH_MODULE)
-    if not getattr(mc, COMMAND_FIELD_BY_LEG[node.leg]):
+    if not _leg_command(mc, node.leg):
         return Unrunnable(text, UnrunnableReason.NO_SUCH_LEG)
     return node
 
 
-def select_modules(tree: Path, config: OrchestratorConfig, nodes: Sequence[str]) -> AuditSelection:
+def select_runs(tree: Path, config: OrchestratorConfig, nodes: Sequence[str]) -> AuditSelection:
     """Every audit module and leg when *nodes* is empty; otherwise each module *nodes* name, narrowed
     to its named tests, and each leg *nodes* name.
 
@@ -256,7 +263,7 @@ def select_modules(tree: Path, config: OrchestratorConfig, nodes: Sequence[str])
         if mc.prefix in tests
     )
     rerooted = frozenset(prefix for prefix, located in tests.items() if any(test.rerooted for test in located))
-    legs = tuple(leg for leg in audit_legs(config) if LegNode(leg.mc.prefix, leg.leg) in named_legs)
+    legs = tuple(leg for leg in audit_legs(config) if leg.node in named_legs)
     return AuditSelection(narrowed, tuple(unrunnable), rerooted, legs)
 
 
@@ -309,19 +316,19 @@ async def run_module(tree: Path, mc: ModuleConfig, env: dict[str, str], timeout:
     log_path = log_dir / f'{_slug(mc.prefix)}.log'
     returncode, message, timed_out = await _run_cmd(mc.test_command, tree, timeout, env=env, log_path=log_path)
     log = await asyncio.to_thread(_parse_log, log_path)
-    ended = _module_end(returncode, timed_out)
+    ended = _leg_end(returncode, timed_out)
     return ModuleRun(mc.prefix, returncode, ended, log.failures, log_path, log.sections, _output_tail(log.text, message))
 
 
 async def run_leg(tree: Path, mc: ModuleConfig, leg: Leg, env: dict[str, str], timeout: float, log_dir: Path) -> LegRun:
     """Run *mc*'s *leg* command in *tree* as the merge gate runs a leg (verify.py::_run_cmd), its output in its own log."""
-    command = getattr(mc, COMMAND_FIELD_BY_LEG[leg])
+    command = _leg_command(mc, leg)
     if not command:
         raise ValueError(f'module {mc.prefix!r} declares no {COMMAND_FIELD_BY_LEG[leg]}')
     log_path = log_dir / f'{_slug(mc.prefix)}.{leg}.log'
     returncode, message, timed_out = await _run_cmd(command, tree, timeout, env=env, log_path=log_path)
     text = await asyncio.to_thread(_log_text, log_path)
-    return LegRun(mc.prefix, leg, returncode, _module_end(returncode, timed_out), log_path, _output_tail(text, message))
+    return LegRun(mc.prefix, leg, returncode, _leg_end(returncode, timed_out), log_path, _output_tail(text, message))
 
 
 def _slug(prefix: str) -> str:
@@ -329,10 +336,10 @@ def _slug(prefix: str) -> str:
     return prefix.replace('/', '--')
 
 
-def _module_end(returncode: int, timed_out: bool) -> ModuleEnd:
+def _leg_end(returncode: int, timed_out: bool) -> LegEnd:
     if timed_out:
-        return ModuleEnd.TIMEOUT
-    return ModuleEnd.SIGNAL if classify_exit(returncode) is EndedBy.SIGNAL else ModuleEnd.EXIT
+        return LegEnd.TIMEOUT
+    return LegEnd.SIGNAL if classify_exit(returncode) is EndedBy.SIGNAL else LegEnd.EXIT
 
 
 class _ParsedLog(NamedTuple):
@@ -413,10 +420,8 @@ def _leg_failure_line(run: LegRun) -> str:
 
 
 def _leg_output_lines(run: LegRun, header: str) -> list[str]:
-    """The end of *run*'s output under *header*, quoted so it outlives the tree in the lane's own record of this run."""
-    if not run.output_tail:
-        return []
-    return [header, *(f'{_QUOTE}{unlinked(line)}' for line in run.output_tail)]
+    """The end of *run*'s output under *header*."""
+    return _quoted(header, run.output_tail) if run.output_tail else []
 
 
 def _section_lines(run: ModuleRun, failure: PytestFailure) -> list[str]:
@@ -427,21 +432,20 @@ def _section_lines(run: ModuleRun, failure: PytestFailure) -> list[str]:
     body_lines = body.strip('\n').splitlines()
     shown = body_lines[:SECTION_MAX_LINES]
     hidden = len(body_lines) - len(shown)
-    return [
-        f'# {failure.kind} {PytestNode(run.module, failure.node_id)}:',
-        *(f'{_QUOTE}{unlinked(line)}' for line in shown),
-        *([f'{_QUOTE}... {hidden} more lines in {run.log_path}'] if hidden else []),
-    ]
+    cut = [f'... {hidden} more lines in {run.log_path}'] if hidden else []
+    return _quoted(f'# {failure.kind} {PytestNode(run.module, failure.node_id)}:', [*shown, *cut])
 
 
 def tail_lines(run: ModuleRun) -> list[str]:
     """The end of *run*'s output if it reached no verdict, quoted so its cause outlives the tree."""
     if run.completed or not run.output_tail:
         return []
-    return [
-        f'# {run.module} reached no verdict; its output ended:',
-        *(f'{_QUOTE}{unlinked(line)}' for line in run.output_tail),
-    ]
+    return _quoted(f'# {run.module} reached no verdict; its output ended:', run.output_tail)
+
+
+def _quoted(header: str, lines: Iterable[str]) -> list[str]:
+    """*header*, then *lines* quoted, so they outlive the tree in the lane's own record of this run."""
+    return [header, *(f'{_QUOTE}{unlinked(line)}' for line in lines)]
 
 
 def unlinked(text: str) -> str:
@@ -481,7 +485,7 @@ async def run_audit(tree: Path, config: OrchestratorConfig, log_root: Path, node
 
     With no *nodes* every audit module and leg runs. Given *nodes* as the report prints them
     (``<module>::<module-relative node id>`` or ``<module>::__leg__.py::<leg>``), only those tests
-    and legs run (``select_modules``); an id that cannot run is reported and fails the run.
+    and legs run (``select_runs``); an id that cannot run is reported and fails the run.
 
     A run with nothing to run is a failure, never a vacuous green, and provisions nothing.
     Otherwise the tree is first provisioned as the merge gate provisions its own
@@ -489,7 +493,7 @@ async def run_audit(tree: Path, config: OrchestratorConfig, log_root: Path, node
     no test, so the lane reads it as Unconfirmable. Each run's logs go to a fresh
     directory under *log_root*.
     """
-    selection = select_modules(tree, config, nodes)
+    selection = select_runs(tree, config, nodes)
     if not selection.modules and not selection.legs:
         if not nodes:
             print(f'# no module under {tree} declares a test, lint or type command', flush=True)
