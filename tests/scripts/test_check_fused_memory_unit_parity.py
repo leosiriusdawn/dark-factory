@@ -1095,6 +1095,18 @@ def test_a_project_hook_dropin_is_known(tmp_path: pathlib.Path, name, text, vari
         (_HOOK_DROPIN, ""),
         ("override.conf", _HOOK_TEXT),
         ("predone-hook-.conf", _HOOK_TEXT),
+        (
+            "predone-hook-my-project.conf",
+            '[Service]\nEnvironment="FUSED_MEMORY_PREDONE_HOOK_MY-PROJECT=/opt/hook --task {id}"\n',
+        ),
+        (
+            "predone-hook-Reify.conf",
+            '[Service]\nEnvironment="FUSED_MEMORY_PREDONE_HOOK_REIFY=/opt/hook --task {id}"\n',
+        ),
+        (
+            _HOOK_DROPIN,
+            "[Service]\nEnvironment=FUSED_MEMORY_PREDONE_HOOK_REIFY=/opt/reify/hook --task {id}\n",
+        ),
     ],
     ids=[
         "extra-service-directive",
@@ -1108,6 +1120,9 @@ def test_a_project_hook_dropin_is_known(tmp_path: pathlib.Path, name, text, vari
         "empty-file",
         "hook-line-in-override-conf",
         "empty-project-id",
+        "hyphenated-project-id",
+        "upper-case-project-id",
+        "unquoted-multi-word-hook",
     ],
 )
 def test_anything_beyond_one_matching_hook_assignment_is_unrecognised(

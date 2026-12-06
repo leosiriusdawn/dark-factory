@@ -619,6 +619,20 @@ def test_what_assigns_nothing_yields_no_pair(text, expected):
     assert _assignments(text) == expected
 
 
+@pytest.mark.parametrize(
+    ("line", "words"),
+    [
+        ("A=1 B=2", ("A=1", "B=2")),
+        ('"A=/x --task {id}"', ("A=/x --task {id}",)),
+        ("A=/x --task {id}", ("A=/x", "--task", "{id}")),
+        ('"A=1', ('"A=1',)),
+    ],
+    ids=["two-assignments", "quoted-value-with-spaces", "unquoted-value-with-spaces", "unbalanced-quote"],
+)
+def test_environment_words_are_the_words_systemd_splits_one_line_into(line, words):
+    assert parity.environment_words(line) == words
+
+
 def test_the_map_is_the_assignments_with_the_later_one_winning():
     directives = parity.parse_unit_directives(
         "[Service]\nEnvironment=A=1 B=2\nEnvironment=A=3\n"

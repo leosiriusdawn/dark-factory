@@ -3,7 +3,8 @@
 - ``parse_unit_directives`` turns a unit file into
   ``{section: {key: [value, ...]}}``, joining backslash continuations first.
 - ``environment_assignments`` reads a section's ``Environment=`` lines the way
-  systemd does, as ordered ``(VAR, value)`` pairs with repeats kept.
+  systemd does, as ordered ``(VAR, value)`` pairs with repeats kept. Each
+  line is split by ``environment_words``.
 - ``environment_map`` is those pairs with the later one winning. The dashboard
   checker compares with it and scripts/render_systemd_unit.py preserves
   host-local values with it, so the two cannot disagree.
@@ -196,19 +197,27 @@ def environment_assignments(
     """
     pairs: list[tuple[str, str]] = []
     for line in directives.get(section, {}).get("Environment", []):
-        try:
-            tokens = shlex.split(line)
-        except ValueError:
-            # Unbalanced quotes: systemd would reject the line too. Fall back
-            # to the whole line as one token so a malformed value still shows
-            # up as a variable rather than vanishing into silent parity.
-            tokens = [line]
-        for assignment in tokens:
+        for assignment in environment_words(line):
             name, sep, value = assignment.partition("=")
             if not sep:
                 continue
             pairs.append((name.strip(), value))
     return tuple(pairs)
+
+
+def environment_words(line: str) -> tuple[str, ...]:
+    """Split one ``Environment=`` value into the words systemd reads as assignments.
+
+    An unquoted value containing spaces is several words, and systemd ignores
+    every word that is not an assignment.
+    """
+    try:
+        return tuple(shlex.split(line))
+    except ValueError:
+        # Unbalanced quotes: systemd would reject the line too. Fall back
+        # to the whole line as one word so a malformed value still shows
+        # up as a variable rather than vanishing into silent parity.
+        return (line,)
 
 
 def environment_map(

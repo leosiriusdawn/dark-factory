@@ -90,6 +90,7 @@ from systemd_unit_parity import (
     emit,
     emit_block,
     environment_assignments,
+    environment_words,
     find_dropins,
     parse_unit_directives,
 )
@@ -411,6 +412,10 @@ _OVERRIDE_TAIL: tuple[str, ...] = (
 PREDONE_HOOK_VARIABLE_PREFIX: Final = "FUSED_MEMORY_PREDONE_HOOK_"
 _PREDONE_HOOK_DROPIN_PREFIX = "predone-hook-"
 _DROPIN_SUFFIX = ".conf"
+# The shape shared/src/shared/project_id.py::normalize_project_id gives an id
+# that can end an environment variable name. A file name spelling the id any
+# other way names a variable fused-memory never reads.
+_NORMALISED_PROJECT_ID = re.compile(r"[a-z0-9_]+")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -432,28 +437,47 @@ class DropinClassification:
 def recognise_predone_hook_dropin(path: pathlib.Path, text: str) -> KnownDropin | None:
     """Recognise ``predone-hook-<project_id>.conf`` setting only that project's hook.
 
-    Its whole content must be one ``[Service]`` section holding exactly one
-    ``Environment=`` line that assigns exactly one variable: the hook variable
-    the file name names. A second line is refused even when it assigns nothing,
-    because an empty ``Environment=`` resets the unit's whole environment.
+    The file name must spell the id already normalised, so the variable it
+    names is the one fused-memory reads. The whole content must be one
+    ``[Service]`` section holding exactly one ``Environment=`` line that is a
+    single word assigning that variable. A second line is refused even when
+    it assigns nothing, because an empty ``Environment=`` resets the unit's
+    whole environment. An unquoted command with spaces is refused too, because
+    systemd would keep only its first word as the hook.
     """
-    name = path.name
-    if not (name.startswith(_PREDONE_HOOK_DROPIN_PREFIX) and name.endswith(_DROPIN_SUFFIX)):
-        return None
-    project_id = name[len(_PREDONE_HOOK_DROPIN_PREFIX):-len(_DROPIN_SUFFIX)]
-    if not project_id:
-        return None
-    variable = PREDONE_HOOK_VARIABLE_PREFIX + project_id.upper()
-    directives = parse_unit_directives(text)
-    if list(directives) != [SERVICE_SECTION]:
-        return None
-    service = directives[SERVICE_SECTION]
-    if list(service) != ["Environment"] or len(service["Environment"]) != 1:
-        return None
-    assigned = [name for name, _ in environment_assignments(directives, SERVICE_SECTION)]
-    if assigned != [variable]:
+    variable = _predone_hook_variable(path)
+    if variable is None or not _assigns_only(text, variable):
         return None
     return KnownDropin(path, f"project-owned pre-done hook, sets only {variable}")
+
+
+def _names_a_predone_hook(path: pathlib.Path) -> bool:
+    return path.name.startswith(_PREDONE_HOOK_DROPIN_PREFIX) and path.name.endswith(_DROPIN_SUFFIX)
+
+
+def _predone_hook_variable(path: pathlib.Path) -> str | None:
+    """The hook variable a ``predone-hook-<project_id>.conf`` name names, or None."""
+    if not _names_a_predone_hook(path):
+        return None
+    project_id = path.name[len(_PREDONE_HOOK_DROPIN_PREFIX):-len(_DROPIN_SUFFIX)]
+    if not _NORMALISED_PROJECT_ID.fullmatch(project_id):
+        return None
+    return PREDONE_HOOK_VARIABLE_PREFIX + project_id.upper()
+
+
+def _assigns_only(text: str, variable: str) -> bool:
+    """True when *text* is one ``[Service]`` section whose one ``Environment=`` word assigns *variable*."""
+    directives = parse_unit_directives(text)
+    if list(directives) != [SERVICE_SECTION]:
+        return False
+    service = directives[SERVICE_SECTION]
+    if list(service) != ["Environment"] or len(service["Environment"]) != 1:
+        return False
+    [line] = service["Environment"]
+    if len(environment_words(line)) != 1:
+        return False
+    assigned = [var for var, _ in environment_assignments(directives, SERVICE_SECTION)]
+    return assigned == [variable]
 
 
 # The one list of drop-in contracts this checker recognises; each recogniser

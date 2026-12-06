@@ -4482,11 +4482,13 @@ It lives in its own drop-in:
 ```
 
 `<project_id>` is the id fused-memory resolves for the project: the project
-root's basename, lower-cased, with `-` folded to `_`. The file holds one
-`[Service]` section and nothing else, with exactly one `Environment=`
-assignment. It assigns `FUSED_MEMORY_PREDONE_HOOK_` followed by that id
-upper-cased, so the variable matches the file name. The quoted spelling is
-fine, and is needed when the command contains spaces.
+root's basename, lower-cased, with `-` folded to `_`. The file name spells it
+in that form, using only `a-z`, `0-9` and `_`. `predone-hook-my-project.conf`
+names a variable fused-memory never reads. The file holds one `[Service]`
+section and nothing else, with exactly one `Environment=` assignment. It
+assigns `FUSED_MEMORY_PREDONE_HOOK_` followed by that id upper-cased, so the
+variable matches the file name. Quote the assignment when the command
+contains spaces. Unquoted, systemd keeps only the first word as the hook.
 
 To install one, with `my_project` and its hook command as placeholders:
 
@@ -4514,8 +4516,9 @@ writes it, so a re-render of the unit leaves every project's hook alone.
 `[known-dropin]` line, and it is not a finding: a unit at parity whose only
 drop-in is a project hook still exits 0. Anything else in the file makes it an ordinary
 `[override]`: another directive, a second `Environment=` line (an empty
-`Environment=` resets the unit's whole environment), a second assignment, or
-a variable not matching the file name. The contract's code home is
+`Environment=` resets the unit's whole environment), a second assignment, an
+unquoted command with spaces, a variable not matching the file name, or a
+file name whose id is not in normalised form. The contract's code home is
 `scripts/check_fused_memory_unit_parity.py::recognise_predone_hook_dropin`.
 
 ### FalkorDB settings and the recreate gate
