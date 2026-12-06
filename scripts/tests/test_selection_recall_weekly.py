@@ -1,12 +1,25 @@
-"""The weekly task-role change-recall report: its pure layer (task 8403)."""
+"""The weekly task-role change-recall report: its pure layer, and one end-to-end pass (task 8403)."""
 
 from __future__ import annotations
 
+import subprocess
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
-from orchestrator.flake_ledger import FlakeOccurrenceRow
-from orchestrator.red_node_attribution import DiffCause, RedNodeAttribution
+from orchestrator.config import ModuleConfig
+from orchestrator.event_store import EventStore, EventType
+from orchestrator.flake_ledger import (
+    FlakeCallSite,
+    FlakeOccurrenceRow,
+    FlakeSuppression,
+    FlakeVerdict,
+    record_flake_occurrence,
+)
+from orchestrator.red_node_attribution import DiffCause, RedNodeAttribution, read_attributions
+from orchestrator.verify import VerifyResult
+from orchestrator.verify_evidence import VerifySite, workflow_verify_event_data
+from orchestrator.verify_plan import derive_verify_plan
 from orchestrator.verify_selection import (
     FLOOR_SELECTOR,
     LegDisposition,
@@ -23,10 +36,15 @@ from selection_recall_weekly import (
     MainHealthRed,
     WeeklyMetrics,
     cause_facts,
+    main,
     render_markdown,
     resolve_test_file,
     weekly_metrics,
 )
+from shared.project_layout import runs_db
+from suite_census_fixtures import git_tree, junit_xml, write_gz
+
+pytestmark = pytest.mark.medium
 
 _AT = datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
 _TOUCHED = 'orchestrator/tests/test_touched.py'
@@ -280,3 +298,144 @@ class TestRenderMarkdown:
 
         assert 'no data' in text
         assert '| det | 1 | no data |' in text
+
+
+_E2E_TOUCHED = 'orchestrator/tests/test_touched.py'
+_E2E_OTHER = 'orchestrator/tests/test_other.py'
+_E2E_FLAKY = 'orchestrator/tests/test_flaky.py'
+_E2E_GUARD = 'orchestrator/tests/test_guard.py'
+_E2E_SOURCE = 'orchestrator/src/orchestrator/core.py'
+_E2E_TREE = {
+    'orchestrator/orchestrator.yaml': '',
+    _E2E_SOURCE: 'X = 1\n',
+    _E2E_TOUCHED: 'def test_touched():\n    pass\n',
+    _E2E_OTHER: 'def test_other():\n    pass\n',
+    _E2E_FLAKY: 'def test_flaky():\n    pass\n',
+    _E2E_GUARD: 'import pytest\npytestmark = pytest.mark.whole_tree_guard\n\n\ndef test_tree():\n    pass\n',
+}
+_E2E_MODULE = ModuleConfig(prefix='orchestrator', test_command='uv run --project orchestrator pytest orchestrator/tests')
+
+
+def _task_verify_data() -> dict:
+    plan = derive_verify_plan(
+        [_E2E_SOURCE, _E2E_TOUCHED], [_E2E_MODULE], None, _E2E_TREE.get, role='task',
+        list_pkg_tests=lambda prefix: sorted(path for path in _E2E_TREE if path.startswith(f'{prefix}/tests/')),
+    )
+    result = VerifyResult(
+        passed=True, test_output='', lint_output='', type_output='', summary='', plan=plan.to_dict(), duration_secs=4.0,
+    )
+    return workflow_verify_event_data(
+        True, tip_sha='t' * 40, base_sha='b' * 40, branch='task/x', result=result, site=VerifySite.IMPLEMENT,
+        runner='local',
+    )
+
+
+def _red(root: Path, task_id: str, test_id: str, verdict: FlakeVerdict, at: datetime, merge_sha: str, runner: str) -> None:
+    record_flake_occurrence(
+        runs_db(root), 'fixture',
+        FlakeSuppression(
+            verdict=verdict, test_ids=(test_id,), observed_at=at.isoformat(), call_site=FlakeCallSite.merge_gate,
+            runner=runner, psi_cpu_some10=None,
+            unconfirmable_reason='could not re-run' if verdict is FlakeVerdict.unconfirmable else None,
+        ),
+        merge_sha=merge_sha, task_id=task_id,
+    )
+
+
+class _Project:
+    def __init__(self, root: Path) -> None:
+        git_tree(root, _E2E_TREE)
+        self.root = root
+        self.merge_sha = subprocess.run(
+            ['git', 'rev-parse', 'HEAD'], cwd=root, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        store = EventStore(runs_db(root), run_id='weekly-fixture')
+        self.verify_ids = {
+            task: store.emit(EventType.workflow_verify, task_id=task, data=_task_verify_data()) for task in ('A', 'B')
+        }
+        for task in ('A', 'B'):
+            store.emit(EventType.merge_attempt, task_id=task, data={'outcome': 'done'})
+        store.emit(EventType.merge_attempt, task_id='B', data={'outcome': 'main_health_red'})
+        store.emit(EventType.verify_host_skew, data={'host': 'laptop', 'kind': 'disk_full'})
+        now = datetime.now(UTC)
+        self.since = (now - timedelta(minutes=1)).isoformat()
+        self.until = (now + timedelta(hours=1)).isoformat()
+        sha = self.merge_sha
+        _red(root, 'A', 'tests/test_other.py::test_other', FlakeVerdict.fails_in_isolation, now + timedelta(minutes=1), sha, 'local')
+        _red(root, 'A', 'tests/test_touched.py::test_touched', FlakeVerdict.fails_in_isolation, now + timedelta(minutes=2), sha, 'local')
+        _red(root, 'B', 'tests/test_flaky.py::test_flaky', FlakeVerdict.passes_in_isolation, now + timedelta(minutes=3), sha, 'local')
+        _red(root, 'A', 'tests/test_other.py::test_other', FlakeVerdict.unconfirmable, now + timedelta(minutes=4), sha, 'laptop')
+        write_gz(
+            root / 'data' / 'verify-logs' / 'A' / 'attempt-1.orchestrator.junit-20261201T000000_1Z.xml.gz',
+            junit_xml(now.isoformat(), [
+                ('tests.test_touched', 'test_touched', 2.0, 'pass'),
+                ('tests.test_other', 'test_other', 3.0, 'pass'),
+            ]),
+        )
+
+    def run(self, out: Path) -> int:
+        return main(['--project-root', str(self.root), '--until', self.until, '--days', '7', '--out', str(out)])
+
+
+def _summary(text: str) -> dict[str, str]:
+    lines = [line for line in text.splitlines() if line.startswith('| ')]
+    header = [cell.strip() for cell in lines[0].strip('|').split('|')]
+    values = [cell.strip() for cell in lines[2].strip('|').split('|')]
+    return dict(zip(header, values, strict=True))
+
+
+@pytest.fixture(scope='module')
+def project(tmp_path_factory: pytest.TempPathFactory) -> _Project:
+    return _Project(tmp_path_factory.mktemp('weekly') / 'project')
+
+
+@pytest.fixture(scope='module')
+def report(project: _Project, tmp_path_factory: pytest.TempPathFactory) -> str:
+    out = tmp_path_factory.mktemp('report') / 'weekly.md'
+    assert project.run(out) == 0
+    return out.read_text()
+
+
+class TestWeeklyPass:
+    def test_the_report_counts_the_det_escape_and_its_rate(self, report):
+        assert '| det | 1 | 50.00 |' in report
+        assert '| main_side | 1 | 50.00 |' in report
+
+    def test_the_summary_row(self, report):
+        summary = _summary(report)
+
+        assert summary['project'] == 'project'
+        assert summary['role'] == 'task'
+        assert summary['landings'] == '2'
+        assert summary['extra lane verifies'] == '1'
+        assert summary['registry drift'] == '1'
+        assert summary['excluded unconfirmable'] == '1'
+        assert summary['skip share (runtime)'] == '60.00%'
+
+    def test_one_attribution_per_labelled_red(self, project, report):
+        rows = read_attributions(runs_db(project.root), since=project.since)
+
+        assert [(row.task_id, row.test_file, row.diff_caused) for row in rows] == [
+            ('A', _E2E_OTHER, DiffCause.DET),
+            ('A', _E2E_TOUCHED, DiffCause.DET),
+            ('B', _E2E_FLAKY, DiffCause.MAIN_SIDE),
+        ]
+        assert [row.prev_role_plan_id for row in rows] == [
+            project.verify_ids['A'], project.verify_ids['A'], project.verify_ids['B'],
+        ]
+        assert [row.skipped_at_prev_role for row in rows] == [True, False, True]
+        assert {row.merge_sha for row in rows} == {project.merge_sha}
+
+    def test_a_second_pass_leaves_the_same_rows(self, project, report, tmp_path):
+        before = read_attributions(runs_db(project.root), since=project.since)
+
+        assert project.run(tmp_path / 'again.md') == 0
+
+        assert read_attributions(runs_db(project.root), since=project.since) == before
+
+    def test_a_project_without_runs_db_fails_naming_the_path(self, tmp_path, capsys):
+        root = git_tree(tmp_path / 'bare', {'README.md': 'x\n'})
+
+        assert main(['--project-root', str(root), '--out', str(tmp_path / 'out.md')]) != 0
+
+        assert str(runs_db(root)) in capsys.readouterr().err
