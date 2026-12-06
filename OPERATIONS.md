@@ -4007,6 +4007,20 @@ module-removal redeploy`. Code:
 `scripts/orchestrator-watchdog.py::_due_module_removals`; the git probe is
 `scripts/_watched_module_removals.py::removals_since`.
 
+**Startup residency (task 7098).** The fast path bounds how long a unit runs
+old code; a separate gate keeps the merge path, and every other path, from
+hitting `ModuleNotFoundError` inside that window. Every first-party import
+that a module loaded at startup makes inside a function must name a module the
+startup import (`orchestrator/src/orchestrator/deployed_sha.py::RUN_STARTUP_MODULE`)
+already loaded, so a running orchestrator never reads first-party source from
+disk again. The enforcing drill is
+`orchestrator/tests/test_deleted_module_drill.py`: it simulates deleting every
+not-yet-loaded first-party module and runs each deferred import. A red drill
+is fixed by hoisting the import to module level, or by making the startup
+import load the module. Dynamic `importlib.import_module` calls, and lazy
+package loads triggered by attribute access after a module-level
+`import shared`, are not exercised.
+
 Both staleness and the coordinator invoke the same
 `restart-all-orchestrators.sh` chokepoint, so **clock-stamping** is defined
 once: the script is the sole on-disk writer of the shared clock, and only on
