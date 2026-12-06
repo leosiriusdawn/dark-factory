@@ -104,7 +104,7 @@ def _make_workflow(
         mcp=MagicMock(),
         event_store=event_store,  # type: ignore[arg-type]
         cost_store=cost_store,  # type: ignore[arg-type]
-        usage_gate=usage_gate,  # type: ignore[arg-type]
+        usage_gate=usage_gate,
     )
 
 
