@@ -2,19 +2,25 @@
 """Predicate for the write-triage flip-readiness gates (plans/write-triage-flip-readiness-prd.md).
 
 Reads JSON reports, evaluates requirements against dotted keys, optionally runs
-sub-check programs, and decides by exit code alone: 0 when every requirement
-holds, 1 otherwise. The exit code is the machine contract; the branch actions
-(`--on-pass`, `--on-fail`) are advisory prose for the operator. The last line
-of stdout is a compact JSON verdict (gate, verdict, failed checks, actions)
-bounded to the DeterministicRunner's 400-char provenance note; the line before
-it is the full verdict with every observed value, which the runner logs and a
-milestone_check_failed escalation carries in its stdout tail.
+sub-check programs, and decides by exit code alone. It answers 0 when every
+requirement holds; 75 (scripts/_predicate_exit.py::EXIT_NOT_YET) when nothing
+failed but one or more sub-checks exited 75, "not yet", so a predicate task
+declaring `before_done.recheck_secs` re-arms instead of escalating
+(docs/task-authoring.md section 6); and 1 on any real failure, even beside a
+"not yet". The exit code is the machine contract; the branch actions
+(`--on-pass`, `--on-fail`) are advisory prose for the operator, and a "not yet"
+carries neither. The last line of stdout is a compact JSON verdict (gate,
+verdict, failed checks, the waiting sub-checks under `not_yet` when any,
+actions) bounded to the DeterministicRunner's 400-char provenance note; the
+line before it is the full verdict with every observed value, which the runner
+logs and a milestone_check_failed escalation carries in its stdout tail.
 
 Every input is structured argv, never a mini-language:
   --report  NAME PATH
   --require NAME PATH OP VALUE        OP in >= <= > < ==   (numbers only; a bool never satisfies)
   --equals  NAME PATH VALUE           string equality
-  --subcheck 'PROGRAM ARG ...'        one string, shlex-tokenized to argv, no shell; exit 0 required
+  --subcheck 'PROGRAM ARG ...'        one string, shlex-tokenized to argv, no shell;
+                                      exit 0 holds, 75 is not yet, anything else fails
 A PATH is dotted; a segment may select a list element by index (`per_k[3]`)
 or by key match (`per_k[k=20]`). Every malformed or missing input fails closed.
 A report whose top level carries `expires_at` (ISO-8601 with a UTC offset) is
@@ -32,13 +38,29 @@ import shlex
 import subprocess
 import sys
 from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
+
+# A bare sys.path call, which ruff's E402 lets an import follow. A caller that loads this file by path
+# (fused-memory/scripts/run_write_triage_config_matrix.py) has no scripts/ entry to find the sibling below.
+sys.path.append(str(Path(__file__).resolve().parent))
+
+from _predicate_exit import EXIT_ERROR, EXIT_NOT_YET
 
 NOTE_CAP = 400
 EXPIRY_KEY = 'expires_at'
 _OPS = {'>=': operator.ge, '<=': operator.le, '>': operator.gt, '<': operator.lt, '==': operator.eq}
 _SEGMENT = re.compile(r'^(?P<key>[^\[\]]+)(?:\[(?P<sel>[^\]]+)\])?$')
+
+
+class Verdict(StrEnum):
+    PASS = 'pass'
+    NOT_YET = 'not_yet'
+    FAIL = 'fail'
+
+
+VERDICT_EXIT = {Verdict.PASS: 0, Verdict.NOT_YET: EXIT_NOT_YET, Verdict.FAIL: EXIT_ERROR}
 
 
 class Missing(Exception):
@@ -132,33 +154,58 @@ def check_subcheck(command: str, timeout: int) -> dict[str, Any]:
     try:
         proc = subprocess.run(shlex.split(command), capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
-        return {'check': label, 'actual': 'timeout', 'ok': False, 'note': f'exceeded {timeout}s'}
+        return {'check': label, 'actual': 'timeout', 'ok': False, 'not_yet': False, 'note': f'exceeded {timeout}s'}
     except (OSError, ValueError) as exc:
-        return {'check': label, 'actual': 'unrunnable', 'ok': False, 'note': str(exc)}
+        return {'check': label, 'actual': 'unrunnable', 'ok': False, 'not_yet': False, 'note': str(exc)}
     tail = (proc.stdout + proc.stderr).strip().splitlines()[-3:]
-    return {'check': label, 'actual': proc.returncode, 'ok': proc.returncode == 0, 'note': ' | '.join(tail)}
+    return {'check': label, 'actual': proc.returncode, 'ok': proc.returncode == 0,
+            'not_yet': proc.returncode == EXIT_NOT_YET, 'note': ' | '.join(tail)}
 
 
 def load_reports(specs: list[list[str]]) -> dict[str, Any]:
     return {handle: json.loads(Path(path).read_text()) for handle, path in specs}
 
 
+def waiting(check: dict[str, Any]) -> bool:
+    return bool(check.get('not_yet', False))
+
+
+def blocking(check: dict[str, Any]) -> bool:
+    return not check['ok'] and not waiting(check)
+
+
+def decide(requested: list[dict[str, Any]], checks: list[dict[str, Any]]) -> Verdict:
+    if not requested or any(blocking(c) for c in checks):
+        return Verdict.FAIL
+    if any(waiting(c) for c in checks):
+        return Verdict.NOT_YET
+    return Verdict.PASS
+
+
 def compact_verdict(verdict: dict[str, Any]) -> dict[str, Any]:
-    failed = [c['check'] for c in verdict['checks'] if not c['ok']]
+    failed = [c['check'] for c in verdict['checks'] if blocking(c)]
+    not_yet = [c['check'] for c in verdict['checks'] if waiting(c)]
     compact = {'gate': verdict['gate'], 'verdict': verdict['verdict'], 'failed': failed,
-               'actions': verdict['actions'][:160], **({'error': verdict['error']} if 'error' in verdict else {})}
+               'actions': verdict['actions'][:160], **({'not_yet': not_yet} if not_yet else {}),
+               **({'error': verdict['error']} if 'error' in verdict else {})}
     while len(json.dumps(compact, sort_keys=True)) > NOTE_CAP and compact['failed']:
         compact['failed'] = compact['failed'][:-1] + ['…'] if compact['failed'][-1] != '…' else compact['failed'][:-2] + ['…']
     return compact
 
 
+def mark(check: dict[str, Any]) -> str:
+    if check['ok']:
+        return 'PASS'
+    return 'WAIT' if waiting(check) else 'FAIL'
+
+
 def emit(verdict: dict[str, Any]) -> int:
     for c in verdict['checks']:
         extra = f' ({c["note"]})' if c['note'] else ''
-        print(f'{"PASS" if c["ok"] else "FAIL"}  {c["check"]}  actual={c["actual"]!r}{extra}')
+        print(f'{mark(c)}  {c["check"]}  actual={c["actual"]!r}{extra}')
     print(json.dumps(verdict, sort_keys=True))
     print(json.dumps(compact_verdict(verdict), sort_keys=True))
-    return 0 if verdict['verdict'] == 'pass' else 1
+    return VERDICT_EXIT[verdict['verdict']]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -176,7 +223,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         reports = load_reports(args.report)
     except (OSError, ValueError) as exc:
-        return emit({'gate': args.gate, 'verdict': 'fail', 'checks': [], 'error': f'report unreadable: {exc}', 'actions': args.on_fail})
+        return emit({'gate': args.gate, 'verdict': Verdict.FAIL, 'checks': [], 'error': f'report unreadable: {exc}',
+                     'actions': args.on_fail})
 
     now = datetime.now(UTC)
     expiry = [check for handle, doc in reports.items() if (check := check_expiry(handle, doc, now)) is not None]
@@ -184,9 +232,9 @@ def main(argv: list[str] | None = None) -> int:
     requested += [check_equals(reports, *e) for e in args.equals]
     requested += [check_subcheck(s, args.subcheck_timeout) for s in args.subcheck]
     checks = expiry + requested
-    passed = bool(requested) and all(c['ok'] for c in checks)
-    return emit({'gate': args.gate, 'verdict': 'pass' if passed else 'fail', 'checks': checks,
-                 'actions': args.on_pass if passed else args.on_fail,
+    verdict = decide(requested, checks)
+    actions = {Verdict.PASS: args.on_pass, Verdict.NOT_YET: '', Verdict.FAIL: args.on_fail}[verdict]
+    return emit({'gate': args.gate, 'verdict': verdict, 'checks': checks, 'actions': actions,
                  **({} if requested else {'error': 'no checks given'})})
 
 

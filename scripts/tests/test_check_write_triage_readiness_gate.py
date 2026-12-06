@@ -227,3 +227,10 @@ def test_the_cli_exits_75_on_a_not_yet_and_1_when_something_beside_it_fails(tmp_
     assert (rc, c['verdict']) == (EXIT_NOT_YET, 'not_yet')
     rc, _, c = run(tmp_path, '--gate', 'g', '--subcheck', waiting, '--subcheck', failing)
     assert (rc, c['verdict']) == (EXIT_ERROR, 'fail')
+
+
+def test_the_runner_loads_by_path_into_a_process_without_scripts_on_its_path(tmp_path):
+    load = ('import importlib.util, sys; spec = importlib.util.spec_from_file_location("gate", sys.argv[1]); '
+            'spec.loader.exec_module(importlib.util.module_from_spec(spec))')
+    proc = subprocess.run([sys.executable, '-I', '-c', load, str(SCRIPT)], capture_output=True, text=True, cwd=tmp_path)
+    assert proc.returncode == 0, proc.stderr
