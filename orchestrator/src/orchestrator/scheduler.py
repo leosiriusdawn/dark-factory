@@ -155,13 +155,11 @@ from orchestrator.queued_work_claim import (
     ClaimFacts,
     QueuedWorkRefusal,
     RememberedRefusals,
-    RequeueStreaks,
     SealedHolder,
+    StormEscapes,
     UnfinishedDependency,
     dependency_start_refusal,
     plan_built_on,
-    storm_escape_l1,
-    storm_escape_sentinel,
 )
 from orchestrator.recovery_emission import (
     LeaveReason,
@@ -198,7 +196,7 @@ from orchestrator.scheduler_reads import (
     index_tasks,
     is_unpending_watchdog_pin,
 )
-from orchestrator.sentinel_l1 import file_sentinel_l1, resolve_sentinel_l1
+from orchestrator.sentinel_l1 import file_sentinel_l1, open_sentinel_l1s, resolve_sentinel_l1
 from orchestrator.starvation_cap import CapReport, cap_report, sync_cap_l1
 from orchestrator.starvation_state import WatchdogState
 from orchestrator.starvation_watchdog import (
@@ -1715,10 +1713,16 @@ class Scheduler:
         self._attempts = AttemptRegister()
         self._unfinished_deps = UnfinishedDependencyGraph.empty()
         # Starts on queued work (plans/start-on-queued-work-prd.md 5.4, 5.5):
-        # refused starts kept until an attempt changes, the storm escape, and
-        # the last reason each task was refused.  All dropped at a restart.
+        # refused starts kept until an attempt changes, the storm escape with
+        # its escalation, and the last reason each task was refused.  All
+        # dropped at a restart.  The storm escape's lambdas read the late
+        # attribute-injected escalation_queue at call time, as the
+        # work-product probe's do.
         self._remembered_refusals = RememberedRefusals()
-        self._requeue_streaks = RequeueStreaks()
+        self._storm_escapes = StormEscapes(
+            escalate=lambda l1: file_sentinel_l1(self.escalation_queue, l1),
+            resolve=lambda sentinel, resolution: resolve_sentinel_l1(self.escalation_queue, sentinel, resolution),
+        )
         self._queued_work_refusals: dict[str, QueuedWorkRefusal] = {}
         self._tip_checks = TipChecks(
             str(config.project_root),
@@ -4344,6 +4348,28 @@ class Scheduler:
             [tid for tid in absent if statuses.get(tid) in TERMINAL_STATUSES],
         )
 
+    async def _end_finished_storm_escapes(self, ctx: TickContext) -> None:
+        """One status read for the escaped tasks this tick's active fetch left out.
+
+        An escape, with its escalation, ends only on a ``done`` or
+        ``cancelled`` answer; a failed read, a missing answer or any other
+        status keeps it, because the escalation is an escalating streak's.
+        """
+        absent = sorted(self._storm_escapes.escaped_tasks - ctx.tasks_by_id.keys())
+        if not absent:
+            return
+        statuses, err = await self.get_statuses(absent)
+        if err is not None:
+            logger.warning(
+                'storm escape cleanup: status read for %d escaped task(s) failed '
+                '(%s); keeping their escapes until the next tick', len(absent), err,
+            )
+            return
+        for tid in absent:
+            status = statuses.get(tid)
+            if status in TERMINAL_STATUSES:
+                self._storm_escapes.forget(tid, f'Task {tid} is {status}, which ends its storm escape.')
+
     async def _settle_starvation_on_dispatch(self, task_id: str) -> None:
         """Close *task_id*'s watchdog state now that it is dispatching.
 
@@ -5217,7 +5243,7 @@ class Scheduler:
         return dependency_start_refusal(
             task, sealed_dependencies, tip_checks,
             deterministic=self.is_deterministic(task),
-            escaped=self._requeue_streaks.escaped(tid),
+            escaped=self._storm_escapes.escaped(tid),
         )
 
     def _bump_skip_and_maybe_park(
@@ -6473,7 +6499,9 @@ class Scheduler:
         suppress, so narrowing them would only keep their counters alive
         unnecessarily. It also drops the first-eligible stamp of a task that a
         live status read shows done or cancelled, and never on absence alone
-        (plans/priority-at-later-gates-prd.md §6.2). Always continues.
+        (plans/priority-at-later-gates-prd.md §6.2), and on the same rule ends
+        the storm escape, with its escalation, of such a task
+        (plans/start-on-queued-work-prd.md 5.4). Always continues.
         """
         stale_ids: set[str] = set()
         terminal_ids: set[str] = set()
@@ -6495,6 +6523,7 @@ class Scheduler:
         self.age_anchors.record_departures(stale_ids)
         self._forget_starvation_inputs(ctx.status_map)
         await self._drop_finished_first_eligible(ctx)
+        await self._end_finished_storm_escapes(ctx)
         starvation_non_eligible = {
             tid for tid in self._starvation_escalated
             if ctx.status_map.get(tid) in _STARVATION_NON_ELIGIBLE
@@ -7968,12 +7997,7 @@ class Scheduler:
 
     def _settle_queued_work_on_start(self, task_id: str) -> None:
         """*task_id* started: end its storm escape and its escalation, and drop its refusals (PRD 5.4, 5.5)."""
-        if self._requeue_streaks.started(task_id):
-            resolve_sentinel_l1(
-                self.escalation_queue,
-                storm_escape_sentinel(task_id),
-                f'task {task_id} started again, which ends its storm escape',
-            )
+        self._storm_escapes.started(task_id)
         self._remembered_refusals.forget(task_id)
         self._queued_work_refusals.pop(task_id, None)
 
@@ -8266,7 +8290,7 @@ class Scheduler:
             dependencies=dependencies,
             holds_keys=self.lock_table.is_held(task_id),
             train_member=train_id_of(task) is not None,
-            escaped=self._requeue_streaks.escaped(task_id),
+            escaped=self._storm_escapes.escaped(task_id),
             requester_sealed=self.lock_table.counts_as_sealed(task_id),
         )
         return plan_built_on(
@@ -9286,10 +9310,7 @@ class Scheduler:
         Callers: this file's widening refused only by sealed attempts
         (:meth:`handle_blast_radius_expansion`), T5's abandon and T6's return.
         """
-        if self._requeue_streaks.note(task_id, self.config.early_start.requeue_streak_alert):
-            file_sentinel_l1(
-                self.escalation_queue, storm_escape_l1(task_id, self._requeue_streaks.streak(task_id)),
-            )
+        self._storm_escapes.note(task_id, self.config.early_start.requeue_streak_alert)
 
     def _arm_requeue_cooldown(self, task_id: str, armed_n: int | None) -> None:
         """Write *task_id*'s re-dispatch cooldown deadline and snapshot meta.
@@ -10105,10 +10126,16 @@ class Scheduler:
         would read None and leave the predictor permanently empty.
         ``seed_from_event_store`` is itself seed-once and fail-soft, which is
         what keeps this call safe under the idempotence promise above.
+
+        It also resolves each storm-escape escalation the previous process
+        left open, since a restart drops every storm escape
+        (plans/start-on-queued-work-prd.md 5.8); one whose task this
+        scheduler holds escaped is kept, so a second call changes nothing.
         """
         self._started = True
         if self.event_store:
             self._hold_history.seed_from_event_store(self.event_store)
+        self._storm_escapes.resolve_orphaned(open_sentinel_l1s(self.escalation_queue))
 
     async def seed_first_eligible(self) -> None:
         """Start-up step: seed the first-eligible table once per project, before the first tick.
@@ -10216,7 +10243,7 @@ class Scheduler:
             lane = RequeueLane.NON_COUNTING
         elif server_error_status is not None:
             lane = RequeueLane.TRANSIENT
-            self._requeue_streaks.break_row(task_id)
+            self._storm_escapes.break_row(task_id)
             t_count = self._transient_requeue_counts.get(task_id, 0) + 1
             self._transient_requeue_counts[task_id] = t_count
             # Stamp the pending cooldown for THIS requeue (task 3317 / PRD C3).
@@ -10225,7 +10252,7 @@ class Scheduler:
             self._pending_transient_cooldown[task_id] = t_count
         else:
             lane = RequeueLane.GENUINE
-            self._requeue_streaks.break_row(task_id)
+            self._storm_escapes.break_row(task_id)
             g_count = self._requeue_counts.get(task_id, 0) + 1
             self._requeue_counts[task_id] = g_count
         history.append(
@@ -10265,7 +10292,7 @@ class Scheduler:
         self._requeue_counts.pop(task_id, None)
         self._transient_requeue_counts.pop(task_id, None)
         self._requeue_history.pop(task_id, None)
-        self._requeue_streaks.forget(task_id)
+        self._storm_escapes.forget(task_id, f'Task {task_id}\'s requeue history was cleared, which ends its storm escape.')
         # Drop any un-armed cooldown stamp too (task 3317): it is keyed off a
         # count that no longer exists, so leaving it would arm a backoff sized
         # from a cleared history.
