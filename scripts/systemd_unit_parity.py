@@ -2,9 +2,11 @@
 
 - ``parse_unit_directives`` turns a unit file into
   ``{section: {key: [value, ...]}}``, joining backslash continuations first.
-- ``environment_map`` reads a section's ``Environment=`` lines the way systemd
-  does. The dashboard checker compares with it and scripts/render_systemd_unit.py
-  preserves host-local values with it, so the two cannot disagree.
+- ``environment_assignments`` reads a section's ``Environment=`` lines the way
+  systemd does, as ordered ``(VAR, value)`` pairs with repeats kept.
+- ``environment_map`` is those pairs with the later one winning. The dashboard
+  checker compares with it and scripts/render_systemd_unit.py preserves
+  host-local values with it, so the two cannot disagree.
 - ``find_dropins`` lists the ``.conf`` drop-ins systemd would merge over a unit.
 - ``Drift`` is the record a checker's ``compare`` returns, and ``ABSENT`` is
   the value it renders for a side that does not declare the directive.
@@ -160,16 +162,20 @@ def parse_unit_directives(text: str) -> dict[str, dict[str, list[str]]]:
     return sections
 
 
-def environment_map(
+def environment_assignments(
     directives: dict[str, dict[str, list[str]]],
     section: str,
-) -> dict[str, str]:
-    """Return ``{VAR: value}`` for every ``Environment=`` line in *section*.
+) -> tuple[tuple[str, str], ...]:
+    """Return every ``Environment=`` assignment in *section* as ``(VAR, value)``.
+
+    Pairs come in file order, and a variable assigned twice appears twice, so a
+    caller can ask how many assignments a section makes, not just what they
+    leave behind.
 
     Each LINE is split the way systemd reads it, not the way the simplest
     parser would: ``Environment=`` accepts SEVERAL space-separated assignments
     on one line, and values may be quoted.  ``shlex.split`` handles both, so
-    these three spellings all yield ``{A: 1, B: 2}``::
+    these three spellings all yield ``(("A", "1"), ("B", "2"))``::
 
         Environment=A=1 B=2
         Environment="A=1" "B=2"
@@ -185,19 +191,10 @@ def environment_map(
     those forms today; the point is that reformatting one must not fire.
 
     Each assignment is then split on its FIRST ``=`` — ``A=b=c`` sets A to
-    ``b=c``.  A later occurrence of the same variable wins, matching systemd,
-    which applies the directives in file order.  A token carrying no ``=`` at
-    all is skipped rather than guessed at.
-
-    TWO CONSUMERS, and they must agree. ``check_dashboard_unit_parity.py``
-    COMPARES these variables across the committed and installed copies;
-    ``render_systemd_unit.py`` PRESERVES the host-local ones when
-    setup-host.sh re-renders the installed unit. A value the checker can see
-    has to be exactly a value the installer can preserve, so a second reader
-    with its own idea of what an ``Environment=`` line means would let the
-    installer silently drop a variable the gate then reported as fine.
+    ``b=c``.  A token carrying no ``=`` at all is skipped rather than guessed
+    at.
     """
-    env: dict[str, str] = {}
+    pairs: list[tuple[str, str]] = []
     for line in directives.get(section, {}).get("Environment", []):
         try:
             tokens = shlex.split(line)
@@ -210,8 +207,29 @@ def environment_map(
             name, sep, value = assignment.partition("=")
             if not sep:
                 continue
-            env[name.strip()] = value
-    return env
+            pairs.append((name.strip(), value))
+    return tuple(pairs)
+
+
+def environment_map(
+    directives: dict[str, dict[str, list[str]]],
+    section: str,
+) -> dict[str, str]:
+    """Return ``{VAR: value}`` for the ``Environment=`` lines in *section*.
+
+    It is ``environment_assignments`` with a later occurrence of a variable
+    winning, matching systemd, which applies the directives in file order.
+
+    TWO CONSUMERS, and they must agree. ``check_dashboard_unit_parity.py``
+    COMPARES these variables across the committed and installed copies;
+    ``render_systemd_unit.py`` PRESERVES the host-local ones when
+    setup-host.sh re-renders the installed unit. A value the checker can see
+    has to be exactly a value the installer can preserve, so a second reader
+    with its own idea of what an ``Environment=`` line means would let the
+    installer silently drop a variable the gate then reported as fine.
+    """
+    return dict(environment_assignments(directives, section))
+
 
 def find_dropins(installed_dir: pathlib.Path, unit_name: str) -> list[pathlib.Path]:
     """Return the ``.conf`` drop-ins systemd would layer over *unit_name*.
