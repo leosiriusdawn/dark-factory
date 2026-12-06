@@ -27,9 +27,17 @@ from typing import (
     runtime_checkable,
 )
 
+from escalation.abandon_children import ViewUnavailable, refusal_rows
+from pydantic import ValidationError
 from shared import safe_io
 from shared.account_reserve import WorkClass
 from shared.built_on_edge import EdgeKind
+from shared.cancel_dispositions import (
+    GET_CANCEL_CHILDREN_TOOL,
+    CancelChildrenRefusalCode,
+    CancelChildrenView,
+    ChildRow,
+)
 from shared.capability_manifest import CHECK_SUBJECT_FIELD
 from shared.cli_invoke import is_server_error_status
 from shared.declared_checks import declared_checks
@@ -336,6 +344,8 @@ __all__ = [
     'DoneGateRejection',
     'ProvenanceValidationRejection',
     'StaleEvidenceRejection',
+    'CancelChildrenRejection',
+    'cancel_call_timeout',
     'ExternalResolverError',
     'extract_rejection',
     'extract_structured_rejection',
@@ -506,6 +516,40 @@ class StaleEvidenceRejection(SetTaskStatusRejected):
             ),
             target_status='done',
         )
+
+
+class CancelChildrenRejection(SetTaskStatusRejected):
+    """The cancel-with-children gate refused a cancel (plans/cancel-with-children-prd.md §4.4).
+
+    payload is the refusal as fused-memory returned it; rows are the child rows it carries
+    (a nested refusal's grandchildren), empty when it carries none.
+    """
+
+    def __init__(
+        self,
+        task_id: str,
+        code: CancelChildrenRefusalCode,
+        payload: Mapping[str, Any],
+        raw: str,
+        *,
+        target_status: str | None = None,
+    ):
+        self.code = code
+        self.payload: Mapping[str, Any] = MappingProxyType(dict(payload))
+        self.rows: tuple[ChildRow, ...] = refusal_rows(payload)
+        super().__init__(
+            task_id=task_id, error_code=code.value, raw=raw, target_status=target_status,
+        )
+
+
+_SET_TASK_STATUS_TIMEOUT_SECS = 15.0
+_CANCEL_TIMEOUT_PER_ENTRY_SECS = 0.5
+
+
+def cancel_call_timeout(map_size: int) -> float:
+    """One set_task_status attempt's bound: the single-row default, plus time per child the
+    cancel decides or co-cancels, since the gate writes each of them before the parent."""
+    return _SET_TASK_STATUS_TIMEOUT_SECS + _CANCEL_TIMEOUT_PER_ENTRY_SECS * map_size
 
 
 class ExternalResolverError(RuntimeError):
@@ -2667,6 +2711,9 @@ class Scheduler:
         reopen_reason: str | None = None,
         claimant_run_id: str | None = None,
         heartbeat_at: str | None = None,
+        children: Mapping[str, Any] | None = None,
+        superseded_by: Sequence[int] | None = None,
+        co_cancelled: Sequence[int] | None = None,
     ) -> None:
         """Update task status via fused-memory.
 
@@ -2713,6 +2760,13 @@ class Scheduler:
         HUMAN in ``shared/src/shared/task_transitions.py::derive_actor_class``.
         Both classes map to the same ``_UNION``, so no legality verdict
         changes.
+
+        ``children`` / ``superseded_by`` / ``co_cancelled`` (task 8145) are a
+        cancel's cancel-with-children arguments, sent only when given, before
+        the retry loop like ``claimant_run_id``. Each attempt's bound is
+        ``cancel_call_timeout`` of the map and co-cancel sizes, since the gate
+        writes every child before the parent. A ``cancel_children_*`` refusal
+        raises ``CancelChildrenRejection``, carrying the payload and its rows.
         """
         arguments: dict = {
             'id': task_id,
@@ -2727,6 +2781,13 @@ class Scheduler:
         arguments.update(_maybe_kwargs(
             None, claimant_run_id=claimant_run_id, heartbeat_at=heartbeat_at,
         ))
+        if children is not None:
+            arguments['children'] = dict(children)
+        if superseded_by is not None:
+            arguments['superseded_by'] = list(superseded_by)
+        if co_cancelled is not None:
+            arguments['co_cancelled'] = list(co_cancelled)
+        attempt_timeout = cancel_call_timeout(len(children or {}) + len(co_cancelled or ()))
 
         # C3.2 (task 1620, β Pair E): action-teardown suppression guard.
         # When the Harness stamps _action_teardown_tasks for a task being killed
@@ -2750,7 +2811,7 @@ class Scheduler:
         for attempt in range(attempts):
             try:
                 response = await self.dispatch_tool(
-                    'set_task_status', arguments, timeout=15,
+                    'set_task_status', arguments, timeout=attempt_timeout,
                 )
             except Exception as e:
                 logger.exception(
@@ -2851,6 +2912,14 @@ class Scheduler:
                         reopen_at=str(s.get('reopen_at', '')),
                         agent_id=str(s.get('agent_id', '')),
                         raw=rejection,
+                    )
+                if error_code in CancelChildrenRefusalCode:
+                    raise CancelChildrenRejection(
+                        task_id,
+                        CancelChildrenRefusalCode(error_code),
+                        structured if isinstance(structured, dict) else {},
+                        rejection,
+                        target_status=status,
                     )
                 # Any other non-transient rejection: raise the family base
                 # so callers can catch SetTaskStatusRejected uniformly.
@@ -3033,6 +3102,45 @@ class Scheduler:
         else:
             logger.warning('get_task(%s): could not read the task: %.300s', task_id, read.reason)
         return read
+
+    def cancel_call_timeout(self, map_size: int) -> float:
+        """The bound of one cancel carrying *map_size* children and co-cancels."""
+        return cancel_call_timeout(map_size)
+
+    async def get_cancel_children(
+        self, task_id: int, *, superseded_by: Sequence[int] | None,
+    ) -> CancelChildrenView | ViewUnavailable:
+        """One task's live children, as fused-memory's get_cancel_children lists them.
+
+        Never raises: a failed dispatch, an error reply or an answer that is not a view is a
+        ``ViewUnavailable`` saying why. A non-task id is answered locally.
+        """
+        if not self._is_task_id(str(task_id)):
+            return ViewUnavailable(task_id, f'not a task id: {task_id!r}')
+        arguments: dict[str, Any] = {'id': str(task_id), 'project_root': self._project_root}
+        if superseded_by:
+            arguments['superseded_by'] = list(superseded_by)
+        try:
+            result = await self.dispatch_tool(
+                GET_CANCEL_CHILDREN_TOOL, arguments, timeout=_SET_TASK_STATUS_TIMEOUT_SECS,
+            )
+        except Exception as e:
+            logger.warning('get_cancel_children(%s) raised %s: %s', task_id, type(e).__name__, e)
+            return ViewUnavailable(task_id, f'dispatch raised {type(e).__name__}: {e}')
+        inner, err = parse_tool_result(result, None, dict)
+        if err is not None:
+            return ViewUnavailable(
+                task_id, f'unreadable response ({err.shape}): {err.payload_prefix}',
+            )
+        assert inner is not None  # parse_tool_result invariant: (None, err) | (value, None)
+        if 'error' in inner:
+            return ViewUnavailable(
+                task_id, f'error={inner.get("error")!r}, error_type={inner.get("error_type")!r}',
+            )
+        try:
+            return CancelChildrenView.model_validate(inner)
+        except ValidationError as e:
+            return ViewUnavailable(task_id, f'the answer is not a view: {e}')
 
     async def submit_task(self, arguments: dict, *, timeout: float = 30) -> SubmitOutcome:
         """Submit one task to fused-memory and return its typed outcome.

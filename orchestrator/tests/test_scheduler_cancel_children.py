@@ -142,11 +142,12 @@ _REFUSALS = [
 ]
 
 
+def test_every_refusal_code_is_covered():
+    assert {param.values[0] for param in _REFUSALS} == set(CancelChildrenRefusalCode)
+
+
 @pytest.mark.asyncio
 class TestCancelChildrenRejection:
-    def test_every_refusal_code_is_covered(self):
-        assert {param.values[0] for param in _REFUSALS} == set(CancelChildrenRefusalCode)
-
     @pytest.mark.parametrize(('code', 'payload', 'rows'), _REFUSALS)
     async def test_a_refusal_raises_with_its_payload_and_rows(
         self, tmp_path, code, payload, rows
