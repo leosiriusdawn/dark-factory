@@ -294,6 +294,33 @@ class TestDispatchHold:
         assert await ports.gate().dispatch_hold(_ORIGINAL_ROW, {}) is False
         ports.mark_found_on_main.assert_not_awaited()
 
+    @pytest.mark.parametrize(
+        ('reopen_at', 'partner_provenance'),
+        [
+            ('2026-12-04T10:00:00+00:00', {'kind': 'merged', 'commit': 'c0ffee', 'stamped_at': '2026-12-03T10:00:00+00:00'}),
+            ('2026-12-03T10:00:00+00:00', {'kind': 'merged', 'commit': 'c0ffee', 'stamped_at': '2026-12-03T10:00:00+00:00'}),
+            ('2026-12-04T10:00:00+00:00', {'kind': 'merged', 'commit': 'c0ffee'}),
+            ('not-a-timestamp', {'kind': 'merged', 'commit': 'c0ffee', 'stamped_at': '2026-12-03T10:00:00+00:00'}),
+        ],
+        ids=['reopened-after-landing', 'reopened-at-landing', 'landing-undated', 'reopen-unparseable'],
+    )
+    async def test_half_reopened_since_its_partner_landed_dispatches_without_a_close(
+        self, reopen_at: str, partner_provenance: dict[str, str]
+    ) -> None:
+        reopened = _row('7', {'auto_eval_pair': '9', 'reopen_at': reopen_at})
+        ports = _FakePorts(rows={'9': _done_row(partner_provenance)})
+
+        assert await ports.gate().dispatch_hold(reopened, {}) is False
+        ports.mark_found_on_main.assert_not_awaited()
+
+    async def test_half_reopened_before_its_partner_landed_is_closed(self) -> None:
+        reopened = _row('7', {'auto_eval_pair': '9', 'reopen_at': '2026-12-02T10:00:00+00:00'})
+        partner = _done_row({'kind': 'merged', 'commit': 'c0ffee', 'stamped_at': '2026-12-03T10:00:00Z'})
+        ports = _FakePorts(rows={'9': partner})
+
+        assert await ports.gate().dispatch_hold(reopened, {}) is True
+        ports.mark_found_on_main.assert_awaited_once()
+
     async def test_capability_guard_refusal_dispatches_without_a_close(self) -> None:
         ports = _FakePorts(rows={'9': _MERGED_PARTNER}, block=object())
 
