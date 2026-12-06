@@ -1283,8 +1283,8 @@ def _assert_stale_heartbeat_restarts_after_zero_grace(
         _install_spawn_latency(bin_dir, spawn_latency_secs)
     _write_heartbeat(fleet_dir, UNIT_R, merge_idle=True, ts_epoch=time.time() - 99999)
 
-    result = _run_script(
-        bin_dir, state_path, fleet_dir, "--drain",
+    result = _run_sweep_while_progressing(
+        bin_dir, state_path, fleet_dir, trace_path, "--drain",
         env={
             "RESTART_VERIFY_TIMEOUT": "5",
             "ORCH_DRAIN_UNKNOWN_GRACE_SECS": "0",
