@@ -338,6 +338,8 @@ The three classes, and the evidence each requires you to **quote verbatim in `re
 
 For the two "moved on" shapes, the citation must name the task or run it moved to, as a token carrying a digit. Bare `re-scoped` / `re-dispatched` prose with no identifier — "was re-scoped per get_task", "re-dispatched it this morning" — no longer satisfies the gate (task 4192): the server checks this evidence structurally against your own free-form close prose, so an unanchored word would let an incidental turn of phrase carry the close. Punctuation around the identifier is free: `re-scoped to task #3821`, `re-scoped to #3821`, and a backtick- or quote-wrapped `` re-scoped to `3821` `` all pass, so write the `#3821` spelling if it reads more naturally.
 
+**NEVER a `stale_task_scoped` close of an L2 that holds a cancel-children residue record.** That L2's `task_id` is the cancelled parent, so `status=cancelled` is always quotable, and the server does not refuse this close today (a follow-up tracks the server-side refusal). The close would cascade `close_only` to the residue member and leave its children undecided. So before quoting `status=cancelled` for any L2, read each id in its compact row's `member_ids` with `mcp__escalation__get_escalation(escalation_id=<id>)` and apply the [residue discriminator](#cancel-children-residue-records-cancelled-parent--promote-never-close-or-resume). If any member matches, leave the L2 for the human.
+
 **Stamp `resolution_class="benign"` on every one of these three closes.** They are allowlisted precisely *because* they are predictably benign — a superseded sweep, a self-cleared infra probe, or a stale/terminal task-scoped record is a confirmed **no-action** close (the escalation's stated condition already resolved itself; nothing was fixed or decided). Passing the class explicitly keeps the archived record's provenance **stamped, not inferred** by the origin analytics panel — see [Classify the resolution](#classify-the-resolution-resolution_class).
 
 Example call, closing a superseded main-sweep escalation:
@@ -566,6 +568,7 @@ There is NO fourth branch you may choose; the two states named at the end of thi
 - **A `stamp_triage` stamp is not a disposition.** It changes neither status nor level, so a stamped-only L1 is still parked.
 - **A parked record costs every later rotation.** The launch check, `orchestrator/src/orchestrator/harness.py::Harness._watcher_has_actionable_l1`, and the `--level 1` wait both count every L1 that `escalation/src/escalation/actionable_l1.py::actionable_l1s` calls actionable, so the records that launch rotations also wake the wait. An unstamped parked record re-arms rotations on every poll and fires every wait; a stamped one does both each time its stamp goes stale.
 - **Pending L2s are the human's queue**, not records you parked; the L2 guards above stand.
+- **A cancel-children residue record is never "stale or benign".** Its subject task is cancelled because that is what it reports. It always ends promoted: see [Cancel-children residue records](#cancel-children-residue-records-cancelled-parent--promote-never-close-or-resume).
 - The `promote_to_l2`-absent defect in [Graceful Degradation](#graceful-degradation) is a non-terminal state. It is not a disposition.
 - The [Q6 veto-streak hold](#recovery-veto-streak-sentinel-l1s-__recovery_veto_streak__) is the one DELIBERATE non-terminal state, ruled by Leo: a veto-streak L1 that a pending L2 already covers, or whose release edge is due, is stamped and left for its detector's release edge. The stamp keeps both `Harness._watcher_has_actionable_l1` and the `--level 1` wait from counting it until the stamp goes stale; the rotation that stale stamp launches re-runs the Q6 predicates.
 
@@ -583,6 +586,7 @@ Typical sources: `harness-orphan-reaper` L0→L1 promotions of completion-time n
 - **Judgement-shaped content.** `design_concern` / `risk_identified` / `missing_premise` content you cannot resolve at L1 needs a human ruling. Never file a task that amounts to "have an agent resolve this design concern" (operator ruling 2026-08-12). Unsure whether it is work or judgement → promote.
 - **Curator-origin records** — `agent_role` is `fused-memory/task-curator` or `fused-memory/ticket-janitor`. The curator is the failing component, so a re-file feeds a watcher→curator→watcher loop. Handle them under [Curator-origin records](#curator-origin-records--promote-never-re-file); never call `submit_task` for them.
 - **A record that already reports a curator `refused` outcome.** A refusal is a deterministic guard; a re-file re-hits it.
+- **A cancel-children residue record** (`scope_violation` with a non-empty `cancel_children`). Condition (a)'s "the task is terminal" is true of every one, because its subject is the cancelled parent. Handle it under [Cancel-children residue records](#cancel-children-residue-records-cancelled-parent--promote-never-close-or-resume).
 
 **Clusters.** Several L1s carrying ONE finding become ONE filing, with every member id in the description; resolve each member citing the same task id. A re-drain of the cluster must reproduce both R4 keys exactly, so pick them by rule, not by whichever member you read first: `escalation_id` is the earliest-filed member's id (smallest `timestamp`, ties broken by the smallest id), which a member joining later cannot displace; `suggestion_hash` is derived from the finding itself, never from a member id.
 
@@ -810,6 +814,8 @@ mcp__escalation__resolve_issue(
 Then continue to the next escalation — the steps below apply only to records whose `task_id` is a real task.
 
 ##### Any other `scope_violation`: probe the task before acting
+
+A cancel-children residue record never reaches this branch: the [residue branch](#cancel-children-residue-records-cancelled-parent--promote-never-close-or-resume) above promotes it first.
 
 Before the steps below, probe the subject task once — the same get-task-then-branch idiom [`stranded_blocked`](#stranded_blocked) uses to re-verify its predicate:
 
@@ -1534,7 +1540,7 @@ Feature-detect **once at startup** (step 2 in the Main Loop) by checking whether
 |-----------|-----------|
 | All present | Full mode: every L1 ends resolved, filed-and-resolved or promoted ([Terminal dispositions](#terminal-dispositions--never-park)). |
 | Filing pair **absent** | Promote every item you would have filed, with its content verbatim in `evidence`. The tree stays total. |
-| `promote_to_l2` **absent** | A misconfiguration: a defect state, not a mode to run in. Autonomous dispatch and file-and-resolve continue. Items whose only disposition is promotion — a real-task `scope_violation` that is not a clean file-level widening included — cannot be dispositioned: leave them pending and UNSTAMPED, so the first rotation with `promote_to_l2` back reassesses them at once. |
+| `promote_to_l2` **absent** | A misconfiguration: a defect state, not a mode to run in. Autonomous dispatch and file-and-resolve continue. Items whose only disposition is promotion — a real-task `scope_violation` that is not a clean file-level widening and a cancel-children residue record included — cannot be dispositioned: leave them pending and UNSTAMPED, so the first rotation with `promote_to_l2` back reassesses them at once. |
 
 Nothing durable records the items the `promote_to_l2`-absent state leaves pending. The digest is this rotation's final chat message and no component reads it, so it is not a fallback. What an operator sees is the symptom: `orchestrator/src/orchestrator/harness.py::Harness._watcher_has_actionable_l1` keeps re-arming rotations on them.
 
@@ -1582,6 +1588,7 @@ Mode: <"full (promote_to_l2 + filing pair available)" | "DEGRADED (missing: <too
 - PROMOTED (L2 esc-42-7): task_failure — task-12 — verify exhausted after 3 attempts
     Proposal: fix import in tests/test_foo.py line 42 [risk: low]
 - PROMOTED (L2 esc-42-11): scope_violation — task-42 — widening needs a re-plan; requested files [orchestrator/src/orchestrator/harness.py]
+- PROMOTED (L2 esc-91001-2): scope_violation — 91001 — cancel-children residue; children [910011, 910012] await /cancel-with-children --late
 - PROMOTED cluster (L2 esc-42-8): bad-merge-to-main-breaks-scheduler — 3 members: [esc-42-1, esc-42-3, esc-42-5]
 - PROMOTED (L2 esc-42-9): design_concern — task-88 — architectural question about X
 - PROMOTED (L2 esc-42-10): dependency_discovered — task-33 — no matching task for: "GraphitiV2 migration complete"
