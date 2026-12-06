@@ -150,6 +150,9 @@ class AgentRole:
         with _FAMILY_TOOL_PREFIXES: a family with no prefix-mapping entry
         would make the loop below silently skip validation for it,
         reopening this same drift class for the new family.
+
+        It then appends UNCALLED_BUILTIN_TOOLS to disallowed_tools
+        (idempotent, so dataclasses.replace never duplicates them).
         """
         unknown_families = self.mcp_families - _FAMILY_TOOL_PREFIXES.keys()
         if unknown_families:
