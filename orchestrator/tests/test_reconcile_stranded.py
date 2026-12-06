@@ -671,7 +671,7 @@ class TestReconcileOneStrandedLandingRejectEmission:
         assert len(landing_reject_rows(store)) == 1
 
 
-_ArrangeEmptyCommit = Callable[[Harness, str, pytest.MonkeyPatch], None]
+_ArrangeLanding = Callable[[Harness, str, pytest.MonkeyPatch], None]
 
 _GIT_ERROR_MARKER_SHA = 'c9' * 20
 
@@ -699,7 +699,7 @@ class TestPersistentLandingGitErrorIsEscalated:
     ])
     async def test_a_persistent_git_error_files_one_l1_and_neither_marks_nor_reverts(
         self, harness: Harness, scheduler_double: MagicMock, tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch, arrange: _ArrangeEmptyCommit, status: str,
+        monkeypatch: pytest.MonkeyPatch, arrange: _ArrangeLanding, status: str,
         judged_sha: str,
     ):
         """A landing check that returned git_error on every sweep used to leave the task stuck forever with no escalation."""
@@ -723,6 +723,9 @@ class TestPersistentLandingGitErrorIsEscalated:
         await _reconcile_stranded(harness, tid, status)
 
         assert len(queue.get_by_task(tid, status='pending')) == 1
+        assert cast(AsyncMock, harness.git_ops.net_diff_is_empty).await_count == (
+            CONSECUTIVE_GIT_ERRORS_TO_ESCALATE
+        ), 'the filed L1 must pin the task, so the next sweep never re-runs the landing check'
 
 
 @pytest.mark.asyncio
@@ -739,7 +742,7 @@ class TestReconcileSweepDecidesByThePatchIdCommitCheck:
     ])
     async def test_the_reject_row_names_the_merge_marker_method(
         self, harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-        arrange: _ArrangeEmptyCommit, status: str,
+        arrange: _ArrangeLanding, status: str,
     ):
         """Both sub-cases judge their sha by ``validate_attributed_landing`` (task 12742).
 
