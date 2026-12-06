@@ -109,7 +109,12 @@ from orchestrator.already_landed_tick_view import (
     read_already_landed_tick_view,
 )
 from orchestrator.artifacts import TaskArtifacts
-from orchestrator.auto_eval_pair import AutoEvalPairGate, ResumeHold, branch_adds_nothing
+from orchestrator.auto_eval_pair import (
+    AutoEvalPairGate,
+    ResumeHold,
+    branch_adds_nothing,
+    commit_committed_at,
+)
 from orchestrator.auto_eval_redo import redo_submit_text
 from orchestrator.background_service import (
     DEFAULT_BACKOFF_SECS,
@@ -1887,6 +1892,8 @@ class Harness:
         # test-replaced self.scheduler or self.git_ops is honoured.
         self._auto_eval_pair_gate = AutoEvalPairGate(
             read_task=lambda tid: self.scheduler.get_task(tid),
+            main_sha=lambda: self.git_ops.resolve_branch_sha(self.git_ops.config.main_branch),
+            commit_committed_at=lambda sha: commit_committed_at(self.git_ops, sha),
             branch_adds_nothing=lambda tid: branch_adds_nothing(
                 self.git_ops, f'{self.git_ops.config.branch_prefix}{tid}',
             ),

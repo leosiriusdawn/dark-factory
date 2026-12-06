@@ -19,6 +19,7 @@ from shared.task_deferral import parse_utc_timestamp
 from shared.task_metadata import DoneProvenance
 from shared.task_statuses import TERMINAL, TaskStatus
 
+from orchestrator.merge_lane.git_read import GitReadFailed, git_read
 from orchestrator.merge_lane.landing_evidence import Containment, classify_containment
 
 if TYPE_CHECKING:
@@ -90,16 +91,11 @@ class AutoEvalPair:
 
 @dataclass(frozen=True)
 class PartnerLanding:
-    """The partner's landing on main, read from its ``done_provenance``.
-
-    ``stamped_at`` is when that provenance was written, ``None`` when it is
-    absent or unreadable.
-    """
+    """The partner's landing on main, read from its ``done_provenance``."""
 
     partner_id: str
     commit: str
     kind: str
-    stamped_at: datetime | None = None
 
     @classmethod
     def of(cls, partner_id: str, row: Mapping[str, Any] | None) -> PartnerLanding | None:
@@ -113,24 +109,7 @@ class PartnerLanding:
             return None
         if provenance.kind not in DoneProvenance.COMMIT_REQUIRED_KINDS or not provenance.commit:
             return None
-        return cls(
-            partner_id=partner_id,
-            commit=provenance.commit,
-            kind=provenance.kind,
-            stamped_at=_utc_or_none(provenance.stamped_at),
-        )
-
-    def predates_reopen_of(self, task: Mapping[str, Any]) -> bool:
-        """Whether *task* may have been reopened since this landing.
-
-        A reopen that is not provably older than the landing counts, so a
-        reopened task is never closed on evidence its reopen superseded.
-        """
-        metadata = _metadata_of(task)
-        if metadata is None or metadata.get('reopen_at') is None:
-            return False
-        reopen_at = _utc_or_none(metadata.get('reopen_at'))
-        return reopen_at is None or self.stamped_at is None or reopen_at >= self.stamped_at
+        return cls(partner_id=partner_id, commit=provenance.commit, kind=provenance.kind)
 
     def note(self, task_id: str) -> str:
         return (
@@ -162,6 +141,16 @@ async def branch_adds_nothing(git_ops: GitOps, branch: str) -> bool | None:
     return _ADDS_NOTHING_BY_CONTAINMENT[containment]
 
 
+async def commit_committed_at(git_ops: GitOps, commit: str) -> datetime | None:
+    """*commit*'s committer date as aware UTC; ``None`` when git cannot read it."""
+    command = ['git', 'show', '-s', '--format=%cI', '--end-of-options', f'{commit}^{{commit}}']
+    try:
+        out = await git_read(git_ops, command)
+    except GitReadFailed:
+        return None
+    return _utc_or_none(out.strip())
+
+
 @dataclass(frozen=True)
 class ResumeHold:
     """A resume of ``task_id`` refused because its partner must run alone."""
@@ -179,28 +168,48 @@ class ResumeHold:
         )
 
 
+@dataclass(frozen=True)
+class _AbstainKey:
+    """What a close abstain was decided against; it stands until either changes."""
+
+    landing_commit: str
+    main_sha: str
+
+
 class AutoEvalPairGate:
     """Applies the pair rule at dispatch and at resume, over injected reads and writes.
 
-    ``mark_found_on_main`` takes ``(task_id, sha, note, reason)``.
-    ``done_flip_vetoed`` answers whether an open escalation on the task vetoes an
-    automatic done-flip (docs/task-escalation-state-spec.md E8).
+    ``main_sha`` reads main's tip and ``commit_committed_at`` a commit's
+    committer date, each ``None`` when unreadable. ``mark_found_on_main`` takes
+    ``(task_id, sha, note, reason)``. ``done_flip_vetoed`` answers whether an
+    open escalation on the task vetoes an automatic done-flip
+    (docs/task-escalation-state-spec.md E8).
+
+    A half whose partner landed but which may not be closed dispatches
+    normally; that abstain is remembered per task until main moves or the
+    partner's landing commit changes, so a half waiting for a slot does not
+    re-derive it every tick.
     """
 
     def __init__(
         self,
         *,
         read_task: Callable[[str], Awaitable[Mapping[str, Any] | None]],
+        main_sha: Callable[[], Awaitable[str | None]],
+        commit_committed_at: Callable[[str], Awaitable[datetime | None]],
         branch_adds_nothing: Callable[[str], Awaitable[bool | None]],
         delivered_checks_block: Callable[[str, Mapping[str, Any] | None], Awaitable[object | None]],
         done_flip_vetoed: Callable[[str], Awaitable[bool]],
         mark_found_on_main: Callable[[str, str, str, str], Awaitable[bool]],
     ) -> None:
         self._read_task = read_task
+        self._main_sha = main_sha
+        self._commit_committed_at = commit_committed_at
         self._branch_adds_nothing = branch_adds_nothing
         self._delivered_checks_block = delivered_checks_block
         self._done_flip_vetoed = done_flip_vetoed
         self._mark_found_on_main = mark_found_on_main
+        self._abstained: dict[str, _AbstainKey] = {}
 
     async def dispatch_hold(self, task: Mapping[str, Any], status_map: Mapping[str, str]) -> bool:
         """Whether to withhold *task* from dispatch this tick.
@@ -233,10 +242,27 @@ class AutoEvalPairGate:
     async def _close_on_partner_landing(
         self, pair: AutoEvalPair, task: Mapping[str, Any], landing: PartnerLanding
     ) -> bool:
-        if landing.predates_reopen_of(task):
+        main_sha = await self._main_sha()
+        key = _AbstainKey(landing.commit, main_sha) if main_sha is not None else None
+        if key is not None and self._abstained.get(pair.task_id) == key:
+            return False
+        if not await self._may_close(pair, task, landing):
+            if key is not None:
+                self._abstained[pair.task_id] = key
+            return False
+        self._abstained.pop(pair.task_id, None)
+        await self._mark_found_on_main(
+            pair.task_id, landing.commit, landing.note(pair.task_id), _CLOSE_REASON,
+        )
+        return True
+
+    async def _may_close(
+        self, pair: AutoEvalPair, task: Mapping[str, Any], landing: PartnerLanding
+    ) -> bool:
+        if await self._reopened_since(task, landing):
             logger.info(
                 'auto-eval pair: task %s not closed on partner %s landing %s: '
-                'the task was reopened since that landing; dispatching normally',
+                'the task may have been reopened since that commit; dispatching normally',
                 pair.task_id, landing.partner_id, landing.commit,
             )
             return False
@@ -263,7 +289,22 @@ class AutoEvalPairGate:
                 pair.task_id, landing.partner_id, landing.commit,
             )
             return False
-        await self._mark_found_on_main(
-            pair.task_id, landing.commit, landing.note(pair.task_id), _CLOSE_REASON,
-        )
         return True
+
+    async def _reopened_since(self, task: Mapping[str, Any], landing: PartnerLanding) -> bool:
+        """Whether *task* may have been reopened after *landing*'s commit was made.
+
+        The commit's committer date is the evidence
+        fused-memory/src/fused_memory/middleware/done_provenance.py::check_reopen_freshness
+        holds a found_on_main stamp to. A reopen not provably older than that
+        commit counts, as does an unreadable date on either side.
+        """
+        metadata = _metadata_of(task)
+        raw_reopen_at = metadata.get('reopen_at') if metadata is not None else None
+        if raw_reopen_at is None:
+            return False
+        reopen_at = _utc_or_none(raw_reopen_at)
+        if reopen_at is None:
+            return True
+        committed_at = await self._commit_committed_at(landing.commit)
+        return committed_at is None or committed_at <= reopen_at
