@@ -98,6 +98,7 @@ from escalation.models import (
     STATUS_ACCEPTED_UNPERSISTED,
     Escalation,
     EvidenceEntry,
+    MainFixTaskRefusal,
     max_severity,
     note_to_file_class_conflict,
     recut_action_conflict,
@@ -1040,6 +1041,7 @@ _ESCALATION_SERVER_TOOL_NAMES: frozenset[str] = frozenset({
     'claim_warm_worktree',
     'clear_verify_host_quarantine',
     'declare_pin',
+    'ensure_main_fix_task',
     'escalate_blocker',
     'escalate_info',
     'get_escalation',
@@ -5094,6 +5096,28 @@ def create_server(
                 'reason': 'No orchestrator harness wired in — running in standalone mode',
             }
         return await harness.clear_verify_host_quarantine(host)
+
+    @mcp.tool()
+    async def ensure_main_fix_task(escalation_id: str) -> dict[str, Any]:
+        """Give a confirmed main break its one fix-main task, for the steward.
+
+        Call it once you have confirmed that the escalation's failure is
+        already on bare main.  It adopts the open fix-main task that owns the
+        break (``metadata.main_health_signature``), or files one, through the
+        orchestrator's MainFixTaskFiler.  It answers ``{ensured: true,
+        task_id, filed, signature}``, or ``{ensured: false, reason, detail}``
+        with ``reason`` from ``escalation.models::MainFixTaskRefusal``.
+        """
+        if harness is None:
+            return MainFixTaskRefusal.NO_ORCHESTRATOR.answer(
+                'No orchestrator harness wired in — running in standalone mode',
+            )
+        esc = await asyncio.to_thread(queue.get, escalation_id)
+        if esc is None:
+            return MainFixTaskRefusal.UNKNOWN_ESCALATION.answer(
+                f'No escalation {escalation_id} in this store',
+            )
+        return await harness.ensure_main_fix_task(esc)
 
     @mcp.tool()
     async def release_workflow(

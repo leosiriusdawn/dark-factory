@@ -184,6 +184,7 @@ from orchestrator.lane_record_divergence import (
     advance_lane_record_divergence,
     file_persistent_divergence_alarm,
 )
+from orchestrator.main_health_fix_owner import ensure_fix_owner_for_escalation
 from orchestrator.main_tip_sweep_cadence import MainSweepColdControl, SweepSeedMode
 from orchestrator.mcp_lifecycle import McpLifecycle
 from orchestrator.merge_deferred_recovery import AbandonedMemberSweep
@@ -384,6 +385,7 @@ from orchestrator.zero_progress_requeue import (
 )
 
 if TYPE_CHECKING:
+    from escalation.models import Escalation
     from shared.uuid_prefix_guard import PrefixResolver
 
     from orchestrator.merge_lane.worker import (
@@ -15441,6 +15443,13 @@ class Harness:
         if self._merge_worker is None:
             return {'host': host, 'cleared': False, 'reason': 'no merge worker is running'}
         return await self._merge_worker.clear_host_quarantine(host)
+
+    async def ensure_main_fix_task(self, escalation: Escalation) -> dict[str, Any]:
+        """The ``ensure_main_fix_task`` escalation tool's delegate: the steward's heal of a confirmed main break."""
+        filer = self._merge_worker.main_fix_filer if self._merge_worker is not None else None
+        return await ensure_fix_owner_for_escalation(
+            filer, escalation, project_root=str(self.config.project_root),
+        )
 
     def _cancel_causes(self) -> dict[str, str]:
         """The cancel-cause registry, lazily created when absent.
