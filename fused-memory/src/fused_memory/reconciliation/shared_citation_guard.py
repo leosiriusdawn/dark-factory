@@ -16,12 +16,11 @@ This is the MEMORY level. It complements, and never replaces,
 ``server/tools.py::_citation_repoint_gate``, which guards the TASK-METADATA
 level the ruling says is not the hazard.
 
-Liveness rule: a finding cites a memory iff its ``cited_memories`` holds a
-mem0 entry matching the id case-insensitively (``citation_repair.is_citation_of``)
-AND it carries no truthy ``superseded_by`` (task 4653: a superseded claim was
-refuted by its own run). Run status never gates; it is carried as evidence.
-Retraction and citation repair remove the id from ``cited_memories``, so both
-are covered by its absence.
+LIVE: a finding whose ``cited_memories`` holds a mem0 citation of the id and
+which carries no truthy ``superseded_by``. OTHER: every live citer except the
+findings the retirement names as its motivation (``split_motivating_citers``).
+Both definitions, and the measurements behind them, are recorded in
+``docs/shared-citation-guard.md``.
 
 Findings are enumerated by walking ``items_flagged`` directly, not through
 ``journal.flagged_findings_by_id``: that locator drops id-less findings and
@@ -35,7 +34,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from dataclasses import asdict, dataclass
 from typing import Any, Protocol
 
@@ -51,6 +50,7 @@ __all__ = [
     'is_live_finding_citation',
     'iter_flagged_findings',
     'scan_finding_citations',
+    'split_motivating_citers',
 ]
 
 
@@ -66,6 +66,7 @@ class FindingCiter:
     stage: str
     finding_id: str | None
     flag_type: str | None
+    suggested_action: str | None
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -118,6 +119,7 @@ def collect_finding_citers(
                 stage=stage,
                 finding_id=_optional_str(finding.get('finding_id')),
                 flag_type=_optional_str(finding.get('flag_type')),
+                suggested_action=_optional_str(finding.get('suggested_action')),
             )
             for stage, finding in iter_flagged_findings(stage_reports)
             if is_live_finding_citation(finding, memory_id)
@@ -140,6 +142,24 @@ async def scan_finding_citations(
         return []
     rows = await journal.find_runs_citing_memory(memory_id)
     return collect_finding_citers(rows, memory_id)
+
+
+def split_motivating_citers(
+    citers: Iterable[FindingCiter], motivating_finding_ids: Collection[str]
+) -> tuple[list[FindingCiter], list[FindingCiter]]:
+    """Partition ``citers`` into ``(other, motivating)``, order preserved.
+
+    A citer is motivating iff the retirement names its ``finding_id``
+    (case-insensitively). An id-less finding cannot be named, so it is always
+    ``other`` and keeps blocking.
+    """
+    names = {name.lower() for name in motivating_finding_ids}
+    other: list[FindingCiter] = []
+    motivating: list[FindingCiter] = []
+    for citer in citers:
+        named = citer.finding_id is not None and citer.finding_id.lower() in names
+        (motivating if named else other).append(citer)
+    return other, motivating
 
 
 def _optional_str(value: Any) -> str | None:
