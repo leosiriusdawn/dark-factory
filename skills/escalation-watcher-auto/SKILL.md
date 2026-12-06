@@ -275,6 +275,8 @@ result = mcp__escalation__promote_to_l2(
 
 Clusters are **causal, not superficial** — members need not share category or error signature; the common factor is the hypothesized underlying cause.
 
+**A cancel-children residue record (`scope_violation` with a non-empty `cancel_children`) never joins a cluster**, however alike it looks to its siblings: a batch cancel files one per parent in a single drain, all with near-identical summaries. Each goes alone through the [residue branch](#cancel-children-residue-records-cancelled-parent--promote-never-close-or-resume), because the L2's resolution cascades `close_only` to every member and would close the other parents' records with their children undecided.
+
 If `result['status'] == 'refused'` (`info_only_cluster`), nothing was filed: follow the [info-only cluster rung](#info-only-cluster-info_only_cluster) instead. Otherwise add to digest: `PROMOTED cluster (L2 <result['id']>): <root_cause> — <N> members: [<ids>]`
 
 ### One-evolving-L2-per-root-cause (dedup)
@@ -338,7 +340,7 @@ The three classes, and the evidence each requires you to **quote verbatim in `re
 
 For the two "moved on" shapes, the citation must name the task or run it moved to, as a token carrying a digit. Bare `re-scoped` / `re-dispatched` prose with no identifier — "was re-scoped per get_task", "re-dispatched it this morning" — no longer satisfies the gate (task 4192): the server checks this evidence structurally against your own free-form close prose, so an unanchored word would let an incidental turn of phrase carry the close. Punctuation around the identifier is free: `re-scoped to task #3821`, `re-scoped to #3821`, and a backtick- or quote-wrapped `` re-scoped to `3821` `` all pass, so write the `#3821` spelling if it reads more naturally.
 
-**NEVER a `stale_task_scoped` close of an L2 that holds a cancel-children residue record.** That L2's `task_id` is the cancelled parent, so `status=cancelled` is always quotable, and the server does not refuse this close today (a follow-up tracks the server-side refusal). The close would cascade `close_only` to the residue member and leave its children undecided. So before quoting `status=cancelled` for any L2, read each id in its compact row's `member_ids` with `mcp__escalation__get_escalation(escalation_id=<id>)` and apply the [residue discriminator](#cancel-children-residue-records-cancelled-parent--promote-never-close-or-resume). If any member matches, leave the L2 for the human.
+**NEVER a `stale_task_scoped` close of an L2 that holds a cancel-children residue record.** That L2's `task_id` is the cancelled parent, so `status=cancelled` is always quotable, and so is `re-scoped to task <id>` when the parent was cancelled `superseded by <ids>`. The server does not refuse this close today (task 12940 tracks the server-side refusal). The close would cascade `close_only` to the residue member and leave its children undecided. So before ANY `stale_task_scoped` close of an L2, whichever citation it quotes, read each id in its compact row's `member_ids` with `mcp__escalation__get_escalation(escalation_id=<id>)` and apply the [residue discriminator](#cancel-children-residue-records-cancelled-parent--promote-never-close-or-resume). If any member matches, leave the L2 for the human.
 
 **Stamp `resolution_class="benign"` on every one of these three closes.** They are allowlisted precisely *because* they are predictably benign — a superseded sweep, a self-cleared infra probe, or a stale/terminal task-scoped record is a confirmed **no-action** close (the escalation's stated condition already resolved itself; nothing was fixed or decided). Passing the class explicitly keeps the archived record's provenance **stamped, not inferred** by the origin analytics panel — see [Classify the resolution](#classify-the-resolution-resolution_class).
 
@@ -382,7 +384,8 @@ Every auto-closed L2 **MUST** be enumerated in the rotation digest — see [Dige
    e. Close each stranded member (its L2's cascade missed it) — see Draining pending escalations
    (Member L1s stay pending at L1 after promotion; without this filter every cycle re-scans
     and re-promotes the same items, inflating the counter and re-spending RCA budget)
-4. Apply shallow RCA across work_batch — detect causal clusters (see Shallow-by-default RCA)
+4. Apply shallow RCA across work_batch — detect causal clusters (see Shallow-by-default RCA);
+   a cancel-children residue record never joins one (see Case B — causal cluster)
 5. For each escalation in work_batch, apply exactly one terminal disposition (see Terminal dispositions):
    resolve it (autonomous dispatch: path-guard scope_violation closes / dependency / stranded),
    file-and-resolve it (Convert to tracked work, including cleanup_needed and review_suggestions), or

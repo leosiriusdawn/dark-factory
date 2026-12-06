@@ -81,7 +81,7 @@ On success the result lists `executed`: what was done to each child. A refusal n
 1. `get_cancel_children(<parent>, project_root)` on the cancelled parent.
 2. Decide only the live residue: rows without an `existing_disposition` for this parent. Steps 2–4 apply unchanged.
 3. `set_task_status(<parent>, 'cancelled', project_root, children={<that subset>})`. Coverage is not required. Expect `{success, no_op, late_disposition, executed}`. A `superseded_by` stamped by a reconciliation-stage caller comes back `superseded_by_stamped: false`.
-4. Close with `resolve_issue(<escalation_id>, <resolution>, action='close_only', ...)`: the L2 that holds the residue record when there is one (its cascade closes the record), else the record itself. Never `abandon` it: the task is already cancelled.
+4. Close with `resolve_issue(<escalation_id>, <resolution>, action='close_only', ...)`: the L2 that holds the residue record when there is one (its cascade closes the record), else the record itself. When that L2 holds more than one residue record, close it only after the late run for each of their parents. Never `abandon` it: the task is already cancelled.
 
 ## What this skill never does
 
