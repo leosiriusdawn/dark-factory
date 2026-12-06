@@ -19,13 +19,17 @@ RED phase (step-13): both assertions fail today —
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _orch_helpers import pydantic_spec
 from _recording_event_store import _RecordingEventStore
 from _workflow_helpers import fixed_prompt
+from shared.billing_mode import BillingMode
 from shared.process_cost import ProcessCostBasis
 
 from orchestrator.agents.invoke import AgentResult
@@ -46,7 +50,10 @@ _TURN_CEILING = 50
 
 
 def _make_workflow(
-    *, event_store: _RecordingEventStore, cost_store: MagicMock | None = None,
+    *,
+    event_store: _RecordingEventStore,
+    cost_store: MagicMock | None = None,
+    usage_gate: MagicMock | None = None,
 ) -> TaskWorkflow:
     """Minimal TaskWorkflow instance for ``_invoke`` telemetry/param-wiring tests.
 
@@ -79,6 +86,14 @@ def _make_workflow(
     # do not assert on sandbox wiring; disable the sandbox block so _invoke does
     # not call compute_write_set(cwd) on a non-worktree path (task 2905 α3).
     cfg.sandbox.enabled = False
+    # Concrete billing inputs, so _invoke's billing decision reads real values
+    # whenever a test drives the real _build_agent_env.
+    cfg.billing_mode = BillingMode.POOL
+    cfg.env_overrides = {}
+    cfg.role_env_overrides = {}
+    cfg.jobserver.agent_env.return_value = {}
+    cfg.cpu_priority.agent_env.return_value = {}
+    cfg.cpu_governance.agent_env.return_value = {}
 
     return TaskWorkflow(
         assignment=assignment,
@@ -89,6 +104,7 @@ def _make_workflow(
         mcp=MagicMock(),
         event_store=event_store,  # type: ignore[arg-type]
         cost_store=cost_store,  # type: ignore[arg-type]
+        usage_gate=usage_gate,
     )
 
 
@@ -412,3 +428,101 @@ class TestInvokeForwardsProgressExtensionParams:
             f'expected absolute_cap_secs={_INVOCATION_TIMEOUT_SENTINEL!r}; '
             f'got {call_kwargs.get("absolute_cap_secs")!r}'
         )
+
+
+_CANARY_KEY = 'sk-canary-test'
+
+
+@pytest.mark.asyncio
+class TestInvokeBillingMode:
+    """``_invoke`` bills a key-carrying claude invocation to the API key, skipping
+    the OAuth pool, and records the effective mode on the row and the event."""
+
+    async def _drive(
+        self,
+        tmp_path: Path,
+        *,
+        billing_mode: BillingMode,
+        role_env_overrides: dict[str, dict[str, str]],
+        backend: str = 'claude',
+    ) -> tuple[MagicMock, Mapping[str, Any], dict[str, Any], Mapping[str, Any]]:
+        """Run ``_invoke`` through the real ``_build_agent_env``; give back
+        ``(usage_gate, invoke_with_cap_retry kwargs, invocation_end data,
+        save_invocation kwargs)``."""
+        rec = _RecordingEventStore()
+        cost_store = _recording_cost_store()
+        usage_gate = MagicMock(name='usage_gate')
+        wf = _make_workflow(event_store=rec, cost_store=cost_store, usage_gate=usage_gate)
+        wf.config.billing_mode = billing_mode
+        wf.config.role_env_overrides = role_env_overrides
+        wf.config.backends.implementer = backend
+        mock_invoke = AsyncMock(
+            return_value=AgentResult(success=True, output='ok', subtype='success'),
+        )
+
+        with patch('orchestrator.workflow.invoke_with_cap_retry', new=mock_invoke):
+            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('p'), cwd=tmp_path)
+
+        entries = [entry for (etype, entry) in rec.events if etype == EventType.invocation_end]
+        assert len(entries) == 1, f'expected exactly one invocation_end event; got {rec.events!r}'
+        cost_store.save_invocation.assert_awaited_once()
+        return (
+            usage_gate,
+            mock_invoke.call_args.kwargs,
+            entries[0]['data'],
+            cost_store.save_invocation.call_args.kwargs,
+        )
+
+    async def test_api_with_key_skips_the_pool_and_records_api(self, tmp_path: Path) -> None:
+        _, invoke_kw, data, save_kw = await self._drive(
+            tmp_path,
+            billing_mode=BillingMode.API,
+            role_env_overrides={'implementer': {'ANTHROPIC_API_KEY': _CANARY_KEY}},
+        )
+
+        assert invoke_kw['usage_gate'] is None
+        assert invoke_kw['env_overrides']['ANTHROPIC_API_KEY'] == _CANARY_KEY
+        assert save_kw['billing_mode'] is BillingMode.API
+        assert data['billing_mode'] == 'api'
+
+    async def test_api_without_key_keeps_the_pool_records_pool_and_warns(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        with caplog.at_level(logging.WARNING, logger='shared.billing_mode'):
+            usage_gate, invoke_kw, data, save_kw = await self._drive(
+                tmp_path, billing_mode=BillingMode.API, role_env_overrides={},
+            )
+
+        assert invoke_kw['usage_gate'] is usage_gate
+        assert save_kw['billing_mode'] is BillingMode.POOL
+        assert data['billing_mode'] == 'pool'
+        gap_warnings = [
+            r.getMessage() for r in caplog.records
+            if r.name == 'shared.billing_mode' and r.levelno == logging.WARNING
+        ]
+        assert len(gap_warnings) == 1, gap_warnings
+        assert 'implementer' in gap_warnings[0]
+
+    async def test_pool_keeps_the_pool_and_records_pool(self, tmp_path: Path) -> None:
+        usage_gate, invoke_kw, data, save_kw = await self._drive(
+            tmp_path, billing_mode=BillingMode.POOL, role_env_overrides={},
+        )
+
+        assert invoke_kw['usage_gate'] is usage_gate
+        assert save_kw['billing_mode'] is BillingMode.POOL
+        assert data['billing_mode'] == 'pool'
+
+    async def test_non_claude_backend_records_no_mode_and_keeps_the_gate(
+        self, tmp_path: Path,
+    ) -> None:
+        usage_gate, invoke_kw, data, save_kw = await self._drive(
+            tmp_path,
+            billing_mode=BillingMode.API,
+            role_env_overrides={'implementer': {'ANTHROPIC_API_KEY': _CANARY_KEY}},
+            backend='codex',
+        )
+
+        assert invoke_kw['usage_gate'] is usage_gate
+        assert save_kw['billing_mode'] is None
+        assert 'billing_mode' in data
+        assert data['billing_mode'] is None

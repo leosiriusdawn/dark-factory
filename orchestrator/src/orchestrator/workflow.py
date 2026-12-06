@@ -35,6 +35,7 @@ from escalation.classify import (
 from escalation.dedupe import submit_or_dedupe
 from escalation.pins import is_queue_handoff, needs_human
 from pydantic import ValidationError
+from shared.billing_mode import BillingMode, invocation_billing_mode
 from shared.branch_names import canonical_queued_branch_name
 from shared.cli_invoke import (
     PROGRESS_TIMEOUT_RESUME_PROMPT,
@@ -15940,6 +15941,11 @@ class TaskWorkflow:
         if role.name == 'architect':
             self._architect_spawn_session_id = session_id_val
 
+        agent_env = self._build_agent_env(role)
+        billing = invocation_billing_mode(
+            self.config.billing_mode, backend=backend_val, child_env=agent_env, role=role.name,
+        )
+
         sidecar = InvocationSidecar.open(
             self.artifacts,
             task_id=str(self.task_id),
@@ -15955,7 +15961,8 @@ class TaskWorkflow:
             async with self.git_ops.lane_in_use(cwd):
                 system_prompt = self._resolve_role_system_prompt(role, model)
                 result = await invoke_with_cap_retry(
-                    usage_gate=self.usage_gate,
+                    # An api invocation skips the OAuth pool: shared/src/shared/billing_mode.py.
+                    usage_gate=None if billing is BillingMode.API else self.usage_gate,
                     label=f'Task {self.task_id} [{role.name}]',
                     config_dir=self._config_dir,
                     invoke_fn=invoke_agent,
@@ -16007,7 +16014,7 @@ class TaskWorkflow:
                     # only for implementer/debugger, so a judge entry contributes
                     # only its own literal keys.  Cap hits on Claude API are handled
                     # by UsageGate account failover (wired in runner.py for eval mode).
-                    env_overrides=self._build_agent_env(role),
+                    env_overrides=agent_env,
                     # Spawn-identity env for the SessionStart hook (task 2512) —
                     # independent of env_overrides (None by default for
                     # merger/judge/reviewer); spawn_env is built for every role.
@@ -16238,6 +16245,7 @@ class TaskWorkflow:
                     # 5818); mirrors the steward emitter.
                     'cost_basis': result.cost_basis.value,
                     'cost_delta_clamped': result.cost_delta_clamped,
+                    'billing_mode': billing.value if billing else None,
                 },
             )
 
@@ -16272,6 +16280,7 @@ class TaskWorkflow:
                     capped=capped,
                     capped_reason=capped_reason,
                     model_id=result.model_id,
+                    billing_mode=billing,
                     started_at=started_at,
                     completed_at=completed_at,
                 )
