@@ -1386,7 +1386,7 @@ class TestInvocationsSchemaColumns:
 
         assert set(_invocation_columns(db)) >= _NEW_INVOCATION_COLUMNS_SET
 
-    async def test_new_columns_are_declared_last(self, tmp_path: Path):
+    async def test_cap_columns_directly_follow_completed_at(self, tmp_path: Path):
         """On a FRESH DB the two new columns directly follow ``completed_at``, in order.
 
         Columns added later still append after them (``billing_mode`` is pinned

@@ -872,9 +872,12 @@ role_env_overrides: {}
 
 # Which Anthropic billing claude invocations run under: "pool" (the OAuth
 # account pool, the default) or "api" (a direct ANTHROPIC_API_KEY, billed as
-# cash). Each invocation's row in the invocations ledger records the mode it
-# EFFECTIVELY ran under: under "api" a role whose env carries no key still
-# leases a pool account and records pool (with a WARNING naming the role).
+# cash). Each invocation's row in the invocations ledger records the DECLARED
+# mode, narrowed to pool when the claude child env carries no direct key:
+# under "api" a role whose env carries no key still leases a pool account and
+# records pool (with a WARNING naming the role). Under "pool" a role whose env
+# DOES carry a key bills the key (the CLI prefers it) yet records pool; that
+# route is warned at config load.
 # An api invocation skips the OAuth lease entirely, so a key failure is
 # returned to the workflow rather than failing over to the pool.
 #

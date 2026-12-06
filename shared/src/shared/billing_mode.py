@@ -6,6 +6,7 @@ import enum
 import logging
 from collections.abc import Mapping
 
+from shared.backends import Backend
 from shared.secret_env import ENDPOINT_BASE_URL_VAR
 
 __all__ = ['ANTHROPIC_API_KEY_VAR', 'BillingMode', 'bills_api_key', 'invocation_billing_mode']
@@ -13,7 +14,6 @@ __all__ = ['ANTHROPIC_API_KEY_VAR', 'BillingMode', 'bills_api_key', 'invocation_
 logger = logging.getLogger(__name__)
 
 ANTHROPIC_API_KEY_VAR = 'ANTHROPIC_API_KEY'
-_CLAUDE_BACKEND = 'claude'
 
 
 class BillingMode(enum.StrEnum):
@@ -34,7 +34,14 @@ def invocation_billing_mode(
     child_env: Mapping[str, str] | None,
     role: str,
 ) -> BillingMode | None:
-    if backend != _CLAUDE_BACKEND:
+    """The billing an invocation's ledger row records: *declared*, narrowed to pool when keyless.
+
+    API only when api was declared and *child_env* carries a direct key; POOL
+    for every other claude invocation, including a key-carrying env under a
+    declared pool, which the CLI bills to the key (the orchestrator config
+    warns about that route at load); None for a non-claude backend.
+    """
+    if backend != Backend.CLAUDE:
         return None
     if declared is not BillingMode.API:
         return BillingMode.POOL

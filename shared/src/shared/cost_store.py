@@ -294,9 +294,12 @@ class CostStore(AsyncSqliteBase):
         one, or is None when the run was not capped.  ``capped`` must equal
         ``capped_reason is not None``; see :func:`_checked_cap_reason`.
 
-        ``billing_mode`` is the Anthropic billing the invocation actually ran
-        under (``shared.billing_mode``), or None when the writer did not record
-        it; a value outside the vocabulary raises ValueError.
+        ``billing_mode`` is the declared billing narrowed to pool when the
+        claude child env carries no direct key
+        (``shared/src/shared/billing_mode.py::invocation_billing_mode``), so a
+        key-carrying env under a declared pool is recorded pool; None when the
+        writer did not record it.  A value outside the vocabulary raises
+        ValueError.
         """
         reason = _checked_cap_reason(capped=capped, capped_reason=capped_reason)
         billing = None if billing_mode is None else BillingMode(billing_mode)
