@@ -23,6 +23,7 @@ import os
 import shlex
 import socket
 import stat
+import string
 import subprocess
 import sys
 import tempfile
@@ -133,35 +134,81 @@ def _python_module(argv: Sequence[str]) -> str | None:
 
 
 def classify_spawn(
-    argv: Sequence[str], *, path_env: str, repo_root: Path, temp_root: Path, cwd: str | None = None,
+    argv: Sequence[str], *, environ: Mapping[str, str], repo_root: Path, temp_root: Path, cwd: str | None = None,
 ) -> CostClass:
-    """The class a spawn of *argv* in *cwd* requires; *path_env* resolves a bare executable name.
+    """The class a spawn of *argv* in *cwd* with the environment *environ* requires.
 
-    A relative program path resolves against *cwd*, the spawn's working
-    directory (this process's own when None). The spawn requires the most any
-    command it runs does: see ``_commands_run``.
+    A bare program name resolves on PATH, and a relative program path against
+    *cwd*, the spawn's working directory (this process's own when None). The
+    spawn requires the most any command it runs does: see ``_commands_run``.
     """
-    roots = {'path_env': path_env, 'repo_root': repo_root, 'temp_root': temp_root, 'cwd': cwd}
+    roots = {'repo_root': repo_root, 'temp_root': temp_root, 'cwd': cwd}
     return max(
-        (_classify_program(command, **roots) for command in _commands_run(argv)),
+        (_classify_program(run.argv, path_env=run.path, **roots) for run in _commands_run(argv, environ)),
         default=CostClass.MEDIUM,
     )
 
 
-def _commands_run(argv: Sequence[str]) -> list[Sequence[str]]:
+@dataclass(frozen=True)
+class _Run:
+    """One command a spawn runs, and the PATH its program resolves on."""
+
+    argv: Sequence[str]
+    path: str
+
+
+@dataclass(frozen=True)
+class _SimpleCommand:
+    """A command's words, after the NAME=VALUE assignments that open it."""
+
+    assignments: tuple[str, ...]
+    words: tuple[str, ...]
+
+
+def _commands_run(argv: Sequence[str], environ: Mapping[str, str]) -> list[_Run]:
     """*argv*, then, recursively, the command each exec wrapper runs and the commands each -c script runs."""
-    run: list[Sequence[str]] = []
-    pending: list[Sequence[str]] = [argv]
+    run: list[_Run] = []
+    pending = [_Run(argv, os.pathsep.join(os.get_exec_path(environ)))]
     while pending:
         command = pending.pop()
         run.append(command)
-        wrapper = _EXEC_WRAPPERS.get(os.path.basename(command[0]))
+        wrapper = _EXEC_WRAPPERS.get(os.path.basename(command.argv[0]))
         if wrapper is None:
-            pending.extend(_shell_commands(command))
-        else:
-            wrapped = _wrapped_command(command, wrapper)
-            pending.extend([] if wrapped is None else [wrapped])
+            pending.extend(_script_runs(_shell_commands(command.argv), command.path, environ))
+            continue
+        wrapped = _wrapped_command(command.argv, wrapper)
+        if wrapped is not None:
+            pending.append(_Run(wrapped.words, _path_after(wrapped.assignments, command.path, environ)))
     return run
+
+
+def _script_runs(statements: Iterable[_SimpleCommand], path: str, environ: Mapping[str, str]) -> list[_Run]:
+    """The commands a script's *statements* run, each on the PATH in force there.
+
+    A statement of assignments only, or an ``export``, sets PATH for the rest of
+    the script; the assignments opening a command set it for that command alone.
+    """
+    runs: list[_Run] = []
+    for statement in statements:
+        if not statement.words:
+            path = _path_after(statement.assignments, path, environ)
+        elif statement.words[0] == 'export':
+            path = _path_after(statement.words[1:], path, environ)
+        else:
+            runs.append(_Run(statement.words, _path_after(statement.assignments, path, environ)))
+    return runs
+
+
+_PATH = 'PATH'
+
+
+def _path_after(assignments: Iterable[str], path: str, environ: Mapping[str, str]) -> str:
+    """*path* once each PATH=VALUE in *assignments* applies, ``$NAME`` and ``${NAME}`` read from *environ*."""
+    for assignment in assignments:
+        name, equals, value = assignment.partition('=')
+        if equals and name == _PATH:
+            path = string.Template(value).safe_substitute({**environ, _PATH: path})
+    return path
 
 
 @dataclass(frozen=True)
@@ -196,8 +243,8 @@ _EXEC_WRAPPERS = MappingProxyType({
 })
 
 
-def _wrapped_command(argv: Sequence[str], wrapper: _ExecWrapper) -> Sequence[str] | None:
-    """The command *wrapper*'s *argv* runs; None when it only looks one up or names none.
+def _wrapped_command(argv: Sequence[str], wrapper: _ExecWrapper) -> _SimpleCommand | None:
+    """The command *wrapper*'s *argv* runs, with the assignments it makes; None when it only looks one up or names none.
 
     Any ``-…`` word is an option (an attached value, ``--signal=KILL``, nice's
     legacy ``-19``, env's lone ``-``); a listed one also takes the next word.
@@ -212,10 +259,11 @@ def _wrapped_command(argv: Sequence[str], wrapper: _ExecWrapper) -> Sequence[str
             start += 1
             break
         start += 2 if option in wrapper.options_with_a_value else 1
+    assigned_from = start
     while wrapper.assignments and start < len(words) and _is_assignment(words[start]):
         start += 1
     command = words[start + wrapper.operands:]
-    return command or None
+    return _SimpleCommand(tuple(words[assigned_from:start]), tuple(command)) if command else None
 
 
 _SHELLS = frozenset({'sh', 'bash', 'dash', 'zsh'})
@@ -263,11 +311,12 @@ def _shell_script(argv: Sequence[str]) -> str | None:
     return script if command_mode and not noexec else None
 
 
-def _shell_commands(argv: Sequence[str]) -> list[list[str]]:
+def _shell_commands(argv: Sequence[str]) -> list[_SimpleCommand]:
     """The simple commands a ``<shell> [options] -c SCRIPT`` argv runs, best effort; none for any other argv.
 
-    Newlines, operators and grouping separate commands; a keyword or an
-    assignment opening a command is not its program.
+    Newlines, operators and grouping separate commands. A keyword opening a
+    command is not its program, and the assignments opening it are kept apart;
+    a statement of assignments only has no words.
     """
     script = _shell_script(argv)
     if script is None:
@@ -279,13 +328,19 @@ def _shell_commands(argv: Sequence[str]) -> list[list[str]]:
         words = list(lexer)
     except ValueError:
         return []
-    commands: list[list[str]] = [[]]
+    statements: list[tuple[list[str], list[str]]] = [([], [])]
     for word in words:
+        assignments, command = statements[-1]
         if _is_separator(word):
-            commands.append([])
-        elif commands[-1] or not (word in _SHELL_KEYWORDS or _is_assignment(word)):
-            commands[-1].append(word)
-    return [command for command in commands if command]
+            statements.append(([], []))
+        elif command:
+            command.append(word)
+        elif _is_assignment(word):
+            assignments.append(word)
+        elif word not in _SHELL_KEYWORDS:
+            command.append(word)
+    return [_SimpleCommand(tuple(assignments), tuple(command)) for assignments, command in statements
+            if assignments or command]
 
 
 class _CommentEndsAtItsNewline(io.StringIO):
@@ -294,7 +349,7 @@ class _CommentEndsAtItsNewline(io.StringIO):
     shlex skips a comment with ``readline``; the newline it leaves still separates commands.
     """
 
-    def readline(self, size: int | None = -1, /) -> str:
+    def readline(self, size: int = -1, /) -> str:
         line = super().readline(size)
         if line.endswith('\n'):
             self.seek(self.tell() - 1)
@@ -581,9 +636,8 @@ def _spawn_call(
     env: Mapping[str, str] | None = None, cwd: str | bytes | os.PathLike[str] | None = None,
 ) -> CostfulCall:
     classified = [os.fsdecode(executable) if executable is not None else argv[0], *argv[1:]]
-    path_env = os.pathsep.join(os.get_exec_path(env))
     required = classify_spawn(
-        classified, path_env=path_env, repo_root=REPO_ROOT, temp_root=_SESSION_TEMP_ROOT,
+        classified, environ=os.environ if env is None else env, repo_root=REPO_ROOT, temp_root=_SESSION_TEMP_ROOT,
         cwd=None if cwd is None else os.fsdecode(cwd),
     )
     return CostfulCall(CallKind.SPAWN, shlex.join(argv), required)
