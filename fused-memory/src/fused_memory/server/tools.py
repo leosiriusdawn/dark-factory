@@ -341,6 +341,18 @@ class _FindingGuardOutcome(NamedTuple):
     motivating: list[dict[str, Any]]
 
 
+class _CascadeFindingClearance(NamedTuple):
+    """The cascade pre-flight's answer: one refusal, or per-record citers.
+
+    A refusal carries empty maps: nothing is reported for a cascade that
+    never runs.
+    """
+
+    rejection: dict[str, Any] | None
+    dangled_by_id: dict[str, list[dict[str, Any]]]
+    motivating_by_id: dict[str, list[dict[str, Any]]]
+
+
 # ---------------------------------------------------------------------------
 # Scheduler-override constants
 #
@@ -1996,9 +2008,12 @@ def create_mcp_server(
         'blocked[] carries its own error_type and citing_tasks or '
         'citing_findings, so fix them in one pass rather than one refusal at a '
         'time: supply replacement_memory_id for task citations (it is applied '
-        'to the WHOLE cascade set, not just the target), or pass '
+        'to the WHOLE cascade set, not just the target). For a finding citer '
+        'that is the finding recommending this cascade (read its '
+        'suggested_action), name its finding_id in motivating_finding_ids, '
+        'which likewise applies to the WHOLE cascade set. Only otherwise pass '
         "metadata={'allow_dangling_citations': True} to accept dangling every "
-        'listed citation deliberately. If neither fits, delete or reparent the '
+        'listed citation deliberately. If none fits, delete or reparent the '
         'named descendants individually first — each then pays its own gate — '
         'and retry the cascade once they are clear.'
     )
@@ -3192,11 +3207,12 @@ def create_mcp_server(
         allow_dangling_citations: bool = False,
         *,
         replacement_cache: dict[tuple[str, str], Any] | None = None,
-    ) -> tuple[dict[str, Any] | None, dict[str, list[dict[str, Any]]]]:
+        motivating_finding_ids: frozenset[str] = frozenset(),
+    ) -> _CascadeFindingClearance:
         """Refuse a cascade if ANY record it would destroy is still cited.
 
-        Returns ``(rejection, dangled_finding_citers_by_id)``. Each record
-        meets the read-only finding guard (task 5151) before the task gate,
+        Each record meets the read-only finding guard (task 5151) before the
+        task gate, with the same *motivating_finding_ids* for every record,
         and this is the only finding scan a cascade pays for: it precedes the
         mutating ``_cascade_citation_repoint_pass``, so a finding refusal
         leaves nothing repointed.
@@ -3265,15 +3281,21 @@ def create_mcp_server(
             else None
         )
         blocked: list[dict[str, Any]] = []
-        dangled_finding_citers: dict[str, list[dict[str, Any]]] = {}
+        dangled_by_id: dict[str, list[dict[str, Any]]] = {}
+        motivating_by_id: dict[str, list[dict[str, Any]]] = {}
         for target in cascade_ids:
             finding_outcome = await _finding_citation_guard(
-                target, store, allow_dangling_citations=allow_dangling_citations,
+                target,
+                store,
+                allow_dangling_citations=allow_dangling_citations,
+                motivating_finding_ids=motivating_finding_ids,
             )
             if finding_outcome.rejection:
                 blocked.append(finding_outcome.rejection)
-            elif finding_outcome.dangled:
-                dangled_finding_citers[target] = finding_outcome.dangled
+            if finding_outcome.dangled:
+                dangled_by_id[target] = finding_outcome.dangled
+            if finding_outcome.motivating:
+                motivating_by_id[target] = finding_outcome.motivating
             rejection, _ = await _citation_repoint_gate(
                 target,
                 store,
@@ -3293,18 +3315,22 @@ def create_mcp_server(
                 blocked.append(rejection)
 
         if not blocked:
-            return None, dangled_finding_citers
+            return _CascadeFindingClearance(None, dangled_by_id, motivating_by_id)
         blocked_records = len({entry['memory_id'] for entry in blocked})
-        return _cascade_gate_rejection(
-            memory_id,
-            len(cascade_ids),
-            blocked,
-            error=(
-                f'{blocked_records} of the {len(cascade_ids)} record(s) a '
-                f'cascade delete of {memory_id} would destroy still have live '
-                'task or finding citations. Nothing was deleted.'
+        return _CascadeFindingClearance(
+            _cascade_gate_rejection(
+                memory_id,
+                len(cascade_ids),
+                blocked,
+                error=(
+                    f'{blocked_records} of the {len(cascade_ids)} record(s) a '
+                    f'cascade delete of {memory_id} would destroy still have '
+                    'live task or finding citations. Nothing was deleted.'
+                ),
             ),
-        ), {}
+            {},
+            {},
+        )
 
     def _cascade_gate_rejection(
         memory_id: str,
@@ -6124,11 +6150,12 @@ def create_mcp_server(
                 and neither escape was given
                 (``CascadeCitationGateRejected``, whose ``blocked[]`` names
                 every offending record with its own citers, so the set is
-                fixed in one pass rather than one refusal at a time). Both
-                escapes apply to the ENTIRE cascade set, not just the target:
-                ``replacement_memory_id`` repoints every cited record in it,
-                and ``allow_dangling_citations`` accepts dangling every one of
-                them. A cascade set that cannot be fully enumerated is also
+                fixed in one pass rather than one refusal at a time). All
+                three escapes apply to the ENTIRE cascade set, not just the
+                target: ``replacement_memory_id`` repoints every cited record
+                in it, ``motivating_finding_ids`` exempts the named findings
+                wherever they cite, and ``allow_dangling_citations`` accepts
+                dangling every one of them. A cascade set that cannot be fully enumerated is also
                 refused (``CascadeCitationScanIncomplete``) — a set the gate
                 could not see is one it cannot prove safe, and destroying
                 unchecked records while reporting them verified is worse than
@@ -6263,7 +6290,7 @@ def create_mcp_server(
         rejection: dict[str, Any] | None = None
         repoint_stats: dict[str, Any] | None = None
         finding_outcome = _FindingGuardOutcome(None, [], [])
-        cascade_dangled_finding_citers: dict[str, list[dict[str, Any]]] = {}
+        cascade_clearance = _CascadeFindingClearance(None, {}, {})
         cascade_ids: list[str] = []
         # Scoped to THIS invocation and passed by reference, so the two
         # cascade passes share one answer about the replacement's existence
@@ -6299,15 +6326,14 @@ def create_mcp_server(
                     cascade_ids, resolved_id, replacement_memory_id,
                 )
             if rejection is None:
-                (
-                    rejection,
-                    cascade_dangled_finding_citers,
-                ) = await _cascade_citation_preflight(
+                cascade_clearance = await _cascade_citation_preflight(
                     cascade_ids, resolved_id, store, project_id, agent_id,
                     replacement_memory_id,
                     allow_dangling_citations=allow_dangling_citations,
                     replacement_cache=replacement_cache,
+                    motivating_finding_ids=motivating_names,
                 )
+                rejection = cascade_clearance.rejection
         if rejection is None and cascade_ids:
             # The pre-flight proved the whole set is clearable; now clear it,
             # in the same deepest-first order, before the delete runs.
@@ -6418,8 +6444,13 @@ def create_mcp_server(
         # is derived from the task gate's stats alone.
         cascade_finding_dangle_stats = {
             record_id: stats
-            for record_id, citers in cascade_dangled_finding_citers.items()
+            for record_id, citers in cascade_clearance.dangled_by_id.items()
             if (stats := _report_dangled_finding_citations(agent_id, record_id, citers))
+        }
+        cascade_finding_motivating_stats = {
+            record_id: stats
+            for record_id, citers in cascade_clearance.motivating_by_id.items()
+            if (stats := _report_motivating_finding_citations(agent_id, record_id, citers))
         }
         result = await memory_service.delete_memory(
             memory_id=resolved_id,
@@ -6441,6 +6472,11 @@ def create_mcp_server(
             result = {
                 **result,
                 'cascade_dangled_finding_citations': cascade_finding_dangle_stats,
+            }
+        if cascade_finding_motivating_stats and isinstance(result, dict):
+            result = {
+                **result,
+                'cascade_motivating_finding_citations': cascade_finding_motivating_stats,
             }
         if victim is not None and isinstance(result, dict):
             result = {
