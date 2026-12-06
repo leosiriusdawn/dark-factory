@@ -46,8 +46,8 @@ class TestLegNode:
         with pytest.raises(ValueError) as refused:
             LegNode('alpha', Leg.TEST)
 
-        assert 'alpha' in str(refused.value)
-        assert 'test' in str(refused.value)
+        assert "module 'alpha'" in str(refused.value)
+        assert f'not the {Leg.TEST} leg' in str(refused.value)
 
     def test_the_lanes_failure_parse_reads_a_leg_node_as_one_failure(self):
         """The surface offline_lane_runs.py reads a detect's failing ids through."""

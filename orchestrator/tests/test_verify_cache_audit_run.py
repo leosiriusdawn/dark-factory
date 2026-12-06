@@ -125,27 +125,28 @@ class _Tree:
 
     def module(self, prefix: str, *, output: str, rc: int, **settings: object) -> Path:
         directory = self.root / prefix
-        directory.mkdir(parents=True, exist_ok=True)
-        (directory / 'orchestrator.yaml').write_text(yaml.safe_dump({
-            'test_command': f'{sys.executable} {self.script} {directory}',
-            **settings,
-        }))
+        self._declare(directory, test_command=f'{sys.executable} {self.script} {directory}', **settings)
         (directory / 'output.txt').write_text(output)
         (directory / 'rc').write_text(str(rc))
         return directory
 
     def leg(self, prefix: str, leg: verify_evidence.Leg, *, output: str, rc: int) -> Path:
-        """Declare *prefix*'s *leg* leg as a fake session in its own dir ``<prefix>/<leg>``, keeping the module's other settings."""
+        """Declare *prefix*'s *leg* leg as a fake session in its own dir ``<prefix>/<leg>``."""
         directory = self.root / prefix
         leg_dir = directory / leg
         leg_dir.mkdir(parents=True, exist_ok=True)
-        config_path = directory / 'orchestrator.yaml'
-        settings = yaml.safe_load(config_path.read_text()) if config_path.exists() else {}
-        settings[verify_evidence.COMMAND_FIELD_BY_LEG[leg]] = f'{sys.executable} {self.script} {leg_dir}'
-        config_path.write_text(yaml.safe_dump(settings))
+        self._declare(directory, **{verify_evidence.COMMAND_FIELD_BY_LEG[leg]: f'{sys.executable} {self.script} {leg_dir}'})
         (leg_dir / 'output.txt').write_text(output)
         (leg_dir / 'rc').write_text(str(rc))
         return leg_dir
+
+    @staticmethod
+    def _declare(directory: Path, **settings: object) -> None:
+        """Merge *settings* into *directory*'s orchestrator.yaml, so ``module`` and ``leg`` calls commute."""
+        directory.mkdir(parents=True, exist_ok=True)
+        config_path = directory / 'orchestrator.yaml'
+        declared = yaml.safe_load(config_path.read_text()) if config_path.exists() else {}
+        config_path.write_text(yaml.safe_dump({**declared, **settings}))
 
     def config(self) -> OrchestratorConfig:
         return load_config(self.config_path)
@@ -648,8 +649,8 @@ class TestAuditLegs:
     async def test_a_legs_child_env_is_the_merge_gates_plus_cache_off(self, tree, capsys, monkeypatch):
         monkeypatch.setenv('ORCH_CONFIG_PATH', '/nonexistent/fake.yaml')
         monkeypatch.setenv('ORCH_AUDIT_PROBE', 'leak')
-        tree.module('beta', output=_GREEN, rc=0, verify_env={'AUDIT_OVERRIDE': 'module'})
         tree.leg('beta', _TYPE, output='0 errors\n', rc=0)
+        tree.module('beta', output=_GREEN, rc=0, verify_env={'AUDIT_OVERRIDE': 'module'})
 
         await audit_run.run_audit(tree.root, tree.config(), tree.root / 'logs')
 
