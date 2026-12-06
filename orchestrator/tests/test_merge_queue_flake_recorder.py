@@ -54,10 +54,12 @@ from orchestrator.flake_ledger import (
     FlakeVerdict,
     ledger_db_path,
     list_open_debt,
+    open_debt,
     read_debt,
     read_due_items,
     read_occurrences,
 )
+from orchestrator.flake_report import build_configured_report, render_report
 from orchestrator.merge_lane.gates import PostMergePyrightResult
 from orchestrator.merge_lane.ports import ProductionVerifier, VerifyPort
 from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
@@ -194,6 +196,7 @@ async def _drive(
     rerun_passes: bool = True,
     max_enospc: int = 1,
     verifier: VerifyPort | None = None,
+    chronic_markers: bool = False,
 ):
     """Drive the REAL ``run_post_merge_verify``.
 
@@ -211,12 +214,14 @@ async def _drive(
 
     ``verify_cross_check_remote_green`` is OFF by default so the dispatched
     verdict's recording is measured on its own; the one case that needs the
-    cross-check turns it on explicitly.
+    cross-check turns it on explicitly.  *chronic_markers* sets
+    ``chronic_flake.enabled`` explicitly for the same reason.
     """
     config = _make_config(tmp_path, merge_verify_breadth='full')
     mc_alpha, mc_beta = _module_config('alpha'), _module_config('beta')
     config._module_configs = {'alpha': mc_alpha, 'beta': mc_beta}
     config.verify_cross_check_remote_green = cross_check
+    config.chronic_flake = config.chronic_flake.model_copy(update={'enabled': chronic_markers})
 
     git_ops = _make_git_ops(tmp_path)
     task_wt = tmp_path / f'task-wt-{task_id}'
@@ -700,3 +705,148 @@ class TestDispatcherEnqueuesDebt:
             'flake_debt_opened_at': row.opened_at,
         }
         assert (block['priority'], block['planning_mode']) == ('medium', True)
+
+
+_CHRONIC = 'test_reify_member.sh'
+# reify tests/infra/run_all.sh::_ra_flaky_chronic_check's WARNING line, byte for byte.
+_CHRONIC_WARNING = (
+    f'WARNING: chronic flaky member {_CHRONIC} (flaky in 4 of last 20 recorded runs; N=3) '
+    f'-- run_all.sh serial retry-once is masking it; observability only, not '
+    f'hard-failing (policy deferred, task #5142)'
+)
+_RETIRED_JSONL = 'data/verify-logs/flaky-ledger.jsonl'
+
+
+def _green_with_marker() -> VerifyResult:
+    """A PASSING verify whose output carries reify's chronic-flaky WARNING line: reify's
+    own retry-once absorbed the red, so the merge gate had nothing to suppress."""
+    return dataclasses.replace(
+        _passing_result(), test_output=f'running tests/infra/run_all.sh\n{_CHRONIC_WARNING}\n',
+    )
+
+
+def _marker_red_on_local() -> _ScriptedRed:
+    """The LOCAL path's port, answering the marked green on the scoped leg."""
+    verifier = _ScriptedRed()
+    verifier.result = _green_with_marker()
+    return verifier
+
+
+@pytest.mark.asyncio
+class TestChronicMarkerFeedsTheLedger:
+    """Boundary row B14 end-to-end: a reify chronic-flaky WARNING line in merge-verify
+    output, with no JSONL ledger present, becomes a ``chronic_marker`` occurrence that
+    the report shows and the drain owns, and never a second de-flake task
+    (plans/flake-ledger-prd.md §5.10, §9 B14).
+
+    Driven through the REAL ``run_post_merge_verify``, the REAL ``run_drain_pass`` and
+    the REAL report, on both hosts.
+    """
+
+    @pytest.mark.parametrize('host', ['remote', 'local'])
+    async def test_the_marker_lands_one_chronic_marker_row(
+        self, tmp_path: Path, host: str,
+    ) -> None:
+        store, queue = _FakeEventStore(), _FakeEscalationQueue()
+        verifier = _marker_red_on_local()
+        runner = _remote_runner(_wired(_green_with_marker())) if host == 'remote' else None
+
+        outcome = await _drive(
+            tmp_path, task_id=f'b14-{host}', runner=runner,
+            event_store=store, escalation_queue=queue,
+            verifier=verifier.port, chronic_markers=True,
+        )
+
+        assert outcome is None, f'a green verify must land; got {outcome!r}'
+        rows = _rows(tmp_path)
+        assert [(r.test_id, r.call_site, r.verdict, r.merge_sha, r.task_id) for r in rows] == [
+            (_CHRONIC, 'chronic_marker', 'passes_in_isolation', _MERGE_SHA, f'b14-{host}'),
+        ]
+        assert _suppression_events(store) == [], 'the merge gate suppressed nothing'
+        assert flake_recorder._merge_flake_suppression_streak == 0
+        assert not (tmp_path / _RETIRED_JSONL).exists()
+
+    async def test_a_test_with_a_live_owner_gets_no_second_task(self, tmp_path: Path) -> None:
+        db = ledger_db_path(tmp_path)
+        project_id = _make_config(tmp_path).fused_memory.project_id
+        client = _FakeLedgerTaskClient()
+        seeded = await open_debt(db, project_id, _CHRONIC, task_client=client)
+        assert seeded is not None and seeded.owner_task_id, seeded
+        assert len(client.submit_calls) == 1
+
+        outcome = await _drive(
+            tmp_path, task_id='b14-owned', runner=_remote_runner(_wired(_green_with_marker())),
+            event_store=_FakeEventStore(), escalation_queue=_FakeEscalationQueue(),
+            chronic_markers=True,
+        )
+        await run_drain_pass(
+            db, project_id,
+            task_client=client, git=None, escalation_queue=EscalationQueue(tmp_path / 'queue'),
+        )
+
+        assert outcome is None
+        assert [r.call_site for r in _rows(tmp_path)] == ['chronic_marker']
+        assert len(client.submit_calls) == 1, client.submit_calls
+        row = read_debt(db, _CHRONIC)
+        assert row is not None
+        assert (row.owner_task_id, row.open_count) == (seeded.owner_task_id, 1)
+        assert _due_items(tmp_path) == []
+
+    async def test_a_first_marker_files_one_task_worded_for_reify(self, tmp_path: Path) -> None:
+        project_id = _make_config(tmp_path).fused_memory.project_id
+        client = _FakeLedgerTaskClient()
+
+        await _drive(
+            tmp_path, task_id='b14-first', runner=_remote_runner(_wired(_green_with_marker())),
+            event_store=_FakeEventStore(), escalation_queue=_FakeEscalationQueue(),
+            chronic_markers=True,
+        )
+        await run_drain_pass(
+            ledger_db_path(tmp_path), project_id,
+            task_client=client, git=None, escalation_queue=EscalationQueue(tmp_path / 'queue'),
+        )
+
+        (block,) = client.submit_calls
+        assert block['title'] == (
+            'Flake debt: test_reify_member.sh — reported chronic by reify run_all.sh, cycle 1'
+        )
+        assert block['metadata']['flake_debt_call_site'] == 'chronic_marker'
+
+    async def test_the_report_shows_the_chronic_marker_on_the_tests_chain(
+        self, tmp_path: Path,
+    ) -> None:
+        config = _make_config(tmp_path)
+
+        await _drive(
+            tmp_path, task_id='b14-report', runner=_remote_runner(_wired(_green_with_marker())),
+            event_store=_FakeEventStore(), escalation_queue=_FakeEscalationQueue(),
+            chronic_markers=True,
+        )
+        rendered = render_report(
+            build_configured_report(ledger_db_path(tmp_path), config.flake_ledger),
+        )
+
+        chains = rendered.split('RECURRENCE CHAINS', 1)[1]
+        lines = chains.splitlines()
+        at = lines.index(f'  {_CHRONIC}')
+        occurrences = next(line for line in lines[at:] if 'occurrences:' in line)
+        assert 'chronic_marker=1' in occurrences, chains
+
+    async def test_a_superseded_attempts_marker_is_still_recorded(self, tmp_path: Path) -> None:
+        """reify emits the line only for THIS run's flaky members, so an attempt that is
+        then retried on an infra-transient red still observed a real chronic member."""
+        marked_then_broke = dataclasses.replace(
+            _green_with_marker(), passed=False, summary='disk full', category='disk_full',
+        )
+
+        outcome = await _drive(
+            tmp_path, task_id='b14-superseded',
+            runner=_remote_runner(_wired(marked_then_broke), _wired(_passing_result())),
+            event_store=_FakeEventStore(), escalation_queue=_FakeEscalationQueue(),
+            chronic_markers=True,
+        )
+
+        assert outcome is None, f'the retry was green; expected a land, got {outcome!r}'
+        assert [(r.test_id, r.call_site) for r in _rows(tmp_path)] == [
+            (_CHRONIC, 'chronic_marker'),
+        ]
