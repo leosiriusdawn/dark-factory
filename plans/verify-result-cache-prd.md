@@ -425,6 +425,9 @@ flake) do not block the flip; they are the classes the 09-14 study measured at ~
 runs. After the merge role is `on`, the audit is the net; for the task role the net is
 the full-breadth gate itself.
 
+*Amendment — 2026-12-06 (task 9027).* The merge role's flip also weighs the member-module
+key-input gap recorded in § Pre-conditions for activating.
+
 ## Resolved design decisions
 
 1. **Greens only.** The registry never stores or serves a red. Every measured
@@ -532,7 +535,9 @@ the full-breadth gate itself.
       `preexisting_main_break` (`merge_lane/main_health_probe.py::file_main_health_escalation`).
       Or the verify-cache-audit lane catches it: since the record leg joined the offline-lane
       pass on 2026-12-05, audit passes start every 7–10 h, detect takes about 2–2.7 h and
-      confirm about 2.2–2.8 h, so a stale replay is confirmed about 9–15 h after landing.
+      confirm about 2.2–2.8 h. A stale replay is therefore confirmed from about 4 h after
+      landing (a landing just before a pass starts) to about 15.5 h (one just after), about
+      9 h on average; the ruling's 9–15 h is the average-to-worst span.
     - *Role scope.* The gap reaches main only through the merge role; while `merge_mode` is not
       `on`, a task-role replay still meets the full-breadth gate (A3). Whether the merge role
       may go `on` with this residual open is decided at the flip, against (a) and (b); no leaf
@@ -546,12 +551,13 @@ the full-breadth gate itself.
       over `deployed_sha.py::DeployedSha`); no captured sha, an indeterminate sha, or dirty
       wire-path edits at import makes the decision Unavailable, so the unit runs. A runner: the
       HEAD of its gate checkout (`verify_cache/replay.py::_gate_checkout_code`), the code the
-      dispatcher's handshake pins. The record lane: the recorded head's sha
-      (`verify_cache/record_run.py::_recorded_tree`). A recording's liveness checks only the
-      interpreter and the `uv.lock` blob (`verify_cache/recording.py::_dead_reason`), so it
-      survives a redeploy, but every per-test key carries the current toolchain
-      (`verify_cache/keys.py::test_unit_key`), so per-test entries start over with each new
-      identity, as module entries do.
+      dispatcher's handshake pins.
+    - *What the record lane passes* (ζ1, A3, task 5656): the recorded head's sha
+      (`verify_cache/record_run.py::_recorded_tree`). Of the toolchain, a recording's liveness
+      compares only the interpreter and the `uv.lock` blob, besides its 30-day age limit
+      (`verify_cache/recording.py::_dead_reason`), so it survives a redeploy, but every
+      per-test key carries the current toolchain (`verify_cache/keys.py::test_unit_key`), so
+      per-test entries start over with each new identity, as module entries do.
     - *Rejected alternative:* a hash of the verify-layer modules. It would invalidate keys less
       often, but it is unsound if a relevant module is left out.
     - *Hit-rate cost*, measured on the registry at 2026-12-06T21:16Z: 6 code identities in 12.7
@@ -569,8 +575,9 @@ the full-breadth gate itself.
       (`verify_cache/audit.py::_unit_of`), so per-test replays consumed as `test:<nodeid>` are
       never charged, evicted or counted toward the kill switch. That contradicts decision 3's
       tier-agnostic audit.
-    - Owner: the per-test redesign Leo commissioned on 2026-12-06. No task id existed when this
-      was written.
+    - Owner: follow-up ticket `tkt_0RXV3HPME3662GT17167Z4CPTY` (filed by task 9027). It also
+      owns § Per-test tier's claim that keys "self-heal on every miss", which the 2026-12-06
+      per-test investigation reported false.
 
 ## Cross-PRD relationship (G4)
 
