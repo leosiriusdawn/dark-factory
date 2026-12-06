@@ -204,8 +204,19 @@ refusal stands. Consequences:
 - Observe mode journals no `cancel_children_would_refuse` row for a release of a holder whose
   live dependents are all held.
 - `get_cancel_children` on a holder lists only its non-held children.
-- A held follow-up in a CSV batch with its holder is still stamped `co_cancelled` (§4.10), so the
-  backstop can name it if its own cancel does not land.
+- A held follow-up in a CSV batch with its holder is still stamped `co_cancelled` when the batch
+  cancels the holder first (§4.10, row 47; §10 T10's children-before-parents order would change
+  that). The backstop cannot name it, because it is no longer the holder's relative. The
+  release's promotion drops its holder edge
+  (`fused-memory/src/fused_memory/middleware/followup_hold.py::promote`;
+  `followup_hold.py::held_by` reads a promoted row as not held), and its `spawned_from` names the
+  task that filed it, not the holder, so
+  `fused-memory/src/fused_memory/middleware/cancel_children_gate.py::enumerate_family` no longer
+  finds it. A follow-up whose promotion was deferred stays held, and the backstop's enumeration
+  (§4.11, through `get_cancel_children`, which lists only non-held children, per the bullet
+  above) excludes it too. A held follow-up whose own cancel fails therefore stays live with no
+  residue record on the holder; its failure is reported only in the CSV call's per-id result
+  (§4.10).
 
 The rule is keyed on the parent being a holder, never on `release_holder`, so for a holder whose
 live dependents are all held the gate never pre-empts holder protection. Both enforcement points
@@ -746,8 +757,9 @@ ints only for now. T5 the stamp RMW race when two parents of one child are cance
 `state.py`. T9 whether the sweep auto-closes a residue record once a late disposition clears it.
 T10 batch order: a CSV or `commit_planning` cancel runs its ids in the order given
 (`TaskInterceptor.set_task_status`), so a parent listed before its in-batch child (row 35's
-`"P,C1"`, row 47's `"P,H"`) can have its backstop re-read the child before the child's cancel
-lands and file a false `co_cancel_failed` residue — the row-34 race in miniature; ordering each
+`"P,C1"`) can have its backstop re-read the child before the child's cancel lands and file a
+false `co_cancel_failed` residue — the row-34 race in miniature (row 47's `"P,H"` cannot: the
+backstop cannot name a held follow-up, §4.3); ordering each
 batch children-before-parents would close it as §4.12 does (follow-up filed from task 12876);
 that reordering also changes landed behaviour, since a child whose cancel lands first is terminal
 at its parent's gate and so unstamped (row 34): row 47's `co_cancelled` entry on H, the §4.3
