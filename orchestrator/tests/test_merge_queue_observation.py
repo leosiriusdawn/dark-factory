@@ -11,7 +11,7 @@ or is cancelled writes none.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +21,7 @@ from _merge_lane_fakes import (
     FakeClock,
     FakeRemoteRunner,
     FakeVerifier,
+    RecordingEscalations,
     VerifyScript,
     branch_merge_request,
     fails,
@@ -40,9 +41,9 @@ from orchestrator.config import DepthRow, GitConfig, MergeDeepConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
-from orchestrator.merge_lane.verify_dispatch import VerifyDispatcher
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
+from orchestrator.verify_runner import make_flock_contention_result
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
@@ -162,7 +163,7 @@ async def test_each_entrys_verdict_writes_one_row_with_its_tree(tmp_path: Path) 
 
 async def _solo(
     tmp_path: Path, verifier: FakeVerifier, *, remote_runners: tuple[Any, ...] = (),
-    clock: FakeClock | None = None, **overrides: Any,
+    clock: FakeClock | None = None, escalation_queue: Any = None, **overrides: Any,
 ) -> tuple[MergeOutcome, list[dict[str, Any]], MergeRequest]:
     """One request through a fresh lane; its outcome, the rows written, and the request."""
     repo = seed_repo(tmp_path / 'repo')
@@ -173,7 +174,7 @@ async def _solo(
     queue: asyncio.Queue[Any] = asyncio.Queue()
     lane = make_lane(
         git_ops, queue, verifier=verifier, clock=clock, event_store=store,
-        remote_runners=list(remote_runners),
+        remote_runners=list(remote_runners), escalation_queue=escalation_queue,
     )
     outcome = await merge_through_lane(lane, queue, req)
     return outcome, _rows(store), req
@@ -214,11 +215,55 @@ async def test_a_verdict_with_no_evidence_writes_one_row_saying_why(
         assert _facts(row) == VerdictFacts(Evidence.NONE, NoEvidence.SKIPPED, None, 0.0, 'local')
 
 
-def _production_poll_clock() -> FakeClock:
-    """A healthy verify clock whose abort poll really waits a production poll
-    interval, so a verify that halts the queue on its way to a verdict reaches
-    that verdict before the next poll sees the halt, as it does in production."""
-    return FakeClock(content_mtime=1.0, content_tick=1.0, wait_cap=VerifyDispatcher.VERIFY_ABANDON_POLL_SECS)
+class _ContendedRemote(FakeRemoteRunner):
+    """A remote verify host whose persistent merge-verify worktree lock another verify holds."""
+
+    async def run_merge_verify(self, merge_sha: str, spec: Any) -> VerifyResult:
+        self.calls.append(merge_sha)
+        return make_flock_contention_result(self.name, 111, 222)
+
+
+class _ContentionAlarms(RecordingEscalations):
+    """Answers the contention alarm's open-L2 dedup probe: none open."""
+
+    def get_by_task(self, task_id: str, **filters: Any) -> list[Any]:
+        return []
+
+
+async def test_a_lock_contended_verdict_writes_one_infra_row_beside_its_alarm(tmp_path: Path) -> None:
+    alarms = _ContentionAlarms()
+
+    outcome, rows, req = await _solo(
+        tmp_path, FakeVerifier(), remote_runners=(_ContendedRemote('laptop'),),
+        escalation_queue=alarms, verify_host_policy='prefer_remote',
+    )
+
+    assert outcome.status == 'blocked'
+    [row] = rows
+    assert row['data']['request_id'] == req.request_id
+    assert row['data']['facts']['evidence'] == 'none'
+    assert row['data']['facts']['no_evidence'] == NoEvidence.INFRA.value
+    assert _facts(row).host == 'laptop'
+    [alarm] = alarms.filed
+    assert (alarm.category, alarm.level) == ('verify_worktree_contention', 2)
+
+
+class _VerdictFirstClock(FakeClock):
+    """A healthy verify clock whose abort poll returns only once the polled
+    verify has finished: a verify that halts the queue on its way to a verdict
+    has that verdict taken before any abort trigger is read, which is the
+    order the observation contract asks for."""
+
+    def __init__(self) -> None:
+        super().__init__(content_mtime=1.0, content_tick=1.0)
+
+    async def wait_for_any(
+        self, aws: Collection[asyncio.Future[Any]], timeout: float,
+    ) -> set[asyncio.Future[Any]]:
+        self.waits.append(timeout)
+        done, _ = await asyncio.wait(aws, return_when=asyncio.FIRST_COMPLETED)
+        self.mono += timeout
+        return done
 
 
 async def test_a_local_fail_adopted_over_a_remote_green_writes_one_red_row(tmp_path: Path) -> None:
@@ -226,7 +271,7 @@ async def test_a_local_fail_adopted_over_a_remote_green_writes_one_red_row(tmp_p
         tmp_path,
         FakeVerifier(fails(category='test_failure', summary='red on the anchor')),
         remote_runners=(FakeRemoteRunner('laptop'),),
-        clock=_production_poll_clock(),
+        clock=_VerdictFirstClock(),
         verify_host_policy='prefer_remote', verify_cross_check_remote_green=True,
     )
 
