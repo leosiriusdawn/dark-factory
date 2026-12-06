@@ -20,7 +20,9 @@ RED phase (step-13): both assertions fail today —
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -84,8 +86,14 @@ def _make_workflow(
     # do not assert on sandbox wiring; disable the sandbox block so _invoke does
     # not call compute_write_set(cwd) on a non-worktree path (task 2905 α3).
     cfg.sandbox.enabled = False
-    # A concrete mode, so _invoke's billing decision reads a real enum here.
+    # Concrete billing inputs, so _invoke's billing decision reads real values
+    # whenever a test drives the real _build_agent_env.
     cfg.billing_mode = BillingMode.POOL
+    cfg.env_overrides = {}
+    cfg.role_env_overrides = {}
+    cfg.jobserver.agent_env.return_value = {}
+    cfg.cpu_priority.agent_env.return_value = {}
+    cfg.cpu_governance.agent_env.return_value = {}
 
     return TaskWorkflow(
         assignment=assignment,
@@ -437,7 +445,7 @@ class TestInvokeBillingMode:
         billing_mode: BillingMode,
         role_env_overrides: dict[str, dict[str, str]],
         backend: str = 'claude',
-    ) -> tuple[MagicMock, dict, dict, dict]:
+    ) -> tuple[MagicMock, Mapping[str, Any], dict[str, Any], Mapping[str, Any]]:
         """Run ``_invoke`` through the real ``_build_agent_env``; give back
         ``(usage_gate, invoke_with_cap_retry kwargs, invocation_end data,
         save_invocation kwargs)``."""
@@ -445,14 +453,9 @@ class TestInvokeBillingMode:
         cost_store = _recording_cost_store()
         usage_gate = MagicMock(name='usage_gate')
         wf = _make_workflow(event_store=rec, cost_store=cost_store, usage_gate=usage_gate)
-        cfg = wf.config
-        cfg.billing_mode = billing_mode
-        cfg.env_overrides = {}
-        cfg.role_env_overrides = role_env_overrides
-        cfg.jobserver.agent_env.return_value = {}
-        cfg.cpu_priority.agent_env.return_value = {}
-        cfg.cpu_governance.agent_env.return_value = {}
-        cfg.backends.implementer = backend
+        wf.config.billing_mode = billing_mode
+        wf.config.role_env_overrides = role_env_overrides
+        wf.config.backends.implementer = backend
         mock_invoke = AsyncMock(
             return_value=AgentResult(success=True, output='ok', subtype='success'),
         )
