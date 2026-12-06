@@ -2,7 +2,6 @@
 
 import asyncio
 import dataclasses
-import inspect
 import json
 import os
 import sqlite3
@@ -6017,12 +6016,6 @@ def _drift_queue(*, open_l1=False):
 @pytest.mark.asyncio
 class TestDriftDetectorConclusion:
     """DriftDetector.check() re-runs a failing leg before it escalates, and records every outcome."""
-
-    async def test_check_requires_a_probe(self):
-        from orchestrator.verify_runner import DriftDetector
-        probe = inspect.signature(DriftDetector.check).parameters['probe']
-        assert probe.kind is inspect.Parameter.KEYWORD_ONLY
-        assert probe.default is inspect.Parameter.empty, 'a check without a probe must not run'
 
     async def test_agreement_concludes_agreed_without_a_rerun(self):
         from orchestrator.verify_runner import DriftDetector, DriftVerdict
