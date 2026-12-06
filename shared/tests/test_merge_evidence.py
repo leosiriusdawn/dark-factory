@@ -165,8 +165,11 @@ def test_ill_typed_field_names_its_path_and_value(
 
 
 def test_a_non_mapping_row_is_a_decode_error() -> None:
-    with pytest.raises(MergeEvidenceDecodeError):
-        VerdictFacts.from_event_data(['pass'])  # type: ignore[arg-type]
+    with pytest.raises(MergeEvidenceDecodeError) as raised:
+        VerdictFacts.from_event_data(['pass'])
+
+    assert raised.value.field == '<row>'
+    assert raised.value.value == ['pass']
 
 
 def _violation(build) -> MergeEvidenceViolation:

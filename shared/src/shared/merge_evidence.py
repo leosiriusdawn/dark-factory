@@ -106,7 +106,7 @@ class Check:
         return {'kind': self.kind.value, 'module': self.module, 'test_id': self.test_id}
 
     @classmethod
-    def from_event_data(cls, data: Mapping[str, Any]) -> Check:
+    def from_event_data(cls, data: object) -> Check:
         return _decode_check(data, '')
 
 
@@ -130,7 +130,7 @@ class FailingChecks:
         }
 
     @classmethod
-    def from_event_data(cls, data: Mapping[str, Any]) -> FailingChecks:
+    def from_event_data(cls, data: object) -> FailingChecks:
         return _decode_failing(data, '')
 
 
@@ -175,15 +175,15 @@ class VerdictFacts:
         }
 
     @classmethod
-    def from_event_data(cls, data: Mapping[str, Any]) -> VerdictFacts:
-        _require_mapping(data, '')
-        failing = _field(data, '', 'failing', (Mapping, type(None)))
+    def from_event_data(cls, data: object) -> VerdictFacts:
+        row = _require_mapping(data, '')
+        failing = _field(row, '', 'failing', (Mapping, type(None)))
         return cls(
-            evidence=_member(Evidence, _field(data, '', 'evidence', (str,)), 'evidence'),
-            no_evidence=_optional_member(NoEvidence, data, '', 'no_evidence'),
+            evidence=_member(Evidence, _field(row, '', 'evidence', (str,)), 'evidence'),
+            no_evidence=_optional_member(NoEvidence, row, '', 'no_evidence'),
             failing=None if failing is None else _decode_failing(failing, 'failing'),
-            duration_secs=float(_field(data, '', 'duration_secs', (int, float))),
-            host=_field(data, '', 'host', (str,)),
+            duration_secs=float(_field(row, '', 'duration_secs', (int, float))),
+            host=_field(row, '', 'host', (str,)),
         )
 
 
@@ -194,9 +194,10 @@ def _path(at: str, key: str) -> str:
     return f'{at}.{key}' if at else key
 
 
-def _require_mapping(data: object, at: str) -> None:
+def _require_mapping(data: object, at: str) -> Mapping[str, Any]:
     if not isinstance(data, Mapping):
         raise MergeEvidenceDecodeError(at or '<row>', data, 'expected a mapping')
+    return data
 
 
 def _field(data: Mapping[str, Any], at: str, key: str, types: tuple[type, ...]) -> Any:
@@ -228,21 +229,21 @@ def _optional_member(enum: type[_E], data: Mapping[str, Any], at: str, key: str)
     return None if raw is None else _member(enum, raw, _path(at, key))
 
 
-def _decode_check(data: Mapping[str, Any], at: str) -> Check:
-    _require_mapping(data, at)
+def _decode_check(data: object, at: str) -> Check:
+    row = _require_mapping(data, at)
     return Check(
-        kind=_member(CheckKind, _field(data, at, 'kind', (str,)), _path(at, 'kind')),
-        module=_field(data, at, 'module', (str, type(None))),
-        test_id=_field(data, at, 'test_id', (str, type(None))),
+        kind=_member(CheckKind, _field(row, at, 'kind', (str,)), _path(at, 'kind')),
+        module=_field(row, at, 'module', (str, type(None))),
+        test_id=_field(row, at, 'test_id', (str, type(None))),
     )
 
 
-def _decode_failing(data: Mapping[str, Any], at: str) -> FailingChecks:
-    _require_mapping(data, at)
+def _decode_failing(data: object, at: str) -> FailingChecks:
+    row = _require_mapping(data, at)
     checks_at = _path(at, 'checks')
-    raw_checks = _field(data, at, 'checks', (list, tuple))
+    raw_checks = _field(row, at, 'checks', (list, tuple))
     return FailingChecks(
         checks=tuple(_decode_check(raw, f'{checks_at}[{i}]') for i, raw in enumerate(raw_checks)),
-        complete=_field(data, at, 'complete', (bool,)),
-        blocker=_optional_member(ScanBlocker, data, at, 'blocker'),
+        complete=_field(row, at, 'complete', (bool,)),
+        blocker=_optional_member(ScanBlocker, row, at, 'blocker'),
     )

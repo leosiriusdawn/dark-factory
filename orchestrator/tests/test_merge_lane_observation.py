@@ -58,12 +58,11 @@ DISK_FULL = 'E   OSError: [Errno 28] No space left on device'
 
 
 def _result(*, passed: bool = False, **fields: object) -> VerifyResult:
-    defaults: dict[str, object] = {
-        'test_output': '', 'lint_output': '', 'type_output': '',
-        'summary': 'pass' if passed else 'fail',
-        'category': '' if passed else 'test_failure',
-    }
-    return VerifyResult(passed=passed, **{**defaults, **fields})  # type: ignore[arg-type]
+    base = VerifyResult(
+        passed=passed, test_output='', lint_output='', type_output='',
+        summary='pass' if passed else 'fail', category='' if passed else 'test_failure',
+    )
+    return dataclasses.replace(base, **fields)
 
 
 def _failed_lines(*ids: str) -> str:
