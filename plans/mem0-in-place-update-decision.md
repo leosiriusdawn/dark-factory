@@ -949,3 +949,22 @@ the `test_recon_amend_tool_advertisement.py` premise tests: the skill that perfo
 deployment, and `config.yaml`'s `mem0_update:` block returns to fully-commented. §4's code block
 above shows the original single-entry defaults; read it as the design as first shipped, not the
 current values.
+
+### Addendum 2026-12 — metadata-only writes advance `updated_at` (task 4898)
+
+Superseded, for `updated_at` only: §5(b)'s list of what a metadata-only write avoids, which named
+the `updated_at` rewrite, and §5(d)'s bullet "the metadata-only arm … leaves `updated_at`
+untouched". `Mem0Backend.set_payload`, `delete_payload` and `overwrite_payload` now stamp
+`updated_at` in mem0's own format (`datetime.now(UTC).isoformat()`).
+
+Why: `updated_at` is read as a freshness signal by "what changed since T" checks, and an untouched
+value hid metadata-only edits from them. Evidence: reify Mem0 record `12cb03b2`, whose recon
+annotation `x_recon_recurrence_2026_08_23_run_7555069f` left `updated_at` stale.
+
+Still holds: no re-embed, no mem0 history row, and one backend write per route. The delete-keys
+route stays a single Qdrant request (a batch of the key delete and the stamp).
+
+Consequence for readers: `updated_at == created_at` used to mean "content never amended"; it now
+means "never amended in any way". A reader that treats a differing `updated_at` as an amendment
+(e.g. the task-7117 census) now counts metadata-only patches too. mem0's history table still
+records content changes alone, so it remains the record of content amendments.

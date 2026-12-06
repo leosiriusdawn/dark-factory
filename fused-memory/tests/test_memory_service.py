@@ -2194,7 +2194,6 @@ class TestUpdateMemoryMetadataArm:
         assert payload['data'] == 'original content'
         assert payload['hash'] == 'abc123hash'
         assert payload['created_at'] == '2026-01-01T00:00:00+00:00'
-        assert payload['updated_at'] == '2026-01-02T00:00:00+00:00'
         assert payload['user_id'] == 'testproject'
 
     @pytest.mark.asyncio
@@ -2204,22 +2203,15 @@ class TestUpdateMemoryMetadataArm:
         {'metadata_patch': {'topic': 'x'}, 'metadata_delete_keys': ['kind']},
         {'metadata_patch': {'topic': 'x'}, 'metadata_mode': 'replace'},
     ], ids=['patch', 'delete', 'patch_delete', 'replace'])
-    async def test_no_reembed_and_updated_at_untouched(self, service, kwargs):
-        """A cosmetic tag must not perturb ranking or rewrite updated_at.
+    async def test_metadata_only_routes_never_reembed(self, service, kwargs):
+        """A metadata-only route never calls mem0.update: no re-embed, no history row.
 
-        Routing through mem0's Memory.update would re-embed the content, stamp
-        a fresh updated_at and append a history row — for a metadata edit that
-        changed no text at all.
+        The updated_at contract lives with the backend primitives:
+        tests/test_mem0_payload_writes.py.
         """
         await service.update_memory(memory_id='point-1', project_id='test', **kwargs)
 
         self._assert_no_reembed(service)
-        for mock in (service.mem0.overwrite_payload, service.mem0.set_payload):
-            if mock.await_args is not None:
-                payload = mock.await_args.args[1]
-                assert payload.get('updated_at', '2026-01-02T00:00:00+00:00') == (
-                    '2026-01-02T00:00:00+00:00'
-                ), 'updated_at must be byte-identical across a metadata-only edit'
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('kwargs', [
