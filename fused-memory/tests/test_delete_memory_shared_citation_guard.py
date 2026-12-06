@@ -5,8 +5,8 @@ it. This is a different level from ``test_delete_memory_citation_guard.py``'s
 task-metadata gate, which the ruling says is not the hazard; the two are
 wired side by side and each is tested on its own account.
 
-Harness follows ``test_delete_memory_citation_guard.py``, plus a journal fake
-whose ``find_runs_citing_memory`` is an explicitly declared ``AsyncMock``.
+Harness: ``_citation_gate_harness``'s builders, plus a journal fake whose
+corpus reads are explicitly declared ``AsyncMock``s.
 """
 from __future__ import annotations
 
@@ -15,11 +15,16 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _citation_gate_harness import (
+    make_delete_service,
+    make_task_interceptor,
+    task_record,
+    tombstone_ledger,
+)
+from _fastmcp_tool_result import tool_result_dict
 
-from fused_memory.memory_metadata import ParentHasChildrenError
 from fused_memory.reconciliation.journal import ReconciliationJournal
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import DescendantScan
 
 pytestmark = [pytest.mark.whole_tree_guard]
 
@@ -53,45 +58,12 @@ PLAIN_DELETE = {
 }
 
 
-def _parse_result(result):
-    if isinstance(result, list):
-        content = result[0].text if hasattr(result[0], 'text') else str(result[0])
-        return json.loads(content)
-    return result
-
-
-def _task(task_id, status, metadata):
-    return {'id': task_id, 'status': status, 'title': f'task {task_id}', 'metadata': metadata}
-
-
-def _make_service(resolvable=(SURVIVOR,), descendants=(), children=()):
-    svc = AsyncMock()
-    svc.delete_memory = AsyncMock(
-        return_value={'status': 'deleted', 'store': 'mem0', 'id': DOOMED},
+def _make_service(**overrides):
+    return make_delete_service(
+        deleted_id=DOOMED,
+        recon_ledger=tombstone_ledger(),
+        **{'resolvable': (SURVIVOR,), **overrides},
     )
-
-    async def _get(project_id, memory_id):
-        if memory_id in resolvable:
-            return {'id': memory_id, 'content': 'surviving canonical advice', 'metadata': {}}
-        return None
-
-    async def _refuse_if_children(memory_id, *, project_id):
-        if children:
-            raise ParentHasChildrenError(parent_id=memory_id, child_ids=list(children))
-
-    svc.get_memory_by_id = AsyncMock(side_effect=_get)
-    svc.list_descendant_ids = AsyncMock(
-        return_value=DescendantScan(ids=list(descendants), truncated=False),
-    )
-    svc.refuse_if_children = AsyncMock(side_effect=_refuse_if_children)
-    return svc
-
-
-def _make_interceptor(tasks):
-    interceptor = MagicMock()
-    interceptor.get_tasks = AsyncMock(return_value={'tasks': tasks})
-    interceptor.update_task = AsyncMock(return_value={'success': True})
-    return interceptor
 
 
 def _finding(memory_id: str, finding_id: str = 'f-1', **extra) -> dict[str, Any]:
@@ -168,7 +140,7 @@ async def _call_delete(mcp_server, **overrides):
         'agent_id': RECON_AGENT,
     }
     args.update(overrides)
-    return _parse_result(
+    return tool_result_dict(
         await mcp_server._tool_manager.call_tool('delete_memory', args),
     )
 
@@ -182,7 +154,7 @@ class TestSharedFindingCitationBlocked:
         journal = _make_journal(_cited(DOOMED, ('run-a', 'reify'), ('run-b', 'dark_factory')))
         mcp_server = create_mcp_server(
             service,
-            task_interceptor=_make_interceptor([]),
+            task_interceptor=make_task_interceptor([]),
             known_projects=KNOWN_PROJECTS,
             recon_journal=journal,
         )
@@ -219,7 +191,7 @@ class TestSharedFindingCitationBlocked:
     async def test_hint_names_the_override_and_never_a_re_derive(self):
         mcp_server = create_mcp_server(
             _make_service(),
-            task_interceptor=_make_interceptor([]),
+            task_interceptor=make_task_interceptor([]),
             known_projects=KNOWN_PROJECTS,
             recon_journal=_make_journal(_cited(DOOMED, ('run-a', 'reify'))),
         )
@@ -235,7 +207,7 @@ class TestSharedFindingCitationBlocked:
         rows = {DOOMED: [_run_row('run-a', [_finding(DOOMED, superseded_by='f-9')])]}
         mcp_server = create_mcp_server(
             service,
-            task_interceptor=_make_interceptor([]),
+            task_interceptor=make_task_interceptor([]),
             known_projects=KNOWN_PROJECTS,
             recon_journal=_make_journal(rows),
         )
@@ -248,8 +220,8 @@ class TestSharedFindingCitationBlocked:
     @pytest.mark.asyncio
     async def test_refusal_precedes_any_task_repoint(self):
         service = _make_service()
-        interceptor = _make_interceptor([
-            _task('101', 'pending', {'mem0_canonical_entry': DOOMED}),
+        interceptor = make_task_interceptor([
+            task_record('101', 'pending', {'mem0_canonical_entry': DOOMED}),
         ])
         mcp_server = create_mcp_server(
             service,
@@ -273,7 +245,7 @@ class TestSharedCitationGuardScopingAndFailures:
         service = _make_service()
         mcp_server = create_mcp_server(
             service,
-            task_interceptor=_make_interceptor([]),
+            task_interceptor=make_task_interceptor([]),
             known_projects=KNOWN_PROJECTS,
         )
 
@@ -288,7 +260,7 @@ class TestSharedCitationGuardScopingAndFailures:
         service = _make_service()
         mcp_server = create_mcp_server(
             service,
-            task_interceptor=_make_interceptor([]),
+            task_interceptor=make_task_interceptor([]),
             known_projects=KNOWN_PROJECTS,
             recon_journal=journal,
         )
@@ -304,7 +276,7 @@ class TestSharedCitationGuardScopingAndFailures:
         service = _make_service()
         mcp_server = create_mcp_server(
             service,
-            task_interceptor=_make_interceptor([]),
+            task_interceptor=make_task_interceptor([]),
             known_projects=KNOWN_PROJECTS,
             recon_journal=_make_journal(side_effect=RuntimeError('database is locked')),
         )
@@ -329,7 +301,7 @@ class TestSharedCitationGuardScopingAndFailures:
         }
         mcp_server = create_mcp_server(
             service,
-            task_interceptor=_make_interceptor([]),
+            task_interceptor=make_task_interceptor([]),
             known_projects=KNOWN_PROJECTS,
             recon_journal=_make_journal({DOOMED: [unreadable]}),
         )
@@ -348,7 +320,7 @@ class TestSharedCitationGuardScopingAndFailures:
             service = _make_service()
             mcp_server = create_mcp_server(
                 service,
-                task_interceptor=_make_interceptor([]),
+                task_interceptor=make_task_interceptor([]),
                 known_projects=KNOWN_PROJECTS,
                 recon_journal=_make_journal(_cited(DOOMED, ('run-a', 'reify'))),
             )
@@ -379,7 +351,7 @@ class TestSharedCitationGuardScopingAndFailures:
         journal = _make_journal(_cited(SURVIVOR, ('run-a', 'reify')))
         mcp_server = create_mcp_server(
             service,
-            task_interceptor=_make_interceptor([]),
+            task_interceptor=make_task_interceptor([]),
             known_projects=KNOWN_PROJECTS,
             recon_journal=journal,
         )
@@ -408,7 +380,7 @@ class TestAllowDanglingFindingCitations:
     def _server(service, *, tasks=(), journal=None, interceptor=True):
         return create_mcp_server(
             service,
-            task_interceptor=_make_interceptor(list(tasks)) if interceptor else None,
+            task_interceptor=make_task_interceptor(list(tasks)) if interceptor else None,
             known_projects=KNOWN_PROJECTS,
             recon_journal=journal
             or _make_journal(_cited(DOOMED, ('run-a', 'reify'), ('run-b', 'dark_factory'))),
@@ -440,7 +412,7 @@ class TestAllowDanglingFindingCitations:
     @pytest.mark.asyncio
     async def test_task_and_finding_dangles_are_reported_side_by_side(self):
         service = _make_service()
-        tasks = [_task('101', 'pending', {'mem0_canonical_entry': DOOMED})]
+        tasks = [task_record('101', 'pending', {'mem0_canonical_entry': DOOMED})]
 
         result = await _call_delete(self._server(service, tasks=tasks), metadata=OVERRIDE)
 
@@ -535,7 +507,7 @@ class TestCascadeSharedCitationPreflight:
     def _server(service, *, tasks=(), journal=None, interceptor=True):
         return create_mcp_server(
             service,
-            task_interceptor=_make_interceptor(list(tasks)) if interceptor else None,
+            task_interceptor=make_task_interceptor(list(tasks)) if interceptor else None,
             known_projects=KNOWN_PROJECTS,
             recon_journal=journal,
         )
@@ -556,8 +528,8 @@ class TestCascadeSharedCitationPreflight:
     @pytest.mark.asyncio
     async def test_preflight_refusal_repoints_nothing(self):
         service = _make_service(descendants=[CHILD])
-        tasks = [_task('101', 'pending', {'mem0_canonical_entry': DOOMED})]
-        interceptor = _make_interceptor(tasks)
+        tasks = [task_record('101', 'pending', {'mem0_canonical_entry': DOOMED})]
+        interceptor = make_task_interceptor(tasks)
         mcp_server = create_mcp_server(
             service,
             task_interceptor=interceptor,
@@ -630,7 +602,7 @@ class TestCascadeSharedCitationPreflight:
     @pytest.mark.asyncio
     async def test_override_reports_finding_dangles_per_record(self, caplog):
         service = _make_service(descendants=[CHILD])
-        tasks = [_task('101', 'pending', {'mem0_canonical_entry': CHILD})]
+        tasks = [task_record('101', 'pending', {'mem0_canonical_entry': CHILD})]
         journal = _make_journal({
             **_cited(CHILD, ('run-a', 'reify')),
             **_cited(DOOMED, ('run-b', 'dark_factory')),
@@ -708,7 +680,7 @@ class TestMotivatingFindingIds:
     def _server(service, journal, *, interceptor=True):
         return create_mcp_server(
             service,
-            task_interceptor=_make_interceptor([]) if interceptor else None,
+            task_interceptor=make_task_interceptor([]) if interceptor else None,
             known_projects=KNOWN_PROJECTS,
             recon_journal=journal,
         )
@@ -885,7 +857,7 @@ class TestCascadeMotivatingFindingIds:
     def _server(service, journal, *, tasks=(), interceptor=None):
         return create_mcp_server(
             service,
-            task_interceptor=interceptor or _make_interceptor(list(tasks)),
+            task_interceptor=interceptor or make_task_interceptor(list(tasks)),
             known_projects=KNOWN_PROJECTS,
             recon_journal=journal,
         )
@@ -893,7 +865,7 @@ class TestCascadeMotivatingFindingIds:
     @pytest.mark.asyncio
     async def test_descendant_cited_only_by_the_named_finding_is_cleared(self, caplog):
         service = _make_service(descendants=[CHILD])
-        tasks = [_task('101', 'pending', {'mem0_canonical_entry': CHILD})]
+        tasks = [task_record('101', 'pending', {'mem0_canonical_entry': CHILD})]
         journal = _make_journal(_motivating_rows(CHILD))
 
         with caplog.at_level('INFO'):
@@ -943,8 +915,8 @@ class TestCascadeMotivatingFindingIds:
     @pytest.mark.asyncio
     async def test_an_unnamed_other_citer_still_refuses_the_cascade(self):
         service = _make_service(descendants=[CHILD])
-        tasks = [_task('101', 'pending', {'mem0_canonical_entry': DOOMED})]
-        interceptor = _make_interceptor(tasks)
+        tasks = [task_record('101', 'pending', {'mem0_canonical_entry': DOOMED})]
+        interceptor = make_task_interceptor(tasks)
         journal = _make_journal(_motivating_rows(CHILD, other=True))
 
         result = await _call_delete(
@@ -986,7 +958,7 @@ class TestCascadeMotivatingFindingIds:
     @pytest.mark.asyncio
     async def test_no_exemption_is_reported_when_another_record_refuses(self, caplog):
         service = _make_service(descendants=[CHILD])
-        tasks = [_task('101', 'pending', {'mem0_canonical_entry': DOOMED})]
+        tasks = [task_record('101', 'pending', {'mem0_canonical_entry': DOOMED})]
         journal = _make_journal(_motivating_rows(CHILD))
 
         with caplog.at_level('INFO'):

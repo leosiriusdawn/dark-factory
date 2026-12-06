@@ -13,10 +13,10 @@ documents, so its absence fails only the tests that need it.
 from __future__ import annotations
 
 import json
-from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _fastmcp_tool_result import tool_result_dict
 from _fused_memory_tool_surface import (
     denied_fused_memory_tool_names,
     fused_memory_tool_names_mentioned,
@@ -62,12 +62,12 @@ async def _refusal_error_type(journal: MagicMock) -> str:
     server = create_mcp_server(
         AsyncMock(), known_projects=KNOWN_PROJECTS, recon_journal=journal,
     )
-    result: Any = await server._tool_manager.call_tool(
-        'delete_memory',
-        {'memory_id': DOOMED, 'store': 'mem0', 'project_id': 'dark_factory'},
+    result = tool_result_dict(
+        await server._tool_manager.call_tool(
+            'delete_memory',
+            {'memory_id': DOOMED, 'store': 'mem0', 'project_id': 'dark_factory'},
+        )
     )
-    if isinstance(result, list):
-        result = json.loads(result[0].text)
     return result['error_type']
 
 

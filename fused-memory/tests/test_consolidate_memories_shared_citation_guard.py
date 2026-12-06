@@ -5,9 +5,10 @@ minting a canonical repoints task metadata, never a finding. So the pre-flight
 refuses the WHOLE op before anything is written, and the (3b) per-id re-check
 suppresses just the id a citer appeared on after the pre-flight.
 
-Harness: ``test_consolidate_memories_tool.py``'s ``make_service`` (REAL
-``Mem0UpdateConfig`` leaves) and ``make_interceptor``, plus a journal fake whose
-``find_runs_citing_memory`` is an explicitly declared ``AsyncMock``.
+Harness: ``test_consolidate_memories_tool.py``'s public ``make_service`` (REAL
+``Mem0UpdateConfig`` leaves) and ``make_interceptor``, ``_citation_gate_harness``'s
+``task_record``, plus a journal fake whose corpus reads are explicitly
+declared ``AsyncMock``s.
 """
 
 from __future__ import annotations
@@ -18,6 +19,8 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _citation_gate_harness import task_record
+from _fastmcp_tool_result import tool_result_dict
 from test_consolidate_memories_tool import (
     AGENT,
     CONTENT,
@@ -29,8 +32,6 @@ from test_consolidate_memories_tool import (
     S3,
     SUPERSEDES,
     TOPIC,
-    _parse_result,
-    _task,
     call_consolidate,
     make_interceptor,
     make_service,
@@ -120,7 +121,7 @@ async def _consolidate(
         args['retain'] = list(retain)
     if motivating_finding_ids is not _OMITTED:
         args['motivating_finding_ids'] = motivating_finding_ids
-    return _parse_result(await server._tool_manager.call_tool('consolidate_memories', args))
+    return tool_result_dict(await server._tool_manager.call_tool('consolidate_memories', args))
 
 
 class TestConsolidateSharedCitationGuard:
@@ -157,7 +158,7 @@ class TestConsolidateSharedCitationGuard:
     @pytest.mark.asyncio
     async def test_finding_refusal_is_not_deferred_like_a_task_citation(self):
         svc = make_service()
-        interceptor = make_interceptor([_task('502', 'pending', {'mem0_canonical_entry': S2})])
+        interceptor = make_interceptor([task_record('502', 'pending', {'mem0_canonical_entry': S2})])
 
         result = await _consolidate(
             svc, journal=_make_journal(cited={S1}), task_interceptor=interceptor,
@@ -174,8 +175,8 @@ class TestConsolidateSharedCitationGuard:
     async def test_late_finding_citer_suppresses_only_its_own_delete(self):
         svc = make_service(gone=[S1, S3])
         interceptor = make_interceptor([
-            _task('501', 'pending', {'mem0_canonical_entry': S1}),
-            _task('502', 'pending', {'mem0_canonical_entry': S2}),
+            task_record('501', 'pending', {'mem0_canonical_entry': S1}),
+            task_record('502', 'pending', {'mem0_canonical_entry': S2}),
         ])
 
         result = await _consolidate(
