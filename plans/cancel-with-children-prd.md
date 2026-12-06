@@ -185,14 +185,27 @@ disposition (`plans/follow-up-filing-shape-prd.md` §3 decisions 13–14): `rele
 promotes every one at the act, and without it the holder's own `followup_holder_protected`
 refusal stands. Consequences:
 
-- An unreleased holder cancel is refused `followup_holder_protected` in both modes. The gate finds
-  nothing to refuse, and the transition's holder protection does refuse.
-- A release needs dispositions only for the holder's non-held live dependents.
-- Observe mode journals no `cancel_children_would_refuse` row for a release.
+- An unreleased cancel of a holder whose live dependents are all held is refused
+  `followup_holder_protected` in both modes: the gate finds nothing to refuse, and the
+  transition's holder protection does.
+- A holder with a non-held live dependent D (a hand-added edge) meets the gate first, since the
+  gate does not see `release_holder`. With enforce on, an unreleased cancel with no disposition
+  for D is refused `cancel_children_undispositioned` naming D. One whose map covers D has D's
+  disposition executed first; holder protection then refuses the holder
+  `followup_holder_protected` with `executed` naming D's write, and D keeps that entry while the
+  holder stays live. A later release with the same map finds D `unchanged`. With enforce off, the
+  pre-check lets the cancel through and holder protection refuses it, with no would-refuse row.
+- A release needs dispositions only for the holder's non-held live dependents. It may still name a
+  held follow-up: the entry is stamped before the release promotes it.
+- Observe mode journals no `cancel_children_would_refuse` row for a release of a holder whose
+  live dependents are all held.
 - `get_cancel_children` on a holder lists only its non-held children.
+- A held follow-up in a CSV batch with its holder is still stamped `co_cancelled` (§4.10), so the
+  backstop can name it if its own cancel does not land.
 
-The rule is keyed on the parent being a holder, never on `release_holder`, so the gate never
-pre-empts holder protection. Both enforcement points and the view read the one enumeration
+The rule is keyed on the parent being a holder, never on `release_holder`, so for a holder whose
+live dependents are all held the gate never pre-empts holder protection. Both enforcement points
+and the view read the one enumeration
 (`fused-memory/src/fused_memory/middleware/cancel_children_gate.py::enumerate_family`).
 
 ### 4.4 Refusal payloads (house gate shape)
@@ -632,6 +645,11 @@ Model: `fused-memory/tests/test_status_authority_gate.py::_fresh_stack` (real `S
 | 40 | same | release with a map | enforce on; as 38; release with `children={D: keep}` | success; `executed=[D keep stamped]`; D keeps its edge to P and carries the keep entry; H promoted |
 | 41 | same, late path | late call with `release_holder` finishes the release | enforce on; as 38; P cancelled by a direct store write (H still held); late call with `release_holder=True`, `children={D: keep}` | `late_disposition`, `no_op`; `executed=[D keep stamped]`; H promoted; P still cancelled |
 | 42 | same, late path | late call without `release_holder` | as 41 without `release_holder` | `late_disposition`; D stamped; H still held |
+| 43 | same | unreleased cancel of a holder with a non-held dependent | enforce on; as 38; cancel with no `children`, then with `children={D: keep}`, then a release with the same map | `cancel_children_undispositioned` naming D only; then `followup_holder_protected` with `executed=[D keep stamped]`, D carries the keep entry, P live, H held; then success with D `unchanged` and H promoted |
+| 44 | same | as 43, observe mode | enforce off; as 38; cancel with no `children` | `followup_holder_protected`; no `executed`; P live; H held; no would-refuse row |
+| 45 | same | a release may name a held follow-up | enforce on; holder P with held H only; release with `children={H: keep}` | success; `executed=[H keep stamped]`; H carries the keep entry and is promoted |
+| 46 | same, late path | late release that stops partway | enforce on; as 41 with H's promotion write failing | `late_disposition`, `no_op`; `executed=[D keep stamped]`; `post_write_warnings` names stage `release_holder`; H still held; a bare release then promotes H |
+| 47 | same, CSV | held follow-up in a batch with its holder | enforce on; as 45; CSV `"P,H"` with `release_holder=True` | P and H cancelled; H carries a `co_cancelled` entry for P |
 
 ## 7. Decomposition plan (coarse; overlay bands 300–1,500 LOC, ≤10–12 files)
 
@@ -772,9 +790,9 @@ warn `unknown_key`. D3 is unchanged. Corrected before ζ (task 8147) executes §
 
 ## Amendment (2026-12-05 — task 12854, esc-8143-5)
 
-What changed: §4.3 gained the "Held follow-ups of a follow-up holder" paragraph; §4.5 and §4.9 say
-that a late call on a follow-up holder re-enters the holder's transition after its child writes;
-§6 gained rows 36–42.
+What changed: §4.3 gained the "Held follow-ups of a follow-up holder" paragraph, including what
+the gate still checks on a holder with a non-held dependent; §4.5 and §4.9 say that a late call on
+a follow-up holder re-enters the holder's transition after its child writes; §6 gained rows 36–47.
 
 Why. As β landed, the gate's enumeration
 (`fused-memory/src/fused_memory/middleware/cancel_children_gate.py::enumerate_family`) read every

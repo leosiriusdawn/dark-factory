@@ -1,4 +1,4 @@
-"""Boundary rows 36–42 of plans/cancel-with-children-prd.md §6: the cancel-children gate meets the follow-up holder.
+"""Boundary rows 36–47 of plans/cancel-with-children-prd.md §6: the cancel-children gate meets the follow-up holder.
 
 A follow-up holder's held follow-ups are settled by the holder's release, not by a disposition
 (PRD §4.3, "Held follow-ups of a follow-up holder"), and a late call on a holder honours
@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 import pytest_asyncio
 from _fm_cancel_children_stack import Stack, StackBuilder, StackFactory
-from shared.cancel_dispositions import InvalidEntries, KeepEntry, parse_entries
+from shared.cancel_dispositions import CoCancelledEntry, InvalidEntries, KeepEntry, parse_entries
 from shared.followup_hold_records import (
     FOLLOWUP_HOLD_METADATA_KEY,
     FOLLOWUP_HOLDER_METADATA_KEY,
@@ -24,6 +24,8 @@ from shared.followup_hold_records import (
     FollowupHolder,
     PromotionCause,
 )
+
+from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 
 pytestmark = pytest.mark.medium
 
@@ -84,11 +86,15 @@ async def _assert_held(stack: Stack, task_id: str, holder: str) -> None:
     assert _hold_record(task).promoted is None, task
 
 
-async def _assert_kept_for(stack: Stack, task_id: str, holder: str) -> None:
+async def _entries(stack: Stack, task_id: str) -> list[tuple[type, str]]:
     task = await stack.read(task_id)
     entries = parse_entries((task.get('metadata') or {}).get('cancel_dispositions'))
     assert not isinstance(entries, InvalidEntries), entries
-    assert [(type(entry), entry.parent) for entry in entries] == [(KeepEntry, stack.ref(holder))]
+    return [(type(entry), entry.parent) for entry in entries]
+
+
+async def _assert_kept_for(stack: Stack, task_id: str, holder: str) -> None:
+    assert await _entries(stack, task_id) == [(KeepEntry, stack.ref(holder))]
 
 
 async def _would_refuse_rows(stack: Stack) -> list[dict[str, Any]]:
@@ -246,3 +252,123 @@ async def test_a_late_call_without_release_holder_leaves_the_held_followups_held
     assert result['late_disposition'] is True, result
     await _assert_kept_for(stack, unheld, holder)
     await _assert_held(stack, held, holder)
+
+
+# Rows 43–47: what the gate still checks on a holder (PRD §4.3, §4.9, §4.10).
+
+
+@pytest.mark.asyncio
+async def test_an_unreleased_cancel_of_a_holder_with_an_unheld_dependent_meets_the_gate_first(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack(enforce=True)
+    holder = await _seed_holder(stack)
+    held = await _seed_held(stack, holder, 'H')
+    unheld = await _seed_unheld(stack, holder)
+    keep = {unheld: {'action': 'keep'}}
+
+    bare = await _cancel(stack, holder)
+
+    assert bare.get('error') == 'cancel_children_undispositioned', bare
+    assert bare['undispositioned'] == [unheld]
+
+    mapped = await _cancel(stack, holder, children=keep)
+
+    assert mapped.get('error') == 'followup_holder_protected', mapped
+    assert mapped['executed'] == [{'child': unheld, 'action': 'keep', 'outcome': 'stamped'}]
+    await _assert_kept_for(stack, unheld, holder)
+    assert await _status(stack, holder) == 'pending'
+    await _assert_held(stack, held, holder)
+
+    released = await _cancel(stack, holder, release_holder=True, children=keep)
+
+    assert 'error' not in released, released
+    assert released['executed'] == [{'child': unheld, 'action': 'keep', 'outcome': 'unchanged'}]
+    await _assert_promoted_by_release(stack, held, holder)
+
+
+@pytest.mark.asyncio
+async def test_in_observe_mode_holder_protection_refuses_a_holder_with_an_unheld_dependent(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack(enforce=False)
+    holder = await _seed_holder(stack)
+    held = await _seed_held(stack, holder, 'H')
+    await _seed_unheld(stack, holder)
+
+    result = await _cancel(stack, holder)
+
+    assert result.get('error') == 'followup_holder_protected', result
+    assert 'executed' not in result, result
+    assert await _status(stack, holder) == 'pending'
+    await _assert_held(stack, held, holder)
+    assert await _would_refuse_rows(stack) == []
+
+
+@pytest.mark.asyncio
+async def test_a_release_may_name_a_held_followup(build_stack: StackBuilder) -> None:
+    stack = await build_stack(enforce=True)
+    holder = await _seed_holder(stack)
+    held = await _seed_held(stack, holder, 'H')
+
+    result = await _cancel(stack, holder, release_holder=True, children={held: {'action': 'keep'}})
+
+    assert 'error' not in result, result
+    assert result['executed'] == [{'child': held, 'action': 'keep', 'outcome': 'stamped'}]
+    await _assert_kept_for(stack, held, holder)
+    await _assert_promoted_by_release(stack, held, holder)
+
+
+class _UpdateFailingBackend(SqliteTaskBackend):
+    """A real store whose update_task raises for the tasks in ``fail_update_for``."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.fail_update_for: set[str] = set()
+
+    async def update_task(self, task_id: str, project_root: str, *args: Any, **kwargs: Any) -> Any:
+        if task_id in self.fail_update_for:
+            raise RuntimeError(f'injected update_task failure for task {task_id}')
+        return await super().update_task(task_id, project_root, *args, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_a_late_release_that_stops_partway_answers_late_with_its_warning(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack(enforce=True, backend_factory=_UpdateFailingBackend)
+    backend = stack.backend
+    assert isinstance(backend, _UpdateFailingBackend)
+    holder, held, unheld = await _partly_released_holder(stack)
+    backend.fail_update_for.add(held)
+
+    result = await _cancel(stack, holder, release_holder=True, children={unheld: {'action': 'keep'}})
+
+    assert 'error' not in result, result
+    assert result['late_disposition'] is True, result
+    assert result['no_op'] is True, result
+    assert result['executed'] == [{'child': unheld, 'action': 'keep', 'outcome': 'stamped'}]
+    assert result['post_write_warnings'] == [
+        {'stage': 'release_holder', 'error': f'injected update_task failure for task {held}'},
+    ]
+    await _assert_held(stack, held, holder)
+
+    backend.fail_update_for.clear()
+    assert 'error' not in await _cancel(stack, holder, release_holder=True)
+    await _assert_promoted_by_release(stack, held, holder)
+
+
+@pytest.mark.asyncio
+async def test_a_held_followup_cancelled_in_a_batch_with_its_holder_is_stamped_co_cancelled(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack(enforce=True)
+    holder = await _seed_holder(stack)
+    held = await _seed_held(stack, holder, 'H')
+
+    result = await _cancel(stack, f'{holder},{held}', release_holder=True)
+
+    assert result['success'] is True, result
+    assert await _status(stack, holder) == 'cancelled'
+    assert await _status(stack, held) == 'cancelled'
+    assert await _entries(stack, held) == [(CoCancelledEntry, stack.ref(holder))]
