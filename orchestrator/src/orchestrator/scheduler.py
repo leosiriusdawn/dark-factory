@@ -8240,7 +8240,8 @@ class Scheduler:
         and the mark (invariant 11, PRD §5.4 "Never started twice"); the lock
         table alone cannot refuse, since it admits a requester's own holds.
         The attempt is created only once the lock table admits the plan, so a
-        refused candidate creates none (plans/start-on-queued-work-prd.md 5.3).
+        refused candidate creates none (plans/start-on-queued-work-prd.md 5.3),
+        and an acquire that refuses or raises ends it.
         """
         if task_id in self._dispatched:
             return False
@@ -8254,9 +8255,14 @@ class Scheduler:
         ):
             return False
         attempt = self._create_claim_attempt(task_id)
-        if not self.lock_table.try_acquire(
-            task_id, modules, admitted_parks=admitted_parks, edges=plan.edges_from(attempt),
-        ):
+        try:
+            acquired = self.lock_table.try_acquire(
+                task_id, modules, admitted_parks=admitted_parks, edges=plan.edges_from(attempt),
+            )
+        except BaseException:
+            self._attempts.end(attempt)
+            raise
+        if not acquired:
             self._attempts.end(attempt)
             raise RuntimeError(
                 f'Task {task_id}: try_acquire refused {modules} built on {sorted(plan.attempts)}, '
