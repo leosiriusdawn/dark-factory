@@ -5,7 +5,7 @@ signal_leaves:
 - π
 tasks:
 - label: α
-  task_id: null
+  task_id: 13034
   title: identity_holds module (abstract-socket per-group holds) and operator CLI
   capabilities:
   - name: abstract-socket-precedent-on-main
@@ -24,11 +24,8 @@ tasks:
     binding: built here — find_holder reads /proc/net/unix (listening flag) and /proc/*/fd; no connect/SO_PEERCRED (critic probe p1 showed backlog exhaustion)
     verdict: PASS
     delivered_check:
-      kind: grep
-      pattern: SO_PEERCRED
-      paths:
-      - fused-memory/src/fused_memory/backends/identity_holds.py
-      expect: absent
+      kind: manual
+      reason: a negative property of a file this leaf creates; boundary row 8 (holder named after 50 lookups) is the behavioural check
   - name: operator-cli
     binding: built here — python -m fused_memory.maintenance.identity_holds status|hold
     verdict: PASS
@@ -39,7 +36,7 @@ tasks:
       - fused-memory/src/fused_memory/maintenance/identity_holds.py
       expect: present
 - label: β
-  task_id: null
+  task_id: 13035
   title: GraphitiBackend.identity_lock excludes across processes (per-group holds, caller-class bounds)
   capabilities:
   - name: in-process-lock-on-main
@@ -70,7 +67,7 @@ tasks:
       - fused-memory/tests/test_identity_lock_cross_process.py
       expect: present
 - label: γ
-  task_id: null
+  task_id: 13036
   title: the queue worker defers a group another process holds (claim gate, ForeignHoldDeferred)
   capabilities:
   - name: worker-loop-and-slot-on-main
@@ -101,7 +98,7 @@ tasks:
       - fused-memory/src/fused_memory/services/durable_queue.py
       expect: present
 - label: δ
-  task_id: null
+  task_id: 13037
   title: raw identity writes, the Phase C re-check and Phase B under the maintenance bound; AST census
   capabilities:
   - name: raw-sites-on-main
@@ -132,7 +129,7 @@ tasks:
       kind: manual
       reason: the rehearsal outcome and the chunk unit are recorded on the task, not expressible as a grep
 - label: ε
-  task_id: null
+  task_id: 13038
   title: server-owned startup duties — graph maintenance only in the server, the served stamp, 6293's tripwire
   capabilities:
   - name: maintenance-in-initialize-on-main
@@ -166,7 +163,7 @@ tasks:
       - fused-memory/src/fused_memory/services/durable_queue.py
       expect: present
 - label: π
-  task_id: null
+  task_id: 13039
   title: 'Deployment: the running server has the code, cross-process exclusion observed live'
   capabilities:
   - name: live-observations
@@ -176,7 +173,7 @@ tasks:
       kind: manual
       reason: operational observations on the live server, recorded on the task
 - label: ζ
-  task_id: null
+  task_id: 13040
   title: refuse a FULL opening on a queue folder no server has served; runbook row
   capabilities:
   - name: served-stamp
