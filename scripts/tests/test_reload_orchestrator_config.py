@@ -234,3 +234,98 @@ def test_the_last_line_stays_within_the_note_cap(tmp_path, capsys):
     assert verdict["verdict"] == "fail"
     assert verdict["omitted"] > 0
     assert set(verdict["checked"]) | set(verdict["failures"]) <= set(keys)
+
+
+# ---------------------------------------------------------------------------
+# Step 3: each key's disposition in a committed reload of this config
+# ---------------------------------------------------------------------------
+
+KNOWN_RED_MODE = "merge_known_red.mode"
+OFF_TO_LOG = {"old": "off", "new": "log"}
+
+
+def _reported(capsys, tmp_path, body, expect, **report_fields):
+    """(exit code, stdout lines, verdict) of a run whose reload of its own
+    config reports *report_fields*."""
+    with FakeEscalationMcp() as server:
+        config = _write_config(tmp_path, server.port, body)
+        server.report = reload_report(config_path=str(config), **report_fields)
+        return _run(capsys, config, expect)
+
+
+def test_a_restart_required_key_fails(tmp_path, capsys):
+    rc, lines, verdict = _reported(
+        capsys, tmp_path, {"merge_known_red": {"mode": "log"}}, f"{KNOWN_RED_MODE}=log",
+        restart_required={KNOWN_RED_MODE: OFF_TO_LOG},
+    )
+
+    assert rc == 1, lines
+    assert verdict["checked"] == {KNOWN_RED_MODE: "restart_required"}
+    assert verdict["failures"] == [KNOWN_RED_MODE]
+    assert any(
+        KNOWN_RED_MODE in line and "restart_required" in line and "next restart" in line
+        for line in lines[:-1]
+    ), lines
+
+
+@pytest.mark.parametrize(
+    ("report_fields", "disposition"),
+    [
+        ({"unknown_config_keys": [{"path": "merge_test_schedule", "shadow_hint": None}]},
+         "unknown_key"),
+        ({"unknown_config_keys": [{"path": SCHEDULE_MODE, "shadow_hint": None}]}, "unknown_key"),
+        ({"ignored_config_keys": [{"path": SCHEDULE_MODE, "reason": "allowlist", "note": None}]},
+         "ignored_key"),
+    ],
+    ids=["unknown_section", "unknown_leaf", "ignored_leaf"],
+)
+def test_an_unknown_or_ignored_key_fails(tmp_path, capsys, report_fields, disposition):
+    rc, lines, verdict = _reported(
+        capsys, tmp_path, {"merge_test_schedule": {"mode": "log"}}, f"{SCHEDULE_MODE}=log",
+        **report_fields,
+    )
+
+    assert rc == 1, lines
+    assert verdict["checked"] == {SCHEDULE_MODE: disposition}
+    assert verdict["failures"] == [SCHEDULE_MODE]
+
+
+@pytest.mark.parametrize(
+    ("field", "disposition", "exit_code"),
+    [("applied", "applied", 0), ("restart_required", "restart_required", 1)],
+)
+def test_a_key_under_a_whole_leaf_takes_that_leafs_disposition(
+    tmp_path, capsys, field, disposition, exit_code,
+):
+    key = "verify_env.PYTEST_XDIST_AUTO_NUM_WORKERS"
+    leaf = {"old": {"PYTEST_XDIST_AUTO_NUM_WORKERS": "16"}, "new": {"PYTEST_XDIST_AUTO_NUM_WORKERS": "8"}}
+    rc, lines, verdict = _reported(
+        capsys, tmp_path, {"verify_env": {"PYTEST_XDIST_AUTO_NUM_WORKERS": "8"}}, f'{key}="8"',
+        **{field: {"verify_env": leaf}},
+    )
+
+    assert rc == exit_code, lines
+    assert verdict["checked"] == {key: disposition}
+
+
+def test_a_section_expectation_takes_its_leaves_disposition(tmp_path, capsys):
+    rc, lines, verdict = _reported(
+        capsys, tmp_path, {"merge_known_red": {"mode": "log"}}, 'merge_known_red={"mode":"log"}',
+        restart_required={KNOWN_RED_MODE: OFF_TO_LOG},
+    )
+
+    assert rc == 1, lines
+    assert verdict["checked"] == {"merge_known_red": "restart_required"}
+
+
+def test_an_unrelated_disposition_does_not_touch_the_key(tmp_path, capsys):
+    """Reported paths that merely share a string prefix with the key do not
+    overlap it: the match is segment-wise."""
+    rc, lines, verdict = _reported(
+        capsys, tmp_path, {"merge_test_schedule": {"mode": "log"}}, f"{SCHEDULE_MODE}=log",
+        restart_required={"merge_known_red.mode_x": OFF_TO_LOG},
+        applied={"merge_test_schedule.modes": OFF_TO_LOG},
+    )
+
+    assert rc == 0, lines
+    assert verdict["checked"] == {SCHEDULE_MODE: "already_live"}
