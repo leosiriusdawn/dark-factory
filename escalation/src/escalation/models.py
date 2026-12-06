@@ -160,7 +160,7 @@ import logging
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 
 if TYPE_CHECKING:
     from shared.task_metadata import TriggerChainSkill
@@ -228,6 +228,10 @@ class MainFixTaskRefusal(StrEnum):
     """The orchestrator has no fix-main task filer (no merge worker)."""
     NOT_ENSURED = 'not_ensured'
     """The filer could neither adopt nor file an owner (task store lookup or submit failed)."""
+
+    def answer(self, detail: str) -> dict[str, Any]:
+        """The tool's refusal answer: the one home of its shape, for the server and the orchestrator alike."""
+        return {'ensured': False, 'reason': self.value, 'detail': detail}
 
 
 class IndexHealthState(TypedDict):
