@@ -1107,7 +1107,7 @@ def test_offence_names_a_mark_outside_the_guard_family() -> None:
     'mark_lines',
     [
         pytest.param(
-            'pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(1500)]\n',
+            f'pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout({WHOLE_TREE_SCAN_TEST_TIMEOUT + 300})]\n',
             id='literal-above-the-ceiling',
         ),
         pytest.param(

@@ -524,4 +524,5 @@ type_check_command: "uv run --project shared pyright tests/scripts/"
 # stays below about that ceiling; the key below declares the larger of the two,
 # which at today's W is this one. Gated by
 # tests/scripts/test_module_verify_budgets.py::test_every_leg_outlasts_the_longest_ceiling_its_tests_carry.
-verify_command_timeout_secs: 2000
+# Task 12918: the sweep ceiling rose to 1560, so the floor is min_leg_budget_for_ceiling(735.04, 1560) = 2300.
+verify_command_timeout_secs: 2300

@@ -73,25 +73,22 @@ __all__ = [
 # change for every leg whose tests hold it (min_leg_budget_for_ceiling, gated
 # by tests/scripts/test_module_verify_budgets.py).  Value history:
 # plans/pytest-per-test-timeout-measurement-2026-09-17.md.
-WHOLE_TREE_SCAN_TEST_TIMEOUT = 1200
+WHOLE_TREE_SCAN_TEST_TIMEOUT = 1560
 
 #: The spelling a timeout mark binds the sweep ceiling through.  Censuses read
 #: the ceiling by this NAME, never by the mark's value: a literal equal to the
 #: ceiling today would silently part from it on the next retune.
 WHOLE_TREE_SCAN_TIMEOUT_NAME = 'WHOLE_TREE_SCAN_TEST_TIMEOUT'
 
-# The sweep population (task 9396: 132 modules plus the shared tree pass's
-# builder): orchestrator/tests/test_archive_sole_locator_gate.py::
-# test_durable_archive_path_is_the_sole_archive_locator, the item then billed
-# the shared pass (the builder's row since task 9396), in
-# deploy-memory-metadata-census-20261205T050159Z attempt-1, local, 2026-12-05.
-# Window: archived runs since task 10939's merge (2026-11-30), 1117 runs, no
-# remote rows.  A figure measured on code since replaced retires with that
-# code: test_deploy_clock_redirect's 154.29s nested-pytest tail went with task
-# 11079.  The worst run is kept, never the freshest.  The window excludes a
-# 193.54s shared-pass row of 2026-11-29 on unchanged pass code; whether it
-# re-anchors this ceiling awaits esc-9396-5.  Task 9396 addendum of the corpus.
-WHOLE_TREE_SCAN_MEASURED_WORST_SECS = 121.76
+# The sweep population's worst non-retired member row in the verify archive,
+# the figure the nightly self-check judges: orchestrator
+# tests.test_archive_sole_locator_gate::test_durable_archive_path_is_the_sole_archive_locator@whole_tree_pass,
+# the shared tree pass, in task 7056 attempt-1, local, tip tree,
+# 2026-11-29T22:29Z.  It ran today's four-worker pass code (last perf change
+# a62823b3ea, 2026-11-19).  Rows measured on code since replaced are
+# registered_retirements(), not prose.  The worst run is kept, never the
+# freshest.  Task 12918 addendum of the corpus.
+WHOLE_TREE_SCAN_MEASURED_WORST_SECS = 193.54
 
 # fused-memory/tests/test_check_bare_magicmock_config.py's repo-wide scan
 # classes, which sweep all seven packages' tests/:
