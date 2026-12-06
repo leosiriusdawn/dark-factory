@@ -172,7 +172,7 @@ class TestSearchCorpus:
 # ──────────────────────────────────────────────────────────────────────────────
 
 
-PROJECT_ROOT = '/home/leo/src/dark-factory'
+PROJECT_ROOT = str(Path(__file__).resolve().parents[2])
 
 
 def _make_mock_service() -> AsyncMock:

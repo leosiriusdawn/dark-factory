@@ -224,6 +224,7 @@ def render_host_env(spec: HostSpec, reference: EnvironmentFacts, ssh_bin: str) -
         'TOOL_PATH_PRELUDE': REMOTE_TOOL_PATH_PRELUDE,
         'REQUIRED_OS_ID': REQUIRED_OS[0],
         'REQUIRED_OS_VERSION_ID': REQUIRED_OS[1],
+        'MIN_KERNEL': '.'.join(map(str, MIN_KERNEL)),
         'REF_TIME_ZONE': reference.time_zone or '',
         'REF_LOCALE': reference.locale or '',
         'REF_UV_VERSION': reference.uv_version or '',
@@ -294,12 +295,15 @@ class Requirement:
 
 REQUIRED_OS = ('ubuntu', '24.04')
 MIN_LANDLOCK_ABI = 2
+# 6.9 brought PIDFD_SIGNAL_PROCESS_GROUP and 6.13 multigrain file timestamps; tests on an older kernel skip or race.
+MIN_KERNEL = (6, 13)
 UPDATE_INSTEAD = 'updateInstead'
 GIB_IN_KIB = 1024 * 1024
 REQUIRED_TOOLS: Mapping[str, Callable[[HostFacts], str | None]] = {
     'git': lambda host: host.git_version,
     'bash': lambda host: host.bash_version,
     'flock': lambda host: host.flock_version,
+    'sqlite3': lambda host: host.sqlite3_version,
     'npm': lambda host: host.npm_version,
 }
 _SCOPE_CAP_SETTING = '.'.join(MEMORY_MAX_GIB_KEYS)
@@ -416,7 +420,10 @@ def _systemd(host: HostFacts, reference: EnvironmentFacts, spec: HostSpec) -> Fi
 
 
 def _kernel_needed(reference: EnvironmentFacts, spec: HostSpec) -> str:
-    return f'Landlock ABI {MIN_LANDLOCK_ABI} or higher; /var/tmp writable'
+    return (
+        f'Landlock ABI {MIN_LANDLOCK_ABI} or higher; /var/tmp writable; '
+        f'kernel {".".join(map(str, MIN_KERNEL))} or newer'
+    )
 
 
 def _kernel(host: HostFacts, reference: EnvironmentFacts, spec: HostSpec) -> Finding:
@@ -425,7 +432,14 @@ def _kernel(host: HostFacts, reference: EnvironmentFacts, spec: HostSpec) -> Fin
         problems.append(f'Landlock ABI {host.landlock_abi}' if host.landlock_abi >= 0 else 'no Landlock')
     if not host.var_tmp_writable:
         problems.append('/var/tmp not writable')
-    return _judged(problems, f'Landlock ABI {host.landlock_abi}; /var/tmp writable')
+    if _kernel_version(host.kernel_release) < MIN_KERNEL:
+        problems.append(f'kernel {host.kernel_release}')
+    return _judged(problems, f'Landlock ABI {host.landlock_abi}; /var/tmp writable; kernel {host.kernel_release}')
+
+
+def _kernel_version(release: str) -> tuple[int, ...]:
+    numbers = re.match(r'(\d+)\.(\d+)', release)
+    return (int(numbers[1]), int(numbers[2])) if numbers else (0, 0)
 
 
 def _scope_max_gib(host_config: Mapping[str, Any]) -> int | None:

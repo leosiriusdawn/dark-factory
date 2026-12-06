@@ -90,6 +90,7 @@ class HostFacts(_StrictJson):
     git_version: str | None
     bash_version: str | None
     flock_version: str | None
+    sqlite3_version: str | None
     npm_version: str | None
     uv_managed_python_313: str | None
     systemd_run_scope_rc: int | None
@@ -100,6 +101,7 @@ class HostFacts(_StrictJson):
     swap_total_kib: int | None
     disk_free_gib: int | None
     sync_write_ms: float | None
+    kernel_release: str
     checkouts: dict[str, CheckoutFacts]
     df_orchestrator_executable: bool
     wrapper_text: str | None
@@ -273,6 +275,7 @@ def observe_host(args: argparse.Namespace) -> HostFacts:
         git_version=_first_line(['git', '--version']),
         bash_version=_first_line(['bash', '--version']),
         flock_version=_first_line(['flock', '--version']),
+        sqlite3_version=_first_line(['sqlite3', '--version']),
         npm_version=_first_line(['npm', '--version']),
         uv_managed_python_313=_first_line(['uv', 'python', 'find', '--managed-python', '3.13']),
         systemd_run_scope_rc=_returncode(['systemd-run', '--user', '--scope', '--quiet', 'true']),
@@ -283,6 +286,7 @@ def observe_host(args: argparse.Namespace) -> HostFacts:
         swap_total_kib=meminfo.get('SwapTotal'),
         disk_free_gib=_disk_free_gib(disk_directory),
         sync_write_ms=_sync_write_ms(disk_directory),
+        kernel_release=os.uname().release,
         checkouts={path: _checkout(path) for path in checkouts},
         df_orchestrator_executable=os.access(Path(args.df_checkout) / '.venv' / 'bin' / 'orchestrator', os.X_OK),
         wrapper_text=_read_text(Path(args.wrapper_path)),

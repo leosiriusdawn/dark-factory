@@ -126,6 +126,19 @@ def _commit_exists(project_root: Path, sha: str) -> bool:
     ).returncode == 0
 
 
+def _checkout_of(declared_root: Path) -> Path:
+    """*declared_root*, or this checkout when that is absent and names Dark Factory.
+
+    The fixtures name the operator's checkout by absolute path. A Dark Factory
+    fixture's commits are in every Dark Factory clone, so on a machine with no
+    checkout at that path the one running this suite stands in; another
+    project's fixture keeps its own path and skips honestly where it is absent.
+    """
+    if declared_root.exists() or task_sampler.repo_of_project(declared_root.name) != 'df':
+        return declared_root
+    return runner._find_repo_root(TASKS_DIR)
+
+
 def _resolve_or_skip(name: str) -> tuple[Path, str, str]:
     """Resolve a fixture's ``(project_root, pre SHA, reference SHA)``, or SKIP.
 
@@ -141,7 +154,7 @@ def _resolve_or_skip(name: str) -> tuple[Path, str, str]:
     silent skip would be the same class of defect this suite exists to remove.
     """
     raw = _raw(name)
-    project_root = Path(raw['project_root'])
+    project_root = _checkout_of(Path(raw['project_root']))
     if not project_root.exists():
         pytest.skip(
             f'{name}: checkout {project_root} is absent on this machine'

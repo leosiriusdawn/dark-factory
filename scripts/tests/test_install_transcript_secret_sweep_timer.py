@@ -11,13 +11,13 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from unit_path_reach import reaches_user_installed_uv
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
@@ -128,8 +128,7 @@ def test_service_path_reaches_uv_and_matches_the_fleet_spelling(unit_values):
     ours = _path_env(unit_values, SERVICE_NAME)
     assert len(ours) == 1, ours
     assert ours == _path_env(unit_values, PATH_TWIN)
-    uv = shutil.which('uv', path=ours[0].removeprefix('PATH='))
-    assert uv is not None, ours
+    assert reaches_user_installed_uv(ours[0]), ours
 
 
 def test_the_timer_fires_nightly_at_its_ladder_slot_and_catches_up(unit_values):

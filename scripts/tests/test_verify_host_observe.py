@@ -138,6 +138,7 @@ class TestAFullObservation:
             assert type(observed[key]) is int, key
         assert isinstance(observed['sync_write_ms'], float)
         assert observed['sync_write_ms'] >= 0
+        assert observed['kernel_release'] == os.uname().release
 
     def test_identity_facts_match_this_process(self, observed: dict[str, Any]) -> None:
         assert observed['uid'] == os.getuid()
