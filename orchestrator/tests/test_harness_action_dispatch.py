@@ -21,7 +21,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from _orch_helpers import wire_scheduler_liveness_mock
+from _orch_helpers import wait_responsive, wire_scheduler_liveness_mock
 from escalation.abandon_children import child_row_evidence
 from escalation.action_effects import ACTION_EFFECTS, ANY, WORKFLOW_NONE, TaskEffect
 from escalation.models import Escalation
@@ -1975,7 +1975,9 @@ class TestAbandonCascadeOrder:
 
         rig.abandon(head)
         try:
-            await asyncio.wait_for(rig.written[_P].wait(), timeout=5)
+            await wait_responsive(
+                rig.written[_P].wait(), label="the parent's cancel after its member's bound",
+            )
             assert rig.order == [_C1, _P]
             assert rig.cancel_args(_P) == {'co_cancelled': [int(_C1)]}
         finally:

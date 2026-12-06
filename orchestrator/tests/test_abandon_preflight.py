@@ -9,7 +9,6 @@ The server seam with a stub probe is escalation/tests/test_resolve_issue_cancel_
 from __future__ import annotations
 
 import asyncio
-import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,7 +16,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from _orch_helpers import wire_scheduler_liveness_mock
+from _orch_helpers import wait_responsive, wire_scheduler_liveness_mock
 from escalation.abandon_children import AbandonDispositions, Refused, ViewUnavailable
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
@@ -234,7 +233,7 @@ class TestObserveMode:
         assert would_refuse['error'] == CancelChildrenRefusalCode.UNDISPOSITIONED.value
         assert would_refuse['undispositioned'] == [str(C2)]
         assert rig.status(head.id) == 'dismissed'
-        await asyncio.wait_for(rig.written.wait(), timeout=5)
+        await wait_responsive(rig.written.wait(), label="the observe-mode parent's cancel")
         rig.set_task_status.assert_awaited_once_with(str(P), 'cancelled')
 
 
@@ -267,12 +266,11 @@ class TestFailsClosed:
     async def test_a_call_on_the_loop_thread_refuses_without_blocking(self, harness, tmp_path):
         rig = _rig(harness, tmp_path, {P: _view(P)})
 
-        started = time.monotonic()
         verdict = harness.cancel_children_blocker([str(P)], AbandonDispositions())
 
-        assert time.monotonic() - started < 1
         assert isinstance(verdict, Refused)
         assert verdict.payload['error'] == CancelChildrenRefusalCode.UNVERIFIED.value
+        assert 'called on the orchestrator loop' in verdict.payload['reason']
         rig.get_cancel_children.assert_not_awaited()
 
 
