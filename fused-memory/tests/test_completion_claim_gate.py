@@ -627,7 +627,7 @@ class TestJudgedClaims:
         assert judged_claims([]) == []
 
 
-def _verify(claims, *, task=None, ticket=None, commit=None):
+def _verify(claims, *, ticket=None, commit=None):
     """Run verify_claims with probes that fail loudly if an unexpected one is
     consulted — the short-circuit contract is part of what is under test."""
 
@@ -636,7 +636,6 @@ def _verify(claims, *, task=None, ticket=None, commit=None):
 
     return verify_claims(
         claims,
-        task_status_probe=task or _unexpected,
         ticket_probe=ticket or _unexpected,
         commit_probe=commit or _unexpected,
     )
@@ -651,83 +650,19 @@ class TestVerifyClaims:
     authority must land on 'unverifiable' and get TAGGED.
     """
 
-    def _task_claim(self, project_id='reify'):
-        return CompletionClaim(
+    def test_a_task_claim_is_refused_naming_the_invariant(self):
+        claim = CompletionClaim(
             kind='applied_work', subject='task', ref='5422',
-            project_id=project_id, span=(0, 40),
+            project_id='reify', span=(0, 40),
         )
 
-    def test_live_task_status_contradicting_the_claim_is_a_mismatch(self):
-        verdicts = _verify([self._task_claim()], task=lambda ref, project: 'in-progress')
+        with pytest.raises(ValueError) as refused:
+            _verify([claim])
 
-        assert len(verdicts) == 1
-        assert verdicts[0].status == 'mismatch'
-        assert verdicts[0].observed == 'in-progress'
-
-    def test_terminal_task_status_verifies_the_claim(self):
-        verdicts = _verify([self._task_claim()], task=lambda ref, project: 'done')
-
-        assert verdicts[0].status == 'verified'
-        assert verdicts[0].observed == 'done'
-
-    @pytest.mark.parametrize('probed', [None, 'unknown'])
-    def test_unresolvable_task_status_is_unverifiable_not_verified(self, probed):
-        verdicts = _verify([self._task_claim()], task=lambda ref, project: probed)
-
-        assert verdicts[0].status == 'unverifiable'
-        assert verdicts[0].observed
-
-    def test_task_probe_receives_the_claims_resolved_project(self):
-        seen = []
-
-        def probe(ref, project):
-            seen.append((ref, project))
-            return 'done'
-
-        _verify([self._task_claim(project_id='dark_factory')], task=probe)
-        assert seen == [('5422', 'dark_factory')]
-
-    def _task_claim_of_kind(self, kind):
-        return CompletionClaim(
-            kind=kind, subject='task', ref='6169', project_id='reify', span=(0, 40),
-        )
-
-    @pytest.mark.parametrize(
-        'status',
-        ['pending', 'deferred', 'in-progress', 'blocked', 'merge-deferred', 'done',
-         'cancelled'],
-    )
-    def test_filing_claim_verifies_against_any_real_task_status(self, status):
-        """Existence is the truth condition of 'filed as task N' (sweep Class A;
-        esc-unverified-claim-6169-3)."""
-        verdicts = _verify(
-            [self._task_claim_of_kind('filing_dispatch')],
-            task=lambda ref, project: status,
-        )
-
-        assert verdicts[0].status == 'verified'
-        assert verdicts[0].observed == status
-
-    @pytest.mark.parametrize('probed', [None, 'unknown'])
-    def test_filing_claim_with_unresolvable_status_is_unverifiable(self, probed):
-        verdicts = _verify(
-            [self._task_claim_of_kind('filing_dispatch')],
-            task=lambda ref, project: probed,
-        )
-
-        assert verdicts[0].status == 'unverifiable'
-
-    @pytest.mark.parametrize(
-        ('status', 'expected'),
-        [('pending', 'mismatch'), ('cancelled', 'verified'), ('done', 'verified')],
-    )
-    def test_disposition_claim_requires_a_terminal_task_status(self, status, expected):
-        verdicts = _verify(
-            [self._task_claim_of_kind('disposition')],
-            task=lambda ref, project: status,
-        )
-
-        assert verdicts[0].status == expected
+        message = str(refused.value)
+        assert "'task'" in message, message
+        assert '5422' in message, message
+        assert 'judged_claims' in message, message
 
     def _ticket_claim(self):
         return CompletionClaim(
@@ -778,7 +713,7 @@ class TestVerifyClaims:
 
 class TestBuildUnverifiedFlag:
     _TEXT = (
-        "task 5422's de-flake fix has been applied. "
+        'the de-flake fix landed in commit 7bbcd5d815. '
         'the follow-up was filed as ticket tkt_0RRRC5AASJ9Z630VP4PCN9H376'
     )
 
@@ -789,9 +724,8 @@ class TestBuildUnverifiedFlag:
         assert len(claims) == 2, claims
         return verify_claims(
             claims,
-            task_status_probe=lambda ref, project: 'in-progress',
             ticket_probe=lambda ref: None,
-            commit_probe=lambda ref, project: None,
+            commit_probe=lambda ref, project: False,
         )
 
     def test_flag_reports_every_non_verified_claim_with_its_observed_state(self):
@@ -802,15 +736,15 @@ class TestBuildUnverifiedFlag:
         assert len(flag['claims']) == 2
 
         by_ref = {entry['ref']: entry for entry in flag['claims']}
-        task_entry = by_ref['5422']
-        assert task_entry['subject'] == 'task'
-        assert task_entry['project_id'] == 'reify'
-        assert task_entry['status'] == 'mismatch'
+        commit_entry = by_ref['7bbcd5d815']
+        assert commit_entry['subject'] == 'commit'
+        assert commit_entry['project_id'] == 'reify'
+        assert commit_entry['status'] == 'mismatch'
         # INV-2: the flag records what was actually OBSERVED, not just a verdict.
-        assert task_entry['observed'] == 'in-progress'
+        assert '7bbcd5d815' in commit_entry['observed']
         # The claim quotes itself so a reader never has to re-derive the span.
-        assert 'has been applied' in task_entry['text']
-        assert task_entry['span'] == [
+        assert 'landed in commit' in commit_entry['text']
+        assert commit_entry['span'] == [
             *extract_completion_claims(
                 self._TEXT, default_project_id='reify', known_project_ids=_KNOWN,
             )[0].span
@@ -823,14 +757,13 @@ class TestBuildUnverifiedFlag:
 
     def test_verified_verdicts_are_omitted_from_the_flag(self):
         claims = extract_completion_claims(
-            "task 5422's fix has been applied",
+            'the fix landed in commit 7bbcd5d815',
             default_project_id='reify', known_project_ids=_KNOWN,
         )
         verdicts = verify_claims(
             claims,
-            task_status_probe=lambda ref, project: 'done',
             ticket_probe=lambda ref: None,
-            commit_probe=lambda ref, project: None,
+            commit_probe=lambda ref, project: True,
         )
 
         assert build_unverified_flag(verdicts, text='x') is None
