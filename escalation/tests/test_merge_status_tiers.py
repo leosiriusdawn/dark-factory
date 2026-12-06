@@ -54,7 +54,7 @@ from escalation.merge_status_answer import hint_for
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
+pytestmark = pytest.mark.asyncio
 
 _PRIOR = 'run-prior'
 _CURRENT = 'run-current'
