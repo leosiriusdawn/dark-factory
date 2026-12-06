@@ -513,6 +513,7 @@ class TestMintedPool:
             if f['provenance']['baseline_source'] == 'merge_first_parent':
                 assert f['provenance']['base_is_approximated'] is False, f['id']
 
+    @pytest.mark.host
     def test_reference_unavailable_only_when_no_landing_merge_exists(
         self, pool: list[dict],
     ) -> None:
