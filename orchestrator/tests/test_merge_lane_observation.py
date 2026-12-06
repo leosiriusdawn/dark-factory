@@ -264,7 +264,21 @@ class TestComplete:
 
         assert _failing(red).complete is False
 
-    @pytest.mark.parametrize('outcome', [UnitOutcome.RAN_RED, UnitOutcome.RAN_GREEN])
+    def test_a_reported_would_hit_test_leg_is_a_verdict(self) -> None:
+        red = _result(
+            test_output=_failed_lines(ID_X), failing_test_ids=[ID_X],
+            failing_test_ids_by_module={'m1': [ID_X], 'm2': []},
+            units=(
+                _unit('m1', Leg.TEST, UnitOutcome.RAN_RED),
+                _unit('m2', Leg.TEST, UnitOutcome.WOULD_HIT),
+            ),
+        )
+
+        assert _failing(red).complete is True
+
+    @pytest.mark.parametrize('outcome', [
+        UnitOutcome.RAN_RED, UnitOutcome.RAN_GREEN, UnitOutcome.WOULD_HIT, UnitOutcome.UNAVAILABLE,
+    ])
     @pytest.mark.parametrize('by_module', [_REPORTED_M1, None], ids=['other_module_only', 'none'])
     def test_a_module_test_leg_that_wrote_no_report(
         self, outcome: UnitOutcome, by_module: dict[str, list[str]] | None,
