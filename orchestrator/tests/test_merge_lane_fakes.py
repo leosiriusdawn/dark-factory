@@ -13,7 +13,6 @@ from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
 from pathlib import Path
 from typing import Any
 
-import _merge_lane_fakes
 import pytest
 from _merge_lane_fakes import (
     FakeClock,
@@ -29,6 +28,7 @@ from _merge_lane_fakes import (
     hangs_until,
     passes,
     raises,
+    real_paced_verify_clock,
 )
 from _orch_helpers import wait_responsive
 
@@ -397,8 +397,10 @@ class TestRealPacedVerifyClock:
     pump lane time faster than the wall clock."""
 
     @pytest.mark.asyncio
+    @pytest.mark.medium
+    @pytest.mark.timing(reason='the real time a requested sleep takes is the behaviour under test')
     async def test_a_sleep_takes_its_full_requested_period_of_real_time(self) -> None:
-        clock = _merge_lane_fakes.real_paced_verify_clock()
+        clock = real_paced_verify_clock()
         sleeping = asyncio.create_task(clock.sleep(3600.0))
         try:
             done, _ = await asyncio.wait({sleeping}, timeout=0.1)
@@ -408,14 +410,15 @@ class TestRealPacedVerifyClock:
             await asyncio.gather(sleeping, return_exceptions=True)
 
     @pytest.mark.asyncio
+    @pytest.mark.timing(reason='a short sleep returning within its own period is the behaviour under test')
     async def test_a_short_sleep_still_returns_after_its_own_period(self) -> None:
         await asyncio.wait_for(
-            _merge_lane_fakes.real_paced_verify_clock().sleep(0.01), timeout=5.0,
+            real_paced_verify_clock().sleep(0.01), timeout=5.0,
         )
 
     @pytest.mark.asyncio
     async def test_it_keeps_an_in_flight_verify_healthy(self, tmp_path: Path) -> None:
-        clock = _merge_lane_fakes.real_paced_verify_clock()
+        clock = real_paced_verify_clock()
         first = clock.newest_content_mtime(tmp_path)
         second = clock.newest_content_mtime(tmp_path)
         assert first is not None and second is not None

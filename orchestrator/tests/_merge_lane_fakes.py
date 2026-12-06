@@ -9,7 +9,8 @@ records each scoped verify as a ``ScopedVerifyCall``;
 ``remote_runners=``; ``FakeClock`` is a
 hand-advanced clock whose ``sleep`` advances it and waits at most
 ``sleep_cap`` of real time, and ``healthy_verify_clock`` one on which an
-in-flight verify keeps writing, ``make_lane``'s default clock;
+in-flight verify keeps writing, ``make_lane``'s default clock, and
+``real_paced_verify_clock`` that clock with sleeps taking their full period;
 ``VerifyTasks`` builds a verify-frontier entry's ``verify_task`` in each
 state it can be in (pending, finished, raised, cancelled), and its
 ``verifies`` fixture cancels the pending ones at teardown -- re-export it
@@ -51,6 +52,7 @@ import asyncio
 import collections
 import contextlib
 import dataclasses
+import math
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -755,7 +757,17 @@ def healthy_verify_clock() -> FakeClock:
     return FakeClock(content_mtime=1.0, content_tick=1.0)
 
 
-VerifyTask = asyncio.Task[InflightVerifyResult]
+def real_paced_verify_clock() -> FakeClock:
+    """A ``healthy_verify_clock`` whose sleeps really wait their full requested
+    period, so a started lane's heartbeat and reprobe loops run at production
+    cadence and lane time moves no faster than real time. For a scene that
+    exercises no lane timer."""
+    clock = healthy_verify_clock()
+    clock.sleep_cap = math.inf
+    return clock
+
+
+VerifyTask =asyncio.Task[InflightVerifyResult]
 GateTask = asyncio.Task[MergeOutcome | GateClearance]
 
 
