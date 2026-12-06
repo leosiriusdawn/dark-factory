@@ -38,8 +38,8 @@ from graphiti_core.llm_client.errors import RateLimitError as GraphitiRateLimitE
 from graphiti_core.prompts.models import Message
 from pydantic import BaseModel
 from shared.project_layout import escalation_queue_dir
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shared.testing_fake_clock import FakeClock
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.backends.falkor_server_settings import FalkorServerSettings
 from fused_memory.backends.graphiti_client import build_llm_client
@@ -69,7 +69,7 @@ from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.plan_route import PlanRoute, PlanRouteSite
 from fused_memory.services.provider_billing import BillingSource, classify_billing_exhaustion
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 _CHAT = '/chat/completions'
 _USAGE_LIMIT = {'error': {
@@ -308,12 +308,13 @@ async def _routed_service(
     config.plan_route = PlanRouteConfig(proxy_url=endpoints.proxy.base_url)
     journal = WriteJournal(tmp_path / 'wj_plan_route')
     await journal.initialize()
-    svc = mock_memory_backends(build_memory_service(
+    svc = build_memory_service(
         config,
         write_journal=journal,
         known_projects={'main': str(tmp_path)},
         queue_clock=clock,
-    ))
+        **mock_memory_backends(),
+    )
     graphiti_initialize = AsyncMock()
     svc.graphiti.initialize = graphiti_initialize
     svc.graphiti.list_graphs = AsyncMock(return_value=[])

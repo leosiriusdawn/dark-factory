@@ -55,8 +55,11 @@ class EventType(StrEnum):
     # max_turns, source_layer (which layer decided — e.g. 'config' or
     # 'policy_rule'), rule_id (the specific rule that fired, if any),
     # rejected (list of alternatives considered and turned down),
-    # routing_tier (the current adaptive-retry tier counter), and
-    # inputs_digest (a stable hash of the salient resolution inputs).  Pre-ε
+    # routing_tier (the current adaptive-retry tier counter),
+    # inputs_digest (a stable hash of the salient resolution inputs), and
+    # prompt_digest (64-hex, the role's constant prompt text, or null when it
+    # cannot be computed, from
+    # orchestrator/src/orchestrator/agents/prompt_digest.py::digest_for_role_or_none).  Pre-ε
     # this records a coarse approximation of source_layer/rule_id (only the
     # existing Rust-heuristic model upgrade is distinguishable from plain
     # config lookup); task ε swaps in the full RoutingDecision.
@@ -455,6 +458,10 @@ class EventType(StrEnum):
     # (docs/narrow-merge-gate.md). task_id-keyed; data carries {resolution, miss_reason,
     # miss_path, changed_paths, commands (None on the full gate), passed, base_sha, merge_sha}.
     merge_gate_resolution = 'merge_gate_resolution'
+    # Task 10996: a docs-lane request whose own change was not docs-only, at the merge or on the
+    # rebased tree, returned to the normal lane (docs/narrow-merge-gate.md). task_id-keyed; data
+    # carries {request_id, branch, reason, path}.
+    merge_docs_lane_returned = 'merge_docs_lane_returned'
     # Contract-currency (INV-2, plans/merge-verdict-integrity-prd.md §1, §3.1)
     # telemetry: a RemoteRunner's verdict is adoptable only if the remote ran
     # the dispatcher's own gate code.  Since task 6565 every remote verify runs
@@ -497,6 +504,9 @@ class EventType(StrEnum):
 
     # Task lifecycle
     task_started = 'task_started'
+    # Payload: outcome, the six counters, reason, block_phase and charter_class
+    # (a shared/src/shared/quality_series/rows.py::CharterClass value, or null when
+    # the block has no architect-stage class).
     task_completed = 'task_completed'
 
     # Zero-progress requeue backstop (task 3068, origin incident reify

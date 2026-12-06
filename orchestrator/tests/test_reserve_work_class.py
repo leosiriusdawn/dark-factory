@@ -45,6 +45,8 @@ from orchestrator.task_priority import PINNED, TaskPriority, TaskPriorityLookup
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow
 
+pytestmark = pytest.mark.medium
+
 PROJECT = 'p'
 
 

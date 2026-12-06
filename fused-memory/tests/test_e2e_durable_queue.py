@@ -12,6 +12,8 @@ import asyncio
 import collections
 import contextlib
 import json
+import sqlite3
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -21,7 +23,7 @@ import pytest_asyncio
 from _fm_helpers import mock_memory_backends
 from _fm_polling import poll_until
 from _queued_write_fixtures import insert_raw_row, queued
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.middleware import dead_letter_escalator
 from fused_memory.middleware.dead_letter_escalator import (
@@ -31,16 +33,17 @@ from fused_memory.middleware.dead_letter_escalator import (
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import Mem0WriteState, render_add_memory_message
 from fused_memory.reconciliation.stage_stats import derive_stage_stats
+from fused_memory.services.overreach_shadow import SIDECAR_FILENAME
 from fused_memory.services.queued_writes import QueueOperation
 from fused_memory.services.write_journal import WriteJournal
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 
 @pytest_asyncio.fixture
 async def integrated_service(mock_config, build_memory_service):
     """MemoryService with real DurableWriteQueue, mocked Graphiti/Mem0."""
-    svc = mock_memory_backends(build_memory_service(mock_config))
+    svc = build_memory_service(mock_config, **mock_memory_backends())
 
     # Real initialize — opens the DurableWriteQueue's real SQLite store
     await svc.initialize()
@@ -367,7 +370,7 @@ class TestFailureRecovery:
     async def test_crash_recovery(self, mock_config, build_memory_service):
         """Enqueue item, close before processing, new service recovers and processes it."""
         # Service 1: enqueue but close quickly
-        svc1 = mock_memory_backends(build_memory_service(mock_config))
+        svc1 = build_memory_service(mock_config, **mock_memory_backends())
 
         await svc1.initialize()
 
@@ -381,7 +384,7 @@ class TestFailureRecovery:
         await svc1.close()
 
         # Service 2: same data_dir -> should recover the item
-        svc2 = mock_memory_backends(build_memory_service(mock_config))
+        svc2 = build_memory_service(mock_config, **mock_memory_backends())
         svc2.graphiti.add_episode = AsyncMock(return_value={'ok': True})
 
         await svc2.initialize()
@@ -738,9 +741,10 @@ async def _service_journaled_by(
     await journal.initialize()
     # Same mocked-backend definition as integrated_service — deliberately not a
     # second copy of it.
-    svc = mock_memory_backends(build_memory_service(
+    svc = build_memory_service(
         mock_config, write_journal=journal, known_projects=known_projects,
-    ))
+        **mock_memory_backends(),
+    )
     await svc.initialize()
     await svc.start()
     try:
@@ -1272,6 +1276,15 @@ def _filed_escalations(root):
     return [json.loads(p.read_text()) for p in sorted(queue_dir.glob('esc-*.json'))]
 
 
+def _delete_sqlite_files(paths: Iterable[Path]) -> None:
+    """A listed -wal/-shm may already be gone: a sub-close cut at its budget
+    (fused-memory/src/fused_memory/services/memory_service.py::MemoryService._safe_close)
+    shuts its connection after close() returns
+    (shared/src/shared/async_sqlite_base.py::AtomicConnection.close), and SQLite removes them."""
+    for path in paths:
+        path.unlink(missing_ok=True)
+
+
 async def _poll_for_escalation(root):
     """Wait for the alarm to land, reading ONLY the escalation queue."""
     return await poll_until(
@@ -1280,6 +1293,16 @@ async def _poll_for_escalation(root):
         interval=0.05,
         message=f'no escalation was ever filed under {root}/data/escalations',
     )
+
+
+_LOST_EPISODE_CONTENT = 'the only surviving copy of this content'
+
+
+async def _dead_letter_one_episode(svc, root) -> None:
+    """Queue one add_episode of _LOST_EPISODE_CONTENT whose Graphiti write always fails; wait for its alarm."""
+    svc.graphiti.add_episode = AsyncMock(side_effect=RuntimeError('always fails'))
+    await svc.add_episode(content=_LOST_EPISODE_CONTENT, project_id='main')
+    await _poll_for_escalation(root)
 
 
 @pytest_asyncio.fixture
@@ -1347,25 +1370,60 @@ class TestAddEpisodeDeadLetterIsObservable:
         and the lost content still there.
         """
         svc, journal = escalating_service
-        svc.graphiti.add_episode = AsyncMock(side_effect=RuntimeError('always fails'))
-
-        await svc.add_episode(
-            content='the only surviving copy of this content', project_id='main',
-        )
-        await _poll_for_escalation(tmp_path)
+        await _dead_letter_one_episode(svc, tmp_path)
 
         await svc.close()
         await journal.close()
-        for db in tmp_path.rglob('*.db*'):
-            db.unlink()
+        _delete_sqlite_files(tmp_path.rglob('*.db*'))
+        assert list(tmp_path.rglob('*.db*')) == [], (
+            'every sqlite file must be gone before the escalation is read'
+        )
 
         record = _filed_escalations(tmp_path)[0]
         assert "operation='add_episode'" in record['detail'], record['detail']
         assert "project_id='main'" in record['detail'], record['detail']
         assert 'attempts=' in record['detail'], record['detail']
-        assert 'the only surviving copy of this content' in record['detail'], (
+        assert _LOST_EPISODE_CONTENT in record['detail'], (
             'the content preview is the last trace of what was lost'
         )
+
+    @pytest.mark.asyncio
+    async def test_a_listed_sqlite_file_removed_before_its_unlink_is_tolerated(
+        self, escalating_service, tmp_path,
+    ):
+        """SQLite removes a -shm when its last connection shuts, which can land between listing and unlink.
+
+        In the offline-lane flake that connection was the shadow close
+        MemoryService.close cut at its budget. This test's reader usually
+        forces that cut too, but the reader alone keeps the -shm listed, so
+        the cut is not asserted here.
+        """
+        svc, journal = escalating_service
+        await _dead_letter_one_episode(svc, tmp_path)
+
+        sidecar = Path(svc.config.queue.data_dir) / SIDECAR_FILENAME
+        sidecar_shm = sidecar.with_name(f'{sidecar.name}-shm')
+
+        with contextlib.closing(sqlite3.connect(sidecar, isolation_level=None)) as reader:
+            reader.execute('BEGIN')
+            reader.execute('SELECT count(*) FROM judged_episodes').fetchone()
+            await svc.close()
+            await journal.close()
+            listed = sorted(tmp_path.rglob('*.db*'))
+
+        assert sidecar_shm in listed, (
+            f'a -shm is listed while a connection still holds it; got {listed}'
+        )
+        await poll_until(
+            lambda: not sidecar_shm.exists(),
+            message=f'SQLite never removed {sidecar_shm} when its last connection shut',
+        )
+
+        _delete_sqlite_files(listed)
+
+        assert list(tmp_path.rglob('*.db*')) == []
+        record = _filed_escalations(tmp_path)[0]
+        assert _LOST_EPISODE_CONTENT in record['detail'], record['detail']
 
 
 class TestAddMemoryGraphitiLegDeadLetterIsObservable:
@@ -1501,7 +1559,7 @@ class TestUndecodableRowIsRefusedNotExecuted:
 
         # The row is written by another build: it is already in the store
         # when this service starts, and startup recovery picks it up.
-        writer = mock_memory_backends(build_memory_service(mock_config))
+        writer = build_memory_service(mock_config, **mock_memory_backends())
         await writer.initialize()
         await writer.close()
         await insert_raw_row(
@@ -1509,8 +1567,8 @@ class TestUndecodableRowIsRefusedNotExecuted:
             group_id='main', operation='typo_op', payload_text=body,
         )
 
-        svc = mock_memory_backends(
-            build_memory_service(mock_config, known_projects={'main': str(tmp_path)}),
+        svc = build_memory_service(
+            mock_config, known_projects={'main': str(tmp_path)}, **mock_memory_backends(),
         )
         graphiti_add_episode = AsyncMock(return_value=None)
         svc.graphiti.add_episode = graphiti_add_episode

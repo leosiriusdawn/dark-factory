@@ -17,9 +17,8 @@ from setup_host_sections import (
     slice_section,
     systemctl_calls,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 PUBLISHER_TEMPLATE = REPO_ROOT / "scripts" / "client-feed.service.template"
 FILER_TEMPLATE = REPO_ROOT / "scripts" / "client-feed-filer.service.template"

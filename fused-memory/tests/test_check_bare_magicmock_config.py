@@ -26,9 +26,8 @@ from shared.testing_ceiling_anchors import (
 )
 from shared.testing_timeout_headroom import UNDER_LOAD_HEADROOM_FACTOR
 from shared.testing_xdist_groups import single_xdist_group
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 # Load the checker script via importlib to avoid sys.path pollution.
 # fused-memory/scripts/ is not on PYTHONPATH per pyproject.toml (pythonpath=['src']).
@@ -1282,12 +1281,11 @@ def _timeout_seconds(marker: pytest.Mark | None) -> float | None:
 
 
 def test_only_the_repo_wide_scans_run_under_their_own_ceiling(request):
-    """The scan classes' items resolve the repo-scan ceiling; this module's unit tests resolve the family's.
+    """The scan classes' items resolve the repo-scan ceiling; this module's unit tests run at the default.
 
     Reads get_closest_marker on the collected items, which is what pytest-timeout
-    reads. The unit tests carry the family ceiling through module-level membership
-    in the task-role whole-tree guard family. Family rationale:
-    shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_SCAN_TEST_TIMEOUT.
+    reads. Enrolment in the whole-tree guard family sets no timeout, and only the
+    scan classes sweep the repo, so the unit tests carry no timeout mark at all.
     """
     scan_classes = (
         TestAllScannedTestDirsClean,
@@ -1310,10 +1308,9 @@ def test_only_the_repo_wide_scans_run_under_their_own_ceiling(request):
         'on a scan test REPLACES it.'
     )
     own = _timeout_seconds(request.node.get_closest_marker('timeout'))
-    assert own == WHOLE_TREE_SCAN_TEST_TIMEOUT, (
-        f"this module's unit tests resolve a {own}s timeout mark, not the "
-        f'{WHOLE_TREE_SCAN_TEST_TIMEOUT}s whole-tree guard family ceiling its module-level '
-        'pytestmark binds; bind the repo-scan ceiling on the scan classes only.'
+    assert own is None, (
+        f"this module's unit tests resolve a {own}s timeout mark; they run at the "
+        'ordinary default. Bind the repo-scan ceiling on the scan classes only.'
     )
 
 

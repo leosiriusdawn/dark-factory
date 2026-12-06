@@ -109,11 +109,13 @@ import ast
 import os
 import pathlib
 import textwrap
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from types import MappingProxyType
 
 import pytest
 import verify_budget_census_records as census_records
 import yaml
+from fleet_chain_suites import fleet_pytest_suite_names
 from git_listing import listed_files
 from module_budget_family import (
     FAMILY_PUBLISHER_PATHS,
@@ -124,15 +126,12 @@ from module_budget_family import (
 )
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.verify_plan import FileKind, classify_file
-from shared.whole_tree_guard_family import (
-    WHOLE_TREE_SCAN_TEST_TIMEOUT,
-    is_whole_tree_guard_module,
-    min_leg_budget_for_family,
-)
+from shared.governed_exceptions import Debt, TicketRef, governed_exceptions
+from shared.testing_ceiling_anchors import longest_spelled_ceiling, min_leg_budget_for_ceiling
 
 from orchestrator import verify
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 
@@ -183,6 +182,23 @@ REPO_ROOT = pathlib.Path(__file__).parents[2]
 #                 shifting it — RE-MEASURE, do not scale. The census command
 #                 and its figures live in fused-memory/orchestrator.yaml's
 #                 provenance block, their single home.
+#
+#   __fallback__  W is a TASK-ROLE SEGMENTED CHAIN run, not a module leg: the
+#                 repo-root test_command's segments summed, task 10419
+#                 attempt-1, 2026-12-01, the worst green run in the archive's
+#                 __fallback__ summaries. It is short of its floor and
+#                 excused by LEGS_SHORT_OF_THEIR_CEILING (esc-9396-1).
+#
+#   merge-gate-history  W is ONE HAND RUN of
+#                 dark-factory-orchestrator.yaml::merge_gate_history_test_command
+#                 from task 9396's worktree, 2026-12-05T14:43Z, loadavg
+#                 261.72 at start, rc=0, segments 196.78 + 255.12 + 39.75s.
+#                 No archived run exists for this leg; re-measure from the
+#                 archive once one does.
+#
+#   fused-memory  RE-DERIVED by task 9396 from the verify archive (the
+#                 self-check dry-run), not from the task-7882 census below;
+#                 the figure is still a task-role `-n 8` green run.
 #
 #   dashboard     NO PRIOR FIGURE OF ANY KIND existed for this suite (task 3062
 #                 attempt-2 timed out before dashboard's segment started), so
@@ -287,17 +303,28 @@ REPO_ROOT = pathlib.Path(__file__).parents[2]
 # AT ALL — each is drawn from production verify runs (see their entries
 # above), so the 6-way/9-way distinction is not the axis their error bars lie
 # on — nor to `client-feed`, re-measured separately by task 11846.
+#: The repo-root fallback chain and the merge gate's history leg: legs that are
+#: no registered module config, judged here beside the module legs.
+FALLBACK_LEG = '__fallback__'
+MERGE_HISTORY_LEG = 'merge-gate-history'
+NON_MODULE_LEGS = frozenset({FALLBACK_LEG, MERGE_HISTORY_LEG})
+
 MEASURED_MODULE_SUITE_WORST_SECS: dict[str, float] = {
     'shared': 1060.1538237752393,
     'escalation': 354.56,
-    'fused-memory': 1695.0841336008161,
+    # Raised 1695.08 -> 2363.17 by task 9396: the worst GREEN run of the
+    # verbatim test_command in the verify archive, task 11882 attempt-1, task
+    # role (verify's -n 8 cap), 2026-11-27, read by
+    # `scripts/timeout_headroom_selfcheck.py --dry-run` on 2026-12-05.
+    'fused-memory': 2363.1722706481814,
     'dashboard': 653.54,
     'sampler': 22.49,
     'cockpit': 130.50,
     'client-feed': 140.89,
-    # Worst green archive run, a NON-VERBATIM scoped run of one guard file
-    # (timeout_headroom_selfcheck, task 11824); runs in its orchestrator.yaml.
-    'tests/repo_guards': 258.7740934025496,
+    # Worst green archive run of the verbatim test_command, task 9158
+    # attempt-2, task role, 2026-12-01 (self-check dry-run, task 9396); it
+    # superseded task 11824's 258.77 scoped run. Runs in its orchestrator.yaml.
+    'tests/repo_guards': 279.85364110860974,
     # REFRESHED 2026-09-14 from ORCHESTRATOR_BUDGET_CENSUS (5288.0 was a
     # RETIRED-REGIME figure — D17 orders the refresh). This is the prevailing
     # regime's worst GREEN full-suite run.
@@ -312,6 +339,10 @@ MEASURED_MODULE_SUITE_WORST_SECS: dict[str, float] = {
     # staleness; now it is a derivation over a dated, regime-scoped,
     # reproducible census that names the command to repeat.
     'orchestrator': 4626.166946739017,
+    # NON-MODULE LEGS (NON_MODULE_LEGS), judged only by
+    # test_every_leg_outlasts_the_longest_ceiling_its_tests_carry; see CAVEATS.
+    '__fallback__': 7033.842506135814,
+    'merge-gate-history': 520.95,
 }
 
 # Single, EXPLICIT, documented exception to assertions (b) and (c) below —
@@ -449,7 +480,7 @@ SAMPLE_TOUCHED_FILE: dict[str, str] = {
 }
 
 
-@pytest.mark.parametrize('prefix', sorted(MEASURED_MODULE_SUITE_WORST_SECS))
+@pytest.mark.parametrize('prefix', sorted(MEASURED_MODULE_SUITE_WORST_SECS.keys() - NON_MODULE_LEGS))
 def test_module_carries_its_own_measured_verify_budget(
     prefix: str,
     root_config: OrchestratorConfig,
@@ -1010,7 +1041,7 @@ def test_every_discovered_module_config_declares_its_own_verify_budget(
     tabled = (
         set(MODULE_BUDGET_EXCLUSIONS)
         | set(MEASURED_BY_SIBLING_GUARD)
-        | set(MEASURED_MODULE_SUITE_WORST_SECS)
+        | (set(MEASURED_MODULE_SUITE_WORST_SECS) - NON_MODULE_LEGS)
     )
     dead = tabled - set(discovered)
     assert not dead, (
@@ -1892,69 +1923,109 @@ class TestCensusBudgetFloor:
 
 
 FAMILY_RUNNING_LEGS_FLOOR = frozenset(
-    {'orchestrator', 'fused-memory', 'shared', 'scripts', 'tests/scripts'},
+    {'orchestrator', 'fused-memory', 'shared', 'scripts', 'tests/scripts', FALLBACK_LEG, MERGE_HISTORY_LEG},
+)
+
+_LEGS_SHORT_OF_THEIR_CEILING = MappingProxyType({
+    FALLBACK_LEG: (
+        'the repo-root fallback chain runs every suite in one leg: its worst green run '
+        '(task 10419 attempt-1, 7033.84s) plus even the 300s verify CLI default needs '
+        'more than 7200s, which ruling D17 (CENSUS_FLOOR_REFUSAL_CEILING) forbids '
+        'raising past; esc-9396-1'
+    ),
+})
+LEGS_SHORT_OF_THEIR_CEILING = governed_exceptions(
+    'tests.scripts.legs_short_of_their_ceiling',
+    'A verify leg whose budget cannot outlast its worst green run plus the longest '
+    'anchored per-test ceiling its tests hold.',
+    _LEGS_SHORT_OF_THEIR_CEILING.keys(),
+    default=Debt(TicketRef('tkt_0RXSG40HJ0DKZ94VRMXSKXQ4TQ')),
+    default_covers=1,
 )
 
 
-def _source_or_none(path: pathlib.Path) -> str | None:
+def _readable(path: pathlib.Path) -> str | None:
     try:
         return path.read_text(encoding='utf-8')
     except (OSError, UnicodeDecodeError):
         return None
 
 
-def _leg_tree_holds_a_member(prefix: str) -> bool:
-    return any(
-        classify_file(path.as_posix(), None) is FileKind.COLLECTABLE_TEST
-        and is_whole_tree_guard_module(_source_or_none(path))
-        for path in listed_files(REPO_ROOT, f'{prefix}/*.py')
-    )
+def _collectable_test_sources(trees: tuple[str, ...]) -> Iterator[str | None]:
+    for tree in trees:
+        for path in listed_files(REPO_ROOT, f'{tree}/*.py'):
+            if classify_file(path.as_posix(), None) is FileKind.COLLECTABLE_TEST:
+                yield _readable(path)
 
 
-def test_every_leg_running_the_family_outlasts_its_ceiling(
+def _every_leg(
+    module_configs: dict[str, ModuleConfig], root_config: OrchestratorConfig,
+) -> dict[str, tuple[float | None, tuple[str, ...]]]:
+    """Each leg's verify budget and the trees its test command runs, by leg name."""
+    root_budget = root_config.verify_command_timeout_secs
+    history_command = root_config.merge_gate_history_test_command
+    assert root_config.test_command and history_command
+    return {
+        **{prefix: (config.verify_command_timeout_secs, (prefix,)) for prefix, config in module_configs.items()},
+        FALLBACK_LEG: (root_budget, tuple(sorted(fleet_pytest_suite_names(root_config.test_command)))),
+        MERGE_HISTORY_LEG: (root_budget, tuple(sorted(fleet_pytest_suite_names(history_command)))),
+    }
+
+
+def test_every_leg_outlasts_the_longest_ceiling_its_tests_carry(
     discover_module_configs: Callable[[], dict[str, ModuleConfig]],
+    root_config: OrchestratorConfig,
 ) -> None:
-    """A whole-tree guard member's per-test ceiling must be able to fire before verify kills its leg.
+    """A per-test ceiling must be able to fire before verify kills the leg that runs it.
 
-    A leg whose tracked tree holds a collectable member must budget at least
-    ``min_leg_budget_for_family(W)``, whichever run collects the member (task-role family
-    or merge-gate suite), W being its recorded worst green run: a hang starting as late
-    as W must still reach WHOLE_TREE_SCAN_TEST_TIMEOUT, or it surfaces as a retried,
-    unattributed infra_timeout (task 8402). It lives here because this file alone holds
-    every leg's budget and W.
-    Scope: registered module legs only; the repo-root fallback chain and
-    merge_gate_history_test_command are not checked (task 9396).
+    Each leg, whether a registered module leg, the repo-root fallback chain or
+    the merge gate's history leg, must budget at least
+    ``min_leg_budget_for_ceiling(W, ceiling)``. W is the leg's recorded worst
+    green run, and the ceiling is the longest registered anchor any of its
+    collectable tests spells
+    (``shared/src/shared/testing_ceiling_anchors.py::longest_spelled_ceiling``).
+    A hang starting as late as W must still reach that ceiling, or it surfaces
+    as a retried, unattributed infra_timeout (task 8402). A leg whose tests
+    spell no anchored ceiling is not judged. An excepted leg must still be
+    short, so a stale entry fails. The fallback and history legs take the
+    root budget: ``orchestrator/src/orchestrator/merge_lane/history_leg.py``
+    builds a ModuleConfig with none of its own.
     """
     published = published_pairs()
-    family_running: set[str] = set()
-    failures: list[str] = []
-    for prefix, module_config in sorted(discover_module_configs().items()):
-        if not _leg_tree_holds_a_member(prefix):
+    judged: set[str] = set()
+    short: dict[str, str] = {}
+    for leg, (budget, trees) in sorted(_every_leg(discover_module_configs(), root_config).items()):
+        anchor = longest_spelled_ceiling(_collectable_test_sources(trees))
+        if anchor is None:
             continue
-        family_running.add(prefix)
-        budget = module_config.verify_command_timeout_secs
-        worst = MEASURED_MODULE_SUITE_WORST_SECS.get(prefix)
-        if worst is None and prefix in published:
-            worst = published[prefix].worst
-        floor = None if worst is None else min_leg_budget_for_family(worst)
+        judged.add(leg)
+        worst = MEASURED_MODULE_SUITE_WORST_SECS.get(leg)
+        if worst is None and leg in published:
+            worst = published[leg].worst
+        floor = None if worst is None else min_leg_budget_for_ceiling(worst, anchor.ceiling_secs)
         if budget is None or floor is None or budget < floor:
-            failures.append(
-                f'{prefix}: verify_command_timeout_secs={budget}, W={worst}, '
-                f'WHOLE_TREE_SCAN_TEST_TIMEOUT={WHOLE_TREE_SCAN_TEST_TIMEOUT}, '
-                f'min_leg_budget_for_family(W)={floor}'
+            short[leg] = (
+                f'{leg}: verify budget {budget}s, W={worst}s, holds {anchor.anchor_id} '
+                f'({anchor.ceiling_secs:g}s), min_leg_budget_for_ceiling(W, ceiling)={floor}s'
             )
 
-    missing = FAMILY_RUNNING_LEGS_FLOOR - family_running
+    missing = FAMILY_RUNNING_LEGS_FLOOR - judged
     assert not missing, (
-        f'no whole-tree guard member found under {sorted(missing)}: the family scan '
+        f'no anchored ceiling found under the legs {sorted(missing)}: the ceiling scan '
         f'has regressed, and the budget check below would pass vacuously. '
-        f'Family-running legs found: {sorted(family_running)}'
+        f'Judged legs: {sorted(judged)}'
     )
-    assert not failures, (
-        'every leg running a whole-tree guard family member must budget at least '
-        'min_leg_budget_for_family(W), so the per-test ceiling fires before verify '
-        'kills the leg. Raise the leg budget to the derived floor; never lower the '
-        'ceiling, whose floor is '
-        'orchestrator/tests/test_whole_tree_scan_timeout_guard.py::_ABSOLUTE_FLOOR_SECONDS.\n'
-        + '\n'.join(failures)
+    stale = sorted(_LEGS_SHORT_OF_THEIR_CEILING.keys() - short.keys())
+    assert not stale, (
+        f'LEGS_SHORT_OF_THEIR_CEILING excuses {stale}, which now meet their floor: '
+        'delete the entries.'
+    )
+    unexcused = [text for leg, text in sorted(short.items()) if leg not in _LEGS_SHORT_OF_THEIR_CEILING]
+    assert not unexcused, (
+        'every leg must budget at least min_leg_budget_for_ceiling(W, ceiling), so the '
+        'longest per-test ceiling its tests carry fires before verify kills the leg. '
+        'Raise the leg budget to the derived floor (never past 7200s, ruling D17: '
+        'escalate instead); never lower the ceiling below its anchor\'s requirement '
+        '(shared/src/shared/testing_ceiling_anchors.py::registered_anchors).\n'
+        + '\n'.join(unexcused)
     )

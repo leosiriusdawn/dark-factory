@@ -447,7 +447,11 @@ def flake_ledger_cmd(config: OrchestratorConfig):
     """
     # Named flake_ledger_cmd so the function does not shadow the flake_ledger module.
     from orchestrator.flake_ledger import ledger_db_path
-    from orchestrator.flake_report import build_report, corroborate_owners, render_report
+    from orchestrator.flake_report import (
+        build_configured_report,
+        corroborate_owners,
+        render_report,
+    )
 
     # Built only when there are owners to read, so an absent ledger never builds one.
     async def read_statuses(ids: list[str]) -> tuple[dict[str, str], Exception | None]:
@@ -457,7 +461,7 @@ def flake_ledger_cmd(config: OrchestratorConfig):
         client = SchedulerChronicFlakeTaskClient(Scheduler(config), config.project_root)
         return await client.get_statuses(ids)
 
-    report = build_report(ledger_db_path(Path(config.project_root)))
+    report = build_configured_report(ledger_db_path(Path(config.project_root)), config.flake_ledger)
     report = asyncio.run(corroborate_owners(report, read_statuses))
     click.echo(render_report(report))
 
@@ -508,6 +512,35 @@ def verify_cache_audit_run_cmd(config: OrchestratorConfig, log_dir: Path | None)
     drop_runner_only_env(os.environ)
     tree = Path(config.project_root)
     sys.exit(asyncio.run(run_audit(tree, config, log_dir or tree / DEFAULT_LOG_DIR)))
+
+
+@verify_cache_group.command('record-run')
+@pass_config(help=f'{CONFIG_OPTION_HELP_PREFIX} Its project_root is the tree recorded.')
+@click.option('--log-dir', type=click.Path(path_type=Path), default=None,
+              help='Where each module\'s raw output and shards are written '
+                   '(default: <project_root>/.df-verify-cache-record).')
+@click.option('--registry', 'registry_path', type=click.Path(path_type=Path), default=None,
+              help='The registry the recordings are written to '
+                   '(default: the registry of the tree\'s main checkout).')
+def verify_cache_record_run_cmd(config: OrchestratorConfig, log_dir: Path | None, registry_path: Path | None):
+    """Run every module's test leg with per-test recording on, and record each green module's tests.
+
+    The offline lane's verify-cache-record command (plans/verify-result-cache-prd.md A3).
+    """
+    from shared.project_layout import CheckoutRootError, main_checkout_of
+
+    from orchestrator.verify_cache.audit_run import drop_runner_only_env
+    from orchestrator.verify_cache.record_run import DEFAULT_LOG_DIR, run_record
+    from orchestrator.verify_cache.registry import Registry, registry_db_path
+
+    drop_runner_only_env(os.environ)
+    tree = Path(config.project_root)
+    if registry_path is None:
+        try:
+            registry_path = registry_db_path(main_checkout_of(tree))
+        except CheckoutRootError as exc:
+            raise click.ClickException(f'cannot find the main checkout of {tree}: {exc}') from exc
+    sys.exit(asyncio.run(run_record(tree, config, log_dir or tree / DEFAULT_LOG_DIR, Registry(registry_path))))
 
 
 @verify_cache_group.command('enable')

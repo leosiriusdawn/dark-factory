@@ -29,6 +29,8 @@ from orchestrator.harness import Harness
 from orchestrator.pause_policy import PauseClass
 from orchestrator.run_store import RunStore
 
+pytestmark = pytest.mark.medium
+
 _COST_REASON = 'cost_ceiling_orch_exceeded'
 _PRIOR_PAUSE_AT = '2026-11-20T03:11:09+00:00'
 

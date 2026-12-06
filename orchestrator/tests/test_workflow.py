@@ -64,6 +64,8 @@ from orchestrator.workflow import (
 )
 from orchestrator.workflow_types import PublishedStewardOutcome
 
+pytestmark = pytest.mark.medium
+
 
 def _make_workflow(*, tmp_path: Path, task_id: str = '2656') -> TaskWorkflow:
     """Minimal TaskWorkflow harness — mirrors test_workflow_worktree_missing."""
@@ -1456,6 +1458,7 @@ class TestSubmitToMergeQueueAttachesAsPeer:
         config.lock_depth = 2
         config.steward_completion_timeout = 300.0
         config.project_root = tmp_path
+        config.narrow_merge_gate.enabled = False  # intake classifies no lane: these tests count enqueues
 
         wt = tmp_path / 'wt'
         wt.mkdir(parents=True, exist_ok=True)
@@ -2083,6 +2086,7 @@ class TestSubmitToMergeQueueEnqueuePathEdgeCases:
         config.lock_depth = 2
         config.steward_completion_timeout = 300.0
         config.project_root = tmp_path
+        config.narrow_merge_gate.enabled = False  # intake classifies no lane: these tests count enqueues
 
         wt = tmp_path / 'wt'
         wt.mkdir(parents=True, exist_ok=True)

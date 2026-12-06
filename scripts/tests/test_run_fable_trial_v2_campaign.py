@@ -25,9 +25,8 @@ from pathlib import Path
 
 import pytest
 import run_fable_trial_v2_campaign as mod
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 _PRE_SIGMA = (mod.MARKER_KEY,)
 """``drop_metrics`` argument for a cell that PREDATES eval-revival σ (task 3628).

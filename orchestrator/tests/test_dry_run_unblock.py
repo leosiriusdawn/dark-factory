@@ -47,6 +47,8 @@ from orchestrator.dry_run_unblock import _TASK_EMPTY_STATE, _TASK_UNAVAILABLE_ST
 from orchestrator.scheduler import Scheduler
 from orchestrator.task_priority import TaskPriority
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # step-3: config defaults
 # ---------------------------------------------------------------------------
@@ -1040,7 +1042,7 @@ class TestDryRunWireMode:
             for i in range(6)
         ]
         seeded_task_doc = {
-            'id': 'wire-test',
+            'id': '4242',
             'metadata': {
                 'dry_run_proposals': six_proposals,
                 'memory_hints': ['hint-A'],
@@ -1080,7 +1082,7 @@ class TestDryRunWireMode:
         with patch('orchestrator.dry_run_unblock.invoke_agent',
                    new=AsyncMock(return_value=agent_result)):
             await run_dry_run_unblock(
-                task_id='wire-test',
+                task_id='4242',
                 worktree=str(repo_dir),
                 reason='verify exhausted',
                 detail='',

@@ -31,9 +31,9 @@ from shared.process_identity import (
     command_name,
     liveness,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 _LIVE_BOOT_ID = Path('/proc/sys/kernel/random/boot_id')
 _FORGED_BOOT_ID = '00000000-0000-0000-0000-000000000000'
@@ -69,6 +69,16 @@ def _captured(pid: int) -> ProcessIdentity:
 def _kill_and_reap(child: subprocess.Popen) -> None:
     child.kill()
     child.wait()
+
+
+def _cat_that_has_echoed(spawn: Callable[..., subprocess.Popen]) -> subprocess.Popen:
+    """A ``cat`` that has echoed a line back, so it has returned from execve and its comm is final."""
+    child = spawn(['cat'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    assert child.stdin is not None and child.stdout is not None
+    child.stdin.write('ready\n')
+    child.stdin.flush()
+    assert child.stdout.readline() == 'ready\n'
+    return child
 
 
 def _fake_proc_root(root: Path, *, boot_id: str | None) -> Path:
@@ -167,12 +177,14 @@ def test_start_ticks_are_read_after_the_last_paren_of_comm(spawn):
     assert _captured(child.pid) == before_rename
 
 
-def test_command_name_of_a_running_and_an_exited_process(live_child):
-    assert command_name(live_child.pid) == 'sleep'
+def test_command_name_of_a_running_and_an_exited_process(spawn):
+    child = _cat_that_has_echoed(spawn)
 
-    _kill_and_reap(live_child)
+    assert command_name(child.pid) == 'cat'
 
-    assert command_name(live_child.pid) is None
+    _kill_and_reap(child)
+
+    assert command_name(child.pid) is None
 
 
 def test_absent_pid_with_visible_pid_1_is_positive_evidence_of_death(live_child, tmp_path):

@@ -890,3 +890,155 @@ closest timeout mark. `scripts/timeout_headroom_selfcheck.py` re-measures every
 registered anchor nightly against the archived verify junits and files a
 breach as an escalation. Re-anchoring an anchor is an edit to that module and
 an addendum here.
+
+## Task 9396 addendum (2026-12-05): membership and ceiling split, re-anchored
+
+Membership of the whole-tree guard family and the per-test ceiling are now two
+axes:
+
+- A module enrols with a module-level `pytest.mark.whole_tree_guard`
+  (`shared/src/shared/whole_tree_guard_family.py`).
+- The sweep ceiling `WHOLE_TREE_SCAN_TEST_TIMEOUT` moved to
+  `shared/src/shared/testing_ceiling_anchors.py`, as anchor `whole_tree_scan`.
+  Modules carry it by need.
+
+### Window
+
+- Archived runs stamped at or after task 11079's merge (2026-12-05T04:03:40Z):
+  85, fewer than 100.
+- So the window widened to task 10939's merge (2026-11-30T00:12:24Z): 1117
+  runs.
+- Remote (laptop) timings rows: 0 in both windows, so no ceiling was lowered.
+- Read with `scripts/verify_log_junits.py::read_runs` at a 5 s floor.
+
+### Partition (583 members, plus the new builder)
+
+SWEEP has 132 modules and keeps the sweep ceiling:
+
+- 124 `RepoWideSignal.TREE_WALK` members, one of them orchestrator's private
+  sweeper `test_cited_test_class_drift.py`;
+- `test_merge_lane_ratchet.py`;
+- 7 helper-hidden sweepers, confirmed by reading:
+  - `test_merge_gate_history_leg.py`
+  - `test_quality_metrics_snapshot.py`
+  - fused-memory `test_repo_wide_guard_family.py` and
+    `test_timeout_marker_inversion_guard.py`
+  - `scripts/tests/test_timeout_headroom_selfcheck.py` and
+    `test_exception_register.py`
+  - `test_systemd_restart_backoff.py`
+
+The new `orchestrator/tests/test_tree_pass_build.py` also carries the ceiling.
+It is the one item billed the shared tree pass.
+
+DEFAULT has 451 modules, which returned to the ordinary default (300 s under
+verify's CLI, 420 s ini):
+
+- 25 orchestrator shared-pass consumers;
+- 426 others, including `test_replay_overreach_extraction` (task 9582);
+- `test_check_bare_magicmock_config`, whose scan classes keep
+  `MAGICMOCK_REPO_SCAN_TEST_TIMEOUT`.
+
+The four `test_repo_wide_guard_family.py` modules outside fused-memory
+measured under 37.5 s (300 / 8), so they are DEFAULT.
+
+### Middle group (DEFAULT, window worst above 120 s)
+
+| module | worst, from 10939 | worst, from 11079 | handling |
+|---|---|---|---|
+| `test_review_all_program_fixture_walk` | 148.65 s (task 8398) | 125.44 s | design decision; bounded by its own WALK_TIMEOUT_SECS = 240 |
+| `test_archive_sole_locator_gate` | 121.76 s | | the shared-pass row; the cost moved to the builder |
+| `test_worker_id_fixture` | 202.15 s | 16.91 s | a nested-pytest tail that 11079 removed |
+
+`test_deploy_clock_redirect` (154.29 s, under 5 s after 11079) is
+TREE_WALK-detected, so it is SWEEP, not middle-group.
+
+### Anchors
+
+`WHOLE_TREE_SCAN_MEASURED_WORST_SECS = 121.76`:
+
+- The row is the shared-pass row, `test_archive_sole_locator_gate`, run
+  deploy-memory-metadata-census-20261205T050159Z attempt-1, local.
+- test_deploy_clock_redirect's 154.29 s retired with the code 11079 replaced.
+- `required_ceiling_secs` = 1020, so the ceiling stays at 1200: without
+  remote rows it may not fall.
+- The orchestrator floor `_ABSOLUTE_FLOOR_SECONDS` = 1020.
+
+`MAGICMOCK_REPO_SCAN_MEASURED_WORST_SECS = 184.34`:
+
+- Row: task 5254 attempt-1, 2026-11-29T20:17Z, local.
+- The row predates the window by four hours, but it ran the scan's current
+  code: the scan runs no nested pytest, and no change since task 8254's
+  scan-once change is known to alter its cost. A ceiling may rise on local
+  evidence alone, so the row stands. The window alone gave 179.54 s (task
+  12754 attempt-1, 2026-12-04).
+- Task 8254's scan-once change (merged 2026-11-23) retired the 222.11 s row
+  of 2026-11-21 (task 8254 attempt-3). That change made
+  `fused-memory/scripts/check_bare_magicmock_config.py::scan_tree` walk each
+  file once, where the repo-wide scan had walked it twice. That row's nightly
+  finding is the one converted into this task.
+- `MAGICMOCK_REPO_SCAN_TEST_TIMEOUT` rises 540 -> 1500 (184.34 x 8 =
+  1474.72).
+
+### What the nightly self-check reports after this merge
+
+Measured on 2026-12-05 with this task's code:
+
+- Command: `--dry-run` over the archive as it then stood.
+- Archive: 2032 runs, oldest junit 2026-11-25, no remote rows.
+- Each row is judged at its run's own tree where the archive records one,
+  else at HEAD.
+
+`bare_magicmock_repo_scan` (1500 s): no breach.
+
+`ini_default` (420 s): breach. Its slot,
+`timeout-headroom:per_test_headroom:ini_default:420`, already holds a record,
+so nothing is filed.
+
+`whole_tree_scan` (1200 s, admissible 150 s) has 13 breaching rows.
+
+- The anchor was renamed from `whole_tree_family`. So its slot,
+  `timeout-headroom:per_test_headroom:whole_tree_scan:1200`, holds no record,
+  and the first nightly after the merge files it.
+- The finding names only the worst row.
+- 12 rows are nested-pytest tails on code that task 11079 replaced, all from
+  before 11079's merge:
+  - test_worker_id_fixture, 302.90 s (task 11543, 2026-11-25), the worst row;
+  - test_deploy_clock_redirect, 300.47 s down to 154.29 s.
+  They are retired, and they age out of the archive.
+- 1 row is not retired: `test_archive_sole_locator_gate`, the shared-pass
+  row, 193.54 s (task 7056 attempt-1, 2026-11-29T22:29Z, tip tree).
+  - It ran the pass code that runs today: no commit has touched
+    `orchestrator/tests/_tree_scan.py` or `_tree_pass_workers.py` since
+    2026-11-19.
+  - Only the window excluded it.
+  - By the rule applied to `MAGICMOCK_REPO_SCAN_MEASURED_WORST_SECS` above,
+    it needs `required_ceiling_secs(193.54)` = 1560.
+
+Disposition of the whole_tree_scan filing: it cannot be dismissed as retired
+rows. Dismissing it would also silence the 193.54 s row, because a slot never
+re-files until its ceiling changes. So no note was filed to pre-empt it.
+
+Re-anchoring at 1560 would move three things:
+- `orchestrator/tests/test_whole_tree_scan_timeout_guard.py::_ABSOLUTE_FLOOR_SECONDS`
+  (1020 -> 1560);
+- the tests/scripts floor (2300 against a budget of 2000);
+- the tests/repo_guards floor (1900 against a budget of 1500).
+
+That waits on a ruling: esc-9396-5.
+
+### Leg W
+
+Read by `scripts/timeout_headroom_selfcheck.py --dry-run` on 2026-12-05.
+
+| leg | W | source | budget | held ceiling | floor |
+|---|---|---|---|---|---|
+| fused-memory | 1695.08 -> 2363.17 | task 11882 attempt-1, task role | 4500 -> 4700 (= min_budget) | 1500 | 3900 |
+| tests/repo_guards | 258.77 -> 279.85 | task 9158 attempt-2, verbatim command | 1500 | 1200 | 1500 |
+| merge-gate-history | 520.95 | one hand run, 2026-12-05T14:43Z, loadavg 261.72, rc 0 | root 7200 | 1500 | 2100 |
+| `__fallback__` | 7033.84 | task 10419 attempt-1 | 7200 | 1500 | 8600 |
+
+- The `__fallback__` floor is 7400 even at the 300 s CLI default. Ruling D17
+  (CENSUS_FLOOR_REFUSAL_CEILING) forbids a raise past 7200, so the leg is the
+  governed exception `LEGS_SHORT_OF_THEIR_CEILING`: esc-9396-1, owned by
+  tkt_0RXSG40HJ0DKZ94VRMXSKXQ4TQ.
+- Orchestrator, shared, scripts and tests/scripts already meet their floors.

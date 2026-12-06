@@ -39,9 +39,8 @@ from merge_queue_fakes import (
     main_tip,
 )
 from retained_deploy_fakes import CANCEL_REFUSED_WHILE_LANDING, branch_exists, retained_deploy
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 CONFIG = "dark-factory-orchestrator.yaml"
 SEED = "project_root: /nowhere\nknob: 0\n"

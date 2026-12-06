@@ -129,7 +129,7 @@ The user's answer sets the disposition:
   set_task_status(id=r["task_id"], status="cancelled", project_root=project_root)
   ```
 
-  The reason goes in at submit because a cancelled task's metadata is frozen. Never accept by deferring: a `deferred` task is postponed work (contract §7).
+  The reason goes in at submit, so the task is never seen cancelled without it. The acceptance task was filed a moment ago, so nothing depends on it or was spawned from it, and the cancel needs no `children`. A `cancel_children_undispositioned` refusal means something attached to it since: run `/cancel-with-children <task_id>`. Never accept by deferring: a `deferred` task is postponed work (contract §7).
 
   Disposition `accepted:<task_id>`. If the user wants it recorded in the briefing, the `known_gaps` entry carries only `what` and `accepted_by: <task_id>` (`/review-briefing`).
 - **Deferred decision** → stays `open`; say so in the summary. The next run carries it.

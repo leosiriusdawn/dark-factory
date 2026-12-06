@@ -3,7 +3,7 @@
 import os
 import re
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -25,6 +25,7 @@ from fused_memory.config.overlay import (
 )
 from fused_memory.config.request_attempts import RequestAttemptsConfig
 from fused_memory.config.retired_keys import drop_retired_keys
+from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
 from fused_memory.pack_bounds import PACK_MAX_ITEMS, PACK_MAX_UNION_KEYS
 
 # The ONE topic-slug namespace (task 3198, PRD D4). Imported from the
@@ -220,13 +221,15 @@ class ServerConfig(BaseModel):
         default=1000,
         description=(
             'Event-loop scheduling overshoot (ms) above which the on-loop heartbeat '
-            '(_loop_lag_monitor) emits a WARNING instead of an INFO line. Sits two '
+            '(server/background_loops.py::_loop_lag_monitor) emits a WARNING instead '
+            'of an INFO line. Sits two '
             'orders of magnitude above the observed idle baseline (a few ms) and an '
             'order of magnitude below the 15-43s stalls of task 3778, so it neither '
             'cries wolf nor misses a real wedge. The complement to '
             'thread_warn_threshold: that one watches thread growth, this one watches '
             'whether the loop is still being scheduled at all. Not hot-reloadable '
-            '(_start_loop_lag_monitor captures it by value at spawn, like '
+            '(server/background_loops.py::start_loop_lag_monitor captures it by value '
+            'at spawn, like '
             'thread_warn_threshold) — a tuned value takes effect at the next restart.'
         ),
     )
@@ -801,7 +804,7 @@ class WriteJournalGrowthAlarmConfig(BaseModel):
     #: ``write_ops`` rows inserted in the trailing 24 h.
     max_rows_inserted_per_day: int = Field(default=75_000, gt=0)
     #: Minimum seconds between two checks. Checks ride the checkpoint loop's tick
-    #: (``server/main.py::_CHECKPOINT_INTERVAL``), so the effective interval is
+    #: (``server/background_loops.py::CHECKPOINT_INTERVAL``), so the effective interval is
     #: this value rounded UP to a whole number of ticks: below one tick, every tick.
     check_interval_seconds: float = Field(default=3600.0, gt=0)
 
@@ -859,7 +862,7 @@ class FollowupHoldConfig(BaseModel):
         description=(
             'RESTART-ONLY: when True, each fused-memory start holds every pending '
             'follow-up the hold rule matches behind its project\'s holder, once per '
-            'known project, before the server serves (server/main.py::'
+            'known project, before the server serves (server/background_loops.py::'
             'backfill_followup_holds_at_startup). A second start adds nothing.'
         ),
     )
@@ -868,7 +871,8 @@ class FollowupHoldConfig(BaseModel):
         description=(
             'RESTART-ONLY: when True, fused-memory re-drives, in every known project, each '
             'follow-up promotion whose trigger\'s write landed without it, at startup and then '
-            'every repromote_interval_seconds (server/main.py::start_followup_repromote_sweep).'
+            'every repromote_interval_seconds '
+            '(server/background_loops.py::start_followup_repromote_sweep).'
         ),
     )
     repromote_interval_seconds: float = Field(
@@ -979,6 +983,22 @@ class TaskStatusConfig(BaseModel):
             "would-reject' WARNING at the interceptor and the write "
             "proceeds; True => a typed illegal_transition rejection. "
             "Flipped only after the Gamma soak; not hot-reloadable."
+        ),
+    )
+
+
+class CancelChildrenConfig(BaseModel):
+    """The cancel-with-children gate's rollout flag (plans/cancel-with-children-prd.md §4.14)."""
+
+    enforce: bool = Field(
+        default=False,
+        description=(
+            'Observe mode when False: a cancel that leaves a live child without a '
+            'disposition is allowed and journals one cancel_children_would_refuse '
+            'write_op row. True refuses it as cancel_children_undispositioned. '
+            'Green-tier: read per call off the interceptor\'s shared config. Owned '
+            'by task 8147 (zeta), which flips it, and task 8148 (eta), which '
+            'removes it.'
         ),
     )
 
@@ -2120,6 +2140,18 @@ class ReconciliationConfig(BaseModel):
         ),
     )
 
+    file_host_half_successors: bool = Field(
+        default=True,
+        description=(
+            "A found_on_main close of a non-deterministic task whose "
+            "metadata.files names host-install artifacts files a "
+            "deterministic pure-gate successor carrying that host half, "
+            "unless a deterministic task already depends on the closed task "
+            "or names it in spawned_from (task 4615). False disables the "
+            "filing. Rule home: shared/src/shared/host_half.py."
+        ),
+    )
+
     # Judge-halt trend detector. A halt fires when the most recent
     # `halt_trend_consecutive_required` verdicts are all non-ok AND at least
     # `halt_trend_moderate_count` non-ok verdicts sit within the last
@@ -2430,7 +2462,7 @@ class ReconciliationConfig(BaseModel):
     # match -- so at limit=5 the window fills with siblings and the record that
     # answers the question never appears. Same ownership note as the near-dup fields
     # above: enforced in the SERVICE read path (services/topic_anchor.py::
-    # resolve_topic_anchor_enabled + the anchoring block in MemoryService.search),
+    # resolve_topic_anchor_enabled + services/topic_anchor.py::apply_topic_anchor),
     # colocated on ReconciliationConfig because it is the retrieval-side counterpart
     # to the same duplicate-accretion problem Stage-1 consolidation creates, NOT
     # because the reconciliation subsystem executes it. Read live per
@@ -2452,6 +2484,19 @@ class ReconciliationConfig(BaseModel):
             '1070.27 tokens/query against a 1181.29 baseline, dropping no ranked '
             'records. False disables the transform entirely, so every search skips '
             'the extra backend round-trip.'
+        ),
+    )
+
+    live_workflow_max_worktree_age_hours: Annotated[float, Field(gt=0)] | None = Field(
+        default=DEFAULT_MAX_WORKTREE_AGE_HOURS,
+        description=(
+            'Age (hours) past which a registered worktree whose branch has no recent '
+            'own commit counts as stale, for the live_workflow_detector worktree_stale '
+            'signal and its is_live downgrade gate (task 3947). Read live, per call, '
+            'by the Stage 1/2 Live-Workflow Signals renderer, recon_write_policy '
+            'Gate 2 and the harness integrity-escalation gate. null disables the '
+            'gate; a non-positive value is rejected. Green-tier hot-reloadable via '
+            'the reload_config MCP tool.'
         ),
     )
 
@@ -3653,7 +3698,7 @@ class EntityMintConfig(BaseModel):
             'real bar, and this tool is strictly MORE careful than '
             'merge_entities, delete_entity(force=True), rename_entity, '
             'set_entity_summary and reassign_edge — all already on the MCP '
-            'surface with no locking and no allowlist at all. Green-tier '
+            'surface with no allowlist at all. Green-tier '
             'hot-reloadable via reload_config: it is read live on every tool '
             'call by server/entity_mint_authz.py::resolve_entity_mint_enabled, '
             'so flipping it denies the very NEXT call with no restart.'
@@ -3675,24 +3720,6 @@ class EntityMintConfig(BaseModel):
             'need only claim a different agent_id. Green-tier hot-reloadable via '
             'reload_config; read live per call by '
             'server/entity_mint_authz.py::resolve_entity_mint_allowed_prefixes.'
-        ),
-    )
-    lock_timeout_seconds: float = Field(
-        default=5.0,
-        gt=0,
-        description=(
-            'Bound on the wait for the per-group_id write-time-identity lock '
-            '(backends/graphiti_client.py::GraphitiBackend._identity_lock_for), '
-            'which the mint must hold across its exact-name pre-read and the '
-            'mint itself. Bounded rather than unbounded because the other '
-            'holder — services/memory_service.py::MemoryService._execute_graphiti_write '
-            '— keeps that lock across a full LLM extraction plus the entire '
-            '_reconcile_episode_identity chain, so an unbounded wait would block '
-            'an MCP request for tens of seconds. On expiry the tool returns an '
-            'EntityMintLockBusy refusal VALUE and mints nothing. Green-tier '
-            'hot-reloadable: read live off the shared config object per call and '
-            'passed as the timeout ARGUMENT to asyncio.wait_for, which is what '
-            'makes it genuinely reloadable rather than restart-only in disguise.'
         ),
     )
     storm_threshold: int = Field(
@@ -3718,6 +3745,30 @@ class EntityMintConfig(BaseModel):
             'Rolling window for storm_threshold. Half-open: a mint aged exactly '
             'this long is already out. Green-tier hot-reloadable on the same '
             'read-live-per-record() basis as storm_threshold.'
+        ),
+    )
+
+
+class IdentityLockConfig(BaseModel):
+    """The bound on waits for GraphitiBackend.identity_lock (task 9194).
+
+    Declared on FusedMemoryConfig as a BARE submodel so config/reload.py's
+    ``_iter_leaves`` reaches the leaf and it stays green tier (esc-2718-1).
+    """
+
+    acquire_timeout_seconds: float = Field(
+        default=5.0,
+        gt=0,
+        description=(
+            'Bound on every MCP and reconciliation identity mutator\'s wait for '
+            'backends/graphiti_client.py::GraphitiBackend.identity_lock: '
+            'merge_entities, rename_entity, delete_entity, reassign_edge, '
+            'ensure_entity_node and the maintenance/cross_graph_move.py moves. '
+            'The durable-queue worker is the one unbounded holder, across a full '
+            'LLM extraction, so an unbounded wait here could block an MCP request '
+            'for tens of seconds. On expiry the call refuses with IdentityLockBusy '
+            'naming the group and touches nothing. Green-tier hot-reloadable: '
+            'read live per call and passed as identity_lock\'s timeout argument.'
         ),
     )
 
@@ -4245,6 +4296,8 @@ class FusedMemoryConfig(BaseSettings):
     followup_hold: FollowupHoldConfig = Field(default_factory=FollowupHoldConfig)
     memory_metadata: MemoryMetadataConfig = Field(default_factory=MemoryMetadataConfig)
     task_status: TaskStatusConfig = Field(default_factory=TaskStatusConfig)
+    # Bare submodel for the same per-leaf-reload reason as write_triage below.
+    cancel_children: CancelChildrenConfig = Field(default_factory=CancelChildrenConfig)
     reconciliation: ReconciliationConfig = Field(default_factory=ReconciliationConfig)
     # Bare (non-Optional) submodel on purpose — see WriteTriageConfig's docstring:
     # reload.py descends only into required submodels, so nullability here would
@@ -4274,6 +4327,8 @@ class FusedMemoryConfig(BaseSettings):
     # Here nullability would additionally cost the KILL SWITCH its green tier,
     # and a restart-only kill switch is no kill switch.
     entity_mint: EntityMintConfig = Field(default_factory=EntityMintConfig)
+    # Bare submodel for the same per-leaf-reload reason as write_triage above.
+    identity_lock: IdentityLockConfig = Field(default_factory=IdentityLockConfig)
     # Bare submodel for the same per-leaf-reload reason as write_triage above,
     # and for the same kill-switch reason as entity_mint: `enabled` and
     # `enabled_projects` are the PRD §11 rollout levers, so both must stay

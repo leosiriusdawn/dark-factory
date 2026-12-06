@@ -2317,6 +2317,8 @@ class TestDeterministicReconQueueAbsentNoticeReArms:
     ) -> None:
         h = _emitting_recon_harness(tmp_path)
         queue = h._escalation_queue
+        assert queue is not None
+        queue.get_by_task = MagicMock(return_value=[_pinning_esc()])
         task = _pinned_deploy_strand()
 
         h._escalation_queue = None

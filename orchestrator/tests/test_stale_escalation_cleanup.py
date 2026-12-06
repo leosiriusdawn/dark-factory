@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _curator_fake import FakeCurator
+from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
 from _recording_event_store import _RecordingEventStore
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
@@ -21,6 +22,8 @@ from orchestrator.stale_l0_strand_identity import (
     STALE_L0_STRAND_ROOT_CAUSE,
     STALE_L0_STRAND_SENTINEL,
 )
+
+pytestmark = pytest.mark.medium
 
 # The origin incident (task 3172): esc-5189-7 had been pending 20h58m with a
 # workflow parked on it; esc-5685-1 had been pending ~90s.  The restart sweep
@@ -213,6 +216,7 @@ class TestDismissStaleEscalations:
 
     # Pin to a single xdist worker: this test hard-codes localhost:9999 on
     # harness.mcp.url; concurrent siblings sharing the same port would race.
+    @pytest.mark.usefixtures('no_leftover_verify_scopes')
     @pytest.mark.xdist_group('fixed_mcp_port')
     async def test_called_after_start_escalation_server_before_task_loop(
         self, harness: Harness, tmp_path: Path
@@ -290,6 +294,7 @@ class TestDismissStaleEscalations:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures('no_leftover_verify_scopes')
 class TestDismissStaleEscalationsFatal:
     """_dismiss_stale_escalations() failure must not prevent harness cleanup."""
 

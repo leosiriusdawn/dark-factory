@@ -53,7 +53,11 @@ from orchestrator.run_slots import DispatchScope
 from orchestrator.scheduler import Scheduler, SchedulerCallbacks, TaskAssignment
 from orchestrator.starvation_state import StarvationStateStore
 
-pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.asyncio]
+pytestmark = [
+    pytest.mark.usefixtures('code_default_config'),
+    pytest.mark.asyncio,
+    pytest.mark.medium,
+]
 
 ADMITS_PINNED_BLOCK = {**DEFAULT_RESERVE_BLOCK, 'admit_tiers': {'default': ['pinned', 'critical', 'high']}}
 STARVED_FOR = timedelta(days=4)

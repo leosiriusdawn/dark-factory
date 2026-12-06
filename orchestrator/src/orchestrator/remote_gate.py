@@ -204,7 +204,10 @@ def wire_classes() -> tuple[type, ...]:
     Every dataclass nested in a listed class's fields is listed too, pinned by
     orchestrator/tests/test_remote_gate.py::test_every_dataclass_nested_in_a_wire_class_is_a_wire_class.
     """
+    from shared.junit_cases import CaseTimingTable, JunitCase
+
     from orchestrator.flake_ledger import FailureEvidence, FlakeSuppression
+    from orchestrator.leg_timings import LegCaseTimings
     from orchestrator.task_verify_spec import TaskVerifySpec
     from orchestrator.verify import VerifyResult
     from orchestrator.verify_admission_record import AdmissionLeg
@@ -213,7 +216,7 @@ def wire_classes() -> tuple[type, ...]:
     from orchestrator.verify_cache.recorder import CacheReport, ReportedUnit
     from orchestrator.verify_cache.registry import Candidate
     from orchestrator.verify_cache.remote_view import ShippedView
-    from orchestrator.verify_evidence import VerifyUnit
+    from orchestrator.verify_evidence import PerTestHit, PerTestTally, VerifyUnit
     from orchestrator.verify_runner import MergeVerifySpec, UnscopedTypecheckSpec
     from orchestrator.verify_spec_shared import VerifyCommand
 
@@ -224,6 +227,8 @@ def wire_classes() -> tuple[type, ...]:
         AdmissionLeg,
         FlakeSuppression,
         VerifyUnit,
+        PerTestTally,
+        PerTestHit,
         VerifyCommand,
         UnscopedTypecheckSpec,
         FailureEvidence,
@@ -233,6 +238,9 @@ def wire_classes() -> tuple[type, ...]:
         ReportedUnit,
         UnitKey,
         Admission,
+        LegCaseTimings,
+        CaseTimingTable,
+        JunitCase,
     )
 
 

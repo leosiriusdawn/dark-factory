@@ -23,6 +23,7 @@ from _workflow_helpers import PLAN, AgentStub, FakeBriefing, _make_review
 from shared.cli_invoke import AgentResult
 from test_workflow_escalation_rulings import _WorkflowRun
 
+from orchestrator.agents.amendment_findings import AmendmentFindings
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.escalation_rulings import Ruling
@@ -30,6 +31,8 @@ from orchestrator.quarantine_provenance import stamp_quarantined_from
 from orchestrator.review_lineage import RetiredReview
 from orchestrator.review_suggestions.prior_round import load_prior_round_suggestions
 from orchestrator.workflow import WorkflowOutcome
+
+pytestmark = pytest.mark.medium
 
 _PARKING_NAME = f'{TASK_ID}-20261112T000000Z'
 _ADJUDICATOR = 'resettled_adjudicator'
@@ -73,9 +76,12 @@ class _LineageRecordingBriefing(FakeBriefing):
         context: str | None = None, task_id: str | None = None,
         *, rulings: Sequence[Ruling] = (),
         scope_drift=None,
+        findings: AmendmentFindings = AmendmentFindings.SUGGESTIONS,
     ) -> str:
         self.amended.append([s['description'] for s in suggestions])
-        return await super().build_amender_prompt(plan, suggestions, locked_modules, context, task_id)
+        return await super().build_amender_prompt(
+            plan, suggestions, locked_modules, context, task_id, findings=findings,
+        )
 
 
 class _OneSuggestionReviewerStub(AgentStub):

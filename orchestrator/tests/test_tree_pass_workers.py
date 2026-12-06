@@ -15,13 +15,21 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
-from _tree_pass_workers import TreePassWorkerError, partition_by_size, run_across_workers
+from _tree_pass_workers import (
+    TreePassWorkerError,
+    partition_by_size,
+    run_across_workers,
+    tree_pass_already_built,
+    tree_pass_for,
+)
 from _tree_scan import TreeAnalysis, TreePass, python_files
 
 import orchestrator
+
+pytestmark = pytest.mark.medium
 
 GuardFactory = Callable[[str], ModuleType]
 
@@ -384,3 +392,36 @@ def test_an_interrupted_wait_kills_and_reaps_every_worker(
     worker_pids = [int(path.name) for path in started.iterdir()]
     assert len(worker_pids) == 2
     assert [pid for pid in worker_pids if _is_running(pid)] == []
+
+
+class _StubConfig:
+    """The one attribute the stash helpers read from a pytest config: a real ``pytest.Stash``."""
+
+    def __init__(self) -> None:
+        self.stash = pytest.Stash()
+
+
+def _items_requesting_the_pass(module: ModuleType) -> list[SimpleNamespace]:
+    return [SimpleNamespace(module=module, fixturenames=('tree_pass',))]
+
+
+def test_a_fresh_stash_holds_no_tree_pass() -> None:
+    assert tree_pass_already_built(_StubConfig()) is False
+
+
+def test_the_stashed_pass_is_built_once_and_served_on_every_later_call(
+    tmp_path: Path, guard_module: GuardFactory,
+) -> None:
+    root = _tree(tmp_path / 'tree', {'a.py': 'x = 1\n', 'b.py': 'y = 2\n'})
+    module = guard_module(
+        'from _tree_scan import TreeAnalysis, python_files\n'
+        f'TREE_ANALYSES = (TreeAnalysis("names", lambda: python_files({str(root)!r}), '
+        'lambda m: m.path.name),)\n'
+    )
+    config = _StubConfig()
+
+    built = tree_pass_for(config, _items_requesting_the_pass(module))
+
+    assert tree_pass_already_built(config) is True
+    assert tree_pass_for(config, []) is built
+    assert list(built.facts(module.TREE_ANALYSES[0]).values()) == ['a.py', 'b.py']

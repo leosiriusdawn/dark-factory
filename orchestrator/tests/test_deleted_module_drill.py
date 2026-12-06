@@ -15,6 +15,8 @@ from pathlib import Path
 import pytest
 from shared.testing_own_time import run_on_own_time
 
+pytestmark = pytest.mark.medium
+
 DRILL_PATH = Path(__file__).with_name('_deleted_module_drill.py')
 #: The real-tree drill measured 27 s of wall clock at host loadavg ~120, an upper bound on its own time.
 _DRILL_OWN_TIME_BUDGET_SECS = 120.0

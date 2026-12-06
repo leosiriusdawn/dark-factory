@@ -29,6 +29,7 @@ from _merge_lane_fakes import (
     FakeClock,
     FakeRemoteRunner,
     FakeVerifier,
+    LaneRun,
     VerifyScript,
     fails,
     hangs_until,
@@ -50,7 +51,7 @@ from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane import MergeLane, MergeOutcome, MergeRequest, QueuedBranch
 from orchestrator.merge_lane import worker as merge_queue
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _GIT = GitConfig(
     main_branch='main', branch_prefix='task/', worktree_dir='.worktrees',
@@ -456,23 +457,28 @@ class TestEAChainRoundThatDoesNotAdoptReleasesItsLinks:
             )
 
 
-async def _tip_passed_and_landed_its_head(
-    rnd: _Round, release_s: asyncio.Event, s_entered: asyncio.Event,
+async def _tip_passed_adopting_nothing(
+    scene: _Scene, rnd: _Round, release_s: asyncio.Event, s_entered: asyncio.Event,
+    before_verdict: Callable[[], Awaitable[object]],
 ) -> str:
-    """S's tip passes while H and P are held, and H lands on the tip's
-    authority; P, still verifying on 'p-host', stands between the passed tip
-    and its finalize. Returns the reservation's tip."""
+    """S's tip passes while H is held, after *before_verdict* made the stack
+    one S may not adopt (task 10995): H keeps verifying on 'head-host' and
+    the passed tip waits behind H and P for its finalize. Returns the
+    reservation's tip."""
     lane, reqs = rnd.lane, rnd.reqs
     await wait_responsive(
         s_entered.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT, label="S's tip verify under way",
     )
+    await before_verdict()
     release_s.set()
-    outcome = await wait_responsive(reqs['H'].result, label="H landed on S's tip authority")
-    assert outcome.status == 'done', outcome
+    await _until(
+        lambda: bool(_verify_events_for(scene, {'S'})),
+        label="S's tip verdict", timeout=MERGE_GATE_BARRIER_TIMEOUT,
+    )
     assert [r['link_task_ids'] for r in _reservations(lane)] == [['F1', 'F2']]
-    assert not any(reqs[name].result.done() for name in ('F1', 'F2'))
-    p_host = next(remote for remote in rnd.remotes if remote.name == 'p-host')
-    assert not reqs['P'].result.done() and p_host.live, "P's verify is no longer live on p-host"
+    assert not any(reqs[name].result.done() for name in ('H', 'F1', 'F2'))
+    head_host = next(remote for remote in rnd.remotes if remote.name == _HEAD_HOST)
+    assert head_host.live, "S adopted H: H's verify is no longer live on head-host"
     (row,) = _reservations(lane)
     return row['tip']
 
@@ -481,10 +487,11 @@ class TestEAPassedTipTornDownByTheCascadeReleasesItsLinks:
     """E: a tip that passed, torn down by the head-failure cascade before its
     own finalize, ends its reservation; the old tip never reaches main.
 
-    Once released, a link may be chained again by a later round of its own,
-    so how F1 and F2 land is not pinned; that each lands once is. S itself,
-    requeued behind the landed H, dispatches alone in the verify frontier and
-    chains again (PRD D5).
+    P is abandoned before S's verdict, so S's pass adopts nothing ahead of it
+    (task 10995) and H lands on its own verdict. Once released, a link may be
+    chained again by a later round of its own, so how F1 and F2 land is not
+    pinned; that each lands once is. S itself, requeued behind the landed H,
+    dispatches alone in the verify frontier and chains again (PRD D5).
     """
 
     async def test_an_abandoned_p_cascades_over_the_passed_tip(
@@ -495,14 +502,24 @@ class TestEAPassedTipTornDownByTheCascadeReleasesItsLinks:
         async with _deep_round(
             scene, ('F1', 'F2'), s_script=hangs_until(release_s, entered=s_entered),
         ) as rnd:
-            old_tip = await _tip_passed_and_landed_its_head(rnd, release_s, s_entered)
-            rnd.reqs['P'].result.cancel()
+            p_host = next(remote for remote in rnd.remotes if remote.name == 'p-host')
+
+            async def _abandon_p() -> None:
+                rnd.reqs['P'].result.cancel()
+                await _until(
+                    lambda: not p_host.live, label="P's abandoned verify ended",
+                    timeout=MERGE_GATE_BARRIER_TIMEOUT,
+                )
+
+            old_tip = await _tip_passed_adopting_nothing(
+                scene, rnd, release_s, s_entered, _abandon_p,
+            )
+            rnd.release_head.set()
             await _until(
-                lambda: _reservations(rnd.lane) == [],
+                lambda: all(r['tip'] != old_tip for r in _reservations(rnd.lane)),
                 label="the cascade ended the passed tip's reservation",
                 timeout=MERGE_GATE_BARRIER_TIMEOUT,
             )
-            rnd.release_head.set()
             rnd.release_p.set()
             outcomes = await _outcomes(rnd, ('S', 'F1', 'F2'))
             assert {n: o.status for n, o in outcomes.items()} == dict.fromkeys(outcomes, 'done')
@@ -560,12 +577,14 @@ class TestEBPassedTipTornDownBehindAGateDispatchedHeadReleasesItsLinks:
     re-verified as a dispatch of its rebased commit (task 8525), ends its
     reservation; nothing lands twice, and the old tip never reaches main.
 
-    'head-host' stays held until the reservation is seen gone, so the rebased
-    head or S's re-dispatch waits there and S cannot land first: S's own
-    finalize, which ends any reservation S owns, is not what releases it.
+    Main moves before S's verdict, so S's pass adopts nothing (task 10995)
+    and H, released after it, rebases and is gate re-verified. 'p-host' stays
+    held until the reservation is seen gone, so P stands between H and S and
+    S cannot land first: S's own finalize, which ends any reservation S owns,
+    is not what releases it.
     """
 
-    async def test_a_gate_dispatched_rebased_p_tears_down_the_passed_tip(
+    async def test_a_gate_dispatched_rebased_head_tears_down_the_passed_tip(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         scene = _scene(tmp_path, monkeypatch, merge_deep=_deep())
@@ -574,12 +593,14 @@ class TestEBPassedTipTornDownBehindAGateDispatchedHeadReleasesItsLinks:
             scene, ('F1', 'F2'), s_script=hangs_until(release_s, entered=s_entered),
         ) as rnd:
             lane, reqs = rnd.lane, rnd.reqs
-            old_tip = await _tip_passed_and_landed_its_head(rnd, release_s, s_entered)
-            await _move_main_by_a_foreign_commit(scene)
-            rnd.release_p.set()
+            old_tip = await _tip_passed_adopting_nothing(
+                scene, rnd, release_s, s_entered,
+                lambda: _move_main_by_a_foreign_commit(scene),
+            )
+            rnd.release_head.set()
             await _until(
-                lambda: _gate_decided_reverify(scene, 'P'),
-                label="P's gate decided a full re-verify of its rebased commit",
+                lambda: _gate_decided_reverify(scene, 'H'),
+                label="H's gate decided a full re-verify of its rebased commit",
                 timeout=MERGE_GATE_BARRIER_TIMEOUT,
             )
             await _until(
@@ -590,7 +611,7 @@ class TestEBPassedTipTornDownBehindAGateDispatchedHeadReleasesItsLinks:
                 label="the gate's dispatch ended the passed tip's reservation before S landed",
                 timeout=MERGE_GATE_BARRIER_TIMEOUT,
             )
-            rnd.release_head.set()
+            rnd.release_p.set()
             names = ('H', 'P', 'S', 'F1', 'F2')
             outcomes = await _outcomes(rnd, names)
             assert {n: o.status for n, o in outcomes.items()} == dict.fromkeys(names, 'done')
@@ -711,6 +732,7 @@ class _Lane:
     lane: MergeLane
     queue: asyncio.Queue[Any]
     clock: FakeClock
+    lane_run: LaneRun
 
     def put(self, *requests: MergeRequest) -> None:
         for request in requests:
@@ -729,8 +751,8 @@ async def _running(
         speculation_depth=speculation_depth, remote_runners=remotes,
         event_store=scene.events,
     )
-    async with running_lane(lane, stop_timeout=stop_timeout):
-        yield _Lane(lane, queue, clock)
+    async with running_lane(lane, stop_timeout=stop_timeout) as lane_run:
+        yield _Lane(lane, queue, clock, lane_run)
 
 
 async def _requests(scene: _Scene, *names: str) -> dict[str, MergeRequest]:
@@ -771,9 +793,9 @@ class TestDTheLookAheadWaitsForTheChainDecision:
             scene, verifier=verifier, remotes=remotes, speculation_depth=3,
         ) as run:
             run.put(reqs['H'])
-            await wait_responsive(head_entered.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT, label='H verify under way on head-host')
+            await run.lane_run.reaches(head_entered, label='H verify under way on head-host', unresolved=(reqs['H'],))
             run.put(reqs['S'], reqs['S1'], reqs['S2'])
-            await wait_responsive(s_entered.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT, label="S's tip verify under way")
+            await run.lane_run.reaches(s_entered, label="S's tip verify under way", unresolved=tuple(reqs[n] for n in ('H', 'S', 'S1', 'S2')))
             rows = [(r['owner_task_id'], r['link_task_ids']) for r in _reservations(run.lane)]
             assert rows == [('S', ['S1', 'S2'])]
             assert run.lane.unfrozen_suffix() == (reqs['S1'].request_id, reqs['S2'].request_id)

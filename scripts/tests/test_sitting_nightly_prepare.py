@@ -25,6 +25,7 @@ from shared.account_reserve import WorkKind
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
 from shared.cli_invoke import CAP_HIT_RESUME_PROMPT, build_claude_argv, resolve_claude_binary
 from shared.testing import make_gate_mock
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shared.testing_reserve import (
     PROTECTED,
     RELEASE_AT,
@@ -32,11 +33,10 @@ from shared.testing_reserve import (
     cap_all_but_reserve,
     reserve_gate,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from sitting import nightly_prepare as mod
 from sitting import prepare_sitting
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 

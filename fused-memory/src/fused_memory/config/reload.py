@@ -76,6 +76,13 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset({
     # LOAD-BEARING, not cosmetic: anything absent from this frozenset silently
     # degrades to restart-only.
     'reconciliation.topic_anchored_recall_enabled',
+    # Read per call off the shared object by its three readers: the Stage 1/2
+    # renderer (stage self.config, the same ReconciliationConfig instance as
+    # harness.config, stages built per cycle), the harness integrity gate
+    # (harness self.config) and Gate 2 (TaskInterceptor
+    # self._config.reconciliation), so a reload is observed on the next render,
+    # pass or recon write (task 4341).
+    'reconciliation.live_workflow_max_worktree_age_hours',
     # PRD C5's caller bar for `deterministic-*` done provenance (task 5237,
     # consumed by task epsilon). Green tier because the value an operator
     # reaches for during an incident is the EMPTY list -- deny every caller --
@@ -222,13 +229,9 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset({
     # NOTE the bar gates on a SELF-REPORTED agent_id, so it deters misuse by
     # cooperating callers rather than enforcing a security boundary.
     'entity_mint.allowed_agent_prefixes',
-    # Bound on the wait for the per-group_id write-time-identity lock, read live
-    # off the shared config by MemoryService.ensure_entity_node and passed as
-    # the timeout ARGUMENT to asyncio.wait_for on every call. That per-call
-    # argument is the non-obvious part -- a timeout captured at construction
-    # could not observe an in-place mutation, which would make this leaf
-    # restart-only while sitting in this allowlist as if it were green-tier.
-    'entity_mint.lock_timeout_seconds',
+    # Read live per call by MemoryService and cross_graph_move and passed as
+    # the timeout argument to GraphitiBackend.identity_lock (task 9194).
+    'identity_lock.acquire_timeout_seconds',
     # Mint-path storm-alarm knobs, read live off the shared config by
     # MemoryService.ensure_entity_node and passed INTO StormCounter.record() on
     # every call, for exactly the reason spelled out for the mem0_update storm
@@ -331,6 +334,12 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset({
     'curator.pack_sweep.max_packs_per_run',
     'curator.pack_sweep.max_judge_calls_per_run',
     'curator.pack_sweep.write_failure_streak',
+    # The cancel-children gate's observe/enforce flag (plans/cancel-with-children-prd.md
+    # §4.14). Read per call by middleware/cancel_children_gate.py::enforce_reader off the
+    # interceptor's config, which server/main.py constructs from the same FusedMemoryConfig
+    # instance memory_service.config holds; never captured by value. Restart-only would make
+    # task 8147's flip wait for a redeploy.
+    'cancel_children.enforce',
 })
 
 # The nested submodels (``section.submodel``) whose own leaves are reloaded one by

@@ -17,6 +17,7 @@ from shared.followup_items import (
     MAX_SUMMARY_CHARS,
 )
 from shared.prompt_artifact import PromptSpec
+from shared.task_metadata import HUMAN_CURATOR_GATE_KEY
 
 from orchestrator.agents.branch_history_guidance import (
     BRANCH_HISTORY_GUIDANCE,
@@ -43,7 +44,7 @@ from orchestrator.agents.lane_task_guidance import LANE_TASK_LINKS_SECTION
 from orchestrator.agents.merge_conflict_guidance import STEWARD_MERGE_CONFLICT_RULE
 from orchestrator.agents.path_not_found_guidance import PATH_NOT_FOUND_GUIDANCE
 from orchestrator.agents.review_briefing import ReviewBriefing
-from orchestrator.review_issue_contract import IssueSeverity
+from orchestrator.review_issue_contract import IssueSeverity, LocationKind
 
 # Maps each MCP-family name to the allowed_tools prefixes that "belong" to
 # it.  Used by AgentRole.__post_init__ (below) to enforce that wiring a tool
@@ -612,6 +613,25 @@ alone, and escalate. Full rule and cross-links: `docs/task-authoring.md`,
 section "In-place memory amendments are not task-agent work".
 """
 
+# fused-memory/tests/test_memory_instructions_caller_params_pinning.py ties these names to the live read-tool schemas.
+MEMORY_READ_INSTRUCTIONS = """
+### Reading memories (`search`, `get_entity`)
+
+Use when you need context not in your briefing:
+- Before making assumptions about conventions or patterns
+- When encountering unfamiliar code or entities
+- When you need context about prior decisions
+
+Parameters:
+- `project_id`: Use the project_id from your Agent Identity section (required by both `search` and `get_entity`)
+- `caller_agent_id`: Use the agent_id from your Agent Identity section (`search` only)
+- `caller_task_id`: Use your task id from the Agent Identity section (`search` only)
+
+The two `caller_*` ids record WHO IS ASKING so a search can be attributed. They are NOT the
+`agent_id` parameter, which is a FILTER restricting results to one authoring
+agent — passing your own id there would hide everyone else's memories from you.
+"""
+
 # fused-memory/tests/test_referent_declaration_examples.py executes the `entities=`
 # example below against the live gate.
 _MEMORY_INSTRUCTIONS = """
@@ -641,22 +661,7 @@ Parameters:
   `add_memory(content="Task 3127's retry loop swallows the timeout", category="procedural_knowledge", project_id=..., agent_id=..., entities=[{'kind': 'task', 'id': 3127}])`
 
 Write immediately when you discover something — don't batch until the end.
-""" + MEMORY_AMEND_ROUTING_RULE + """
-### Reading memories (`search`, `get_entity`)
-
-Use when you need context not in your briefing:
-- Before making assumptions about conventions or patterns
-- When encountering unfamiliar code or entities
-- When you need context about prior decisions
-
-Parameters:
-- `caller_agent_id`: Use the agent_id from your Agent Identity section
-- `caller_task_id`: Use your task id from the Agent Identity section
-
-These two record WHO IS ASKING so a read can be attributed. They are NOT the
-`agent_id` parameter, which is a FILTER restricting results to one authoring
-agent — passing your own id there would hide everyone else's memories from you.
-""" + METADATA_VOCABULARY_INSTRUCTIONS
+""" + MEMORY_AMEND_ROUTING_RULE + MEMORY_READ_INSTRUCTIONS + METADATA_VOCABULARY_INSTRUCTIONS
 
 # The canonical staging command that every role's "## CRITICAL: Git Staging
 # Rules" section (implementer, debugger, merger, steward, simple_task) must
@@ -1228,6 +1233,14 @@ _ISSUE_KIND_MEANINGS: Mapping[IssueKind, str] = MappingProxyType({
     ),
 })
 
+_LOCATION_KIND_MEANINGS: Mapping[LocationKind, str] = MappingProxyType({
+    LocationKind.FILE: 'the code at `location`; the default, so omit the field for a finding in the code.',
+    LocationKind.COMMIT_MESSAGE: 'the message of a commit on this branch; `location` names its sha.',
+    LocationKind.EDITED_TASK_RECORD: (
+        "another task's record that this task itself edited; `location` names that task's id."
+    ),
+})
+
 _RULING_SUBJECT_MEANINGS: Mapping[RulingSubject, str] = MappingProxyType({
     RulingSubject.CLOSURE: "an exemption or withdrawal declared for one of this task's defects.",
     RulingSubject.RETIREMENT: 'a defect test this change removes.',
@@ -1255,6 +1268,8 @@ Call `submit_review_verdict` with these fields:
 """ + _choice_meanings(IssueKind, _ISSUE_KIND_MEANINGS) + """\
   Every issue MUST carry one. An issue without a valid `kind` is refused and
   nothing is written, so call `submit_review_verdict` again with it.
+  An issue may also carry `location_kind`, which says what `location` points at:
+""" + _choice_meanings(LocationKind, _LOCATION_KIND_MEANINGS) + """\
 - **summary**: a one-paragraph summary of the review.
 - **note_dispositions**: one object per id listed under
   `{notes_heading}` in your briefing, each with
@@ -1605,9 +1620,10 @@ git add -- .
 )
 
 
-# Canonical complexity rubric — published verbatim at both submit_task
-# instruction chokepoints so every task-creating role advertises the field.
-# Source of truth: plans/author-declared-complexity-prd.md:90-99.
+# Canonical complexity and routing rubrics — published verbatim at the one
+# submit_task instruction chokepoint, submit_only_instructions, so every
+# task-creating role advertises both. Complexity's source of truth:
+# plans/author-declared-complexity-prd.md:90-99.
 _COMPLEXITY_RUBRIC = """\
 complexity (optional): set to "simple" to route this task to the
 single-agent fast path (one Sonnet agent explores, plans, edits, and
@@ -1623,6 +1639,22 @@ priority or to touch several files/modules, as long as the change is
 mechanically simple. When unsure, omit it — the full path
 is the safe default, and a mis-declared task simply falls back to the
 architect.\
+"""
+
+_ROUTING_RUBRIC = f"""\
+Routing: an agent delivers a task only as a commit. Docs, code and test edits
+are agent work: file them normally and never mark them operational.
+- A one-time operational ask no agent can carry out (restart a service, run a
+  script after X lands, edit a gitignored or uncommittable store such as a
+  task database): add "execution_class": "operational" to `metadata`.
+- HUMAN-ONLY work, whose deliverable requires a human (an operator ruling, a
+  curator adjudication sitting): add "execution_class": "decision", plus
+  "{HUMAN_CURATOR_GATE_KEY}": true when a curation is the deliverable. Never
+  file it as an ordinary task: that dispatches an agent that cannot deliver it.
+The submit boundary turns these into a deterministic gate that escalates to a
+human (docs/task-authoring.md §4-5). It converts a filing whose `files` are all
+gitignored, or that carries {HUMAN_CURATOR_GATE_KEY}, the same way, and the
+response then carries `routing_notice`. Name only paths git can commit in `files`.\
 """
 
 
@@ -1686,6 +1718,8 @@ def submit_only_instructions(
         '   `tasks.json` asynchronously.'
         + '\n\n'
         + _COMPLEXITY_RUBRIC
+        + '\n\n'
+        + _ROUTING_RUBRIC
     )
     return textwrap.indent(raw, caller_indent)
 
@@ -1753,12 +1787,7 @@ reaper to maybe recover:
         f"A `{FOLLOWUP_ITEMS_REFUSED_ERROR}` error is the exception to skipping: it is\n"
         "correctable, so fix what its `reason` and `detail` name (add the file to the\n"
         "top-level `files`, or move the extra items into a second call) and resubmit once.\n"
-        'An observation that is not a work item is not filed here: see "## Escalation".\n'
-        "A one-time operational ask that no agent can carry out (restart a service,\n"
-        "run a script after X lands) IS filed here too: add\n"
-        '"execution_class": "operational" to `metadata` and the submit boundary\n'
-        "turns it into a deterministic human gate (docs/task-authoring.md §4-5).\n"
-        "Docs, code and test edits are agent work — never mark them operational."
+        'An observation that is not a work item is not filed here: see "## Escalation".'
     ),
     defects=FOLLOWUP_DEFECT_FILING,
 )

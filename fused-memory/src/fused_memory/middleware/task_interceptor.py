@@ -6,7 +6,7 @@ import dataclasses
 import json
 import logging
 import uuid as uuid_mod
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -14,6 +14,11 @@ from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeVar
 
 import shared.deploy_state  # noqa: F401  # populate W3 metadata registry with the deploy_state sub-model (DS shared-visible registration; §5.2)
 from shared import process_identity
+from shared.cancel_dispositions import (
+    CancelChildrenInvalid,
+    CancelChildrenInvalidReason,
+    CancelDispositionEntryVariant,
+)
 from shared.declared_scope import (
     DECLARED_SCOPE_METADATA_KEY,
     derive_declared_scope,
@@ -65,6 +70,7 @@ from fused_memory.backends.task_backend_types import (
     TaskFactsRow,
 )
 from fused_memory.config.schema import CuratorConfig
+from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
 from fused_memory.middleware import (
     deferral_gate,
     gate_stamp_lifecycle,
@@ -76,6 +82,16 @@ from fused_memory.middleware.amendment_advisory import (
     AmendmentWriter,
     amendment_advisory,
     text_fields_written,
+)
+from fused_memory.middleware.cancel_children_gate import (
+    CancelChildrenGate,
+    CancelPlan,
+    CancelRequest,
+    Transition,
+    enforce_reader,
+    known_roots_reader,
+    parse_cancel_request,
+    stamped_dispositions,
 )
 from fused_memory.middleware.candidate_key import normalize_title
 from fused_memory.middleware.combine_defects import combine_defect_events
@@ -142,8 +158,17 @@ from fused_memory.middleware.followup_hold import (
     repromote,
     starts_waiting,
 )
-from fused_memory.middleware.followup_parent import with_unfinished_parent_edge
+from fused_memory.middleware.followup_parent import (
+    record_followup_on_parent,
+    with_unfinished_parent_edge,
+)
 from fused_memory.middleware.followup_promotion_escalation import file_followup_promotion_failure
+from fused_memory.middleware.host_half_successor import (
+    HOST_HALF_SUCCESSOR_SOURCE,
+    HostHalfOutcomeKind,
+    file_host_half_successor,
+    unexecuted_host_half,
+)
 from fused_memory.middleware.live_task_write_guard import (
     FileFindingFn,
     guarded_recon_task_write,
@@ -878,6 +903,11 @@ class TaskInterceptor:
         # row for the resolved task backend. Without a journal, the
         # helpers no-op.
         self._write_journal: WriteJournal | None = None
+        self._cancel_gate = CancelChildrenGate(
+            known_roots=known_roots_reader(self._backlog_policy),
+            enforce=enforce_reader(self._config),
+            journal=self._log_write_op_row,
+        )
 
         # Task 2624: code-enforced before/after live-task-write self-check.
         # When wired by the bootstrap (post ReconReportState construction —
@@ -1513,6 +1543,10 @@ class TaskInterceptor:
         restamp_only: bool = False,
         scope: StatusWriteScope = StatusWriteScope.STATUS,
         release_holder: bool = False,
+        children: dict | None = None,
+        superseded_by: list[int] | None = None,
+        co_cancelled: list[int] | None = None,
+        _cancel_cause: CancelDispositionEntryVariant | None = None,
     ) -> dict:
         """Proxy to Taskmaster, then fire-and-forget targeted reconciliation if triggered.
 
@@ -1549,7 +1583,15 @@ class TaskInterceptor:
         ``release_holder`` lets a follow-up holder leave ``pending`` for a settled status
         (:func:`fused_memory.middleware.followup_hold.protected_status`); it is ignored on any
         other task.
+
+        Every cancel of a top-level id runs the cancel-children gate
+        (middleware/cancel_children_gate.py) under its per-parent lock;
+        ``children``, ``superseded_by`` and ``co_cancelled`` are the dispositions
+        it checks, and ``_cancel_cause`` is the entry a fold/moot executor stamps
+        on the child it cancels. A comma-separated call carries none of them:
+        each id is gated with the batch's other members as its co_cancelled.
         """
+        task_id = task_id.strip()
         if (hit := await self._idempotency_replay(client_op_id)) is not None:
             return hit
         if err := await self._backlog_gate(project_root):
@@ -1574,8 +1616,34 @@ class TaskInterceptor:
                 agent_id,
             )
 
+        def transition_for(tid: str, pending_since_now: str | None) -> Transition:
+            async def transition(plan: CancelPlan | None) -> dict:
+                return await self._apply_status_transition(
+                    task_id=tid,
+                    status=status,
+                    project_root=project_root,
+                    tag=tag,
+                    done_provenance=done_provenance,
+                    reopen_reason=reopen_reason,
+                    claimant_run_id=claimant_run_id,
+                    heartbeat_at=heartbeat_at,
+                    agent_id=agent_id,
+                    pending_since_now=pending_since_now,
+                    deferral_call=deferral_call,
+                    release_holder=release_holder,
+                    cancel_plan=plan,
+                    cancel_cause=None if plan is None else plan.cause,
+                )
+
+            return transition
+
         if ',' in task_id:
+            if any(arg is not None for arg in (children, superseded_by, co_cancelled)):
+                return CancelChildrenInvalid(
+                    CancelChildrenInvalidReason.CSV_NOT_ALLOWED, 'task_id', task_id,
+                ).to_error_dict(task_id=task_id)
             ids = [t.strip() for t in task_id.split(',') if t.strip()]
+            batch_ids = frozenset(int(tid) for tid in ids if tid.isdecimal())
             results: list[dict] = []
             # One `metadata.pending_since` clock for the whole batch (task
             # 3816, PRD §C1 invariants / rule 5). A CSV flip -- what
@@ -1592,19 +1660,16 @@ class TaskInterceptor:
                 task_timestamp_now() if status == TaskStatus.PENDING else None
             )
             for tid in ids:
-                per_result = await self._apply_status_transition(
+                per_result = await self._route_status_change(
+                    tm,
                     task_id=tid,
                     status=status,
                     project_root=project_root,
                     tag=tag,
-                    done_provenance=done_provenance,
                     reopen_reason=reopen_reason,
-                    claimant_run_id=claimant_run_id,
-                    heartbeat_at=heartbeat_at,
                     agent_id=agent_id,
-                    pending_since_now=batch_pending_since,
-                    deferral_call=deferral_call,
-                    release_holder=release_holder,
+                    transition=transition_for(tid, batch_pending_since),
+                    batch_ids=batch_ids,
                 )
                 results.append({'task_id': tid, 'result': per_result})
             all_ok = all(
@@ -1615,21 +1680,86 @@ class TaskInterceptor:
             await self._idempotency_record(client_op_id, 'set_task_status', csv_result)
             return csv_result
 
-        result = await self._apply_status_transition(
+        return await self._route_status_change(
+            tm,
             task_id=task_id,
             status=status,
             project_root=project_root,
             tag=tag,
-            done_provenance=done_provenance,
             reopen_reason=reopen_reason,
-            claimant_run_id=claimant_run_id,
-            heartbeat_at=heartbeat_at,
             agent_id=agent_id,
-            deferral_call=deferral_call,
-            release_holder=release_holder,
+            transition=transition_for(task_id, None),
+            children=children,
+            superseded_by=superseded_by,
+            co_cancelled=co_cancelled,
+            cause=_cancel_cause,
+            client_op_id=client_op_id,
         )
-        await self._idempotency_record(client_op_id, 'set_task_status', result)
-        return result
+
+    async def _route_status_change(
+        self,
+        tm: TaskBackendProtocol,
+        *,
+        task_id: str,
+        status: str,
+        project_root: str,
+        tag: str | None,
+        reopen_reason: str | None,
+        agent_id: str | None,
+        transition: Transition,
+        children: dict | None = None,
+        superseded_by: list[int] | None = None,
+        co_cancelled: list[int] | None = None,
+        cause: CancelDispositionEntryVariant | None = None,
+        batch_ids: frozenset[int] = frozenset(),
+        client_op_id: str | None = None,
+    ) -> dict:
+        """One id's status change, single or batch member: a top-level cancel (or any call
+        carrying dispositions) runs the cancel-children gate, anything else goes straight on.
+        The outcome is recorded under client_op_id, which a batch member never carries."""
+        carried = (children, superseded_by, co_cancelled)
+        gated = status == TaskStatus.CANCELLED and task_id.isdecimal()
+        if not gated and all(arg is None for arg in carried):
+            result = await transition(None)
+            await self._idempotency_record(client_op_id, 'set_task_status', result)
+            return result
+        request = parse_cancel_request(
+            task_id=task_id,
+            status=status,
+            project_root=project_root,
+            tag=tag,
+            children=children,
+            superseded_by=superseded_by,
+            co_cancelled=co_cancelled,
+            reopens=bool((reopen_reason or '').strip()),
+            cause=cause,
+            agent_id=agent_id,
+            batch_ids=batch_ids,
+        )
+        if not isinstance(request, CancelRequest):
+            return request
+        return await self._cancel_through_gate(
+            request, tm, client_op_id=client_op_id, transition=transition,
+        )
+
+    async def _cancel_through_gate(
+        self,
+        request: CancelRequest,
+        tm: TaskBackendProtocol,
+        *,
+        client_op_id: str | None,
+        transition: Transition,
+    ) -> dict:
+        """One parent's cancel under its per-parent lock. The outcome is recorded before the
+        lock is released, so a concurrent identical call waiting on it replays that outcome."""
+        async with self._cancel_gate.parent_lock(request.project_id, request.parent_id):
+            if (hit := await self._idempotency_replay(client_op_id)) is not None:
+                return hit
+            result = await self._cancel_gate.cancel(
+                request, reader=tm, writer=self, transition=transition,
+            )
+            await self._idempotency_record(client_op_id, 'set_task_status', result)
+            return result
 
     async def _journal_deferral_refusal(
         self,
@@ -1664,6 +1794,8 @@ class TaskInterceptor:
         pending_since_now: str | None = None,
         deferral_call: deferral_gate.DeferralCall,
         release_holder: bool = False,
+        cancel_plan: CancelPlan | None = None,
+        cancel_cause: CancelDispositionEntryVariant | None = None,
     ) -> dict:
         """Single-id status transition with all gates + event emission.
 
@@ -1676,6 +1808,11 @@ class TaskInterceptor:
         a whole batch, and the single-id branch leaves it ``None`` so the
         backend computes its own clock, exactly as before. No gate logic,
         event payload, or reconciliation behaviour keys on it.
+
+        ``cancel_plan`` is what the cancel-children gate executed for this
+        parent: its verifier runs under the write lock and its superseded_by
+        lands with the status. ``cancel_cause`` is the entry a fold/moot stamps
+        on this child, merged into its cancel_dispositions in the same write.
         """
         tm = await self._ensure_taskmaster()
         project_id = resolve_project_id(project_root)
@@ -1806,6 +1943,11 @@ class TaskInterceptor:
                     task_metadata=before.get('metadata') if isinstance(before, dict) else None,
                     task_snapshot=before if isinstance(before, dict) else None,
                     dependency_statuses=dependency_statuses,
+                    max_worktree_age_hours=(
+                        self._config.reconciliation.live_workflow_max_worktree_age_hours
+                        if self._config is not None
+                        else DEFAULT_MAX_WORKTREE_AGE_HOURS
+                    ),
                 )
                 if verdict.is_rejection:
                     return verdict.to_error_dict()
@@ -1982,13 +2124,16 @@ class TaskInterceptor:
             # needs to fire.
             #
             # 2c. Phantom-done gate: refuse when metadata.files lists paths
-            # absent at project_root. Skipped when 2b returns a kind in
-            # ``DoneProvenance.COMMIT_REQUIRED_KINDS`` with a verified commit —
-            # the architect's plan can include files that get squashed/
-            # refactored away before merge, and the ancestor-checked commit
-            # already vouches that the work is on main.  Defense for
-            # non-workflow callers (no provenance / a commitless kind)
-            # preserves the original gate behaviour.
+            # absent at project_root. Skipped when 2b's resolved provenance
+            # vouches for the work some other way
+            # (``DoneProvenance.vouches_for_declared_files``): a verified
+            # commit, since the architect's plan can include files that get
+            # squashed/refactored away before merge and the ancestor-checked
+            # commit already vouches that the work is on main; or a kind whose
+            # close cites a resolved gate escalation rather than delivered
+            # files (task 11685). Defense for non-workflow callers (no
+            # provenance / any other commitless kind) preserves the original
+            # gate behaviour.
             if status == 'done':
                 validation_err, resolved_provenance = await validate_done_provenance(
                     task_id,
@@ -2045,12 +2190,7 @@ class TaskInterceptor:
                 if _reopen_freshness_err is not None:
                     return _reopen_freshness_err
 
-                _verified_provenance = (
-                    isinstance(resolved_provenance, dict)
-                    and resolved_provenance.get('kind') in DoneProvenance.COMMIT_REQUIRED_KINDS
-                    and resolved_provenance.get('commit') is not None
-                )
-                if not _verified_provenance:
+                if not DoneProvenance.vouches_for_declared_files(resolved_provenance):
                     declared = _extract_metadata_files(before)
                     if declared:
                         missing = _missing_files(project_root, declared)
@@ -2142,6 +2282,17 @@ class TaskInterceptor:
                     status,
                     actor,
                 )
+
+            if cancel_plan is not None:
+                if (refusal := await self._cancel_gate.verify(cancel_plan, tm)) is not None:
+                    return refusal
+                audit_fields.update(cancel_plan.parent_audit_fields())
+                _journal_params.update(cancel_plan.journal_params())
+            if cancel_cause is not None:
+                stamps = stamped_dispositions(stored_metadata, cancel_cause)
+                if isinstance(stamps, CancelChildrenInvalid):
+                    return stamps.to_error_dict(task_id=task_id)
+                audit_fields['cancel_dispositions'] = stamps
 
             # 2f. The deferral gate runs last, so a refusal's self-correction
             # hint never sends the caller into a gate above that refuses the
@@ -2292,6 +2443,22 @@ class TaskInterceptor:
                 project_id=project_id,
             )
 
+        # 5c. A found_on_main close whose files name host-install artifacts
+        # files the host half as a pure gate (task 4615). Like 5b, the filing
+        # takes the project write lock itself.
+        host_paths = unexecuted_host_half(before, resolved_provenance)
+        if host_paths and self._file_host_half_successors():
+            await self._run_shielded_post_write(
+                self._file_host_half_and_journal(
+                    task_id=task_id,
+                    project_root=project_root,
+                    tag=tag,
+                    project_id=project_id,
+                    host_paths=host_paths,
+                ),
+                name=f'host-half-successor-{task_id}',
+            )
+
         # 6. Targeted reconciliation for trigger statuses (fire-and-forget)
         if status in self.STATUS_TRIGGERS and self.reconciler:
             task = asyncio.create_task(
@@ -2306,6 +2473,7 @@ class TaskInterceptor:
                     # writes (reopen_reason starting "parent_cancelled:")
                     # and short-circuit before re-walking the dep-tree.
                     reopen_reason=reopen_reason,
+                    **_maybe_kwargs(None, cancel_cause=cancel_cause),
                 ),
                 name=f'targeted-recon-{task_id}-{status}',
             )
@@ -2367,25 +2535,58 @@ class TaskInterceptor:
         )
         return {**result, **restamp.echo}
 
+    async def _run_shielded_post_write(self, work: Coroutine[Any, Any, None], *, name: str) -> None:
+        """Run *work* after a committed status write, surviving the request's cancellation.
+
+        The status write has already committed, so *work* runs as a tracked
+        background task behind ``asyncio.shield``: a cancelled request leaves
+        it running to completion, and ``drain()`` awaits it at close, instead
+        of silently dropping the write's follow-on.
+        """
+        task = asyncio.create_task(work, name=name)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        await asyncio.shield(task)
+
     async def _mint_recurrence_successor(
         self, *, task_id: str, project_root: str, tag: str | None, project_id: str,
     ) -> None:
-        """Mint a completed carrier's successor link, surviving the request's cancellation.
-
-        The status write has already committed, so the mint runs as a tracked
-        background task behind ``asyncio.shield``: a cancelled request leaves
-        it running to completion, and ``drain()`` awaits it at close, instead
-        of silently leaving the link done with no successor.
-        """
-        mint = asyncio.create_task(
+        """Mint a completed carrier's successor link, surviving the request's cancellation."""
+        await self._run_shielded_post_write(
             self._mint_and_journal(
                 task_id=task_id, project_root=project_root, tag=tag, project_id=project_id,
             ),
             name=f'recurrence-mint-{task_id}',
         )
-        self._background_tasks.add(mint)
-        mint.add_done_callback(self._background_tasks.discard)
-        await asyncio.shield(mint)
+
+    async def _file_host_half_and_journal(
+        self,
+        *,
+        task_id: str,
+        project_root: str,
+        tag: str | None,
+        project_id: str,
+        host_paths: tuple[str, ...],
+    ) -> None:
+        outcome = await file_host_half_successor(
+            await self._ensure_taskmaster(),
+            write_lock=self._write_lock(project_id),
+            parent_id=task_id,
+            project_root=project_root,
+            tag=tag,
+            host_paths=host_paths,
+        )
+        if outcome.kind is HostHalfOutcomeKind.FILED:
+            await self._journal(self._make_event(
+                EventType.task_created,
+                project_root,
+                {
+                    'operation': 'add_task',
+                    'task_id': outcome.successor_id,
+                    'source': HOST_HALF_SUCCESSOR_SOURCE,
+                    'spawned_from': task_id,
+                },
+            ))
 
     async def _mint_and_journal(
         self, *, task_id: str, project_root: str, tag: str | None, project_id: str,
@@ -2420,8 +2621,9 @@ class TaskInterceptor:
     async def repromote_followup_holds(self, project_root: str, *, known_roots: Sequence[str]) -> tuple[int, ...]:
         """One pass of the repromote sweep over *project_root*; see ``followup_hold.repromote``.
 
-        Each step that failed, and a pass that could not read *project_root*, is logged and
-        escalated like a failed trigger promotion, naming the seed or the root; the next pass retries.
+        Each failed seed, and a pass that could not read *project_root*, is logged and escalated
+        in *project_root*'s queue like a failed trigger promotion, naming the seed or the root; the
+        next pass retries.
         """
         tm = await self._ensure_taskmaster()
         swept = await self._run_promotion(
@@ -2437,7 +2639,7 @@ class TaskInterceptor:
         if swept is None:
             return ()
         for failure in swept.failures:
-            task_id = None if failure.task_id is None else str(failure.task_id)
+            task_id = str(failure.task_id)
             logger.warning(
                 'followup promotion (%s) failed for task %s in %s',
                 PromotionStage.REPROMOTE_SWEEP, task_id, project_root, exc_info=failure.error,
@@ -4717,6 +4919,7 @@ class TaskInterceptor:
                 return {'error': str(exc), 'error_type': type(exc).__name__}
 
             task_id_str = str(add_result['id'])
+            await record_followup_on_parent(tm, project_root, held_metadata, task_id_str)
 
         event = self._make_event(
             EventType.task_created,
@@ -5436,6 +5639,7 @@ class TaskInterceptor:
             result_dict = dict(result)
             if birth_holder is not None:
                 result_dict[_HELD_BY_RESULT_KEY] = str(birth_holder)
+            await record_followup_on_parent(tm, project_root, metadata, task_id_str)
 
             if metadata_json and task_id_str and not atomic_metadata_written:
                 try:
@@ -7024,6 +7228,26 @@ class TaskInterceptor:
         tm = await self._ensure_taskmaster()
         return await tm.get_task(task_id, project_root, tag)
 
+    async def get_cancel_children(
+        self,
+        task_id: str,
+        project_root: str,
+        superseded_by: list[int] | None = None,
+        tag: str | None = None,
+        *,
+        agent_id: str | None = None,
+    ) -> dict:
+        """Every live child of *task_id* with the facts a cancel's dispositions are decided from."""
+        tm = await self._ensure_taskmaster()
+        return await self._cancel_gate.view(
+            tm,
+            task_id=task_id,
+            project_root=project_root,
+            superseded_by=superseded_by,
+            tag=tag,
+            agent_id=agent_id,
+        )
+
     async def find_tasks_by_metadata(
         self,
         project_root: str,
@@ -7099,6 +7323,18 @@ class TaskInterceptor:
             return False
         recon = getattr(cfg, 'reconciliation', None)
         return bool(getattr(recon, 'require_done_provenance', False))
+
+    def _file_host_half_successors(self) -> bool:
+        """True unless config switches off the found_on_main host-half filing (step 5c).
+
+        True when config or its ``reconciliation`` section is absent, the
+        field's schema default; mirrors :meth:`_require_done_provenance`.
+        """
+        cfg = self._config
+        if cfg is None:
+            return True
+        recon = getattr(cfg, 'reconciliation', None)
+        return bool(getattr(recon, 'file_host_half_successors', True))
 
     def _enforce_transitions(self) -> bool:
         """True when the transition-legality gate is enforcing (reject illegal).

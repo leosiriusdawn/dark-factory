@@ -35,6 +35,7 @@ from orchestrator.merge_lane.tested_tree import TestedTree, TestedTreeViolation
 from orchestrator.merge_lane.typecheck_coverage import TypecheckCoverage
 from orchestrator.merge_lane.vouching_verdict import (
     LandingAttribution,
+    Vouch,
     VouchingVerdict,
     finalized_fields,
 )
@@ -44,6 +45,7 @@ from orchestrator.verify import VerifyResult, merge_verify_command_budget_secs
 
 if TYPE_CHECKING:
     from orchestrator.config import ModuleConfig, OrchestratorConfig
+    from orchestrator.merge_lane.lane_assignment import LaneAssignment
     from orchestrator.verify_runner import HostLease
 
 logger = logging.getLogger('orchestrator.merge_lane')
@@ -231,8 +233,8 @@ class TerminalOutcomeRecord:
     """MergeOutcome.reason for failure outcomes (empty string normalized to None)."""
     landed_via_chain: int | None = field(default=None, kw_only=True)
     """Mirrors :attr:`MergeOutcome.landed_via_chain` (task 3186 δ) — ``1`` when
-    a deep merge-ahead chain walk landed this item, or it was a head adopted on
-    a green chain tip (task 7810), else None.
+    a deep merge-ahead chain walk landed this item, or it was an entry adopted
+    on a green chain tip (tasks 7810, 10995), else None.
 
     Carried here because this ring and the ``merge_finalized`` row are two
     tiers of ONE record: the ring is documented as lossless on eviction
@@ -240,6 +242,8 @@ class TerminalOutcomeRecord:
     field on one tier and not the other would break that equivalence."""
     vouched_by: VouchingVerdict | None = field(default=None, kw_only=True)
     """Mirrors :attr:`MergeOutcome.vouched_by`, for the same two-tier reason."""
+    lane: MergeLaneName | None = field(default=None, kw_only=True)
+    """The lane the request held when it settled (task 10996)."""
 
     @classmethod
     def of_outcome(
@@ -251,6 +255,7 @@ class TerminalOutcomeRecord:
         snapshot_tip: str | None,
         generation: int,
         outcome: MergeOutcome,
+        lane: MergeLaneName | None,
     ) -> TerminalOutcomeRecord:
         """The record of a request that resolved with *outcome*."""
         return cls(
@@ -265,6 +270,7 @@ class TerminalOutcomeRecord:
             reason=outcome.reason or None,
             landed_via_chain=outcome.landed_via_chain,
             vouched_by=outcome.vouched_by,
+            lane=lane,
         )
 
     def merge_finalized_data(
@@ -281,6 +287,7 @@ class TerminalOutcomeRecord:
             'generation': self.generation,
             'reason': self.reason,
             'landed_via_chain': self.landed_via_chain,
+            'lane': self.lane,
             'absorbed_request_ids': absorbed_request_ids,
             'queue_to_land_secs': queue_to_land_secs,
             **finalized_fields(self.vouched_by),
@@ -1007,6 +1014,18 @@ class MergeContent:
             )
 
 
+MergeLaneName: TypeAlias = Literal['high', 'docs', 'normal']
+"""Every merge lane, declared in PICK order: ``MergeIntake`` takes the first
+non-halted non-empty lane in this order, so the declaration order is the rule.
+
+``'docs'`` is assigned only by the queue, to a docs-only request at intake
+(``orchestrator/src/orchestrator/merge_lane/lane_assignment.py``); a submitter
+names a :data:`SubmitterLane`."""
+
+SubmitterLane: TypeAlias = Literal['high', 'normal']
+"""The lanes a submitter may name: every :data:`MergeLaneName` but the queue-assigned ``'docs'``."""
+
+
 @dataclass
 class MergeRequest:
     """A request to merge a task branch into main."""
@@ -1042,9 +1061,12 @@ class MergeRequest:
     generation: int = field(default=1, kw_only=True)
     """Generation counter for auto-chained merges (γ2).  Gen-1 is the original;
     each auto-chain increments by 1.  Bounded by MAX_AUTO_CHAINED_GENERATIONS."""
-    lane: Literal['normal', 'high'] = field(default='normal', kw_only=True)
-    """Priority lane for this request.  'high' requests are picked before all
-    'normal' requests; within a lane FIFO order is preserved."""
+    lane: MergeLaneName = field(default='normal', kw_only=True)
+    """Priority lane for this request.  Lanes are picked in :data:`MergeLaneName`
+    order; within a lane FIFO order is preserved."""
+    lane_assignment: LaneAssignment | None = field(default=None, kw_only=True)
+    """What the queue decided about :attr:`lane` at intake; None while the narrow
+    merge gate is off.  Not journaled: a re-enqueue classifies the request again."""
     retry_failed_only: bool = field(default=False, kw_only=True)
     """Caller-vouched flag routing this request's post-merge verify retries to
     a failed-tests-only re-run instead of a full re-verify (PRD
@@ -1120,16 +1142,18 @@ class RelaneOutcome:
       outcome is already decided. It can be transient while the request
       passes between two of the lane's containers, so re-read
       ``get_merge_queue``.
+    - ``'not_docs_only'``: the target is the docs lane, which takes only a
+      request the queue classified docs-only and has not returned from it.
     """
 
     relaned: bool
-    lane: Literal['normal', 'high']
+    lane: MergeLaneName
     request_id: str | None = None
-    from_lane: Literal['normal', 'high'] | None = None
+    from_lane: MergeLaneName | None = None
     via_train: str | None = None
     task_ids: tuple[str, ...] = ()
     metadata_writes: tuple[LaneMetadataWrite, ...] = ()
-    refusal: Literal['already_picked', 'not_found'] | None = None
+    refusal: Literal['already_picked', 'not_found', 'not_docs_only'] | None = None
     state: str | None = None
 
 
@@ -1272,9 +1296,10 @@ class MergeOutcome:
     it."""
     landed_via_chain: int | None = None
     """``1`` on an item landed by a deep merge-ahead chain walk (task 3186 δ),
-    and on a head adopted on a green chain tip, which landed on that tip's
-    verdict and so is part of its yield (task 7810); ``None`` for every
-    ordinary sequential landing — the "iff landed by a chain walk" half of the
+    and on an entry adopted on a green chain tip, which landed on that tip's
+    verdict and so is part of its yield (tasks 7810, 10995); ``None`` for every
+    ordinary sequential landing, and for an entry adopted on a non-chain
+    verify's verdict — the "iff landed by a chain walk" half of the
     PRD contract.  Each of the k items a walk lands carries its own ``1``, so
     a walk contributes exactly k.
 
@@ -1307,8 +1332,8 @@ class MergeOutcome:
 
         The ONE write site of :attr:`vouched_by`: every path that lands a
         request on another verify's green reaches it through
-        :meth:`attributed` (the adopted head, the chain link, the startup
-        recovery, and any later adoption path).
+        :meth:`attributed` (an entry adopted on a containing verify, the chain
+        link, the startup recovery, and any later adoption path).
         """
         if verdict is None:
             return self
@@ -1879,8 +1904,8 @@ class VerifyWorktreeHandle:
     it under that verify.
 
     Every releaser goes through ``take()`` except finalize: the verify's own
-    disposal and its ``finally``, the head adopted on a green tip's authority
-    (TIP_ADOPTED), and the teardowns of the cascade, the gate re-anchor and
+    disposal and its ``finally``, an entry adopted on a containing verify's
+    vouch (TIP_ADOPTED), and the teardowns of the cascade, the gate re-anchor and
     the shutdown drain.  A verdict or RunnerUnavailable exit hands the
     worktree on WITHOUT taking it: the verify's result carries the same path,
     and finalize releases that copy and leaves the handle naming it.  The
@@ -2005,8 +2030,9 @@ class LandingCandidate:
     ``own_verify_passed`` says ``merge_wt`` holds a finished build of
     ``verified_commit`` (see :func:`own_verify_passed`); only then is there a
     ``built_commit`` to offer the warm base (task 6696).
-    ``chain_vouch`` is the green chain tip's verdict the chain links land on,
-    or ``None`` when the verify chained nothing (task 7810).
+    ``chain_vouch`` is the verdict the chain links land on: the entry's green
+    chain tip's (task 7810), or the containing verify's when that verify
+    adopted the entry (task 10995); ``None`` when there is no chain.
     ``typecheck_coverage`` is the passed type gate this landing may rest on,
     which decides its post-landing type-check (task 10998).
     """
@@ -2171,9 +2197,9 @@ class InflightEntry:
     lease          : the HostLease held for this verify (None for passthroughs,
                      and once the verify released it at its verdict)
     verify_task    : the asyncio.Task wrapping VerifyDispatcher.run_inflight_verify (None for passthroughs)
-    merge_wt       : the merge worktree path.  The PRE-verify fact UNTIL δ's
-                     adoption publishes the post-verify one onto it (task
-                     3186): ``VerifyDispatcher.run_inflight_verify`` never writes this field,
+    merge_wt       : the merge worktree path.  The PRE-verify fact UNTIL an
+                     adoption publishes the post-verify one onto it (tasks
+                     3186, 10995): ``VerifyDispatcher.run_inflight_verify`` never writes this field,
                      so for every non-adopted entry it stays the ephemeral
                      ``_merge-<uuid>`` the item was merged in, and the
                      post-verify path is ``vr.merge_wt``.
@@ -2186,7 +2212,7 @@ class InflightEntry:
                      the value ``_finalize_inflight`` hands
                      ``_release_or_cleanup`` when there is no ``vr`` to read it
                      from.  Meaningless (and never read) unless
-                     ``chain_adopted``.
+                     ``lands_on_vouch``.
     was_speculative: True if item.speculative was True at dispatch time (for slot release)
     passthrough_outcome: set for immediate-outcome entries (conflict/already_merged/skip_verify)
                          that are enqueued without a real verify task so finalize can deliver
@@ -2214,31 +2240,17 @@ class InflightEntry:
                      _finalize_inflight sees this entry: VerifyDispatcher.run_inflight_verify
                      returns it to the pool in its own ``finally``, so this
                      field is never a release handle.
-    vouched_by     : the green chain tip's verdict when δ (task 3186) claimed
-                     THIS entry for that tip, else ``None``; it lands on that
-                     verdict (task 7810).  :attr:`chain_adopted` is derived
-                     from it, so adoption and whose verdict can never
-                     disagree.  Set only on the HEAD I0 — the
-                     non-speculative trust anchor whose merge commit the
-                     speculative slot-2 item was stacked on, so the tip's
-                     cumulative tree strictly CONTAINS the head's.  PRD
-                     decision #3 makes that tip authoritative for the whole
-                     prefix, which is why the adopting exit cancels the head's
-                     own in-flight verify rather than waiting for a verdict
-                     about a subset it already has better evidence for.
-                     ``_finalize_inflight`` reads :attr:`chain_adopted` to
-                     tolerate the ``CancelledError`` that teardown produces
-                     at its ``await entry.verify_task``, and to decline a
-                     verdict that already came back RED (the PRD's
-                     "Head-fail + tip-pass" boundary row); the landing
-                     names the verdict on the head's outcome.  Never set on a
-                     chain LINK — links are landed by the walk and never had
-                     an ``InflightEntry`` at all.
-    tip_typecheck_coverage: the green tip's type-gate coverage, written only
-                     together with ``vouched_by`` (task 10998).  Should the two
-                     ever disagree the result is fail-safe: a coverage without
-                     a vouch is still checked by ancestry, and a vouch without
-                     a coverage runs the post-landing type-check.
+    vouch          : the :class:`Vouch` of the green verify whose tested tree
+                     contains this entry, when that verify adopted it (tasks
+                     3186, 10995), else ``None``; the entry lands on that
+                     verdict (task 7810) and :attr:`lands_on_vouch` is derived
+                     from it.  Any entry ahead of a green stacked verify can
+                     carry one, not only the head.  Its own verify was
+                     cancelled, or its verdict already returned, so
+                     ``_finalize_inflight`` tolerates the cancellation and
+                     declines an undelivered red (the PRD's "Head-fail +
+                     tip-pass" row).  Never set on a chain LINK, which has no
+                     ``InflightEntry``.
     verify_base    : the :class:`VerifyBaseFacts` this entry's verify forwarded
                      to classification, published by the verify itself
                      through :class:`InflightEntrySlot` (task 5447).  ``None``
@@ -2273,10 +2285,9 @@ class InflightEntry:
     started_at: float | None = None         # time.time() at dispatch construction (≈ verify start)
     permit: SpecPermit | None = None        # ζ: speculation-slot token owned by PermitLedger; threaded/released by η
     chain: ChainResult | None = None        # γ (task 3185): the deep chain this verify was redirected onto
-    vouched_by: VouchingVerdict | None = None  # δ (task 3186): the green tip's verdict this HEAD lands on
-    tip_typecheck_coverage: TypecheckCoverage | None = None  # task 10998: the green tip's type gate
+    vouch: Vouch | None = None              # tasks 3186, 10995: the green verify this entry lands on
     verify_wt: VerifyWorktreeHandle | None = None  # the worktree the verify holds until taken (3186, 11485)
-    spec_warm: bool = False                 # δ (task 3186): warmth of an ADOPTED head's published merge_wt
+    spec_warm: bool = False                 # tasks 3186, 10995: warmth of an ADOPTED entry's published merge_wt
     verify_base: VerifyBaseFacts | None = None
     gate: PendingGate | None = None
     verify_base_divergence: VerifyBaseDivergence | None = None
@@ -2285,18 +2296,21 @@ class InflightEntry:
     chain_plan: ChainPlan | None = None
 
     @property
-    def chain_adopted(self) -> bool:
-        """True when δ claimed this HEAD for a green chain tip (task 3186)."""
-        return self.vouched_by is not None
+    def lands_on_vouch(self) -> bool:
+        """True when a green verify containing this entry adopted it (tasks 3186, 10995)."""
+        return self.vouch is not None
 
     @property
     def landing_attribution(self) -> LandingAttribution:
         """How this entry's landing counts (task 7810): toward a deep verify's
-        yield when it dispatched a non-empty chain or was adopted on a green
-        tip, and on that tip's verdict when adopted."""
-        via_chain = self.chain_adopted or (self.chain is not None and bool(self.chain.links))
+        yield when it dispatched a non-empty chain or a chain tip adopted it,
+        and on the adopting verdict when adopted."""
+        vouch = self.vouch
+        deep = vouch is not None and vouch.deep
+        via_chain = deep or (self.chain is not None and bool(self.chain.links))
         return LandingAttribution(
-            landed_via_chain=1 if via_chain else None, vouched_by=self.vouched_by,
+            landed_via_chain=1 if via_chain else None,
+            vouched_by=vouch.verdict if vouch is not None else None,
         )
 
     @property
@@ -2308,7 +2322,7 @@ class InflightEntry:
     def in_verify_frontier(self) -> bool:
         """True while finalize has a verify or a gate re-verify to wait on.
 
-        A head adopted on tip authority has no verify task, yet stays in the
+        An entry adopted on a vouch has no verify task, yet stays in the
         frontier while its gate runs (task 6155).  A passthrough has neither.
         """
         return self.pending_task is not None
@@ -2386,6 +2400,11 @@ class InflightEntrySlot:
     """
 
     entry: InflightEntry | None = None
+
+    @property
+    def lands_on_vouch(self) -> bool:
+        """True when a containing green verify adopted the entry; False for an empty slot."""
+        return self.entry is not None and self.entry.lands_on_vouch
 
     def publish_verify_base(self, facts: VerifyBaseFacts) -> None:
         """Record *facts* on the entry for ``snapshot()`` (task 5447).
@@ -2689,27 +2708,34 @@ class InflightVerifyResult:
             )
 
 
-def own_verify_passed(vr: InflightVerifyResult | None, *, chain_adopted: bool) -> bool:
+def own_verify_passed(vr: InflightVerifyResult | None, *, lands_on_vouch: bool) -> bool:
     """Did this entry's own verify pass, leaving its lane a finished build?
 
-    An adopted chain head lands on a green tip's authority while its own
+    An adopted entry lands on a containing verify's authority while its own
     verify was cancelled or declined, so its lane may hold a partial build
     (task 6696 ruling 1 condition (1)).
     """
-    return vr is not None and vr.outcome is None and not chain_adopted
+    return vr is not None and vr.outcome is None and not lands_on_vouch
 
 
-def tip_vouch_of(vr: InflightVerifyResult | None) -> VouchingVerdict | None:
-    """The green chain tip's verdict *vr* carries, if any (task 7810)."""
-    return vr.tip_vouch if vr is not None else None
+def chain_links_vouch(
+    vr: InflightVerifyResult | None, vouch: Vouch | None,
+) -> VouchingVerdict | None:
+    """The verdict the chain links land on: own green tip's (task 7810), else the adopting verify's (task 10995)."""
+    own = vr.tip_vouch if vr is not None else None
+    if own is not None or vouch is None:
+        return own
+    return vouch.verdict
 
 
 def landing_typecheck_coverage(
-    vr: InflightVerifyResult | None, *, tip_coverage: TypecheckCoverage | None,
+    vr: InflightVerifyResult | None, vouch: Vouch | None,
 ) -> TypecheckCoverage | None:
-    """The landing's type-gate coverage: its own verify's, else the adopting tip's (task 10998)."""
+    """The landing's type-gate coverage: its own verify's, else the adopting verify's (task 10998)."""
     own = vr.typecheck_coverage if vr is not None else None
-    return own if own is not None else tip_coverage
+    if own is not None or vouch is None:
+        return own
+    return vouch.coverage
 
 
 @dataclasses.dataclass(frozen=True)

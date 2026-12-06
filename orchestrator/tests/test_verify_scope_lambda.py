@@ -70,6 +70,8 @@ from orchestrator.verify_runner import (
     run_merge_verify_on_worktree,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # step-7: role x merge_verify_breadth end-to-end execution goldens (RED)
 # ---------------------------------------------------------------------------
@@ -452,12 +454,11 @@ def _write_3033_diff(tmp_path: Path) -> None:
 _TOUCHED_TEST_PATH = 'orchestrator/tests/test_new_thing.py'
 _TREE_GUARD_PATH = 'orchestrator/tests/test_tree_guard.py'
 
-# A whole-tree guard module as the census guard demands it be spelled, so
+# A whole-tree guard module enrolled through the module-level marker, so
 # is_whole_tree_guard_module admits it into the owning module's guard family.
 _TREE_GUARD_CONTENT: str = (
     'import pytest\n'
-    'from _orch_helpers import WHOLE_TREE_SCAN_TEST_TIMEOUT\n'
-    'pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)\n\n\n'
+    'pytestmark = pytest.mark.whole_tree_guard\n\n\n'
     'def test_tree():\n'
     '    pass\n'
 )

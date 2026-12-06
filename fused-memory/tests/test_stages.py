@@ -33,6 +33,9 @@ from _tool_surface_classification import assert_tool_surface_classified
 from df_pytest_child_env import workspace_child_env
 from reconciliation._preservation_specimen_history import unresolved_passes
 from reconciliation.harness_fixtures import make_harness
+from reconciliation.stage_fixtures import make_configured_task_knowledge_sync_stage
+from reconciliation.stage_fixtures import mock_stage_deps as _mock_stage_deps
+from shared.cancel_dispositions import GET_CANCEL_CHILDREN_TOOL, render_cancel_children_rules
 from shared.cli_invoke import AgentResult, AllAccountsCappedException
 from shared.task_claimant import DEFAULT_CLAIMANT_HEARTBEAT_TTL
 
@@ -129,6 +132,8 @@ from fused_memory.reconciliation.task_filter import (
     id_key,
 )
 
+pytestmark = pytest.mark.medium
+
 _MOCK_TYPES = (AsyncMock, MagicMock)
 
 
@@ -150,61 +155,6 @@ def _extract_section(payload: str, header: str) -> str:
 def _scope(project_id: str, project_root: str) -> ProjectScope:
     """Build a ProjectScope from raw strings — DRYs the many test call sites."""
     return ProjectScope(ProjectId(project_id), ProjectRoot(project_root))
-
-
-def _mock_stage_deps() -> dict:
-    """Keyword deps for constructing any stage subclass in a unit test.
-
-    THE construction for the plain default case — no pre-configured mock returns,
-    no ``tmp_path`` root, the ``test_project`` / ``/tmp/test`` scope.  Every
-    ``mock_deps`` fixture in this module that wanted exactly that dict now returns
-    this helper, so a change to BaseStage's constructor signature lands in one
-    place for all of them.
-
-    Fixtures that legitimately differ still build their own dict and are NOT
-    covered by that claim: the ones that stub ``memory_service`` return values
-    (``count_memories_by_metadata``, ``delete_memory``, ``search``), the ones that
-    root ``explore_codebase_root`` at a ``tmp_path``, and the ones that need a
-    non-default scope (``reify``, ``origin``).  Reach for this helper when the
-    plain construction is what you want; don't bend a variant fixture into it.
-    """
-    return {
-        'memory_service': AsyncMock(),
-        'taskmaster': AsyncMock(),
-        'journal': AsyncMock(),
-        'config': ReconciliationConfig(enabled=True, explore_codebase_root='/tmp/test'),
-        'scope': _scope('test_project', '/tmp/test'),
-    }
-
-
-def make_configured_task_knowledge_sync_stage(
-    deps: dict, *, project_id: str, project_root: str, run_id: str = 'test-run'
-) -> "TaskKnowledgeSync":
-    """Create a TaskKnowledgeSync stage with _current_run_id pre-populated.
-
-    Using this helper instead of inline setup ensures _current_run_id is always
-    set, preventing the RuntimeError guard from firing unexpectedly.
-
-    The default run_id='test-run' is intentional: it matches the run_id written
-    into test flag objects so that flags are not excluded by the run-partition
-    filter (only the relevant scope/task filters are exercised).  Pass a
-    different run_id to tests that specifically need to control partition
-    boundaries or that construct their own flags with a custom run_id.
-
-    Args:
-        deps: Keyword dependencies dict (memory_service, taskmaster, journal, config).
-        project_id: Project identifier string (e.g. 'reify', 'dark_factory').
-        project_root: Absolute path to the project root (e.g. '/home/leo/src/reify').
-        run_id: Value for _current_run_id; defaults to 'test-run'.
-
-    Returns:
-        A TaskKnowledgeSync instance ready for use in assemble_payload() tests.
-    """
-    stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **deps)
-    stage.scope = _scope(project_id, stage.scope.project_root)
-    stage.scope = _scope(stage.scope.project_id, project_root)
-    stage._current_run_id = run_id
-    return stage
 
 
 _TKS_LOGGER = 'fused_memory.reconciliation.stages.task_knowledge_sync'
@@ -2883,29 +2833,66 @@ class TestProactiveSampling:
             "STAGE2_SYSTEM_PROMPT must contain a guideline about reviewing the Proactive Task Sample"
         )
 
-    def test_stage2_directs_cancellation_via_set_task_status(self):
-        """Stage 2 prompt must direct agents to ``set_task_status('cancelled')``.
+    def test_stage2_prompt_carries_the_cancel_children_rules(self):
+        """Stage 2's prompt renders the shared cancel-children rules inside ``## Authority Model``.
 
-        Forensics 2026-05-08: server now rejects ``update_task(status=…)``,
-        so any historical "delete via update_task(status='cancelled', …)"
-        guidance is broken. Redirect agents to set_task_status — the only
-        sanctioned writer for terminal status. The ``cancellation_reason``
-        metadata field has zero downstream consumers, so explicit
-        cancellation is enough; rationale belongs in
-        ``add_memory(category='observations_and_summaries')``.
+        plans/cancel-with-children-prd.md §6 row 25, the Stage 2 half (task 8146): the rules
+        are composed by import from ``shared.cancel_dispositions``, and they sit in the
+        region where cancellation authority is decided. Prompt regions are sliced at
+        ``## `` headings, so the render's ``### `` heading must fall inside that region.
         """
         from fused_memory.reconciliation.prompts.stage2 import STAGE2_SYSTEM_PROMPT
 
-        assert "set_task_status('cancelled')" in STAGE2_SYSTEM_PROMPT, (
-            "Stage 2 prompt must explicitly direct agents to "
-            "set_task_status('cancelled') for cancellation."
+        rules = render_cancel_children_rules()
+        assert rules in STAGE2_SYSTEM_PROMPT
+
+        region_start = STAGE2_SYSTEM_PROMPT.index('\n## Authority Model\n')
+        next_region = STAGE2_SYSTEM_PROMPT.find('\n## ', region_start + 1)
+        region_end = len(STAGE2_SYSTEM_PROMPT) if next_region == -1 else next_region
+        rules_at = STAGE2_SYSTEM_PROMPT.index(rules)
+        assert region_start < rules_at < region_end, (
+            'the cancel-children rules must be a subsection of ## Authority Model'
         )
-        # Server rejects update_task(status=…) — calling out the path here
-        # prevents agents from rediscovering the broken bypass route.
+
+    def test_every_stage2_cancel_call_shape_carries_a_children_map(self):
+        """Every ``set_task_status(...)`` call the prompt spells out with ``cancelled`` passes ``children=``.
+
+        This replaces a test that positively pinned the bare ``set_task_status('cancelled')``
+        shape. Task 8146 retires it: every cancel of a task with live children must now carry
+        a ``children`` map (plans/cancel-with-children-prd.md §4.13). The check reads only
+        call shapes written out in the prompt, whatever their argument order; prose that
+        spells no call is not checked here. That the rules sit inside ``## Authority Model``
+        is pinned by ``test_stage2_prompt_carries_the_cancel_children_rules``.
+        Status still goes only through ``set_task_status``: the server rejects
+        ``update_task(status=…)``, and naming that shape would let agents rediscover the
+        broken route.
+        """
+        from fused_memory.reconciliation.prompts.stage2 import STAGE2_SYSTEM_PROMPT
+
+        calls = re.findall(r'set_task_status\([^)]*\)', STAGE2_SYSTEM_PROMPT)
+        cancel_calls = [call for call in calls if 'cancelled' in call]
+        assert cancel_calls, 'Stage 2 prompt must spell out the cancel call it teaches'
+        bare = [call for call in cancel_calls if 'children=' not in call]
+        assert not bare, (
+            f'Stage 2 prompt teaches a cancel with no children map: {bare}; every cancel '
+            'follows the cancel-children rules in ## Authority Model.'
+        )
         assert 'update_task(status=' not in STAGE2_SYSTEM_PROMPT, (
             'Stage 2 prompt must not reference update_task(status=…); the '
             'server now rejects that call shape.'
         )
+
+    @pytest.mark.asyncio
+    async def test_stage2_payload_points_cancels_at_get_cancel_children(self, mock_deps, watermark):
+        """The Stage 2 user payload's cancel instruction names the read tool, not a bare cancel."""
+        stage = make_configured_task_knowledge_sync_stage(
+            mock_deps, project_id='test_project', project_root='/tmp/test_project'
+        )
+
+        payload = await stage.assemble_payload([], watermark, [])
+
+        assert GET_CANCEL_CHILDREN_TOOL in payload
+        assert "set_task_status('cancelled')" not in payload
 
     def test_stage2_prompt_includes_suppress_guard_write_side(self):
         """Stage 2 prompt must instruct the WRITE side of the stage2_suppress gate.

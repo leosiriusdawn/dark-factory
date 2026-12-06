@@ -113,6 +113,8 @@ from orchestrator.merge_lane.worker import (
 from orchestrator.verify import VerifyResult, cached_main_baseline_failing_ids
 from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
 
+pytestmark = pytest.mark.medium
+
 # Per-test ceiling for classes whose stacked wait_responsive merge waits outgrow
 # HEAVY_BARRIER_TEST_TIMEOUT; test_wait_budget_coverage_guard.py recomputes every
 # bill it must clear.
@@ -20112,7 +20114,7 @@ class TestMergeRequestLane:
             req_high = _make_request('t2', 't2', git_repo, config, lane='high')
             assert req_high.lane == 'high'
 
-            assert MERGE_LANES == ('high', 'normal')
+            assert MERGE_LANES == ('high', 'docs', 'normal')
         finally:
             asyncio.set_event_loop(None)
             loop.close()

@@ -796,7 +796,11 @@ it, and the gate slug where one corresponds:
   restarts of fused-memory and the dashboard, which are allowed but reported after the fact with
   their root cause.
 - Irreversible or content-losing operations: entity merge or split, memory deletion, branch
-  deletion, cancelling a task with dependents (`irreversible_deletion`).
+  deletion, and a cancel that loses content: a `fold` or `moot` of a child whose branch has commits
+  (`git rev-list --count main..task/<id>` > 0), or whose declared files are absent from main with
+  no superseder re-creating them (`irreversible_deletion`). Any other cancel of a task with
+  children is not this class: it self-executes when the supersession carve-out below holds and its
+  disposition map is complete.
 - Bypasses: no-verify, skipping the merge queue, force lease release, widening an allowlist past a
   guard. **Except** direct-to-main docs-only commits, which are allowed; CLAUDE.md "Working in the
   main checkout" says when one may land.
@@ -822,13 +826,15 @@ it, and the gate slug where one corresponds:
   4. **The superseded task's branch has no commits**: `git rev-list --count main..task/<id>` is 0.
 
   Then, in order:
-  1. Repoint every task that depends on the superseded task onto the superseding task
-     (`remove_dependency`, then `add_dependency`), and confirm no dependents remain, so the cancel
-     never trips the irreversible-deletion class above.
-  2. Stamp `x_superseded_by: [<id>]` and an `x_ruling` naming the decision with its file:line,
-     using `metadata_mode='merge'`.
-  3. Cancel the task. When an L2 holds it, cancel it with `resolve_issue(action='abandon')`.
-  4. Close its streak alarm.
+  1. Stamp an `x_ruling` naming the decision with its file:line, using `metadata_mode='merge'`.
+  2. Invoke `/cancel-with-children <id>` through the Skill tool, naming the superseding task(s). It
+     runs `get_cancel_children`, decides each child by its table, and issues ONE
+     `set_task_status(<id>, 'cancelled', children=…, superseded_by=[<superseding id>])`, or, when an
+     L2 holds the task, `resolve_issue(action='abandon', children=…, superseded_by=…)`. The cancel
+     writes `superseded_by` itself, so stamp no `x_superseded_by`. A child the table cannot decide
+     (its last row), or one whose disposition is the content loss of the irreversible-deletion
+     class above, fails the carve-out: ask Leo.
+  3. Close its streak alarm.
 
   Exemplars: 603 (S7 decision 4), 856 (lane-harness decision 9) and 858 (D-S20-8), each ruled
   cancel by Leo, 2026-10-20..22. A deliverable that landed under another task's commit is not this
@@ -1911,6 +1917,14 @@ of `scripts/sitting/preparation.py::to_json_payload`, where `item` is the `key` 
   an empty one.
 - Every option carries its `ramification`. Every item carries a recommendation with its evidence
   chain, or an explicit `no_lean` with its reason.
+- An option that rules a resolve records it as the option's `resolve`, `{"action":
+  <resume|restart|abandon|close_only>, "recut": <bool>}` (shape:
+  `scripts/sitting/preparation.py::to_json_payload`). "Restart and re-plan fresh from current main"
+  is `{"action": "restart", "recut": true}`. `record` refuses `recut` with any other action
+  (`escalation/src/escalation/models.py::recut_action_conflict`), refuses `park` (it leaves the
+  record open), and refuses a `resolve` on any item but an escalation, since a decision item acts
+  on no escalation. Never leave the action or `recut` only in the option's prose: apply reads the
+  field, not the words.
 - Put every escalation and task id you mention in `cites`, so the brief glosses it.
 - The item's briefing disposition decides whether it is recorded now, after investigation, or as a
   direct ask (see "Disposition before briefing (H1–H6)").
@@ -1965,6 +1979,9 @@ enter through `resolve-answers`, with `--source docket` or `--source terminal`.
    printed>`. It carries `resolution_class` and `ruled_by_human=True`
    (`scripts/sitting/payloads.py::resolve_issue_payload`): this is Leo's ruling, and the
    resolution text cites it. See "Classify and attribute every close" under "Resolving Escalations".
+   Its `action` and `recut` are the answered option's `resolve`, and `scripts/sitting/apply.py`
+   takes them from it. `--action N=ACTION` is only for an option that records none; it must match
+   one that does, or the apply is refused with nothing written.
 4. The `update_task` `x_ruling` payload. Say so when it discloses a value it supersedes.
 5. The pre-built close payload (`close-decision`, or `file-and-close-decision` for an L2 with no
    DecisionRecord), quoting the deciding evidence. `close-decision` requires `--project` and
@@ -2082,7 +2099,13 @@ resolution, and is never a flake.
 
 ### `scope_violation` (info or blocking)
 
-Agent discovered it needs to touch files beyond its assigned scope.
+**First, a cancel-children residue record is not a scope widening.** One is filed per cancelled
+parent whose children were never dispositioned: its `cancel_children` field lists them, and its
+`suggested_action` is `/cancel-with-children <parent> --late`. Invoke that skill with `--late`
+through the Skill tool, then close the record with `action='close_only'`. Never `resume` it and
+never `abandon` it: the parent is already cancelled.
+
+Otherwise the agent discovered it needs to touch files beyond its assigned scope.
 
 Resolve with `action='resume'`, carrying the scope grant as `granted_files` — a single call, no task-metadata edit:
 ```

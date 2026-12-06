@@ -23,7 +23,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import threading
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -31,20 +33,28 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _escalation_server_capture import create_server_kwargs
+from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
+from _flake_ledger_seed import seed_occurrence
 from _startup_harness import journal_merge_request, merge_lane_harness_factory
+from escalation.categories import EscalationCategory
 from escalation.queue import EscalationQueue
 from shared.project_layout import escalation_queue_dir
 from shared.task_submit import SubmitOutcome, SubmittedTask
 
 from orchestrator import flake_debt_drain
+from orchestrator.artifacts import TaskArtifacts
 from orchestrator.background_service import BackgroundService, ManagedService
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.flake_debt_drain import STALE_DUE_ESCALATION_SENTINEL
+from orchestrator.flake_health import HEALTH_TICK_SECS
 from orchestrator.flake_ledger import (
+    UNKNOWN_TEST_ID,
     DueItem,
     FlakeCallSite,
+    FlakeVerdict,
     enqueue_debt,
+    ensure_schema,
     ledger_db_path,
     open_debt,
     read_debt,
@@ -52,7 +62,10 @@ from orchestrator.flake_ledger import (
     record_failed_due_attempt,
 )
 from orchestrator.harness import Harness
+from orchestrator.task_meta_gc import TASK_META_GC_SENTINEL
 from orchestrator.verify_admission_gate import AdmissionPlan, AdmissionPolicy, gate_for
+
+pytestmark = pytest.mark.medium
 
 # Canonical start-order registration list — task 2241 plan.json "HARNESS
 # MIGRATION": the loop-stall monitor first, so it watches every other
@@ -62,7 +75,8 @@ from orchestrator.verify_admission_gate import AdmissionPlan, AdmissionPolicy, g
 # and the eight BackgroundService sweeps follow, then the always-on services
 # that keep their cadence whatever the dispatch loop does (task 5344; the
 # verify-admission watch, task 5628; the flake-debt drain, task 6934; the
-# flake-debt resolution sweep, task 8409).
+# flake-debt resolution sweep, task 8409; the flake-ledger health sweep, task
+# 3792). task-meta-gc follows warm-lane-gc on its own timer (task 3159).
 _CANONICAL_ORDER = [
     'loop-stall-monitor',
     'escalation-server',
@@ -77,11 +91,13 @@ _CANONICAL_ORDER = [
     'deterministic-recon-sweep',
     'scheduled-deploy-settle',
     'warm-lane-gc',
+    'task-meta-gc',
     'stale-service-restart',
     'merge-heartbeat',
     'verify-admission-watch',
     'flake-debt-drain',
     'flake-debt-resolution',
+    'flake-ledger-health',
 ]
 
 
@@ -133,6 +149,17 @@ class TestLifecycleRegistrationOrder:
         gated = {'deterministic-recon-sweep', 'scheduled-deploy-settle'}
         names = [s.name for s in harness._lifecycle.services]
         assert names == [n for n in _CANONICAL_ORDER if n not in gated]
+
+    def test_disabled_task_meta_gc_is_absent(self, tmp_path: Path) -> None:
+        config = OrchestratorConfig(project_root=tmp_path)
+        config.task_meta_gc.enabled = False
+        harness = Harness(config)
+
+        harness._build_lifecycle_registry()
+
+        assert harness._lifecycle is not None
+        names = [s.name for s in harness._lifecycle.services]
+        assert names == [n for n in _CANONICAL_ORDER if n != 'task-meta-gc']
 
     @pytest.mark.asyncio
     async def test_a_scheduled_deploy_settle_pass_without_a_queue_warns(
@@ -262,6 +289,7 @@ def _make_run_wired_harness(tmp_path: Path) -> tuple[Harness, MagicMock]:
     return h, mock_mcp
 
 
+@pytest.mark.usefixtures('no_leftover_verify_scopes')
 class TestLifecycleRegistryRunWiring:
     """run() awaits start_all() during startup and stop_all() in the finally.
 
@@ -470,6 +498,83 @@ class TestFlakeDebtDrainPass:
         assert record.category == 'infra_issue'
 
 
+class TestTaskMetaGcPass:
+    """The registered ``task-meta-gc`` pass reads the scheduler and the queue when it runs.
+
+    Both are bound after ``_build_lifecycle_registry``: the escalation queue is
+    created later by ``_start_escalation_server``.
+    """
+
+    @staticmethod
+    def _config(tmp_path: Path) -> OrchestratorConfig:
+        """Operational config, with the sweep's own registration and grace pinned."""
+        config = OrchestratorConfig(project_root=tmp_path)
+        config.task_meta_gc.enabled = True
+        config.task_meta_gc.grace_days = 14.0
+        return config
+
+    @staticmethod
+    def _aged_task_root(h: Harness, task_id: str) -> Path:
+        root = TaskArtifacts.task_root_for(h.git_ops.worktree_base, task_id)
+        root.mkdir(parents=True)
+        (root / 'plan.json').write_text('{}')
+        old = time.time() - h.config.task_meta_gc.grace_secs - 86400
+        os.utime(root / 'plan.json', (old, old))
+        os.utime(root, (old, old))
+        return root
+
+    @staticmethod
+    def _gc_service(h: Harness) -> BackgroundService:
+        assert h._lifecycle is not None
+        [service] = [
+            s for s in h._lifecycle.services
+            if isinstance(s, BackgroundService) and s.name == 'task-meta-gc'
+        ]
+        return service
+
+    @pytest.mark.asyncio
+    async def test_pass_reclaims_an_aged_terminal_root(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        caplog.set_level(logging.INFO, logger='orchestrator.task_meta_gc')
+        config = self._config(tmp_path)
+        h = Harness(config)
+        h._build_lifecycle_registry()
+        h.scheduler.get_statuses = AsyncMock(return_value=({'77': 'done'}, None))
+        root = self._aged_task_root(h, '77')
+        service = self._gc_service(h)
+
+        assert service.interval_secs == config.task_meta_gc.interval_secs
+        await service.pass_fn()
+
+        assert not root.exists()
+        assert any('task-meta gc: reclaimed 1 task roots' in m for m in _messages(caplog))
+
+    @pytest.mark.asyncio
+    async def test_a_failed_pass_files_on_the_live_harness_queue(self, tmp_path: Path) -> None:
+        config = self._config(tmp_path)
+        config.escalation.host = '127.0.0.1'
+        config.escalation.port = 0
+        config.task_meta_gc.failure_streak_threshold = 1
+        h = Harness(config)
+        h.review_checkpoint = None
+        h._build_lifecycle_registry()
+        await create_server_kwargs(h)
+        h.scheduler.get_statuses = AsyncMock(
+            side_effect=[({'77': 'done'}, None), ({}, RuntimeError('fm down'))],
+        )
+        root = self._aged_task_root(h, '77')
+
+        await self._gc_service(h).pass_fn()
+
+        fresh = EscalationQueue(escalation_queue_dir(tmp_path))
+        [record] = fresh.get_by_task(TASK_META_GC_SENTINEL, status='pending')
+        assert record.level == 1
+        assert record.task_meta_gc_failure is not None
+        assert record.task_meta_gc_failure['failed_total'] == 1
+        assert root.is_dir()
+
+
 # ---------------------------------------------------------------------------
 # task 8409: the flake-debt resolution sweep closes a done owner's cycle and
 # records one event per pass
@@ -568,6 +673,99 @@ class TestFlakeDebtResolutionPass:
         await self._run_registered_pass(h)
 
         assert self._resolved(tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# task 3792: the flake-ledger health sweep reads config, queue and claimant per pass
+# ---------------------------------------------------------------------------
+
+
+class TestFlakeLedgerHealthPass:
+    """The registered ``flake-ledger-health`` pass files on the queue the harness holds
+    when it runs, against the config the harness holds then (reload is live)."""
+
+    @staticmethod
+    def _config(tmp_path: Path) -> OrchestratorConfig:
+        """Operational config, with every flake_ledger knob this test relies on pinned."""
+        config = OrchestratorConfig(project_root=tmp_path)
+        config.flake_ledger.enabled = True
+        config.flake_ledger.gate_blind_rate_threshold = 0.25
+        config.flake_ledger.gate_blind_min_observations = 8
+        config.flake_ledger.gate_blind_window_hours = 168
+        config.flake_ledger.health_sweep_interval_secs = 900.0
+        return config
+
+    @staticmethod
+    def _blind_harness(tmp_path: Path) -> Harness:
+        h = Harness(TestFlakeLedgerHealthPass._config(tmp_path))
+        h._build_lifecycle_registry()
+        h._escalation_queue = EscalationQueue(tmp_path / 'esc')
+        db_path = ledger_db_path(tmp_path)
+        ensure_schema(db_path)
+        now = datetime.now(UTC)
+        for i in range(8):
+            seed_occurrence(
+                db_path,
+                test_id=UNKNOWN_TEST_ID,
+                observed_at=(now - timedelta(hours=1, minutes=i)).isoformat(),
+                verdict=FlakeVerdict.unconfirmable,
+            )
+        return h
+
+    @staticmethod
+    def _health_service(h: Harness) -> BackgroundService:
+        assert h._lifecycle is not None
+        [service] = [
+            s for s in h._lifecycle.services
+            if isinstance(s, BackgroundService) and s.name == 'flake-ledger-health'
+        ]
+        return service
+
+    @staticmethod
+    def _gate_blind_records(h: Harness) -> list:
+        assert h._escalation_queue is not None
+        return [
+            e for e in h._escalation_queue.get_pending()
+            if e.category == EscalationCategory.FLAKE_LEDGER_GATE_BLIND
+        ]
+
+    @pytest.mark.asyncio
+    async def test_pass_files_a_gate_blind_record_on_the_harness_queue(
+        self, tmp_path: Path,
+    ) -> None:
+        h = self._blind_harness(tmp_path)
+        owner_read = AsyncMock(return_value=({}, None))
+        h.scheduler.get_statuses = owner_read
+        service = self._health_service(h)
+
+        assert service.interval_secs == HEALTH_TICK_SECS
+        await service.pass_fn()
+
+        [record] = self._gate_blind_records(h)
+        assert record.level == 2
+        owner_read.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_live_kill_switch_is_honoured_without_rebuilding_the_registry(
+        self, tmp_path: Path,
+    ) -> None:
+        h = self._blind_harness(tmp_path)
+        h.config.flake_ledger.enabled = False
+
+        await self._health_service(h).pass_fn()
+
+        assert self._gate_blind_records(h) == []
+
+    @pytest.mark.asyncio
+    async def test_a_live_threshold_is_honoured_without_rebuilding_the_registry(
+        self, tmp_path: Path,
+    ) -> None:
+        h = self._blind_harness(tmp_path)
+        h.config.flake_ledger.gate_blind_rate_threshold = 1.0
+
+        await self._health_service(h).pass_fn()
+
+        assert self._gate_blind_records(h) == []
 
 
 # ---------------------------------------------------------------------------

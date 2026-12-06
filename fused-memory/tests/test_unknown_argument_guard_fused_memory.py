@@ -19,7 +19,6 @@ from mcp.server.fastmcp import FastMCP
 from mcp.shared.memory import create_connected_server_and_client_session
 from mcp.types import TextContent
 from shared.mcp_unknown_arguments import UNKNOWN_ARGUMENT_CODE
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.server.main import (
     _build_recon_report_components,
@@ -27,8 +26,9 @@ from fused_memory.server.main import (
 )
 from fused_memory.server.markup_residue_spool import MarkupResidueSpool
 from fused_memory.server.tools import create_mcp_server
+from fused_memory.services.write_journal import WriteJournal
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 _PROJECT_ROOT = '/project'
 
@@ -55,6 +55,7 @@ def server(task_interceptor: AsyncMock, tmp_path) -> Any:
         known_projects={'dark_factory': _PROJECT_ROOT},
         prefix_resolver=None,
         residue_spool=MarkupResidueSpool(tmp_path / 'spool'),
+        write_journal=AsyncMock(spec=WriteJournal),
     )
     return built
 
@@ -165,6 +166,7 @@ async def test_an_unknown_tool_fails_open_to_the_dispatcher(tmp_path):
         known_projects=None,
         prefix_resolver=None,
         residue_spool=MarkupResidueSpool(tmp_path / 'spool'),
+        write_journal=AsyncMock(spec=WriteJournal),
     )
 
     result = await built._tool_manager.call_tool('no_such_tool', {'anything': 1})
@@ -192,6 +194,7 @@ async def test_a_tool_with_no_usable_schema_fails_open(tmp_path):
         known_projects=None,
         prefix_resolver=None,
         residue_spool=MarkupResidueSpool(tmp_path / 'spool'),
+        write_journal=AsyncMock(spec=WriteJournal),
     )
 
     result = await built._tool_manager.call_tool('echo', {'a': 1, 'extra': 2})

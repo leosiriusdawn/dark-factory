@@ -8,10 +8,8 @@ here so all five re-derivation sites share ONE copy (INV-5) rather than five
 independently-drifting inline blocks.
 
 Covers:
-  step-01 (RED)  DISCOVERY mode (candidate_sha=None): citation discovery +
-                 FIX2 lineage (both directions) + FIX1' effect-present.
-  step-03 (RED)  CANDIDATE mode (candidate_sha given): effect-present only,
-                 no citation discovery.
+  step-01 (RED)  citation discovery + FIX2 lineage (both directions) +
+                 FIX1' effect-present.
 
 Mirrors test_harness_already_landed_gate_wiring.py's ``_wired_ancestry_harness``
 git_ops shape (find_task_citation_commit / is_ancestor / commit_effect_present_in_main
@@ -23,15 +21,20 @@ from __future__ import annotations
 
 import json
 import subprocess
+from collections.abc import Callable
+from operator import attrgetter
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from _git_fixtures import seed_repo
-from _landing_evidence_helpers import differential_confirms
+from _landing_evidence_helpers import differential_confirms, stub_landing_commit_check
 from _orch_helpers import assert_isolated_git_repo, git_env_with_ceiling
+from _rewritten_landing_scene import CAPABILITY_FILE, RewrittenLandingScene
+from _rewritten_landing_scene import scene as scene
+from _workflow_helpers import _make_git_ops
 
 from orchestrator.config import GitConfig
 from orchestrator.delivered_checks import DeliveredCheckResult
@@ -46,9 +49,12 @@ from orchestrator.merge_lane.landing_evidence import (
     file_unattributed_landing_escalation,
     format_unattributed_landing_detail,
     found_on_main_note,
+    validate_attributed_landing,
     validate_landing_evidence,
     validate_reported_landing,
 )
+
+pytestmark = pytest.mark.medium
 
 
 def _git_ops(
@@ -123,18 +129,28 @@ def _git_ops(
     return git_ops
 
 
-def _survival_rejecting_git_ops(candidate_sha: str) -> MagicMock:
+def _merge_cited_git_ops(citation_sha: str, **kwargs: Any) -> MagicMock:
+    """A git_ops citing *citation_sha* off the branch: the branch's own no-ff merge.
+
+    DISCOVERY then anchors the survival check, and the differential, on the
+    citation itself, with ``citation^1`` as the pre-landing baseline.
+    """
+    return _git_ops(
+        citation=citation_sha, is_ancestor_map={(citation_sha, 'task/42'): False}, **kwargs,
+    )
+
+
+def _survival_rejecting_git_ops(citation_sha: str) -> MagicMock:
     """A git_ops whose survival check REJECTS — the only path the
     delivered-checks differential is ever consulted on.
     """
-    return _git_ops(
-        citation=None,
-        is_ancestor_map={},
+    return _merge_cited_git_ops(
+        citation_sha,
         effect_present=False,
         effect_probe=CommitEffectProbe(
             present=False,
             diverged_paths=('shared/manifest.py',),
-            anchor_sha=candidate_sha,
+            anchor_sha=citation_sha,
             failure='effect_not_survived',
             aggregate_survival=0.42,
         ),
@@ -143,7 +159,7 @@ def _survival_rejecting_git_ops(candidate_sha: str) -> MagicMock:
 
 @pytest.mark.asyncio
 class TestValidateLandingEvidenceDiscoveryMode:
-    """DISCOVERY mode (candidate_sha=None): discover a citation, apply the
+    """DISCOVERY mode: discover a citation, apply the
     FIX2 lineage guard, then the FIX1' effect-present guard.
     """
 
@@ -350,76 +366,6 @@ class TestValidateLandingEvidenceDiscoveryMode:
 
 
 @pytest.mark.asyncio
-class TestValidateLandingEvidenceCandidateMode:
-    """CANDIDATE mode (candidate_sha given): a pre-attributed sha (marker
-    subject / ground-truth report) skips citation discovery and the FIX2
-    lineage guard entirely — only the FIX1' effect-present guard applies.
-    """
-
-    async def test_effect_present_accepted_skips_discovery(self) -> None:
-        """(a) commit_effect_present_in_main(candidate)=True -> accepted,
-        evidence_sha==candidate, reason=='ok', and find_task_citation_commit
-        + is_ancestor are NOT called — attribution was already established
-        by the caller (find_merge_marker subject / ground-truth report).
-        """
-        candidate_sha = 'b' * 40
-        git_ops = _git_ops(
-            citation='should-not-be-used',
-            is_ancestor_map={},
-            effect_present=True,
-        )
-
-        verdict = await validate_landing_evidence(
-            git_ops, '42', 'task/42',
-            branch_tip_sha=None,
-            candidate_sha=candidate_sha,
-        )
-
-        assert verdict.accepted is True
-        assert verdict.evidence_sha == candidate_sha
-        assert verdict.reason == 'ok'
-        git_ops.find_task_citation_commit.assert_not_called()
-        git_ops.is_ancestor.assert_not_called()
-        git_ops.commit_effect_present_in_main.assert_awaited_once_with(candidate_sha)
-
-    async def test_effect_absent_rejected(self) -> None:
-        """(b) commit_effect_present_in_main(candidate)=False -> rejected,
-        reason=='effect_absent', evidence_sha is None.
-        """
-        candidate_sha = 'b' * 40
-        git_ops = _git_ops(citation=None, is_ancestor_map={}, effect_present=False)
-
-        verdict = await validate_landing_evidence(
-            git_ops, '42', 'task/42',
-            branch_tip_sha=None,
-            candidate_sha=candidate_sha,
-        )
-
-        assert verdict.accepted is False
-        assert verdict.reason == 'effect_absent'
-        assert verdict.evidence_sha is None
-
-    async def test_probe_records_candidate_as_evidence_and_effect_check_sha(
-        self,
-    ) -> None:
-        """(c) verdict.probe records the candidate as both 'citation' and
-        'effect_check_sha' (candidate mode has no separately-discovered
-        citation — the candidate IS the evidence under test).
-        """
-        candidate_sha = 'b' * 40
-        git_ops = _git_ops(citation=None, is_ancestor_map={}, effect_present=True)
-
-        verdict = await validate_landing_evidence(
-            git_ops, '42', 'task/42',
-            branch_tip_sha=None,
-            candidate_sha=candidate_sha,
-        )
-
-        assert verdict.probe['citation'] == candidate_sha
-        assert verdict.probe['effect_check_sha'] == candidate_sha
-
-
-@pytest.mark.asyncio
 class TestValidateLandingEvidenceEffectDivergenceProbe:
     """Reject-path-only diagnostic enrichment (task 3116).
 
@@ -518,51 +464,19 @@ class TestValidateLandingEvidenceEffectDivergenceProbe:
         assert '0.5000' in detail
         assert '60' in detail
 
-    async def test_candidate_reject_threads_diverged_paths_into_probe(self) -> None:
-        """(b) CANDIDATE mode carries the same enrichment, anchored on the
-        candidate sha the decision used.
-        """
-        candidate_sha = 'b' * 40
-        probe_result = CommitEffectProbe(
-            present=False,
-            diverged_paths=('tests/infra/harness-layout-baseline.manifest',),
-            anchor_sha='c' * 40,
-            failure='paths_diverged',
-        )
-        git_ops = _git_ops(
-            citation=None, is_ancestor_map={}, effect_present=False,
-            effect_probe=probe_result,
-        )
-
-        verdict = await validate_landing_evidence(
-            git_ops, '42', 'task/42',
-            branch_tip_sha=None,
-            candidate_sha=candidate_sha,
-        )
-
-        assert verdict.accepted is False
-        assert verdict.reason == 'effect_absent'
-        assert verdict.probe['diverged_paths'] == [
-            'tests/infra/harness-layout-baseline.manifest'
-        ]
-        assert verdict.probe['effect_failure'] == 'paths_diverged'
-        assert verdict.probe['effect_anchor_sha'] == 'c' * 40
-        git_ops.describe_commit_effect_in_main.assert_awaited_once_with(candidate_sha)
-
     async def test_accept_path_never_probes(self) -> None:
         """(c) The enrichment is reject-path-ONLY: an accepted verdict costs
         no extra git work and carries no divergence keys at all.
         """
-        candidate_sha = 'b' * 40
-        git_ops = _git_ops(
-            citation=None, is_ancestor_map={}, effect_present=True,
+        sha = 'b' * 40
+        git_ops = _merge_cited_git_ops(
+            sha, effect_present=True,
             effect_probe=CommitEffectProbe(present=True),
         )
 
         verdict = await validate_landing_evidence(
             git_ops, '42', 'task/42',
             branch_tip_sha=None,
-            candidate_sha=candidate_sha,
         )
 
         assert verdict.accepted is True
@@ -577,9 +491,9 @@ class TestValidateLandingEvidenceEffectDivergenceProbe:
         (empty diverged_paths, no failure code) so the formatter can render
         the race instead of silently contradicting itself.
         """
-        candidate_sha = 'b' * 40
-        git_ops = _git_ops(
-            citation=None, is_ancestor_map={}, effect_present=False,
+        sha = 'b' * 40
+        git_ops = _merge_cited_git_ops(
+            sha, effect_present=False,
             effect_probe=CommitEffectProbe(
                 present=True, diverged_paths=(), anchor_sha='c' * 40, failure=None,
             ),
@@ -588,7 +502,6 @@ class TestValidateLandingEvidenceEffectDivergenceProbe:
         verdict = await validate_landing_evidence(
             git_ops, '42', 'task/42',
             branch_tip_sha=None,
-            candidate_sha=candidate_sha,
         )
 
         assert verdict.accepted is False
@@ -601,9 +514,9 @@ class TestValidateLandingEvidenceEffectDivergenceProbe:
         code through, so the escalation names the real cause instead of
         implying paths diverged when none did.
         """
-        candidate_sha = 'b' * 40
-        git_ops = _git_ops(
-            citation=None, is_ancestor_map={}, effect_present=False,
+        sha = 'b' * 40
+        git_ops = _merge_cited_git_ops(
+            sha, effect_present=False,
             effect_probe=CommitEffectProbe(
                 present=False, diverged_paths=(), anchor_sha=None,
                 failure='empty_branch_merge',
@@ -613,7 +526,6 @@ class TestValidateLandingEvidenceEffectDivergenceProbe:
         verdict = await validate_landing_evidence(
             git_ops, '42', 'task/42',
             branch_tip_sha=None,
-            candidate_sha=candidate_sha,
         )
 
         assert verdict.probe['effect_failure'] == 'empty_branch_merge'
@@ -630,9 +542,9 @@ class TestValidateLandingEvidenceEffectDivergenceProbe:
         empty".  Collapsing the two would let an unprobeable stand-in render
         as a clean no-divergence result.
         """
-        candidate_sha = 'b' * 40
-        git_ops = _git_ops(
-            citation=None, is_ancestor_map={}, effect_present=False,
+        sha = 'b' * 40
+        git_ops = _merge_cited_git_ops(
+            sha, effect_present=False,
         )
         git_ops.describe_commit_effect_in_main = AsyncMock(
             side_effect=AttributeError('describe_commit_effect_in_main'),
@@ -641,7 +553,6 @@ class TestValidateLandingEvidenceEffectDivergenceProbe:
         verdict = await validate_landing_evidence(
             git_ops, '42', 'task/42',
             branch_tip_sha=None,
-            candidate_sha=candidate_sha,
         )
 
         assert verdict.accepted is False
@@ -950,6 +861,32 @@ class TestFormatUnattributedLandingDetail:
         assert 'no delivered_checks' in none_declared
         assert 'cap-x' in evaluated
 
+    @pytest.mark.parametrize(
+        ('method', 'reason', 'checks_could_accept'),
+        [
+            (LandingMethod.citation, LandingReason.effect_absent, True),
+            (LandingMethod.reported_claim, LandingReason.no_attribution, True),
+            (LandingMethod.reported_claim, LandingReason.no_op_landing, False),
+            (LandingMethod.reported_claim, LandingReason.not_landed, False),
+        ],
+    )
+    def test_none_declared_offers_checks_only_where_one_could_accept_the_landing(
+        self, method: LandingMethod, reason: LandingReason, checks_could_accept: bool,
+    ) -> None:
+        """A declared check rescues a survival reject and attributes a reported
+        commit; it cannot overturn a reported commit's empty change or its
+        absence from main, so the block must not promise that it would."""
+        detail = format_unattributed_landing_detail(
+            '42', 'task/42',
+            LandingVerdict(
+                accepted=False, evidence_sha=None, reason=reason, method=method,
+                probe={'task_id': '42', 'delivered_checks_state': 'none_declared'},
+            ),
+        )[1]
+
+        assert 'no delivered_checks' in detail
+        assert ('way to be accepted' in detail) is checks_could_accept
+
     @staticmethod
     def _differential_block(**probe_extra: object) -> str:
         """The rendered differential paragraph alone, without the raw ``probe:`` dump."""
@@ -1183,7 +1120,7 @@ class TestValidateLandingEvidenceDeliveredChecksDifferential:
 
         with patch('orchestrator.delivered_checks.run_delivered_check', stub):
             verdict = await validate_landing_evidence(
-                git_ops, '42', 'task/42', branch_tip_sha=None, candidate_sha=sha,
+                git_ops, '42', 'task/42', branch_tip_sha=None,
                 delivered_checks=[_grep_check()], checks_enabled=True,
             )
 
@@ -1208,7 +1145,7 @@ class TestValidateLandingEvidenceDeliveredChecksDifferential:
         would still call the runner here.
         """
         sha = 'c' * 40
-        git_ops = _git_ops(citation=None, is_ancestor_map={}, effect_present=True)
+        git_ops = _merge_cited_git_ops(sha, effect_present=True)
         stub, calls = _check_runner({
             f'{sha}^1': DeliveredCheckResult.DELIVERED,
             sha: DeliveredCheckResult.FAILED,
@@ -1217,7 +1154,7 @@ class TestValidateLandingEvidenceDeliveredChecksDifferential:
 
         with patch('orchestrator.delivered_checks.run_delivered_check', stub):
             verdict = await validate_landing_evidence(
-                git_ops, '42', 'task/42', branch_tip_sha=None, candidate_sha=sha,
+                git_ops, '42', 'task/42', branch_tip_sha=None,
                 delivered_checks=[_grep_check()], checks_enabled=True,
             )
 
@@ -1282,7 +1219,7 @@ class TestValidateLandingEvidenceDeliveredChecksDifferential:
 
         with patch('orchestrator.delivered_checks.run_delivered_check', stub):
             verdict = await validate_landing_evidence(
-                git_ops, '42', 'task/42', branch_tip_sha=None, candidate_sha=sha,
+                git_ops, '42', 'task/42', branch_tip_sha=None,
                 delivered_checks=[_grep_check()], checks_enabled=True,
             )
 
@@ -1304,7 +1241,7 @@ class TestValidateLandingEvidenceDeliveredChecksDifferential:
 
         with patch('orchestrator.delivered_checks.run_delivered_check', _boom):
             verdict = await validate_landing_evidence(
-                git_ops, '42', 'task/42', branch_tip_sha=None, candidate_sha=sha,
+                git_ops, '42', 'task/42', branch_tip_sha=None,
                 delivered_checks=[_grep_check()], checks_enabled=True,
             )
 
@@ -1336,7 +1273,7 @@ class TestValidateLandingEvidenceDeliveredChecksDifferential:
 
         with patch('orchestrator.delivered_checks.run_delivered_check', stub):
             verdict = await validate_landing_evidence(
-                git_ops, '42', 'task/42', branch_tip_sha=None, candidate_sha=sha,
+                git_ops, '42', 'task/42', branch_tip_sha=None,
                 delivered_checks=[_grep_check('cap-removed', expect='absent')], checks_enabled=True,
             )
 
@@ -1362,7 +1299,7 @@ class TestValidateLandingEvidenceDeliveredChecksDifferential:
 
         with patch('orchestrator.delivered_checks.run_delivered_check', stub):
             verdict = await validate_landing_evidence(
-                git_ops, '42', 'task/42', branch_tip_sha=None, candidate_sha=sha,
+                git_ops, '42', 'task/42', branch_tip_sha=None,
                 delivered_checks=[_grep_check('cap-removed', expect='absent')], checks_enabled=True,
             )
 
@@ -1381,7 +1318,7 @@ class TestValidateLandingEvidenceDeliveredChecksDifferential:
 
         with patch('orchestrator.delivered_checks.run_delivered_check', stub):
             verdict = await validate_landing_evidence(
-                git_ops, '42', 'task/42', branch_tip_sha=None, candidate_sha=sha,
+                git_ops, '42', 'task/42', branch_tip_sha=None,
                 delivered_checks=[_script_check()], checks_enabled=True,
             )
 
@@ -1407,7 +1344,7 @@ class TestValidateLandingEvidenceDeliveredChecksDifferential:
 
         with patch('orchestrator.delivered_checks.run_delivered_check', stub):
             verdict = await validate_landing_evidence(
-                git_ops, '42', 'task/42', branch_tip_sha=None, candidate_sha=sha,
+                git_ops, '42', 'task/42', branch_tip_sha=None,
                 delivered_checks=[_script_check(), _grep_check()], checks_enabled=True,
             )
 
@@ -1431,16 +1368,16 @@ class TestValidateLandingEvidenceDeliveredChecksDifferential:
 
         unwired = await validate_landing_evidence(
             _survival_rejecting_git_ops(sha), '42', 'task/42',
-            branch_tip_sha=None, candidate_sha=sha,
+            branch_tip_sha=None,
         )
         none_declared = await validate_landing_evidence(
             _survival_rejecting_git_ops(sha), '42', 'task/42',
-            branch_tip_sha=None, candidate_sha=sha, delivered_checks=[], checks_enabled=True,
+            branch_tip_sha=None, delivered_checks=[], checks_enabled=True,
         )
         with patch('orchestrator.delivered_checks.run_delivered_check', stub):
             evaluated = await validate_landing_evidence(
                 _survival_rejecting_git_ops(sha), '42', 'task/42',
-                branch_tip_sha=None, candidate_sha=sha,
+                branch_tip_sha=None,
                 delivered_checks=[_grep_check()], checks_enabled=True,
             )
 
@@ -1459,10 +1396,10 @@ class TestValidateLandingEvidenceDeliveredChecksDifferential:
         to learn a site is unwired would be to wait for it to reject.
         """
         sha = 'c' * 40
-        git_ops = _git_ops(citation=None, is_ancestor_map={}, effect_present=True)
+        git_ops = _merge_cited_git_ops(sha, effect_present=True)
 
         verdict = await validate_landing_evidence(
-            git_ops, '42', 'task/42', branch_tip_sha=None, candidate_sha=sha,
+            git_ops, '42', 'task/42', branch_tip_sha=None,
         )
 
         assert verdict.accepted is True
@@ -1564,10 +1501,10 @@ class TestValidateLandingEvidenceDeliveredChecksDifferential:
         )
         assert verdict.probe['delivered_checks_parent_ref'] == fork_point
 
-    async def test_candidate_mode_keeps_the_first_parent_as_the_baseline(
+    async def test_a_merge_citation_keeps_the_first_parent_as_the_baseline(
         self,
     ) -> None:
-        """CANDIDATE mode anchors on a MERGE COMMIT, whose ``^1`` IS
+        """A citation off the branch anchors on a MERGE COMMIT, whose ``^1`` IS
         main-before-the-merge — the correct pre-landing baseline.
 
         So the fork-point substitution must NOT happen here even when
@@ -1587,7 +1524,7 @@ class TestValidateLandingEvidenceDeliveredChecksDifferential:
 
         with patch('orchestrator.delivered_checks.run_delivered_check', stub):
             verdict = await validate_landing_evidence(
-                git_ops, '42', 'task/42', branch_tip_sha=None, candidate_sha=sha,
+                git_ops, '42', 'task/42', branch_tip_sha=None,
                 delivered_checks=[_grep_check()], checks_enabled=True,
             )
 
@@ -1619,7 +1556,7 @@ class TestValidateLandingEvidenceDeliveredChecksDifferential:
 
         with patch('orchestrator.delivered_checks.run_delivered_check', stub):
             verdict = await validate_landing_evidence(
-                git_ops, '42', 'task/42', branch_tip_sha=None, candidate_sha=sha,
+                git_ops, '42', 'task/42', branch_tip_sha=None,
                 delivered_checks=[_grep_check()], checks_enabled=True,
             )
 
@@ -1627,34 +1564,17 @@ class TestValidateLandingEvidenceDeliveredChecksDifferential:
         assert verdict.accepted is True
 
     @pytest.mark.parametrize('checks_enabled', [True, False])
-    @pytest.mark.parametrize('mode', ['candidate', 'discovery'])
     async def test_the_caller_supplied_kill_switch_governs_the_rescue(
-        self, mode: str, checks_enabled: bool,
+        self, checks_enabled: bool,
     ) -> None:
         """A real ``GitOps.config`` carries no ``delivered_checks``, so the
         caller holding the project config passes the leaf as ``checks_enabled``.
 
         The git_ops here carries no kill switch, the real-GitOps shape: only
-        the caller's argument can disarm the rescue, in either mode.
+        the caller's argument can disarm the rescue.
         """
         sha = 'c' * 40
-        if mode == 'candidate':
-            git_ops = _survival_rejecting_git_ops(sha)
-            candidate_sha: str | None = sha
-        else:
-            git_ops = _git_ops(
-                citation=sha,
-                is_ancestor_map={(sha, 'task/42'): False},
-                effect_present=False,
-                effect_probe=CommitEffectProbe(
-                    present=False,
-                    diverged_paths=('shared/manifest.py',),
-                    anchor_sha=sha,
-                    failure='effect_not_survived',
-                    aggregate_survival=0.42,
-                ),
-            )
-            candidate_sha = None
+        git_ops = _survival_rejecting_git_ops(sha)
         stub, calls = _check_runner({
             f'{sha}^1': DeliveredCheckResult.FAILED,
             sha: DeliveredCheckResult.DELIVERED,
@@ -1663,7 +1583,7 @@ class TestValidateLandingEvidenceDeliveredChecksDifferential:
 
         with patch('orchestrator.delivered_checks.run_delivered_check', stub):
             verdict = await validate_landing_evidence(
-                git_ops, '42', 'task/42', branch_tip_sha=None, candidate_sha=candidate_sha,
+                git_ops, '42', 'task/42', branch_tip_sha=None,
                 delivered_checks=[_grep_check()], checks_enabled=checks_enabled,
             )
 
@@ -1706,12 +1626,12 @@ class TestValidateLandingEvidenceDeliveredChecksDifferential:
 
         with patch('orchestrator.delivered_checks.run_delivered_check', stub):
             accepted = await validate_landing_evidence(
-                _git_ops(citation=None, is_ancestor_map={}, effect_present=True),
-                '42', 'task/42', branch_tip_sha=None, candidate_sha=sha,
+                _merge_cited_git_ops(sha, effect_present=True),
+                '42', 'task/42', branch_tip_sha=None,
             )
             rejected = await validate_landing_evidence(
                 _survival_rejecting_git_ops(sha), '42', 'task/42',
-                branch_tip_sha=None, candidate_sha=sha,
+                branch_tip_sha=None,
             )
 
         assert isinstance(accepted, LandingEvidenceVerdict)
@@ -1755,8 +1675,20 @@ class TestRescuedByDeliveredChecks:
     """
 
     def test_rescue_is_an_accept_with_a_confirmed_differential(self) -> None:
-        verdict = _accepted(delivered_checks_outcome='confirmed')
+        verdict = _accepted(survival_rejected=True, delivered_checks_outcome='confirmed')
         assert verdict.rescued_by_delivered_checks is True
+
+    def test_a_confirmed_differential_with_no_survival_rejection_is_not_a_rescue(
+        self,
+    ) -> None:
+        """A differential that ATTRIBUTED a commit overturned no survival reject."""
+        note = 'architect-reported task already on main'
+        verdict = _accepted(
+            delivered_checks_outcome='confirmed', delivered_checks_legs=_RESCUE_LEGS,
+        )
+
+        assert verdict.rescued_by_delivered_checks is False
+        assert 'do not survive' not in found_on_main_note(note, verdict)
 
     def test_a_fully_guarded_accept_is_not_a_rescue(self) -> None:
         assert _accepted().rescued_by_delivered_checks is False
@@ -1784,6 +1716,7 @@ class TestRescuedByDeliveredChecks:
     def test_note_discloses_the_confirmed_checks_of_a_rescue(self) -> None:
         note = 'already-landed gate: citation on main'
         verdict = _accepted(
+            survival_rejected=True,
             delivered_checks_outcome='confirmed', delivered_checks_legs=_RESCUE_LEGS,
         )
 
@@ -1797,7 +1730,10 @@ class TestRescuedByDeliveredChecks:
     def test_a_rescue_whose_probe_names_no_confirmed_check_still_reads_complete(
         self,
     ) -> None:
-        verdict = _accepted(delivered_checks_outcome='confirmed', delivered_checks_legs=[])
+        verdict = _accepted(
+            survival_rejected=True, delivered_checks_outcome='confirmed',
+            delivered_checks_legs=[],
+        )
 
         disclosed = found_on_main_note('note', verdict)
 
@@ -1805,10 +1741,10 @@ class TestRescuedByDeliveredChecks:
         assert '<unnamed>' in disclosed
 
     @pytest.mark.asyncio
-    async def test_a_real_candidate_mode_rescue_reads_as_rescued(self) -> None:
+    async def test_a_real_rescue_reads_as_rescued(self) -> None:
         sha = 'c' * 40
-        git_ops = _git_ops(
-            citation=None, is_ancestor_map={}, effect_present=False,
+        git_ops = _merge_cited_git_ops(
+            sha, effect_present=False,
             effect_probe=CommitEffectProbe(
                 present=False, diverged_paths=('src/x.py',), anchor_sha=sha,
                 failure='effect_not_survived', aggregate_survival=0.4,
@@ -1816,7 +1752,7 @@ class TestRescuedByDeliveredChecks:
         )
         with patch('orchestrator.delivered_checks.run_delivered_check', differential_confirms):
             verdict = await validate_landing_evidence(
-                git_ops, '42', 'task/42', branch_tip_sha=None, candidate_sha=sha,
+                git_ops, '42', 'task/42', branch_tip_sha=None,
                 delivered_checks=[
                     {'name': 'cap-x', 'kind': 'grep', 'pattern': 'P', 'expect': 'present'},
                 ], checks_enabled=True,
@@ -1824,6 +1760,26 @@ class TestRescuedByDeliveredChecks:
 
         assert verdict.accepted is True
         assert verdict.rescued_by_delivered_checks is True
+
+    @pytest.mark.asyncio
+    async def test_a_rescue_whose_divergence_probe_failed_still_reads_as_rescued(
+        self,
+    ) -> None:
+        """The survival rejection is recorded even when its diagnostics fail."""
+        sha = 'c' * 40
+        git_ops = _merge_cited_git_ops(sha, effect_present=False)
+        git_ops.describe_commit_effect_in_main = AsyncMock(side_effect=RuntimeError('boom'))
+        with patch('orchestrator.delivered_checks.run_delivered_check', differential_confirms):
+            verdict = await validate_landing_evidence(
+                git_ops, '42', 'task/42', branch_tip_sha=None,
+                delivered_checks=[
+                    {'name': 'cap-x', 'kind': 'grep', 'pattern': 'P', 'expect': 'present'},
+                ], checks_enabled=True,
+            )
+
+        assert verdict.accepted is True
+        assert verdict.rescued_by_delivered_checks is True
+        assert 'effect_probe_error' in verdict.probe
 
 
 def _unattributed(**probe: Any) -> LandingVerdict:
@@ -1903,38 +1859,26 @@ class TestValidateLandingEvidenceModeDiscriminator:
     """
 
     @staticmethod
-    def _rejecting_git_ops(sha: str) -> MagicMock:
-        return _git_ops(
-            citation=sha,
-            is_ancestor_map={},
-            effect_present=False,
-            effect_probe=CommitEffectProbe(
-                present=False, diverged_paths=('pkg/a.py',), failure=None,
-                anchor_sha=sha,
-            ),
+    async def _attributed(*, net_diff_empty: bool) -> LandingVerdict:
+        git_ops = _git_ops(citation=None, is_ancestor_map={}, effect_present=True)
+        stub_landing_commit_check(git_ops, merge=True, net_diff_empty=net_diff_empty)
+        return await validate_attributed_landing(
+            git_ops, '42', 'task/42', landing_sha='a' * 40, branch_tip_sha=None,
         )
 
-    async def test_candidate_mode_reports_the_merge_marker_method(self) -> None:
-        sha = 'a' * 40
-        verdict = await validate_landing_evidence(
-            _git_ops(citation=None, is_ancestor_map={}, effect_present=True),
-            '42', 'task/42', branch_tip_sha=None, candidate_sha=sha,
-        )
+    async def test_an_attributed_landing_reports_the_merge_marker_method(self) -> None:
+        verdict = await self._attributed(net_diff_empty=False)
         assert verdict.accepted is True
         assert verdict.method is LandingMethod.merge_marker
 
-    async def test_candidate_mode_reports_it_on_a_REJECT_too(self) -> None:
+    async def test_an_attributed_landing_reports_it_on_a_REJECT_too(self) -> None:
         """WHICH policy answered is a property of the CALL, not of the outcome.
 
         A consumer reading a rejected verdict is exactly the one that needs to
         know which policy produced it — that is the reader deciding whether to
         re-dispatch, escalate, or distrust the answer.
         """
-        sha = 'b' * 40
-        verdict = await validate_landing_evidence(
-            self._rejecting_git_ops(sha), '42', 'task/42',
-            branch_tip_sha=None, candidate_sha=sha,
-        )
+        verdict = await self._attributed(net_diff_empty=True)
         assert verdict.accepted is False
         assert verdict.method is LandingMethod.merge_marker
 
@@ -1995,8 +1939,8 @@ class TestValidateLandingEvidenceModeDiscriminator:
                 '42', branch, branch_tip_sha=tip,
             ),
             await validate_landing_evidence(
-                _git_ops(citation=None, is_ancestor_map={}, effect_present=True),
-                '42', branch, branch_tip_sha=None, candidate_sha=citation,
+                _merge_cited_git_ops(citation, effect_present=True),
+                '42', branch, branch_tip_sha=None,
             ),
         ]
         for verdict in verdicts:
@@ -2024,8 +1968,8 @@ class TestValidateLandingEvidenceBehaviourPreservation:
     async def test_an_accept_still_reports_ok(self) -> None:
         sha = 'a' * 40
         verdict = await validate_landing_evidence(
-            _git_ops(citation=None, is_ancestor_map={}, effect_present=True),
-            '42', 'task/42', branch_tip_sha=None, candidate_sha=sha,
+            _merge_cited_git_ops(sha, effect_present=True),
+            '42', 'task/42', branch_tip_sha=None,
         )
         assert verdict.reason == 'ok'
         assert verdict.reason is LandingReason.ok
@@ -2087,8 +2031,8 @@ class TestValidateLandingEvidenceBehaviourPreservation:
         """
         sha = 'a' * 40
         verdict = await validate_landing_evidence(
-            _git_ops(citation=None, is_ancestor_map={}, effect_present=True),
-            '42', 'task/42', branch_tip_sha=None, candidate_sha=sha,
+            _merge_cited_git_ops(sha, effect_present=True),
+            '42', 'task/42', branch_tip_sha=None,
             delivered_checks=delivered_checks, checks_enabled=True,
         )
         assert verdict.accepted is True, 'seeded on the ACCEPT path too'
@@ -2215,18 +2159,18 @@ class TestFileUnattributedLandingEscalationStampsCitationSha:
             'the discovered citation must survive onto the persisted record'
         )
 
-    def test_candidate_mode_citation_is_stamped(self, tmp_path) -> None:
-        """(2) CANDIDATE mode — citation == effect_check_sha == the candidate sha."""
+    def test_an_attributed_landing_citation_is_stamped(self, tmp_path) -> None:
+        """(2) validate_attributed_landing — citation == effect_check_sha == the attributed sha."""
         queue = self._queue(tmp_path)
-        candidate = 'd' * 40
+        attributed = 'd' * 40
 
         file_unattributed_landing_escalation(
             queue, '42', 'task/42',
-            _verdict('effect_absent', citation=candidate, effect_check_sha=candidate),
+            _verdict('no_op_landing', citation=attributed, effect_check_sha=attributed),
             agent_role='orchestrator-merge-worker',
         )
 
-        assert self._only_pending(queue).citation_sha == candidate
+        assert self._only_pending(queue).citation_sha == attributed
 
     def test_no_citation_verdict_stamps_none(self, tmp_path) -> None:
         """(3) A no_citation reject has no evidence identity — and must never gain one.
@@ -2731,19 +2675,23 @@ class TestValidateReportedLanding:
     """An agent REPORTS a commit as its work; the report is never attribution.
 
     The architect's ``already_done`` claim names a commit and argues in prose
-    that it carries the task.  CANDIDATE mode assumes the caller already
-    attributed its sha, and DISCOVERY mode searches for a citation — neither
+    that it carries the task.  validate_attributed_landing assumes the caller
+    already attributed its sha, and DISCOVERY mode searches for a citation — neither
     asks whether a REPORTED sha is corroborated.  This mode answers that from
     the task's OWN declarations: ``metadata.files`` the commit's diff must
     touch, else a ``metadata.delivered_checks`` entry the commit MADE TRUE
     (the three-leg differential), else nothing to verify the claim against.
-    Only once attributed does it run the same effect-present guard CANDIDATE
-    mode does.
+    Only once attributed is the commit judged, by the patch-id contract (task
+    11477): a no-op guard on its own change, then containment on main.
     """
 
     SHA = 'c' * 40
 
-    def _ops(self, **overrides: Any) -> MagicMock:
+    def _ops(
+        self, *, net_diff_empty: bool | None = False, on_main: bool | None = True,
+        **overrides: Any,
+    ) -> MagicMock:
+        """``net_diff_empty`` / ``on_main`` stub the patch-id step's two GitOps ports."""
         kwargs: dict[str, Any] = {
             'citation': 'must-never-be-discovered',
             'is_ancestor_map': {},
@@ -2751,7 +2699,10 @@ class TestValidateReportedLanding:
             'reported_commit_files': ['pkg/a.py'],
         }
         kwargs.update(overrides)
-        return _git_ops(**kwargs)
+        git_ops = _git_ops(**kwargs)
+        git_ops.net_diff_is_empty = AsyncMock(return_value=net_diff_empty)
+        git_ops.is_ancestor_checked = AsyncMock(return_value=on_main)
+        return git_ops
 
     async def _validate(
         self, git_ops: MagicMock, *, declared_files, delivered_checks,
@@ -2819,7 +2770,7 @@ class TestValidateReportedLanding:
         git_ops.get_merge_commit_diff_files.assert_awaited_once_with(self.SHA)
         git_ops.commit_effect_present_in_main.assert_not_awaited()
 
-    async def test_declared_files_touched_and_effect_present_accepts(self) -> None:
+    async def test_declared_files_touched_and_landed_accepts(self) -> None:
         """The positive control: the commit's diff carries the declared files."""
         git_ops = self._ops(reported_commit_files=['pkg/a.py', 'pkg/b.py'])
 
@@ -2828,19 +2779,19 @@ class TestValidateReportedLanding:
         )
 
         assert verdict.accepted is True
-        assert verdict.reason is LandingReason.ok
+        assert verdict.reason is LandingReason.landed
         assert verdict.method is LandingMethod.reported_claim
         assert verdict.evidence_sha == self.SHA
         assert verdict.probe['attribution_basis'] == 'declared_files'
         assert verdict.probe['declared_files_touched'] == ['pkg/a.py']
         assert verdict.probe['effect_check_sha'] == self.SHA
-        git_ops.commit_effect_present_in_main.assert_awaited_once_with(self.SHA)
+        git_ops.net_diff_is_empty.assert_awaited_once_with(f'{self.SHA}^1', self.SHA, probe=ANY)
+        git_ops.is_ancestor_checked.assert_awaited_once_with(self.SHA, 'main')
         git_ops.find_task_citation_commit.assert_not_awaited()
 
-    async def test_attributed_but_effect_absent_rejects_like_candidate_mode(self) -> None:
-        """Attribution is necessary, not sufficient: the same effect-present
-        guard CANDIDATE mode applies still decides, divergence facts included.
-        """
+    async def test_survival_is_never_consulted(self) -> None:
+        """Line survival that would reject decides nothing: the change is
+        non-empty and on main, so it landed."""
         git_ops = self._ops(
             effect_present=False,
             effect_probe=CommitEffectProbe(
@@ -2853,11 +2804,82 @@ class TestValidateReportedLanding:
             git_ops, declared_files=['pkg/a.py'], delivered_checks=[],
         )
 
+        assert verdict.accepted is True
+        assert verdict.reason is LandingReason.landed
+        assert verdict.evidence_sha == self.SHA
+        git_ops.commit_effect_present_in_main.assert_not_awaited()
+        git_ops.describe_commit_effect_in_main.assert_not_awaited()
+
+    async def test_a_no_op_commit_rejects_before_containment_and_runs_no_rescue(
+        self,
+    ) -> None:
+        """The no-op guard runs first, and a commit whose own change is empty
+        cannot make a declared check true, so no check runs."""
+        git_ops = self._ops(net_diff_empty=True)
+        stub, calls = self._made_true_by_the_commit()
+
+        with patch('orchestrator.delivered_checks.run_delivered_check', stub):
+            verdict = await self._validate(
+                git_ops, declared_files=['pkg/a.py'], delivered_checks=[_grep_check()],
+            )
+
         assert verdict.accepted is False
-        assert verdict.reason is LandingReason.effect_absent
+        assert verdict.reason is LandingReason.no_op_landing
         assert verdict.method is LandingMethod.reported_claim
         assert verdict.evidence_sha is None
-        assert verdict.probe['diverged_paths'] == ['pkg/a.py']
+        assert verdict.probe['net_diff_is_empty'] is True
+        git_ops.is_ancestor_checked.assert_not_awaited()
+        assert calls == []
+
+    async def test_an_empty_single_parent_reported_commit_is_a_no_op(self) -> None:
+        """Unlike a caller-attributed landing, an agent's reported commit is
+        the claimed work itself, so an empty ordinary commit claims nothing."""
+        git_ops = self._ops()
+        stub_landing_commit_check(git_ops, merge=False, net_diff_empty=True)
+
+        verdict = await self._validate(
+            git_ops, declared_files=['pkg/a.py'], delivered_checks=[],
+        )
+
+        assert verdict.accepted is False
+        assert verdict.reason is LandingReason.no_op_landing
+        git_ops.is_ancestor_checked.assert_not_awaited()
+
+    async def test_an_unanswerable_no_op_guard_is_a_git_error(self) -> None:
+        git_ops = self._ops(net_diff_empty=None)
+
+        verdict = await self._validate(
+            git_ops, declared_files=['pkg/a.py'], delivered_checks=[],
+        )
+
+        assert verdict.accepted is False
+        assert verdict.reason is LandingReason.git_error
+        assert verdict.probe['git_error_stage'] == 'net_diff_is_empty'
+        git_ops.is_ancestor_checked.assert_not_awaited()
+
+    async def test_an_unanswerable_ancestry_probe_is_a_git_error(self) -> None:
+        git_ops = self._ops(on_main=None)
+
+        verdict = await self._validate(
+            git_ops, declared_files=['pkg/a.py'], delivered_checks=[],
+        )
+
+        assert verdict.accepted is False
+        assert verdict.reason is LandingReason.git_error
+        assert verdict.probe['git_error_stage'] == 'patch_id_containment'
+        assert verdict.probe['containment_by_ancestry'] is None
+
+    async def test_a_commit_no_longer_on_main_is_not_landed(self) -> None:
+        """The producer re-checks the caller's reachability premise itself."""
+        git_ops = self._ops(on_main=False)
+
+        verdict = await self._validate(
+            git_ops, declared_files=['pkg/a.py'], delivered_checks=[],
+        )
+
+        assert verdict.accepted is False
+        assert verdict.reason is LandingReason.not_landed
+        assert verdict.probe['containment_by_ancestry'] is False
 
     async def test_a_declared_check_the_commit_made_true_attributes(self) -> None:
         """No files declared: a declared check must flip AT the reported commit."""
@@ -2876,7 +2898,37 @@ class TestValidateReportedLanding:
             ('cap-x', f'{self.SHA}^1'), ('cap-x', self.SHA), ('cap-x', 'main'),
         ]
         git_ops.get_merge_commit_diff_files.assert_not_awaited()
-        git_ops.commit_effect_present_in_main.assert_awaited_once_with(self.SHA)
+        git_ops.commit_effect_present_in_main.assert_not_awaited()
+
+    async def test_a_checks_attributed_accept_is_not_a_rescue_and_its_note_says_so(
+        self,
+    ) -> None:
+        """The differential ATTRIBUTED the commit; patch-id judged the landing.
+
+        Nothing measured line survival, so the done note must not claim it.
+        """
+        git_ops = self._ops()
+        stub, _calls = self._made_true_by_the_commit()
+
+        with patch('orchestrator.delivered_checks.run_delivered_check', stub):
+            verdict = await self._validate(
+                git_ops, declared_files=[], delivered_checks=[_grep_check()],
+            )
+
+        assert verdict.accepted is True
+        assert verdict.reason is LandingReason.landed
+        assert verdict.probe['attribution_basis'] == 'delivered_checks'
+        assert verdict.rescued_by_delivered_checks is False
+
+        input_note = 'architect-reported task already on main'
+        note = found_on_main_note(input_note, verdict)
+
+        assert note.startswith(input_note)
+        assert 'attributed by the delivered-checks differential' in note
+        assert 'cap-x' in note
+        assert 'patch-id' in note
+        assert 'accepted by the delivered-checks differential' not in note
+        assert 'survive' not in note
 
     async def test_a_declared_check_already_true_before_the_commit_rejects(
         self,
@@ -2900,7 +2952,7 @@ class TestValidateReportedLanding:
 
     async def test_disarmed_checks_never_attribute_and_never_run(self) -> None:
         """``delivered_checks.enabled=False``: the checks-only report is refused,
-        not stamped on effect survival alone, and no declared check executes.
+        not stamped on the patch-id check alone, and no declared check executes.
         """
         git_ops = self._ops()
         stub, calls = self._made_true_by_the_commit()
@@ -2917,24 +2969,6 @@ class TestValidateReportedLanding:
         assert verdict.probe['delivered_checks_outcome'] == 'disabled'
         assert calls == []
         git_ops.commit_effect_present_in_main.assert_not_awaited()
-
-    async def test_disarmed_checks_never_rescue_a_files_attributed_claim(
-        self,
-    ) -> None:
-        """The switch governs the effect step's rescue too, not only attribution."""
-        git_ops = self._ops(effect_present=False)
-        stub, calls = self._made_true_by_the_commit()
-
-        with patch('orchestrator.delivered_checks.run_delivered_check', stub):
-            verdict = await self._validate(
-                git_ops, declared_files=['pkg/a.py'],
-                delivered_checks=[_grep_check()], delivered_checks_enabled=False,
-            )
-
-        assert verdict.accepted is False
-        assert verdict.reason is LandingReason.effect_absent
-        assert verdict.probe['delivered_checks_outcome'] == 'disabled'
-        assert calls == []
 
     async def test_an_unreadable_diff_is_a_git_error_never_a_negative(self) -> None:
         """git failing to answer says nothing about the task (LandingReason.git_error)."""
@@ -3024,8 +3058,8 @@ class TestReportedClaimEscalation:
 
     async def test_other_modes_keep_the_redispatch_disposition(self) -> None:
         verdict = await validate_landing_evidence(
-            _git_ops(citation=None, is_ancestor_map={}, effect_present=False),
-            '42', 'task/42', branch_tip_sha=None, candidate_sha='b' * 40,
+            _merge_cited_git_ops('b' * 40, effect_present=False),
+            '42', 'task/42', branch_tip_sha=None,
         )
 
         _summary, detail = format_unattributed_landing_detail('42', 'task/42', verdict)
@@ -3198,11 +3232,12 @@ class TestContentEquivalenceFallbackContract:
         assert verdict.method is LandingMethod.citation
         git_ops.branch_content_in_main.assert_not_awaited()
 
-    async def test_candidate_mode_never_consults_the_fallback(self) -> None:
+    async def test_an_attributed_landing_never_consults_the_fallback(self) -> None:
         git_ops = _uncited_git_ops(content_in_main=True)
+        stub_landing_commit_check(git_ops, merge=False)
 
-        await validate_landing_evidence(
-            git_ops, '42', 'task/42', branch_tip_sha=None, candidate_sha='c' * 40,
+        await validate_attributed_landing(
+            git_ops, '42', 'task/42', landing_sha='c' * 40, branch_tip_sha=None,
         )
 
         git_ops.branch_content_in_main.assert_not_awaited()
@@ -3442,7 +3477,7 @@ class TestDeliveredChecksLeafIsTheCallers:
 
         with patch('orchestrator.delivered_checks.run_delivered_check', stub):
             verdict = await validate_landing_evidence(
-                real_git_ops, '42', 'task/42', branch_tip_sha=None, candidate_sha=cited,
+                real_git_ops, '42', 'task/42', branch_tip_sha=None,
                 delivered_checks=[_grep_check()], checks_enabled=checks_enabled,
             )
 
@@ -3458,26 +3493,22 @@ class TestDeliveredChecksLeafIsTheCallers:
             'an operator must see the path was switched off, not merely unlucky'
         )
 
-    @pytest.mark.parametrize('candidate_sha', [
-        pytest.param('c' * 40, id='candidate'),
-        pytest.param(None, id='discovery'),
-    ])
     @pytest.mark.parametrize('delivered_checks', [
         pytest.param([], id='none_declared'),
         pytest.param([_grep_check()], id='declared'),
     ])
     async def test_supplying_checks_without_the_leaf_is_refused_before_any_git_call(
-        self, delivered_checks: list[dict[str, object]], candidate_sha: str | None,
+        self, delivered_checks: list[dict[str, object]],
     ) -> None:
         """``[]`` counts as supplied: a wired site states the leaf even when
-        its task declares nothing.  Each mode's first git probe is pinned
-        unawaited, so the refusal cannot drift behind git work."""
+        its task declares nothing.  The first git probe is pinned unawaited,
+        so the refusal cannot drift behind git work."""
         git_ops = _survival_rejecting_git_ops('c' * 40)
 
         with pytest.raises(TypeError, match='require checks_enabled'):
             await validate_landing_evidence(
                 git_ops, '42', 'task/42', branch_tip_sha='f' * 40,
-                candidate_sha=candidate_sha, delivered_checks=delivered_checks,
+                delivered_checks=delivered_checks,
             )
 
         git_ops.find_task_citation_commit.assert_not_awaited()
@@ -3494,7 +3525,7 @@ class TestDeliveredChecksLeafIsTheCallers:
 
         with patch('orchestrator.delivered_checks.run_delivered_check', differential_confirms):
             verdict = await validate_landing_evidence(
-                git_ops, '42', 'task/42', branch_tip_sha=None, candidate_sha=sha,
+                git_ops, '42', 'task/42', branch_tip_sha=None,
                 delivered_checks=[_grep_check()], checks_enabled=True,
             )
 
@@ -3768,3 +3799,223 @@ class TestDeliveredChecksDifferentialRealGitDiscovery:
         assert verdict.probe['delivered_checks_parent_ref'] == f'{tip}^1'
         assert verdict.probe['delivered_checks_baseline'] == 'first_parent'
         assert verdict.probe['delivered_checks_outcome'] == 'no_signal'
+
+
+async def _report_the_capability(git_ops: GitOps, reported_sha: str) -> LandingVerdict:
+    return await validate_reported_landing(
+        git_ops, '42', 'task/42',
+        reported_sha=reported_sha,
+        declared_files=[CAPABILITY_FILE],
+        delivered_checks=[],
+        delivered_checks_enabled=True,
+        review_parent_branch=None,
+    )
+
+
+@pytest.mark.asyncio
+class TestReportedLandingPatchIdRealGit:
+    """A reported commit already on main is judged by the patch-id contract (task 11477).
+
+    Its own change is non-empty and it is in main's history, so it landed,
+    however much of it later main commits rewrote or reverted.
+    """
+
+    @pytest.mark.parametrize(
+        'reported_of',
+        [attrgetter('work'), attrgetter('landing')],
+        ids=['work_commit', 'landing_merge'],
+    )
+    async def test_a_reported_landing_whose_lines_were_rewritten_is_accepted(
+        self, scene: RewrittenLandingScene, reported_of: Callable[[RewrittenLandingScene], str],
+    ) -> None:
+        git_ops = _make_git_ops(scene.root)
+        reported = reported_of(scene)
+        survival = await git_ops.describe_commit_effect_in_main(reported)
+        assert survival.present is False
+        assert survival.aggregate_survival is not None
+        assert survival.aggregate_survival < 0.98
+
+        verdict = await _report_the_capability(git_ops, reported)
+
+        assert verdict.accepted is True
+        assert verdict.reason is LandingReason.landed
+        assert verdict.method is LandingMethod.reported_claim
+        assert verdict.evidence_sha == reported
+        assert verdict.probe['net_diff_is_empty'] is False
+        assert verdict.probe['containment_by_ancestry'] is True
+        assert verdict.probe['attribution_basis'] == 'declared_files'
+
+    async def test_a_reverted_reported_commit_is_still_accepted(
+        self, scene: RewrittenLandingScene,
+    ) -> None:
+        """Revert-blind by the non-decay invariant: a revert adds an inverse
+        commit, and the original patch stays in main's history."""
+        repo = _Repo(scene.root)
+        repo.git('revert', '--no-edit', scene.rewrite)
+        repo.git('revert', '--no-edit', scene.work)
+        assert not (scene.root / CAPABILITY_FILE).exists()
+
+        verdict = await _report_the_capability(_make_git_ops(scene.root), scene.work)
+
+        assert verdict.accepted is True
+        assert verdict.reason is LandingReason.landed
+        assert verdict.evidence_sha == scene.work
+
+
+@pytest.mark.asyncio
+class TestValidateAttributedLanding:
+    """A commit the CALLER already attributed is judged by the patch-id contract (task 12742).
+
+    The merge-marker arms and the stranded sweep hand over a sha whose
+    attribution they established themselves.  The commit's own change must be
+    non-empty and the commit must be in main's history; neither question
+    decays, so line survival at main HEAD is never asked.
+    """
+
+    SHA = 'b' * 40
+
+    def _ops(self, *, merge: bool = True, **check: bool | None) -> MagicMock:
+        git_ops = _git_ops(citation='must-never-be-discovered', is_ancestor_map={}, effect_present=False)
+        stub_landing_commit_check(git_ops, merge=merge, **check)
+        return git_ops
+
+    async def _validate(self, git_ops: Any, *, branch_tip_sha: str | None = None) -> LandingVerdict:
+        return await validate_attributed_landing(
+            git_ops, '42', 'task/42', landing_sha=self.SHA, branch_tip_sha=branch_tip_sha,
+        )
+
+    async def test_a_non_empty_commit_on_main_landed(self) -> None:
+        git_ops = self._ops()
+
+        verdict = await self._validate(git_ops)
+
+        assert verdict.accepted is True
+        assert verdict.reason is LandingReason.landed
+        assert verdict.method is LandingMethod.merge_marker
+        assert verdict.evidence_sha == self.SHA
+        assert verdict.probe['citation'] == self.SHA
+        assert verdict.probe['effect_check_sha'] == self.SHA
+        git_ops.net_diff_is_empty.assert_awaited_once_with(f'{self.SHA}^1', self.SHA, probe=ANY)
+        git_ops.is_ancestor_checked.assert_awaited_once_with(self.SHA, 'main')
+        git_ops.commit_effect_present_in_main.assert_not_awaited()
+        git_ops.describe_commit_effect_in_main.assert_not_called()
+        git_ops.find_task_citation_commit.assert_not_awaited()
+
+    @pytest.mark.parametrize(('check', 'reason'), [
+        pytest.param({'net_diff_empty': True}, LandingReason.no_op_landing, id='empty_merge'),
+        pytest.param({'on_main': False}, LandingReason.not_landed, id='off_main'),
+        pytest.param({'net_diff_empty': None}, LandingReason.git_error, id='diff_unanswered'),
+    ])
+    async def test_each_reject_names_its_reason(
+        self, check: dict[str, bool | None], reason: LandingReason,
+    ) -> None:
+        verdict = await self._validate(self._ops(merge=True, **check))
+
+        assert verdict.accepted is False
+        assert verdict.reason is reason
+        assert verdict.method is LandingMethod.merge_marker
+        assert verdict.evidence_sha is None
+        assert verdict.probe['citation'] == self.SHA
+
+    async def test_an_empty_ordinary_commit_on_main_landed(self) -> None:
+        verdict = await self._validate(self._ops(merge=False, net_diff_empty=True))
+
+        assert verdict.accepted is True
+        assert verdict.reason is LandingReason.landed
+        assert verdict.probe['no_op_question'] == 'inapplicable_empty_ordinary_commit'
+
+    async def test_an_unanswered_diff_names_its_stage(self) -> None:
+        verdict = await self._validate(self._ops(net_diff_empty=None))
+
+        assert verdict.probe['git_error_stage'] == 'net_diff_is_empty'
+
+    async def test_the_branch_tip_is_recorded_in_the_probe(self) -> None:
+        tip = 'f' * 40
+
+        verdict = await self._validate(self._ops(), branch_tip_sha=tip)
+
+        assert verdict.probe['branch_tip_sha'] == tip
+
+    async def test_a_marker_whose_lines_main_rewrote_landed(
+        self, real_git_repo: Path, real_git_ops: GitOps,
+    ) -> None:
+        """The decay the survival check rejected: the marker's own change stays in main's history."""
+        repo = _Repo(real_git_repo)
+        repo.git('checkout', '-b', 'task/42', 'main')
+        repo.commit('feat(42): add the capability', {'pkg/cap.py': _numbered('cap', 30)})
+        repo.git('checkout', 'main')
+        repo.git('merge', '--no-ff', 'task/42', '-m', 'Merge task/42 into main')
+        marker = repo.sha('HEAD')
+        repo.commit('refactor: rewrite pkg/cap.py', {'pkg/cap.py': _numbered('gone', 30)})
+        assert await real_git_ops.commit_effect_present_in_main(marker) is False
+
+        verdict = await validate_attributed_landing(
+            real_git_ops, '42', 'task/42', landing_sha=marker, branch_tip_sha=None,
+        )
+
+        assert verdict.accepted is True
+        assert verdict.reason is LandingReason.landed
+        assert verdict.method is LandingMethod.merge_marker
+        assert verdict.evidence_sha == marker
+
+    async def test_an_empty_marker_is_a_no_op_landing(
+        self, real_git_repo: Path, real_git_ops: GitOps,
+    ) -> None:
+        """The task-1175 shape: the branch adds a file, then removes it."""
+        repo = _Repo(real_git_repo)
+        repo.git('checkout', '-b', 'task/42', 'main')
+        repo.commit('feat(42): add a scratch file', {'pkg/scratch.py': _numbered('tmp', 5)})
+        repo.git('rm', '-q', 'pkg/scratch.py')
+        repo.git('commit', '-m', 'revert(42): drop the scratch file')
+        repo.git('checkout', 'main')
+        repo.git('merge', '--no-ff', 'task/42', '-m', 'Merge task/42 into main')
+        marker = repo.sha('HEAD')
+
+        verdict = await validate_attributed_landing(
+            real_git_ops, '42', 'task/42', landing_sha=marker, branch_tip_sha=None,
+        )
+
+        assert verdict.accepted is False
+        assert verdict.reason is LandingReason.no_op_landing
+        assert verdict.evidence_sha is None
+
+    async def test_an_empty_rationale_tip_of_a_rebased_fast_forward_landed(
+        self, real_git_repo: Path, real_git_ops: GitOps,
+    ) -> None:
+        """The stranded sweep's worker-rebased solo landing whose newest commit is ``--allow-empty``."""
+        repo = _Repo(real_git_repo)
+        repo.git('checkout', '-b', 'task/77', 'main')
+        repo.commit('feat(77): add the capability', {'pkg/cap77.py': _numbered('cap', 10)})
+        repo.git('commit', '--allow-empty', '-m', 'docs(77): rationale')
+        repo.git('checkout', 'main')
+        repo.commit('chore: move main on', {'pkg/other.py': _numbered('other', 3)})
+        repo.git('checkout', 'task/77')
+        repo.git('rebase', 'main')
+        tip = repo.sha('HEAD')
+        repo.git('checkout', 'main')
+        repo.git('merge', '--ff-only', 'task/77')
+        assert repo.sha('main') == tip
+
+        verdict = await validate_attributed_landing(
+            real_git_ops, '77', 'task/77', landing_sha=tip, branch_tip_sha=None,
+        )
+
+        assert verdict.accepted is True
+        assert verdict.reason is LandingReason.landed
+        assert verdict.evidence_sha == tip
+
+    async def test_an_empty_rationale_commit_off_main_is_not_landed(
+        self, real_git_repo: Path, real_git_ops: GitOps,
+    ) -> None:
+        repo = _Repo(real_git_repo)
+        repo.git('checkout', '-b', 'task/77', 'main')
+        repo.git('commit', '--allow-empty', '-m', 'docs(77): rationale')
+        tip = repo.sha('HEAD')
+        repo.git('checkout', 'main')
+
+        verdict = await validate_attributed_landing(
+            real_git_ops, '77', 'task/77', landing_sha=tip, branch_tip_sha=None,
+        )
+
+        assert verdict.accepted is False
+        assert verdict.reason is LandingReason.not_landed

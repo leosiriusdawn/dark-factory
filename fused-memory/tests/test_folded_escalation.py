@@ -37,7 +37,7 @@ import pytest
 from _ast_guard import parse_python_module
 from _fm_helpers import make_insufficient_quota_error
 from shared.project_layout import escalation_queue_dir
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.middleware import _folded_escalation
 from fused_memory.middleware._folded_escalation import (
@@ -52,7 +52,7 @@ from fused_memory.services.plan_route import PlanRouteSnapshot, PlanRouteStateNa
 from fused_memory.services.provider_billing import classify_billing_exhaustion, plan_cap_of
 from fused_memory.services.write_journal import JournalGrowthSample, Mem0RetryBacklog
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 #: Applied PER CLASS rather than as a module-level ``pytestmark``, so the
 #: pairwise anchor-collision regression at the foot of this file keeps running
@@ -1180,6 +1180,14 @@ _MIGRATED_FILERS: tuple[_Filer, ...] = (
         ),
         1,
     ),
+    _Filer(
+        'host_half_successor_escalation',
+        'fused_memory.middleware.host_half_successor_escalation',
+        lambda m, root: m.file_host_half_successor_failure(
+            root, parent_id='42', tag=None, host_paths=('scripts/x@.timer',), reason='RuntimeError: x',
+        ),
+        1,
+    ),
 )
 
 
@@ -1442,6 +1450,9 @@ def _anchors_read_from_their_own_homes() -> dict[str, str]:
     from fused_memory.middleware.followup_promotion_escalation import (
         ANCHOR_TASK_ID as FOLLOWUP_PROMOTION_ANCHOR,
     )
+    from fused_memory.middleware.host_half_successor_escalation import (
+        ANCHOR_TASK_ID as HOST_HALF_SUCCESSOR_ANCHOR,
+    )
     from fused_memory.middleware.mem0_update_storm_escalator import (
         _ANCHOR_TASK_ID as MEM0_UPDATE_ANCHOR,
     )
@@ -1534,6 +1545,7 @@ def _anchors_read_from_their_own_homes() -> dict[str, str]:
         'billing_exhaustion_alarm': BILLING_EXHAUSTION_ANCHOR,
         'plan_cap_alarm': PLAN_CAP_ANCHOR,
         'followup_promotion_escalation': FOLLOWUP_PROMOTION_ANCHOR,
+        'host_half_successor_escalation': HOST_HALF_SUCCESSOR_ANCHOR,
         # -- markup_guard, which CALLS the tripwire's filers with anchors of
         #    its own rather than carrying a copy of the skeleton -------------
         'markup_guard storm': GUARD_STORM_ANCHOR,

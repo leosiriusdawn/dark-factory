@@ -9,9 +9,10 @@ from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 
 import pytest
+from shared.quality_series.rows import CharterClass
 
 from orchestrator.harness import HarnessReport, TaskReport
-from orchestrator.pause_policy import PauseClass, policy_for
+from orchestrator.pause_policy import PauseClass
 from orchestrator.run_store import RunExitKind, RunExitReason, RunStore, TaskResultRecord
 from orchestrator.workflow import WorkflowOutcome
 
@@ -375,21 +376,6 @@ def _scheduler_state_columns(db_path) -> list[str]:
         conn.close()
 
 
-def _raw_insert_scheduler_state(db_path, **columns) -> None:
-    """INSERT a scheduler_state row bypassing RunStore's typed writer."""
-    names = ', '.join(columns)
-    placeholders = ', '.join('?' for _ in columns)
-    conn = sqlite3.connect(str(db_path))
-    try:
-        conn.execute(
-            f'INSERT OR REPLACE INTO scheduler_state ({names}) VALUES ({placeholders})',
-            tuple(columns.values()),
-        )
-        conn.commit()
-    finally:
-        conn.close()
-
-
 class TestSchedulerStatePersistence:
     """Tests for save/load/clear_scheduler_pause on RunStore."""
 
@@ -526,169 +512,6 @@ class TestSchedulerStatePersistence:
         assert result['reason'] == 'second reason', (
             f'Expected most-recent reason; got {result["reason"]!r}'
         )
-
-    def test_refresh_updates_only_ewa_value(self, tmp_path):
-        """refresh_scheduler_pause_ewa rewrites the scalar and nothing else (task 4559).
-
-        The stored value must track the DECAYING live statistic while a halt is
-        held; reason/pause_at/set_by_run_id must keep recording when and why
-        the halt was asserted.
-        """
-        store = RunStore(tmp_path / 'runs.db')
-        store.start_run('run-1', 'proj-a', '2026-05-14T10:00:00+00:00')
-        store.save_scheduler_pause(
-            project_id='proj-a',
-            reason='ewa_trip_73.5900',
-            pause_at_iso='2026-05-14T10:05:00+00:00',
-            set_by_run_id='run-1',
-            ewa_value=73.59,
-            pause_class=PauseClass.EWA_RATE,
-        )
-
-        refreshed = store.refresh_scheduler_pause_ewa('proj-a', 12.25)
-
-        assert refreshed is True, 'Expected True when a pause row existed'
-        result = store.load_scheduler_pause('proj-a')
-        assert result is not None
-        assert result['ewa_value'] == pytest.approx(12.25), (
-            f'Expected the decayed value 12.25; got {result["ewa_value"]!r}'
-        )
-        assert result['reason'] == 'ewa_trip_73.5900', (
-            f'reason must be untouched; got {result["reason"]!r}'
-        )
-        assert result['pause_at'] == '2026-05-14T10:05:00+00:00', (
-            f'pause_at must be untouched; got {result["pause_at"]!r}'
-        )
-        assert result['set_by_run_id'] == 'run-1', (
-            f'set_by_run_id must be untouched; got {result["set_by_run_id"]!r}'
-        )
-
-    def test_refresh_without_a_pause_row_is_a_no_op(self, tmp_path):
-        """With no pause row there is nothing to refresh — and none is fabricated.
-
-        This is an UPDATE, deliberately not an upsert: inserting here would
-        turn a routine digest step into a persisted halt that a restart would
-        then restore.
-        """
-        store = RunStore(tmp_path / 'runs.db')
-        store.start_run('run-1', 'proj-a', '2026-05-14T10:00:00+00:00')
-
-        refreshed = store.refresh_scheduler_pause_ewa('proj-a', 5.0)
-
-        assert refreshed is False, 'Expected False when no pause row existed'
-        assert store.load_scheduler_pause('proj-a') is None, (
-            'refresh must never CREATE a pause row — that would fabricate a halt'
-        )
-
-    def test_refresh_is_scoped_to_the_named_project(self, tmp_path):
-        """Another project's pause row is untouched by a refresh."""
-        store = RunStore(tmp_path / 'runs.db')
-        store.start_run('run-1', 'proj-a', '2026-05-14T10:00:00+00:00')
-        for project in ('proj-a', 'proj-b'):
-            store.save_scheduler_pause(
-                project_id=project,
-                reason='ewa_trip_30.0000',
-                pause_at_iso='2026-05-14T10:05:00+00:00',
-                set_by_run_id='run-1',
-                ewa_value=30.0,
-                pause_class=PauseClass.EWA_RATE,
-            )
-
-        store.refresh_scheduler_pause_ewa('proj-a', 1.5)
-
-        other = store.load_scheduler_pause('proj-b')
-        assert other is not None
-        assert other['ewa_value'] == pytest.approx(30.0), (
-            f"proj-b's row must be untouched; got {other['ewa_value']!r}"
-        )
-
-    def test_refresh_follows_the_ewa_rate_class_not_the_reason(self, tmp_path):
-        """An ewa_rate-class row is refreshed whatever its reason text says."""
-        store = RunStore(tmp_path / 'runs.db')
-        store.start_run('run-1', 'proj-a', '2026-05-14T10:00:00+00:00')
-        store.save_scheduler_pause(
-            project_id='proj-a',
-            reason='digest trip',
-            pause_at_iso='2026-05-14T10:05:00+00:00',
-            set_by_run_id='run-1',
-            ewa_value=42.0,
-            pause_class=PauseClass.EWA_RATE,
-        )
-
-        refreshed = store.refresh_scheduler_pause_ewa('proj-a', 1.5)
-
-        assert refreshed is True
-        result = store.load_scheduler_pause('proj-a')
-        assert result is not None
-        assert result['ewa_value'] == pytest.approx(1.5)
-
-    def test_refresh_leaves_another_class_untouched_whatever_its_reason(self, tmp_path):
-        """A non-ewa_rate row's trip-time ``ewa_value`` survives a refresh.
-
-        Memory is first-wins (``Scheduler.pause``) while this row is last-wins
-        (INSERT OR REPLACE), so a held ewa_rate halt plus a later park-stop
-        ``pause_scheduler`` leaves memory saying ewa_rate over a park_stop row.
-        The WHERE clause is what keeps that row's forensic value intact.
-        """
-        store = RunStore(tmp_path / 'runs.db')
-        store.start_run('run-1', 'proj-a', '2026-05-14T10:00:00+00:00')
-        store.save_scheduler_pause(
-            project_id='proj-a',
-            reason='ewa_trip_1.0',
-            pause_at_iso='2026-05-14T10:05:00+00:00',
-            set_by_run_id='run-1',
-            ewa_value=42.0,
-            pause_class=PauseClass.PARK_STOP,
-        )
-
-        refreshed = store.refresh_scheduler_pause_ewa('proj-a', 1.5)
-
-        assert refreshed is False
-        result = store.load_scheduler_pause('proj-a')
-        assert result is not None
-        assert result['ewa_value'] == pytest.approx(42.0)
-        assert result['reason'] == 'ewa_trip_1.0'
-
-    @pytest.mark.parametrize('pause_class', list(PauseClass))
-    def test_refresh_scope_is_the_policy_predicate(self, tmp_path, pause_class):
-        """A row is refreshed exactly when its class's stored EWA is its predicate."""
-        store = RunStore(tmp_path / 'runs.db')
-        store.save_scheduler_pause(
-            project_id='proj-a',
-            reason='any reason',
-            pause_at_iso='2026-05-14T10:05:00+00:00',
-            set_by_run_id='run-1',
-            ewa_value=42.0,
-            pause_class=pause_class,
-        )
-        predicate = policy_for(pause_class).stored_ewa_is_predicate
-
-        refreshed = store.refresh_scheduler_pause_ewa('proj-a', 1.5)
-
-        assert refreshed is predicate
-        result = store.load_scheduler_pause('proj-a')
-        assert result is not None
-        assert result['ewa_value'] == pytest.approx(1.5 if predicate else 42.0)
-
-    def test_refresh_leaves_a_legacy_null_class_row_untouched(self, tmp_path):
-        """A row written before pause_class existed reads as operator, not ewa_rate."""
-        db_path = tmp_path / 'runs.db'
-        store = RunStore(db_path)
-        _raw_insert_scheduler_state(
-            db_path,
-            project_id='proj-a',
-            pause_reason='ewa_trip_73.5900',
-            pause_at='2026-05-14T10:05:00+00:00',
-            set_by_run_id='run-old',
-            ewa_value=73.59,
-        )
-
-        refreshed = store.refresh_scheduler_pause_ewa('proj-a', 1.5)
-
-        assert refreshed is False
-        result = store.load_scheduler_pause('proj-a')
-        assert result is not None
-        assert result['ewa_value'] == pytest.approx(73.59)
 
     def test_clear_removes_row(self, tmp_path):
         """clear_scheduler_pause causes subsequent load to return None."""
@@ -1087,9 +910,10 @@ class TestBlockContextPersistence:
         )
         assert cols.index('block_reason') > cols.index('completed_at')
         assert cols.index('block_phase') > cols.index('completed_at')
-        # Appended, in this order, and nothing between them.
-        assert cols[-2:] == ['block_reason', 'block_phase'], (
-            f'block columns must be last for ALTER-parity; got {cols}'
+        # Appended, in this order, and nothing between them; only the later
+        # charter_class column (task 8462) follows them.
+        assert cols[-3:] == ['block_reason', 'block_phase', 'charter_class'], (
+            f'block columns must be appended in ALTER order; got {cols}'
         )
 
     def test_save_task_result_persists_block_context(self, tmp_path):
@@ -1219,7 +1043,7 @@ class TestBlockContextPersistence:
             f'migration did not run on the existing DB; got {cols}'
         )
         # ALTER appends, so the migrated order must match the fresh-DB order.
-        assert cols[-2:] == ['block_reason', 'block_phase']
+        assert cols[-3:] == ['block_reason', 'block_phase', 'charter_class']
 
     def test_migration_preserves_legacy_rows_as_null(self, tmp_path):
         """The migration is additive: the pre-existing row survives, NULL."""
@@ -1507,6 +1331,7 @@ class TestGetTaskOutcome:
             completed_at=datetime(2026, 10, 18, 9, 0, tzinfo=UTC),
             block_reason='verify failed',
             block_phase='verify',
+            charter_class=None,
         )
         assert record is not None
         assert record.outcome is WorkflowOutcome.DONE
@@ -1602,3 +1427,151 @@ class TestGetTaskOutcome:
         record = store.get_task_outcome('dark_factory', '777')
         with pytest.raises(dataclasses.FrozenInstanceError):
             setattr(record, field_name, None)
+
+
+#: A runs.db written before task 8462: task_results ends at block_phase.
+_PRE_CHARTER_CLASS_DDL = """\
+CREATE TABLE IF NOT EXISTS runs (
+    run_id         TEXT PRIMARY KEY,
+    project_id     TEXT NOT NULL,
+    prd_path       TEXT,
+    started_at     TEXT NOT NULL,
+    completed_at   TEXT,
+    total_tasks    INTEGER DEFAULT 0,
+    completed      INTEGER DEFAULT 0,
+    blocked        INTEGER DEFAULT 0,
+    escalated      INTEGER DEFAULT 0,
+    total_cost_usd REAL DEFAULT 0.0,
+    paused_for_cap INTEGER DEFAULT 0,
+    cap_pause_secs REAL DEFAULT 0.0
+);
+
+CREATE TABLE IF NOT EXISTS task_results (
+    run_id              TEXT NOT NULL REFERENCES runs(run_id),
+    task_id             TEXT NOT NULL,
+    project_id          TEXT NOT NULL,
+    title               TEXT,
+    outcome             TEXT NOT NULL,
+    cost_usd            REAL DEFAULT 0.0,
+    duration_ms         INTEGER DEFAULT 0,
+    agent_invocations   INTEGER DEFAULT 0,
+    execute_iterations  INTEGER DEFAULT 0,
+    verify_attempts     INTEGER DEFAULT 0,
+    review_cycles       INTEGER DEFAULT 0,
+    steward_cost_usd    REAL DEFAULT 0.0,
+    steward_invocations INTEGER DEFAULT 0,
+    completed_at        TEXT,
+    block_reason        TEXT,
+    block_phase         TEXT,
+    PRIMARY KEY (run_id, task_id)
+);
+"""
+
+
+def _charter_class_column(db_path) -> tuple[str, int, object, int]:
+    """(name, notnull, dflt_value, position) of task_results' LAST column."""
+    conn = sqlite3.connect(str(db_path))
+    try:
+        rows = list(conn.execute('PRAGMA table_info(task_results)'))
+    finally:
+        conn.close()
+    cid, name, _type, notnull, dflt_value, _pk = rows[-1]
+    return name, notnull, dflt_value, cid
+
+
+class TestCharterClassPersistence:
+    """task_results.charter_class: the architect-stage block cause (PRD decision 9)."""
+
+    _report = staticmethod(TestGetTaskOutcome._report)
+    _save = staticmethod(TestGetTaskOutcome._save)
+
+    def test_a_classified_row_reads_back_typed(self, tmp_path):
+        store = RunStore(tmp_path / 'runs.db')
+        self._save(store, 'run-a', self._report(
+            outcome=WorkflowOutcome.BLOCKED,
+            block_reason='Architect reported task unactionable: x',
+            charter_class=CharterClass.UNDER_SPECIFIED,
+        ))
+
+        record = store.get_task_outcome('dark_factory', '777')
+
+        assert record is not None
+        assert record.charter_class is CharterClass.UNDER_SPECIFIED
+
+    def test_an_unclassified_row_reads_back_none(self, tmp_path):
+        store = RunStore(tmp_path / 'runs.db')
+        self._save(store, 'run-a', self._report())
+
+        record = store.get_task_outcome('dark_factory', '777')
+
+        assert record is not None
+        assert record.charter_class is None
+
+    def test_the_batch_writer_persists_the_class(self, tmp_path):
+        store = RunStore(tmp_path / 'runs.db')
+        report = HarnessReport(task_reports=[
+            self._report(task_id='777', charter_class=CharterClass.STALE_CHARTER),
+            self._report(task_id='778'),
+        ])
+
+        store.save_run(report, 'dark_factory')
+
+        classified = store.get_task_outcome('dark_factory', '777')
+        unclassified = store.get_task_outcome('dark_factory', '778')
+        assert classified is not None
+        assert classified.charter_class is CharterClass.STALE_CHARTER
+        assert unclassified is not None
+        assert unclassified.charter_class is None
+
+    def test_a_pre_charter_class_db_gains_a_nullable_last_column(self, tmp_path):
+        db_path = tmp_path / 'runs.db'
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.executescript(_PRE_CHARTER_CLASS_DDL)
+            conn.execute(
+                'INSERT INTO runs (run_id, project_id, started_at) VALUES (?, ?, ?)',
+                ('run-old', 'dark_factory', '2026-11-01T10:00:00+00:00'),
+            )
+            conn.execute(
+                'INSERT INTO task_results (run_id, task_id, project_id, outcome, '
+                'completed_at, block_reason, block_phase) VALUES (?, ?, ?, ?, ?, ?, ?)',
+                ('run-old', '777', 'dark_factory', 'blocked',
+                 '2026-11-01T10:05:00+00:00', 'Architect reported task unactionable: x', 'plan'),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        store = RunStore(db_path)
+
+        name, notnull, dflt_value, _cid = _charter_class_column(db_path)
+        assert (name, notnull, dflt_value) == ('charter_class', 0, None)
+        record = store.get_task_outcome('dark_factory', '777')
+        assert record is not None
+        assert record.block_reason == 'Architect reported task unactionable: x'
+        assert record.charter_class is None
+
+    def test_a_fresh_db_declares_the_same_nullable_last_column(self, tmp_path):
+        db_path = tmp_path / 'runs.db'
+        RunStore(db_path)
+
+        name, notnull, dflt_value, _cid = _charter_class_column(db_path)
+        assert (name, notnull, dflt_value) == ('charter_class', 0, None)
+
+    def test_a_value_outside_the_vocabulary_is_refused_naming_the_row(self, tmp_path):
+        store = RunStore(tmp_path / 'runs.db')
+        self._save(store, 'run-a', self._report())
+        conn = sqlite3.connect(str(tmp_path / 'runs.db'))
+        try:
+            conn.execute("UPDATE task_results SET charter_class = 'bogus'")
+            conn.commit()
+        finally:
+            conn.close()
+
+        with pytest.raises(ValueError) as excinfo:
+            store.get_task_outcome('dark_factory', '777')
+
+        message = str(excinfo.value)
+        assert '777' in message
+        assert 'run-a' in message
+        assert 'bogus' in message

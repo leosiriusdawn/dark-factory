@@ -14,9 +14,8 @@ import pytest
 from cli_subprocess_timeout import cli_timeout_from_env
 from orchestrator.agents.landlock import SYS_landlock_create_ruleset
 from orchestrator.agents.landlock_exec import LANDLOCK_CREATE_RULESET_VERSION
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 OBSERVER = Path(__file__).resolve().parents[1] / 'deploy' / 'verify_host_observe.py'
 OBSERVE_TIMEOUT = cli_timeout_from_env('VERIFY_HOST_OBSERVE_TEST_TIMEOUT')
@@ -69,6 +68,7 @@ def _os_release() -> dict[str, str]:
     return {key: value.strip('"') for key, value in pairs}
 
 
+@pytest.mark.large
 def test_the_environment_facts_parse_back_strictly() -> None:
     observer = _load_observer()
     observed = dataclasses.asdict(observer.observe_environment())

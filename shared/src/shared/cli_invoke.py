@@ -37,6 +37,12 @@ from shared.secret_env import (
 )
 from shared.spawn_temp_files import MCP_CONFIG_TEMP_NAME, SYSPROMPT_TEMP_NAME
 from shared.vllm_bridge_route import BridgeSettings, bridge_upstream
+from shared.watchdog_bounds import (
+    KillRegime,
+    WatchdogKill,
+    render_kill_stderr,
+    require_non_negative_bound,
+)
 
 # VllmBridge depends on aiohttp, which is not installed in every consumer
 # environment (e.g. dashboard's venv).  Tolerate ImportError so that callers
@@ -430,7 +436,8 @@ class AgentResult:
       captured by ``snapshot_process_group(pgid)`` at the top of the
       ``TimeoutError`` handler in ``run_cli_subprocess`` — i.e. while the wedged
       children are still alive and their ``/proc`` entries are readable.
-      Empty string when the invocation did not time out.  Persisted by
+      Empty string when the invocation did not time out.  Surfaced, head-capped,
+      in ``classify_agent_failure``'s ``diagnostic_detail``, and persisted by
       ``orchestrator/src/orchestrator/workflow.py::TaskWorkflow._capture_zero_output_evidence``
       to the path
       ``orchestrator/src/orchestrator/artifacts.py::TaskArtifacts.zero_output_evidence_path``
@@ -1899,6 +1906,8 @@ class AgentFailureKind(enum.StrEnum):
 
 _REFUSAL_STOP_REASON = 'refusal'
 
+_DIAGNOSTIC_PROC_TREE_CHARS = 4000
+
 
 @dataclass
 class AgentFailureClass:
@@ -2028,7 +2037,8 @@ def classify_agent_failure(result: AgentResult) -> AgentFailureClass:
 
     ``diagnostic_detail`` always includes: subtype, turns, cost_usd,
     duration_ms, timed_out, transcript_turns, api_error_status, output
-    length, last 500 chars of stdout output, and last 500 chars of stderr.
+    length, last 500 chars of stdout output, and last 500 chars of stderr;
+    and proc_tree (head-capped) when the run was killed.
     """
     # Lazy (function-local) import — see the identical note in
     # invoke_with_cap_retry: a module-top import here would create a
@@ -2052,6 +2062,11 @@ def classify_agent_failure(result: AgentResult) -> AgentFailureClass:
         f'output (last 500 chars):\n{tail_out}\n'
         f'stderr (last 500 chars):\n{tail_err}'
     )
+    if result.proc_tree:
+        diagnostic_detail += f'\nproc_tree:\n{result.proc_tree[:_DIAGNOSTIC_PROC_TREE_CHARS]}'
+        dropped = len(result.proc_tree) - _DIAGNOSTIC_PROC_TREE_CHARS
+        if dropped > 0:
+            diagnostic_detail += f'\n… [proc_tree truncated: {dropped} more chars]'
 
     if isinstance(outcome, OK):
         return AgentFailureClass(
@@ -2121,7 +2136,12 @@ def classify_agent_failure(result: AgentResult) -> AgentFailureClass:
         # the transcript-authoritative signal and a productive/wedge
         # distinction so a killed-but-productive run (reify-4827) is never
         # reported as indistinguishable from a genuine no-progress wedge.
-        if result.transcript_turns:
+        if result.transcript_turns is None:
+            progress_desc = (
+                'an unreadable transcript (turn count unknown — treated as a wedge, '
+                'no progress proven)'
+            )
+        elif result.transcript_turns > 0:
             progress_desc = f'{result.transcript_turns} transcript turns (productive; not a wedge)'
         else:
             progress_desc = 'no transcript turns (wedge — no progress made)'
@@ -2317,6 +2337,23 @@ def _reset_for_fresh_retry(invoke_kwargs: dict[str, Any], original_prompt: str) 
         invoke_kwargs['session_id'] = str(uuid.uuid4())
 
 
+def _dispatched_session_id(invoke_kwargs: Mapping[str, Any]) -> str | None:
+    """The session the next attempt runs, or None when it carries no id.
+
+    Mirrors ``build_claude_argv``: ``--resume <resume_session_id>`` wins over
+    ``--session-id <session_id>``.
+    """
+    return invoke_kwargs.get('resume_session_id') or invoke_kwargs.get('session_id') or None
+
+
+def _announce_session_start(
+    on_session_start: Callable[[str], None] | None, invoke_kwargs: Mapping[str, Any],
+) -> None:
+    session_id = _dispatched_session_id(invoke_kwargs)
+    if on_session_start is not None and session_id is not None:
+        on_session_start(session_id)
+
+
 async def _consult_prompt_builder(
     build_prompt: PromptBuilder, invoke_kwargs: dict[str, Any], label: str,
 ) -> bool:
@@ -2388,6 +2425,11 @@ class TranscriptWatch:
     startup_grace_secs: float = 120.0
     working_idle_secs: float | None = None
     absolute_cap_secs: float | None = None
+
+    def __post_init__(self) -> None:
+        require_non_negative_bound('TranscriptWatch.startup_grace_secs', self.startup_grace_secs)
+        require_non_negative_bound('TranscriptWatch.working_idle_secs', self.working_idle_secs)
+        require_non_negative_bound('TranscriptWatch.absolute_cap_secs', self.absolute_cap_secs)
 
 
 class CliRunner(Protocol):
@@ -2491,6 +2533,7 @@ async def invoke_with_cap_retry(
     backend: str = 'claude',
     park_on_frozen_pool: bool = True,
     work_class: WorkClassSource | None = None,
+    on_session_start: Callable[[str], None] | None = None,
     **invoke_kwargs,
 ) -> AgentResult:
     """Invoke an agent, retrying on usage-cap hits with account failover.
@@ -2614,6 +2657,13 @@ async def invoke_with_cap_retry(
     governs only the loop's own cap-hit re-arm: the first dispatch still
     honours a preset ``resume_session_id`` (crash recovery); every cap-hit
     re-dispatch is fresh.
+
+    *on_session_start*, when given, is called synchronously immediately
+    before EVERY dispatched attempt, with the session that attempt runs
+    (``resume_session_id``, else ``session_id``, as read at dispatch).  It is
+    never called while the call waits in the gate, and it is skipped for an
+    attempt that carries no session id.  An exception from it propagates, and
+    that attempt is not dispatched.
 
     *label* identifies the caller in log messages (e.g. "Module tagging",
     "Task 7 [implementer]").
@@ -2860,6 +2910,7 @@ async def invoke_with_cap_retry(
                 if config_dir:
                     config_dir.recreate_if_missing()
                 await _write_owed_row()
+                _announce_session_start(on_session_start, invoke_kwargs)
                 started_at = datetime.now(UTC).isoformat()
                 result = await invoke(
                     **invoke_kwargs,
@@ -2948,8 +2999,9 @@ async def invoke_with_cap_retry(
                         config_dir.recreate_if_missing()
 
                     await _write_owed_row()
-                    started_at = datetime.now(UTC).isoformat()
                     logger.info(f'{label}: dispatching on account {account_name!r}')
+                    _announce_session_start(on_session_start, invoke_kwargs)
+                    started_at = datetime.now(UTC).isoformat()
                     result = await invoke(
                         **invoke_kwargs,
                         oauth_token=slot.token,
@@ -4389,16 +4441,30 @@ def _warn_if_transcript_read_slow(read_secs: float, site: str, model: str) -> No
         )
 
 
+class _WatchdogKilled(TimeoutError):
+    """Carries the kill decision from the poll loop's raise site to the ``except TimeoutError`` handler."""
+
+    def __init__(self, kill: WatchdogKill) -> None:
+        super().__init__(kill.regime.value)
+        self.kill = kill
+
+
+async def _cancel_and_reap(task: asyncio.Task[Any]) -> None:
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError, Exception):
+        await task
+
+
 async def _kill_group_on_flat_timeout(
     proc: asyncio.subprocess.Process,
     pgid: int,
-    timeout_seconds: float | None,
+    kill: WatchdogKill,
     start_ms: int,
 ) -> SubprocessResult:
     await terminate_process_group(proc, pgid)
     return SubprocessResult(
         stdout='',
-        stderr=f'Process killed after {timeout_seconds}s timeout (SIGTERM+SIGKILL)',
+        stderr=render_kill_stderr(kill, sigkilled=True),
         returncode=1,
         duration_ms=int(time.monotonic() * 1000) - start_ms,
         timed_out=True,
@@ -4427,6 +4493,9 @@ async def run_cli_subprocess(
 ) -> SubprocessResult:
     """Run one agent CLI in its own process group and return what it produced.
 
+    A negative *timeout_seconds* raises ValueError before anything is
+    spawned, as a negative ``TranscriptWatch`` bound does at construction.
+
     *wrap_argv*, when set, is applied to *cmd* once, before anything else
     happens, so a raising wrap spawns nothing.  *env* is copied, never
     mutated.
@@ -4446,6 +4515,7 @@ async def run_cli_subprocess(
     WORKING regime past *timeout_seconds* while the transcript keeps
     advancing.
     """
+    require_non_negative_bound('timeout_seconds', timeout_seconds)
     argv = wrap_argv(cmd) if wrap_argv is not None else cmd
     watch = transcript if transcript is not None else TranscriptWatch()
     session_id = watch.session_id
@@ -4499,12 +4569,18 @@ async def run_cli_subprocess(
     pgid = proc.pid
 
     comm_task: asyncio.Task[tuple[bytes, bytes]] | None = None
+    watchdog_start = time.monotonic()
     try:
         try:
             # ── Two-regime liveness watchdog ────────────────────────────────
-            # STARTUP regime (pre-turn-1): if no assistant turn appears within
-            # startup_grace_secs, kill fast — catches from-source-build / uv /
-            # MCP-startup wedges.
+            # STARTUP regime (pre-turn-1): kill once startup_grace_secs has
+            # passed on an explicit 0-turn read — the transcript exists (the
+            # CLI reached session init) but holds no assistant record yet.  A
+            # wrapper still building from source or resolving uv writes no
+            # transcript, so count_transcript_turns returns None and this kill
+            # can never fire: such a wedge runs to the per-role ceiling, and
+            # note_unreadable_transcript logs it once past the grace.  Ruling:
+            # docs/startup-completion-artifact-matrix.md §1 F2 (task 5287).
             # WORKING regime (≥1 turn seen): liveness proven; only the absolute
             # ceiling (timeout_seconds) triggers a kill.
             #
@@ -4518,7 +4594,6 @@ async def run_cli_subprocess(
             # re-raises.  Existing tests that mock communicate(side_effect=
             # TimeoutError) land in `done` on the first poll, result() re-raises,
             # and the unchanged except-TimeoutError kill block runs as today.
-            watchdog_start = time.monotonic()
             seen_turn = False  # latched True once ≥1 assistant turn observed
             live_turns: int | None = None  # last non-None turn count read
             # WORKING-regime progress extension (task 2360): last observed
@@ -4754,7 +4829,9 @@ async def run_cli_subprocess(
                     seen_turn and working_idle_secs is not None and absolute_cap_secs is not None
                 )
 
-                # Startup-regime kill: explicit 0-turn read AND grace expired.
+                # Startup-regime kill: explicit 0-turn read AND grace expired —
+                # a run whose transcript materialised but shows no assistant
+                # turn.  A no-transcript (build/uv) wedge never reaches it.
                 # NEVER kill on None (unreadable transcript) — conservative degrade.
                 # That degrade is now LOGGED (note_unreadable_transcript, above)
                 # once the SAME startup_grace_secs bound this kill uses has
@@ -4773,10 +4850,10 @@ async def run_cli_subprocess(
                         f'(grace={startup_grace_secs}s, turns=0): '
                         f'model={model} — cancelling comm_task and killing'
                     )
-                    comm_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await comm_task
-                    raise TimeoutError
+                    await _cancel_and_reap(comm_task)
+                    raise _WatchdogKilled(
+                        WatchdogKill(KillRegime.STARTUP_GRACE, startup_grace_secs, elapsed)
+                    )
 
                 if extension_engaged:
                     # extension_engaged ⟹ seen_turn ⟹ last_progress_turns/
@@ -4802,20 +4879,22 @@ async def run_cli_subprocess(
                             f'last progress at {last_progress_turns} turns): '
                             f'model={model} — cancelling comm_task and killing'
                         )
-                        comm_task.cancel()
-                        with contextlib.suppress(asyncio.CancelledError, Exception):
-                            await comm_task
-                        raise TimeoutError
+                        await _cancel_and_reap(comm_task)
+                        raise _WatchdogKilled(
+                            WatchdogKill(
+                                KillRegime.WORKING_IDLE, idle_bound, elapsed, idle_secs=idle_elapsed
+                            )
+                        )
 
                     if elapsed >= absolute_cap_secs:
                         logger.warning(
                             f'Working-regime absolute cap reached after {elapsed:.1f}s '
                             f'(cap={absolute_cap_secs}s): model={model} — killing'
                         )
-                        comm_task.cancel()
-                        with contextlib.suppress(asyncio.CancelledError, Exception):
-                            await comm_task
-                        raise TimeoutError
+                        await _cancel_and_reap(comm_task)
+                        raise _WatchdogKilled(
+                            WatchdogKill(KillRegime.ABSOLUTE_CAP, absolute_cap_secs, elapsed)
+                        )
                 else:
                     # Absolute-ceiling kill — today's exact behavior.  Fires
                     # only when the extension is not engaged: either param is
@@ -4826,14 +4905,21 @@ async def run_cli_subprocess(
                             f'Absolute ceiling reached after {elapsed:.1f}s '
                             f'(ceiling={timeout_seconds}s): model={model} — killing'
                         )
-                        comm_task.cancel()
-                        with contextlib.suppress(asyncio.CancelledError, Exception):
-                            await comm_task
-                        raise TimeoutError
+                        await _cancel_and_reap(comm_task)
+                        raise _WatchdogKilled(
+                            WatchdogKill(KillRegime.ROLE_CEILING, timeout_seconds, elapsed)
+                        )
 
-        except TimeoutError:
+        except TimeoutError as exc:
+            if isinstance(exc, _WatchdogKilled):
+                kill = exc.kill
+            else:
+                # Only a mocked communicate() raises bare: keep its meaning (the role ceiling).
+                kill = WatchdogKill(
+                    KillRegime.ROLE_CEILING, timeout_seconds, time.monotonic() - watchdog_start
+                )
             if transcript is None:
-                return await _kill_group_on_flat_timeout(proc, pgid, timeout_seconds, start_ms)
+                return await _kill_group_on_flat_timeout(proc, pgid, kill, start_ms)
             # Snapshot the process group FIRST — before terminate() — while the
             # wedged children are still alive and their /proc entries readable.
             # This is the sole place where pgid is in scope and the group is
@@ -4857,10 +4943,9 @@ async def run_cli_subprocess(
                 # (bash → cargo → rustc grandchildren included).
                 await terminate_process_group(proc, pgid, grace_secs=_SIGTERM_GRACE_SECS)
                 stdout_text = ''
-                stderr_text = f'Process killed after {timeout_seconds}s timeout (SIGTERM+SIGKILL)'
+                stderr_text = render_kill_stderr(kill, sigkilled=True)
                 logger.warning(
-                    f'Subprocess SIGKILLed after {timeout_seconds}s timeout: '
-                    f'model={model} pgid={pgid} — no stdout produced before kill'
+                    f'{stderr_text}: model={model} pgid={pgid} — no stdout produced before kill'
                 )
             else:
                 stdout_text = stdout.decode() if stdout else ''
@@ -4870,9 +4955,7 @@ async def run_cli_subprocess(
                         f'Agent produced {len(stdout_text)} bytes after SIGTERM '
                         f'(first 500): {stdout_text[:500]}'
                     )
-                stderr_text = (
-                    f'Process terminated after {timeout_seconds}s timeout (SIGTERM); ' + stderr_text
-                )
+                stderr_text = render_kill_stderr(kill, sigkilled=False, cli_stderr=stderr_text)
             duration_ms = int(time.monotonic() * 1000) - start_ms
             # OFF-LOOP — see the task-3925 INVARIANT block above the poll loop.
             # Site-specific cancellation note: a CancelledError from this
@@ -4907,9 +4990,7 @@ async def run_cli_subprocess(
         # Also cancel comm_task (initialised to None above) so the communicate
         # coroutine is not left dangling after the process group is killed.
         if comm_task is not None and not comm_task.done():
-            comm_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await comm_task
+            await _cancel_and_reap(comm_task)
         if proc.returncode is None:
             await _terminate_cancelled_group(proc)
         raise

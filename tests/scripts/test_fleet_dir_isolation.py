@@ -61,7 +61,6 @@ from pathlib import Path
 
 import pytest
 from nested_pytest_session import arming_conftest, run_nested_pytest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 import df_pytest_isolation
 from df_pytest_child_env import workspace_child_env
@@ -79,7 +78,7 @@ from df_pytest_isolation import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 # NOT `from df_pytest_isolation import _df_...`. Importing a FIXTURE into a test
 # module binds it as a module-scoped fixture that SHADOWS the conftest's — which
@@ -955,6 +954,7 @@ def _assert_both_roots_yield_the_one_redirect_the_env_var_holds(
 class TestTheAdoptBranchHoldsInARealSession:
     """Two roots, two instances of the redirect, one session, one redirect."""
 
+    @pytest.mark.large
     def test_both_roots_yield_the_one_redirect_the_env_var_holds(
         self, tmp_path: Path,
     ) -> None:
@@ -983,6 +983,7 @@ class TestTheAdoptBranchHoldsInARealSession:
 class TestArmingFromTwoRootsYieldsOneRedirect:
     """The production wiring: two roots arm the redirect, one session, one redirect."""
 
+    @pytest.mark.large
     def test_both_roots_yield_the_one_redirect_the_env_var_holds(
         self, tmp_path: Path,
     ) -> None:
@@ -1006,6 +1007,7 @@ class TestArmingFromTwoRootsYieldsOneRedirect:
 class TestTheGuardFailsTheRunEndToEnd:
     """A leak must cost the RUN, not merely log something."""
 
+    @pytest.mark.large
     def test_a_leaked_heartbeat_fails_a_session_whose_tests_all_passed(
         self, tmp_path: Path,
     ) -> None:
@@ -1024,6 +1026,7 @@ class TestTheGuardFailsTheRunEndToEnd:
         # from its prose, which it stays free to improve.
         assert _NESTED_HEARTBEAT in combined, combined
 
+    @pytest.mark.large
     def test_the_same_harness_without_the_leak_exits_zero(self, tmp_path: Path) -> None:
         """Non-vacuity control: the identical nested tree, minus the write.
 
@@ -1038,6 +1041,7 @@ class TestTheGuardFailsTheRunEndToEnd:
         )
         assert _NESTED_HEARTBEAT not in result.stdout
 
+    @pytest.mark.large
     def test_a_heartbeat_that_predates_the_session_is_not_reported(
         self, tmp_path: Path,
     ) -> None:
@@ -1070,6 +1074,7 @@ class TestTheGuardFailsTheRunEndToEnd:
             f'not create it. stdout={result.stdout!r}'
         )
 
+    @pytest.mark.large
     def test_a_new_leak_is_reported_and_the_inherited_one_is_not(
         self, tmp_path: Path,
     ) -> None:
