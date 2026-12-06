@@ -35,6 +35,7 @@ import argparse
 import enum
 import json
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -54,6 +55,9 @@ class Disposition(enum.StrEnum):
     NOT_LANDED = 'not_landed'
     CONFIG_UNREADABLE = 'config_unreadable'
     NO_ESCALATION_PORT = 'no_escalation_port'
+    RESTART_REQUIRED = 'restart_required'
+    UNKNOWN_KEY = 'unknown_key'
+    IGNORED_KEY = 'ignored_key'
 
 
 PASSING = frozenset({Disposition.APPLIED, Disposition.ALREADY_LIVE})
@@ -185,13 +189,51 @@ def committed_as(expectations: list[Expectation]) -> str:
     return ', '.join(f'{e.key}={e.value!r}' for e in expectations)
 
 
+def _changes(matched: dict[str, dict]) -> str:
+    return '; '.join(f'{path}: {shown(e.get("old"))} -> {shown(e.get("new"))}' for path, e in matched.items())
+
+
+def _reasons(matched: dict[str, dict]) -> str:
+    return ', '.join(f'{path} ({e.get("reason")})' for path, e in matched.items())
+
+
+_REPORTED_PROSE: dict[Disposition, Callable[[dict[str, dict]], str]] = {
+    Disposition.UNKNOWN_KEY: lambda matched: (
+        f"the running orchestrator's code does not know {', '.join(matched)}; deploy the code first"),
+    Disposition.IGNORED_KEY: lambda matched: (
+        f'the running orchestrator discards {_reasons(matched)} under an escape hatch'),
+    Disposition.RESTART_REQUIRED: lambda matched: (
+        f'{_changes(matched)}; the value lands at the next restart'),
+    Disposition.APPLIED: _changes,
+}
+
+
+def reported_paths(report: dict) -> list[tuple[Disposition, dict[str, dict]]]:
+    """Every dotted path *report* names, grouped by the disposition it gives
+    an overlapping key, in precedence order: a failing disposition is never
+    masked by a passing one."""
+    return [
+        (Disposition.UNKNOWN_KEY, {e['path']: e for e in report.get('unknown_config_keys') or []}),
+        (Disposition.IGNORED_KEY, {e['path']: e for e in report.get('ignored_config_keys') or []}),
+        (Disposition.RESTART_REQUIRED, report.get('restart_required') or {}),
+        (Disposition.APPLIED, report.get('applied') or {}),
+    ]
+
+
+def _overlaps(a: tuple[str, ...], b: tuple[str, ...]) -> bool:
+    shorter = min(len(a), len(b))
+    return a[:shorter] == b[:shorter]
+
+
 def outcome_in(report: dict, expectation: Expectation) -> Outcome:
-    entry = (report.get('applied') or {}).get(expectation.key)
-    if entry is None:
-        return Outcome(expectation.key, Disposition.ALREADY_LIVE,
-                       'the reload re-read this file and found it already live')
-    return Outcome(expectation.key, Disposition.APPLIED,
-                   f'old={shown(entry.get("old"))} new={shown(entry.get("new"))}')
+    """*expectation*'s disposition in a reload that committed a re-read of its
+    config: that of the first reported path overlapping it, else already live."""
+    for disposition, paths in reported_paths(report):
+        matched = {p: e for p, e in paths.items() if _overlaps(tuple(p.split('.')), expectation.path)}
+        if matched:
+            return Outcome(expectation.key, disposition, _REPORTED_PROSE[disposition](matched))
+    return Outcome(expectation.key, Disposition.ALREADY_LIVE,
+                   'the reload re-read this file and changed nothing under this key')
 
 
 def check(config: Path, expectations: list[Expectation]) -> list[Outcome]:
