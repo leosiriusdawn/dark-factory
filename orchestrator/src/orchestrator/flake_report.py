@@ -596,7 +596,7 @@ def build_chains(
     trigger reads them).
 
     Including tests that have occurrences but NO debt row is also what makes task κ's
-    signal real: κ's acceptance check is that a ``CHRONIC-FLAKY`` marker with no JSONL
+    signal real: κ's acceptance check is that a reify chronic-flaky WARNING line with no JSONL
     present produces an occurrence that appears in THIS REPORT and no second de-flake
     task, which requires the report to show occurrences carrying no debt.
 

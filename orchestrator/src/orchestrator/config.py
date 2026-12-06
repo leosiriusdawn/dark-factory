@@ -3353,11 +3353,11 @@ class ChronicFlakeConfig(BaseModel):
     """Chronic pool-infra flake auto-file configuration (task 2358).
 
     Substrate (reify task 5142, lands separately): reify's
-    ``tests/infra/run_all.sh`` persists every serial-retry pass to
-    ``data/verify-logs/flaky-ledger.jsonl`` (``{ts, test, role,
-    flaky_count_window}``) and emits a line-anchored ``=== CHRONIC-FLAKY
-    test=<name> count=<n> window=<m> ===`` marker when a test is flaky
-    ``>= threshold`` times in the last ``window`` ledger-recorded runs.
+    ``tests/infra/run_all.sh`` appends every serial-retry pass to
+    ``data/verify-logs/flaky-ledger.jsonl`` as ``{ts, test, role, task,
+    branch, run_id}`` rows, and writes ``WARNING: chronic flaky member
+    <name> (flaky in <count> of last <M> recorded runs; N=<n>) -- ...`` to
+    STDERR, which verify merges into ``test_output``.
 
     When enabled, ``TaskWorkflow._maybe_file_chronic_flakes`` reads this
     marker/ledger after a verify completes and auto-files a medium-priority
@@ -3377,7 +3377,7 @@ class ChronicFlakeConfig(BaseModel):
         description=(
             'Set to true to enable the chronic-flake auto-file detector. '
             'Requires reify task 5142 (the flaky-ledger.jsonl + '
-            'CHRONIC-FLAKY marker substrate) to be present on the target '
+            'chronic-flaky WARNING line substrate) to be present on the target '
             'project; a harmless no-op until then.'
         ),
     )
@@ -3387,8 +3387,9 @@ class ChronicFlakeConfig(BaseModel):
         description=(
             'Minimum number of flaky occurrences for a test within the '
             'last `window` ledger-recorded runs before it is considered '
-            'chronic. Must be >= 1. Mirrors reify run_all.sh\'s own '
-            'CHRONIC-FLAKY threshold (independent/fallback trigger).'
+            'chronic. Must be >= 1. Mirrors reify run_all.sh\'s '
+            'REIFY_RUN_ALL_FLAKY_CHRONIC_N (default 3) for its chronic-flaky '
+            'WARNING line (independent/fallback trigger).'
         ),
     )
     window: int = Field(
@@ -3397,7 +3398,8 @@ class ChronicFlakeConfig(BaseModel):
         description=(
             'Number of most-recent ledger-recorded runs considered when '
             'computing chronic-flake occurrences. Must be >= 1. Mirrors '
-            'reify run_all.sh\'s own CHRONIC-FLAKY window.'
+            'reify run_all.sh\'s REIFY_RUN_ALL_FLAKY_CHRONIC_M (default 20) '
+            'for its chronic-flaky WARNING line.'
         ),
     )
     rate_limit_days: int = Field(

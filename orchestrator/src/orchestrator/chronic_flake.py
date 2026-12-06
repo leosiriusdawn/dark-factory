@@ -6,17 +6,18 @@ De-flake fix task into the project's task tree — non-blocking (the gate
 stays green; retry-once already absorbed the failure) — so the flake debt
 becomes visible, owned work instead of a warning nobody reads.
 
-Substrate (reify task 5142, lands separately, cross-project runtime — NOT a
-DF-code dependency): reify's ``tests/infra/run_all.sh`` persists every
-serial-retry pass to ``<project_root>/data/verify-logs/flaky-ledger.jsonl``
-(``{ts, test, role, flaky_count_window}`` per line) and emits a
-line-anchored ``=== CHRONIC-FLAKY test=<name> count=<n> window=<m> ===``
-marker when a test is flaky ``>= threshold`` times in the last ``window``
-ledger-recorded runs.
+Substrate (reify task 5142, cross-project runtime — NOT a DF-code
+dependency): reify's ``tests/infra/run_all.sh`` appends every serial-retry
+pass to ``<project_root>/data/verify-logs/flaky-ledger.jsonl`` as
+``{ts, test, role, task, branch, run_id}`` rows, and writes
+``WARNING: chronic flaky member <name> (flaky in <count> of last <M> recorded
+runs; N=<n>) -- ...`` to STDERR, which verify merges into ``test_output``
+(``orchestrator/src/orchestrator/verify.py::_run_cmd``). Merge/background
+tier only: ``plans/flake-ledger-prd.md`` §5.10.
 
-Detection strategy (hedges reify's windowing ambiguity): the MARKER (parsed
-from verify output) is reify's own authoritative "this is chronic" trigger;
-the LEDGER read (from the stable project-root path) supplies the rich
+Detection strategy (hedges reify's windowing ambiguity): the WARNING line
+(parsed from verify output) is reify's own authoritative "this is chronic"
+trigger; the LEDGER read (from the stable project-root path) supplies the rich
 evidence (dates/counts/roles) for the filed task's description AND an
 independent/fallback trigger via this module's own configured
 threshold/window. :func:`maybe_file_chronic_flake_tasks` unions both.
@@ -373,8 +374,8 @@ class ChronicFlakeTaskClient(Protocol):
 def _merge_evidence_by_test(
     verify_output: str, ledger_entries: list[dict], threshold: int, window: int,
 ) -> dict[str, ChronicFlakeEvidence]:
-    """Union the ledger-computed chronic tests with the CHRONIC-FLAKY
-    markers parsed from *verify_output*, keyed by test name.
+    """Union the ledger-computed chronic tests with reify's chronic-flaky
+    WARNING lines parsed from *verify_output*, keyed by test name.
 
     The ledger's own evidence (dates/roles/entries) is preferred when a test
     is chronic by BOTH signals; a marker-only test (chronic per reify's own

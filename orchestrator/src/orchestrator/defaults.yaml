@@ -747,7 +747,7 @@ merge_deep:
   chain_reservation_timeout_secs: 7200
 
 # Chronic pool-infra flake auto-file detector (task 2358). Gated OFF until
-# reify task 5142's flaky-ledger.jsonl + CHRONIC-FLAKY marker substrate is
+# reify task 5142's flaky-ledger.jsonl + chronic-flaky WARNING line substrate is
 # confirmed on the target project's main (mirrors git.offline_lane_infra_enabled).
 chronic_flake:
   enabled: false
