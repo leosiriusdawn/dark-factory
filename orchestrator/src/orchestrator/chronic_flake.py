@@ -43,7 +43,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, TypeGuard
+from typing import TYPE_CHECKING, Final, Protocol, TypeGuard
 
 from shared.mcp_envelope import EnvelopeParseError, parse_tool_result, tool_error_text
 from shared.safe_io import load_json_or_warn
@@ -57,6 +57,18 @@ from shared.status_paging import (
 from shared.task_read import TASK_NOT_FOUND_ERROR_TYPE
 from shared.task_statuses import TERMINAL
 from shared.task_submit import SubmitFailed, SubmitOutcome
+
+from orchestrator.flake_ledger import (
+    DebtContext,
+    DebtTrigger,
+    EvidenceKind,
+    FailureEvidence,
+    FlakeCallSite,
+    FlakeSuppression,
+    FlakeVerdict,
+    RecentOccurrence,
+)
+from orchestrator.flake_recorder import record_call_site_observations
 
 if TYPE_CHECKING:
     from orchestrator.config import OrchestratorConfig
@@ -106,6 +118,92 @@ def parse_chronic_flaky_markers(output: str) -> list[ChronicFlakeMarker]:
         for line in output.splitlines()
         if (m := _REIFY_CHRONIC_WARNING_RE.match(line))
     ]
+
+
+# ---------------------------------------------------------------------------
+# reify's WARNING lines as flake-ledger occurrences (plans/flake-ledger-prd.md §5.10)
+# ---------------------------------------------------------------------------
+
+# VerifyRunnerPool.dispatch re-stamps only a carried FlakeSuppression's runner, so the
+# host that ran reify's retry is not known here.
+CHRONIC_MARKER_RUNNER: Final = 'unattributed'
+
+
+def chronic_marker_evidence_line(marker: ChronicFlakeMarker) -> str:
+    """*marker* as display text, formatted from its fields and never parsed back."""
+    return (
+        f'reify run_all.sh: chronic flaky member {marker.test} '
+        f'(flaky in {marker.count} of last {marker.window} recorded runs)'
+    )
+
+
+def chronic_marker_observation(
+    marker: ChronicFlakeMarker, *, observed_at: str, head: str,
+) -> tuple[FlakeSuppression, DebtContext]:
+    """The occurrence *marker* records at *head*, and the debt context it hands the drain."""
+    line = chronic_marker_evidence_line(marker)
+    suppression = FlakeSuppression(
+        verdict=FlakeVerdict.passes_in_isolation,
+        test_ids=(marker.test,),
+        observed_at=observed_at,
+        call_site=FlakeCallSite.chronic_marker,
+        runner=CHRONIC_MARKER_RUNNER,
+        psi_cpu_some10=None,
+        unconfirmable_reason=None,
+        evidence={marker.test: FailureEvidence(EvidenceKind.failed, line)},
+    )
+    context = DebtContext(
+        call_site=FlakeCallSite.chronic_marker,
+        trigger=DebtTrigger.reported_chronic,
+        heads=(head,) if head else (),
+        evidence=(
+            RecentOccurrence(pass_id=None, head=head or None, kind=EvidenceKind.failed, first_line=line),
+        ),
+    )
+    return suppression, context
+
+
+async def record_chronic_markers(
+    verify_output: str,
+    config: OrchestratorConfig,
+    *,
+    head_sha: str,
+    observing_task_id: str | None,
+    now: datetime | None = None,
+) -> None:
+    """Record each reify chronic-flaky WARNING line in *verify_output* as one
+    ``chronic_marker`` occurrence of its test at *head_sha*, every one debt-eligible,
+    through the one recorder body.  A no-op while ``chronic_flake.enabled`` is false.
+    Never raises: a lost observation must not fail a verify or stall the merge queue."""
+    if not config.chronic_flake.enabled:
+        return
+    try:
+        markers = parse_chronic_flaky_markers(verify_output)
+        if not markers:
+            return
+        observed_at = (now or datetime.now(UTC)).isoformat()
+        observations = [
+            chronic_marker_observation(m, observed_at=observed_at, head=head_sha) for m in markers
+        ]
+        await record_call_site_observations(
+            [suppression for suppression, _ in observations],
+            call_site=FlakeCallSite.chronic_marker,
+            project_root=Path(config.project_root),
+            project_id=config.fused_memory.project_id,
+            head_sha=head_sha,
+            observing_task_id=observing_task_id,
+            debt_eligible={
+                m.test: context for m, (_, context) in zip(markers, observations, strict=True)
+            },
+        )
+    except Exception:
+        logger.warning(
+            'chronic_flake: could not record the chronic-flaky markers at head %s '
+            '(observing task %s)',
+            head_sha,
+            observing_task_id,
+            exc_info=True,
+        )
 
 
 # ---------------------------------------------------------------------------
