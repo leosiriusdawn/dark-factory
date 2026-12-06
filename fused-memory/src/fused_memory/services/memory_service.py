@@ -6063,9 +6063,10 @@ class MemoryService:
                     result['id'] = memory_id
             else:
                 # Metadata-only arm — §5(b)'s decision table. Deliberately routes
-                # AROUND mem0's Memory.update, which would re-embed the content,
-                # rewrite updated_at and append a history row for what may be a
-                # purely cosmetic tag.
+                # AROUND mem0's Memory.update, which would re-embed the content
+                # and append a history row for what may be a purely cosmetic tag;
+                # the payload primitives advance updated_at themselves
+                # (backends/mem0_client.py::Mem0Backend.set_payload).
                 #
                 # The three primitives are not interchangeable: set_payload and
                 # delete_payload are native PARTIAL operations, so the new payload

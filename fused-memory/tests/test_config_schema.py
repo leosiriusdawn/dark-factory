@@ -11,7 +11,12 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
-from _fm_helpers import MERGE_BASE_NEGATIVE_CONTROL_NOTE, STRADDLING_WRITE_FIXTURE
+from _fm_helpers import (
+    HANDLER_NAME_SUFFICIENT_NOTE,
+    MERGE_BASE_NEGATIVE_CONTROL_NOTE,
+    STRADDLING_WRITE_FIXTURE,
+    TOOL_ENUMERATION_NEGATIVE_CONTROL_NOTE,
+)
 from pydantic import ValidationError
 from pydantic.fields import FieldInfo
 from pydantic_settings import BaseSettings
@@ -3040,6 +3045,28 @@ class TestReportTaskAlreadyDoneMainReachabilityCluster:
         # must NOT reach min_phrase_hits and mis-route to gate 3011.
         assert find_matching_topic_cluster(MERGE_BASE_NEGATIVE_CONTROL_NOTE, [cluster]) is None
 
+    def test_handler_name_alone_qualifies_the_cluster(self):
+        """The private handler name is the cluster's one sufficient phrase."""
+        clusters = ReconciliationConfig().procedural_knowledge_topic_guard_clusters
+        result = find_matching_topic_cluster(HANDLER_NAME_SUFFICIENT_NOTE, clusters)
+        assert result is not None
+        assert result[0].topic_id == self.TOPIC_ID
+        assert result[1] == ['_handle_already_done_report']
+
+    def test_a_tool_name_enumeration_matches_no_seeded_cluster(self):
+        """Task 4815: a note merely listing the plan-tools report_* tools is off-topic."""
+        clusters = ReconciliationConfig().procedural_knowledge_topic_guard_clusters
+        assert find_matching_topic_cluster(TOOL_ENUMERATION_NEGATIVE_CONTROL_NOTE, clusters) is None
+
+    def test_report_task_already_done_with_a_second_phrase_still_matches(self):
+        """Over-correction guard: the tool name still counts toward min_phrase_hits."""
+        clusters = ReconciliationConfig().procedural_knowledge_topic_guard_clusters
+        result = find_matching_topic_cluster(
+            'report_task_already_done needs a main-reachable commit', clusters,
+        )
+        assert result is not None
+        assert result[0].topic_id == self.TOPIC_ID
+
 
 class TestArchitectPlanRevalidationRequeueLockCluster:
     """Topic-guard cluster for the architect plan-revalidation after
@@ -3175,8 +3202,12 @@ class TestStraddlingThreeClustersRegression:
     phrases are tuned to a DIFFERENT sub-case's vocabulary, so a note
     scoring exactly one distinct phrase in each of three registered
     clusters reached no cluster's ``min_phrase_hits`` and was blocked by
-    none -- even though ``report_task_already_done`` is an identifier that
-    unambiguously names cluster 3's topic on its own.
+    none. Task 3054 first fixed that by declaring ``report_task_already_done``
+    sufficient, on the premise that it unambiguously names its topic; task
+    4815 falsified that premise (an unrelated note enumerating the plan-tools
+    report_* tools was blocked on it alone). The write is still blocked, by
+    the plan-revalidation cluster whose third sub-case (warm-lane reseed) it
+    actually describes.
 
     THE REPORTED SIGNATURE, for the record: against the phrase lists as they
     stood before this task, :data:`STRADDLING_WRITE_FIXTURE` scored exactly
@@ -3198,17 +3229,13 @@ class TestStraddlingThreeClustersRegression:
 
     FIXTURE = STRADDLING_WRITE_FIXTURE
 
-    def test_fixture_is_now_blocked_and_routes_to_the_report_task_already_done_gate(self):
-        """OUTCOME: the identifier-shaped phrase now qualifies its cluster alone.
-
-        Routing is unambiguous precisely because sufficiency is per-phrase:
-        ``report_task_already_done`` belongs to exactly one cluster, so the
-        block names one gate task rather than guessing among three.
-        """
+    def test_fixture_is_blocked_and_routes_to_the_plan_revalidation_cluster(self):
+        """OUTCOME: blocked by the warm-lane reseed sub-case, not by the tool name."""
         clusters = ReconciliationConfig().procedural_knowledge_topic_guard_clusters
         result = find_matching_topic_cluster(self.FIXTURE, clusters)
         assert result is not None, 'the straddling write must no longer slip through'
-        assert result[0].topic_id == 'architect-report-task-already-done-main-reachability'
+        assert result[0].topic_id == 'architect-plan-revalidation-requeue-lock'
+        assert result[1] == ['.task/plan.json', 'lane reseed']
 
     def test_merge_base_note_alone_still_does_not_match(self):
         """NEGATIVE CONTROL: widening cluster 3 must not promote a generic git command.

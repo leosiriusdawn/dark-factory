@@ -686,9 +686,10 @@ MCP_SAFE_RESPONSE_CHARS = 62_000
 # ---------------------------------------------------------------------------
 # Topic-guard note fixtures (task 3054)
 # ---------------------------------------------------------------------------
-# One note drives both the pure-matcher assertions in test_config_schema.py
-# and the whole-tool assertions in server/test_add_memory_near_duplicate_gate.py,
-# so an edit to it moves both suites and neither silently tests a stale note.
+# Every note but STRADDLING_WRITE_FIXTURE (pure-matcher only) drives both the
+# pure-matcher assertions in test_config_schema.py and the whole-tool
+# assertions in server/test_add_memory_near_duplicate_gate.py, so an edit to
+# one moves both suites and neither silently tests a stale note.
 # ---------------------------------------------------------------------------
 
 STRADDLING_WRITE_FIXTURE = (
@@ -702,6 +703,22 @@ STRADDLING_WRITE_FIXTURE = (
 MERGE_BASE_NEGATIVE_CONTROL_NOTE = (
     'Use git merge-base --is-ancestor <sha> <branch> to test whether a '
     'commit is an ancestor of a branch tip before cherry-picking.'
+)
+
+# Task 4815's measured false positive: paragraph 3 of Mem0 4fe669f6-cbfa-464b-8b1f-947def6724ea, deleted token restored.
+TOOL_ENUMERATION_NEGATIVE_CONTROL_NOTE = (
+    'WHY AN IN-SERVER GUARD CANNOT WORK HERE: every sanctioned architect exit '
+    '\u2014 confirm_plan and the whole family of terminal report_* rejection tools '
+    '(report_task_already_done, report_unactionable_task, '
+    'report_blocking_dependency) \u2014 lives ON the plan-tools server. When that '
+    'server is the missing thing, the entire structured-exit vocabulary is '
+    'unreachable by construction.'
+)
+
+# Task 4898: an on-topic note naming only the private handler, the cluster's one sufficient phrase.
+HANDLER_NAME_SUFFICIENT_NOTE = (
+    "The architect's already-done exit is validated in "
+    '_handle_already_done_report before the task is closed.'
 )
 
 

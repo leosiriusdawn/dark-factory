@@ -4,6 +4,7 @@ import asyncio
 import logging
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import aclosing
+from datetime import UTC, datetime
 from typing import Any, TypeVar
 
 from mem0 import AsyncMemory
@@ -176,6 +177,11 @@ MEM0_MANAGED_METADATA_KEYS = frozenset({
     'data', 'hash', 'created_at', 'updated_at',
     'user_id', 'agent_id', 'run_id', 'actor_id', 'role',
 })
+
+
+def _updated_at_stamp() -> dict[str, str]:
+    """The ``updated_at`` value mem0's ``AsyncMemory._update_memory`` writes."""
+    return {'updated_at': datetime.now(UTC).isoformat()}
 
 
 # Payload keys FUSED-MEMORY owns, which a caller-supplied metadata delta must
@@ -702,10 +708,11 @@ class Mem0Backend:
 
         Straight to Qdrant's ``set_payload`` — a genuine storage-layer partial
         merge, so pre-existing keys not named in *payload* survive and no
-        read-modify-write is needed to compute the result. Deliberately bypasses
-        mem0's ``AsyncMemory.update`` (see :meth:`update`), which would re-embed
-        the content, rewrite ``updated_at`` and append a mem0 history row for
-        what may be a purely cosmetic tag.
+        read-modify-write is needed to compute the result. The write advances
+        ``updated_at`` as mem0's update does, but deliberately bypasses mem0's
+        ``AsyncMemory.update`` (see :meth:`update`), which would re-embed the
+        content and append a mem0 history row for what may be a purely
+        cosmetic tag.
 
         A write timeout PROPAGATES (raises ``TimeoutError``) rather than being
         swallowed into a falsy return — the posture of every read and write on
@@ -722,7 +729,7 @@ class Mem0Backend:
         await self._timed_write(
             client.set_payload(
                 collection_name=collection_name,
-                payload=payload,
+                payload={**payload, **_updated_at_stamp()},
                 points=[memory_id],
             ),
             'set_payload',
@@ -736,17 +743,28 @@ class Mem0Backend:
     ) -> None:
         """Remove exactly *keys* from a point's stored payload. No re-embed.
 
-        Straight to Qdrant's ``delete_payload``; keys not named are untouched.
-        Same bypass rationale, same propagating-timeout posture and the same
+        One Qdrant batch: a server-side ``delete_payload`` of *keys* (keys not
+        named are untouched) and the ``updated_at`` stamp. Same bypass
+        rationale, same propagating-timeout posture and the same
         unknown-point-id caveat as :meth:`set_payload`.
         """
+        from qdrant_client.http import models as qmodels
+
         collection_name = scope.mem0_collection_name(self.config.mem0.collection_prefix)
         client = await self._get_async_qdrant()
         await self._timed_write(
-            client.delete_payload(
+            client.batch_update_points(
                 collection_name=collection_name,
-                keys=keys,
-                points=[memory_id],
+                update_operations=[
+                    qmodels.DeletePayloadOperation(
+                        delete_payload=qmodels.DeletePayload(keys=keys, points=[memory_id]),
+                    ),
+                    qmodels.SetPayloadOperation(
+                        set_payload=qmodels.SetPayload(
+                            payload=_updated_at_stamp(), points=[memory_id],
+                        ),
+                    ),
+                ],
             ),
             'delete_payload',
         )
@@ -763,7 +781,8 @@ class Mem0Backend:
         this is NOT a merge: every key absent from *payload* is destroyed. In
         particular the mem0-owned keys (``_MEM0_MANAGED_METADATA_KEYS``) must be
         read back and re-attached by the caller, or the point becomes unreadable
-        by mem0's own ``get``/``search``.
+        by mem0's own ``get``/``search``. The one exception is ``updated_at``:
+        this write stamps it, superseding whatever value the caller re-attached.
 
         Same bypass rationale, same propagating-timeout posture and the same
         unknown-point-id caveat as :meth:`set_payload`.
@@ -773,7 +792,7 @@ class Mem0Backend:
         await self._timed_write(
             client.overwrite_payload(
                 collection_name=collection_name,
-                payload=payload,
+                payload={**payload, **_updated_at_stamp()},
                 points=[memory_id],
             ),
             'overwrite_payload',

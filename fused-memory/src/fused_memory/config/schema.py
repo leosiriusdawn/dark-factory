@@ -1074,9 +1074,10 @@ class ProceduralTopicCluster(BaseModel):
         description=(
             'Opt-in subset of phrases that qualify this cluster ALONE, bypassing '
             'min_phrase_hits (task 3054). Reserved for phrases so distinctive they '
-            'cannot appear incidentally -- identifier-shaped names like a tool or '
-            'handler name -- NEVER generic tokens or common commands, which would '
-            'turn every incidental mention into a false block. Every entry must '
+            'cannot appear incidentally -- identifier-shaped names like a private '
+            'handler name -- NEVER a public tool name (notes enumerate those, task '
+            '4815), generic tokens or common commands, which would turn every '
+            'incidental mention into a false block. Every entry must '
             'also appear in phrases (compared case-insensitively); a stray entry '
             'is rejected at config load rather than silently matching nothing.'
         ),
@@ -1214,8 +1215,8 @@ def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
     incident response -- but it carries both defects above, so it goes too.
 
     Task 3054 then made per-phrase distinctiveness expressible: the
-    report_task_already_done cluster declares its two identifier-shaped
-    phrases ``sufficient_phrases``, so either qualifies that cluster ALONE.
+    report_task_already_done cluster declares its private handler name
+    ``sufficient_phrases``, so it qualifies that cluster ALONE.
     Before that, a write naming one distinctive phrase from each of three
     clusters reached no cluster's ``min_phrase_hits`` and was blocked by none.
     The same task extended the plan-revalidation cluster with the warm-lane
@@ -1322,16 +1323,15 @@ def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
             # blocks NEW near-dup writes), so seeding it now stops that cluster
             # from growing further while 3011 is parked.
             #
-            # SUFFICIENCY (task 3054): the comment above argues all four
-            # phrases are distinctive literal identifiers -- yet under
-            # count-only matching none of them could block a write ALONE, so
-            # a note naming report_task_already_done while ALSO touching the
-            # plan-tools and plan-revalidation vocabularies scored exactly 1
-            # hit in each of three clusters and was blocked by none (hits do
-            # not aggregate across clusters). The two identifier-shaped
-            # phrases -- a public tool name and a PRIVATE handler name --
-            # cannot plausibly appear in off-topic text, so they are declared
-            # sufficient and now qualify this cluster on their own.
+            # SUFFICIENCY (task 3054): only the PRIVATE handler name
+            # '_handle_already_done_report' qualifies this cluster alone. The
+            # PUBLIC tool name 'report_task_already_done' was sufficient too
+            # until task 4815 measured an unrelated note that merely listed the
+            # plan-tools server's report_* tools being blocked on it alone: a
+            # public tool name is enumeration vocabulary. It still counts
+            # toward min_phrase_hits. Task 3054's straddling write stays
+            # blocked, by the plan-revalidation cluster via '.task/plan.json'
+            # + 'lane reseed'.
             #
             # The other two are deliberately NOT sufficient. 'merge-base
             # --is-ancestor' is a generic git command: a plain git-ancestry
@@ -1346,10 +1346,7 @@ def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
                 'merge-base --is-ancestor',
                 '_handle_already_done_report',
             ],
-            sufficient_phrases=[
-                'report_task_already_done',
-                '_handle_already_done_report',
-            ],
+            sufficient_phrases=['_handle_already_done_report'],
             min_phrase_hits=2,
             hint=(
                 'Known-contradictory topic (architect report_task_already_done '
