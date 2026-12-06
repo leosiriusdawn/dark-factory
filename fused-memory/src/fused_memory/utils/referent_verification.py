@@ -109,7 +109,7 @@ REFERENT_FINDING_AXES: tuple[str, ...] = ('unresolvable', 'corroborated')
 #: IT BOUNDS THE WARN-LEVEL HALF ONLY, and the INFO half is uncapped ON PURPOSE.
 #: A corroborated finding is demoted below WARNING *before* this budget is
 #: applied (see the finding loop in
-#: :meth:`EpisodeIdentityReconciler._verify_episode_referents`), so it never consumes it and
+#: :meth:`EpisodeIdentityReconciler._record_findings`), so it never consumes it and
 #: is never suppressed by it. What this constant protects is the ALERT channel —
 #: the level an operator is expected to read every line of — from being buried
 #: by the dominant legitimate ``source='metadata'`` shape. INFO is the OPT-IN
@@ -543,7 +543,7 @@ def _candidate_pool(
     destructive repair surgery. Tested FIRST, ahead of even the corroboration
     guard, because it is the strongest "do not touch this" signal available and
     must hold whatever the fact happens to cite. WHERE the set comes from is ζ's
-    concern, documented at :meth:`EpisodeIdentityReconciler._verify_episode_referents`; this
+    concern, documented at :meth:`EpisodeIdentityReconciler._ambiguity_set`; this
     function only needs it to be the PRODUCER's set, already through
     :func:`~fused_memory.utils.referent_resolution.local_referent`.
 
@@ -598,7 +598,7 @@ def _candidate_pool(
             is there evidence for", not "which targets survive".
         ambiguous: The referents the EPISODE CONTENT was ambiguous about — the
             PRODUCER's set, recovered by
-            :meth:`EpisodeIdentityReconciler._verify_episode_referents`; see there for how.
+            :meth:`EpisodeIdentityReconciler._ambiguity_set`; see there for how.
             Already through
             :func:`~fused_memory.utils.referent_resolution.local_referent`, so it
             compares equal to *endpoint* on a self-qualified spelling.
@@ -735,8 +735,8 @@ def _candidate_targets(
         processes under hash randomization — and a finding must be stable across
         runs and diffable in eta's audit. Through the shared key rather than an
         inline ``lambda`` because the ``cited`` rendering in
-        :meth:`EpisodeIdentityReconciler._verify_episode_referents` sorts for this exact
-        reason and must not drift from it.
+        :func:`~fused_memory.services.episode_identity._finding_for` sorts for this
+        exact reason and must not drift from it.
     """
     # `other_endpoint` may be None; None is simply not a member of a
     # frozenset[Referent], and typeshed types `frozenset.__sub__` as accepting
