@@ -253,7 +253,7 @@ class TestWouldSkip:
 
 class TestFloorSelector:
     def test_floor_selector_is_off_with_no_history_fields(self):
-        assert FLOOR_SELECTOR == SelectorContext(
+        expected = SelectorContext(
             selector_version='task-floor-v1',
             mode=SelectorMode.OFF,
             graph_sha=None,
@@ -261,3 +261,5 @@ class TestFloorSelector:
             wf_days=None,
             would_skip=None,
         )
+
+        assert expected == FLOOR_SELECTOR
