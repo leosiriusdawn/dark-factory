@@ -26,13 +26,16 @@ from shared.cancel_dispositions import (
     rows_to_json,
 )
 
+from fused_memory.middleware.cancel_children_gate import ExecutionOutcome
 from fused_memory.middleware.metadata_dict import raw_metadata_dict
+from fused_memory.middleware.task_interceptor import interceptor_write_succeeded
 from fused_memory.models.scope import ProjectRoot
 from fused_memory.reconciliation.journal import ReconciliationJournal
 from fused_memory.reconciliation.reconciler_escalation import (
     EscalationQueueFactory,
     file_reconciler_l1,
 )
+from fused_memory.reconciliation.write_outcome import write_error_code
 
 __all__ = [
     'BACKSTOP_AGENT_ID',
@@ -164,6 +167,13 @@ def _keys(rows: Sequence[ChildRow]) -> list[str]:
     return [row.key for row in rows]
 
 
+def _moot_reason(row: ChildRow, parent_id: str) -> str:
+    return (
+        f'review follow-up ({row.escalation_id}) of cancelled task {parent_id}: none of its '
+        f'{row.declared_files_total} declared files is on main and it has no live children'
+    )
+
+
 def render_summary(parent_id: str, residue: Sequence[ChildRow]) -> str:
     return f'Cancelled task {parent_id} left {len(residue)} live child(ren) undispositioned'
 
@@ -242,18 +252,28 @@ class CancelBackstop:
             return [_aborted(parent_id, AbortReason.ENUMERATION_FAILED)]
         actions: list[dict] = []
         candidates: list[ChildRow] = []
+        moot: list[ChildRow] = []
         for row in reading.rows:
             verdict = classify(row)
             if isinstance(verdict, Skip):
                 actions.append(await self._skip(row, verdict, parent_id=parent_id, run_id=run_id))
-            else:
-                candidates.append(row)
+                continue
+            candidates.append(row)
+            if isinstance(verdict, MootRoute):
+                moot.append(row)
         if not candidates:
             return actions
+        mooted: list[dict] = []
+        if moot:
+            mooted = await self._moot(
+                moot, parent_id=parent_id, project_root=project_root, run_id=run_id,
+            )
+        actions.extend(mooted)
         skipped, residue, measured_at = await self._corroborate(
             candidates, reading,
             parent_id=parent_id, project_root=project_root,
             superseded_by=superseded_by, run_id=run_id,
+            settled_by_moot=frozenset(action['task_id'] for action in mooted),
         )
         actions.extend(skipped)
         if residue:
@@ -293,9 +313,11 @@ class CancelBackstop:
         project_root: ProjectRoot,
         superseded_by: tuple[int, ...],
         run_id: str,
+        settled_by_moot: frozenset[str],
     ) -> tuple[list[dict], list[ChildRow], str]:
-        """The one live re-read: each candidate's fresh row decides, an absent one is settled.
-        A failed re-read keeps the first read's rows (fail open)."""
+        """The one live re-read: each candidate's fresh row decides, an absent one is settled,
+        silently when the moot route already reported it. A failed re-read keeps the first
+        read's rows (fail open)."""
         fresh = await self._read(parent_id, project_root, superseded_by)
         if fresh is None:
             logger.warning(
@@ -308,6 +330,8 @@ class CancelBackstop:
         residue: list[ChildRow] = []
         for candidate in candidates:
             row = by_key.get(candidate.key)
+            if row is None and candidate.key in settled_by_moot:
+                continue
             verdict = Skip(SweepAction.SKIPPED_SETTLED) if row is None else classify(row)
             if isinstance(verdict, Skip):
                 skipped.append(await self._skip(
@@ -316,6 +340,56 @@ class CancelBackstop:
             else:
                 residue.append(row or candidate)
         return skipped, residue, fresh.measured_at
+
+    async def _moot(
+        self, rows: Sequence[ChildRow], *, parent_id: str, project_root: ProjectRoot, run_id: str,
+    ) -> list[dict]:
+        """ONE late moot call on the parent, stamped by the backstop; an action per child it
+        cancelled. A refusal or raise is journalled; the re-read makes any child still live
+        residue."""
+        attempt: dict[str, Any] = {
+            'type': SweepAction.CANCELLED, 'parent_id': parent_id, 'task_ids': _keys(rows),
+        }
+        try:
+            resp = await self._tasks.set_task_status(
+                parent_id, 'cancelled', project_root,
+                children={
+                    row.key: {'action': 'moot', 'reason': _moot_reason(row, parent_id)}
+                    for row in rows
+                },
+                agent_id=BACKSTOP_AGENT_ID,
+                _disposition_source=DispositionSource.BACKSTOP,
+            )
+        except Exception as exc:
+            logger.warning('cancel_backstop: late moot for parent %s failed: %s', parent_id, exc)
+            await self._journal.add_run_action(
+                run_id, 'skip', 'taskmaster', 'set_task_status',
+                {**attempt, 'error': str(exc)[:200]}, causation_id=run_id,
+            )
+            return []
+        if not interceptor_write_succeeded(resp):
+            error_code = write_error_code(resp)
+            logger.warning(
+                'cancel_backstop: late moot for parent %s refused: %s', parent_id, error_code,
+            )
+            await self._journal.add_run_action(
+                run_id, 'skip', 'taskmaster', 'set_task_status',
+                {**attempt, 'error': error_code}, causation_id=run_id,
+            )
+        actions: list[dict] = []
+        for executed in resp.get('executed', ()):
+            if executed.get('outcome') != ExecutionOutcome.CANCELLED:
+                continue
+            action = {
+                'type': SweepAction.CANCELLED,
+                'task_id': str(executed['child']),
+                'parent_id': parent_id,
+            }
+            await self._journal.add_run_action(
+                run_id, 'write', 'taskmaster', 'set_task_status', action, causation_id=run_id,
+            )
+            actions.append(action)
+        return actions
 
     async def _skip(self, row: ChildRow, skip: Skip, *, parent_id: str, run_id: str) -> dict:
         action: dict[str, Any] = {'type': skip.action, 'task_id': row.key, 'parent_id': parent_id}
