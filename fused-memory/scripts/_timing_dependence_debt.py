@@ -328,7 +328,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'fused-memory/tests/test_mem0_tombstone.py': 1,
     'fused-memory/tests/test_mem0_vector_store_client.py': 1,
     'fused-memory/tests/test_memory_eval_runner.py': 1,
-    'fused-memory/tests/test_memory_service_topic_anchored_recall.py': 1,
     'fused-memory/tests/test_normalize_topic_slugs.py': 1,
     'fused-memory/tests/test_operational_routing_guard.py': 1,
     'fused-memory/tests/test_operator_signal_handler.py': 1,

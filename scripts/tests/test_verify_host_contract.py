@@ -16,10 +16,9 @@ from cli_subprocess_timeout import cli_timeout_from_env
 from orchestrator.config import GitConfig, OrchestratorConfig, VerifyCgroupMemoryConfig
 from orchestrator.verify_host_roster_file import load_roster
 from orchestrator.verify_runner import GIT_PUSH_SSH_CONFIG, REMOTE_TOOL_PATH_PRELUDE
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from verify_host_roster_waived import with_waived
 
-pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEPLOY = REPO_ROOT / 'scripts' / 'deploy'

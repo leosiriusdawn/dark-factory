@@ -46,11 +46,12 @@ from quality_snapshot_fixtures import (
     write_files,
 )
 from quality_snapshot_identity import below_run_id_and_cost
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from df_pytest_child_env import workspace_child_env
 
-pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+# Sweeps the merge-lane cluster through merge_lane_cluster.build_report; carries the sweep ceiling by need (task 9396).
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 REPO_ROOT = Path(__file__).parents[2]
 

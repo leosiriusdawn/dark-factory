@@ -35,7 +35,7 @@ from types import SimpleNamespace
 
 import pytest
 from nested_pytest_session import run_nested_pytest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from df_pytest_isolation import (
     basetemp_rejection_reason,
@@ -44,7 +44,7 @@ from df_pytest_isolation import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 _CEILING_KEY = 'GIT_CEILING_DIRECTORIES'
 

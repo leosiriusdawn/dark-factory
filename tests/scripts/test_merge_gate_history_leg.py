@@ -51,11 +51,12 @@ from git_history_census import (
 )
 from orchestrator.config import ModuleConfig, OrchestratorConfig, _discover_module_configs
 from orchestrator.pytest_markers import locate_pytest_config, resolve_marker_expression
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from orchestrator import verify_cmd
 
-pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+# Sweeps every gate package test tree through merge_gate_history sweep(); carries the sweep ceiling by need (task 9396).
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 REPO_ROOT = Path(__file__).parents[2]
 _SWEEP_GROUP = pytest.mark.xdist_group('merge_gate_history_leg_sweep')

@@ -23,7 +23,7 @@ import pytest_asyncio
 from _fm_helpers import mock_memory_backends
 from _fm_polling import poll_until
 from _queued_write_fixtures import insert_raw_row, queued
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.middleware import dead_letter_escalator
 from fused_memory.middleware.dead_letter_escalator import (
@@ -37,7 +37,7 @@ from fused_memory.services.overreach_shadow import SIDECAR_FILENAME
 from fused_memory.services.queued_writes import QueueOperation
 from fused_memory.services.write_journal import WriteJournal
 
-pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 
 @pytest_asyncio.fixture

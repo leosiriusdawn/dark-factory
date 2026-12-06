@@ -486,16 +486,23 @@ def _codex_sandbox_mode(
 
 _CODEX_HONOURED_TOOLS = _CODEX_WRITE_TOOLS | {'Read', 'Glob', 'Grep'}
 
+# Claude Code built-ins with no codex counterpart, so a deny of one already holds on codex.
+_CODEX_ABSENT_BUILTINS = frozenset({
+    'Agent', 'ListAgents', 'ReportFindings', 'ScheduleWakeup', 'Skill', 'Workflow',
+})
+
 
 def _codex_inexpressible_tool_specs(
     allowed_tools: list[str] | None,
     disallowed_tools: list[str] | None,
 ) -> list[str]:
-    """The specs codex's sandbox axis cannot honour: all but Edit/Write (which pick the mode) and Read/Glob/Grep (which read-only permits)."""
-    return [
-        spec for spec in [*(allowed_tools or ()), *(disallowed_tools or ())]
-        if spec not in _CODEX_HONOURED_TOOLS
+    """The specs codex's sandbox axis cannot honour: all but Edit/Write (which pick the mode), Read/Glob/Grep (which read-only permits) and a deny of a built-in codex lacks."""
+    lost_allows = [spec for spec in allowed_tools or () if spec not in _CODEX_HONOURED_TOOLS]
+    lost_denies = [
+        spec for spec in disallowed_tools or ()
+        if spec not in _CODEX_HONOURED_TOOLS and spec not in _CODEX_ABSENT_BUILTINS
     ]
+    return [*lost_allows, *lost_denies]
 
 
 _TOML_BARE_KEY = re.compile(r'[A-Za-z0-9_-]+')

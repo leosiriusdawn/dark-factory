@@ -21,6 +21,8 @@ from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness
 from orchestrator.run_store import RunStore
 
+pytestmark = pytest.mark.medium
+
 _RUN_ID = 'digest-window-run'
 _LOOKBACK = timedelta(hours=24)
 
@@ -104,7 +106,6 @@ class TestRestartedDigestWindow:
 
 
 class TestRunRestoresTheWindow:
-    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_run_seeds_the_window_end_from_runs_db(
         self, tmp_path: Path, mock_orch_config: MagicMock, monkeypatch: pytest.MonkeyPatch,

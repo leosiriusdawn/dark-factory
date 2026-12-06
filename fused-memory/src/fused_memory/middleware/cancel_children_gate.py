@@ -51,12 +51,15 @@ from shared.cancel_dispositions import (
     stamp_entry,
     with_entry,
 )
+from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY
 from shared.mcp_envelope import write_failure_reason
 from shared.task_statuses import ACTIVE, TERMINAL, TaskStatus
 
 from fused_memory.backends.metadata_lookup import DEFAULT_LOOKUP_LIMIT
+from fused_memory.backends.task_backend_errors import TaskNotFoundError
 from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
 from fused_memory.backends.task_backend_types import MetadataLookupRow
+from fused_memory.middleware.followup_hold import held_by, is_holder
 from fused_memory.middleware.lock_charter_guard import extract_files
 from fused_memory.middleware.metadata_dict import raw_metadata_dict
 from fused_memory.models.scope import known_project_roots_from_env, resolve_project_id
@@ -67,6 +70,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _LIVE_STATUSES = sorted(status.value for status in ACTIVE)
+_HELD_FIELDS = ('id', 'status', 'dependencies', f'metadata.{FOLLOWUP_HOLD_METADATA_KEY}')
 LOOKUP_PAGE = 2 * DEFAULT_LOOKUP_LIMIT
 
 
@@ -159,12 +163,14 @@ def _same_disposition(
 
 @dataclass(frozen=True)
 class Relative:
-    """A task related to the parent, of any status, and where it lives."""
+    """A task related to the parent, of any status, and where it lives; ``held`` when it is
+    parked behind the parent as the parent's held follow-up."""
 
     key: ChildKey
     relation: ChildRelation
     status: str | None
     project_root: str
+    held: bool = False
 
     @property
     def task_id(self) -> int:
@@ -206,6 +212,11 @@ class Family:
     @property
     def live(self) -> tuple[Relative, ...]:
         return tuple(relative for relative in self.relatives if relative.live)
+
+    @property
+    def to_disposition(self) -> tuple[Relative, ...]:
+        """PRD §4.3's L."""
+        return tuple(relative for relative in self.live if not relative.held)
 
     def task_is_live(self, task: int) -> bool:
         """A local task's liveness from the store, relative or only stamped (PRD §4.3's V)."""
@@ -310,6 +321,25 @@ async def _external_dependents(
     return tuple(found), checked
 
 
+async def _held_behind(
+    reader: TaskBackendProtocol,
+    project_root: str,
+    parent_id: int,
+    tag: str | None,
+    parent: Mapping[str, Any] | None,
+) -> frozenset[int]:
+    """The follow-ups parked behind the parent: none unless the parent is a follow-up holder."""
+    if parent is None:
+        try:
+            parent = await reader.get_task(str(parent_id), project_root, tag)
+        except TaskNotFoundError:
+            return frozenset()
+    if not is_holder(parent):
+        return frozenset()
+    rows = (await reader.get_tasks(project_root, tag, statuses=_LIVE_STATUSES, fields=_HELD_FIELDS))['tasks']
+    return frozenset(int(str(row['id'])) for row in rows if held_by(row) == parent_id)
+
+
 def _relation(spawned: bool, dependent: bool) -> ChildRelation:
     if spawned and dependent:
         return ChildRelation.BOTH
@@ -338,9 +368,11 @@ async def enumerate_family(
     tag: str | None,
     known_roots: Mapping[str, str],
     read_live_children: bool = True,
+    parent: Mapping[str, Any] | None = None,
 ) -> Family:
-    """The parent's relatives of every status, read fresh from the store; without
-    read_live_children the family cannot say which tasks have live children."""
+    """The parent's relatives of every status, read fresh from the store, a holder's held
+    follow-ups marked held; without read_live_children the family cannot say which tasks
+    have live children. *parent* is the parent's row when the caller has just read it."""
     project_id = resolve_project_id(project_root)
     spawned = await _spawned_from(reader, project_root, parent_id, tag)
     edges = await reader.get_dependency_edges(project_root, tag)
@@ -351,12 +383,14 @@ async def enumerate_family(
         if task.isdecimal()
     }
     dependents = {task for task, deps in depends_on.items() if parent_id in deps}
+    held = await _held_behind(reader, project_root, parent_id, tag, parent)
     local = tuple(
         Relative(
             key=task,
             relation=_relation(task in spawned, task in dependents),
             status=statuses.get(task, spawned.get(task)),
             project_root=project_root,
+            held=task in held,
         )
         for task in sorted(set(spawned) | dependents)
         if task != parent_id
@@ -446,7 +480,7 @@ async def live_rows(
     limit: int | None = None,
 ) -> tuple[ChildRow, ...]:
     """The first *limit* live children's rows in key order (all of them by default)."""
-    ordered = sorted(family.live, key=lambda relative: _key_order(relative.key))[:limit]
+    ordered = sorted(family.to_disposition, key=lambda relative: _key_order(relative.key))[:limit]
     return tuple([
         await child_row(reader, family, relative, superseded_by=superseded_by, tag=tag)
         for relative in ordered
@@ -461,7 +495,7 @@ async def _capped_children(
         reader, family,
         superseded_by=request.superseded_by, tag=request.tag, limit=PAYLOAD_ID_CAP,
     )
-    return {'children': rows_to_json(rows), 'children_total': len(family.live)}
+    return {'children': rows_to_json(rows), 'children_total': len(family.to_disposition)}
 
 
 def parse_parent_id(task_id: str) -> int:
@@ -599,10 +633,10 @@ def _target_status(family: Family) -> dict[int, TaskStatus | None]:
 
 
 def _defaulted_keep(family: Family, request: CancelRequest) -> set[ChildKey]:
-    live_keys = {relative.key for relative in family.live}
+    to_disposition = {relative.key for relative in family.to_disposition}
     return {
         task for task in request.superseded_by
-        if task in live_keys and task not in request.children
+        if task in to_disposition and task not in request.children
     }
 
 
@@ -610,9 +644,9 @@ def _uncovered(
     family: Family, request: CancelRequest, dispositioned: Collection[ChildKey],
 ) -> tuple[set[ChildKey], set[ChildKey]]:
     """The live children nothing covers, and the named superseders defaulted to keep."""
-    live_keys = {relative.key for relative in family.live}
+    to_disposition = {relative.key for relative in family.to_disposition}
     defaulted_keep = _defaulted_keep(family, request)
-    uncovered = live_keys - set(dispositioned) - defaulted_keep - request.co_cancelled
+    uncovered = to_disposition - set(dispositioned) - defaulted_keep - request.co_cancelled
     return uncovered, defaulted_keep
 
 
@@ -1137,6 +1171,7 @@ class CancelChildrenGate:
         tag: str | None,
         agent_id: str | None,
         known_roots: Mapping[str, str],
+        parent: Mapping[str, Any],
     ) -> Family:
         family = await enumerate_family(
             reader,
@@ -1144,6 +1179,7 @@ class CancelChildrenGate:
             project_root=project_root,
             tag=tag,
             known_roots=known_roots,
+            parent=parent,
         )
         if not family.external_dependents_checked:
             await self._journal(
@@ -1185,6 +1221,7 @@ class CancelChildrenGate:
             tag=tag,
             agent_id=agent_id,
             known_roots=self._known_roots(),
+            parent=parent,
         )
         view = CancelChildrenView(
             task_id=parent_id,
@@ -1210,10 +1247,12 @@ class CancelChildrenGate:
         parent = await reader.get_task(request.task_id, request.project_root, request.tag)
         status = parent.get('status')
         if status == TaskStatus.CANCELLED and request.carries_dispositions:
-            return await self._late(request, parent, reader=reader, writer=writer)
+            return await self._late(
+                request, parent, reader=reader, writer=writer, transition=transition,
+            )
         if status == TaskStatus.CANCELLED or (status == TaskStatus.DONE and not request.reopens):
             return await transition(None)
-        family, stamped = await self._family_and_stamped(request, reader)
+        family, stamped = await self._family_and_stamped(request, reader, parent)
         request = _with_batch(request, family, stamped)
         verdict = coverage(request, family, stamped=stamped.keys())
         if not isinstance(verdict, Covered | Undispositioned) or (
@@ -1230,7 +1269,7 @@ class CancelChildrenGate:
             executed=executed,
             defaulted_keep=verdict.defaulted_keep,
             already_terminal=verdict.already_terminal,
-            reports_children=bool(family.live) or request.names_children,
+            reports_children=bool(family.to_disposition) or request.names_children,
             prechecked_undispositioned=(
                 verdict.uncovered if isinstance(verdict, Undispositioned) else frozenset()
             ),
@@ -1241,7 +1280,7 @@ class CancelChildrenGate:
         return {**result, **plan.result_fields()}
 
     async def _family_and_stamped(
-        self, request: CancelRequest, reader: TaskBackendProtocol,
+        self, request: CancelRequest, reader: TaskBackendProtocol, parent: Mapping[str, Any],
     ) -> tuple[Family, dict[ChildKey, Stamped]]:
         known_roots = self._known_roots()
         family = await self.enumerate(
@@ -1251,6 +1290,7 @@ class CancelChildrenGate:
             tag=request.tag,
             agent_id=request.agent_id,
             known_roots=known_roots,
+            parent=parent,
         )
         stamped = (
             await _stamped_for_parent(reader, request, known_roots)
@@ -1265,10 +1305,13 @@ class CancelChildrenGate:
         *,
         reader: TaskBackendProtocol,
         writer: TaskWriter,
+        transition: Transition,
     ) -> dict[str, Any]:
         """PRD §4.9: dispositions for a parent already cancelled. Only the subset named is
-        executed (no coverage), and the parent's own transition is never re-entered."""
-        family, stamped = await self._family_and_stamped(request, reader)
+        executed (no coverage). A follow-up holder's own transition then runs with no plan,
+        after the child writes and never around them, so ``release_holder`` finishes a
+        release that stopped partway."""
+        family, stamped = await self._family_and_stamped(request, reader, parent)
         verdict = coverage(request, family, stamped=stamped.keys())
         if not isinstance(verdict, Covered | Undispositioned):
             return await self._refusal_payload(verdict, request, family, reader)
@@ -1288,7 +1331,12 @@ class CancelChildrenGate:
             result['superseded_by_stamped'] = await _stamp_superseded_by(
                 request, parent, writer,
             )
-        return result
+        if not is_holder(parent):
+            return result
+        released = await transition(None)
+        if write_failure_reason(released) is not None:
+            return {**released, **executed_fields(executed)}
+        return {**released, **result}
 
     async def verify(self, plan: CancelPlan, reader: TaskBackendProtocol) -> dict[str, Any] | None:
         """The second enforcement point, under the parent's write lock: every live child,
@@ -1307,7 +1355,7 @@ class CancelChildrenGate:
         )
         uncovered: set[ChildKey] = set()
         defaulted_keep: set[ChildKey] = set()
-        if family.live:
+        if family.to_disposition:
             stamped = await _stamped_for_parent(reader, request, known_roots)
             dispositioned = [
                 key for key, stamp in stamped.items() if _stamp_covers(key, stamp, family)

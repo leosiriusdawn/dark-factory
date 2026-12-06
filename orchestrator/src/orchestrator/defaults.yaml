@@ -214,7 +214,14 @@ suggestion_triage_threshold: 10
 # progress extension (see timeouts.working_idle_secs).
 invocation_timeout: 7200.0
 
-# Per-role wall-clock timeout (seconds)
+# Per-role watchdog ceilings (seconds). For a role dispatched through
+# workflow.py::TaskWorkflow._invoke on the claude backend, a value is a
+# wall-clock kill only until the first assistant turn; after that it is the
+# floor of the no-new-turn idle window (see working_idle_secs below), capped by
+# invocation_timeout above. An _invoke role routed to a non-claude backend,
+# and steward and triage (steward.py::TaskSteward), keep it as a flat
+# wall-clock limit. module_tagger's value is unread: harness.py dispatches it
+# out-of-band with no timeout.
 timeouts:
   architect: 2400
   implementer: 1200
@@ -740,7 +747,7 @@ merge_deep:
   chain_reservation_timeout_secs: 7200
 
 # Chronic pool-infra flake auto-file detector (task 2358). Gated OFF until
-# reify task 5142's flaky-ledger.jsonl + CHRONIC-FLAKY marker substrate is
+# reify task 5142's flaky-ledger.jsonl + chronic-flaky WARNING line substrate is
 # confirmed on the target project's main (mirrors git.offline_lane_infra_enabled).
 chronic_flake:
   enabled: false

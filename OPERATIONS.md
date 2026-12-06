@@ -1148,6 +1148,18 @@ For any project running unattended, keep one long-running
      `cleanup_needed` → spawn an interactive `/unblock` session via `/spawn`.
    - `scope_violation` / matched `dependency_discovered` → resolve
      directly.
+     - A `scope_violation` **cancel-children residue record** (one per
+       cancelled parent whose children were never dispositioned;
+       `cancel_children` lists them; `suggested_action`
+       `/cancel-with-children <parent> --late`) is resolved by
+       `/cancel-with-children <parent> --late` (a terminal-less session
+       invokes it through the Skill tool), then
+       `resolve_issue(action='close_only')`, never `abandon`. It is filed
+       at L1, but the L1 `escalation-watcher-auto` rotation cannot run the
+       skill (it holds no Skill tool and no `set_task_status`), so it must
+       reach this session at L2: the rotation promotes it to a 1-member L2
+       per parent. Close that L2 after the late run; its cascade closes the
+       residue record.
    - `design_concern` / `risk_identified` → always a human judgment call —
      never auto-resolved.
 4. Waits for the next escalation to fire (or for a spawned sub-agent to
@@ -3996,6 +4008,20 @@ module-removal redeploy`. Code:
 `scripts/orchestrator-watchdog.py::_due_module_removals`; the git probe is
 `scripts/_watched_module_removals.py::removals_since`.
 
+**Startup residency (task 7098).** The fast path bounds how long a unit runs
+old code; a separate gate keeps the merge path, and every other path, from
+hitting `ModuleNotFoundError` inside that window. Every first-party import
+that a module loaded at startup makes inside a function must name a module the
+startup import (`orchestrator/src/orchestrator/deployed_sha.py::RUN_STARTUP_MODULE`)
+already loaded, so a running orchestrator never reads first-party source from
+disk again. The enforcing drill is
+`orchestrator/tests/test_deleted_module_drill.py`: it simulates deleting every
+not-yet-loaded first-party module and runs each deferred import. A red drill
+is fixed by hoisting the import to module level, or by making the startup
+import load the module. Dynamic `importlib.import_module` calls, and lazy
+package loads triggered by attribute access after a module-level
+`import shared`, are not exercised.
+
 Both staleness and the coordinator invoke the same
 `restart-all-orchestrators.sh` chokepoint, so **clock-stamping** is defined
 once: the script is the sole on-disk writer of the shared clock, and only on
@@ -6127,12 +6153,20 @@ claim the timer is armed; `scripts/user_timers.py check` answers that.
   anchor's constant, or the unmarked tests for the ini default. The worst
   member's per-test total must not exceed the ceiling divided by
   `shared/src/shared/testing_timeout_headroom.py::UNDER_LOAD_HEADROOM_FACTOR`.
-- **Check 2, leg budget.** A registered verify leg whose tracked tree holds a
-  whole-tree guard family member must declare a `verify_command_timeout_secs`
-  of at least
-  `shared/src/shared/whole_tree_guard_family.py::min_leg_budget_for_family(W)`.
-  W is the leg's longest green `test` command in the archived summaries. A leg
-  with no green run is reported `no_run` and is not judged.
+- **Check 2, leg budget.** A registered verify leg whose collectable tests
+  spell an anchored ceiling must declare a `verify_command_timeout_secs` of at
+  least
+  `shared/src/shared/testing_ceiling_anchors.py::min_leg_budget_for_ceiling(W, ceiling)`.
+  The ceiling is the longest one the leg's tests hold
+  (`shared/src/shared/testing_ceiling_anchors.py::longest_spelled_ceiling`),
+  and each report line names it. W is the leg's longest green `test` command
+  in the archived summaries. A leg with no green run is reported `no_run`; a
+  leg holding no anchored ceiling is reported `no_anchored_ceiling`. Neither
+  is judged. The merge gate's
+  `tests/scripts/test_module_verify_budgets.py::test_every_leg_outlasts_the_longest_ceiling_its_tests_carry`
+  applies the same floor. It also covers the repo-root fallback chain and the
+  merge-history leg. The fallback chain is a recorded exception
+  (`LEGS_SHORT_OF_THEIR_CEILING`, esc-9396-1).
 - **Where findings go.** Each breach is one `escalate_info` (`risk_identified`,
   agent role `timeout-headroom-selfcheck`). Its opaque `task_id` slot is
   `timeout-headroom:<kind>:<subject>:<bound>`, where `<kind>` is

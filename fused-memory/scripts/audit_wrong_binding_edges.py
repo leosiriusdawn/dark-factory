@@ -455,7 +455,7 @@ def classify_edge(
     """Every endpoint of one edge that the *fact* fails to name.
 
     THE RULE, mirroring the write-time guard's ``set-membership`` check in
-    ``episode_identity.py::EpisodeIdentityReconciler._verify_episode_referents``
+    ``episode_identity.py::EpisodeIdentityReconciler._verification_findings``
     deliberately, so the retrospective and live views of one defect cannot
     drift into two different verdicts: for
     EACH endpoint whose name parses as a task label, if the fact names at

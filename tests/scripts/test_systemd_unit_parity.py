@@ -13,9 +13,8 @@ import pathlib
 
 import pytest
 import systemd_unit_parity as parity
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 TOOL = "t"
 VERDICT = "[t] verdict "

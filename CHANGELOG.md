@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- The `escalation-watcher-auto` rotation now promotes a cancel-children residue record (a `scope_violation` with `cancel_children` set) to its own 1-member L2 per cancelled parent, root_cause `cancel-children-residue:<parent>`, with explicit `severity='blocking'`. Before, its cancelled subject let the rotation close it as stale, resume it or file it as work, leaving the parent's children undecided. The rotation also never closes an L2 holding one under the `stale_task_scoped` carve-out. Whoever resolves that L2 runs `/cancel-with-children <parent> --late`, then closes the L2; its cascade closes the residue record (task 12874).
 - `submit_task` now stamps a filing whose origin project differs from the project it goes into: `metadata.filed_from_project` is set to the origin, and the description opens with a cross-project provenance sentence naming both projects. The origin is the in-flight reconciliation run named by `metadata._causation_id` (`ReconciliationHarness.project_of_run`), else the declared `filed_from_project`. Before, a Stage 2 filing from one project's reconciliation into another read as the target project's own work. The Stage 2 prompt now tells reconciliation agents to write a cross-project filing in the target project's terms and to set `filed_from_project`. Only the `submit_task` MCP tool stamps; a direct in-process `TaskInterceptor.submit_task` caller gets no stamp (`docs/task-authoring.md` §1 "Filing into another project") (task 4868; tasks 3428, 3432).
 - The five park-stop trip knobs (`park_stop_enabled`, `park_stop_parked_threshold`, `park_stop_parked_window_hours`, `park_stop_streak_threshold`, `park_stop_streak_window_secs`) are now hot-reloadable (green tier), like their `digest_ewa_*` siblings. A widened window does not restore transitions already evicted. A park-stop trip or streak record (agent_role `orchestrator-park-stop`) no longer counts toward the EWA numerator: it joins the starvation watchdog's and the EWA trip's own reports in `digest._OBSERVATION_ROLES` (task 12749).
 - `consolidate_memories`' retain arm now refuses a peer already stamped into another topic instead of silently moving it off that topic's scroll: the peer is left untouched and reported in `retain_failures` as `RetainedPeerInOtherTopic`, with its `current_topic`, while the other peers are still tagged. This matches the automatic consolidation path's `member_different_topic`; both read one predicate, `fused_memory/topic_marker.py::is_stamped_with_other_topic`. A deliberate re-home is one `update_memory` `metadata_patch` (task 5967).
@@ -23,6 +24,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - fused-memory's task-mention scan (`fused_memory/utils/canonical_labels.py::scan_content`) now refuses digits glued to a letter or underscore (`task 8c7e163fcf` and `reify:8c7e163` yield nothing, no longer Task 8 and reify:8), reads every number of a `tasks A, B and C` / `tasks A/B` list after the plural task word (not only the first), and, given a project registry, reads `Reify task N` and `in reify, task N` as `reify:N` instead of the local Task N. Write-time derived referents (`utils/referent_resolution.py::resolve_referents`) change accordingly; without a registry the project-name reading is off (task 10082).
 
 ### Added
+
+#### The `/cancel-with-children` skill and its prose sites (task 8146)
+
+A new skill, `skills/cancel-with-children/SKILL.md`, cancels a task together
+with a disposition for every live child: it reads `get_cancel_children`,
+decides each child with the decision table, and makes one
+`set_task_status(<id>, 'cancelled', children=..., superseded_by=...)` call, or
+`resolve_issue(action='abandon', ...)` when an L2 holds the task. Its `--late`
+mode resolves a cancel-children residue record, followed by `close_only`.
+`setup-host.sh` §8 wires it into `~/.claude/skills` (re-run it on an existing
+host). Contract: `plans/cancel-with-children-prd.md` §4.13, §4.15 and §5.
+
+- The skill's table is rendered from
+  `shared/src/shared/cancel_dispositions.py::DECISION_TABLE` and pinned to that
+  render by `tests/scripts/test_cancel_with_children_skill.py`.
+- Recon Stage 2 renders the shared cancel-children rules inside its Authority
+  Model, lists `get_cancel_children` among its tools, and points every cancel
+  instruction, in the system prompt and the user payload, at those rules. The
+  blanket "update dependent tasks" instruction is gone.
+- The escalation-watcher's supersession carve-out cancels through the skill,
+  and `irreversible_deletion` narrows to cancels that lose content (D7). A
+  `scope_violation` residue record is resolved with the skill's `--late` mode,
+  then `close_only`.
+- A review-all `cancel` lead action may carry `children`; the clerk passes it,
+  with `target` as `superseded_by`, in one `set_task_status`.
 
 #### The later gates age a task from its first-eligible stamp (task 9934)
 

@@ -52,7 +52,7 @@ from typing import Any
 
 import pytest
 from orchestrator.config import ModuleConfig
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from verify_command_invariants import (
     PYRIGHT,
     anchor_split,
@@ -61,7 +61,7 @@ from verify_command_invariants import (
     required_segment,
 )
 
-pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 

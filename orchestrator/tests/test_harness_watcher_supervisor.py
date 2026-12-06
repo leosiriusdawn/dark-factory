@@ -26,6 +26,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
 from _orch_helpers import _init_harness_state_for_test
 from _roles_helpers import tool_is_granted
 from escalation import watcher
@@ -51,6 +52,8 @@ from orchestrator.harness import (
 )
 from orchestrator.pause_policy import PAUSE_POLICY, PauseClass
 from orchestrator.scheduler import Scheduler
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # step-3: Config field presence and defaults
@@ -2428,6 +2431,7 @@ def _make_run_wired_harness(tmp_path: Path) -> tuple:
     return h, parent
 
 
+@pytest.mark.usefixtures('no_leftover_verify_scopes')
 class TestWatcherSupervisorRunWiring:
     """Behavioral run()-lifecycle test replacing the brittle source-guard meta-tests.
 
@@ -2444,7 +2448,6 @@ class TestWatcherSupervisorRunWiring:
     un-wiring.
     """
 
-    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_start_watcher_supervisor_called_once(self, tmp_path: Path) -> None:
         """_start_watcher_supervisor is called exactly once during run()."""
@@ -2453,7 +2456,6 @@ class TestWatcherSupervisorRunWiring:
             await h.run(prd_path=None)
         h._start_watcher_supervisor.assert_called_once()
 
-    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_start_watcher_supervisor_before_dismiss_stale(self, tmp_path: Path) -> None:
         """Startup block: _start_watcher_supervisor appears BEFORE _dismiss_stale_escalations
@@ -2492,7 +2494,6 @@ class TestWatcherSupervisorRunWiring:
             f'_dismiss_stale_escalations (idx={dismiss_idx}); calls: {call_strs}'
         )
 
-    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_stop_watcher_supervisor_awaited_before_mcp_stop(
         self, tmp_path: Path

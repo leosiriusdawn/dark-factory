@@ -32,7 +32,6 @@ from typing import NamedTuple
 import pytest
 from script_virtual_clock import VirtualClock, install_virtual_clock
 from shared.testing_own_time import OwnTimeClock
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 # The repo-wide deploy-clock guard's OWN snapshot/compare (task 3797), reused
 # rather than re-implemented here: two copies of the same "(bytes, mtime_ns) or
@@ -58,7 +57,7 @@ from df_pytest_isolation import (
     wait_proof_grace_secs,
 )
 
-pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 SCRIPT = Path(__file__).parent.parent / "restart-all-orchestrators.sh"
 # SYNTHETIC, not the real `orchestrator-reify.service` this used to be (task

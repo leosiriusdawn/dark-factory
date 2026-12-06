@@ -24,9 +24,8 @@ from real_task_store import FixtureStore
 from shared.mcp_session import McpCallError, McpFailureKind
 from shared.testing_mcp_stub import StubAnswer, StubMcpServer
 from shared.testing_sockets import refused_port
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 RUN = 'review-dark_factory-20261109-1'
 OTHER_RUN = 'hotspot-survey-dark_factory-20261101-1'

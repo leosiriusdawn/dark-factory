@@ -24,7 +24,6 @@ from _fm_git_repos import _init_git_repo, git_stdout
 from shared import task_deferral
 from shared.cancel_dispositions import CancelDispositionEntryVariant
 from shared.project_layout import tasks_db
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.backends.task_backend_errors import DeferralWriteAuthorityError
@@ -39,7 +38,7 @@ from fused_memory.reconciliation.targeted import TargetedReconciler
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.write_journal import WriteJournal
 
-pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 _EVENT_PEEK_LIMIT = 1000
 

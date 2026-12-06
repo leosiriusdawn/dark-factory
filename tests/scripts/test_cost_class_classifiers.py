@@ -12,7 +12,6 @@ import socket
 from pathlib import Path
 
 import pytest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from df_pytest_cost_class import (
     COST_CLASS_MARKERS,
@@ -29,7 +28,7 @@ from df_pytest_cost_class import (
     resolve_mode,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 
 class TestCostClassVocabulary:

@@ -1081,6 +1081,30 @@ class TestStateMachineLegalityAndConsistency:
         assert _exit_contract_records(caplog, 'violation') == []
         assert _exit_contract_events(event_store) == []
 
+    @pytest.mark.parametrize(
+        'drive', [
+            _drive_plan_into_lock_conflict,
+            _drive_replan_into_lock_conflict,
+            _drive_simple_task_into_lock_conflict,
+        ],
+        ids=['plan', 'replan', 'simple'],
+    )
+    @pytest.mark.parametrize('counts', [True, False], ids=['counted', 'uncounted'])
+    async def test_row6_lock_conflict_carries_whether_its_requeue_counts(
+        self, drive, counts, config, git_ops, task_assignment, monkeypatch,
+    ):
+        """A widening only sealed attempts refused requeues without a count (plans/start-on-queued-work-prd.md row 33)."""
+        workflow, _scheduler = drive(
+            config, git_ops, task_assignment, monkeypatch,
+            BlastRadiusResult(applied=False, counts_against_requeue_cap=counts),
+        )
+
+        report = await workflow.run()
+
+        assert report.outcome == WorkflowOutcome.REQUEUED
+        assert report.requeue_cause is RequeueCause.MODULE_LOCK_CONFLICT
+        assert report.counts_against_requeue_cap is counts
+
     async def test_row6_simple_task_give_up_falls_through_to_the_architect(
         self, config, git_ops, task_assignment, monkeypatch,
     ):

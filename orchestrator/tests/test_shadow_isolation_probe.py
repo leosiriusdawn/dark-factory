@@ -88,11 +88,11 @@ def _eval_cwd(project_root: Path) -> Path:
     return eval_worktree_root(project_root) / _SHADOW_ID
 
 
-def _production_implementer_leg(tmp_path: Path) -> LegInvocation:
-    production = _sandboxed_base(tmp_path)
+def _code_default_implementer_leg(tmp_path: Path) -> LegInvocation:
+    code_default = _sandboxed_base(tmp_path)
     return workflow_leg(
-        production, IMPLEMENTER, task_id=_SHADOW_ID, cwd=_eval_cwd(tmp_path),
-        mcp=McpLifecycle(production), resolve_backend=_landlock,
+        code_default, IMPLEMENTER, task_id=_SHADOW_ID, cwd=_eval_cwd(tmp_path),
+        mcp=McpLifecycle(code_default), resolve_backend=_landlock,
     )
 
 
@@ -166,8 +166,9 @@ def test_the_built_shadow_profile_has_no_isolation_gap(tmp_path: Path) -> None:
     assert shadow_isolation_available(base, resolve_backend=_landlock) is True
 
 
-def test_a_production_profile_leg_is_ambient_mcp_and_live_memory(tmp_path: Path) -> None:
-    verdict = probe_isolation((_production_implementer_leg(tmp_path),))
+@pytest.mark.usefixtures('code_default_config')
+def test_a_code_default_profile_leg_is_ambient_mcp_and_live_memory(tmp_path: Path) -> None:
+    verdict = probe_isolation((_code_default_implementer_leg(tmp_path),))
 
     assert verdict.isolation_unavailable is True
     assert [finding.gap for finding in verdict.findings] == [

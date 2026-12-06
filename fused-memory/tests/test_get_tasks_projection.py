@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
+import re
 import sqlite3
 import subprocess
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -20,7 +22,6 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 from shared.project_layout import tasks_db
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.backends.task_projection import (
@@ -35,7 +36,7 @@ from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.server.tools import create_mcp_server
 
-pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 _FULL_ROW: dict[str, Any] = {
     'id': '7',
@@ -176,6 +177,13 @@ class ProjectionStack:
     def corrupt(self, task_id: str, raw: str) -> None:
         with contextlib.closing(sqlite3.connect(tasks_db(self.root))) as conn, conn:
             conn.execute('UPDATE tasks SET metadata = ? WHERE id = ?', (raw, int(task_id)))
+
+    def link(self, task_id: str, depends_on: str, tag: str = 'master') -> None:
+        with contextlib.closing(sqlite3.connect(tasks_db(self.root))) as conn, conn:
+            conn.execute(
+                'INSERT INTO dependencies (tag, task_id, depends_on) VALUES (?, ?, ?)',
+                (tag, int(task_id), int(depends_on)),
+            )
 
     async def bulk_seed(self, n: int) -> list[tuple[str, str]]:
         """Seed ``n`` tasks cycling over ``_BULK_STATUS_CYCLE``; return their (id, status).
@@ -326,6 +334,266 @@ async def test_none_fields_returns_the_unprojected_rows(projection_stack):
     omitted = await projection_stack.interceptor.get_tasks(projection_stack.root)
 
     assert explicit == omitted
+
+
+# ── The projection runs in SQL: exactness and the malformed-metadata gate ──
+
+_EDGE_METADATA_TEXT = (
+    '{"prd_path": "plans/e.md", "flag": true, "off": false, "nothing": null,'
+    ' "nested": {"a": [1, {"b": "c"}], "d": {}}, "quoted": "say \\"hi\\" \\u00e9 ☃",'
+    ' "real": 0.12345678901234568, "negzero": -0.0, "huge": 1e300,'
+    ' "bigint": 12345678901234567890, "files": ["a.py"], "unrequested": 1}'
+)
+
+_EXACTNESS_PROJECTIONS: list[list[str]] = [
+    ['id', 'metadata.prd_path', 'metadata.flag'],
+    [
+        'title', 'status', 'priority', 'dependencies', 'updatedAt',
+        'metadata.files', 'metadata.prd_path', 'metadata.flag', 'metadata.off',
+        'metadata.nothing', 'metadata.nested', 'metadata.quoted', 'metadata.real',
+        'metadata.negzero', 'metadata.huge', 'metadata.bigint', 'metadata.absent',
+    ],
+    ['id', 'created_at', 'created_at_source'],
+    ['metadata'],
+    ['id', 'status'],
+]
+
+
+async def _seed_exactness_population(stack: ProjectionStack) -> None:
+    edge = await stack.seed('pending', {'prd_path': 'x'})
+    stack.corrupt(edge, _EDGE_METADATA_TEXT)
+    await stack.seed('done', {'prd_path': 'plans/plain.md', 'other': 1})
+    await stack.seed('pending', None)
+    unparseable = await stack.seed('done', {'prd_path': 'y'})
+    stack.corrupt(unparseable, 'not json {')
+    not_an_object = await stack.seed('pending', {'prd_path': 'z'})
+    stack.corrupt(not_an_object, '[1, 2]')
+    duplicated = await stack.seed('blocked', {'prd_path': 'w'})
+    stack.corrupt(duplicated, '{"prd_path": "first", "flag": 1, "prd_path": "last"}')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('statuses', [None, ['pending', 'done']])
+@pytest.mark.parametrize('fields', _EXACTNESS_PROJECTIONS)
+async def test_a_projected_read_equals_the_projection_of_the_unprojected_rows(
+    projection_stack, fields, statuses,
+):
+    await _seed_exactness_population(projection_stack)
+    projection = parse_task_projection(fields)
+    assert projection is not None
+
+    unprojected = (await projection_stack.interceptor.get_tasks(
+        projection_stack.root, statuses=statuses,
+    ))['tasks']
+    projected = (await projection_stack.interceptor.get_tasks(
+        projection_stack.root, statuses=statuses, fields=fields,
+    ))['tasks']
+
+    assert json.dumps(projected) == json.dumps([projection.apply(row) for row in unprojected])
+
+
+@pytest.mark.asyncio
+async def test_unprojected_rows_still_carry_the_created_at_pair(projection_stack):
+    await _seed_exactness_population(projection_stack)
+
+    rows = (await projection_stack.interceptor.get_tasks(projection_stack.root))['tasks']
+
+    assert rows
+    assert all(tuple(row) == TASK_ROW_KEYS for row in rows)
+
+
+_BACKEND_LOGGER = 'fused_memory.backends.sqlite_task_backend'
+
+
+def _malformed_metadata_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        record.getMessage() for record in caplog.records
+        if record.name == _BACKEND_LOGGER
+        and record.levelno == logging.WARNING
+        and 'malformed metadata JSON' in record.getMessage()
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('raw', ['not json {', '[1, 2]'])
+async def test_a_projection_naming_no_metadata_never_reads_a_malformed_row(
+    projection_stack, caplog, raw,
+):
+    task_id = await projection_stack.seed('pending', {'prd_path': 'p'})
+    projection_stack.corrupt(task_id, raw)
+
+    with caplog.at_level(logging.WARNING, logger=_BACKEND_LOGGER):
+        result = await projection_stack.interceptor.get_tasks(
+            projection_stack.root, fields=['id', 'status'],
+        )
+
+    assert result['tasks'] == [{'id': task_id, 'status': 'pending'}]
+    assert _malformed_metadata_warnings(caplog) == []
+
+
+@pytest.mark.asyncio
+async def test_a_projection_naming_a_metadata_key_still_warns_on_a_malformed_row(
+    projection_stack, caplog,
+):
+    task_id = await projection_stack.seed('pending', {'prd_path': 'p'})
+    projection_stack.corrupt(task_id, 'not json {')
+
+    with caplog.at_level(logging.WARNING, logger=_BACKEND_LOGGER):
+        result = await projection_stack.interceptor.get_tasks(
+            projection_stack.root, fields=['metadata.prd_path'],
+        )
+
+    assert result['tasks'] == [{'id': task_id, 'metadata': {}}]
+    warnings = _malformed_metadata_warnings(caplog)
+    assert len(warnings) == 1
+    assert f'id={task_id} ' in warnings[0]
+
+
+# ── The windowed page seam: get_task_page ───────────────────────────────
+
+
+def _page_readers(stack: ProjectionStack) -> tuple[Any, Any]:
+    return stack.backend, stack.interceptor
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('limit', 'offset'), [(1, 0), (7, 3), (40, 25), (100, 0)])
+@pytest.mark.parametrize('fields', [None, ['id', 'status', 'metadata.prd_path']])
+async def test_a_page_is_the_window_of_the_unpaged_read(projection_stack, fields, limit, offset):
+    await projection_stack.bulk_seed(60)
+    statuses = ['done', 'pending']
+    unpaged = (await projection_stack.interceptor.get_tasks(
+        projection_stack.root, statuses=statuses, fields=fields,
+    ))['tasks']
+
+    for reader in _page_readers(projection_stack):
+        page = await reader.get_task_page(
+            projection_stack.root, statuses=statuses, fields=fields,
+            limit=limit, offset=offset,
+        )
+        assert page == {'tasks': unpaged[offset:offset + limit], 'total': len(unpaged)}
+
+
+@pytest.mark.asyncio
+async def test_a_page_past_the_end_is_empty_and_still_reports_the_total(projection_stack):
+    seeded = await projection_stack.bulk_seed(9)
+    done = [task_id for task_id, status in seeded if status == 'done']
+
+    for reader in _page_readers(projection_stack):
+        page = await reader.get_task_page(
+            projection_stack.root, statuses=['done'], limit=5, offset=50,
+        )
+        assert page == {'tasks': [], 'total': len(done)}
+
+
+@pytest.mark.asyncio
+async def test_an_empty_statuses_list_pages_nothing(projection_stack):
+    await projection_stack.bulk_seed(3)
+
+    for reader in _page_readers(projection_stack):
+        page = await reader.get_task_page(
+            projection_stack.root, statuses=[], limit=5, offset=0,
+        )
+        assert page == {'tasks': [], 'total': 0}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fields', [None, ['metadata.prd_path']])
+async def test_only_malformed_metadata_inside_the_window_is_decoded(
+    projection_stack, caplog, fields,
+):
+    inside = await projection_stack.seed('pending', {'prd_path': 'a'})
+    await projection_stack.seed('pending', {'prd_path': 'b'})
+    outside = await projection_stack.seed('pending', {'prd_path': 'c'})
+    projection_stack.corrupt(inside, 'not json {')
+    projection_stack.corrupt(outside, '[1, 2]')
+
+    with caplog.at_level(logging.WARNING, logger=_BACKEND_LOGGER):
+        page = await projection_stack.interceptor.get_task_page(
+            projection_stack.root, fields=fields, limit=2, offset=0,
+        )
+
+    assert page['total'] == 3
+    assert page['tasks'][0]['id'] == inside
+    assert page['tasks'][0]['metadata'] == {}
+    warnings = _malformed_metadata_warnings(caplog)
+    assert len(warnings) == 1
+    assert f'id={inside} ' in warnings[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('limit', 'offset', 'named'),
+    [(0, 0, '0'), (-3, 0, '-3'), (5, -1, '-1'), (True, 0, 'True'), (5, '2', "'2'")],
+)
+async def test_an_invalid_window_reaching_the_backend_raises_naming_the_value(
+    projection_stack, limit, offset, named,
+):
+    await projection_stack.seed('pending')
+
+    with pytest.raises(ValueError, match=re.escape(named)):
+        await projection_stack.backend.get_task_page(
+            projection_stack.root, limit=limit, offset=offset,
+        )
+
+
+# ── Dependencies: read only for the tasks returned, and only when projected ──
+
+
+def _dependencies_of(tasks: list[dict[str, Any]]) -> list[tuple[str, list[int]]]:
+    return [(task['id'], task['dependencies']) for task in tasks]
+
+
+@pytest.mark.asyncio
+async def test_every_read_shape_carries_each_returned_task_s_own_dependencies(projection_stack):
+    seeded = await projection_stack.bulk_seed(12)
+    ids = [task_id for task_id, _ in seeded]
+    edges = [
+        (ids[i], ids[j]) for i in range(len(ids)) for j in range(i) if (7 * i + j) % 3 == 0
+    ]
+    for task_id, depends_on in edges:
+        projection_stack.link(task_id, depends_on)
+    projection_stack.link(ids[0], ids[1], tag='other')
+    expected = [
+        (task_id, sorted(int(dep) for task, dep in edges if task == task_id)) for task_id in ids
+    ]
+    statuses = ['done', 'pending']
+    status_of = dict(seeded)
+    interceptor, root = projection_stack.interceptor, projection_stack.root
+
+    whole = (await interceptor.get_tasks(root))['tasks']
+    filtered = (await interceptor.get_tasks(
+        root, statuses=statuses, fields=['dependencies'],
+    ))['tasks']
+
+    assert _dependencies_of(whole) == expected
+    assert _dependencies_of(filtered) == [
+        (task_id, deps) for task_id, deps in expected if status_of[task_id] in statuses
+    ]
+    for limit, offset in ((1, 0), (4, 3), (5, 9)):
+        page = await interceptor.get_task_page(
+            root, fields=['dependencies'], limit=limit, offset=offset,
+        )
+        assert _dependencies_of(page['tasks']) == expected[offset:offset + limit]
+
+
+@pytest.mark.asyncio
+async def test_a_read_whose_projection_drops_dependencies_never_reads_them(projection_stack):
+    """With the dependencies table renamed away, only a read that projects them can fail."""
+    await projection_stack.bulk_seed(4)
+    with contextlib.closing(sqlite3.connect(tasks_db(projection_stack.root))) as conn, conn:
+        conn.execute('ALTER TABLE dependencies RENAME TO dependencies_hidden')
+    interceptor, root = projection_stack.interceptor, projection_stack.root
+
+    unpaged = await interceptor.get_tasks(root, statuses=['done'], fields=['id', 'status'])
+    paged = await interceptor.get_task_page(
+        root, fields=['metadata.prd_path'], limit=2, offset=1,
+    )
+
+    assert [task['status'] for task in unpaged['tasks']] == ['done', 'done']
+    assert (len(paged['tasks']), paged['total']) == (2, 4)
+    with pytest.raises(sqlite3.OperationalError, match='no such table: dependencies'):
+        await interceptor.get_tasks(root, fields=['dependencies'])
 
 
 # ── MCP tool face: boundary rows 1–3 (plans/dashboard-prd-lanes-prd.md §6) ──

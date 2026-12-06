@@ -817,8 +817,12 @@ class TestInterceptorSetTaskStatusLifecycleGuard:
         )
         before = _live_claimant_before()
         after = _flat(status='cancelled', claimant_run_id=None)
-        # The cancel-children gate reads the parent once before the transition does.
-        taskmaster.get_task = AsyncMock(side_effect=[before, before, after])
+        # The cancel-children gate reads the parent before the transition does, so every
+        # read answers by whether the status write has landed, not by its position.
+        async def stored(*_args: object, **_kwargs: object) -> dict:
+            return after if taskmaster.set_task_status.await_count else before
+
+        taskmaster.get_task = AsyncMock(side_effect=stored)
         filer = AsyncMock()
         interceptor.set_lifecycle_reset_filer(filer)
 

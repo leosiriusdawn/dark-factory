@@ -2311,13 +2311,14 @@ class TestDeterministicReconQueueAbsentNoticeReArms:
             'deterministic_recon_sweep', 'deterministic_recon_sweep',
         ]
 
-    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_a_second_deploy_outage_is_announced_again(
         self, tmp_path: Path,
     ) -> None:
         h = _emitting_recon_harness(tmp_path)
         queue = h._escalation_queue
+        assert queue is not None
+        queue.get_by_task = MagicMock(return_value=[_pinning_esc()])
         task = _pinned_deploy_strand()
 
         h._escalation_queue = None

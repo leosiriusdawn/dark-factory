@@ -8,14 +8,18 @@ Two checks, each judged from the durable verify archive alone:
   tree, admits it) must not exceed the ceiling divided by
   ``UNDER_LOAD_HEADROOM_FACTOR``.  Censored rows (xdist worker crashes) and
   timed-out rows (pytest-timeout kills) carry no duration of their own: they
-  are listed, never judged.  The archive's per-test rows include the
+  are listed, never judged.  So are the rows a registered retirement
+  (``shared.testing_ceiling_anchors.registered_retirements``) covers, which
+  measured code since replaced.  The archive's per-test rows include the
   timings tables remote runners ship back for their legs: those rows are
   judged with the local ones, and each anchor's worst is also reported per
   runner.
-* LEG BUDGET.  Every registered verify leg whose tree holds a whole-tree guard
-  family member must declare ``verify_command_timeout_secs >=
-  min_leg_budget_for_family(W)``, W being the leg's longest green ``test``
-  command in the archive, of any role and any command.  The recorded W lives in
+* LEG BUDGET.  Every registered verify leg whose collectable tests spell an
+  anchored ceiling must declare ``verify_command_timeout_secs >=
+  min_leg_budget_for_ceiling(W, ceiling)``, the ceiling being the longest one
+  they spell (``shared.testing_ceiling_anchors.longest_spelled_ceiling``) and W
+  the leg's longest green ``test`` command in the archive, of any role and any
+  command.  The recorded W lives in
   ``tests/scripts/test_module_verify_budgets.py`` and is cited, never read.
 
 Each breach is one :class:`Finding`, filed as an ``escalate_info`` in the
@@ -33,7 +37,7 @@ import math
 import subprocess
 import sys
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from enum import Enum, StrEnum
@@ -51,17 +55,16 @@ from shared.project_layout import default_project_root
 from shared.safe_io import atomic_write_text
 from shared.testing_ceiling_anchors import (
     CeilingAnchor,
+    RetiredMeasurement,
     evidence_floor_secs,
+    longest_spelled_ceiling,
+    min_leg_budget_for_ceiling,
     registered_anchors,
+    registered_retirements,
     required_ceiling_secs,
 )
 from shared.testing_timeout_headroom import UNDER_LOAD_HEADROOM_FACTOR
 from shared.testing_timeout_markers import TimeoutSite
-from shared.whole_tree_guard_family import (
-    WHOLE_TREE_SCAN_TEST_TIMEOUT,
-    is_whole_tree_guard_module,
-    min_leg_budget_for_family,
-)
 from verify_budget_census import Corpus, load_records, sanitise_prefix
 from verify_log_junits import JunitCorpus, JunitRun, TreeSource, read_runs
 
@@ -85,9 +88,9 @@ __all__ = [
     'RunResult',
     'ToolCall',
     'WorstRow',
-    'family_legs',
     'judge_anchors',
     'judge_legs',
+    'leg_ceilings',
     'main',
     'registered_leg_budgets',
     'run',
@@ -112,16 +115,20 @@ class LegStatus(StrEnum):
     OK = 'ok'
     BREACH = 'breach'
     NO_RUN = 'no_run'
-    NOT_IN_FAMILY = 'not_in_family'
+    NO_ANCHORED_CEILING = 'no_anchored_ceiling'
 
 
 @dataclass(frozen=True)
 class Observation:
-    """One kept junit row and the closest timeout mark it ran under at its run's tree."""
+    """One kept junit row, the closest timeout mark it ran under at its run's tree, and its run's verify leg prefix."""
 
     run: JunitRun
     case: JunitCase
     closest: TimeoutSite | None
+    leg: str
+
+    def is_retired_by(self, retirements: Iterable[RetiredMeasurement]) -> bool:
+        return any(r.covers(self.leg, self.case.classname, self.run.stamp) for r in retirements)
 
 
 @dataclass(frozen=True)
@@ -201,11 +208,12 @@ class AnchorEvidence:
 
 @dataclass(frozen=True)
 class LegEvidence:
-    """Why a family leg's budget no longer outlasts its slowest green run plus the family ceiling."""
+    """Why a leg's budget no longer outlasts its slowest green run plus the longest anchored ceiling its tests hold."""
 
     prefix: str
     budget_secs: int
-    family_ceiling_secs: int
+    held_anchor_id: str
+    held_ceiling_secs: float
     observed_worst_green_secs: float
     required_budget_secs: int
     recorded_worst_home: str
@@ -293,11 +301,12 @@ class Finding:
 
 @dataclass(frozen=True)
 class AnchorReport:
-    """One anchor's night: ``members`` counts its timed rows at or above the read floor.
+    """One anchor's night: ``members`` counts its judged rows, the timed rows at or above the read floor that no registered retirement covers.
 
-    ``worst_by_runner`` holds each runner's worst timed member, the local
+    ``worst_by_runner`` holds each runner's worst judged member, the local
     host (runner None) first, then by runner name; ``worst`` is the worst of
-    them all, the one the finding judges.
+    them all, the one the finding judges.  ``retired`` lists the timed rows a
+    retirement covers, which count towards none of these.
     """
 
     anchor_id: str
@@ -308,6 +317,7 @@ class AnchorReport:
     worst_by_runner: tuple[WorstRow, ...]
     censored: tuple[WorstRow, ...]
     timed_out: tuple[WorstRow, ...]
+    retired: tuple[WorstRow, ...]
     finding: Finding | None
 
     def record(self) -> dict[str, Any]:
@@ -321,6 +331,7 @@ class AnchorReport:
             'worst_by_runner': [asdict(row, dict_factory=_plain) for row in self.worst_by_runner],
             'censored': [asdict(row, dict_factory=_plain) for row in self.censored],
             'timed_out': [asdict(row, dict_factory=_plain) for row in self.timed_out],
+            'retired': [asdict(row, dict_factory=_plain) for row in self.retired],
             'slot': None if self.finding is None else self.finding.slot(),
         }
 
@@ -331,7 +342,7 @@ class LegReport:
 
     prefix: str
     budget_secs: int
-    in_family: bool
+    held_ceiling: CeilingAnchor | None
     worst_run: GreenRun | None
     required_budget_secs: int | None
     status: LegStatus
@@ -342,7 +353,9 @@ class LegReport:
         return {
             'prefix': self.prefix,
             'budget_secs': self.budget_secs,
-            'in_family': self.in_family,
+            'held_ceiling': None
+            if self.held_ceiling is None
+            else {'anchor_id': self.held_ceiling.anchor_id, 'ceiling_secs': self.held_ceiling.ceiling_secs},
             'worst_run': None if self.worst_run is None else asdict(self.worst_run),
             'required_budget_secs': self.required_budget_secs,
             'status': self.status.value,
@@ -351,17 +364,29 @@ class LegReport:
 
 
 def judge_anchors(
-    anchors: Iterable[CeilingAnchor], observations: Iterable[Observation]
+    anchors: Iterable[CeilingAnchor],
+    observations: Iterable[Observation],
+    retirements: Iterable[RetiredMeasurement],
 ) -> tuple[AnchorReport, ...]:
-    """Judge every anchor against the observations its population admits."""
-    observed = tuple(observations)
-    return tuple(_judge_anchor(anchor, observed) for anchor in anchors)
+    """Judge every anchor against the observations its population admits, listing the timed ones *retirements* cover."""
+    retired_by = tuple(retirements)
+    current: list[Observation] = []
+    retired: list[Observation] = []
+    for observation in observations:
+        if observation.case.outcome.has_duration and observation.is_retired_by(retired_by):
+            retired.append(observation)
+        else:
+            current.append(observation)
+    return tuple(_judge_anchor(anchor, tuple(current), tuple(retired)) for anchor in anchors)
 
 
-def _judge_anchor(anchor: CeilingAnchor, observations: tuple[Observation, ...]) -> AnchorReport:
-    members = [o for o in observations if anchor.population.admits(o.closest)]
-    timed = [o for o in members if o.case.outcome.has_duration]
-    worst = WorstRow.of(_longest(timed)) if timed else None
+def _judge_anchor(
+    anchor: CeilingAnchor, current: tuple[Observation, ...], retired: tuple[Observation, ...]
+) -> AnchorReport:
+    members = [o for o in current if anchor.population.admits(o.closest)]
+    judged = [o for o in members if o.case.outcome.has_duration]
+    retired_members = [o for o in retired if anchor.population.admits(o.closest)]
+    worst = WorstRow.of(_longest(judged)) if judged else None
     finding = None
     if worst is not None and worst.seconds > anchor.admissible_worst_secs:
         finding = Finding(
@@ -380,11 +405,12 @@ def _judge_anchor(anchor: CeilingAnchor, observations: tuple[Observation, ...]) 
         anchor_id=anchor.anchor_id,
         ceiling_secs=anchor.ceiling_secs,
         admissible_worst_secs=anchor.admissible_worst_secs,
-        members=len(timed),
+        members=len(judged),
         worst=worst,
-        worst_by_runner=_worst_by_runner(timed),
+        worst_by_runner=_worst_by_runner(judged),
         censored=_rows_of(members, CaseOutcome.CENSORED),
         timed_out=_rows_of(members, CaseOutcome.TIMED_OUT),
+        retired=tuple(WorstRow.of(o) for o in retired_members),
         finding=finding,
     )
 
@@ -454,35 +480,38 @@ def worst_green_legs(corpus: Corpus, infixes: Iterable[str]) -> dict[str, GreenR
 
 
 def judge_legs(
-    budgets: Mapping[str, int], family_legs: frozenset[str], worst_green: Mapping[str, GreenRun]
+    budgets: Mapping[str, int],
+    ceilings: Mapping[str, CeilingAnchor | None],
+    worst_green: Mapping[str, GreenRun],
 ) -> tuple[LegReport, ...]:
-    """Judge every registered leg's budget; *worst_green* is keyed by the leg's sanitised infix."""
+    """Judge every registered leg's budget against the longest anchored ceiling it holds; *worst_green* is keyed by the leg's sanitised infix."""
     return tuple(
-        _judge_leg(prefix, budgets[prefix], prefix in family_legs, worst_green.get(sanitise_prefix(prefix)))
+        _judge_leg(prefix, budgets[prefix], ceilings.get(prefix), worst_green.get(sanitise_prefix(prefix)))
         for prefix in sorted(budgets)
     )
 
 
-def _judge_leg(prefix: str, budget: int, in_family: bool, worst_run: GreenRun | None) -> LegReport:
-    if not in_family:
-        return LegReport(prefix, budget, False, worst_run, None, LegStatus.NOT_IN_FAMILY, None)
+def _judge_leg(prefix: str, budget: int, held: CeilingAnchor | None, worst_run: GreenRun | None) -> LegReport:
+    if held is None:
+        return LegReport(prefix, budget, None, worst_run, None, LegStatus.NO_ANCHORED_CEILING, None)
     if worst_run is None:
-        return LegReport(prefix, budget, True, None, None, LegStatus.NO_RUN, None)
-    required = min_leg_budget_for_family(worst_run.seconds)
+        return LegReport(prefix, budget, held, None, None, LegStatus.NO_RUN, None)
+    required = min_leg_budget_for_ceiling(worst_run.seconds, held.ceiling_secs)
     if budget >= required:
-        return LegReport(prefix, budget, True, worst_run, required, LegStatus.OK, None)
+        return LegReport(prefix, budget, held, worst_run, required, LegStatus.OK, None)
     finding = Finding(
         LegEvidence(
             prefix=prefix,
             budget_secs=budget,
-            family_ceiling_secs=WHOLE_TREE_SCAN_TEST_TIMEOUT,
+            held_anchor_id=held.anchor_id,
+            held_ceiling_secs=held.ceiling_secs,
             observed_worst_green_secs=worst_run.seconds,
             required_budget_secs=required,
             recorded_worst_home=RECORDED_LEG_WORST_HOME,
             worst_run=worst_run,
         )
     )
-    return LegReport(prefix, budget, True, worst_run, required, LegStatus.BREACH, finding)
+    return LegReport(prefix, budget, held, worst_run, required, LegStatus.BREACH, finding)
 
 
 # ---------------------------------------------------------------------------
@@ -555,10 +584,10 @@ class Ports:
 
 @dataclass(frozen=True)
 class LegFacts:
-    """Every registered verify leg's budget, and the legs whose tracked tree holds a family member."""
+    """Every registered verify leg's budget, and the longest anchored ceiling each leg's tests hold."""
 
     budgets: Mapping[str, int]
-    family: frozenset[str]
+    ceilings: Mapping[str, CeilingAnchor | None]
 
 
 @dataclass(frozen=True)
@@ -670,13 +699,18 @@ def _anchor_line(report: AnchorReport) -> str:
     return (
         f'anchor {report.anchor_id}: ceiling {report.ceiling_secs}s admits {report.admissible_worst_secs}s; '
         f'{report.members} members, {worst} (per runner: {per_runner or "none"}), {len(report.censored)} censored, '
-        f'{len(report.timed_out)} timed out: {verdict}'
+        f'{len(report.timed_out)} timed out, {len(report.retired)} retired: {verdict}'
     )
 
 
 def _leg_line(report: LegReport) -> str:
     worst = 'no green run' if report.worst_run is None else f'W {report.worst_run.seconds:.2f}s'
-    return f'leg {report.prefix}: budget {report.budget_secs}s, {worst}, needs {report.required_budget_secs}: {report.status}'
+    held = report.held_ceiling
+    holds = 'no anchored ceiling' if held is None else f'holds {held.anchor_id} {held.ceiling_secs:g}s'
+    return (
+        f'leg {report.prefix}: budget {report.budget_secs}s, {worst}, {holds}, '
+        f'needs {report.required_budget_secs}: {report.status}'
+    )
 
 
 def run(config: RunConfig, ports: Ports, now: datetime, *, legs: LegFacts) -> RunResult:
@@ -728,8 +762,8 @@ def measure(config: RunConfig, legs: LegFacts) -> Report:
         raise SelfcheckFailure(FailureStage.ARCHIVE, f'{type(exc).__name__}: {exc}') from exc
     worst_green = worst_green_legs(load_records([config.project_root]), prefixes)
     return Report(
-        anchors=judge_anchors(anchors, observations),
-        legs=judge_legs(legs.budgets, legs.family, worst_green),
+        anchors=judge_anchors(anchors, observations, registered_retirements()),
+        legs=judge_legs(legs.budgets, legs.ceilings, worst_green),
         corpus=_tally(corpus, floor, unresolved),
     )
 
@@ -746,7 +780,7 @@ def _observe(
             if isinstance(closest, Unresolved):
                 unresolved.append((f'{case.classname}::{case.name}', closest.reason))
             else:
-                observations.append(Observation(junit_run, case, closest))
+                observations.append(Observation(junit_run, case, closest, leg_prefix))
     return tuple(observations), tuple(unresolved)
 
 
@@ -828,7 +862,7 @@ def _body(finding: Finding) -> _Body:
     return _Body(
         summary=(
             f'Verify leg {evidence.prefix} budgets {evidence.budget_secs}s, below '
-            f'min_leg_budget_for_family({green.seconds:.2f}s) = {evidence.required_budget_secs}s'
+            f'min_leg_budget_for_ceiling({green.seconds:.2f}s, {evidence.held_ceiling_secs:g}s) = {evidence.required_budget_secs}s'
         ),
         remedy=(
             f"Raise {evidence.prefix}/orchestrator.yaml's verify_command_timeout_secs to at least "
@@ -882,19 +916,15 @@ def registered_leg_budgets(project_root: Path) -> dict[str, int]:
     }
 
 
-def family_legs(project_root: Path, prefixes: Iterable[str]) -> frozenset[str]:
-    """The *prefixes* whose tracked tree holds a collectable whole-tree guard family member."""
-    return frozenset(prefix for prefix in prefixes if _leg_tree_holds_a_member(project_root, prefix))
+def leg_ceilings(project_root: Path, prefixes: Iterable[str]) -> dict[str, CeilingAnchor | None]:
+    """The longest anchored ceiling each of *prefixes*' collectable tests holds, None for a leg holding none."""
+    return {prefix: longest_spelled_ceiling(_collectable_test_sources(project_root, prefix)) for prefix in prefixes}
 
 
-def _leg_tree_holds_a_member(project_root: Path, prefix: str) -> bool:
-    listed = _git(project_root, 'ls-files', '-z', '--', f'{prefix}/*.py').split('\0')
-    return any(
-        classify_file(path, None) is FileKind.COLLECTABLE_TEST
-        and is_whole_tree_guard_module(_source_or_none(project_root / path))
-        for path in listed
-        if path
-    )
+def _collectable_test_sources(project_root: Path, prefix: str) -> Iterator[str | None]:
+    for path in _git(project_root, 'ls-files', '-z', '--', f'{prefix}/*.py').split('\0'):
+        if path and classify_file(path, None) is FileKind.COLLECTABLE_TEST:
+            yield _source_or_none(project_root / path)
 
 
 def _source_or_none(path: Path) -> str | None:
@@ -905,10 +935,10 @@ def _source_or_none(path: Path) -> str | None:
 
 
 def read_leg_facts(project_root: Path) -> LegFacts:
-    """:func:`registered_leg_budgets` and :func:`family_legs`, or a CONFIG failure."""
+    """:func:`registered_leg_budgets` and :func:`leg_ceilings`, or a CONFIG failure."""
     try:
         budgets = registered_leg_budgets(project_root)
-        return LegFacts(budgets, family_legs(project_root, budgets))
+        return LegFacts(budgets, leg_ceilings(project_root, budgets))
     except Exception as exc:
         raise SelfcheckFailure(FailureStage.CONFIG, f'{type(exc).__name__}: {exc}') from exc
 

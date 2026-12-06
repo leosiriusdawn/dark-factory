@@ -68,6 +68,7 @@ from fused_memory.backends.task_backend_types import (
     AmendmentAdvisory,
     MetadataLookupResult,
     TaskFactsRow,
+    TaskPageResult,
 )
 from fused_memory.config.schema import CuratorConfig
 from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
@@ -7099,6 +7100,19 @@ class TaskInterceptor:
     ) -> dict:
         tm = await self._ensure_taskmaster()
         return dict(await tm.get_tasks(project_root, tag, statuses=statuses, fields=fields))
+
+    async def get_task_page(
+        self, project_root: str, tag: str | None = None,
+        statuses: list[str] | None = None,
+        fields: Sequence[str] | None = None,
+        *,
+        limit: int,
+        offset: int,
+    ) -> TaskPageResult:
+        tm = await self._ensure_taskmaster()
+        return await tm.get_task_page(
+            project_root, tag, statuses=statuses, fields=fields, limit=limit, offset=offset,
+        )
 
     async def get_statuses(
         self,

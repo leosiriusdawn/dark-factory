@@ -62,7 +62,7 @@ during the overlap the boundary is:
 They converge in **task κ** (PRD §5.10, §10): κ migrates ``chronic_flake.py`` off JSONL
 onto this ledger, retires 3-in-20 from a filing GATE to a severity input — which is what
 makes ``FilingLedger``'s "may I file again yet?" question moot, since by then every
-suppressed test owes a task unconditionally — and turns ``CHRONIC-FLAKY`` markers into
+suppressed test owes a task unconditionally — and turns reify's chronic-flaky WARNING lines into
 occurrence producers (``call_site='chronic_marker'``, which is why that member is already
 in :class:`FlakeCallSite`).  Boundary row B14 is κ's acceptance check: a marker with no
 JSONL present must produce an occurrence and **no second de-flake task**.  Until κ lands,
@@ -197,7 +197,7 @@ class FlakeCallSite(StrEnum):
 
     merge_gate = 'merge_gate'  # the pre-merge verify gate
     main_probe = 'main_probe'  # the periodic probe of main
-    chronic_marker = 'chronic_marker'  # a reify CHRONIC-FLAKY marker parsed from verify stdout
+    chronic_marker = 'chronic_marker'  # reify's chronic-flaky WARNING line, parsed from verify output
     offline_lane = 'offline_lane'  # the offline integration lane (plans/offline-lane-red-path-prd.md D6)
 
 

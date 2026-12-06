@@ -21,7 +21,7 @@ from orchestrator.scheduler import TaskAssignment
 from orchestrator.slot_lease import SlotLease
 from orchestrator.workflow import TerminalReport, WorkflowOutcome, WorkflowState
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _UNIT = 'orchestrator-review-merge-sha-test.service'
 _TASK_ID = '7482'
@@ -71,7 +71,6 @@ class TestALaunchedSlotFeedsTheReviewCheckpoint:
         review.record_merge.assert_called_once_with(merge_sha)
 
 
-@pytest.mark.host
 @pytest.mark.usefixtures('fleet_dir')
 async def test_the_run_loop_hands_each_done_s_merge_sha_to_the_review_checkpoint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

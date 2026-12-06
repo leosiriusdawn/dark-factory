@@ -165,6 +165,11 @@ uv run --project shared python scripts/cost_class_census.py apply /tmp/census --
 JSON). `apply` marks each test with the class it needs, never lowering a
 declared class, and reports any test it could not locate.
 
+Before accepting a `host` mark from `apply`, check whether the host call comes
+through a collaborator that has an in-process fake: every test driving
+`Harness.run` reached `systemctl` through its startup verify-scope reaper,
+which `orchestrator/tests/_fake_verify_scope_reaper.py` fakes (task 12563).
+
 Each row names its test by structured fields (`path`, `classes`, `function`,
 `callspec`) and records how it ended (`outcome`, `outcome_phase`). Each call
 carries the phase or fixture it came through (`via`) and the asyncio task

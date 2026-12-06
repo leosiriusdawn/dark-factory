@@ -1,6 +1,6 @@
 """The ``early_start`` config group (``plans/start-on-queued-work-prd.md`` section 7, "Configuration").
 
-Three hot-reloadable leaves whose defaults live in the config model only, not
+Four hot-reloadable leaves whose defaults live in the config model only, not
 in ``defaults.yaml``.  Every test runs on the code defaults, so the operational
 yaml cannot leak into what is asserted.
 """
@@ -23,7 +23,7 @@ from orchestrator.config import (
 
 pytestmark = pytest.mark.usefixtures('code_default_config')
 
-LEAVES = {'enabled', 'merge_entry_alert_secs', 'unknown_streak_alert'}
+LEAVES = {'enabled', 'merge_entry_alert_secs', 'unknown_streak_alert', 'requeue_streak_alert'}
 
 
 def test_the_code_default():
@@ -32,6 +32,7 @@ def test_the_code_default():
         enabled=False,
         merge_entry_alert_secs=43200,
         unknown_streak_alert=3,
+        requeue_streak_alert=3,
     )
 
 
@@ -62,7 +63,18 @@ def test_a_reload_applies_to_the_live_config():
     assert live.early_start.unknown_streak_alert == 9
 
 
-@pytest.mark.parametrize('leaf', ['unknown_streak_alert', 'merge_entry_alert_secs'])
+def test_the_requeue_streak_alert_reloads():
+    live = OrchestratorConfig()
+    fresh = OrchestratorConfig(early_start=EarlyStartConfig(requeue_streak_alert=5))
+
+    assert diff_config(live, fresh).restart_required == {}
+    report = apply_reload(live, fresh)
+
+    assert report['applied'] == {'early_start.requeue_streak_alert': {'old': 3, 'new': 5}}
+    assert live.early_start.requeue_streak_alert == 5
+
+
+@pytest.mark.parametrize('leaf', ['unknown_streak_alert', 'merge_entry_alert_secs', 'requeue_streak_alert'])
 def test_a_zero_is_refused(leaf):
     with pytest.raises(ValidationError, match=leaf):
         EarlyStartConfig.model_validate({leaf: 0})

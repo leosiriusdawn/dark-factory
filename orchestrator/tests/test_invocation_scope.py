@@ -18,10 +18,10 @@ from orchestrator.evals.profile import apply_eval_profile
 
 
 @pytest.mark.parametrize('role', list(ROLES.values()), ids=list(ROLES))
-def test_production_default_scope_is_each_roles_own(tmp_path: Path, role) -> None:
-    config = OrchestratorConfig(project_root=tmp_path)
-    assert config.strict_mcp_config is False
-    assert config.sandbox.enabled is True
+def test_non_strict_sandboxed_config_scope_is_each_roles_own(tmp_path: Path, role) -> None:
+    config = OrchestratorConfig(
+        project_root=tmp_path, strict_mcp_config=False, sandbox=SandboxConfig(enabled=True),
+    )
 
     scope = invocation_scope(config, role)
 

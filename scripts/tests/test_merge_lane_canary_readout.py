@@ -17,9 +17,8 @@ import merge_lane_canary as canary
 import merge_lane_canary_readout as readout
 import pytest
 from shared.project_layout import runs_db
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 LO =datetime(2026, 11, 20, 0, 0, tzinfo=UTC)
 HI = LO + timedelta(days=1)

@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _fm_helpers import extract_cypher, extract_params
+from _graph_access_fake import FakeGraphAccess
 
 from fused_memory.backends.graphiti_client import (
     ActiveEdgesError,
@@ -30,18 +31,16 @@ class TestGetConnectedEntityUuids:
     @pytest.mark.asyncio
     async def test_returns_neighbour_uuids(self, mock_config, make_backend, make_graph_mock):
         """Parses distinct neighbour UUID strings from ro_query result_set rows."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock(ro_rows=[['uuid-a'], ['uuid-b']])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.get_connected_entity_uuids('node-uuid', group_id='test')
         assert result == ['uuid-a', 'uuid-b']
 
     @pytest.mark.asyncio
     async def test_uses_ro_query_not_query(self, mock_config, make_backend, make_graph_mock):
         """Uses ro_query (read-only) and NOT the write query path."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock(ro_rows=[])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.get_connected_entity_uuids('node-uuid', group_id='test')
         graph.ro_query.assert_awaited_once()
         graph.query.assert_not_awaited()
@@ -49,9 +48,8 @@ class TestGetConnectedEntityUuids:
     @pytest.mark.asyncio
     async def test_passes_uuid_as_param(self, mock_config, make_backend, make_graph_mock):
         """Passes the target uuid as a Cypher parameter."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock(ro_rows=[])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         target = 'my-node-uuid'
         await backend.get_connected_entity_uuids(target, group_id='test')
         params = extract_params(graph.ro_query.call_args)
@@ -60,9 +58,8 @@ class TestGetConnectedEntityUuids:
     @pytest.mark.asyncio
     async def test_cypher_filters_invalid_and_excludes_self(self, mock_config, make_backend, make_graph_mock):
         """Cypher matches RELATES_TO, filters invalid_at IS NULL, and excludes self (m.uuid <> $uuid)."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock(ro_rows=[])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.get_connected_entity_uuids('node-uuid', group_id='test')
         cypher = extract_cypher(graph.ro_query.call_args)
         assert 'RELATES_TO' in cypher
@@ -79,9 +76,8 @@ class TestGetConnectedEntityUuids:
     @pytest.mark.asyncio
     async def test_returns_empty_list_when_no_neighbours(self, mock_config, make_backend, make_graph_mock):
         """Returns empty list when no neighbours found."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock(ro_rows=[])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.get_connected_entity_uuids('isolated-uuid', group_id='test')
         assert result == []
 
@@ -508,9 +504,8 @@ class TestCountForeignRelationships:
         """READ-ONLY, and must stay so: this primitive is a guard.  A guard
         that can write is a guard that can cause the damage it exists to
         prevent."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock(ro_rows=[[0]])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.count_foreign_relationships('n-3129', group_id='test')
         graph.ro_query.assert_awaited_once()
         graph.query.assert_not_awaited()
@@ -519,9 +514,8 @@ class TestCountForeignRelationships:
     async def test_match_is_untyped_and_undirected(self, mock_config, make_backend, make_graph_mock):
         """``MATCH (n:Entity {uuid: $uuid})-[r]-(m)`` — no relationship type,
         no direction.  DETACH DELETE respects neither, so neither may this."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock(ro_rows=[[0]])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.count_foreign_relationships('n-3129', group_id='test')
         cypher = extract_cypher(graph.ro_query.call_args)
         assert '(n:Entity {uuid: $uuid})' in cypher
@@ -544,9 +538,8 @@ class TestCountForeignRelationships:
         sibling queries in the same file, which is exactly why this asserts on
         their ABSENCE.
         """
-        backend = make_backend(mock_config)
         graph = make_graph_mock(ro_rows=[[0]])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.count_foreign_relationships('n-3129', group_id='test')
         cypher = extract_cypher(graph.ro_query.call_args)
         assert 'RELATES_TO' not in cypher
@@ -554,9 +547,8 @@ class TestCountForeignRelationships:
 
     @pytest.mark.asyncio
     async def test_passes_the_node_uuid_as_a_param(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock(ro_rows=[[0]])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.count_foreign_relationships('n-3129', group_id='test')
         assert extract_params(graph.ro_query.call_args).get('uuid') == 'n-3129'
 
@@ -567,9 +559,8 @@ class TestCountForeignRelationships:
         """``episode_uuid=''`` means "we could not establish which episode this
         is", so nothing is excluded and the predicate is strictly
         conservative."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock(ro_rows=[[0]])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.count_foreign_relationships('n-3129', group_id='test')
         cypher = extract_cypher(graph.ro_query.call_args)
         assert 'MENTIONS' not in cypher
@@ -609,9 +600,8 @@ class TestCountForeignRelationships:
         enumerated, while this one is consumed only as ``== 0``, so inflation can
         only ever REFUSE a delete — the safe direction.
         """
-        backend = make_backend(mock_config)
         graph = make_graph_mock(ro_rows=[[scalar]])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         count = await backend.count_foreign_relationships('n-3129', group_id='test')
         assert count == scalar
 
@@ -649,12 +639,11 @@ class TestCountForeignRelationships:
         uniformly: the single caller wraps this in a per-candidate try/except,
         so a raise becomes a logged skip — a refusal to delete.
         """
-        backend = make_backend(mock_config)
         graph = make_graph_mock(ro_rows=[])
         result = MagicMock()
         result.result_set = unreadable
         graph.ro_query = AsyncMock(return_value=result)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         with pytest.raises((RuntimeError, IndexError, TypeError, ValueError)):
             await backend.count_foreign_relationships('n-3129', group_id='test')
 
@@ -667,9 +656,8 @@ class TestCountForeignRelationships:
         """The exclusion is NARROW by construction: it names the relationship
         TYPE and the specific episode node, so any invalidated RELATES_TO, and
         any MENTIONS from a DIFFERENT episode, still count."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock(ro_rows=[[0]])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.count_foreign_relationships(
             'n-3129', group_id='test', episode_uuid='ep-1',
         )

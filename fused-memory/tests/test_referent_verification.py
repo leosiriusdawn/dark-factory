@@ -609,8 +609,8 @@ class TestSetMembershipCheck:
     async def test_an_entity_edges_only_result_is_walked_like_the_sibling_sweeps(
         self, reconciler, graphiti,
     ):
-        """The `result.edges or result.entity_edges` idiom, which this pass's
-        docstring promises parity with.
+        """The `result.edges or result.entity_edges` idiom, which
+        `EpisodeWriteResult.from_graphiti` applies for every pass.
 
         Every identity pass reads the result through
         `EpisodeWriteResult.from_graphiti`, which falls back from `edges` to
@@ -1960,6 +1960,74 @@ class TestTheWireAmbiguitySetIsPreferred:
         assert _CONTESTED_CONTENT not in [text for text, _ in calls]
 
 
+class TestTheLegacyContentScanRunsOncePerEpisode:
+    """A legacy row's ambiguity set is re-derived from its content once per
+    episode, and only when there is an edge to verify and a referent to verify
+    it against."""
+
+    @pytest.mark.asyncio
+    async def test_the_legacy_content_scan_runs_once_per_episode(
+        self, reconciler, graphiti, monkeypatch,
+    ):
+        """Three task-labelled edges share one re-derivation of the content."""
+        calls = _scan_spy(monkeypatch)
+        result = _episode(
+            edges=[_edge(f'e{n}', fact='the mirror was reconciled',
+                         source=f'n-{n}', target='n-mirror')
+                   for n in ('3129', '3130', '3131')],
+            nodes=[*(MockNode(name=f'Task {n}', uuid=f'n-{n}')
+                     for n in ('3129', '3130', '3131')),
+                   MockNode(name='mirror', uuid='n-mirror')],
+        )
+
+        await _verified(
+            reconciler, graphiti, result, group_id='dark_factory',
+            referents=(Referent(number='3200'),),
+            content=_CONTESTED_CONTENT,
+        )
+
+        assert [text for text, _ in calls].count(_CONTESTED_CONTENT) == 1
+
+    @pytest.mark.asyncio
+    async def test_an_edgeless_legacy_row_never_scans_its_content(
+        self, reconciler, graphiti, monkeypatch,
+    ):
+        """A write with no edges has nothing to verify, so nothing is scanned."""
+        calls = _scan_spy(monkeypatch)
+
+        await _verified(
+            reconciler, graphiti,
+            _episode(edges=[], nodes=[MockNode(name='Task 3129', uuid='n-3129')]),
+            group_id='dark_factory',
+            referents=(Referent(number='3200'),),
+            content=_CONTESTED_CONTENT,
+        )
+
+        assert calls == []
+
+    @pytest.mark.asyncio
+    async def test_a_write_declaring_no_referents_never_scans_its_content(
+        self, reconciler, graphiti, monkeypatch,
+    ):
+        """A write that declares no referents has nothing to verify against, so nothing is scanned."""
+        calls = _scan_spy(monkeypatch)
+
+        await _verified(
+            reconciler, graphiti,
+            _episode(
+                edges=[_edge('e1', fact='the mirror was reconciled',
+                             source='n-3129', target='n-mirror')],
+                nodes=[MockNode(name='Task 3129', uuid='n-3129'),
+                       MockNode(name='mirror', uuid='n-mirror')],
+            ),
+            group_id='dark_factory',
+            referents=(),
+            content=_CONTESTED_CONTENT,
+        )
+
+        assert calls == []
+
+
 def _rows(*uuids) -> list[dict]:
     return [{'uuid': u, 'name': 'Task 3127', 'summary': None, 'labels': []}
             for u in uuids]
@@ -2355,9 +2423,9 @@ class TestPerEdgeFactScanIsLazy:
     `identity_lock` critical section that other same-group writes queue
     behind.
 
-    Deferring must not cost the "scanned ONCE per edge, not once per endpoint"
-    property the eager comment defends, so the two-task-endpoint case is pinned
-    explicitly: laziness is memoized per edge, not recomputed per end.
+    Deferring must not cost the property that a fact is scanned ONCE per edge,
+    not once per endpoint, so the two-task-endpoint case is pinned explicitly:
+    laziness is memoized per edge, not recomputed per end.
     """
 
     @staticmethod

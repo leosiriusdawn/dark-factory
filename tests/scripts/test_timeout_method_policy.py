@@ -149,11 +149,10 @@ from pytest_config_discovery import (
     discovered_pytest_configs,
     workspace_members,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from df_pytest_isolation import wait_pid_gone
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 SIGNAL_METHOD = 'signal'
 THREAD_METHOD = 'thread'
