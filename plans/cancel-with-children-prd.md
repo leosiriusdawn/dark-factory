@@ -97,8 +97,9 @@ resolve_issue(escalation_id, resolution, action='abandon', ...,
 ```
 
 `co_cancelled` names local children that the SAME act will cancel separately (an L2 cascade's
-member tasks, §4.12): they are excluded from coverage, and the executor stamps each with a
-`cancel_dispositions` entry `action: 'co_cancelled'`. The backstop corroborates that entry rather
+member tasks, §4.12): they are excluded from coverage, and the executor stamps each one still
+live at the parent's gate with a `cancel_dispositions` entry `action: 'co_cancelled'` (one whose
+own cancel already landed is terminal there and carries no entry). The backstop corroborates that entry rather
 than trusting it (§4.11): it skips the child only once the child is terminal on its live re-read,
 and otherwise files it as residue flagged `co_cancel_failed`. So where the act controls the order
 (the §4.12 cascade does) it lands a co-cancelled child's cancel BEFORE the parent's (D2: the
@@ -477,15 +478,22 @@ the normal path a two-round trip.
    queue fires the head's resolve callback before the member cascade
    (`escalation/src/escalation/queue.py::EscalationQueue.resolve`) and each callback schedules its
    own teardown (`orchestrator/src/orchestrator/harness.py::Harness._on_escalation_resolved`), so
-   nothing orders a member's cancel before the head's backstop re-read. The harness therefore
-   issues the head's cancel only after the teardown-and-cancel of every member that is a child of
-   the head has returned (landed, already terminal, or refused) — D2's parent-last order applied
-   to the cascade. A landed member is terminal when the head's gate and backstop read it, so it is
-   neither stamped nor residue (row 34). A member whose own cancel was refused stays live with its
-   `co_cancelled` stamp and is residue flagged `co_cancel_failed` (§4.11, row 35's rule), alongside
-   the L2 that step 5 re-files on that member. How the harness sequences the two (the head's arm
-   awaiting the members', or cancelling them itself first) is δ's choice; a grace window in the
-   backstop is not (D11). **Enforcement parity:** `CancelChildrenView` carries `enforce: bool`, read from
+   nothing orders a member's cancel before the head's backstop re-read, nor one member's before
+   another's. The harness therefore orders the whole cascade children before parents: it issues
+   the cancel of each cascade task (the head or a member) only after the teardown-and-cancel of
+   every cascade task that is its child has returned (landed, already terminal, or refused) — D2's
+   parent-last order applied to the cascade. An L2 over P with members on C1 and on G1, C1's
+   child, cancels G1, then C1, then P. A landed member is terminal when its cascade parent's gate
+   and backstop read it, so it is neither stamped nor residue (row 34). A member whose own cancel
+   was refused stays live with its `co_cancelled` stamp and is residue flagged `co_cancel_failed`
+   (§4.11, row 35's rule), alongside the L2 that step 5 re-files on that member. The wait is
+   bounded: a member whose arm never runs (`EscalationQueue.resolve` logs and skips a member whose
+   cascade raises, so its callback never fires) or whose cancel times out still in flight (§4.5,
+   step 4) counts as returned. If it is still live at its parent's gate it is stamped, and the
+   backstop files it as `co_cancel_failed` residue unless its cancel has landed by the live
+   re-read: the record of a cancel nothing confirmed, not a skip. How the harness sequences the
+   cascade (each parent's arm awaiting its children's, or one arm cancelling them in order) and
+   the bound are δ's choice; a grace window in the backstop is not (D11). **Enforcement parity:** `CancelChildrenView` carries `enforce: bool`, read from
    the same `cancel_children.enforce` leaf; the probe refuses only when it is true and otherwise
    attaches the would-refuse payload to the `resolve_issue` response as
    `cancel_children_would_refuse` and lets the resolve proceed — so between δ and ζ an abandon is
@@ -740,7 +748,12 @@ T10 batch order: a CSV or `commit_planning` cancel runs its ids in the order giv
 (`TaskInterceptor.set_task_status`), so a parent listed before its in-batch child (row 35's
 `"P,C1"`, row 47's `"P,H"`) can have its backstop re-read the child before the child's cancel
 lands and file a false `co_cancel_failed` residue — the row-34 race in miniature; ordering each
-batch children-before-parents would close it as §4.12 does (follow-up filed from task 12876).
+batch children-before-parents would close it as §4.12 does (follow-up filed from task 12876);
+that reordering also changes landed behaviour, since a child whose cancel lands first is terminal
+at its parent's gate and so unstamped (row 34): row 47's `co_cancelled` entry on H, the §4.3
+bullet on a held follow-up in a batch with its holder, and
+`fused-memory/tests/test_cancel_children_holder_release.py::test_a_held_followup_cancelled_in_a_batch_with_its_holder_is_stamped_co_cancelled`
+change with it, while row 35 holds (C1's refused cancel leaves it live at P's gate).
 
 ## Appendix A. Substrate notes (verified 2026-11-01; corrections to common belief)
 
@@ -835,7 +848,8 @@ As authored, §4.1 and §4.12 said the head's backstop skips a `co_cancelled` ch
 cancel is still in flight, and §6 row 34 expected no residue record although C1's teardown lands
 after P's. §4.11 and row 35 corroborate the stamp instead: the backstop skips a `co_cancelled`
 child only if it is terminal on the live re-read. Both cannot hold without a grace window, which
-D11 rules out. §4.1, §4.12, row 34 and the §7 δ row were corrected in place to land member
-cancels before the head's (D2's parent-last order applied to the cascade), and §10 gains T10 for
+D11 rules out. §4.1, §4.12, row 34 and the §7 δ row were corrected in place to order the
+cascade's cancels children before parents, so member cancels land before the head's (D2's
+parent-last order applied to the cascade), and §10 gains T10 for
 the batch path. §4.11, row 35, D2 and D11 are unchanged. Corrected before δ (task 8145) is
 planned.
