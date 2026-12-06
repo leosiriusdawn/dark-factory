@@ -746,11 +746,12 @@ merge_deep:
   # How long a built chain's links stay reserved for its tip verify (s).
   chain_reservation_timeout_secs: 7200
 
-# Chronic pool-infra flake auto-file detector (task 2358). Gated OFF until
-# reify task 5142's flaky-ledger.jsonl + chronic-flaky WARNING line substrate is
-# confirmed on the target project's main (mirrors git.offline_lane_infra_enabled).
+# reify chronic-flaky marker feed (tasks 2358, 3794): each reify WARNING line in
+# merge-verify output becomes a flake-ledger occurrence (call_site chronic_marker).
+# enabled is the hot-reloadable kill switch. The other four keys are deprecated and
+# read nowhere; they stay so existing configs still validate (flake-ledger PRD §11 Q4).
 chronic_flake:
-  enabled: false
+  enabled: true
   threshold: 3
   window: 20
   rate_limit_days: 7
@@ -774,8 +775,8 @@ flake_ledger:
 # `min_span_seconds` — a class the per-task requeue cap cannot see by design.
 # See orchestrator/src/orchestrator/zero_progress_requeue.py (module docstring)
 # for the full causal chain and why both halves of the predicate are needed.
-# Shipped ENABLED (unlike chronic_flake): it reads only TaskReport fields that
-# already exist, so no substrate gating is needed.
+# Shipped ENABLED: it reads only TaskReport fields that already exist, so no
+# substrate gating is needed.
 zero_progress_requeue:
   enabled: true
   threshold: 5

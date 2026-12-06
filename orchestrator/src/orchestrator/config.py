@@ -3371,73 +3371,69 @@ class GitConfig(BaseModel):
 
 
 class ChronicFlakeConfig(BaseModel):
-    """Chronic pool-infra flake auto-file configuration (task 2358).
+    """reify chronic-flaky marker feed into the flake ledger (tasks 2358, 3794).
 
-    Substrate (reify task 5142, lands separately): reify's
-    ``tests/infra/run_all.sh`` appends every serial-retry pass to
-    ``data/verify-logs/flaky-ledger.jsonl`` as ``{ts, test, role, task,
-    branch, run_id}`` rows, and writes ``WARNING: chronic flaky member
+    reify's ``tests/infra/run_all.sh`` writes ``WARNING: chronic flaky member
     <name> (flaky in <count> of last <M> recorded runs; N=<n>) -- ...`` to
-    STDERR, which verify merges into ``test_output``.
+    STDERR, which verify merges into ``test_output``. When enabled,
+    ``chronic_flake.record_chronic_markers`` records each such line in a
+    merge verify's output as one flake-ledger occurrence (call site
+    ``chronic_marker``), and the ledger's own debt invariant owns the
+    de-flake task.
 
-    When enabled, ``TaskWorkflow._maybe_file_chronic_flakes`` reads this
-    marker/ledger after a verify completes and auto-files a medium-priority
-    De-flake fix task — the gate stays green (retry-once already absorbed
-    the failure); the flake debt becomes visible, owned work instead of a
-    warning nobody reads. Filing is non-blocking: failures here must never
-    fail the verify/merge path.
-
-    Shipped ``enabled: false`` in defaults.yaml — gated until reify:5142
-    lands and is confirmed on the target project's main, mirroring the
-    ``git.offline_lane_infra_enabled`` precedent for reify-substrate
-    features. All fields are green-tier hot-tunable via RELOADABLE_FIELDS.
+    The 3-in-20 gate, the reader of reify's ``flaky-ledger.jsonl`` and the
+    separate filing path are retired (plans/flake-ledger-prd.md §5.10), so
+    ``threshold``, ``window``, ``rate_limit_days`` and ``ledger_relpath`` are
+    read nowhere; they stay only so existing configs still validate (§11 Q4).
+    All fields are green-tier hot-tunable via RELOADABLE_FIELDS.
     """
 
     enabled: bool = Field(
-        default=False,
+        default=True,
         description=(
-            'Set to true to enable the chronic-flake auto-file detector. '
-            'Requires reify task 5142 (the flaky-ledger.jsonl + '
-            'chronic-flaky WARNING line substrate) to be present on the target '
-            'project; a harmless no-op until then.'
+            "Records reify's chronic-flaky WARNING lines from merge-verify "
+            'output as flake-ledger occurrences (call_site chronic_marker). '
+            'Set to false, a hot-reloadable kill switch, to stop recording them.'
         ),
     )
     threshold: int = Field(
         default=3,
         ge=1,
         description=(
-            'Minimum number of flaky occurrences for a test within the '
-            'last `window` flaky-ledger rows before it is considered '
-            'chronic. Must be >= 1. Analogous to reify run_all.sh\'s '
-            'REIFY_RUN_ALL_FLAKY_CHRONIC_N (default 3) for its chronic-flaky '
-            'WARNING line (independent/fallback trigger).'
+            'Deprecated (task 3794, plans/flake-ledger-prd.md §11 Q4): no '
+            'longer read; kept so existing configs still validate. '
+            'Formerly the minimum number of flaky occurrences of a test within '
+            'the last `window` flaky-ledger rows before it was considered '
+            'chronic.'
         ),
     )
     window: int = Field(
         default=20,
         ge=1,
         description=(
-            'Number of most-recent flaky-ledger rows considered when '
-            'computing chronic-flake occurrences. Must be >= 1. Analogous to '
-            'reify run_all.sh\'s REIFY_RUN_ALL_FLAKY_CHRONIC_M (default 20), '
-            'which counts distinct run_ids; this counts ledger rows, so the '
-            'two windows differ whenever one run records several flaky members.'
+            'Deprecated (task 3794, plans/flake-ledger-prd.md §11 Q4): no '
+            'longer read; kept so existing configs still validate. '
+            'Formerly the number of most-recent flaky-ledger rows considered '
+            'when computing chronic-flake occurrences.'
         ),
     )
     rate_limit_days: int = Field(
         default=7,
         ge=1,
         description=(
-            'Minimum days between auto-filed De-flake tasks for the same '
-            'test, persisted in the FilingLedger. Must be >= 1.'
+            'Deprecated (task 3794, plans/flake-ledger-prd.md §11 Q4): no '
+            'longer read; kept so existing configs still validate. '
+            'Formerly the minimum days between auto-filed De-flake tasks for '
+            'the same test.'
         ),
     )
     ledger_relpath: str = Field(
         default='data/verify-logs/flaky-ledger.jsonl',
         description=(
-            'Project-root-relative path to reify\'s flaky-ledger.jsonl '
-            '(a STABLE project-root path, not the ephemeral verify '
-            'worktree).'
+            'Deprecated (task 3794, plans/flake-ledger-prd.md §11 Q4): no '
+            'longer read; kept so existing configs still validate. '
+            "Formerly the project-root-relative path to reify's "
+            'flaky-ledger.jsonl.'
         ),
     )
 
@@ -3522,10 +3518,8 @@ class ZeroProgressRequeueConfig(BaseModel):
     busy-fleet contention, which is why those dispositions are non-counting
     in the first place.
 
-    Unlike ``chronic_flake`` (shipped ``enabled: false``, gated on an
-    un-landed reify substrate) this ships ENABLED: it reads only
-    ``TaskReport`` fields that already exist, so shipping it off would leave
-    the gap open indefinitely.  All fields are green-tier hot-tunable via
+    This ships ENABLED: it reads only ``TaskReport`` fields that already
+    exist, so shipping it off would leave the gap open indefinitely.  All fields are green-tier hot-tunable via
     RELOADABLE_FIELDS, so a noisy detector can be retuned or silenced live.
     """
 
