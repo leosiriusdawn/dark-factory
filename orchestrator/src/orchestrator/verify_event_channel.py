@@ -95,6 +95,8 @@ class VerifyEventChannel:
             finish.interrupted for finish in self.run_finishes
         ):
             return IncompleteRunCause.RUN_INTERRUPTED
+        if not all(finish.complete for finish in self.run_finishes):
+            return None
         failed = {name for finish in self.run_finishes for name in finish.failed}
         if failed and all(self._last_rc(name) in MEMBER_KILLED_RCS for name in failed):
             return IncompleteRunCause.MEMBER_KILLED

@@ -322,6 +322,16 @@ def test_one_completed_failure_beside_a_killed_member_is_a_verdict() -> None:
     assert parse(header('V') + producer).incomplete_run_cause() is None
 
 
+@pytest.mark.defect('followup:11000:esc-11000-3-member-killed-truncated')
+def test_a_truncated_failed_list_never_claims_member_killed() -> None:
+    producer = (
+        run_start() + member_finish('a.sh', 124)
+        + run_finish(failed=['a.sh'], names_omitted=1)
+    )
+
+    assert parse(header('V') + producer).incomplete_run_cause() is None
+
+
 def test_the_last_attempt_decides_whether_a_member_finished() -> None:
     producer = (
         run_start()
