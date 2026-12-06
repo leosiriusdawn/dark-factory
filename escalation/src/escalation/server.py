@@ -50,6 +50,16 @@ from shared.uuid_prefix_guard import (
 
 from escalation import git_authority
 from escalation import sweep as _sweep
+from escalation.abandon_children import (
+    ABANDON_ACTION,
+    AbandonDispositions,
+    Clear,
+    PreflightVerdict,
+    Refused,
+    WouldRefuse,
+    parse_abandon_dispositions,
+    unverified,
+)
 from escalation.action_effects import effect_for
 from escalation.authority import (
     PROMOTE_ALLOWED,
@@ -550,6 +560,50 @@ def _granted_files_blocker(harness: Any | None, task_id: str) -> GrantDelivery |
         'GrantDelivery (ignored)', task_id, blocker,
     )
     return None
+
+
+NO_ORCHESTRATOR_TASK_STATUS_EFFECT = 'none_no_orchestrator'
+
+
+def _cascade_task_ids(rec: Escalation, pending_members: Sequence[Escalation]) -> list[str]:
+    """The head's task id, then each pending member's: every task the abandon cancels, once."""
+    return list(dict.fromkeys([rec.task_id, *(member.task_id for member in pending_members)]))
+
+
+def _abandon_preflight(
+    harness: Any | None,
+    rec: Escalation,
+    pending_members: Sequence[Escalation],
+    dispositions: AbandonDispositions,
+) -> PreflightVerdict | None:
+    """Ask *harness* whether the abandon's cancels would be refused; None with no orchestrator.
+
+    Centralises the ``cancel_children_blocker`` probe
+    (``orchestrator/src/orchestrator/harness.py::Harness.cancel_children_blocker``) as
+    ``_granted_files_blocker`` does its own. Unlike that diagnostic this one gates the
+    resolve, so it fails closed: a probe that raises or answers something other than a
+    verdict is ``cancel_children_unverified``. Only a harness without the attribute at all
+    (a test stub) proceeds unprobed.
+    """
+    if harness is None:
+        return None
+    probe = getattr(harness, 'cancel_children_blocker', None)
+    if not callable(probe):
+        logger.debug('harness has no cancel_children_blocker; abandon of %s not probed', rec.id)
+        return Clear()
+    task_ids = _cascade_task_ids(rec, pending_members)
+    try:
+        verdict = probe(task_ids, dispositions)
+    except Exception as exc:
+        logger.warning('abandon pre-flight for %s failed', rec.id, exc_info=True)
+        return unverified(f'the pre-flight probe raised {exc!r}', task_id=rec.task_id)
+    if isinstance(verdict, Clear | Refused | WouldRefuse):
+        return verdict
+    logger.warning('abandon pre-flight for %s answered %r, not a verdict', rec.id, verdict)
+    return unverified(
+        f'the pre-flight probe answered {type(verdict).__name__}, not a verdict',
+        task_id=rec.task_id,
+    )
 
 
 def _stamp_grant_delivery(
@@ -2456,6 +2510,8 @@ def create_server(
         terminate: Any = None,
         ruled_by_human: bool | None = None,
         project_root: str | None = None,
+        children: dict[str, Any] | None = None,
+        superseded_by: list[int] | None = None,
     ) -> dict[str, Any]:
         """Resolve or dismiss an escalation.
 
@@ -2553,6 +2609,32 @@ def create_server(
         returns before the record is resolved, so it DISCARDS a grant and says
         so; a resolve against an already-closed record records nothing.
 
+        ``children`` / ``superseded_by`` (task 8145) qualify ``action='abandon'``
+        only: a ``children`` map keyed by each child's id (or
+        ``<project_id>:<id>`` for an external dependent) with one disposition
+        each, and the task ids replacing the abandoned ones, exactly as
+        ``set_task_status(<id>, 'cancelled', children=..., superseded_by=...)``
+        takes them (plans/cancel-with-children-prd.md §4.12). One flat map
+        covers every task the abandon cancels, the head's and each pending
+        member's. Either on another action, or a malformed map, is refused
+        ``cancel_children_invalid`` with no record change. Before the record is
+        touched, the harness pre-flight reads each cancelled task's live
+        children and refuses, returning the §4.4 payload verbatim plus a
+        ``code`` equal to its ``error``: ``cancel_children_undispositioned`` (a
+        live child the map does not decide), ``cancel_children_unknown`` (a key
+        no cancelled task lists as a live child), ``cancel_children_invalid``
+        (a key or target the abandon itself cancels),
+        ``cancel_children_parent_terminal`` (dispositions on a head task already
+        done or cancelled: use the late path, then ``close_only``) and
+        ``cancel_children_unverified`` (the children could not be read; fails
+        closed). With ``cancel_children.enforce`` off an undispositioned abandon
+        proceeds, and the response carries the refusal it would have returned
+        as ``cancel_children_would_refuse``. The archived record keeps
+        ``children`` and ``superseded_by``, the audit of what was decided, and
+        the harness cancels from them. With no orchestrator attached an abandon
+        cancels nothing, and the response says so with ``task_status_effect:
+        'none_no_orchestrator'``.
+
         ``resolution_class`` optionally stamps an explicit
         ``'benign'``/``'actionable'`` classification
         (escalation-lifecycle-dashboard-prd.md Contract Seam 1). Validated
@@ -2649,8 +2731,9 @@ def create_server(
         **Gate precedence**, in order: the ``project_root`` guard (a bare
         ``{'error': ...}`` with no ``code`` key, the same shape as the sibling
         tools' refusal) → the argument-validation refusals
-        (``invalid_resolution_class``, ``recut_requires_restart``) → the
-        connection-capability gate
+        (``invalid_resolution_class``, ``recut_requires_restart``, and, after
+        the record is read, ``cancel_children_invalid`` for the shape of
+        ``children`` / ``superseded_by``) → the connection-capability gate
         (``bad_capability_header`` / ``level_forbidden``) → the policy-table
         identity gate (``ruled_by_human_forbidden`` /
         ``resolution_class_required`` / ``policy_state_unreadable`` /
@@ -2659,7 +2742,9 @@ def create_server(
         (``park_on_info``, via ``_park_on_info_refusal``; ``park`` only, on an
         info-severity target, because an info record never pins its task,
         pins.py link 1) → park's early return → the declared-pin gate
-        (``declared_pin_refused``) → the level-2 class refusal
+        (``declared_pin_refused``) → the abandon pre-flight (the
+        ``cancel_children_*`` refusals above; ``abandon`` of a pending record
+        only) → the level-2 class refusal
         (``resolution_class_required``), raised inside ``queue.resolve``. A
         caller failing several gates receives the earliest one's error. None of these gates mutates the record, so the
         ordering is an error-reporting precedence only, not a correctness
@@ -2815,6 +2900,13 @@ def create_server(
             conflict := note_to_file_class_conflict(rec, resolution_class)
         ):
             return {'error': conflict, 'code': 'invalid_resolution_class'}
+        dispositions = parse_abandon_dispositions(
+            children=children, superseded_by=superseded_by, action=action,
+            head_task_id=rec.task_id,
+            project_id=store_identity.project_id if store_identity is not None else None,
+        )
+        if not isinstance(dispositions, AbandonDispositions):
+            return {**dispositions, 'code': dispositions['error']}
 
         # D7 effective ceiling: an identity mapped in ROLE_LEVEL_ALLOWLIST is
         # AUTHORITATIVE — a present X-Escalation-Levels header may only
@@ -2962,11 +3054,11 @@ def create_server(
         # acknowledge_declared_pins-as-a-list was shaped to prevent.  The target
         # needs the filter for the same reason a member does — queue.get falls
         # back to the ARCHIVE, so `rec` itself may already be closed.
-        candidates = [rec] if rec.status == 'pending' else []
-        for member_id in rec.members:
-            member = queue.get(member_id)
-            if member is not None and member.status == 'pending':
-                candidates.append(member)
+        pending_members = [
+            member for member in map(queue.get, rec.members)
+            if member is not None and member.status == 'pending'
+        ]
+        candidates = [rec, *pending_members] if rec.status == 'pending' else pending_members
         blocked = blocking_pin_declarations(
             candidates, acknowledged=acknowledge_declared_pins or (),
         )
@@ -2984,6 +3076,16 @@ def create_server(
                 ],
             }
 
+        # ABANDON PRE-FLIGHT (plans/cancel-with-children-prd.md §4.12 step 2): after
+        # the declared-pin gate and before queue.resolve, for the declared-pin gate's
+        # reason: the head is archived before its members cascade, so a refusal
+        # here is the last point at which nothing has been written.
+        preflight: PreflightVerdict | None = None
+        if action == ABANDON_ACTION and rec.status == 'pending':
+            preflight = _abandon_preflight(harness, rec, pending_members, dispositions)
+            if isinstance(preflight, Refused):
+                return {**preflight.payload, 'code': preflight.payload['error']}
+
         dismiss = action in _DISMISS_ACTIONS
         resolve_outcome = blank_resolve_outcome()
         try:
@@ -2996,6 +3098,8 @@ def create_server(
                 recut=recut,
                 outcome=resolve_outcome,
                 ruled_by_human=ruled_by_human,
+                children=dispositions.children_json(),
+                superseded_by=dispositions.superseded_by_json(),
             )
         except ResolutionClassRequired as exc:
             return {'error': str(exc), 'code': exc.code}
@@ -3049,6 +3153,10 @@ def create_server(
             workflow_disposition=effect.workflow_disposition,
             applied=resolve_outcome['applied'],
         )
+        if isinstance(preflight, WouldRefuse):
+            payload['cancel_children_would_refuse'] = dict(preflight.payload)
+        if action == ABANDON_ACTION and harness is None:
+            payload['task_status_effect'] = NO_ORCHESTRATOR_TASK_STATUS_EFFECT
         return _attach_related_pending(payload, esc)
 
     @mcp.tool()
