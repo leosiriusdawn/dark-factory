@@ -26,6 +26,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import os
 import subprocess
 import sys
@@ -2065,6 +2066,7 @@ class TestTheJudgeEndpointOnOneRealConfig:
                 '/responses', responses_body('{"verdict": "distinct", "candidate_id": null}'),
             )
             cfg = _real_config(judge_api_url=server.base_url, judge_api_key='sk-plan-proxy')
+            cfg.write_triage.judge_timeout_seconds = _UNEXPIRING_JUDGE_BUDGET_SECONDS
 
             await judge_write(
                 memory_service=types.SimpleNamespace(config=cfg),
@@ -3078,8 +3080,8 @@ class TestJudgeWriteInheritsBetasFailOpenApparatus:
 
         with patch('openai.AsyncOpenAI', side_effect=real_sdk_over(connect_timeout)):
             decision = await triage_write(
-                _mid_band_service(), content='c', project_id='p',
-                counter=counter, judge=judge_write,
+                _mid_band_service(judge_timeout_seconds=_UNEXPIRING_JUDGE_BUDGET_SECONDS),
+                content='c', project_id='p', counter=counter, judge=judge_write,
             )
 
         assert decision.outcome == OUTCOME_STORED
@@ -3142,6 +3144,9 @@ _UNREACHED_PROVIDER_CASES = [
     pytest.param(connect_timeout, 'ConnectTimeout', id='connect-timeout'),
     pytest.param(connect_error, 'ConnectError', id='connect-error'),
 ]
+
+# Real-SDK cases test how a transport failure is classified, not the judge budget.
+_UNEXPIRING_JUDGE_BUDGET_SECONDS = math.inf
 
 
 async def _frontier_arm_triage(
@@ -3251,7 +3256,10 @@ class TestTheFrontierArmSkipGuard:
     ) -> None:
         with patch('openai.AsyncOpenAI', side_effect=real_sdk_over(handler)), \
                 pytest.raises(pytest.skip.Exception) as excinfo:
-            await _frontier_arm_triage(_mid_band_service(), content='c', verdicts=[])
+            await _frontier_arm_triage(
+                _mid_band_service(judge_timeout_seconds=_UNEXPIRING_JUDGE_BUDGET_SECONDS),
+                content='c', verdicts=[],
+            )
 
         reason = str(excinfo.value)
         assert 'api.openai.com' in reason
@@ -3265,13 +3273,19 @@ class TestTheFrontierArmSkipGuard:
                 _hanging_sdk, {'judge_timeout_seconds': 0.01}, 'TimeoutError',
                 id='budget-expiry',
             ),
-            pytest.param(real_sdk_over(read_timeout), {}, 'APITimeoutError', id='read-timeout'),
             pytest.param(
-                real_sdk_over(lambda request: httpx.Response(500, request=request)), {},
+                real_sdk_over(read_timeout),
+                {'judge_timeout_seconds': _UNEXPIRING_JUDGE_BUDGET_SECONDS},
+                'APITimeoutError', id='read-timeout',
+            ),
+            pytest.param(
+                real_sdk_over(lambda request: httpx.Response(500, request=request)),
+                {'judge_timeout_seconds': _UNEXPIRING_JUDGE_BUDGET_SECONDS},
                 'InternalServerError', id='provider-5xx',
             ),
             pytest.param(
-                real_sdk_over(lambda request: httpx.Response(429, request=request)), {},
+                real_sdk_over(lambda request: httpx.Response(429, request=request)),
+                {'judge_timeout_seconds': _UNEXPIRING_JUDGE_BUDGET_SECONDS},
                 'RateLimitError', id='provider-429',
             ),
         ],
@@ -3374,7 +3388,9 @@ class TestTheLiveWordingBudgetGuard:
     ) -> None:
         with patch('openai.AsyncOpenAI', side_effect=real_sdk_over(handler)), \
                 pytest.raises(pytest.skip.Exception) as excinfo:
-            await _live_judge_verdict(**self._judge_kwargs())
+            await _live_judge_verdict(
+                **self._judge_kwargs(judge_timeout_seconds=_UNEXPIRING_JUDGE_BUDGET_SECONDS),
+            )
 
         reason = str(excinfo.value)
         assert 'api.openai.com' in reason
@@ -3428,7 +3444,9 @@ class TestTheLiveWordingBudgetGuard:
     async def test_a_read_timeout_after_connect_stays_red(self) -> None:
         with patch('openai.AsyncOpenAI', side_effect=real_sdk_over(read_timeout)), \
                 _raises_without_skipping(openai.APIConnectionError):
-            await _live_judge_verdict(**self._judge_kwargs())
+            await _live_judge_verdict(
+                **self._judge_kwargs(judge_timeout_seconds=_UNEXPIRING_JUDGE_BUDGET_SECONDS),
+            )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
