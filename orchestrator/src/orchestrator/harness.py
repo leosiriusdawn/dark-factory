@@ -1893,6 +1893,7 @@ class Harness:
             delivered_checks_block=lambda tid, md: self._delivered_checks_block(
                 tid, md, site='auto-eval-partner-landed',
             ),
+            done_flip_vetoed=self._escalation_vetoes_done_flip,
             mark_found_on_main=self._mark_in_progress_done,
         )
         # Wire the reclaim-on-exhaustion safety valve callbacks (task 1933).
@@ -14748,7 +14749,9 @@ class Harness:
             rows = (
                 list(pending_escalations.get(task_id, ()))
                 if pending_escalations is not None
-                else self._read_pending_escalation_rows(self._escalation_queue, task_id)
+                else self._read_pending_escalation_rows(
+                    self._escalation_queue, task_id, site='already-landed dispatch gate',
+                )
             )
             held = self._escalation_hold(task_id, rows, metadata)
             if held is not None:
@@ -14904,9 +14907,9 @@ class Harness:
         return True
 
     def _read_pending_escalation_rows(
-        self, queue: EscalationQueue, task_id: str,
+        self, queue: EscalationQueue, task_id: str, *, site: str,
     ) -> list[Escalation] | None:
-        """The already-landed gate's pending read for one task; ``None`` iff it failed."""
+        """A task's pending escalations for a done-flip veto; ``None`` iff the read failed."""
         try:
             return queue.get_by_task(task_id, status='pending')
         except Exception:
@@ -14927,11 +14930,12 @@ class Harness:
             # unexpected store-implementation fault — neither of which
             # may abort a dispatch tick.
             logger.warning(
-                'already-landed dispatch gate: could not READ the '
+                '%s: could not READ the '
                 'escalation store for task %s — treating as '
                 'store_unavailable and vetoing the auto-done flip '
                 '(never phantom-done on an unreadable store); '
                 'dispatching normally',
+                site,
                 task_id,
                 exc_info=True,
             )
@@ -14952,7 +14956,9 @@ class Harness:
             return None
         return self._escalation_hold(
             task_id,
-            self._read_pending_escalation_rows(self._escalation_queue, task_id),
+            self._read_pending_escalation_rows(
+                self._escalation_queue, task_id, site='already-landed dispatch gate',
+            ),
             metadata,
         )
 
@@ -18752,6 +18758,17 @@ class Harness:
     ) -> bool:
         """The scheduler's ``auto_eval_pair_gate`` hook."""
         return await self._auto_eval_pair_gate.dispatch_hold(task, statuses)
+
+    async def _escalation_vetoes_done_flip(self, task_id: str) -> bool:
+        """See escalation/src/escalation/pins.py::PinReport.vetoes_done_flip."""
+        rows = (
+            self._read_pending_escalation_rows(
+                self._escalation_queue, task_id, site='auto-eval partner-landed close',
+            )
+            if self._escalation_queue is not None
+            else None
+        )
+        return classify_pins(task_id, rows, live_claimant=False).vetoes_done_flip
 
     def _note_auto_eval_resume_held(self, escalation, hold: ResumeHold) -> None:
         """Record on the resolving record why its resume did not re-pend; never raises."""

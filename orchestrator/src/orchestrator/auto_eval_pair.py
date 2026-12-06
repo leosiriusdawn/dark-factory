@@ -150,6 +150,8 @@ class AutoEvalPairGate:
     """Applies the pair rule at dispatch and at resume, over injected reads and writes.
 
     ``mark_found_on_main`` takes ``(task_id, sha, note, reason)``.
+    ``done_flip_vetoed`` answers whether an open escalation on the task vetoes an
+    automatic done-flip (docs/task-escalation-state-spec.md E8).
     """
 
     def __init__(
@@ -158,11 +160,13 @@ class AutoEvalPairGate:
         read_task: Callable[[str], Awaitable[Mapping[str, Any] | None]],
         branch_adds_nothing: Callable[[str], Awaitable[bool | None]],
         delivered_checks_block: Callable[[str, Mapping[str, Any] | None], Awaitable[object | None]],
+        done_flip_vetoed: Callable[[str], Awaitable[bool]],
         mark_found_on_main: Callable[[str, str, str, str], Awaitable[bool]],
     ) -> None:
         self._read_task = read_task
         self._branch_adds_nothing = branch_adds_nothing
         self._delivered_checks_block = delivered_checks_block
+        self._done_flip_vetoed = done_flip_vetoed
         self._mark_found_on_main = mark_found_on_main
 
     async def dispatch_hold(self, task: Mapping[str, Any], status_map: Mapping[str, str]) -> bool:
@@ -210,6 +214,13 @@ class AutoEvalPairGate:
                 'auto-eval pair: task %s not closed on partner %s landing %s: '
                 'branch_adds_nothing=%s; dispatching normally',
                 pair.task_id, landing.partner_id, landing.commit, adds_nothing,
+            )
+            return False
+        if await self._done_flip_vetoed(pair.task_id):
+            logger.info(
+                'auto-eval pair: task %s not closed on partner %s landing %s: '
+                'an open escalation vetoes the done-flip; dispatching normally',
+                pair.task_id, landing.partner_id, landing.commit,
             )
             return False
         await self._mark_found_on_main(
