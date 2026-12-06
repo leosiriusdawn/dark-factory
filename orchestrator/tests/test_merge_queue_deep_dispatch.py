@@ -2580,7 +2580,7 @@ class TestPolicyRow7ARedChainMarksItsMembers:
             scene, verifier=verifier, remotes=[], speculation_depth=2,
             clock=real_paced_verify_clock(),
         ) as run:
-            lane_started = run.clock.now()
+            lane_started = run.clock.monotonic()
             run.put(*(reqs[name] for name in 'ABCD'))
             outcomes = {
                 name: await wait_responsive(reqs[name].result, label=f'{name} outcome')
@@ -2591,7 +2591,7 @@ class TestPolicyRow7ARedChainMarksItsMembers:
                 name: await wait_responsive(reqs[name].result, label=f'{name} outcome')
                 for name in 'EFGHI'
             }
-            lane_time = run.clock.now() - lane_started
+            lane_time = run.clock.monotonic() - lane_started
 
         assert lane_time < scene.config.merge_deep.chain_reservation_timeout_secs, (
             'row 7 exercises no lane timer, so its lane time must stay below the chain '
