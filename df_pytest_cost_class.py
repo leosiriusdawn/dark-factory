@@ -99,9 +99,12 @@ HOST_EXECUTABLES = frozenset({
 })
 SLEEP_THRESHOLD_SECS = 0.05
 # Bound at import, so neither a test's fake nor another plugin's observer of
-# os.stat/os.access sees or steers the classifier's own PATH search.
+# these sees or steers the classifier's own PATH search and /proc reads.
 _stat = os.stat
 _access = os.access
+_open = io.open
+_listdir = os.listdir
+_readlink = os.readlink
 
 
 def _which(program: str, *, path: str) -> str | None:
@@ -414,17 +417,111 @@ def _is_loopback(host: str) -> bool:
     return address.is_loopback or (mapped is not None and mapped.is_loopback)
 
 
-def classify_connect(family: int, address: object) -> CostClass:
-    """The class a connect to *address* in *family* requires: local is medium, the rest host."""
+class Listener(enum.Enum):
+    """Who serves a TCP port: nothing, this process or one it spawned, or a stranger."""
+
+    NONE = 'none'
+    OWN = 'own'
+    STRANGER = 'stranger'
+
+
+def classify_connect(family: int, address: object, *, listener: Callable[[int], Listener]) -> CostClass:
+    """The class a connect to *address* in *family* requires.
+
+    AF_UNIX is medium. Loopback is large when *listener* says a stranger serves
+    the port, and medium otherwise. Any other address is host.
+    """
     if family == socket.AF_UNIX:
         return CostClass.MEDIUM
-    if family in (socket.AF_INET, socket.AF_INET6) and isinstance(address, tuple) and address:
-        host = address[0]
+    if family in (socket.AF_INET, socket.AF_INET6) and isinstance(address, tuple) and len(address) >= 2:
+        host, port = address[0], address[1]
         if isinstance(host, bytes):
             host = host.decode('ascii', 'replace')
         if isinstance(host, str) and _is_loopback(host):
-            return CostClass.MEDIUM
+            served_by_a_stranger = isinstance(port, int) and listener(port) is Listener.STRANGER
+            return CostClass.LARGE if served_by_a_stranger else CostClass.MEDIUM
     return CostClass.HOST
+
+
+_TCP_TABLES = ('tcp', 'tcp6')
+_TCP_LISTEN_STATE = '0A'
+_SOCKET_LINK_PREFIX = 'socket:['
+_SOCKET_LINK_SUFFIX = ']'
+
+
+def listener_on(port: int, *, proc: Path, pid: int) -> Listener:
+    """Who holds the TCP listener on *port* in *proc*'s tables: nothing, *pid*'s process tree, or a stranger.
+
+    The tree is *pid* and every process reached through ``task/*/children``; a
+    process that vanished mid-walk, or a file that cannot be read, is skipped.
+    """
+    listening = _listening_inodes(port, proc)
+    if not listening:
+        return Listener.NONE
+    return Listener.OWN if listening & _tree_socket_inodes(pid, proc) else Listener.STRANGER
+
+
+def _listening_inodes(port: int, proc: Path) -> set[str]:
+    """The socket inodes of the LISTEN rows on *port*: local address, state and inode are columns 1, 3 and 9."""
+    local_port = f':{port:04X}'
+    inodes: set[str] = set()
+    for table in _TCP_TABLES:
+        for row in _proc_lines(proc / 'net' / table)[1:]:
+            columns = row.split()
+            if len(columns) > 9 and columns[1].endswith(local_port) and columns[3] == _TCP_LISTEN_STATE:
+                inodes.add(columns[9])
+    return inodes
+
+
+def _tree_socket_inodes(pid: int, proc: Path) -> set[str]:
+    inodes: set[str] = set()
+    pending, seen = [pid], set()
+    while pending:
+        current = pending.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        process = proc / str(current)
+        inodes |= _socket_inodes(process / 'fd')
+        pending.extend(_children(process))
+    return inodes
+
+
+def _socket_inodes(fd_dir: Path) -> set[str]:
+    inodes: set[str] = set()
+    for fd in _proc_listing(fd_dir):
+        try:
+            link = _readlink(fd_dir / fd)
+        except OSError:
+            continue
+        if link.startswith(_SOCKET_LINK_PREFIX) and link.endswith(_SOCKET_LINK_SUFFIX):
+            inodes.add(link[len(_SOCKET_LINK_PREFIX):-len(_SOCKET_LINK_SUFFIX)])
+    return inodes
+
+
+def _children(process: Path) -> list[int]:
+    tasks = process / 'task'
+    return [
+        int(child)
+        for tid in _proc_listing(tasks)
+        for line in _proc_lines(tasks / tid / 'children')
+        for child in line.split()
+    ]
+
+
+def _proc_lines(path: Path) -> list[str]:
+    try:
+        with _open(path, encoding='ascii') as stream:
+            return stream.read().splitlines()
+    except OSError:
+        return []
+
+
+def _proc_listing(directory: Path) -> list[str]:
+    try:
+        return _listdir(directory)
+    except OSError:
+        return []
 
 
 def classify_sleep(seconds: float) -> CostClass | None:
@@ -668,9 +765,16 @@ def _fork_call() -> CostfulCall:
     return CostfulCall(CallKind.SPAWN, 'os.fork()', CostClass.MEDIUM)
 
 
+_PROC = Path('/proc')
+
+
+def _listener_here(port: int) -> Listener:
+    return listener_on(port, proc=_PROC, pid=os.getpid())
+
+
 def _connect_call(self: socket.socket, address: Any) -> CostfulCall:
     detail = f'{address[0]}:{address[1]}' if isinstance(address, tuple) else os.fsdecode(address)
-    return CostfulCall(CallKind.CONNECT, detail, classify_connect(self.family, address))
+    return CostfulCall(CallKind.CONNECT, detail, classify_connect(self.family, address, listener=_listener_here))
 
 
 def _sleep_call(seconds: float, *_: Any, **__: Any) -> CostfulCall | None:
