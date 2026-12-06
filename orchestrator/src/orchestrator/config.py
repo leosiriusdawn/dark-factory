@@ -42,6 +42,7 @@ from shared.project_layout import (
     scheduler_eligibility_db,
     scheduler_overrides_db,
 )
+from shared.secret_env import redact_secret_env_values
 from shared.task_metadata import KNOWN_ROLE_NAMES
 
 from orchestrator.agents.review_briefing import ReviewBriefing
@@ -8054,6 +8055,14 @@ def _set_leaf(model: 'OrchestratorConfig', path: str, value: Any) -> None:
         setattr(getattr(model, sub_name), leaf, value)
 
 
+def _redacted_report_entries(entries: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Copy reload-report {old, new} entries with secret-named env values masked."""
+    return {
+        path: {side: redact_secret_env_values(value) for side, value in old_new.items()}
+        for path, old_new in entries.items()
+    }
+
+
 def apply_reload(
     live: 'OrchestratorConfig',
     fresh: 'OrchestratorConfig',
@@ -8073,7 +8082,10 @@ def apply_reload(
 
     Returns {reloaded, applied, restart_required, unchanged, error} — see
     plans/config-hot-reload-prd.md §Contract. config_path is intentionally
-    absent; the harness-level reload_config (task beta) supplies it.
+    absent; the harness-level reload_config (task beta) supplies it. The
+    report's applied and restart_required values have secret-named env values
+    masked, because the report reaches runs.db and the MCP caller; *live*
+    still receives the real values.
     """
     d = diff_config(live, fresh, allowlist)
     applied: dict[str, dict[str, Any]] = {}
@@ -8091,14 +8103,14 @@ def apply_reload(
         return {
             'reloaded': False,
             'applied': {},
-            'restart_required': d.restart_required,
+            'restart_required': _redacted_report_entries(d.restart_required),
             'unchanged': d.unchanged,
             'error': f'hybrid-invariant: {exc}',
         }
     return {
         'reloaded': True,
-        'applied': applied,
-        'restart_required': d.restart_required,
+        'applied': _redacted_report_entries(applied),
+        'restart_required': _redacted_report_entries(d.restart_required),
         'unchanged': d.unchanged,
         'error': None,
     }
