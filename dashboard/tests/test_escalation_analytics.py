@@ -1324,7 +1324,7 @@ class TestArchivesReached:
 _CORPUS_SOURCES = ('implementer', 'architect', 'orchestrator-merge-worker', 'harness-orphan-reaper')
 _CORPUS_RESOLVERS = (
     'interactive', 'escalation-watcher-auto', 'auto-dismissed',
-    'harness-orphan-reaper', 'l2-cascade:esc-perf-anchor', 'claude-task-9-steward',
+    'harness-orphan-reaper', 'l2-cascade:esc-scale-2', 'claude-task-9-steward',
 )
 _CORPUS_TASKS = 4
 
@@ -1363,21 +1363,22 @@ class TestEscalationAnalyticsScaling:
 
     def test_work_per_added_record_does_not_grow_with_the_corpus(self, tmp_path):
         now = golden_now()
+        n = 100
         corpora = {}
-        for n in (100, 200, 400):
-            corpora[n] = tmp_path / f'corpus-{n}' / 'escalations'
-            _write_scaling_corpus(corpora[n], now, n)
+        for size in (n, 2 * n, 4 * n):
+            corpora[size] = tmp_path / f'corpus-{size}' / 'escalations'
+            _write_scaling_corpus(corpora[size], now, size)
         runs_db = _make_runs_db(tmp_path, [])
 
         growth = per_item_growth(
-            lambda n: instructions_to_run(
-                lambda: _analytics([('dark_factory', corpora[n], runs_db)], now=now)
+            lambda size: instructions_to_run(
+                lambda: _analytics([('dark_factory', corpora[size], runs_db)], now=now)
             ),
-            100,
+            n,
         )
 
         assert growth <= 1.1, (
-            f'work per added record grows {growth:.3f}x from 100-200 to 200-400 records: '
+            f'work per added record grows {growth:.3f}x from {n}-{2 * n} to {2 * n}-{4 * n} records: '
             'the corpus walk or analytics build has gone superlinear'
         )
 
@@ -1397,6 +1398,8 @@ class TestEscalationAnalyticsScaling:
         assert len(lifespan['samples']) == terminal_count > 0
         assert 'samples_downsampled' not in lifespan
         assert 'samples_total' not in lifespan
+        assert lifespan['l1_to_l2_promotion']['count'] > 0
+        assert result['per_project'][0]['workflow']['churn_daily']
 
 
 # ---------------------------------------------------------------------------

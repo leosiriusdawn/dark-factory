@@ -282,7 +282,7 @@ pins them together).
 | 4 | chokepoint rejects unknown class | resolve with `class='meh'` | ValidationError naming legal values; record unchanged, still pending |
 | 5 | age-out auto-dismiss | stale L0 | archived with `benign` default stamped |
 | 6 | endpoint golden fixture | mini-archive fixture (stamped + unstamped + corrupt file) | payload matches expected aggregates; `parse_failures==1`; stamped/inferred splits correct |
-| 7 | synthetic-scale linearity | synthetic archives of 100, 200 and 400 records | the bytecode the cold walk plus aggregation executes per added record does not grow with the archive, with no clock in the assertion (Leo's ruling, 2026-12-06, task 13033); test lives in γ's suite |
+| 7 | synthetic-scale linearity | synthetic archives of 100, 200 and 400 records | the bytecode the cold walk plus aggregation executes per added record does not grow with the archive, with no clock in the assertion (work inside C functions is not counted, so a quadratic built from C calls does not register) (Leo's ruling, 2026-12-06, task 13033); test lives in γ's suite |
 | 8 | perf script pass/fail/absent | live or mock endpoint | exit 0 under threshold; exit 1 over; exit 1 + message on connection-refused |
 | 9 | regime markers malformed | broken YAML committed to fixture | endpoint serves `regime_markers: []`, `parse_failures` incremented, no 500 |
 | 10 | 2555 forward-compat | fixture records with `triaged_at` | `triage_segments` present and correct; absent-field archives yield no key, no error |
