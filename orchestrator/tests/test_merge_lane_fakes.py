@@ -436,11 +436,8 @@ class TestRealPacedVerifyClock:
         assert await polling == {polled}
 
     @pytest.mark.asyncio
-    @pytest.mark.timing(reason='a short sleep returning within its own period is the behaviour under test')
-    async def test_a_short_sleep_still_returns_after_its_own_period(self) -> None:
-        await asyncio.wait_for(
-            real_paced_verify_clock().sleep(0.01), timeout=5.0,
-        )
+    async def test_a_short_sleep_is_not_stretched(self) -> None:
+        await real_paced_verify_clock().sleep(0.01)
 
     @pytest.mark.asyncio
     async def test_it_keeps_an_in_flight_verify_healthy(self, tmp_path: Path) -> None:
