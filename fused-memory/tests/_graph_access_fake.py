@@ -38,22 +38,25 @@ def wired_graph(graphs: Mapping[str, Any], name: str) -> Any:
     return graphs[name]
 
 
+def listed_names(graphs: Mapping[str, Any], listing: tuple[str, ...] | None) -> list[str]:
+    """*listing* verbatim when one is given, else *graphs*' wired names, sorted."""
+    return sorted(graphs) if listing is None else list(listing)
+
+
 def fake_falkordb(
     graphs: Mapping[str, Any] | None = None, *, listing: Iterable[str] | None = None,
 ) -> MagicMock:
     """A FalkorDB connection double over *graphs*, specced on the real connection.
 
-    ``select_graph(name)`` answers ``wired_graph(graphs, name)``. ``list_graphs()``
-    answers *listing* verbatim when one is given, else the wired names. Every
-    other coroutine method, ``aclose`` included, is awaitable.
+    ``select_graph(name)`` answers ``wired_graph(graphs, name)`` and
+    ``list_graphs()`` answers ``listed_names(graphs, listing)``. Every other
+    coroutine method, ``aclose`` included, is awaitable.
     """
     wired: Mapping[str, Any] = {} if graphs is None else graphs
     names = None if listing is None else tuple(listing)
     falkor = MagicMock(spec=FalkorDB)
     falkor.select_graph.side_effect = lambda name: wired_graph(wired, name)
-    falkor.list_graphs = AsyncMock(
-        side_effect=lambda: sorted(wired) if names is None else list(names),
-    )
+    falkor.list_graphs = AsyncMock(side_effect=lambda: listed_names(wired, names))
     return falkor
 
 
@@ -72,9 +75,9 @@ def with_backend_budgets(
 class FakeGraphAccess(GraphAccess):
     """A provider over a fixed mapping of group id to raw graph double.
 
-    ``list_graphs()`` answers *listing* verbatim when one is given, else the
-    wired names.  ``requested_group_ids`` records every id ``graph()`` was asked
-    for, in order, including one that is not wired.
+    ``list_graphs()`` answers ``listed_names(graphs, listing)``.
+    ``requested_group_ids`` records every id ``graph()`` was asked for, in
+    order, including one that is not wired.
     """
 
     def __init__(
@@ -105,7 +108,7 @@ class FakeGraphAccess(GraphAccess):
         )
 
     async def list_graphs(self) -> list[str]:
-        return sorted(self._graphs) if self._listing is None else list(self._listing)
+        return listed_names(self._graphs, self._listing)
 
 
 async def wait_forever(*_args: Any, **_kwargs: Any) -> None:
