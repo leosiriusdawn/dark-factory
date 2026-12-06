@@ -22,6 +22,8 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+from falkordb.asyncio import FalkorDB
+
 from fused_memory.backends.graph_access import BudgetedGraph, GraphAccess, GraphHandle
 from fused_memory.config.schema import FusedMemoryConfig, QueueConfig
 
@@ -39,14 +41,15 @@ def wired_graph(graphs: Mapping[str, Any], name: str) -> Any:
 def fake_falkordb(
     graphs: Mapping[str, Any] | None = None, *, listing: Iterable[str] | None = None,
 ) -> MagicMock:
-    """A FalkorDB connection double over *graphs*.
+    """A FalkorDB connection double over *graphs*, specced on the real connection.
 
     ``select_graph(name)`` answers ``wired_graph(graphs, name)``. ``list_graphs()``
-    answers *listing* verbatim when one is given, else the wired names.
+    answers *listing* verbatim when one is given, else the wired names. Every
+    other coroutine method, ``aclose`` included, is awaitable.
     """
     wired: Mapping[str, Any] = {} if graphs is None else graphs
     names = None if listing is None else tuple(listing)
-    falkor = MagicMock()
+    falkor = MagicMock(spec=FalkorDB)
     falkor.select_graph.side_effect = lambda name: wired_graph(wired, name)
     falkor.list_graphs = AsyncMock(
         side_effect=lambda: sorted(wired) if names is None else list(names),
