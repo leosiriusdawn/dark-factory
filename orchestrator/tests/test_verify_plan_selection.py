@@ -20,8 +20,20 @@ from _verify_artifact_fixtures import (
 )
 
 from orchestrator.config import MergeScreenConfig, ModuleConfig
-from orchestrator.verify_evidence import plan_hash, run_spec_hash
+from orchestrator.verify_cmd import parse_config_command
+from orchestrator.verify_evidence import (
+    Leg,
+    PerTestHit,
+    PerTestTally,
+    UnitOutcome,
+    UnitTier,
+    VerifyUnit,
+    module_leg_name,
+    plan_hash,
+    run_spec_hash,
+)
 from orchestrator.verify_plan import (
+    FALLBACK_PREFIX,
     PlannedRun,
     ScopeKind,
     ScreenCheck,
@@ -29,8 +41,20 @@ from orchestrator.verify_plan import (
     VerifyPlan,
     derive_verify_plan,
     planned_run_leg,
+    task_selection_record,
 )
-from orchestrator.verify_selection import SelectionReason
+from orchestrator.verify_selection import (
+    FLOOR_SELECTOR,
+    FileSelection,
+    LegDisposition,
+    LegSelection,
+    SelectedFile,
+    SelectionReason,
+    SelectorContext,
+    SelectorMode,
+    TaskSelectionRecord,
+    selection_of,
+)
 
 TOUCHED = SelectionReason.TOUCHED_KEPT
 REPO_WIDE = SelectionReason.REPO_WIDE_KEPT
@@ -238,3 +262,177 @@ class TestProvenanceNeverMovesACacheKey:
 
     def test_a_narrowed_run_does_carry_provenance(self):
         assert pytest_run(SCENARIOS['screened']).to_dict()['kept_by']
+
+
+_CMD = parse_config_command('pytest -q')
+
+
+def _runs(prefix: str, test: PlannedRun | None = None, *, lint: bool = True) -> tuple[PlannedRun, ...]:
+    lint_run = (
+        PlannedRun(prefix, _CMD, ScopeKind.FILE_SCOPED, 'lint: file-scoped', (f'{prefix}/src/x.py',))
+        if lint else PlannedRun(prefix, None, ScopeKind.SKIPPED, 'lint: no lint_command configured')
+    )
+    pyright = PlannedRun(prefix, None, ScopeKind.SKIPPED, 'pyright: no type_check_command configured')
+    return (lint_run, pyright, *(() if test is None else (test,)))
+
+
+def _narrowed_run(prefix: str, *targets: str, kept_by: tuple[tuple[str, SelectionReason], ...] = ()) -> PlannedRun:
+    return PlannedRun(prefix, _CMD, ScopeKind.FILE_SCOPED, 'pytest: narrowed', targets, kept_by)
+
+
+def _plan_dict(*runs: PlannedRun) -> dict[str, Any]:
+    return VerifyPlan(runs=runs).to_dict()
+
+
+def _record(*runs: PlannedRun, units: tuple[VerifyUnit, ...] | None = None) -> TaskSelectionRecord:
+    record = task_selection_record(_plan_dict(*runs), units, FLOOR_SELECTOR)
+    assert record is not None
+    return record
+
+
+def _leg(record: TaskSelectionRecord, module: str) -> LegSelection:
+    return next(leg for leg in record.legs if leg.module == module)
+
+
+def _test_leg_unit(prefix: str, outcome: UnitOutcome, tests: PerTestTally | None = None) -> VerifyUnit:
+    return VerifyUnit(
+        unit=module_leg_name(prefix, Leg.TEST), tier=UnitTier.MODULE, key=None, outcome=outcome,
+        evidence_event_id=7 if outcome is UnitOutcome.CACHE_HIT else None, tests=tests,
+    )
+
+
+class TestTaskSelectionRecord:
+    def test_a_file_scoped_test_leg_is_narrowed_with_its_reasons(self):
+        record = _record(*_runs('a', _narrowed_run(
+            'a', 'a/tests/test_t.py', 'a/tests/test_c.py', kept_by=(('a/tests/test_t.py', TOUCHED),),
+        )))
+
+        assert record.legs == (LegSelection('a', LegDisposition.RAN_NARROWED, (
+            SelectedFile('a/tests/test_t.py', TOUCHED),
+            SelectedFile('a/tests/test_c.py', None),
+        )),)
+
+    def test_a_full_suite_test_leg_ran_full(self):
+        record = _record(*_runs('a', PlannedRun('a', _CMD, ScopeKind.FULL_SUITE, 'pytest: conftest touched')))
+
+        assert record.legs == (LegSelection('a', LegDisposition.RAN_FULL),)
+
+    def test_a_module_with_no_files_under_its_prefix_did_not_run(self):
+        record = _record(PlannedRun('a', None, ScopeKind.SKIPPED, 'no files under prefix'))
+
+        assert record.legs == (LegSelection('a', LegDisposition.NOT_RUN),)
+
+    def test_a_skipped_test_slot_beside_a_lint_run_did_not_run(self):
+        record = _record(*_runs('a', PlannedRun('a', None, ScopeKind.SKIPPED, 'pytest: no test_command configured')))
+
+        assert record.legs == (LegSelection('a', LegDisposition.NOT_RUN),)
+
+    def test_a_cache_hit_test_leg_is_cached(self):
+        runs = (*_runs('a', _narrowed_run('a', 'a/tests/test_t.py')), *_runs('b', _narrowed_run('b', 'b/tests/test_t.py')))
+
+        record = _record(*runs, units=(_test_leg_unit('b', UnitOutcome.CACHE_HIT),))
+
+        assert _leg(record, 'a').disposition is LegDisposition.RAN_NARROWED
+        assert _leg(record, 'b') == LegSelection('b', LegDisposition.CACHED)
+
+    def test_per_test_hits_inside_a_ran_leg_leave_it_ran(self):
+        hit = PerTestHit('a/tests/test_t.py::test_one', 9)
+        tally = PerTestTally(cache_hit=1, would_hit=0, ran_green=1, ran_red=0, hits=(hit,), leaks=())
+
+        record = _record(
+            *_runs('a', _narrowed_run('a', 'a/tests/test_t.py')),
+            units=(_test_leg_unit('a', UnitOutcome.RAN_GREEN, tally),),
+        )
+
+        assert _leg(record, 'a').disposition is LegDisposition.RAN_NARROWED
+
+    def test_a_cache_hit_lint_leg_leaves_the_test_leg_ran(self):
+        lint_hit = VerifyUnit(module_leg_name('a', Leg.LINT), UnitTier.MODULE, None, UnitOutcome.CACHE_HIT, 3)
+
+        record = _record(*_runs('a', _narrowed_run('a', 'a/tests/test_t.py')), units=(lint_hit,))
+
+        assert _leg(record, 'a').disposition is LegDisposition.RAN_NARROWED
+
+    def test_no_units_leave_the_planned_dispositions(self):
+        record = _record(*_runs('b', _narrowed_run('b', 'b/tests/test_t.py')), units=None)
+
+        assert _leg(record, 'b').disposition is LegDisposition.RAN_NARROWED
+
+    def test_node_ids_of_one_file_collapse_into_one_selected_file(self):
+        first, second = 'a/tests/test_g.py::test_one', 'a/tests/test_g.py::test_two'
+
+        record = _record(*_runs('a', _narrowed_run(
+            'a', 'a/tests/test_t.py', first, second,
+            kept_by=(('a/tests/test_t.py', TOUCHED), (first, REPO_WIDE), (second, REPO_WIDE)),
+        )))
+
+        assert _leg(record, 'a').files == (
+            SelectedFile('a/tests/test_t.py', TOUCHED),
+            SelectedFile('a/tests/test_g.py', REPO_WIDE, (first, second)),
+        )
+
+    def test_a_file_targeted_whole_carries_no_node_ids(self):
+        node_id = 'a/tests/test_g.py::test_one'
+
+        record = _record(*_runs('a', _narrowed_run('a', 'a/tests/test_g.py', node_id)))
+
+        assert _leg(record, 'a').files == (SelectedFile('a/tests/test_g.py', None),)
+
+    def test_a_trivial_plan_holds_no_legs(self):
+        plan = derive_verify_plan(['docs/README.md'], [ARTIFACT_ORCH_MC], None, CONTENTS.get, role='task')
+
+        record = task_selection_record(plan.to_dict(), None, FLOOR_SELECTOR)
+
+        assert record == TaskSelectionRecord(FLOOR_SELECTOR, ())
+
+    def test_the_fallback_leg_is_the_root_module(self):
+        plan = SCENARIOS['fallback_test_only'].to_dict()
+
+        record = task_selection_record(plan, None, FLOOR_SELECTOR)
+
+        assert record is not None
+        assert [leg.module for leg in record.legs] == ['']
+        assert selection_of(record, 'tests/test_root_thing.py') == FileSelection(True, TOUCHED, None)
+
+    def test_a_cached_fallback_leg(self):
+        plan = SCENARIOS['fallback_test_only'].to_dict()
+
+        record = task_selection_record(plan, (_test_leg_unit(FALLBACK_PREFIX, UnitOutcome.CACHE_HIT),), FLOOR_SELECTOR)
+
+        assert record is not None
+        assert record.legs == (LegSelection('', LegDisposition.CACHED),)
+
+    def test_no_plan_has_no_record(self):
+        assert task_selection_record(None, None, FLOOR_SELECTOR) is None
+
+    def test_the_selector_is_carried_unchanged(self):
+        selector = SelectorContext('task-hot-v1', SelectorMode.LOG, 'g', 'r', 14, frozenset({BYSTANDER}))
+
+        record = task_selection_record(SCENARIOS['test_only'].to_dict(), None, selector)
+
+        assert record is not None
+        assert record.selector is selector
+
+
+class TestSelectionRoundTrip:
+    SIBLING = ModuleConfig(prefix='shared', test_command='uv run --project shared pytest shared/tests')
+
+    def _record(self) -> TaskSelectionRecord:
+        plan = task_plan([SOURCE, TOUCHED_TEST], [ARTIFACT_ORCH_MC, self.SIBLING])
+        record = task_selection_record(plan.to_dict(), None, FLOOR_SELECTOR)
+        assert record is not None
+        return record
+
+    @pytest.mark.parametrize(('path', 'expected'), [
+        (TOUCHED_TEST, FileSelection(True, TOUCHED, None)),
+        (GUARD_A, FileSelection(True, REPO_WIDE, None)),
+        (BYSTANDER, FileSelection(False, SelectionReason.NARROWED_OUT, None)),
+        ('shared/tests/test_anything.py', FileSelection(False, SelectionReason.POLICY_LEG_NOT_RUN, None)),
+    ])
+    def test_selection_of_decodes_the_task_role_plan(self, path, expected):
+        assert selection_of(self._record(), path) == expected
+
+    def test_the_record_survives_its_wire_shape(self):
+        record = self._record()
+
+        assert TaskSelectionRecord.from_dict(record.to_dict()) == record
