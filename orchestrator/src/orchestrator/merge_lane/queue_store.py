@@ -244,10 +244,10 @@ class MergeQueueStore:
         # the file — they just update the cache and write it out atomically.
         # This keeps blocking I/O off the hot merge-drain path (suggestion 3).
         self._cache: dict[str, Any] = self._load_raw()
-        # The request_ids admitted and not yet settled, each with exactly one
-        # removal callback on its result Future.  One set per journal, so the
-        # harness's queue and the worker's intake share it.
-        self._admitted_request_ids: set[str] = set()
+        # Each admitted, unsettled request_id -> the result Future that owns
+        # its record: the one admitted under that id most recently.  One map
+        # per journal, so the harness's queue and the worker's intake share it.
+        self._record_owners: dict[str, asyncio.Future[MergeOutcome]] = {}
 
     # ------------------------------------------------------------------
     # Public API
@@ -256,11 +256,14 @@ class MergeQueueStore:
     def admit(self, req: MergeRequest) -> None:
         """Journal *req* as accepted by the lane, and remove it at its final terminal.
 
-        The removal runs when ``req.result`` settles, unless the request
-        :func:`survives_restart`, and frees the id either way, so a later
-        dispatch of the id with a fresh Future registers its own.  Idempotent:
-        admitting an id already admitted re-records it and registers no second
-        removal.  A train is not journaled.
+        ``req.result`` becomes the owner of the id's record: when the owner
+        settles, the record is removed unless the request
+        :func:`survives_restart`.  A Future admitted earlier under the same
+        id is displaced and settles without touching the record, so a
+        resubmission (a recovered request whose crashed worker never settled
+        the original Future) owns the record it re-recorded.  Idempotent:
+        re-admitting the owner re-records it and registers no second removal.
+        A train is not journaled.
 
         Fail-open: a journal fault is logged at WARNING and never reaches the
         caller, so admission can never fail or stall an enqueue.
@@ -268,13 +271,13 @@ class MergeQueueStore:
         if isinstance(req, GroupMergeRequest):
             return
         self._record_fail_open(req)
-        if req.request_id in self._admitted_request_ids:
+        if self._record_owners.get(req.request_id) is req.result:
             return
         try:
             req.result.add_done_callback(
                 functools.partial(self._settle_admitted, req.request_id),
             )
-            self._admitted_request_ids.add(req.request_id)
+            self._record_owners[req.request_id] = req.result
         except Exception:
             logger.warning(
                 'merge_queue_store: could not register the terminal removal of %s',
@@ -287,7 +290,7 @@ class MergeQueueStore:
 
         Fail-open, as :meth:`admit` is.
         """
-        if req.request_id in self._admitted_request_ids:
+        if req.request_id in self._record_owners:
             self._record_fail_open(req)
 
     def _record_fail_open(self, req: MergeRequest) -> None:
@@ -301,6 +304,9 @@ class MergeQueueStore:
     def _settle_admitted(
         self, request_id: str, result: asyncio.Future[MergeOutcome],
     ) -> None:
+        if self._record_owners.get(request_id) is not result:
+            return
+        del self._record_owners[request_id]
         try:
             if not survives_restart(result):
                 self.remove(request_id)
@@ -310,8 +316,6 @@ class MergeQueueStore:
                 request_id,
                 exc_info=True,
             )
-        # Freed even when the removal failed: the request is settled either way.
-        self._admitted_request_ids.discard(request_id)
 
     def record(self, req: MergeRequest) -> None:  # type: ignore[type-arg]
         """Persist *req*'s serializable identity.

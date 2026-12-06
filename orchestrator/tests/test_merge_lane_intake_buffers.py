@@ -34,6 +34,7 @@ from orchestrator.merge_lane.intake_buffers import (
     RelaneRefused,
 )
 from orchestrator.merge_lane.lane_assignment import LaneAssignment
+from orchestrator.merge_lane.queue_store import MergeQueueStore
 from orchestrator.merge_lane.types import (
     DecidedItem,
     ItemLifecycleState,
@@ -136,6 +137,7 @@ def scene(tmp_path: Path) -> Scene:
 
 def build_scene(
     tmp_path: Path, *, assert_merger_owns: Callable[[str], None], repo: Path | None = None,
+    merge_store: MergeQueueStore | None = None,
 ) -> Scene:
     queue: asyncio.Queue[Any] = asyncio.Queue()
     lifecycle = RecordingLifecycle()
@@ -151,7 +153,7 @@ def build_scene(
         lifecycle=lifecycle.port(),
         halt=halt,
         admission_halted=lambda: admission[0],
-        merge_store=None,
+        merge_store=merge_store,
         event_store=events,
         escalation_queue=None,
         git_ops=lambda: git_ops,
@@ -349,6 +351,26 @@ async def test_a_distinct_twin_of_a_live_request_is_coalesced_as_already_merged(
     assert scene.intake.buffered('normal') == ()
     assert scene.lifecycle.current(original.request_id) is State.VERIFYING
     assert coalesced_sources(scene) == ['duplicate_submission']
+
+
+async def test_a_coalesced_twin_leaves_the_live_originals_journal_record(
+    tmp_path: Path,
+) -> None:
+    store = MergeQueueStore(tmp_path / 'merge_queue.json')
+    scene = build_scene(tmp_path, assert_merger_owns=any_writer, merge_store=store)
+    original = request(scene, '101')
+    store.admit(original)
+    scene.lifecycle.register(original, State.VERIFYING)
+    twin = request(scene, '101', request_id=original.request_id)
+    store.admit(twin)
+
+    scene.intake.buffer_owned_request(twin)
+    await asyncio.sleep(0)
+
+    assert [record.request_id for record in store.load()] == [original.request_id]
+    original.result.set_result(MergeOutcome('done'))
+    await asyncio.sleep(0)
+    assert store.load() == []
 
 
 async def test_a_redrain_of_the_live_original_leaves_its_future_pending(

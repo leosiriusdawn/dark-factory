@@ -429,11 +429,12 @@ class MergeIntake:
         re-admit — dropping *item* here (rather than after) prevents a
         divergent second pipeline item under the shared request_id (which
         would otherwise keep firing rejected transitions for the rest of the
-        live original's lifetime, exactly the reported incident).  The
-        journal is safe either way: ``MergeQueueStore.admit`` is idempotent
-        by request_id, and the live original's own admission already holds
-        the id's one terminal removal, so a twin's resolution below never
-        removes the live original's record.
+        live original's lifetime, exactly the reported incident).  A twin
+        put on the harness's journaled queue was admitted at its put, which
+        made it the owner of the id's journal record, so before resolving it
+        the live original is re-admitted and owns the record again: the
+        twin's resolution then never removes the live original's record.  A
+        redrain of the live original re-admits its own owner, a re-record.
 
         Two cases, discriminated by RESULT-FUTURE IDENTITY against the live
         registry object (task 3082) — see :attr:`IntakeLifecycle.live_request`:
@@ -486,6 +487,7 @@ class MergeIntake:
         # which is when this bug bites.
         _live_req = self._lifecycle.live_request(item.request_id)
         _is_live_original = _live_req is not None and _live_req.result is item.result
+        self._reclaim_journal_record(_live_req)
 
         if _is_live_original:
             logger.error(
@@ -526,6 +528,11 @@ class MergeIntake:
             source='live_original_redrain' if _is_live_original else 'duplicate_submission',
             eta=None,
         )
+
+    def _reclaim_journal_record(self, live: MergeRequest | None) -> None:
+        """Make *live*, the request the registry holds, own its id's journal record again."""
+        if self._merge_store is not None and live is not None:
+            self._merge_store.admit(live)
 
     def drain_into_lanes(self) -> bool:
         """Non-blocking drain of the queue into the per-lane buffers.

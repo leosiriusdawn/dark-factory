@@ -2334,7 +2334,7 @@ class Harness:
         # Merge queue — single worker owns all main-branch advancement.  It
         # journals each request it accepts into _merge_store (task 4839), and
         # the worker re-admits into the same store, so both share its one
-        # admitted set.
+        # record of which Future owns each request's journal entry.
         self._merge_queue: asyncio.Queue = JournaledMergeQueue(self._merge_store)
         # Single shared registry injected into both the escalation server and
         # every TaskWorkflow so the MCP coalesce gate sees workflow-path merges.

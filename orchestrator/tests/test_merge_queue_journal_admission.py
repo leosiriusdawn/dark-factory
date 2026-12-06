@@ -8,6 +8,7 @@ that does not survive a restart. Every case observes the journal only through
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -146,6 +147,37 @@ async def test_a_second_admit_rerecords_without_a_second_removal(
     assert journaled(store) == {req.request_id: ('high', 'a' * 40)}
     await settle_and_yield(req, lambda fut: fut.set_result(MergeOutcome('done')))
     assert journaled(store) == {}
+
+
+def resubmission_of(req: MergeRequest) -> MergeRequest:
+    """*req* under its own request_id with a fresh Future, as recovery rebuilds it."""
+    return dataclasses.replace(req, result=asyncio.get_running_loop().create_future())
+
+
+async def test_a_resubmission_with_a_fresh_future_owns_the_record(
+    tmp_path: Path, store: MergeQueueStore,
+) -> None:
+    crashed = make_request(tmp_path, '110')
+    store.admit(crashed)
+    resubmitted = resubmission_of(crashed)
+    store.admit(resubmitted)
+
+    await settle_and_yield(resubmitted, lambda fut: fut.set_result(MergeOutcome('done')))
+
+    assert journaled(store) == {}
+
+
+async def test_a_displaced_future_settling_leaves_the_record(
+    tmp_path: Path, store: MergeQueueStore,
+) -> None:
+    crashed = make_request(tmp_path, '111')
+    store.admit(crashed)
+    resubmitted = resubmission_of(crashed)
+    store.admit(resubmitted)
+
+    await settle_and_yield(crashed, lambda fut: fut.set_result(MergeOutcome('done')))
+
+    assert list(journaled(store)) == [crashed.request_id]
 
 
 # ---------------------------------------------------------------------------
