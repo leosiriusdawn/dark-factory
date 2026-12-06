@@ -940,6 +940,27 @@ class TestPinDegradesAndIsBounded:
         assert not any(r.topic_anchored for r in pinned)
 
     @pytest.mark.asyncio
+    async def test_a_canonical_that_fails_to_build_fails_open(self, caplog):
+        """THE BAND COVERS BUILDING THE PIN, NOT ONLY THE LOOKUP.
+
+        An integer ``id`` passes the selector, then fails MemoryResult
+        validation while the anchor is built.  That ValidationError is not a
+        wiring bug: one malformed canonical must not fail every search whose
+        window carries its topic.
+        """
+        malformed = canonical_payload()
+        malformed['id'] = 123
+        hits = _siblings(9)
+
+        with caplog.at_level(logging.WARNING, logger=_ANCHOR_LOGGER):
+            pinned = await _anchor(hits, _FakeLookup({TOPIC: [malformed]}), limit=5)
+
+        assert pinned == hits[:5]
+        assert not any(r.topic_anchored for r in pinned)
+        assert any(r.name == _ANCHOR_LOGGER and r.levelno == logging.WARNING
+                   for r in caplog.records)
+
+    @pytest.mark.asyncio
     async def test_no_topics_means_no_lookup(self):
         """THE ZERO-COST PATH, and the common case on the live corpus today."""
         lookup = _FakeLookup()
