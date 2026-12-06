@@ -9,7 +9,9 @@ records each scoped verify as a ``ScopedVerifyCall``;
 ``remote_runners=``; ``FakeClock`` is a
 hand-advanced clock whose ``sleep`` advances it and waits at most
 ``sleep_cap`` of real time, and ``healthy_verify_clock`` one on which an
-in-flight verify keeps writing, ``make_lane``'s default clock;
+in-flight verify keeps writing, ``make_lane``'s default clock, and
+``real_paced_verify_clock`` that clock with sleeps and polls taking their full
+period;
 ``VerifyTasks`` builds a verify-frontier entry's ``verify_task`` in each
 state it can be in (pending, finished, raised, cancelled), and its
 ``verifies`` fixture cancels the pending ones at teardown -- re-export it
@@ -51,6 +53,7 @@ import asyncio
 import collections
 import contextlib
 import dataclasses
+import math
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -753,6 +756,21 @@ def healthy_verify_clock() -> FakeClock:
     worktree, as a healthy one does, so the lane's no-progress abort never
     calls it dead however far the lane's loops have run ``monotonic()``."""
     return FakeClock(content_mtime=1.0, content_tick=1.0)
+
+
+def real_paced_verify_clock() -> FakeClock:
+    """A ``healthy_verify_clock`` whose sleeps and ``wait_for_any`` polls really
+    wait their full requested period, so a started lane's heartbeat and reprobe
+    loops and an in-flight verify's abort poll run at production cadence
+    instead of pumping the clock. A poll still returns as soon as what it polls
+    finishes. Each waiter still charges its full period per wait, so
+    ``monotonic()`` runs ahead of real time by about one period per waiter and
+    advances about as many times faster as there are waiters at once. For a
+    scene that exercises no lane timer."""
+    clock = healthy_verify_clock()
+    clock.sleep_cap = math.inf
+    clock.wait_cap = math.inf
+    return clock
 
 
 VerifyTask = asyncio.Task[InflightVerifyResult]

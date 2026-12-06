@@ -70,7 +70,7 @@ from _merge_deep_scene import (
 )
 from _merge_deep_scene import git_repo as git_repo
 from _merge_lane_census import queued_in_lane, queued_request_ids
-from _merge_lane_fakes import FakeVerifier, fails
+from _merge_lane_fakes import FakeVerifier, fails, real_paced_verify_clock
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT, wait_responsive
 from test_merge_queue_deep_reservation import _landed_task_files as _reservation_landed
 from test_merge_queue_deep_reservation import _request as _reservation_request
@@ -2578,7 +2578,9 @@ class TestPolicyRow7ARedChainMarksItsMembers:
 
         async with _running_lane(
             scene, verifier=verifier, remotes=[], speculation_depth=2,
+            clock=real_paced_verify_clock(),
         ) as run:
+            lane_started = run.clock.monotonic()
             run.put(*(reqs[name] for name in 'ABCD'))
             outcomes = {
                 name: await wait_responsive(reqs[name].result, label=f'{name} outcome')
@@ -2589,7 +2591,12 @@ class TestPolicyRow7ARedChainMarksItsMembers:
                 name: await wait_responsive(reqs[name].result, label=f'{name} outcome')
                 for name in 'EFGHI'
             }
+            lane_time = run.clock.monotonic() - lane_started
 
+        assert lane_time < scene.config.merge_deep.chain_reservation_timeout_secs, (
+            'row 7 exercises no lane timer, so its lane time must stay below the chain '
+            'reservation timeout; when it did not, a chained reservation expired mid-scene'
+        )
         rows = _verify_rows(scene)
         assert (rows[0]['chain_task_ids'], rows[0]['passed']) == (['A', 'B', 'C', 'D'], False)
         assert rows[0]['chain_depth_reason']['basis'] == 'no_estimate'

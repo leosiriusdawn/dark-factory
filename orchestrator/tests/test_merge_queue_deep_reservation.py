@@ -742,10 +742,10 @@ class _Lane:
 @contextlib.asynccontextmanager
 async def _running(
     scene: _Scene, *, verifier: FakeVerifier, remotes: list[FakeRemoteRunner],
-    speculation_depth: int, stop_timeout: float = 60.0,
+    speculation_depth: int, stop_timeout: float = 60.0, clock: FakeClock | None = None,
 ) -> AsyncIterator[_Lane]:
     queue: asyncio.Queue[Any] = asyncio.Queue()
-    clock = healthy_verify_clock()
+    clock = healthy_verify_clock() if clock is None else clock
     lane = make_lane(
         scene.git_ops, queue, verifier=verifier, clock=clock,
         speculation_depth=speculation_depth, remote_runners=remotes,
