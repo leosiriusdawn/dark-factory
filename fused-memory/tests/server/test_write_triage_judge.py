@@ -112,6 +112,10 @@ from fused_memory.utils.clip_disclosure import TruncationFact, elision_marker
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
+#: For real-SDK cases whose subject is not the judge budget; a hang is bounded
+#: by the per-test pytest timeout.
+_UNEXPIRING_JUDGE_BUDGET_SECONDS = math.inf
+
 
 def _payload(word: object, candidate_id: object = None) -> str:
     """A verdict payload keyed off the module's own VERDICT_KEY and CANDIDATE_ID_KEY.
@@ -1275,6 +1279,16 @@ class TestResolveJudgeTimeout:
     @pytest.mark.parametrize('value', [1, 2.5, 30, 0.01])
     def test_a_configured_positive_number_is_used(self, value: float) -> None:
         assert resolve_judge_timeout(_svc(judge_timeout_seconds=value)) == value
+
+    def test_the_unexpiring_budget_passes_through_unbounded(self) -> None:
+        """The real-SDK cases in this file switch the judge budget off through this.
+
+        Were the resolver to refuse an infinite budget, they would fall back to
+        the default and time out under load again with nothing to say why, so
+        a change here must first give them another way to switch it off.
+        """
+        service = _svc(judge_timeout_seconds=_UNEXPIRING_JUDGE_BUDGET_SECONDS)
+        assert resolve_judge_timeout(service) == math.inf
 
     @pytest.mark.parametrize(
         ('label', 'service'), _MISSING_HOPS,
@@ -3144,9 +3158,6 @@ _UNREACHED_PROVIDER_CASES = [
     pytest.param(connect_timeout, 'ConnectTimeout', id='connect-timeout'),
     pytest.param(connect_error, 'ConnectError', id='connect-error'),
 ]
-
-# Real-SDK cases test how a transport failure is classified, not the judge budget.
-_UNEXPIRING_JUDGE_BUDGET_SECONDS = math.inf
 
 
 async def _frontier_arm_triage(
