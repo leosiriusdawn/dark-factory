@@ -49,15 +49,19 @@ def _all_of(*patches: AbstractContextManager) -> Iterator[None]:
         yield
 
 
+class _OneEpisodeGraph:
+    """The raw FalkorDB graph every backend here is served: reads answer one episode's content."""
+
+    async def ro_query(self, *args, **kwargs) -> MagicMock:
+        return MagicMock(result_set=[['old content']])
+
+    async def query(self, *args, **kwargs) -> MagicMock:
+        return MagicMock()
+
+
 def _graph_hanging_on(attr: str) -> Callable[[GraphitiBackend], AbstractContextManager]:
-    """Serve a FalkorDB graph whose *attr* query hangs; the other answers one episode's content."""
-    def _serve(b: GraphitiBackend) -> AbstractContextManager:
-        graph = MagicMock()
-        graph.ro_query = AsyncMock(return_value=MagicMock(result_set=[['old content']]))
-        graph.query = AsyncMock()
-        setattr(graph, attr, AsyncMock(side_effect=_hang))
-        return patch.object(b._driver, '_get_graph', MagicMock(return_value=graph))
-    return _serve
+    """Hang the served graph's *attr* query; the other still answers one episode's content."""
+    return lambda b: patch.object(_OneEpisodeGraph, attr, AsyncMock(side_effect=_hang))
 
 
 def _redact(b: GraphitiBackend) -> Awaitable:
@@ -167,9 +171,9 @@ class _HangingAddEpisodeGraphitiClient(FakeGraphitiClient):
 
 
 @pytest.fixture
-def read_budgeted_backend(mock_config, make_backend) -> GraphitiBackend:
+def read_budgeted_backend(mock_config, make_backend, make_graph_driver) -> GraphitiBackend:
     mock_config.queue.backend_read_timeout_seconds = _BUDGET_S
-    return make_backend(mock_config)
+    return make_backend(mock_config, driver=make_graph_driver({_GROUP: _OneEpisodeGraph()}))
 
 
 async def _assert_named_timeout(backend: GraphitiBackend, timed: _TimedCall) -> None:
@@ -197,9 +201,9 @@ async def test_a_genuine_episode_miss_still_returns_none(read_budgeted_backend):
 
 
 @pytest.fixture
-def write_budgeted_backend(mock_config, make_backend) -> GraphitiBackend:
+def write_budgeted_backend(mock_config, make_backend, make_graph_driver) -> GraphitiBackend:
     mock_config.queue.backend_write_timeout_seconds = _BUDGET_S
-    return make_backend(mock_config)
+    return make_backend(mock_config, driver=make_graph_driver({_GROUP: _OneEpisodeGraph()}))
 
 
 @pytest.mark.asyncio
