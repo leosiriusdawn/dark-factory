@@ -61,7 +61,7 @@ import functools
 import logging
 import re
 import subprocess
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -89,6 +89,7 @@ __all__ = [
     'COMMIT_REF_RE',
     'DISPOSITION_RE',
     'FILING_DISPATCH_RE',
+    'JUDGED_SUBJECTS',
     'TICKET_REF_RE',
     'UNRESOLVABLE',
     'UNVERIFIED_CLAIM_TAG',
@@ -99,12 +100,19 @@ __all__ = [
     'make_commit_probe',
     'make_registry_commit_probe',
     'extract_completion_claims',
+    'judged_claims',
     'verify_claims',
 ]
 
 ClaimKind = Literal['applied_work', 'filing_dispatch', 'disposition']
 ClaimSubject = Literal['task', 'commit', 'ticket']
 VerdictStatus = Literal['verified', 'mismatch', 'unverifiable']
+
+#: The claim subjects this check judges. A claim about a task is still READ, so
+#: each marker binds to its nearest ref, but not judged: the write echo's
+#: task_facts reports the task's live status instead
+#: (plans/fused-recall-relations-and-routes-prd.md C8).
+JUDGED_SUBJECTS: frozenset[ClaimSubject] = frozenset({'commit', 'ticket'})
 
 #: The tag stamped onto an episode carrying at least one non-verified claim.
 #: It rides the same channel ``temporal_context`` does — a plain
@@ -593,6 +601,15 @@ def extract_completion_claims(
             )
 
     return claims
+
+
+def judged_claims(claims: Iterable[CompletionClaim]) -> list[CompletionClaim]:
+    """The *claims* whose subject is in :data:`JUDGED_SUBJECTS`, in order.
+
+    Every consumer applies this right after :func:`extract_completion_claims`
+    and before :func:`verify_claims`, which refuses any other subject.
+    """
+    return [claim for claim in claims if claim.subject in JUDGED_SUBJECTS]
 
 
 @functools.lru_cache(maxsize=8)
