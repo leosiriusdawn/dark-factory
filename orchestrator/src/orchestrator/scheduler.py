@@ -1388,6 +1388,14 @@ class _DispatchRefusal(enum.Enum):
     UNREADABLE = 'unreadable'
 
 
+class _ClaimOutcome(enum.Enum):
+    """What a claim its plan did not refuse came to: only LOCKS_REFUSED is lock contention."""
+
+    CLAIMED = 'claimed'
+    ALREADY_STARTED = 'already_started'
+    LOCKS_REFUSED = 'locks_refused'
+
+
 @dataclass(frozen=True)
 class _BackfillGrant:
     """The facts behind one EASY-backfill admission (task 3823 / PRD C7).
@@ -7689,8 +7697,10 @@ class Scheduler:
         so it still counts as a head: an exempt pin behind it then never
         reserves only to be displaced in the same tick.
         Every lock-blocked pin also reports ``pin_blocked``
-        (:meth:`_note_pin_blocked`).  With ``pin_reservations_enabled`` off, a
-        blocked pin neither reserves nor reports, as before task 6040.
+        (:meth:`_note_pin_blocked`).  A pin its own plan refuses (a
+        ``QueuedWorkRefusal``) is not lock-blocked: it neither reserves nor
+        reports.  With ``pin_reservations_enabled`` off, a blocked pin neither
+        reserves nor reports, as before task 6040.
         Returns ``TickOutcome(TaskAssignment)`` on a successful dispatch,
         else ``_CONTINUE`` to fall through to the timed-gate and scored loops.
         The dispatched row is the store's row re-read after the claim
@@ -7728,7 +7738,8 @@ class Scheduler:
                     heads += 1
                 continue
             modules = self._get_modules(pin.task)
-            if self._claim(pin.task_id, pin.task, modules):
+            outcome = self._claim(pin.task_id, pin.task, modules)
+            if outcome is _ClaimOutcome.CLAIMED:
                 match await self._confirm_claim(ctx, pin.task_id, pin.task):
                     case _DispatchRefusal.UNREADABLE:
                         return TickOutcome(None)
@@ -7741,7 +7752,7 @@ class Scheduler:
                         return await self._finish_dispatch(
                             pin.task_id, winner.task, modules, tier=pin.tier,
                         )
-            if not self.config.pin_reservations_enabled:
+            if outcome is not _ClaimOutcome.LOCKS_REFUSED or not self.config.pin_reservations_enabled:
                 continue
             is_head = (
                 pin.task_id in reservable
@@ -7780,7 +7791,7 @@ class Scheduler:
                 self._note_heavy_deferral(ctx, ctx.psi_hold, tid)
                 continue
             modules = self._get_modules(task)
-            if not self._claim(tid, task, modules):
+            if self._claim(tid, task, modules) is not _ClaimOutcome.CLAIMED:
                 continue
             match await self._confirm_claim(ctx, tid, task):
                 case _DispatchRefusal.UNREADABLE:
@@ -8091,7 +8102,9 @@ class Scheduler:
         ``TickOutcome(TaskAssignment)`` on a successful dispatch, or
         ``TickOutcome(None)`` once the loop is exhausted with no acquire
         (the top candidate's skip counter is bumped either way it is
-        passed over, unless confirmation dropped it). When every candidate
+        passed over, unless confirmation dropped it or its own plan refused
+        it). Only a candidate refused its locks counts as refused for the
+        starvation watchdog and the park refusals. When every candidate
         was started since the ready list was built it returns
         ``TickOutcome(None)`` at once, bumping no skip and writing no
         snapshot. Higher score wins; equal scores dispatch the numerically
@@ -8151,8 +8164,10 @@ class Scheduler:
         self._backfill_scan_cache = _BackfillScanCache()
         # Candidates refused their locks above this scan's winner, for the
         # starvation watchdog's lock_refused gate.  PSI-deferred candidates
-        # never tried, and a scan with no winner credits nobody.
+        # never tried, and a scan with no winner credits nobody.  A candidate
+        # its own plan refused waits on no lock, so it is neither.
         refused: list[str] = []
+        refused_by_plan: set[str] = set()
         try:
             for _score, task_id, task, pri in scored:
                 if task_id in self._dispatched:
@@ -8164,31 +8179,14 @@ class Scheduler:
                     self._note_heavy_deferral(ctx, ctx.psi_hold, task_id)
                     continue
                 modules = self._get_modules(task)
-                acquired = self._claim(task_id, task, modules)
-                grant: _BackfillGrant | None = None
-                if not acquired:
-                    # EASY-backfill (task 3823 / PRD C7): this candidate may be
-                    # blocked only by another task's PARK, in front of a gap that
-                    # park is provably still waiting on.  If so, retry ignoring
-                    # exactly those owners' parks.
-                    #
-                    # The SECOND try_acquire — not the admission predicate — is the
-                    # acting basis (INV-3).  ``admitted_parks`` is scoped to the
-                    # park gate alone; the held-lock limit gate is untouched and is
-                    # re-evaluated here on live state.  So admission being wrong
-                    # costs one failed acquire, never a double-held module, and a
-                    # grant that does not become a dispatch is discarded rather
-                    # than recorded as a borrow that never happened.
-                    grant = self._backfill_admission(task_id, task, modules)
-                    if grant is not None:
-                        acquired = self._claim(
-                            task_id, task, modules, admitted_parks=frozenset(grant.park_owners)
-                        )
-                        if not acquired:
-                            grant = None
-                if not acquired:
+                outcome, grant = self._claim_with_backfill(task_id, task, modules)
+                if outcome is _ClaimOutcome.LOCKS_REFUSED:
                     refused.append(task_id)
                     self._note_park_refusal(ctx, task_id, modules, pri)
+                    continue
+                if isinstance(outcome, QueuedWorkRefusal):
+                    refused_by_plan.add(task_id)
+                if outcome is not _ClaimOutcome.CLAIMED:
                     continue
                 match await self._confirm_claim(ctx, task_id, task):
                     case _DispatchRefusal.UNREADABLE:
@@ -8205,7 +8203,8 @@ class Scheduler:
                         await self._settle_dispatch(task_id, modules, tier=pri, signal=winner.signal)
                         if task_id != top_id:
                             self._bump_passed_over_top(
-                                top_id, top_modules, top_pri, dropped=ctx.dropped_at_confirmation,
+                                top_id, top_modules, top_pri,
+                                dropped=ctx.dropped_at_confirmation, refused_by_plan=refused_by_plan,
                             )
                         if grant is not None:
                             self._record_backfill_grant(grant)
@@ -8214,15 +8213,52 @@ class Scheduler:
             self._backfill_scan_cache = None
 
         # Loop exhausted with no dispatch — top candidate was also skipped.
-        self._bump_passed_over_top(top_id, top_modules, top_pri, dropped=ctx.dropped_at_confirmation)
+        self._bump_passed_over_top(
+            top_id, top_modules, top_pri,
+            dropped=ctx.dropped_at_confirmation, refused_by_plan=refused_by_plan,
+        )
         await self._write_snapshot_best_effort()
         return TickOutcome(None)
 
+    def _claim_with_backfill(
+        self, task_id: str, task: dict, modules: list[str],
+    ) -> tuple[_ClaimOutcome | QueuedWorkRefusal, _BackfillGrant | None]:
+        """Claim *task_id*; refused its locks, claim it once more under an EASY-backfill grant (task 3823 / PRD C7).
+
+        The candidate may be blocked only by another task's PARK, in front of
+        a gap that park is provably still waiting on; the retry then ignores
+        exactly those owners' parks.  The SECOND acquire, not the admission
+        predicate, is the acting basis (INV-3): ``admitted_parks`` is scoped
+        to the park gate alone, and the held-lock limit gate is re-evaluated
+        on live state.  So admission being wrong costs one refused claim,
+        never a double-held module.  The grant comes back only with a
+        CLAIMED retry; one that does not become a dispatch is discarded
+        rather than recorded as a borrow that never happened.
+        """
+        outcome = self._claim(task_id, task, modules)
+        if outcome is not _ClaimOutcome.LOCKS_REFUSED:
+            return outcome, None
+        grant = self._backfill_admission(task_id, task, modules)
+        if grant is None:
+            return outcome, None
+        outcome = self._claim(task_id, task, modules, admitted_parks=frozenset(grant.park_owners))
+        return outcome, grant if outcome is _ClaimOutcome.CLAIMED else None
+
     def _bump_passed_over_top(
-        self, top_id: str, top_modules: list[str], top_pri: str, *, dropped: Collection[str],
+        self,
+        top_id: str,
+        top_modules: list[str],
+        top_pri: str,
+        *,
+        dropped: Collection[str],
+        refused_by_plan: Collection[str],
     ) -> None:
-        """Bump the scan's top as passed over, unless confirmation *dropped* it or it was started meanwhile (invariant 11)."""
-        if top_id in dropped or top_id in self._dispatched:
+        """Bump the scan's top as passed over, unless confirmation *dropped* it, its own plan refused it, or it was started meanwhile (invariant 11).
+
+        A top its plan refused (a ``QueuedWorkRefusal``) waits on no lock, so
+        neither a skip nor a park would help it.
+        """
+        if top_id in dropped or top_id in refused_by_plan or top_id in self._dispatched:
             return
         self._bump_skip_and_maybe_park(top_id, top_modules, top_pri)
 
@@ -8233,7 +8269,7 @@ class Scheduler:
         modules: list[str],
         *,
         admitted_parks: frozenset[str] = frozenset(),
-    ) -> bool:
+    ) -> _ClaimOutcome | QueuedWorkRefusal:
         """The claim: refuse a started task, else plan what it is built on, take its keys and mark it started.
 
         One synchronous step, so nothing can start the task between the check
@@ -8241,19 +8277,21 @@ class Scheduler:
         table alone cannot refuse, since it admits a requester's own holds.
         The attempt is created only once the lock table admits the plan, so a
         refused candidate creates none (plans/start-on-queued-work-prd.md 5.3),
-        and an acquire that refuses or raises ends it.
+        and an acquire that refuses or raises ends it.  Returns CLAIMED, or
+        why not: ALREADY_STARTED, the plan's ``QueuedWorkRefusal``, or
+        LOCKS_REFUSED when the lock table does not admit the plan.
         """
         if task_id in self._dispatched:
-            return False
+            return _ClaimOutcome.ALREADY_STARTED
         plan = self._plan_claim(task_id, task, modules)
         if isinstance(plan, QueuedWorkRefusal):
             self._note_queued_work_refusal(task_id, plan)
-            return False
+            return plan
         self._queued_work_refusals.pop(task_id, None)
         if not self.lock_table.admits(
             task_id, modules, built_on=plan.attempts, admitted_parks=admitted_parks,
         ):
-            return False
+            return _ClaimOutcome.LOCKS_REFUSED
         attempt = self._create_claim_attempt(task_id)
         try:
             acquired = self.lock_table.try_acquire(
@@ -8270,7 +8308,7 @@ class Scheduler:
             )
         self._dispatched.add(task_id)
         self._restored_holds.discard(task_id)
-        return True
+        return _ClaimOutcome.CLAIMED
 
     def _plan_claim(
         self, task_id: str, task: Mapping[str, Any], modules: list[str],
