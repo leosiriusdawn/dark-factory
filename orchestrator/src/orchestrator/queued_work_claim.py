@@ -5,17 +5,20 @@
 - the decision itself, :func:`plan_built_on` and :func:`dependency_start_refusal`,
   pure functions of the frozen facts the scheduler gathers at its claim and its
   read step;
-- two in-memory stores the scheduler owns and consults across passes:
-  :class:`RememberedRefusals` and :class:`RequeueStreaks`, the storm escape;
-- :func:`storm_escape_l1`, the escalation a storm escape files.
+- the in-memory stores the scheduler owns and consults across passes:
+  :class:`RememberedRefusals`; :class:`RequeueStreaks`, the storm escape's
+  count; and :class:`StormEscapes`, the escape with its escalation;
+- :func:`storm_escape_l1`, the escalation a storm escape files, and the
+  sentinel it is filed under.
 
 Nothing here reads the lock table, the register or the task store: the
-scheduler passes in what each call needs.
+scheduler passes in what each call needs, and the escalation queue is reached
+only through the callables a :class:`StormEscapes` is built with.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
@@ -36,11 +39,13 @@ __all__ = [
     'RememberedRefusals',
     'RequeueStreaks',
     'SealedHolder',
+    'StormEscapes',
     'UnfinishedDependency',
     'dependency_start_refusal',
     'plan_built_on',
     'storm_escape_l1',
     'storm_escape_sentinel',
+    'storm_escape_task',
 ]
 
 
@@ -306,18 +311,93 @@ class RequeueStreaks:
     def escaped(self, task_id: str) -> bool:
         return task_id in self._escaped
 
+    @property
+    def escaped_tasks(self) -> frozenset[str]:
+        return frozenset(self._escaped)
+
     def streak(self, task_id: str) -> int:
         """The uncounted requeues of *task_id* in its current row."""
         return self._counts.get(task_id, 0)
 
-    def forget(self, task_id: str) -> None:
+    def forget(self, task_id: str) -> bool:
+        """Drop the task's row and escape; True exactly when it dropped an escape."""
         self._counts.pop(task_id, None)
+        if task_id not in self._escaped:
+            return False
         self._escaped.discard(task_id)
+        return True
+
+
+class StormEscapes:
+    """The storm escape with its escalation: one is open exactly while its task is escaped (PRD 5.4).
+
+    *escalate* files an escalation and *resolve* resolves the one under a
+    sentinel; both are the scheduler's.  An escape ends at its task's next
+    start, when the caller forgets the task, and at a restart, which drops
+    every escape (PRD 5.8): :meth:`resolve_orphaned` closes what the
+    previous process left open.
+    """
+
+    _STARTED = 'The task started, which ends its storm escape (plans/start-on-queued-work-prd.md 5.4).'
+    _ORPHANED = (
+        'A restart dropped the task\'s storm escape, which is kept in memory only '
+        '(plans/start-on-queued-work-prd.md 5.8).'
+    )
+
+    def __init__(
+        self,
+        *,
+        escalate: Callable[[SentinelL1], None],
+        resolve: Callable[[str, str], None],
+    ) -> None:
+        self._streaks = RequeueStreaks()
+        self._escalate = escalate
+        self._resolve = resolve
+
+    def note(self, task_id: str, threshold: int) -> None:
+        """Count one uncounted requeue; escalate when it escapes the task."""
+        if self._streaks.note(task_id, threshold):
+            self._escalate(storm_escape_l1(task_id, self._streaks.streak(task_id)))
+
+    def break_row(self, task_id: str) -> None:
+        self._streaks.break_row(task_id)
+
+    def started(self, task_id: str) -> None:
+        if self._streaks.started(task_id):
+            self._resolve(storm_escape_sentinel(task_id), self._STARTED)
+
+    def forget(self, task_id: str, why: str) -> None:
+        """Drop the task's row and escape, resolving the escape's escalation with *why*."""
+        if self._streaks.forget(task_id):
+            self._resolve(storm_escape_sentinel(task_id), why)
+
+    def escaped(self, task_id: str) -> bool:
+        return self._streaks.escaped(task_id)
+
+    @property
+    def escaped_tasks(self) -> frozenset[str]:
+        return self._streaks.escaped_tasks
+
+    def resolve_orphaned(self, open_sentinels: Iterable[str]) -> None:
+        """Resolve each open storm-escape escalation among *open_sentinels* whose task is not escaped."""
+        for sentinel in open_sentinels:
+            task_id = storm_escape_task(sentinel)
+            if task_id is not None and not self._streaks.escaped(task_id):
+                self._resolve(sentinel, self._ORPHANED)
+
+
+_STORM_ESCAPE_PREFIX = '__queued_work_requeue_storm__:'
 
 
 def storm_escape_sentinel(task_id: str) -> str:
     """The sentinel of *task_id*'s storm-escape escalation: one per task."""
-    return f'__queued_work_requeue_storm__:{task_id}'
+    return f'{_STORM_ESCAPE_PREFIX}{task_id}'
+
+
+def storm_escape_task(sentinel: str) -> str | None:
+    """The task whose storm-escape escalation *sentinel* names, or None for any other sentinel."""
+    task_id = sentinel.removeprefix(_STORM_ESCAPE_PREFIX)
+    return task_id if task_id and task_id != sentinel else None
 
 
 def storm_escape_l1(task_id: str, streak: int) -> SentinelL1:
