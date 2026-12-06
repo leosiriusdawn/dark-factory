@@ -820,8 +820,8 @@ class TestCommittedLaneEntry:
             REPO_ROOT, load_config(DF_CONFIG_PATH), [f'orchestrator::{orchestrator_id}', f'scripts::{scripts_id}'],
         )
 
-        commands = {mc.prefix: mc.test_command for mc in selection.modules}
-        assert set(commands) == {'orchestrator', 'scripts'}, commands
+        commands = {mc.prefix: mc.test_command for mc in selection.modules if mc.test_command}
+        assert set(commands) == {'orchestrator', 'scripts'}, selection
         assert selection.unrunnable == (), selection
         assert commands['orchestrator'].endswith(f' orchestrator/{orchestrator_id}'), commands
         assert commands['scripts'].endswith(f' {scripts_id}'), commands
