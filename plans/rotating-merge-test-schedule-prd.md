@@ -1177,3 +1177,42 @@ departs from no ruling. Phase B is complete to the recommendation in L2 and is p
 decision task 10577; a different ruling changes one lane action, named in L2. Phase C is complete to the
 recommendations in L3 to L6, each a single setting or class rule, and cannot start before gate C0. The questions
 of section 11 are local: either answer leaves the design as described.
+
+## 13. Amendment 2026-12-06 (Leo): shorter waits, and a pre-authorised turn-on
+
+Leo ruled five changes to how this plan is delivered. The design of sections 6 and 7 is unchanged. Where this
+section and an earlier one differ, this section stands. The evidence window stays fourteen days.
+
+1. **Setting switches are hot-applied.** Every key of 6.11 is a reload-without-restart leaf, and
+   `git.offline_lane_commands` is green tier. After each switch lands (A6, B2, B6, C3), a deterministic task reloads
+   the running orchestrator's config and confirms the key took effect, through
+   `scripts/reload_orchestrator_config.py` (task 13004). Tasks 12433, 12438 and 12444, formerly passive restart
+   gates, are those reload steps; task 13011 is the one after C3. This replaces "a landed yaml edit is not
+   hot-applied" in section 8's config-leaf rule for these four switches. Code still needs a restart before the
+   switch that names its key lands.
+2. **One deliberate fleet redeploy per code bundle**, instead of the 72-hour redeploy clock: after A3 (task 13006),
+   after B1 (13007), after B3, B4 and B5 (13008), and after C1 (13009). Each runs
+   `scripts/restart-all-orchestrators.sh --drain`. The restart gates 12431, 12436, 12441 and 12447 stay as the
+   confirmation that the unit started after the landing, and re-check every 30 minutes. Gate 12441 now checks B5's
+   landing (task 12442), so the batching amendments are deployed before B6 turns the known-red path on.
+3. **The fourteen-day evidence window counts from the day record-only is live** (task 13010, fourteen days after
+   12433), not from the later day on which both record-only and the known-red path are live. "The known-red path
+   has handled a real red main end to end" (task 12445) is a separate requirement with no timer: it polls every 6
+   hours once B6 is in effect. Its check script exits 75 for "not yet" (amended on B1, task 12435), and the generic
+   gate runner passes that answer through (task 13005).
+4. **The turn-on code (C1, C2) is built before gate C0, switched off.** Invariant S12 changes on one clause: C1 no
+   longer depends on gate C0; C3 does. The other two clauses stand, and they carry the safety of this order: `on`
+   is not a value of the mode enum until C1 lands, and nothing sets it until C3. No test file is left out of a
+   merge verify before gate C0 passes. Section 12's "cannot start before gate C0" now reads "cannot be switched on
+   before gate C0".
+5. **Gate C0 is pre-authorised.** Task 12450 is no longer a decision put to Leo. It is a predicate that runs the
+   readout's `--turn-on-check` mode (added to leaf A5, task 12430) and passes only when every pass mark of
+   section 3.1 holds over the window; a mark whose producer has written nothing is not met. On a pass C3 proceeds
+   with no person acting. On a fail it escalates to Leo and the schedule stays in record-only. This supersedes
+   section 3.3's "Turning on without Leo" and the last sentence of section 3.1's pass-mark paragraph on who
+   applies the marks. L1 is ruled yes on those marks; L3 to L7 are ruled as proposed, so C3 changes only the mode.
+   The stop rule of 6.9 is the protection after turn-on. Declining after a failed check means cancelling C3 (task
+   12449) first: a cancelled gate counts as a satisfied dependency.
+
+Left as decomposed: B6's own three-day wait for B2's control recordings (task 12443), and the two-day live check
+(task 12434).
