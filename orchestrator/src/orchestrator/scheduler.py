@@ -8298,6 +8298,7 @@ class Scheduler:
             train_member=train_id_of(task) is not None,
             escaped=self._storm_escapes.escaped(task_id),
             requester_sealed=self.lock_table.counts_as_sealed(task_id),
+            switch_on=self.config.early_start.enabled,
         )
         return plan_built_on(
             facts,

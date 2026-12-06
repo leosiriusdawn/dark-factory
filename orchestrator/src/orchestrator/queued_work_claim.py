@@ -64,6 +64,7 @@ class QueuedWorkRefusal(StrEnum):
     OWN_ATTEMPT_SEALED = 'own_attempt_sealed'
     STORM_ESCAPE = 'storm_escape'
     REMEMBERED_REFUSAL = 'remembered_refusal'
+    EARLY_START_OFF = 'early_start_off'
 
 
 @dataclass(frozen=True)
@@ -119,6 +120,7 @@ class ClaimFacts:
     train_member: bool = False
     escaped: bool = False
     requester_sealed: bool = False
+    switch_on: bool = True
 
     def __post_init__(self) -> None:
         named = [holder.attempt.task_id for holder in self.sealed_holders]
@@ -139,7 +141,8 @@ def plan_built_on(
     attempt in another column than the one the plan was made in.  Each
     unfinished dependency must be sealed, and gets a DEPENDENCY edge; each
     other sealed holder gets a LOCK edge.  Nothing it is built on may lead
-    back to it (invariant 14).  A start built on anything is refused for a
+    back to it (invariant 14).  A start built on anything is refused while
+    the switch reads off at the claim, ahead of any other reason, and for a
     train member, a task already holding keys, an escaped task, and a set of
     attempts *remembered* as refused; an ordinary start never is.
     """
@@ -160,6 +163,8 @@ def plan_built_on(
     plan = BuiltOnPlan(tuple(PlannedEdge(attempt, kinds[attempt]) for attempt in sorted(kinds)))
     if plan.ordinary:
         return plan
+    if not facts.switch_on:
+        return QueuedWorkRefusal.EARLY_START_OFF
     if facts.train_member:
         return QueuedWorkRefusal.TRAIN_MEMBER
     if facts.holds_keys:
