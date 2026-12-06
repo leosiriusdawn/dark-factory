@@ -10,6 +10,7 @@ import pytest
 from _dispatch_argv import assert_uncalled_builtins_denied, claude_argv
 from _orch_helpers import pydantic_spec, stamp_stock_routing_config
 from _recording_event_store import _RecordingEventStore
+from _review_checkpoint_root import review_scratch_root
 from shared.cli_invoke import AgentResult
 
 from orchestrator.config import OrchestratorConfig
@@ -19,11 +20,10 @@ from orchestrator.verify import VerifyResult
 pytestmark = pytest.mark.medium
 
 
-def _make_checkpoint(*, strict_mcp_config: bool, reports_dir: Path) -> ReviewCheckpoint:
+def _make_checkpoint(*, strict_mcp_config: bool, project_root: Path) -> ReviewCheckpoint:
     config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
-    # Not under /tmp/pytest-, which _run_review refuses; run_full_verification is mocked.
-    config.project_root = Path('/tmp')
-    config.review.reports_dir = reports_dir
+    config.project_root = project_root
+    config.review.reports_dir = Path('reports')
     config.models.deep_reviewer = 'opus'
     config.max_turns.deep_reviewer = 50
     config.budgets.deep_reviewer = 10.0
@@ -45,8 +45,7 @@ def _make_checkpoint(*, strict_mcp_config: bool, reports_dir: Path) -> ReviewChe
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('strict', [True, False])
-async def test_deep_reviewer_dispatch_argv(monkeypatch, tmp_path, strict):
-    checkpoint = _make_checkpoint(strict_mcp_config=strict, reports_dir=tmp_path / 'reports')
+async def test_deep_reviewer_dispatch_argv(monkeypatch, strict):
     mock_invoke = AsyncMock(return_value=AgentResult(
         success=True, output='', subtype='success',
         structured_output={'findings': [], 'summary': 'all good'},
@@ -59,7 +58,8 @@ async def test_deep_reviewer_dispatch_argv(monkeypatch, tmp_path, strict):
         )),
     )
 
-    await checkpoint.run_focused()
+    with review_scratch_root('review-dispatch-argv-') as project_root:
+        await _make_checkpoint(strict_mcp_config=strict, project_root=project_root).run_focused()
 
     argv = claude_argv(mock_invoke.call_args.kwargs)
     assert_uncalled_builtins_denied(argv, 'deep_reviewer')
