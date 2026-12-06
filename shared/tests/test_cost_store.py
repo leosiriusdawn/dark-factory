@@ -12,6 +12,7 @@ from unittest.mock import patch
 import aiosqlite
 import pytest
 
+from shared.billing_mode import BillingMode
 from shared.cost_store import CapReason, CostStore
 
 
@@ -1386,8 +1387,10 @@ class TestInvocationsSchemaColumns:
         assert set(_invocation_columns(db)) >= _NEW_INVOCATION_COLUMNS_SET
 
     async def test_new_columns_are_declared_last(self, tmp_path: Path):
-        """On a FRESH DB the two new columns are the LAST two, in order.
+        """On a FRESH DB the two new columns directly follow ``completed_at``, in order.
 
+        Columns added later still append after them (``billing_mode`` is pinned
+        last by :class:`TestInvocationsBillingModeColumn`).
         ``ALTER TABLE ... ADD COLUMN`` can only append, so a migrated runs.db
         necessarily carries them at the end.  Declaring them anywhere else in
         ``_SCHEMA`` would give a freshly-created DB a different physical column
@@ -1400,8 +1403,8 @@ class TestInvocationsSchemaColumns:
             pass
 
         columns = _invocation_columns(db)
-        assert columns[-2:] == list(_NEW_INVOCATION_COLUMNS), columns
-        assert columns[-3] == 'completed_at', columns
+        added = columns[columns.index('completed_at') + 1:]
+        assert added[:2] == list(_NEW_INVOCATION_COLUMNS), columns
 
     async def test_new_columns_are_nullable_with_no_default(self, tmp_path: Path):
         """Both are plain nullable TEXT — no ``NOT NULL DEFAULT``.
@@ -1669,3 +1672,177 @@ class TestSaveInvocationCapInvariant:
                 row = await cur.fetchone()
 
         assert row == (1, reason.value, 'text')
+
+
+def _pre_billing_mode_cost_db(path: Path) -> None:
+    """Create a cost DB at the post-4826, pre-billing_mode shape, carrying one row.
+
+    Built with plain ``sqlite3`` for the same reason as :func:`_legacy_cost_db`:
+    the code under test must not be able to create its own fixture.
+    """
+    _legacy_cost_db(path)
+    conn = sqlite3.connect(str(path))
+    for column in _NEW_INVOCATION_COLUMNS:
+        conn.execute(f'ALTER TABLE invocations ADD COLUMN {column} TEXT')
+    conn.commit()
+    conn.close()
+
+
+class TestInvocationsBillingModeColumn:
+    """``billing_mode`` is the LAST invocations column on a fresh and a migrated DB."""
+
+    async def test_fresh_db_declares_billing_mode_last(self, tmp_path: Path):
+        db = tmp_path / 'fresh.db'
+        async with CostStore(db):
+            pass
+
+        columns = _invocation_columns(db)
+        assert columns[-3:] == ['model_id', 'capped_reason', 'billing_mode'], columns
+
+    async def test_billing_mode_is_nullable_with_no_default(self, tmp_path: Path):
+        db = tmp_path / 'fresh.db'
+        async with CostStore(db):
+            pass
+
+        assert _invocation_column_specs(db)['billing_mode'] == (0, None)
+
+    async def test_pre_billing_mode_db_gains_the_column_and_old_row_reads_null(
+        self, tmp_path: Path,
+    ):
+        db = tmp_path / 'pre-billing.db'
+        _pre_billing_mode_cost_db(db)
+        assert 'billing_mode' not in _invocation_columns(db)
+
+        async with CostStore(db) as store, _conn(store).execute(
+            'SELECT run_id, billing_mode FROM invocations'
+        ) as cur:
+            rows = await cur.fetchall()
+
+        assert _invocation_columns(db)[-1] == 'billing_mode'
+        assert list(rows) == [('legacy-run', None)]
+
+
+class TestSaveInvocationBillingMode:
+    """``save_invocation`` records the per-invocation billing mode, or NULL."""
+
+    @pytest.mark.parametrize('mode', list(BillingMode))
+    async def test_mode_is_stored_as_its_plain_text_value(
+        self, tmp_path: Path, mode: BillingMode,
+    ):
+        async with CostStore(tmp_path / 'costs.db') as store:
+            await store.save_invocation(**_invocation_kwargs(billing_mode=mode))
+            async with _conn(store).execute(
+                'SELECT billing_mode, typeof(billing_mode) FROM invocations'
+            ) as cur:
+                row = await cur.fetchone()
+
+        assert row == (mode.value, 'text')
+
+    async def test_omitted_mode_is_stored_as_null(self, tmp_path: Path):
+        async with CostStore(tmp_path / 'costs.db') as store:
+            await store.save_invocation(**_invocation_kwargs())
+            async with _conn(store).execute('SELECT billing_mode FROM invocations') as cur:
+                row = await cur.fetchone()
+
+        assert row == (None,)
+
+    async def test_mode_outside_the_vocabulary_is_rejected_and_writes_nothing(
+        self, tmp_path: Path,
+    ):
+        async with CostStore(tmp_path / 'costs.db') as store:
+            with pytest.raises(ValueError, match='cash'):
+                await store.save_invocation(**_invocation_kwargs(billing_mode='cash'))
+            async with _conn(store).execute('SELECT COUNT(*) FROM invocations') as cur:
+                row = await cur.fetchone()
+
+        assert row == (0,)
+
+
+_WINDOW_START = '2026-12-01T00:00:00+00:00'
+_WINDOW_END = '2026-12-01T23:59:59.999999+00:00'
+
+
+async def _seed_billed(
+    store: CostStore,
+    *,
+    task_id: str | None,
+    cost_usd: float,
+    billing_mode: BillingMode | None,
+    completed_at: str = '2026-12-01T12:00:00+00:00',
+) -> None:
+    await store.save_invocation(
+        **_invocation_kwargs(
+            task_id=task_id,
+            cost_usd=cost_usd,
+            billing_mode=billing_mode,
+            started_at=completed_at,
+            completed_at=completed_at,
+        ),
+    )
+
+
+class TestCostByTaskInWindow:
+    """``cost_by_task_in_window`` sums one billing mode's spend per task."""
+
+    async def test_sums_only_in_window_rows_of_the_mode_per_task(self, tmp_path: Path):
+        async with CostStore(tmp_path / 'costs.db') as store:
+            await _seed_billed(store, task_id='142', cost_usd=1.25, billing_mode=BillingMode.API)
+            await _seed_billed(
+                store, task_id='142', cost_usd=1.75, billing_mode=BillingMode.API,
+                completed_at=_WINDOW_START,
+            )
+            await _seed_billed(
+                store, task_id='143', cost_usd=0.5, billing_mode=BillingMode.API,
+                completed_at=_WINDOW_END,
+            )
+            await _seed_billed(store, task_id='142', cost_usd=5.0, billing_mode=BillingMode.POOL)
+            await _seed_billed(store, task_id='142', cost_usd=1.0, billing_mode=None)
+            await _seed_billed(
+                store, task_id='142', cost_usd=9.0, billing_mode=BillingMode.API,
+                completed_at='2026-11-30T23:59:59+00:00',
+            )
+            await _seed_billed(
+                store, task_id='144', cost_usd=9.0, billing_mode=BillingMode.API,
+                completed_at='2026-12-02T00:00:00+00:00',
+            )
+
+            result = await store.cost_by_task_in_window(
+                BillingMode.API, _WINDOW_START, _WINDOW_END,
+            )
+
+        assert result == {'142': pytest.approx(3.0), '143': pytest.approx(0.5)}
+
+    async def test_task_less_row_is_keyed_none(self, tmp_path: Path):
+        async with CostStore(tmp_path / 'costs.db') as store:
+            await _seed_billed(store, task_id=None, cost_usd=0.75, billing_mode=BillingMode.API)
+
+            result = await store.cost_by_task_in_window(
+                BillingMode.API, _WINDOW_START, _WINDOW_END,
+            )
+
+        assert result == {None: pytest.approx(0.75)}
+
+    async def test_pool_mode_excludes_api_and_null_rows(self, tmp_path: Path):
+        async with CostStore(tmp_path / 'costs.db') as store:
+            await _seed_billed(store, task_id='142', cost_usd=3.0, billing_mode=BillingMode.API)
+            await _seed_billed(store, task_id='142', cost_usd=5.0, billing_mode=BillingMode.POOL)
+            await _seed_billed(store, task_id='142', cost_usd=1.0, billing_mode=None)
+
+            result = await store.cost_by_task_in_window(
+                BillingMode.POOL, _WINDOW_START, _WINDOW_END,
+            )
+
+        assert result == {'142': pytest.approx(5.0)}
+
+    async def test_empty_window_returns_empty_mapping(self, tmp_path: Path):
+        async with CostStore(tmp_path / 'costs.db') as store:
+            result = await store.cost_by_task_in_window(
+                BillingMode.API, _WINDOW_START, _WINDOW_END,
+            )
+
+        assert result == {}
+
+    async def test_not_opened_raises_runtime_error(self, tmp_path: Path):
+        store = CostStore(tmp_path / 'costs.db')
+        with pytest.raises(RuntimeError, match='CostStore not opened'):
+            await store.cost_by_task_in_window(BillingMode.API, _WINDOW_START, _WINDOW_END)
