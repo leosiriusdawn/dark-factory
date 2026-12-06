@@ -118,11 +118,12 @@ class TestAVoidedVerifyKeepsTheMark:
         async with _running(
             scene, verifier=TreeKeyedVerifier(_verdict), remotes=[remote], speculation_depth=2,
         ) as run:
-            run.put(*(reqs[name] for name in ('S', 'F1', 'F2', 'F3')))
+            first_wave = tuple(reqs[name] for name in ('S', 'F1', 'F2', 'F3'))
+            run.put(*first_wave)
             await run.lane_run.reaches(
                 f1_entered,
                 label='F1 verifying alone on the remote after the red tip',
-                unresolved=tuple(reqs[name] for name in ('S', 'F1', 'F2', 'F3')),
+                unresolved=first_wave,
             )
             await _until(
                 lambda: len(_verify_events_for(scene, {'S'})) == 2,
