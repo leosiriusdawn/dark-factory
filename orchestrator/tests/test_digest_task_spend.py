@@ -15,6 +15,8 @@ from orchestrator.task_spend import SpendClass, TaskSpend, classify_task_spend
 from orchestrator.workflow import WorkflowOutcome
 from orchestrator.workflow_types import SHUTDOWN_DRAIN_CANCEL_REASON
 
+pytestmark = pytest.mark.medium
+
 WINDOW_START = '2026-09-25T05:30:00+00:00'
 WINDOW_END = '2026-09-26T05:30:00+00:00'
 IN_WINDOW = '2026-09-25T18:00:00+00:00'

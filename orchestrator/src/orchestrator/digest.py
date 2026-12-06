@@ -44,7 +44,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Awaitable, Callable, Iterable
     from typing import Any
 
     from shared.cost_store import CostStore
@@ -52,12 +52,15 @@ if TYPE_CHECKING:
 from escalation.models import CategoryShareFacts, Escalation, EwaRateTripFacts
 from escalation.queue import iter_all_escalation_paths
 from shared.quality_series.landings import landings, parse_utc
+from shared.task_statuses import TaskStatus
 
 from orchestrator.chain_telemetry import ChainTelemetry, summarize_chain_telemetry
 from orchestrator.event_store import EventType
 from orchestrator.lane_record_divergence import LANE_RECORD_DIVERGENCE, LaneDivergence
 from orchestrator.park_stop_trip import PARK_STOP_TRIP_ROLE
+from orchestrator.run_store import task_results_completed_between
 from orchestrator.starvation_watchdog import STARVATION_WATCHDOG_ROLE
+from orchestrator.task_spend import SpendClass, TaskSpend, classify_task_spend, needs_task_status
 from orchestrator.workflow import WorkflowOutcome
 
 logger = logging.getLogger(__name__)
@@ -622,6 +625,62 @@ def chain_telemetry_in_window(
 
 
 # ---------------------------------------------------------------------------
+# Task spend by outcome (task 8265).  This module owns the window;
+# orchestrator/src/orchestrator/task_spend.py owns the arithmetic.
+# ---------------------------------------------------------------------------
+
+
+async def task_spend_in_window(
+    runs_db: Path,
+    window_start_iso: str,
+    window_end_iso: str,
+    *,
+    read_statuses: Callable[[list[str]], Awaitable[tuple[dict[str, str], Exception | None]]],
+) -> TaskSpend | None:
+    """Classify the spend of every task_results row completed inside the window.
+
+    Whether a non-done row's task later landed is its live task-store status,
+    read with one *read_statuses* call (``Scheduler.get_statuses`` in
+    production) for only the rows whose class depends on it.  A group or
+    train landing writes no new row, so the status is the one fact that covers
+    every landing path.  Fail-open: None, never a partial breakdown, when
+    runs.db, the task store or a returned status cannot be read.
+    """
+    records = _query_events_ro(
+        runs_db, 'task_spend_in_window', None,
+        lambda conn: task_results_completed_between(conn, window_start_iso, window_end_iso),
+    )
+    if records is None:
+        return None
+    task_ids = sorted({record.task_id for record in records if needs_task_status(record)})
+    if not task_ids:
+        return classify_task_spend(records, {})
+    statuses = await _read_task_statuses(task_ids, read_statuses)
+    if statuses is None:
+        return None
+    return classify_task_spend(records, statuses)
+
+
+async def _read_task_statuses(
+    task_ids: list[str],
+    read_statuses: Callable[[list[str]], Awaitable[tuple[dict[str, str], Exception | None]]],
+) -> dict[str, TaskStatus] | None:
+    try:
+        raw, error = await read_statuses(task_ids)
+    except Exception:
+        logger.warning('task_spend_in_window: task status read raised (fail-open)', exc_info=True)
+        return None
+    if error is not None:
+        logger.warning('task_spend_in_window: task status read failed (fail-open): %s', error)
+        return None
+    try:
+        return {task_id: TaskStatus(value) for task_id, value in raw.items()}
+    except ValueError as exc:
+        logger.warning('task_spend_in_window: unknown task status (fail-open): %s', exc)
+        return None
+
+
+# ---------------------------------------------------------------------------
 # Cost statistics from CostStore
 # ---------------------------------------------------------------------------
 
@@ -1030,6 +1089,8 @@ class DigestInputs:
     lane_record_divergence: tuple[LaneDivergence, ...] | None = ()
     # Task 8563 ε; landings on main in the window, None = runs.db or git unreadable.
     landings_count: int | None = None
+    # Task 8265; None = runs.db or the task store unreadable.
+    task_spend: TaskSpend | None = None
 
 
 def ewa_rate_trip_facts(inputs: DigestInputs) -> EwaRateTripFacts:
@@ -1102,6 +1163,8 @@ def render_digest_markdown(inputs: DigestInputs) -> str:
     lines.append(f'- Watcher (24h):     ${cs.watcher_cost_24h:.2f}')
     lines.append(f'- Total   (24h):     ${cs.total_cost_24h:.2f}')
     lines.append('')
+
+    lines.extend(_task_spend_lines(inputs.task_spend))
 
     # Parked tasks
     lines.append('## Parked tasks')
@@ -1203,6 +1266,43 @@ def render_digest_markdown(inputs: DigestInputs) -> str:
     lines.extend(_lane_record_divergence_lines(inputs.lane_record_divergence))
 
     return '\n'.join(lines)
+
+
+def _task_spend_lines(spend: TaskSpend | None) -> list[str]:
+    lines = ['## Task spend by outcome']
+    if spend is None:
+        lines.append(
+            '_unavailable: task spend could not be read (runs.db or the task store); '
+            'the orchestrator log names why_'
+        )
+    elif not spend.total_usd:
+        lines.append('_none_')
+    else:
+        lines.extend(_task_spend_breakdown_lines(spend))
+    lines.append('')
+    return lines
+
+
+def _task_spend_breakdown_lines(spend: TaskSpend) -> list[str]:
+    def amount(usd: float, share: float | None) -> str:
+        return f'${usd:.2f} ({(share or 0.0) * 100:.1f}%)'
+
+    landed = SpendClass.LANDED
+    lines = [
+        f'- Task spend (window, runs.db): ${spend.total_usd:.2f} over {spend.row_count} rows',
+        f'- {landed.value.capitalize()}: {amount(spend.spend(landed), spend.share(landed))}',
+        f'- Non-done share: {amount(spend.non_done_usd, spend.non_done_share)}',
+    ]
+    lines.extend(
+        f'  - {cls.value}: {amount(usd, spend.share(cls))}'
+        for cls, usd in spend.by_class
+        if cls is not landed
+    )
+    lines.append(
+        '- Restart overhead excludes the agent invocation in flight at each drain: '
+        'its cost is not recorded.'
+    )
+    return lines
 
 
 def _lane_record_divergence_lines(
