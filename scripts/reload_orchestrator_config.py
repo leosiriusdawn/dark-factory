@@ -40,7 +40,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
-from _config_reload_gate import fetch_reload_report
+from _config_reload_gate import ReloadFailure, ReloadNotConfirmed, fetch_reload_report
 
 NOTE_CAP = 400
 DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / 'dark-factory-orchestrator.yaml'
@@ -91,7 +91,7 @@ class Expectation:
 @dataclass(frozen=True)
 class Outcome:
     key: str
-    disposition: Disposition
+    disposition: Disposition | ReloadFailure
     detail: str
 
     @property
@@ -104,11 +104,13 @@ class Outcome:
 
 
 class Refused(Exception):
-    """The run stopped before any reload; *outcomes* says why for each key."""
+    """The run stopped before a reload confirmed anything: *outcomes* says
+    why for each key, and *note*, when set, says why for all of them."""
 
-    def __init__(self, outcomes: list[Outcome]):
+    def __init__(self, outcomes: list[Outcome], note: str | None = None):
         super().__init__(outcomes)
         self.outcomes = outcomes
+        self.note = note
 
 
 class ConfigUnreadable(Exception):
@@ -129,7 +131,9 @@ def shown(value: object) -> str:
     return text if len(text) <= _SHOWN_VALUE_CHARS else text[:_SHOWN_VALUE_CHARS] + '...'
 
 
-def every_key(expectations: list[Expectation], disposition: Disposition, detail: str) -> list[Outcome]:
+def every_key(
+    expectations: list[Expectation], disposition: Disposition | ReloadFailure, detail: str,
+) -> list[Outcome]:
     return [Outcome(e.key, disposition, detail) for e in expectations]
 
 
@@ -236,11 +240,23 @@ def outcome_in(report: dict, expectation: Expectation) -> Outcome:
                    'the reload re-read this file and changed nothing under this key')
 
 
+def confirmed_reload(config: Path, port: int, expectations: list[Expectation]) -> dict:
+    """The report of a reload that committed a re-read of *config*, else Refused
+    carrying _config_reload_gate's own diagnostic."""
+    try:
+        return fetch_reload_report(
+            str(port), committed_as=committed_as(expectations), config_path=str(config))
+    except ReloadNotConfirmed as exc:
+        raise Refused(
+            every_key(expectations, exc.failure, f'no confirmed reload of {config}; the reason is above'),
+            note=exc.detail,
+        ) from exc
+
+
 def check(config: Path, expectations: list[Expectation]) -> list[Outcome]:
     doc = landed_config(config, expectations)
     port = reload_port(config, doc, expectations)
-    report = fetch_reload_report(
-        str(port), committed_as=committed_as(expectations), config_path=str(config))
+    report = confirmed_reload(config, port, expectations)
     return [outcome_in(report, e) for e in expectations]
 
 
@@ -261,7 +277,9 @@ def bounded_verdict(verdict: dict) -> dict:
     return bounded
 
 
-def emit(outcomes: list[Outcome]) -> int:
+def emit(outcomes: list[Outcome], note: str | None = None) -> int:
+    if note:
+        print(note)
     for outcome in outcomes:
         mark = 'FAIL' if outcome.failed else 'PASS'
         print(f'{mark}  {outcome.key}  {outcome.disposition.value}  {outcome.detail}')
@@ -288,10 +306,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
-        outcomes = check(args.config, args.expect)
+        return emit(check(args.config, args.expect))
     except Refused as refusal:
-        outcomes = refusal.outcomes
-    return emit(outcomes)
+        return emit(refusal.outcomes, refusal.note)
 
 
 if __name__ == '__main__':
