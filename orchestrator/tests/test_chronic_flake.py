@@ -9,7 +9,7 @@ green), with dedup + a 7-day rate limit.
 Covers:
 - OrchestratorConfig ChronicFlakeConfig submodel defaults + defaults.yaml
   round-trip (step-1/step-2)
-- CHRONIC-FLAKY marker line-anchored parsing (step-3/step-4)
+- reify chronic-flaky WARNING line, column-0 anchored parsing (step-3/step-4)
 - Flaky ledger read + chronic-test computation (step-5/step-6)
 - De-flake fix-task argument builder (step-7/step-8)
 - FilingLedger rate-limit persistence (step-9/step-10)
@@ -96,95 +96,92 @@ class TestChronicFlakeConfigDefaults:
         assert config.chronic_flake.ledger_relpath == block['ledger_relpath']
 
 
-# ── Step-3 / Step-4: CHRONIC-FLAKY marker parsing ─────────────────────────────
+# ── Step-3 / Step-4: reify chronic-flaky WARNING line parsing ─────────────────
 
 
-class TestMatchChronicFlakyMarker:
-    """``_match_chronic_flaky_marker``: line-anchored, mirroring
-    ``verify._match_clock_marker`` (reify esc-4791-52 / task 4998 discipline)
-    — an embedded/mid-line or log-prefixed occurrence must NOT match."""
+# Byte-for-byte reify tests/infra/run_all.sh::_ra_flaky_chronic_check echo (reify main 7e64c534ff).
+def _reify_chronic_warning(name: str, *, count: int, window: int, threshold: int) -> str:
+    return (
+        f'WARNING: chronic flaky member {name} (flaky in {count} of last {window} '
+        f'recorded runs; N={threshold}) -- run_all.sh serial retry-once is masking it; '
+        f'observability only, not hard-failing (policy deferred, task #5142)'
+    )
 
-    def test_well_formed_marker_matches(self):
-        from orchestrator.chronic_flake import ChronicFlakeMarker, _match_chronic_flaky_marker
-        line = '=== CHRONIC-FLAKY test=test_pool_x.sh count=3 window=20 ==='
-        result = _match_chronic_flaky_marker(line)
-        assert result == ChronicFlakeMarker(test='test_pool_x.sh', count=3, window=20)
 
-    def test_leading_whitespace_still_matches(self):
-        """A marker with only leading WHITESPACE still matches (lstrip-anchored)."""
-        from orchestrator.chronic_flake import ChronicFlakeMarker, _match_chronic_flaky_marker
-        line = '   \t=== CHRONIC-FLAKY test=test_pool_x.sh count=3 window=20 ==='
-        result = _match_chronic_flaky_marker(line)
-        assert result == ChronicFlakeMarker(test='test_pool_x.sh', count=3, window=20)
-
-    def test_embedded_in_prose_does_not_match(self):
-        """Regression for reify esc-4791-52 / task 4998: a marker quoted
-        MID-LINE (assertion prose) must NOT match — same discipline as the
-        clock-stop parser fix."""
-        from orchestrator.chronic_flake import _match_chronic_flaky_marker
-        line = (
-            'PASS: C: stderr contains === CHRONIC-FLAKY test=test_pool_x.sh '
-            'count=3 window=20 === (hold)'
-        )
-        assert _match_chronic_flaky_marker(line) is None
-
-    def test_harness_prefixed_line_does_not_match(self):
-        """An arbitrary leading log/harness prefix is NOT tolerated either
-        (deliberate tightening, mirroring the clock-stop fix)."""
-        from orchestrator.chronic_flake import _match_chronic_flaky_marker
-        line = (
-            '[harness] 2026-06-26T12:00:00 === CHRONIC-FLAKY test=test_pool_x.sh '
-            'count=3 window=20 ==='
-        )
-        assert _match_chronic_flaky_marker(line) is None
-
-    def test_plain_log_line_returns_none(self):
-        from orchestrator.chronic_flake import _match_chronic_flaky_marker
-        assert _match_chronic_flaky_marker('running tests/infra/run_all.sh') is None
-
-    def test_empty_line_returns_none(self):
-        from orchestrator.chronic_flake import _match_chronic_flaky_marker
-        assert _match_chronic_flaky_marker('') is None
-
-    def test_malformed_count_returns_none(self):
-        from orchestrator.chronic_flake import _match_chronic_flaky_marker
-        line = '=== CHRONIC-FLAKY test=test_pool_x.sh count=abc window=20 ==='
-        assert _match_chronic_flaky_marker(line) is None
-
-    def test_malformed_window_returns_none(self):
-        from orchestrator.chronic_flake import _match_chronic_flaky_marker
-        line = '=== CHRONIC-FLAKY test=test_pool_x.sh count=3 window=abc ==='
-        assert _match_chronic_flaky_marker(line) is None
+_REIFY_WARNING = _reify_chronic_warning('test_pool_x.sh', count=3, window=20, threshold=3)
+_REIFY_HEAD = 'WARNING: chronic flaky member test_pool_x.sh (flaky in 3 of last 20 recorded runs'
 
 
 class TestParseChronicFlakyMarkers:
-    """``parse_chronic_flaky_markers``: scans a multi-line blob and returns
-    every valid (line-anchored) marker, in order, ignoring non-matching
-    lines (embedded/prefixed occurrences, plain log lines)."""
+    """``parse_chronic_flaky_markers`` reads reify's chronic-flaky WARNING
+    line, anchored at column 0, mirroring ``verify._match_clock_marker``
+    (reify esc-4791-52 / task 4998): a quoted, prefixed or indented copy
+    must NOT match."""
 
-    def test_returns_every_valid_marker_in_order(self):
+    def test_reify_warning_line_parses(self):
+        from orchestrator.chronic_flake import ChronicFlakeMarker, parse_chronic_flaky_markers
+        line = _reify_chronic_warning('test_pool_x.sh', count=4, window=20, threshold=3)
+        assert parse_chronic_flaky_markers(line) == [
+            ChronicFlakeMarker(test='test_pool_x.sh', count=4, window=20),
+        ]
+
+    @pytest.mark.parametrize(
+        'line',
+        [
+            pytest.param(f'{_REIFY_HEAD}; N=3)', id='head-alone'),
+            pytest.param(f'{_REIFY_HEAD}; N=3) -- some other prose', id='other-trailer'),
+        ],
+    )
+    def test_trailer_after_the_closing_paren_is_not_load_bearing(self, line):
+        from orchestrator.chronic_flake import ChronicFlakeMarker, parse_chronic_flaky_markers
+        assert parse_chronic_flaky_markers(line) == [
+            ChronicFlakeMarker(test='test_pool_x.sh', count=3, window=20),
+        ]
+
+    def test_merged_verify_output_yields_every_warning_in_order(self):
         from orchestrator.chronic_flake import ChronicFlakeMarker, parse_chronic_flaky_markers
         blob = '\n'.join([
+            'verify.sh: + if test -f tests/infra/run_all.sh; then ... 2>&1; fi',
+            '=== FLAKY (passed on serial retry): test_a.sh test_b.sh ===',
+            _reify_chronic_warning('test_a.sh', count=3, window=20, threshold=3),
             'running tests/infra/run_all.sh',
-            '=== CHRONIC-FLAKY test=test_a.sh count=3 window=20 ===',
-            'PASS: C: stderr contains === CHRONIC-FLAKY test=test_x.sh count=9 '
-            'window=20 === (hold)',
-            '=== CHRONIC-FLAKY test=test_b.sh count=5 window=20 ===',
-            '',
+            _reify_chronic_warning('test_b.sh', count=5, window=20, threshold=3),
+            'verify.sh: all checks passed',
         ])
-        result = parse_chronic_flaky_markers(blob)
-        assert result == [
+        assert parse_chronic_flaky_markers(blob) == [
             ChronicFlakeMarker(test='test_a.sh', count=3, window=20),
             ChronicFlakeMarker(test='test_b.sh', count=5, window=20),
         ]
 
-    def test_empty_output_returns_empty_list(self):
+    @pytest.mark.parametrize(
+        'output',
+        [
+            pytest.param('', id='empty'),
+            pytest.param('all good\nnothing to see\n', id='plain-lines'),
+            pytest.param(f'PASS: T23c: stderr contains {_REIFY_WARNING}', id='quoted-mid-line'),
+            pytest.param(f'[harness] 2026-06-26T12:00:00 {_REIFY_WARNING}', id='harness-prefixed'),
+            pytest.param(f'    {_REIFY_WARNING}', id='indented'),
+            pytest.param(
+                'WARNING: chronic flaky member test_pool_x.sh (flaky in abc of last 20 '
+                'recorded runs; N=3)',
+                id='non-digit-count',
+            ),
+            pytest.param(
+                'WARNING: chronic flaky member test_pool_x.sh (flaky in 3 of last abc '
+                'recorded runs; N=3)',
+                id='non-digit-window',
+            ),
+            pytest.param(f'{_REIFY_HEAD})', id='threshold-missing'),
+            pytest.param(f'{_REIFY_HEAD}; N=3)x', id='text-glued-to-paren'),
+            pytest.param(
+                '=== CHRONIC-FLAKY test=test_pool_x.sh count=3 window=20 ===',
+                id='retired-df-invented-form',
+            ),
+        ],
+    )
+    def test_non_reify_lines_yield_nothing(self, output):
         from orchestrator.chronic_flake import parse_chronic_flaky_markers
-        assert parse_chronic_flaky_markers('') == []
-
-    def test_no_markers_returns_empty_list(self):
-        from orchestrator.chronic_flake import parse_chronic_flaky_markers
-        assert parse_chronic_flaky_markers('all good\nnothing to see\n') == []
+        assert parse_chronic_flaky_markers(output) == []
 
 
 # ── Step-5 / Step-6: Flaky ledger read + chronic-test computation ─────────────
@@ -434,8 +431,8 @@ class TestMaybeFileChronicFlakeTasks:
     """``maybe_file_chronic_flake_tasks``: enabled-gate, union(marker, ledger)
     chronic-test detection, and the dedup/rate-limit contract — an OPEN
     (non-terminal, non-deferred) search_tasks title match or an
-    unexpired FilingLedger entry both suppress a submit; a CHRONIC-FLAKY
-    marker is an authoritative trigger even when the ledger itself is
+    unexpired FilingLedger entry both suppress a submit; reify's chronic-flaky
+    WARNING line is an authoritative trigger even when the ledger itself is
     sub-threshold for that test."""
 
     NOW = datetime(2026, 7, 17, tzinfo=UTC)
@@ -522,7 +519,12 @@ class TestMaybeFileChronicFlakeTasks:
         from orchestrator.chronic_flake import maybe_file_chronic_flake_tasks
         ledger_path = tmp_path / 'ledger.jsonl'
         self._write_ledger(ledger_path, self._chronic_entries(test='test_b.sh', n=2))
-        verify_output = '=== CHRONIC-FLAKY test=test_b.sh count=5 window=20 ===\n'
+        verify_output = '\n'.join([
+            '=== FLAKY (passed on serial retry): test_b.sh ===',
+            _reify_chronic_warning('test_b.sh', count=5, window=20, threshold=3),
+            'verify.sh: all checks passed',
+            '',
+        ])
         client = _FakeChronicFlakeTaskClient()
 
         result = await maybe_file_chronic_flake_tasks(
@@ -536,7 +538,10 @@ class TestMaybeFileChronicFlakeTasks:
 
         assert result == ['test_b.sh']
         assert len(client.submit_calls) == 1
-        assert client.submit_calls[0]['metadata']['chronic_flake_test'] == 'test_b.sh'
+        metadata = client.submit_calls[0]['metadata']
+        assert metadata['chronic_flake_test'] == 'test_b.sh'
+        assert metadata['chronic_flake_count'] == 5
+        assert metadata['chronic_flake_window'] == 20
 
     @pytest.mark.asyncio
     async def test_open_search_match_skips_submit(self, tmp_path):
