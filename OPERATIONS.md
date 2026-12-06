@@ -4514,11 +4514,15 @@ writes it, so a re-render of the unit leaves every project's hook alone.
 
 `scripts/check_fused_memory_unit_parity.py` reports such a file on a
 `[known-dropin]` line, and it is not a finding: a unit at parity whose only
-drop-in is a project hook still exits 0. Anything else in the file makes it an ordinary
-`[override]`: another directive, a second `Environment=` line (an empty
+drop-in is a project hook still exits 0. Any departure from the contract
+makes it an ordinary `[override]`: another directive, a second `Environment=` line (an empty
 `Environment=` resets the unit's whole environment), a second assignment, an
 unquoted command with spaces, a variable not matching the file name, or a
-file name whose id is not in normalised form. The contract's code home is
+file name whose id is not in normalised form. In the `[override]` block, a
+`predone-hook-*.conf` entry is followed by a line pointing back to this
+section. Fix the file to this contract; do not move the hook into the
+committed template, whatever the block's general advice says. The contract's
+code home is
 `scripts/check_fused_memory_unit_parity.py::recognise_predone_hook_dropin`.
 
 ### FalkorDB settings and the recreate gate

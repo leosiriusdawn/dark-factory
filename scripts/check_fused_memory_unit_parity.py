@@ -516,6 +516,13 @@ def _recognise_dropin(dropin: pathlib.Path) -> KnownDropin | None:
     return None
 
 
+_PREDONE_HOOK_CONTRACT_MISS = (
+    "    named as a project's pre-done hook, but not that contract: fix the file "
+    "as OPERATIONS.md §\"A project's pre-done hook (fused-memory drop-in)\" "
+    "describes, and do not move the hook into the committed template."
+)
+
+
 def _report_override(
     installed_path: pathlib.Path, dropins: list[pathlib.Path]
 ) -> None:
@@ -528,10 +535,20 @@ def _report_override(
             "was compared, but the EFFECTIVE configuration was NOT verified by "
             "that comparison:"
         ),
-        entries=[f"  {dropin}" for dropin in dropins],
+        entries=_override_entries(dropins),
         tail=_OVERRIDE_TAIL,
         out=sys.stdout,
     )
+
+
+def _override_entries(dropins: list[pathlib.Path]) -> list[str]:
+    """One line per drop-in, each hook-named one followed by where its contract is stated."""
+    entries = []
+    for dropin in dropins:
+        entries.append(f"  {dropin}")
+        if _names_a_predone_hook(dropin):
+            entries.append(_PREDONE_HOOK_CONTRACT_MISS)
+    return entries
 
 
 # ---------------------------------------------------------------------------

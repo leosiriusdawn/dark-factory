@@ -1197,6 +1197,30 @@ def test_a_hook_named_dropin_setting_more_is_an_override(
     assert "[known-dropin]" not in out
 
 
+_HOOK_CONTRACT_HEADING = "A project's pre-done hook (fused-memory drop-in)"
+
+
+def test_a_hook_named_override_points_at_the_hook_contract(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _CLEAN_UNIT)
+    override = _plant_fm_dropin(installed, "10-override.conf", _FM_DROPIN)
+    hook = _plant_fm_dropin(installed, _HOOK_DROPIN, f"{_HOOK_TEXT}WatchdogSec=600\n")
+
+    rc = mod.main(["--installed", str(installed)])
+
+    out = _main_output(capsys)
+    assert rc == 1, out
+    lines = out.splitlines()
+    assert lines[lines.index(f"  {override}") + 1] == f"  {hook}"
+    hint = lines[lines.index(f"  {hook}") + 1]
+    assert _HOOK_CONTRACT_HEADING in hint
+    assert "template" in hint
+    operations = (REPO_ROOT / "OPERATIONS.md").read_text(encoding="utf-8").splitlines()
+    assert f"### {_HOOK_CONTRACT_HEADING}" in operations
+
+
 def test_a_project_hook_beside_an_override_lists_only_the_override_as_a_finding(
     tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
 ):
