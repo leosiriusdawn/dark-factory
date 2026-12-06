@@ -10,7 +10,7 @@ caller is ``orchestrator/src/orchestrator/harness.py::Harness._reconcile_one_str
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from escalation.categories import EscalationCategory
 from escalation.models import Escalation
@@ -20,14 +20,22 @@ from orchestrator.merge_lane.landing_evidence import LandingReason
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from escalation.queue import EscalationQueue
-
     from orchestrator.merge_lane.landing_evidence import LandingVerdict
 
 logger = logging.getLogger(__name__)
 
 CONSECUTIVE_GIT_ERRORS_TO_ESCALATE = 3
 STRANDED_LANDING_GIT_ERROR_ROLE = 'harness-stranded-landing-git-error'
+
+
+class StrandedGitErrorQueue(Protocol):
+    """The escalation-queue calls StrandedLandingGitErrorEscalator makes."""
+
+    def has_open_l1(self, task_id: str, *, category: str) -> bool: ...
+
+    def make_id(self, key: str) -> str: ...
+
+    def submit(self, escalation: Escalation) -> object: ...
 
 
 class StrandedLandingGitErrorEscalator:
@@ -42,7 +50,7 @@ class StrandedLandingGitErrorEscalator:
         *,
         task_id: str,
         task_status: str,
-        escalation_queue: EscalationQueue | None,
+        escalation_queue: StrandedGitErrorQueue | None,
     ) -> str | None:
         """Record the sweep's *verdict* for *task_id*; the filed escalation id, else None."""
         if verdict.reason != LandingReason.git_error:
@@ -67,7 +75,7 @@ def _file(
     task_id: str,
     task_status: str,
     count: int,
-    escalation_queue: EscalationQueue | None,
+    escalation_queue: StrandedGitErrorQueue | None,
 ) -> str | None:
     if escalation_queue is None:
         return None
