@@ -1180,7 +1180,7 @@ of section 11 are local: either answer leaves the design as described.
 
 ## 13. Amendment 2026-12-06 (Leo): shorter waits, and a pre-authorised turn-on
 
-Leo ruled five changes to how this plan is delivered. The design of sections 6 and 7 is unchanged. Where this
+Leo ruled six changes to how this plan is delivered. The design of sections 6 and 7 is unchanged. Where this
 section and an earlier one differ, this section stands. The evidence window stays fourteen days.
 
 1. **Setting switches are hot-applied.** Every key of 6.11 is a reload-without-restart leaf, and
@@ -1217,5 +1217,9 @@ section and an earlier one differ, this section stands. The evidence window stay
    The stop rule of 6.9 is the protection after turn-on. Declining after a failed check means cancelling C3 (task
    12449) first: a cancelled gate counts as a satisfied dependency.
 
-Left as decomposed: B6's own three-day wait for B2's control recordings (task 12443), and the two-day live check
-(task 12434).
+6. **B6's three days of control recordings count from the day control recording is live** (task 13016, three
+   days after 12438), not from the day B6's last prerequisite finished. B6 (task 12443) depends on that timer
+   and carries no delay of its own. Its own reading of the recordings is unchanged: fewer than 10, or a median
+   over 3 minutes, and it stops and escalates.
+
+Left as decomposed: the two-day live check (task 12434).
