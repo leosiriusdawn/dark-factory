@@ -628,11 +628,11 @@ def main(argv: Sequence[str]) -> int:
     # membership comparison above. `--installed` names a FILE here (the three
     # sibling checkers take an installed-DIR), so the drop-in directory is
     # derived from it rather than passed in.
-    dropins = classify_dropins(find_dropins(installed_path.parent, installed_path.name))
-    for known in dropins.known:
+    classification = classify_dropins(find_dropins(installed_path.parent, installed_path.name))
+    for known in classification.known:
         _log(f"[known-dropin] {known.path}: {known.description}")
-    if dropins.unrecognised:
-        _report_override(installed_path, list(dropins.unrecognised))
+    if classification.unrecognised:
+        _report_override(installed_path, list(classification.unrecognised))
 
     # Also verify that the template itself is not drifted (self-sanity check).
     if template_path.exists():
@@ -644,7 +644,7 @@ def main(argv: Sequence[str]) -> int:
             )
 
     if not drift:
-        if dropins.unrecognised:
+        if classification.unrecognised:
             # NOT parity, and deliberately not exit 0: the required directives
             # all matched, but what this run could not establish is that the
             # EFFECTIVE configuration matches. Reporting `[ok] ... parity` here
@@ -701,7 +701,7 @@ def main(argv: Sequence[str]) -> int:
         # from the residual-drift report just above: they share exit 1 but send
         # the operator to different places (hand-add a host-specific directive
         # vs. inspect and remove a drop-in).
-        if dropins.unrecognised:
+        if classification.unrecognised:
             return ParityExit.FINDING
         return ParityExit.PARITY
 

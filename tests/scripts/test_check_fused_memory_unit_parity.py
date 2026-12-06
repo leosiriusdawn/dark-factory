@@ -377,15 +377,15 @@ def test_template_satisfies_required_directives():
 def test_rendered_template_sets_no_predone_hook_variable():
     mod = _load_checker()
     directives = systemd_unit_parity.parse_unit_directives(_render_fused_unit())
-
-    hook_variables = [
+    assigned = [
         name
         for name, _ in systemd_unit_parity.environment_assignments(
             directives, systemd_unit_parity.SERVICE_SECTION
         )
-        if name.startswith(mod.PREDONE_HOOK_VARIABLE_PREFIX)
     ]
 
+    assert "MEM0_TELEMETRY" in assigned, "the rendered template's environment was not read"
+    hook_variables = [name for name in assigned if name.startswith(mod.PREDONE_HOOK_VARIABLE_PREFIX)]
     assert hook_variables == [], (
         "A project's pre-done hook belongs in its own "
         "fused-memory.service.d/predone-hook-<project_id>.conf drop-in, not the template."
