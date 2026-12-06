@@ -294,8 +294,11 @@ async def test_live_move_round_trips_every_stored_edge_property_and_invents_none
     for edge in (RESTORED_EDGE, PLAIN_EDGE):
         await _seed_edge(source, edge)
 
-    backend = GraphitiBackend(mock_config)
-    backend._driver = _MultiTenantFalkorDriver(host=FALKOR_HOST, port=FALKOR_PORT)
+    backend = GraphitiBackend.with_driver(
+        mock_config,
+        _MultiTenantFalkorDriver(host=FALKOR_HOST, port=FALKOR_PORT),
+        registered_graph_ids=(),
+    )
     try:
         result = await move_entity_across_graphs(backend, NODE_UUID, source_name, target_name)
     finally:

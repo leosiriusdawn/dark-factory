@@ -150,11 +150,10 @@ class TestGraphitiBackendRemoveEdgeTruncatedUuid:
 
         from fused_memory.backends.graphiti_client import GraphitiBackend
 
-        backend = GraphitiBackend(mock_config)
         mock_driver = MagicMock()
         mock_cloned_driver = MagicMock()
         mock_driver.clone = MagicMock(return_value=mock_cloned_driver)
-        backend._driver = mock_driver
+        backend = GraphitiBackend.with_driver(mock_config, mock_driver, registered_graph_ids=())
         backend.client = MagicMock()
 
         with patch(

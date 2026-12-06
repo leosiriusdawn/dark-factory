@@ -15,6 +15,7 @@ from _fm_helpers import (
     make_transient_rate_limit_error,
     wrap_like_graphiti,
 )
+from _graph_access_fake import FakeGraphAccess
 from _mem0_record_shapes import mem0_record
 from _qdrant_responses import missing_collection_404
 from _queued_write_fixtures import (
@@ -3681,12 +3682,11 @@ class TestGraphitiBackendRemoveEdge:
         EntityEdge.get_by_uuid then edge.delete."""
         from fused_memory.backends.graphiti_client import GraphitiBackend
 
-        backend = GraphitiBackend(mock_config)
         # Provide a mock driver so _require_driver succeeds
         mock_driver = MagicMock()
         mock_cloned_driver = MagicMock()
         mock_driver.clone = MagicMock(return_value=mock_cloned_driver)
-        backend._driver = mock_driver
+        backend = GraphitiBackend.with_driver(mock_config, mock_driver, registered_graph_ids=())
         backend.client = MagicMock()
 
         mock_edge = AsyncMock()
@@ -3745,11 +3745,10 @@ class TestGraphitiBackendClose:
         """GraphitiBackend.close() must await close() on every cached cloned driver."""
         from fused_memory.backends.graphiti_client import GraphitiBackend
 
-        backend = GraphitiBackend(mock_config)
-
         # Primary driver mock
-        backend._driver = MagicMock()
-        backend._driver.close = AsyncMock()
+        driver = MagicMock()
+        driver.close = AsyncMock()
+        backend = GraphitiBackend.with_driver(mock_config, driver, registered_graph_ids=())
 
         # Two cloned-driver mocks
         clone_a = MagicMock()
@@ -3768,11 +3767,10 @@ class TestGraphitiBackendClose:
         """GraphitiBackend.close() must clear _cloned_drivers after closing them."""
         from fused_memory.backends.graphiti_client import GraphitiBackend
 
-        backend = GraphitiBackend(mock_config)
-
         # Primary driver mock
-        backend._driver = MagicMock()
-        backend._driver.close = AsyncMock()
+        driver = MagicMock()
+        driver.close = AsyncMock()
+        backend = GraphitiBackend.with_driver(mock_config, driver, registered_graph_ids=())
 
         # Two cloned-driver mocks
         clone_a = MagicMock()
@@ -3790,13 +3788,11 @@ class TestGraphitiBackendClose:
         """A failing clone.close() must not prevent other clones or the primary from closing."""
         from fused_memory.backends.graphiti_client import GraphitiBackend
 
-        backend = GraphitiBackend(mock_config)
-
-        # Primary driver mock — save close reference before close() nulls _driver
+        # Primary driver mock — save close reference before close() drops the driver
         primary_driver = MagicMock()
         primary_close = AsyncMock()
         primary_driver.close = primary_close
-        backend._driver = primary_driver
+        backend = GraphitiBackend.with_driver(mock_config, primary_driver, registered_graph_ids=())
 
         # clone_a raises, clone_b should still be closed
         clone_a = MagicMock()
@@ -3814,8 +3810,9 @@ class TestGraphitiBackendClose:
         primary_close.assert_awaited_once()
         # Dict cleared
         assert backend._cloned_drivers == {}
-        # Primary driver nulled out
-        assert backend._driver is None
+        # Primary driver dropped: the backend reads as uninitialized again
+        with pytest.raises(RuntimeError, match='not initialized'):
+            _ = backend.graph_access
 
 
 class TestGetEpisodes:
@@ -7983,9 +7980,8 @@ class TestGraphitiBackendGetEdgeInvalidAt:
         self, mock_config, make_backend, make_graph_mock
     ):
         """A [[None]] row (invalid_at IS NULL) must return None."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([[None]])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.get_edge_invalid_at('edge-uuid-1', group_id='test')
         assert result is None
 
@@ -7994,10 +7990,9 @@ class TestGraphitiBackendGetEdgeInvalidAt:
         self, mock_config, make_backend, make_graph_mock
     ):
         """A row carrying a stored invalid_at must be returned verbatim (no parsing)."""
-        backend = make_backend(mock_config)
         ts = '2026-06-01T00:00:00+00:00'
         graph = make_graph_mock([[ts]])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.get_edge_invalid_at('edge-uuid-1', group_id='test')
         assert result == ts
 
@@ -8006,9 +8001,8 @@ class TestGraphitiBackendGetEdgeInvalidAt:
         self, mock_config, make_backend, make_graph_mock
     ):
         """get_edge_invalid_at is a read — it must use ro_query and never call graph.query."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([[None]])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.get_edge_invalid_at('edge-uuid-1', group_id='test')
         graph.ro_query.assert_awaited_once()
         graph.query.assert_not_awaited()
@@ -8020,9 +8014,8 @@ class TestGraphitiBackendGetEdgeInvalidAt:
         """The Cypher matches RELATES_TO and returns e.invalid_at; uuid is passed as a param."""
         from _fm_helpers import extract_cypher, extract_params
 
-        backend = make_backend(mock_config)
         graph = make_graph_mock([[None]])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.get_edge_invalid_at('specific-edge-uuid', group_id='test')
         cypher = extract_cypher(graph.ro_query.call_args)
         params = extract_params(graph.ro_query.call_args)
@@ -8037,9 +8030,8 @@ class TestGraphitiBackendGetEdgeInvalidAt:
         """An empty result_set (no matching edge) must raise EdgeNotFoundError."""
         from graphiti_core.errors import EdgeNotFoundError
 
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         with pytest.raises(EdgeNotFoundError):
             await backend.get_edge_invalid_at('missing-edge-uuid', group_id='test')
 

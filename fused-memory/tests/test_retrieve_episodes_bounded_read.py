@@ -273,9 +273,11 @@ async def _seed(live: LiveGraph) -> list[str]:
 
 
 def _live_backend(mock_config, live: LiveGraph) -> GraphitiBackend:
-    backend = GraphitiBackend(mock_config, registered_graph_ids=())
-    backend._driver = _MultiTenantFalkorDriver(falkor_db=live.client, database=live.name)
-    return backend
+    return GraphitiBackend.with_driver(
+        mock_config,
+        _MultiTenantFalkorDriver(falkor_db=live.client, database=live.name),
+        registered_graph_ids=(),
+    )
 
 
 @falkor_skipif()
