@@ -92,10 +92,13 @@ def _header_versions(db: Path) -> tuple[int, int]:
     return (write, read)
 
 
+def _wal_files(db: Path) -> tuple[Path, Path]:
+    return (db.with_name(db.name + '-wal'), db.with_name(db.name + '-shm'))
+
+
 def _wal_file_inodes(db: Path) -> dict[str, int]:
     """The inode of each of *db*'s -wal and -shm files that exists, keyed by file name."""
-    paths = (db.with_name(db.name + '-wal'), db.with_name(db.name + '-shm'))
-    return {path.name: path.stat().st_ino for path in paths if path.exists()}
+    return {path.name: path.stat().st_ino for path in _wal_files(db) if path.exists()}
 
 
 def _task_id(n: int) -> str:
@@ -314,6 +317,10 @@ _DROPPED_INDEX_CASES = (
     ('branch_miss', 'idx_mf_branch', 'latest_merge_finalized'),
     ('task_id_miss', 'idx_mf_task_id', 'latest_merge_finalized'),
 )
+_DROPPED_INDEX_HIT_CASES = (
+    ('branch_hit', 'idx_mf_branch', 'latest_merge_finalized'),
+    ('task_id_hit', 'idx_mf_task_id', 'latest_merge_finalized'),
+)
 
 
 def _replay(store: EventStore, reads: tuple[_Read, ...]) -> list[object]:
@@ -446,6 +453,34 @@ def _copy_of(db: Path, destination: Path) -> Path:
     return destination
 
 
+@pytest.fixture(scope='module')
+def seeded_store_copy(
+    production_sized_store: _SeededStore, tmp_path_factory: pytest.TempPathFactory,
+) -> Iterator[Path]:
+    """One copy of the seeded store for the step-budget self-test to drop indexes on, removed when the module ends."""
+    destination = tmp_path_factory.mktemp('merge_status_boundary_b10_copy') / 'runs.db'
+    copy = _copy_of(production_sized_store.store.db_path, destination)
+    yield copy
+    for path in (copy, *_wal_files(copy)):
+        path.unlink(missing_ok=True)
+
+
+@contextmanager
+def _index_dropped(db: Path, index: str) -> Iterator[None]:
+    """*db* without *index*, which is re-created from its own schema SQL on exit."""
+    with closing(sqlite3.connect(db)) as conn:
+        (sql,) = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?", (index,),
+        ).fetchone()
+        conn.execute(f'DROP INDEX {index}')
+        conn.commit()
+        try:
+            yield
+        finally:
+            conn.execute(sql)
+            conn.commit()
+
+
 @pytest.mark.large
 @pytest.mark.asyncio
 @pytest.mark.parametrize('shape', sorted(_SHAPES))
@@ -525,18 +560,17 @@ async def test_b10_index_check_flags_the_read_whose_partial_index_is_dropped(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(('shape', 'dropped', 'served_read'), _DROPPED_INDEX_CASES)
+@pytest.mark.parametrize(
+    ('shape', 'dropped', 'served_read'), _DROPPED_INDEX_CASES + _DROPPED_INDEX_HIT_CASES,
+)
 async def test_b10_step_budget_flags_the_read_whose_partial_index_is_dropped(
-    production_sized_store: _SeededStore, shape: str, dropped: str, served_read: str,
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    production_sized_store: _SeededStore, seeded_store_copy: Path,
+    shape: str, dropped: str, served_read: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     seeded = production_sized_store
     reads = await _recorded_reads(seeded.store, shape, tmp_path / 'escalations')
     selects = _selects_issued(seeded.store, reads, monkeypatch)
-    copy = _copy_of(seeded.store.db_path, tmp_path / 'runs.db')
-    assert _reads_over_step_budget(copy, selects) == []
-    with closing(sqlite3.connect(copy)) as conn:
-        conn.execute(f'DROP INDEX {dropped}')
-        conn.commit()
-    over = _reads_over_step_budget(copy, selects)
+    assert _reads_over_step_budget(seeded_store_copy, selects) == []
+    with _index_dropped(seeded_store_copy, dropped):
+        over = _reads_over_step_budget(seeded_store_copy, selects)
     assert [read.method for read, _ in over] == [served_read], over
