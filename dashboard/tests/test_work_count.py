@@ -7,7 +7,7 @@ import threading
 import pytest
 from _work_count import instructions_to_run, per_item_growth
 
-_monitoring = sys.monitoring  # pyright: ignore[reportAttributeAccessIssue]  # 3.12+; pyright checks 3.11
+_monitoring = sys.monitoring  # pyright: ignore[reportAttributeAccessIssue]  # sys.monitoring is 3.12+  # debt: task 13042
 _TOOL_IDS = range(6)
 
 
