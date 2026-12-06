@@ -277,6 +277,7 @@ from fused_memory.services.completion_claim_gate import (
     build_unverified_flag,
     emit_unverified_claim_escalation,
     extract_completion_claims,
+    judged_claims,
     make_registry_commit_probe,
     verify_claims,
 )
@@ -2115,12 +2116,13 @@ def create_mcp_server(
     # Task 3142 / PRD leaf pi: completion-claim verification gate
     # ------------------------------------------------------------------ #
     #
-    # Verifies "the fix has been applied" / "re-filed as ticket tkt_..." claims
-    # against the live task, ticket-registry and git authorities, and TAGS the
-    # episode when a claim cannot be confirmed. Reify esc-5603-1 is the
-    # motivating incident (one unverified sentence fanned out by extraction into
-    # five false Graphiti edges); esc-3085-1 extended it to filing/dispatch
-    # claims and across projects.
+    # Verifies "landed in commit <sha>" / "re-filed as ticket tkt_..." claims
+    # against the git and ticket-registry authorities, and TAGS the episode
+    # when a claim cannot be confirmed. Reify esc-5603-1 is the motivating
+    # incident (one unverified sentence fanned out by extraction into five false
+    # Graphiti edges); esc-3085-1 extended it to filing/dispatch claims and
+    # across projects. Claims about a task are not judged since task 12460: the
+    # reply's task_facts reports the task's live status instead.
     #
     # Deliberately unlike _premature_completion_block above in TWO ways:
     #   * It LABELS instead of rejecting, so it runs for EVERY writer rather
@@ -2139,9 +2141,9 @@ def create_mcp_server(
         """Group *subject* claims' refs by the project that ADJUDICATES them.
 
         The grouping key is the claim's own resolved project, not the writer's:
-        esc-3085-1's whole point is that the two differ, and reading the
-        writer's tree for "dark_factory task 3142 has landed" answers a question
-        nobody asked — confidently, and with the wrong tree.
+        esc-3085-1's whole point is that the two differ. For "dark_factory
+        commit <sha> has landed" written by a reify agent, dark_factory's
+        repository is the one asked first.
         """
         grouped: dict[str | None, list[str]] = {}
         for claim in claims:
@@ -2151,39 +2153,6 @@ def create_mcp_server(
             if claim.ref not in refs:
                 refs.append(claim.ref)
         return grouped
-
-    async def _claim_task_statuses(
-        claims: list[Any], project_id: str
-    ) -> dict[tuple[str | None, str], str]:
-        """Live status for every task claim, keyed ``(project_id, ref)``.
-
-        One batched read per CLAIMED project, through ``read_task_facts``. An
-        ABSENT key is the unresolvable signal: the sync probe handed to
-        verify_claims returns None for it, which lands the claim on
-        'unverifiable' and therefore tagged. Only FOUND facts get a key, so "no
-        such task", "could not check" and an unusable status all stay absent
-        rather than fabricating a permissive answer.
-        """
-        refs = {
-            TaskRef(claim.project_id, claim.ref)
-            for claim in claims
-            if claim.subject == 'task' and claim.project_id
-        }
-        if not refs:
-            return {}
-        facts = await read_task_facts(refs, reader=_task_facts_reader, known_projects=_kp)
-        for fact in facts.values():
-            if fact.lookup is Lookup.COULD_NOT_CHECK:
-                logger.warning(
-                    'completion_claim_gate (writer_project=%r): live status unresolvable '
-                    'for task %r in project %r (%s)',
-                    project_id, fact.ref.task_id, fact.ref.project_id, fact.reason,
-                )
-        return {
-            (fact.ref.project_id, fact.ref.task_id): fact.status
-            for fact in facts.values()
-            if fact.lookup is Lookup.FOUND and fact.status is not None
-        }
 
     async def _verify_mint_referent(referent: Any, project_id: str) -> dict | None:
         """Guard 4: refuse to mint a node for a task the registry does not have.
@@ -2342,24 +2311,22 @@ def create_mcp_server(
         except is how a gate stops gating without anyone noticing.
         """
         try:
-            claims = extract_completion_claims(
+            claims = judged_claims(extract_completion_claims(
                 content,
                 default_project_id=project_id,
                 known_project_ids=set(_kp),
-            )
+            ))
             if not claims:
                 return None
-            statuses = await _claim_task_statuses(claims, project_id)
             tickets = await _claim_ticket_rows(claims)
             commits = await _claim_commit_presence(claims, project_id)
-            # The three probes are pure lookups over the maps resolved above:
+            # The two probes are pure lookups over the maps resolved above:
             # verify_claims is sync (so it stays unit-testable with no I/O), and
             # the authorities are async, so the awaiting happens here and the
             # adjudication there. A MISSING key is the unresolvable signal in
-            # every map.
+            # both maps.
             verdicts = verify_claims(
                 claims,
-                task_status_probe=lambda ref, pid: statuses.get((pid, ref)),
                 ticket_probe=lambda ref: tickets.get(ref, UNRESOLVABLE),
                 commit_probe=lambda ref, pid: commits.get((pid, ref)),
             )
@@ -3405,11 +3372,12 @@ def create_mcp_server(
         literals themselves are enumerated once, in :mod:`shared.toolcall_markup`,
         and nothing in this package spells them.
 
-        Content asserting that concrete, NAMED work is complete ("task N's fix
-        has been applied", "re-filed as ticket tkt_...") is cross-checked
-        against the live task status / ticket registry / git, and TAGGED — not
-        rejected — when a claim is contradicted or cannot be confirmed. The
-        episode is always ingested; the tag rides through to the Graphiti
+        Content claiming that a named commit or ticket exists ("landed in commit
+        <sha>", "re-filed as ticket tkt_...") is cross-checked against git /
+        the ticket registry, and TAGGED — not rejected — when a claim is
+        contradicted or cannot be confirmed. A claim about a task is not
+        checked: the reply's ``task_facts`` reports the task's live status
+        instead. The episode is always ingested; the tag rides through to the Graphiti
         episodic ``source_description`` (prefixed ``'[unverified_claim] '``) and
         to every derived Mem0 fact's metadata, and the structured flag is echoed
         back under an ``unverified_claim`` response key naming what was claimed
@@ -3522,7 +3490,7 @@ def create_mcp_server(
         # contradicts. Grouped with the structural argument validations above
         # deliberately — everything BELOW this line does live authority I/O
         # (the 2824 premature-completion gate reads task statuses,
-        # _completion_claim_gate reads statuses / tickets / git), and a
+        # _completion_claim_gate reads tickets / git), and a
         # self-contradictory or malformed declaration should cost none of it.
         # This gate is a pure in-memory scan and, for the undeclared majority,
         # not even that: `entities is None` short-circuits before scanning.
@@ -3613,8 +3581,8 @@ def create_mcp_server(
             if premature_block is not None:
                 return premature_block
         # task 3142 / PRD leaf pi: verify completion claims naming a concrete
-        # task / commit / ticket against the live authorities and TAG the
-        # episode when one cannot be confirmed. Deliberately NOT under a
+        # commit / ticket against the live authorities and TAG the episode when
+        # one cannot be confirmed. Deliberately NOT under a
         # recon-stage- guard like the 2824 gate immediately above: this one only
         # labels, so it costs a non-recon writer nothing, and a false completion
         # claim damages the corpus identically whoever writes it. Reported only
@@ -3811,11 +3779,13 @@ def create_mcp_server(
         never conflict-rejected. With category omitted it IS conflict-checked,
         because the destination is not known until the write is classified.
 
-        Content asserting that concrete, NAMED work is complete ("task N's fix
-        has been applied", "re-filed as ticket tkt_...") is cross-checked
-        against the live task status / ticket registry / git, and TAGGED — not
-        rejected — when a claim is contradicted or cannot be confirmed, whatever
-        the category and whoever the writer; this check never blocks the write.
+        Content claiming that a named commit or ticket exists ("landed in commit
+        <sha>", "re-filed as ticket tkt_...") is cross-checked against git /
+        the ticket registry, and TAGGED — not rejected — when a claim is
+        contradicted or cannot be confirmed, whatever the category and whoever
+        the writer; this check never blocks the write. A claim about a task is
+        not checked: the reply's ``task_facts`` reports the task's live status
+        instead.
         On a write reaching Graphiti the episodic ``source_description`` is prefixed
         ``'[unverified_claim] '``; on a write reaching Mem0 the record's
         metadata carries ``unverified_claim=True``. The structured flag naming

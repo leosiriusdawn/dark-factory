@@ -430,15 +430,6 @@ _MOVED_ROWS: tuple[PolicyRow, ...] = (
         _actions(_A.UPDATE_TASK_AMENDMENT, _A.CLOSE_ONLY),
         (_any_of(_TASK_CITE), _any_of(r'status\s*[=:]\s*pending'), _any_of(r'\bappend')),
     ),
-    # Class 1a's TRUE arm closes the gate record, as humans always did (Leo,
-    # 2026-11-09, sitting item 522). Item 11, cancelling the router-spawned
-    # task, has no row and stays interactive-only: docs/escalation-standing-policy.md
-    # '## First-tranche candidate classes' says why.
-    PolicyRow(
-        'completion_claim_true', _categories(_C.UNVERIFIED_COMPLETION_CLAIM),
-        _actions(_A.CLOSE_ONLY),
-        (_any_of(r'status\s*[=:]\s*done'), _any_of(_SHA), _any_of(*_ANCESTOR)),
-    ),
     # The three task-2630 carve-out classes; L2_AUTO_CLOSE_ALLOWLIST below
     # orders them for the auto-watcher.
     #
