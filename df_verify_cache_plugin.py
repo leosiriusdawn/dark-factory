@@ -321,7 +321,7 @@ def _bookkeeping(
     is in OPERATIONS.md § "Per-test recordings"."""
     @functools.wraps(note)
     def guarded(plugin: _VerifyCachePlugin, /, *args: _P.args, **kwargs: _P.kwargs) -> None:
-        state = plugin._bookkeeping
+        state = plugin._in_bookkeeping
         if state.active:
             return
         state.active = True
@@ -346,7 +346,7 @@ class _VerifyCachePlugin:
         self._observation: _ItemObservation | None = None
         self._collection = _ItemObservation()
         self._recorder = None if modes.record_dir is None else _Recorder(modes.record_dir, self._environment_roots)
-        self._bookkeeping = _Bookkeeping()
+        self._in_bookkeeping = _Bookkeeping()
 
     def pytest_sessionstart(self, session: pytest.Session) -> None:
         """Read the tracked paths before any test, so a git failure ends the
