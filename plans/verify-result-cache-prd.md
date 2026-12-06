@@ -15,6 +15,8 @@ provenance of the studies they cite, not live counts.
 
 > **Amended 2026-11-10** (A5, Leo): a remote runner replays through a view the dispatcher ships; 'a remote runner without a registry always misses' no longer describes the design. See § Amendment — 2026-11-10.
 
+> **Amended 2026-12-06** (task 9027, Leo ruling 2026-12-06): module keys do not cover every path a member module's tests read, and the audit cannot charge per-test replays; see § Pre-conditions for activating.
+
 ## Goal
 
 A verify replays a recorded green verdict for every **unit** whose inputs are
@@ -498,6 +500,77 @@ the full-breadth gate itself.
   hole on the un-cached path.
 - Coverage tooling present in the workspace venv (verified: coverage 7.13.5,
   pytest-cov 7.1.0, xdist 3.8.0, CPython 3.13.9). No novel substrate otherwise.
+- *Amendment — 2026-12-06 (task 9027; Leo ruling 2026-12-06 on the verify-cache per-test
+  investigation).* Open at activation; recorded before `merge_mode` goes `on`.
+  - **Key-input gap: member-module keys miss paths their tests read (task 5652).**
+    - *What the key holds.* A module inside a uv workspace member is keyed on its subtree and
+      the dirs its clauses run in, its workspace dependency closure, every root-level blob, the
+      paths its command names, the spec and the toolchain (`verify_cache/keys.py::unit_input_paths`,
+      `verify_cache/keys.py::module_unit_keys`). These are derived from the plan, the tree and
+      the workspace graph, not traced from what the run reads, so a test that reads a tracked
+      path outside them (`docs/`, `skills/`, `hooks/`, `plans/`) can replay stale. A module in
+      no workspace member keys the whole tree, so `scripts`, `tests/scripts` and
+      `tests/repo_guards` cannot have the gap.
+    - *(a) Size* at HEAD `5d003056b2` (2026-12-06), in test files reading outside their key. By
+      static scan: orchestrator ≥24 of 1,370, fused-memory ≥34 of 906, dashboard ≥4 of 166,
+      shared 1–2 of 245. Observed by the record-mode observer on a scratch copy: escalation 10
+      of 95, client-feed 2 of 43, cockpit 0 of 30. From its recordings: sampler 1 test of 385.
+      Static counts are floors: where calibrated against the observer, the scan found about half.
+    - *(b) Impact so far:* 0 stale replays in 404 log-mode module test would-replays,
+      2026-11-24 to 12-06, a 95% upper bound of about 0.7% per replayed unit; the 4
+      `ran_red`-with-evidence units were flake-suppressed reds. Compare 18 such escapes in 684
+      gates on 09-16 (§ Background), before δ (task 5654) moved the whole-tree guards into
+      `tests/repo_guards`.
+    - *(c) What closes it.* δ narrowed the gap but did not close it. The per-test recordings
+      (ζ1/ζ2) do not close it: per-test keys are consulted only when the module test unit
+      decides MISS or WOULD_HIT (`verify_cache/replay.py::_tests_decided_one_by_one`), and the
+      stale case is a module HIT, which replays the whole leg. Nothing checks a hit before
+      landing beyond integrity (`verify_cache/recorder.py::consume_replayed`: a live entry
+      backs the replay and cites the same evidence event).
+    - *(d) Detection after landing*, one of two ways. A later landing that touches the module's
+      keyed inputs runs the test red, and the main-health probe files a blocking
+      `preexisting_main_break` (`merge_lane/main_health_probe.py::file_main_health_escalation`).
+      Or the verify-cache-audit lane catches it: since the record leg joined the offline-lane
+      pass on 2026-12-05, audit passes start every 7–10 h, detect takes about 2–2.7 h and
+      confirm about 2.2–2.8 h, so a stale replay is confirmed about 9–15 h after landing.
+    - *Role scope.* The gap reaches main only through the merge role; while `merge_mode` is not
+      `on`, a task-role replay still meets the full-breadth gate (A3). Whether the merge role
+      may go `on` with this residual open is decided at the flip, against (a) and (b); no leaf
+      of this PRD closes it before landing.
+  - **Orchestrator code identity in every key (task 5652; chosen by γ, task 5653).**
+    - *Why it is keyed.* `verify_cache/toolchain.py::ToolchainFingerprint` requires
+      `orchestrator_code`, the identity of the code that rewrites, runs and judges the legs.
+      That code is not in a non-DF target's tree, and for DF the running copy is not the tree
+      under verify.
+    - *What γ passes.* The dispatcher: its deployed sha (`verify_cache/replay.py::_deployed_code`
+      over `deployed_sha.py::DeployedSha`); no captured sha, an indeterminate sha, or dirty
+      wire-path edits at import makes the decision Unavailable, so the unit runs. A runner: the
+      HEAD of its gate checkout (`verify_cache/replay.py::_gate_checkout_code`), the code the
+      dispatcher's handshake pins. The record lane: the recorded head's sha
+      (`verify_cache/record_run.py::_recorded_tree`). A recording's liveness checks only the
+      interpreter and the `uv.lock` blob (`verify_cache/recording.py::_dead_reason`), so it
+      survives a redeploy, but every per-test key carries the current toolchain
+      (`verify_cache/keys.py::test_unit_key`), so per-test entries start over with each new
+      identity, as module entries do.
+    - *Rejected alternative:* a hash of the verify-layer modules. It would invalidate keys less
+      often, but it is unsound if a relevant module is left out.
+    - *Hit-rate cost*, measured on the registry at 2026-12-06T21:16Z: 6 code identities in 12.7
+      days; of the 8,835 module entries, 24 (0.3%) re-earned a green whose every other key
+      input equalled a green under an earlier identity.
+    - *Why the cost is small.* Every module key also carries every root-level blob
+      (`verify_cache/tree_objects.py::root_blobs`: `CLAUDE.md`, `OPERATIONS.md`, `CHANGELOG.md`
+      and the rest), which changes keys far more often than a redeploy does. The redeploy
+      cadence is 72 h by design (`OPERATIONS.md` §8), not the ~8 h assumed when task 5652
+      raised this.
+  - **Audit attribution holes (Leo ruling 2026-12-06).**
+    - An audit head that is a direct-to-main commit (19 of 104 heads, 2026-11-24 to 12-06) has
+      no consumed rows, so nothing is charged or evicted.
+    - `verify_cache/audit.py::attribute` maps every failure to a module unit
+      (`verify_cache/audit.py::_unit_of`), so per-test replays consumed as `test:<nodeid>` are
+      never charged, evicted or counted toward the kill switch. That contradicts decision 3's
+      tier-agnostic audit.
+    - Owner: the per-test redesign Leo commissioned on 2026-12-06. No task id existed when this
+      was written.
 
 ## Cross-PRD relationship (G4)
 
