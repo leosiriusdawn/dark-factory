@@ -14,6 +14,7 @@ Step-1 (Pair A) — legacy mapping + close_only no-op + dispatch skeleton:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections import Counter
 from pathlib import Path
@@ -21,13 +22,23 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _orch_helpers import wire_scheduler_liveness_mock
+from escalation.abandon_children import child_row_evidence
 from escalation.action_effects import ACTION_EFFECTS, ANY, WORKFLOW_NONE, TaskEffect
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 from fastmcp.tools.function_tool import FunctionTool
+from shared.cancel_dispositions import (
+    CANCEL_CHILDREN_SKILL,
+    CancelChildrenRefusalCode,
+    ChildRelation,
+    ChildRow,
+    rows_to_json,
+)
+from shared.task_statuses import TaskStatus
 
 from orchestrator.harness import Harness
+from orchestrator.scheduler import CancelChildrenRejection, SetTaskStatusRejected
 
 pytestmark = pytest.mark.medium
 
@@ -1637,3 +1648,153 @@ class TestEvalLaneResolutionIsInert:
         await asyncio.gather(*list(harness._background_tasks))
         harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
         harness.scheduler.get_task.assert_not_awaited()  # type: ignore[attr-defined]
+
+
+# ---------------------------------------------------------------------------
+# Cancel-with-children (task 8145): an abandon carries its dispositions to the
+# cancel, and a cancel the gate refuses is re-filed as a born-at-L2 for a human.
+# Contract: plans/cancel-with-children-prd.md §4.12 (rows 21 and 23).
+# ---------------------------------------------------------------------------
+
+_PROJECT = 'dark_factory'
+_P, _D = '5100', 5201
+
+
+def _child_row(task_id: int) -> ChildRow:
+    return ChildRow(
+        id=task_id,
+        project_id=_PROJECT,
+        title=f'child {task_id}',
+        status=TaskStatus.PENDING,
+        relation=ChildRelation.DEPENDENT,
+        declared_files_total=0,
+        declared_files_missing_from_main=(),
+        declared_files_missing_from_main_total=0,
+        depends_on_superseder=False,
+        named_superseder=False,
+        has_live_children=False,
+    )
+
+
+def _abandon_record(
+    task_id: str,
+    *,
+    children: dict[str, dict] | None = None,
+    superseded_by: list[int] | None = None,
+) -> Escalation:
+    return Escalation(
+        id=f'esc-{task_id}-abandon',
+        task_id=task_id,
+        agent_role='workflow',
+        severity='blocking',
+        category='design_concern',
+        summary='abandon with children',
+        level=1,
+        status='dismissed',
+        resolved_by='interactive',
+        resolution_action='abandon',
+        children=children,
+        superseded_by=superseded_by,
+    )
+
+
+def _undispositioned_rejection(task_id: str, *rows: ChildRow) -> CancelChildrenRejection:
+    code = CancelChildrenRefusalCode.UNDISPOSITIONED
+    payload = {
+        'success': False,
+        'error': code.value,
+        'error_type': code.error_type,
+        'task_id': task_id,
+        'children': rows_to_json(rows),
+        'undispositioned': [row.key for row in rows],
+        'defaulted_keep': [],
+        'external_dependents_checked': True,
+        'skill': CANCEL_CHILDREN_SKILL,
+        'hint': f'Run {CANCEL_CHILDREN_SKILL} {task_id}.',
+    }
+    return CancelChildrenRejection(
+        task_id, code, payload, json.dumps(payload), target_status='cancelled',
+    )
+
+
+@pytest.mark.asyncio
+class TestAbandonCarriesItsDispositions:
+    async def _resolve(self, harness: Harness, *records: Escalation) -> None:
+        for record in records:
+            harness._on_escalation_resolved(record)
+            await asyncio.gather(*list(harness._background_tasks))
+
+    async def test_the_cancel_carries_the_records_map_and_superseders(
+        self, harness: Harness, tmp_path: Path,
+    ):
+        harness._escalation_queue = EscalationQueue(tmp_path / 'esc')
+        set_task_status = AsyncMock()
+        harness.scheduler.set_task_status = set_task_status
+        children = {'12': {'action': 'repoint', 'onto': [30]}}
+
+        await self._resolve(
+            harness, _abandon_record(_P, children=children, superseded_by=[30]),
+        )
+
+        set_task_status.assert_awaited_once_with(
+            _P, 'cancelled', children=children, superseded_by=[30],
+        )
+
+    async def test_a_refused_cancel_is_refiled_for_a_human(
+        self, harness: Harness, tmp_path: Path,
+    ):
+        queue = EscalationQueue(tmp_path / 'esc')
+        harness._escalation_queue = queue
+        row = _child_row(_D)
+        set_task_status = AsyncMock(side_effect=_undispositioned_rejection(_P, row))
+        harness.scheduler.set_task_status = set_task_status
+        live_workflow = asyncio.Event()
+        harness._workflow_cancel_events[_P] = live_workflow
+
+        await self._resolve(harness, _abandon_record(_P))
+
+        (refiled,) = queue.get_pending()
+        assert refiled.task_id == _P
+        assert (refiled.level, refiled.category) == (2, 'scope_violation')
+        assert refiled.agent_role.startswith('harness-')
+        assert refiled.suggested_action == CANCEL_CHILDREN_SKILL
+        assert refiled.summary.startswith('abandon refused')
+        assert '1 undispositioned' in refiled.summary
+        assert refiled.cancel_children == rows_to_json([row])
+        expected = child_row_evidence(row, measured_at='unused')
+        assert [(e['observation'], e['ref']) for e in refiled.evidence] == [
+            (expected['observation'], f'task:{_PROJECT}:{_D}'),
+        ]
+        set_task_status.assert_awaited_once()
+        assert not live_workflow.is_set()
+
+    async def test_a_second_arm_of_one_abandon_files_no_duplicate(
+        self, harness: Harness, tmp_path: Path,
+    ):
+        queue = EscalationQueue(tmp_path / 'esc')
+        harness._escalation_queue = queue
+        harness.scheduler.set_task_status = AsyncMock(
+            side_effect=_undispositioned_rejection(_P, _child_row(_D)),
+        )
+        record = _abandon_record(_P)
+
+        await self._resolve(harness, record, record)
+
+        assert len(queue.get_pending()) == 1
+
+    async def test_another_rejection_is_logged_and_files_nothing(
+        self, harness: Harness, tmp_path: Path, caplog,
+    ):
+        queue = EscalationQueue(tmp_path / 'esc')
+        harness._escalation_queue = queue
+        harness.scheduler.set_task_status = AsyncMock(
+            side_effect=SetTaskStatusRejected(_P, 'terminal_exit_rejected', 'raw'),
+        )
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.harness'):
+            await self._resolve(harness, _abandon_record(_P))
+
+        assert queue.get_pending() == []
+        assert any(
+            r.levelname == 'WARNING' and 'rejected' in r.getMessage() for r in caplog.records
+        )
