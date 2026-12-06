@@ -98,9 +98,8 @@ class TestScanDuplicateEntityNames:
     ):
         """A duplicated name returns [(name, count)] and fires a WARN naming
         both the group_id and the duplicated name."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock(ro_rows=[['Foo', 2]])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'g1': graph}))
 
         with caplog.at_level(logging.WARNING, logger='fused_memory.backends.graphiti_client'):
             result = await backend._scan_duplicate_entity_names(group_id='g1')
@@ -119,9 +118,8 @@ class TestScanDuplicateEntityNames:
         `n.group_id = $group_id` property predicate, not just the graph key
         selected via _graph_for — a foreign-group_id clone must not alarm
         here."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock(ro_rows=[])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'g1': graph}))
 
         await backend._scan_duplicate_entity_names(group_id='g1')
 
@@ -135,9 +133,8 @@ class TestScanDuplicateEntityNames:
         self, mock_config, make_backend, make_graph_mock, caplog,
     ):
         """No duplicate names -> empty list and no WARNING emitted."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock(ro_rows=[])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'g1': graph}))
 
         with caplog.at_level(logging.WARNING, logger='fused_memory.backends.graphiti_client'):
             result = await backend._scan_duplicate_entity_names(group_id='g1')
