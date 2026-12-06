@@ -183,6 +183,7 @@ from orchestrator.git_ops import (
     _run,
     is_wip_safety_commit,
 )
+from orchestrator.grant_edits import append_grant_steps, granted_files, unmade_grant_edits
 from orchestrator.implementer_brief_variant import execute_iteration_cap
 from orchestrator.invocation_sidecar import InvocationSidecar
 from orchestrator.l0_promotion import promote_l0_to_l1
@@ -7663,19 +7664,49 @@ class TaskWorkflow:
         """
         if not self.escalation_queue:
             return []
-        seen: set[str] = set()
-        granted: list[str] = []
         records = await asyncio.to_thread(
             self.escalation_queue.get_by_task, self.task_id,
         )
-        for esc in records:
-            if esc.status != 'resolved':
-                continue
-            for f in esc.granted_files:
-                if f not in seen:
-                    seen.add(f)
-                    granted.append(f)
-        return granted
+        return granted_files(records)
+
+    async def _add_steps_for_unmade_grant_edits(self) -> None:
+        """Plan a step for each resolved grant whose files the branch never touched (orchestrator/grant_edits.py, task 10298)."""
+        if self.escalation_queue is None:
+            return
+        assert self.artifacts is not None
+        from orchestrator.merge_lane.gates import _check_plan_files_touched_in_branch
+
+        try:
+            records = await asyncio.to_thread(
+                self.escalation_queue.get_by_task, self.task_id, status='resolved',
+            )
+            plan_files = set(self._live_plan().get('files') or [])
+            candidates = [path for path in granted_files(records) if path in plan_files]
+            if not candidates:
+                return
+            head = await self._head_commit_or_none('the granted-edit check')
+            if head is None:
+                return
+            check = await _check_plan_files_touched_in_branch(
+                candidates, await self._own_work_base(), head, self.git_ops, task_id=self.task_id,
+            )
+            if check.touched_set_error is not None:
+                logger.warning(
+                    'Task %s: granted-edit check could not read the touched set (%s); no grant step added',
+                    self.task_id, check.touched_set_error,
+                )
+                return
+            added = append_grant_steps(self.artifacts, unmade_grant_edits(records, untouched=check.not_touched))
+        except WorkflowCancelled:
+            raise
+        except Exception:
+            logger.warning(
+                'Task %s: granted-edit check failed; EXECUTE proceeds without it', self.task_id, exc_info=True,
+            )
+            return
+        if added:
+            self.plan = self.artifacts.read_plan()
+            logger.info('Task %s: planned unmade granted edits as steps %s', self.task_id, list(added))
 
     async def _check_merge_outcome_thrash(
         self,
@@ -9926,6 +9957,7 @@ class TaskWorkflow:
         self._progress_resume_churn_info = None
         self._preserve_config_dir = False
         self._preserve_config_dir_reason = None
+        await self._add_steps_for_unmade_grant_edits()
 
         # Zero-iteration EXECUTE (task 3033 / PRD §A1): nothing is pending, so
         # the loop below would fall straight through to `return DONE` and emit
