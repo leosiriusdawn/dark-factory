@@ -28,6 +28,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _merge_lane_fakes import drive_merge
+from escalation.models import Escalation
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -451,35 +452,82 @@ def _l0_capturing_queue(submitted: list) -> MagicMock:
     return queue
 
 
+def _file_blocked_escalations(
+    tmp_path: Path, outcome: MergeOutcome, *, event_store: EventStore | None = None,
+) -> tuple[TaskWorkflow, list[Escalation]]:
+    """Surface *outcome* through the REAL ``_mark_blocked``; return the workflow and every record it filed.
+
+    No steward runs, so the steward-facing L0 and then the fall-through L1
+    both land in one capturing queue.
+    """
+    config = _make_routing_config(tmp_path)
+    worktree = tmp_path / 'task-wt'
+    worktree.mkdir()
+    workflow = _make_routing_workflow(config, worktree, event_store=event_store)
+    submitted: list[Escalation] = []
+    merge_queue: asyncio.Queue = asyncio.Queue()
+    workflow.merge_queue = merge_queue
+
+    with patch.object(
+        workflow, 'escalation_queue', new=_l0_capturing_queue(submitted),
+    ), patch.object(
+        workflow, '_ensure_steward_started', new=AsyncMock(return_value=None),
+    ), patch.object(
+        workflow, '_build_train_state', new=AsyncMock(return_value=None),
+    ), patch.object(
+        workflow, '_durable_ref_suffix', return_value='',
+    ), patch.object(workflow, '_steward', new=None):
+        driven = asyncio.run(drive_merge(
+            workflow._submit_to_merge_queue('task/42', pre_rebased=False, merge_phase=True),
+            merge_queue,
+            outcome,
+        ))
+
+    assert driven.result == WorkflowOutcome.BLOCKED
+    return workflow, submitted
+
+
+class TestBlockedL0CarriesVerifyFailure:
+    """A red verify's structured identity rides every record the generic blocked path files (task 8795)."""
+
+    def test_a_post_merge_verify_failure_stamps_both_records(self, tmp_path: Path) -> None:
+        outcome = MergeOutcome(
+            'blocked',
+            reason='Post-merge verification failed: pytest failed',
+            failure_category='test_failure',
+            failure_cause_hint='tests/x.py::test_y',
+            block_category=MergeBlockCategory.POST_MERGE_VERIFY,
+        )
+
+        _workflow, submitted = _file_blocked_escalations(tmp_path, outcome)
+
+        assert sorted(esc.level for esc in submitted) == [0, 1]
+        assert [esc.verify_failure for esc in submitted] == [
+            {'category': 'test_failure', 'cause_hint': 'tests/x.py::test_y'},
+        ] * 2
+
+    def test_a_block_with_no_verify_identity_stamps_none(self, tmp_path: Path) -> None:
+        outcome = MergeOutcome(
+            'blocked',
+            reason='Train union gate refused the tip',
+            block_category=MergeBlockCategory.POST_MERGE_VERIFY,
+        )
+
+        _workflow, submitted = _file_blocked_escalations(tmp_path, outcome)
+
+        [l0] = [esc for esc in submitted if esc.level == 0]
+        assert l0.verify_failure is None
+
+
 class TestMergeScreenBounceSurfacing:
     """A merge screen bounce (task 7919) files under ``merge_screen`` everywhere
     the generic blocked path files a category, and thrashes like a verify failure."""
 
     def test_the_review_l0_and_event_carry_the_merge_screen_category(self, tmp_path: Path) -> None:
-        config = _make_routing_config(tmp_path)
-        worktree = tmp_path / 'task-wt'
-        worktree.mkdir()
         store = EventStore(tmp_path / 'runs.db', run_id='run-screen')
-        workflow = _make_routing_workflow(config, worktree, event_store=store)
-        submitted: list = []
-        merge_queue: asyncio.Queue = asyncio.Queue()
-        workflow.merge_queue = merge_queue
-        bounce = _screen_bounce()
 
-        with patch.object(
-            workflow, 'escalation_queue', new=_l0_capturing_queue(submitted),
-        ), patch.object(
-            workflow, '_ensure_steward_started', new=AsyncMock(return_value=None),
-        ), patch.object(
-            workflow, '_ensure_l1_escalation_for_blocked', new=AsyncMock(return_value=None),
-        ), patch.object(workflow, '_steward', new=None):
-            driven = asyncio.run(drive_merge(
-                workflow._submit_to_merge_queue('task/42', pre_rebased=False, merge_phase=True),
-                merge_queue,
-                bounce,
-            ))
+        workflow, submitted = _file_blocked_escalations(tmp_path, _screen_bounce(), event_store=store)
 
-        assert driven.result == WorkflowOutcome.BLOCKED
         assert workflow.artifacts is not None
         review = json.loads(workflow.artifacts.artifact_path('reviews/merge.json').read_text())
         assert [issue['category'] for issue in review['issues']] == ['merge_screen']

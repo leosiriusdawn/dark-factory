@@ -211,6 +211,10 @@ _REVIEWED_STAGE_SAFE = {
     # per-task escalation state, so it cannot present a categorical [] as
     # proof of absence, which is the harm DISALLOW_ESCALATION_READS exists for.
     'mcp__escalation__declare_pin',
+    # ensure_main_fix_task (task 8795) checks for a harness before it reads
+    # anything, so against the harness-less reconciliation server it can only
+    # ever answer a loud ensured:false / no_orchestrator refusal.
+    'mcp__escalation__ensure_main_fix_task',
     'mcp__escalation__get_merge_halt_status',
     'mcp__escalation__get_merge_queue',
     'mcp__escalation__halt_merge_queue',

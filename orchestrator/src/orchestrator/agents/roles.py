@@ -1921,6 +1921,26 @@ A named constant so ``test_roles_api_error_guidance.py`` can guard it.
 and a 4xx under this one kind, so the entry has to split them."""
 
 
+STEWARD_MAIN_RED_HEAL_RULE: str = """\
+**Main-red heals (`mcp__escalation__ensure_main_fix_task`).** When the failure you are
+handling is already on main (bare main fails the same way, and this task's diff is not
+the cause), its fix belongs to the one fix-main task that owns that break. Never file a
+heal with `submit_task`: such a task carries no `main_health_signature`, so it cannot
+take the run slot reserved for main-health fixes, and it duplicates the owner the
+orchestrator files for the same break. Call
+`mcp__escalation__ensure_main_fix_task(escalation_id=<the escalation you are handling>)`.
+It adopts that break's open fix-main task or files one. Name the returned `task_id` in
+your `resolve_issue` resolution, and put your diagnosis there too: the fix task records
+this escalation's id as `main_health_escalation_id` when it is filed for it. On
+`ensured: false`, re-escalate with `escalate_blocker(..., level=1)`, naming the
+confirmed break and the answer's `reason`. Do not file a heal yourself.
+"""
+"""STEWARD's rule for healing a confirmed main break (task 8795).
+
+A named constant so ``test_roles_steward_main_red_heal.py`` can guard it
+beside the ``mcp__escalation__ensure_main_fix_task`` grant it governs."""
+
+
 _STEWARD_MEMORY_TOOLS = [
     'mcp__fused-memory__search',
     'mcp__fused-memory__get_entity',
@@ -1970,6 +1990,8 @@ deviation notice you are filing, or an operator gate your resolution records —
 pass that thing in `declared_by`. Never declare a pin inferred from another record's
 prose: re-escalate it with `escalate_blocker(..., level=1)` as a candidate pin for a
 human to ratify.
+
+""" + STEWARD_MAIN_RED_HEAL_RULE + """
 
 ### Review Suggestions
 Post-merge improvement suggestions from automated code reviewers.
@@ -2190,6 +2212,8 @@ STEWARD = AgentRole(
         'mcp__escalation__resolve_issue',
         # Scoped by the prompt's "Declaring a pin" paragraph above.
         'mcp__escalation__declare_pin',
+        # Scoped by STEWARD_MAIN_RED_HEAL_RULE above.
+        'mcp__escalation__ensure_main_fix_task',
         'mcp__escalation__get_escalation',
         'mcp__escalation__get_pending_escalations',
         'mcp__escalation__get_task_escalation_history',

@@ -192,6 +192,7 @@ from orchestrator.main_health_fix_owner import (
     MainBreak,
     build_main_fix_task_arguments,
     ensure_main_fix_owner,
+    verify_failure_key,
 )
 from orchestrator.mcp_lifecycle import plan_tools_mcp_server, verdict_tools_mcp_server
 from orchestrator.merge_halt_escalation import (
@@ -736,7 +737,7 @@ class _NoStewardApplicable(_HumanHandoff):
 
 if TYPE_CHECKING:
     from escalation.disposition import ExitKind
-    from escalation.models import Escalation, EvidenceEntry, TrainState
+    from escalation.models import Escalation, EvidenceEntry, TrainState, VerifyFailure
     from escalation.queue import EscalationQueue
     from shared.usage_gate import UsageGate
 
@@ -922,13 +923,6 @@ _ZERO_OUTPUT_EVIDENCE_TAIL_CHARS = 4000
 PROGRESS_RESUME_CHURN_REASON = (
     'infra: progress-resume churn (repeated ceiling-kill+resume of a '
     'productive session without convergence)'
-)
-
-# Appended to the task-verify inherited-break L0's detail when no fix-main task
-# could be filed or adopted, so the steward's fallback reaches it at runtime.
-INHERITED_BREAK_NO_FIX_OWNER_LINE = (
-    'No fix-main task could be filed: if the failures reproduce in isolation, '
-    're-escalate so one is filed.'
 )
 
 
@@ -13819,6 +13813,7 @@ class TaskWorkflow:
             )
         return await self._mark_blocked(
             result.reason, merge_phase=merge_phase, category=category,
+            verify_failure=verify_failure_key(result.failure_category, result.failure_cause_hint),
         )
 
     async def _spawn_main_health_fix_task(self, brk: MainBreak, escalation_id: str) -> None:
@@ -13960,19 +13955,22 @@ class TaskWorkflow:
 
         Ensures the break's fix-main task (task 5471) and names it on the
         cross-task-folded L0 the task's steward reads, which asks the steward
-        to re-run the failures in isolation before deferring to that owner, or,
-        with none, re-escalating so one is filed.
+        to re-run the failures in isolation before deferring to that owner.
+        With no owner the detail is the bare failure report, because a
+        steward's ``ensure_main_fix_task`` call files it as the fix task's
+        details; the steward's prompt rule
+        (``orchestrator/src/orchestrator/agents/roles.py::STEWARD_MAIN_RED_HEAL_RULE``)
+        is what tells it to make that call.
         """
-        owner = await self._ensure_main_fix_owner(info['main_break'])
-        detail = owner.escalation_detail(info['detail'])
-        if owner.task_id is None:
-            detail = f'{detail}\n\n{INHERITED_BREAK_NO_FIX_OWNER_LINE}'
+        brk = info['main_break']
+        owner = await self._ensure_main_fix_owner(brk)
         return await self._mark_blocked(
             info['reason'],
-            detail=detail,
+            detail=owner.escalation_detail(info['detail']),
             category=info['category'],
             dedupe_fingerprint=info['fingerprint'],
             suggested_action=MainHealthNextAction.STEWARD_RERUN_IN_ISOLATION,
+            verify_failure=verify_failure_key(brk.category, brk.cause_hint),
         )
 
     async def _auto_heal_main_health(
@@ -18494,6 +18492,7 @@ class TaskWorkflow:
         disposition: BlockDisposition | None = None,
         evidence: Sequence[EvidenceEntry] = (),
         charter_class: CharterClass | None = None,
+        verify_failure: VerifyFailure | None = None,
     ) -> WorkflowOutcome:
         """Mark task as blocked and optionally create an escalation entry.
 
@@ -18502,6 +18501,8 @@ class TaskWorkflow:
         file; defaults to *reason* when not provided.
         *evidence* is the structured raw observations attached to every
         escalation record this call files.
+        *verify_failure* is the red verify's structured identity, attached to
+        every escalation record this call files.
         *charter_class* is the typed architect-stage cause, written to the
         TerminalReport and as the first detail line of every escalation this
         call files.
@@ -18715,6 +18716,7 @@ class TaskWorkflow:
                 await self._ensure_l1_escalation_for_blocked(
                     reason, filed_detail, category=category,
                     root_cause=root_cause, evidence=evidence,
+                    verify_failure=verify_failure,
                 )
                 observed = await self._park_merge_phase_row(
                     merge_phase, block_status,
@@ -18745,6 +18747,7 @@ class TaskWorkflow:
                     workflow_state=self.state.value,
                     filing_claimant_run_id=self._filing_claimant_run_id,
                     evidence=list(evidence),
+                    verify_failure=verify_failure,
                 )
                 if dedupe_fingerprint:
                     # Cross-task N->1 dedup: stamp the fingerprint and route
@@ -19019,6 +19022,7 @@ class TaskWorkflow:
         if not skip_escalation:
             await self._ensure_l1_escalation_for_blocked(
                 reason, filed_detail, category=category, evidence=evidence,
+                verify_failure=verify_failure,
             )
 
         # Fix #2 — this slot is exiting BLOCKED, so a pending L0's only
@@ -19216,6 +19220,7 @@ class TaskWorkflow:
         self, reason: str, detail: str, *, category: str = 'task_failure',
         root_cause: str = '',
         evidence: Sequence[EvidenceEntry] = (),
+        verify_failure: VerifyFailure | None = None,
     ) -> None:
         """Submit a level-1 escalation if none is open for this task.
 
@@ -19260,6 +19265,7 @@ class TaskWorkflow:
             root_cause=root_cause,
             filing_claimant_run_id=self._filing_claimant_run_id,
             evidence=list(evidence),
+            verify_failure=verify_failure,
         )
         self.escalation_queue.submit(esc)
         if self.event_store:

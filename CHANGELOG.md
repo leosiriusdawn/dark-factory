@@ -25,6 +25,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+#### The steward heals a confirmed main break through `ensure_main_fix_task` (task 8795)
+
+A new escalation-server tool, `ensure_main_fix_task(escalation_id)`, is for the
+steward once it has confirmed an escalation's failure is already on bare main.
+It adopts the break's open fix-main task (`metadata.main_health_signature`) or
+files one, through the orchestrator's `MainFixTaskFiler`. So a steward's heal
+and the probe's owner share one signature and one task, and the heal can take
+the main-health run-slot reserve and its head pin. The steward prompt now
+routes heals through the tool instead of `submit_task`, and the steward alone
+holds it.
+
+- It answers `{ensured: true, task_id, filed, signature}`, or
+  `{ensured: false, reason, detail}` with `reason` drawn from
+  `escalation.models::MainFixTaskRefusal` (`no_orchestrator`,
+  `unknown_escalation`, `no_verify_failure`, `no_task_store`, `not_ensured`).
+- `Escalation.verify_failure` (`{category, cause_hint}`, default `None`) carries
+  the red verify's identity. `TaskWorkflow` stamps it on every generic
+  merge-blocked L0 and L1 whose merge outcome carries a failure category or
+  cause hint (a post-merge verify, but also a merge-screen bounce, whose
+  category is `merge_screen`), and on the inherited-break L0. Older records
+  load with `None`.
+- A fix task this tool files carries the new `FixSpawnContext` value
+  `main_health_fix_steward` as its `spawn_context`.
+- Every fix-main task's description now says its details predate it, so a
+  note there that main is being healed separately means the task itself. The
+  inherited-break L0 no longer appends a steward instruction to its detail
+  when no fix owner exists, because that detail becomes the fix task's details.
+
 #### The `/cancel-with-children` skill and its prose sites (task 8146)
 
 A new skill, `skills/cancel-with-children/SKILL.md`, cancels a task together
