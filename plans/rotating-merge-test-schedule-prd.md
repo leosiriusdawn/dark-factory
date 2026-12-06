@@ -1190,9 +1190,12 @@ section and an earlier one differ, this section stands. The evidence window stay
    gates, are those reload steps; task 13011 is the one after C3. This replaces "a landed yaml edit is not
    hot-applied" in section 8's config-leaf rule for these four switches. Code still needs a restart before the
    switch that names its key lands.
-2. **One deliberate fleet redeploy per code bundle**, instead of the 72-hour redeploy clock: after A3 (task 13006),
-   after B1 (13007), after B3, B4 and B5 (13008), and after C1 (13009). Each runs
-   `scripts/restart-all-orchestrators.sh --drain`. The restart gates 12431, 12436, 12441 and 12447 stay as the
+2. **One deliberate redeploy per code bundle**, instead of the 72-hour redeploy clock: after A3 (task 13006),
+   after B1 (13007), after B3, B4 and B5 (13008), and after C1 (13009). Each restarts only the Dark Factory
+   orchestrator (ruled the same day): this plan's settings are switched on in Dark Factory's config alone, so
+   the other orchestrators are left running and take the code at the next ordinary fleet redeploy. Each runs
+   `scripts/restart-all-orchestrators.sh --drain --only orchestrator-dark-factory.service`; the `--only` mode,
+   which keeps the merge drain and does not stamp the fleet deploy clock, is task 13015. The restart gates 12431, 12436, 12441 and 12447 stay as the
    confirmation that the unit started after the landing, and re-check every 30 minutes. Gate 12441 now checks B5's
    landing (task 12442), so the batching amendments are deployed before B6 turns the known-red path on.
 3. **The fourteen-day evidence window counts from the day record-only is live** (task 13010, fourteen days after
