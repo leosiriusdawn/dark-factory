@@ -178,6 +178,13 @@ class ProjectionStack:
         with contextlib.closing(sqlite3.connect(tasks_db(self.root))) as conn, conn:
             conn.execute('UPDATE tasks SET metadata = ? WHERE id = ?', (raw, int(task_id)))
 
+    def link(self, task_id: str, depends_on: str, tag: str = 'master') -> None:
+        with contextlib.closing(sqlite3.connect(tasks_db(self.root))) as conn, conn:
+            conn.execute(
+                'INSERT INTO dependencies (tag, task_id, depends_on) VALUES (?, ?, ?)',
+                (tag, int(task_id), int(depends_on)),
+            )
+
     async def bulk_seed(self, n: int) -> list[tuple[str, str]]:
         """Seed ``n`` tasks cycling over ``_BULK_STATUS_CYCLE``; return their (id, status).
 
@@ -528,6 +535,65 @@ async def test_an_invalid_window_reaching_the_backend_raises_naming_the_value(
         await projection_stack.backend.get_task_page(
             projection_stack.root, limit=limit, offset=offset,
         )
+
+
+# ── Dependencies: read only for the tasks returned, and only when projected ──
+
+
+def _dependencies_of(tasks: list[dict[str, Any]]) -> list[tuple[str, list[int]]]:
+    return [(task['id'], task['dependencies']) for task in tasks]
+
+
+@pytest.mark.asyncio
+async def test_every_read_shape_carries_each_returned_task_s_own_dependencies(projection_stack):
+    seeded = await projection_stack.bulk_seed(12)
+    ids = [task_id for task_id, _ in seeded]
+    edges = [
+        (ids[i], ids[j]) for i in range(len(ids)) for j in range(i) if (7 * i + j) % 3 == 0
+    ]
+    for task_id, depends_on in edges:
+        projection_stack.link(task_id, depends_on)
+    projection_stack.link(ids[0], ids[1], tag='other')
+    expected = [
+        (task_id, sorted(int(dep) for task, dep in edges if task == task_id)) for task_id in ids
+    ]
+    statuses = ['done', 'pending']
+    status_of = dict(seeded)
+    interceptor, root = projection_stack.interceptor, projection_stack.root
+
+    whole = (await interceptor.get_tasks(root))['tasks']
+    filtered = (await interceptor.get_tasks(
+        root, statuses=statuses, fields=['dependencies'],
+    ))['tasks']
+
+    assert _dependencies_of(whole) == expected
+    assert _dependencies_of(filtered) == [
+        (task_id, deps) for task_id, deps in expected if status_of[task_id] in statuses
+    ]
+    for limit, offset in ((1, 0), (4, 3), (5, 9)):
+        page = await interceptor.get_task_page(
+            root, fields=['dependencies'], limit=limit, offset=offset,
+        )
+        assert _dependencies_of(page['tasks']) == expected[offset:offset + limit]
+
+
+@pytest.mark.asyncio
+async def test_a_read_whose_projection_drops_dependencies_never_reads_them(projection_stack):
+    """With the dependencies table renamed away, only a read that projects them can fail."""
+    await projection_stack.bulk_seed(4)
+    with contextlib.closing(sqlite3.connect(tasks_db(projection_stack.root))) as conn, conn:
+        conn.execute('ALTER TABLE dependencies RENAME TO dependencies_hidden')
+    interceptor, root = projection_stack.interceptor, projection_stack.root
+
+    unpaged = await interceptor.get_tasks(root, statuses=['done'], fields=['id', 'status'])
+    paged = await interceptor.get_task_page(
+        root, fields=['metadata.prd_path'], limit=2, offset=1,
+    )
+
+    assert [task['status'] for task in unpaged['tasks']] == ['done', 'done']
+    assert (len(paged['tasks']), paged['total']) == (2, 4)
+    with pytest.raises(sqlite3.OperationalError, match='no such table: dependencies'):
+        await interceptor.get_tasks(root, fields=['dependencies'])
 
 
 # ── MCP tool face: boundary rows 1–3 (plans/dashboard-prd-lanes-prd.md §6) ──
