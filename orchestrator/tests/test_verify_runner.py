@@ -5881,6 +5881,7 @@ class TestDriftDetectorDivergence:
         pool, _, _ = _make_drift_pool(
             local_result=_make_fail_result(category='test_failure'),
             remote_result=_make_pass_result(category='merge_flake_suppressed'),
+            local_name='workstation',
         )
         escalation_queue = self._diverge_queue()
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
@@ -5888,7 +5889,7 @@ class TestDriftDetectorDivergence:
         esc = escalation_queue.submit.call_args[0][0]
         assert 'merge_flake_suppressed' in esc.detail
         assert 'mydivergesha' in esc.detail
-        assert 'local' in esc.detail
+        assert 'workstation' in esc.detail
         assert 'laptop' in esc.detail
         # The operator footnote fires when an arm IS suppressed.  Pinned by the
         # stable function identifier it names, not by its prose wording.

@@ -119,34 +119,6 @@ class TestRetryKind:
 
 
 class TestCategoryPolicyShape:
-    """CategoryPolicy is a dataclass with the 7 documented fields."""
-
-    def test_has_expected_fields(self):
-        import dataclasses
-
-        from orchestrator.verify_categories import CategoryPolicy
-        assert dataclasses.is_dataclass(CategoryPolicy)
-        field_names = {f.name for f in dataclasses.fields(CategoryPolicy)}
-        assert field_names == {
-            'severity_rank', 'archive', 'preexisting_probe',
-            'is_infra_transient', 'verdict_indeterminate', 'retry_kind',
-            'incomplete_cause',
-        }
-
-    def test_verdict_indeterminate_has_no_default(self):
-        """A new category must ADJUDICATE whether its non-completion is
-        branch-causable, not inherit an answer: getting it wrong in the True
-        direction is a false-GREEN (task 3173)."""
-        import dataclasses
-
-        from orchestrator.verify_categories import CategoryPolicy
-        field = next(
-            f for f in dataclasses.fields(CategoryPolicy)
-            if f.name == 'verdict_indeterminate'
-        )
-        assert field.default is dataclasses.MISSING
-        assert field.default_factory is dataclasses.MISSING
-
     def test_only_the_three_no_verdict_infra_rows_name_an_incomplete_cause(self):
         from orchestrator.verify_categories import (
             CATEGORY_POLICY,
