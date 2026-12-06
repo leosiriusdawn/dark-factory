@@ -60,12 +60,23 @@ _FAMILY_TOOL_PREFIXES: dict[str, tuple[str, ...]] = {
     'verdict_tools': ('mcp__verdict-tools__',),
 }
 
+# Claude Code built-ins no dispatched role calls, denied for every role by AgentRole construction.
+# Skill and Workflow stay together: orchestrator/tests/_dispatch_argv.py::assert_uncalled_builtins_denied
+UNCALLED_BUILTIN_TOOLS: tuple[str, ...] = (
+    'Agent', 'ListAgents', 'ReportFindings', 'ScheduleWakeup', 'Skill', 'Workflow',
+)
+
+
+def _with_uncalled_builtins_denied(tools: list[str]) -> list[str]:
+    return [*tools, *(tool for tool in UNCALLED_BUILTIN_TOOLS if tool not in tools)]
+
 
 @dataclass
 class AgentRole:
     name: str
     system_prompt: str
     allowed_tools: list[str] = field(default_factory=list)
+    # Construction appends UNCALLED_BUILTIN_TOOLS.
     disallowed_tools: list[str] = field(default_factory=list)
     default_model: str = 'opus'
     default_budget: float = 5.0
@@ -139,6 +150,9 @@ class AgentRole:
         with _FAMILY_TOOL_PREFIXES: a family with no prefix-mapping entry
         would make the loop below silently skip validation for it,
         reopening this same drift class for the new family.
+
+        It then appends UNCALLED_BUILTIN_TOOLS to disallowed_tools
+        (idempotent, so dataclasses.replace never duplicates them).
         """
         unknown_families = self.mcp_families - _FAMILY_TOOL_PREFIXES.keys()
         if unknown_families:
@@ -167,6 +181,7 @@ class AgentRole:
                     'SIMPLE_TASK-fallthrough regression class, reify '
                     'esc-4943-54).'
                 )
+        self.disallowed_tools = _with_uncalled_builtins_denied(self.disallowed_tools)
 
 
 # --- Tools offered to analysis roles (advisory under bypassPermissions; not read-only) ---

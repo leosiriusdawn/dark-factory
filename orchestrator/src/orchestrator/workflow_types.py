@@ -43,6 +43,7 @@ from orchestrator.unblock_types import BlockClass
 from orchestrator.verify_categories import FailureCategory
 
 __all__ = [
+    "SHUTDOWN_DRAIN_CANCEL_REASON",
     "STATE_TO_STATUS",
     "BlockDisposition",
     "CancellationScope",
@@ -91,6 +92,12 @@ class WorkflowOutcome(enum.Enum):
     CANCELLED = 'cancelled'
     MERGE_DEFERRED = 'merge-deferred'
     SOFT_CANCELLED = 'soft-cancelled'
+
+
+# The block_reason a hard-cancelled run carries when the harness's own
+# shutdown drain cancelled it; shared by the harness cancel-cause ladder and
+# the digest's spend classifier.
+SHUTDOWN_DRAIN_CANCEL_REASON = 'shutdown_drain'
 
 
 @dataclass(frozen=True)
@@ -168,6 +175,13 @@ class TerminalReport:
     # PRD plans/quality-dashboard-prd.md decision 9: the architect-stage block
     # cause, carried to TaskReport by Harness._run_slot.
     charter_class: CharterClass | None = None
+    # The merge commit this run landed on main (TaskWorkflow._merge_sha), None
+    # when it landed none; the harness hands it to ReviewCheckpoint.record_merge.
+    merge_sha: str | None = None
+    # True when run() ended because its task was hard-cancelled
+    # (``WorkflowCancelled('hard')``). The harness, which knows why it
+    # cancelled, maps it onto ``TaskReport.block_reason``.
+    hard_cancelled: bool = False
 
 
 class RequeueKind(enum.Enum):

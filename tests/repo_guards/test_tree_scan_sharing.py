@@ -34,7 +34,7 @@ from pathlib import Path
 import pytest
 import silent_fallthrough_scan as sfs
 import test_config_dir_archival_gate as archival_gate
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from silent_fallthrough_scan import (
     SCOPE_ROOTS,
     ParsedFile,
@@ -42,7 +42,7 @@ from silent_fallthrough_scan import (
     iter_first_party_files,
 )
 
-pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 

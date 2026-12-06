@@ -26,7 +26,6 @@ class TestQueryStaleNodeEmbeddings:
 
     @pytest.mark.asyncio
     async def test_returns_stale_nodes(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         vec_3 = '<' + ', '.join(['0.1'] * 3) + '>'
         vec_5 = '<' + ', '.join(['0.1'] * 5) + '>'
         rows = [
@@ -34,7 +33,7 @@ class TestQueryStaleNodeEmbeddings:
             ['uuid-2', 'Node B', vec_5],
         ]
         graph = make_graph_mock(rows)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.query_stale_node_embeddings(expected_dim=1536, group_id='test')
         assert len(result) == 2
         assert result[0] == ('uuid-1', 'Node A', 3)
@@ -42,9 +41,8 @@ class TestQueryStaleNodeEmbeddings:
 
     @pytest.mark.asyncio
     async def test_returns_empty_when_all_match(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.query_stale_node_embeddings(expected_dim=1536, group_id='test')
         assert result == []
 
@@ -56,9 +54,8 @@ class TestQueryStaleNodeEmbeddings:
 
     @pytest.mark.asyncio
     async def test_calls_ro_query(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.query_stale_node_embeddings(expected_dim=768, group_id='test')
         graph.ro_query.assert_awaited()
         graph.query.assert_not_awaited()
@@ -73,22 +70,20 @@ class TestQueryStaleEdgeEmbeddings:
 
     @pytest.mark.asyncio
     async def test_returns_stale_edges(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         vec_4 = '<' + ', '.join(['0.1'] * 4) + '>'
         rows = [
             ['edge-uuid-1', 'edge name', vec_4],
         ]
         graph = make_graph_mock(rows)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.query_stale_edge_embeddings(expected_dim=1536, group_id='test')
         assert len(result) == 1
         assert result[0] == ('edge-uuid-1', 'edge name', 4)
 
     @pytest.mark.asyncio
     async def test_returns_empty_when_all_match(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.query_stale_edge_embeddings(expected_dim=1536, group_id='test')
         assert result == []
 
@@ -100,9 +95,8 @@ class TestQueryStaleEdgeEmbeddings:
 
     @pytest.mark.asyncio
     async def test_calls_ro_query(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.query_stale_edge_embeddings(expected_dim=768, group_id='test')
         graph.ro_query.assert_awaited()
         graph.query.assert_not_awaited()
@@ -121,18 +115,16 @@ class TestGetNodeText:
 
     @pytest.mark.asyncio
     async def test_returns_name_and_summary(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([['Alice', 'Alice is a person']])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         name, summary = await backend.get_node_text('uuid-1', group_id='test')
         assert name == 'Alice'
         assert summary == 'Alice is a person'
 
     @pytest.mark.asyncio
     async def test_raises_node_not_found(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])  # empty result
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         with pytest.raises(NodeNotFoundError):
             await backend.get_node_text('missing-uuid', group_id='test')
 
@@ -144,9 +136,8 @@ class TestGetNodeText:
 
     @pytest.mark.asyncio
     async def test_passes_uuid_to_query(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([['Node', 'Summary']])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.get_node_text('specific-uuid', group_id='test')
         params = extract_params(graph.ro_query.call_args)
         assert params.get('uuid') == 'specific-uuid'
@@ -154,8 +145,9 @@ class TestGetNodeText:
     @pytest.mark.asyncio
     async def test_uses_ro_query_not_query(self, mock_config, make_backend, make_graph_mock):
         """get_node_text uses ro_query (read-only path) and never calls graph.query."""
-        backend = make_backend(mock_config)
-        await assert_ro_query_only(backend, make_graph_mock, [['Node', 'Summary']], 'get_node_text', 'uuid-1', group_id='test')
+        graph = make_graph_mock([['Node', 'Summary']])
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
+        await assert_ro_query_only(graph, backend.get_node_text('uuid-1', group_id='test'))
 
 
 class TestGetEdgeText:
@@ -163,18 +155,16 @@ class TestGetEdgeText:
 
     @pytest.mark.asyncio
     async def test_returns_name_and_fact(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([['edge-name', 'Some fact about the edge']])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         name, fact = await backend.get_edge_text('edge-uuid-1', group_id='test')
         assert name == 'edge-name'
         assert fact == 'Some fact about the edge'
 
     @pytest.mark.asyncio
     async def test_raises_edge_not_found(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         with pytest.raises(EdgeNotFoundError):
             await backend.get_edge_text('missing-edge-uuid', group_id='test')
 
@@ -186,9 +176,8 @@ class TestGetEdgeText:
 
     @pytest.mark.asyncio
     async def test_passes_uuid_to_query(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([['name', 'fact']])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.get_edge_text('specific-edge-uuid', group_id='test')
         params = extract_params(graph.ro_query.call_args)
         assert params.get('uuid') == 'specific-edge-uuid'
@@ -196,8 +185,9 @@ class TestGetEdgeText:
     @pytest.mark.asyncio
     async def test_uses_ro_query_not_query(self, mock_config, make_backend, make_graph_mock):
         """get_edge_text uses ro_query (read-only path) and never calls graph.query."""
-        backend = make_backend(mock_config)
-        await assert_ro_query_only(backend, make_graph_mock, [['edge-name', 'Some fact']], 'get_edge_text', 'edge-uuid-1', group_id='test')
+        graph = make_graph_mock([['edge-name', 'Some fact']])
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
+        await assert_ro_query_only(graph, backend.get_edge_text('edge-uuid-1', group_id='test'))
 
 
 # ---------------------------------------------------------------------------
@@ -209,18 +199,16 @@ class TestUpdateNodeEmbedding:
 
     @pytest.mark.asyncio
     async def test_calls_set_with_embedding(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         embedding = [0.1] * 1536
         await backend.update_node_embedding('uuid-1', embedding, group_id='test')
         assert graph.query.called
 
     @pytest.mark.asyncio
     async def test_passes_uuid_and_embedding_to_query(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         embedding = [0.5] * 128
         await backend.update_node_embedding('my-uuid', embedding, group_id='test')
         params = extract_params(graph.query.call_args)
@@ -239,18 +227,16 @@ class TestUpdateEdgeEmbedding:
 
     @pytest.mark.asyncio
     async def test_calls_set_with_embedding(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         embedding = [0.2] * 1536
         await backend.update_edge_embedding('edge-uuid', embedding, group_id='test')
         assert graph.query.called
 
     @pytest.mark.asyncio
     async def test_passes_uuid_and_embedding_to_query(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         embedding = [0.7] * 64
         await backend.update_edge_embedding('edge-uuid-99', embedding, group_id='test')
         params = extract_params(graph.query.call_args)
@@ -294,7 +280,6 @@ class TestListIndices:
 
     @pytest.mark.asyncio
     async def test_returns_index_list(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         # The MEASURED live shape (task 3706, 2026-08-06, read-only via
         # `GRAPH.RO_QUERY dark_factory "CALL db.indexes()"`): a 9-column header,
         # `properties` a LIST, `types` a DICT of property -> list of index-type
@@ -315,7 +300,7 @@ class TestListIndices:
             ],
         ]
         graph = make_graph_mock(rows, header=LIVE_INDEXES_HEADER)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.list_indices(group_id='test')
         assert len(result) == 2
         assert result[0]['label'] == 'Entity'
@@ -325,9 +310,8 @@ class TestListIndices:
 
     @pytest.mark.asyncio
     async def test_returns_empty_when_no_indices(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([], header=LIVE_INDEXES_HEADER)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.list_indices(group_id='test')
         assert result == []
 
@@ -340,15 +324,9 @@ class TestListIndices:
     @pytest.mark.asyncio
     async def test_uses_ro_query_not_query(self, mock_config, make_backend, make_graph_mock):
         """list_indices uses ro_query (read-only path) and never calls graph.query."""
-        backend = make_backend(mock_config)
-        # The factory is wrapped rather than passed bare because list_indices()
-        # now resolves its columns by name and so needs a real header; the shared
-        # helper's own contract (ro_query awaited once, query never) is unchanged.
-        graph = await assert_ro_query_only(
-            backend,
-            lambda rows: make_graph_mock(rows, header=LIVE_INDEXES_HEADER),
-            [], 'list_indices', group_id='test',
-        )
+        graph = make_graph_mock([], header=LIVE_INDEXES_HEADER)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
+        await assert_ro_query_only(graph, backend.list_indices(group_id='test'))
         cypher = extract_cypher(graph.ro_query.call_args)
         assert 'db.indexes' in cypher
 
@@ -359,17 +337,15 @@ class TestDropIndex:
 
     @pytest.mark.asyncio
     async def test_drop_index_calls_query(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.drop_index('Entity', 'name_embedding', group_id='test')
         assert graph.query.called
 
     @pytest.mark.asyncio
     async def test_drop_index_cypher_contains_label_and_field(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.drop_index('MyLabel', 'my_field', group_id='test')
         call_args = graph.query.call_args
         cypher = extract_cypher(call_args)
@@ -405,9 +381,8 @@ class TestDropVectorIndex:
     async def test_issues_the_node_vector_drop_statement(
         self, mock_config, make_backend, make_graph_mock,
     ):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         await backend.drop_vector_index(
             'Entity', 'name_embedding', entity_type='NODE', group_id='test',
@@ -422,9 +397,8 @@ class TestDropVectorIndex:
         self, mock_config, make_backend, make_graph_mock,
     ):
         """entity_type is load-bearing: measured, the NODE form errors 'no such index' here."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         await backend.drop_vector_index(
             'RELATES_TO', 'fact_embedding', entity_type='RELATIONSHIP', group_id='test',
@@ -439,9 +413,8 @@ class TestDropVectorIndex:
         self, mock_config, make_backend, make_graph_mock,
     ):
         """A DROP is a write; ro_query would be rejected."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         await backend.drop_vector_index(
             'Entity', 'name_embedding', entity_type='NODE', group_id='test',
@@ -1433,10 +1406,10 @@ class TestNodeCount:
             await backend.node_count('some_graph')
 
     @pytest.mark.asyncio
-    async def test_raises_when_driver_explicitly_none(self, mock_config, make_backend):
-        """Raises RuntimeError when _driver is explicitly None (client is set but driver is not)."""
-        backend = make_backend(mock_config)  # client is set via make_backend
-        backend._driver = None
+    async def test_raises_when_client_set_but_no_driver_attached(self, mock_config):
+        """Raises RuntimeError when no driver attached (client is set but driver is not)."""
+        backend = GraphitiBackend(mock_config)
+        backend.client = MagicMock()
         with pytest.raises(RuntimeError, match='not initialized'):
             await backend.node_count('some_graph')
 

@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
+from _dispatch_argv import assert_uncalled_builtins_denied, claude_argv
 from _orch_helpers import make_mock_gate as _make_gate  # centralized factory (task 1458)
 from _steward_helpers import _make_escalation, _make_result, _sole_invocation_end_data
 from escalation import archive
@@ -2541,6 +2542,23 @@ class TestPreTriageUsageGateCleanup:
 # ---------------------------------------------------------------------------
 
 
+def _make_review_suggestions(n: int) -> list:
+    """Build a list of *n* review-suggestion dicts."""
+    return [
+        {
+            'description': f'suggestion {i}', 'location': f'file_{i}.py',
+            'reviewer': 'bot', 'category': 'style',
+        }
+        for i in range(n)
+    ]
+
+
+def _make_escalation_with_suggestions(n: int) -> Escalation:
+    """Escalation with *n* JSON suggestions in detail field."""
+    suggestions = _make_review_suggestions(n)
+    return _make_escalation(detail=json.dumps(suggestions), category='review_suggestions')
+
+
 @pytest.mark.asyncio
 class TestPreTriageSuggestionsPath:
     """_handle_escalation threshold gate and _pre_triage_suggestions kwarg contract."""
@@ -2572,26 +2590,9 @@ class TestPreTriageSuggestionsPath:
             yield triage_mod
 
     @staticmethod
-    def _make_suggestions(n: int) -> list:
-        """Build a list of *n* suggestion dicts (shared by factory methods below)."""
-        return [
-            {
-                'description': f'suggestion {i}', 'location': f'file_{i}.py',
-                'reviewer': 'bot', 'category': 'style',
-            }
-            for i in range(n)
-        ]
-
-    @staticmethod
-    def _esc_with_suggestions(n: int) -> Escalation:
-        """Escalation with *n* JSON suggestions in detail field."""
-        suggestions = TestPreTriageSuggestionsPath._make_suggestions(n)
-        return _make_escalation(detail=json.dumps(suggestions), category='review_suggestions')
-
-    @staticmethod
     def _hash_esc(n: int) -> Escalation:
         """Escalation with hash-prefixed detail containing *n* JSON suggestions."""
-        suggestions = TestPreTriageSuggestionsPath._make_suggestions(n)
+        suggestions = _make_review_suggestions(n)
         detail = f'#hash:abcdef0123456789#{json.dumps(suggestions)}'
         return _make_escalation(detail=detail, category='review_suggestions')
 
@@ -2600,7 +2601,7 @@ class TestPreTriageSuggestionsPath:
         self, steward, n,
     ):
         """_handle_escalation calls _pre_triage_suggestions at and above threshold (n=10, 15)."""
-        esc = self._esc_with_suggestions(n)
+        esc = _make_escalation_with_suggestions(n)
         steward.escalation_queue.get.return_value = _make_escalation(
             status='resolved', resolution='fixed',
         )
@@ -2621,7 +2622,7 @@ class TestPreTriageSuggestionsPath:
         self, steward, n,
     ):
         """_handle_escalation does NOT call _pre_triage_suggestions below threshold (n=0, 1, 9)."""
-        esc = self._esc_with_suggestions(n)
+        esc = _make_escalation_with_suggestions(n)
         steward.escalation_queue.get.return_value = _make_escalation(
             status='resolved', resolution='fixed',
         )
@@ -2642,7 +2643,7 @@ class TestPreTriageSuggestionsPath:
         self, steward,
     ):
         """Pre-triaged escalation (not original) is passed to briefing builder."""
-        esc = self._esc_with_suggestions(12)
+        esc = _make_escalation_with_suggestions(12)
         pre_triaged_esc = _make_escalation(
             detail='## Pre-Triaged Results\n8 accepted, 4 skipped',
             summary='12 suggestions pre-triaged: 8 accepted, 4 skipped',
@@ -2668,7 +2669,7 @@ class TestPreTriageSuggestionsPath:
         self, steward,
     ):
         """When _pre_triage_suggestions returns original escalation, steward uses original detail."""
-        esc = self._esc_with_suggestions(12)
+        esc = _make_escalation_with_suggestions(12)
         original_detail = esc.detail
         steward.escalation_queue.get.return_value = _make_escalation(
             status='resolved', resolution='fixed',
@@ -2689,7 +2690,7 @@ class TestPreTriageSuggestionsPath:
 
     async def test_pre_triage_passes_correct_allowed_tools(self, steward):
         """_pre_triage_suggestions passes the exact allowed_tools list to invoke_agent."""
-        esc = self._esc_with_suggestions(12)
+        esc = _make_escalation_with_suggestions(12)
         # Patches invoke_agent at definition site — invoke_with_cap_retry delegates to it
         # via module-level reference, so patching here intercepts calls through the wrapper.
         with patch('orchestrator.steward.invoke_agent',
@@ -2706,7 +2707,7 @@ class TestPreTriageSuggestionsPath:
 
     async def test_pre_triage_passes_timeouts_triage_as_timeout_seconds(self, steward):
         steward.config.timeouts.triage = 77.0
-        esc = self._esc_with_suggestions(12)
+        esc = _make_escalation_with_suggestions(12)
         with patch('orchestrator.steward.invoke_agent',
                    new_callable=AsyncMock, return_value=_make_result()) as mock_invoke:
             await steward._pre_triage_suggestions(esc)
@@ -2724,7 +2725,7 @@ class TestPreTriageSuggestionsPath:
         carry the injected verdict-tools server (keyed by role.name='triage')
         and output_schema must no longer be passed at all.
         """
-        esc = self._esc_with_suggestions(12)
+        esc = _make_escalation_with_suggestions(12)
         with patch('orchestrator.steward.invoke_agent',
                    new_callable=AsyncMock, return_value=_make_result()) as mock_invoke:
             await steward._pre_triage_suggestions(esc)
@@ -2750,7 +2751,7 @@ class TestPreTriageSuggestionsPath:
 
         with patch('orchestrator.steward.invoke_agent',
                    new_callable=AsyncMock, side_effect=_submit_triage) as mock_invoke:
-            await steward._pre_triage_suggestions(self._esc_with_suggestions(12))
+            await steward._pre_triage_suggestions(_make_escalation_with_suggestions(12))
 
         args = mock_invoke.call_args.kwargs['mcp_config']['mcpServers']['verdict-tools']['args']
         assert args[args.index('--task-root') + 1] == str(artifacts.task_root)
@@ -2760,7 +2761,7 @@ class TestPreTriageSuggestionsPath:
 
     async def test_pre_triage_uses_worktree_as_cwd(self, steward):
         """_pre_triage_suggestions runs in the task worktree, never the main checkout."""
-        esc = self._esc_with_suggestions(12)
+        esc = _make_escalation_with_suggestions(12)
         # Patches invoke_agent at definition site — invoke_with_cap_retry delegates to it
         # via module-level reference, so patching here intercepts calls through the wrapper.
         with patch('orchestrator.steward.invoke_agent',
@@ -2779,7 +2780,7 @@ class TestPreTriageSuggestionsPath:
         mock_config.steward_lifetime_budget = 12.0
         mock_config.budgets.triage = 2.0
         steward.metrics.total_cost_usd = spent
-        esc = self._esc_with_suggestions(12)
+        esc = _make_escalation_with_suggestions(12)
 
         with patch('orchestrator.steward.invoke_agent',
                    new_callable=AsyncMock, return_value=_make_result()) as mock_invoke:
@@ -2795,7 +2796,7 @@ class TestPreTriageSuggestionsPath:
         mock_config.steward_lifetime_budget = 12.0
         mock_config.budgets.triage = 2.0
         steward.metrics.total_cost_usd = 9.5
-        esc = self._esc_with_suggestions(12)
+        esc = _make_escalation_with_suggestions(12)
 
         with patch('orchestrator.steward.invoke_agent',
                    new_callable=AsyncMock, return_value=_make_result()) as mock_invoke:
@@ -2811,7 +2812,7 @@ class TestPreTriageSuggestionsPath:
         mock_config.steward_lifetime_budget = 12.0
         mock_config.budgets.steward = 5.0
         steward.metrics.total_cost_usd = 11.5
-        esc = self._esc_with_suggestions(12)
+        esc = _make_escalation_with_suggestions(12)
         steward.escalation_queue.get.return_value = _make_escalation(
             status='resolved', resolution='fixed',
         )
@@ -2830,7 +2831,7 @@ class TestPreTriageSuggestionsPath:
         mock_config.steward_lifetime_budget = 12.0
         mock_config.budgets.triage = 2.0
         steward.metrics.total_cost_usd = 9.5
-        esc = self._esc_with_suggestions(12)
+        esc = _make_escalation_with_suggestions(12)
 
         with patch('orchestrator.steward.invoke_agent',
                    new_callable=AsyncMock, return_value=_make_result(cost=3.0)) as mock_invoke:
@@ -2844,7 +2845,7 @@ class TestPreTriageSuggestionsPath:
 
     async def test_second_handle_of_same_escalation_does_not_retriage(self, steward):
         """Re-handling the same L0 reuses the cached pre-triage outcome."""
-        esc = self._esc_with_suggestions(12)
+        esc = _make_escalation_with_suggestions(12)
         with patch('orchestrator.steward.invoke_agent',
                    new_callable=AsyncMock, return_value=_make_result()) as mock_invoke:
             first = await steward._pre_triage_suggestions(esc)
@@ -2855,7 +2856,7 @@ class TestPreTriageSuggestionsPath:
 
     async def test_triage_without_verdict_is_not_rerun(self, steward, _mock_triage):
         _mock_triage.extract_triage_verdict.return_value = None
-        esc = self._esc_with_suggestions(12)
+        esc = _make_escalation_with_suggestions(12)
         with patch('orchestrator.steward.invoke_agent',
                    new_callable=AsyncMock, return_value=_make_result()) as mock_invoke:
             first = await steward._pre_triage_suggestions(esc)
@@ -2869,7 +2870,7 @@ class TestPreTriageSuggestionsPath:
         mock_config.steward_lifetime_budget = 12.0
         mock_config.budgets.triage = 2.0
         steward.metrics.total_cost_usd = 11.5
-        esc = self._esc_with_suggestions(12)
+        esc = _make_escalation_with_suggestions(12)
         with patch('orchestrator.steward.invoke_agent',
                    new_callable=AsyncMock, return_value=_make_result()) as mock_invoke:
             await steward._pre_triage_suggestions(esc)
@@ -2882,7 +2883,7 @@ class TestPreTriageSuggestionsPath:
         cap_exc = AllAccountsCappedException(
             retries=2, elapsed_secs=30.0, label='Steward for task 42 [pre-triage]',
         )
-        esc = self._esc_with_suggestions(12)
+        esc = _make_escalation_with_suggestions(12)
         with patch('orchestrator.steward.invoke_with_cap_retry',
                    new_callable=AsyncMock,
                    side_effect=[cap_exc, _make_result()]) as mock_iwcr:
@@ -4000,3 +4001,44 @@ class TestCappedEscalationIsTerminal:
             f'entry into it; got {len(idle_lines)} lines'
         )
         assert idle_lines[0].levelno == logging.WARNING
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('strict', [True, False])
+class TestStewardDispatchArgv:
+    """Both steward call sites render to an argv that denies the uncalled
+    built-ins and follows config.strict_mcp_config (task 10451)."""
+
+    async def test_steward_session_argv(self, make_steward, strict):
+        steward = make_steward(config_overrides={'strict_mcp_config': strict})
+        with patch(
+            'orchestrator.steward.invoke_with_cap_retry', new_callable=AsyncMock,
+            return_value=_make_result(session_id='sess-x'),
+        ) as mock_iwcr:
+            await steward._invoke_with_session(
+                prompt='p',
+                cwd=steward.worktree,
+                mcp_config={'mcpServers': {
+                    'fused-memory': {'type': 'http', 'url': 'http://127.0.0.1:1/mcp'},
+                }},
+                per_invocation_budget=3.0,
+                escalation=_make_escalation(),
+            )
+
+        argv = claude_argv(mock_iwcr.call_args.kwargs)
+        assert_uncalled_builtins_denied(argv, 'steward')
+        assert ('--strict-mcp-config' in argv) is strict
+
+    async def test_pre_triage_argv(self, make_steward, strict):
+        steward = make_steward(config_overrides={'strict_mcp_config': strict})
+        with patch(
+            'orchestrator.steward.invoke_agent', new_callable=AsyncMock,
+            return_value=_make_result(),
+        ) as mock_invoke:
+            await steward._pre_triage_suggestions(
+                _make_escalation_with_suggestions(12),
+            )
+
+        argv = claude_argv(mock_invoke.call_args.kwargs)
+        assert_uncalled_builtins_denied(argv, 'triage')
+        assert ('--strict-mcp-config' in argv) is strict

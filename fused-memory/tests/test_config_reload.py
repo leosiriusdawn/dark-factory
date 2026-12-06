@@ -1058,18 +1058,18 @@ class TestTopicAnchoredRecallReloadTier:
         """The live-read property that MAKES the green-tier classification honest."""
         from fused_memory.services.topic_anchor import resolve_topic_anchor_enabled
 
-        memory_service = types.SimpleNamespace(config=FusedMemoryConfig())
-        assert memory_service.config.reconciliation.topic_anchored_recall_enabled is True
-        assert resolve_topic_anchor_enabled(memory_service) is True
+        config = FusedMemoryConfig()
+        assert config.reconciliation.topic_anchored_recall_enabled is True
+        assert resolve_topic_anchor_enabled(config.reconciliation) is True
 
         fresh = FusedMemoryConfig()
         object.__setattr__(fresh.reconciliation, 'topic_anchored_recall_enabled', False)
 
-        report = apply_reload(memory_service.config, fresh)
+        report = apply_reload(config, fresh)
 
         assert 'reconciliation.topic_anchored_recall_enabled' in report['applied']
-        # No service reconstruction: the SAME object now resolves differently.
-        assert resolve_topic_anchor_enabled(memory_service) is False
+        # No reconstruction: the SAME config object now resolves differently.
+        assert resolve_topic_anchor_enabled(config.reconciliation) is False
 
     @pytest.mark.asyncio
     async def test_flip_changes_the_next_searchs_behaviour(self, mock_config, build_memory_service):
@@ -1569,3 +1569,32 @@ class TestOverlayReloadNeverHalfApplies:
         assert 'file_missing' in result['error']
         assert result['applied'] == {}
         assert svc.config == before
+
+
+class TestCancelChildrenEnforceLeaf:
+    """The cancel-children gate's observe/enforce flag (plans/cancel-with-children-prd.md §4.14).
+
+    ζ flips it on a running server, so it must be green-tier: a restart-only flip would wait
+    for the next redeploy.
+    """
+
+    def test_tracked_yaml_ships_observe_mode(self):
+        assert FusedMemoryConfig().cancel_children.enforce is False
+
+    @pytest.mark.usefixtures('code_default_config')
+    def test_schema_default_is_observe_mode(self):
+        assert FusedMemoryConfig().cancel_children.enforce is False
+
+    def test_flip_is_applied_in_place_on_the_held_submodel(self):
+        live = FusedMemoryConfig()
+        held = live.cancel_children
+        fresh = FusedMemoryConfig()
+        object.__setattr__(fresh.cancel_children, 'enforce', True)
+
+        report = apply_reload(live, fresh)
+
+        assert report['reloaded'] is True, report['error']
+        assert report['applied'] == {'cancel_children.enforce': {'old': False, 'new': True}}
+        assert 'cancel_children.enforce' not in report['restart_required']
+        assert live.cancel_children is held
+        assert held.enforce is True

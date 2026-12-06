@@ -317,8 +317,8 @@ completes one of them fully:
 2. **`~/.claude/skills/<name>/` symlinks** — the newer, self-contained Skill
    directory mechanism (a `SKILL.md` plus `references/`/`scripts/` living
    together in one folder, matched as a directory rather than a single
-   file). `setup-host.sh` wires exactly four this way: `factory-init`,
-   `prd`, `hotspot-survey`, `review-all`.
+   file). `setup-host.sh` §8 wires these this way: `factory-init`,
+   `prd`, `hotspot-survey`, `review-all`, `cancel-with-children`.
 
 Both are idempotent `ln -sfn` symlinks back into this repo's `skills/`
 directory, so a `git pull` here is picked up immediately — no re-run needed
@@ -329,11 +329,12 @@ all — `escalation-watcher-auto` and `unblock-auto` are sub-agent-only,
 launched internally by the orchestrator and by `/escalation-watcher`
 respectively.
 
-Confirm the wiring landed:
+Confirm the wiring landed, from the checkout root. The second line lists
+every skill directory linked into this checkout:
 
 ```bash
 ls -la ~/.claude/commands/ | grep -E 'orchestrate|review|unblock|reflect|merge-queue'
-ls -la ~/.claude/skills/ | grep -E 'factory-init|prd|hotspot-survey|review-all'
+ls -la ~/.claude/skills/ | grep -F -- "-> $PWD/skills/"
 ```
 
 ## 9. Onboard your first project — `/factory-init`
@@ -929,8 +930,9 @@ throughput-and-paging basis rather than a corruption one.
 
 The recorded **cost** of "no", which lands *once a runner is registered*
 and not before: dark_factory sets a `verify_cold_preprovision_command`
-(`uv sync --all-packages && npm ci …`), and `verify.py`'s
-`_PREPROVISION_DONE` memo is in-process with a 5-minute TTL, so every
+(`uv sync --all-packages && npm ci …`), and
+`orchestrator/src/orchestrator/verify_preprovision_coalescer.py::PreprovisionCoalescer`
+remembers a provision only in-process, so every
 stateless `ssh host orchestrator verify-merge …` dispatch pays that
 install cold. **Revisit path:**
 after measuring that cost over its own 14-day window, and only by

@@ -41,6 +41,7 @@ from orchestrator.delivered_checks import (
     DeliveredCheckResult,
     DeliveredChecksBlock,
     DeliveredChecksVerdict,
+    descriptor_digest,
     gate_mark_done_on_delivered_checks,
     run_delivered_check,
     verify_delivered_checks_on_main,
@@ -52,7 +53,6 @@ from orchestrator.scheduler import (
     SchedulerCallbacks,
     TickContext,
     _build_delivered_check_escalation,
-    _delivered_checks_descriptor_digest,
 )
 
 pytestmark = pytest.mark.medium
@@ -2290,7 +2290,7 @@ class TestNoteDeliveredHold:
 
 
 class TestDeliveredChecksDescriptorDigest:
-    """``_delivered_checks_descriptor_digest`` — the pure canonical-JSON
+    """``descriptor_digest`` — the pure canonical-JSON
     sha256 helper that lets :meth:`Scheduler._compute_delivered_check_cache`
     fold a descriptor digest into its cache key (task 2975), so correcting a
     dep's ``metadata.delivered_checks`` at a FIXED main SHA is a cache MISS
@@ -2306,9 +2306,9 @@ class TestDeliveredChecksDescriptorDigest:
         checks = [{'name': 'cap-one', 'kind': 'grep', 'pattern': 'foo', 'expect': 'present'}]
         other = [{'name': 'cap-one', 'kind': 'grep', 'pattern': 'foo', 'expect': 'present'}]
 
-        digest1 = _delivered_checks_descriptor_digest(checks)
-        digest2 = _delivered_checks_descriptor_digest(other)
-        digest3 = _delivered_checks_descriptor_digest(checks)
+        digest1 = descriptor_digest(checks)
+        digest2 = descriptor_digest(other)
+        digest3 = descriptor_digest(checks)
 
         assert isinstance(digest1, str)
         assert len(digest1) == 64, 'expected a sha256 hex digest (64 hex chars)'
@@ -2321,8 +2321,8 @@ class TestDeliveredChecksDescriptorDigest:
         original = [{'name': 'cap-one', 'kind': 'grep', 'pattern': 'foo', 'expect': 'present'}]
         changed = [{'name': 'cap-one', 'kind': 'grep', 'pattern': 'bar', 'expect': 'present'}]
 
-        assert _delivered_checks_descriptor_digest(original) != (
-            _delivered_checks_descriptor_digest(changed)
+        assert descriptor_digest(original) != (
+            descriptor_digest(changed)
         )
 
     def test_changed_paths_produces_different_digest(self):
@@ -2335,8 +2335,8 @@ class TestDeliveredChecksDescriptorDigest:
             'paths': ['src/', 'lib/'], 'expect': 'present',
         }]
 
-        assert _delivered_checks_descriptor_digest(original) != (
-            _delivered_checks_descriptor_digest(changed)
+        assert descriptor_digest(original) != (
+            descriptor_digest(changed)
         )
 
     def test_changed_script_args_produces_different_digest(self):
@@ -2349,8 +2349,8 @@ class TestDeliveredChecksDescriptorDigest:
             'args': ['--foo', 'baz'], 'expect': 'exit_zero',
         }]
 
-        assert _delivered_checks_descriptor_digest(original) != (
-            _delivered_checks_descriptor_digest(changed)
+        assert descriptor_digest(original) != (
+            descriptor_digest(changed)
         )
 
     def test_changed_script_name_produces_different_digest(self):
@@ -2363,8 +2363,8 @@ class TestDeliveredChecksDescriptorDigest:
             'args': [], 'expect': 'exit_zero',
         }]
 
-        assert _delivered_checks_descriptor_digest(original) != (
-            _delivered_checks_descriptor_digest(changed)
+        assert descriptor_digest(original) != (
+            descriptor_digest(changed)
         )
 
     # --- (c) key reordering within a check dict -> the SAME digest ---------
@@ -2373,18 +2373,18 @@ class TestDeliveredChecksDescriptorDigest:
         forward = [{'name': 'cap-one', 'pattern': 'foo', 'expect': 'present'}]
         reordered = [{'expect': 'present', 'pattern': 'foo', 'name': 'cap-one'}]
 
-        assert _delivered_checks_descriptor_digest(forward) == (
-            _delivered_checks_descriptor_digest(reordered)
+        assert descriptor_digest(forward) == (
+            descriptor_digest(reordered)
         )
 
     # --- (d) empty list and None both hash the same, distinct from 1 check -
 
     def test_empty_list_and_none_produce_same_stable_digest_distinct_from_one_check(self):
-        empty_digest1 = _delivered_checks_descriptor_digest([])
-        empty_digest2 = _delivered_checks_descriptor_digest([])
-        none_digest1 = _delivered_checks_descriptor_digest(None)
-        none_digest2 = _delivered_checks_descriptor_digest(None)
-        one_check_digest = _delivered_checks_descriptor_digest(self._ONE_CHECK)
+        empty_digest1 = descriptor_digest([])
+        empty_digest2 = descriptor_digest([])
+        none_digest1 = descriptor_digest(None)
+        none_digest2 = descriptor_digest(None)
+        one_check_digest = descriptor_digest(self._ONE_CHECK)
 
         assert empty_digest1 == empty_digest2, 'empty-list digest must be stable'
         assert none_digest1 == none_digest2, 'None digest must be stable'
@@ -2476,7 +2476,7 @@ class TestComputeDeliveredCheckCache:
         """Build the 3-tuple ``_delivered_check_cache`` key (task 2975),
         using the same digest helper the scheduler uses, for assertions
         that need to name a specific cache entry below."""
-        return (dep_id, sha, _delivered_checks_descriptor_digest(checks))
+        return (dep_id, sha, descriptor_digest(checks))
 
     # --- (a) no checked deps -> {} and the SHA resolver is NEVER called ----
 

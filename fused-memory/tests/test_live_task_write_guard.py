@@ -643,6 +643,12 @@ def taskmaster():
     tm.remove_tasks = AsyncMock(return_value={'success': True})
     tm.add_dependency = AsyncMock(return_value={'success': True})
     tm.remove_dependency = AsyncMock(return_value={'success': True})
+    # Every cancel enumerates the task's children through these three reads.
+    tm.find_tasks_by_metadata = AsyncMock(return_value={
+        'results': [], 'total': 0, 'tasks_with_key': 0, 'malformed_metadata_ids': [],
+    })
+    tm.get_dependency_edges = AsyncMock(return_value={})
+    tm.get_statuses_raw = AsyncMock(return_value={})
     return tm
 
 
@@ -811,7 +817,12 @@ class TestInterceptorSetTaskStatusLifecycleGuard:
         )
         before = _live_claimant_before()
         after = _flat(status='cancelled', claimant_run_id=None)
-        taskmaster.get_task = AsyncMock(side_effect=[before, after])
+        # The cancel-children gate reads the parent before the transition does, so every
+        # read answers by whether the status write has landed, not by its position.
+        async def stored(*_args: object, **_kwargs: object) -> dict:
+            return after if taskmaster.set_task_status.await_count else before
+
+        taskmaster.get_task = AsyncMock(side_effect=stored)
         filer = AsyncMock()
         interceptor.set_lifecycle_reset_filer(filer)
 

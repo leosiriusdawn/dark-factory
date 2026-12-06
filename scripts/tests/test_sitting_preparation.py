@@ -9,13 +9,12 @@ from pathlib import Path
 
 import pytest
 from escalation.models import recut_action_conflict
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from sitting import preparation as mod
 from sitting.gates import UNKNOWN, Fact
 from sitting.inventory import decision_key, escalation_key, key_str
 from sitting.payloads import ResolveIntent
 
-pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 KEY = escalation_key('/src/dark-factory/data/escalations', 'esc-3881-3')

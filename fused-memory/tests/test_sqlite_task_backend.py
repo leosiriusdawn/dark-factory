@@ -2482,7 +2482,7 @@ async def test_row_to_task_warning_deduplicated_per_id_per_process(
 ):
     """Repeated reads of the same malformed-metadata row emit at most one WARNING.
 
-    `_get_tasks_internal` invokes `_row_to_task` on every row of every `get_tasks`
+    `_read_task_rows` invokes `_row_to_task` on every row of every `get_tasks`
     call. A project DB with many corrupted rows would otherwise flood the log
     with one WARNING per row per call. The dedup gate caches `(project_root, tag,
     id)` triples already warned about and skips subsequent emissions for the
@@ -5920,8 +5920,8 @@ async def test_get_tasks_tree_fresh_despite_pinned_write_connection(
     Companion to
     ``test_get_statuses_and_get_task_agree_under_pinned_write_connection``
     (above), covering the full-tree read surface (``get_tasks`` /
-    ``_get_tasks_internal``), which task 2651 step-2's ``get_task`` reroute
-    does NOT itself touch. As of task 2651 step-4, ``_get_tasks_internal``
+    ``_read_task_rows``), which task 2651 step-2's ``get_task`` reroute
+    does NOT itself touch. As of task 2651 step-4, that read
     is separately rerouted to the same cached unpinnable read connection
     (:meth:`_get_read_access`) that ``get_task`` and ``get_statuses``
     use — that reroute is exactly why the tree read stays fresh here even

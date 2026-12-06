@@ -307,12 +307,16 @@ def main(verbose: bool):
 def run(prd: Path | None, config: OrchestratorConfig, dry_run: bool, delay: str | None,
         force_dirty_start: bool, retag_modules: bool, until_idle: bool):
     """Run the orchestrator against a PRD, or execute existing tasks if no PRD given."""
-    from orchestrator.deployed_sha import capture_deployed_sha, resolve_code_checkout
+    from orchestrator.deployed_sha import (
+        RUN_STARTUP_MODULE,
+        capture_deployed_sha,
+        resolve_code_checkout,
+    )
 
     # Task 6565 (D1): importing the harness loads the whole verify wire path, so
     # bracketing this one import records which commit the process runs.
     deployed_sha = capture_deployed_sha(
-        resolve_code_checkout(), lambda: importlib.import_module('orchestrator.harness'),
+        resolve_code_checkout(), lambda: importlib.import_module(RUN_STARTUP_MODULE),
     )
     from orchestrator.harness import Harness
 

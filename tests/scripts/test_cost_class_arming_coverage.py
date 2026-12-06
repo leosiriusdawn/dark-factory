@@ -13,12 +13,12 @@ import tomllib
 from pathlib import Path
 
 import pytest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from df_pytest_cost_class import COST_CLASS_MARKERS
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-pytestmark = [pytest.mark.medium, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 _ARMING = 'arm_cost_class_enforcement'
 _PLUGIN_MODULE = 'df_pytest_cost_class'

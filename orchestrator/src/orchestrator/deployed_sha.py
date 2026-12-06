@@ -3,7 +3,7 @@
 The remote gate must run the dispatcher's own code, so the dispatcher must know
 which commit that is.  The working tree it was launched from keeps moving
 (every landing advances ``HEAD``), but the process's verify wire path is pinned
-at the moment ``orchestrator.harness`` is first imported.  This module brackets
+at the moment :data:`RUN_STARTUP_MODULE` is first imported.  This module brackets
 that import with two reads of ``HEAD`` and records the answer as a
 :class:`DeployedSha`, which ``cli.py::run`` injects downward; there is no
 module-level copy of it.
@@ -18,12 +18,17 @@ import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Final
 
 logger = logging.getLogger(__name__)
 
 # Tracked files under these paths make up the verify wire path.  The main
 # checkout always carries untracked files, so only tracked edits count.
 WIRE_PATH_PATHSPECS: tuple[str, ...] = ('orchestrator/src', 'shared/src')
+
+# What ``cli.py::run`` imports inside the bracket: the long-running
+# orchestrator's startup import, which loads its whole verify wire path.
+RUN_STARTUP_MODULE: Final = 'orchestrator.harness'
 
 
 def resolve_code_checkout(start: Path | None = None) -> Path | None:
@@ -50,7 +55,7 @@ def resolve_code_checkout(start: Path | None = None) -> Path | None:
 class DeployedSha:
     """The commit the process's verify wire path was imported from.
 
-    It measures the import window of ``orchestrator.harness`` (which loads every
+    It measures the import window of :data:`RUN_STARTUP_MODULE` (which loads every
     wire module), not every module the process will ever load: a module first
     imported later comes from whatever the tree holds then.
 

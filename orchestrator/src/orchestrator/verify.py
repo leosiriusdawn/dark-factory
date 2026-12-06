@@ -5,8 +5,10 @@ import concurrent.futures
 import contextlib
 import errno
 import fnmatch
+import functools
 import gzip
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -34,7 +36,17 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, TypedDict, TypeVar, assert_never
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Literal,
+    NamedTuple,
+    Protocol,
+    TypedDict,
+    TypeVar,
+    assert_never,
+    cast,
+)
 
 if TYPE_CHECKING:
     from shared.psi import PsiSample
@@ -163,6 +175,7 @@ from orchestrator.verify_command_resources import (
     watch_relocations,
 )
 from orchestrator.verify_event_channel import VerifyEventChannel, allocate_verify_event_log
+from orchestrator.verify_preprovision_coalescer import PreprovisionCoalescer
 
 logger = logging.getLogger(__name__)
 
@@ -7930,57 +7943,27 @@ async def _flock_slot(role: str, config: OrchestratorConfig) -> AsyncIterator[bo
                 cm.__exit__(None, None, None)
 
 
-# Cold-verify shared-venv pre-provision coalescing guard (task 2997).
-# run_verification is invoked N times concurrently in fan-outs (run_scoped_
-# verification's per-module gather; the post-merge type-only pyright gather in
-# merge_queue.py).  Without coalescing, each call would spawn its own `uv sync`
-# on the same cold `.venv` — itself the concurrent-uv-on-cold-venv operation
-# this task exists to eliminate.  A per-worktree lock + a TTL'd completed-path
-# map (both keyed by the RESOLVED worktree path) make overlapping callers await a
-# single in-flight provision and later callers skip.  Follows the module-level
-# cache + TTL precedent (_PROBE_CACHE / _PROBE_CACHE_TTL).
-#
-# No separate guard lock protects the dict: the get-or-create below runs with no
-# `await` between the read and the write, so under asyncio's cooperative
-# scheduling it is atomic (two coroutines cannot interleave within it).  A
-# module-level `asyncio.Lock()` created at import would instead bind to the first
-# event loop that touched it and raise cross-loop under pytest's per-test loops.
-#
-# The completed-path map records a monotonic completion time (not a bare set) so
-# entries EXPIRE.  Two failure modes a permanent set would have:
-#   * LEAK — a fresh-per-merge `.worktrees/_merge-<uuid>` path is never revisited,
-#     so an unbounded map/set would pin one entry per merge forever.
-#   * STALE SKIP — a warm-lane path later reset IN PLACE to a cold state (its
-#     `.venv` wiped and the `verify_warmed` marker cleared, so `_is_verify_cold`
-#     reclassifies it cold) would be SKIPPED on its retained "done" key and never
-#     re-provision, reintroducing the very concurrent-uv-on-empty-venv race this
-#     guard exists to prevent.
-# TTL-expiring the entry on read + opportunistically pruning on each completion
-# (`_prune_preprovision_guard`) handles both.
-_PREPROVISION_LOCKS: dict[str, asyncio.Lock] = {}
-_PREPROVISION_DONE: dict[str, float] = {}
-_PREPROVISION_DONE_TTL: float = 300.0  # 5 min; >> any single verify fan-out's coalescing window
+# Coalesces the cold pre-provision per worktree use; the rule lives in its module.
+_PREPROVISION_COALESCER = PreprovisionCoalescer()
+
+_VerifyEntry = TypeVar('_VerifyEntry', bound=Callable[..., Awaitable[Any]])
 
 
-def _prune_preprovision_guard() -> None:
-    """Evict TTL-expired entries from the pre-provision coalescing guard.
+def _holding_worktree_in_use(verify_entry: _VerifyEntry) -> _VerifyEntry:
+    """Hold *worktree* in use for the call, so no verify sharing it re-runs the cold pre-provision under it."""
+    first = next(iter(inspect.signature(verify_entry).parameters), None)
+    if first != 'worktree':
+        raise TypeError(
+            '_holding_worktree_in_use needs a first parameter named worktree; '
+            f'{verify_entry.__qualname__} starts with {first!r}'
+        )
 
-    Called opportunistically after each completion so the guard stays bounded:
-    a fresh-per-merge ``.worktrees/_merge-<uuid>`` path is never revisited, so
-    without a sweep its DONE + LOCKS entries would leak forever.  A DONE entry
-    older than :data:`_PREPROVISION_DONE_TTL` is dropped (its worktree either no
-    longer exists or, if reset in-place to a cold state, SHOULD re-provision
-    rather than skip on the stale key); the companion lock is dropped only when
-    uncontended, so an active provision/fan-out still coalescing on it is never
-    disturbed.
-    """
-    now = time.monotonic()
-    for key, done_at in list(_PREPROVISION_DONE.items()):
-        if now - done_at >= _PREPROVISION_DONE_TTL:
-            del _PREPROVISION_DONE[key]
-            lock = _PREPROVISION_LOCKS.get(key)
-            if lock is not None and not lock.locked():
-                del _PREPROVISION_LOCKS[key]
+    @functools.wraps(verify_entry)
+    async def holding(worktree: Path, *args: Any, **kwargs: Any) -> Any:
+        with _PREPROVISION_COALESCER.in_use(worktree):
+            return await verify_entry(worktree, *args, **kwargs)
+
+    return cast(_VerifyEntry, holding)
 
 
 async def _preprovision_shared_venv(
@@ -8012,59 +7995,42 @@ async def _preprovision_shared_venv(
     cmd = config.verify_cold_preprovision_command
     if not cmd:
         return True
-    key = str(worktree.resolve())
-    # Fast path: recently provisioned for this worktree — skip without taking the
-    # lock (the common case once a worktree's first cold verify has run).  TTL'd
-    # so a path later reset in-place to a cold state re-provisions instead of
-    # skipping on a stale "done" key.
-    done_at = _PREPROVISION_DONE.get(key)
-    if done_at is not None and time.monotonic() - done_at < _PREPROVISION_DONE_TTL:
-        return True
-    # Get-or-create the per-worktree lock.  Synchronous (no await between the get
-    # and the set) → atomic under asyncio, so no separate guard lock is needed.
-    lock = _PREPROVISION_LOCKS.get(key)
-    if lock is None:
-        lock = asyncio.Lock()
-        _PREPROVISION_LOCKS[key] = lock
-    async with lock:
-        # Double-checked: a concurrent caller may have completed the provision
-        # while we awaited the lock — coalesce onto its single sync and skip
-        # (freshness re-checked against the TTL, as in the fast path).
-        done_at = _PREPROVISION_DONE.get(key)
-        if done_at is not None and time.monotonic() - done_at < _PREPROVISION_DONE_TTL:
-            return True
-        logger.info('Cold-verify shared-venv pre-provision: running %r in %s', cmd, worktree)
-        started = time.monotonic()
-        rc, out, _ = await _run_cmd(cmd, worktree, timeout, env=verify_env or None)
-        logger.info(
-            'Cold-verify shared-venv pre-provision finished in %.1fs (rc=%d) in %s',
-            time.monotonic() - started, rc, worktree,
+    return await _PREPROVISION_COALESCER.provision_once(
+        worktree,
+        lambda: _run_preprovision_command(
+            cmd, worktree, verify_env=verify_env, timeout=timeout,
+        ),
+    )
+
+
+async def _run_preprovision_command(
+    cmd: str, worktree: Path, *, verify_env: dict[str, str], timeout: float,
+) -> bool:
+    """Run the pre-provision *cmd* in *worktree*; fail-open, True on rc 0."""
+    logger.info('Cold-verify shared-venv pre-provision: running %r in %s', cmd, worktree)
+    started = time.monotonic()
+    rc, out, _ = await _run_cmd(cmd, worktree, timeout, env=verify_env or None)
+    logger.info(
+        'Cold-verify shared-venv pre-provision finished in %.1fs (rc=%d) in %s',
+        time.monotonic() - started, rc, worktree,
+    )
+    if rc != 0:
+        # Fail-open + loud (honours the loud-over-silent-degradation norm;
+        # mirrors the _govern_cpu_str fail-open convention).  A SUCCESSFUL
+        # sync is what closes the race; a FAILED sync is a real infra problem
+        # the gather's own tool spawn + existing failure classification will
+        # surface, so the pre-provision must NEVER become a NEW failure
+        # source — warn and return normally, always proceeding to the gather,
+        # never raising.  The coalescer still marks it done: retrying per
+        # caller on a cold throwaway worktree would not help and reintroduces
+        # the concurrent-uv race.
+        tail = out[-500:] if out else ''
+        logger.warning(
+            'Cold-verify shared-venv pre-provision failed (rc=%d), proceeding '
+            'to the verify gather anyway: %r\noutput tail: %s',
+            rc, cmd, tail,
         )
-        if rc != 0:
-            # Fail-open + loud (honours the loud-over-silent-degradation norm;
-            # mirrors the _govern_cpu_str fail-open convention).  A SUCCESSFUL
-            # sync is what closes the race; a FAILED sync is a real infra problem
-            # the gather's own tool spawn + existing failure classification will
-            # surface, so the pre-provision must NEVER become a NEW failure
-            # source — warn and return normally, always proceeding to the gather,
-            # never raising.
-            tail = out[-500:] if out else ''
-            logger.warning(
-                'Cold-verify shared-venv pre-provision failed (rc=%d), proceeding '
-                'to the verify gather anyway: %r\noutput tail: %s',
-                rc, cmd, tail,
-            )
-        # Mark done on completion (success OR fail-open failure) so overlapping
-        # callers coalesce onto this single in-flight sync and later callers skip.
-        # A failed sync is deliberately not retried per-caller (fail-open; the
-        # gather surfaces any real breakage) — retrying N times on a cold
-        # throwaway worktree would not help and reintroduces the concurrent-uv
-        # race this guard exists to prevent.  Record the completion TIME (not a
-        # bare membership marker) so the entry TTL-expires, then opportunistically
-        # prune stale entries so the guard stays bounded across many worktrees.
-        _PREPROVISION_DONE[key] = time.monotonic()
-        _prune_preprovision_guard()
-        return rc == 0
+    return rc == 0
 
 
 async def _provision_main_tip_worktree(
@@ -8154,6 +8120,7 @@ def _incomplete_causes(
     return list(dict.fromkeys(causes))
 
 
+@_holding_worktree_in_use
 async def run_verification(
     worktree: Path,
     config: OrchestratorConfig,
@@ -10290,6 +10257,7 @@ async def _run_narrow_gate(
     return replace(result, plan=plan_dict, narrow_gate=decision.resolution)
 
 
+@_holding_worktree_in_use
 async def run_scoped_verification(
     worktree: Path,
     config: OrchestratorConfig,

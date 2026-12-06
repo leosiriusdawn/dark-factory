@@ -28,7 +28,7 @@ import subprocess
 import sys
 import threading
 import types
-from collections.abc import Iterator
+from collections.abc import Awaitable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -52,7 +52,6 @@ from fused_memory.services.durable_queue import WORKER_TASK_NAME_PREFIX, Durable
 
 if TYPE_CHECKING:
     from fused_memory.middleware.ticket_store import FailOpenMode
-    from fused_memory.services.memory_service import MemoryService
 
 # Constants for the process lifetime — lifted out of pydantic_spec (task 1426)
 # to avoid re-computing BaseModel reflection on every call.
@@ -181,13 +180,13 @@ class MockAddEpisodeResult:
 
     'nodes' mirrors AddEpisodeResults.nodes (graphiti_core/graphiti.py:111) —
     the entity nodes this episode touched — consumed by the post-write
-    node-dedup sweep (MemoryService._dedup_episode_nodes).
+    node-dedup pass of services/episode_identity.py::EpisodeIdentityReconciler.
 
     'episode' mirrors AddEpisodeResults.episode — the EpisodicNode that
     graphiti_core actually minted and persisted (task 3561). It is the ONLY
     place the real episode uuid is observable: the uuid the caller passes in
     means "LOAD this existing episode", never "create under this uuid", so
-    MemoryService._execute_graphiti_write reads registration identity off
+    the Graphiti write path reads registration identity off
     ``result.episode.uuid``. Defaults to None so the ~10 pre-existing users of
     this dataclass are unaffected; tests that care about episode identity set
     it to e.g. ``SimpleNamespace(uuid='real-uuid')``.
@@ -275,29 +274,17 @@ async def identity_lock_held_by_another_task(graphiti, group_id: str):
         await holder
 
 
-async def assert_ro_query_only(
-    backend,
-    make_graph_mock_fn,
-    rows: list[list],
-    method_name: str,
-    *args,
-    **kwargs,
-) -> MagicMock:
-    """Assert that a backend method uses ro_query and never calls query.
+async def assert_ro_query_only(graph, call: Awaitable[object]) -> None:
+    """Await *call*, then assert it read *graph* through ro_query alone.
 
-    Creates a graph mock via *make_graph_mock_fn*, wires it into
-    *backend._driver._get_graph*, invokes the named method, then asserts:
+    *call* is the backend method call under test, made on a backend whose
+    graph provider serves *graph* for the group the method resolves.  Asserts:
       - graph.ro_query was awaited exactly once
       - graph.query was not awaited at all
-
-    Returns the graph mock so callers can add additional assertions.
     """
-    graph = make_graph_mock_fn(rows)
-    backend._driver._get_graph = MagicMock(return_value=graph)
-    await getattr(backend, method_name)(*args, **kwargs)
+    await call
     graph.ro_query.assert_awaited_once()
     graph.query.assert_not_awaited()
-    return graph
 
 
 _REBUILD_DETAIL_NO_ERROR = object()  # sentinel — distinguishes "error not provided" from None
@@ -1048,50 +1035,55 @@ def make_transient_rate_limit_error() -> RateLimitError:
     return RateLimitError(message, response=response, body=body)
 
 
-def mock_memory_backends(svc: 'MemoryService') -> 'MemoryService':
-    """Stub Graphiti/Mem0 on *svc* so tests never hit real FalkorDB/Qdrant.
+def mock_memory_backends() -> dict[str, MagicMock]:
+    """Graphiti/Mem0 doubles, as ``graphiti=``/``mem0=`` constructor keywords.
 
     The shared definition of a mocked MemoryService for suites that run a
     real DurableWriteQueue against it: a backend that grows a new method is
-    taught about here once. Callers override individual stubs (for example
-    ``svc.mem0.add.side_effect``) after calling it.
+    taught about here once. Pass the result to the constructor
+    (``build_memory_service(cfg, **mock_memory_backends())``) so every
+    collaborator built at construction sees the same doubles; callers
+    override individual stubs (for example ``svc.mem0.add.side_effect``) on
+    the injected doubles afterwards.
     """
-    svc.graphiti = MagicMock()
-    svc.graphiti.initialize = AsyncMock()
-    svc.graphiti.add_episode = AsyncMock(return_value=None)
-    svc.graphiti.close = AsyncMock()
-    svc.graphiti._require_client = MagicMock()
+    graphiti = MagicMock()
+    graphiti.initialize = AsyncMock()
+    graphiti.add_episode = AsyncMock(return_value=None)
+    graphiti.close = AsyncMock()
+    graphiti._require_client = MagicMock()
     # A bare MagicMock probe yields an AsyncMock usage that the real WriteJournal
     # rejects, dropping the graphiti backend_ops row; this one measures nothing.
-    svc.graphiti.token_probe = lambda: measure_llm_tokens(None)
+    graphiti.token_probe = lambda: measure_llm_tokens(None)
+    install_identity_mocks(graphiti)
 
-    svc.mem0 = MagicMock()
-    svc.mem0.search = AsyncMock(return_value={'results': []})
-    svc.mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
-    svc.mem0.get_all = AsyncMock(return_value={'results': []})
-    svc.mem0.delete = AsyncMock(return_value={'message': 'deleted'})
-    svc.mem0.close = AsyncMock()
-    return svc
+    mem0 = MagicMock()
+    mem0.search = AsyncMock(return_value={'results': []})
+    mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
+    mem0.get_all = AsyncMock(return_value={'results': []})
+    mem0.delete = AsyncMock(return_value={'message': 'deleted'})
+    mem0.close = AsyncMock()
+    return {'graphiti': graphiti, 'mem0': mem0}
 
 
-def mock_search_backends(svc: 'MemoryService') -> 'MemoryService':
-    """Stub every backend read ``MemoryService.search`` awaits, each answering empty.
+def mock_search_backends() -> dict[str, MagicMock]:
+    """Doubles for every backend read ``MemoryService.search`` awaits, each answering empty.
 
-    The shared definition of a MemoryService driven through its public
-    ``search`` seam: a read the search path grows is taught about here once.
-    Callers seed the hits under test (for example ``svc.mem0.search``) after
-    calling it.
+    Returned as ``graphiti=``/``mem0=`` constructor keywords: the shared
+    definition of a MemoryService driven through its public ``search`` seam,
+    so a read the search path grows is taught about here once. Callers seed
+    the hits under test (for example ``svc.mem0.search``) on the injected
+    doubles afterwards.
     """
-    svc.graphiti = MagicMock()
-    svc.graphiti.search = AsyncMock(return_value=[])
-    svc.graphiti.search_nodes = AsyncMock(return_value=[])
-    svc.graphiti.get_node_names_by_uuids = AsyncMock(return_value={})
-    install_identity_mocks(svc.graphiti)
+    graphiti = MagicMock()
+    graphiti.search = AsyncMock(return_value=[])
+    graphiti.search_nodes = AsyncMock(return_value=[])
+    graphiti.get_node_names_by_uuids = AsyncMock(return_value={})
+    install_identity_mocks(graphiti)
 
-    svc.mem0 = MagicMock()
-    svc.mem0.search = AsyncMock(return_value={'results': []})
-    svc.mem0.scroll_by_metadata = AsyncMock(return_value=[])
-    return svc
+    mem0 = MagicMock()
+    mem0.search = AsyncMock(return_value={'results': []})
+    mem0.scroll_by_metadata = AsyncMock(return_value=[])
+    return {'graphiti': graphiti, 'mem0': mem0}
 
 
 def wrap_like_graphiti(inner: BaseException) -> Exception:

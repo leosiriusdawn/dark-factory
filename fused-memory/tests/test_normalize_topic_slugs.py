@@ -50,14 +50,13 @@ from _topic_slug_migration_doubles import (
     write_boundary_service,
 )
 from df_pytest_child_env import workspace_child_env
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.maintenance.topic_slug_gates import GateCensus, pair_gate_blocks
 from fused_memory.maintenance.topic_slug_plan import Rename, plan_renames
 from fused_memory.reconciliation.consolidation_gate import GATE_METADATA_KEY
 from fused_memory.utils.store_mutation_preflight import StoreMutationUnavailable
 
-pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'normalize_topic_slugs.py'
 

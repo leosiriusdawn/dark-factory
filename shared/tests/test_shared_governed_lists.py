@@ -24,9 +24,8 @@ from shared.governed_exceptions import (
     governed_exceptions,
 )
 from shared.task_metadata import _BLESSED_METADATA_KEYS
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 

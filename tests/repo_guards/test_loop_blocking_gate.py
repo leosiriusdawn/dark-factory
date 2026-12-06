@@ -67,13 +67,12 @@ from loop_blocking_scan import (
     site_key,
 )
 from shared.governed_exceptions import TaskRef, TicketRef
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from silent_fallthrough_scan import (
     ParsedFile,
     reconcile_against_allowlist,
 )
 
-pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 
 def _src(text: str) -> str:

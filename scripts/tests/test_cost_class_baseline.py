@@ -9,13 +9,12 @@ from types import MappingProxyType
 
 import cost_class_baseline as ccb
 import pytest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from suite_census_evidence import ARCHIVED_JUNIT
 from suite_census_fixtures import git_tree, junit_xml, write_gz
 
 from df_pytest_cost_class import CostClass
 
-pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 SMALL, MEDIUM, LARGE, HOST = CostClass.SMALL, CostClass.MEDIUM, CostClass.LARGE, CostClass.HOST
 MODULES = ('orchestrator', 'scripts', 'tests/scripts')

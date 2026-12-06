@@ -41,7 +41,6 @@ from _curator_helpers import (
 from qdrant_client import AsyncQdrantClient
 from shared.cli_invoke import AgentResult
 from shared.task_statuses import ACTIVE
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import FusedMemoryConfig, TaskmasterConfig
@@ -57,7 +56,7 @@ from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.middleware.ticket_store import TicketStatus, TicketStore
 from fused_memory.reconciliation.event_buffer import EventBuffer
 
-pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 _CLOSED_LOOPBACK_URL = 'http://127.0.0.1:9'
 _FOLLOWUP = 'agent_followup'

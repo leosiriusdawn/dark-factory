@@ -21,7 +21,7 @@ from typing import Any
 
 import pytest
 from _merge_lane_fakes import TreeKeyedRemote, TreeKeyedVerifier, fails, no_tree, passes
-from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, wait_responsive
+from _orch_helpers import wait_responsive
 from test_merge_queue_deep_reservation import (
     _deep,
     _lane_time_passes,
@@ -118,10 +118,12 @@ class TestAVoidedVerifyKeepsTheMark:
         async with _running(
             scene, verifier=TreeKeyedVerifier(_verdict), remotes=[remote], speculation_depth=2,
         ) as run:
-            run.put(*(reqs[name] for name in ('S', 'F1', 'F2', 'F3')))
-            await wait_responsive(
-                f1_entered.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT,
+            first_wave = tuple(reqs[name] for name in ('S', 'F1', 'F2', 'F3'))
+            run.put(*first_wave)
+            await run.lane_run.reaches(
+                f1_entered,
                 label='F1 verifying alone on the remote after the red tip',
+                unresolved=first_wave,
             )
             await _until(
                 lambda: len(_verify_events_for(scene, {'S'})) == 2,

@@ -27,6 +27,7 @@ from fused_memory.backends.task_backend_types import (
     SetTaskStatusResult,
     StatusWriteNotPersistedResult,
     TaskFactsRow,
+    TaskPageResult,
     UpdateTaskResult,
     ValidateDependenciesResult,
 )
@@ -72,6 +73,17 @@ class TaskBackendProtocol(Protocol):
         fields: Sequence[str] | None = None,
     ) -> GetTasksResult:
         """``fields`` projects each row; the contract is ``fused_memory/backends/task_projection.py``."""
+        ...
+
+    async def get_task_page(
+        self, project_root: str, tag: str | None = None,
+        statuses: list[str] | None = None,
+        fields: Sequence[str] | None = None,
+        *,
+        limit: int,
+        offset: int,
+    ) -> TaskPageResult:
+        """One window of ``get_tasks``' rows plus their total; the statement is ``fused_memory/backends/task_rows_sql.py``."""
         ...
 
     async def get_task(

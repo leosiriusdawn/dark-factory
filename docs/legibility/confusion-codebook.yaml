@@ -14632,6 +14632,13 @@ entries:
     invariant_violated: structured-facts-at-failure
     note: The digest renders the guard trip as a bare unformatted f-string template, with {task_id} unfilled and the matched reason cut off after 'has a live'. This is the digest generator dropping the matched substring and showing a template instead, which is the mechanism this entry names.
     evidence_quote: '- (record 45) [blocked:] f''recon-stage write blocked: task {task_id} has a live '''
+  - date: '2026-12-05'
+    project: dark_factory
+    session: 23587509-3ef3-4102-af96-df8e1aa63582
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: 'The digest renders guard trips as bare templates: the second guard line keeps a literal unfilled ''%s'' placeholder, and the first is cut off mid-sentence, so the matched substring is lost.'
+    evidence_quote: '''_mark_blocked: last_blocked_at stamp failed for task %s '''
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -25505,6 +25512,15 @@ entries:
     manifested_phase: unknown
     note: 'Orchestrated worktree session (cwd .worktrees/12117) shows repeated not-found signals and nothing else: tool_error, self_correct, df_guard and interrupt are all 0. The phase cannot be determined from the evidence.'
     evidence_quote: (record 50) no such file or directory; (record 66) no such file or directory; (record 273) no such file or directory
+  - date: '2026-12-05'
+    project: dark_factory
+    session: f3c18c9c-89bb-4c38-b418-9f9213f63309
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Orchestrated-task session with repeated 'no such file or directory' not-found signals and tool_error at 0, so no other diagnostic signal appears. The digest does not show the cause of the missing paths, so the phases are unknown.
+    evidence_quote: '(record 52) [no such file or directory] cat: .task/iterations.jsonl: No such file or directory
+
+      - (record 1382) [no such file or directory] grep: /tmp/10451-scratch.log: No such file or directory'
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -49433,6 +49449,19 @@ candidates:
     origin_phase: unknown
     manifested_phase: unknown
     evidence_quote: 'ith `from playwright.sync_api import Page` added to the conftest it failed with ModuleNotFoundError: No module named ''playwright''. So conftest fixtures that take pytest-playwright''s `page` must leave it unannotated.'
+- id: cand-20261205-1
+  title: Digest df_guard detector counts 'blocked:' substrings inside quoted source code and test output as guard trips
+  cause: 'The df_guard signal fires on the literal token ''blocked:'' wherever it appears in session text, so identifiers and code lines (e.g. a dataclass field ''blocked: int = 0'' and a mock name ''mark_blocked: AsyncMock'') register as guard trips. The guard-trip count and its severity contribution therefore reflect text matches, not actual guard firings.'
+  area: trickle-coder digest pipeline (signal extraction)
+  first_seen: '2026-12-05'
+  disposition: pending
+  sightings:
+  - date: '2026-12-05'
+    project: dark_factory
+    session: 4cf9ac49-9f73-49b4-b1dc-cbd9c6a647ae
+    origin_phase: unknown
+    manifested_phase: unknown
+    evidence_quote: '[blocked:] 1135-    blocked: int = 0'
 historical_backfill:
   run_id: census-dark_factory-20261024
   unmatched_task_ids:

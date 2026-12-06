@@ -6,17 +6,18 @@ De-flake fix task into the project's task tree — non-blocking (the gate
 stays green; retry-once already absorbed the failure) — so the flake debt
 becomes visible, owned work instead of a warning nobody reads.
 
-Substrate (reify task 5142, lands separately, cross-project runtime — NOT a
-DF-code dependency): reify's ``tests/infra/run_all.sh`` persists every
-serial-retry pass to ``<project_root>/data/verify-logs/flaky-ledger.jsonl``
-(``{ts, test, role, flaky_count_window}`` per line) and emits a
-line-anchored ``=== CHRONIC-FLAKY test=<name> count=<n> window=<m> ===``
-marker when a test is flaky ``>= threshold`` times in the last ``window``
-ledger-recorded runs.
+Substrate (reify task 5142, cross-project runtime — NOT a DF-code
+dependency): reify's ``tests/infra/run_all.sh`` appends every serial-retry
+pass to ``<project_root>/data/verify-logs/flaky-ledger.jsonl`` as
+``{ts, test, role, task, branch, run_id}`` rows, and writes
+``WARNING: chronic flaky member <name> (flaky in <count> of last <M> recorded
+runs; N=<n>) -- ...`` to STDERR, which verify merges into ``test_output``
+(``orchestrator/src/orchestrator/verify.py::_run_cmd``). Merge/background
+tier only: ``plans/flake-ledger-prd.md`` §5.10.
 
-Detection strategy (hedges reify's windowing ambiguity): the MARKER (parsed
-from verify output) is reify's own authoritative "this is chronic" trigger;
-the LEDGER read (from the stable project-root path) supplies the rich
+Detection strategy (hedges reify's windowing ambiguity): the WARNING line
+(parsed from verify output) is reify's own authoritative "this is chronic"
+trigger; the LEDGER read (from the stable project-root path) supplies the rich
 evidence (dates/counts/roles) for the filed task's description AND an
 independent/fallback trigger via this module's own configured
 threshold/window. :func:`maybe_file_chronic_flake_tasks` unions both.
@@ -69,65 +70,42 @@ _DEFAULT_FILINGS_RELPATH = Path('data') / 'orchestrator' / 'chronic_flake_filing
 
 
 # ---------------------------------------------------------------------------
-# CHRONIC-FLAKY marker parsing (step-3/step-4)
+# Reify chronic-flaky WARNING line parsing (step-3/step-4)
 # ---------------------------------------------------------------------------
 
 
-@dataclass
+@dataclass(frozen=True)
 class ChronicFlakeMarker:
-    """A single parsed ``=== CHRONIC-FLAKY test=<name> count=<n> window=<m> ===``
-    marker line emitted by reify's ``tests/infra/run_all.sh`` (reify task 5142)."""
+    """One parsed reify chronic-flaky WARNING line from ``tests/infra/run_all.sh``.
+
+    ``window`` is reify's M ("of last <M> recorded runs"); reify's threshold N
+    is deliberately not carried."""
 
     test: str
     count: int
     window: int
 
 
-# Line-anchored (lstrip + fullmatch semantics): ``^\s*`` tolerates leading
-# whitespace only (never an arbitrary log/harness prefix), and ``\s*$``
-# tolerates trailing whitespace only — so a marker embedded MID-LINE
-# (assertion prose quoting the token) or prefixed by a harness/log tag
-# cannot match. Mirrors the anchored discipline of
-# ``verify._match_clock_marker`` (reify esc-4791-52 / task 4998 regression:
-# a substring match let infra tests' own assertion prose masquerade as a
-# real marker).
-_CHRONIC_FLAKY_MARKER_RE = re.compile(
-    r'^\s*=== CHRONIC-FLAKY test=(?P<test>\S+) count=(?P<count>\d+) window=(?P<window>\d+) ===\s*$'
+# Column 0 only: reify writes the line unindented to run_all.sh's fd 2 and
+# nothing on the relay prefixes it, so indented or prefixed copies are quotes.
+# The prose after ``)`` is not part of the contract. Why a stderr line seen
+# only in merge/background-tier output: plans/flake-ledger-prd.md §5.10.
+_REIFY_CHRONIC_WARNING_RE = re.compile(
+    r'^WARNING: chronic flaky member (?P<test>\S+) \(flaky in (?P<count>\d+) of last '
+    r'(?P<window>\d+) recorded runs; N=\d+\)(?:\s.*)?$'
 )
 
 
-def _match_chronic_flaky_marker(line: str) -> ChronicFlakeMarker | None:
-    """Return a :class:`ChronicFlakeMarker` if *line* is a genuine, anchored
-    CHRONIC-FLAKY marker; else ``None``.
-
-    See module-level ``_CHRONIC_FLAKY_MARKER_RE`` docstring comment for the
-    anchoring discipline. Malformed count/window (non-digit) fails the
-    regex itself; the ``int()`` calls are defense-in-depth and should never
-    raise given the ``\\d+`` capture groups.
-    """
-    m = _CHRONIC_FLAKY_MARKER_RE.match(line)
-    if m is None:
-        return None
-    try:
-        count = int(m.group('count'))
-        window = int(m.group('window'))
-    except (TypeError, ValueError):
-        return None
-    return ChronicFlakeMarker(test=m.group('test'), count=count, window=window)
-
-
 def parse_chronic_flaky_markers(output: str) -> list[ChronicFlakeMarker]:
-    """Scan *output* line-by-line and return every valid CHRONIC-FLAKY marker,
-    in order. Non-matching lines (plain output, embedded/prefixed
-    occurrences) are silently skipped. Returns ``[]`` for falsy *output*."""
+    """Return every reify chronic-flaky WARNING line in *output*, in order;
+    ``[]`` for falsy *output*."""
     if not output:
         return []
-    markers = []
-    for line in output.splitlines():
-        marker = _match_chronic_flaky_marker(line)
-        if marker is not None:
-            markers.append(marker)
-    return markers
+    return [
+        ChronicFlakeMarker(test=m['test'], count=int(m['count']), window=int(m['window']))
+        for line in output.splitlines()
+        if (m := _REIFY_CHRONIC_WARNING_RE.match(line))
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -136,8 +114,8 @@ def parse_chronic_flaky_markers(output: str) -> list[ChronicFlakeMarker]:
 
 
 def read_flaky_ledger(path: str | Path) -> list[dict]:
-    """Best-effort read of reify's ``flaky-ledger.jsonl`` (task 5142):
-    one ``{ts, test, role, flaky_count_window}`` JSON object per line.
+    """Best-effort read of reify's ``flaky-ledger.jsonl`` (task 5142): one
+    JSON object per line, shaped as the module docstring's Substrate says.
 
     Tolerant by design — this is evidence-gathering for a non-blocking
     filing decision, never a correctness-critical parse: blank lines,
@@ -396,8 +374,8 @@ class ChronicFlakeTaskClient(Protocol):
 def _merge_evidence_by_test(
     verify_output: str, ledger_entries: list[dict], threshold: int, window: int,
 ) -> dict[str, ChronicFlakeEvidence]:
-    """Union the ledger-computed chronic tests with the CHRONIC-FLAKY
-    markers parsed from *verify_output*, keyed by test name.
+    """Union the ledger-computed chronic tests with reify's chronic-flaky
+    WARNING lines parsed from *verify_output*, keyed by test name.
 
     The ledger's own evidence (dates/roles/entries) is preferred when a test
     is chronic by BOTH signals; a marker-only test (chronic per reify's own

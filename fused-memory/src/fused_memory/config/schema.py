@@ -987,6 +987,22 @@ class TaskStatusConfig(BaseModel):
     )
 
 
+class CancelChildrenConfig(BaseModel):
+    """The cancel-with-children gate's rollout flag (plans/cancel-with-children-prd.md §4.14)."""
+
+    enforce: bool = Field(
+        default=False,
+        description=(
+            'Observe mode when False: a cancel that leaves a live child without a '
+            'disposition is allowed and journals one cancel_children_would_refuse '
+            'write_op row. True refuses it as cancel_children_undispositioned. '
+            'Green-tier: read per call off the interceptor\'s shared config. Owned '
+            'by task 8147 (zeta), which flips it, and task 8148 (eta), which '
+            'removes it.'
+        ),
+    )
+
+
 # --- Reconciliation ---
 
 class ProceduralTopicCluster(BaseModel):
@@ -2446,7 +2462,7 @@ class ReconciliationConfig(BaseModel):
     # match -- so at limit=5 the window fills with siblings and the record that
     # answers the question never appears. Same ownership note as the near-dup fields
     # above: enforced in the SERVICE read path (services/topic_anchor.py::
-    # resolve_topic_anchor_enabled + the anchoring block in MemoryService.search),
+    # resolve_topic_anchor_enabled + services/topic_anchor.py::apply_topic_anchor),
     # colocated on ReconciliationConfig because it is the retrieval-side counterpart
     # to the same duplicate-accretion problem Stage-1 consolidation creates, NOT
     # because the reconciliation subsystem executes it. Read live per
@@ -4280,6 +4296,8 @@ class FusedMemoryConfig(BaseSettings):
     followup_hold: FollowupHoldConfig = Field(default_factory=FollowupHoldConfig)
     memory_metadata: MemoryMetadataConfig = Field(default_factory=MemoryMetadataConfig)
     task_status: TaskStatusConfig = Field(default_factory=TaskStatusConfig)
+    # Bare submodel for the same per-leaf-reload reason as write_triage below.
+    cancel_children: CancelChildrenConfig = Field(default_factory=CancelChildrenConfig)
     reconciliation: ReconciliationConfig = Field(default_factory=ReconciliationConfig)
     # Bare (non-Optional) submodel on purpose — see WriteTriageConfig's docstring:
     # reload.py descends only into required submodels, so nullability here would

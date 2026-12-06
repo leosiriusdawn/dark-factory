@@ -26,7 +26,7 @@ from orchestrator.harness import Harness
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewOutcome, ReviewReport
 from orchestrator.verify import VerifyResult
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.host]
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _UNIT = 'orchestrator-review-checkpoint-dispatch-test.service'
 _PHASE1_PASSED = VerifyResult(
@@ -80,7 +80,7 @@ def _held_checkpoint_scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _
         entered.set()
         await release.wait()
         return ReviewReport(
-            review_id='held', mode='focused', changed_modules=[], phase1=_PHASE1_PASSED,
+            review_id='held', mode='focused', phase1=_PHASE1_PASSED,
             outcome=ReviewOutcome.RAN, briefing_missing=False,
         )
 

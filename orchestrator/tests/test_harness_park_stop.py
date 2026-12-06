@@ -16,6 +16,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
 from _harness_mock_rig import make_harness_with_mocks as _make_harness_with_mocks
 from _harness_mock_rig import query_events as _query_events
 from _orch_helpers import HermeticMcpSession
@@ -34,6 +35,8 @@ from orchestrator.pause_policy import (
 )
 from orchestrator.run_store import RunStore
 from orchestrator.scheduler import Scheduler
+
+pytestmark = pytest.mark.medium
 
 
 def _iso(delta: timedelta) -> str:
@@ -749,6 +752,7 @@ class TestSchedulerPauseEscalation:
         assert [e.id for e in queue.get_pending() if e.task_id == '__scheduler__'] == [stale.id]
 
 
+@pytest.mark.usefixtures('no_leftover_verify_scopes')
 class TestHarnessIdleWhilePaused:
     """The main run loop must idle (not exit 0) while the scheduler is paused.
 
@@ -757,7 +761,6 @@ class TestHarnessIdleWhilePaused:
     The loop now idles in-process so an in-process resume resumes dispatch.
     """
 
-    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_run_idles_while_paused_then_exits_after_resume(
         self, tmp_path: Path, monkeypatch
@@ -857,6 +860,7 @@ class TestHarnessIdleWhilePaused:
         )
 
 
+@pytest.mark.usefixtures('no_leftover_verify_scopes')
 class TestHarnessRunForever:
     """The main run loop defaults to running forever (idle + poll on drain).
 
@@ -898,7 +902,6 @@ class TestHarnessRunForever:
         harness._reconcile_stranded_in_progress = AsyncMock(return_value=0)
         harness._enforce_cost_ceilings = AsyncMock()
 
-    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_run_forever_idles_on_empty_tree(
         self, tmp_path: Path, monkeypatch
@@ -943,7 +946,6 @@ class TestHarnessRunForever:
             f'idle sleep must use config.idle_poll_secs (15.0); got {seen["secs"]!r}'
         )
 
-    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_until_idle_empty_tree_exits_cleanly(
         self, tmp_path: Path, monkeypatch
@@ -972,7 +974,6 @@ class TestHarnessRunForever:
             '--until-idle must break on a drained queue, not enter the idle sleep'
         )
 
-    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_run_forever_resets_report_after_a_work_cycle(
         self, tmp_path: Path, monkeypatch

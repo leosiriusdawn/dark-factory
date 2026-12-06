@@ -132,8 +132,12 @@ _RELEASED_RECORD = ', '.join(
 
 _RECIPES: Mapping[state.LeadActionOp, str] = types.MappingProxyType({
     state.LeadActionOp.CANCEL: (
-        '`target` lists the subsuming leaf ids. Merge `metadata.x_acceptance_reason` = `text`, '
-        'then `set_task_status(status="cancelled")`.'
+        '`target` lists the ids replacing the task, passed as `superseded_by` when non-empty. '
+        '`children`, when present, is the disposition map for the task\'s live children (the '
+        '`/cancel-with-children` table), passed verbatim. Merge `metadata.x_acceptance_reason` '
+        '= `text`, then make ONE `set_task_status(status="cancelled", superseded_by=<target>, '
+        f'children=<children>)`. A `cancel_children_*` refusal goes to `{_REJECTED}` with its '
+        '`error` and the ids it lists; never retry it without the map.'
     ),
     state.LeadActionOp.EDGE: (
         '`add_dependency(id=<task>, depends_on=<id>)` for each id in `target`; a non-empty '

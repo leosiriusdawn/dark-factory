@@ -16,18 +16,18 @@ from pathlib import Path
 import pytest
 import yaml
 
+from shared.testing_ceiling_anchors import (
+    WHOLE_TREE_SCAN_TEST_TIMEOUT,
+    WHOLE_TREE_SCAN_TIMEOUT_NAME,
+)
 from shared.testing_timeout_markers import (
     InversionVerdict,
     SweepFloors,
     judge_inversion_band,
     scan_timeout_marker_sites,
 )
-from shared.whole_tree_guard_family import (
-    WHOLE_TREE_SCAN_TEST_TIMEOUT,
-    WHOLE_TREE_SCAN_TIMEOUT_NAME,
-)
 
-pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 _TESTS_DIR = Path(__file__).resolve().parent
 _ORCH_YAML = _TESTS_DIR.parent / 'orchestrator.yaml'

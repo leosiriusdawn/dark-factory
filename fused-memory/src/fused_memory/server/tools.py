@@ -55,6 +55,7 @@ from fused_memory.backends.task_projection import (
     InvalidTaskProjectionField,
     parse_task_projection,
 )
+from fused_memory.backends.task_rows_sql import window_count_error
 from fused_memory.config.reload import apply_reload
 from fused_memory.config.schema import DEFAULT_CONFIG_PATH, FusedMemoryConfig
 from fused_memory.embedder.endpoint_probe import EmbedderEndpointProbe
@@ -1286,20 +1287,16 @@ def _validate_paging(
 
     Callers must invoke this BEFORE touching the interceptor, so a malformed
     request costs no backend work. ``size_arg`` is the page-size argument's
-    name in the calling tool, so the error names what the caller passed.
+    name in the calling tool, so the error names what the caller passed. The
+    rule itself, an upper bound at SQLite's integer range included, is
+    ``task_rows_sql.py::window_count_error``, the one ``TaskWindow`` enforces.
     """
-    if page_size is not None and (
-        not isinstance(page_size, int) or isinstance(page_size, bool) or page_size <= 0
-    ):
-        return {
-            'error': f'{size_arg} must be a positive integer; got {page_size!r}',
-            'error_type': 'ValidationError',
-        }
-    if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
-        return {
-            'error': f'offset must be a non-negative integer; got {offset!r}',
-            'error_type': 'ValidationError',
-        }
+    checks = [] if page_size is None else [(size_arg, page_size, 1)]
+    checks.append(('offset', offset, 0))
+    for field, value, minimum in checks:
+        error = window_count_error(field, value, minimum)
+        if error is not None:
+            return {'error': error, 'error_type': 'ValidationError'}
     return None
 
 
@@ -8996,9 +8993,10 @@ def create_mcp_server(
             project_root: Absolute path to project root
             tag: Tag context (optional)
             page_size: If provided, return at most this many tasks (must be a positive
-                integer).  When omitted (default), the full task list is returned with no
-                ``pagination`` key — backward-compatible behaviour for the scheduler and
-                all existing callers.
+                integer), windowed in the store over the ascending-id population, with a
+                ``pagination`` envelope.  When omitted (default), the full task list is
+                returned with no ``pagination`` key — backward-compatible behaviour for
+                the scheduler and all existing callers.
             offset: Zero-based index of the first task to return (default 0).  Only
                 meaningful when page_size is provided.
             statuses: Opt-in status filter.  When omitted or None, the full unfiltered
@@ -9035,35 +9033,30 @@ def create_mcp_server(
         if isinstance(_normalized, dict):
             return _normalized
         project_root = _normalized
-        result = await task_interceptor.get_tasks(
-            project_root=project_root, tag=tag, statuses=statuses, fields=fields,
-        )
+        if page_size is None:
+            result = await task_interceptor.get_tasks(
+                project_root=project_root, tag=tag, statuses=statuses, fields=fields,
+            )
+        else:
+            page = await task_interceptor.get_task_page(
+                project_root=project_root, tag=tag, statuses=statuses, fields=fields,
+                limit=page_size, offset=offset,
+            )
+            # auto_paginated deliberately omitted — get_tasks has no
+            # auto-pagination concept (see _pagination_meta).
+            result = {
+                'tasks': page['tasks'],
+                'pagination': _pagination_meta(
+                    total=page['total'],
+                    offset=offset,
+                    page_size=page_size,
+                    returned=len(page['tasks']),
+                ),
+            }
         if isinstance(result, dict) and 'error' not in result:
             pid = resolve_project_id(project_root)
             # Shallow copy to avoid mutating a potentially shared/cached interceptor dict.
             result = {**result, 'project_id': pid, 'project_root': project_root}
-
-            # Opt-in pagination — only applied when page_size is explicitly provided.
-            # When page_size is None the response is the full untouched list (no
-            # ``pagination`` key), preserving backward compatibility for the scheduler.
-            if page_size is not None:
-                all_tasks = result.get('tasks')
-                # Only paginate when tasks is a proper list — a non-standard backend
-                # could return None or a dict; in that case skip pagination and leave
-                # the result untouched rather than masking the real failure with a
-                # generic slicing error.
-                if isinstance(all_tasks, list):
-                    total = len(all_tasks)
-                    page = all_tasks[offset:offset + page_size]
-                    result['tasks'] = page
-                    # auto_paginated deliberately omitted — get_tasks has no
-                    # auto-pagination concept (see _pagination_meta).
-                    result['pagination'] = _pagination_meta(
-                        total=total,
-                        offset=offset,
-                        page_size=page_size,
-                        returned=len(page),
-                    )
 
             await _log_read(
                 'get_tasks',
@@ -9516,6 +9509,48 @@ def create_mcp_server(
 
     @mcp.tool()
     @mcp_tool_errors()
+    async def get_cancel_children(
+        id: str,
+        project_root: str,
+        superseded_by: list[int] | None = None,
+        tag: str | None = None,
+        agent_id: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """List every live child of a task before cancelling it, with the facts each
+        disposition is decided from (plans/cancel-with-children-prd.md §4.3).
+
+        A child is a task spawned from it (metadata.spawned_from), a task depending on
+        it, or a task in another known project whose metadata.external_deps names it.
+        Each row's ``id`` (or ``<project_id>:<id>`` for an ``external_dependent`` row)
+        is its key in ``set_task_status(..., children={...})``.
+        ``external_dependents_checked: false`` means other projects could not be read:
+        their dependents are unknown, never none.
+
+        Args:
+            id: Task ID of the task to be cancelled (a top-level id, e.g. "15")
+            project_root: Absolute path to project root
+            superseded_by: The task ids replacing it, if any; rows named there are
+                flagged ``named_superseder`` and default to ``keep`` on the cancel
+            tag: Tag context (optional)
+            agent_id: Which agent is asking (optional, auto-derived from MCP context)
+        """
+        agent_id, _ = _resolve_identity(agent_id, None, ctx)
+        if err := _reject_if_ticket_id('id', id):
+            return err
+        _normalized = await asyncio.to_thread(_normalize_project_root, project_root)
+        if isinstance(_normalized, dict):
+            return _normalized
+        return await task_interceptor.get_cancel_children(
+            task_id=id,
+            project_root=_normalized,
+            superseded_by=superseded_by,
+            tag=tag,
+            agent_id=agent_id,
+        )
+
+    @mcp.tool()
+    @mcp_tool_errors()
     async def set_task_status(
         id: str,
         status: str,
@@ -9531,6 +9566,9 @@ def create_mcp_server(
         expected_stamped_at: str | None = None,
         restamp_only: bool = False,
         release_holder: StrictBool = False,
+        children: dict | None = None,
+        superseded_by: list[int] | None = None,
+        co_cancelled: list[int] | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Update task status. Triggers targeted reconciliation for
@@ -9631,6 +9669,35 @@ def create_mcp_server(
                 reported in ``post_write_warnings``; passing it again on a holder already at
                 that status releases whatever is still held. Ignored on any other task. See
                 docs/task-authoring.md §3.4.
+            children: Cancel only, single id only: one disposition per live child
+                ``get_cancel_children`` lists, keyed by its ``id`` (or
+                ``<project_id>:<id>`` for an ``external_dependent``):
+                ``{'action': 'keep'}``, ``{'action': 'repoint', 'onto': [<id>, ...]}``,
+                ``{'action': 'fold', 'into': <id>}`` or ``{'action': 'moot'}``, each
+                with an optional ``reason``. Every cancel of a task with live
+                children must cover them all (``children`` plus ``superseded_by``);
+                the dispositions are executed before the cancel lands. On a task
+                already ``cancelled`` they are executed as a late disposition and
+                answered ``{'success': True, 'no_op': True, 'late_disposition': True,
+                'executed': [...]}``. Refusals: ``cancel_children_undispositioned``
+                (live children without a disposition; the payload lists them),
+                ``cancel_children_invalid`` (with ``reason_code``, ``field``,
+                ``value``), ``cancel_children_unknown`` (a key that is not this
+                task's child), ``cancel_children_nested`` (fold/moot of a child
+                that has live children: cancel bottom-up),
+                ``cancel_children_execution_failed`` (``executed`` and ``failed``;
+                the task stays as it was, retry the same call). While the
+                fused-memory leaf ``cancel_children.enforce`` is false an
+                undispositioned cancel is allowed and journalled instead of
+                refused. Recipe: the ``/cancel-with-children`` skill.
+            superseded_by: Cancel only, single id only: the task id(s) replacing
+                this one, stamped as its ``metadata.superseded_by``; a live child
+                named here defaults to ``keep``. On a task already ``cancelled``
+                the stamp is written late and the answer's
+                ``superseded_by_stamped`` says whether it landed.
+            co_cancelled: Cancel only, single id only: live children this same act
+                cancels separately; they need no disposition and are stamped
+                ``co_cancelled``.
         """
         agent_id, _ = _resolve_identity(agent_id, None, ctx)
         if err := _reject_if_ticket_id('id', id):
@@ -9663,6 +9730,9 @@ def create_mcp_server(
             expected_stamped_at=expected_stamped_at,
             restamp_only=restamp_only,
             release_holder=release_holder,
+            **_maybe_kwargs(
+                None, children=children, superseded_by=superseded_by, co_cancelled=co_cancelled,
+            ),
             **claimant_kwargs,
         )
 

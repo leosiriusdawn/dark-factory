@@ -25,6 +25,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _cancel_immune import ignore_cancels_until
+from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
 from _orch_helpers import wait_responsive
 
 from orchestrator.config import OrchestratorConfig, ReviewConfig
@@ -35,7 +36,7 @@ from orchestrator.service_restart import StaleServiceRestartCoordinator
 from orchestrator.slot_lease import SlotLease
 from orchestrator.workflow import WorkflowOutcome
 
-pytestmark = pytest.mark.host
+pytestmark = [pytest.mark.medium, pytest.mark.usefixtures('no_leftover_verify_scopes')]
 
 _TICK = 0.01
 _FORCE_FIRE_AFTER_SECS = 900.0

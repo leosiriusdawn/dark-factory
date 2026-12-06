@@ -25,9 +25,8 @@ from pathlib import Path
 
 import pytest
 from git_listing import git
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 SCRIPT_NAME = 'restart-orchestrators-unless-task-landed.sh'
 REPO_ROOT = Path(__file__).resolve().parents[2]
