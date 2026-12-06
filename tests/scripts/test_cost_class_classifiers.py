@@ -284,6 +284,28 @@ class TestClassifySpawn:
     def test_any_other_shell_script_is_medium(self, argv: list[str], roots: dict[str, Path]) -> None:
         assert _spawn(argv, roots) is CostClass.MEDIUM
 
+    @pytest.mark.parametrize('argv', [
+        ['bash', '-c', 'set -e\nuv run pytest'],
+        ['sh', '-c', 'set -e # strict\nuv run x'],
+        ['sh', '-c', 'if true; then uv run x; fi'],
+        ['sh', '-c', 'while true; do uv run x; done'],
+        ['sh', '-c', '(uv run x)'],
+        ['sh', '-c', '{ uv run x; }'],
+        ['sh', '-c', '! uv run x'],
+        ['sh', '-c', 'x=$(uv run y)'],
+    ])
+    @pytest.mark.defect('followup:8398:classifier-accuracy-loopback-wrappers-sleep')
+    def test_a_toolchain_behind_shell_syntax_is_large(self, argv: list[str], roots: dict[str, Path]) -> None:
+        assert _spawn(argv, roots) is CostClass.LARGE
+
+    @pytest.mark.parametrize('argv', [
+        ['sh', '-c', 'git commit -m "feat\n\nuv run pytest"'],
+        ['sh', '-c', "echo 'a\nuv run'"],
+    ])
+    @pytest.mark.defect('followup:8398:classifier-accuracy-loopback-wrappers-sleep')
+    def test_a_newline_inside_quotes_separates_nothing(self, argv: list[str], roots: dict[str, Path]) -> None:
+        assert _spawn(argv, roots) is CostClass.MEDIUM
+
 
 class TestClassifyConnect:
     def test_a_unix_socket_is_medium(self) -> None:
