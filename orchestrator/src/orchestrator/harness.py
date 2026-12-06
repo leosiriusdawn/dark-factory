@@ -2228,8 +2228,11 @@ class Harness:
         # Released at dispatch in _launch_slot; bound and counting unit in the
         # orchestrator/src/orchestrator/landing_reject_emission.py docstring.
         self._landing_rejects = LandingRejectRecorder()
-        # See orchestrator/src/orchestrator/stranded_landing_git_error.py.
-        self._stranded_landing_git_errors = StrandedLandingGitErrorEscalator()
+        # Released at dispatch in _launch_slot; see
+        # orchestrator/src/orchestrator/stranded_landing_git_error.py.
+        self._stranded_landing_git_errors = StrandedLandingGitErrorEscalator(
+            main_branch=self.config.git.main_branch,
+        )
         # Released at dispatch in _launch_slot; bound and WHY in the
         # orchestrator/src/orchestrator/already_landed_abstain_memo.py docstring.
         self._silent_abstains = SilentAbstainMemo()
@@ -15570,11 +15573,12 @@ class Harness:
         # where a resolving escalation would mis-classify a just-
         # dispatched task as an orphan and double-flip it.
         dispatched_esc_event = self._register_escalation_event(assignment.task_id)
-        # Dispatch ends the episode both landing-reject memos were kept
-        # for, so a reject that brings the task back is re-derived and
-        # re-announces.
+        # Dispatch ends the episode both landing-reject memos and the
+        # git_error count were kept for, so a reject that brings the task
+        # back is re-derived and re-announces, and its git_errors count anew.
         self._landing_rejects.release(assignment.task_id)
         self._silent_abstains.forget(assignment.task_id)
+        self._stranded_landing_git_errors.release(assignment.task_id)
         task = asyncio.create_task(
             self._run_slot(assignment, lease),
             name=f'workflow-{assignment.task_id}',

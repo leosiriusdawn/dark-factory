@@ -1,10 +1,12 @@
 """One blocking L1 for a stranded task whose landing sha git cannot judge.
 
 A ``git_error`` landing verdict is no claim either way, so the stranded sweep
-neither marks the task done nor reverts it.  Once the failure persists for
-:data:`CONSECUTIVE_GIT_ERRORS_TO_ESCALATE` consecutive sweeps, this files one
-deduplicated L1 on the task, which hands the repo repair to a human.  The
-caller is ``orchestrator/src/orchestrator/harness.py::Harness._reconcile_one_stranded``.
+neither marks the task done nor reverts it.  Once the sweep's landing check
+answers ``git_error`` :data:`CONSECUTIVE_GIT_ERRORS_TO_ESCALATE` times in a row
+since the task was last dispatched, this files one deduplicated L1 on the task,
+which hands the repo repair to a human.  The caller is
+``orchestrator/src/orchestrator/harness.py::Harness._reconcile_one_stranded``;
+``Harness._launch_slot`` releases a task's count at dispatch.
 """
 
 from __future__ import annotations
@@ -41,7 +43,8 @@ class StrandedGitErrorQueue(Protocol):
 class StrandedLandingGitErrorEscalator:
     """Counts each stranded task's consecutive ``git_error`` verdicts and escalates a persistent run."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, main_branch: str) -> None:
+        self._main_branch = main_branch
         self._consecutive: dict[str, int] = {}
 
     def observe(
@@ -62,11 +65,15 @@ class StrandedLandingGitErrorEscalator:
             return None
         filed = _file(
             verdict.probe, task_id=task_id, task_status=task_status, count=count,
-            escalation_queue=escalation_queue,
+            main_branch=self._main_branch, escalation_queue=escalation_queue,
         )
         if filed is not None:
             self._consecutive.pop(task_id, None)
         return filed
+
+    def release(self, task_id: str) -> None:
+        """Forget *task_id*'s count: dispatch ends the stranding it was kept for."""
+        self._consecutive.pop(task_id, None)
 
 
 def _file(
@@ -75,6 +82,7 @@ def _file(
     task_id: str,
     task_status: str,
     count: int,
+    main_branch: str,
     escalation_queue: StrandedGitErrorQueue | None,
 ) -> str | None:
     if escalation_queue is None:
@@ -87,6 +95,7 @@ def _file(
         esc = _build_escalation(
             probe, escalation_id=escalation_queue.make_id(task_id),
             task_id=task_id, task_status=task_status, count=count,
+            main_branch=main_branch,
         )
         escalation_queue.submit(esc)
     except Exception:
@@ -96,7 +105,7 @@ def _file(
         )
         return None
     logger.warning(
-        'Stranded task %s: landing check answered git_error on %d consecutive sweeps '
+        'Stranded task %s: landing check answered git_error %d times in a row '
         'for sha %s; filed %s',
         task_id, count, _judged_sha(probe), esc.id,
     )
@@ -110,6 +119,7 @@ def _build_escalation(
     task_id: str,
     task_status: str,
     count: int,
+    main_branch: str,
 ) -> Escalation:
     return Escalation(
         id=escalation_id,
@@ -120,9 +130,12 @@ def _build_escalation(
         category=EscalationCategory.STRANDED_LANDING_GIT_ERROR,
         summary=(
             f'Stranded task {task_id}: git could not judge its landing sha '
-            f'{_judged_sha(probe)} on {count} consecutive sweeps'
+            f'{_judged_sha(probe)} on {count} landing checks in a row'
         ),
-        detail=_render_detail(probe, task_id=task_id, task_status=task_status, count=count),
+        detail=_render_detail(
+            probe, task_id=task_id, task_status=task_status, count=count,
+            main_branch=main_branch,
+        ),
         suggested_action=(
             'Repair git in project_root so the sha and its first parent resolve, '
             'then resolve this L1; the next stranded sweep re-judges the landing.'
@@ -136,6 +149,7 @@ def _judged_sha(probe: Mapping[str, Any]) -> str | None:
 
 def _render_detail(
     probe: Mapping[str, Any], *, task_id: str, task_status: str, count: int,
+    main_branch: str,
 ) -> str:
     sha = _judged_sha(probe)
     lines = [
@@ -146,18 +160,18 @@ def _render_detail(
     if 'exception' in probe:
         lines.append(f"Exception: {probe['exception']}")
     lines += [
-        f'Consecutive git_error sweeps: {count}',
+        f'git_error landing checks in a row since the last dispatch: {count}',
         '',
         'The sweep neither marked the task done nor reverted it: git_error is no '
         'claim either way.  A revert would re-dispatch work that may already be on '
-        'main, and a mark would be unverified.',
+        f'{main_branch}, and a mark would be unverified.',
         '',
         f'CHECK in project_root: that {sha} and its first parent resolve '
         f'(git rev-parse {sha}^{{commit}} {sha}^1), and that it is an ancestor of '
-        f'main (git merge-base --is-ancestor {sha} main).',
+        f'{main_branch} (git merge-base --is-ancestor {sha} {main_branch}).',
         '',
         'Resolving this L1 makes the next sweep re-judge the sha, and it marks the '
         'task done if the check now verifies.  If the work is genuinely not on '
-        'main, re-pend or cancel the task by hand.',
+        f'{main_branch}, re-pend or cancel the task by hand.',
     ]
     return '\n'.join(lines)

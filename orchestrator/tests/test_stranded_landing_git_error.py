@@ -102,7 +102,7 @@ def queue(tmp_path: Path) -> EscalationQueue:
 
 @pytest.fixture
 def escalator() -> StrandedLandingGitErrorEscalator:
-    return StrandedLandingGitErrorEscalator()
+    return StrandedLandingGitErrorEscalator(main_branch='main')
 
 
 def test_below_the_threshold_files_nothing(
@@ -145,6 +145,28 @@ def test_the_probe_exception_is_named_in_the_detail(
     (filed,) = _pending(queue)
     assert "OSError('index.lock exists')" in filed.detail
     assert 'unexpected_exception' in filed.detail
+
+
+def test_the_check_hint_names_the_configured_main_branch(queue: EscalationQueue) -> None:
+    escalator = StrandedLandingGitErrorEscalator(main_branch='trunk')
+
+    _observe_git_errors(escalator, CONSECUTIVE_GIT_ERRORS_TO_ESCALATE, queue)
+
+    (filed,) = _pending(queue)
+    assert f'git merge-base --is-ancestor {_SHA} trunk' in filed.detail
+    assert 'main' not in filed.detail
+
+
+def test_a_release_restarts_the_count(
+    escalator: StrandedLandingGitErrorEscalator, queue: EscalationQueue,
+) -> None:
+    _observe_git_errors(escalator, CONSECUTIVE_GIT_ERRORS_TO_ESCALATE - 1, queue)
+    escalator.release(_TID)
+    results = _observe_git_errors(escalator, CONSECUTIVE_GIT_ERRORS_TO_ESCALATE - 1, queue)
+
+    assert results == [None] * (CONSECUTIVE_GIT_ERRORS_TO_ESCALATE - 1)
+    assert _pending(queue) == []
+    assert _observe(escalator, _git_error(), queue) is not None
 
 
 @pytest.mark.parametrize(
