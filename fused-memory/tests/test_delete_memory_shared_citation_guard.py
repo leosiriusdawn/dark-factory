@@ -774,3 +774,148 @@ class TestMotivatingFindingIds:
         assert len(warnings) == 1
         assert F_OTHER in warnings[0]
         assert F_MOTIVATING not in warnings[0]
+
+
+def _motivating_rows(*memory_ids: str, other: bool = False) -> dict[str, list[dict[str, Any]]]:
+    """Each id cited by F_MOTIVATING (one finding citing them all), and, when
+    ``other``, the LAST id also cited by F_OTHER in another run and project."""
+    motivating = _finding(
+        memory_ids[0], F_MOTIVATING, suggested_action=MOTIVATING_ACTION,
+    ) | {'cited_memories': [{'memory_id': m, 'store': 'mem0'} for m in memory_ids]}
+    row = _run_row('run-n', [motivating], project_id='dark_factory', stage='integrity_check')
+    rows = {memory_id: [row] for memory_id in memory_ids}
+    if other:
+        rows[memory_ids[-1]] = [
+            row,
+            _run_row(
+                'run-m',
+                [_finding(memory_ids[-1], F_OTHER, suggested_action=OTHER_ACTION)],
+                project_id='reify',
+            ),
+        ]
+    return rows
+
+
+class TestCascadeMotivatingFindingIds:
+    """One name clears its finding across the WHOLE cascade set, and no more."""
+
+    @staticmethod
+    def _server(service, journal, *, tasks=(), interceptor=None):
+        return create_mcp_server(
+            service,
+            task_interceptor=interceptor or _make_interceptor(list(tasks)),
+            known_projects=KNOWN_PROJECTS,
+            recon_journal=journal,
+        )
+
+    @pytest.mark.asyncio
+    async def test_descendant_cited_only_by_the_named_finding_is_cleared(self, caplog):
+        service = _make_service(descendants=[CHILD])
+        tasks = [_task('101', 'pending', {'mem0_canonical_entry': CHILD})]
+        journal = _make_journal(_motivating_rows(CHILD))
+
+        with caplog.at_level('INFO'):
+            result = await _call_delete(
+                self._server(service, journal, tasks=tasks),
+                cascade=True,
+                replacement_memory_id=SURVIVOR,
+                motivating_finding_ids=[F_MOTIVATING],
+            )
+
+        service.delete_memory.assert_awaited_once()
+        assert result['status'] == 'deleted'
+        exempted = result['cascade_motivating_finding_citations']
+        assert set(exempted) == {CHILD}
+        assert exempted[CHILD]['motivating_finding_citation_count'] == 1
+        assert _finding_ids(exempted[CHILD]['motivating_finding_citations']) == [F_MOTIVATING]
+        assert 'motivating_finding_citations' not in result
+        repoint = result['cascade_citation_repoint']
+        assert set(repoint) == {CHILD}
+        assert repoint[CHILD]['outcome'] == 'repointed'
+        assert 'motivating_finding_citations' not in repoint[CHILD]
+        infos = _exemption_infos(caplog)
+        assert len(infos) == 1
+        assert CHILD in infos[0]
+
+    @pytest.mark.asyncio
+    async def test_one_name_applies_to_the_whole_cascade_set(self, caplog):
+        service = _make_service(descendants=[CHILD])
+        journal = _make_journal(_motivating_rows(DOOMED, CHILD))
+
+        with caplog.at_level('INFO'):
+            result = await _call_delete(
+                self._server(service, journal),
+                cascade=True,
+                motivating_finding_ids=[F_MOTIVATING],
+            )
+
+        service.delete_memory.assert_awaited_once()
+        exempted = result['cascade_motivating_finding_citations']
+        assert set(exempted) == {CHILD, DOOMED}
+        for record_id in (CHILD, DOOMED):
+            assert _finding_ids(exempted[record_id]['motivating_finding_citations']) == [
+                F_MOTIVATING
+            ]
+        assert len(_exemption_infos(caplog)) == 2
+
+    @pytest.mark.asyncio
+    async def test_an_unnamed_other_citer_still_refuses_the_cascade(self):
+        service = _make_service(descendants=[CHILD])
+        tasks = [_task('101', 'pending', {'mem0_canonical_entry': DOOMED})]
+        interceptor = _make_interceptor(tasks)
+        journal = _make_journal(_motivating_rows(CHILD, other=True))
+
+        result = await _call_delete(
+            self._server(service, journal, interceptor=interceptor),
+            cascade=True,
+            replacement_memory_id=SURVIVOR,
+            motivating_finding_ids=[F_MOTIVATING],
+        )
+
+        assert result['error_type'] == 'CascadeCitationGateRejected'
+        service.delete_memory.assert_not_awaited()
+        interceptor.update_task.assert_not_awaited()
+        (entry,) = result['blocked']
+        assert entry['memory_id'] == CHILD
+        assert entry['error_type'] == 'SharedFindingCitationBlocked'
+        assert _finding_ids(entry['citing_findings']) == [F_OTHER]
+        assert _finding_ids(entry['motivating_findings']) == [F_MOTIVATING]
+        assert 'cascade_motivating_finding_citations' not in result
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'value', [F_MOTIVATING, [42], ['97e49234']], ids=['bare-string', 'int', 'truncated'],
+    )
+    async def test_malformed_names_refuse_before_enumeration(self, value):
+        service = _make_service(descendants=[CHILD])
+        journal = _make_journal(_motivating_rows(CHILD))
+
+        result = await _call_delete(
+            self._server(service, journal), cascade=True, motivating_finding_ids=value,
+        )
+
+        assert result['error_type'] == 'ValidationError'
+        assert 'motivating_finding_ids' in result['error']
+        service.list_descendant_ids.assert_not_awaited()
+        journal.find_runs_citing_memory.assert_not_awaited()
+        service.delete_memory.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_no_exemption_is_reported_when_another_record_refuses(self, caplog):
+        service = _make_service(descendants=[CHILD])
+        tasks = [_task('101', 'pending', {'mem0_canonical_entry': DOOMED})]
+        journal = _make_journal(_motivating_rows(CHILD))
+
+        with caplog.at_level('INFO'):
+            result = await _call_delete(
+                self._server(service, journal, tasks=tasks),
+                cascade=True,
+                motivating_finding_ids=[F_MOTIVATING],
+            )
+
+        assert result['error_type'] == 'CascadeCitationGateRejected'
+        assert [b['memory_id'] for b in result['blocked']] == [DOOMED]
+        assert result['blocked'][0]['error_type'] == 'CitationRepointRequired'
+        service.delete_memory.assert_not_awaited()
+        assert 'cascade_motivating_finding_citations' not in result
+        assert _exemption_infos(caplog) == []
