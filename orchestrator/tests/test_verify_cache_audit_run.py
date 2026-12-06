@@ -706,10 +706,42 @@ class TestNarrowedAudit:
         assert [failure.node for failure in record.failures] == [_ALPHA_REAL_ONE, _SCRIPTS_REAL], report
         assert record.session_complete is True
 
+    async def test_a_leg_node_runs_only_that_leg(self, tree, capsys):
+        tree.leg('alpha', _LINT, output=_RUFF_RED, rc=1)
+        tree.leg('alpha', _TYPE, output='0 errors\n', rc=0)
+
+        rc = await audit_run.run_audit(tree.root, tree.config(), tree.root / 'logs', nodes=[_ALPHA_LINT])
+        report = capsys.readouterr().out
+
+        assert rc == 1, report
+        assert tree.order() == ['alpha/lint'], report
+        assert f'FAILED {_ALPHA_LINT} - lint_command exited 1: Found 1 error.' in report.splitlines(), report
+        assert _summary(report) == (1, 0), report
+
+    async def test_a_named_leg_that_passes_is_green_with_a_summary(self, tree, capsys):
+        tree.leg('alpha', _LINT, output='All checks passed!\n', rc=0)
+
+        rc = await audit_run.run_audit(tree.root, tree.config(), tree.root / 'logs', nodes=[_ALPHA_LINT])
+        report = capsys.readouterr().out
+
+        assert rc == 0, report
+        assert _summary(report) == (0, 0), report
+
+    async def test_a_test_node_and_a_leg_node_both_run(self, tree, capsys):
+        (tree.root / 'alpha' / 'tests').mkdir()
+        (tree.root / 'alpha' / 'tests' / 'test_a.py').touch()
+        tree.leg('alpha', _LINT, output=_RUFF_RED, rc=1)
+
+        await audit_run.run_audit(tree.root, tree.config(), tree.root / 'logs', nodes=[_ALPHA_ONE, _ALPHA_LINT])
+
+        assert tree.order() == ['alpha', 'alpha/lint']
+
     @pytest.mark.parametrize(('node', 'reason'), [
         ('gamma::tests/x.py::t', 'no_such_module'),
         ('tests/x.py::t', 'not_an_audit_node'),
         ('alpha::tests/nope.py::t', 'no_such_file'),
+        ('gamma::__leg__.py::lint', 'no_such_module'),
+        (_ALPHA_TYPE, 'no_such_leg'),
     ])
     async def test_an_id_the_audit_cannot_run_is_named_and_withholds_the_summary(self, tree, capsys, node, reason):
         rc = await audit_run.run_audit(tree.root, tree.config(), tree.root / 'logs', nodes=[node])
@@ -876,6 +908,16 @@ class TestAuditRunCli:
         assert tree.order() == ['alpha'], result.output
         assert f'FAILED {_ALPHA_ONE} - AssertionError: one' in result.output.splitlines(), result.output
 
+    def test_a_leg_node_argument_runs_only_that_leg(self, tree):
+        tree.leg('alpha', _LINT, output=_RUFF_RED, rc=1)
+        tree.leg('alpha', _TYPE, output='0 errors\n', rc=0)
+
+        result = self._invoke(tree, _ALPHA_LINT)
+
+        assert result.exit_code == 1, result.output
+        assert tree.order() == ['alpha/lint'], result.output
+        assert f'FAILED {_ALPHA_LINT} - lint_command exited 1: Found 1 error.' in result.output.splitlines(), result.output
+
     def test_an_unknown_module_node_exits_one_and_names_it(self, tree):
         result = self._invoke(tree, 'gamma::tests/x.py::t')
 
@@ -975,3 +1017,23 @@ class TestCommittedLaneEntry:
             assert re.search(r'(^| )(-n 0|-p no:xdist)( |$)', command), (prefix, command)
         assert '--directory' not in commands['orchestrator'], commands
         assert f'--timeout {CONFIRM_TEST_TIMEOUT_SECS}' in commands['orchestrator'], commands
+
+    def test_the_committed_modules_rerun_a_named_leg_verbatim(self, monkeypatch):
+        monkeypatch.delenv('ORCH_PROJECT_ROOT', raising=False)
+        monkeypatch.setenv('PROJECT_ROOT', str(REPO_ROOT))
+        config = load_config(DF_CONFIG_PATH)
+
+        selection = audit_run.select_modules(
+            REPO_ROOT, config, ['orchestrator::__leg__.py::type', 'scripts::__leg__.py::lint'],
+        )
+
+        assert (selection.unrunnable, selection.modules) == ((), ()), selection
+        commands = {
+            (leg.mc.prefix, leg.leg): getattr(leg.mc, verify_evidence.COMMAND_FIELD_BY_LEG[leg.leg])
+            for leg in selection.legs
+        }
+        committed = config.module_configs_or_empty
+        assert commands == {
+            ('orchestrator', _TYPE): committed['orchestrator'].type_check_command,
+            ('scripts', _LINT): committed['scripts'].lint_command,
+        }, selection
