@@ -323,12 +323,32 @@ def test_one_completed_failure_beside_a_killed_member_is_a_verdict() -> None:
 
 
 @pytest.mark.defect('followup:11000:esc-11000-3-member-killed-truncated')
-def test_a_truncated_failed_list_never_claims_member_killed() -> None:
-    producer = (
-        run_start() + member_finish('a.sh', 124)
-        + run_finish(failed=['a.sh'], names_omitted=1)
-    )
-
+@pytest.mark.parametrize(
+    'producer',
+    [
+        pytest.param(
+            run_start() + member_finish('a.sh', 124)
+            + run_finish(failed=['a.sh'], names_omitted=1),
+            id='names-omitted',
+        ),
+        pytest.param(
+            run_start() + member_finish('a.sh', 124)
+            + run_finish(failed=['a.sh'], interrupted=None),
+            id='interrupted-null',
+        ),
+        pytest.param(
+            run_start() + member_finish('a.sh', 124) + run_finish(failed=['a.sh'])
+            + run_start() + member_finish('a.sh', 124)
+            + run_finish(failed=['a.sh'], names_omitted=1),
+            id='one-of-two-runs-truncated',
+        ),
+        pytest.param(
+            member_finish('a.sh', 124) + run_finish(failed=['a.sh']),
+            id='run-finish-without-start',
+        ),
+    ],
+)
+def test_a_truncated_failed_list_never_claims_member_killed(producer: bytes) -> None:
     assert parse(header('V') + producer).incomplete_run_cause() is None
 
 
