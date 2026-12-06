@@ -3,6 +3,7 @@ its `main(argv)` against a real loopback stateful escalation MCP fake whose
 ephemeral port the test's own config names as `escalation.port`."""
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -131,3 +132,105 @@ def test_no_expect_at_all_is_a_usage_error(tmp_path):
 
     assert exited.value.code == 2
     assert server.received == []
+
+
+# ---------------------------------------------------------------------------
+# Step 1 refusals: read-only, nothing reloaded
+# ---------------------------------------------------------------------------
+
+def _refused(capsys, tmp_path, body, *expects):
+    """(exit code, stdout lines, verdict, config) of a run that must not reach
+    the escalation MCP its config names."""
+    with FakeEscalationMcp() as server:
+        config = _write_config(tmp_path, server.port, body)
+        rc, lines, verdict = _run(capsys, config, *expects)
+
+    assert server.received == [], server.received
+    return rc, lines, verdict, config
+
+
+@pytest.mark.parametrize(
+    ("body", "on_disk"),
+    [({"merge_test_schedule": {"mode": "off"}}, "'off'"), ({}, "absent")],
+    ids=["differs", "absent"],
+)
+def test_a_value_on_disk_that_differs_has_not_landed(tmp_path, capsys, body, on_disk):
+    rc, lines, verdict, config = _refused(capsys, tmp_path, body, f"{SCHEDULE_MODE}=log")
+
+    assert rc == 1, lines
+    assert verdict["checked"] == {SCHEDULE_MODE: "not_landed"}
+    assert verdict["failures"] == [SCHEDULE_MODE]
+    assert any(
+        str(config) in line and on_disk in line and "'log'" in line for line in lines[:-1]
+    ), lines
+
+
+def test_one_unlanded_key_stops_the_reload_for_all(tmp_path, capsys):
+    body = {"merge_test_schedule": {"mode": "log"}, "merge_known_red": {"mode": "off"}}
+    rc, lines, verdict, _ = _refused(
+        capsys, tmp_path, body, f"{SCHEDULE_MODE}=log", "merge_known_red.mode=log",
+    )
+
+    assert rc == 1, lines
+    assert verdict["checked"] == {SCHEDULE_MODE: "landed", "merge_known_red.mode": "not_landed"}
+    assert verdict["failures"] == ["merge_known_red.mode"]
+
+
+@pytest.mark.parametrize(
+    "text", [None, "escalation: [unclosed\n", "- 1\n- 2\n"],
+    ids=["missing_file", "invalid_yaml", "top_level_list"],
+)
+def test_an_unreadable_config_is_config_unreadable(tmp_path, capsys, text):
+    config = tmp_path / "dark-factory-orchestrator.yaml"
+    if text is not None:
+        config.write_text(text)
+    rc, lines, verdict = _run(capsys, config, f"{SCHEDULE_MODE}=log", "merge_known_red.mode=on")
+
+    assert rc == 1, lines
+    assert verdict["checked"] == {
+        SCHEDULE_MODE: "config_unreadable", "merge_known_red.mode": "config_unreadable",
+    }
+
+
+@pytest.mark.parametrize(
+    "escalation",
+    [None, {"queue_dir": "data/escalations"}, {"port": "eighty"}, {"port": True},
+     {"port": 0}, {"port": 70000}],
+    ids=["no_section", "port_absent", "port_a_string", "port_a_bool", "port_0", "port_70000"],
+)
+def test_a_config_without_an_escalation_port_is_no_escalation_port(tmp_path, capsys, escalation):
+    body = {"merge_test_schedule": {"mode": "log"}}
+    if escalation is not None:
+        body["escalation"] = escalation
+    config = tmp_path / "dark-factory-orchestrator.yaml"
+    config.write_text(yaml.safe_dump(body))
+    rc, lines, verdict = _run(capsys, config, f"{SCHEDULE_MODE}=log")
+
+    assert rc == 1, lines
+    assert verdict["checked"] == {SCHEDULE_MODE: "no_escalation_port"}
+    assert any("escalation.port" in line and str(config) in line for line in lines[:-1]), lines
+
+
+def test_the_default_config_is_the_repository_roots(capsys):
+    # The x_ namespace is never an orchestrator key, so it is never on disk and
+    # the run refuses before it could reach the live orchestrator.
+    key = "x_reload_orchestrator_config_probe.absent"
+    rc = main(["--expect", f"{key}=1"])
+    out = capsys.readouterr().out
+    verdict = last_verdict(SimpleNamespace(returncode=rc, stdout=out))
+
+    root_config = Path(__file__).resolve().parent.parents[1] / "dark-factory-orchestrator.yaml"
+    assert rc == 1, out
+    assert verdict["checked"] == {key: "not_landed"}
+    assert str(root_config) in out
+
+
+def test_the_last_line_stays_within_the_note_cap(tmp_path, capsys):
+    keys = [f"x_section_{i:02d}.{'k' * 45}_{i:02d}" for i in range(12)]
+    rc, lines, verdict, _ = _refused(capsys, tmp_path, {}, *(f"{k}=1" for k in keys))
+
+    assert rc == 1, lines
+    assert len(lines[-1]) <= NOTE_CAP, lines[-1]
+    assert verdict["verdict"] == "fail"
+    assert verdict["omitted"] > 0
+    assert set(verdict["checked"]) | set(verdict["failures"]) <= set(keys)
