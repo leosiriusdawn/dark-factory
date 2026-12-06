@@ -55,6 +55,7 @@ from fused_memory.backends.task_projection import (
     InvalidTaskProjectionField,
     parse_task_projection,
 )
+from fused_memory.backends.task_rows_sql import window_count_error
 from fused_memory.config.reload import apply_reload
 from fused_memory.config.schema import DEFAULT_CONFIG_PATH, FusedMemoryConfig
 from fused_memory.embedder.endpoint_probe import EmbedderEndpointProbe
@@ -1286,20 +1287,16 @@ def _validate_paging(
 
     Callers must invoke this BEFORE touching the interceptor, so a malformed
     request costs no backend work. ``size_arg`` is the page-size argument's
-    name in the calling tool, so the error names what the caller passed.
+    name in the calling tool, so the error names what the caller passed. The
+    rule itself, an upper bound at SQLite's integer range included, is
+    ``task_rows_sql.py::window_count_error``, the one ``TaskWindow`` enforces.
     """
-    if page_size is not None and (
-        not isinstance(page_size, int) or isinstance(page_size, bool) or page_size <= 0
-    ):
-        return {
-            'error': f'{size_arg} must be a positive integer; got {page_size!r}',
-            'error_type': 'ValidationError',
-        }
-    if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
-        return {
-            'error': f'offset must be a non-negative integer; got {offset!r}',
-            'error_type': 'ValidationError',
-        }
+    checks = [] if page_size is None else [(size_arg, page_size, 1)]
+    checks.append(('offset', offset, 0))
+    for field, value, minimum in checks:
+        error = window_count_error(field, value, minimum)
+        if error is not None:
+            return {'error': error, 'error_type': 'ValidationError'}
     return None
 
 

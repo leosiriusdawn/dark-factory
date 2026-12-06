@@ -2426,6 +2426,27 @@ async def test_get_tasks_pagination_validation_and_backward_compat(
     task_interceptor.get_tasks.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('arguments', 'named'),
+    [({'page_size': 2**63}, 'page_size'), ({'page_size': 2, 'offset': 2**63}, 'offset')],
+)
+async def test_get_tasks_rejects_a_window_count_sqlite_cannot_bind(
+    mcp_server_with_tasks, task_interceptor, arguments, named,
+):
+    """A count past SQLite's integer range is a ValidationError naming it, before the store."""
+    task_interceptor.get_task_page = _page_seam([], 0)
+
+    result = await mcp_server_with_tasks._tool_manager.call_tool(
+        'get_tasks', {'project_root': '/home/leo/src/dark-factory', **arguments},
+    )
+
+    assert result.get('error_type') == 'ValidationError', result
+    assert named in result['error']
+    assert str(2**63) in result['error']
+    task_interceptor.get_task_page.assert_not_awaited()
+
+
 # ---------------------------------------------------------------------------
 # get_tasks statuses filter (task 1758)
 # ---------------------------------------------------------------------------

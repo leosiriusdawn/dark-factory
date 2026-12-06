@@ -35,9 +35,22 @@ def metadata_object_doc(column: str) -> str:
     )
 
 
-def _require_count(field: str, value: object, minimum: int) -> None:
-    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
-        raise ValueError(f'{field} must be an int >= {minimum}, got {value!r}')
+SQLITE_INTEGER_MAX = 2**63 - 1
+
+
+def window_count_error(field: str, value: object, minimum: int) -> str | None:
+    """Why ``value`` cannot bind as a window's ``field``, or ``None`` when it can.
+
+    A count is an int, not a bool, from ``minimum`` to the largest integer
+    SQLite binds; anything larger fails inside the driver naming no argument.
+    """
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not minimum <= value <= SQLITE_INTEGER_MAX
+    ):
+        return f'{field} must be an int from {minimum} to {SQLITE_INTEGER_MAX}; got {value!r}'
+    return None
 
 
 @dataclass(frozen=True)
@@ -46,8 +59,10 @@ class TaskWindow:
     offset: int
 
     def __post_init__(self) -> None:
-        _require_count('limit', self.limit, 1)
-        _require_count('offset', self.offset, 0)
+        for field, value, minimum in (('limit', self.limit, 1), ('offset', self.offset, 0)):
+            error = window_count_error(field, value, minimum)
+            if error is not None:
+                raise ValueError(error)
 
 
 @dataclass(frozen=True)

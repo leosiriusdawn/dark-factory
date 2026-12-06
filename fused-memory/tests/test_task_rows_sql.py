@@ -17,10 +17,12 @@ from typing import Any
 import pytest
 from _task_store_shapes import CREATED_AT_COLUMNS, store_without_created_at
 from shared.project_layout import tasks_db
+from shared.task_store_schema import TASK_STORE_DDL
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.backends.task_projection import parse_task_projection
 from fused_memory.backends.task_rows_sql import (
+    SQLITE_INTEGER_MAX,
     TASK_COLUMNS,
     TaskWindow,
     metadata_object_doc,
@@ -30,11 +32,7 @@ from fused_memory.config.schema import TaskmasterConfig
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
-_ROW_TO_TASK_COLUMNS = frozenset({
-    'tag', 'id', 'title', 'description', 'details', 'test_strategy', 'status',
-    'priority', 'updated_at', 'metadata', 'claimant_run_id', 'heartbeat_at',
-    'candidate_key', 'created_at', 'created_at_source',
-})
+_ROW_TO_TASK_COLUMNS = frozenset({*TASK_COLUMNS, 'metadata'})
 
 _EDGE_VALUES_TEXT = (
     '{"flag": true, "off": false, "nothing": null,'
@@ -198,6 +196,15 @@ def test_statuses_filter_and_rows_come_back_in_ascending_id_order(root):
     assert [row['id'] for row in everything] == [2, 3, 5, 9]
 
 
+def test_task_columns_are_the_store_ddl_columns_but_metadata():
+    with contextlib.closing(sqlite3.connect(':memory:')) as conn:
+        conn.executescript(TASK_STORE_DDL)
+        ddl_columns = [row[1] for row in conn.execute('PRAGMA table_info(tasks)')]
+    selectable = tuple(column for column in ddl_columns if column != 'metadata')
+
+    assert selectable == TASK_COLUMNS
+
+
 def test_every_row_carries_every_column_row_to_task_reads(root):
     _put(root, 1, created_at='2026-12-01T00:00:00.000Z', created_at_source='stamped')
     _put(root, 2)
@@ -314,6 +321,8 @@ def test_a_windowed_row_projects_metadata_like_an_unwindowed_one(root):
         ('5', 0, 'limit', "'5'"),
         (1, 2.0, 'offset', '2.0'),
         (None, 0, 'limit', 'None'),
+        (SQLITE_INTEGER_MAX + 1, 0, 'limit', str(SQLITE_INTEGER_MAX + 1)),
+        (1, SQLITE_INTEGER_MAX + 1, 'offset', str(SQLITE_INTEGER_MAX + 1)),
     ],
 )
 def test_task_window_rejects_an_invalid_field_naming_it_and_its_value(limit, offset, field, value):
@@ -322,6 +331,17 @@ def test_task_window_rejects_an_invalid_field_naming_it_and_its_value(limit, off
 
     assert field in str(caught.value)
     assert value in str(caught.value)
+
+
+def test_the_largest_window_binds(root):
+    for task_id in (1, 2):
+        _put(root, task_id)
+
+    whole = _run(root, window=TaskWindow(limit=SQLITE_INTEGER_MAX, offset=0))
+    beyond = _only(_run(root, window=TaskWindow(limit=1, offset=SQLITE_INTEGER_MAX)))
+
+    assert [row['id'] for row in whole] == [1, 2]
+    assert (beyond['id'], beyond['total']) == (None, 2)
 
 
 def test_an_empty_statuses_list_is_rejected():
