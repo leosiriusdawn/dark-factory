@@ -12,6 +12,8 @@ escalation's *instruction* — that is task **3774** (§7).
 
 > **Amended 2026-10-19** by plans/offline-lane-red-path-prd.md (ε1, task 6864): §5.3's `call_site` vocabulary gains `offline_lane`; §5.9's `open_debt()` takes an optional debt context, and the de-flake task is built from the debt row and that context, with the cycle in every title; §8 and §8.4 gain optional per-test evidence on `FlakeSuppression`, kept in `flake_occurrence.detail` and on the wire; §8.1 and §8.3 now have one recorder body for every call site, with the storm alarm staying the merge gate's alone; and the gate-blind and systemic counters are reported per call site. That PRD's D6, §5.6 and §5.8 are the normative text.
 
+> **Amended 2026-12-06** by task 5854 (option B of esc-3794-4): reify's producer `tests/infra/run_all.sh::_ra_flaky_chronic_check` emits `WARNING: chronic flaky member <name> (flaky in <count> of last <M> recorded runs; N=<n>) -- ...` on STDERR, and never the `=== CHRONIC-FLAKY ... ===` form this PRD assumed (task 2358's premise; measured on reify main 7e64c534ff). `parse_chronic_flaky_markers` now parses that line, anchored at column 0, and reify stays unchanged as §7 requires. Verify merges stderr into `test_output` (`orchestrator/src/orchestrator/verify.py::_run_cmd`). Reify runs run_all.sh only when `DF_VERIFY_ROLE` is `merge` or `background` (reify `scripts/verify.sh`, task 5125), so a consumer reading only task-tier verify output, as `TaskWorkflow._maybe_file_chronic_flakes` does, never sees the line, and κ's `chronic_marker` producer must read merge-verify and/or background main-tip-sweep output.
+
 Goal, in Leo's words: *not to accept flaky tests, but to efficiently detect them, track them, limit
 the damage for as long as they exist, and de-flake them conclusively* — as a **mostly-unattended
 orchestrator subsystem** that escalates only on exceptional difficulty.
@@ -142,7 +144,7 @@ one discriminator with two call sites.
 | A registered periodic-sweep seam exists | `BackgroundService` registry, `harness.py:1955-2025` (`main-tip-sweep`, `stranded-reconcile`, `deterministic-recon-sweep`, …) |
 | Green-tier hot-reload for a config submodel | `_submodel_leaf_paths('chronic_flake', ChronicFlakeConfig)`, `config.py:4924` — the exact idiom to copy |
 | PSI sampling, not load average | `shared/src/shared/psi.py` — `read_psi_sample()` → `PsiSample`, fail-open `read_ok=False` |
-| `chronic_flake` has two unioned input paths, one storage-independent | `_merge_evidence_by_test`, `chronic_flake.py:371-397` — ledger reader **and** `parse_chronic_flaky_markers` (parses verify **stdout**) |
+| `chronic_flake` has two unioned input paths, one storage-independent | `_merge_evidence_by_test`, `chronic_flake.py:371-397` — ledger reader **and** `parse_chronic_flaky_markers` (parses verify output: reify's stderr WARNING line, merged into it; see the 2026-12-06 amendment) |
 | `.taskmaster/tasks/tasks.db` has **no** `created_at` | verified [INV]; and `planning_mode=True` bypasses the curator ticket store (`task_interceptor.py:2611`) — **so the ledger must own its own timestamps** |
 | The shared node-id mapper already knows "unconfirmable" | `_group_node_ids_by_subproject`, `verify.py:6956`, logs the literal word at `:7026` and returns `None` |
 
@@ -337,7 +339,7 @@ stops deciding *whether to file* and becomes a **priority/severity input** on th
 
 `chronic_flake.py`'s two input paths are unioned at `_merge_evidence_by_test` (`chronic_flake.py:371`).
 Migration replaces **only** the JSONL reader with a ledger read and **keeps
-`parse_chronic_flaky_markers()`**, which parses verify **stdout** and is therefore storage-independent
+`parse_chronic_flaky_markers()`**, which parses verify output (reify's stderr WARNING line, merged into it; see the 2026-12-06 amendment) and is therefore storage-independent
 — that is reify's own authoritative "this is chronic" trigger and it keeps working untouched. A parsed
 marker becomes an **occurrence producer** (`call_site='chronic_marker'`, verdict
 `passes_in_isolation` — reify's serial-retry pass *is* an isolation pass), which gives reify a
@@ -367,7 +369,7 @@ first-class feed into the ledger without dark-factory reading reify's JSONL at a
 | **Task 3552** (in-progress) — the SIGPIPE bug whose flake produced both false criticals | this PRD consumes it as the live test case | `scripts/install-flag-marker-sweep-timer.sh:39` | 3552 | independent |
 | **Task 3597** — authored `_main_probe_failure_is_isolated_flake` | this PRD makes it reachable | `verify.py:7538` | **this PRD** | superseded-in-place by task β |
 | **Task 2358** — `chronic_flake.py` and `ChronicFlakeConfig` | this PRD migrates its storage and retires its gate role | `chronic_flake.py:371`, `config.py:2224` | **this PRD** | task κ |
-| **reify** `tests/infra/run_all.sh` (cross-project runtime) | produces `CHRONIC-FLAKY` markers | `parse_chronic_flaky_markers()` | reify | **unchanged** — deliberately kept as the storage-independent path |
+| **reify** `tests/infra/run_all.sh` (cross-project runtime) | produces the chronic-flaky `WARNING` line (stderr, merge/background tier) | `parse_chronic_flaky_markers()` | reify | **unchanged** — deliberately kept as the storage-independent path |
 
 **The 3774 seam, resolved explicitly.** 3774's own ANTI-SCOPE §2 already fences off
 `verify.py:6472-6480`, `_main_probe_failure_is_isolated_flake` (`verify.py:7538`), and
@@ -518,7 +520,7 @@ Task λ's observable signal is this table passing end-to-end.
 | B11 | Systemic beats per-test | N distinct tests suppressed inside the window, PSI saturated | **One** class-3 escalation, not N class-2 ones |
 | B12 | Ledger failure never fails a merge | ledger DB unwritable | Verify/merge outcome byte-identical to a ledger-less run; the failure is logged loudly |
 | B13 | Wire skew is safe | dispatcher new, remote old (field absent) | `flake_suppression is None`; no suppression, no row, no crash |
-| B14 | Marker path feeds the ledger without JSONL | `CHRONIC-FLAKY` marker in verify stdout; **no** JSONL file present | Occurrence row with `call_site='chronic_marker'`; severity reflected in the report; **no** second de-flake task filed |
+| B14 | Marker path feeds the ledger without JSONL | reify chronic-flaky `WARNING` line in verify output; **no** JSONL file present | Occurrence row with `call_site='chronic_marker'`; severity reflected in the report; **no** second de-flake task filed |
 
 ---
 
@@ -539,7 +541,7 @@ widen a timeout as a fix** (§5.5).
 | **η** | Resolution + recurrence: `resolve_debt`, prior-cycle carry-forward, `regressed_after_resolution` L2 | `orchestrator` | A test that re-enters debt after resolution produces an L2 whose detail **cites the prior resolving commit** | ζ |
 | **θ** | Ledger-health sweep as a `BackgroundService` + `FlakeLedgerConfig` (green-tier) + the three classes | `orchestrator` | Each of the three classes files a distinct, deduped L2; `T` and the thresholds change under `reload_config` with `applied` (not `restart_required`) | η |
 | **ι** | `orchestrator flake-ledger` — read-only operator report | `orchestrator` | **Leaf.** The command prints open debt with owning task id + age, per-test recurrence chains, and the three health counters | α |
-| **κ** | Migrate `chronic_flake.py` off JSONL; retire 3-in-20 as a gate; markers become occurrence producers | `orchestrator` | With a `CHRONIC-FLAKY` marker in verify stdout and **no** JSONL file present, an occurrence appears in the report and **no** duplicate de-flake task is filed | ζ, **ι** |
+| **κ** | Migrate `chronic_flake.py` off JSONL; retire 3-in-20 as a gate; markers become occurrence producers | `orchestrator` | With a reify chronic-flaky `WARNING` line in verify output and **no** JSONL file present, an occurrence appears in the report and **no** duplicate de-flake task is filed | ζ, **ι** |
 | **λ** | Integration gate — the §9 boundary suite, both sides of the seam | `orchestrator` | **Leaf.** All 14 rows of §9 pass end-to-end | γ, δ, ε, η, θ, ι, κ |
 
 **Shape.** α+β are the foundation; γ, δ, ε are the three independent vertical slices that each fix one
