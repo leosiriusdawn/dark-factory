@@ -8,7 +8,7 @@ with ONE table: ``CATEGORY_POLICY: dict[FailureCategory, CategoryPolicy]``.
 
 Test coverage:
   step-1: core surface — FailureCategory member set, StrEnum wire byte-identity,
-          RetryKind, CategoryPolicy shape, CATEGORY_POLICY exhaustiveness, spot rows
+          RetryKind, CATEGORY_POLICY exhaustiveness, spot rows, incomplete-cause rows
   step-3: _validate_exhaustive reusable guard (synthetic enum/policy mismatch)
   step-5: derived registries (CATEGORY_PRIORITY / ARCHIVE_DENY_LIST /
           PREEXISTING_BREAK_SKIP_CATEGORIES / INFRA_TRANSIENT_CATEGORIES) match
@@ -118,7 +118,7 @@ class TestRetryKind:
         assert {m.name for m in RetryKind} == {'NONE', 'TIMEOUT', 'ENV_SERIAL'}
 
 
-class TestCategoryPolicyShape:
+class TestIncompleteCauseRows:
     def test_only_the_three_no_verdict_infra_rows_name_an_incomplete_cause(self):
         from orchestrator.verify_categories import (
             CATEGORY_POLICY,
