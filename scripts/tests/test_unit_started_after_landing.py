@@ -1,26 +1,38 @@
 """scripts/unit_started_after_landing.py: did a systemd unit start after a task's merge landed on main?
 
 systemctl is a fake_recorder on PATH; main is a real tmp git repo whose
-landings come from throughput_cohort_fixtures.land_branch.
+landings come from throughput_cohort_fixtures (a merge marker, a fast-forward
+or a rebase). The task store is a real one, served over MCP by StubMcpServer;
+a row that serves none sees a refused port, never the live fused-memory.
 """
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
+from collections.abc import Callable, Iterator, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 import unit_started_after_landing as predicate
 from committed_git_repo import committed_repo
+from real_task_store import FixtureStore
+from shared.testing_mcp_stub import StubMcpServer
 from shared.testing_own_time import run_on_own_time
-from throughput_cohort_fixtures import land_branch
+from shared.testing_sockets import refused_port
+from throughput_cohort_fixtures import land_branch, land_fast_forward, land_rebased
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 UNIT = 'fused-memory.service'
 LANDED = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
 M = int(LANDED.timestamp())
+LINEAR = LANDED + timedelta(hours=1)
+L = int(LINEAR.timestamp())
+AUTHORED = LANDED + timedelta(hours=2)
+REBASED = LANDED + timedelta(hours=3)
 STARTED_AFTER = 0
 NOT_YET = 75
 ERROR = 1
@@ -36,6 +48,41 @@ def repo(tmp_path) -> Path:
     committed_repo(root, {})
     land_branch(root, 42, LANDED)
     return root
+
+
+@pytest.fixture(autouse=True)
+def _no_live_task_store(monkeypatch) -> Iterator[None]:
+    """Every row's task store is a refused port unless the row serves one."""
+    with refused_port() as port:
+        monkeypatch.setenv('FUSED_MEMORY_MCP_URL', f'http://127.0.0.1:{port}')
+        yield
+
+
+@pytest.fixture
+def store(tmp_path) -> Iterator[FixtureStore]:
+    fixture = FixtureStore(tmp_path)
+    try:
+        yield fixture
+    finally:
+        fixture.close()
+
+
+SeedTask = Callable[..., int]
+
+
+@pytest.fixture
+def seed_task(store, repo, monkeypatch) -> Iterator[SeedTask]:
+    """Factory: add a task under *repo*'s own root to a store served at FUSED_MEMORY_MCP_URL; return its id."""
+    def _seed(status: str, metadata: Mapping[str, Any] | None = None) -> int:
+        return store.seed(root=str(repo.resolve()), status=status, metadata=metadata)
+
+    with StubMcpServer(stateful=False, tools=store.call_tool) as stub:
+        monkeypatch.setenv('FUSED_MEMORY_MCP_URL', stub.url)
+        yield _seed
+
+
+def _merged(commit: str) -> dict[str, Any]:
+    return {'done_provenance': {'kind': 'merged', 'commit': commit}}
 
 
 @pytest.fixture
@@ -82,11 +129,14 @@ def test_a_unit_started_before_or_in_the_landing_second_is_not_yet(repo, systemc
     assert _run(UNIT, '42', '--repo', str(repo)) == NOT_YET
 
 
-@pytest.mark.parametrize('task_id', ['4', '999'])
-def test_a_task_without_its_own_merge_on_main_is_not_yet(repo, systemctl, task_id):
+@pytest.mark.parametrize('a_longer_id_landed', [True, False], ids=['id-prefixes-a-landed-id', 'no-landing'])
+def test_a_task_without_its_own_merge_on_main_is_not_yet(repo, systemctl, seed_task, a_longer_id_landed):
+    task_id = seed_task('pending')
+    if a_longer_id_landed:
+        land_branch(repo, f'{task_id}0', LANDED)
     systemctl(_started_at(M + 60))
 
-    assert _run(UNIT, task_id, '--repo', str(repo)) == NOT_YET
+    assert _run(UNIT, str(task_id), '--repo', str(repo)) == NOT_YET
 
 
 def test_the_latest_of_two_landings_is_the_one_compared(repo, systemctl):
@@ -133,6 +183,75 @@ def test_a_real_child_process_passes_when_the_unit_started_after(repo, systemctl
 
     completed = run_on_own_time(
         [sys.executable, predicate.__file__, UNIT, '42', '--repo', str(repo)],
+        budget=_CHILD_BUDGET_S,
+    )
+
+    assert completed.returncode == STARTED_AFTER, completed.stderr
+
+
+# ── Linear landings: no merge marker, so the done task's done_provenance commit is the landing ──
+
+def test_a_unit_started_after_a_fast_forward_landing_passes(repo, systemctl, seed_task, capsys):
+    task_id = seed_task('done', _merged(land_fast_forward(repo, 'ff', LINEAR)))
+    systemctl(_started_at(L + 60))
+
+    assert _run(UNIT, str(task_id), '--repo', str(repo)) == STARTED_AFTER
+
+    assert LINEAR.isoformat() in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('start', [L - 60, L], ids=['before', 'same-second'])
+def test_a_unit_started_before_or_in_a_fast_forward_landing_second_is_not_yet(
+    repo, systemctl, seed_task, start,
+):
+    task_id = seed_task('done', _merged(land_fast_forward(repo, 'ff', LINEAR)))
+    systemctl(_started_at(start))
+
+    assert _run(UNIT, str(task_id), '--repo', str(repo)) == NOT_YET
+
+
+def _author_and_committer_epochs(repo: Path, commit: str) -> list[int]:
+    shown = subprocess.run(
+        ['git', '-C', str(repo), 'show', '-s', '--format=%at %ct', commit],
+        check=True, capture_output=True, text=True, timeout=30,
+    )
+    return [int(epoch) for epoch in shown.stdout.split()]
+
+
+@pytest.fixture
+def rebased_landing(repo) -> tuple[str, str]:
+    """(landed_sha, pre_rebase_sha) of a task authored at AUTHORED and rebased onto main at REBASED."""
+    landed, pre_rebase = land_rebased(repo, 'rebased', authored_at=AUTHORED, rebased_at=REBASED)
+    assert _author_and_committer_epochs(repo, landed) == [
+        int(AUTHORED.timestamp()), int(REBASED.timestamp()),
+    ]
+    return landed, pre_rebase
+
+
+@pytest.mark.parametrize(('start', 'expected'), [
+    (AUTHORED + timedelta(minutes=30), NOT_YET),
+    (REBASED + timedelta(minutes=1), STARTED_AFTER),
+], ids=['between-authored-and-rebased', 'after-rebased'])
+def test_a_rebased_landing_lands_at_its_committer_time(
+    repo, systemctl, seed_task, rebased_landing, capsys, start, expected,
+):
+    landed, _ = rebased_landing
+    task_id = seed_task('done', _merged(landed))
+    systemctl(_started_at(int(start.timestamp())))
+
+    assert _run(UNIT, str(task_id), '--repo', str(repo)) == expected
+
+    out = capsys.readouterr().out
+    assert REBASED.isoformat() in out
+    assert AUTHORED.isoformat() not in out
+
+
+def test_a_real_child_process_sees_a_fast_forward_landing(repo, systemctl, seed_task):
+    task_id = seed_task('done', _merged(land_fast_forward(repo, 'ff', LINEAR)))
+    systemctl(_started_at(L + 60))
+
+    completed = run_on_own_time(
+        [sys.executable, predicate.__file__, UNIT, str(task_id), '--repo', str(repo)],
         budget=_CHILD_BUDGET_S,
     )
 
