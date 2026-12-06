@@ -44,8 +44,6 @@ from server.write_triage_harness import (
     search_candidate,
 )
 
-pytestmark = pytest.mark.medium
-
 _PROJECT_ID = 'dark_factory'
 _TICKET_ID ='tkt_0RRRC5AASJ9Z630VP4PCN9H376'
 _CLAIM_CONTENT = f'the follow-up was filed as ticket {_TICKET_ID}'
@@ -299,12 +297,14 @@ class TestBothServiceCallSitesCarryTheTag:
         assert result.get('unverified_claim', {}).get('claims'), f'{result!r}'
 
 
+@pytest.mark.medium
 class TestTaskClaimsAreNotJudged:
     """B16 and B17 of plans/fused-recall-relations-and-routes-prd.md (C8).
 
     A claim about a task is stored as written, and the reply's task_facts
     reports the task's live status. The same sentence naming an absent commit
-    is still tagged and escalated.
+    is still tagged and escalated, and so is that commit claim when it shares
+    the write with a task claim.
     """
 
     @staticmethod
@@ -355,5 +355,31 @@ class TestTaskClaimsAreNotJudged:
             'commit', _ABSENT_SHA, 'mismatch',
         ), entry
         assert _ABSENT_SHA in entry['observed'], entry
+        [esc] = _pending_escalations(Path(store.root))
+        assert esc.task_id == f'unverified-claim-{_ABSENT_SHA}'
+
+    @pytest.mark.asyncio
+    async def test_a_task_claim_beside_an_absent_commit_claim_leaves_the_commit_judged(
+        self, store: TaskFactsStore,
+    ):
+        init_distinct_git_repo(Path(store.root))
+        task_id = await store.add('Fix the flake')
+        service = self._service()
+        server, _ = served(store, service)
+
+        reply = await _call(
+            server,
+            content=(
+                f"task {task_id}'s fix has been applied. "
+                f'the fix landed in commit {_ABSENT_SHA}'
+            ),
+        )
+
+        assert 'error' not in reply, f'{reply!r}'
+        assert service.add_memory.call_args.kwargs.get('unverified_claim') is True
+        [entry] = reply['unverified_claim']['claims']
+        assert (entry['subject'], entry['ref'], entry['status']) == (
+            'commit', _ABSENT_SHA, 'mismatch',
+        ), entry
         [esc] = _pending_escalations(Path(store.root))
         assert esc.task_id == f'unverified-claim-{_ABSENT_SHA}'
