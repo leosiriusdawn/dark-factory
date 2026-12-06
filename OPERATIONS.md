@@ -5846,6 +5846,12 @@ Known residuals:
 - `os.stat`/`os.lstat` called by library code are not probes (`realpath`
   lstats every ancestor of what it resolves), so a library helper without its
   own patch that stats a repository path on a test's behalf is not seen.
+- The observer's own bookkeeping (resolving a path, probing whether it
+  exists, locating a spawned program) is never recorded as an access, even
+  when a test has installed its own wrapper over `os.stat`/`os.lstat`, which
+  still sees those calls. So I/O that a finalizer, a signal handler, or a user
+  object's `__fspath__` or `Mapping`/`Sequence` method runs while the observer
+  is doing its bookkeeping on that thread is not observed.
 - Any thread whose stack holds only library frames is attributed to the test
   running when it acts: a thread or loop callback still running work of an
   earlier test, and equally a background thread a library starts on its own
