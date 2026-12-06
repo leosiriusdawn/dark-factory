@@ -47,12 +47,19 @@ from orchestrator.verify_cmd import (
     split_chain_tail,
     strip_cwd,
 )
-from orchestrator.verify_evidence import Leg
+from orchestrator.verify_evidence import Leg, UnitOutcome, VerifyUnit, module_leg_name
 from orchestrator.verify_fallback_floor import (
     fallback_test_floor_reason,
     has_configured_suite,
 )
-from orchestrator.verify_selection import SelectionReason
+from orchestrator.verify_selection import (
+    LegDisposition,
+    LegSelection,
+    SelectedFile,
+    SelectionReason,
+    SelectorContext,
+    TaskSelectionRecord,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -2247,6 +2254,61 @@ def full_suite_type_check_modules(plan: Mapping[str, Any] | None) -> frozenset[s
         and run['cmd'] is not None
         and _leg_of_reason(run['reason']) is Leg.TYPE
         and not _is_sentinel_prefix(run['module_prefix'])
+    )
+
+
+def task_selection_record(
+    plan: Mapping[str, Any] | None,
+    units: Sequence[VerifyUnit] | None,
+    selector: SelectorContext,
+) -> TaskSelectionRecord | None:
+    """What the verify that ran *plan* selected per test file, read from
+    :meth:`VerifyPlan.to_dict`'s shape (``VerifyResult.plan``); a test leg
+    whose *units* replayed it whole is cached."""
+    if plan is None:
+        return None
+    runs = plan['runs']
+    if len(runs) == 1 and runs[0]['scope_kind'] == ScopeKind.TRIVIAL:
+        return TaskSelectionRecord(selector, ())
+    replayed = {unit.unit for unit in units or () if unit.outcome is UnitOutcome.CACHE_HIT}
+    runs_by_prefix: dict[str, list[Mapping[str, Any]]] = {}
+    for run in runs:
+        runs_by_prefix.setdefault(run['module_prefix'], []).append(run)
+    return TaskSelectionRecord(selector, tuple(
+        _leg_selection(prefix, prefix_runs, module_leg_name(prefix, Leg.TEST) in replayed)
+        for prefix, prefix_runs in runs_by_prefix.items()
+    ))
+
+
+def _leg_selection(prefix: str, runs: Sequence[Mapping[str, Any]], replayed: bool) -> LegSelection:
+    module = '' if _is_sentinel_prefix(prefix) else prefix
+    if replayed:
+        return LegSelection(module, LegDisposition.CACHED)
+    test_run = next((run for run in runs if _leg_of_reason(run['reason']) is Leg.TEST), None)
+    if test_run is None or test_run['cmd'] is None:
+        return LegSelection(module, LegDisposition.NOT_RUN)
+    if test_run['scope_kind'] == ScopeKind.FULL_SUITE or not test_run['scoped_targets']:
+        return LegSelection(module, LegDisposition.RAN_FULL)
+    if test_run['scope_kind'] == ScopeKind.FILE_SCOPED:
+        return LegSelection(module, LegDisposition.RAN_NARROWED, _selected_files(test_run))
+    return LegSelection(module, LegDisposition.NOT_RUN)
+
+
+def _selected_files(run: Mapping[str, Any]) -> tuple[SelectedFile, ...]:
+    """*run*'s targets grouped by file, each file kept by its first target's ``kept_by`` reason."""
+    kept_by = {target: SelectionReason(reason) for target, reason in run.get('kept_by', ())}
+    reasons: dict[str, SelectionReason | None] = {}
+    node_ids: dict[str, tuple[str, ...]] = {}
+    whole: set[str] = set()
+    for target in run['scoped_targets']:
+        path = _node_id_path(target)
+        reasons.setdefault(path, kept_by.get(target))
+        if target == path:
+            whole.add(path)
+        else:
+            node_ids[path] = (*node_ids.get(path, ()), target)
+    return tuple(
+        SelectedFile(path, reason, () if path in whole else node_ids[path]) for path, reason in reasons.items()
     )
 
 
