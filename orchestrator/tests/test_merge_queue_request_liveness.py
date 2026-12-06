@@ -1340,7 +1340,6 @@ class TestDeadInflightVerifyAborts:
         VERIFY_ABANDON_POLL_SECS tick (10x more often than the no-progress budget elapses), so only
         an extreme multi-hundred-ms event-loop stall could produce a false abort.
         """
-        from orchestrator.merge_lane.worker import PRODUCTION_CLOCK
         from orchestrator.verify_runner import HostLease
 
         never_release = asyncio.Event()
@@ -1350,11 +1349,9 @@ class TestDeadInflightVerifyAborts:
             git_ops, config, 'remote-crosscheck-real-write-a', 'rccrw.py', 'x=1\n',
         )
         q: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        # PRODUCTION_CLOCK, uniquely in this class: the REAL content-mtime
-        # probe walking the REAL merge worktree is this test's whole subject,
-        # so neither the probe nor the clock driving the budget may be faked —
-        # hence the rescaled sub-second budget below, and the real writes.
-        worker = make_lane(git_ops, q, clock=PRODUCTION_CLOCK)
+        # Production's own clock adapter: real monotonic time and the real content-mtime walk of
+        # merge_wt are this pair's subject; its CPU probe reports no process under merge_wt.
+        worker = make_lane(git_ops, q, clock=_real_content_clock())
         worker._register_owned_merge_worktree(item.merge_wt)
 
         worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
@@ -1414,7 +1411,7 @@ class TestDeadInflightVerifyAborts:
         test_remote_lease_content_mtime_seed_is_unconditional_before_first_dispatch_turn below, so
         this test stays a pure behavioural guard.
         """
-        from orchestrator.merge_lane.worker import PRODUCTION_CLOCK, InflightStatus
+        from orchestrator.merge_lane.worker import InflightStatus
         from orchestrator.verify_runner import HostLease
 
         never_release = asyncio.Event()
@@ -1424,11 +1421,10 @@ class TestDeadInflightVerifyAborts:
             git_ops, config, 'remote-crosscheck-no-progress-a', 'rccnp.py', 'x=1\n',
         )
         q: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        # PRODUCTION_CLOCK for the same reason as the positive twin above: the
-        # real probe reading the real static merge worktree is the subject, so
-        # the pair differ ONLY in whether anything writes to it.
+        # The positive twin's clock: production's adapter, real time and the real content walk of
+        # the static merge_wt, so the pair differ ONLY in whether anything writes to it.
         store = _RecordingEventStore()
-        worker = make_lane(git_ops, q, clock=PRODUCTION_CLOCK, event_store=store)
+        worker = make_lane(git_ops, q, clock=_real_content_clock(), event_store=store)
         worker._register_owned_merge_worktree(item.merge_wt)
 
         worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
