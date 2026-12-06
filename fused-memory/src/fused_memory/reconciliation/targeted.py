@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from shared.cancel_dispositions import (
-    CALLER_ACTIONS,
     CHILD_CANCELLING_ACTIONS,
     CancelDispositionEntryVariant,
 )
@@ -25,13 +24,8 @@ from fused_memory.memory_metadata import (
     is_reconciliation_completion_echo,
     normalize_supersedes,
 )
-from fused_memory.middleware.cancel_children_gate import disposition_for_parent
 from fused_memory.middleware.metadata_dict import raw_metadata_dict
-from fused_memory.middleware.task_interceptor import (
-    _extract_metadata_files,
-    _missing_files,
-    interceptor_write_succeeded,
-)
+from fused_memory.middleware.task_interceptor import interceptor_write_succeeded
 from fused_memory.models.invocation_ledger import InvocationLedger, LedgerRole
 from fused_memory.models.reconciliation import (
     MemoryHints,
@@ -40,7 +34,8 @@ from fused_memory.models.reconciliation import (
     RunType,
     VerificationVerdict,
 )
-from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope, resolve_project_id
+from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
+from fused_memory.reconciliation.cancel_backstop import CancelBackstop
 from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.reconciliation.journal import ReconciliationJournal
 from fused_memory.reconciliation.recon_prose_grammar import (
@@ -64,7 +59,6 @@ from fused_memory.reconciliation.task_filter import ACTIVE_TASK_STATUSES
 from fused_memory.reconciliation.verify import CodebaseVerifier
 from fused_memory.reconciliation.write_outcome import write_error_code
 from fused_memory.services.memory_service import MemoryService
-from fused_memory.services.orchestrator_detector import is_orchestrator_live_for
 from fused_memory.utils.clip_disclosure import fit_at_word
 from fused_memory.utils.validation import InputValidationError, require_project_root
 
@@ -77,13 +71,6 @@ if TYPE_CHECKING:
     from fused_memory.services.planned_episode_registry import PlannedEpisodeRegistry
 
 logger = logging.getLogger(__name__)
-
-# Reopen-reason prefix used by the cancellation sweep when it auto-cancels or
-# auto-blocks a descendant of a cancelled parent.  Recursion guard: when the
-# sweep's own writes fire `_on_task_cancelled` again on the descendant, the
-# inner handler short-circuits via `reason.startswith(...)` so the sweep
-# doesn't fan out a second time on each descendant.
-_PARENT_CANCELLED_REOPEN_PREFIX = 'parent_cancelled:'
 
 # Transitions after which a status snapshot naming the task may have gone
 # stale. They decide only WHEN the per-task sweep runs: it re-reads live
@@ -324,12 +311,10 @@ class TargetedReconciler:
             if handler is None:
                 result = {'task_id': task_id, 'actions': [], 'note': f'No handler for {transition}'}
             else:
-                # Only _on_task_cancelled consumes reopen_reason today (sweep
-                # recursion guard).  Threading it via **kwargs avoids touching
-                # the other handlers' signatures.
+                # Only _on_task_cancelled consumes cancel_cause; threading it via
+                # **kwargs avoids touching the other handlers' signatures.
                 handler_kwargs: dict[str, Any] = {}
                 if transition == 'cancelled':
-                    handler_kwargs['reopen_reason'] = reopen_reason
                     handler_kwargs['cancel_cause'] = cancel_cause
                 result = await handler(
                     task_id, scope, task_before, run_id,
@@ -1240,50 +1225,21 @@ class TargetedReconciler:
         task_before: dict,
         run_id: str,
         *,
-        reopen_reason: str | None = None,
         cancel_cause: CancelDispositionEntryVariant | None = None,
     ) -> dict:
-        """Task cancelled. Flag subtasks; sweep top-level dep-tree for orphans.
+        """Task cancelled: flag its live subtasks, then run the disposition-aware backstop
+        (reconciliation/cancel_backstop.py::CancelBackstop) over its live children.
 
-        The sweep classifies each non-terminal descendant (tasks where
-        ``metadata.spawned_from == task_id`` OR ``task_id`` is in ``dependencies``)
-        into one of three routes:
-
-        1. **Cancel** — deterministic orphan: top-level review-followup of A
-           (``spawned_from == A`` AND ``escalation_id`` set) whose declared
-           ``metadata.files`` (if any) no longer exist at ``project_root``.
-        2. **L1 escalate** — ambiguous descendant + orchestrator live for the
-           project. A blocking ``scope_violation`` escalation is filed.
-        3. **Block** — ambiguous descendant + orchestrator dead.
-           ``set_task_status('blocked', reopen_reason='parent_cancelled:<A>;
-           needs_recheck_against_main')`` + metadata.parent_cancelled = A.
-
-        Subtasks (``parent_id == task_id``) remain flag-only per the
-        pre-existing behaviour — out of scope for this sweep.
-
-        Recursion guard: when the sweep's own cancel/block writes fire
-        ``_on_task_cancelled`` again on the descendant, the inner call
-        short-circuits before touching the dep-tree.  Detection is via
-        ``reopen_reason.startswith('parent_cancelled:')`` — the sweep is
-        the only writer that uses that prefix.
+        A task the cancel-children gate itself cancelled by fold or moot is not swept: the
+        gate proved it had no live children. Without a wired interceptor the backstop is a
+        logged no-op, because a direct ``self.taskmaster`` write would bypass the
+        interceptor's gates and per-parent lock.
         """
         task = _extract_task(task_before)
         result: dict = {'task_id': task_id, 'actions': []}
-
-        # Recursion guard: skip when this cancellation was itself triggered
-        # by the sweep.  Without the guard, each cancel write would re-enter
-        # the handler and walk the dep-tree again — quadratic for a chain.
-        if (
-            reopen_reason
-            and reopen_reason.startswith(_PARENT_CANCELLED_REOPEN_PREFIX)
-        ):
-            return result
-        # A fold/moot executed by the cancel-children gate: the gate proved this
-        # child had no live children, so there is nothing to sweep.
         if cancel_cause is not None and cancel_cause.action in CHILD_CANCELLING_ACTIONS:
             return result
 
-        # Flag subtasks for review (preserved behaviour — out of sweep scope).
         subtasks = task.get('subtasks', []) or []
         active_subtasks = [
             s for s in subtasks
@@ -1296,222 +1252,22 @@ class TargetedReconciler:
                 'subtask_ids': [s.get('id') for s in active_subtasks],
             })
 
-        # Sweep top-level descendants — orphan review-followups + dependents.
-        sweep_actions = await self._sweep_cancelled_descendants(
-            parent_id=task_id,
-            project_root=scope.project_root,
-            run_id=run_id,
-        )
-        result['actions'].extend(sweep_actions)
-
-        return result
-
-    async def _sweep_cancelled_descendants(
-        self,
-        *,
-        parent_id: str,
-        project_root: ProjectRoot,
-        run_id: str,
-    ) -> list[dict]:
-        """Classify and route each non-terminal descendant of ``parent_id``.
-
-        Returns the list of actions taken so the caller can surface them in
-        the reconciliation result.  Failures are logged and swallowed so a
-        single descendant's I/O glitch doesn't abandon the rest of the sweep.
-
-        Requires ``self.task_interceptor`` to be wired (production wiring is
-        verified by ``TestServerWiringContract``); without it the sweep
-        no-ops because direct ``self.taskmaster`` writes would bypass the
-        per-project write_lock and the terminal-exit / done-provenance gates.
-        """
-        actions: list[dict] = []
         if self.task_interceptor is None:
             logger.warning(
-                'sweep: task_interceptor not wired; skipping descendant sweep '
-                'for cancelled parent %s',
-                parent_id,
+                'sweep: task_interceptor not wired; skipping the backstop for cancelled '
+                'parent %s',
+                task_id,
             )
-            return actions
-
-        try:
-            tasks_data = await self.taskmaster.get_tasks(project_root=project_root)
-        except Exception as e:
-            logger.warning(
-                'sweep: get_tasks failed for cancelled parent %s: %s',
-                parent_id, e,
-            )
-            return actions
-
-        # Detect malformed tasks_data; either not a dict, or 'tasks' present but not a list.
-        if not isinstance(tasks_data, dict):
-            logger.warning(
-                'sweep: get_tasks returned a non-dict for cancelled parent %s'
-                ' (type=%s, repr=%s); sweep aborted',
-                parent_id, type(tasks_data).__name__, repr(tasks_data)[:200],
-            )
-            actions.append({
-                'type': 'sweep_aborted',
-                'reason': 'malformed_get_tasks',
-                'parent_id': str(parent_id),
-            })
-            return actions
-
-        all_tasks = tasks_data.get('tasks', [])
-        if not isinstance(all_tasks, list):
-            logger.warning(
-                'sweep: get_tasks returned a non-list tasks key for cancelled parent %s'
-                ' (type=%s, repr=%s); sweep aborted',
-                parent_id, type(all_tasks).__name__, repr(all_tasks)[:200],
-            )
-            actions.append({
-                'type': 'sweep_aborted',
-                'reason': 'malformed_get_tasks',
-                'parent_id': str(parent_id),
-            })
-            return actions
-
-        orchestrator_live = is_orchestrator_live_for(project_root)
-        parent_id_str = str(parent_id)
-
-        # Lazy memo for the co-cancellation live re-check (task 1490).
-        # Populated at most once per sweep, only when an ambiguous descendant
-        # is encountered.  The initial get_tasks snapshot above (L548) may
-        # predate sibling-cancel DB commits because targeted reconciliation is
-        # fire-and-forget (task_interceptor.py:810-826) while user cancels are
-        # awaited sequentially — so sibling DB writes land before this
-        # background task re-reads.  A fresh re-read at decision time catches
-        # co-cancelled siblings that the stale snapshot missed.
-        #
-        # Tradeoff: if _live_status_map raises and returns {}, the memo is set
-        # to an empty dict, so all *subsequent* ambiguous descendants in this
-        # sweep also skip the re-read and fall through to escalate/block.  This
-        # is intentional: one transient failure short-circuits further attempts
-        # to avoid a per-descendant retry storm.  The fail-open behaviour
-        # (escalating/blocking rather than silently suppressing) preserves the
-        # genuine-orphan detection contract on infrastructure glitches.
-        live_status: dict[str, str] | None = None
-
-        for t in all_tasks:
-            if not isinstance(t, dict):
-                continue
-            tid = str(t.get('id', '') or '')
-            if not tid or tid == parent_id_str:
-                continue
-            if str(t.get('status', '') or '') in ('done', 'cancelled'):
-                continue
-
-            metadata = t.get('metadata') if isinstance(t.get('metadata'), dict) else {}
-            spawned_from = metadata.get('spawned_from') if isinstance(metadata, dict) else None
-            spawned_from_str = (
-                spawned_from if isinstance(spawned_from, str) and spawned_from else None
-            )
-            escalation_id_raw = (
-                metadata.get('escalation_id') if isinstance(metadata, dict) else None
-            )
-            escalation_id = (
-                escalation_id_raw
-                if isinstance(escalation_id_raw, str) and escalation_id_raw
-                else None
-            )
-            deps = task_dependency_ids(t)
-
-            is_spawn_from_parent = spawned_from_str == parent_id_str
-            is_dependent = parent_id_str in deps
-            if not is_spawn_from_parent and not is_dependent:
-                continue  # leave: unrelated top-level task
-
-            stamped = (
-                disposition_for_parent(
-                    metadata, resolve_project_id(project_root), int(parent_id_str),
-                )
-                if parent_id_str.isdecimal()
-                else None
-            )
-            if stamped is not None and stamped.action in CALLER_ACTIONS:
-                actions.append({
-                    'type': 'descendant_skipped_dispositioned',
-                    'task_id': tid,
-                    'parent_id': parent_id_str,
-                    'action': stamped.action.value,
-                })
-                continue
-
-            declared_files = _extract_metadata_files(t)
-            missing = (
-                _missing_files(project_root, declared_files) if declared_files else []
-            )
-            files_some_exist = bool(declared_files) and len(missing) < len(declared_files)
-
-            # Deterministic orphan: a review-followup (spawned_from + escalation_id)
-            # whose declared files don't exist on main.  Both signals must agree —
-            # spawned_from alone is "ambiguous", and file-evidence on main means
-            # the task may still be actionable.
-            deterministic_orphan = (
-                is_spawn_from_parent
-                and escalation_id is not None
-                and not files_some_exist
-            )
-
-            if deterministic_orphan:
-                # No co-cancellation guard needed here: _sweep_cancel_orphan
-                # emits a status transition to 'cancelled'.  If the dependent
-                # was co-cancelled by the user between the initial snapshot and
-                # now, the TaskInterceptor same-status guard
-                # (task_interceptor.py:620) returns {'no_op': True}, making
-                # this branch safely idempotent under the same race.
-                action = await self._sweep_cancel_orphan(
-                    task_id=tid, parent_id=parent_id_str, project_root=project_root,
-                    run_id=run_id,
-                )
-            else:
-                # Ambiguous route (escalate when orch live; block when orch dead).
-                # Before acting, do a lazy live re-read to detect co-cancelled
-                # siblings whose cancel DB write landed after the initial snapshot.
-                if live_status is None:
-                    live_status = await self._live_status_map(project_root)
-                if live_status.get(tid) == 'cancelled':
-                    action = {
-                        'type': 'descendant_skipped_co_cancelled',
-                        'task_id': tid,
-                        'parent_id': parent_id_str,
-                    }
-                elif orchestrator_live:
-                    action = await self._sweep_escalate_l1(
-                        task_id=tid,
-                        parent_id=parent_id_str,
-                        escalation_id=escalation_id,
-                        is_dependent=is_dependent,
-                        project_root=project_root,
-                        run_id=run_id,
-                    )
-                else:
-                    action = await self._sweep_block_orphan(
-                        task_id=tid,
-                        parent_id=parent_id_str,
-                        escalation_id=escalation_id,
-                        is_dependent=is_dependent,
-                        project_root=project_root,
-                        run_id=run_id,
-                    )
-
-            if action is not None:
-                actions.append(action)
-
-        return actions
-
-    async def _live_status_map(self, project_root: ProjectRoot) -> dict[str, str]:
-        """Return a fresh {str(task_id): str(status)} map for the project.
-
-        Called at most once per sweep (lazy-memoized by the caller) to detect
-        co-cancelled siblings whose status DB write landed after the initial
-        snapshot was taken.  Fails open to {} (see :meth:`_live_task_rows`),
-        so the ambiguous branch falls through to the existing escalate/block
-        path rather than silently dropping a genuine orphan.
-        """
-        return {
-            task_id: str(row.get('status', '') or '')
-            for task_id, row in (await self._live_task_rows(project_root)).items()
-        }
+            return result
+        backstop = CancelBackstop(
+            tasks=self.task_interceptor,
+            journal=self.journal,
+            escalation_queue_factory=self._escalation_queue_factory,
+        )
+        result['actions'].extend(await backstop.sweep(
+            parent_id=task_id, project_root=scope.project_root, run_id=run_id,
+        ))
+        return result
 
     async def _live_task_rows(self, project_root: ProjectRoot) -> dict[str, dict]:
         """Return a fresh {str(task_id): task row} map for the project.
@@ -1533,292 +1289,6 @@ class TargetedReconciler:
             for t in all_tasks
             if isinstance(t, dict)
         }
-
-    async def _sweep_cancel_orphan(
-        self, *, task_id: str, parent_id: str, project_root: ProjectRoot,
-        run_id: str,
-    ) -> dict | None:
-        """Auto-cancel a deterministic-orphan review-followup."""
-        reason = f'{_PARENT_CANCELLED_REOPEN_PREFIX}{parent_id}'
-        try:
-            assert self.task_interceptor is not None  # narrowed by caller
-            resp = await self.task_interceptor.set_task_status(
-                task_id=task_id,
-                status='cancelled',
-                project_root=project_root,
-                reopen_reason=reason,
-            )
-            if not interceptor_write_succeeded(resp):
-                error_code = write_error_code(resp)
-                logger.warning(
-                    'sweep: cancel rejected for orphan %s (parent %s): error=%r',
-                    task_id, parent_id, error_code,
-                )
-                await self.journal.add_run_action(
-                    run_id, 'skip', 'taskmaster', 'set_task_status',
-                    {
-                        'task_id': task_id,
-                        'parent_id': parent_id,
-                        'type': 'descendant_cancelled',
-                        'error': error_code,
-                    },
-                    causation_id=run_id,
-                )
-                return None
-            await self.journal.add_run_action(
-                run_id, 'write', 'taskmaster', 'set_task_status',
-                {
-                    'task_id': task_id,
-                    'parent_id': parent_id,
-                    'type': 'descendant_cancelled',
-                    'new_status': 'cancelled',
-                },
-                causation_id=run_id,
-            )
-        except Exception as e:
-            # A raising write (db locked, interceptor timeout) is the failure
-            # class most worth investigating, so it leaves the same durable row
-            # as a gate rejection -- otherwise `WHERE action_type='skip'`
-            # silently under-counts exactly there.  add_run_action swallows its
-            # own exceptions (journal.py::add_run_action), so this cannot mask e.
-            logger.warning(
-                'sweep: cancel failed for orphan %s (parent %s): %s',
-                task_id, parent_id, e,
-            )
-            await self.journal.add_run_action(
-                run_id, 'skip', 'taskmaster', 'set_task_status',
-                {
-                    'task_id': task_id,
-                    'parent_id': parent_id,
-                    'type': 'descendant_cancelled',
-                    'error': str(e)[:200],
-                },
-                causation_id=run_id,
-            )
-            return None
-        return {
-            'type': 'descendant_cancelled',
-            'task_id': task_id,
-            'parent_id': parent_id,
-            'reopen_reason': reason,
-        }
-
-    async def _sweep_block_orphan(
-        self,
-        *,
-        task_id: str,
-        parent_id: str,
-        escalation_id: str | None,
-        is_dependent: bool,
-        project_root: ProjectRoot,
-        run_id: str,
-    ) -> dict | None:
-        """Auto-block an ambiguous descendant + record parent_cancelled metadata.
-
-        Two-write pattern: set_task_status('blocked') first, then update_task
-        with ``append=True`` to merge parent_cancelled audit fields without
-        clobbering existing metadata (memory_hints / files / spawned_from).
-        Per feedback_set_task_status_replaces_metadata.md.
-        """
-        reason = (
-            f'{_PARENT_CANCELLED_REOPEN_PREFIX}{parent_id}; needs_recheck_against_main'
-        )
-        try:
-            assert self.task_interceptor is not None  # narrowed by caller
-            resp_status = await self.task_interceptor.set_task_status(
-                task_id=task_id,
-                status='blocked',
-                project_root=project_root,
-                reopen_reason=reason,
-            )
-            # Returning before the metadata block is what keeps the invariant
-            # "parent_cancelled / needs_recheck_against_main appear only on
-            # tasks this sweep actually blocked" true by construction --
-            # _unblock_veto_reason vetoes on exactly those keys, so stamping a
-            # still-pending task would silently park it.
-            if not interceptor_write_succeeded(resp_status):
-                error_code = write_error_code(resp_status)
-                logger.warning(
-                    'sweep: block (status) rejected for descendant %s '
-                    '(parent %s): error=%r',
-                    task_id, parent_id, error_code,
-                )
-                await self.journal.add_run_action(
-                    run_id, 'skip', 'taskmaster', 'set_task_status',
-                    {
-                        'task_id': task_id,
-                        'parent_id': parent_id,
-                        'type': 'descendant_blocked',
-                        'error': error_code,
-                    },
-                    causation_id=run_id,
-                )
-                return None
-            await self.journal.add_run_action(
-                run_id, 'write', 'taskmaster', 'set_task_status',
-                {
-                    'task_id': task_id,
-                    'parent_id': parent_id,
-                    'type': 'descendant_blocked',
-                    'new_status': 'blocked',
-                },
-                causation_id=run_id,
-            )
-        except Exception as e:
-            logger.warning(
-                'sweep: block (status) failed for descendant %s (parent %s): %s',
-                task_id, parent_id, e,
-            )
-            await self.journal.add_run_action(
-                run_id, 'skip', 'taskmaster', 'set_task_status',
-                {
-                    'task_id': task_id,
-                    'parent_id': parent_id,
-                    'type': 'descendant_blocked',
-                    'error': str(e)[:200],
-                },
-                causation_id=run_id,
-            )
-            return None
-
-        action: dict[str, Any] = {
-            'type': 'descendant_blocked',
-            'task_id': task_id,
-            'parent_id': parent_id,
-            'reopen_reason': reason,
-        }
-
-        meta: dict[str, Any] = {
-            'parent_cancelled': parent_id,
-            'needs_recheck_against_main': True,
-            'parent_cancelled_relation': 'dependent' if is_dependent else 'spawned_from',
-        }
-        if escalation_id:
-            meta['review_escalation_id'] = escalation_id
-
-        # Own try/except so a stamp failure never downgrades the landed status
-        # flip -- but try/except ALONE is not enough: update_task's gates return
-        # a rejection dict rather than raising, so a bare handler drops the
-        # stamp silently under exactly the deep-backlog conditions this sweep
-        # runs in, and _unblock_veto_reason reads the very keys it writes.  Full
-        # rationale for the capture/classify/mark pattern and the
-        # rejected-vs-failed split lives in targeted.py::_unblock_dependent;
-        # for the error code itself, in write_outcome.py::write_error_code.
-        try:
-            resp_meta = await self.task_interceptor.update_task(
-                task_id=task_id,
-                project_root=project_root,
-                metadata=json.dumps(meta),
-                append=True,
-            )
-            if not interceptor_write_succeeded(resp_meta):
-                error_code = write_error_code(resp_meta)
-                logger.warning(
-                    'sweep: block (metadata) rejected for descendant %s '
-                    '(parent %s): error=%r',
-                    task_id, parent_id, error_code,
-                )
-                await self.journal.add_run_action(
-                    run_id, 'skip', 'taskmaster', 'update_task',
-                    {
-                        'task_id': task_id,
-                        'parent_id': parent_id,
-                        'type': 'block_metadata_stamp',
-                        'error': error_code,
-                    },
-                    causation_id=run_id,
-                )
-                action['metadata_stamp'] = 'rejected'
-            else:
-                await self.journal.add_run_action(
-                    run_id, 'write', 'taskmaster', 'update_task',
-                    {
-                        'task_id': task_id,
-                        'parent_id': parent_id,
-                        'type': 'block_metadata_stamp',
-                    },
-                    causation_id=run_id,
-                )
-        except Exception as e:
-            logger.warning(
-                'sweep: block (metadata) failed for descendant %s (parent %s): %s',
-                task_id, parent_id, e,
-            )
-            action['metadata_stamp'] = 'failed'
-            await self.journal.add_run_action(
-                run_id, 'skip', 'taskmaster', 'update_task',
-                {
-                    'task_id': task_id,
-                    'parent_id': parent_id,
-                    'type': 'block_metadata_stamp',
-                    'error': str(e)[:200],
-                },
-                causation_id=run_id,
-            )
-        return action
-
-    async def _sweep_escalate_l1(
-        self,
-        *,
-        task_id: str,
-        parent_id: str,
-        escalation_id: str | None,
-        is_dependent: bool,
-        project_root: ProjectRoot,
-        run_id: str,
-    ) -> dict | None:
-        """File an L1 escalation for an ambiguous descendant when orch is live.
-
-        Journals the filing as write/skip under ``escalation``/``submit``
-        through :meth:`_journal_l1_filed` / :meth:`_journal_l1_failed`, symmetric with
-        :meth:`_sweep_cancel_orphan` and :meth:`_sweep_block_orphan`.
-        """
-        factory = self._escalation_queue_factory
-        if factory is None:
-            logger.debug(
-                'sweep: escalation pkg unavailable; cannot file L1 for orphan %s',
-                task_id,
-            )
-            return None
-        relation = 'dependent' if is_dependent else 'review-followup'
-        summary = (
-            f'Task {task_id} orphaned: parent {parent_id} cancelled '
-            f'({relation})'
-        )
-        detail_lines = [
-            f'Parent task {parent_id} was cancelled.',
-            f'This task is a {relation} of the cancelled parent; its scope likely '
-            'references artifacts that only existed on the parent branch.',
-            'Decide whether to expand_scope (re-scope against main) or abort_task '
-            '(cancel as orphan).',
-        ]
-        if escalation_id:
-            detail_lines.append(f'Originating review escalation: {escalation_id}')
-        detail = '\n'.join(detail_lines)
-        filing = {
-            'task_id': task_id,
-            'parent_id': parent_id,
-            'type': 'descendant_escalated',
-        }
-
-        try:
-            esc_id = await asyncio.to_thread(
-                file_reconciler_l1, factory, project_root,
-                task_id=task_id,
-                severity='blocking',
-                category='scope_violation',
-                summary=summary,
-                detail=detail,
-                suggested_action='expand_scope|abort_task',
-            )
-        except Exception as e:
-            logger.warning(
-                'sweep: L1 escalate failed for orphan %s (parent %s): %s',
-                task_id, parent_id, e,
-            )
-            await self._journal_l1_failed(run_id, filing, e)
-            return None
-        return await self._journal_l1_filed(run_id, filing, esc_id)
 
     async def _escalate_contradicted_l1(
         self,
@@ -1845,7 +1315,8 @@ class TargetedReconciler:
           sparse-memory `done` tasks, ~17 events/month fleet-wide, and
           `contradicted` is historically rare — so the watcher triages
           instead of a tuned cutoff, and a per-file archive scan on the hot
-          path buys nothing.  `_sweep_escalate_l1` files without one too.
+          path buys nothing.  The cancel backstop's residue record
+          (cancel_backstop.py::CancelBackstop) files without one too.
         - `risk_identified` is EXISTING category vocabulary.  Do NOT mint a
           new one: the `Escalation` model's own comment makes the NEXT
           category addition an enum promotion (task 3709), which this must
@@ -1853,17 +1324,14 @@ class TargetedReconciler:
         - NO task-status mutation anywhere (INV-3, esc-3105-3).  Nothing
           auto-closes or auto-reopens on an LLM verdict; this is an alert
           for a human, not an action.
-        - NO `is_orchestrator_live_for` gate, deliberately UNLIKE the
-          `_sweep_escalate_l1` call site in `_sweep_cancelled_descendants`,
-          which files an L1 only when the target project's orchestrator
-          holds a live lock.  That gate is a CHOICE BETWEEN TWO DURABLE
-          ACTIONS — escalate when a watcher can see it, else
-          `_sweep_block_orphan`, which records the same finding in-band as a
-          status transition — so nothing is lost on either arm.  Here there
-          is no second arm to fall back to, because the bullet above forbids
-          the status mutation that would be it: gating on liveness would
-          simply DISCARD a contradiction whenever the target project's
-          orchestrator happened to be down.  Liveness is a point-in-time
+        - NO `is_orchestrator_live_for` gate, deliberately UNLIKE the cancel
+          backstop (cancel_backstop.py::CancelBackstop), whose liveness read
+          only ADDS an in-band block of dependent children when no
+          orchestrator is live; its record is filed either way.  Gating this
+          filing on liveness would simply DISCARD a contradiction whenever the
+          target project's orchestrator happened to be down, because the
+          bullet above forbids the status mutation that could stand in for
+          it.  Liveness is a point-in-time
           read of a lock file, while the escalation queue is a durable
           on-disk queue precisely so a watcher that starts later still
           drains it.  Accepted cost, stated so it is a recorded decision and
@@ -1874,8 +1342,8 @@ class TargetedReconciler:
 
         Returns the action dict for `result['actions']`, or None when the
         escalation package is unavailable or the filing failed.  A filing is
-        journaled through :meth:`_journal_l1_filed` / :meth:`_journal_l1_failed`,
-        the same as in :meth:`_sweep_escalate_l1`; an unavailable package stays
+        journaled through :meth:`_journal_l1_filed` / :meth:`_journal_l1_failed`
+        as an ``escalation``/``submit`` row; an unavailable package stays
         journal-silent.
         """
         factory = self._escalation_queue_factory
@@ -2005,9 +1473,8 @@ class TargetedReconciler:
         edge that restriction would have rejected is closed by the live
         status re-read in :meth:`_unblock_dependent` instead.
 
-        No recursion guard analogous to ``_PARENT_CANCELLED_REOPEN_PREFIX``
-        is needed: ``TaskInterceptor.STATUS_TRIGGERS`` excludes ``'pending'``,
-        so this write fires no nested ``reconcile_task``.
+        No recursion guard is needed: ``TaskInterceptor.STATUS_TRIGGERS``
+        excludes ``'pending'``, so this write fires no nested ``reconcile_task``.
 
         Builds the ``{str(id): status}`` map once from the caller's single
         ``get_tasks`` snapshot instead of the old nested
@@ -2024,8 +1491,7 @@ class TargetedReconciler:
             if isinstance(t, dict)
         }
 
-        # Two tri-state lazy memos, mirroring the `live_status` memo idiom
-        # in targeted.py::_sweep_cancelled_descendants. Each is populated at
+        # Two tri-state lazy memos. Each is populated at
         # most once per sweep, and only when the FIRST blocked dependent
         # reaches it -- so a sweep with no blocked dependents does no extra
         # I/O at all -- and a failure is remembered, not retried, for the
@@ -2143,9 +1609,8 @@ class TargetedReconciler:
         """Flip one 'blocked' dependent to 'pending' now its deps are done.
 
         Requires ``self.task_interceptor`` to be wired — mirrors the guard
-        used by ``_sweep_cancelled_descendants``: a direct
-        ``self.taskmaster`` write would bypass the per-project write_lock and
-        the status-FSM gates.
+        in ``_on_task_cancelled``: a direct ``self.taskmaster`` write would
+        bypass the per-project write_lock and the status-FSM gates.
 
         Checks run cheapest-first, before any write is attempted: the
         interceptor-wired guard (above) -> ``_unblock_veto_reason`` (pure,
@@ -2166,9 +1631,9 @@ class TargetedReconciler:
         ``(in-progress, *)`` never runs against it (see
         :meth:`_sweep_unblock_dependents`), so this re-read is the only thing
         standing between a stale snapshot and a live task -- the same
-        staleness class ``targeted.py::_sweep_cancelled_descendants`` guards
-        with ``_live_status_map``. It is placed last, immediately before the
-        writes, to keep the window as small as possible.
+        staleness class cancel_backstop.py::CancelBackstop guards with its one
+        live re-read. It is placed last, immediately before the writes, to
+        keep the window as small as possible.
 
         Everything past the interceptor guard — the veto checks, the re-read,
         the write, and classifying its response — runs inside one try/except
@@ -2367,8 +1832,8 @@ class TargetedReconciler:
             # the journal. Structural, not a workaround -- set_task_status
             # writes only its fixed audit-field set, and the backend
             # write-authority floor refuses a status write routed through
-            # update_task -- so this mirrors the two-write split in
-            # targeted.py::_sweep_block_orphan.
+            # update_task -- so this mirrors the two-write split of the
+            # block route in cancel_backstop.py::CancelBackstop.
             #
             # metadata_mode='merge' (never append=True, whose additive
             # semantics keep the OLD value on scalar collision -- see
@@ -2573,9 +2038,9 @@ def _unblock_veto_reason(dependent: dict) -> str | None:
 
     * ``'parent_cancelled'`` — ``metadata.parent_cancelled`` or
       ``metadata.needs_recheck_against_main`` is truthy: exactly the shape
-      ``_sweep_block_orphan`` stamps when it deliberately blocks an
-      ambiguous descendant of a cancelled parent. Unblocking it here would
-      silently undo that sweep's decision.
+      the block route of cancel_backstop.py::CancelBackstop stamps when it
+      deliberately blocks a dependent of a cancelled parent. Unblocking it
+      here would silently undo that decision.
     * ``'external_deps'`` — ``metadata.external_deps`` is a non-empty
       dict/list: only ``Scheduler._apply_external_dep_policy`` can evaluate
       live cross-project statuses, so this reconciler must abstain rather
