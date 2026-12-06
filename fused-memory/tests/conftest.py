@@ -691,19 +691,17 @@ def build_memory_service(make_backend):
 def make_graph_driver():
     """Factory fixture: returns a callable(graphs) -> a real _MultiTenantFalkorDriver over *graphs*.
 
-    The driver runs over a FalkorDB double whose ``select_graph(name)`` answers
-    ``graphs[name]``; names are the canonical group ids the backend selects.  Pass
-    it as ``make_backend(config, driver=...)`` instead of assigning
-    ``backend._driver._get_graph``.
+    The driver runs over ``fake_falkordb(graphs)``, which answers
+    ``select_graph(name)`` and ``list_graphs()`` from *graphs*; names are the
+    canonical group ids the backend selects.  Pass the driver as
+    ``make_backend(config, driver=...)``.
     """
-    from _graph_access_fake import wired_graph
+    from _graph_access_fake import fake_falkordb
 
     from fused_memory.backends.graphiti_client import _MultiTenantFalkorDriver
 
     def _factory(graphs: Mapping[str, Any]) -> _MultiTenantFalkorDriver:
-        falkor = MagicMock()
-        falkor.select_graph.side_effect = lambda name: wired_graph(graphs, name)
-        return _MultiTenantFalkorDriver(falkor_db=falkor)
+        return _MultiTenantFalkorDriver(falkor_db=fake_falkordb(graphs))
 
     return _factory
 
@@ -767,8 +765,8 @@ def make_backend_over_fake_graphiti():
     ) -> GraphitiBackend:
         backend = GraphitiBackend(config, registered_graph_ids=registered_graph_ids)
         backend.client = fake  # type: ignore[assignment]
-        backend._client_for = MagicMock(return_value=fake)  # type: ignore[method-assign]
-        backend._driver_for = MagicMock(return_value=None)  # type: ignore[method-assign]
+        backend._client_for = MagicMock(return_value=fake)  # type: ignore[method-assign]  # debt: task 12925
+        backend._driver_for = MagicMock(return_value=None)  # type: ignore[method-assign]  # debt: task 12925
         install_identity_mocks(backend)  # type: ignore[arg-type]
         return backend
 

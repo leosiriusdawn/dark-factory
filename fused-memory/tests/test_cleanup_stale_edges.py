@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _fm_helpers import extract_params, pydantic_spec
+from _graph_access_fake import FakeGraphAccess
 
 from fused_memory.backends.graphiti_client import GraphitiBackend
 from fused_memory.config.schema import FusedMemoryConfig
@@ -24,13 +25,12 @@ class TestQueryEdgesByTimeRange:
 
     @pytest.mark.asyncio
     async def test_returns_matching_edges(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         rows = [
             ['uuid-1', 'Alice is related to Bob', 'is_related', '2026-03-22T17:51:00', '2026-03-22T18:00:00'],
             ['uuid-2', 'Bob knows Carol', 'knows', '2026-03-22T18:00:00', None],
         ]
         graph = make_graph_mock(rows)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.query_edges_by_time_range(
             start='2026-03-22T17:50:00',
             end='2026-03-22T18:15:00',
@@ -46,9 +46,8 @@ class TestQueryEdgesByTimeRange:
 
     @pytest.mark.asyncio
     async def test_returns_empty_when_no_matches(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.query_edges_by_time_range(
             start='2026-03-22T17:50:00',
             end='2026-03-22T18:15:00',
@@ -68,9 +67,8 @@ class TestQueryEdgesByTimeRange:
 
     @pytest.mark.asyncio
     async def test_passes_time_params_to_query(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         start = '2026-03-22T17:50:00'
         end = '2026-03-22T18:15:00'
         await backend.query_edges_by_time_range(start=start, end=end, group_id='test')
@@ -83,9 +81,8 @@ class TestQueryEdgesByTimeRange:
     @pytest.mark.asyncio
     async def test_uses_ro_query_not_query(self, mock_config, make_backend, make_graph_mock):
         """query_edges_by_time_range uses ro_query (read-only path) and never calls graph.query."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.query_edges_by_time_range(
             start='2026-03-22T17:50:00',
             end='2026-03-22T18:15:00',
@@ -104,7 +101,6 @@ class TestBulkRemoveEdges:
 
     @pytest.mark.asyncio
     async def test_deletes_matching_edges(self, mock_config, make_backend):
-        backend = make_backend(mock_config)
         # Two calls: pre-count returns [[3]], DELETE returns empty
         pre_count_result = MagicMock()
         pre_count_result.result_set = [[3]]
@@ -112,7 +108,7 @@ class TestBulkRemoveEdges:
         delete_result.result_set = []
         graph_mock = MagicMock()
         graph_mock.query = AsyncMock(side_effect=[pre_count_result, delete_result])
-        backend._driver._get_graph = MagicMock(return_value=graph_mock)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph_mock}))
         uuids = ['uuid-1', 'uuid-2', 'uuid-3']
         count = await backend.bulk_remove_edges(uuids, group_id='test')
         assert count == 3
@@ -120,9 +116,8 @@ class TestBulkRemoveEdges:
 
     @pytest.mark.asyncio
     async def test_handles_empty_uuid_list(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         count = await backend.bulk_remove_edges([], group_id='test')
         assert count == 0
         # Should not query at all for empty list
@@ -136,7 +131,6 @@ class TestBulkRemoveEdges:
 
     @pytest.mark.asyncio
     async def test_passes_uuid_list_to_query(self, mock_config, make_backend):
-        backend = make_backend(mock_config)
         # Two calls: pre-count then DELETE
         pre_count_result = MagicMock()
         pre_count_result.result_set = [[2]]
@@ -144,7 +138,7 @@ class TestBulkRemoveEdges:
         delete_result.result_set = []
         graph_mock = MagicMock()
         graph_mock.query = AsyncMock(side_effect=[pre_count_result, delete_result])
-        backend._driver._get_graph = MagicMock(return_value=graph_mock)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph_mock}))
         uuids = ['uuid-a', 'uuid-b']
         await backend.bulk_remove_edges(uuids, group_id='test')
         # Verify the DELETE call (second call) passes uuids as params
@@ -161,7 +155,6 @@ class TestBulkRemoveEdges:
         Pass 3 UUIDs but simulate only 2 existing in FalkorDB via pre-count query.
         The return value must be 2, not 3.
         """
-        backend = make_backend(mock_config)
 
         # Pre-count result: 2 of 3 UUIDs exist as edges
         pre_count_result = MagicMock()
@@ -173,7 +166,7 @@ class TestBulkRemoveEdges:
 
         graph_mock = MagicMock()
         graph_mock.query = AsyncMock(side_effect=[pre_count_result, delete_result])
-        backend._driver._get_graph = MagicMock(return_value=graph_mock)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph_mock}))
 
         uuids = ['uuid-1', 'uuid-2', 'uuid-3']
         count = await backend.bulk_remove_edges(uuids, group_id='test')

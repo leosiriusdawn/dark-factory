@@ -43,10 +43,10 @@ from __future__ import annotations
 
 import dataclasses
 from collections import OrderedDict, defaultdict
-from unittest.mock import MagicMock
 
 import pytest
 from _falkor_index_doubles import LIVE_HEADER, TRAP_PRESENT
+from _graph_access_fake import FakeGraphAccess
 from graphiti_core.driver.driver import GraphProvider
 from graphiti_core.graph_queries import get_fulltext_indices, get_range_indices
 
@@ -1101,9 +1101,8 @@ class TestListIndicesColumnBinding:
     async def test_entity_type_binds_to_the_entitytype_column(
         self, mock_config, make_backend, make_graph_mock,
     ):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([LIVE_ROW_RELATES_TO], header=LIVE_HEADER)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         records = await backend.list_indices(group_id='test')
 
@@ -1131,9 +1130,8 @@ class TestListIndicesColumnBinding:
             [],
             OrderedDict({'uuid': OrderedDict()}),
         ]
-        backend = make_backend(mock_config)
         graph = make_graph_mock([reordered_row], header=reordered_header)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         records = await backend.list_indices(group_id='test')
 
@@ -1156,9 +1154,8 @@ class TestListIndicesColumnBinding:
         cannot be trusted at all, so it fails closed and names what it saw.
         """
         header_without_entitytype = [c for c in LIVE_HEADER if c[1] != 'entitytype']
-        backend = make_backend(mock_config)
         graph = make_graph_mock([LIVE_ROW_RELATES_TO], header=header_without_entitytype)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         with pytest.raises(ValueError) as excinfo:
             await backend.list_indices(group_id='test')
@@ -1172,9 +1169,8 @@ class TestListIndicesColumnBinding:
         self, mock_config, make_backend, make_graph_mock,
     ):
         """The readiness column ``drop_vector_indices``' settle barrier reads (task 4777)."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([LIVE_ROW_RELATES_TO], header=LIVE_HEADER)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         records = await backend.list_indices(group_id='test')
 
@@ -1195,9 +1191,8 @@ class TestListIndicesColumnBinding:
         row_without_status = [
             v for i, v in enumerate(LIVE_ROW_RELATES_TO) if LIVE_HEADER[i][1] != 'status'
         ]
-        backend = make_backend(mock_config)
         graph = make_graph_mock([row_without_status], header=header_without_status)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         with pytest.raises(IndexHeaderShapeError) as excinfo:
             await backend.list_indices(group_id='test')
@@ -1217,11 +1212,10 @@ class TestListIndicesColumnBinding:
         validated only against fiction would be validated against the exact
         failure shape this PRD exists to remove.
         """
-        backend = make_backend(mock_config)
         graph = make_graph_mock(
             [LIVE_ROW_RELATES_TO, LIVE_ROW_ENTITY], header=LIVE_HEADER,
         )
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         actual = normalize_index_records(await backend.list_indices(group_id='test'))
 
@@ -1238,9 +1232,8 @@ class TestListIndicesColumnBinding:
         self, mock_config, make_backend, make_graph_mock,
     ):
         """Guards the read-only guarantee test_list_indices_integration.py pins live."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([LIVE_ROW_RELATES_TO], header=LIVE_HEADER)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         await backend.list_indices(group_id='test')
 

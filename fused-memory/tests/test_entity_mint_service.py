@@ -34,6 +34,7 @@ from _fm_helpers import (
     identity_lock_held_by_another_task,
     install_identity_mocks,
 )
+from _graph_access_fake import FakeGraphAccess
 from shared.testing_virtual_clock import virtual_clock_test
 
 from fused_memory.backends.graphiti_client import _PROVENANCE_RANK_ORDER, IdentityLockBusy
@@ -170,9 +171,8 @@ class TestMintBranchRoundTrips:
     async def test_the_mint_branch_reads_the_name_exactly_once_under_the_lock(
         self, build_memory_service, mock_config, make_backend, make_graph_mock,
     ):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({_PROJECT: graph}))
         backend.client.embedder.create = AsyncMock(return_value=[0.1])
         svc = build_memory_service(mock_config, graphiti=backend)
 

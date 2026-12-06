@@ -2243,7 +2243,7 @@ async def test_every_incomplete_project_names_why_in_the_artifact():
     # fake so the expectation is the layer's own wording rather than a copy
     # of it pasted into this file, which would keep passing after a rewording
     # that had stopped reaching the artifact.
-    short_query_reason = (await _mod._paged_ro_query(
+    short_query_reason = (await paged_read.paged_ro_query(
         _mod._QueryFnGraph(
             _FakeMovingCorpusQuery(_fake_rows(40), cap=_PAGE_SIZE, counts=[50, 51]),
         ),
@@ -2253,7 +2253,7 @@ async def test_every_incomplete_project_names_why_in_the_artifact():
     )).reason
     assert short_query_reason, 'the paginator must have something to say'
 
-    page_cap_reason = (await _mod._paged_ro_query(
+    page_cap_reason = (await paged_read.paged_ro_query(
         _mod._QueryFnGraph(_FakeCappedEdgeQuery(_fake_rows(50), cap=_PAGE_SIZE)),
         _mod._EDGE_PAGE_CYPHER,
         _mod._EDGE_COUNT_CYPHER,

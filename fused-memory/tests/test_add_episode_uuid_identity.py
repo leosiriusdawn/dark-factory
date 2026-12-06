@@ -794,12 +794,12 @@ async def _live_episodic_count(graph_name: str, episode_uuid: str) -> tuple[int,
 
     DEVIATION from step-11 as written, recorded here and in esc-3561-10: the
     step names ``_fm_helpers.assert_ro_query_only`` for this. That helper
-    installs a MagicMock over ``backend._driver._get_graph`` and asserts a
-    backend METHOD used ro_query; against a live graph it would return canned
-    rows and make this test vacuous — the exact opposite of its purpose. Its
-    stated rationale ("so the test cannot mutate the graph it is inspecting")
-    is what ``ro_query`` delivers directly, so the rationale is honoured and
-    only the mechanism differs.
+    awaits a backend METHOD call on a backend whose graph provider serves a
+    graph DOUBLE, and asserts the call used ro_query; here it would read the
+    double's canned rows and make this test vacuous — the exact opposite of
+    its purpose. Its stated rationale ("so the test cannot mutate the graph
+    it is inspecting") is what ``ro_query`` delivers directly, so the
+    rationale is honoured and only the mechanism differs.
     """
     from falkordb.asyncio import FalkorDB
 

@@ -27,6 +27,7 @@ from _fm_helpers import (
     make_rebuild_detail,
     pydantic_spec,
 )
+from _graph_access_fake import FakeGraphAccess
 from _read_policy_logs import node_read_warnings
 from _rebuild_service_results import rebuild_service_result
 
@@ -252,13 +253,12 @@ class TestListEntityNodes:
     @pytest.mark.asyncio
     async def test_returns_entity_nodes(self, mock_config, make_backend, make_graph_mock):
         """Returns list of dicts with uuid/name/summary keys."""
-        backend = make_backend(mock_config)
         rows = [
             ['uuid-1', 'Alice', 'Alice knows Bob'],
             ['uuid-2', 'Bob', 'Bob lives in London'],
         ]
         graph = make_graph_mock(rows)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.list_entity_nodes(group_id='test')
         assert len(result) == 2
         assert result[0] == {'uuid': 'uuid-1', 'name': 'Alice', 'summary': 'Alice knows Bob'}
@@ -267,28 +267,25 @@ class TestListEntityNodes:
     @pytest.mark.asyncio
     async def test_empty_graph_returns_empty_list(self, mock_config, make_backend, make_graph_mock):
         """Returns empty list when no Entity nodes exist."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.list_entity_nodes(group_id='test')
         assert result == []
 
     @pytest.mark.asyncio
     async def test_null_summary_defaults_to_empty_string(self, mock_config, make_backend, make_graph_mock):
         """Nodes with NULL summary field return empty string."""
-        backend = make_backend(mock_config)
         rows = [['uuid-1', 'Alice', None]]
         graph = make_graph_mock(rows)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.list_entity_nodes(group_id='test')
         assert result[0]['summary'] == ''
 
     @pytest.mark.asyncio
     async def test_uses_ro_query(self, mock_config, make_backend, make_graph_mock):
         """Uses ro_query (read-only) for the list operation."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.list_entity_nodes(group_id='test')
         # Paginated (task 4340): a census probe plus N pages, so "exactly one
         # query" no longer describes the shape. The load-bearing half of the
@@ -2569,10 +2566,8 @@ class TestStructuralRefusalNeverBlanksSummaries:
             [f'u{i}', f'e{i}', f'a real summary for {i}', f'edge-{i}']
             for i in range(self.ENTITY_COUNT)
         ]
-        backend = make_backend(mock_config)
-        backend._driver._get_graph = MagicMock(
-            return_value=_DualCorpusGraph(node_rows, edge_rows)
-        )
+        graph = _DualCorpusGraph(node_rows, edge_rows)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         # THE SPY: the write we are pinning the ABSENCE of.
         backend.update_node_summary = AsyncMock(return_value=None)
 
@@ -2646,12 +2641,11 @@ class TestBulkAndSingleRefreshShareTheEdgePopulation:
     async def test_both_reads_use_the_shared_active_edge_predicate(
         self, mock_config, make_backend
     ):
-        backend = make_backend(mock_config)
         graph = _DualCorpusGraph(
             node_rows=[['u1', 'Task 99', 'stale']],
             edge_rows=[['u1', 'e1', 'Task 99 depends on Task 98', 'DEPENDS_ON']],
         )
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         backend.update_node_summary = AsyncMock()
 
         # The bulk path's whole-graph edge read...
