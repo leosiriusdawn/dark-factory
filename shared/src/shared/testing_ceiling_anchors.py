@@ -218,7 +218,7 @@ def registered_anchors() -> tuple[CeilingAnchor, ...]:
     )
 
 
-def _require(holds: bool, invariant: str, field: str, value: object) -> None:
+def _require_retirement(holds: bool, invariant: str, field: str, value: object) -> None:
     if not holds:
         raise ValueError(f'a retired measurement {invariant}; got {field}={value!r}')
 
@@ -238,11 +238,11 @@ class RetiredMeasurement:
     replaced_by: str
 
     def __post_init__(self) -> None:
-        _require(bool(self.leg), 'names its verify leg', 'leg', self.leg)
-        _require(bool(self.junit_module), 'names its junit module', 'junit_module', self.junit_module)
-        _require('::' not in self.junit_module, 'names a module, not a test', 'junit_module', self.junit_module)
-        _require(self.before.tzinfo is not None, 'is cut at an aware instant', 'before', self.before)
-        _require(bool(self.replaced_by), 'cites what replaced the code', 'replaced_by', self.replaced_by)
+        _require_retirement(bool(self.leg), 'names its verify leg', 'leg', self.leg)
+        _require_retirement(bool(self.junit_module), 'names its junit module', 'junit_module', self.junit_module)
+        _require_retirement('::' not in self.junit_module, 'names a module, not a test', 'junit_module', self.junit_module)
+        _require_retirement(self.before.tzinfo is not None, 'is cut at an aware instant', 'before', self.before)
+        _require_retirement(bool(self.replaced_by), 'cites what replaced the code', 'replaced_by', self.replaced_by)
 
     def covers(self, leg: str, classname: str, stamp: datetime) -> bool:
         """True iff a row of *leg* whose junit classname is *classname*, stamped *stamp*, measured the replaced code."""
