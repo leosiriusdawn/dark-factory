@@ -1738,15 +1738,16 @@ class TestServerWiringContract:
         )
 
     def test_task_interceptor_wired_to_targeted_reconciler(self):
-        """server/main.py must assign targeted.task_interceptor = task_interceptor
-        after both TargetedReconciler and TaskInterceptor are constructed, so that
-        _on_task_blocked routes metadata writes through the per-project write_lock
-        (task 1136 locking invariant).
+        """server/main.py hands targeted.task_interceptor the TaskInterceptor built over
+        ``targeted``: the name assigned to ``targeted.task_interceptor`` is bound to a
+        ``TaskInterceptor(...)`` call whose second positional argument is ``targeted``.
 
-        Uses AST analysis of server/main.py to verify the wiring assignment is present.
-        This catches the regression where the wiring line is accidentally removed from
-        server/main.py — something the unit test above cannot detect because it only
-        exercises the wired code path, not the wiring step itself.
+        Its consumers are reconciliation/cancel_backstop.py::CancelBackstop, whose late
+        moot call must reach the interceptor whose per-parent lock and reconcile trigger
+        it shares, and _on_task_blocked, whose metadata writes go through that
+        interceptor's per-project write_lock (task 1136). AST analysis catches the wiring
+        line being removed or pointed at another interceptor, which a test of the wired
+        code path cannot.
         """
         import ast
         import pathlib
@@ -1756,14 +1757,13 @@ class TestServerWiringContract:
             / 'src' / 'fused_memory' / 'server' / 'main.py'
         )
         assert main_py.exists(), f'server/main.py not found at {main_py}'
-
         tree = ast.parse(main_py.read_text())
+        assigns = [node for node in ast.walk(tree) if isinstance(node, ast.Assign)]
 
-        # Walk every node looking for:  targeted.task_interceptor = <anything>
-        # The assignment may appear inside an `if targeted is not None:` guard —
-        # ast.walk descends into all children so it finds it regardless of nesting.
-        found = any(
-            isinstance(node, ast.Assign)
+        wired = {
+            node.value.id
+            for node in assigns
+            if isinstance(node.value, ast.Name)
             and any(
                 isinstance(t, ast.Attribute)
                 and isinstance(t.value, ast.Name)
@@ -1771,14 +1771,24 @@ class TestServerWiringContract:
                 and t.attr == 'task_interceptor'
                 for t in node.targets
             )
-            for node in ast.walk(tree)
-        )
+        }
+        built_over_targeted = {
+            target.id
+            for node in assigns
+            if isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id == 'TaskInterceptor'
+            and len(node.value.args) >= 2
+            and isinstance(node.value.args[1], ast.Name)
+            and node.value.args[1].id == 'targeted'
+            for target in node.targets
+            if isinstance(target, ast.Name)
+        }
 
-        assert found, (
-            'server/main.py must assign targeted.task_interceptor after TaskInterceptor '
-            'is constructed. This wiring ensures _on_task_blocked routes metadata writes '
-            'through the per-project write_lock (task 1136). '
-            'Restore the assignment in server/main.py if this assertion fails.'
+        assert wired, 'server/main.py must assign targeted.task_interceptor a name'
+        assert wired <= built_over_targeted, (
+            f'targeted.task_interceptor is assigned {sorted(wired)}, but only '
+            f'{sorted(built_over_targeted)} are bound to TaskInterceptor(<backend>, targeted, ...)'
         )
 
 
