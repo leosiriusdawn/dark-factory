@@ -14,7 +14,8 @@ from typing import Any, Protocol
 from orchestrator.verify_cache.modes import CacheMode
 from orchestrator.verify_spec_shared import canonical_json
 
-_PROSE_RUN_KEYS = frozenset({'reason'})
+#: Run keys that record why a run was planned, never what it executes.
+_PROVENANCE_RUN_KEYS = frozenset({'reason', 'kept_by'})
 
 #: The unit module of a run that had no ModuleConfig (the global commands).
 GLOBAL_MODULE = '__global__'
@@ -267,7 +268,7 @@ def units_from_wire(units: Iterable[VerifyUnit | Mapping[str, Any]]) -> tuple[Ve
 
 
 def plan_hash(plan: Mapping[str, Any] | None) -> str | None:
-    """sha256 of the plan's rendered runs minus their prose; None when no plan ran.
+    """sha256 of the plan's rendered runs minus their provenance; None when no plan ran.
 
     Keys are denied rather than allowed, so a new execution-relevant run field
     can only make two hashes more distinct, never collide them.
@@ -279,12 +280,12 @@ def plan_hash(plan: Mapping[str, Any] | None) -> str | None:
 
 
 def run_spec_hash(run: Mapping[str, Any]) -> str:
-    """sha256 of one rendered run minus its prose, by the same deny-list as :func:`plan_hash`."""
+    """sha256 of one rendered run minus its provenance, by the same deny-list as :func:`plan_hash`."""
     return hashlib.sha256(canonical_json(_execution_spec(run)).encode()).hexdigest()
 
 
 def _execution_spec(run: Mapping[str, Any]) -> dict[str, Any]:
-    return {key: value for key, value in run.items() if key not in _PROSE_RUN_KEYS}
+    return {key: value for key, value in run.items() if key not in _PROVENANCE_RUN_KEYS}
 
 
 class VerifyEvidence(Protocol):

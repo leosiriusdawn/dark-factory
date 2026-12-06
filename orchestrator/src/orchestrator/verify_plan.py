@@ -52,6 +52,7 @@ from orchestrator.verify_fallback_floor import (
     fallback_test_floor_reason,
     has_configured_suite,
 )
+from orchestrator.verify_selection import SelectionReason
 
 logger = logging.getLogger(__name__)
 
@@ -265,6 +266,12 @@ class PlannedRun:
     untouched through ``verify._executed_fallback_plan``'s
     ``dataclasses.replace``-based reconciliation, which a ``VerifyCmd``-hosted
     field would not.
+
+    ``kept_by`` names, in ``scoped_targets`` order, the targets a selection
+    exception kept and which exception kept each; a target it omits was
+    selected by the base rule. **Invariant: every key is a scoped target**,
+    pinned by tests for the reason above. It is provenance, so
+    ``verify_evidence.plan_hash`` ignores it like ``reason``.
     """
 
     module_prefix: str
@@ -272,6 +279,7 @@ class PlannedRun:
     scope_kind: ScopeKind
     reason: str
     scoped_targets: tuple[str, ...] = ()
+    kept_by: tuple[tuple[str, SelectionReason], ...] = ()
 
     def to_dict(self) -> dict:
         """Render as a plain JSON-native dict (D3) — see ``_verify_cmd_to_dict``."""
@@ -281,6 +289,7 @@ class PlannedRun:
             'scope_kind': str(self.scope_kind),
             'reason': self.reason,
             'scoped_targets': list(self.scoped_targets),
+            'kept_by': [[target, str(reason)] for target, reason in self.kept_by],
         }
 
 
@@ -1003,6 +1012,7 @@ def _derive_module_runs(
                     mc.prefix, test_cmd, ScopeKind.FILE_SCOPED,
                     'pytest: file-scoped to touched test file(s)',
                     scoped_targets=tuple(collectable_tests),
+                    kept_by=_kept_as(collectable_tests, SelectionReason.TOUCHED_KEPT),
                 ))
         else:
             runs.append(PlannedRun(
@@ -1072,7 +1082,18 @@ def _task_role_production_pytest_run(
         'whole-tree guard family instead of the owning-module full suite (task-3294 floor '
         'narrowed by gate 5702); the full suite runs at the merge gate',
         scoped_targets=targets,
+        kept_by=(
+            *_kept_as(collectable_tests, SelectionReason.TOUCHED_KEPT),
+            *_kept_as(
+                [member for member in guard_family if member not in collectable_tests],
+                SelectionReason.REPO_WIDE_KEPT,
+            ),
+        ),
     )
+
+
+def _kept_as(targets: Sequence[str], reason: SelectionReason) -> tuple[tuple[str, SelectionReason], ...]:
+    return tuple((target, reason) for target in dict.fromkeys(targets))
 
 
 def _task_3294_floor_run(
@@ -1526,6 +1547,7 @@ def _fallback_pytest_decision(kinds: dict[str, FileKind], test_command: str) -> 
             ScopeKind.FILE_SCOPED,
             'pytest: file-scoped to touched test file(s)',
             scoped_targets=tuple(collectable_tests),
+            kept_by=_kept_as(collectable_tests, SelectionReason.TOUCHED_KEPT),
         )
     return PlannedRun(
         FALLBACK_PREFIX, None, ScopeKind.SKIPPED,
@@ -1663,14 +1685,21 @@ def _file_scoped_slot_run(
     prior: PlannedRun | None,
     targets: tuple[str, ...],
     extra: str,
+    kept: SelectionReason | None,
 ) -> PlannedRun:
-    """The FILE_SCOPED pytest run of *targets*, its reason *prior*'s plus *extra*, which names the added tests."""
+    """The FILE_SCOPED pytest run of *targets*, its reason *prior*'s plus *extra*, which names the added tests.
+
+    The added tests are kept by *kept*, or by the base rule when it is None.
+    """
+    prior_targets = prior.scoped_targets if prior else ()
+    added = [target for target in targets if target not in prior_targets]
     return PlannedRun(
         prefix,
         scope_prefix_to_keyword(test_command, 'pytest', list(targets)),
         ScopeKind.FILE_SCOPED,
         f'{prior.reason}; plus {extra}' if prior else f'pytest: {extra}',
         scoped_targets=targets,
+        kept_by=(*(prior.kept_by if prior else ()), *(() if kept is None else _kept_as(added, kept))),
     )
 
 
@@ -1703,7 +1732,7 @@ def _consumer_pytest_run(
             'run too and are NOT executed by it',
         )
     return _file_scoped_slot_run(
-        prefix, test_command, prior, targets, f'consumer test(s) of behavioural artifact(s) {artifacts}',
+        prefix, test_command, prior, targets, f'consumer test(s) of behavioural artifact(s) {artifacts}', None,
     )
 
 
@@ -2003,7 +2032,9 @@ def _with_screen_tests(
     checks = f'merge screen check(s) {", ".join(check_ids)}'
     return _merge_into_pytest_slot(
         runs, mc, _SCREEN_ONLY_SKIP_REASON,
-        lambda prior: _file_scoped_slot_run(mc.prefix, test_command, prior, _slot_targets(prior, node_ids), checks),
+        lambda prior: _file_scoped_slot_run(
+            mc.prefix, test_command, prior, _slot_targets(prior, node_ids), checks, SelectionReason.REPO_WIDE_KEPT,
+        ),
     )
 
 

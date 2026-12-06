@@ -380,6 +380,7 @@ class TestPlannedRun:
             'scope_kind': 'file_scoped',
             'reason': 'file-scoped collectable test',
             'scoped_targets': ['a/test_x.py'],
+            'kept_by': [],
         }
         json.dumps(d)  # D3: must not raise.
 
@@ -447,7 +448,7 @@ class TestVerifyPlan:
         assert d['runs'][0]['scope_kind'] == 'full_suite'
         assert d['runs'][1] == {
             'module_prefix': 'shared', 'cmd': None, 'scope_kind': 'skipped',
-            'reason': 'no files under prefix', 'scoped_targets': [],
+            'reason': 'no files under prefix', 'scoped_targets': [], 'kept_by': [],
         }
         # D3: round-trips through the real json module byte-for-byte as data.
         assert json.loads(json.dumps(d)) == d
