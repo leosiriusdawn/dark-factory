@@ -111,6 +111,17 @@ def _run(*argv: str) -> int:
         return exc.code
 
 
+def _evidence(kind: predicate.LandingEvidence, commit: str) -> str:
+    return f'({kind} {commit})'
+
+
+def _main_tip(repo: Path) -> str:
+    return subprocess.run(
+        ['git', '-C', str(repo), 'rev-parse', 'main'],
+        check=True, capture_output=True, text=True, timeout=30,
+    ).stdout.strip()
+
+
 def test_a_unit_started_after_the_landing_passes(repo, systemctl, capsys):
     fake = systemctl(_started_at(M + 60))
 
@@ -120,6 +131,7 @@ def test_a_unit_started_after_the_landing_passes(repo, systemctl, capsys):
     out = capsys.readouterr().out
     assert LANDED.isoformat() in out
     assert (LANDED + timedelta(seconds=60)).isoformat() in out
+    assert _evidence(predicate.LandingEvidence.MERGE_MARKER, _main_tip(repo)) in out
 
 
 @pytest.mark.parametrize('start', [M - 60, M], ids=['before', 'same-second'])
@@ -192,12 +204,15 @@ def test_a_real_child_process_passes_when_the_unit_started_after(repo, systemctl
 # ── Linear landings: no merge marker, so the done task's done_provenance commit is the landing ──
 
 def test_a_unit_started_after_a_fast_forward_landing_passes(repo, systemctl, seed_task, capsys):
-    task_id = seed_task('done', _merged(land_fast_forward(repo, 'ff', LINEAR)))
+    landed = land_fast_forward(repo, 'ff', LINEAR)
+    task_id = seed_task('done', _merged(landed))
     systemctl(_started_at(L + 60))
 
     assert _run(UNIT, str(task_id), '--repo', str(repo)) == STARTED_AFTER
 
-    assert LINEAR.isoformat() in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert LINEAR.isoformat() in out
+    assert _evidence(predicate.LandingEvidence.DONE_PROVENANCE, landed) in out
 
 
 @pytest.mark.parametrize('start', [L - 60, L], ids=['before', 'same-second'])
@@ -244,6 +259,7 @@ def test_a_rebased_landing_lands_at_its_committer_time(
     out = capsys.readouterr().out
     assert REBASED.isoformat() in out
     assert AUTHORED.isoformat() not in out
+    assert _evidence(predicate.LandingEvidence.DONE_PROVENANCE, landed) in out
 
 
 def test_a_real_child_process_sees_a_fast_forward_landing(repo, systemctl, seed_task):
@@ -314,12 +330,10 @@ def test_a_pending_task_with_an_unmerged_branch_is_not_yet(repo, systemctl, seed
     assert _not_landed(capsys.readouterr().out, task_id)
 
 
-def test_an_unreachable_task_store_is_an_error_naming_the_task(repo, systemctl, monkeypatch, capsys):
+def test_an_unreachable_task_store_is_an_error_naming_the_task(repo, systemctl, capsys):
     systemctl(_started_at(FAR_AFTER))
 
-    with refused_port() as port:
-        monkeypatch.setenv('FUSED_MEMORY_MCP_URL', f'http://127.0.0.1:{port}')
-        assert _run(UNIT, '909', '--repo', str(repo)) == ERROR
+    assert _run(UNIT, '909', '--repo', str(repo)) == ERROR
 
     assert 'task 909' in capsys.readouterr().err
 
@@ -354,9 +368,7 @@ def test_a_provenance_that_is_not_an_object_is_an_error(repo, systemctl, seed_ta
     assert f'task {task_id}' in capsys.readouterr().err
 
 
-def test_a_merge_marker_landing_needs_no_task_store(repo, systemctl, monkeypatch):
+def test_a_merge_marker_landing_needs_no_task_store(repo, systemctl):
     systemctl(_started_at(M + 60))
 
-    with refused_port() as port:
-        monkeypatch.setenv('FUSED_MEMORY_MCP_URL', f'http://127.0.0.1:{port}')
-        assert _run(UNIT, '42', '--repo', str(repo)) == STARTED_AFTER
+    assert _run(UNIT, '42', '--repo', str(repo)) == STARTED_AFTER
