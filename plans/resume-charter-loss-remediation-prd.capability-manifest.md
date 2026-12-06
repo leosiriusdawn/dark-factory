@@ -98,7 +98,7 @@ material corrections are recorded as amendments in PRD §7c.
   (`data_dir / 'recon-config'`); creator
   `reconciliation/stages/base.py:244`. **PASS**
 - Stale claim to correct → wired:
-  `orchestrator/src/orchestrator/agents/landlock_exec.py:20-23`
+  `shared/src/shared/sandbox/landlock_exec.py` (module docstring)
   ("redirected to a per-task CLAUDE_CONFIG_DIR inside the worktree").
   **PASS**
 - RED premise (no recon transcript since 2026-07-18; probe DENIED) —
