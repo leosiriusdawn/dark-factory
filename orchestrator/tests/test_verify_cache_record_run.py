@@ -443,7 +443,6 @@ class TestRedUnderRecording:
         assert recording_session[recording.RECORD_ENV] == '1'
         assert not {recording.RECORD_ENV, recording.RECORD_DIR_ENV, recording.COVERAGE_ENV} & rerun.keys(), rerun
         assert (rerun['DF_VERIFY_CACHE'], rerun['DF_VERIFY_ROLE']) == ('off', 'merge')
-        assert 'PROJECT_ROOT' not in rerun
         assert len(tree.sessions('alpha')) == 1
         logs = list((tree.root / 'logs').rglob('beta.log'))
         assert sorted('recorded one' in log.read_text() for log in logs) == [False, True], logs
@@ -462,6 +461,21 @@ class TestRedUnderRecording:
         assert not [line for line in lines if '::' in line], lines
         assert await tree.recorded('beta') == set()
         assert await tree.recorded('alpha') == {f'{_TEST_FILES["alpha"]}::test_one'}
+
+    @pytest.mark.defect('12728')
+    @pytest.mark.asyncio
+    async def test_a_red_test_the_rerun_names_from_the_tree_root_is_its_module_relative_red_test(self, tree, capsys):
+        tree.module(
+            'alpha', output=_red_output(('alpha/tests/test_a.py::test_one', 'AssertionError: test_one')), rc=1,
+            shard=_shard(_shard_test('alpha')), recorded=(_red_alpha('test_one'), 1),
+        )
+
+        rc, lines = await _record(tree, capsys)
+
+        assert rc == 0, lines
+        assert _named_under(lines, '# alpha: not recorded: its session ended red (rc=1)') == [
+            '#   FAILED alpha:tests/test_a.py:test_one - AssertionError: test_one',
+        ], lines
 
     @pytest.mark.defect('12728')
     @pytest.mark.asyncio
@@ -515,6 +529,9 @@ class TestRedUnderRecording:
         assert rc == 1, lines
         failure = _failure_line(lines, 'alpha')
         assert 'rerun unrecorded' in failure and 'rc=3' in failure, lines
+        assert _named_under(lines, failure) == [
+            '#   FAILED alpha:tests/test_a.py:test_one - AssertionError: test_one',
+        ], lines
         assert _tail_under(lines, 'alpha') == [f'{_QUOTED}INTERNALERROR> boom'], lines
 
     @pytest.mark.defect('12728')
