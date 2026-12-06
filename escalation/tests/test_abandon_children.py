@@ -501,7 +501,8 @@ class TestCascadeOrder:
         assert _order(_view(Q, _row(P)), _view(P, _row(Q))) == (P, Q)
 
     def test_an_unreadable_view_constrains_nothing(self) -> None:
-        assert _order(ViewUnavailable(P, 'timed out'), _view(C1)) == (C1, P)
+        assert _order(_view(P, _row(C1)), _view(C1)) == (C1, P)
+        assert _order(ViewUnavailable(P, 'timed out'), _view(C1)) == (P, C1)
 
     def test_an_external_row_is_not_a_cascade_child(self) -> None:
         assert _order(_view(P, _external_row(Q)), _view(Q)) == (P, Q)

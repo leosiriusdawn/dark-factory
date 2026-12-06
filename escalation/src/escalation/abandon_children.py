@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
 
+from pydantic import ValidationError
 from shared.cancel_dispositions import (
     CANCEL_CHILDREN_SKILL,
     CancelChildrenInvalid,
@@ -19,6 +20,8 @@ from shared.cancel_dispositions import (
     CancelChildrenView,
     ChildDispositionVariant,
     ChildKey,
+    ChildRelation,
+    ChildRow,
     ExternalChild,
     FoldDisposition,
     RepointDisposition,
@@ -26,9 +29,12 @@ from shared.cancel_dispositions import (
     children_to_json,
     parse_children,
     parse_superseded_by,
+    qualified_task_ref,
     rows_to_json,
 )
 from shared.task_statuses import TERMINAL
+
+from escalation.models import Escalation, EvidenceEntry
 
 __all__ = [
     'ABANDON_ACTION',
@@ -36,10 +42,15 @@ __all__ = [
     'Clear',
     'PreflightVerdict',
     'Refused',
+    'TaskCancelArgs',
     'ViewUnavailable',
     'WouldRefuse',
+    'cascade_order',
+    'cascade_task_args',
+    'child_row_evidence',
     'parse_abandon_dispositions',
     'preflight_verdict',
+    'refusal_rows',
     'unverified',
 ]
 
@@ -314,3 +325,112 @@ def preflight_verdict(
         if verdict is not None:
             return verdict
     return Clear()
+
+
+@dataclass(frozen=True)
+class TaskCancelArgs:
+    """The cancel-with-children arguments of one task's cancel; an empty field sends nothing."""
+
+    children: dict[str, dict[str, Any]] | None = None
+    superseded_by: list[int] | None = None
+    co_cancelled: list[int] | None = None
+
+    def kwargs(self) -> dict[str, Any]:
+        """The set_task_status keyword arguments these send."""
+        fields = {
+            'children': self.children,
+            'superseded_by': self.superseded_by,
+            'co_cancelled': self.co_cancelled,
+        }
+        return {name: value for name, value in fields.items() if value}
+
+    @classmethod
+    def from_record(cls, escalation: Escalation) -> TaskCancelArgs:
+        """A single abandon's arguments: the record's map unfiltered, so the gate judges it."""
+        return cls(
+            children=escalation.children or None, superseded_by=escalation.superseded_by or None
+        )
+
+
+def _cascade_children(
+    task: int, view: CancelChildrenView | ViewUnavailable | None, cascade: frozenset[int]
+) -> frozenset[int]:
+    """The cascade tasks the view lists as task's live local children."""
+    if not isinstance(view, CancelChildrenView):
+        return frozenset()
+    return frozenset(
+        row.id for row in view.children
+        if row.relation != ChildRelation.EXTERNAL_DEPENDENT and row.id in cascade and row.id != task
+    )
+
+
+def cascade_task_args(
+    task: int,
+    view: CancelChildrenView | ViewUnavailable,
+    *,
+    children_json: Mapping[str, dict[str, Any]] | None,
+    superseded_by: Sequence[int] | None,
+    cascade: frozenset[int],
+) -> TaskCancelArgs:
+    """One cascade task's arguments: its own keys of the flat map, its cascade children
+    co-cancelled, the superseders unfiltered. The gate refuses a key that is not the task's
+    child and a co-cancelled id outside its family, so both are filtered per task."""
+    own_keys = (
+        {row.key for row in view.children} if isinstance(view, CancelChildrenView) else set()
+    )
+    children = {key: value for key, value in (children_json or {}).items() if key in own_keys}
+    return TaskCancelArgs(
+        children=children or None,
+        superseded_by=list(superseded_by) if superseded_by else None,
+        co_cancelled=sorted(_cascade_children(task, view, cascade)) or None,
+    )
+
+
+def cascade_order(
+    views: Mapping[int, CancelChildrenView | ViewUnavailable], cascade: frozenset[int]
+) -> tuple[int, ...]:
+    """The cascade's tasks, each after every cascade task its view lists as a live child.
+
+    Ties go to the lowest id; a cycle is broken by taking the lowest id left, so the order
+    is total and deterministic. An unreadable view constrains nothing.
+    """
+    waits_on = {task: _cascade_children(task, views.get(task), cascade) for task in cascade}
+    remaining = set(cascade)
+    order: list[int] = []
+    while remaining:
+        ready = [task for task in remaining if not waits_on[task] & remaining]
+        task = min(ready or remaining)
+        order.append(task)
+        remaining.remove(task)
+    return tuple(order)
+
+
+def child_row_evidence(row: ChildRow, *, measured_at: str) -> EvidenceEntry:
+    """The one rendering of a child row as an escalation's raw observation."""
+    return EvidenceEntry(
+        observation=(
+            f'child task {row.id} {row.title!r}: status={row.status.value}, '
+            f'relation={row.relation.value}, declared_files_total={row.declared_files_total}, '
+            'declared_files_missing_from_main_total='
+            f'{row.declared_files_missing_from_main_total}, '
+            f'depends_on_superseder={row.depends_on_superseder}, '
+            f'named_superseder={row.named_superseder}, '
+            f'has_live_children={row.has_live_children}'
+        ),
+        measured_at=measured_at,
+        ref=f'task:{qualified_task_ref(row.project_id, row.id)}',
+    )
+
+
+_ROW_FIELDS = ('children', 'grandchildren')
+
+
+def refusal_rows(payload: Mapping[str, Any]) -> tuple[ChildRow, ...]:
+    """The child rows a refusal payload carries (a nested refusal's grandchildren), or ()."""
+    raw = next((payload[name] for name in _ROW_FIELDS if name in payload), None)
+    if not isinstance(raw, list | tuple):
+        return ()
+    try:
+        return tuple(ChildRow.model_validate(item) for item in raw)
+    except ValidationError:
+        return ()
