@@ -14,11 +14,19 @@ import json
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
 from _fm_git_repos import _init_git_repo
+from shared.cancel_dispositions import (
+    CancelDispositionEntryVariant,
+    ChildDisposition,
+    DispositionSource,
+    entries_to_json,
+    stamp_entry,
+)
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.backends.task_backend_types import StatusWriteNotPersistedResult
@@ -35,6 +43,9 @@ from fused_memory.services.write_journal import WriteJournal
 EVENT_PEEK_LIMIT = 1000
 CHECKOUT_FILE = 'seed.txt'
 """The one file every checkout's main holds, for rows that declare a file present on main."""
+
+STAMPED_AT = datetime(2026, 11, 10, tzinfo=UTC)
+"""The stamped_at of every entry canceller_entry builds."""
 
 BackendFactory = Callable[[TaskmasterConfig], SqliteTaskBackend]
 JournalFactory = Callable[[Path], WriteJournal]
@@ -135,6 +146,26 @@ class Stack:
 StackBuilder = Callable[..., Awaitable[Stack]]
 
 
+def canceller_entry(disposition: dict[str, Any], parent_ref: str) -> CancelDispositionEntryVariant:
+    """*disposition* as the entry a canceller named 'tester' stamps for *parent_ref*."""
+    return stamp_entry(
+        ChildDisposition.model_validate(disposition).root,
+        parent=parent_ref,
+        stamped_at=STAMPED_AT,
+        stamped_by='tester',
+        source=DispositionSource.CANCELLER,
+    )
+
+
+async def stamp_entries(stack: Stack, task_id: str, *entries: CancelDispositionEntryVariant) -> None:
+    """Write *entries* as the task's cancel_dispositions straight to the store, gates bypassed."""
+    await stack.backend.update_task(
+        task_id, stack.root,
+        metadata=json.dumps({'cancel_dispositions': entries_to_json(entries)}),
+        metadata_mode='merge',
+    )
+
+
 class StackFactory:
     """Builds Stacks under one directory; close() closes every one it built."""
 
@@ -218,6 +249,7 @@ class ScriptedBackend(SqliteTaskBackend):
         self.update_calls: Counter[str] = Counter()
         self.lose_status_for: set[str] = set()
         self.fail_read_for: set[str] = set()
+        self.fail_update_for: set[str] = set()
 
     async def get_task(self, task_id: str, project_root: str, tag: str | None = None) -> dict:
         if task_id in self.fail_read_for:
@@ -262,6 +294,8 @@ class ScriptedBackend(SqliteTaskBackend):
         return await super().add_dependency(task_id, depends_on, project_root, tag)
 
     async def update_task(self, task_id: str, project_root: str, *args: Any, **kwargs: Any) -> Any:
+        if task_id in self.fail_update_for:
+            raise RuntimeError(f'injected update_task failure for task {task_id}')
         if (held := self.hold_update.get(task_id)) is not None:
             self.holding.set()
             await held.wait()

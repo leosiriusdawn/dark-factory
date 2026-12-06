@@ -12,10 +12,8 @@ import json
 from collections import Counter
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -26,23 +24,22 @@ from _fm_cancel_children_stack import (
     Stack,
     StackBuilder,
     StackFactory,
+    canceller_entry,
     recording_journal,
     scripted,
+    stamp_entries,
 )
 from mcp.server.fastmcp.exceptions import ToolError
 from shared.cancel_dispositions import (
     CancelDispositionEntry,
     CancelDispositionEntryVariant,
-    ChildDisposition,
     ChildRow,
     DispositionSource,
     FoldEntry,
     InvalidEntries,
+    MootEntry,
     RepointEntry,
-    co_cancelled_entry,
-    entries_to_json,
     parse_entries,
-    stamp_entry,
 )
 from shared.task_metadata import parse_metadata
 
@@ -50,8 +47,6 @@ from fused_memory.config.reload import apply_reload
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.middleware.cancel_children_gate import LOOKUP_PAGE, find_all
 from fused_memory.models.scope import KNOWN_PROJECT_ROOTS_ENV
-from fused_memory.reconciliation.journal import ReconciliationJournal
-from fused_memory.reconciliation.targeted import TargetedReconciler
 
 pytestmark = pytest.mark.medium
 
@@ -596,126 +591,6 @@ async def test_a_refusal_is_not_recorded_for_idempotent_replay(build_stack: Stac
     assert (await stack.read(family.parent))['status'] == 'cancelled'
 
 
-# The two §4.11 transition-window edits to the old backstop sweep (targeted.py).
-
-_STAMPED_AT = datetime(2026, 11, 10, tzinfo=UTC)
-
-
-def _entry(disposition: dict[str, Any], parent_ref: str) -> CancelDispositionEntryVariant:
-    return stamp_entry(
-        ChildDisposition.model_validate(disposition).root,
-        parent=parent_ref,
-        stamped_at=_STAMPED_AT,
-        stamped_by='tester',
-        source=DispositionSource.CANCELLER,
-    )
-
-
-async def _stamp(stack: Stack, task_id: str, *entries: CancelDispositionEntryVariant) -> None:
-    await stack.backend.update_task(
-        task_id, stack.root,
-        metadata=json.dumps({'cancel_dispositions': entries_to_json(entries)}),
-        metadata_mode='merge',
-    )
-
-
-async def _sweeping_reconciler(stack: Stack, tmp_path: Path) -> TargetedReconciler:
-    journal = ReconciliationJournal(tmp_path / f'recon-{stack.project_id}-{id(stack)}')
-    await journal.initialize()
-    reconciler = TargetedReconciler(
-        AsyncMock(), stack.backend, journal, stack.config, event_buffer=stack.event_buffer,
-        usage_gate=None,
-    )
-    reconciler.task_interceptor = stack.interceptor
-    return reconciler
-
-
-async def _reconcile_cancel(
-    reconciler: TargetedReconciler,
-    stack: Stack,
-    task_id: str,
-    cancel_cause: CancelDispositionEntryVariant | None = None,
-) -> dict[str, Any]:
-    return await reconciler.reconcile_task(
-        task_id=task_id,
-        transition='cancelled',
-        project_id=stack.project_id,
-        task_before=await stack.read(task_id),
-        project_root=stack.root,
-        cancel_cause=cancel_cause,
-    )
-
-
-def _sweep_actions(result: dict[str, Any]) -> list[dict[str, Any]]:
-    return [
-        action for action in result['actions']
-        if str(action.get('type', '')).startswith('descendant_')
-    ]
-
-
-@pytest.mark.asyncio
-async def test_the_old_sweep_skips_children_the_canceller_dispositioned(
-    build_stack: StackBuilder, tmp_path: Path,
-) -> None:
-    stack = await build_stack()
-    parent = await stack.seed('cancelled', 'P')
-    other_parent = await stack.seed('pending', 'Q')
-    superseder = await stack.seed('pending', 'S')
-    keep = await stack.seed('pending', 'C_keep', dependencies=[parent])
-    repoint = await stack.seed('pending', 'C_repoint', {'spawned_from': parent})
-    plain = await stack.seed('pending', 'C_plain', dependencies=[parent])
-    co = await stack.seed('pending', 'C_co', dependencies=[parent])
-    elsewhere = await stack.seed('pending', 'C_other_parent', dependencies=[parent])
-    await _stamp(stack, keep, _entry({'action': 'keep'}, stack.ref(parent)))
-    await _stamp(stack, repoint, _entry(
-        {'action': 'repoint', 'onto': [int(superseder)]}, stack.ref(parent),
-    ))
-    await _stamp(stack, co, co_cancelled_entry(
-        parent=stack.ref(parent), stamped_at=_STAMPED_AT, stamped_by='tester',
-        source=DispositionSource.CANCELLER,
-    ))
-    await _stamp(stack, elsewhere, _entry({'action': 'keep'}, stack.ref(other_parent)))
-    reconciler = await _sweeping_reconciler(stack, tmp_path)
-
-    result = await _reconcile_cancel(reconciler, stack, parent)
-
-    skipped = [a for a in result['actions'] if a['type'] == 'descendant_skipped_dispositioned']
-    assert sorted((a['task_id'], a['parent_id'], a['action']) for a in skipped) == sorted([
-        (keep, parent, 'keep'), (repoint, parent, 'repoint'),
-    ])
-    statuses = {task: (await stack.read(task))['status'] for task in (keep, repoint, plain, co, elsewhere)}
-    assert statuses == {
-        keep: 'pending', repoint: 'pending', plain: 'blocked', co: 'blocked', elsewhere: 'blocked',
-    }
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ('cause', 'sweeps'),
-    [('moot', False), ('fold', False), (None, True), ('keep', True)],
-)
-async def test_a_fold_or_moot_cause_does_not_re_enter_the_sweep(
-    build_stack: StackBuilder, tmp_path: Path, cause: str | None, sweeps: bool,
-) -> None:
-    stack = await build_stack()
-    parent = await stack.seed('cancelled', 'P')
-    superseder = await stack.seed('pending', 'S')
-    child = await stack.seed('cancelled', 'C', dependencies=[parent])
-    grandchild = await stack.seed('pending', 'D', dependencies=[child])
-    dispositions: dict[str, dict[str, Any]] = {
-        'moot': {'action': 'moot'},
-        'fold': {'action': 'fold', 'into': int(superseder)},
-        'keep': {'action': 'keep'},
-    }
-    cancel_cause = None if cause is None else _entry(dispositions[cause], stack.ref(parent))
-    reconciler = await _sweeping_reconciler(stack, tmp_path)
-
-    result = await _reconcile_cancel(reconciler, stack, child, cancel_cause)
-
-    assert bool(_sweep_actions(result)) is sweeps, result
-    assert (await stack.read(grandchild))['status'] == ('blocked' if sweeps else 'pending')
-
-
 # The executor (PRD §4.5 step 3, rows 2, 3, 26): dispositions land before the parent cancels.
 
 _CANCELLER = 'canceller-agent'
@@ -857,7 +732,7 @@ async def test_a_second_parents_stamp_keeps_the_first_parents_entry(
     parent = await stack.seed('pending', 'P')
     other_parent = await stack.seed('pending', 'Q')
     child = await stack.seed('pending', 'C', dependencies=[parent, other_parent])
-    await _stamp(stack, child, _entry({'action': 'keep'}, stack.ref(other_parent)))
+    await stamp_entries(stack, child, canceller_entry({'action': 'keep'}, stack.ref(other_parent)))
 
     result = await _cancel(stack, parent, children={child: {'action': 'keep'}}, agent_id=_CANCELLER)
 
@@ -1360,6 +1235,53 @@ async def test_a_bare_cancel_of_a_cancelled_task_keeps_the_same_status_no_op(
     assert result == {'success': True, 'no_op': True, 'task_id': late.parent}
 
 
+_BACKSTOP = 'reconciliation-sweep'
+
+
+async def _backstop_moot(stack: Stack, parent: str, child: str) -> dict[str, Any]:
+    return await stack.interceptor.set_task_status(
+        parent, 'cancelled', stack.root,
+        children={child: {'action': 'moot'}},
+        agent_id=_BACKSTOP,
+        _disposition_source=DispositionSource.BACKSTOP,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_backstop_late_moot_stamps_the_backstop_source(build_stack: StackBuilder) -> None:
+    stack = await build_stack()
+    parent = await stack.seed('cancelled', 'P')
+    child = await stack.seed('pending', 'C', {'spawned_from': parent})
+
+    result = await _backstop_moot(stack, parent, child)
+
+    _assert_late(result, parent)
+    assert result['executed'] == [{'child': child, 'action': 'moot', 'outcome': 'cancelled'}]
+    mooted = await stack.read(child)
+    assert mooted['status'] == 'cancelled'
+    entry = _only_entry(mooted)
+    assert isinstance(entry, MootEntry)
+    assert entry.parent == stack.ref(parent)
+    assert entry.source == DispositionSource.BACKSTOP
+    assert entry.stamped_by == _BACKSTOP
+
+
+@pytest.mark.asyncio
+async def test_a_backstop_disposition_never_cancels_a_live_parent(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack()
+    parent = await stack.seed('pending', 'P')
+    child = await stack.seed('pending', 'C', {'spawned_from': parent})
+    before = await _snapshot(stack)
+
+    result = await _backstop_moot(stack, parent, child)
+
+    _assert_refusal(result, 'cancel_children_invalid', parent)
+    assert (result['field'], result['value']) == ('status', 'pending'), result
+    await _assert_nothing_written(stack, before, parent)
+
+
 # Comma-separated cancels and commit_planning (PRD §4.10, rows 7-9).
 
 
@@ -1535,7 +1457,7 @@ async def test_a_child_covered_only_by_an_older_stamp_is_undispositioned_in_both
     stack = await build_stack(enforce=enforce)
     parent = await stack.seed('pending', 'P')
     dependent = await stack.seed('pending', 'C2', dependencies=[parent])
-    await _stamp(stack, dependent, _entry({'action': 'keep'}, stack.ref(parent)))
+    await stamp_entries(stack, dependent, canceller_entry({'action': 'keep'}, stack.ref(parent)))
 
     result = await _cancel(stack, parent, agent_id=_CANCELLER)
 

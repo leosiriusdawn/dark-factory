@@ -622,32 +622,6 @@ AUDITED_SITES: list[tuple[str, str, str, str, TaskRef | TicketRef | None, str]] 
         _FIXED_STAT_GUARD_WHY,
     ),
 
-    # ---- reconciliation/targeted.py ----
-    (
-        'fused-memory/src/fused_memory/reconciliation/targeted.py',
-        'TargetedReconciler._sweep_cancelled_descendants',
-        'b9609c7cf5b4',
-        'to_file',
-        TicketRef('tkt_0RT7RKWJG17W03JRC947R8FZZN'),
-        '_sweep_cancelled_descendants reaches is_orchestrator_live_for, '
-        'which read_texts the orchestrator state file on the loop thread. '
-        'Task 3778 mentions is_orchestrator_live_for in its Part 3(a) '
-        'hoisting discussion but reconciliation/targeted.py is not in its '
-        'metadata.files, so this caller is nobody\'s today. Follow-up filed '
-        'by task 4484 step-9.',
-    ),
-    (
-        'fused-memory/src/fused_memory/reconciliation/targeted.py',
-        'TargetedReconciler._sweep_cancelled_descendants',
-        'f06e6adb6bbd',
-        'accepted',
-        None,
-        _DECLARED_FILES_STAT_WHY
-        + ' This coroutine\'s is_orchestrator_live_for row (b9609c7cf5b4) '
-        'has its own owner: if that owner offloads the whole sweep, '
-        'delete this row with it.',
-    ),
-
     # ---- reconciliation/verify.py ----
     (
         'fused-memory/src/fused_memory/reconciliation/verify.py',
