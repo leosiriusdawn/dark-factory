@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import gzip
 import json
 import subprocess
@@ -21,6 +22,7 @@ from shared.testing_ceiling_anchors import (
     CeilingAnchor,
     Population,
     PopulationKind,
+    RetiredMeasurement,
     evidence_floor_secs,
     min_leg_budget_for_ceiling,
     registered_anchors,
@@ -72,16 +74,20 @@ def _observation(
     name: str = 'test_slow',
     outcome: CaseOutcome = CaseOutcome.PASSED,
     run: JunitRun | None = None,
+    leg: str = 'fused-memory',
 ) -> selfcheck.Observation:
     return selfcheck.Observation(
         run=run or _run(),
         case=JunitCase('tests.test_m.TestScan', name, seconds, outcome),
         closest=site,
+        leg=leg,
     )
 
 
-def _report(*observations: selfcheck.Observation) -> selfcheck.AnchorReport:
-    (report,) = selfcheck.judge_anchors((_ANCHOR,), observations)
+def _report(
+    *observations: selfcheck.Observation, retirements: tuple[RetiredMeasurement, ...] = ()
+) -> selfcheck.AnchorReport:
+    (report,) = selfcheck.judge_anchors((_ANCHOR,), observations, retirements)
     return report
 
 
@@ -142,6 +148,41 @@ def test_timed_out_members_are_excluded_from_the_worst_and_listed() -> None:
         ('tests.test_m.TestScan::test_hung', CaseOutcome.TIMED_OUT)
     ]
     assert report.record()['timed_out'][0]['outcome'] == 'timed_out'
+
+
+_RETIRED_BEFORE = datetime(2026, 11, 21, tzinfo=UTC)
+_TEST_M_RETIRED = RetiredMeasurement('fused-memory', 'tests.test_m', _RETIRED_BEFORE, 'task 1')
+
+
+def test_a_retired_member_is_listed_never_judged() -> None:
+    report = _report(
+        _observation(550.75, name='test_replaced'), _observation(30.0, leg='shared'), retirements=(_TEST_M_RETIRED,)
+    )
+
+    assert [row.test_id for row in report.retired] == ['tests.test_m.TestScan::test_replaced']
+    assert report.finding is None
+    assert report.members == 1
+    assert report.worst is not None
+    assert report.worst.seconds == 30.0
+    assert [row.seconds for row in report.worst_by_runner] == [30.0]
+    assert [row['test_id'] for row in report.record()['retired']] == ['tests.test_m.TestScan::test_replaced']
+
+
+@pytest.mark.parametrize(
+    'observation',
+    [
+        pytest.param(_observation(550.75, leg='shared'), id='another-leg'),
+        pytest.param(
+            _observation(550.75, run=dataclasses.replace(_run(), stamp=_RETIRED_BEFORE)), id='stamped-at-the-cutoff'
+        ),
+    ],
+)
+def test_a_breaching_row_no_retirement_covers_is_still_judged(observation: selfcheck.Observation) -> None:
+    report = _report(observation, retirements=(_TEST_M_RETIRED,))
+
+    assert report.retired == ()
+    assert report.finding is not None
+    assert report.members == 1
 
 
 def test_an_anchor_with_no_members_reports_no_worst() -> None:
@@ -403,7 +444,7 @@ def test_the_slot_changes_when_the_bound_changes() -> None:
         provenance=_ANCHOR.provenance,
     )
     before = _report(_observation(550.75)).finding
-    (after_report,) = selfcheck.judge_anchors((resized,), (_observation(550.75),))
+    (after_report,) = selfcheck.judge_anchors((resized,), (_observation(550.75),), ())
     assert before is not None
     assert after_report.finding is not None
 
@@ -421,7 +462,7 @@ def test_a_finding_whose_slot_is_not_one_file_name_component_is_refused_at_const
     )
 
     with pytest.raises(ValueError, match='one file-name component') as refused:
-        selfcheck.judge_anchors((spans_directories,), (_observation(550.75),))
+        selfcheck.judge_anchors((spans_directories,), (_observation(550.75),), ())
 
     assert 'timeout-headroom:per_test_headroom:a/b:' in str(refused.value)
 
@@ -690,6 +731,23 @@ def test_an_unresized_breach_is_filed_once_across_nights_whose_worst_drifts(
     assert second_night.skipped == first_night.filed
 
 
+def test_a_row_a_registered_retirement_covers_is_listed_and_files_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _project(tmp_path, scan_seconds=200.0)
+    retirement = RetiredMeasurement('pkg', 'tests.test_m', datetime(2026, 11, 21, tzinfo=UTC), 'task 1')
+    monkeypatch.setattr(selfcheck, 'registered_retirements', lambda: (retirement,))
+
+    result = _selfcheck_run(root, _Escalations(), dry_run=True)
+
+    assert result.report is not None, result.failure
+    assert result.findings == ()
+    (anchor,) = [report for report in result.report.anchors if report.anchor_id == 'whole_tree_scan']
+    assert [(row.test_id, row.seconds) for row in anchor.retired] == [('tests.test_m::test_scan', 200.0)]
+    (anchor_line,) = [line for line in result.lines() if line.startswith('anchor whole_tree_scan:')]
+    assert '1 retired' in anchor_line
+
+
 def test_a_dry_run_calls_no_write_tool_and_writes_no_stamp(tmp_path: Path) -> None:
     root = _project(tmp_path, scan_seconds=200.0)
     escalations = _Escalations()
@@ -849,7 +907,7 @@ def test_every_registered_leg_and_anchor_breach_has_a_slot_the_escalation_server
         report
         for anchor in registered_anchors()
         for report in selfcheck.judge_anchors(
-            (anchor,), (_observation(anchor.admissible_worst_secs + 1.0, _admitted_site(anchor.population)),)
+            (anchor,), (_observation(anchor.admissible_worst_secs + 1.0, _admitted_site(anchor.population)),), ()
         )
     ]
     findings = [report.finding for report in (*leg_reports, *anchor_reports)]
