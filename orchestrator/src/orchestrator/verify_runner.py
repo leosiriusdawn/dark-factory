@@ -66,6 +66,17 @@ from shared.git_async import run_git
 from orchestrator import flake_ledger, verify
 from orchestrator.config import EnvProbeConfig, ModuleConfig, VerifyCacheConfig, VerifyHostPolicy
 from orchestrator.deployed_sha import DeployedSha, resolve_code_checkout
+from orchestrator.drift_conclusion import (
+    DRIFT_ESCALATION_TASK_ID,
+    DivergenceProbe,
+    DriftFinding,
+    DriftLeg,
+    DriftLegRun,
+    DriftOutcome,
+    NoResultReason,
+    conclude,
+    divergence_escalation,
+)
 from orchestrator.event_store import EventType
 from orchestrator.leg_timings import LegCaseTimings, case_timings_from_wire, case_timings_of
 from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts, RunnerReason
@@ -124,7 +135,11 @@ from orchestrator.verify_cancel import (
     SSH_SERVER_ALIVE_INTERVAL,
     start_stdin_heartbeat,
 )
-from orchestrator.verify_categories import FailureCategory, _assert_sentinels_disjoint
+from orchestrator.verify_categories import (
+    FailureCategory,
+    IncompleteRunCause,
+    _assert_sentinels_disjoint,
+)
 from orchestrator.verify_evidence import verify_event_fields
 from orchestrator.verify_spec_shared import (
     VerifyCommand,
@@ -1033,6 +1048,7 @@ class LocalRunner:
                 summary=summary,
                 timed_out=timed_out,
                 category=category,
+                incomplete_causes=[IncompleteRunCause.TIMED_OUT] if timed_out else [],
                 # Task ε: carry the merge-flake observation through this FRESH
                 # result.  The scoped red WAS observed (and possibly suppressed),
                 # so the observation must still reach the dispatcher's recorder
@@ -2874,30 +2890,11 @@ class VerifyRunnerPool:
         # task-1920: thread archive_root into RemoteRunner.run_merge_verify so failed
         # remote-verify stderr is archived beside local merge-verify logs for triage.
         self._archive_root = archive_root
-        # ι: quarantine set — names of runners dropped from eligible dispatch.
-        # Local (is_local) is the trust anchor and is never quarantined.
-        self._quarantined: set[str] = set()
         self._on_unavailable = on_unavailable
         self._verify_cache_registry = verify_cache_registry
         self._remote_cache = (
             None if verify_cache_modes is None else RemoteCache.of(verify_cache_registry, verify_cache_modes)
         )
-
-    # ------------------------------------------------------------------
-    # ι: quarantine API
-    # ------------------------------------------------------------------
-
-    def quarantine(self, name: str) -> None:
-        """Mark runner *name* as quarantined; idempotent."""
-        self._quarantined.add(name)
-
-    def clear_quarantine(self, name: str) -> None:
-        """Remove runner *name* from quarantine; idempotent."""
-        self._quarantined.discard(name)
-
-    def is_quarantined(self, name: str) -> bool:
-        """Return True if runner *name* is currently quarantined."""
-        return name in self._quarantined
 
     def report_unavailable(self, name: str, exc: RunnerUnavailable) -> None:
         """Hand runner *name*'s RunnerUnavailable to this pool's *on_unavailable* sink."""
@@ -2910,21 +2907,16 @@ class VerifyRunnerPool:
         return self._local
 
     def eligible_remote(self) -> VerifyRunner | None:
-        """First non-local runner that is not quarantined, or None."""
-        for runner in self._runners:
-            if not runner.is_local and runner.name not in self._quarantined:
-                return runner
-        return None
+        """The first non-local runner, or None."""
+        return next((runner for runner in self._runners if not runner.is_local), None)
 
     def _select_runner(self) -> VerifyRunner:
-        """Prefer-remote: return the first non-quarantined non-local runner; fall back to local or runners[0].
+        """Prefer-remote: the first non-local runner; else local, else runners[0].
 
         The K-permit free/busy refinement (load-based selection) is ζ.
         RemoteRunner.is_local is False, so it is selected over LocalRunner.
-        Quarantined non-local runners are skipped; local is the trust anchor.
-        Delegates to eligible_remote() to avoid duplicating the quarantine predicate,
-        then falls back to self._local rather than self._runners[0] so the quarantine
-        invariant holds regardless of pool construction order.
+        Falls back to self._local rather than self._runners[0] so the choice
+        holds regardless of pool construction order.
         """
         eligible = self.eligible_remote()
         if eligible is not None:
@@ -3701,7 +3693,7 @@ async def run_verdict_parity(
 # ---------------------------------------------------------------------------
 
 # Sentinel task_id used for dedup'd drift escalation (mirrors harness '__scheduler__').
-_DRIFT_SENTINEL = '__drift__'
+_DRIFT_SENTINEL = DRIFT_ESCALATION_TASK_ID
 
 # Sentinel task_id for the dedup'd ENV-drift escalation (task 4537).
 # DELIBERATELY DISTINCT from _DRIFT_SENTINEL above, and not a category
@@ -3739,7 +3731,9 @@ class DriftCheckResult:
     Fields
     ------
     merge_sha:     The SHA that was checked.
-    verdict:       AGREE / DIVERGE / INCONCLUSIVE.
+    verdict:       The first runs' comparison: AGREE, DIVERGE (whatever the
+                   re-run concluded), or INCONCLUSIVE when there was none.
+    outcome:       What the check concluded (drift_conclusion.DriftOutcome).
     local_passed:  bool verdict from the local runner (None when INCONCLUSIVE).
     remote_passed: bool verdict from the remote runner (None when INCONCLUSIVE).
     local_category:  VerifyResult.category from the local runner, defaulting to ''.
@@ -3754,10 +3748,11 @@ class DriftCheckResult:
                    as 'merge_flake_suppressed' marks an arm whose verdict came
                    from a sentinel path rather than a clean first-pass run.
     escalated:     True when a new divergence escalation was submitted.
-    quarantined:   True when the remote runner was quarantined.
+    reason:        Why a NO_RESULT outcome concluded nothing; None otherwise.
     """
     merge_sha: str
     verdict: DriftVerdict
+    outcome: DriftOutcome
     local_passed: bool | None = None
     remote_passed: bool | None = None
     # Field order mirrors ParityRow (local_passed, remote_passed, local_category,
@@ -3765,7 +3760,7 @@ class DriftCheckResult:
     local_category: str = ''
     remote_category: str = ''
     escalated: bool = False
-    quarantined: bool = False
+    reason: NoResultReason | None = None
 
 
 @dataclass(frozen=True)
@@ -3774,9 +3769,8 @@ class EnvDriftCheckResult:
 
     Sibling of DriftCheckResult, and deliberately a SEPARATE type: the two
     checks answer different questions (do the hosts AGREE? vs are the hosts
-    the SAME?) and, crucially, have different remedies.  DriftCheckResult
-    carries a `quarantined` flag; this one does not, because env divergence
-    never benches a host — see check_env's fail-safe note.
+    the SAME?) and, crucially, have different remedies.  Neither benches a
+    host — see check_env's fail-safe note.
 
     Fields
     ------
@@ -3822,20 +3816,83 @@ class EnvDriftCheckResult:
             )
 
 
+_OUTCOME_EVENTS: dict[DriftOutcome, EventType] = {
+    DriftOutcome.AGREED: EventType.verdict_parity_ok,
+    DriftOutcome.DIVERGED: EventType.drift_check_diverged,
+    DriftOutcome.FLAKED: EventType.drift_check_flaked,
+    DriftOutcome.FIXED_SINCE: EventType.drift_check_fixed_since,
+    DriftOutcome.NO_RESULT: EventType.drift_check_no_result,
+}
+
+_FIRST_RUN_VERDICTS: dict[DriftOutcome, DriftVerdict] = {
+    DriftOutcome.AGREED: DriftVerdict.AGREE,
+    DriftOutcome.DIVERGED: DriftVerdict.DIVERGE,
+    DriftOutcome.FLAKED: DriftVerdict.DIVERGE,
+    DriftOutcome.FIXED_SINCE: DriftVerdict.DIVERGE,
+    DriftOutcome.NO_RESULT: DriftVerdict.INCONCLUSIVE,
+}
+
+
+def _no_result(merge_sha: str, reason: NoResultReason) -> DriftFinding:
+    return DriftFinding(DriftOutcome.NO_RESULT, merge_sha, local=None, remote=None, reason=reason)
+
+
+def _outcome_event_data(finding: DriftFinding, escalated: bool) -> dict[str, Any]:
+    if finding.outcome is not DriftOutcome.AGREED:
+        data = finding.event_data()
+        if finding.outcome is DriftOutcome.DIVERGED:
+            data['escalated'] = escalated
+        return data
+    local, remote = finding.local, finding.remote
+    assert local is not None and remote is not None
+    # verdict_parity_ok's drift-detective payload, unchanged.  Both *_category
+    # keys are emitted UNCONDITIONALLY ('' for a clean arm) so a consumer never
+    # has to tell an absent key apart from a clean result.
+    return {
+        'merge_sha': finding.merge_sha,
+        'local_runner': local.host,
+        'remote_runner': remote.host,
+        'passed': local.passed,
+        'local_category': local.category,
+        'remote_category': remote.category,
+    }
+
+
+def _check_result(finding: DriftFinding, escalated: bool) -> DriftCheckResult:
+    verdict = _FIRST_RUN_VERDICTS[finding.outcome]
+    local, remote = finding.local, finding.remote
+    if verdict is DriftVerdict.INCONCLUSIVE or local is None or remote is None:
+        return DriftCheckResult(
+            merge_sha=finding.merge_sha, verdict=DriftVerdict.INCONCLUSIVE,
+            outcome=finding.outcome, reason=finding.reason,
+        )
+    return DriftCheckResult(
+        merge_sha=finding.merge_sha,
+        verdict=verdict,
+        outcome=finding.outcome,
+        local_passed=local.passed,
+        remote_passed=remote.passed,
+        local_category=local.category,
+        remote_category=remote.category,
+        escalated=escalated,
+    )
+
+
 class DriftDetector:
     """Periodically checks that local + remote return the same verdict for a merge SHA.
 
-    PRD §8 / §B B4/B5 (task ι).
-
-    On agree  → emit EventType.verdict_parity_ok (no escalation).
-    On diverge → dedup'd L1 blocking escalation + quarantine the remote runner.
-    On inconclusive (no eligible remote, or a runner raised RunnerUnavailable)
-    → no verdict; a remote's RunnerUnavailable is reported to the pool's
-    ``on_unavailable`` sink so the merge worker benches it by kind.
+    PRD §8 / §B B4/B5 (task ι); outcomes per task 11000.
 
     The detector runs the two legs itself, concurrently (not via
     run_verdict_parity), so it can distinguish RunnerUnavailable (transport ≠
-    divergence, Invariant 5) from a genuine two-verdict disagreement.
+    divergence, Invariant 5) from a genuine two-verdict disagreement.  It hands
+    the legs to drift_conclusion.conclude, which re-runs a failing leg on its
+    own host before a disagreement counts, and records one event per outcome:
+    agreement → verdict_parity_ok; flaked / fixed since / diverged / no result
+    → drift_check_*.  Only a confirmed divergence files the dedup'd L1
+    blocking escalation, and no outcome benches a host.  A remote's
+    RunnerUnavailable is reported to the pool's ``on_unavailable`` sink so the
+    merge worker benches it by kind.
     """
 
     def __init__(
@@ -3869,133 +3926,65 @@ class DriftDetector:
         merge_sha: str,
         spec: MergeVerifySpec,
         *,
+        probe: DivergenceProbe,
         on_leg_done: Callable[[VerifyRunner], Awaitable[None]] | None = None,
     ) -> DriftCheckResult:
-        """Run *merge_sha* on both runners at once and compare verdicts.
+        """Run *merge_sha* on both runners at once, conclude, and record the outcome.
 
-        *on_leg_done* is awaited once per leg, with that leg's runner, as soon
-        as the leg ends (pass, fail or raise), so a caller can free that host
-        while the other leg still runs.  A remote RunnerUnavailable is reported
-        before its leg's *on_leg_done*.  A leg is never cancelled because its
-        sibling failed; an unexpected leg exception is raised once both legs
-        have ended.
+        *probe* re-runs a failing leg on its own host (drift_conclusion.conclude).
+        *on_leg_done* is awaited once per first leg, with that leg's runner, as
+        soon as the leg ends (pass, fail or raise), so a caller can free that
+        host while the other leg still runs.  A remote RunnerUnavailable is
+        reported before its leg's *on_leg_done*.  A leg is never cancelled
+        because its sibling failed; an unexpected leg exception is raised once
+        both legs have ended.
 
-        Returns DriftCheckResult.  Side-effects:
-        - AGREE   → emit verdict_parity_ok event (None-safe), whose data carries
-          merge_sha, local_runner, remote_runner, passed, and both arms'
-          local_category / remote_category ('' for a clean, sentinel-free arm).
-        - DIVERGE → dedup'd L1 escalation (None-safe) + quarantine remote.
-        - INCONCLUSIVE → no verdict side-effects; a remote RunnerUnavailable is
-          reported through ``pool.report_unavailable``.
+        Side-effects, None-safe: one outcome event (verdict_parity_ok keeps its
+        {merge_sha, local_runner, remote_runner, passed, local_category,
+        remote_category} payload; drift_check_* carry
+        DriftFinding.event_data), and on DIVERGED alone the dedup'd L1
+        escalation.  No eligible remote or a RunnerUnavailable leg is
+        NO_RESULT; a remote RunnerUnavailable is also reported through
+        ``pool.report_unavailable``.
         """
         local = self._pool.local_runner
         remote = self._pool.eligible_remote()
         if local is None or remote is None:
-            return DriftCheckResult(merge_sha=merge_sha, verdict=DriftVerdict.INCONCLUSIVE)
+            return self._report(_no_result(merge_sha, NoResultReason.NO_ELIGIBLE_REMOTE))
 
         results = await self._run_legs(local, remote, merge_sha, spec, on_leg_done)
         if results is None:
             # No verdict ≠ divergence (Invariant 5): a closed/flaky host must
             # never raise a false drift alarm.
-            return DriftCheckResult(merge_sha=merge_sha, verdict=DriftVerdict.INCONCLUSIVE)
+            return self._report(_no_result(merge_sha, NoResultReason.RUNNER_UNAVAILABLE))
         local_result, remote_result = results
-
-        local_passed = local_result.passed
-        remote_passed = remote_result.passed
-        # Same defensive getattr form run_verdict_parity uses: merge_drift wraps
-        # this whole check in a broad `except Exception`, so a bare .category
-        # AttributeError against an odd result object would silently kill the
-        # detective control rather than degrade one telemetry field.
-        local_category = getattr(local_result, 'category', '')
-        remote_category = getattr(remote_result, 'category', '')
-
-        if local_passed == remote_passed:
-            # Agree — emit verdict_parity_ok event.
-            if self._event_store is not None:
-                from orchestrator.event_store import EventType
-                self._event_store.emit(
-                    EventType.verdict_parity_ok,
-                    task_id=self._task_id,
-                    data={
-                        'merge_sha': merge_sha,
-                        'local_runner': local.name,
-                        'remote_runner': remote.name,
-                        'passed': local_passed,
-                        # Emitted UNCONDITIONALLY ('' for a clean arm) so the
-                        # payload shape is uniform across every drift parity
-                        # event -- a consumer never has to tell an absent key
-                        # apart from a clean result.
-                        'local_category': local_category,
-                        'remote_category': remote_category,
-                    },
-                )
-            return DriftCheckResult(
-                merge_sha=merge_sha,
-                verdict=DriftVerdict.AGREE,
-                local_passed=local_passed,
-                remote_passed=remote_passed,
-                local_category=local_category,
-                remote_category=remote_category,
-            )
-
-        # Diverge — dedup'd escalation + quarantine.
-        escalated = False
-        if self._escalation_queue is not None and not self._escalation_queue.has_open_l1(_DRIFT_SENTINEL):
-            from escalation.models import Escalation
-            # Explain the suppression sentinel ONLY when an arm actually carries it.
-            # The structured local_category=/remote_category= echo below stays
-            # unconditional (that is the task's always-populated contract); it is
-            # just this ~40-word operator footnote that would otherwise dilute
-            # every divergence escalation with hypothetical guidance.
-            # The literal is matched, not imported: the only cycle-safe home for a
-            # shared constant is verify.py, which this task does not own.  A rename
-            # there degrades to "footnote not shown" -- never to a lost signal, since
-            # the raw category is still echoed verbatim in the structured fields.
-            suppression_note = ''
-            if 'merge_flake_suppressed' in (local_category, remote_category):
-                suppression_note = (
-                    ' A category of "merge_flake_suppressed" on either arm means that '
-                    "arm's green came from an isolated flake-suppression rerun "
-                    '(verify.apply_merge_flake_suppression), not a clean first-pass '
-                    'run -- weigh that when deciding which host is wrong.'
-                )
-            esc = Escalation(
-                id=self._escalation_queue.make_id(_DRIFT_SENTINEL),
-                task_id=_DRIFT_SENTINEL,
-                agent_role='orchestrator-drift-detector',
-                severity='blocking',
-                level=1,
-                category='verify_drift_divergence',
-                summary=(
-                    f'Drift detected for {merge_sha}: '
-                    f'local={local_passed} remote={remote_passed}'
-                ),
-                detail=(
-                    f'merge_sha={merge_sha!r} local_runner={local.name!r} '
-                    f'({local_passed}, local_category={local_category!r}) '
-                    f'remote_runner={remote.name!r} '
-                    f'({remote_passed}, remote_category={remote_category!r}). '
-                    f'A remote PASS / local FAIL split can land unverified code on main.'
-                    f'{suppression_note}'
-                ),
-                suggested_action='Re-prove laptop env via run_verdict_parity; call pool.clear_quarantine after parity is restored.',
-            )
-            self._escalation_queue.submit(esc)
-            escalated = True
-
-        # Quarantine unconditionally (even if the escalation was deduped).
-        self._pool.quarantine(remote.name)
-
-        return DriftCheckResult(
-            merge_sha=merge_sha,
-            verdict=DriftVerdict.DIVERGE,
-            local_passed=local_passed,
-            remote_passed=remote_passed,
-            local_category=local_category,
-            remote_category=remote_category,
-            escalated=escalated,
-            quarantined=True,
+        finding = await conclude(
+            merge_sha,
+            DriftLegRun.of(DriftLeg.LOCAL, local.name, merge_sha, local_result),
+            DriftLegRun.of(DriftLeg.REMOTE, remote.name, merge_sha, remote_result),
+            probe=probe,
         )
+        return self._report(finding)
+
+    def _report(self, finding: DriftFinding) -> DriftCheckResult:
+        """Record *finding*: escalate a confirmed divergence, then emit its outcome event."""
+        escalated = finding.outcome is DriftOutcome.DIVERGED and self._escalate(finding)
+        if self._event_store is not None:
+            self._event_store.emit(
+                _OUTCOME_EVENTS[finding.outcome],
+                task_id=self._task_id,
+                data=_outcome_event_data(finding, escalated),
+            )
+        return _check_result(finding, escalated)
+
+    def _escalate(self, finding: DriftFinding) -> bool:
+        """File the divergence escalation unless one is already open; True when filed."""
+        if self._escalation_queue is None or self._escalation_queue.has_open_l1(_DRIFT_SENTINEL):
+            return False
+        self._escalation_queue.submit(divergence_escalation(
+            finding, escalation_id=self._escalation_queue.make_id(_DRIFT_SENTINEL),
+        ))
+        return True
 
     async def _run_legs(
         self,
@@ -4086,9 +4075,8 @@ class DriftDetector:
         :meth:`check_env_safely` logs once at INFO; every other INCONCLUSIVE
         carries None.
         INCONCLUSIVE covers every reason the check could not be TAKEN — no
-        probes declared, no local runner, no eligible remote (including one
-        the verdict path just quarantined), a remote that is not a
-        RemoteRunner, or a transport failure (an UNREACHABLE host, which ssh
+        probes declared, no local runner, no eligible remote, a remote that
+        is not a RemoteRunner, or a transport failure (an UNREACHABLE host, which ssh
         reports as rc=255 and ``RemoteRunner.env_probe_run`` converts into
         RunnerUnavailable) — never a finding about the hosts.  Alarming on any
         of those would train operators to ignore the alarm, and here it would
@@ -4109,13 +4097,11 @@ class DriftDetector:
 
         FAIL-SAFE, NOT FAIL-CLOSED
         --------------------------
-        This method NEVER calls ``self._pool.quarantine``, unlike ``check()``.
-        A verdict split can land unverified code on main, so benching the
-        remote is proportionate there.  A probe-version skew is a loud
-        operator signal, and auto-benching a verify host over a cosmetic
-        difference would cost more than the divergence it reports.  Whether
-        env drift should ever quarantine is an operator policy decision, not
-        one for this detector to make silently.
+        This method benches no host.  A probe-version skew is a loud operator
+        signal, and auto-benching a verify host over a cosmetic difference
+        would cost more than the divergence it reports.  Whether env drift
+        should ever quarantine is an operator policy decision, not one for
+        this detector to make silently.
         """
         # Validate the SELECTION before anything else, including before the
         # no-probes guard.  An unknown or empty `dimensions` is a caller error,
@@ -4140,8 +4126,7 @@ class DriftDetector:
         local = self._pool.local_runner
         remote = self._pool.eligible_remote()
         if local is None or remote is None:
-            # Lever C not configured, or the verdict path already quarantined
-            # the remote.  Mirrors check()'s same-shaped guard.
+            # Lever C not configured.  Mirrors check()'s same-shaped guard.
             return inconclusive
 
         # Duck-typed rather than a Protocol method: env_probe_run is a
@@ -4298,10 +4283,7 @@ class DriftDetector:
             self._escalation_queue.submit(esc)
             escalated = True
 
-        # NO self._pool.quarantine call here — see this method's docstring.
-        # check() quarantines because a verdict split can land unverified code
-        # on main; a probe-version skew does not, and benching a verify host
-        # over a cosmetic difference would cost more than the finding.
+        # No host is benched here — see this method's docstring.
         return EnvDriftCheckResult(
             verdict=DriftVerdict.DIVERGE,
             is_faithful=False,
@@ -4313,10 +4295,6 @@ class DriftDetector:
 
     async def check_env_safely(self, probes: Sequence[EnvProbeConfig]) -> None:
         """:meth:`check_env` over ``config.verify_env_probes``, for the land-hook drift path.
-
-        Call it BEFORE :meth:`check`: ``check`` quarantines the remote on
-        verdict divergence, after which there is no eligible remote and the
-        env check could only ever report INCONCLUSIVE.
 
         Never raises.  The verdict check that follows is the load-bearing
         alarm, and this is a newer detective in front of it, so any failure
@@ -4697,9 +4675,9 @@ class HostAllocator:
 
     Shared quarantine
     -----------------
-    The quarantine set is passed by reference so HostAllocator-driven
-    (RunnerUnavailable) and DriftDetector-driven quarantines share one
-    source of truth with the lane's quarantine set
+    The quarantine set is passed by reference so RunnerUnavailable benches and
+    the land-time cross-check's divergence quarantine share one source of
+    truth with the lane's quarantine set
     (``merge_lane/host_quarantine.py::HostQuarantine``).
     ``clear_quarantine(name)`` discards from this same set; because it is
     shared by reference the host immediately becomes acquire_remote()-eligible
@@ -4754,12 +4732,16 @@ class HostAllocator:
             return HostLease(name=self._local_name, runner=runner, is_local=True)
         return None
 
-    def acquire_remote(self) -> HostLease | None:
-        """Acquire the first FREE, non-quarantined, non-PARKED remote slot."""
-        for name, runner in self._remote_runners.items():
-            if self._is_acquirable(name):
-                self._slots[name] = _SLOT_BUSY
-                return HostLease(name=name, runner=runner, is_local=False)
+    def acquire_remote(self, *, name: str | None = None) -> HostLease | None:
+        """Acquire the first FREE, non-quarantined, non-PARKED remote slot.
+
+        *name* restricts the scan to that one remote, so a drift re-run runs
+        on the host that failed or not at all.
+        """
+        for remote_name, runner in self._remote_runners.items():
+            if name in (None, remote_name) and self._is_acquirable(remote_name):
+                self._slots[remote_name] = _SLOT_BUSY
+                return HostLease(name=remote_name, runner=runner, is_local=False)
         return None
 
     async def acquire(
@@ -4898,8 +4880,7 @@ class HostAllocator:
     def clear_quarantine(self, name: str) -> None:
         """Remove a host from the shared quarantine set (idempotent).
 
-        Mirrors :meth:`VerifyRunnerPool.clear_quarantine`.  Because the
-        quarantine set is shared by reference with
+        Because the quarantine set is shared by reference with
         ``merge_lane/host_quarantine.py::HostQuarantine``, discarding *name* here immediately makes the
         host eligible for :meth:`acquire_remote` again — no restart required.
 
@@ -4957,13 +4938,11 @@ class HostAllocator:
     def is_quarantined(self, name: str) -> bool:
         """Return True if host *name* is currently quarantined.
 
-        Mirrors :meth:`VerifyRunnerPool.is_quarantined`.  Because the
-        quarantine set is shared **by reference** with
+        Because the quarantine set is shared **by reference** with
         ``merge_lane/host_quarantine.py::HostQuarantine``, this reflects every writer of that set — not
-        just :meth:`quarantine_and_release`, but also the DriftDetector-driven
-        verdict-divergence quarantines and the land-time per-land cross-check,
-        which add names to the worker's set directly without going through the
-        allocator.
+        just :meth:`quarantine_and_release`, but also the land-time per-land
+        cross-check, which adds names to the worker's set directly without
+        going through the allocator.
 
         A name this allocator does not manage returns its membership in the
         shared set rather than raising — the read is pure set membership, not

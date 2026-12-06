@@ -119,7 +119,7 @@ class TestRetryKind:
 
 
 class TestCategoryPolicyShape:
-    """CategoryPolicy is a dataclass with the 6 documented fields."""
+    """CategoryPolicy is a dataclass with the 7 documented fields."""
 
     def test_has_expected_fields(self):
         import dataclasses
@@ -130,6 +130,7 @@ class TestCategoryPolicyShape:
         assert field_names == {
             'severity_rank', 'archive', 'preexisting_probe',
             'is_infra_transient', 'verdict_indeterminate', 'retry_kind',
+            'incomplete_cause',
         }
 
     def test_verdict_indeterminate_has_no_default(self):
@@ -145,6 +146,23 @@ class TestCategoryPolicyShape:
         )
         assert field.default is dataclasses.MISSING
         assert field.default_factory is dataclasses.MISSING
+
+    def test_only_the_three_no_verdict_infra_rows_name_an_incomplete_cause(self):
+        from orchestrator.verify_categories import (
+            CATEGORY_POLICY,
+            FailureCategory,
+            IncompleteRunCause,
+        )
+        named = {
+            category: row.incomplete_cause
+            for category, row in CATEGORY_POLICY.items()
+            if row.incomplete_cause is not None
+        }
+        assert named == {
+            FailureCategory.INFRA_TIMEOUT: IncompleteRunCause.TIMED_OUT,
+            FailureCategory.INFRA_KILL: IncompleteRunCause.KILLED,
+            FailureCategory.INFRA_ABORT: IncompleteRunCause.ABORTED,
+        }
 
 
 class TestCategoryPolicyExhaustive:
@@ -872,6 +890,7 @@ class TestAssertInfraTransientRowsArchive:
             is_infra_transient=is_infra_transient,
             verdict_indeterminate=False,
             retry_kind=RetryKind.NONE,
+            incomplete_cause=None,
         )
 
     def test_infra_transient_row_without_archive_raises_and_names_it(self):

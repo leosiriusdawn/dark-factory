@@ -124,14 +124,16 @@ from orchestrator.verify_categories import (
     ARCHIVE_DENY_LIST as _ARCHIVE_DENY_LIST,  # noqa: F401 — re-exported for external consumers
 )
 from orchestrator.verify_categories import (
-    CATEGORY_PRIORITY as _CATEGORY_PRIORITY,  # already list[str] — see verify_categories
-)
-from orchestrator.verify_categories import (
+    CATEGORY_POLICY,
     INFRA_TRANSIENT_CATEGORIES,
     PREEXISTING_BREAK_SKIP_CATEGORIES,  # noqa: F401 — re-exported for external consumers
     FailureCategory,
+    IncompleteRunCause,
     _assert_sentinels_disjoint,
     should_archive,
+)
+from orchestrator.verify_categories import (
+    CATEGORY_PRIORITY as _CATEGORY_PRIORITY,  # already list[str] — see verify_categories
 )
 from orchestrator.verify_classify import (
     classify_failure,
@@ -5587,6 +5589,10 @@ class VerifyResult:
     # the channel is absent or no run_all reported into it, so the text parse
     # governs; [] = the channel cannot vouch for a complete set, i.e. the full suite.
     run_all_failed_members: list[str] | None = None
+    # Task 11000: IncompleteRunCause values. None = not recorded; [] = the run
+    # completed or passed; non-empty = it failed and EVERY failing leg ended
+    # without a verdict.
+    incomplete_causes: list[str] | None = None
     # Task 5357: True iff the TEST leg ran and exited non-zero. `lint_output` and
     # `type_output` are blanked on a passing leg at construction but
     # `test_output` is not (chronic_flake reads it on passes), so
@@ -8087,6 +8093,33 @@ def _log_event_channel(label: str, channel: VerifyEventChannel) -> None:
         )
 
 
+def _leg_incomplete_cause(
+    attempt: VerifyAttempt, slot: LegSlot, category: FailureCategory,
+) -> IncompleteRunCause | None:
+    """Why the failing leg in *slot* reached no verdict, or None when it reached one."""
+    cause = CATEGORY_POLICY[category].incomplete_cause
+    if cause is not None or slot is not LegSlot.TEST:
+        return cause
+    output = attempt.test.output
+    if _is_worker_death_truncated_session(output) and _first_surviving_failure_line(output) is None:
+        return IncompleteRunCause.WORKER_DIED
+    channel = attempt.test.event_channel
+    return channel.incomplete_run_cause() if channel is not None else None
+
+
+def _incomplete_causes(
+    attempt: VerifyAttempt, leg_categories: Mapping[LegSlot, FailureCategory],
+) -> list[str]:
+    """The failing legs' causes, de-duplicated in order, if EVERY failing leg has one; else []."""
+    causes: list[str] = []
+    for slot, category in leg_categories.items():
+        cause = _leg_incomplete_cause(attempt, slot, category)
+        if cause is None:
+            return []
+        causes.append(cause)
+    return list(dict.fromkeys(causes))
+
+
 @_holding_worktree_in_use
 async def run_verification(
     worktree: Path,
@@ -9167,6 +9200,7 @@ async def run_verification(
             attempt.test.event_channel.failed_run_all_members()
             if attempt.test.event_channel is not None else None
         ),
+        incomplete_causes=_incomplete_causes(attempt, leg_categories),
         admission_legs=tuple(run.admission for run in test_runs if run.admission is not None) or None,
         units=tuple(
             verify_evidence.module_leg_unit(module_prefix, check.label, check.rc)
@@ -9266,6 +9300,14 @@ def _aggregate_run_all_failed_members(results: list[VerifyResult]) -> list[str] 
     if not carried:
         return None
     return list(carried[0]) if len(carried) == 1 else []
+
+
+def _aggregate_incomplete_causes(results: list[VerifyResult]) -> list[str]:
+    """The union of the failing children's causes, or [] once any failing child completed."""
+    failing = [r for r in results if not r.passed]
+    if not failing or any(not r.incomplete_causes for r in failing):
+        return []
+    return list(dict.fromkeys(cause for r in failing for cause in r.incomplete_causes or ()))
 
 
 def _aggregate_units(results: list[VerifyResult]) -> tuple[verify_evidence.VerifyUnit, ...] | None:
@@ -9404,6 +9446,7 @@ def _aggregate_results(results: list[VerifyResult]) -> VerifyResult:
         failing_test_ids_by_module=failing_test_ids_by_module,
         failing_leg_categories=failing_leg_categories,
         run_all_failed_members=_aggregate_run_all_failed_members(results),
+        incomplete_causes=_aggregate_incomplete_causes(results),
         test_leg_failed=any(r.test_leg_failed for r in results),
         admission_legs=tuple(leg for r in results for leg in (r.admission_legs or ())) or None,
         units=_aggregate_units(results),
