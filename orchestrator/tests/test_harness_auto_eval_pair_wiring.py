@@ -13,6 +13,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _landing_git_scenarios import LandingRepo
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
@@ -140,3 +141,36 @@ async def test_pair_gate_does_not_close_without_an_escalation_store(mock_orch_co
 
     assert await wired.callbacks.auto_eval_pair_gate(_ORIGINAL_ROW, {}) is False
     wired.scheduler.mark_done.assert_not_awaited()
+
+
+@pytest.mark.medium
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('reopen_at', 'closed'),
+    [('2026-12-03T09:00:00+00:00', True), ('2026-12-03T11:00:00+00:00', False)],
+    ids=['reopened-before-the-landing-commit', 'reopened-after-the-landing-commit'],
+)
+async def test_pair_gate_judges_a_reopen_by_the_landing_commits_committer_date(
+    mock_orch_config, tmp_path: Path, reopen_at: str, closed: bool,
+) -> None:
+    (tmp_path / 'repo').mkdir()
+    repo = LandingRepo.init(tmp_path / 'repo')
+    repo.git('config', 'user.email', 'test@test.com')
+    repo.git('config', 'user.name', 'Test')
+    repo.env['GIT_COMMITTER_DATE'] = '2026-12-03T10:00:00+00:00'
+    landing = repo.commit_empty('redo 2700 lands')
+    wired = _wired_pair_gate(mock_orch_config)
+    wired.harness._escalation_queue = EscalationQueue(tmp_path / 'esc')
+    wired.git.project_root = repo.root
+    wired.scheduler.get_task = AsyncMock(return_value={
+        **_LANDED_REDO_ROW,
+        'metadata': {
+            **_LANDED_REDO_ROW['metadata'],
+            'done_provenance': {'kind': 'merged', 'commit': landing},
+        },
+    })
+    reopened = {**_ORIGINAL_ROW, 'metadata': {**_ORIGINAL_ROW['metadata'], 'reopen_at': reopen_at}}
+    assert wired.callbacks.auto_eval_pair_gate is not None
+
+    assert await wired.callbacks.auto_eval_pair_gate(reopened, {}) is closed
+    assert wired.scheduler.mark_done.await_count == int(closed)

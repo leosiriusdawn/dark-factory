@@ -1,18 +1,19 @@
 """Tests for ``orchestrator.auto_eval_pair``: the auto-eval original/redo pair rule.
 
 The pure rule (who holds whom, and what counts as a landed partner) is tested
-directly on ``AutoEvalPair`` and ``PartnerLanding``. ``branch_adds_nothing`` is
-tested against real git repositories built by ``_landing_git_scenarios``,
-because what it answers is defined by what git does to rebased and merged
-histories.
+directly on ``AutoEvalPair`` and ``PartnerLanding``. ``branch_adds_nothing`` and
+``commit_committed_at`` are tested against real git repositories built by
+``_landing_git_scenarios``, because what they answer is defined by what git does
+to rebased and merged histories and by the dates git records.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, call
 
 import pytest
 from _landing_git_scenarios import (
@@ -28,6 +29,7 @@ from orchestrator.auto_eval_pair import (
     PartnerLanding,
     ResumeHold,
     branch_adds_nothing,
+    commit_committed_at,
 )
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps
@@ -182,6 +184,27 @@ def repo(git_repo: Path) -> LandingRepo:
 
 
 @pytest.mark.asyncio
+class TestCommitCommittedAt:
+    async def test_reads_the_committer_date_as_utc(self, git_ops: GitOps, repo: LandingRepo) -> None:
+        repo.env['GIT_AUTHOR_DATE'] = '2026-12-01T08:00:00+01:00'
+        repo.env['GIT_COMMITTER_DATE'] = '2026-12-03T11:00:00+01:00'
+        sha = repo.commit_empty('landing')
+
+        assert await commit_committed_at(git_ops, sha) == datetime(2026, 12, 3, 10, 0, tzinfo=UTC)
+
+    async def test_unknown_commit_is_undated(self, git_ops: GitOps) -> None:
+        assert await commit_committed_at(git_ops, 'deadbeef' * 5) is None
+
+    async def test_option_shaped_commit_is_undated_and_not_run_as_an_option(
+        self, git_ops: GitOps, tmp_path: Path
+    ) -> None:
+        leak = tmp_path / 'leak'
+
+        assert await commit_committed_at(git_ops, f'--output={leak}') is None
+        assert not leak.exists()
+
+
+@pytest.mark.asyncio
 class TestBranchAddsNothing:
     async def test_absent_branch_adds_nothing(self, git_ops: GitOps) -> None:
         assert await branch_adds_nothing(git_ops, 'task/2667') is True
@@ -214,21 +237,26 @@ class TestBranchAddsNothing:
 _ORIGINAL_ROW = _row('7', {'auto_eval_pair': '9'})
 _REDO_ROW = _row('9', {'auto_eval_redo': True, 'auto_eval_pair': '7'})
 _MERGED_PARTNER = _done_row({'kind': 'merged', 'commit': 'c0ffee'})
+_LANDING_COMMITTED_AT = datetime(2026, 12, 3, 10, 0, tzinfo=UTC)
 
 
 class _FakePorts:
-    """The gate's five ports, each an AsyncMock that records its awaits."""
+    """The gate's seven ports, each an AsyncMock that records its awaits."""
 
     def __init__(
         self,
         *,
         rows: Mapping[str, Mapping[str, Any] | None] | None = None,
+        main_sha: str | None = 'main-0',
+        committed_at: datetime | None = _LANDING_COMMITTED_AT,
         adds_nothing: bool | None = True,
         block: object | None = None,
         vetoed: bool = False,
     ) -> None:
-        rows = dict(rows or {})
-        self.read_task = AsyncMock(side_effect=lambda tid: rows.get(tid))
+        self.rows = dict(rows or {})
+        self.read_task = AsyncMock(side_effect=lambda tid: self.rows.get(tid))
+        self.main_sha = AsyncMock(return_value=main_sha)
+        self.commit_committed_at = AsyncMock(return_value=committed_at)
         self.branch_adds_nothing = AsyncMock(return_value=adds_nothing)
         self.delivered_checks_block = AsyncMock(return_value=block)
         self.done_flip_vetoed = AsyncMock(return_value=vetoed)
@@ -237,10 +265,24 @@ class _FakePorts:
     def gate(self) -> AutoEvalPairGate:
         return AutoEvalPairGate(
             read_task=self.read_task,
+            main_sha=self.main_sha,
+            commit_committed_at=self.commit_committed_at,
             branch_adds_nothing=self.branch_adds_nothing,
             delivered_checks_block=self.delivered_checks_block,
             done_flip_vetoed=self.done_flip_vetoed,
             mark_found_on_main=self.mark_found_on_main,
+        )
+
+    def close_decision_awaits(self) -> int:
+        """How many times the gate has consulted a port that decides a close."""
+        return sum(
+            port.await_count
+            for port in (
+                self.commit_committed_at,
+                self.delivered_checks_block,
+                self.branch_adds_nothing,
+                self.done_flip_vetoed,
+            )
         )
 
 
@@ -277,6 +319,7 @@ class TestDispatchHold:
         assert '9' in note
         assert 'c0ffee' in note
         ports.done_flip_vetoed.assert_awaited_once_with('7')
+        ports.commit_committed_at.assert_not_awaited()
 
     async def test_open_escalation_vetoes_the_partner_landed_close(self) -> None:
         ports = _FakePorts(rows={'9': _MERGED_PARTNER}, adds_nothing=True, block=None, vetoed=True)
@@ -295,31 +338,47 @@ class TestDispatchHold:
         ports.mark_found_on_main.assert_not_awaited()
 
     @pytest.mark.parametrize(
-        ('reopen_at', 'partner_provenance'),
+        ('reopen_at', 'committed_at'),
         [
-            ('2026-12-04T10:00:00+00:00', {'kind': 'merged', 'commit': 'c0ffee', 'stamped_at': '2026-12-03T10:00:00+00:00'}),
-            ('2026-12-03T10:00:00+00:00', {'kind': 'merged', 'commit': 'c0ffee', 'stamped_at': '2026-12-03T10:00:00+00:00'}),
-            ('2026-12-04T10:00:00+00:00', {'kind': 'merged', 'commit': 'c0ffee'}),
-            ('not-a-timestamp', {'kind': 'merged', 'commit': 'c0ffee', 'stamped_at': '2026-12-03T10:00:00+00:00'}),
+            ('2026-12-04T10:00:00+00:00', _LANDING_COMMITTED_AT),
+            ('2026-12-03T10:00:00+00:00', _LANDING_COMMITTED_AT),
+            ('2026-12-04T10:00:00+00:00', None),
+            ('not-a-timestamp', _LANDING_COMMITTED_AT),
         ],
-        ids=['reopened-after-landing', 'reopened-at-landing', 'landing-undated', 'reopen-unparseable'],
+        ids=[
+            'reopened-after-the-landing-commit',
+            'reopened-at-the-landing-commit',
+            'landing-commit-undated',
+            'reopen-unparseable',
+        ],
     )
     async def test_half_reopened_since_its_partner_landed_dispatches_without_a_close(
-        self, reopen_at: str, partner_provenance: dict[str, str]
+        self, reopen_at: str, committed_at: datetime | None
     ) -> None:
         reopened = _row('7', {'auto_eval_pair': '9', 'reopen_at': reopen_at})
-        ports = _FakePorts(rows={'9': _done_row(partner_provenance)})
+        ports = _FakePorts(rows={'9': _MERGED_PARTNER}, committed_at=committed_at)
 
         assert await ports.gate().dispatch_hold(reopened, {}) is False
         ports.mark_found_on_main.assert_not_awaited()
 
-    async def test_half_reopened_before_its_partner_landed_is_closed(self) -> None:
+    async def test_half_reopened_before_its_merged_partner_was_committed_is_closed(self) -> None:
         reopened = _row('7', {'auto_eval_pair': '9', 'reopen_at': '2026-12-02T10:00:00+00:00'})
-        partner = _done_row({'kind': 'merged', 'commit': 'c0ffee', 'stamped_at': '2026-12-03T10:00:00Z'})
-        ports = _FakePorts(rows={'9': partner})
+        ports = _FakePorts(rows={'9': _MERGED_PARTNER}, committed_at=_LANDING_COMMITTED_AT)
 
         assert await ports.gate().dispatch_hold(reopened, {}) is True
+        ports.commit_committed_at.assert_awaited_once_with('c0ffee')
         ports.mark_found_on_main.assert_awaited_once()
+
+    async def test_reopen_is_judged_by_the_landing_commit_date_not_the_stamp_date(self) -> None:
+        reopened = _row('7', {'auto_eval_pair': '9', 'reopen_at': '2026-12-03T12:00:00+00:00'})
+        partner = _done_row({
+            'kind': 'found_on_main', 'commit': 'c0ffee', 'note': 'landed by 12',
+            'stamped_at': '2026-12-04T10:00:00+00:00',
+        })
+        ports = _FakePorts(rows={'9': partner}, committed_at=_LANDING_COMMITTED_AT)
+
+        assert await ports.gate().dispatch_hold(reopened, {}) is False
+        ports.mark_found_on_main.assert_not_awaited()
 
     async def test_capability_guard_refusal_dispatches_without_a_close(self) -> None:
         ports = _FakePorts(rows={'9': _MERGED_PARTNER}, block=object())
@@ -351,6 +410,89 @@ class TestDispatchHold:
         assert await ports.gate().dispatch_hold(_ORIGINAL_ROW, {'9': 'done'}) is True
         ports.read_task.assert_awaited_once_with('9')
         ports.mark_found_on_main.assert_awaited_once()
+
+
+_REOPENED_AFTER_LANDING = _row('7', {'auto_eval_pair': '9', 'reopen_at': '2026-12-04T10:00:00+00:00'})
+
+
+@pytest.mark.asyncio
+class TestDispatchHoldRemembersAnAbstain:
+    @pytest.mark.parametrize(
+        ('task', 'ports'),
+        [
+            (_REOPENED_AFTER_LANDING, {}),
+            (_ORIGINAL_ROW, {'block': 'checks refused'}),
+            (_ORIGINAL_ROW, {'adds_nothing': False}),
+            (_ORIGINAL_ROW, {'adds_nothing': None}),
+            (_ORIGINAL_ROW, {'vetoed': True}),
+        ],
+        ids=['reopened', 'checks-refused', 'adds-something', 'unreadable', 'vetoed'],
+    )
+    async def test_an_abstain_is_not_re_derived_while_main_and_the_landing_stand(
+        self, task: dict[str, Any], ports: dict[str, Any]
+    ) -> None:
+        fakes = _FakePorts(rows={'9': _MERGED_PARTNER}, **ports)
+        gate = fakes.gate()
+        assert await gate.dispatch_hold(task, {}) is False
+        consulted = fakes.close_decision_awaits()
+
+        assert await gate.dispatch_hold(task, {}) is False
+
+        assert consulted > 0
+        assert fakes.close_decision_awaits() == consulted
+        fakes.mark_found_on_main.assert_not_awaited()
+
+    async def test_main_moving_re_derives_an_abstain(self) -> None:
+        fakes = _FakePorts(rows={'9': _MERGED_PARTNER}, adds_nothing=False)
+        gate = fakes.gate()
+        assert await gate.dispatch_hold(_ORIGINAL_ROW, {}) is False
+        fakes.main_sha.return_value = 'main-1'
+        fakes.branch_adds_nothing.return_value = True
+
+        assert await gate.dispatch_hold(_ORIGINAL_ROW, {}) is True
+        fakes.mark_found_on_main.assert_awaited_once()
+
+    async def test_a_new_landing_commit_re_derives_an_abstain(self) -> None:
+        fakes = _FakePorts(rows={'9': _MERGED_PARTNER}, adds_nothing=False)
+        gate = fakes.gate()
+        assert await gate.dispatch_hold(_ORIGINAL_ROW, {}) is False
+        fakes.rows['9'] = _done_row({'kind': 'merged', 'commit': 'beef42'})
+        fakes.branch_adds_nothing.return_value = True
+
+        assert await gate.dispatch_hold(_ORIGINAL_ROW, {}) is True
+        call = fakes.mark_found_on_main.await_args
+        assert call is not None
+        assert call.args[:2] == ('7', 'beef42')
+
+    async def test_an_abstain_is_remembered_per_task(self) -> None:
+        other = _row('8', {'auto_eval_pair': '9'})
+        fakes = _FakePorts(rows={'9': _MERGED_PARTNER}, adds_nothing=False)
+        gate = fakes.gate()
+        assert await gate.dispatch_hold(_ORIGINAL_ROW, {}) is False
+
+        assert await gate.dispatch_hold(other, {}) is False
+        assert fakes.branch_adds_nothing.await_args_list == [call('7'), call('8')]
+
+    async def test_an_abstain_is_re_derived_every_tick_while_main_is_unreadable(self) -> None:
+        fakes = _FakePorts(rows={'9': _MERGED_PARTNER}, main_sha=None, adds_nothing=False)
+        gate = fakes.gate()
+
+        assert await gate.dispatch_hold(_ORIGINAL_ROW, {}) is False
+        assert await gate.dispatch_hold(_ORIGINAL_ROW, {}) is False
+        assert fakes.branch_adds_nothing.await_count == 2
+
+    async def test_a_remembered_abstain_logs_its_warning_once(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        fakes = _FakePorts(rows={'9': _MERGED_PARTNER}, adds_nothing=False)
+        gate = fakes.gate()
+
+        with caplog.at_level('INFO', logger='orchestrator.auto_eval_pair'):
+            await gate.dispatch_hold(_ORIGINAL_ROW, {})
+            await gate.dispatch_hold(_ORIGINAL_ROW, {})
+
+        warnings = [r for r in caplog.records if r.levelname == 'WARNING']
+        assert len(warnings) == 1
 
 
 @pytest.mark.asyncio
