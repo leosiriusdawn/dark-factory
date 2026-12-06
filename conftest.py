@@ -18,12 +18,14 @@ import pytest
 if str(_ROOT := Path(__file__).parent) not in sys.path:
     sys.path.append(str(_ROOT))
 
+from df_pytest_cost_class import arm_cost_class_enforcement
 from df_pytest_isolation import (
     arm_fleet_dir_isolation,
     arm_leaked_drain_process_guard,
     arm_test_root_isolation,
     reject_unsafe_basetemp,
 )
+from df_verify_cache_plugin import arm_verify_cache_plugin
 
 for subproject in [
     'cockpit', 'dashboard', 'escalation', 'fused-memory', 'orchestrator', 'sampler', 'shared',
@@ -42,6 +44,8 @@ for pkg_name in ['cockpit', 'dashboard', 'escalation', 'orchestrator', 'sampler'
 with contextlib.suppress(ImportError):
     __import__('fused_memory')
 
+pytest_plugins = ('pytester',)
+
 
 def pytest_configure(config):
     """Refuse a --basetemp aimed inside a live task worktree (esc-3072-3), then arm the defences.
@@ -50,6 +54,8 @@ def pytest_configure(config):
     """
     reject_unsafe_basetemp(config)
     arm_test_root_isolation(config)
+    arm_cost_class_enforcement(config)
+    arm_verify_cache_plugin(config)
     arm_fleet_dir_isolation(config)
     arm_leaked_drain_process_guard(config)
 

@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _dispatch_argv import UNCALLED_BUILTINS
 from _orch_helpers import make_gate_yielding as _make_gate_yielding  # centralized (task 1458)
 from _orch_helpers import make_mock_gate as _make_gate  # centralized factory (task 1458)
 from shared.cli_invoke import (
@@ -37,7 +38,10 @@ from orchestrator.agents.invoke import (
     codex_exec_argv,
     invoke_agent,
 )
-from orchestrator.agents.roles import ARCHITECT, IMPLEMENTER, REVIEWER_COMPREHENSIVE
+from orchestrator.agents.roles import ARCHITECT, IMPLEMENTER, REVIEWER_COMPREHENSIVE, ROLES
+from orchestrator.agents.triage import TRIAGE
+
+pytestmark = pytest.mark.medium
 
 # Cap-retry path is now the unified shared loop; orchestrator callers
 # pass ``invoke_fn=invoke_agent`` to route through multi-backend dispatch.
@@ -510,13 +514,35 @@ class TestCodexDroppedToolSpecWarning:
         message = warnings[0].getMessage()
         for lost in ('Bash(git:*)', 'mcp__verdict-tools__*', 'mcp__fused-memory__set_task_status'):
             assert lost in message
-        for honoured in ('Read', 'Glob', 'Grep', 'Edit', 'Write'):
+        for honoured in ('Read', 'Glob', 'Grep', 'Edit', 'Write', *sorted(UNCALLED_BUILTINS)):
             assert not re.search(rf'\b{honoured}\b', message), honoured
 
     def test_unrestricted_caller_logs_no_warning(self, caplog) -> None:
         caplog.set_level(logging.WARNING, logger='orchestrator.agents.invoke')
         codex_exec_argv('gpt-6-astra')
         assert self._invoke_warnings(caplog) == []
+
+    def test_denying_only_the_uncalled_builtins_logs_no_warning(self, caplog) -> None:
+        """codex has none of these built-ins, so their deny already holds there."""
+        caplog.set_level(logging.WARNING, logger='orchestrator.agents.invoke')
+        codex_exec_argv('gpt-6-astra', disallowed_tools=sorted(UNCALLED_BUILTINS))
+        assert self._invoke_warnings(caplog) == []
+
+    @pytest.mark.parametrize(
+        'role', [*ROLES.values(), TRIAGE], ids=[*ROLES, TRIAGE.name],
+    )
+    def test_no_role_dispatch_warns_about_an_uncalled_builtin(self, role, caplog) -> None:
+        caplog.set_level(logging.WARNING, logger='orchestrator.agents.invoke')
+        codex_exec_argv(
+            'gpt-6-astra',
+            allowed_tools=role.allowed_tools,
+            disallowed_tools=role.disallowed_tools,
+        )
+
+        for warning in self._invoke_warnings(caplog):
+            message = warning.getMessage()
+            named = sorted(t for t in UNCALLED_BUILTINS if re.search(rf'\b{t}\b', message))
+            assert not named, f'{role.name}: codex warning names {named!r}: {message}'
 
 
 _CODEX_MCP_CONFIG = {'mcpServers': {

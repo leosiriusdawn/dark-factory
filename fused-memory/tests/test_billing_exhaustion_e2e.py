@@ -31,7 +31,6 @@ from escalation.archive import archive_dir_for_date
 from escalation.models import Escalation
 from escalation.queue import iter_all_escalation_paths, read_escalation_for_scan
 from shared.project_layout import escalation_queue_dir
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.middleware._folded_escalation import file_folded_escalation
 from fused_memory.models.enums import SourceStore
@@ -39,7 +38,7 @@ from fused_memory.models.scope import configured_primary_root
 from fused_memory.services.billing_exhaustion_alarm import ANCHOR_TASK_ID
 from fused_memory.services.memory_service import MemoryService
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 _BILLING = 'provider_billing_exhausted'
 _DEAD_LETTER = 'durable_write_dead_letter'
@@ -57,9 +56,10 @@ async def _running_service(config, build_memory_service, tmp_path) -> AsyncItera
     config.queue.retry_max_delay_seconds = 0.5
     journal = WriteJournal(tmp_path / 'wj_billing')
     await journal.initialize()
-    svc = mock_memory_backends(build_memory_service(
+    svc = build_memory_service(
         config, write_journal=journal, known_projects={'main': str(tmp_path)},
-    ))
+        **mock_memory_backends(),
+    )
     await svc.initialize()
     await svc.start()
     try:

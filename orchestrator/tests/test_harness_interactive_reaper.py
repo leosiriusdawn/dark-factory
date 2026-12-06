@@ -22,6 +22,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
 from _git_fixtures import seed_repo
 
 from orchestrator.config import OrchestratorConfig
@@ -29,6 +30,8 @@ from orchestrator.event_store import EventStore
 from orchestrator.git_ops import ReapedInteractiveWorktree, _run
 from orchestrator.harness import Harness
 from orchestrator.run_store import RunStore
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Test factory (mirrors test_harness_warm_lane_gc._make_harness)
@@ -234,6 +237,7 @@ def _neutralise_heavy_startup(harness: Harness) -> None:
     harness._enforce_cost_ceilings = AsyncMock()
 
 
+@pytest.mark.usefixtures('no_leftover_verify_scopes')
 class TestInteractiveReaperStartupSweep:
     """An unconditional interactive-worktree reaper sweep runs once at
     ``run()`` startup, independent of the ``warm_lane_gc_enabled``

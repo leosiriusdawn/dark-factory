@@ -7,17 +7,21 @@ rather than restating it. Decisions (D1–D13) are those of
 
 ## Status
 
-**Enabled across the fleet** for the sandboxed roles: those with
-`sandboxed=True` in `orchestrator/src/orchestrator/agents/roles.py`, which today
-are implementer, debugger and simple_task (D3). Dispatch goes through
+**Enabled on every running factory target that declares a `sandbox:` block**,
+for the sandboxed roles: those with `sandboxed=True` in
+`orchestrator/src/orchestrator/agents/roles.py`, which today are implementer,
+debugger and simple_task (D3). A running target with no block (Census lists
+any) inherits the shipped `enabled: false` (see Standing exceptions) and
+runs those roles unconfined.
+Dispatch goes through
 `orchestrator/src/orchestrator/workflow.py::_guard_sandbox`. The production
 EACCES denials are recorded in `docs/sandbox-containment-probe-report.md` (γ4).
 
 ## Backend
 
-**Landlock** is the supported fleet backend, and every factory target pins
-`backend: landlock` explicitly. `auto` would take the first available of
-landlock, bwrap and none
+**Landlock** is the supported fleet backend, and every factory target that
+enables the sandbox pins `backend: landlock` explicitly. `auto` would take the
+first available of landlock, bwrap and none
 (`shared/src/shared/sandbox/backends.py::resolve_available_backend`),
 so a host that lost landlock would drop to bwrap, under which Bun v1.3.13
 segfaulted on kernel 6.17. bwrap is **legacy passthrough** (D10): it inherits
@@ -60,8 +64,9 @@ resolve through the same shared function and refuse with
 
 ## Census
 
-Measured 2026-09-23 09:04Z on the fleet host, from `DASHBOARD_KNOWN_PROJECT_ROOTS`
-in the installed `dark-factory-dashboard.service` (9 roots, primary included).
+Measured 2026-12-05 21:40Z on the fleet host, from `DASHBOARD_KNOWN_PROJECT_ROOTS`
+in the installed `dark-factory-dashboard.service` (12 roots, primary included),
+cross-checked against the running `orchestrator-*` units.
 
 | Project | Config lives in | Flipped by | Status |
 |---|---|---|---|
@@ -73,19 +78,37 @@ in the installed `dark-factory-dashboard.service` (9 roots, primary included).
 | pump-web-ui | its own repo and registry | γ7c (`pump_web_ui:16`) | landlock |
 | solar-challenge | its own repo and registry | γ7d (`solar_challenge:95`) | landlock |
 | solar-challenge-platform | its own repo and registry | γ7e (`solar_challenge_platform:164`) | landlock |
+| stream-touch | its own repo and registry | pinned at onboarding (stream-touch commit `c5e41768`, 2026-10-21) | landlock |
+| scoping-intake | its own repo and registry | gate 12857 (scoping-intake commit `60b0d492`, 2026-12-06) | landlock in config; live from the unit's next restart |
 
 - **Dashboard row.** No unit runs `dashboard/orchestrator.yaml` as a project
   config, so its flip changed no running daemon; one that did would start confined.
-- **Not factory targets.** autotrade and mission-control are recon-only
-  registrations with no orchestrator config.
+- **scoping-intake row.** `orchestrator-scoping-intake.service` runs
+  `/home/leo/src/scoping-intake/dark-factory-orchestrator.yaml`. Until
+  2026-12-06 it declared no `sandbox:` block, and its `runs.db` held no
+  `sandbox_applied` event across 1,792 sandboxed-role invocations. Leo ruled
+  the block in (gate 12857, esc-12857-1 option A); scoping-intake commit
+  `60b0d492` adds it. `sandbox` is restart-tier, so the unit stays unconfined
+  until its next restart; the first `sandbox_applied` event confirms it.
+- **New projects.** `/factory-init` writes `sandbox: {enabled: true, backend:
+  landlock}` into every `dark-factory-orchestrator.yaml` it writes, as a
+  required Stage 5 step, from the template in
+  `skills/factory-init/references/config-templates.md`. So a newly onboarded
+  project is confined from its first run, and gains its census row at the next
+  re-measure (task 12975, after gate 12857).
+- **Not factory targets.** autotrade and market-predictor carry a
+  `dark-factory-orchestrator.yaml` with no `sandbox:` block, but no orchestrator
+  unit runs either; mission-control carries no config. A root that gained a unit
+  without adding the block would run its sandboxed roles unconfined.
 - **solar-challenge path trap.** Its config is
   `/home/leo/src/solar-challenge/dark-factory-orchestrator.yaml`; "my-" survives
   only in the legacy unit name `orchestrator-my-solar-challenge.service`. The
   old `/home/leo/src/my-solar-challenge` directory was removed on 2026-10-13.
 
 ```bash
-# Re-run the census:
+# Re-run the census, then see which roots have a running unit:
 for p in $(grep -o 'DASHBOARD_KNOWN_PROJECT_ROOTS=[^"]*' ~/.config/systemd/user/dark-factory-dashboard.service | cut -d= -f2 | tr , ' '); do echo "== $p"; f="$p/dark-factory-orchestrator.yaml"; if [ -f "$f" ]; then grep -n -A2 '^sandbox:' "$f" || echo '  (config present, NO sandbox block)'; else echo '  (no dark-factory-orchestrator.yaml)'; fi; done
+systemctl --user list-units 'orchestrator-*.service' --no-legend
 ```
 
 ## Standing exceptions
@@ -97,6 +120,8 @@ for p in $(grep -o 'DASHBOARD_KNOWN_PROJECT_ROOTS=[^"]*' ~/.config/systemd/user/
 
 - `orchestrator/tests/test_sandbox_fleet_census.py` holds the in-repo half: both
   factory targets pinned, completeness over the repo's orchestrator configs, D7.
+  It also pins the factory-init template's sandbox block
+  (`orchestrator/tests/test_sandbox_fleet_census.py::test_factory_init_template_pins_landlock`).
 - `orchestrator/tests/test_eval_corpus_sandbox.py` holds the eval inheritance
   (boundary row 28): corpus and shadow cells inherit the base config's sandbox,
   and their agents take their fixture project's `role_env_overrides`. It

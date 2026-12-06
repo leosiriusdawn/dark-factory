@@ -66,6 +66,7 @@ from shared.cli_invoke import (
 from shared.proc_group import terminate_process_group
 from shared.process_cost import next_resume_prior
 
+from orchestrator.agents.invocation_scope import invocation_scope
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.agents.roles import STEWARD
 from orchestrator.agents.steward_digest import EarlierAttempts, HandledL0
@@ -947,8 +948,10 @@ class TaskSteward:
         # the routing_decision event records the actually-applied cap + a
         # budget_usd_advisory flag — otherwise cost triage would read the
         # advisory resolved budget_usd as the enforced ceiling.
+        system_prompt = STEWARD.system_prompt
         decision = await resolve_and_record_route(
             role_name='steward',
+            system_prompt=system_prompt,
             role_defaults=RoleDefaults(
                 STEWARD.default_model, 'high',
                 STEWARD.default_budget, STEWARD.default_max_turns,
@@ -964,14 +967,16 @@ class TaskSteward:
         )
         kwargs: dict = dict(
             prompt=prompt,
-            system_prompt=STEWARD.system_prompt,
+            system_prompt=system_prompt,
             cwd=cwd,
             model=decision.model,
             max_turns=decision.max_turns,
             max_budget_usd=per_invocation_budget,
             timeout_seconds=self.config.timeouts.steward,
             allowed_tools=STEWARD.allowed_tools or None,
+            disallowed_tools=STEWARD.disallowed_tools or None,
             mcp_config=mcp_config,
+            strict_mcp_config=invocation_scope(self.config, STEWARD).strict_mcp_config,
             effort=decision.effort,
         )
         if self._session_id is not None:
@@ -1096,8 +1101,10 @@ class TaskSteward:
         # model/effort/budget/max_turns through the shared resolver + emits a
         # routing_decision event. backend stays self.config.backends.triage
         # (resolver-external).
+        system_prompt = TRIAGE.system_prompt
         decision = await resolve_and_record_route(
             role_name='triage',
+            system_prompt=system_prompt,
             role_defaults=RoleDefaults(
                 TRIAGE.default_model,
                 # Layer-4 effort base kept == EffortConfig.triage's default
@@ -1159,12 +1166,9 @@ class TaskSteward:
         # Base the injected config on the steward's own fused-memory wiring
         # (not a from-scratch skeleton) so the 'orchestrator' family TRIAGE
         # declares — and the get_tasks/search dedup step its system prompt
-        # instructs the agent to run — is explicitly wired here, rather than
-        # relying on the ambient .mcp.json merge that cli_invoke performs
-        # from cwd (--mcp-config without --strict-mcp-config), which this
-        # method does not control. Building from self.mcp.mcp_config_json()
-        # makes the wiring match the role declaration directly. No
-        # escalation_url: TRIAGE grants no escalation tools.
+        # instructs the agent to run — is wired explicitly, and still reaches
+        # the session when config.strict_mcp_config drops the ambient
+        # .mcp.json merge. No escalation_url: TRIAGE grants no escalation tools.
         mcp_config = _inject_verdict_tools_mcp(
             self.mcp.mcp_config_json(), self.worktree, TRIAGE,
             task_root=artifacts.task_root,
@@ -1179,14 +1183,16 @@ class TaskSteward:
                 # wait and can itself sit in cap-retry cooldowns.
                 invoke_fn=self._invoke_agent_counted,
                 prompt=prompt,
-                system_prompt=TRIAGE.system_prompt,
+                system_prompt=system_prompt,
                 cwd=self.worktree,
                 model=decision.model,
                 max_turns=decision.max_turns,
                 max_budget_usd=decision.budget_usd,
                 timeout_seconds=self.config.timeouts.triage,
                 allowed_tools=TRIAGE.allowed_tools,
+                disallowed_tools=TRIAGE.disallowed_tools or None,
                 mcp_config=mcp_config,
+                strict_mcp_config=invocation_scope(self.config, TRIAGE).strict_mcp_config,
                 effort=decision.effort,
                 backend=self.config.backends.triage,
                 # NOTE: same internal-save delegation as _invoke_with_session

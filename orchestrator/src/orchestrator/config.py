@@ -59,6 +59,7 @@ from orchestrator.defect_tests_config import DefectTestsConfig
 from orchestrator.implementer_brief_variant import ImplementerBriefVariant
 from orchestrator.merge_pool_config import MergePoolConfig
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
+from orchestrator.offline_lane_names import LEGACY_COMMANDS, command_key, name_slug
 from orchestrator.routing import DEFAULT_ALLOWED_MODELS, DEFAULT_LADDER
 from orchestrator.shadow_types import ShadowShape
 from orchestrator.task_priority import PRIORITY_TIERS
@@ -369,7 +370,15 @@ class EffortConfig(BaseModel):
 
 
 class TimeoutsConfig(BaseModel):
-    """Wall-clock timeout (seconds) per agent role.
+    """Per-role watchdog ceiling (seconds) for one agent invocation.
+
+    For a role dispatched through ``workflow.py::TaskWorkflow._invoke`` on the
+    claude backend it is a wall-clock limit only until the first assistant
+    turn; after that it is the floor of the no-new-turn idle window (see
+    ``working_idle_secs``). An ``_invoke`` role routed to a non-claude
+    backend, and ``steward`` and ``triage`` (``steward.py::TaskSteward``),
+    keep it as a flat wall-clock limit. ``module_tagger`` is unread:
+    ``harness.py`` dispatches it out-of-band with no timeout.
 
     Note: ``steward`` here is the *per-invocation* wall-clock limit for a
     single ``invoke_agent`` call.  It is intentionally decoupled from
@@ -398,11 +407,14 @@ class TimeoutsConfig(BaseModel):
     resettled_adjudicator: float = Field(default=1200.0)
     startup_grace_secs: float = Field(
         default=120.0,
+        ge=0,
         description=(
             "Pre-turn-1 STARTUP grace window (seconds). "
-            "If no assistant turn appears within this period, _run_subprocess "
-            "kills the subprocess fast — this catches genuine from-source-build / "
-            "uv / MCP-startup wedges. "
+            "shared.cli_invoke.run_cli_subprocess kills a run whose transcript "
+            "exists but shows no assistant turn within this window. A run that "
+            "never writes a transcript (a from-source-build / uv wedge) is not "
+            "killed here but at the per-role ceiling; see "
+            "docs/startup-completion-artifact-matrix.md F2. "
             "Distinct from the per-role post-turn-1 ceiling (e.g. implementer=1200s): "
             "once ≥1 assistant turn is observed, liveness is proven and the full "
             "per-role ceiling applies."
@@ -410,6 +422,7 @@ class TimeoutsConfig(BaseModel):
     )
     working_idle_secs: float = Field(
         default=1800.0,
+        ge=0,
         description=(
             "Post-turn-1 no-progress idle bound (seconds). Once the STARTUP "
             "grace window has passed (≥1 assistant turn observed), the "
@@ -1436,49 +1449,39 @@ class SessionResumeConfig(BaseModel):
 
 
 class EarlyStartConfig(BaseModel):
-    """Starting a dependent early on its predecessor's branch while the predecessor waits for its merge.
+    """Starting a task on top of finished work that is waiting to merge.
 
-    ``plans/early-start-on-predecessor-branch-prd.md`` section 7, Config.  The
-    defaults live here only, not in ``defaults.yaml``.  Every leaf is green
-    tier.
+    ``plans/start-on-queued-work-prd.md`` section 7, "Configuration", is the
+    group's home.  The defaults live here only, not in ``defaults.yaml``.
+    Every leaf is green tier.
     """
 
     enabled: bool = Field(
         default=False,
         description=(
-            'Gates new early starts only; a live pair and a branch with a ledger '
-            'record are handled whatever it says. Off in the code until T7.'
+            'Gates new starts on queued work only; a task that already has edges '
+            'finishes under section 5.6 of plans/start-on-queued-work-prd.md '
+            'whatever it says. Off in the code until T10 of that plan.'
         ),
-    )
-    pass_interval_secs: float = Field(
-        default=60,
-        gt=0,
-        description='Seconds between timer-driven early-start selection passes (a pass also runs after a merge request).',
-    )
-    picture_max_age_secs: float = Field(
-        default=600,
-        gt=0,
-        description='Seconds the early-start selection keeps its task picture before building a new one.',
     )
     merge_entry_alert_secs: float = Field(
         default=43200,
         gt=0,
         description="Seconds a dependent may wait at its merge phase for its predecessor's slot to end before one escalation; the wait stays.",
     )
-    stop_streak_pause: int = Field(
-        default=5,
-        ge=1,
-        description='Early starts in a row ending in a stop after which the feature pauses itself and escalates once.',
-    )
-    stop_hard_cancel_secs: float = Field(
-        default=300,
-        gt=0,
-        description='Seconds a stopped dependent has to exit after its soft cancel before it is hard-cancelled.',
-    )
     unknown_streak_alert: int = Field(
         default=3,
         ge=1,
         description='Unknown answers in a row to the landed question after which one escalation is raised.',
+    )
+    requeue_streak_alert: int = Field(
+        default=3,
+        ge=1,
+        description=(
+            'A task requeued without a count this many times in a row is offered only '
+            'ordinary starts until it next starts, with one escalation '
+            '(plans/start-on-queued-work-prd.md section 5.4).'
+        ),
     )
 
 
@@ -2055,6 +2058,22 @@ class VerifyCgroupMemoryConfig(BaseModel):
         return tuple(f'{prop}={gib}G' for prop, gib in pairs if gib is not None)
 
 
+CgroupCpuWeight = Annotated[int, Field(ge=1, le=10000)]
+"""The range cgroup v2 ``cpu.weight`` accepts."""
+
+
+class ProjectSliceConfig(BaseModel):
+    """The CPU weights the daemon applies at startup step 1c1i.
+
+    Contract: docs/cgroup-slice-topology.md §Slice weight.
+    """
+
+    cpu_weight: CgroupCpuWeight = 100
+    """This project's slice, against the other project slices under df.slice."""
+    service_cpu_weight: CgroupCpuWeight = 33
+    """The orchestrator service inside its slice, beside the verify scopes."""
+
+
 class JobserverConfig(BaseModel):
     """Task-pool jobserver wiring for agent inner-loop cargo builds.
 
@@ -2333,7 +2352,9 @@ class LaneCommand(BaseModel):
     with ``DF_VERIFY_ROLE=offline``, off the merge hot path, always from the
     current ``main`` head. A red result routes through the existing
     ``OfflineLaneWorker`` red path: a red detection run is confirmed and
-    narrowed to the named tests; a command that declares ``outage_probe``
+    narrowed to the named tests, by the lane for a structured pytest command
+    or by the command itself when it declares ``confirm_appends_ids``; a
+    command that declares ``outage_probe``
     runs it first, and a probe that exits 75 naming a dependency makes the
     pass an outage, escalated rather than filed; each failing test is a
     per-test episode; an episode is filed as one fix task (at ``fix_task_priority``) once it is
@@ -2347,7 +2368,12 @@ class LaneCommand(BaseModel):
     name: str = Field(
         description=(
             'Short, stable identifier for this sub-run, used in the '
-            "``offline-lane: <name> sub-run ...`` log line. Required."
+            "``offline-lane: <name> sub-run ...`` log line. Required. It keys "
+            'the run-record directory, the episode record and the sentinel '
+            'escalation id, so it must be its own '
+            '``offline_lane_names.py::command_key`` (lowercase [a-z0-9] runs '
+            'joined by single hyphens), must not be a legacy leg name, and '
+            'must be unique within ``git.offline_lane_commands``. Checked at load.'
         ),
     )
     command: str = Field(
@@ -2366,7 +2392,10 @@ class LaneCommand(BaseModel):
             "Working directory for the command, relative to the reset "
             "``_offline-deep`` worktree root. Defaults to '.' (the worktree "
             'root == project_root inside the worktree); a static string, since '
-            'a pydantic default cannot reference the runtime project_root.'
+            'a pydantic default cannot reference the runtime project_root. '
+            "Must be relative with no '..' component, checked at load; "
+            '``offline_lane_runs.py::command_cwd`` additionally refuses one '
+            'whose resolution (symlinks followed) leaves the worktree.'
         ),
     )
     fix_task_priority: Literal['low', 'medium', 'high'] = Field(
@@ -2415,6 +2444,55 @@ class LaneCommand(BaseModel):
             'by ``reload_config``.'
         ),
     )
+    confirm_appends_ids: bool = Field(
+        default=False,
+        description=(
+            'When true, the confirm of a red detection that named tests runs '
+            '``command`` with the detection\'s failing test ids appended as '
+            'separate arguments (``sh -c \'<command> "$@"\' sh <ids>``) instead '
+            'of re-running it whole. The command must then run only those '
+            'tests, print each failure in the same id format its detection '
+            'prints, and print a pytest-shaped final summary line only when '
+            'its session completed. The declaration takes precedence over the '
+            "lane's own narrowing of a structured pytest command "
+            '(plans/offline-lane-red-path-prd.md D3). Read by '
+            '``offline_lane_confirm.py::narrowing``. Green tier: part of the '
+            '``git.offline_lane_commands`` leaf, hot-reloaded by '
+            '``reload_config``.'
+        ),
+    )
+
+    @field_validator('name', mode='after')
+    @classmethod
+    def _name_is_a_generic_record_key(cls, name: str) -> str:
+        if name in LEGACY_COMMANDS:
+            raise ValueError(
+                f'LaneCommand.name {name!r} is reserved for the legacy '
+                f'numeric/infra legs ({sorted(LEGACY_COMMANDS)!r})'
+            )
+        if command_key(name) != name:
+            slug = name_slug(name)
+            suggestion = f', e.g. {slug!r}' if slug else ''
+            raise ValueError(
+                f'LaneCommand.name {name!r} must be its own run-record key '
+                f'(lowercase [a-z0-9] runs joined by single hyphens){suggestion}; it '
+                'keys the run-record directory, the episode record and the sentinel '
+                'escalation id'
+            )
+        return name
+
+    @field_validator('cwd', mode='after')
+    @classmethod
+    def _cwd_stays_in_the_worktree(cls, cwd: str) -> str:
+        path = PurePosixPath(cwd)
+        if path.is_absolute() or '..' in path.parts:
+            raise ValueError(
+                f"LaneCommand.cwd {cwd!r} must be relative to the offline-deep "
+                "worktree root with no '..' component, so the command cannot "
+                'run outside the reset worktree (e.g. in the live project_root '
+                'checkout)'
+            )
+        return cwd
 
 
 class GitConfig(BaseModel):
@@ -2711,7 +2789,9 @@ class GitConfig(BaseModel):
             'head — that reuses the existing red path (confirm → per-test '
             'episodes → fix task filed on persistence); a declared '
             '``outage_probe`` can turn a red into an escalated outage. Generic commands run IN ADDITION to whichever '
-            'legacy seams (numeric / infra) are enabled. Defaults to [] '
+            'legacy seams (numeric / infra) are enabled. Entry names must be '
+            'unique, disabled entries included: each keys its own episodes, '
+            'run records and escalations; checked at load. Defaults to [] '
             '(opt-in, byte-identical no-op). Uses default_factory to avoid a '
             'shared mutable default across model instances.'
         ),
@@ -3040,6 +3120,18 @@ class GitConfig(BaseModel):
         ),
     )
 
+    @field_validator('offline_lane_commands', mode='after')
+    @classmethod
+    def _reject_duplicate_lane_command_names(cls, commands: list[LaneCommand]) -> list[LaneCommand]:
+        duplicated = sorted(name for name, count in Counter(c.name for c in commands).items() if count > 1)
+        if duplicated:
+            raise ValueError(
+                'git.offline_lane_commands names must be unique: each keys its '
+                'own episodes, run records and escalations, and two entries '
+                f'sharing one merge them; duplicated: {duplicated!r}'
+            )
+        return commands
+
     @model_validator(mode='after')
     def _reject_soft_floor_at_or_below_hard_floor(self) -> 'GitConfig':
         if self.warm_lane_soft_floor and (
@@ -3280,11 +3372,11 @@ class ChronicFlakeConfig(BaseModel):
     """Chronic pool-infra flake auto-file configuration (task 2358).
 
     Substrate (reify task 5142, lands separately): reify's
-    ``tests/infra/run_all.sh`` persists every serial-retry pass to
-    ``data/verify-logs/flaky-ledger.jsonl`` (``{ts, test, role,
-    flaky_count_window}``) and emits a line-anchored ``=== CHRONIC-FLAKY
-    test=<name> count=<n> window=<m> ===`` marker when a test is flaky
-    ``>= threshold`` times in the last ``window`` ledger-recorded runs.
+    ``tests/infra/run_all.sh`` appends every serial-retry pass to
+    ``data/verify-logs/flaky-ledger.jsonl`` as ``{ts, test, role, task,
+    branch, run_id}`` rows, and writes ``WARNING: chronic flaky member
+    <name> (flaky in <count> of last <M> recorded runs; N=<n>) -- ...`` to
+    STDERR, which verify merges into ``test_output``.
 
     When enabled, ``TaskWorkflow._maybe_file_chronic_flakes`` reads this
     marker/ledger after a verify completes and auto-files a medium-priority
@@ -3304,7 +3396,7 @@ class ChronicFlakeConfig(BaseModel):
         description=(
             'Set to true to enable the chronic-flake auto-file detector. '
             'Requires reify task 5142 (the flaky-ledger.jsonl + '
-            'CHRONIC-FLAKY marker substrate) to be present on the target '
+            'chronic-flaky WARNING line substrate) to be present on the target '
             'project; a harmless no-op until then.'
         ),
     )
@@ -3313,18 +3405,21 @@ class ChronicFlakeConfig(BaseModel):
         ge=1,
         description=(
             'Minimum number of flaky occurrences for a test within the '
-            'last `window` ledger-recorded runs before it is considered '
-            'chronic. Must be >= 1. Mirrors reify run_all.sh\'s own '
-            'CHRONIC-FLAKY threshold (independent/fallback trigger).'
+            'last `window` flaky-ledger rows before it is considered '
+            'chronic. Must be >= 1. Analogous to reify run_all.sh\'s '
+            'REIFY_RUN_ALL_FLAKY_CHRONIC_N (default 3) for its chronic-flaky '
+            'WARNING line (independent/fallback trigger).'
         ),
     )
     window: int = Field(
         default=20,
         ge=1,
         description=(
-            'Number of most-recent ledger-recorded runs considered when '
-            'computing chronic-flake occurrences. Must be >= 1. Mirrors '
-            'reify run_all.sh\'s own CHRONIC-FLAKY window.'
+            'Number of most-recent flaky-ledger rows considered when '
+            'computing chronic-flake occurrences. Must be >= 1. Analogous to '
+            'reify run_all.sh\'s REIFY_RUN_ALL_FLAKY_CHRONIC_M (default 20), '
+            'which counts distinct run_ids; this counts ledger rows, so the '
+            'two windows differ whenever one run records several flaky members.'
         ),
     )
     rate_limit_days: int = Field(
@@ -3341,6 +3436,69 @@ class ChronicFlakeConfig(BaseModel):
             'Project-root-relative path to reify\'s flaky-ledger.jsonl '
             '(a STABLE project-root path, not the ephemeral verify '
             'worktree).'
+        ),
+    )
+
+
+class FlakeLedgerConfig(BaseModel):
+    """Flake-ledger health sweep: kill switch, cadence and thresholds (task 3792).
+
+    Ships enabled: the sweep reads only this project's own ledger in
+    ``data/orchestrator/runs.db``, so there is no cross-project substrate to
+    wait for. Every leaf is green-tier and read per sweep tick. Rationale for
+    each value: plans/flake-ledger-prd.md §5.6 and §10.
+    """
+
+    enabled: bool = Field(
+        default=True,
+        description='Set to false to stop the ledger-health sweep from filing any escalation.',
+    )
+    debt_age_escalate_days: int = Field(
+        default=3,
+        ge=1,
+        description=(
+            'Days an open flake-debt row may stay open before it escalates as '
+            'non-convergence; provisional, re-derived after ~30 days live.'
+        ),
+    )
+    gate_blind_rate_threshold: float = Field(
+        default=0.25,
+        gt=0,
+        le=1,
+        description=(
+            'Unconfirmable share of a call site\'s flake verdicts in the window '
+            'above which that call site escalates as gate-blind.'
+        ),
+    )
+    gate_blind_min_observations: int = Field(
+        default=8,
+        ge=1,
+        description='Fewest verdicts in the window before the gate-blind rate is trusted.',
+    )
+    gate_blind_window_hours: int = Field(
+        default=168,
+        ge=1,
+        description='Look-back window, in hours, over which the gate-blind rate is measured.',
+    )
+    systemic_distinct_tests: int = Field(
+        default=4,
+        ge=2,
+        description=(
+            'Distinct tests suppressed or cleared inside one systemic window '
+            'that mark the host, not the suite, as the cause.'
+        ),
+    )
+    systemic_window_minutes: int = Field(
+        default=60,
+        ge=1,
+        description='Width, in minutes, of the window the systemic distinct-test count is taken over.',
+    )
+    health_sweep_interval_secs: float = Field(
+        default=900.0,
+        gt=0,
+        description=(
+            'The sweep wakes on a fixed harness tick and runs a health pass '
+            'once this many seconds have passed since its last one.'
         ),
     )
 
@@ -3410,6 +3568,43 @@ class ZeroProgressRequeueConfig(BaseModel):
             'origin incident.'
         ),
     )
+
+
+class TaskMetaGcConfig(BaseModel):
+    """The terminal-task ``.task-meta/task-<id>/`` GC sweep (task 3159).
+
+    Knobs for ``orchestrator/src/orchestrator/task_meta_gc.py::TaskMetaGc``,
+    which runs as the ``task-meta-gc`` background service. Not hot-reloadable:
+    the interval is read when the service is registered.
+    """
+
+    enabled: bool = Field(
+        default=True,
+        description="Kill switch for the 'task-meta-gc' sweep.",
+    )
+    interval_secs: float = Field(
+        default=21600.0,
+        gt=0,
+        description='Seconds between passes (6h). Read at registration.',
+    )
+    grace_days: float = Field(
+        default=14.0,
+        gt=0,
+        description=(
+            "A terminal task's root is reclaimed only once its newest write is "
+            'this many days old. Deliberately longer than any observed requeue '
+            "gap (reify task 5069's was 2 days); plans/task-meta-task-keying-prd.md M5."
+        ),
+    )
+    failure_streak_threshold: int = Field(
+        default=3,
+        ge=1,
+        description='Consecutive failed passes before the born-at-L1 escalation is filed.',
+    )
+
+    @property
+    def grace_secs(self) -> float:
+        return self.grace_days * 86400
 
 
 class RecoveryEmissionConfig(BaseModel):
@@ -3747,6 +3942,34 @@ class ModuleConfig:
         check_module_verify_cache(f'module {self.prefix!r}', self.verify_cache)
 
 
+class ConfigYamlLoadError(ValueError):
+    """A config YAML exists but does not load as a mapping."""
+
+    def __init__(self, path: Path, reason: str) -> None:
+        self.path = path
+        self.reason = reason
+        super().__init__(f'config YAML {path} does not load: {reason}')
+
+
+def _read_yaml_mapping(path: Path) -> dict[Any, Any]:
+    """The top-level mapping of the YAML file at *path*; ``{}`` when the file is empty.
+
+    Raises ``ConfigYamlLoadError`` when the file cannot be read, does not parse (an
+    undecodable byte included: PyYAML decodes the bytes itself), or its top level is
+    not a mapping. Keys are whatever YAML parsed them as, so ``on:`` is ``True``.
+    """
+    try:
+        with open(path, 'rb') as f:
+            raw = yaml.safe_load(f)
+    except (OSError, yaml.YAMLError) as exc:
+        raise ConfigYamlLoadError(path, str(exc)) from exc
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigYamlLoadError(path, f'top level is a {type(raw).__name__}, expected a mapping')
+    return raw
+
+
 def _discover_module_configs(project_root: Path) -> dict[str, ModuleConfig]:
     """Walk *project_root* recursively for ``orchestrator.yaml`` files and load overridable fields.
 
@@ -3773,6 +3996,10 @@ def _discover_module_configs(project_root: Path) -> dict[str, ModuleConfig]:
       will not follow it.
     - Results are inserted into the returned dict in ``(depth, lex)`` order so iteration is
       deterministic regardless of filesystem order.
+    - A discovered ``orchestrator.yaml`` that cannot be read, does not parse, or whose top
+      level is not a mapping raises ``ConfigYamlLoadError`` naming the file and the cause;
+      a broken file is never treated as absent. A file that loads but sets no overridable
+      field is skipped with a WARNING.
 
     Performance note:
     This performs a full recursive walk of *project_root* on every call.  In the normal flow
@@ -3852,16 +4079,17 @@ def _discover_module_configs(project_root: Path) -> dict[str, ModuleConfig]:
     found.sort(key=lambda item: (item[0].count('/'), item[0]))
     configs: dict[str, ModuleConfig] = {}
     for prefix, yaml_path in found:
-        try:
-            with open(yaml_path) as f:
-                raw = yaml.safe_load(f) or {}
-        except Exception:
-            logger.warning('Failed to parse %s, skipping', yaml_path)
-            continue
+        raw = _read_yaml_mapping(yaml_path)
         kwargs = {k: raw[k] for k in _OVERRIDABLE_FIELDS if k in raw}
-        if kwargs:
-            configs[prefix] = ModuleConfig(prefix=prefix, **_never_cache_if_unknown(prefix, kwargs))
-            logger.info('Loaded module config for %r: %s', prefix, list(kwargs))
+        if not kwargs:
+            logger.warning(
+                'Module config %s sets no overridable field (keys %s; recognised %s); '
+                'module %r is not registered',
+                yaml_path, sorted(raw, key=str), sorted(_OVERRIDABLE_FIELDS), prefix,
+            )
+            continue
+        configs[prefix] = ModuleConfig(prefix=prefix, **_never_cache_if_unknown(prefix, kwargs))
+        logger.info('Loaded module config for %r: %s', prefix, list(kwargs))
     return configs
 
 
@@ -4229,6 +4457,10 @@ class UnlimitedHolderLocksConfig(BaseModel):
 # --- Top-level ---
 
 
+# The roles whose agents run under OrchestratorConfig.env_overrides.
+ENV_OVERRIDE_ROLES: frozenset[str] = frozenset({'implementer', 'debugger'})
+
+
 class OrchestratorConfig(BaseSettings):
     """Orchestrator configuration with YAML and environment support."""
 
@@ -4386,9 +4618,19 @@ class OrchestratorConfig(BaseSettings):
     # backoff_secs: base delay for the first retry (seconds).  Subsequent
     #   delays are min(backoff * 2^attempt, max_backoff).
     # max_backoff_secs: ceiling on a single retry delay (seconds).
+    # max_signature_repeat: CONSECUTIVE attempts whose returned
+    #   classified-infra-transient failure signature (category, normalised
+    #   cause_hint), the tuple max_failure_signature_repeat keys on, must be
+    #   identical before the transient hypothesis is falsified.  The failure
+    #   then falls through to the debugfix loop instead of using up the rest
+    #   of max_attempts.  No repeat falsifies a verdict-indeterminate label
+    #   or a hint that is the host's own report of the labelled condition
+    #   (verify_repeat_guard.py::repeat_falsifies_transient_label).  A value
+    #   above max_attempts disables the guard.
     verify_infra_retry_max_attempts: int = Field(default=5, ge=1)
     verify_infra_retry_backoff_secs: float = Field(default=2.0, gt=0)
     verify_infra_retry_max_backoff_secs: float = Field(default=60.0, gt=0)
+    verify_infra_retry_max_signature_repeat: int = Field(default=2, ge=2)
     # Fix 3 — thrash threshold for repeated steward-resolved merge-phase
     # failures with the same outcome signature.  Counter increments when
     # the merge queue returns a blocked outcome whose signature matches
@@ -4460,7 +4702,7 @@ class OrchestratorConfig(BaseSettings):
         ),
     )
     requeue_cap: int = Field(
-        default=3,
+        default=10,
         ge=1,
         description=(
             'Max WorkflowOutcome.REQUEUED iterations per task before '
@@ -4476,7 +4718,7 @@ class OrchestratorConfig(BaseSettings):
         default=10,
         ge=1,
         description=(
-            'Higher ceiling for WorkflowOutcome.REQUEUED iterations caused by '
+            'Separate ceiling for WorkflowOutcome.REQUEUED iterations caused by '
             'transient external-API failures (HTTP 529/5xx "agent API error" '
             'summaries).  These are exempt from `requeue_cap` and counted '
             'separately in `_transient_requeue_counts`.  Guards against '
@@ -4849,17 +5091,20 @@ class OrchestratorConfig(BaseSettings):
     # (`systemd-run -p CPUWeight=`), only when verify_use_cgroup_scope is on.
     # nice orders threads only INSIDE one cgroup, so without a weight the role
     # tiers are inert across sibling scopes. The weights split the project's
-    # df-<project_id>.slice among its verify scopes and its daemon (contract:
-    # docs/cgroup-slice-topology.md); 33/10 keep the 3:1 merge:task intent.
-    verify_cgroup_cpu_weight_merge: int = Field(default=100, ge=1, le=10000)
-    verify_cgroup_cpu_weight_task: int = Field(default=33, ge=1, le=10000)
-    verify_cgroup_cpu_weight_background: int = Field(default=10, ge=1, le=10000)
+    # df-<project_id>.slice among its verify scopes; project_slice
+    # .service_cpu_weight is the fourth sibling, the daemon and its agents
+    # (contract: docs/cgroup-slice-topology.md). The defaults keep merge:task
+    # 3:1 and merge:background 10:1.
+    verify_cgroup_cpu_weight_merge: CgroupCpuWeight = 100
+    verify_cgroup_cpu_weight_task: CgroupCpuWeight = 33
+    verify_cgroup_cpu_weight_background: CgroupCpuWeight = 10
     # Memory limits each verify scope is spawned with (`systemd-run -p
     # MemoryHigh=/MemoryMax=/MemorySwapMax=`), only when verify_use_cgroup_scope
     # is on; one value covers every role.
     verify_cgroup_memory: VerifyCgroupMemoryConfig = Field(
         default_factory=VerifyCgroupMemoryConfig,
     )
+    project_slice: ProjectSliceConfig = Field(default_factory=ProjectSliceConfig)
 
     # ── Verify admission control (task 2390 T2; PRD
     # plans/verify-oversubscription-control-prd.md) ────────────────────────
@@ -4981,10 +5226,11 @@ class OrchestratorConfig(BaseSettings):
     strict_mcp_config: bool = Field(
         default=False,
         description=(
-            'Scope every TaskWorkflow agent invocation to ONLY the orchestrator-built '
-            'mcp_config (--strict-mcp-config), ignoring the ambient project .mcp.json. '
-            'False in production (argv unchanged); EVAL_PROFILE sets it True so an eval '
-            'agent cannot reach live escalation / task DB / fused-memory (task 4757).'
+            'Scope every orchestrator role invocation (TaskWorkflow, steward, review '
+            'checkpoint) to ONLY the orchestrator-built mcp_config (--strict-mcp-config), '
+            'ignoring the ambient project .mcp.json. Code default False; a project opts in '
+            'in its own yaml. EVAL_PROFILE sets it True so an eval agent cannot reach live '
+            'escalation / task DB / fused-memory (task 4757).'
         ),
     )
 
@@ -5616,13 +5862,13 @@ class OrchestratorConfig(BaseSettings):
     # blocked->pending flip safety net.
     stranded_blocked_redispatch_enabled: bool = Field(default=True)
 
-    # Scheduler park-and-stop (AFK hardening, task 1322).
-    # When park_stop_parked_threshold tasks transition to 'blocked' within
-    # park_stop_parked_window_hours, the scheduler is paused automatically.
-    # Pause persists across orchestrator restart via the scheduler_state table
-    # in runs.db.  Resume is human-driven (Harness.resume_scheduler()).
-    # Sibling tasks 1323 (cost ceiling) and 1327 (EWA digest) call
-    # Harness.pause_scheduler(reason) directly to use the same mechanism.
+    # Scheduler park-and-stop trip (AFK hardening, task 1322).
+    # When park_stop_parked_threshold distinct tasks transition to 'blocked'
+    # within park_stop_parked_window_hours, the trip files one level-1
+    # park_stop_exceeded escalation on __park_stop__ (facts on
+    # Escalation.park_stop_trip), deduped while it stays open, with a streak
+    # record on __park_stop_streak__.  It NEVER pauses dispatch
+    # (plans/scheduler-pause-halt-retirement-prd.md decision 3, task 4688).
     park_stop_enabled: bool = Field(
         default=True,
         description=(
@@ -5636,14 +5882,39 @@ class OrchestratorConfig(BaseSettings):
         ge=1,
         description=(
             'Number of tasks transitioned to blocked within '
-            'park_stop_parked_window_hours to trip the scheduler park-stop pause.'
+            'park_stop_parked_window_hours to file a park_stop_exceeded escalation.'
         ),
     )
     park_stop_parked_window_hours: float = Field(
         default=1.0,
         gt=0,
         description=(
-            'Rolling-window length (hours) for the park-stop parked-count threshold.'
+            'Rolling-window length (hours) for the park-stop parked-count threshold. '
+            'A hot-reload that widens the window cannot restore transitions already '
+            'evicted under the narrower one, so the count catches up over the new '
+            'window; a narrowed window applies at the next blocked write.'
+        ),
+    )
+    park_stop_streak_threshold: int = Field(
+        default=3,
+        ge=1,
+        description=(
+            'How many park-stop trips the open-L1 dedup on __park_stop__ may '
+            'suppress inside park_stop_streak_window_secs before one distinct '
+            'park_stop_exceeded streak record files on __park_stop_streak__. '
+            'The cap bounds ALARM VOLUME and gates no halt. The default is '
+            'held, not derived: it mirrors digest_ewa_streak_threshold. '
+            'Task 4688.'
+        ),
+    )
+    park_stop_streak_window_secs: float = Field(
+        default=86400.0,
+        gt=0.0,
+        description=(
+            'The window over which park_stop_streak_threshold counts '
+            'suppressed park-stop trips. The cap bounds ALARM VOLUME and gates '
+            'no halt. The default is held, not derived: it mirrors '
+            'digest_ewa_streak_window_secs. Task 4688.'
         ),
     )
 
@@ -5865,21 +6136,24 @@ class OrchestratorConfig(BaseSettings):
     #     window now has numerator 0, so the EWA decays — draining HEALS the
     #     breaker instead of re-tripping it.
     #
-    # The EWA of submissions/done is updated each digest step; when it exceeds
-    # digest_ewa_threshold, Harness.pause_scheduler('ewa_trip_<value>') is called.
+    # The EWA of submissions/done is updated each digest step.  A step at or
+    # above digest_ewa_threshold files one level-1 `ewa_rate_exceeded`
+    # escalation on the sentinel __ewa_rate__, with its facts on
+    # Escalation.ewa_rate_trip.  It is deduped while that record is open, and
+    # the trips the dedup suppressed feed a streak record on
+    # __ewa_rate_streak__, capped by digest_ewa_streak_threshold /
+    # digest_ewa_streak_window_secs.  THE THRESHOLD NO LONGER GATES A HALT: the
+    # EWA escalates and never pauses dispatch
+    # (plans/scheduler-pause-halt-retirement-prd.md decision 1, task 4687).
     # digest_ewa_alpha: smoothing factor for EWA(t+1) = alpha*(subs/max(done,1)) + (1-alpha)*EWA(t).
     # digest_ewa_threshold default: reify 23-day baseline mean+2σ ≈ 24.6 — that
     # provenance is NOT reproducible; see the field's own comment below.
     #
-    # EWA state is process-local EXCEPT across an ewa_trip_ pause (task 4559):
-    # pause_scheduler persists the tripping value on the scheduler_state row, and
-    # _load_persisted_scheduler_pause restores it and RE-TESTS the predicate before
-    # re-asserting the halt — a stored value now below the (possibly retuned)
-    # threshold is not re-asserted, and the row is cleared.  A NULL value (a row
-    # predating the migration) or any non-ewa_trip pause reason is restored blind,
-    # exactly as before.  With no pause row the EWA still starts at 0.0 on process
-    # start.
-    # EWA is also reset to 0.0 on resume_scheduler() when pause was caused by ewa_trip.
+    # EWA state is process-local and starts at 0.0 on process start.
+    # scheduler_state.ewa_value records the live EWA at pause time for any held
+    # class, as evidence only; nothing restores or re-tests it.  (The digest
+    # WINDOW END is restored from runs.db since task 8560; that is a different
+    # value from the EWA.)
     digest_enabled: bool = Field(
         default=True,
         description=(
@@ -5939,17 +6213,40 @@ class OrchestratorConfig(BaseSettings):
         # as empirically derived; treat it as a held-constant while the
         # corrected series accumulates.  The knob is now hot-reloadable
         # (RELOADABLE_FIELDS), so a future retune needs no fleet restart.
+        # Since task 4687 the threshold gates an escalation, never a halt.
         default=24.6,
         gt=0.0,
         description=(
-            'EWA threshold above which the scheduler is paused via '
-            'pause_scheduler(\'ewa_trip_<value>\'). The recorded provenance of '
+            'EWA threshold at or above which a digest step files an '
+            'ewa_rate_exceeded escalation; it no longer gates a halt (task '
+            '4687). The recorded provenance of '
             'the 24.6 default (reify 23-day escalation/done history, mean+2σ) '
             'is not reproducible and a retune was deliberately declined — see '
-            'the comment above the default. EWA starts at 0.0 on process start '
-            '(unless restored from a persisted ewa_trip pause row, task 4559); '
-            'reaching 24.6 from a cold start requires sustained high ratios '
-            'across multiple digest steps. Task 1327.'
+            'the comment above the default. EWA starts at 0.0 on process start; '
+            'from that cold start a single digest step trips the threshold when '
+            'alpha*ratio exceeds it (a ratio of about 82 at the default alpha '
+            'of 0.3), so no sustained series is required. Task 1327.'
+        ),
+    )
+    digest_ewa_streak_threshold: int = Field(
+        default=3,
+        ge=1,
+        description=(
+            'How many EWA trips the open-L1 dedup on __ewa_rate__ may suppress '
+            'inside digest_ewa_streak_window_secs before one distinct streak '
+            'record files on __ewa_rate_streak__. The cap bounds ALARM VOLUME '
+            'and gates no halt. The default is held, not derived: there is no '
+            'data for it. Task 4687.'
+        ),
+    )
+    digest_ewa_streak_window_secs: float = Field(
+        default=86400.0,
+        gt=0.0,
+        description=(
+            'The window over which digest_ewa_streak_threshold counts '
+            'suppressed EWA trips. The cap bounds ALARM VOLUME and gates no '
+            'halt. The default is held, not derived: there is no data for it, '
+            "and it mirrors the digest's own 24h cold-start window. Task 4687."
         ),
     )
 
@@ -6063,7 +6360,7 @@ class OrchestratorConfig(BaseSettings):
     # The docs-only and comments-only merge gate (task 5411, docs/narrow-merge-gate.md). Off by default.
     narrow_merge_gate: NarrowMergeGateConfig = Field(default_factory=NarrowMergeGateConfig)
 
-    # Early start on a predecessor's branch (plans/early-start-on-predecessor-branch-prd.md).
+    # Starting on queued work (plans/start-on-queued-work-prd.md).
     # The defaults live in EarlyStartConfig only, not in defaults.yaml.
     early_start: EarlyStartConfig = Field(default_factory=EarlyStartConfig)
 
@@ -6105,12 +6402,18 @@ class OrchestratorConfig(BaseSettings):
     # (gated until reify:5142's ledger/marker substrate is confirmed).
     chronic_flake: ChronicFlakeConfig = Field(default_factory=ChronicFlakeConfig)
 
+    # Flake-ledger health sweep (task 3792), plans/flake-ledger-prd.md §5.6.
+    flake_ledger: FlakeLedgerConfig = Field(default_factory=FlakeLedgerConfig)
+
     # Zero-progress requeue backstop (task 3068). An absent stanza in
     # orchestrator.yaml yields the ENABLED-by-default instance — this is the
     # only detector for requeue loops the per-task requeue cap cannot see.
     zero_progress_requeue: ZeroProgressRequeueConfig = Field(
         default_factory=ZeroProgressRequeueConfig
     )
+
+    # Terminal-task .task-meta/task-<id>/ GC sweep (task 3159).
+    task_meta_gc: TaskMetaGcConfig = Field(default_factory=TaskMetaGcConfig)
 
     # Structured recovery-decision emission (task 3535, PRD D5). An absent
     # stanza in orchestrator.yaml yields the ENABLED-by-default instance —
@@ -6299,7 +6602,7 @@ class OrchestratorConfig(BaseSettings):
     # Autonomous dry-run unblock hook
     unblock_auto: UnblockAutoConfig = Field(default_factory=UnblockAutoConfig)
 
-    # Environment overrides forwarded to agent invocations
+    # Environment overrides forwarded to the ENV_OVERRIDE_ROLES agents' invocations
     env_overrides: dict[str, str] = Field(default_factory=dict)
 
     # Per-role OPT-IN endpoint-env map (e.g. ANTHROPIC_BASE_URL /
@@ -7005,29 +7308,9 @@ def census_config_keys(config_path: Path) -> ConfigKeyCensus:
     is treated as a genuinely clean census with ``parse_error=None``.
     """
     try:
-        with open(config_path) as f:
-            tree = yaml.safe_load(f)
-    except (OSError, UnicodeDecodeError) as e:
-        # UnicodeDecodeError is a ValueError, NOT an OSError, and it surfaces
-        # lazily from inside safe_load()'s read rather than from open() — so
-        # without it named here a non-UTF-8 file is the one "could not be read
-        # at all" shape that escapes BOTH handlers, propagating out of a
-        # function documented to never raise and giving check-config a
-        # traceback where the structured diagnostic belongs.
-        return ConfigKeyCensus([], [], f'cannot read {config_path}: {e}')
-    except yaml.YAMLError as e:
-        return ConfigKeyCensus([], [], f'invalid YAML in {config_path}: {e}')
-    if tree is None:
-        # An EMPTY (or comments-only) project YAML is legitimate — it means "all
-        # defaults", and pydantic-settings loads it without complaint — so it is
-        # a genuinely clean census, NOT a parse failure.
-        return ConfigKeyCensus([], [])
-    if not isinstance(tree, dict):
-        return ConfigKeyCensus(
-            [], [],
-            f'top-level YAML document in {config_path} is a '
-            f'{type(tree).__name__}, expected a mapping',
-        )
+        tree = _read_yaml_mapping(config_path)
+    except ConfigYamlLoadError as e:
+        return ConfigKeyCensus([], [], str(e))
     shadow_index = _build_shadow_index(OrchestratorConfig)
     ignored: list[ConfigIgnoredKey] = []
     unknown = _walk_unknown_keys(
@@ -7084,11 +7367,11 @@ def _roster_verify_runners(
     return roster_runners
 
 
-def load_config(config_path: Path | None = None) -> OrchestratorConfig:
+def load_config(config_path: Path | str | None = None) -> OrchestratorConfig:
     """Load configuration from an explicit YAML file.
 
     Resolution order:
-    1. ``config_path`` argument (typically from ``--config`` flag)
+    1. ``config_path`` argument, a str or a Path (typically from ``--config`` flag)
     2. ``ORCH_CONFIG_PATH`` environment variable
 
     If neither is set, raises :class:`ConfigRequiredError`. The orchestrator does
@@ -7111,9 +7394,10 @@ def load_config(config_path: Path | None = None) -> OrchestratorConfig:
                 'See skills/orchestrate/references/project-setup.md for setup '
                 'instructions.'
             )
-        config_path = Path(env_path)
+        config_path = env_path
+    config_path = Path(config_path)
 
-    if not config_path.exists():
+    if not config_path.is_file():
         raise ConfigRequiredError(
             f'Config file not found: {config_path}\n\n'
             f'Pass an explicit --config path or set ORCH_CONFIG_PATH to a valid '
@@ -7322,6 +7606,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
     # dedicated submodel, so its whole-submodel group auto-covers every
     # leaf (idiom shared with psi_admission/routing above).
     _submodel_leaf_paths('chronic_flake', ChronicFlakeConfig),
+    # Flake-ledger health sweep (task 3792): every leaf is read per sweep tick.
+    _submodel_leaf_paths('flake_ledger', FlakeLedgerConfig),
     # Zero-progress requeue backstop (task 3068) — same whole-submodel-group
     # idiom.  Green-tier deliberately: an operator must be able to retune the
     # threshold or silence a noisy detector WITHOUT a fleet restart, because a
@@ -7374,7 +7660,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
     # count that drifts reads as a checked claim and is not one — the check is
     # test_config.py::TestSessionResumeConfig::test_leaves_in_reloadable_fields.
     _submodel_leaf_paths('session_resume', SessionResumeConfig),
-    # Green tier: T4-T6 read every leaf at use.
+    # Green tier: every reader reads each leaf at use (plans/start-on-queued-work-prd.md
+    # section 7, "Configuration").
     _submodel_leaf_paths('early_start', EarlyStartConfig),
     # Dispatch-score sub-budgets (task 3819, PRD D8) — same whole-submodel
     # idiom.  Green-tier because a scoring retune used to cost a fleet restart,
@@ -7405,21 +7692,30 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         'steward_session_mode',
         # Scheduler tuning
         'fairness.skip_threshold',
-        # Transient-requeue jittered backoff (task 3317 / PRD contract C3,
-        # open question 2 decided GREEN).  Explicit literals, not a
-        # _submodel_leaf_paths group: these are FLAT top-level fields.  No
-        # reload hook is needed — ``Scheduler.release()`` reads
-        # ``self.config.<knob>`` at ARM time and ``apply_reload``/``_set_leaf``
-        # mutates the same object the Scheduler holds, so a retune lands on
-        # the NEXT arming.  ONE CAVEAT, identical to the existing
-        # ``requeue_cooldown_secs`` behaviour: an ALREADY-ARMED absolute
-        # deadline in ``Scheduler._requeue_until`` keeps its old window; the
-        # new values apply from the next arming onward.  Green-tier on
-        # purpose — retuning the backoff mid-outage is precisely when an
-        # operator needs it, and a restart-only tier would make the knob
-        # useless at the moment it matters.
+        # Requeue cooldown and the transient-requeue jittered backoff (task
+        # 3317 / PRD contract C3, open question 2 decided GREEN; flat cooldown
+        # added by task 5309).  Explicit literals, not a _submodel_leaf_paths
+        # group: these are FLAT top-level fields.  No reload hook is needed —
+        # ``Scheduler.release()`` reads ``self.config.<knob>`` at ARM time and
+        # ``apply_reload``/``_set_leaf`` mutates the same object the Scheduler
+        # holds, so a retune lands on the NEXT arming.  ONE CAVEAT: an
+        # ALREADY-ARMED absolute deadline in ``Scheduler._requeue_until``
+        # keeps its old window.  Green-tier on purpose — retuning the backoff
+        # mid-outage is precisely when an operator needs it, and a
+        # restart-only tier would make the knob useless at the moment it
+        # matters.  Task 5309 adds three more read off the same live object:
+        # dispatch_cooldown_secs is compared on each eligibility check against
+        # a relative last-dispatch time, so a retune re-times every open window
+        # at once (a window already expired and swept is not revived by a
+        # raise); the two caps are compared by the Harness at each REQUEUED
+        # outcome, so a lowered cap fires at a task's next requeue, never
+        # retroactively, and the counters stay process-local.
+        'requeue_cooldown_secs',
         'transient_requeue_backoff_base_secs',
         'transient_requeue_backoff_cap_secs',
+        'dispatch_cooldown_secs',
+        'requeue_cap',
+        'transient_requeue_cap',
         # Merge-phase re-verify rollback switch (task 6580).  Flat field read
         # by TaskWorkflow._rebase_before_enqueue at each merge attempt from
         # the shared live config object, so a flip applies from the next
@@ -7454,17 +7750,34 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # zero_progress_requeue and recovery_emission above: a detector you can
         # only retune by restarting is one that gets silenced by ignoring it.
         # Here the asymmetry was worse than inert — recovery_emission.* let an
-        # operator quiet a noisy ALARM live, while the BREAKER that halts
-        # fleet-wide dispatch could only be retuned by restarting every
-        # orchestrator.  This changes the reload TIER only:
-        # digest_ewa_threshold's VALUE stays at its default (a retune was
-        # deliberately declined — see the field's own docstring).
-        # Operator-facing: OPERATIONS.md §"Config reload vs restart" names these five.
+        # operator quiet a noisy ALARM live, while the BREAKER that halted
+        # fleet-wide dispatch until task 4687 retired the halt could only be
+        # retuned by restarting every orchestrator.  This changes the reload
+        # TIER only: digest_ewa_threshold's VALUE stays at its default (a
+        # retune was deliberately declined — see the field's own docstring).
+        # Task 4687's two streak knobs (digest_ewa_streak_threshold,
+        # digest_ewa_streak_window_secs) joined the group: they are read fresh
+        # on every trip, the same way.
+        # Operator-facing: OPERATIONS.md §"Config reload vs restart" lists this group.
         'digest_enabled',
         'digest_every_n_escalations',
         'digest_dir',
         'digest_ewa_alpha',
         'digest_ewa_threshold',
+        'digest_ewa_streak_threshold',
+        'digest_ewa_streak_window_secs',
+        # Park-stop trip knobs (tasks 4688, 12749): siblings of the digest_ewa_*
+        # group above, green for the same reason.  Read fresh off the config
+        # object the Scheduler shares with the Harness — by
+        # Scheduler._maybe_fire_park_stop_trip and _record_blocked_transition at
+        # each blocked write, and by Harness._escalate_park_stop_trip at each
+        # trip.  A widened window cannot restore transitions already evicted
+        # (see park_stop_parked_window_hours).
+        'park_stop_enabled',
+        'park_stop_parked_threshold',
+        'park_stop_parked_window_hours',
+        'park_stop_streak_threshold',
+        'park_stop_streak_window_secs',
         'starvation_watchdog.enabled',
         'starvation_watchdog.skip_threshold',
         'starvation_watchdog.idle_secs',

@@ -91,22 +91,23 @@ max_concurrent_tasks: 36
 lock_depth: 12
 
 # HUB-FILE LOCK WIDTH (limit 2 on each hub file listed below; Leo 2026-10-19). A
-# BOUNDED EXPERIMENT, not a standing setting; max_per_module stays 1 everywhere else.
+# STANDING SETTING since gate 7202 (Leo, 2026-12-06: KEEP); max_per_module stays 1
+# everywhere else.
 # Why: each hub file is a heavily contended lock key (workflow.py and harness.py
 # were the two most contended; config.py's case is below), and this is the only
 # lever that lets two orchestrator tasks hold one hub file at once.
 # Correctness rests on BRE (acquire-before-edit) + full-workspace merge-verify,
 # as for lock_depth above; the price is paid at rebase/merge time.
-# The experiment, its 14d baseline and the REVERT CLAUSE live in task
-# 7202: a deterministic always_escalates human gate that fires 7 days
-# after the deploy task closes and re-measures. Read it there before changing or
-# keeping this key.
-# config.py joined the two-holder experiment on Leo's ruling of 2026-11-14 (lock
+# Measured result (gate 7202, 14 d code-live windows after 7302/7736 landed):
+# collisions with a co-holder that the limit of 2 made possible were 0 on
+# workflow.py, 1 on harness.py (8562 vs 8826, 11-21) and 1 on config.py (4687 vs
+# 4693, 12-03), inside the gate's KEEP band of 0-2 per 14 d (about 1 conflict a
+# week). Evidence: data/escalations/brief-7202-2026-12-05.md (untracked) and the
+# esc-7202-2 resolution. Re-open only on a new measurement above that band.
+# config.py joined the two-holder setting on Leo's ruling of 2026-11-14 (lock
 # hand-off study): the scheduling fixes that were ruled waited on each other for
 # this one file; of its last 70 consecutive pairs of landed changes 1.4% touched
-# overlapping lines and 4.3% came within 10 lines (measured 2026-11-12). The review
-# gate is task 7202, whose amendment of 2026-11-14 covers this file and counts a
-# collision with a co-holder that has already landed.
+# overlapping lines and 4.3% came within 10 lines (measured 2026-11-12).
 # Keys are depth-lock_depth paths (4 components, inside lock_depth 12), so they
 # match exactly what ModuleLockTable._limit_for looks up; a deeper key never would.
 # RED TIER: module_overrides is not in RELOADABLE_FIELDS and _limit_for memoises
@@ -407,7 +408,7 @@ test_command: "cd shared && uv run pytest tests/ --timeout=300 && cd ../escalati
 # The doc mirrors the ruff leg ONLY, never the check_bare_magicmock_config.py
 # tail: disjoint target list, and gate-internal rather than something a
 # contributor runs.
-lint_command: "uv run ruff check shared escalation fused-memory orchestrator dashboard sampler cockpit client-feed conftest.py df_pytest_isolation.py df_pytest_child_env.py skills && python3 fused-memory/scripts/check_bare_magicmock_config.py shared/tests escalation/tests fused-memory/tests orchestrator/tests dashboard/tests sampler/tests cockpit/tests client-feed/tests"
+lint_command: "uv run ruff check shared escalation fused-memory orchestrator dashboard sampler cockpit client-feed conftest.py df_pytest_isolation.py df_pytest_child_env.py df_pytest_cost_class.py df_verify_cache_plugin.py skills && python3 fused-memory/scripts/check_bare_magicmock_config.py shared/tests escalation/tests fused-memory/tests orchestrator/tests dashboard/tests sampler/tests cockpit/tests client-feed/tests"
 #
 # DECIDED — skills/orchestrator.yaml (task 3554, deciding what task 3485
 # deferred). Supersedes 3485's "WHY NOT" block, which stood here as a
@@ -806,6 +807,16 @@ type_check_command: "cd fused-memory && npx pyright && cd ../orchestrator && npx
 # 3600/5400, task 4902's re-measurement and the false infra_timeout it recorded,
 # the 2026-09-12 raise and its revert condition, and task 3496's finding — is in
 # plans/fleet-verify-budget-history.md.
+#
+# SHORT OF ITS CEILING FLOOR, DELIBERATELY UNRAISED (task 9396). This chain's
+# worst green run (7033.84s, task 10419 attempt-1, 2026-12-01) plus even the
+# 300s verify CLI default exceeds 7200, which ruling D17
+# (CENSUS_FLOOR_REFUSAL_CEILING) forbids raising past, so a hang late in the
+# chain is killed before its per-test ceiling fires. It is recorded as the
+# '__fallback__' entry of
+# tests/scripts/test_module_verify_budgets.py::LEGS_SHORT_OF_THEIR_CEILING
+# (esc-9396-1), owned by tkt_0RXSG40HJ0DKZ94VRMXSKXQ4TQ, which trims or splits
+# the chain; that entry fails once the chain meets its floor.
 verify_command_timeout_secs: 7200
 verify_cold_command_timeout_secs: 10800
 
@@ -1463,6 +1474,13 @@ sandbox:
   enabled: true
   backend: landlock
 
+# Keep the ambient .mcp.json (playwright) out of every orchestrator role
+# session (task 10451). The orchestrator-built config already supplies
+# fused-memory and escalation; plan-tools and verdict-tools are injected per
+# role. Like `sandbox.*`, it is not hot-reloadable: it takes effect at the
+# next orchestrator restart.
+strict_mcp_config: true
+
 # Post-merge staleness hook — U2 restart-on-merge for the orchestrator fleet
 # itself. Flips the (previously dormant, enabled=False-by-default) coordinator
 # on for dark-factory's own daemon. All six orchestrator-*.service units are
@@ -1582,7 +1600,7 @@ merge_verify_breadth: "full"
 # through the leg below. tests/scripts/test_merge_gate_history_leg.py keeps the
 # marks, this leg's segments and the flag in step.
 merge_gate_history_pure: true
-merge_gate_history_test_command: "uv run --directory fused-memory pytest tests/ -m 'reads_git_history and not integration' --tb=short -q --timeout=300 && uv run --directory orchestrator pytest tests/ -m 'reads_git_history and not warm_lane_bash' --tb=short -q --timeout=300 && uv run --directory dashboard pytest tests/ -m reads_git_history --tb=short -q --timeout=300"
+merge_gate_history_test_command: "uv run --directory fused-memory pytest tests/ -m 'reads_git_history and not integration and not large and not host' --tb=short -q --timeout=300 && uv run --directory orchestrator pytest tests/ -m 'reads_git_history and not warm_lane_bash and not large and not host' --tb=short -q --timeout=300 && uv run --directory dashboard pytest tests/ -m 'reads_git_history and not large and not host' --tb=short -q --timeout=300"
 # Workflow-side train former OFF (Leo's ruling, 2026-10-29). It is the same
 # opportunistic batching as coalescing and formed no trains in 399k events
 # (task 5375); deep merge-ahead chains batch queued singles instead. Its
@@ -1796,14 +1814,56 @@ git:
       command: "uv run pytest -m warm_lane_bash"
       cwd: "orchestrator"
       fix_task_priority: "high"
+    # Cost classes large and host run here, one entry per module leg holding
+    # marked tests (task 8398): docs/test-cost-classes.md, pinned both ways by
+    # orchestrator/tests/test_cost_class_lane_placement.py.
+    - name: cost-class-off-gate-client-feed
+      command: "uv run pytest tests/ -m 'large or host'"
+      cwd: "client-feed"
+      fix_task_priority: "medium"
+    - name: cost-class-off-gate-cockpit
+      command: "uv run pytest tests/ -m 'large or host'"
+      cwd: "cockpit"
+      fix_task_priority: "medium"
+    - name: cost-class-off-gate-dashboard
+      command: "uv run pytest tests/ -m 'large or host'"
+      cwd: "dashboard"
+      fix_task_priority: "medium"
+    - name: cost-class-off-gate-fused-memory
+      command: "uv run pytest tests/ -m 'large or host'"
+      cwd: "fused-memory"
+      fix_task_priority: "medium"
+    - name: cost-class-off-gate-orchestrator
+      command: "uv run pytest tests/ -m 'large or host'"
+      cwd: "orchestrator"
+      fix_task_priority: "medium"
+    - name: cost-class-off-gate-shared
+      command: "uv run pytest tests/ -m 'large or host'"
+      cwd: "shared"
+      fix_task_priority: "medium"
+    - name: cost-class-off-gate-scripts
+      command: "uv run --project shared pytest tests/scripts/ scripts/tests/ --import-mode=importlib -m 'large or host'"
+      cwd: "."
+      fix_task_priority: "medium"
     # The verify-result cache audit (plans/verify-result-cache-prd.md § Audit, task 5655).
     # PROJECT_ROOT points the head's own config at the lane worktree, so the
     # audited module set is the head's. DF_VERIFY_CACHE=off forces both roles'
     # cache modes off (A3). Its red handler is verify_cache/audit_hook.py.
+    # Every landed head still gets the full audit as its detect. A red pass's
+    # confirm reruns only the detect's failing tests, as `audit-run
+    # <module>::<node id> ...` (confirm_appends_ids; task 12491, Leo ruling 2 on
+    # gate 10458), so nothing may follow --config in the command.
     - name: verify-cache-audit
       command: 'DF_VERIFY_CACHE=off PROJECT_ROOT="$PWD" uv run --project orchestrator orchestrator verify-cache audit-run --config dark-factory-orchestrator.yaml'
       cwd: "."
       fix_task_priority: "high"
+      confirm_appends_ids: true
+    # Per-test recordings (plans/verify-result-cache-prd.md A3, task 5656): its own
+    # command, writing each green module's recordings to the main checkout's registry.
+    - name: verify-cache-record
+      command: 'DF_VERIFY_CACHE=off PROJECT_ROOT="$PWD" uv run --project orchestrator orchestrator verify-cache record-run --config dark-factory-orchestrator.yaml'
+      cwd: "."
+      fix_task_priority: "medium"
 
 # Variable-depth speculative verify placement (task 2359) — ACTIVATE the deep
 # probe (operator decision, 2026-07-19). probe_fraction=0.5: half of second-slot

@@ -60,6 +60,8 @@ from orchestrator.offline_lane_records import (
 )
 from orchestrator.offline_lane_runs import ConfirmRunner, ProbeSeam, probe_result, run_probe
 
+pytestmark = pytest.mark.medium
+
 PROBED = LANE_COMMAND.model_copy(update={'outage_probe': 'python probe.py'})
 OUTAGE_LINE = 'qdrant: get collections: ConnectError'
 SENTINEL = sentinel_task_id(COMMAND)
@@ -618,6 +620,19 @@ async def test_run_probe_reads_the_dependency_from_stdout_in_the_command_cwd(tmp
     result = await run_probe(_probe_command(tmp_path, probe), tmp_path)
 
     assert (result.result, result.failed_dependency) == (ProbeKind.OUTAGE, 'qdrant: down')
+
+
+@pytest.mark.asyncio
+async def test_run_probe_never_runs_a_probe_whose_cwd_escapes_the_worktree(tmp_path):
+    worktree, outside = tmp_path / 'wt', tmp_path / 'outside'
+    worktree.mkdir()
+    outside.mkdir()
+    (worktree / LANE_COMMAND.cwd).symlink_to(outside)
+
+    with pytest.raises(ValueError, match='outside the offline-deep worktree'):
+        await run_probe(LANE_COMMAND.model_copy(update={'outage_probe': 'touch ran'}), worktree)
+
+    assert not (outside / 'ran').exists()
 
 
 @pytest.mark.asyncio

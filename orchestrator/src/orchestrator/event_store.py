@@ -55,8 +55,11 @@ class EventType(StrEnum):
     # max_turns, source_layer (which layer decided — e.g. 'config' or
     # 'policy_rule'), rule_id (the specific rule that fired, if any),
     # rejected (list of alternatives considered and turned down),
-    # routing_tier (the current adaptive-retry tier counter), and
-    # inputs_digest (a stable hash of the salient resolution inputs).  Pre-ε
+    # routing_tier (the current adaptive-retry tier counter),
+    # inputs_digest (a stable hash of the salient resolution inputs), and
+    # prompt_digest (64-hex, the role's constant prompt text, or null when it
+    # cannot be computed, from
+    # orchestrator/src/orchestrator/agents/prompt_digest.py::digest_for_role_or_none).  Pre-ε
     # this records a coarse approximation of source_layer/rule_id (only the
     # existing Rust-heuristic model upgrade is distinguishable from plain
     # config lookup); task ε swaps in the full RoutingDecision.
@@ -382,6 +385,8 @@ class EventType(StrEnum):
     # Payload: {host, kind, reason, sticky, code_sha, identity} where identity
     # is GateIdentityPair.to_wire() or null.
     verify_host_skew = 'verify_host_skew'
+    # A verify wanted a warm lane and built cold (task 11488). Payload: cold_fallback.py::ColdFallback.event_data.
+    cold_build_fallback = 'cold_build_fallback'
     # Emitted from enqueue_merge_request's terminal done-callback when a
     # MergeRequest future reaches its final state (resolved, cancelled, or
     # exception).  Payload shape: {request_id, branch, state, snapshot_tip,
@@ -453,6 +458,15 @@ class EventType(StrEnum):
     # (docs/narrow-merge-gate.md). task_id-keyed; data carries {resolution, miss_reason,
     # miss_path, changed_paths, commands (None on the full gate), passed, base_sha, merge_sha}.
     merge_gate_resolution = 'merge_gate_resolution'
+    # Task 10996: a docs-lane request whose own change was not docs-only, at the merge or on the
+    # rebased tree, returned to the normal lane (docs/narrow-merge-gate.md). task_id-keyed; data
+    # carries {request_id, branch, reason, path}.
+    merge_docs_lane_returned = 'merge_docs_lane_returned'
+    # Task 11049 (plans/merge-pool-batches-prd.md §6.2): one row per verdict of a dispatched
+    # in-flight entry, task_id-keyed on the owner. data is
+    # merge_lane/observation.py::merge_observation_data's shape {observation_id, request_id,
+    # merge_commit, tree, facts}; facts decode with shared/merge_evidence.py::VerdictFacts.from_event_data.
+    merge_observation = 'merge_observation'
     # Contract-currency (INV-2, plans/merge-verdict-integrity-prd.md §1, §3.1)
     # telemetry: a RemoteRunner's verdict is adoptable only if the remote ran
     # the dispatcher's own gate code.  Since task 6565 every remote verify runs
@@ -495,6 +509,9 @@ class EventType(StrEnum):
 
     # Task lifecycle
     task_started = 'task_started'
+    # Payload: outcome, the six counters, reason, block_phase and charter_class
+    # (a shared/src/shared/quality_series/rows.py::CharterClass value, or null when
+    # the block has no architect-stage class).
     task_completed = 'task_completed'
 
     # Zero-progress requeue backstop (task 3068, origin incident reify
@@ -1025,6 +1042,34 @@ class EventType(StrEnum):
     # Rows written before task 3590 carry `value` (the metric's reading)
     # instead of `sample`.
     dispatch_deferred = 'dispatch_deferred'
+
+    # The allowance reserve held back dispatch this tick (task 10431,
+    # plans/allowance-reserve-by-account-prd.md §6.4): every task that passed
+    # every eligibility gate but whose agent calls the gate would refuse now,
+    # because the only open account is the reserve in its protected window.
+    # A held task the landed consults gate is driven to done instead, and is
+    # not counted.  Emitted at most once per ``acquire_next`` tick, and only when
+    # the tick held at least one task; scheduler-scoped, so task_id is None.
+    # data keys: {held, tiers, task_ids, release_at}
+    #   held:       the number of distinct tasks held (int)
+    #   tiers:      {tier: count} of the held tasks' reserve tiers
+    #   task_ids:   the held task ids, sorted
+    #   release_at: ISO instant of the earliest release among the holds
+    dispatch_reserve_hold = 'dispatch_reserve_hold'
+
+    # The run loop waited for a general run slot while agent calls waited on
+    # the allowance reserve, each holding its task's slot (task 10431,
+    # reserve_slot_wait.py).  Emitted once per wait, when the first tick with a
+    # general slot free ends it, and only for a wait of more than a minute in
+    # which at least one call was seen waiting on the reserve.  task_id is the
+    # task that tick picked, or None.
+    # data keys: {waited_secs, reserve_waiters, slots, tier, outcome}
+    #   waited_secs:     how long no general slot was free (int seconds)
+    #   reserve_waiters: the most calls seen waiting on the reserve meanwhile
+    #   slots:           config.max_concurrent_tasks
+    #   tier:            the picked task's reserve tier, or None
+    #   outcome:         started | put_back | nothing_picked
+    reserve_slot_wait = 'reserve_slot_wait'
 
     # Per-tick latency breakdown for Scheduler.acquire_next, emitted once at
     # the END of every tick (including the ones that dispatch nothing) from a

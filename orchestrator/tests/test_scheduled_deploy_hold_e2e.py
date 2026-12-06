@@ -16,6 +16,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
 from escalation.models import Escalation
 from test_delivered_check_gate_e2e import (
     _build_harness,
@@ -26,6 +27,8 @@ from test_delivered_check_gate_e2e import (
 from test_harness_verify_scope_reaper import _neutralise_heavy_startup
 
 from orchestrator.harness import Harness
+
+pytestmark = pytest.mark.medium
 
 SELF_DEPLOY_ID = '7238'
 DEPENDENT_ID = '3189'
@@ -252,6 +255,7 @@ async def _run_startup(
     return harness
 
 
+@pytest.mark.usefixtures('no_leftover_verify_scopes')
 class TestStartupSettle:
     @pytest.mark.asyncio
     async def test_startup_stamps_verified_after_the_self_restart(

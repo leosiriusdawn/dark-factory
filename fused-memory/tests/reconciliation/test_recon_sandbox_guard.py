@@ -37,6 +37,8 @@ from fused_memory.reconciliation.sandbox_guard import (
     resolve_recon_sandbox_wrap,
 )
 
+pytestmark = pytest.mark.medium
+
 _VAR_TMP_SKIP_REASON = '/var/tmp not writable in this sandbox'
 
 

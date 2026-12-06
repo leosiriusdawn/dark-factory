@@ -19,7 +19,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from _fm_helpers import make_insufficient_quota_error, make_usage_limit_reached_error
 from shared.project_layout import escalation_queue_dir
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.middleware import _folded_escalation
 from fused_memory.services.billing_exhaustion_alarm import (
@@ -32,6 +32,7 @@ from fused_memory.services.provider_billing import (
 )
 
 pytestmark = [
+    pytest.mark.whole_tree_guard,
     pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),
     pytest.mark.skipif(
         not _folded_escalation.HAS_ESCALATION,

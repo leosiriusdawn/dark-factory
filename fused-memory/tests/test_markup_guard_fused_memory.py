@@ -65,11 +65,11 @@ from shared.mcp_markup_middleware import (
     MarkupGuardMiddleware,
     RepairPolicy,
 )
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shared.toolcall_markup import (
     CANONICAL_OPENER_PREFIX,
     closer_for,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.server.boundary_guards import boundary_guard_chain, install_boundary_guards
 from fused_memory.server.main import _install_safe_tool_wrapper
@@ -77,8 +77,9 @@ from fused_memory.server.markup_guard import _resolve_project_root, build_markup
 from fused_memory.server.markup_residue_spool import MarkupResidueSpool
 from fused_memory.server.tool_middleware_bridge import install_tool_middleware
 from fused_memory.server.tools import create_mcp_server
+from fused_memory.services.write_journal import WriteJournal
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 
 def _leaked(clean: str, param: str, value: str) -> str:
@@ -873,17 +874,23 @@ class TestInstalledOnTheRealServer:
 
         known_projects = {'dark_factory': '/home/leo/src/dark-factory'}
         spool = MarkupResidueSpool(tmp_path / 'spool')
+        journal = AsyncMock(spec=WriteJournal)
         server = create_mcp_server(AsyncMock())
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(main_module, 'install_boundary_guards', _record)
             main_module._install_tool_dispatch_guards(
-                server, known_projects=known_projects, prefix_resolver=None, residue_spool=spool
+                server,
+                known_projects=known_projects,
+                prefix_resolver=None,
+                residue_spool=spool,
+                write_journal=journal,
             )
 
         assert recorded['mcp'] is server
         assert recorded['known_projects'] is known_projects
         # ``==`` compares a bound method's (func, self): this spool's preserve.
         assert recorded['residue_floor'] == spool.preserve
+        assert recorded['rejected_write_journal'] is journal
 
     def test_installing_twice_does_not_double_wrap(self):
         """The ``_fused_memory_boundary_guarded`` sentinel's whole job.
@@ -918,6 +925,7 @@ class TestInstalledOnTheRealServer:
             known_projects=_KNOWN_PROJECTS,
             prefix_resolver=None,
             residue_spool=MarkupResidueSpool(tmp_path / 'spool'),
+            write_journal=AsyncMock(spec=WriteJournal),
         )
 
         manager = server._tool_manager

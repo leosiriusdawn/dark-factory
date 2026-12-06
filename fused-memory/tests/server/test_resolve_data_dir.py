@@ -7,6 +7,7 @@ it must be absolute and anchored at the checkout, never the process CWD.
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
 from _fm_helpers import pydantic_spec
 
 from fused_memory.config.checkout_anchor import CHECKOUT_ROOT, resolve_data_dir
@@ -35,5 +36,6 @@ def test_a_relative_value_that_bypassed_the_validator_is_anchored_at_use(
     assert resolve_data_dir(_config(MagicMock(data_dir='rel/recon'))) == CHECKOUT_ROOT / 'rel' / 'recon'
 
 
-def test_without_reconciliation_the_stores_live_under_the_checkout_data_dir():
-    assert resolve_data_dir(_config(None)) == CHECKOUT_ROOT / 'data'
+@pytest.mark.usefixtures('code_default_config')
+def test_the_schema_default_resolves_to_the_checkout_data_reconciliation_dir():
+    assert resolve_data_dir(FusedMemoryConfig()) == CHECKOUT_ROOT / 'data' / 'reconciliation'

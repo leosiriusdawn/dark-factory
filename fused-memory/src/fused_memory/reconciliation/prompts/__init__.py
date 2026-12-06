@@ -52,8 +52,10 @@ whenever you pass `content`; the record payload goes in `metadata_patch` — `me
 the causation envelope and is never stored on the record.
 - `mcp__fused-memory__redact_episode_content` — in-place replacement of ONE episode's raw \
 content. NON-destructive: the episode's extracted edges are deliberately left untouched.
-- `mcp__fused-memory__delete_episode` — IRREVERSIBLE. `cascade=True` (the default) also \
-destroys entities and edges exclusively sourced from that episode.\
+- `mcp__fused-memory__delete_episode` — IRREVERSIBLE. Removes only the episode node: \
+every entity and edge extracted from it SURVIVES, still citing the deleted episode, so \
+its provenance is orphaned and can no longer be audited. No cascade is applied, whatever \
+`cascade` says.\
 """
 
 # ---------------------------------------------------------------------------
@@ -159,6 +161,45 @@ On success `status` is `"repaired"`. Every refusal is keyed by `"error"` and car
 `"status"`, so `status` is safe to branch on.\
 """
 )
+
+# The memory-level shared-citation guard (task 5151, esc-3796-1 clause (e)),
+# stated once for both stages that hold `delete_memory`: neither
+# STAGE1_DISALLOWED nor STAGE2_DISALLOWED folds DISALLOW_MEMORY_WRITES, and
+# Stage 2's FIX C protocol deletes flag markers that findings cite. Absent from
+# Stage 3, which is denied every memory write. Names `delete_memory` only:
+# both stages are denied consolidate_memories (DISALLOW_CONSOLIDATION_OP), and a
+# shared block names no tool either stage is denied. The definitions of LIVE
+# and OTHER are docs/shared-citation-guard.md's. A plain string with SINGLE
+# braces: it is interpolated into the stage f-strings, where a value's braces
+# are not re-parsed. Pinned by tests/test_shared_citation_guard_prompt_guidance.py.
+SHARED_CITATION_GUARD_BLOCK = """\
+**A memory a live reconciliation finding still cites is refused.** A `store='mem0'` \
+`delete_memory` returns `error_type='SharedFindingCitationBlocked'` while a live finding \
+from ANY reconciliation run, in any project, still cites the memory as evidence: \
+retiring it would leave that finding citing nothing. `replacement_memory_id` does not \
+clear this refusal, because it repoints task metadata and never a finding. The refusal \
+lists each such finding under `citing_findings` with its `finding_id`, `flag_type` and \
+`suggested_action`.
+
+**Only the OTHER findings block.** A finding whose own recommendation the delete carries \
+out stops blocking once you name it. In order:
+1. When you already hold the `finding_id` of the finding you are acting on, from your \
+payload item (including the finding behind a flag you are acknowledging) or from your \
+own `add_finding` response, pass `motivating_finding_ids=[<finding_id>]` on the first \
+call.
+2. On a refusal, read each `citing_findings[].suggested_action`. If one is the finding \
+whose recommendation you are carrying out, retry naming its `finding_id`, copied \
+verbatim as the full 36-character UUID. Every finding you did not name still blocks.
+3. Otherwise leave the memory in place and record why.
+
+`metadata={'allow_dangling_citations': True}` is NOT the remedy for a finding that \
+motivates the delete, and it is never a default across a run of refusals. It is only for \
+an individually reasoned drop of a memory whose citing findings you have judged obsolete; \
+it is recorded at WARNING and the response names every finding it strands.
+
+`error_type='SharedCitationScanFailed'` means the journal could not be read, so the \
+delete fails closed. Retry later; no flag bypasses it.\
+"""
 
 # ---------------------------------------------------------------------------
 # Shared referent-declaration guidance (task 3675)
@@ -359,11 +400,12 @@ carries the fragment ("a redaction that re-introduces the leak is not a redactio
 verbatim copy with a prefix added is rejected every time. A refusal here does NOT mean \
 you should fall through to (c) — it means your replacement text is not yet leak-free; \
 excise the fragment and retry.
-(c) **Last resort**: `mcp__fused-memory__delete_episode` — see the tool listing above \
-for what `cascade=True` destroys. Use this only when (a) and (b) cannot resolve the \
-problem. A `redact_episode_content` REFUSAL is not such a case: `redact_episode_content` \
-exists precisely to avoid the cascade, so a rejected redaction means fix the \
-`new_content` and retry (b), never escalate to (c).
+(c) **Last resort**: `mcp__fused-memory__delete_episode` — see the tool listing above: \
+it orphans the provenance of every edge extracted from the episode and loses its text. \
+Use this only when (a) and (b) cannot resolve the problem. A `redact_episode_content` \
+REFUSAL is not such a case: `redact_episode_content` exists precisely to keep that \
+provenance, so a rejected redaction means fix the `new_content` and retry (b), never \
+escalate to (c).
 (d) **Mem0 duplicate clusters**: a MULTI-record duplicate cluster is consolidated by \
 code, never folded by hand — a hand-rolled write-then-delete sequence nets +1 entry per \
 failed pass. The amend-in-place-then-delete sequence is right only for superseding a \

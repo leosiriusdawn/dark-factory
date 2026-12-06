@@ -81,6 +81,8 @@ from orchestrator.verify_runner import (
     result_to_json,
 )
 
+pytestmark = pytest.mark.medium
+
 FAKE_FINGERPRINT = 'a' * 64
 
 # ---------------------------------------------------------------------------
@@ -97,7 +99,7 @@ def test_wire_fingerprint_is_pinned_for_todays_wire_classes():
     change re-pins only this vector.
     """
     assert wire_fingerprint(wire_classes()) == (
-        'bebad03902819866a9f0dfa7ecd43ca852b51264b6098aaf5fa4fd6752e7e79b'
+        '8933540e45e5eb068b70aadf8fa9b3363426e34ec5cb560a86c9e2e2ac813036'
     )
 
 

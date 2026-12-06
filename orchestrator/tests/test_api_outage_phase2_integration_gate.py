@@ -23,6 +23,8 @@ from orchestrator.scheduler import RequeueLane, is_transient_api_requeue
 from orchestrator.server_error_failure import is_server_error_failure
 from orchestrator.workflow import WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 _API_ERROR_MARKER = 'agent API error: HTTP 529'
 
 
@@ -43,7 +45,7 @@ async def test_phase2_outage_rows_6_to_8_and_14_hold_in_one_harness_run(tmp_path
 def _assert_premises(ledger: Phase2Ledger) -> None:
     config = ledger.config
     assert config.transient_requeue_cap == 10, 'premise: transient requeue cap default'
-    assert config.requeue_cap == 3, 'premise: genuine requeue cap default'
+    assert config.requeue_cap == 10, 'premise: genuine requeue cap default'
     assert config.max_reviewer_retries >= 1, (
         'premise: a reviewer retry budget must exist for a skipped retry burn to be observable'
     )

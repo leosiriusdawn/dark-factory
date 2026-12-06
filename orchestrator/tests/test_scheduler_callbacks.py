@@ -18,16 +18,15 @@ Covers:
 
 from __future__ import annotations
 
-import asyncio
 import dataclasses
 from datetime import UTC, datetime, timedelta
-from unittest.mock import ANY, AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 from _workflow_helpers import FakeScheduler
+from escalation.models import ParkStopTripFacts
 
 from orchestrator.config import OrchestratorConfig, StarvationWatchdogConfig
-from orchestrator.pause_policy import PauseClass
 from orchestrator.scheduler import Scheduler, SchedulerCallbacks
 
 
@@ -48,6 +47,8 @@ class TestSchedulerCallbacksDataclass:
         assert callbacks.suppress_blocked_write is None
         assert callbacks.read_already_landed_tick_view is None
         assert callbacks.read_pending_escalations_by_task is None
+        assert callbacks.allowance_reserve_refusal is None
+        assert callbacks.auto_eval_pair_gate is None
 
     def test_field_set_is_exact(self):
         field_names = {f.name for f in dataclasses.fields(SchedulerCallbacks)}
@@ -64,6 +65,8 @@ class TestSchedulerCallbacksDataclass:
             'suppress_blocked_write',
             'read_already_landed_tick_view',
             'read_pending_escalations_by_task',
+            'allowance_reserve_refusal',
+            'auto_eval_pair_gate',
         }
 
     def test_is_frozen(self):
@@ -76,7 +79,7 @@ class TestSchedulerConstructorCallbacks:
     """(b) Scheduler(config, callbacks=...) construction with/without callbacks."""
 
     def test_constructs_with_callbacks(self):
-        async def on_trip(reason: str, pause_class: PauseClass) -> None:
+        def on_trip(facts: ParkStopTripFacts) -> None:
             pass
 
         callbacks = SchedulerCallbacks(on_park_stop_trip=on_trip)
@@ -95,7 +98,7 @@ class TestConstructorInjectedHooksFire:
     @pytest.mark.asyncio
     async def test_on_park_stop_trip_fires(self, monkeypatch):
         """A constructor-injected on_park_stop_trip fires at the trip threshold."""
-        spy = AsyncMock()
+        spy = MagicMock()
         config = OrchestratorConfig(
             max_per_module=1,
             # task 4481: pin the trip ON rather than inheriting it.  This test
@@ -116,10 +119,10 @@ class TestConstructorInjectedHooksFire:
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock)
 
         await scheduler.set_task_status('1', 'blocked')
-        # Yield to the event loop so the ensure_future'd callback can execute.
-        await asyncio.sleep(0)
 
-        spy.assert_called_once_with(ANY, PauseClass.PARK_STOP)
+        spy.assert_called_once_with(
+            {'blocked_in_window': 1, 'window_secs': 3600.0, 'threshold': 1},
+        )
 
     @pytest.mark.asyncio
     async def test_suppress_blocked_write_consulted(self):

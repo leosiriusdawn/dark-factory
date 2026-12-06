@@ -22,7 +22,6 @@ import pytest_asyncio
 from _curator_helpers import escalator_double, must_not_invoke, prepared
 from _fm_helpers import load_script_module
 from qdrant_client import AsyncQdrantClient
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.middleware import task_interceptor
@@ -32,7 +31,7 @@ from fused_memory.middleware.task_curator import TaskCurator
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.reconciliation.event_buffer import EventBuffer
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _SCRIPTS = _REPO_ROOT / 'scripts'

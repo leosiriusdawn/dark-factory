@@ -19,7 +19,6 @@ from mcp.server.fastmcp import FastMCP
 from mcp.shared.memory import create_connected_server_and_client_session
 from mcp.types import TextContent
 from shared.mcp_unknown_arguments import UNKNOWN_ARGUMENT_CODE
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.server.main import (
     _build_recon_report_components,
@@ -27,8 +26,9 @@ from fused_memory.server.main import (
 )
 from fused_memory.server.markup_residue_spool import MarkupResidueSpool
 from fused_memory.server.tools import create_mcp_server
+from fused_memory.services.write_journal import WriteJournal
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 _PROJECT_ROOT = '/project'
 
@@ -48,13 +48,19 @@ def task_interceptor() -> AsyncMock:
 
 
 @pytest.fixture
-def server(task_interceptor: AsyncMock, tmp_path) -> Any:
-    built = create_mcp_server(AsyncMock(), task_interceptor=task_interceptor)
+def memory_service() -> AsyncMock:
+    return AsyncMock()
+
+
+@pytest.fixture
+def server(memory_service: AsyncMock, task_interceptor: AsyncMock, tmp_path) -> Any:
+    built = create_mcp_server(memory_service, task_interceptor=task_interceptor)
     _install_tool_dispatch_guards(
         built,
         known_projects={'dark_factory': _PROJECT_ROOT},
         prefix_resolver=None,
         residue_spool=MarkupResidueSpool(tmp_path / 'spool'),
+        write_journal=AsyncMock(spec=WriteJournal),
     )
     return built
 
@@ -77,6 +83,28 @@ async def test_a_misnamed_metadata_is_refused_and_nothing_is_written(server, tas
     assert refusal['unknown'] == [{'name': 'metadata_patch', 'closest_declared': 'metadata'}]
     assert 'repaired_call' not in refusal
     task_interceptor.update_task.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_misnamed_add_memory_category_is_refused_and_nothing_is_written(
+    server, memory_service,
+):
+    """Reported in autopilot_video recon run ff9b5516: ``categories`` auto-classified a Mem0 write into Graphiti."""
+    with pytest.raises(ToolError) as exc_info:
+        await server._tool_manager.call_tool(
+            'add_memory',
+            {
+                'content': 'cadence check note',
+                'project_id': 'dark_factory',
+                'categories': 'observations_and_summaries',
+            },
+        )
+
+    refusal = _refusal(exc_info)
+    assert refusal['code'] == UNKNOWN_ARGUMENT_CODE
+    assert refusal['tool'] == 'add_memory'
+    assert refusal['unknown'] == [{'name': 'categories', 'closest_declared': 'category'}]
+    memory_service.add_memory.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -165,6 +193,7 @@ async def test_an_unknown_tool_fails_open_to_the_dispatcher(tmp_path):
         known_projects=None,
         prefix_resolver=None,
         residue_spool=MarkupResidueSpool(tmp_path / 'spool'),
+        write_journal=AsyncMock(spec=WriteJournal),
     )
 
     result = await built._tool_manager.call_tool('no_such_tool', {'anything': 1})
@@ -192,6 +221,7 @@ async def test_a_tool_with_no_usable_schema_fails_open(tmp_path):
         known_projects=None,
         prefix_resolver=None,
         residue_spool=MarkupResidueSpool(tmp_path / 'spool'),
+        write_journal=AsyncMock(spec=WriteJournal),
     )
 
     result = await built._tool_manager.call_tool('echo', {'a': 1, 'extra': 2})

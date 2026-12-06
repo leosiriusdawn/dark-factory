@@ -24,6 +24,8 @@ from shared.sandbox.landlock import (
 )
 from shared.testing_own_time import run_on_own_time
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture(autouse=True)
 def _reset_landlock_probe():

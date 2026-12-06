@@ -47,6 +47,8 @@ from fused_memory.config.schema import FusedMemoryConfig, PlanRouteConfig
 from fused_memory.models.enums import MemoryCategory
 from fused_memory.services.memory_service import MemoryService
 
+pytestmark = pytest.mark.medium
+
 _DECISIONS = MemoryCategory.decisions_and_rationale
 
 
@@ -142,8 +144,8 @@ async def _queued_service(
     config: FusedMemoryConfig, build_memory_service, tmp_path: Path,
 ) -> AsyncIterator[_QueuedService]:
     """A MemoryService over a real durable queue whose graphiti backend is an AsyncMock."""
-    svc = mock_memory_backends(
-        build_memory_service(config, known_projects={'main': str(tmp_path)}),
+    svc = build_memory_service(
+        config, known_projects={'main': str(tmp_path)}, **mock_memory_backends(),
     )
     queued = _QueuedService(svc, AsyncMock(), AsyncMock(return_value=None))
     svc.graphiti.initialize = queued.graphiti_initialize

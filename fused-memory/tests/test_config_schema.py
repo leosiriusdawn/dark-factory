@@ -11,11 +11,15 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
-from _fm_helpers import MERGE_BASE_NEGATIVE_CONTROL_NOTE, STRADDLING_WRITE_FIXTURE
+from _fm_helpers import (
+    HANDLER_NAME_SUFFICIENT_NOTE,
+    MERGE_BASE_NEGATIVE_CONTROL_NOTE,
+    STRADDLING_WRITE_FIXTURE,
+    TOOL_ENUMERATION_NEGATIVE_CONTROL_NOTE,
+)
 from pydantic import ValidationError
 from pydantic.fields import FieldInfo
 from pydantic_settings import BaseSettings
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.config.schema import (
     ConsolidationAutoConfig,
@@ -25,6 +29,7 @@ from fused_memory.config.schema import (
     ExtractionRouteConfig,
     FusedMemoryConfig,
     GraphitiBackendConfig,
+    IdentityLockConfig,
     LLMConfig,
     Mem0UpdateConfig,
     PathScopeAdjudicatorConfig,
@@ -59,7 +64,7 @@ from fused_memory.topic_slug import (
     is_valid_topic_slug,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 
 class _DummySettings(BaseSettings):
@@ -1263,7 +1268,7 @@ class TestEntityMintConfig:
         Mirrors ``Mem0UpdateConfig.enabled = True`` exactly: the narrow prefix
         allowlist is the real bar, and this tool is strictly more careful than
         merge_entities / delete_entity(force=True) / rename_entity, all already
-        on the MCP surface with no locking at all.
+        on the MCP surface.
         """
         assert EntityMintConfig().enabled is True
 
@@ -1275,8 +1280,9 @@ class TestEntityMintConfig:
             'recon-stage-', 'curator-',
         ]
 
-    def test_default_lock_timeout_is_5s(self):
-        assert EntityMintConfig().lock_timeout_seconds == 5.0
+    def test_the_lock_timeout_is_folded_into_identity_lock(self):
+        """Task 9194 (OQ-3): the mint's bound is identity_lock.acquire_timeout_seconds."""
+        assert 'lock_timeout_seconds' not in EntityMintConfig.model_fields
 
     def test_default_storm_threshold_is_10(self):
         assert EntityMintConfig().storm_threshold == 10
@@ -1297,21 +1303,17 @@ class TestEntityMintConfig:
         cfg = EntityMintConfig(
             enabled=False,
             allowed_agent_prefixes=['recon-stage-', 'auditor-'],
-            lock_timeout_seconds=0.25,
             storm_threshold=3,
             storm_window_seconds=600.0,
         )
         assert cfg.enabled is False
         assert cfg.allowed_agent_prefixes == ['recon-stage-', 'auditor-']
-        assert cfg.lock_timeout_seconds == 0.25
         assert cfg.storm_threshold == 3
         assert cfg.storm_window_seconds == 600.0
 
-    # --- validation bounds: all three numeric leaves reject <= 0 ---
+    # --- validation bounds: both numeric leaves reject <= 0 ---
 
-    @pytest.mark.parametrize('field', [
-        'lock_timeout_seconds', 'storm_threshold', 'storm_window_seconds',
-    ])
+    @pytest.mark.parametrize('field', ['storm_threshold', 'storm_window_seconds'])
     @pytest.mark.parametrize('bad', [0, -1])
     def test_numeric_leaves_reject_non_positive(self, field, bad):
         with pytest.raises(ValidationError):
@@ -1334,7 +1336,6 @@ class TestEntityMintConfig:
         assert cfg.entity_mint.allowed_agent_prefixes == [
             'recon-stage-', 'curator-',
         ]
-        assert cfg.entity_mint.lock_timeout_seconds == 5.0
         assert cfg.entity_mint.storm_threshold == 10
         assert cfg.entity_mint.storm_window_seconds == 3600.0
 
@@ -1351,6 +1352,38 @@ class TestEntityMintConfig:
     def test_two_configs_do_not_share_the_submodel(self):
         a, b = FusedMemoryConfig(), FusedMemoryConfig()
         assert a.entity_mint is not b.entity_mint
+
+
+class TestIdentityLockConfig:
+    """The bound every MCP and reconciliation identity mutator waits for
+    GraphitiBackend.identity_lock (task 9194, OQ-3 folds entity_mint's leaf)."""
+
+    def test_default_acquire_timeout_is_5s(self):
+        assert IdentityLockConfig().acquire_timeout_seconds == 5.0
+
+    @pytest.mark.parametrize('bad', [0, -1])
+    def test_a_non_positive_acquire_timeout_is_rejected(self, bad):
+        with pytest.raises(ValidationError):
+            IdentityLockConfig(acquire_timeout_seconds=bad)
+
+    def test_an_override_is_accepted(self):
+        assert IdentityLockConfig(acquire_timeout_seconds=0.25).acquire_timeout_seconds == 0.25
+
+    def test_top_level_field_with_default_factory(self, tmp_path, monkeypatch):
+        """CONFIG_PATH is pinned at a missing file so this asserts on the
+        schema default, not on the shipped YAML (see TestEntityMintConfig)."""
+        monkeypatch.setenv('CONFIG_PATH', str(tmp_path / 'missing.yaml'))
+        cfg = FusedMemoryConfig()
+        assert isinstance(cfg.identity_lock, IdentityLockConfig)
+        assert cfg.identity_lock.acquire_timeout_seconds == 5.0
+
+    def test_field_is_bare_submodel_not_optional(self):
+        """Bare, so config/reload.py's _iter_leaves reaches the leaf and it
+        stays green tier (esc-2718-1)."""
+        annotation = FusedMemoryConfig.model_fields['identity_lock'].annotation
+        assert annotation is IdentityLockConfig, (
+            f'expected a bare IdentityLockConfig annotation, got {annotation!r}'
+        )
 
 
 class TestReconciliationConfigStormKnobs:
@@ -3012,6 +3045,28 @@ class TestReportTaskAlreadyDoneMainReachabilityCluster:
         # must NOT reach min_phrase_hits and mis-route to gate 3011.
         assert find_matching_topic_cluster(MERGE_BASE_NEGATIVE_CONTROL_NOTE, [cluster]) is None
 
+    def test_handler_name_alone_qualifies_the_cluster(self):
+        """The private handler name is the cluster's one sufficient phrase."""
+        clusters = ReconciliationConfig().procedural_knowledge_topic_guard_clusters
+        result = find_matching_topic_cluster(HANDLER_NAME_SUFFICIENT_NOTE, clusters)
+        assert result is not None
+        assert result[0].topic_id == self.TOPIC_ID
+        assert result[1] == ['_handle_already_done_report']
+
+    def test_a_tool_name_enumeration_matches_no_seeded_cluster(self):
+        """Task 4815: a note merely listing the plan-tools report_* tools is off-topic."""
+        clusters = ReconciliationConfig().procedural_knowledge_topic_guard_clusters
+        assert find_matching_topic_cluster(TOOL_ENUMERATION_NEGATIVE_CONTROL_NOTE, clusters) is None
+
+    def test_report_task_already_done_with_a_second_phrase_still_matches(self):
+        """Over-correction guard: the tool name still counts toward min_phrase_hits."""
+        clusters = ReconciliationConfig().procedural_knowledge_topic_guard_clusters
+        result = find_matching_topic_cluster(
+            'report_task_already_done needs a main-reachable commit', clusters,
+        )
+        assert result is not None
+        assert result[0].topic_id == self.TOPIC_ID
+
 
 class TestArchitectPlanRevalidationRequeueLockCluster:
     """Topic-guard cluster for the architect plan-revalidation after
@@ -3147,8 +3202,12 @@ class TestStraddlingThreeClustersRegression:
     phrases are tuned to a DIFFERENT sub-case's vocabulary, so a note
     scoring exactly one distinct phrase in each of three registered
     clusters reached no cluster's ``min_phrase_hits`` and was blocked by
-    none -- even though ``report_task_already_done`` is an identifier that
-    unambiguously names cluster 3's topic on its own.
+    none. Task 3054 first fixed that by declaring ``report_task_already_done``
+    sufficient, on the premise that it unambiguously names its topic; task
+    4815 falsified that premise (an unrelated note enumerating the plan-tools
+    report_* tools was blocked on it alone). The write is still blocked, by
+    the plan-revalidation cluster whose third sub-case (warm-lane reseed) it
+    actually describes.
 
     THE REPORTED SIGNATURE, for the record: against the phrase lists as they
     stood before this task, :data:`STRADDLING_WRITE_FIXTURE` scored exactly
@@ -3170,17 +3229,13 @@ class TestStraddlingThreeClustersRegression:
 
     FIXTURE = STRADDLING_WRITE_FIXTURE
 
-    def test_fixture_is_now_blocked_and_routes_to_the_report_task_already_done_gate(self):
-        """OUTCOME: the identifier-shaped phrase now qualifies its cluster alone.
-
-        Routing is unambiguous precisely because sufficiency is per-phrase:
-        ``report_task_already_done`` belongs to exactly one cluster, so the
-        block names one gate task rather than guessing among three.
-        """
+    def test_fixture_is_blocked_and_routes_to_the_plan_revalidation_cluster(self):
+        """OUTCOME: blocked by the warm-lane reseed sub-case, not by the tool name."""
         clusters = ReconciliationConfig().procedural_knowledge_topic_guard_clusters
         result = find_matching_topic_cluster(self.FIXTURE, clusters)
         assert result is not None, 'the straddling write must no longer slip through'
-        assert result[0].topic_id == 'architect-report-task-already-done-main-reachability'
+        assert result[0].topic_id == 'architect-plan-revalidation-requeue-lock'
+        assert result[1] == ['.task/plan.json', 'lane reseed']
 
     def test_merge_base_note_alone_still_does_not_match(self):
         """NEGATIVE CONTROL: widening cluster 3 must not promote a generic git command.
@@ -4678,7 +4733,8 @@ class TestWriteJournalGrowthAlarmConfig:
 
 class TestDedupOutageDetectorConfig:
     """Task 4718: the TicketJanitor's dedup-outage detector is configured under
-    ``curator.janitor.dedup_outage``. The defaults are back-tested in
+    ``curator.janitor.dedup_outage``. Task 11620 recalibrated it onto the
+    fail-open share; its back-test is §10 of
     ``plans/curator-dedup-outage-2026-08-15-rca.md``.
     """
 
@@ -4695,11 +4751,18 @@ class TestDedupOutageDetectorConfig:
         assert cfg.enabled is True
         assert cfg.window_seconds == 21600.0
         assert cfg.min_samples == 10
-        assert cfg.max_median_resolve_seconds == 15.0
+        assert cfg.min_fail_open_share == 0.5
+
+    def test_a_deployed_retired_latency_bound_still_validates(self):
+        from fused_memory.config.schema import DedupOutageDetectorConfig
+
+        cfg = DedupOutageDetectorConfig.model_validate({'max_median_resolve_seconds': 15.0})
+
+        assert cfg == DedupOutageDetectorConfig()
 
     @pytest.mark.parametrize(
         'field',
-        ['window_seconds', 'max_median_resolve_seconds', 'min_samples'],
+        ['window_seconds', 'min_samples', 'min_fail_open_share'],
     )
     def test_non_positive_bounds_are_rejected(self, field):
         from fused_memory.config.schema import DedupOutageDetectorConfig
@@ -4707,6 +4770,13 @@ class TestDedupOutageDetectorConfig:
         with pytest.raises(ValidationError) as excinfo:
             DedupOutageDetectorConfig.model_validate({field: 0})
         assert field in str(excinfo.value)
+
+    def test_a_fail_open_share_above_one_is_rejected(self):
+        from fused_memory.config.schema import DedupOutageDetectorConfig
+
+        with pytest.raises(ValidationError) as excinfo:
+            DedupOutageDetectorConfig.model_validate({'min_fail_open_share': 1.5})
+        assert 'min_fail_open_share' in str(excinfo.value)
 
     def test_reachable_from_the_top_level_config(self):
         from fused_memory.config.schema import DedupOutageDetectorConfig

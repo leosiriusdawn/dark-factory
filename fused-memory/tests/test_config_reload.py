@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock
 import pytest
 import yaml
 from _config_overlay_files import calibration, write_overlay
+from pydantic import ValidationError
 
 from fused_memory.config.overlay import OVERLAY_ENV_VAR
 from fused_memory.config.reload import (
@@ -33,7 +34,11 @@ from fused_memory.config.schema import (
     ConsolidationAutoConfig,
     EntityMintConfig,
     FusedMemoryConfig,
+    PackSweepConfig,
+    ReconciliationConfig,
 )
+from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
+from fused_memory.pack_bounds import PACK_MAX_ITEMS
 from fused_memory.server.entity_mint_authz import resolve_entity_mint_authorization
 from fused_memory.server.mem0_update_authz import resolve_mem0_update_authorization
 from fused_memory.server.near_duplicate_guard import (
@@ -41,6 +46,8 @@ from fused_memory.server.near_duplicate_guard import (
     resolve_near_dup_threshold,
 )
 from fused_memory.server.tools import create_mcp_server
+
+pytestmark = pytest.mark.medium
 
 
 def _edit_yaml(path: Path, dotted_leaf: str, value: Any) -> None:
@@ -307,6 +314,46 @@ class TestApplyReload:
         assert report['error'].startswith('hybrid-invariant')
         # Flagship leaf restored — live untouched after rollback.
         assert live.reconciliation.stale_run_recovery_seconds == old_green
+
+
+class TestNestedAllowlistedSubmodel:
+    """The engine descends into a nested submodel only where the allowlist names a leaf under it."""
+
+    def test_only_the_allowlisted_nested_submodel_yields_per_leaf_paths(self):
+        leaves = {path for path, _ in _iter_leaves(FusedMemoryConfig())}
+
+        assert {path for path in leaves if path.count('.') >= 2} == {
+            f'curator.pack_sweep.{name}' for name in PackSweepConfig.model_fields
+        }
+        assert 'curator.pack_sweep' not in leaves
+        assert {'curator.janitor', 'embedder.providers'} <= leaves
+
+    def test_a_nested_leaf_is_applied_to_the_existing_submodel_in_place(self):
+        live = FusedMemoryConfig()
+        fresh = FusedMemoryConfig()
+        object.__setattr__(fresh.curator.pack_sweep, 'max_judge_calls_per_run', 7)
+        held = live.curator.pack_sweep
+
+        report = apply_reload(live, fresh)
+
+        assert report['reloaded'] is True
+        assert report['applied'] == {
+            'curator.pack_sweep.max_judge_calls_per_run': {'old': 25, 'new': 7},
+        }
+        assert live.curator.pack_sweep is held
+        assert held.max_judge_calls_per_run == 7
+
+    def test_a_nested_leaf_breaking_its_bound_rolls_back(self):
+        live = FusedMemoryConfig()
+        fresh = FusedMemoryConfig()
+        object.__setattr__(fresh.curator.pack_sweep, 'max_pack_items', PACK_MAX_ITEMS + 1)
+
+        report = apply_reload(live, fresh)
+
+        assert report['reloaded'] is False
+        assert report['applied'] == {}
+        assert report['error'].startswith('hybrid-invariant')
+        assert live.curator.pack_sweep.max_pack_items == PACK_MAX_ITEMS
 
 
 class TestBehaviorChangesWithoutRestart:
@@ -780,12 +827,12 @@ class TestWriteTriageJudgeLeavesAreGreenTier:
 
 
 class TestEntityMintLeavesAreGreenTier:
-    """The five ``entity_mint`` knobs (task 4932) are ALL green tier.
+    """The four ``entity_mint`` knobs (task 4932) are ALL green tier.
 
     The expected leaf set is DERIVED from ``EntityMintConfig.model_fields``
     rather than listed by hand — the ``TestWriteTriageJudgeLeavesAreGreenTier``
     variant, deliberately NOT the hand-listed ``TestMem0UpdateLeavesAreGreenTier``
-    one — so a SIXTH ``entity_mint`` leaf added later without a reload
+    one — so a FIFTH ``entity_mint`` leaf added later without a reload
     registration fails HERE instead of silently degrading to restart-only.
     ``config/reload.py`` states the rule its own way: "anything absent from this
     frozenset silently degrades to restart-only", and a restart-only kill switch
@@ -802,7 +849,7 @@ class TestEntityMintLeavesAreGreenTier:
 
     def test_the_schema_actually_declares_entity_mint_leaves(self):
         """Guards the derivation itself: an empty set would pass vacuously."""
-        assert len(self.LEAVES) >= 5, self.LEAVES
+        assert len(self.LEAVES) >= 4, self.LEAVES
 
     @pytest.mark.parametrize('field', LEAVES)
     def test_every_leaf_is_allowlisted(self, field):
@@ -818,7 +865,6 @@ class TestEntityMintLeavesAreGreenTier:
         [
             ('enabled', False),
             ('allowed_agent_prefixes', ['recon-stage-', 'curator-', 'auditor-']),
-            ('lock_timeout_seconds', 1.5),
             ('storm_threshold', 3),
             ('storm_window_seconds', 600.0),
         ],
@@ -881,6 +927,30 @@ class TestEntityMintLeavesAreGreenTier:
         assert resolve_entity_mint_authorization(
             memory_service, agent_id='auditor-x',
         ).allowed is True
+
+
+class TestIdentityLockLeafIsGreenTier:
+    """identity_lock.acquire_timeout_seconds (task 9194) is green tier: MemoryService
+    and cross_graph_move read it per call, so a reload binds the next acquire."""
+
+    def test_the_leaf_is_allowlisted(self):
+        assert 'identity_lock.acquire_timeout_seconds' in RELOADABLE_FIELDS
+
+    def test_the_folded_entity_mint_leaf_is_gone(self):
+        assert 'entity_mint.lock_timeout_seconds' not in RELOADABLE_FIELDS
+
+    def test_a_changed_value_lands_in_applied_candidates(self):
+        live = FusedMemoryConfig()
+        fresh = FusedMemoryConfig()
+        path = 'identity_lock.acquire_timeout_seconds'
+        old = live.identity_lock.acquire_timeout_seconds
+        assert old != 1.5
+        object.__setattr__(fresh.identity_lock, 'acquire_timeout_seconds', 1.5)
+
+        d = diff_config(live, fresh)
+
+        assert d.applied_candidates[path] == {'old': old, 'new': 1.5}
+        assert path not in d.restart_required
 
 
 class TestWriteTriagePerCategoryLeafIsGreenTierAndAtomic:
@@ -988,18 +1058,18 @@ class TestTopicAnchoredRecallReloadTier:
         """The live-read property that MAKES the green-tier classification honest."""
         from fused_memory.services.topic_anchor import resolve_topic_anchor_enabled
 
-        memory_service = types.SimpleNamespace(config=FusedMemoryConfig())
-        assert memory_service.config.reconciliation.topic_anchored_recall_enabled is True
-        assert resolve_topic_anchor_enabled(memory_service) is True
+        config = FusedMemoryConfig()
+        assert config.reconciliation.topic_anchored_recall_enabled is True
+        assert resolve_topic_anchor_enabled(config.reconciliation) is True
 
         fresh = FusedMemoryConfig()
         object.__setattr__(fresh.reconciliation, 'topic_anchored_recall_enabled', False)
 
-        report = apply_reload(memory_service.config, fresh)
+        report = apply_reload(config, fresh)
 
         assert 'reconciliation.topic_anchored_recall_enabled' in report['applied']
-        # No service reconstruction: the SAME object now resolves differently.
-        assert resolve_topic_anchor_enabled(memory_service) is False
+        # No reconstruction: the SAME config object now resolves differently.
+        assert resolve_topic_anchor_enabled(config.reconciliation) is False
 
     @pytest.mark.asyncio
     async def test_flip_changes_the_next_searchs_behaviour(self, mock_config, build_memory_service):
@@ -1047,6 +1117,61 @@ class TestTopicAnchoredRecallReloadTier:
         # Same service object, no reconstruction — the next search skips the I/O.
         await _search()
         assert service.mem0.scroll_by_metadata.await_count == 1
+
+
+class TestLiveWorkflowWorktreeAgeLeafIsGreenTier:
+    """The stale-worktree threshold (task 3947) is an operator knob read live (task 4341).
+
+    `null` is the incident kill switch that disables the staleness gate, so it
+    must hot-apply like any other value: a restart-only kill switch is no kill
+    switch.
+    """
+
+    PATH = 'reconciliation.live_workflow_max_worktree_age_hours'
+
+    def test_leaf_is_allowlisted(self):
+        assert self.PATH in RELOADABLE_FIELDS, f'{self.PATH} must be allowlisted for hot-reload'
+
+    def test_unconfigured_server_keeps_the_threshold_default(self):
+        assert (
+            FusedMemoryConfig().reconciliation.live_workflow_max_worktree_age_hours
+            == DEFAULT_MAX_WORKTREE_AGE_HOURS
+        )
+
+    @pytest.mark.parametrize('new_value', [24.0, None], ids=['changed', 'disabled'])
+    def test_changed_leaf_lands_in_applied_candidates(self, new_value):
+        live = FusedMemoryConfig()
+        fresh = FusedMemoryConfig()
+        old = live.reconciliation.live_workflow_max_worktree_age_hours
+        object.__setattr__(fresh.reconciliation, 'live_workflow_max_worktree_age_hours', new_value)
+
+        d = diff_config(live, fresh)
+
+        assert d.applied_candidates[self.PATH] == {'old': old, 'new': new_value}
+        assert self.PATH not in d.restart_required
+
+    def test_apply_reload_mutates_the_live_leaf_in_place(self):
+        live = FusedMemoryConfig()
+        fresh = FusedMemoryConfig()
+        recon_before = live.reconciliation
+        object.__setattr__(fresh.reconciliation, 'live_workflow_max_worktree_age_hours', 24.0)
+
+        report = apply_reload(live, fresh)
+
+        assert report['reloaded'] is True
+        assert self.PATH in report['applied']
+        assert live.reconciliation is recon_before
+        assert recon_before.live_workflow_max_worktree_age_hours == 24.0
+
+    @pytest.mark.parametrize('invalid', [0, -1])
+    def test_non_positive_threshold_is_rejected(self, invalid):
+        with pytest.raises(ValidationError):
+            ReconciliationConfig(live_workflow_max_worktree_age_hours=invalid)
+
+    @pytest.mark.parametrize('valid', [None, 12.5])
+    def test_null_and_positive_thresholds_are_accepted(self, valid):
+        config = ReconciliationConfig(live_workflow_max_worktree_age_hours=valid)
+        assert config.live_workflow_max_worktree_age_hours == valid
 
 
 class TestWriteJournalIsRestartOnly:
@@ -1444,3 +1569,32 @@ class TestOverlayReloadNeverHalfApplies:
         assert 'file_missing' in result['error']
         assert result['applied'] == {}
         assert svc.config == before
+
+
+class TestCancelChildrenEnforceLeaf:
+    """The cancel-children gate's observe/enforce flag (plans/cancel-with-children-prd.md §4.14).
+
+    ζ flips it on a running server, so it must be green-tier: a restart-only flip would wait
+    for the next redeploy.
+    """
+
+    def test_tracked_yaml_ships_observe_mode(self):
+        assert FusedMemoryConfig().cancel_children.enforce is False
+
+    @pytest.mark.usefixtures('code_default_config')
+    def test_schema_default_is_observe_mode(self):
+        assert FusedMemoryConfig().cancel_children.enforce is False
+
+    def test_flip_is_applied_in_place_on_the_held_submodel(self):
+        live = FusedMemoryConfig()
+        held = live.cancel_children
+        fresh = FusedMemoryConfig()
+        object.__setattr__(fresh.cancel_children, 'enforce', True)
+
+        report = apply_reload(live, fresh)
+
+        assert report['reloaded'] is True, report['error']
+        assert report['applied'] == {'cancel_children.enforce': {'old': False, 'new': True}}
+        assert 'cancel_children.enforce' not in report['restart_required']
+        assert live.cancel_children is held
+        assert held.enforce is True

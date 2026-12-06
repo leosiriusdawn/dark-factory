@@ -41,7 +41,7 @@ from orchestrator.merge_lane.types import (
     VerifyBaseDivergence,
 )
 from orchestrator.merge_lane.verify_failure_outcome import DryRunInvestigationHandles
-from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
+from orchestrator.merge_lane.vouching_verdict import Vouch
 from orchestrator.merge_verify_facts import ChainDepthReason
 from orchestrator.verify_runner import HostLease, RunnerUnavailable
 
@@ -49,7 +49,7 @@ from orchestrator.verify_runner import HostLease, RunnerUnavailable
 @dataclass(frozen=True)
 class DispatchCustody:
     """Who holds a dispatched request and its in-flight entry, and how a verify
-    hands either back: drop, requeue, bench its host, or adopt its head (μ)."""
+    hands either back: drop, requeue, bench its host, or adopt what it contains (μ)."""
 
     request_abandoned: Callable[[MergeRequest], bool]
     note_verify_completed: Callable[[object, InflightEntrySlot | None, HostLease | None], None]
@@ -60,9 +60,8 @@ class DispatchCustody:
     requeue_from_verify: Callable[[RealMergeItem, InflightEntrySlot | None], Awaitable[None]]
     bench_from_verify: Callable[[InflightEntrySlot | None, RunnerUnavailable], Awaitable[None]]
     bench_unavailable_runner: Callable[[str, RunnerUnavailable], None]
-    adopt_head_on_tip_authority: Callable[[RealMergeItem, VouchingVerdict], Awaitable[object]]
-    """``(tip, verdict)``: claim the head inside the green chain *tip*, which
-    then lands on *verdict* (tasks 3186, 7810)."""
+    adopt_contained_entries: Callable[[InflightEntrySlot | None, Vouch], Awaitable[object]]
+    """``(slot, vouch)``: land every in-flight entry the green verify's tree contains on *vouch* (task 10995)."""
     admission_halted: Callable[[], bool]
     requeue_built_item: Callable[[SpeculativeItem], None]
     retire_item: Callable[[str], None]

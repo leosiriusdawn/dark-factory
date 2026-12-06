@@ -16,7 +16,6 @@ from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from df_pytest_child_env import (
     WorkspaceMembersError,
@@ -25,7 +24,7 @@ from df_pytest_child_env import (
     workspace_src_dirs,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MEMBERS_KEY = '[tool.uv.workspace].members'

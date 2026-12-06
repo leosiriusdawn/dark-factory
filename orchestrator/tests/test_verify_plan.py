@@ -762,11 +762,10 @@ MIXED_STRUCTURAL_DIFF: list[str] = [
 # derive_verify_plan enumerates through a `list_pkg_tests` seam. These stand in
 # for verify.py's worktree lister and reader. Never build a lister here by
 # globbing a directory: the census guard (test_whole_tree_scan_timeout_guard.py)
-# would read this module as a whole-tree scanner and demand the 1200s mark.
+# would read this module as a whole-tree scanner and demand the WHOLE_TREE_SCAN_TEST_TIMEOUT mark.
 _GUARD_MARK_SOURCE = (
     'import pytest\n'
-    'from _orch_helpers import WHOLE_TREE_SCAN_TEST_TIMEOUT\n'
-    'pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)\n'
+    'pytestmark = pytest.mark.whole_tree_guard\n'
 )
 _GUARD_A = 'orchestrator/tests/test_guard_a.py'
 _GUARD_B = 'orchestrator/tests/test_guard_b.py'
@@ -1053,13 +1052,13 @@ class TestDeriveVerifyPlanTaskRoleGuardFamily:
         assert run.cmd == parse_config_command(self._MC.test_command)
 
     @pytest.mark.parametrize(
-        'constant',
-        ['WHOLE_TREE_SCAN_TEST_TIMEOUT', '_orch_helpers.WHOLE_TREE_SCAN_TEST_TIMEOUT'],
+        'marks',
+        ['pytest.mark.whole_tree_guard', '[pytest.mark.medium, pytest.mark.whole_tree_guard]'],
     )
-    def test_a_new_scanner_joins_the_family_without_a_code_change(self, constant: str):
+    def test_a_new_scanner_joins_the_family_without_a_code_change(self, marks: str):
         new_scanner = 'orchestrator/tests/test_brand_new_scanner.py'
         reader, list_pkg_tests = _guard_family_seams({
-            new_scanner: f'import pytest\npytestmark = pytest.mark.timeout({constant})\n',
+            new_scanner: f'import pytest\npytestmark = {marks}\n',
         })
         plan = derive_verify_plan(
             SOURCE_ONLY_DIFF, [self._MC], None, reader, role='task',
@@ -1120,9 +1119,7 @@ class TestDeriveVerifyPlanTaskRoleGuardFamily:
 
     _DESELECTED_GUARD_SOURCE = (
         'import pytest\n'
-        'from _orch_helpers import WHOLE_TREE_SCAN_TEST_TIMEOUT\n'
-        'pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), '
-        'pytest.mark.warm_lane_bash]\n'
+        'pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.warm_lane_bash]\n'
     )
     _DESELECTED_TEST_SOURCE = (
         'import pytest\npytestmark = pytest.mark.warm_lane_bash\n\ndef test_x():\n    pass\n'

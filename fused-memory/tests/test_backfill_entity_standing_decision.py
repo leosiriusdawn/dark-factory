@@ -39,7 +39,7 @@ from _store_mutation_preflight_contract import (
     fail_closed_records,
     neutralise_fixture,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.config.checkout_anchor import CHECKOUT_ROOT
 from fused_memory.memory_metadata import (
@@ -66,7 +66,7 @@ from fused_memory.utils.store_mutation_preflight import (
 )
 from fused_memory.utils.validation import is_full_uuid
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 SCRIPT_PATH = (
     Path(__file__).parent.parent / 'scripts' / 'backfill_entity_standing_decision.py'

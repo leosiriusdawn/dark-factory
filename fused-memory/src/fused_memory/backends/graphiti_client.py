@@ -11,7 +11,8 @@ import re
 import time
 import uuid
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, TypedDict, TypeVar
@@ -464,8 +465,9 @@ def _canonicalize_group_args(func):
 
     Method BODIES are never touched by this decorator — it only normalizes
     the two argument names above, before delegating to *func* unchanged.
-    Handles both async callables (every DB-facing method) and the one sync
-    accessor, ``_identity_lock_for``, via ``inspect.iscoroutinefunction``.
+    Async callables (every DB-facing method) take the async path; sync
+    callables (the ``_identity_lock_for`` accessor and the identity-lock
+    context managers) take the sync path, via ``inspect.iscoroutinefunction``.
     """
     sig = inspect.signature(func)
 
@@ -607,7 +609,7 @@ class AmbiguousEntityError(Exception):
     THEY ARE REQUIRED KEYWORD ARGUMENTS, NOT DEFAULTED ONES. A structured
     field present at one raise site and empty at another is not an invariant
     a consumer can key off, and this one HAS a consumer that keys off it:
-    ``MemoryService._repair_edge_findings`` composes its whole refusal record
+    ``EpisodeIdentityReconciler._repair_edge_findings`` composes its whole refusal record
     out of these three. Permissive defaults would let a future raise site —
     or any construction from a bare message — book a structurally valid
     ``'unrepairable'`` reading ``Repair target '' names a duplicate-name
@@ -632,6 +634,64 @@ class AmbiguousEntityError(Exception):
         self.name = name
         self.group_id = group_id
         self.uuids = tuple(uuids)
+
+
+class IdentityLockBusy(Exception):
+    """A bounded wait for :meth:`GraphitiBackend.identity_lock` expired.
+
+    Expected contention, not a fault: the call touched nothing and is safe to
+    retry.  ``group_id`` and ``waited_s`` carry the refusal's evidence.
+    """
+
+    def __init__(self, group_id: str, waited_s: float) -> None:
+        super().__init__(
+            f'identity lock for group {group_id!r} is still held by another holder '
+            f'after waiting {waited_s:.3f}s (the durable-queue worker holds it across '
+            'LLM extraction); retry, or raise identity_lock.acquire_timeout_seconds'
+        )
+        self.group_id = group_id
+        self.waited_s = waited_s
+
+
+class IdentityLockReentry(RuntimeError):
+    """The task holding a group's identity lock asked for it again.
+
+    asyncio.Lock is not reentrant, so waiting would deadlock; refusing names
+    the bug instead.
+    """
+
+    def __init__(self, group_id: str) -> None:
+        super().__init__(
+            f'identity lock for group {group_id!r} re-entered by the task holding it '
+            '(or by a task spawned under that hold)'
+        )
+        self.group_id = group_id
+
+
+_HELD_IDENTITY_LOCKS: ContextVar[frozenset[asyncio.Lock]] = ContextVar(
+    'held_identity_locks', default=frozenset(),
+)
+
+
+async def _acquire_identity_lock(
+    lock: asyncio.Lock, group_id: str, timeout: float | None,
+) -> None:
+    if timeout is not None and (
+        isinstance(timeout, bool) or not isinstance(timeout, int | float) or not timeout > 0
+    ):
+        raise ValueError(
+            f'identity_lock timeout must be None or a positive number of seconds, '
+            f'got {timeout!r}'
+        )
+    if timeout is None:
+        await lock.acquire()
+        return
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    try:
+        await asyncio.wait_for(lock.acquire(), timeout)
+    except TimeoutError:
+        raise IdentityLockBusy(group_id, loop.time() - started) from None
 
 
 class IncompleteEnumerationError(Exception):
@@ -1017,7 +1077,7 @@ def _as_sortable_utc(created_at: datetime) -> datetime:
 def _normalize_fact_for_grouping(fact: str | None) -> str:
     """Normalize an edge fact for duplicate-grouping comparison.
 
-    Mirrors ``MemoryService._normalize_fact`` (lowercase + collapse
+    Mirrors ``EpisodeIdentityReconciler._normalize_fact`` (lowercase + collapse
     whitespace) and graphiti-core's ``_normalize_string_exact`` — kept as a
     small local copy rather than an import because the backend layer must
     not depend on the services layer. A None/missing fact coerces to ''.
@@ -1310,7 +1370,7 @@ class GraphitiBackend:
         # Guards ensure_indices' read-diff-write critical section, one Lock per
         # graph.  Deliberately SEPARATE from _identity_locks: asyncio.Lock is not
         # reentrant, and γ's first-write choke point provisions from a write
-        # path that may already hold _identity_lock_for(group_id) —
+        # path that may already hold identity_lock(group_id) —
         # reusing that lock would deadlock rather than serialize.
         self._index_provision_locks: dict[str, asyncio.Lock] = {}
         self._llm_client = None
@@ -1492,17 +1552,68 @@ class GraphitiBackend:
         concurrently and would race on entity-name resolution without their
         own lock.
 
-        Callers (MemoryService) are expected to hold this lock across an
-        add_episode + reconcile critical section (which includes any call to
-        _resolve_or_create_entity), and must NEVER hold it across a Mem0
-        write. Synchronous accessor — returns the Lock object itself, not a
-        coroutine, so callers write ``async with backend._identity_lock_for(gid):``.
+        The private registry under :meth:`identity_lock`, which is how every
+        caller holds it.
         """
         lock = self._identity_locks.get(group_id)
         if lock is None:
             lock = asyncio.Lock()
             self._identity_locks[group_id] = lock
         return lock
+
+    @_canonicalize_group_args
+    @contextlib.asynccontextmanager
+    async def identity_lock(
+        self, group_id: str, *, timeout: float | None,
+    ) -> AsyncIterator[None]:
+        """Hold the group's write-time-identity lock for the ``async with`` body.
+
+        It serializes every in-process identity mutation for one group.  MCP
+        and reconciliation callers pass ``identity_lock.acquire_timeout_seconds``
+        and get :class:`IdentityLockBusy` when it expires.  The durable-queue
+        worker (``MemoryService._execute_graphiti_write``) is the ONE unbounded
+        holder (``timeout=None``), across graphiti_core's LLM extraction.  Never
+        hold it across a Mem0 write (task 2202 B3).
+
+        A task created under the hold inherits the holder's context (D8).  That
+        is right for an awaited child: its lock-taking call raises
+        :class:`IdentityLockReentry` instead of deadlocking.  It is also why a
+        detached task that outlives the hold must never be spawned under it.
+
+        In-process only; the cross-process design is gate σ.
+        """
+        lock = self._identity_lock_for(group_id)
+        held = _HELD_IDENTITY_LOCKS.get()
+        if lock in held:
+            raise IdentityLockReentry(group_id)
+        await _acquire_identity_lock(lock, group_id, timeout)
+        token = _HELD_IDENTITY_LOCKS.set(held | {lock})
+        try:
+            yield
+        finally:
+            _HELD_IDENTITY_LOCKS.reset(token)
+            lock.release()
+
+    @_canonicalize_group_args
+    def identity_lock_held(self, group_id: str) -> bool:
+        """Whether the current task holds :meth:`identity_lock` for the group."""
+        return self._identity_lock_for(group_id) in _HELD_IDENTITY_LOCKS.get()
+
+    @_canonicalize_group_args
+    @contextlib.asynccontextmanager
+    async def identity_locks(
+        self, group_ids: Iterable[str], *, timeout: float | None,
+    ) -> AsyncIterator[None]:
+        """Hold :meth:`identity_lock` for every group, each wait bounded by *timeout*.
+
+        Groups are entered in sorted canonical order, which is what keeps two
+        multi-group callers from deadlocking.  Duplicates are dropped after
+        canonicalization, so two spellings of one group take its lock once.
+        """
+        async with contextlib.AsyncExitStack() as stack:
+            for group_id in sorted(set(group_ids)):
+                await stack.enter_async_context(self.identity_lock(group_id, timeout=timeout))
+            yield
 
     def _index_provision_lock_for(self, group_id: str) -> asyncio.Lock:
         """Return the per-graph index-provisioning lock, creating it lazily.
@@ -1939,14 +2050,10 @@ class GraphitiBackend:
         commitments, each of which is why this method exists at all rather
         than the caller reaching for an existing one:
 
-        1. **Redact, never cascade-delete.** ``delete_episode(cascade=True)``
-           would destroy the entities and edges exclusively sourced from this
-           episode — for the known residual
-           ``d12b0eb4-f027-4d0c-a26c-096ccd0e75c2`` that includes
-           demonstrably-VALID collateral such as edge ``ea4072dc``. Deleting
-           real knowledge to fix appearance is strictly worse than the leak.
-           So this issues exactly one scoped ``SET e.content`` and no removal
-           of any kind.
+        1. **Redact, never delete.** ``delete_episode`` would orphan the
+           provenance of every edge extracted from this episode and lose its
+           text. So this issues exactly one scoped ``SET e.content`` and no
+           removal of any kind.
         2. **No vector is invalidated.** EpisodicNodes carry no embedding
            property of their own (graphiti_core's episode save query writes
            none), so unlike the Mem0 sweep — which must delete and re-add so
@@ -2673,7 +2780,7 @@ class GraphitiBackend:
         wholly invisible to every ``RELATES_TO``-typed query in this file.
 
         WHY THE ``episode_uuid`` EXCLUSION IS NARROW AND OPTIONAL.  It exists so
-        the single caller (``MemoryService._cleanup_emptied_nodes``) can ask "is
+        the single caller (``EpisodeIdentityReconciler._cleanup_emptied_nodes``) can ask "is
         this node attached to anything OTHER than the write currently in
         flight?".  graphiti_core's extraction mints a mis-resolved node AND its
         ``MENTIONS`` link from the same episodic node in the same
@@ -3014,7 +3121,7 @@ class GraphitiBackend:
         fact, this leaves the survivor with two distinct-uuid ``RELATES_TO``
         edges to the same neighbor sharing an identical (normalized) fact
         and ``valid_at`` — a duplicate that neither the pre-merge
-        ``MemoryService._dedup_episode_edges`` sweep nor graphiti-core's
+        ``EpisodeIdentityReconciler._dedup_episode_edges`` sweep nor graphiti-core's
         ``resolve_extracted_edges`` fast-path can catch, since those only
         see the edges before they converge onto the same node pair.
 
@@ -3402,7 +3509,7 @@ class GraphitiBackend:
 
         Concurrency note: repair writes are NOT serialized against another
         process's concurrent initialize() (no cross-process lock is taken).
-        `_identity_lock_for` is an in-process asyncio.Lock keyed on this
+        `identity_lock` is an in-process asyncio.Lock keyed on this
         instance's own `_identity_locks` dict — a second orchestrator process
         has an entirely separate registry, so acquiring it here would not
         actually prevent two processes from racing on the same dup-uuid
@@ -3854,7 +3961,7 @@ class GraphitiBackend:
         Sibling to resolve_entity_by_name / get_nodes_by_exact_name: same
         `MATCH (n:Entity {name: $name})` exact, case-sensitive match shape,
         but scoped to surfacing exact-name DUPLICATES for the post-write
-        node-dedup sweep (MemoryService._dedup_episode_nodes) rather than
+        node-dedup sweep (EpisodeIdentityReconciler._dedup_episode_nodes) rather than
         resolving a single canonical node. Results are ordered
         canonical-first — highest provenance_rank, then oldest created_at,
         then uuid — so callers can treat matches[0] as the merge survivor and
@@ -3955,7 +4062,7 @@ class GraphitiBackend:
         RELATES_TO-only meaning; see the sibling's docstring for the two
         consumers that require the split.
 
-        The write-path consequence is the point: ``MemoryService.
+        The write-path consequence is the point: ``EpisodeIdentityReconciler.
         _normalize_task_node_names`` reads only ``uuid`` and ``name`` and relies
         entirely on this row ORDER to pick ``members[0]`` as the survivor, so it
         now keeps the episode-richer node with no service-layer change at all.
@@ -3963,7 +4070,7 @@ class GraphitiBackend:
         A deliberately TASK-AGNOSTIC candidate-NARROWING primitive. It knows
         nothing about task labels or any other vocabulary: it hands back a
         superset and the CALLER applies its own precise membership test. The
-        sole caller today, MemoryService._normalize_task_node_names, probes with
+        sole caller today, EpisodeIdentityReconciler._normalize_task_node_names, probes with
         a task's verbatim digits to reach 'Task 605', 'task 605', 'tasks 605'
         and 'task #605' in one query, then filters the candidates through
         utils/task_naming.canonicalize_task_node_name — which is what keeps
@@ -4164,9 +4271,9 @@ class GraphitiBackend:
     async def _resolve_or_create_entity(self, name: str, *, group_id: str) -> str | None:
         """Exact-name write-time-identity chokepoint: resolve, or collapse duplicates.
 
-        MUST be called only while the caller holds ``_identity_lock_for(group_id)``
-        — this method performs no locking of its own. Idempotent: calling it
-        repeatedly for the same (name, group_id) converges and stays converged.
+        Runs under the caller's ``identity_lock(group_id)`` and does no locking
+        of its own. Idempotent: calling it repeatedly for the same
+        (name, group_id) converges and stays converged.
 
         Behaviour by match count (via get_nodes_by_exact_name, group_id-scoped):
         - 0 matches: returns None. Documented no-op — node minting stays
@@ -4214,8 +4321,8 @@ class GraphitiBackend:
         The orthogonal sibling of :meth:`_resolve_or_create_entity`, carrying
         that method's exact contracts so ``ensure_entity_node`` can fork the
         resolve half alone:
-        - Same lock contract: callers MUST hold ``_identity_lock_for(group_id)``;
-          this method performs no locking of its own.
+        - Runs under the caller's ``identity_lock(group_id)`` and does no
+          locking of its own.
         - Same ``str | None`` return: 0 matches -> None (the caller mints),
           1 match -> that node's uuid.
         - >=2 matches -> raise ``AmbiguousEntityError`` with the structured
@@ -4283,11 +4390,8 @@ class GraphitiBackend:
         so waiting for extraction to produce the qualified node is waiting for
         the bug not to happen.
 
-        LOCK CONTRACT (inherited from ``_resolve_or_create_entity``): callers
-        MUST hold ``_identity_lock_for(group_id)``. This method performs no
-        locking of its own, and a concurrent same-group writer between the
-        resolve and the mint would produce exactly the duplicate-name pair the
-        identity gate exists to prevent.
+        Runs under the caller's ``identity_lock(group_id)`` and does no locking
+        of its own.
 
         Idempotent: once the node exists, every later call for the same
         (name, group_id) takes the resolve path and mints nothing.
@@ -4311,7 +4415,7 @@ class GraphitiBackend:
                 deliberate act, never a side effect (Ratified Decision 1).
 
                 The one current False caller is
-                ``services/memory_service.py::MemoryService._repair_edge_findings``
+                ``services/episode_identity.py::EpisodeIdentityReconciler._repair_edge_findings``
                 (the referent repair pass, which catches the refusal and books
                 the finding ``'unrepairable'`` rather than ``'failed'`` — the
                 backend did not fail, it declined).
@@ -4350,12 +4454,14 @@ class GraphitiBackend:
     async def _mint_entity_node(self, name: str, *, group_id: str, summary: str = '') -> str:
         """CREATE one :Entity node unconditionally, then best-effort embed its name.
 
-        LOCK CONTRACT AND PRECONDITION: the caller MUST hold
-        ``_identity_lock_for(group_id)`` AND must have seen zero exact-name
-        matches for (name, group_id) under that same hold. This method does no
-        locking and no read of its own, so calling it without that observation
-        creates exactly the duplicate-name pair the identity gate exists to
-        prevent. Its two callers establish it differently:
+        Runs under the caller's ``identity_lock(group_id)`` and does no locking
+        of its own.
+
+        PRECONDITION: the caller must have seen zero exact-name matches for
+        (name, group_id) under that same hold. This method does no read of its
+        own, so calling it without that observation creates exactly the
+        duplicate-name pair the identity gate exists to prevent. Its two
+        callers establish it differently:
         ``GraphitiBackend.ensure_entity_node`` after its resolver returns None,
         and ``services/memory_service.py::MemoryService.ensure_entity_node``
         after its guard-2 pre-read returns ``[]``.
@@ -4468,7 +4574,7 @@ class GraphitiBackend:
         blindly copies ``old.uuid`` onto redirected edges, a surviving node can
         end up with two distinct-uuid ``RELATES_TO`` edges to the same neighbor
         carrying an identical fact and ``valid_at`` — a parallel duplicate that
-        neither the pre-merge ``MemoryService._dedup_episode_edges`` sweep nor
+        neither the pre-merge ``EpisodeIdentityReconciler._dedup_episode_edges`` sweep nor
         graphiti-core's ``resolve_extracted_edges`` fast-path can catch, since
         they only converge onto the same node pair *after* the merge.
 
@@ -4700,7 +4806,7 @@ class GraphitiBackend:
         instead of the canonical 'Task 132' form (see
         ``fused_memory.utils.task_naming.canonicalize_task_node_name``). Both the
         write-path post-add_episode normalization hook
-        (``MemoryService._normalize_task_node_names``) and the operator-facing
+        (``EpisodeIdentityReconciler._normalize_task_node_names``) and the operator-facing
         ``rename_entity`` MCP tool delegate here.
 
         Validates that the node exists via ``get_node_text`` (which raises

@@ -37,7 +37,6 @@ from shared.uuid_prefix_guard import (
     ResolverUnavailable,
     UuidPrefixGuardMiddleware,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.server import markup_guard
@@ -46,9 +45,10 @@ from fused_memory.server.main import _install_tool_dispatch_guards
 from fused_memory.server.markup_residue_spool import MarkupResidueSpool
 from fused_memory.server.tools import create_mcp_server, per_use_prefix_resolver
 from fused_memory.server.unknown_argument_guard import UnknownArgumentMiddleware
+from fused_memory.services.write_journal import WriteJournal
 from fused_memory.utils.validation import validate_full_uuid
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 _PROJECT_ID = 'dark_factory'
 _PROJECT_ROOT = '/project'
@@ -529,6 +529,7 @@ class TestMainInstallsTheUuidMember:
             known_projects=_KNOWN_PROJECTS,
             prefix_resolver=resolver,
             residue_spool=MarkupResidueSpool(tmp_path / 'spool'),
+            write_journal=AsyncMock(spec=WriteJournal),
         )
         result = await _wire(server, 'add_memory', _add_memory_citing())
 
@@ -546,6 +547,7 @@ class TestMainInstallsTheUuidMember:
             known_projects=_KNOWN_PROJECTS,
             prefix_resolver=RecordingResolver(UNIQUE),
             residue_spool=MarkupResidueSpool(tmp_path / 'spool'),
+            write_journal=AsyncMock(spec=WriteJournal),
         )
         result = await server._tool_manager.call_tool(
             'add_memory', _add_memory_citing('a note citing nothing')

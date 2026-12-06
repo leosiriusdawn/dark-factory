@@ -59,7 +59,6 @@ from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 import pytest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from silent_fallthrough_scan import ParsedFile
 from wildcard_mcp_scoping_scan import (
     EXEMPT_STRICT_MCP,
@@ -70,7 +69,7 @@ from wildcard_mcp_scoping_scan import (
     records_worth_scanning,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 _SYNTHETIC = 'synthetic/module.py'
 _REPO_ROOT = Path(__file__).resolve().parents[2]

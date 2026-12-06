@@ -365,6 +365,29 @@ result at verdict time, not at landing, so nothing in 5036's Appendix A is touch
   the lane's `_file_blocker_escalation` pattern naming the two leaks. Re-enable is an
   operator action (config or `resolve_issue`), recorded.
 - Non-attributable audit reds (main was red anyway) take the existing path, untouched.
+- *Amendment — 2026-12-04 (Leo ruling 2 on gate 10458, task 12491).* The audit's
+  confirm reruns only the detect's failing tests, as `audit-run <module>::<node id> ...`
+  (`LaneCommand.confirm_appends_ids`), each module in the merge gate's serial
+  isolated-rerun form (`verify.py::_node_id_test_config`). The detect still audits
+  every landed head in full. For a failure in a fully measured session, leak coverage
+  is unchanged: a test that fails in the full audit but passes in isolation is cleared
+  and becomes flake debt, which is what the merge gate's own isolated-rerun suppression
+  does with such a failure uncached. So a `cache_hit` on that unit did not change the
+  merge outcome, and no attributable leak is hidden. A session that an xdist worker
+  death truncated is the exception. The gate reruns nothing there and holds the merge
+  red (`verify.py::_unmeasured_session_reason`, `session_truncated`). The audit's
+  detect names the crashed test as failed, and the narrowed confirm can clear it
+  serially, so such a hit goes unattributed. The whole-audit confirm this replaces
+  cleared it the same way whenever its rerun's workers survived. Ticket
+  tkt_0RXTHJB01XSP3W54C2VN0QC9VR decides whether the audit should print it as
+  inconclusive. BEFORE, from `scripts/offline_lane_soak_report.py`'s `sub_run_hours`
+  figure over 2026-11-24T00:00Z..2026-12-04T23:03Z (263 h): 98 detects, 140.3 h
+  (mean 1.43 h); 43 intersected confirms, 68.6 h (mean 1.60 h); duty 79.4%, of which
+  the confirms are 26.1%. A narrowed confirm of four real failing ids across three
+  modules took 139 s at load average ~150, 99 s of it the tree's provision; at that
+  cost the duty projects to about 54%. The AFTER figure is appended here by the
+  follow-up of ticket tkt_0RXP05XRWPKTDJCBES7F47S4YD, from the same figure, starting
+  at the first pass whose `outcome.mode` is `narrowed`.
 
 ### Modes and rollout
 

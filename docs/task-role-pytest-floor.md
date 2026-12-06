@@ -17,15 +17,20 @@ The gate's evidence was all from `orchestrator`, and it had three parts:
 
 At task role the floor runs the diff's touched collectable tests plus the owning
 module's **whole-tree guard family**, as one FILE_SCOPED run. That family is
-every test module whose module-level `pytestmark` is
-`pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)`. The family's single home
-is `shared/src/shared/whole_tree_guard_family.py`:
-`::is_whole_tree_guard_module` decides membership, and
-`::WHOLE_TREE_SCAN_TEST_TIMEOUT` is the ceiling the mark spells. Every leg
-that runs a member must budget at least `::min_leg_budget_for_family(W)`, W
-being its recorded worst green run, so the ceiling fires before verify kills
-the leg; `tests/scripts/test_module_verify_budgets.py::test_every_leg_running_the_family_outlasts_its_ceiling`
-gates it.
+every test module whose module-level `pytestmark` carries the
+`pytest.mark.whole_tree_guard` enrolment marker. Membership's single home is
+`shared/src/shared/whole_tree_guard_family.py`:
+`::is_whole_tree_guard_module` decides it.
+
+Enrolment sets no timeout; the per-test ceiling is a separate axis, sized by
+need. A member that sweeps a tree carries the sweep ceiling,
+`shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT`.
+Every other member runs at the ordinary default. Every leg must budget at
+least `shared/src/shared/testing_ceiling_anchors.py::min_leg_budget_for_ceiling(W, ceiling)`,
+where W is its recorded worst green run and the ceiling is the longest
+anchored one its tests spell. That way the ceiling fires before verify kills
+the leg. The gate is
+`tests/scripts/test_module_verify_budgets.py::test_every_leg_outlasts_the_longest_ceiling_its_tests_carry`.
 
 The full-suite floor survives as the fallback in two cases:
 
@@ -41,7 +46,10 @@ included; now the marked tests/scripts guards do not run at task role for it,
 so for that leg this is a coverage regression, caught only at the merge gate.
 Task 8503 owns the fix;
 `tests/scripts/test_task_role_floor_narrows_every_leg.py::test_the_scripts_floor_runs_the_tests_scripts_guards`
-is a strict xfail that turns red when it lands.
+is a strict xfail that turns red when it lands. Two of those tests/scripts
+guards, the atomic-write renamer guard and the repo-wide guard-family census,
+now run at every task-role verify as merge screen checks in
+`scripts/merge_screen.yaml` (task 12420), so for them the gap is closed.
 
 Known gap: task 5654 moved the whole-tree gates out of shared/tests, scripts/tests
 and tests/scripts into tests/repo_guards. While they lived in shared/tests they

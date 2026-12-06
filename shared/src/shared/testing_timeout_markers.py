@@ -55,9 +55,15 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Generic, NamedTuple, TypeVar
 
-from shared.pytest_mark_grammar import mark_elements, marker_name, pytestmark_value
+from shared.pytest_mark_grammar import (
+    mark_elements,
+    marker_name,
+    pytestmark_elements,
+    pytestmark_value,
+)
 
 __all__ = [
+    'module_level_timeout_arguments',
     'DELIBERATE_TIGHT_BOUND_CEILING',
     'InversionVerdict',
     'SiteKind',
@@ -121,7 +127,7 @@ class TimeoutSite(NamedTuple):
     and hand-edited.
 
     ``constant`` is the trailing identifier of a bare or dotted NAME argument
-    (``BIG``, ``whole_tree_guard_family.WHOLE_TREE_SCAN_TEST_TIMEOUT`` ->
+    (``BIG``, ``testing_ceiling_anchors.WHOLE_TREE_SCAN_TEST_TIMEOUT`` ->
     ``'WHOLE_TREE_SCAN_TEST_TIMEOUT'``), read from the AST; None for a
     literal, a computation or no argument.
     """
@@ -562,3 +568,26 @@ def _stale_failure(stale: tuple[tuple[str, str], ...]) -> str | None:
         'shrink; a stale entry would silently admit a new in-band marker that '
         f'reuses its name.\n  {listing}'
     )
+
+
+def module_level_timeout_arguments(source: str | None) -> tuple[ast.expr, ...]:
+    """The seconds expression of every ``pytest.mark.timeout(...)`` in *source*'s module ``pytestmark``.
+
+    Read from the LAST module-level binding only (``tree.body``, never a class or
+    function body), in element order, unevaluated.  Both spellings pytest-timeout
+    accepts are read -- positional ``timeout(N)`` and keyword ``timeout(timeout=N)``;
+    a call with neither pins nothing and is skipped.  ``None``, a ``SyntaxError``
+    or a ``ValueError`` yields ``()``.
+    """
+    if not source:
+        return ()
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return ()
+    timeout_calls = (
+        element
+        for element in pytestmark_elements(tree.body)
+        if isinstance(element, ast.Call) and marker_name(element) == 'timeout'
+    )
+    return tuple(arg for call in timeout_calls if (arg := _timeout_call_arg(call)) is not None)

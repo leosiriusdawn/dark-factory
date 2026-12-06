@@ -27,9 +27,8 @@ from review_all_program_fixture import (
     load_state,
     running_fake_store,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 state = load_state()
 
@@ -310,6 +309,16 @@ def test_accept_batches_a_needs_human_action_and_records_it(env: ProgramEnv) -> 
     batch = _batch(home)
     assert batch['actions'] == _batched(A1, A2, A3)
     assert batch['accepted'] == ['A3']
+
+
+def test_accept_batches_a_cancel_with_its_children_map_verbatim(env: ProgramEnv) -> None:
+    children = {'105': {'action': 'repoint', 'onto': [101]}, '106': {'action': 'keep'}}
+    cancel = {**A3, 'children': children}
+    home = _seed(env, (*BASE_LEDGER[:-1], cancel))
+    proc = _write(env, '--accept', 'A3')
+    assert proc.returncode == 0, _output(proc)
+    assert _batch(home)['actions'] == _batched(A1, A2, cancel)
+    assert _batch(home)['actions'][-1]['children'] == children
 
 
 @pytest.mark.parametrize(('ledger', 'accepted'), [

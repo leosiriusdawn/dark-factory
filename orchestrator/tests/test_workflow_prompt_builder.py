@@ -30,8 +30,11 @@ from orchestrator.agents.roles import IMPLEMENTER
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventType
+from orchestrator.merge_lane.gates import PlanFilesTouchedResult
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
+
+pytestmark = pytest.mark.medium
 
 _TASK_ID = '5730'
 _WIP_SHA = 'abc123def4567890abc123def4567890abc12345'
@@ -374,7 +377,7 @@ _PLAN_RENDERING_SITES = {
     ),
     'tightening': _PlanRenderingSite(
         'build_plan_tightening_prompt', _positional_plan, lambda wf: None,
-        lambda wf: wf._try_narrow_plan(['unused.py']),
+        lambda wf: wf._try_narrow_plan(PlanFilesTouchedResult(not_touched=['unused.py'])),
     ),
     'amender': _PlanRenderingSite(
         'build_amender_prompt', _keyword_plan, _amendable,
