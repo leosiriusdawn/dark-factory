@@ -25,6 +25,7 @@ from fused_memory.services.completion_claim_gate import (
     CompletionClaim,
     build_unverified_flag,
     extract_completion_claims,
+    judged_claims,
     make_commit_probe,
     make_registry_commit_probe,
     verify_claims,
@@ -593,6 +594,37 @@ class TestDenialAndCompoundForms:
     )
     def test_controls_still_extract_one_claim(self, text):
         assert len(_extract(text)) == 1, _extract(text)
+
+
+class TestJudgedClaims:
+    """Claims about a task are read but not judged (task 12460): the one
+    filter both consumers apply right after extraction keeps only the commit
+    and ticket claims."""
+
+    _MIXED = (
+        "task 5422's de-flake fix has been applied. "
+        'the fix landed in commit 7bbcd5d815. '
+        'the follow-up was filed as ticket tkt_0RRRC5AASJ9Z630VP4PCN9H376'
+    )
+
+    def test_keeps_the_commit_and_ticket_claims_in_input_order(self):
+        claims = _extract(self._MIXED)
+        assert [c.subject for c in claims] == ['task', 'commit', 'ticket'], claims
+
+        judged = judged_claims(claims)
+
+        assert judged == [claims[1], claims[2]]
+        assert judged[0] is claims[1]
+        assert judged[1] is claims[2]
+
+    def test_task_only_claims_are_all_dropped(self):
+        claims = _extract("task 5422's de-flake fix has been applied")
+        assert [c.subject for c in claims] == ['task'], claims
+
+        assert judged_claims(claims) == []
+
+    def test_no_claims_gives_no_claims(self):
+        assert judged_claims([]) == []
 
 
 def _verify(claims, *, task=None, ticket=None, commit=None):
