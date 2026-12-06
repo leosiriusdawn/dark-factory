@@ -41,10 +41,17 @@ holds it.
   `escalation.models::MainFixTaskRefusal` (`no_orchestrator`,
   `unknown_escalation`, `no_verify_failure`, `no_task_store`, `not_ensured`).
 - `Escalation.verify_failure` (`{category, cause_hint}`, default `None`) carries
-  the red verify's identity. `TaskWorkflow` stamps it on the post-merge-verify
-  and inherited-break L0s and their L1s. Older records load with `None`.
+  the red verify's identity. `TaskWorkflow` stamps it on every generic
+  merge-blocked L0 and L1 whose merge outcome carries a failure category or
+  cause hint (a post-merge verify, but also a merge-screen bounce, whose
+  category is `merge_screen`), and on the inherited-break L0. Older records
+  load with `None`.
 - A fix task this tool files carries the new `FixSpawnContext` value
   `main_health_fix_steward` as its `spawn_context`.
+- Every fix-main task's description now says its details predate it, so a
+  note there that main is being healed separately means the task itself. The
+  inherited-break L0 no longer appends a steward instruction to its detail
+  when no fix owner exists, because that detail becomes the fix task's details.
 
 #### The `/cancel-with-children` skill and its prose sites (task 8146)
 

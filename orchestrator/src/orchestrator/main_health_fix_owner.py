@@ -21,7 +21,12 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Protocol
 
-from escalation.models import Escalation, MainFixTaskRefusal, VerifyFailure
+from escalation.models import (
+    Escalation,
+    MainFixTaskRefusal,
+    VerifyFailure,
+    main_fix_task_ensured_answer,
+)
 from shared.elision import elide_at_word
 from shared.mcp_envelope import parse_tool_result
 from shared.task_metadata import RetryLedger
@@ -52,6 +57,12 @@ REPRODUCE_FIRST = (
     'The pre-existing-on-main verdict can be a false positive under host load '
     '(esc-3514-2). If main is green there, close this task as not reproducible '
     'and repair the verify environment instead.'
+)
+
+DETAILS_PREDATE_THIS_TASK = (
+    'The details quote the failure as it was reported before this task was '
+    'filed. A note there that main is being healed separately, or that names '
+    'another fix owner, predates this task: this task owns the fix.'
 )
 
 
@@ -134,7 +145,7 @@ def build_main_fix_task_arguments(
         metadata['main_health_escalation_id'] = escalation_id
     arguments: dict = {
         'title': title,
-        'description': f'{description}\n\n{REPRODUCE_FIRST}',
+        'description': f'{description}\n\n{REPRODUCE_FIRST}\n\n{DETAILS_PREDATE_THIS_TASK}',
         'priority': 'high',
         'project_root': project_root,
         'metadata': metadata,
@@ -374,7 +385,7 @@ async def ensure_fix_owner_for_escalation(
 ) -> dict[str, Any]:
     """Adopt or file the fix-main owner of the break *escalation* reports, on a steward's confirmation.
 
-    Answers ``{ensured: True, task_id, filed, signature}``, or a
+    Answers with ``escalation.models::main_fix_task_ensured_answer``, or a
     :class:`MainFixTaskRefusal` answer naming what is missing.
     """
     brk = MainBreak.of_verify_failure(escalation.verify_failure or {}, escalation.detail)
@@ -396,4 +407,4 @@ async def ensure_fix_owner_for_escalation(
             f'the task store could neither adopt nor file a fix-main task for '
             f'escalation {escalation.id} (signature {owner.signature})',
         )
-    return {'ensured': True, 'task_id': owner.task_id, 'filed': owner.filed, 'signature': owner.signature}
+    return main_fix_task_ensured_answer(owner.task_id, filed=owner.filed, signature=owner.signature)

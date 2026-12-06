@@ -33,6 +33,7 @@ from orchestrator.artifacts import TaskArtifacts
 from orchestrator.git_ops import GitOps
 from orchestrator.main_health_actions import MainHealthNextAction
 from orchestrator.main_health_fix_owner import (
+    DETAILS_PREDATE_THIS_TASK,
     REPRODUCE_FIRST,
     SIGNATURE_KEY,
     FixSpawnContext,
@@ -51,7 +52,7 @@ from orchestrator.merge_lane.worker import (
 )
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.verify import VerifyResult
-from orchestrator.workflow import INHERITED_BREAK_NO_FIX_OWNER_LINE, TaskWorkflow, WorkflowOutcome
+from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 OTHER_MAIN_SHA = 'cafef00d0987654321'
 
@@ -261,6 +262,7 @@ class TestMainFixTaskFiler:
         assert arguments['priority'] == 'high'
         assert arguments['title'].startswith('fix main:')
         assert REPRODUCE_FIRST in arguments['description']
+        assert DETAILS_PREDATE_THIS_TASK in arguments['description']
         assert arguments['metadata'] == {
             'merge_lane': 'high',
             'spawn_context': 'main_health_fix_filed',
@@ -750,8 +752,9 @@ class TestNoOutcomeTerminatesOwnerless:
 
 class TestTaskVerifyArmGuidesTheSteward:
     """The task-verify L0 asks its steward to re-run the failures in isolation,
-    and its detail names the fix owner the steward defers to if they fail again,
-    or, with none, asks for a re-escalation so one is filed."""
+    and its detail names the fix owner the steward defers to if they fail again.
+    With none, the detail is the bare failure report: a steward's
+    ensure_main_fix_task call files it as the fix task's details."""
 
     @pytest.mark.parametrize('case', VERIFY_ARM_CASES)
     def test_the_l0_asks_for_an_isolated_rerun_and_names_the_owner(
@@ -766,17 +769,16 @@ class TestTaskVerifyArmGuidesTheSteward:
         [owner] = store.open_owners(brk.signature)
         assert f'task {owner}' in detail
         assert detail.startswith(VERIFY_ARM_CASES[case].failure_report())
-        assert INHERITED_BREAK_NO_FIX_OWNER_LINE not in detail
 
     @pytest.mark.parametrize('case', VERIFY_ARM_CASES)
-    def test_without_a_task_store_the_l0_asks_for_an_isolated_rerun_then_a_re_escalation(
+    def test_without_a_task_store_the_l0_asks_for_an_isolated_rerun_over_the_bare_report(
         self, tmp_path: Path, case: str, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         _brk, filed = _run_site('task_verify', case, tmp_path, None, monkeypatch)
 
         [(action, detail)] = filed
         assert action == MainHealthNextAction.STEWARD_RERUN_IN_ISOLATION
-        assert detail == f'{VERIFY_ARM_CASES[case].failure_report()}\n\n{INHERITED_BREAK_NO_FIX_OWNER_LINE}'
+        assert detail == VERIFY_ARM_CASES[case].failure_report()
 
 
 class TestOneTaskPerSignature:

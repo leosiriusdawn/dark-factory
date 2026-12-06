@@ -56,13 +56,17 @@ owner for each confirmed break (heuristics 11 and 12).
 
 A steward heals a confirmed break through the escalation tool
 `ensure_main_fix_task`, which routes through `MainFixTaskFiler`. The failing
-verify's identity reaches it as the structured `Escalation.verify_failure`
-that `TaskWorkflow` stamps on the post-merge-verify and inherited-break L0s,
+verify's identity reaches it as the structured `Escalation.verify_failure`,
 so no prose is parsed. The heal is therefore the break's one signature owner:
 it is admitted to the reserve, and a pending one gets the §7 head pin like any
 filer owner (task 8795). Code:
 `orchestrator/src/orchestrator/main_health_fix_owner.py::ensure_fix_owner_for_escalation`
 and `escalation/src/escalation/server.py::ensure_main_fix_task`.
+
+`TaskWorkflow` stamps `verify_failure` on every generic merge-blocked
+escalation whose merge outcome carries a failure category or cause hint, and
+on the inherited-break L0. A post-merge verify is the case that matters here,
+but a merge-screen bounce carries the field too, with category `merge_screen`.
 
 Info-l0-router heals (10239) carry no verify outcome, so they are still not
 admitted. Task 12019 owns them.

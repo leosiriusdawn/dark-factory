@@ -230,8 +230,18 @@ class MainFixTaskRefusal(StrEnum):
     """The filer could neither adopt nor file an owner (task store lookup or submit failed)."""
 
     def answer(self, detail: str) -> dict[str, Any]:
-        """The tool's refusal answer: the one home of its shape, for the server and the orchestrator alike."""
+        """The tool's refusal answer, for the server and the orchestrator alike; `main_fix_task_ensured_answer` is its success."""
         return {'ensured': False, 'reason': self.value, 'detail': detail}
+
+
+def main_fix_task_ensured_answer(task_id: str, *, filed: bool, signature: str) -> dict[str, Any]:
+    """The `ensure_main_fix_task` tool's success answer; `MainFixTaskRefusal.answer` is its refusal.
+
+    *filed* is False when the break's open owner was adopted.  Plain dicts,
+    not TypedDicts, because every escalation-server tool answers
+    `dict[str, Any]`.
+    """
+    return {'ensured': True, 'task_id': task_id, 'filed': filed, 'signature': signature}
 
 
 class IndexHealthState(TypedDict):
