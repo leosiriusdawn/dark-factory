@@ -45,28 +45,9 @@ pruned.  Do NOT add bespoke pruning for one table here; revisit repo-wide when `
 retention is addressed.  :func:`read_occurrences` therefore takes a ``limit`` — the read
 side is bounded even though the table is not.
 
-OWNERSHIP BOUNDARY vs ``chronic_flake.FilingLedger`` — a TRANSITIONAL overlap with a
-named owner, not a permanent second store.  ``chronic_flake.FilingLedger``
-(``data/orchestrator/chronic_flake_filings.json``, ``{test: last_filed_iso}``) is a
-per-test store of "when did we last auto-file a de-flake task for this test", backing
-the rate limit in ``maybe_file_chronic_flake_tasks``.  ``flake_debt`` covers
-substantially the same ground with a different clock and different dedup semantics, so
-during the overlap the boundary is:
-
-- ``FilingLedger`` answers *"may I file AGAIN yet?"* — a rate limit over the 3-in-20
-  chronic gate, keyed on a JSON file, still authoritative for that gate today.
-- ``flake_debt`` answers *"does this test currently OWE a de-flake task?"* — one row per
-  test with explicit open/resolve cycles and ``owner_task_id``.  It is the store the
-  §5.9 write-time invariant is enforced against.
-
-They converge in **task κ** (PRD §5.10, §10): κ migrates ``chronic_flake.py`` off JSONL
-onto this ledger, retires 3-in-20 from a filing GATE to a severity input — which is what
-makes ``FilingLedger``'s "may I file again yet?" question moot, since by then every
-suppressed test owes a task unconditionally — and turns reify's chronic-flaky WARNING lines into
-occurrence producers (``call_site='chronic_marker'``, which is why that member is already
-in :class:`FlakeCallSite`).  Boundary row B14 is κ's acceptance check: a marker with no
-JSONL present must produce an occurrence and **no second de-flake task**.  Until κ lands,
-do NOT wire a second filing path through this module — ζ owns the single filing seam.
+Task κ (3794, PRD §5.10) retired ``chronic_flake.FilingLedger`` and its separate filing
+path: reify's chronic-flaky WARNING lines are now ``chronic_marker`` occurrences, and this
+module's debt invariant is the one filing seam.
 """
 
 from __future__ import annotations
@@ -1240,18 +1221,6 @@ def summarize_due(db_path: Path, *, stale_before: datetime) -> DueSummary | None
 # de-flake agent to already know.  Task 1836 widened a 10s timeout to 30s and thereby
 # MASKED a real SIGHUP bug for a day, until task 1841 found it; `esc-3650-2` was itself
 # a real production bug (SIGPIPE under `pipefail`, task 3552), not a bad test.
-#
-# DELIBERATE NON-DEDUP with `chronic_flake.py::_ROOT_CAUSE_INSTRUCTION`, which says the
-# same thing in remedy framing ('ROOT-CAUSE this...').  The two texts differ in FRAMING,
-# which is the entire point of §5.5: chronic_flake's presupposes a fix, and this one must
-# not.  Sharing one string would force one framing on both.  Importing `chronic_flake`
-# here would also break this module's import discipline: the dependency runs ledger ->
-# nothing-but-`shared`, and chronic_flake is the layer ABOVE, so the edge would point
-# backwards.  (It would NOT drag in `orchestrator.config`, as this comment previously
-# claimed: chronic_flake imports that only under `if TYPE_CHECKING`, and at runtime pulls
-# stdlib plus `shared.safe_io`/`shared.task_statuses` only -- measured, not assumed.  The
-# layering reason is real; the import-weight one was not.)
-# Task κ — which migrates chronic_flake onto this ledger — OWNS converging the two texts.
 NEVER_WIDEN_A_TIMEOUT = (
     'CONSTRAINT, binding: do NOT widen a timeout, lengthen a sleep, or add a retry as '
     'the remedy. That makes the observation rarer and harder to reproduce without '
@@ -1585,12 +1554,9 @@ def build_deflake_task_arguments(row: DebtRow, context: DebtContext | None = Non
 
     Pure and side-effect free: :func:`open_debt` files the result, this only shapes it.
 
-    Follows ``orchestrator/src/orchestrator/chronic_flake.py::build_chronic_flake_fix_task_arguments``'s
-    block shape (title / description / priority / metadata), RE-FRAMED per §5.5 so the
-    text records the OBSERVATION and never presupposes a remedy — see
-    :data:`NEVER_WIDEN_A_TIMEOUT` for why the instruction text is re-derived here rather
-    than shared with that module's ``_ROOT_CAUSE_INSTRUCTION``, and which task owns
-    converging them.
+    The block (title / description / priority / metadata) is framed per §5.5 so the text
+    records the OBSERVATION and never presupposes a remedy; :data:`NEVER_WIDEN_A_TIMEOUT`
+    carries the binding constraint.
 
     Two keys are load-bearing and easy to "clean up" wrongly:
 
@@ -1988,11 +1954,9 @@ async def _ensure_owner_task(
         # INV-3: corroborate BEFORE acting.  The stored id is a snapshot; it is re-read
         # against live status on every suppression and never assumed still-open.
         #
-        # On a FAILED read the fail-safe direction is do-NOT-file.  This is the
-        # opposite of `chronic_flake._has_open_dedup_match`'s fail-open-towards-filing,
-        # deliberately: there a duplicate is bounded by `FilingLedger`'s multi-day
-        # per-test rate limit, here there is none, so a transient MCP outage during a
-        # suppression burst would file one duplicate PER SUPPRESSION.  An unreadable
+        # On a FAILED read the fail-safe direction is do-NOT-file: there is no rate
+        # limit here, so a transient MCP outage during a suppression burst would file
+        # one duplicate PER SUPPRESSION.  An unreadable
         # status is also simply not evidence that the owner went terminal, and INV-3
         # says corroborate before acting.  A missed filing is cheaply recoverable — the
         # next suppression of the same test retries, and θ's age backstop catches a row

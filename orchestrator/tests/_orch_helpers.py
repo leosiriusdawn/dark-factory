@@ -1847,13 +1847,12 @@ THE THREE MEASUREMENTS (task 4389, on this branch):
    task 3551 hit does not reach these modules.
 2. NOTHING HAS EVER WRITTEN THROUGH THEM.  ``/tmp/non-existent-for-test``,
    ``/tmp/non-existent`` and ``/tmp/pr`` were all ABSENT from the machine's
-   ``/tmp`` despite a long history of suite runs.  Four ``config.project_root``
+   ``/tmp`` despite a long history of suite runs.  Three ``config.project_root``
    reads can ``mkdir(parents=True)``:
    ``workflow.py::TaskWorkflow._archive_then_cleanup_config_dir`` and
-   ``workflow.py::TaskWorkflow._invoke`` (transcript archive),
+   ``workflow.py::TaskWorkflow._invoke`` (transcript archive), and
    ``workflow.py::TaskWorkflow._run_scoped_verification_with_infra_retry``
-   (verify archive), and ``workflow.py::TaskWorkflow._maybe_file_chronic_flakes``
-   (chronic-flake ledger).  Their absence on disk is direct evidence those paths
+   (verify archive).  Their absence on disk is direct evidence those paths
    are never reached under these mocks.  There is no file leak to fix — and that
    claim is not left to age, it is TRIPWIRED by
    ``TestMockWorkflowProjectRootContract`` in test_steward_scaffolding_guards.py,

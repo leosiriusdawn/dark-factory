@@ -4550,12 +4550,9 @@ class TestOpenDebtInvariantDegrades:
     the merge queue: a ledger failure must never fail a verify or a merge.  Every case
     below degrades to an honest value and logs LOUDLY with ``exc_info``.
 
-    The DIRECTION of the failure matters as much as the fact of it.  Unlike
-    ``chronic_flake._has_open_dedup_match``, which fails OPEN towards filing, an
-    unreadable status here must NOT file: there, a duplicate is bounded by
-    ``FilingLedger``'s multi-day per-test rate limit; here there is no rate limit, so a
-    transient MCP outage during a suppression burst would file one duplicate per
-    suppression.  And INV-3 says corroborate BEFORE acting — an unreadable status is not
+    The DIRECTION of the failure matters as much as the fact of it.  An unreadable
+    status must NOT file: there is no rate limit here, so a transient MCP outage during
+    a suppression burst would file one duplicate per suppression.  And INV-3 says corroborate BEFORE acting — an unreadable status is not
     evidence the owner went terminal, so filing on it is acting on a FAILED
     corroboration.  A missed filing is cheaply recoverable (the next suppression of the
     same test retries); a duplicate task tree is not.
