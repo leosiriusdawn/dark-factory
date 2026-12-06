@@ -6,10 +6,6 @@ copies of the same fake-httpx idiom across four files in this directory; if it
 silently stopped shadowing the real module, or silently leaked the stub past
 teardown, every one of those call-sites would degrade quietly.  Hence a direct
 test of the fixture itself rather than trusting its six consumers.
-
-``test_install_fake_httpx_is_restored_after_teardown`` is self-contained: it
-drives the fixture with a private ``MonkeyPatch`` and undoes it itself, so it
-observes a real teardown on every worker layout, whatever ran before it.
 """
 import sys
 
@@ -22,7 +18,6 @@ import sys
 # teardown-restoration test below compares against a known object rather than
 # taking a vacuous "key was absent" branch.
 import httpx as _real_httpx
-import pytest
 
 
 def test_install_fake_httpx_shadows_the_real_module_for_lazy_imports(
@@ -97,13 +92,6 @@ def test_install_fake_httpx_fails_loudly_on_an_unstubbed_attribute(install_fake_
     assert getattr(fake, '__file__', 'absent') == 'absent'
 
 
-# Overrides the ``monkeypatch`` fixture that ``install_fake_httpx`` consumes with
-# a private instance, so the test below can run that fixture's teardown action
-# (``undo``) itself and observe the result.  The test undoes it in a ``finally``;
-# nothing else uses this instance.
-@pytest.mark.parametrize(
-    'monkeypatch', [pytest.MonkeyPatch()], ids=['private-monkeypatch']
-)
 def test_install_fake_httpx_is_restored_after_teardown(
     monkeypatch, install_fake_httpx
 ):
@@ -118,11 +106,9 @@ def test_install_fake_httpx_is_restored_after_teardown(
     populated with the real module before any fixture ran, so this is an exact
     identity check and cannot pass by way of a "key was absent" shortcut.
     """
-    try:
-        stub = install_fake_httpx(lambda *args, **kwargs: None)
-        assert sys.modules['httpx'] is stub, 'precondition: the stub is installed'
-    finally:
-        monkeypatch.undo()
+    stub = install_fake_httpx(lambda *args, **kwargs: None)
+    assert sys.modules['httpx'] is stub, 'precondition: the stub is installed'
+    monkeypatch.undo()
 
     assert sys.modules.get('httpx') is _real_httpx, (
         'a stub module leaked past fixture teardown'
