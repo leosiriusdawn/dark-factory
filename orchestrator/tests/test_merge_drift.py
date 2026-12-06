@@ -217,7 +217,7 @@ class TestDriftCheckStatePersistence:
         original = DriftCheckState(land_count=4, consecutive_deferrals=2)
         assert original.after_land() == DriftCheckState(land_count=5, consecutive_deferrals=2)
         assert original.after_deferral() == DriftCheckState(land_count=4, consecutive_deferrals=3)
-        assert original.after_start() == DriftCheckState(land_count=4, consecutive_deferrals=0)
+        assert original.after_conclusion() == DriftCheckState(land_count=4, consecutive_deferrals=0)
         assert original == DriftCheckState(land_count=4, consecutive_deferrals=2)
 
 
@@ -2035,6 +2035,32 @@ class TestDriftDivergenceIsConfirmedOnTheFailingHost:
         assert scene.parity_events() == 1
         assert verifier.entered_count == 2, 'one local leg per check, no re-run'
         assert _load_drift_check_state(state_path) == DriftCheckState(land_count=4)
+
+    async def test_back_to_back_no_results_count_up_until_a_check_concludes(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path, verify_drift_check_every_n_lands=1)
+        state_path = tmp_path / 'drift_check_state.json'
+        verifier = _local_runs(_LOCAL_KILLED, _LOCAL_KILLED)
+        land = _land_hook(scene, state_path, verifier)
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
+            for sha in ('c1', 'c2'):
+                check = await land(sha)
+                assert check is not None
+                await asyncio.wait_for(check, _WAIT_SECS)
+                assert _load_drift_check_state(state_path).consecutive_deferrals == (
+                    1 if sha == 'c1' else 2
+                ), 'each no-result must add to the owed count, not restart it'
+
+        assert _outcomes(scene) == [EventType.drift_check_no_result] * 2
+        assert any('(2 consecutive)' in record.getMessage() for record in caplog.records)
+
+        concluded = await land('c3')
+        assert concluded is not None
+        await asyncio.wait_for(concluded, _WAIT_SECS)
+        assert scene.parity_events() == 1
+        assert _load_drift_check_state(state_path) == DriftCheckState(land_count=3)
 
     async def test_an_open_divergence_escalation_benches_no_host_before_or_after_a_restart(
         self, tmp_path: Path,

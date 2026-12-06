@@ -99,8 +99,8 @@ class DriftCheckState:
         consecutive_deferrals: Consecutive due checks that concluded
             nothing: never ran their legs (:class:`DriftDeferralCause`), or
             ran them to no result (``DriftOutcome.NO_RESULT``).  Greater than
-            0 means a check is overdue and fires at the next land; reset when
-            a check starts its legs.
+            0 means a check is overdue and fires at the next land; reset only
+            when a check concludes with an outcome other than no result.
     """
 
     land_count: int = 0
@@ -118,7 +118,7 @@ class DriftCheckState:
             self, consecutive_deferrals=self.consecutive_deferrals + 1,
         )
 
-    def after_start(self) -> DriftCheckState:
+    def after_conclusion(self) -> DriftCheckState:
         return dataclasses.replace(self, consecutive_deferrals=0)
 
 
@@ -171,14 +171,17 @@ def _record_drift_deferral(path: Path | None) -> int:
     return state.consecutive_deferrals
 
 
-def _record_drift_start(path: Path | None) -> int:
-    """Clear the deferral count once a check starts its legs; the count it cleared."""
+def _owed_drift_checks(path: Path | None) -> int:
+    """The persisted count of consecutive due checks that concluded nothing."""
     if path is None:
         return 0
-    state = _load_drift_check_state(path)
-    if state.consecutive_deferrals > 0:
-        _save_drift_check_state(path, state.after_start())
-    return state.consecutive_deferrals
+    return _load_drift_check_state(path).consecutive_deferrals
+
+
+def _record_drift_conclusion(path: Path | None) -> None:
+    """Clear the count once a check concludes with an outcome other than no result."""
+    if path is not None:
+        _save_drift_check_state(path, _load_drift_check_state(path).after_conclusion())
 
 
 class _HeldHostLeases:
@@ -395,11 +398,11 @@ def _report_drift_deferral(
         )
 
 
-def _report_drift_start(req: MergeRequest, merge_commit: str, cleared: int) -> None:
-    if cleared:
+def _report_drift_start(req: MergeRequest, merge_commit: str, owed: int) -> None:
+    if owed:
         logger.info(
             'Drift check for task %s / commit %s running after %d deferred landing(s)',
-            req.task_id, merge_commit, cleared,
+            req.task_id, merge_commit, owed,
         )
 
 
@@ -508,7 +511,7 @@ async def _run_drift_check_once(
             return _DriftDeferral(DriftDeferralCause.HOST_SLOTS_BUSY)
         held.hold(*leases)
         async with drift_check_lane(git_ops, merge_commit) as wt:
-            _report_drift_start(req, merge_commit, _record_drift_start(state_path))
+            _report_drift_start(req, merge_commit, _owed_drift_checks(state_path))
             return await _run_drift_legs(
                 wt, leases, held, req, merge_commit,
                 escalation_queue, event_store,
@@ -578,8 +581,9 @@ async def _run_drift_check(
             the local trust-anchor runs its scoped verify and unscoped type-checks.
         on_unavailable: Where a remote leg's or re-run's RunnerUnavailable is
             reported (the worker's bench); the check itself has no result.
-        state_path: The persisted :class:`DriftCheckState`, where a deferral or
-            a no-result is recorded and cleared; None counts nothing.
+        state_path: The persisted :class:`DriftCheckState`, where each deferral
+            and no-result adds one to the owed count and any other conclusion
+            clears it; None counts nothing.
         host_settle_secs: How long to wait for both host slots before
             deferring, and for a re-run's host slot before giving up on it.
         host_poll_secs: How often to retry the slots while waiting.
@@ -596,10 +600,13 @@ async def _run_drift_check(
                 event_store, req, merge_commit, allocator, concluded,
                 _record_drift_deferral(state_path),
             )
-        elif concluded.outcome is DriftOutcome.NO_RESULT:
+            return
+        if concluded.outcome is DriftOutcome.NO_RESULT:
             _report_drift_no_result(
                 req, merge_commit, concluded, _record_drift_deferral(state_path),
             )
+            return
+        _record_drift_conclusion(state_path)
     except Exception:
         logger.warning(
             'Drift check failed for task %s / commit %s; ignoring (detective control)',
