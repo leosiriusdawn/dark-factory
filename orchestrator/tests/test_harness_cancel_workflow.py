@@ -15,7 +15,12 @@ from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from _orch_helpers import _init_harness_state_for_test, wire_scheduler_liveness_mock
+from _orch_helpers import (
+    CANCEL_SCOPE_BARRIER_TIMEOUT,
+    _init_harness_state_for_test,
+    wait_responsive,
+    wire_scheduler_liveness_mock,
+)
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.harness import Harness, TaskReport
@@ -606,10 +611,16 @@ async def _run_slot_over_workflow_run(
     """Run a real _run_slot over a workflow whose run() is *run*; return its report.
 
     The workflow stub carries what the normal-return branch reads to build a
-    TaskReport.  With *cancel*, the slot is hard-cancelled once registered.
+    TaskReport.  With *cancel*, the slot is hard-cancelled once run() has
+    started, which is after the slot registered itself.
     """
     assignment = TaskAssignment(task_id=tid, task={'title': 'wedged task'}, modules=[])
     sem = asyncio.Semaphore(0)
+    run_started = asyncio.Event()
+
+    async def _run() -> TerminalReport:
+        run_started.set()
+        return await run()
 
     with patch('orchestrator.harness.build_workflow') as mock_wf_cls:
         mock_wf = MagicMock()
@@ -617,7 +628,7 @@ async def _run_slot_over_workflow_run(
         mock_wf.metrics = WorkflowMetrics()
         mock_wf.artifacts = None
         mock_wf.state = WorkflowState.EXECUTE
-        mock_wf.run = run
+        mock_wf.run = _run
         mock_wf_cls.return_value = mock_wf
 
         wrapper_task = asyncio.create_task(
@@ -626,18 +637,21 @@ async def _run_slot_over_workflow_run(
         if capture_task is not None:
             capture_task.append(wrapper_task)
         if cancel:
-            for _ in range(50):
-                if tid in h._workflow_slot_tasks:
-                    break
-                await asyncio.sleep(0.01)
+            await wait_responsive(
+                run_started.wait(),
+                timeout=CANCEL_SCOPE_BARRIER_TIMEOUT,
+                label='the slot under test to start its workflow run()',
+            )
             assert tid in h._workflow_slot_tasks
             if reason is None:
                 h.hard_cancel_workflow(tid)
             else:
                 h.hard_cancel_workflow(tid, reason=reason)
 
-        done, _ = await asyncio.wait({wrapper_task}, timeout=5.0)
-        assert wrapper_task in done, 'wrapper_task did not finish within 5 s'
+        done, _ = await asyncio.wait({wrapper_task}, timeout=CANCEL_SCOPE_BARRIER_TIMEOUT)
+        assert wrapper_task in done, (
+            f'wrapper_task did not finish within {CANCEL_SCOPE_BARRIER_TIMEOUT}s'
+        )
         assert not wrapper_task.cancelled()
         return _narrow(wrapper_task.result())
 
