@@ -5758,7 +5758,7 @@ table names the task that landed each command.
 | Lane command | Task | What it does |
 |---|---|---|
 | `verify-cache-audit` | 5655 (ε) | Runs every module's test, lint and type legs uncached (`DF_VERIFY_CACHE=off`) at the head each lane pass runs from (above). A red lint or type leg (exit 1, violations found) is named `<module>::__leg__.py::<leg>`, and a narrowed confirm reruns that whole leg; a leg exiting 2 or more checked nothing (a failed `uv` spawn, a pyright config error), so, like a timed-out leg, it names no failure and withholds the summary. A red attributable to a `cache_hit` unit evicts that unit's entries, bumps the streak and returns the leak record as an evidence note; the lane renders it into the fix task it files once the red persists. A repeated pass of the same leak is counted once. A red pass's confirm reruns only the detect's failing tests (`confirm_appends_ids`: `audit-run <module>::<node id> ...`, task 12491); `scripts/offline_lane_soak_report.py --command verify-cache-audit` reports the command's duty in its `sub_run_hours` figure |
-| `verify-cache-record` | 5656 (ζ1) | Runs every module's test leg with per-test recording on (`orchestrator/src/orchestrator/verify_cache/record_run.py::run_record`). Only a green module is recorded, and its recordings replace that module's earlier ones wholesale. A red module's red tests are rerun unrecorded, in the audit's narrowed confirm form. A module whose tests are red there too is reported `not recorded`, naming them, and left to the audit. A test red only under recording fails the run (task 12728), and so does a red the run cannot rerun unrecorded or whose rerun reaches no verdict. Each fails the run alongside the recording failures (no verdict, no shard, a malformed shard, or an unreadable tree or registry), so the lane files its fix task. It consumes green runs only, so it does not wait for the audit |
+| `verify-cache-record` | 5656 (ζ1) | Runs every module's test leg with per-test recording on (`orchestrator/src/orchestrator/verify_cache/record_run.py::run_record`). Only a green module is recorded, and its recordings replace that module's earlier ones wholesale. A red module's red tests are rerun alone and unrecorded, in the audit's narrowed confirm form: only those tests, serial, each under the confirm's per-test timeout and all under the module's unscaled timeout. So the rerun costs what the audit's narrowed confirm of the same tests costs, at most that timeout of lane wall time per red module. A module whose tests are red there too is reported `not recorded`, naming them, and left to the audit. A test red under recording but green rerun alone unrecorded fails the run (task 12728). The rerun differs from the recording session in isolation as well as in recording, so such a red may be order- or xdist-dependent rather than caused by recording. A red the run cannot rerun unrecorded, or whose rerun reaches no verdict, fails it too. Each fails the run alongside the recording failures (no verdict, no shard, a malformed shard, or an unreadable tree or registry), so the lane files its fix task. It consumes green runs only, so it does not wait for the audit |
 
 The audit plugs into the offline lane's red path through the `on_pass_outcome`
 hook ([`plans/offline-lane-red-path-prd.md`](plans/offline-lane-red-path-prd.md)
@@ -5776,10 +5776,17 @@ was refused; then, per test whose run saw an unkeyable input, one
 `# unkeyable <module> <nodeid>: <reason>` line.
 A module whose red tests are red rerun unrecorded too prints
 `# <module>: not recorded: its session ended red (rc=N)`, then one
-`#   FAILED <nodeid> - <reason>` line per red test. A module with a test red
-only under recording prints
-`# <module>: recording failed: N red only under recording …`, then those
-tests' lines, and the run exits 1.
+`#   FAILED|ERROR <module>:<nodeid> - <reason>` line per red test. Each of
+these ends the run with exit 1:
+
+- `# <module>: recording failed: M red under recording, green rerun alone unrecorded (rc=N, rerun log=<path>)`,
+  then those tests' lines;
+- `# <module>: recording failed: its red tests cannot be rerun unrecorded (rc=N)`,
+  then one `#   <module>:<nodeid>: unrunnable (<reason>)` line per red test
+  the audit cannot run;
+- `# <module>: recording failed: its red tests reached no verdict rerun unrecorded: ended=<end> rc=N log=<path>`,
+  then every red test's line, then the quoted end of the rerun's output.
+
 Node ids are printed with `::` as `:`, so the lane lifts none of them.
 `orchestrator verify-cache status` prints `recordings: <total> (<module>=<n> …)`.
 A recording keys its test only while it is at most 30 days old and was
