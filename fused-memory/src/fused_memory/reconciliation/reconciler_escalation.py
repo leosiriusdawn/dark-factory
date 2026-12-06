@@ -30,7 +30,7 @@ EscalationQueueFactory = Callable[[Path], 'EscalationQueue']
 # `escalation` is an optional workspace package. When it is absent the default
 # factory is None and every escalation path degrades to its logged no-op or veto.
 try:
-    from escalation.models import Escalation, EvidenceEntry  # type: ignore[import-untyped]
+    from escalation.models import Escalation, EvidenceEntry
     from escalation.pins import is_queue_handoff
     from escalation.queue import EscalationQueue  # type: ignore[import-untyped]
     INSTALLED_ESCALATION_QUEUE_FACTORY: EscalationQueueFactory | None = EscalationQueue
