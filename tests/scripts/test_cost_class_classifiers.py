@@ -7,12 +7,14 @@ sleeps, connects or walks. The definition of each class lives in
 
 from __future__ import annotations
 
+import asyncio
 import os
 import socket
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
 import pytest
+from shared.testing_virtual_clock import run_on_virtual_clock
 
 from df_pytest_cost_class import (
     COST_CLASS_MARKERS,
@@ -28,6 +30,7 @@ from df_pytest_cost_class import (
     classify_walk,
     declared_cost_class,
     listener_on,
+    loop_clock_is_virtual,
     resolve_mode,
 )
 
@@ -549,6 +552,23 @@ class TestListenerOn:
         empty = tmp_path / 'proc'
         empty.mkdir()
         assert listener_on(self.PORT, proc=empty, pid=100) is Listener.NONE
+
+
+async def _running_loop() -> asyncio.AbstractEventLoop:
+    return asyncio.get_running_loop()
+
+
+@pytest.mark.defect('followup:8398:classifier-accuracy-loopback-wrappers-sleep')
+class TestLoopClockIsVirtual:
+    def test_the_virtual_clock_loop_declares_it(self) -> None:
+        assert loop_clock_is_virtual(run_on_virtual_clock(_running_loop())) is True
+
+    def test_a_real_loop_does_not(self) -> None:
+        loop = asyncio.new_event_loop()
+        try:
+            assert loop_clock_is_virtual(loop) is False
+        finally:
+            loop.close()
 
 
 class TestClassifySleep:

@@ -27,6 +27,7 @@ from subprocess import Popen
 
 import pytest
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_virtual_clock import run_on_virtual_clock
 
 from df_pytest_cost_class import (
     REPO_ROOT,
@@ -157,6 +158,29 @@ class TestSmallScopeRaises:
         with _raising() as scope:
             list(listing(REPO_DIR))
         assert scope.violations == []
+
+
+async def _sleep_twice(seconds: float) -> None:
+    await asyncio.sleep(seconds)
+    await asyncio.sleep(seconds)
+
+
+async def _block_for(seconds: float) -> None:
+    time.sleep(seconds)
+
+
+@pytest.mark.defect('followup:8398:classifier-accuracy-loopback-wrappers-sleep')
+class TestVirtualClockSleeps:
+    def test_an_asyncio_sleep_on_the_virtual_clock_costs_nothing(self) -> None:
+        with _raising() as scope:
+            run_on_virtual_clock(asyncio.sleep(2))
+            run_on_virtual_clock(_sleep_twice(60))
+        assert scope.violations == []
+
+    def test_a_blocking_sleep_on_the_virtual_clock_is_still_charged(self) -> None:
+        with _raising() as scope, pytest.raises(CostClassViolation):
+            run_on_virtual_clock(_block_for(0.06))
+        assert [v.kind for v in scope.violations] == [CallKind.SLEEP]
 
 
 class TestHigherClasses:
