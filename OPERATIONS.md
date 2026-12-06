@@ -4484,6 +4484,62 @@ writing streak state: `is_unit_enabled` (operator intent) and the 120s
 `STARTUP_GRACE_SECS` window after the unit starts (a not-yet-bound port is
 neither failure evidence nor recovery).
 
+### A project's pre-done hook (fused-memory drop-in)
+
+A project's `FUSED_MEMORY_PREDONE_HOOK_<PROJECT_ID>` is a host-local setting
+the PROJECT owns, not dark-factory. fused-memory runs it before any of that
+project's tasks moves to `done`
+(`fused-memory/src/fused_memory/middleware/pre_done_hook.py::resolve_hook_command`).
+It lives in its own drop-in:
+
+```
+~/.config/systemd/user/fused-memory.service.d/predone-hook-<project_id>.conf
+```
+
+`<project_id>` is the id fused-memory resolves for the project: the project
+root's basename, lower-cased, with `-` folded to `_`. The file name spells it
+in that form, using only `a-z`, `0-9` and `_`. `predone-hook-my-project.conf`
+names a variable fused-memory never reads. The file holds one `[Service]`
+section and nothing else, with exactly one `Environment=` assignment. It
+assigns `FUSED_MEMORY_PREDONE_HOOK_` followed by that id upper-cased, so the
+variable matches the file name. Quote the assignment when the command
+contains spaces. Unquoted, systemd keeps only the first word as the hook.
+
+To install one, with `my_project` and its hook command as placeholders:
+
+```bash
+mkdir -p ~/.config/systemd/user/fused-memory.service.d
+cat > ~/.config/systemd/user/fused-memory.service.d/predone-hook-my_project.conf <<'EOF'
+[Service]
+Environment="FUSED_MEMORY_PREDONE_HOOK_MY_PROJECT=/path/to/my-project-audit --task {id} --pre-done"
+EOF
+systemctl --user daemon-reload
+systemctl --user restart fused-memory.service
+systemctl --user show fused-memory.service -p Environment
+```
+
+The restart is required: the running server's environment is fixed when it
+starts. `show -p Environment` reads the unit's overlay; for the running
+process, see [Inspecting a unit's live environment](#inspecting-a-units-live-environment).
+fused-memory substitutes `{id}` with the task id when it runs the hook.
+
+The project's own installer owns its file. Neither dark-factory's template
+(`scripts/fused-memory.service.template`) nor `scripts/setup-host.sh` ever
+writes it, so a re-render of the unit leaves every project's hook alone.
+
+`scripts/check_fused_memory_unit_parity.py` reports such a file on a
+`[known-dropin]` line, and it is not a finding: a unit at parity whose only
+drop-in is a project hook still exits 0. Any departure from the contract
+makes it an ordinary `[override]`: another directive, a second `Environment=` line (an empty
+`Environment=` resets the unit's whole environment), a second assignment, an
+unquoted command with spaces, a variable not matching the file name, or a
+file name whose id is not in normalised form. In the `[override]` block, a
+`predone-hook-*.conf` entry is followed by a line pointing back to this
+section. Fix the file to this contract; do not move the hook into the
+committed template, whatever the block's general advice says. The contract's
+code home is
+`scripts/check_fused_memory_unit_parity.py::recognise_predone_hook_dropin`.
+
 ### FalkorDB settings and the recreate gate
 
 FalkorDB's durable settings live in `fused-memory/docker/docker-compose.yml`
