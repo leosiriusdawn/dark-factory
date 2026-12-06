@@ -51,6 +51,7 @@ if TYPE_CHECKING:
 
 from escalation.models import CategoryShareFacts, Escalation, EwaRateTripFacts
 from escalation.queue import iter_all_escalation_paths
+from shared.billing_mode import BillingMode
 from shared.quality_series.landings import landings, parse_utc
 from shared.task_statuses import TaskStatus
 
@@ -693,12 +694,21 @@ async def _read_task_statuses(
 
 @dataclass
 class CostStats:
-    """Cost aggregation for a digest window and trailing-24h."""
+    """Cost aggregation for a digest window and trailing-24h.
+
+    The cash figures are API-key (``BillingMode.API``) spend; the rest of each
+    total is list-price pool spend, rows with no recorded mode included.
+    ``cash_by_task_in_window`` is sorted by cost descending, None for task-less
+    spend.
+    """
 
     watcher_cost_in_window: float = 0.0
     total_cost_in_window: float = 0.0
     watcher_cost_24h: float = 0.0
     total_cost_24h: float = 0.0
+    cash_cost_in_window: float = 0.0
+    cash_cost_24h: float = 0.0
+    cash_by_task_in_window: tuple[tuple[str | None, float], ...] = ()
 
 
 async def cost_in_window(
@@ -708,8 +718,9 @@ async def cost_in_window(
 ) -> CostStats:
     """Return cost aggregation for the digest window and trailing-24h.
 
-    Delegates to ``CostStore.cost_totals_in_window`` — once for the explicit
-    window bounds and once for the trailing-24h window ending at now.
+    Delegates to ``CostStore.cost_totals_in_window`` and
+    ``CostStore.cost_by_task_in_window(BillingMode.API, ...)`` — once each for
+    the explicit window bounds and for the trailing-24h window ending at now.
 
     The trailing-24h upper bound is ``now_iso`` (a captured snapshot): any
     invocations written after that snapshot are silently excluded, which is
@@ -730,12 +741,23 @@ async def cost_in_window(
         total_24h, watcher_24h = await cost_store.cost_totals_in_window(
             cutoff_24h_iso, now_iso
         )
+        cash_win = await cost_store.cost_by_task_in_window(
+            BillingMode.API, window_start_iso, window_end_iso
+        )
+        cash_24h = await cost_store.cost_by_task_in_window(
+            BillingMode.API, cutoff_24h_iso, now_iso
+        )
 
         return CostStats(
             watcher_cost_in_window=watcher_win,
             total_cost_in_window=total_win,
             watcher_cost_24h=watcher_24h,
             total_cost_24h=total_24h,
+            cash_cost_in_window=sum(cash_win.values()),
+            cash_cost_24h=sum(cash_24h.values()),
+            cash_by_task_in_window=tuple(
+                sorted(cash_win.items(), key=lambda item: (-item[1], item[0] or ''))
+            ),
         )
     except Exception:
         logger.warning('cost_in_window: query failed (fail-open)', exc_info=True)
@@ -1161,15 +1183,7 @@ def render_digest_markdown(inputs: DigestInputs) -> str:
         lines.append(f'{inputs.landings_count}')
     lines.append('')
 
-    # Cost
-    cs = inputs.cost_stats
-    lines.append('## Cost')
-    lines.append(f'- Watcher (window):  ${cs.watcher_cost_in_window:.2f}')
-    lines.append(f'- Total   (window):  ${cs.total_cost_in_window:.2f}')
-    lines.append(f'- Watcher (24h):     ${cs.watcher_cost_24h:.2f}')
-    lines.append(f'- Total   (24h):     ${cs.total_cost_24h:.2f}')
-    lines.append('')
-
+    lines.extend(_cost_lines(inputs.cost_stats))
     lines.extend(_task_spend_lines(inputs.task_spend))
 
     # Parked tasks
@@ -1272,6 +1286,34 @@ def render_digest_markdown(inputs: DigestInputs) -> str:
     lines.extend(_lane_record_divergence_lines(inputs.lane_record_divergence))
 
     return '\n'.join(lines)
+
+
+def _task_label(task_id: str | None) -> str:
+    return '(no task)' if task_id is None else f'task {task_id}'
+
+
+def _cost_lines(cs: CostStats) -> list[str]:
+    lines = [
+        '## Cost',
+        f'- Watcher (window):  ${cs.watcher_cost_in_window:.2f}',
+        f'- Total   (window):  ${cs.total_cost_in_window:.2f}',
+        f'- Watcher (24h):     ${cs.watcher_cost_24h:.2f}',
+        f'- Total   (24h):     ${cs.total_cost_24h:.2f}',
+        f'- Cash (api, window):        ${cs.cash_cost_in_window:.2f}',
+    ]
+    if cs.cash_by_task_in_window:
+        lines.extend(
+            f'  - {_task_label(task_id)}: ${usd:.2f}' for task_id, usd in cs.cash_by_task_in_window
+        )
+    else:
+        lines.append('  - none')
+    lines.extend([
+        f'- List-price (pool, window): ${cs.total_cost_in_window - cs.cash_cost_in_window:.2f}',
+        f'- Cash (api, 24h):           ${cs.cash_cost_24h:.2f}',
+        f'- List-price (pool, 24h):    ${cs.total_cost_24h - cs.cash_cost_24h:.2f}',
+        '',
+    ])
+    return lines
 
 
 def _task_spend_lines(spend: TaskSpend | None) -> list[str]:
