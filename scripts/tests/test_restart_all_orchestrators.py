@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
+import inspect
 import json
 import math
 import os
@@ -347,6 +348,23 @@ def _install_spawn_latency(bin_dir, secs, *, until_first_poll_in=None):
     shim = bin_dir / "python3"
     shim.write_text(f'#!/bin/sh\n{delay}\nexec {shlex.quote(real)} "$@"\n')
     shim.chmod(0o755)
+
+
+def _assert_genuinely_starved(*, sweep_secs, starts, latency_secs, latency_name, whole_run_bound_secs):
+    """Fail unless a starved sweep proves something: `_install_spawn_latency`
+    really delayed each of its *starts* interpreter starts, and their sleeps
+    alone outlast *whole_run_bound_secs*, so a whole-run bound of that size
+    would have killed the sweep the stall bound let complete."""
+    assert sweep_secs >= starts * latency_secs, (
+        f"the sweep made {starts} interpreter starts (fake systemctl calls plus drain_check.py "
+        f"polls) in {sweep_secs:.2f}s, under {latency_secs}s each: the latency shim did not "
+        "delay them, so this test is not starved and proves nothing"
+    )
+    assert starts * latency_secs > whole_run_bound_secs, (
+        f"{starts} starved interpreter starts sleep only {starts * latency_secs}s in all, "
+        f"inside {whole_run_bound_secs}s, so a whole-run bound of that size would not have "
+        f"killed this sweep either and this guard proves nothing; raise {latency_name}"
+    )
 
 
 def _write_heartbeat(fleet_dir, unit, **overrides):
@@ -1315,7 +1333,8 @@ def test_stale_heartbeat_restarts_after_zero_grace(tmp_path):
     _assert_stale_heartbeat_restarts_after_zero_grace(tmp_path)
 
 
-# Delays every interpreter start so their sleeps alone outlast a whole-run bound, while each start stays well inside the stall bound.
+# Delays every interpreter start so their sleeps alone outlast _run_script's whole-run bound. The stall clock counts
+# each sleep as own time, so a real start here has only _SWEEP_STALL_TIMEOUT_SECS minus this before it reads as a stall.
 _STARVED_STALE_GRACE_SPAWN_LATENCY_SECS = 4
 
 
@@ -1333,18 +1352,12 @@ def test_the_zero_grace_stale_restart_completes_when_every_interpreter_start_is_
     starts = _assert_stale_heartbeat_restarts_after_zero_grace(
         tmp_path, spawn_latency_secs=_STARVED_STALE_GRACE_SPAWN_LATENCY_SECS,
     )
-    sweep_secs = time.monotonic() - started
-    assert sweep_secs >= starts * _STARVED_STALE_GRACE_SPAWN_LATENCY_SECS, (
-        f"the sweep made {starts} interpreter starts (fake systemctl calls plus drain_check.py "
-        f"polls) in {sweep_secs:.2f}s, under {_STARVED_STALE_GRACE_SPAWN_LATENCY_SECS}s each: the "
-        "latency shim did not delay them, so this test is not starved and proves nothing"
-    )
-    assert starts * _STARVED_STALE_GRACE_SPAWN_LATENCY_SECS > _SWEEP_STALL_TIMEOUT_SECS, (
-        f"{starts} starved interpreter starts sleep only "
-        f"{starts * _STARVED_STALE_GRACE_SPAWN_LATENCY_SECS}s in all, inside the "
-        f"{_SWEEP_STALL_TIMEOUT_SECS}s stall bound, so a whole-run bound of that size "
-        "would not have killed this sweep either and this guard proves nothing; raise "
-        "_STARVED_STALE_GRACE_SPAWN_LATENCY_SECS"
+    _assert_genuinely_starved(
+        sweep_secs=time.monotonic() - started,
+        starts=starts,
+        latency_secs=_STARVED_STALE_GRACE_SPAWN_LATENCY_SECS,
+        latency_name="_STARVED_STALE_GRACE_SPAWN_LATENCY_SECS",
+        whole_run_bound_secs=inspect.signature(_run_script).parameters["timeout"].default,
     )
 
 
