@@ -159,10 +159,6 @@ from fused_memory.reconciliation.recon_prose_grammar import (
     is_mixed_temporal_framing,
     is_proposed_resolution_framing,
 )
-from fused_memory.reconciliation.shared_citation_guard import (
-    scan_finding_citations,
-    split_motivating_citers,
-)
 from fused_memory.reconciliation.task_filter import (
     ACTIVE_TASK_STATUSES,
     INACTIVE_TASK_STATUSES,
@@ -182,6 +178,13 @@ from fused_memory.server.entities_gate import entities_gate
 from fused_memory.server.entity_mint_authz import (
     resolve_entity_mint_authorization,
     validate_mint_name,
+)
+from fused_memory.server.finding_citation_gate import (
+    SHARED_FINDING_CITATION_BLOCKED,
+    FindingCitationGate,
+    committed_retirement_report,
+    log_committed_retirement,
+    validate_motivating_finding_ids,
 )
 from fused_memory.server.grouped_read import (
     # The landed single home for the child-record wire names (task 3195/3197,
@@ -328,29 +331,18 @@ logger = logging.getLogger(__name__)
 _RELOAD_LOAD_TIMEOUT_SECS = 30.0
 
 
-class _FindingGuardOutcome(NamedTuple):
-    """``_finding_citation_guard``'s answer for one record (task 5151).
+class _CascadePreflightOutcome(NamedTuple):
+    """``_cascade_citation_preflight``'s answer for the whole cascade set.
 
-    ``dangled`` are the OTHER citers an override strands; ``motivating`` are
-    the citers the caller named as the finding(s) the retirement acts on.
-    Both are reported only at the commit point, under separate keys.
+    ``rejection`` is EITHER gate's refusal, task-metadata or finding. The two
+    maps hold the per-record finding citers to report once the cascade is
+    committed (task 5151); a refusal carries them empty, since nothing is
+    reported for a cascade that never runs.
     """
 
     rejection: dict[str, Any] | None
-    dangled: list[dict[str, Any]]
-    motivating: list[dict[str, Any]]
-
-
-class _CascadeFindingClearance(NamedTuple):
-    """The cascade pre-flight's answer: one refusal, or per-record citers.
-
-    A refusal carries empty maps: nothing is reported for a cascade that
-    never runs.
-    """
-
-    rejection: dict[str, Any] | None
-    dangled_by_id: dict[str, list[dict[str, Any]]]
-    motivating_by_id: dict[str, list[dict[str, Any]]]
+    dangled_finding_citers_by_id: dict[str, list[dict[str, Any]]]
+    motivating_finding_citers_by_id: dict[str, list[dict[str, Any]]]
 
 
 # ---------------------------------------------------------------------------
@@ -1926,9 +1918,9 @@ def create_mcp_server(
     # (task 4859) The refusals the allow_dangling_citations override exists to
     # clear. The one home for that policy: both the ignored-override note and
     # the cascade hint derive their advice from it. The memory-level refusal
-    # is one of them (task 5151): _SHARED_CITATION_BLOCKED_HINT offers it.
+    # is one of them (task 5151): its hint offers the override.
     _DANGLING_OVERRIDE_REMEDIES = frozenset(
-        {'CitationRepointRequired', 'SharedFindingCitationBlocked'}
+        {'CitationRepointRequired', SHARED_FINDING_CITATION_BLOCKED}
     )
 
     def _dangling_override_is_the_remedy(rejection: Mapping[str, Any]) -> bool:
@@ -1958,42 +1950,6 @@ def create_mcp_server(
         'strand exactly the pointers this gate protects. Inspect unrepointed[] '
         'for each write rejection, then retry the delete; already-repointed '
         'tasks are idempotent on a second pass.'
-    )
-    # (task 5151) The memory-level refusal. replacement_memory_id is named as
-    # NOT a remedy because it repoints task metadata only, never a finding.
-    _SHARED_CITATION_BLOCKED_HINT = (
-        'nothing was deleted. Every entry in citing_findings is a live '
-        'reconciliation finding that cites this memory as its evidence, so '
-        'retiring it would leave that finding citing nothing. (1) Read each '
-        "citing finding's suggested_action. If one is the finding whose "
-        'recommendation this retirement carries out, retry naming its '
-        'finding_id, copied verbatim, in motivating_finding_ids; only the '
-        'OTHER findings then block. (2) Otherwise leave the memory in place '
-        '(for consolidate_memories, move its id from supersedes to retain). '
-        "(3) metadata={'allow_dangling_citations': True} is only for a "
-        'delete_memory drop that deliberately strands findings you have judged '
-        'obsolete: it is never the remedy for case (1) and never a default '
-        'across a run of refusals; it is recorded at WARNING and the response '
-        'names every finding it strands. replacement_memory_id does not clear '
-        'this refusal: it repoints task metadata, never a finding.'
-    )
-    # (task 5151) Not _FULL_UUID_HINT: that one sends the caller to search for
-    # a MEMORY, and a finding_id is never found that way.
-    _MOTIVATING_FINDING_IDS_HINT = (
-        'motivating_finding_ids names the reconciliation finding(s) whose '
-        'recommendation this retirement carries out, each by its full '
-        '36-character finding_id. Copy each value verbatim from a '
-        "SharedFindingCitationBlocked refusal's citing_findings[].finding_id, "
-        'from your own add_finding response, or from your payload item. '
-        'Pass a list, even for a single finding.'
-    )
-    # No override is offered: with nothing enumerated there is nothing to
-    # knowingly accept (the CitationScanFailed posture).
-    _SHARED_CITATION_SCAN_FAILED_HINT = (
-        'the reconciliation journal could not be read, so "no live finding '
-        'cites this memory" cannot be distinguished from an unknown citation '
-        'state. Retiring a memory is irreversible, so it is refused rather '
-        'than risked; retry once the journal is readable.'
     )
     # (task 3197) A cascade is one intent over a whole subtree, so its refusal
     # names escapes that apply to the whole subtree — and one that does not
@@ -2492,158 +2448,9 @@ def create_mcp_server(
         """
         return store == 'mem0' and _taskmaster_configured and project_id in _kp
 
-    def _finding_citation_gate_applies(store: str) -> bool:
-        """Is the memory-level shared-citation guard live for this record?
-
-        One home for the precondition, as ``_citation_gate_applies`` is for the
-        task gate's. Keyed on neither ``project_id`` nor ``agent_id``: the
-        finding corpus is cross-project, and whether a live finding cites a
-        record is a property of the record, not of who asked.
-        """
-        return store == 'mem0' and recon_journal is not None
-
-    async def _finding_citation_guard(
-        memory_id: str,
-        store: str,
-        *,
-        allow_dangling_citations: bool = False,
-        motivating_finding_ids: frozenset[str] = frozenset(),
-    ) -> _FindingGuardOutcome:
-        """esc-3796-1 clause (e): refuse retiring a memory another live finding cites.
-
-        READ-ONLY, which is why every seam runs it BEFORE the mutating
-        ``_citation_repoint_gate``: a refusal here leaves no task repoint
-        behind. The memory level complements that task-metadata gate and never
-        replaces it. Only the OTHER citers, those the caller did not name in
-        *motivating_finding_ids*, decide; see ``docs/shared-citation-guard.md``.
-        """
-        journal = recon_journal if _finding_citation_gate_applies(store) else None
-        if journal is None:
-            return _FindingGuardOutcome(None, [], [])
-        try:
-            citers = await scan_finding_citations(journal, memory_id)
-        except (KeyboardInterrupt, SystemExit):
-            raise
-        except Exception as exc:
-            logger.warning(
-                'shared-citation guard: finding scan failed for %s; failing closed',
-                memory_id,
-                exc_info=True,
-            )
-            return _FindingGuardOutcome(
-                {
-                    'error': (
-                        'Could not determine whether any live reconciliation '
-                        f'finding still cites {memory_id}; refusing to retire it '
-                        'on an unknown citation state.'
-                    ),
-                    'error_type': 'SharedCitationScanFailed',
-                    'memory_id': memory_id,
-                    'scan_error': str(exc),
-                    'scan_error_type': type(exc).__name__,
-                    'hint': _SHARED_CITATION_SCAN_FAILED_HINT,
-                },
-                [],
-                [],
-            )
-        other, motivating = split_motivating_citers(citers, motivating_finding_ids)
-        motivating_findings = [citer.as_dict() for citer in motivating]
-        if not other:
-            return _FindingGuardOutcome(None, [], motivating_findings)
-        citing_findings = [citer.as_dict() for citer in other]
-        # After the scan, never an early-out: the override can then NAME what
-        # it dangles, and an unreadable journal still fails closed. It logs
-        # nothing here; the caller reports at its commit point so a later
-        # refusal never leaves a WARNING claiming dangles
-        # (tests/test_delete_memory_shared_citation_guard.py::TestAllowDanglingFindingCitations).
-        if allow_dangling_citations:
-            return _FindingGuardOutcome(None, citing_findings, motivating_findings)
-        rejection: dict[str, Any] = {
-            'error': (
-                f'{len(citing_findings)} other live reconciliation finding(s) '
-                f'still cite {memory_id}; refusing to retire a memory that is '
-                'still evidence for a live finding.'
-            ),
-            'error_type': 'SharedFindingCitationBlocked',
-            'memory_id': memory_id,
-            'citing_findings': citing_findings,
-            'citing_finding_count': len(citing_findings),
-            'hint': _SHARED_CITATION_BLOCKED_HINT,
-        }
-        if motivating_findings:
-            rejection['motivating_findings'] = motivating_findings
-        return _FindingGuardOutcome(rejection, [], [])
-
-    def _validate_motivating_finding_ids(
-        value: Any,
-    ) -> tuple[dict[str, Any] | None, frozenset[str]]:
-        """The ONE check of ``motivating_finding_ids`` for both retiring tools.
-
-        Each name must be a full UUID: a truncated one would silently exempt
-        nothing and read like a fix. Returns the names lower-cased.
-        """
-        if value is None:
-            return None, frozenset()
-        if not isinstance(value, (list, tuple)):
-            return {
-                'error': (
-                    'motivating_finding_ids must be a list of full finding_id '
-                    f'UUIDs, got {type(value).__name__}'
-                ),
-                'error_type': 'ValidationError',
-                'hint': _MOTIVATING_FINDING_IDS_HINT,
-            }, frozenset()
-        for index, name in enumerate(value):
-            if err := validate_full_uuid(
-                name, field_name=f'motivating_finding_ids[{index}]'
-            ):
-                return {**err, 'hint': _MOTIVATING_FINDING_IDS_HINT}, frozenset()
-        return None, frozenset(name.lower() for name in value)
-
-    def _report_dangled_finding_citations(
-        agent_id: str | None, memory_id: str, dangled: list[dict[str, Any]],
-    ) -> dict[str, Any] | None:
-        """WARN once and return the caller-facing stats for an override.
-
-        Call only at the commit point, immediately before the delete.
-        """
-        if not dangled:
-            return None
-        logger.warning(
-            'shared-citation guard: allow_dangling_citations override by %s — '
-            'deleting %s, leaving %d live finding citation(s) dangling: %s',
-            agent_id,
-            memory_id,
-            len(dangled),
-            dangled,
-        )
-        return {
-            'dangled_finding_citations': dangled,
-            'dangled_finding_citation_count': len(dangled),
-        }
-
-    def _report_motivating_finding_citations(
-        agent_id: str | None, memory_id: str, motivating: list[dict[str, Any]],
-    ) -> dict[str, Any] | None:
-        """Log once at INFO and return the caller-facing stats for an exemption.
-
-        INFO, not WARNING: naming the finding a retirement acts on is the
-        sanctioned path, not a bypass. Call only at the commit point.
-        """
-        if not motivating:
-            return None
-        logger.info(
-            'shared-citation guard: %s retires %s on its own motivating '
-            'finding(s) %s; %d citation(s) exempted',
-            agent_id,
-            memory_id,
-            [citer['finding_id'] for citer in motivating],
-            len(motivating),
-        )
-        return {
-            'motivating_finding_citations': motivating,
-            'motivating_finding_citation_count': len(motivating),
-        }
+    # (task 5151) The memory-level shared-citation guard; inert without a
+    # journal. See finding_citation_gate.py.
+    finding_gate = FindingCitationGate(recon_journal)
 
     async def _missing_target_refusal(
         memory_id: str, store: str, project_id: str
@@ -3211,14 +3018,14 @@ def create_mcp_server(
         *,
         replacement_cache: dict[tuple[str, str], Any] | None = None,
         motivating_finding_ids: frozenset[str] = frozenset(),
-    ) -> _CascadeFindingClearance:
+    ) -> _CascadePreflightOutcome:
         """Refuse a cascade if ANY record it would destroy is still cited.
 
-        Each record meets the read-only finding guard (task 5151) before the
-        task gate, with the same *motivating_finding_ids* for every record,
-        and this is the only finding scan a cascade pays for: it precedes the
-        mutating ``_cascade_citation_repoint_pass``, so a finding refusal
-        leaves nothing repointed.
+        The read-only finding guard (task 5151) reads the finding corpus ONCE
+        for the whole set, with the same *motivating_finding_ids* for every
+        record, and this is the only finding read a cascade pays for: it
+        precedes the mutating ``_cascade_citation_repoint_pass``, so a
+        finding refusal leaves nothing repointed.
 
         The defect this closes: the cascade recurses inside
         ``MemoryService.delete_memory``, BELOW the tool layer this gate lives
@@ -3283,22 +3090,16 @@ def create_mcp_server(
             if _citation_gate_applies(store, project_id)
             else None
         )
+        finding_outcomes = await finding_gate.check_many(
+            cascade_ids,
+            store,
+            allow_dangling_citations=allow_dangling_citations,
+            motivating_finding_ids=motivating_finding_ids,
+        )
         blocked: list[dict[str, Any]] = []
-        dangled_by_id: dict[str, list[dict[str, Any]]] = {}
-        motivating_by_id: dict[str, list[dict[str, Any]]] = {}
         for target in cascade_ids:
-            finding_outcome = await _finding_citation_guard(
-                target,
-                store,
-                allow_dangling_citations=allow_dangling_citations,
-                motivating_finding_ids=motivating_finding_ids,
-            )
-            if finding_outcome.rejection:
-                blocked.append(finding_outcome.rejection)
-            if finding_outcome.dangled:
-                dangled_by_id[target] = finding_outcome.dangled
-            if finding_outcome.motivating:
-                motivating_by_id[target] = finding_outcome.motivating
+            if finding_rejection := finding_outcomes[target].rejection:
+                blocked.append(finding_rejection)
             rejection, _ = await _citation_repoint_gate(
                 target,
                 store,
@@ -3318,9 +3119,21 @@ def create_mcp_server(
                 blocked.append(rejection)
 
         if not blocked:
-            return _CascadeFindingClearance(None, dangled_by_id, motivating_by_id)
+            return _CascadePreflightOutcome(
+                None,
+                {
+                    record_id: outcome.dangled
+                    for record_id, outcome in finding_outcomes.items()
+                    if outcome.dangled
+                },
+                {
+                    record_id: outcome.motivating
+                    for record_id, outcome in finding_outcomes.items()
+                    if outcome.motivating
+                },
+            )
         blocked_records = len({entry['memory_id'] for entry in blocked})
-        return _CascadeFindingClearance(
+        return _CascadePreflightOutcome(
             _cascade_gate_rejection(
                 memory_id,
                 len(cascade_ids),
@@ -6060,7 +5873,7 @@ def create_mcp_server(
         # `Any`, not `list[str] | None`, on purpose (the `entities` precedent
         # at `add_episode`): a narrower annotation lets pydantic reject a bare
         # string or a non-string member with a raw ToolError BEFORE
-        # `_validate_motivating_finding_ids` can name the remedy.
+        # `validate_motivating_finding_ids` can name the remedy.
         motivating_finding_ids: Any = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
@@ -6104,7 +5917,7 @@ def create_mcp_server(
         because it is read-only, so its refusal never leaves a repoint behind.
         Only OTHER findings block: a finding named in *motivating_finding_ids*
         is exempted, see ``docs/shared-citation-guard.md``.
-        See ``_finding_citation_guard``.
+        See ``finding_citation_gate.py::FindingCitationGate``.
 
         Args:
             store: "graphiti" or "mem0" (from search results)
@@ -6272,7 +6085,7 @@ def create_mcp_server(
             resolved_id, field_name='memory_id' if memory_id is not None else 'id'
         ):
             return err
-        err, motivating_names = _validate_motivating_finding_ids(motivating_finding_ids)
+        err, motivating_names = validate_motivating_finding_ids(motivating_finding_ids)
         if err:
             return err
         causation_id, source, _ = _extract_causation(metadata, agent_id)
@@ -6292,8 +6105,9 @@ def create_mcp_server(
         # call, so the dangling-pointer window is closed rather than moved.
         rejection: dict[str, Any] | None = None
         repoint_stats: dict[str, Any] | None = None
-        finding_outcome = _FindingGuardOutcome(None, [], [])
-        cascade_clearance = _CascadeFindingClearance(None, {}, {})
+        finding_dangled: list[dict[str, Any]] = []
+        finding_motivating: list[dict[str, Any]] = []
+        cascade_preflight = _CascadePreflightOutcome(None, {}, {})
         cascade_ids: list[str] = []
         # Scoped to THIS invocation and passed by reference, so the two
         # cascade passes share one answer about the replacement's existence
@@ -6313,7 +6127,7 @@ def create_mcp_server(
         # finding-cited descendants unchecked.
         if cascade and (
             _citation_gate_applies(store, project_id)
-            or _finding_citation_gate_applies(store)
+            or finding_gate.applies(store)
         ):
             # Descendants first, target LAST — the order the cascade will
             # destroy them in, so the set that is gated and the sequence that
@@ -6329,14 +6143,14 @@ def create_mcp_server(
                     cascade_ids, resolved_id, replacement_memory_id,
                 )
             if rejection is None:
-                cascade_clearance = await _cascade_citation_preflight(
+                cascade_preflight = await _cascade_citation_preflight(
                     cascade_ids, resolved_id, store, project_id, agent_id,
                     replacement_memory_id,
                     allow_dangling_citations=allow_dangling_citations,
                     replacement_cache=replacement_cache,
                     motivating_finding_ids=motivating_names,
                 )
-                rejection = cascade_clearance.rejection
+                rejection = cascade_preflight.rejection
         if rejection is None and cascade_ids:
             # The pre-flight proved the whole set is clearable; now clear it,
             # in the same deepest-first order, before the delete runs.
@@ -6348,13 +6162,12 @@ def create_mcp_server(
         elif rejection is None:
             # The read-only memory-level guard goes FIRST, so a finding
             # refusal never follows a task repoint (task 5151).
-            finding_outcome = await _finding_citation_guard(
+            rejection, finding_dangled, finding_motivating = await finding_gate.check(
                 resolved_id,
                 store,
                 allow_dangling_citations=allow_dangling_citations,
                 motivating_finding_ids=motivating_names,
             )
-            rejection = finding_outcome.rejection
             # CHILD PRE-FLIGHT for the single-record path (task 3197 review),
             # the non-cascade counterpart of `_cascade_enumerate` running
             # before `_cascade_citation_preflight`. The gate below mutates
@@ -6383,7 +6196,7 @@ def create_mcp_server(
             )
             target_probed = False
             if rejection is None and (
-                finding_outcome.dangled or finding_outcome.motivating or gate_can_mutate
+                finding_dangled or finding_motivating or gate_can_mutate
             ):
                 target_probed = True
                 rejection = await _missing_target_refusal(
@@ -6437,24 +6250,6 @@ def create_mcp_server(
             if store == 'mem0'
             else None
         )
-        finding_dangle_stats = _report_dangled_finding_citations(
-            agent_id, resolved_id, finding_outcome.dangled,
-        )
-        finding_motivating_stats = _report_motivating_finding_citations(
-            agent_id, resolved_id, finding_outcome.motivating,
-        )
-        # Kept apart from `cascade_citation_repoint`, whose per-id `outcome`
-        # is derived from the task gate's stats alone.
-        cascade_finding_dangle_stats = {
-            record_id: stats
-            for record_id, citers in cascade_clearance.dangled_by_id.items()
-            if (stats := _report_dangled_finding_citations(agent_id, record_id, citers))
-        }
-        cascade_finding_motivating_stats = {
-            record_id: stats
-            for record_id, citers in cascade_clearance.motivating_by_id.items()
-            if (stats := _report_motivating_finding_citations(agent_id, record_id, citers))
-        }
         result = await memory_service.delete_memory(
             memory_id=resolved_id,
             store=store,
@@ -6465,21 +6260,33 @@ def create_mcp_server(
             _source=source,
             cascade=cascade,
         )
+        # Audited only now the delete has returned: a raised delete leaves no
+        # line claiming a dangle or an exemption for a record still present.
+        log_committed_retirement(
+            agent_id, resolved_id, dangled=finding_dangled, motivating=finding_motivating,
+        )
+        for record_id in cascade_ids:
+            log_committed_retirement(
+                agent_id,
+                record_id,
+                dangled=cascade_preflight.dangled_finding_citers_by_id.get(record_id, []),
+                motivating=cascade_preflight.motivating_finding_citers_by_id.get(
+                    record_id, []
+                ),
+            )
         if repoint_stats and isinstance(result, dict):
             result = {**result, **repoint_stats}
-        if finding_dangle_stats and isinstance(result, dict):
-            result = {**result, **finding_dangle_stats}
-        if finding_motivating_stats and isinstance(result, dict):
-            result = {**result, **finding_motivating_stats}
-        if cascade_finding_dangle_stats and isinstance(result, dict):
+        if isinstance(result, dict):
             result = {
                 **result,
-                'cascade_dangled_finding_citations': cascade_finding_dangle_stats,
-            }
-        if cascade_finding_motivating_stats and isinstance(result, dict):
-            result = {
-                **result,
-                'cascade_motivating_finding_citations': cascade_finding_motivating_stats,
+                **committed_retirement_report(
+                    finding_dangled,
+                    finding_motivating,
+                    cascade_dangled_by_id=cascade_preflight.dangled_finding_citers_by_id,
+                    cascade_motivating_by_id=(
+                        cascade_preflight.motivating_finding_citers_by_id
+                    ),
+                ),
             }
         if victim is not None and isinstance(result, dict):
             result = {
@@ -6961,7 +6768,7 @@ def create_mcp_server(
         )
         if err:
             return err
-        err, motivating_names = _validate_motivating_finding_ids(motivating_finding_ids)
+        err, motivating_names = validate_motivating_finding_ids(motivating_finding_ids)
         if err:
             return err
         # LOAD-BEARING, unlike add_episode's defensive strip: `cleaned_meta` is
@@ -6997,17 +6804,19 @@ def create_mcp_server(
         # `replacement_cache` memoizes only the replacement-existence probe,
         # and only for this invocation. The citation scan itself stays LIVE
         # per id on both passes; that read IS the fail-closed guarantee.
+        #
+        # The read-only memory-level guard (task 5151) reads the finding
+        # corpus once for the whole set here. Never deferred like
+        # CitationRepointRequired: writing the canonical cannot clear a
+        # finding citation.
         replacement_cache: dict[tuple[str, str], Any] = {}
+        finding_outcomes = await finding_gate.check_many(
+            supersedes_ids, 'mem0', motivating_finding_ids=motivating_names,
+        )
         blocked: list[dict[str, Any]] = []
         for supersede_id in supersedes_ids:
-            # The read-only memory-level guard (task 5151). Never deferred
-            # like CitationRepointRequired: writing the canonical cannot clear
-            # a finding citation.
-            finding_outcome = await _finding_citation_guard(
-                supersede_id, 'mem0', motivating_finding_ids=motivating_names,
-            )
-            if finding_outcome.rejection:
-                blocked.append(finding_outcome.rejection)
+            if finding_rejection := finding_outcomes[supersede_id].rejection:
+                blocked.append(finding_rejection)
             rejection, _ = await _citation_repoint_gate(
                 supersede_id,
                 'mem0',
@@ -7088,10 +6897,10 @@ def create_mcp_server(
         citation_blocked: dict[str, dict[str, Any]] = {}
         motivating_by_id: dict[str, list[dict[str, Any]]] = {}
         for supersede_id in supersedes_ids:
-            # Re-asked live, BEFORE this id's mutating repoint: a finding
-            # citer that appeared after the pre-flight suppresses only this
-            # id, and leaves its task citations un-rewritten.
-            finding_outcome = await _finding_citation_guard(
+            # Re-asked live per id, BEFORE this id's mutating repoint: a
+            # finding citer that appeared after the pre-flight suppresses only
+            # this id, and leaves its task citations un-rewritten.
+            finding_outcome = await finding_gate.check(
                 supersede_id, 'mem0', motivating_finding_ids=motivating_names,
             )
             if finding_outcome.rejection:

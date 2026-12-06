@@ -70,8 +70,23 @@ def _make_journal(
             return [_citing_row(memory_id)]
         return []
 
+    return _journal_reading_per_id(_find)
+
+
+def _journal_reading_per_id(find) -> MagicMock:
+    """A journal whose batched read is *find* applied to each id, each run once.
+
+    So a batched read counts as one read of every id it names, exactly as the
+    per-id read does.
+    """
+
+    async def _find_any(memory_ids):
+        rows = {row['id']: row for memory_id in memory_ids for row in await find(memory_id)}
+        return list(rows.values())
+
     journal = MagicMock(spec=ReconciliationJournal)
-    journal.find_runs_citing_memory = AsyncMock(side_effect=_find)
+    journal.find_runs_citing_memory = AsyncMock(side_effect=find)
+    journal.find_runs_citing_any = AsyncMock(side_effect=_find_any)
     return journal
 
 
@@ -125,6 +140,19 @@ class TestConsolidateSharedCitationGuard:
         svc.add_memory.assert_not_awaited()
         svc.update_memory.assert_not_awaited()
         svc.delete_memory.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_preflight_reads_the_corpus_once_and_3b_rereads_per_id(self):
+        svc = make_service()
+        journal = _make_journal()
+
+        result = await _consolidate(svc, journal=journal, task_interceptor=make_interceptor([]))
+
+        assert result['status'] == 'consolidated'
+        journal.find_runs_citing_any.assert_awaited_once_with(SUPERSEDES)
+        assert [call.args[0] for call in journal.find_runs_citing_memory.await_args_list] == (
+            SUPERSEDES
+        )
 
     @pytest.mark.asyncio
     async def test_finding_refusal_is_not_deferred_like_a_task_citation(self):
@@ -249,9 +277,7 @@ def _phased_journal(
             return late[memory_id]
         return preflight.get(memory_id, [])
 
-    journal = MagicMock(spec=ReconciliationJournal)
-    journal.find_runs_citing_memory = AsyncMock(side_effect=_find)
-    return journal
+    return _journal_reading_per_id(_find)
 
 
 def _finding_ids(citers: list[dict[str, Any]]) -> list[str | None]:
@@ -393,6 +419,7 @@ class TestConsolidateMotivatingFindingIds:
         assert result['error_type'] == 'ValidationError'
         assert 'motivating_finding_ids' in result['error']
         journal.find_runs_citing_memory.assert_not_awaited()
+        journal.find_runs_citing_any.assert_not_awaited()
         svc.add_memory.assert_not_awaited()
         svc.update_memory.assert_not_awaited()
         svc.delete_memory.assert_not_awaited()

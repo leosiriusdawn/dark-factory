@@ -8,13 +8,17 @@ import pytest
 from fused_memory.reconciliation.journal import ReconciliationJournal
 from fused_memory.reconciliation.shared_citation_guard import (
     FindingCiter,
+    UnreadableFindingCitation,
     collect_finding_citers,
+    collect_finding_citers_many,
     scan_finding_citations,
+    scan_finding_citations_many,
     split_motivating_citers,
 )
 
 MEMORY_ID = '0537dbec-f74a-4430-bd39-9e719a361ac8'
 OTHER_ID = '11111111-2222-3333-4444-555555555555'
+THIRD_ID = '66666666-7777-4888-9999-000000000000'
 
 CITER_KEYS = {
     'run_id',
@@ -219,10 +223,9 @@ class TestCollectFindingCiters:
 
         assert collect_finding_citers(rows, MEMORY_ID) == []
 
-    def test_malformed_input_never_raises(self):
+    def test_shapes_that_cannot_hold_this_citation_are_tolerated(self):
         good = _row('run-good', [_finding('f-good')])
         rows = [
-            {'id': 'run-bad-json', 'project_id': 'p', 'status': 'completed', 'stage_reports': '{not json'},
             {'id': 'run-none', 'project_id': 'p', 'status': 'completed', 'stage_reports': None},
             {
                 'id': 'run-shapes',
@@ -230,25 +233,80 @@ class TestCollectFindingCiters:
                 'status': 'completed',
                 'stage_reports': json.dumps(
                     {
-                        'not_a_dict': 'oops',
-                        'not_a_list': {'stage': 'not_a_list', 'items_flagged': {'f': 1}},
+                        '_error': f'a bare string stage value naming {MEMORY_ID}',
+                        'no_items': {'stage': 'no_items'},
+                        'other_id_not_a_list': {'stage': 'x', 'items_flagged': {'f': OTHER_ID}},
                         'mixed': {
                             'stage': 'mixed',
                             'items_flagged': [
-                                'not a finding',
+                                f'a bare string finding naming {MEMORY_ID}',
                                 None,
                                 _finding('bare-string', cited=[MEMORY_ID]),
-                                _finding('cited-not-list', cited=None) | {'cited_memories': MEMORY_ID},
+                                _finding('no-citations', cited=None) | {'cited_memories': None},
+                                _finding('other-id', cited=None) | {'cited_memories': OTHER_ID},
                             ],
                         },
                     }
                 ),
+            },
+            {
+                'id': 'run-other-id-bad-json',
+                'project_id': 'p',
+                'status': 'completed',
+                'stage_reports': f'{{not json {OTHER_ID}',
             },
             {'id': 'run-list-blob', 'project_id': 'p', 'status': 'completed', 'stage_reports': '[1, 2]'},
             good,
         ]
 
         assert _ids(collect_finding_citers(rows, MEMORY_ID)) == [('run-good', 'f-good')]
+
+    @pytest.mark.parametrize(
+        'stage_reports',
+        [
+            f'{{not json {MEMORY_ID}',
+            f'{{not json {MEMORY_ID.upper()}',
+            json.dumps([_finding('f-1')]),
+            json.dumps({'s': {'stage': 's', 'items_flagged': {'f-1': _finding('f-1')}}}),
+            json.dumps({'s': {'stage': 's', 'items_flagged': [
+                _finding('f-1', cited=None) | {'cited_memories': MEMORY_ID},
+            ]}}),
+        ],
+        ids=[
+            'undecodable',
+            'undecodable-upper-case',
+            'blob-not-an-object',
+            'items-flagged-not-a-list',
+            'cited-memories-not-a-list',
+        ],
+    )
+    def test_unreadable_shape_naming_the_id_fails_closed(self, stage_reports):
+        row = {'id': 'run-bad', 'project_id': 'p', 'status': 'completed', 'stage_reports': stage_reports}
+
+        with pytest.raises(UnreadableFindingCitation, match='run-bad'):
+            collect_finding_citers([_row('run-good', [_finding('f-good')]), row], MEMORY_ID)
+
+
+class TestCollectFindingCitersMany:
+    def test_every_id_is_a_key_and_a_shared_run_counts_for_each(self):
+        rows = [
+            _row('run-a', [_finding('f-1', cited=[_citation(MEMORY_ID), _citation(OTHER_ID)])]),
+            _row('run-b', [_finding('f-2', cited=[_citation(OTHER_ID)])]),
+        ]
+
+        citers = collect_finding_citers_many(rows, [MEMORY_ID, OTHER_ID, THIRD_ID])
+
+        assert {memory_id: _ids(found) for memory_id, found in citers.items()} == {
+            MEMORY_ID: [('run-a', 'f-1')],
+            OTHER_ID: [('run-a', 'f-1'), ('run-b', 'f-2')],
+            THIRD_ID: [],
+        }
+
+    def test_unreadable_shape_naming_any_requested_id_fails_closed(self):
+        row = {'id': 'run-bad', 'project_id': 'p', 'status': 'completed', 'stage_reports': f'{{{OTHER_ID}'}
+
+        with pytest.raises(UnreadableFindingCitation, match=OTHER_ID):
+            collect_finding_citers_many([row], [MEMORY_ID, OTHER_ID])
 
 
 F_MOTIVATING = '15327e28-aaaa-4bbb-8ccc-000000000001'
@@ -352,6 +410,9 @@ def _journal(
     journal.find_runs_citing_memory = AsyncMock(
         return_value=rows or [], side_effect=side_effect
     )
+    journal.find_runs_citing_any = AsyncMock(
+        return_value=rows or [], side_effect=side_effect
+    )
     return journal
 
 
@@ -387,3 +448,60 @@ class TestScanFindingCitations:
 
         with pytest.raises(RuntimeError, match='database is locked'):
             await scan_finding_citations(journal, MEMORY_ID)
+
+    @pytest.mark.asyncio
+    async def test_unreadable_row_propagates(self):
+        bad = {'id': 'run-bad', 'project_id': 'p', 'status': 'completed', 'stage_reports': f'{{{MEMORY_ID}'}
+        journal = _journal([bad])
+
+        with pytest.raises(UnreadableFindingCitation):
+            await scan_finding_citations(journal, MEMORY_ID)
+
+
+class TestScanFindingCitationsMany:
+    @pytest.mark.asyncio
+    async def test_one_read_for_the_whole_set(self):
+        journal = _journal([
+            _row('run-a', [_finding('f-1')]),
+            _row('run-b', [_finding('f-2', cited=[_citation(OTHER_ID)])]),
+        ])
+
+        citers = await scan_finding_citations_many(journal, [MEMORY_ID, OTHER_ID, THIRD_ID])
+
+        assert {memory_id: _ids(found) for memory_id, found in citers.items()} == {
+            MEMORY_ID: [('run-a', 'f-1')],
+            OTHER_ID: [('run-b', 'f-2')],
+            THIRD_ID: [],
+        }
+        journal.find_runs_citing_any.assert_awaited_once_with([MEMORY_ID, OTHER_ID, THIRD_ID])
+        journal.find_runs_citing_memory.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_non_uuid_ids_answer_empty_and_never_reach_the_corpus(self):
+        journal = _journal([_row('run-a', [_finding('f-1')])])
+
+        citers = await scan_finding_citations_many(journal, ['0537dbec', '%', MEMORY_ID])
+
+        assert {memory_id: _ids(found) for memory_id, found in citers.items()} == {
+            '0537dbec': [],
+            '%': [],
+            MEMORY_ID: [('run-a', 'f-1')],
+        }
+        journal.find_runs_citing_any.assert_awaited_once_with([MEMORY_ID])
+
+    @pytest.mark.asyncio
+    async def test_no_read_when_no_id_is_concrete(self):
+        journal = _journal([_row('run-a', [_finding('f-1')])])
+
+        assert await scan_finding_citations_many(journal, ['0537dbec', '']) == {
+            '0537dbec': [],
+            '': [],
+        }
+        journal.find_runs_citing_any.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_journal_failure_propagates(self):
+        journal = _journal(side_effect=RuntimeError('database is locked'))
+
+        with pytest.raises(RuntimeError, match='database is locked'):
+            await scan_finding_citations_many(journal, [MEMORY_ID])

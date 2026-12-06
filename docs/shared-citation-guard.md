@@ -5,9 +5,10 @@ states what clause (e) means operationally: which findings count as LIVE,
 which count as OTHER, and what the guard does when it cannot tell. The code
 that applies it is
 `fused-memory/src/fused_memory/reconciliation/shared_citation_guard.py`
-(the pure core) and
-`fused-memory/src/fused_memory/server/tools.py::_finding_citation_guard`
-(the tool-layer wiring). Their docstrings point here rather than
+(the pure core: reading the corpus) and
+`fused-memory/src/fused_memory/server/finding_citation_gate.py::FindingCitationGate`
+(the decision: refuse, dangle or exempt), which `server/tools.py` wires into
+each retirement seam. Their docstrings point here rather than
 re-interpreting the ruling.
 
 ## 1. The ruling, verbatim
@@ -47,6 +48,14 @@ So the scan is cross-project (a project-scoped scan misses the whole
 hazard) and unbounded (a `LIMIT` could fill with prose-only matches and hide
 the one real citer). The `LIKE` hit is a superset, never the authority: each
 matching row's findings are walked and decided precisely.
+
+Each scan is a full table scan that holds the journal's connection lock, so
+journal writers queue behind it. A set of records is therefore read in ONE
+scan (`ReconciliationJournal.find_runs_citing_any`, OR'd `LIKE` terms,
+chunked well below SQLite's parameter limit): the cascade pre-flight and
+`consolidate_memories`' step-(3) pre-flight each pay one read for the whole
+set. Only `consolidate_memories`' step-(3b) re-check reads per id, because
+there freshness is the point.
 
 ## 3. LIVE
 
@@ -127,6 +136,15 @@ When the journal read raises, the retirement is refused with
 `SharedCitationScanFailed`. An unknown citation state is not "no citers": a
 refused delete retries next cycle, while a permitted one is irreversible. No
 flag bypasses it.
+
+The same holds for a row that cannot be read. When a run mentions the id
+inside a shape no citation can be read from (an undecodable `stage_reports`
+blob, a blob that is not an object, a non-list `items_flagged`, or a non-list
+`cited_memories`), the read raises `UnreadableFindingCitation` and the
+retirement is refused the same way. Shapes that cannot be a findings report
+(a non-dict stage value such as a bare `_error` entry, a non-dict finding)
+are skipped, as is an unreadable shape that does not mention the id: it
+cannot hold this memory's citation.
 
 ## 7. Scope
 

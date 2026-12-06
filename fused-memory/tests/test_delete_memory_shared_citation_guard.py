@@ -125,7 +125,10 @@ def _make_journal(
     *,
     side_effect: BaseException | None = None,
 ) -> MagicMock:
-    """Journal fake answering ``find_runs_citing_memory`` per queried id."""
+    """Journal fake answering both corpus reads from *rows_by_id*.
+
+    The batched read returns each run once, as the real one does.
+    """
     rows_by_id = rows_by_id or {}
 
     async def _find(memory_id):
@@ -133,8 +136,17 @@ def _make_journal(
             raise side_effect
         return rows_by_id.get(memory_id, [])
 
+    async def _find_any(memory_ids):
+        if side_effect is not None:
+            raise side_effect
+        rows = {
+            row['id']: row for memory_id in memory_ids for row in rows_by_id.get(memory_id, [])
+        }
+        return list(rows.values())
+
     journal = MagicMock(spec=ReconciliationJournal)
     journal.find_runs_citing_memory = AsyncMock(side_effect=_find)
+    journal.find_runs_citing_any = AsyncMock(side_effect=_find_any)
     return journal
 
 
@@ -284,6 +296,7 @@ class TestSharedCitationGuardScopingAndFailures:
         await _call_delete(mcp_server, store='graphiti')
 
         journal.find_runs_citing_memory.assert_not_awaited()
+        journal.find_runs_citing_any.assert_not_awaited()
         service.delete_memory.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -304,6 +317,29 @@ class TestSharedCitationGuardScopingAndFailures:
         assert result['scan_error'] == 'database is locked'
         assert result['scan_error_type'] == 'RuntimeError'
         assert result['hint']
+
+    @pytest.mark.asyncio
+    async def test_unreadable_citing_row_fails_closed(self):
+        service = _make_service()
+        unreadable = {
+            'id': 'run-bad',
+            'project_id': 'reify',
+            'status': 'completed',
+            'stage_reports': f'{{not json {DOOMED}',
+        }
+        mcp_server = create_mcp_server(
+            service,
+            task_interceptor=_make_interceptor([]),
+            known_projects=KNOWN_PROJECTS,
+            recon_journal=_make_journal({DOOMED: [unreadable]}),
+        )
+
+        result = await _call_delete(mcp_server)
+
+        assert result['error_type'] == 'SharedCitationScanFailed'
+        assert result['scan_error_type'] == 'UnreadableFindingCitation'
+        assert 'run-bad' in result['scan_error']
+        service.delete_memory.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_refusal_is_identical_for_every_caller(self):
@@ -440,6 +476,18 @@ class TestAllowDanglingFindingCitations:
         service.delete_memory.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_no_warning_when_the_delete_itself_raises(self, caplog):
+        service = _make_service()
+        service.delete_memory.side_effect = RuntimeError('qdrant timed out')
+
+        with caplog.at_level('WARNING'):
+            result = await _call_delete(self._server(service), metadata=OVERRIDE)
+
+        assert 'qdrant timed out' in result['error']
+        service.delete_memory.assert_awaited_once()
+        assert not [w for w in _fm_warnings(caplog) if 'live finding citation' in w]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize('interceptor', [True, False], ids=['task-gate', 'no-task-gate'])
     async def test_no_warning_or_stats_when_a_later_refusal_wins(self, caplog, interceptor):
         service = _make_service(children=(CHILD,))
@@ -534,7 +582,26 @@ class TestCascadeSharedCitationPreflight:
 
         assert result['status'] == 'deleted'
         service.delete_memory.assert_awaited_once()
-        assert journal.find_runs_citing_memory.await_count == 3
+        journal.find_runs_citing_any.assert_awaited_once()
+        assert set(journal.find_runs_citing_any.await_args.args[0]) == {
+            CHILD, GRANDCHILD, DOOMED,
+        }
+        journal.find_runs_citing_memory.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_unreadable_journal_refuses_every_record_from_one_read(self):
+        service = _make_service(descendants=[CHILD])
+        journal = _make_journal(side_effect=RuntimeError('database is locked'))
+
+        result = await _call_delete(self._server(service, journal=journal), cascade=True)
+
+        assert result['error_type'] == 'CascadeCitationGateRejected'
+        assert [(b['error_type'], b['memory_id']) for b in result['blocked']] == [
+            ('SharedCitationScanFailed', CHILD),
+            ('SharedCitationScanFailed', DOOMED),
+        ]
+        journal.find_runs_citing_any.assert_awaited_once()
+        service.delete_memory.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_finding_gate_alone_still_enumerates_the_cascade(self):
@@ -672,6 +739,21 @@ class TestMotivatingFindingIds:
         assert len(infos) == 1
         for needle in ('claude-interactive', DOOMED, F_MOTIVATING):
             assert needle in infos[0]
+
+    @pytest.mark.asyncio
+    async def test_no_exemption_line_when_the_delete_itself_raises(self, caplog):
+        service = _make_service()
+        service.delete_memory.side_effect = RuntimeError('qdrant timed out')
+
+        with caplog.at_level('INFO'):
+            result = await _call_delete(
+                self._server(service, _motivated_journal()),
+                motivating_finding_ids=[F_MOTIVATING],
+            )
+
+        assert 'qdrant timed out' in result['error']
+        service.delete_memory.assert_awaited_once()
+        assert _exemption_infos(caplog) == []
 
     @pytest.mark.asyncio
     async def test_without_the_name_the_refusal_shows_what_a_caller_needs(self):
@@ -898,6 +980,7 @@ class TestCascadeMotivatingFindingIds:
         assert 'motivating_finding_ids' in result['error']
         service.list_descendant_ids.assert_not_awaited()
         journal.find_runs_citing_memory.assert_not_awaited()
+        journal.find_runs_citing_any.assert_not_awaited()
         service.delete_memory.assert_not_awaited()
 
     @pytest.mark.asyncio

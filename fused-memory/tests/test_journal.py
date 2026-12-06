@@ -1951,3 +1951,47 @@ class TestFindRunsCitingMemory:
         rows = await journal.find_runs_citing_memory(self.MEMORY_ID)
 
         assert [row['id'] for row in rows] == [upper]
+
+
+class TestFindRunsCitingAny:
+    """The batched corpus read: one scan for a set, each run once (task 5151)."""
+
+    FIRST = '0537dbec-f74a-4430-bd39-9e719a361ac8'
+    SECOND = '11111111-2222-4333-8444-555555555555'
+    _seed = staticmethod(TestFindRunsCitingMemory._seed)
+
+    @pytest.mark.asyncio
+    async def test_returns_every_run_matching_any_id_once(self, journal):
+        first = await self._seed(journal, f'cites {self.FIRST}')
+        second = await self._seed(journal, f'cites {self.SECOND}')
+        both = await self._seed(journal, f'cites {self.FIRST} and {self.SECOND}')
+        await self._seed(journal, 'cites nothing at all')
+
+        rows = await journal.find_runs_citing_any([self.FIRST, self.SECOND])
+
+        assert sorted(row['id'] for row in rows) == sorted([first, second, both])
+        assert all(set(row) == {'id', 'project_id', 'status', 'stage_reports'} for row in rows)
+
+    @pytest.mark.asyncio
+    async def test_empty_set_reads_nothing(self, journal):
+        await self._seed(journal, self.FIRST)
+
+        assert await journal.find_runs_citing_any([]) == []
+
+    @pytest.mark.asyncio
+    async def test_a_set_larger_than_one_statement_is_read_whole(self, journal, monkeypatch):
+        monkeypatch.setattr('fused_memory.reconciliation.journal._CITATION_SCAN_TERMS', 2)
+        ids = [str(uuid.uuid4()) for _ in range(5)]
+        seeded = {await self._seed(journal, memory_id) for memory_id in ids}
+        shared = await self._seed(journal, ' '.join(ids))
+
+        rows = await journal.find_runs_citing_any(ids)
+
+        assert sorted(row['id'] for row in rows) == sorted(seeded | {shared})
+
+    @pytest.mark.asyncio
+    async def test_like_wildcards_are_escaped_per_id(self, journal):
+        await self._seed(journal, 'abc')
+
+        assert await journal.find_runs_citing_any(['a_c', '%']) == []
+
