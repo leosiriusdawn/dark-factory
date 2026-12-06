@@ -98,6 +98,30 @@ class TestAttemptLifecycle:
         assert rig.scheduler.attempts.current('X') is None
         assert not rig.scheduler.lock_table.is_held('X')
 
+    @pytest.mark.defect('explore:20261206T004203:4')
+    async def test_a_claim_whose_acquire_raises_ends_its_attempt_and_holds_nothing(
+        self, tmp_path, monkeypatch,
+    ):
+        rig = build_rig(tmp_path, monkeypatch)
+        before = rig.scheduler.attempts.moment
+        offer(rig.scheduler, pending('X', 'x.py'))
+
+        def raising(*_args, **_kwargs):
+            raise ValueError('injected')
+
+        with monkeypatch.context() as faulty:
+            faulty.setattr(rig.scheduler.lock_table, 'try_acquire', raising)
+            with pytest.raises(ValueError, match='injected'):
+                await rig.scheduler.acquire_next()
+
+        assert rig.scheduler.attempts.moment > before
+        assert rig.scheduler.attempts.current('X') is None
+        assert not rig.scheduler.lock_table.is_held('X')
+
+        await dispatch(rig, pending('X', 'x.py'))
+        attempt = rig.scheduler.attempts.current('X')
+        assert attempt is not None and rig.scheduler.attempts.state(attempt) is AttemptState.WORKING
+
 
 class TestRow10TheFirstStartBuiltOnASealedHolder:
     async def test_the_higher_priority_task_starts_and_the_next_waits_on_it(self, tmp_path, monkeypatch):
