@@ -876,7 +876,7 @@ class TestEveryEndOfAStormEscapeResolvesItsEscalation:
         assert _built_on(rig, 'N') == [('S', LOCK)]
 
     @pytest.mark.defect(STORM_ESCAPE_DEFECT)
-    @pytest.mark.parametrize('status', ['done', 'cancelled', 'blocked'])
+    @pytest.mark.parametrize('status', ['done', 'cancelled'])
     async def test_an_escaped_task_the_store_reports_finished_has_its_escalation_resolved(
         self, tmp_path, monkeypatch, status,
     ):
@@ -887,12 +887,21 @@ class TestEveryEndOfAStormEscapeResolvesItsEscalation:
 
         assert await rig.scheduler.acquire_next() is None
 
-        if status == 'blocked':
-            assert len(_storm_escalations(rig)) == 1
-            return
         assert _storm_escalations(rig) == []
         await dispatch(rig, pending('N', 'f.py'), running('S', 'f.py'))
         assert _built_on(rig, 'N') == [('S', LOCK)]
+
+    async def test_an_escaped_task_absent_but_not_finished_keeps_its_escalation(
+        self, tmp_path, monkeypatch,
+    ):
+        rig = self._rig(tmp_path, monkeypatch)
+        self._escape(rig)
+        store_rows(rig.scheduler, statuses={'N': 'infra-hold'})
+        offer(rig.scheduler, running('S', 'f.py'))
+
+        assert await rig.scheduler.acquire_next() is None
+
+        assert len(_storm_escalations(rig)) == 1
 
 
 class TestAStartRefusedByItsPlanIsNotLockContention:
@@ -945,6 +954,7 @@ class TestAStartRefusedByItsPlanIsNotLockContention:
         assert rig.scheduler.lock_table.snapshot_pin_reservations() == {}
         assert not rig.store.fetch_events_by_type(EventType.pin_blocked)
 
+    @pytest.mark.defect('review:12881:b52aa0334970')
     async def test_a_pin_its_plan_refuses_keeps_its_reservation_and_its_head(self, tmp_path, monkeypatch):
         rig = self._rig(tmp_path, monkeypatch, pinned=('P1', 'P2'))
         rig.scheduler.config.pin_reservation_max_active = 1

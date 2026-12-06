@@ -8174,8 +8174,9 @@ class Scheduler:
         self._backfill_scan_cache = _BackfillScanCache()
         # Candidates refused their locks above this scan's winner, for the
         # starvation watchdog's lock_refused gate.  PSI-deferred candidates
-        # never tried, and a scan with no winner credits nobody.  A candidate
-        # its own plan refused waits on no lock, so it is neither.
+        # never tried, and a scan with no winner credits nobody.  A plan
+        # refusal is not lock contention (the plan, not the lock table,
+        # refused it), so it is neither.
         refused: list[str] = []
         refused_by_plan: set[str] = set()
         try:
@@ -8265,8 +8266,9 @@ class Scheduler:
     ) -> None:
         """Bump the scan's top as passed over, unless confirmation *dropped* it, its own plan refused it, or it was started meanwhile (invariant 11).
 
-        A top its plan refused (a ``QueuedWorkRefusal``) waits on no lock, so
-        neither a skip nor a park would help it.
+        A plan refusal (a ``QueuedWorkRefusal``) is not lock contention: the
+        plan, not the lock table, refused the top, so a skip or a park would
+        not change the answer.
         """
         if top_id in dropped or top_id in refused_by_plan or top_id in self._dispatched:
             return
