@@ -14,13 +14,18 @@ from pathlib import Path
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.deployed_sha import checkout_head
+from orchestrator.verify import PytestFailure
 from orchestrator.verify_cache import tree_objects
+from orchestrator.verify_cache.audit_nodes import PytestNode
 from orchestrator.verify_cache.audit_run import (
+    ModuleRun,
     audit_modules,
     module_env_overlay,
     module_timeout,
     prepare_run,
     run_module,
+    run_selected_modules,
+    select_runs,
     tail_lines,
     unlinked,
 )
@@ -72,7 +77,10 @@ async def run_record(tree: Path, config: OrchestratorConfig, log_root: Path, reg
     """Run every recordable module on *tree* in turn with recording on, record each green
     module's tests into *registry*, print the report, and return 0 iff no recording failed.
 
-    A red module is reported and not recorded; that is the audit's finding, not this run's.
+    A red module's red tests are rerun unrecorded as the audit's narrowed confirm runs them. A module
+    whose red tests are red there too is reported, naming them, and not recorded; that is the audit's
+    finding, not this run's. A test red only under recording fails the run, and so does a red this run
+    cannot rerun unrecorded or whose rerun reaches no verdict.
     A tree with no module to record is a failure, never a vacuous green.
     """
     modules = audit_modules(config)
@@ -118,8 +126,52 @@ async def _record_module(
     if not run.completed:
         return _failed(mc.prefix, f'ended={run.ended} rc={run.returncode} log={run.log_path}', tail_lines(run))
     if run.returncode != 0:
-        return _ModuleReport((f'# {mc.prefix}: not recorded: its session ended red (rc={run.returncode})',))
+        return await _red_report(recorded, config, run, log_dir)
     return await _ingest(recorded, mc.prefix, record_dir, registry)
+
+
+async def _red_report(recorded: _RecordedTree, config: OrchestratorConfig, red: ModuleRun, log_dir: Path) -> _ModuleReport:
+    """*red*'s module once its red tests are rerun unrecorded: not recorded when they are red there too,
+    and failed when any is red only under recording or the rerun cannot tell."""
+    if not red.failures:
+        raise ValueError(f'module {red.module!r}: its red session (rc={red.returncode}) names no failed test to rerun')
+    selection = select_runs(recorded.path, config, [str(PytestNode(red.module, f.node_id)) for f in red.failures])
+    if selection.unrunnable:
+        return _failed(
+            red.module, f'its red tests cannot be rerun unrecorded (rc={red.returncode})',
+            [f'#   {item.node}: unrunnable ({item.reason})' for item in selection.unrunnable],
+        )
+    rerun_dir = log_dir / 'unrecorded'
+    await asyncio.to_thread(rerun_dir.mkdir, exist_ok=True)
+    [rerun] = await run_selected_modules(recorded.path, config, selection, rerun_dir)
+    if not rerun.completed:
+        return _failed(
+            red.module,
+            f'its red tests reached no verdict rerun unrecorded: ended={rerun.ended} rc={rerun.returncode} '
+            f'log={rerun.log_path}',
+            (*_red_test_lines(red.failures), *tail_lines(rerun)),
+        )
+    red_unrecorded = {failure.node_id for failure in rerun.failures}
+    record_only = [failure for failure in red.failures if failure.node_id not in red_unrecorded]
+    if record_only:
+        return _failed(
+            red.module,
+            f'{len(record_only)} red only under recording, green rerun unrecorded '
+            f'(rc={red.returncode}, rerun log={rerun.log_path})',
+            _red_test_lines(record_only),
+        )
+    return _ModuleReport((
+        f'# {red.module}: not recorded: its session ended red (rc={red.returncode})', *_red_test_lines(red.failures),
+    ))
+
+
+def _red_test_lines(failures: Sequence[PytestFailure]) -> tuple[str, ...]:
+    return tuple(_red_test_line(failure) for failure in failures)
+
+
+def _red_test_line(failure: PytestFailure) -> str:
+    line = f'#   {failure.kind.upper()} {failure.node_id}'
+    return f'{line} - {failure.first_line}' if failure.first_line else line
 
 
 def _write_coverage_rc(tree: Path, record_dir: Path) -> Path:

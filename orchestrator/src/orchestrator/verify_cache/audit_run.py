@@ -479,6 +479,18 @@ async def prepare_run(tree: Path, config: OrchestratorConfig, log_root: Path) ->
     return log_dir
 
 
+async def run_selected_modules(
+    tree: Path, config: OrchestratorConfig, selection: AuditSelection, log_dir: Path,
+) -> list[ModuleRun]:
+    """Each of *selection*'s modules' test legs run on *tree* in turn, its failures named as the full audit names them."""
+    return [
+        _module_relative(
+            await run_module(tree, mc, module_env_overlay(config, mc), module_timeout(config, mc), log_dir), selection,
+        )
+        for mc in selection.modules
+    ]
+
+
 async def run_audit(tree: Path, config: OrchestratorConfig, log_root: Path, nodes: Sequence[str] = ()) -> int:
     """Run the audit modules' test legs on *tree* in turn, then every module's lint and type legs, print
     the report, and return 0 iff every run exited 0 and every one of *nodes* ran.
@@ -503,12 +515,7 @@ async def run_audit(tree: Path, config: OrchestratorConfig, log_root: Path, node
     if log_dir is None:
         return 1
     started = time.monotonic()
-    runs = [
-        _module_relative(
-            await run_module(tree, mc, module_env_overlay(config, mc), module_timeout(config, mc), log_dir), selection,
-        )
-        for mc in selection.modules
-    ]
+    runs = await run_selected_modules(tree, config, selection, log_dir)
     leg_runs = [
         await run_leg(tree, mc, leg, module_env_overlay(config, mc), module_timeout(config, mc), log_dir)
         for mc, leg in selection.legs
