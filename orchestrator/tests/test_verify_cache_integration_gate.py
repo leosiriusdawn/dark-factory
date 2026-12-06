@@ -1,7 +1,13 @@
 """The verify-result cache's integration gate: plans/verify-result-cache-prd.md
 § Boundary-test sketch, as amended by A4-A6, run end-to-end on one fixture
 workspace through the real entry points. Each test is one row of that sketch,
-named ``test_row_<N>_<scenario>``."""
+named ``test_row_<N>_<scenario>``.
+
+Rows 12-14 drive real offline-lane audit passes, so they are marked ``large``
+(docs/test-cost-classes.md): the orchestrator gate deselects them and its
+``cost-class-off-gate-orchestrator`` offline-lane entry runs them. The full set
+of rows runs, from ``orchestrator/``, with
+``pytest -m "large or not large" tests/test_verify_cache_integration_gate.py``."""
 
 from __future__ import annotations
 
@@ -538,6 +544,7 @@ def lane(gate: GateWorkspace) -> GateLane:
     return GateLane.build(gate)
 
 
+@pytest.mark.large
 @pytest.mark.timeout(_audit_row_timeout(passes=2, verifies=2))
 @pytest.mark.asyncio
 async def test_row_12_audit_leak_evicts_and_files_fix_task(gate, lane):
@@ -561,6 +568,7 @@ async def test_row_12_audit_leak_evicts_and_files_fix_task(gate, lane):
         assert named in fix_task['details'], fix_task['details']
 
 
+@pytest.mark.large
 @pytest.mark.timeout(_audit_row_timeout(passes=2, verifies=5))
 @pytest.mark.asyncio
 async def test_row_13_streak_disables_and_files_l2(gate, lane):
@@ -587,6 +595,7 @@ async def test_row_13_streak_disables_and_files_l2(gate, lane):
     _ran_under_the_kill_switch(gate, await gate.merge())
 
 
+@pytest.mark.large
 @pytest.mark.timeout(_audit_row_timeout(passes=2, verifies=2))
 @pytest.mark.asyncio
 async def test_row_14_non_attributable_audit_red(gate, lane):
