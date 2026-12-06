@@ -38,6 +38,9 @@ _FAKE_SESSION = '''\
 import json, os, pathlib, socket, sys, time
 module = pathlib.Path(sys.argv[1])
 (module / 'env.json').write_text(json.dumps(dict(os.environ)))
+with (module / 'sessions.jsonl').open('a') as sessions:
+    print(json.dumps(dict(os.environ)), file=sessions)
+recording = 'DF_VERIFY_CACHE_RECORD' in os.environ and (module / 'recorded_rc').exists()
 if (module / 'start_delay').exists():
     time.sleep(float((module / 'start_delay').read_text()))
 if (module / 'progress').exists():
@@ -50,12 +53,13 @@ if (module / 'park').exists():
         pass
 if (module / 'sleep').exists():
     time.sleep(float((module / 'sleep').read_text()))
-if (module / 'shard.json').exists():
+if (module / 'shard.json').exists() and 'DF_VERIFY_CACHE_RECORD_DIR' in os.environ:
     record_dir = pathlib.Path(os.environ['DF_VERIFY_CACHE_RECORD_DIR'])
     record_dir.mkdir(parents=True, exist_ok=True)
     (record_dir / f'shard-main-{os.getpid()}.json').write_text((module / 'shard.json').read_text())
-sys.stdout.write((module / 'output.txt').read_text())
-sys.exit(int((module / 'rc').read_text()))
+output, rc = ('recorded_output.txt', 'recorded_rc') if recording else ('output.txt', 'rc')
+sys.stdout.write((module / output).read_text())
+sys.exit(int((module / rc).read_text()))
 '''
 
 _FAKE_PROVISION = '''\
@@ -71,6 +75,18 @@ _RED = (
     'FAILED tests/test_b.py::test_one - AssertionError: one\n'
     '== 1 failed in 1.0s ==\n'
 )
+
+
+def _red_output(*failures: tuple[str, str]) -> str:
+    """A pytest-shaped red session's output, shaped as ``_RED``, failing each ``(node id, reason)``."""
+    return ''.join((
+        f'{"F" * len(failures)} [100%]\n',
+        '=========================== short test summary info ============================\n',
+        *(f'FAILED {node_id} - {reason}\n' for node_id, reason in failures),
+        f'== {len(failures)} failed in 1.0s ==\n',
+    ))
+
+
 _TEST_FILES = {'alpha': 'alpha/tests/test_a.py', 'beta': 'beta/tests/test_b.py'}
 _CODE_FILES = {'alpha': 'alpha/src/a.py', 'beta': 'beta/src/b.py'}
 _QUOTED = '#   | '
@@ -115,7 +131,12 @@ class _Tree:
         build_repo(root, RepoSeed(files=tuple((path, 'X = 1\n') for path in committed), message='record fixture'))
         self.registry = registry.Registry(root / 'state' / 'verify_cache.db')
 
-    def module(self, prefix: str, *, output: str, rc: int, shard: str | None = None, **settings: object) -> Path:
+    def module(
+        self, prefix: str, *, output: str, rc: int, shard: str | None = None,
+        recorded: tuple[str, int] | None = None, **settings: object,
+    ) -> Path:
+        """Declare module *prefix*: its session prints *output* and exits *rc*, or, under
+        recording, prints and exits as *recorded* says when it is given."""
         directory = self.root / prefix
         directory.mkdir(parents=True, exist_ok=True)
         (directory / 'orchestrator.yaml').write_text(yaml.safe_dump({
@@ -128,6 +149,13 @@ class _Tree:
             (directory / 'shard.json').unlink(missing_ok=True)
         else:
             (directory / 'shard.json').write_text(shard)
+        if recorded is None:
+            (directory / 'recorded_output.txt').unlink(missing_ok=True)
+            (directory / 'recorded_rc').unlink(missing_ok=True)
+        else:
+            recorded_output, recorded_rc = recorded
+            (directory / 'recorded_output.txt').write_text(recorded_output)
+            (directory / 'recorded_rc').write_text(str(recorded_rc))
         return directory
 
     def config(self) -> OrchestratorConfig:
@@ -146,6 +174,11 @@ class _Tree:
 
     def env_of(self, prefix: str) -> dict[str, str]:
         return json.loads((self.root / prefix / 'env.json').read_text())
+
+    def sessions(self, prefix: str) -> list[dict[str, str]]:
+        """The environ of each session *prefix* ran, in order."""
+        log = self.root / prefix / 'sessions.jsonl'
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
     async def recorded(self, prefix: str) -> set[str]:
         return set(await self.registry.test_recordings(prefix))
@@ -385,6 +418,111 @@ class TestRunRecord:
         _rc, lines = await _record(tree, capsys)
 
         assert lines[-1] == f'# recordings: {tree.root / "state" / "verify_cache.db"}', lines
+
+
+def _named_under(lines: list[str], header: str) -> list[str]:
+    """The red-test lines directly under *header*."""
+    after = lines[lines.index(header) + 1:]
+    return list(itertools.takewhile(lambda line: line.startswith('#   FAILED '), after))
+
+
+def _red_alpha(*names: str) -> str:
+    return _red_output(*((f'tests/test_a.py::{name}', f'AssertionError: {name}') for name in names))
+
+
+class TestRedUnderRecording:
+    @pytest.mark.defect('12728')
+    @pytest.mark.asyncio
+    async def test_a_red_modules_red_tests_are_rerun_unrecorded_under_the_audit_overlay(self, tree, capsys):
+        recorded_red = _red_output(('tests/test_b.py::test_one', 'AssertionError: recorded one'))
+        tree.module('beta', output=_RED, rc=1, shard=_shard(_shard_test('beta')), recorded=(recorded_red, 1))
+
+        await _record(tree, capsys)
+
+        recording_session, rerun = tree.sessions('beta')
+        assert recording_session[recording.RECORD_ENV] == '1'
+        assert not {recording.RECORD_ENV, recording.RECORD_DIR_ENV, recording.COVERAGE_ENV} & rerun.keys(), rerun
+        assert (rerun['DF_VERIFY_CACHE'], rerun['DF_VERIFY_ROLE']) == ('off', 'merge')
+        assert 'PROJECT_ROOT' not in rerun
+        assert len(tree.sessions('alpha')) == 1
+        logs = list((tree.root / 'logs').rglob('beta.log'))
+        assert sorted('recorded one' in log.read_text() for log in logs) == [False, True], logs
+
+    @pytest.mark.defect('12728')
+    @pytest.mark.asyncio
+    async def test_a_module_red_unrecorded_too_is_not_recorded_and_names_its_red_tests(self, tree, capsys):
+        tree.module('beta', output=_RED, rc=1, shard=_shard(_shard_test('beta')))
+
+        rc, lines = await _record(tree, capsys)
+
+        assert rc == 0, lines
+        assert _named_under(lines, '# beta: not recorded: its session ended red (rc=1)') == [
+            '#   FAILED tests/test_b.py:test_one - AssertionError: one',
+        ], lines
+        assert not [line for line in lines if '::' in line], lines
+        assert await tree.recorded('beta') == set()
+        assert await tree.recorded('alpha') == {f'{_TEST_FILES["alpha"]}::test_one'}
+
+    @pytest.mark.defect('12728')
+    @pytest.mark.asyncio
+    async def test_a_test_red_only_under_recording_fails_the_run_and_is_named(self, tree, capsys):
+        timed_out = _red_output(('tests/test_a.py::test_one', 'Failed: Timeout >300.0s'))
+        tree.module('alpha', output=_GREEN, rc=0, shard=_shard(_shard_test('alpha')), recorded=(timed_out, 1))
+
+        rc, lines = await _record(tree, capsys)
+
+        assert rc == 1, lines
+        failure = _failure_line(lines, 'alpha')
+        assert 'red only under recording' in failure, lines
+        assert lines[lines.index(failure) + 1] == '#   FAILED tests/test_a.py:test_one - Failed: Timeout >300.0s', lines
+        assert not any(line.startswith('# alpha: not recorded') for line in lines), lines
+        assert await tree.recorded('alpha') == set()
+        assert await tree.recorded('beta') == {f'{_TEST_FILES["beta"]}::test_one'}
+
+    @pytest.mark.defect('12728')
+    @pytest.mark.asyncio
+    async def test_only_the_tests_red_only_under_recording_are_named_beside_ones_red_unrecorded_too(
+        self, tree, capsys,
+    ):
+        tree.module(
+            'alpha', output=_red_alpha('test_one'), rc=1, shard=_shard(_shard_test('alpha')),
+            recorded=(_red_alpha('test_one', 'test_two'), 1),
+        )
+
+        rc, lines = await _record(tree, capsys)
+
+        assert rc == 1, lines
+        failure = _failure_line(lines, 'alpha')
+        assert '1 red only under recording' in failure, lines
+        assert _named_under(lines, failure) == ['#   FAILED tests/test_a.py:test_two - AssertionError: test_two'], lines
+
+    @pytest.mark.defect('12728')
+    @pytest.mark.asyncio
+    async def test_a_red_module_whose_unrecorded_rerun_reaches_no_verdict_fails_the_run(self, tree, capsys):
+        tree.module(
+            'alpha', output='INTERNALERROR> boom\n', rc=3, shard=_shard(_shard_test('alpha')),
+            recorded=(_red_alpha('test_one'), 1),
+        )
+
+        rc, lines = await _record(tree, capsys)
+
+        assert rc == 1, lines
+        failure = _failure_line(lines, 'alpha')
+        assert 'rerun unrecorded' in failure and 'rc=3' in failure, lines
+        assert _tail_under(lines, 'alpha') == [f'{_QUOTED}INTERNALERROR> boom'], lines
+
+    @pytest.mark.defect('12728')
+    @pytest.mark.asyncio
+    async def test_a_red_test_the_audit_cannot_run_fails_the_run_and_is_named(self, tree, capsys):
+        gone = _red_output(('tests/test_gone.py::test_x', 'AssertionError: gone'))
+        tree.module('alpha', output=_GREEN, rc=0, shard=_shard(_shard_test('alpha')), recorded=(gone, 1))
+
+        rc, lines = await _record(tree, capsys)
+
+        assert rc == 1, lines
+        assert 'cannot be rerun unrecorded' in _failure_line(lines, 'alpha'), lines
+        assert '#   alpha:tests/test_gone.py:test_x: unrunnable (no_such_file)' in lines, lines
+        assert len(tree.sessions('alpha')) == 1
 
 
 def _cli(*args: str) -> Any:
