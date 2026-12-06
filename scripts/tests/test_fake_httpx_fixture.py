@@ -7,15 +7,11 @@ silently stopped shadowing the real module, or silently leaked the stub past
 teardown, every one of those call-sites would degrade quietly.  Hence a direct
 test of the fixture itself rather than trusting its six consumers.
 
-Ordering matters: ``test_install_fake_httpx_is_restored_after_teardown`` must
-run AFTER a test that used the fixture, so it observes the post-teardown state.
-pytest collects in file order, so it is placed last — and, because collection
-order is not something this file can enforce (``-k``, ``--lf``, a bare node id
-or a future xdist/randomly plugin all break it), it SKIPS with a reason rather
-than passing vacuously when no stub was installed ahead of it.
+``test_install_fake_httpx_is_restored_after_teardown`` is self-contained: it
+drives the fixture with a private ``MonkeyPatch`` and undoes it itself, so it
+observes a real teardown on every worker layout, whatever ran before it.
 """
 import sys
-from types import ModuleType
 
 # Imported eagerly, at module scope, for two reasons.  (1) It is the executable
 # proof of this file's premise: httpx IS importable here — a direct dependency
@@ -27,12 +23,6 @@ from types import ModuleType
 # taking a vacuous "key was absent" branch.
 import httpx as _real_httpx
 import pytest
-
-# Appended to by every test here that installs a stub; read by the
-# teardown-restoration test, which can only observe a restoration that actually
-# happened.  A list (rather than a `global` flag) keeps the mutation local to
-# the appending test.
-_INSTALLED_STUBS: list[ModuleType] = []
 
 
 def test_install_fake_httpx_shadows_the_real_module_for_lazy_imports(
@@ -52,8 +42,6 @@ def test_install_fake_httpx_shadows_the_real_module_for_lazy_imports(
         return 'sentinel-response'
 
     fake = install_fake_httpx(post=_spy)
-    _INSTALLED_STUBS.append(fake)
-
     assert fake.post is _spy
     assert fake.__name__ == 'httpx'
     assert sys.modules['httpx'] is fake
@@ -72,7 +60,6 @@ def test_install_fake_httpx_shadows_the_real_module_for_lazy_imports(
     # The call-sites pass the poster positionally; pin that spelling here rather
     # than in a separate test that could only fail alongside the assertions above.
     positional = install_fake_httpx(_spy)
-    _INSTALLED_STUBS.append(positional)
     assert positional.post is _spy
     assert sys.modules['httpx'] is positional
 
@@ -88,7 +75,6 @@ def test_install_fake_httpx_fails_loudly_on_an_unstubbed_attribute(install_fake_
     which such a handler cannot eat.
     """
     fake = install_fake_httpx(lambda *args, **kwargs: None)
-    _INSTALLED_STUBS.append(fake)
 
     try:
         # The bare attribute ACCESS is the probe; bind it so the access is not a
@@ -111,8 +97,17 @@ def test_install_fake_httpx_fails_loudly_on_an_unstubbed_attribute(install_fake_
     assert getattr(fake, '__file__', 'absent') == 'absent'
 
 
-def test_install_fake_httpx_is_restored_after_teardown():
-    """After the fixture-using tests above, ``httpx`` must be the GENUINE package.
+# Overrides the ``monkeypatch`` fixture that ``install_fake_httpx`` consumes with
+# a private instance, so the test below can run that fixture's teardown action
+# (``undo``) itself and observe the result.  The test undoes it in a ``finally``;
+# nothing else uses this instance.
+@pytest.mark.parametrize(
+    'monkeypatch', [pytest.MonkeyPatch()], ids=['private-monkeypatch']
+)
+def test_install_fake_httpx_is_restored_after_teardown(
+    monkeypatch, install_fake_httpx
+):
+    """Undoing the fixture's ``monkeypatch`` must put the GENUINE ``httpx`` back.
 
     This is what forces ``monkeypatch.setitem`` over a raw
     ``sys.modules['httpx'] = ...`` assignment: a raw assignment leaves the stub
@@ -123,16 +118,15 @@ def test_install_fake_httpx_is_restored_after_teardown():
     populated with the real module before any fixture ran, so this is an exact
     identity check and cannot pass by way of a "key was absent" shortcut.
     """
-    if not _INSTALLED_STUBS:
-        pytest.skip(
-            'inconclusive in isolation: this test observes the teardown of a stub '
-            'installed by an earlier test in this file — run the whole file'
-        )
+    try:
+        stub = install_fake_httpx(lambda *args, **kwargs: None)
+        assert sys.modules['httpx'] is stub, 'precondition: the stub is installed'
+    finally:
+        monkeypatch.undo()
 
     assert sys.modules.get('httpx') is _real_httpx, (
         'a stub module leaked past fixture teardown'
     )
-    assert sys.modules.get('httpx') not in _INSTALLED_STUBS
 
     # And a fresh lazy import — the shape the production call-sites use — must
     # reach the real library again, not a husk left behind by the stub.
