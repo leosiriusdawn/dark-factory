@@ -2,7 +2,7 @@
 
 A red lint or type leg names no test, so it is reported as one leg node (verify_cache/audit_nodes.py).
 Given node ids, the run is the lane's narrowed confirm: only those tests run, each module in
-the merge gate's isolated-rerun form.
+the merge gate's isolated-rerun form, and each named leg reruns whole.
 """
 
 from __future__ import annotations
@@ -141,6 +141,7 @@ class UnrunnableReason(StrEnum):
     NOT_AN_AUDIT_NODE = 'not_an_audit_node'
     NO_SUCH_MODULE = 'no_such_module'
     NO_SUCH_FILE = 'no_such_file'
+    NO_SUCH_LEG = 'no_such_leg'
 
 
 @dataclass(frozen=True)
@@ -151,7 +152,7 @@ class Unrunnable:
 
 @dataclass(frozen=True)
 class AuditSelection:
-    """The modules one audit run runs, and the requested ids it cannot run.
+    """The modules and legs one audit run runs, and the requested ids it cannot run.
 
     A narrowed module runs from the tree root, and pytest prints its summary ids relative to
     where it was started, so a module whose ids had to be qualified with its prefix prints them
@@ -161,6 +162,7 @@ class AuditSelection:
     modules: tuple[ModuleConfig, ...]
     unrunnable: tuple[Unrunnable, ...] = ()
     rerooted: frozenset[str] = frozenset()
+    legs: tuple[AuditLeg, ...] = ()
 
 
 def qualified_test_id(tree: Path, prefix: str, test: str) -> str | None:
@@ -186,11 +188,15 @@ class _Located(NamedTuple):
         return self.qualified != self.node.test
 
 
-def _located(tree: Path, prefixes: Collection[str], node: str) -> _Located | Unrunnable:
-    """*node* with its tree-relative test id, or why the audit cannot run it."""
+def _located(
+    tree: Path, declared: Mapping[str, ModuleConfig], prefixes: Collection[str], node: str,
+) -> _Located | LegNode | Unrunnable:
+    """*node* with its tree-relative test id, or the leg it names, or why the audit cannot run it."""
     audit_node = parse_node(node)
-    if not isinstance(audit_node, PytestNode):
+    if audit_node is None:
         return Unrunnable(node, UnrunnableReason.NOT_AN_AUDIT_NODE)
+    if isinstance(audit_node, LegNode):
+        return _declared_leg(declared, audit_node, node)
     if audit_node.module not in prefixes:
         return Unrunnable(node, UnrunnableReason.NO_SUCH_MODULE)
     qualified = qualified_test_id(tree, audit_node.module, audit_node.test)
@@ -199,22 +205,37 @@ def _located(tree: Path, prefixes: Collection[str], node: str) -> _Located | Unr
     return _Located(audit_node, qualified)
 
 
+def _declared_leg(declared: Mapping[str, ModuleConfig], node: LegNode, text: str) -> LegNode | Unrunnable:
+    """*node* when its module declares a command for its leg; otherwise why the audit cannot run *text*."""
+    mc = declared.get(node.module)
+    if mc is None:
+        return Unrunnable(text, UnrunnableReason.NO_SUCH_MODULE)
+    if not getattr(mc, COMMAND_FIELD_BY_LEG[node.leg]):
+        return Unrunnable(text, UnrunnableReason.NO_SUCH_LEG)
+    return node
+
+
 def select_modules(tree: Path, config: OrchestratorConfig, nodes: Sequence[str]) -> AuditSelection:
-    """Every audit module when *nodes* is empty; otherwise each module *nodes* name, narrowed to its named tests.
+    """Every audit module and leg when *nodes* is empty; otherwise each module *nodes* name, narrowed
+    to its named tests, and each leg *nodes* name.
 
     A narrowed module runs in the merge gate's isolated-rerun form (verify.py::_node_id_test_config):
-    scoped to its tests, serial, with the lane confirm's per-test timeout.
+    scoped to its tests, serial, with the lane confirm's per-test timeout. A leg has no per-test
+    narrowing, so a named leg reruns whole, its command verbatim.
     """
     modules = audit_modules(config)
     if not nodes:
-        return AuditSelection(modules)
+        return AuditSelection(modules, legs=audit_legs(config))
     prefixes = {mc.prefix for mc in modules}
     tests: dict[str, list[_Located]] = {}
+    named_legs: set[LegNode] = set()
     unrunnable: list[Unrunnable] = []
     for node in dict.fromkeys(nodes):
-        located = _located(tree, prefixes, node)
+        located = _located(tree, config.module_configs_or_empty, prefixes, node)
         if isinstance(located, Unrunnable):
             unrunnable.append(located)
+        elif isinstance(located, LegNode):
+            named_legs.add(located)
         else:
             tests.setdefault(located.node.module, []).append(located)
     narrowed = tuple(
@@ -225,7 +246,8 @@ def select_modules(tree: Path, config: OrchestratorConfig, nodes: Sequence[str])
         if mc.prefix in tests
     )
     rerooted = frozenset(prefix for prefix, located in tests.items() if any(test.rerooted for test in located))
-    return AuditSelection(narrowed, tuple(unrunnable), rerooted)
+    legs = tuple(leg for leg in audit_legs(config) if LegNode(leg.mc.prefix, leg.leg) in named_legs)
+    return AuditSelection(narrowed, tuple(unrunnable), rerooted, legs)
 
 
 def _module_relative(run: ModuleRun, selection: AuditSelection) -> ModuleRun:
@@ -448,8 +470,8 @@ async def run_audit(tree: Path, config: OrchestratorConfig, log_root: Path, node
     the report, and return 0 iff every run exited 0 and every one of *nodes* ran.
 
     With no *nodes* every audit module and leg runs. Given *nodes* as the report prints them
-    (``<module>::<module-relative node id>``), only those tests run (``select_modules``); an id that
-    cannot run is reported and fails the run.
+    (``<module>::<module-relative node id>`` or ``<module>::__leg__.py::<leg>``), only those tests
+    and legs run (``select_modules``); an id that cannot run is reported and fails the run.
 
     A run with nothing to run is a failure, never a vacuous green, and provisions nothing.
     Otherwise the tree is first provisioned as the merge gate provisions its own
@@ -458,8 +480,7 @@ async def run_audit(tree: Path, config: OrchestratorConfig, log_root: Path, node
     directory under *log_root*.
     """
     selection = select_modules(tree, config, nodes)
-    legs = () if nodes else audit_legs(config)
-    if not selection.modules and not legs:
+    if not selection.modules and not selection.legs:
         if not nodes:
             print(f'# no module under {tree} declares a test, lint or type command', flush=True)
         _print_lines(render_report((), 0.0, selection.unrunnable))
@@ -476,7 +497,7 @@ async def run_audit(tree: Path, config: OrchestratorConfig, log_root: Path, node
     ]
     leg_runs = [
         await run_leg(tree, mc, leg, module_env_overlay(config, mc), module_timeout(config, mc), log_dir)
-        for mc, leg in legs
+        for mc, leg in selection.legs
     ]
     _print_lines(render_report(runs, time.monotonic() - started, selection.unrunnable, leg_runs))
     exits = [run.returncode for run in runs] + [run.returncode for run in leg_runs]
