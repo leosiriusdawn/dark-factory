@@ -32,7 +32,15 @@ RECON_AGENT = 'recon-stage-memory_consolidator'
 PROJECT_ROOT = '/tmp/root'
 KNOWN_PROJECTS = {'dark_factory': PROJECT_ROOT}
 
-CITER_KEYS = {'run_id', 'project_id', 'run_status', 'stage', 'finding_id', 'flag_type'}
+CITER_KEYS = {
+    'run_id',
+    'project_id',
+    'run_status',
+    'stage',
+    'finding_id',
+    'flag_type',
+    'suggested_action',
+}
 
 # A confirmed mem0 delete with nothing cited: the service's answer plus the
 # tombstone report every such delete carries (task 4861).
@@ -181,6 +189,7 @@ class TestSharedFindingCitationBlocked:
                 'stage': 'memory_consolidator',
                 'finding_id': 'run-a-f',
                 'flag_type': 'stale_memory',
+                'suggested_action': None,
             },
             {
                 'run_id': 'run-b',
@@ -189,6 +198,7 @@ class TestSharedFindingCitationBlocked:
                 'stage': 'memory_consolidator',
                 'finding_id': 'run-b-f',
                 'flag_type': 'stale_memory',
+                'suggested_action': None,
             },
         ]
         assert all(set(c) == CITER_KEYS for c in result['citing_findings'])

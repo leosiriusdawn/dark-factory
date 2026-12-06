@@ -10,12 +10,21 @@ from fused_memory.reconciliation.shared_citation_guard import (
     FindingCiter,
     collect_finding_citers,
     scan_finding_citations,
+    split_motivating_citers,
 )
 
 MEMORY_ID = '0537dbec-f74a-4430-bd39-9e719a361ac8'
 OTHER_ID = '11111111-2222-3333-4444-555555555555'
 
-CITER_KEYS = {'run_id', 'project_id', 'run_status', 'stage', 'finding_id', 'flag_type'}
+CITER_KEYS = {
+    'run_id',
+    'project_id',
+    'run_status',
+    'stage',
+    'finding_id',
+    'flag_type',
+    'suggested_action',
+}
 
 
 def _citation(memory_id: str = MEMORY_ID, store: str = 'mem0') -> dict:
@@ -78,9 +87,18 @@ class TestCollectFindingCiters:
         citers = collect_finding_citers(rows, MEMORY_ID)
 
         assert citers == [
-            FindingCiter('run-a', 'dark_factory', 'completed', 'memory_consolidator', 'f-1', 'stale_memory'),
-            FindingCiter('run-a', 'dark_factory', 'completed', 'memory_consolidator', 'f-2', 'contradiction'),
-            FindingCiter('run-b', 'reify', 'completed', 'integrity_check', 'f-3', 'stale_memory'),
+            FindingCiter(
+                'run-a', 'dark_factory', 'completed', 'memory_consolidator', 'f-1',
+                'stale_memory', 'review it',
+            ),
+            FindingCiter(
+                'run-a', 'dark_factory', 'completed', 'memory_consolidator', 'f-2',
+                'contradiction', 'review it',
+            ),
+            FindingCiter(
+                'run-b', 'reify', 'completed', 'integrity_check', 'f-3',
+                'stale_memory', 'review it',
+            ),
         ]
         assert citers[0].as_dict() == {
             'run_id': 'run-a',
@@ -89,8 +107,34 @@ class TestCollectFindingCiters:
             'stage': 'memory_consolidator',
             'finding_id': 'f-1',
             'flag_type': 'stale_memory',
+            'suggested_action': 'review it',
         }
         assert all(set(c.as_dict()) == CITER_KEYS for c in citers)
+
+    def test_suggested_action_is_carried_verbatim(self):
+        action = f'Delete Mem0 memory {MEMORY_ID}; keep {OTHER_ID}'
+        rows = [_row('run-a', [_finding('f-1', suggested_action=action)])]
+
+        (citer,) = collect_finding_citers(rows, MEMORY_ID)
+
+        assert citer.suggested_action == action
+        assert citer.as_dict()['suggested_action'] == action
+
+    @pytest.mark.parametrize('action', [None, 42, ['delete', MEMORY_ID]])
+    def test_non_string_suggested_action_becomes_none(self, action):
+        rows = [_row('run-a', [_finding('f-1') | {'suggested_action': action}])]
+
+        (citer,) = collect_finding_citers(rows, MEMORY_ID)
+
+        assert citer.suggested_action is None
+
+    def test_absent_suggested_action_becomes_none(self):
+        finding = _finding('f-1')
+        del finding['suggested_action']
+
+        (citer,) = collect_finding_citers([_row('run-a', [finding])], MEMORY_ID)
+
+        assert citer.suggested_action is None
 
     def test_finding_citing_a_different_id_is_not_returned(self):
         rows = [_row('run-a', [_finding('f-1', cited=[_citation(OTHER_ID)])])]
@@ -205,6 +249,100 @@ class TestCollectFindingCiters:
         ]
 
         assert _ids(collect_finding_citers(rows, MEMORY_ID)) == [('run-good', 'f-good')]
+
+
+F_MOTIVATING = '15327e28-aaaa-4bbb-8ccc-000000000001'
+F_OTHER = '4d2c9b10-dddd-4eee-8fff-000000000002'
+F_THIRD = '8e7f6a5b-1111-4222-8333-000000000003'
+
+
+def _citer(finding_id: str | None, run_id: str = 'run-a', action: str | None = None) -> FindingCiter:
+    return FindingCiter(
+        run_id=run_id,
+        project_id='dark_factory',
+        run_status='completed',
+        stage='memory_consolidator',
+        finding_id=finding_id,
+        flag_type='stale_memory',
+        suggested_action=action,
+    )
+
+
+class TestSplitMotivatingCiters:
+    def test_named_citer_is_motivating_and_order_is_preserved(self):
+        citers = [
+            _citer(F_OTHER, 'run-1'),
+            _citer(F_MOTIVATING, 'run-2'),
+            _citer(F_THIRD, 'run-3'),
+            _citer(F_MOTIVATING, 'run-4'),
+        ]
+
+        other, motivating = split_motivating_citers(citers, {F_MOTIVATING})
+
+        assert other == [citers[0], citers[2]]
+        assert motivating == [citers[1], citers[3]]
+
+    def test_matching_is_case_insensitive(self):
+        citers = [_citer(F_MOTIVATING), _citer(F_OTHER)]
+
+        other, motivating = split_motivating_citers(citers, [F_MOTIVATING.upper()])
+
+        assert other == [citers[1]]
+        assert motivating == [citers[0]]
+
+    def test_upper_case_finding_id_matches_a_lower_case_name(self):
+        citers = [_citer(F_MOTIVATING.upper())]
+
+        other, motivating = split_motivating_citers(citers, [F_MOTIVATING])
+
+        assert (other, motivating) == ([], citers)
+
+    @pytest.mark.parametrize('names', [[], [F_MOTIVATING], ['None', '']])
+    def test_id_less_citer_is_never_motivating(self, names):
+        citers = [_citer(None), _citer(F_MOTIVATING)]
+
+        other, motivating = split_motivating_citers(citers, names)
+
+        assert citers[0] in other
+        assert all(c.finding_id is not None for c in motivating)
+
+    def test_empty_name_set_leaves_every_citer_other(self):
+        citers = [_citer(F_MOTIVATING), _citer(None), _citer(F_OTHER)]
+
+        assert split_motivating_citers(citers, frozenset()) == (citers, [])
+
+    def test_unmatched_name_is_inert(self):
+        citers = [_citer(F_MOTIVATING), _citer(F_OTHER)]
+
+        assert split_motivating_citers(citers, [F_THIRD]) == (citers, [])
+
+    def test_accepts_any_iterable_of_citers(self):
+        citers = [_citer(F_MOTIVATING), _citer(F_OTHER)]
+
+        other, motivating = split_motivating_citers(iter(citers), (F_MOTIVATING,))
+
+        assert (other, motivating) == ([citers[1]], [citers[0]])
+
+    def test_reviewers_case_naming_the_recommending_finding_leaves_the_other(self):
+        rows = [
+            _row(
+                'run-n',
+                [_finding(F_MOTIVATING, suggested_action=f'Delete {MEMORY_ID}; keep {OTHER_ID}')],
+                stage='integrity_check',
+            ),
+            _row(
+                'run-m',
+                [_finding(F_OTHER, suggested_action='cite it as evidence for a contradiction')],
+                project_id='reify',
+            ),
+        ]
+        citers = collect_finding_citers(rows, MEMORY_ID)
+
+        other, motivating = split_motivating_citers(citers, [F_MOTIVATING])
+
+        assert [c.finding_id for c in other] == [F_OTHER]
+        assert [c.finding_id for c in motivating] == [F_MOTIVATING]
+        assert motivating[0].suggested_action == f'Delete {MEMORY_ID}; keep {OTHER_ID}'
 
 
 def _journal(
