@@ -290,12 +290,19 @@ class ProcessTreeOwnTimeClock:
     since the last reading the tree may have spent queued, up to all of it; so
     its own time never falls and never gains more than the wall clock. A
     descendant that has exited keeps the time it was queued; one first seen
-    after this clock was made is counted from its birth.
+    after this clock was made is counted from its birth, but for a queue stint
+    it is still in when first seen, as below.
 
     *pid* must be this process's child, and stay unreaped for as long as the
     clock is read. The clock reads the tree before it takes its start from the
-    wall clock, and the wall clock before the tree at every reading, so a stall
-    of this process can only understate the tree's own time.
+    wall clock, and the wall clock before the tree at every reading, so that
+    order can only understate the tree's own time. A stall of this process
+    between two readings can still overstate it, in two ways. A descendant
+    that starts and exits between them is never read, so none of the time it
+    was queued is left out. And a descendant first seen in a queue stint has no
+    bound on how long that stint had already lasted, so once the kernel credits
+    the stint, the part of it from before the sighting is left out only up to
+    the length of the interval between readings in which that credit lands.
     """
 
     def __init__(self, pid: int, *, host: ProcessTreeHost = LINUX_HOST) -> None:
