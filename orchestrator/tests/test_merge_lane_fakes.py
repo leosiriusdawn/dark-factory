@@ -392,9 +392,10 @@ class TestFakeClockSleeps:
 
 
 class TestRealPacedVerifyClock:
-    """``real_paced_verify_clock``: a healthy-verify clock whose sleeps take
-    their full requested period, so a started lane's sleeping loops run at
-    production cadence instead of pumping the clock."""
+    """``real_paced_verify_clock``: a healthy-verify clock whose sleeps and
+    polls take their full requested period, so a started lane's sleeping loops
+    and its in-flight verify's abort poll run at production cadence instead of
+    pumping the clock."""
 
     @pytest.mark.asyncio
     @pytest.mark.medium
@@ -408,6 +409,31 @@ class TestRealPacedVerifyClock:
         finally:
             sleeping.cancel()
             await asyncio.gather(sleeping, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.medium
+    @pytest.mark.timing(reason='the real time a poll with nothing finished takes is the behaviour under test')
+    async def test_a_poll_takes_its_full_requested_period_of_real_time(self) -> None:
+        clock = real_paced_verify_clock()
+        forever = asyncio.create_task(asyncio.Event().wait())
+        polling = asyncio.create_task(clock.wait_for_any({forever}, timeout=3600.0))
+        try:
+            done, _ = await asyncio.wait({polling}, timeout=0.1)
+            assert polling not in done
+        finally:
+            polling.cancel()
+            forever.cancel()
+            await asyncio.gather(polling, forever, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.timing(reason='a poll ending when what it polls finishes, not at its period, is the behaviour under test')
+    async def test_a_poll_returns_once_what_it_polls_finishes(self) -> None:
+        clock = real_paced_verify_clock()
+        release = asyncio.Event()
+        polled = asyncio.create_task(release.wait())
+        polling = asyncio.create_task(clock.wait_for_any({polled}, timeout=3600.0))
+        release.set()
+        assert await polling == {polled}
 
     @pytest.mark.asyncio
     @pytest.mark.timing(reason='a short sleep returning within its own period is the behaviour under test')
