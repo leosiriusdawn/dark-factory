@@ -734,7 +734,41 @@ These categories require only admin-level MCP operations. Dispatch them directly
 
 Agent discovered it needs to touch files beyond its assigned scope.
 
-**This category is split.** Path-guard synthetic-anchor records (no real task) are closed autonomously by the branch immediately below. A real-task `scope_violation` is resumed with a file-level `granted_files` grant only when the request is a clean widening of what the task already does, and promoted to L2 otherwise; "Any other `scope_violation`" below gives both tests. Do not read this heading's "handle and resolve" framing as licence to resume anything that is not a clean file-level widening.
+**This category is split three ways.** A cancel-children residue record (a non-empty `cancel_children`) is promoted to L2 by the first branch below, and never closed or resumed. Path-guard synthetic-anchor records (no real task) are closed autonomously by the second. A real-task `scope_violation` is resumed with a file-level `granted_files` grant only when the request is a clean widening of what the task already does, and promoted to L2 otherwise; "Any other `scope_violation`" below gives both tests. Do not read this heading's "handle and resolve" framing as licence to resume anything that is not a clean file-level widening.
+
+##### Cancel-children residue records (cancelled parent — promote, never close or resume)
+
+**Class discriminator.** `category == "scope_violation"` AND a non-empty `cancel_children` on the FULL-shape L1 row the drain reads (the compact projection drops that field). Match these structured fields, never `suggested_action` or `summary`: the same rule, for the same reason, as the path-guard branch below.
+
+**What it is.** One record per cancelled parent whose children were never dispositioned, filed by the cancelled-descendant backstop (`plans/cancel-with-children-prd.md` §4.11). Its `task_id` is the cancelled parent, so a cancelled subject is what the record REPORTS, not evidence that it is stale. Resolving it takes `/cancel-with-children <parent> --late` through the Skill tool, which this rotation cannot run: `orchestrator/src/orchestrator/harness.py::_WATCHER_DISALLOWED_TOOLS` removes Skill, and you hold no task-status write. So promote it, alone:
+
+```python
+is_residue = esc["category"] == "scope_violation" and bool(esc.get("cancel_children"))
+result = mcp__escalation__promote_to_l2(
+    task_id=esc["task_id"],
+    agent_role="escalation-watcher-auto",
+    member_ids=[esc["id"]],
+    root_cause="cancel-children-residue:" + esc["task_id"],
+    evidence=esc["detail"]
+    + "\n\nUndispositioned children of cancelled task " + esc["task_id"] + ": ["
+    + ", ".join(str(child["id"]) for child in esc["cancel_children"]) + "]. "
+    + "Run /cancel-with-children " + esc["task_id"] + " --late through the Skill tool, "
+    + "then close this L2 with action='close_only'; its cascade closes the residue record.",
+    options=[
+        "A: run /cancel-with-children " + esc["task_id"] + " --late through the Skill tool, "
+        + "then close this L2 with close_only (its cascade closes the residue record)",
+        "B: something else",
+    ],
+    summary="cancel-children residue: parent " + esc["task_id"] + " cancelled with "
+    + str(len(esc["cancel_children"])) + " undispositioned children",
+    category="scope_violation",
+    severity="blocking",
+)
+```
+
+- **Why `severity` is explicit here.** An L1 record is only `info` or `blocking`: `critical` and `urgent` are born at L2 (`escalation/src/escalation/models.py::BORN_AT_L2_SEVERITIES`). So `blocking` never demotes, and it keeps an `info` residue record away from the [info-only cluster rung](#info-only-cluster-info_only_cluster), whose default path closes the member.
+- **Never** `close_only`, `resume`, `abandon`, [Convert to tracked work](#convert-to-tracked-work-file-and-resolve), a stale close, or a cluster with any other record: an L2's resolution cascades `close_only` to every member, which would close this one with its children undecided. One 1-member L2 per parent.
+- **Outcomes.** `created` or `updated` → digest line `PROMOTED (L2 <result['id']>): scope_violation — <parent> — cancel-children residue; children [<ids>] await /cancel-with-children --late`. A `refused` result with `code == "members_already_clustered"` → a pending L2 already holds it (`claimed` names that L2); nothing to do. Any other refusal or error → leave the record pending and UNSTAMPED, and name it in the digest, so the next rotation retries. Never close it.
 
 ##### Path-guard synthetic-anchor audit records (no real task — close, do not resume)
 
