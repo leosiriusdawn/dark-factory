@@ -455,6 +455,7 @@ class TestFirstWriteProvisioning:
 
         graph.ro_query = AsyncMock(side_effect=_ro_query)
         backend, _ = self._wire(make_backend, mock_config, graph, listing=[])
+        assert backend.client is not None
         backend.client.embedder.create = AsyncMock(return_value=[0.1])
         backend.update_node_embedding = AsyncMock()
 
@@ -479,6 +480,7 @@ class TestFirstWriteProvisioning:
 
         graph.ro_query = AsyncMock(side_effect=_ro_query)
         backend, _ = self._wire(make_backend, mock_config, graph, listing=[])
+        assert backend.client is not None
         backend.client.embedder.create = AsyncMock(return_value=[0.1])
         backend.update_node_embedding = AsyncMock()
 

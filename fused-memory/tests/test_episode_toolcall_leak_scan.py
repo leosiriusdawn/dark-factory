@@ -101,8 +101,8 @@ class EpisodeGraphDouble:
         return [call for call in self.calls if 'count(*)' not in call[0]]
 
 
-def _handle(raw: Any, **budgets: float) -> Any:
-    return FakeGraphAccess({GROUP: raw}, **budgets).graph(GROUP)
+def _handle(raw: Any) -> Any:
+    return FakeGraphAccess({GROUP: raw}).graph(GROUP)
 
 
 async def _scan(raw: Any, **kwargs: Any) -> EpisodeToolcallLeakScan:
@@ -213,7 +213,8 @@ class TestPopulationDenominator:
 class TestFailsLoud:
     @pytest.mark.asyncio
     async def test_a_read_that_never_answers_raises_timeout(self) -> None:
-        handle = _handle(HangingRawGraph(), read_budget_s=0.05, write_budget_s=0.05)
+        access = FakeGraphAccess({GROUP: HangingRawGraph()}, read_budget_s=0.05, write_budget_s=0.05)
+        handle = access.graph(GROUP)
 
         with pytest.raises(TimeoutError):
             await read_episode_toolcall_leaks(handle, group_id=GROUP)
