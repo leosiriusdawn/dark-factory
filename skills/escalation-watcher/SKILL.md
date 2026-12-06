@@ -704,8 +704,12 @@ carries the brief. Check "Always ask — keyed on record content" below first: i
     `pending` owner task (line 5), or filed to the owner task of its class. The resolution names
     where each note went (Leo, 2026-10-22, on scoping_intake's esc-__stale_l0_strand_sweep__-6).
 11. Cancelling a task auto-filed by the completion-claim gate (`spawned_from: unverified-claim-<n>`)
-    whose flagged claim is TRUE, with `resolve_issue(action='abandon')` on its L2. Verify yourself
-    against the authority in the project the claim names: the cited task's status and
+    whose flagged claim is TRUE, with `resolve_issue(action='abandon')` on its L2. Since task 12460
+    the gate files only claims about a commit or a ticket. Verify yourself against the authority the
+    claim names: a commit by `git cat-file -e <sha>^{commit}` (or
+    `git merge-base --is-ancestor <sha> main`) in the named project's repository, a ticket by its
+    row in the shared ticket registry (dark-factory's `data/reconciliation/tickets.db`, read-only).
+    A record filed before task 12460 may name a task instead: check the cited task's status and
     `done_provenance`, and `git merge-base --is-ancestor <commit> main` in that project's repo. The
     task must have no dependents, no branch commits (`git rev-list --count main..task/<id>` is 0)
     and no pin. A FALSE claim needs corpus repair, so it still goes to Leo (Leo, 2026-10-29,

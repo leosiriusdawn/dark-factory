@@ -535,12 +535,10 @@ class TestEnsureEntityNodeToolGate:
 class TestMintNameTaskVerification:
     """Guard 4: the referent must name a task the live registry actually has.
 
-    The THREE-VALUED distinction this needs is exactly what
-    ``_claim_task_statuses`` cannot express — its documented contract is "an
-    ABSENT key is the unresolvable signal", so "no such task" and "could not
-    consult" collapse to the same absence. Guard 4 must refuse on the former
-    ONLY: refusing on the latter would make the tool unusable on any deployment
-    without the registry.
+    The registry's answer is THREE-VALUED: found, no such task, or could not
+    consult. Guard 4 must refuse on "no such task" ONLY: refusing on "could not
+    consult" would make the tool unusable on any deployment without the
+    registry.
     """
 
     @staticmethod
