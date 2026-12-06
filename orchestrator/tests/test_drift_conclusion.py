@@ -21,7 +21,7 @@ from orchestrator.drift_conclusion import (
 from orchestrator.verify import VerifyResult
 
 SHA = 'abc123'
-HOSTS = {DriftLeg.LOCAL: 'local', DriftLeg.REMOTE: 'laptop'}
+HOSTS = {DriftLeg.LOCAL: 'workstation', DriftLeg.REMOTE: 'laptop'}
 WIRE_RUN_KEYS = {'leg', 'host', 'sha', 'passed', 'category', 'completed', 'incomplete_causes'}
 FINDING_KEYS = {
     'merge_sha', 'local_runner', 'remote_runner', 'local', 'remote', 'rerun', 'tip_run', 'reason',
@@ -187,7 +187,7 @@ async def test_event_data_carries_every_run_with_its_verdict_and_completion(fail
 
     assert set(data) == FINDING_KEYS
     assert data['merge_sha'] == SHA
-    assert (data['local_runner'], data['remote_runner']) == ('local', 'laptop')
+    assert (data['local_runner'], data['remote_runner']) == ('workstation', 'laptop')
     assert data['tip_run'] is None
     assert data['reason'] is None
     for key in ('local', 'remote', 'rerun'):
@@ -304,9 +304,11 @@ def _diverged(failing: DriftLeg, *, passing_category: str = '') -> DriftFinding:
 def test_the_divergence_escalation_names_the_host_that_failed_and_how(failing):
     esc = divergence_escalation(_diverged(failing), escalation_id='esc-__drift__-1')
 
-    host = HOSTS[failing]
-    for text in (esc.summary, esc.detail, esc.suggested_action):
-        assert host in text
+    failing_host, passing_host = HOSTS[failing], HOSTS[_other(failing)]
+    assert failing_host in esc.summary
+    assert passing_host not in esc.summary
+    assert esc.detail.index(failing_host) < esc.detail.index(passing_host)
+    assert failing_host in esc.suggested_action
     for text in (esc.summary, esc.detail):
         assert 'test_failure' in text
         assert 'completed' in text

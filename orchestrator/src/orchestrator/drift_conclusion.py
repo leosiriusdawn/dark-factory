@@ -200,7 +200,7 @@ def divergence_escalation(finding: DriftFinding, *, escalation_id: str) -> Escal
         category='verify_drift_divergence',
         summary=(
             f'Drift: {failing.host} ({failing.leg}) failed {finding.merge_sha} twice, '
-            f'both runs completed, category {failing.category!r}; {passing.host} passed'
+            f'both runs completed, category {failing.category!r}; the {passing.leg} leg passed'
         ),
         detail=(
             f'The {failing.leg} host {failing.host!r} failed the full gate at '

@@ -5551,11 +5551,11 @@ class TestVerifyRunnerPoolRunnerLookup:
 # ---------------------------------------------------------------------------
 
 
-def _make_drift_pool(local_result=None, remote_result=None, *, on_unavailable=None):
+def _make_drift_pool(local_result=None, remote_result=None, *, on_unavailable=None, local_name='local'):
     """Return a VerifyRunnerPool with injected fake runners."""
     from orchestrator.verify_runner import VerifyRunnerPool
     local_fake = MagicMock(spec=VerifyRunner)
-    local_fake.name = 'local'
+    local_fake.name = local_name
     local_fake.is_local = True
     local_fake.run_merge_verify = AsyncMock(return_value=local_result or _make_pass_result())
     remote_fake = MagicMock(spec=VerifyRunner)
@@ -6080,11 +6080,13 @@ class TestDriftDetectorConclusion:
         assert 'test_failure' in esc.detail
         assert 'lint_error' in esc.detail
 
-    @pytest.mark.parametrize('failing_host', ['local', 'laptop'])
-    async def test_the_escalation_names_the_host_that_failed_twice(self, failing_host):
+    @pytest.mark.parametrize(('failing_host', 'passing_host'), [
+        ('workstation', 'laptop'), ('laptop', 'workstation'),
+    ])
+    async def test_the_escalation_names_the_host_that_failed_twice(self, failing_host, passing_host):
         from orchestrator.verify_runner import DriftDetector
-        pool, local_fake, remote_fake = _make_drift_pool()
-        failing_fake = local_fake if failing_host == 'local' else remote_fake
+        pool, local_fake, remote_fake = _make_drift_pool(local_name='workstation')
+        failing_fake = local_fake if failing_host == 'workstation' else remote_fake
         failing_fake.run_merge_verify = AsyncMock(return_value=_make_fail_result(category='test_failure'))
         queue = _drift_queue()
         detector = DriftDetector(pool, escalation_queue=queue)
@@ -6093,6 +6095,8 @@ class TestDriftDetectorConclusion:
 
         [esc] = [call.args[0] for call in queue.submit.call_args_list]
         assert failing_host in esc.summary
+        assert passing_host not in esc.summary
+        assert esc.detail.index(failing_host) < esc.detail.index(passing_host)
         assert ('run_verdict_parity' in esc.suggested_action) is (failing_host == 'laptop')
 
     async def test_an_incomplete_first_leg_is_no_result_and_reruns_nothing(self):

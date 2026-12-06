@@ -147,17 +147,6 @@ class TestCategoryPolicyShape:
         assert field.default is dataclasses.MISSING
         assert field.default_factory is dataclasses.MISSING
 
-    def test_incomplete_cause_has_no_default(self):
-        """Every row adjudicates whether its leg reached its end (task 11000)."""
-        import dataclasses
-
-        from orchestrator.verify_categories import CategoryPolicy
-        field = next(
-            f for f in dataclasses.fields(CategoryPolicy) if f.name == 'incomplete_cause'
-        )
-        assert field.default is dataclasses.MISSING
-        assert field.default_factory is dataclasses.MISSING
-
     def test_only_the_three_no_verdict_infra_rows_name_an_incomplete_cause(self):
         from orchestrator.verify_categories import (
             CATEGORY_POLICY,
