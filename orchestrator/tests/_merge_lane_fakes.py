@@ -767,7 +767,7 @@ def real_paced_verify_clock() -> FakeClock:
     return clock
 
 
-VerifyTask =asyncio.Task[InflightVerifyResult]
+VerifyTask = asyncio.Task[InflightVerifyResult]
 GateTask = asyncio.Task[MergeOutcome | GateClearance]
 
 
