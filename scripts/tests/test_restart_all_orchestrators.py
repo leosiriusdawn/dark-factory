@@ -32,7 +32,7 @@ from typing import NamedTuple
 
 import pytest
 from script_virtual_clock import VirtualClock, install_virtual_clock
-from shared.testing_own_time import OwnTimeClock
+from shared.testing_own_time import ProcessTreeOwnTimeClock
 
 # The repo-wide deploy-clock guard's OWN snapshot/compare (task 3797), reused
 # rather than re-implemented here: two copies of the same "(bytes, mtime_ns) or
@@ -462,11 +462,12 @@ _SWEEP_STALL_TIMEOUT_SECS = 15
 def _run_sweep_while_progressing(
     bin_dir, state_path, fleet_dir, trace_path, *extra_args, env,
     stall_timeout=_SWEEP_STALL_TIMEOUT_SECS,
-    stall_clock: Callable[[int], Callable[[], float]] = OwnTimeClock,
+    stall_clock: Callable[[int], Callable[[], float]] = ProcessTreeOwnTimeClock,
 ):
     """`_run_script`, stopped as stalled once `_sweep_progress` has not
     changed for *stall_timeout* seconds counted on *stall_clock*, by default
-    the script's own time, however long the whole sweep takes.
+    the own time of the script and every process it starts, however long the
+    whole sweep takes.
 
     On a stall the TimeoutExpired carries the last progress, the ledger and
     the partial output as notes.
@@ -499,7 +500,7 @@ class _OwnTimeSinceFirstPoll:
     that never polls still stalls out."""
 
     def __init__(self, pid: int, *, trace_path: Path) -> None:
-        self._own_time = OwnTimeClock(pid)
+        self._own_time = ProcessTreeOwnTimeClock(pid)
         self._trace_path = trace_path
         self._first_poll_at: float | None = None
 
