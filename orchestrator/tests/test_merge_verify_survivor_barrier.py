@@ -72,16 +72,21 @@ def _git_ops(tmp_path: Path, **config_overrides) -> GitOps:
     return GitOps(_git_config(**config_overrides), project_root)
 
 
+_SLEEPER_LIFETIME_SECS = VERIFY_CLI_PER_TEST_TIMEOUT + 60
+
+
 async def _spawn_sleeper_in(cwd) -> asyncio.subprocess.Process:
-    """Spawn a real ``sleep 30`` leading its own process group, with cwd *cwd*.
+    """Spawn a real ``sleep`` leading its own process group, with cwd *cwd*.
 
     ``start_new_session=True`` makes the child the leader of a fresh process
     group (``pgid == pid``); *cwd* becomes its working directory so
     ``/proc/<pid>/cwd`` points at (a path under) the scan root — exactly the
-    shape of an orphaned cargo/rustc survivor.
+    shape of an orphaned cargo/rustc survivor.  It outlives the per-test
+    timeout, so it is still alive however long the barrier's /proc scans take
+    under load; each test kills it in its ``finally``.
     """
     return await asyncio.create_subprocess_exec(
-        'sleep', '30',
+        'sleep', str(_SLEEPER_LIFETIME_SECS),
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.DEVNULL,
         cwd=str(cwd),
@@ -318,6 +323,10 @@ class TestReapMergeVerifySurvivors:
             with caplog.at_level(logging.ERROR, logger='orchestrator.git_ops'):
                 result = await git_ops.reap_merge_verify_survivors()
 
+            assert proc.returncode is None, (
+                'test premise: the planted survivor must still be alive after '
+                f'the barrier, but it exited with {proc.returncode}'
+            )
             assert result is False, (
                 'a non-clearable residual must return False (fail-open at the '
                 'harness), never silently True'
