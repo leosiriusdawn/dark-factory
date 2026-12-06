@@ -15,7 +15,7 @@ import contextlib
 import dataclasses
 import importlib
 import logging
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from pathlib import Path
 from typing import Any, cast
 from unittest import mock
@@ -38,6 +38,7 @@ from _orch_helpers import wait_responsive
 from shared.merge_evidence import Evidence, MergeEvidenceViolation
 
 from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, MergeVerifyLeaseContended
 from orchestrator.merge_lane import remerge_base, tested_tree
 from orchestrator.merge_lane.dead_base_ledger import DeadBaseSite, VoidPoint
@@ -398,10 +399,13 @@ class _Scene:
         self.halt = HaltState(MERGE_LANES, on_resume=lambda: None)
         self._n = 0
 
-    def dispatcher(self, verifier: FakeVerifier, clock: FakeClock | None = None) -> VerifyDispatcher:
+    def dispatcher(
+        self, verifier: FakeVerifier, clock: FakeClock | None = None, *,
+        event_store: EventStore | None = None, kind: type[VerifyDispatcher] = VerifyDispatcher,
+    ) -> VerifyDispatcher:
         background: set[asyncio.Task[Any]] = set()
         ports = self.ports
-        dispatcher = VerifyDispatcher(
+        dispatcher = kind(
             git_ops=lambda: self.git_ops,
             host_allocator=lambda config: cast(Any, self.hosts),
             clock=FakeClock() if clock is None else clock,
@@ -412,7 +416,7 @@ class _Scene:
                     timeouts={}, enospc_retries={}, narrowed_retries={},
                     max_timeouts=3, max_enospc=1, max_narrowed=2,
                 ),
-                event_store=lambda: None,
+                event_store=lambda: event_store,
                 escalation_queue=lambda: self.escalations,
                 quarantine_divergent=lambda name: ports.record('quarantine_divergent', name),
                 halt_hook=self.halts.append,
@@ -727,6 +731,28 @@ async def _launched(entry: InflightEntry | NoHost) -> InflightEntry:
     return entry
 
 
+class _VerdictlessDispatcher(VerifyDispatcher):
+    """A dispatcher whose verifies never hand the lane their verdict's facts."""
+
+    def post_merge_verify(
+        self, git_ops: GitOps, req: MergeRequest, merge_wt: Path, **per_call: Any,
+    ) -> Coroutine[Any, Any, MergeOutcome | None]:
+        return super().post_merge_verify(git_ops, req, merge_wt, **{**per_call, 'verdict_sink': None})
+
+
+class _RowlessEventStore(EventStore):
+    """An event store that cannot write a ``merge_observation`` row."""
+
+    def emit(self, event_type: EventType, **fields: Any) -> int | None:
+        if event_type is EventType.merge_observation:
+            raise OSError('events.db is read-only')
+        return super().emit(event_type, **fields)
+
+
+def _observations(store: EventStore) -> list[dict[str, Any]]:
+    return store.fetch_recent_events_by_type(EventType.merge_observation, limit=10)
+
+
 def test_an_empty_slot_warns_and_publishes_no_verdict_facts(caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
         InflightEntrySlot().publish_verdict_facts(skipped_facts(host='local'))
@@ -866,6 +892,58 @@ class TestDispatch:
         with pytest.raises(MergeEvidenceViolation, match='vd-1'):
             slot.publish_verdict_facts(skipped_facts(host='elsewhere'))
         assert entry.verdict_facts == facts
+
+    async def test_a_verdict_whose_entry_already_holds_facts_still_writes_its_row(
+        self, scene: _Scene, tmp_path: Path,
+    ) -> None:
+        store = EventStore(db_path=tmp_path / 'events.db', run_id='dispatch')
+        release, entered = asyncio.Event(), asyncio.Event()
+        dispatcher = scene.dispatcher(FakeVerifier(hangs_until(release, entered=entered)), event_store=store)
+        item = await scene.merged_item()
+        scene.ports.main = item.base_sha
+        entry = await dispatcher.dispatch(item)
+        assert isinstance(entry, InflightEntry)
+        await wait_responsive(entered.wait(), label='the verify under way')
+        earlier = skipped_facts(host='elsewhere')
+        InflightEntrySlot(entry=entry).publish_verdict_facts(earlier)
+
+        release.set()
+        await _launched(entry)
+
+        assert entry.verify_task is not None and entry.verify_task.result().outcome is None
+        assert entry.verdict_facts == earlier
+        [row] = _observations(store)
+        assert row['data']['facts']['evidence'] == Evidence.PASS.value
+
+    async def test_a_row_that_cannot_be_written_leaves_the_verdict_and_its_facts_standing(
+        self, scene: _Scene, tmp_path: Path,
+    ) -> None:
+        store = _RowlessEventStore(db_path=tmp_path / 'events.db', run_id='dispatch')
+        dispatcher = scene.dispatcher(FakeVerifier(passes()), event_store=store)
+        item = await scene.merged_item()
+        scene.ports.main = item.base_sha
+
+        entry = await _launched(await dispatcher.dispatch(item))
+
+        assert entry.verify_task is not None and entry.verify_task.result().outcome is None
+        assert entry.verdict_facts is not None and entry.verdict_facts.evidence is Evidence.PASS
+        assert _observations(store) == []
+
+    async def test_a_verdict_whose_facts_never_arrived_warns_and_writes_no_row(
+        self, scene: _Scene, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        store = EventStore(db_path=tmp_path / 'events.db', run_id='dispatch')
+        dispatcher = scene.dispatcher(FakeVerifier(passes()), event_store=store, kind=_VerdictlessDispatcher)
+        item = await scene.merged_item()
+        scene.ports.main = item.base_sha
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+            entry = await _launched(await dispatcher.dispatch(item))
+
+        assert entry.verify_task is not None and entry.verify_task.result().outcome is None
+        assert entry.verdict_facts is None
+        assert _observations(store) == []
+        assert any('no verdict facts' in r.getMessage() for r in caplog.records)
 
     async def test_a_dead_base_straggler_is_voided_and_remerged_instead_of_verified(
         self, scene: _Scene,
