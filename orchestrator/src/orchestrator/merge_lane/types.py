@@ -24,6 +24,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeGuard, assert_never
 
 from shared.branch_names import bare_queued_branch_id, canonical_queued_branch_name
+from shared.merge_evidence import MergeEvidenceViolation, VerdictFacts
 
 from orchestrator.branch_stack import PreStackTip
 from orchestrator.critical_gate import critical_filing_gate
@@ -2267,6 +2268,13 @@ class InflightEntry:
                      through :meth:`InflightEntrySlot.publish_tree`; ``None`` for
                      passthroughs and hand-built entries, and for a chaining
                      entry until its build returns.
+    verdict_facts  : the :class:`VerdictFacts` of this entry's verify verdict,
+                     published once by the verify at its verdict through
+                     :meth:`InflightEntrySlot.publish_verdict_facts`
+                     (plans/merge-pool-batches-prd.md §6.2); ``None`` for
+                     passthroughs, before the verdict, and for a verify that
+                     raised or was cancelled.  Held until the entry is
+                     finalized.
     chain_plan     : the :class:`ChainPlan` this dispatch reserved and its
                      verify task builds (task 7824), written once at dispatch
                      and read there to defer the look-ahead decision to the
@@ -2293,6 +2301,7 @@ class InflightEntry:
     verify_base_divergence: VerifyBaseDivergence | None = None
     verdict_host: str | None = None
     tree: TestedTree | None = None
+    verdict_facts: VerdictFacts | None = None
     chain_plan: ChainPlan | None = None
 
     @property
@@ -2459,6 +2468,25 @@ class InflightEntrySlot:
                 f'task={self.entry.item.request.task_id!r}',
             )
         self.entry.tree = tree
+
+    def publish_verdict_facts(self, facts: VerdictFacts) -> None:
+        """Record the facts of the entry's verify verdict, once (plans/merge-pool-batches-prd.md §6.2).
+
+        An empty slot warns and returns, as :meth:`publish_tree` does.
+        """
+        if self.entry is None:
+            logger.warning(
+                'verdict facts %s not published: the entry slot was never filled',
+                facts.to_event_data(),
+            )
+            return
+        if self.entry.verdict_facts is not None:
+            raise MergeEvidenceViolation(
+                'published once',
+                'the entry already has verdict facts',
+                f'task={self.entry.item.request.task_id!r}',
+            )
+        self.entry.verdict_facts = facts
 
 
 class VerifyInFlightKind(StrEnum):

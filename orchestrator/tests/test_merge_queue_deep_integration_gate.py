@@ -3600,6 +3600,12 @@ def _gate_sequence_transcript(scene: _GateScene) -> list[dict]:
 # (task 5411), which the live yaml turns on.  Its decision records a
 # ``merge_gate_resolution`` row the pre-PRD golden predates, so the row turns
 # the gate OFF too.
+#
+# One row the golden carries that is NOT about the deep path either:
+# ``merge_observation`` (task 11049, plans/merge-pool-batches-prd.md §6.2), the
+# one row every verdict of a dispatched entry writes, on every path and with no
+# switch.  It sits after ``merge_verify`` in each round on both arms, so it
+# moves nothing the kill switch is asserted by.
 # ═══════════════════════════════════════════════════════════════════════════
 
 _ROW7_FOLLOWERS = 7
@@ -3624,7 +3630,8 @@ _ROW7_GOLDEN: list[dict] = [
         'chain_build_ms': None,          # ...and none was costed for the reader
         'chain_items': 1,                # η1 sees a ONE-item verify
         'events': [
-            'merge_queued', 'merge_verify', 'merge_attempt', 'merge_finalized',
+            'merge_queued', 'merge_verify', 'merge_observation', 'merge_attempt',
+            'merge_finalized',
         ],
         'chain_depth_reason': None,      # the policy was never asked
         'landed_via_chain': None,        # landed by advance_main, not by a walk
@@ -3650,7 +3657,7 @@ _ROW7_GOLDEN: list[dict] = [
         'chain': None,
         'chain_build_ms': None,
         'chain_items': 1,
-        'events': ['merge_queued', 'merge_verify', 'merge_finalized'],
+        'events': ['merge_queued', 'merge_verify', 'merge_observation', 'merge_finalized'],
         'chain_depth_reason': None,      # THE round the policy would size, if deep
         'landed_via_chain': None,
         'main_moved': False,
@@ -3670,7 +3677,8 @@ _ROW7_GOLDEN: list[dict] = [
         'chain_build_ms': None,
         'chain_items': 1,
         'events': [
-            'merge_queued', 'merge_verify', 'merge_attempt', 'merge_finalized',
+            'merge_queued', 'merge_verify', 'merge_observation', 'merge_attempt',
+            'merge_finalized',
         ],
         'chain_depth_reason': None,      # the red round left NOTHING behind
         'landed_via_chain': None,

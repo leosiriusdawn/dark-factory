@@ -21,7 +21,7 @@ import asyncio
 import contextlib
 import functools
 import logging
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -43,6 +43,7 @@ from orchestrator.merge_lane.liveness import (
     release_chain_build_lane,
 )
 from orchestrator.merge_lane.no_progress_abort import NoProgressAbort, emit_no_progress_abort
+from orchestrator.merge_lane.observation import VerdictCapture, write_merge_observation
 from orchestrator.merge_lane.ports import ClockPort
 from orchestrator.merge_lane.shadow import (
     _alarm_warm_shadow_unparseable,
@@ -276,6 +277,7 @@ class InflightVerifyRun:
         self._apply_target(self._resolve_target())
         self._warm_capture: list[VerifyResult] = []
         self._final_result: VerifyResult | None = None
+        self._verdicts = VerdictCapture(self._req.request_id)
         self._attempt0_shadow: dict[str, str] = {}
         self._spec_warm = False
         self._verify_wt = (
@@ -436,6 +438,7 @@ class InflightVerifyRun:
             max_enospc=budgets.max_enospc,
             merge_sha=self._merge_commit,
             on_result=functools.partial(self._capture_result, warm=warm),
+            verdict_sink=self._verdicts,
             shadow_baseline_sink=self._attempt0_shadow if warm else None,
             keep_worktrees=lane.worktrees.owned(),
             runner=None if self._lease.is_local else self._lease.runner,
@@ -548,10 +551,48 @@ class InflightVerifyRun:
         ephemeral worktree. Only a pass adopts: a low-disk skip does not, and
         an exception never reaches here."""
         out = verify_task.result()
+        self._record_verdict(out)
         self._lane.custody.note_verify_completed(out, self._slot, self._lease)
         self._chain_adopting = self._chain is not None and out is None
         self._verify_wt_handed_on = True
         return _Verdict(out)
+
+    def _record_verdict(self, out: MergeOutcome | None) -> None:
+        """Publish the verdict's facts on the entry and write its ``merge_observation``
+        row. No step fails the verify, and a failed publication does not stop the
+        row: the row is one per verdict, whatever the entry already holds."""
+        with self._recording('verdict facts not read'):
+            facts = self._verdicts.verdict_of(out, host=self._lease.name)
+            if facts is None:
+                logger.warning(
+                    'Task %s: no verdict facts reached the lane for request %s (merge %s)',
+                    self._req.task_id, self._req.request_id, self._merge_commit,
+                )
+                return
+            entry = self._slot.entry if self._slot is not None else None
+            if self._slot is not None:
+                with self._recording('verdict facts not published on the entry'):
+                    self._slot.publish_verdict_facts(facts)
+            with self._recording('merge_observation row not written'):
+                write_merge_observation(
+                    self._lane.event_store(),
+                    task_id=self._req.task_id,
+                    request_id=self._req.request_id,
+                    merge_commit=self._merge_commit,
+                    tree=entry.tree if entry is not None else None,
+                    facts=facts,
+                )
+
+    @contextlib.contextmanager
+    def _recording(self, failure: str) -> Iterator[None]:
+        """Log a failed step of recording the verdict as *failure*, never raising it."""
+        try:
+            yield
+        except Exception:
+            logger.exception(
+                'Task %s: %s for request %s (merge %s)',
+                self._req.task_id, failure, self._req.request_id, self._merge_commit,
+            )
 
     # ── the three abort triggers ────────────────────────────────────────
 

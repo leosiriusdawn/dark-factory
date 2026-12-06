@@ -462,6 +462,11 @@ class EventType(StrEnum):
     # rebased tree, returned to the normal lane (docs/narrow-merge-gate.md). task_id-keyed; data
     # carries {request_id, branch, reason, path}.
     merge_docs_lane_returned = 'merge_docs_lane_returned'
+    # Task 11049 (plans/merge-pool-batches-prd.md §6.2): one row per verdict of a dispatched
+    # in-flight entry, task_id-keyed on the owner. data is
+    # merge_lane/observation.py::merge_observation_data's shape {observation_id, request_id,
+    # merge_commit, tree, facts}; facts decode with shared/merge_evidence.py::VerdictFacts.from_event_data.
+    merge_observation = 'merge_observation'
     # Contract-currency (INV-2, plans/merge-verdict-integrity-prd.md §1, §3.1)
     # telemetry: a RemoteRunner's verdict is adoptable only if the remote ran
     # the dispatcher's own gate code.  Since task 6565 every remote verify runs

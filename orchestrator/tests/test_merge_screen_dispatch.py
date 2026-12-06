@@ -223,6 +223,7 @@ async def test_a_raising_screen_fails_open_at_the_merger(
 # (c) the kill switch is byte-identical
 
 _VOLATILE_KEY_SUFFIXES = ('_ms', '_secs', '_s')
+_MINTED_ID_KEYS = frozenset({'observation_id'})
 
 
 def _scrubbed(value: Any, request_ids: dict[str, str]) -> Any:
@@ -230,7 +231,7 @@ def _scrubbed(value: Any, request_ids: dict[str, str]) -> Any:
         return {
             key: _scrubbed(item, request_ids)
             for key, item in value.items()
-            if not key.endswith(_VOLATILE_KEY_SUFFIXES)
+            if not key.endswith(_VOLATILE_KEY_SUFFIXES) and key not in _MINTED_ID_KEYS
         }
     if isinstance(value, list):
         return [_scrubbed(item, request_ids) for item in value]
