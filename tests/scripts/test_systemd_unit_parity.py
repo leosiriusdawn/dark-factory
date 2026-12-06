@@ -570,3 +570,61 @@ def test_the_live_table_gives_every_consumer_rows_to_project():
         assert parity.ENV_POLICY.host_local_names(family), family
     assert parity.ENV_POLICY.divergence_allowlist(_DASH)
     assert parity.ENV_POLICY.required_directives(_FUSED)
+
+
+# ---------------------------------------------------------------------------
+# Reading Environment= lines in order
+# ---------------------------------------------------------------------------
+
+
+def _assignments(text: str, section: str = "Service") -> tuple:
+    return parity.environment_assignments(parity.parse_unit_directives(text), section)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "[Service]\nEnvironment=A=1 B=2\n",
+        '[Service]\nEnvironment="A=1" "B=2"\n',
+        "[Service]\nEnvironment=A=1\nEnvironment=B=2\n",
+    ],
+    ids=["several-on-one-line", "quoted", "one-per-line"],
+)
+def test_every_spelling_yields_the_same_pairs_in_file_order(text):
+    assert _assignments(text) == (("A", "1"), ("B", "2"))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "[Service]\nEnvironment=A=1 A=2\n",
+        "[Service]\nEnvironment=A=1\nEnvironment=A=2\n",
+    ],
+    ids=["same-line", "two-lines"],
+)
+def test_a_repeated_variable_is_kept_once_per_assignment(text):
+    assert _assignments(text) == (("A", "1"), ("A", "2"))
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("[Service]\nEnvironment=BARE A=1\n", (("A", "1"),)),
+        ("[Unit]\nDescription=x\n", ()),
+        ("[Service]\nType=simple\n", ()),
+    ],
+    ids=["token-without-equals", "absent-section", "absent-environment-key"],
+)
+def test_what_assigns_nothing_yields_no_pair(text, expected):
+    assert _assignments(text) == expected
+
+
+def test_the_map_is_the_assignments_with_the_later_one_winning():
+    directives = parity.parse_unit_directives(
+        "[Service]\nEnvironment=A=1 B=2\nEnvironment=A=3\n"
+    )
+
+    env = parity.environment_map(directives, "Service")
+
+    assert env == dict(parity.environment_assignments(directives, "Service"))
+    assert env == {"A": "3", "B": "2"}
