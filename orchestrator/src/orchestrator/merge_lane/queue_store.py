@@ -37,6 +37,9 @@ Design highlights
   journal, not just the malformed one.
 * Keyed by ``request_id`` so ``record()`` is idempotent on redispatch (updates
   in place) and ``remove()`` is O(1) on terminal.
+* Admission happens at the queue's put (``JournaledMergeQueue``, task 4839),
+  not at lane buffering, and the store owns the terminal removal
+  (``MergeQueueStore.admit``).
 """
 
 from __future__ import annotations
