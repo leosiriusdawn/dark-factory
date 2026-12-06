@@ -703,12 +703,18 @@ carries the brief. Check "Always ask — keyed on record content" below first: i
     names has been recovered from `data/escalations/archive/<date>/` and routed: appended to a
     `pending` owner task (line 5), or filed to the owner task of its class. The resolution names
     where each note went (Leo, 2026-10-22, on scoping_intake's esc-__stale_l0_strand_sweep__-6).
-11. Cancelling a task auto-filed by the completion-claim gate (`spawned_from: unverified-claim-<n>`)
-    whose flagged claim is TRUE, with `resolve_issue(action='abandon')` on its L2. Since task 12460
-    the gate files only claims about a commit or a ticket. Verify yourself against the authority the
-    claim names: a commit by `git cat-file -e <sha>^{commit}` (or
-    `git merge-base --is-ancestor <sha> main`) in the named project's repository, a ticket by its
-    row in the shared ticket registry (dark-factory's `data/reconciliation/tickets.db`, read-only).
+11. Cancelling a task auto-filed by the completion-claim gate (`spawned_from: unverified-claim-<ref>`,
+    the claim's sha, `tkt_` id or, before task 12460, task id) whose flagged claim is TRUE, with
+    `resolve_issue(action='abandon')` on its L2. Since task 12460 the gate files only claims about a
+    commit or a ticket. Verify yourself against the authority the claim names. A commit may live in
+    any registered project's repository, not only the claim's named project (the gate's standard,
+    `fused-memory/src/fused_memory/services/completion_claim_gate.py::make_registry_commit_probe`).
+    The flag's `kind` sets the standard. An `applied_work` or `disposition` claim says the work
+    landed, so it is TRUE only when `git merge-base --is-ancestor <sha> main` accepts in the
+    repository holding the sha; a sha found only on an unmerged branch does not make it TRUE. A
+    `filing_dispatch` claim needs only existence, `git cat-file -e <sha>^{commit}`. A ticket is
+    checked by its row in the shared ticket registry (dark-factory's
+    `data/reconciliation/tickets.db`, read-only).
     A record filed before task 12460 may name a task instead: check the cited task's status and
     `done_provenance`, and `git merge-base --is-ancestor <commit> main` in that project's repo. The
     task must have no dependents, no branch commits (`git rev-list --count main..task/<id>` is 0)

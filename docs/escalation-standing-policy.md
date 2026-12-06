@@ -257,7 +257,7 @@ as `live` after a shadow period that only measures.
 Item 11, cancelling the task the router spawned from an
 `unverified_completion_claim`, has no row. It stays interactive-only, under
 self-execute item 11 of `skills/escalation-watcher/SKILL.md`. The spawned task's
-`spawned_from: unverified-claim-<n>` provenance is task metadata
+`spawned_from: unverified-claim-<ref>` provenance is task metadata
 (`orchestrator/src/orchestrator/escalation_router.py::_submit_arguments`). Its
 `task_failure` L2 carries that provenance in no field, and a row matches only a
 record's category and agent role, so a row could find that L2 only by free-text
