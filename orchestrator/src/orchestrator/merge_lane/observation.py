@@ -30,7 +30,14 @@ from orchestrator.merge_lane.tested_tree import TestedTree
 from orchestrator.merge_lane.types import MergeOutcome
 from orchestrator.merge_lane.verify_failure_outcome import infra_red
 from orchestrator.verify import VerifyResult, _extract_failing_test_ids
-from orchestrator.verify_evidence import GLOBAL_MODULE, Leg, UnitOutcome, VerifyUnit, module_leg_of
+from orchestrator.verify_evidence import (
+    GLOBAL_MODULE,
+    RAN_OUTCOMES,
+    Leg,
+    UnitOutcome,
+    VerifyUnit,
+    module_leg_of,
+)
 from orchestrator.verify_runner import is_unscoped_gate_failure
 
 __all__ = [
@@ -52,7 +59,6 @@ _SESSION_TRUNCATED = 'session_truncated'
 _LEG_WITHOUT_VERDICT_PREFIX = 'leg_without_verdict:'
 
 _CHECK_KIND_OF_LEG = {Leg.LINT: CheckKind.LINT, Leg.TYPE: CheckKind.TYPE}
-_RAN = frozenset({UnitOutcome.RAN_RED, UnitOutcome.RAN_GREEN})
 
 
 def verdict_facts(result: VerifyResult, *, duration_secs: float, host: str) -> VerdictFacts:
@@ -139,7 +145,7 @@ def _complete(result: VerifyResult) -> bool:
     return all(
         module in reported
         for module, leg, outcome in _module_legs(result.units)
-        if leg is Leg.TEST and outcome in _RAN
+        if leg is Leg.TEST and outcome in RAN_OUTCOMES
     )
 
 

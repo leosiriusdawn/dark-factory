@@ -54,6 +54,8 @@ class UnitOutcome(StrEnum):
 GREEN_OUTCOMES = frozenset({
     UnitOutcome.RAN_GREEN, UnitOutcome.CACHE_HIT, UnitOutcome.WOULD_HIT, UnitOutcome.UNAVAILABLE,
 })
+#: The outcomes of a unit that ran: every outcome but a replay (would_hit and unavailable ran green).
+RAN_OUTCOMES = frozenset(UnitOutcome) - {UnitOutcome.CACHE_HIT}
 
 
 class VerifySite(StrEnum):
