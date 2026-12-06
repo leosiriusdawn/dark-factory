@@ -292,13 +292,9 @@ class FalkorEdgeSearch(SearchInterface):
         if not bfs_origin_node_uuids or bfs_max_depth < 1:
             return []
 
-        filter_queries, filter_params = node_search_filter_query_constructor(
-            search_filter, driver.provider
-        )
+        filter_queries, filter_params = _node_filters(search_filter, group_ids, driver)
         if group_ids is not None:
-            filter_queries.append('n.group_id IN $group_ids')
             filter_queries.append('origin.group_id IN $group_ids')
-            filter_params['group_ids'] = group_ids
 
         return await read_entity_nodes(
             driver,

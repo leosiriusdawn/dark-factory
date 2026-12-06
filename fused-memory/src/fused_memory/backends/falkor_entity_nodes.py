@@ -12,6 +12,8 @@ from typing import Any
 from graphiti_core.driver.driver import GraphDriver
 from graphiti_core.nodes import EntityNode, get_entity_node_from_record
 
+from fused_memory.backends.falkor_projected_read import read_projected
+
 ENTITY_NODE_RETURN = (
     'n.uuid AS uuid, n.name AS name, n.group_id AS group_id,'
     ' n.created_at AS created_at, n.summary AS summary, labels(n) AS labels,'
@@ -31,12 +33,7 @@ async def read_entity_nodes(
 
     Without *limit* every row is returned.  The record parsing is graphiti's own.
     """
-    ranking = f' ORDER BY {order_by}' if order_by else ''
-    cap = ''
-    if limit is not None:
-        cap = ' LIMIT $limit'
-        params['limit'] = limit
-    records, _, _ = await driver.execute_query(
-        f'{nodes} RETURN {ENTITY_NODE_RETURN}{ranking}{cap}', routing_='r', **params
+    return await read_projected(
+        driver, nodes, ENTITY_NODE_RETURN, get_entity_node_from_record,
+        order_by=order_by, limit=limit, params=params,
     )
-    return [get_entity_node_from_record(record, driver.provider) for record in records]
