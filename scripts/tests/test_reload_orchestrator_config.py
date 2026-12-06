@@ -21,7 +21,7 @@ from orchestrator.config import EscalationConfig
 from orchestrator.predicate_output import PREDICATE_NOTE_MAX_PAYLOAD_CHARS
 from reload_orchestrator_config import DEFAULT_CONFIG, NOTE_CAP, main
 
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 ROOT_CONFIG = Path(__file__).resolve().parents[2] / "dark-factory-orchestrator.yaml"
 SCHEDULE_MODE = "merge_test_schedule.mode"
