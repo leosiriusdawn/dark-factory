@@ -38,6 +38,7 @@ from shared.cancel_dispositions import (
     DispositionSource,
     FoldEntry,
     InvalidEntries,
+    MootEntry,
     RepointEntry,
     co_cancelled_entry,
     entries_to_json,
@@ -1358,6 +1359,53 @@ async def test_a_bare_cancel_of_a_cancelled_task_keeps_the_same_status_no_op(
     result = await _cancel(stack, late.parent)
 
     assert result == {'success': True, 'no_op': True, 'task_id': late.parent}
+
+
+_BACKSTOP = 'reconciliation-sweep'
+
+
+async def _backstop_moot(stack: Stack, parent: str, child: str) -> dict[str, Any]:
+    return await stack.interceptor.set_task_status(
+        parent, 'cancelled', stack.root,
+        children={child: {'action': 'moot'}},
+        agent_id=_BACKSTOP,
+        _disposition_source=DispositionSource.BACKSTOP,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_backstop_late_moot_stamps_the_backstop_source(build_stack: StackBuilder) -> None:
+    stack = await build_stack()
+    parent = await stack.seed('cancelled', 'P')
+    child = await stack.seed('pending', 'C', {'spawned_from': parent})
+
+    result = await _backstop_moot(stack, parent, child)
+
+    _assert_late(result, parent)
+    assert result['executed'] == [{'child': child, 'action': 'moot', 'outcome': 'cancelled'}]
+    mooted = await stack.read(child)
+    assert mooted['status'] == 'cancelled'
+    entry = _only_entry(mooted)
+    assert isinstance(entry, MootEntry)
+    assert entry.parent == stack.ref(parent)
+    assert entry.source == DispositionSource.BACKSTOP
+    assert entry.stamped_by == _BACKSTOP
+
+
+@pytest.mark.asyncio
+async def test_a_backstop_disposition_never_cancels_a_live_parent(
+    build_stack: StackBuilder,
+) -> None:
+    stack = await build_stack()
+    parent = await stack.seed('pending', 'P')
+    child = await stack.seed('pending', 'C', {'spawned_from': parent})
+    before = await _snapshot(stack)
+
+    result = await _backstop_moot(stack, parent, child)
+
+    _assert_refusal(result, 'cancel_children_invalid', parent)
+    assert (result['field'], result['value']) == ('status', 'pending'), result
+    await _assert_nothing_written(stack, before, parent)
 
 
 # Comma-separated cancels and commit_planning (PRD §4.10, rows 7-9).
