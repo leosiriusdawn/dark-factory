@@ -22,7 +22,7 @@ from real_task_store import FixtureStore
 from shared.testing_mcp_stub import StubMcpServer
 from shared.testing_own_time import run_on_own_time
 from shared.testing_sockets import refused_port
-from throughput_cohort_fixtures import land_branch, land_fast_forward, land_rebased
+from throughput_cohort_fixtures import land_branch, land_fast_forward, land_rebased, leave_unmerged
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -256,3 +256,107 @@ def test_a_real_child_process_sees_a_fast_forward_landing(repo, systemctl, seed_
     )
 
     assert completed.returncode == STARTED_AFTER, completed.stderr
+
+
+# ── The fallback's not-yet guards and its errors; every unit starts well after any landing ──
+
+FAR_AFTER = int((REBASED + timedelta(days=1)).timestamp())
+UNKNOWN_SHA = 'deadbeef' * 5
+
+
+def _not_landed(out: str, task_id: int) -> bool:
+    return f'task/{task_id} has not landed' in out
+
+
+@pytest.mark.parametrize('metadata', [
+    {'done_provenance': {'kind': 'deterministic-gate', 'escalation_id': 'esc-1-1'}},
+    {},
+], ids=['provenance-without-commit', 'no-provenance'])
+def test_a_done_task_whose_provenance_names_no_commit_is_not_yet(
+    repo, systemctl, seed_task, capsys, metadata,
+):
+    task_id = seed_task('done', metadata)
+    systemctl(_started_at(FAR_AFTER))
+
+    assert _run(UNIT, str(task_id), '--repo', str(repo)) == NOT_YET
+
+    assert _not_landed(capsys.readouterr().out, task_id)
+
+
+def test_a_done_task_whose_commit_is_not_on_main_is_not_yet(
+    repo, systemctl, seed_task, rebased_landing, capsys,
+):
+    _, pre_rebase = rebased_landing
+    task_id = seed_task('done', _merged(pre_rebase))
+    systemctl(_started_at(FAR_AFTER))
+
+    assert _run(UNIT, str(task_id), '--repo', str(repo)) == NOT_YET
+
+    assert _not_landed(capsys.readouterr().out, task_id)
+
+
+def test_a_done_task_whose_commit_the_repo_lacks_is_not_yet(repo, systemctl, seed_task, capsys):
+    task_id = seed_task('done', _merged(UNKNOWN_SHA))
+    systemctl(_started_at(FAR_AFTER))
+
+    assert _run(UNIT, str(task_id), '--repo', str(repo)) == NOT_YET
+
+    assert _not_landed(capsys.readouterr().out, task_id)
+
+
+def test_a_pending_task_with_an_unmerged_branch_is_not_yet(repo, systemctl, seed_task, capsys):
+    task_id = seed_task('pending')
+    leave_unmerged(repo, task_id, LINEAR)
+    systemctl(_started_at(FAR_AFTER))
+
+    assert _run(UNIT, str(task_id), '--repo', str(repo)) == NOT_YET
+
+    assert _not_landed(capsys.readouterr().out, task_id)
+
+
+def test_an_unreachable_task_store_is_an_error_naming_the_task(repo, systemctl, monkeypatch, capsys):
+    systemctl(_started_at(FAR_AFTER))
+
+    with refused_port() as port:
+        monkeypatch.setenv('FUSED_MEMORY_MCP_URL', f'http://127.0.0.1:{port}')
+        assert _run(UNIT, '909', '--repo', str(repo)) == ERROR
+
+    assert 'task 909' in capsys.readouterr().err
+
+
+def test_a_task_the_store_does_not_hold_is_an_error_naming_it(repo, systemctl, seed_task, capsys):
+    absent = seed_task('done', _merged(UNKNOWN_SHA)) + 1
+    systemctl(_started_at(FAR_AFTER))
+
+    assert _run(UNIT, str(absent), '--repo', str(repo)) == ERROR
+
+    assert f'task {absent}' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('commit', ['main', '--output=/tmp/x'], ids=['ref', 'option-shaped'])
+def test_a_provenance_commit_that_is_not_a_hex_object_id_is_an_error(
+    repo, systemctl, seed_task, capsys, commit,
+):
+    task_id = seed_task('done', _merged(commit))
+    systemctl(_started_at(FAR_AFTER))
+
+    assert _run(UNIT, str(task_id), '--repo', str(repo)) == ERROR
+
+    assert f'task {task_id}' in capsys.readouterr().err
+
+
+def test_a_provenance_that_is_not_an_object_is_an_error(repo, systemctl, seed_task, capsys):
+    task_id = seed_task('done', {'done_provenance': 'merged'})
+    systemctl(_started_at(FAR_AFTER))
+
+    assert _run(UNIT, str(task_id), '--repo', str(repo)) == ERROR
+
+    assert f'task {task_id}' in capsys.readouterr().err
+
+
+def test_a_merge_marker_landing_needs_no_task_store(repo, systemctl, monkeypatch):
+    systemctl(_started_at(M + 60))
+
+    with refused_port() as port:
+        monkeypatch.setenv('FUSED_MEMORY_MCP_URL', f'http://127.0.0.1:{port}')
+        assert _run(UNIT, '42', '--repo', str(repo)) == STARTED_AFTER

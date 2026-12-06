@@ -42,6 +42,7 @@ __all__ = [
     'land_branch',
     'land_fast_forward',
     'land_rebased',
+    'leave_unmerged',
     'planted_cohort',
     'revert_merge',
     'seed_tasks',
@@ -261,6 +262,14 @@ def land_rebased(
     _git(root, 'checkout', '-q', 'main')
     _git(root, 'merge', '-q', '--ff-only', branch)
     return _git(root, 'rev-parse', 'HEAD'), pre_rebase
+
+
+def leave_unmerged(root: Path, task_id: int | str, at: datetime) -> str:
+    """Commit a one-commit ``task/<id>`` branch at *at* and leave it unmerged, main checked out; return its sha."""
+    _commit_on_branch(root, task_id, at)
+    branch_commit = _git(root, 'rev-parse', 'HEAD')
+    _git(root, 'checkout', '-q', 'main')
+    return branch_commit
 
 
 def revert_merge(root: Path, merge_sha: str, at: datetime) -> str:
