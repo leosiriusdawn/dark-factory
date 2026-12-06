@@ -5667,11 +5667,11 @@ audit (task 5655) lands while the project's merge gate runs
 `merge_verify_breadth: "full"` (the default): that gate still runs every unit a
 task-role replay skipped, so a task-role false hit cannot land a red on main. A
 project set to `scoped` keeps `task_mode` behind the audit too. The merge role (and `remote_merge_mode`) stays
-behind the audit: `merge_mode: on` waits for task 5655 and task 9094. The audit
-runs test legs only, and
+behind the audit: `merge_mode: on` waits for task 5655 and task 9094.
 `orchestrator/src/orchestrator/merge_lane/gates.py::_type_covered_modules`
-counts a `cache_hit` type unit as coverage, so a replayed pyright unit would be
-neither audited nor re-checked by the pre-advance unscoped type gate. Before flipping a role
+counts a `cache_hit` type unit as coverage, so a replayed pyright unit is not
+re-checked by the pre-advance unscoped type gate; only the audit, which runs every
+module's lint and type legs since task 9094, catches its leak. Before flipping a role
 to `on`, check its `log` window for a `ran_red` unit carrying an
 `evidence_event_id` for a cause the branch's own diff explains; spurious reds (infra kill, worker crash,
 deploy clock, known load flake) do not block the flip.
@@ -5757,7 +5757,7 @@ table names the task that landed each command.
 
 | Lane command | Task | What it does |
 |---|---|---|
-| `verify-cache-audit` | 5655 (ε) | Runs every module's test leg uncached (`DF_VERIFY_CACHE=off`) at the head each lane pass runs from (above). Lint and type legs are not audited until task 9094. A red attributable to a `cache_hit` unit evicts that unit's entries, bumps the streak and returns the leak record as an evidence note; the lane renders it into the fix task it files once the red persists. A repeated pass of the same leak is counted once. A red pass's confirm reruns only the detect's failing tests (`confirm_appends_ids`: `audit-run <module>::<node id> ...`, task 12491); `scripts/offline_lane_soak_report.py --command verify-cache-audit` reports the command's duty in its `sub_run_hours` figure |
+| `verify-cache-audit` | 5655 (ε) | Runs every module's test, lint and type legs uncached (`DF_VERIFY_CACHE=off`) at the head each lane pass runs from (above). A red lint or type leg is named `<module>::__leg__.py::<leg>`, and a narrowed confirm reruns that whole leg. A red attributable to a `cache_hit` unit evicts that unit's entries, bumps the streak and returns the leak record as an evidence note; the lane renders it into the fix task it files once the red persists. A repeated pass of the same leak is counted once. A red pass's confirm reruns only the detect's failing tests (`confirm_appends_ids`: `audit-run <module>::<node id> ...`, task 12491); `scripts/offline_lane_soak_report.py --command verify-cache-audit` reports the command's duty in its `sub_run_hours` figure |
 | `verify-cache-record` | 5656 (ζ1) | Runs every module's test leg with per-test recording on (`orchestrator/src/orchestrator/verify_cache/record_run.py::run_record`). Only a green module is recorded, and its recordings replace that module's earlier ones wholesale. A red module is reported `not recorded` and left to the audit. It exits 1 only when recording itself failed (no verdict, no shard, a malformed shard, or an unreadable tree or registry), never for a red test. It consumes green runs only, so it does not wait for the audit |
 
 The audit plugs into the offline lane's red path through the `on_pass_outcome`
