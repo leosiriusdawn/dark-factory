@@ -865,3 +865,17 @@ cascade's cancels children before parents, so a member that is the head's descen
 before the head (D2's parent-last order applied to the cascade), and §10 gains T10 for
 the batch path. §4.11, row 35, D2 and D11 are unchanged. Corrected before δ (task 8145) is
 planned.
+
+## Corrections (2026-12-06 — task 12951)
+
+The 12876 correction worded the cascade order as "members before the head" at the §4.12 label,
+row 34's pointer to it, the §7 δ row and its own Corrections sentence. The rule is children
+before parents, and a head whose task depends on a member's task is that member's child and is
+cancelled first; those four sites now say so. §7 δ's acceptance now names boundary rows δ's
+architect adds: a two-level cascade, a head that depends on a member, and a member arm that never
+fires or times out. §4.3's held-follow-up batch bullet said the backstop can name a
+`co_cancelled` held follow-up whose own cancel did not land, and T10 listed row 47's `"P,H"` as a
+batch that can file a false residue. The release's promotion drops the follow-up's edge to the
+holder, and a held one is excluded from the view, so the backstop cannot name it; the bullet now
+says so and T10 drops that example. §4.11, §4.12's body, rows 34–35 and 47, D2 and D11 are
+unchanged. Corrected before δ (task 8145) is planned.
