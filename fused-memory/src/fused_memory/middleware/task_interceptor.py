@@ -2475,7 +2475,6 @@ class TaskInterceptor:
                     project_id=resolve_project_id(project_root),
                     project_root=project_root,
                     task_before=before,
-                    reopen_reason=reopen_reason,
                     **_maybe_kwargs(None, cancel_cause=cancel_cause),
                 ),
                 name=f'targeted-recon-{task_id}-{status}',

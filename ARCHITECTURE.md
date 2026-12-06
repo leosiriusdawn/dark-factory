@@ -637,9 +637,10 @@ and are not restated here.
     (`scheduler.py`).
   - **Human `release_workflow`** — `escalation/src/escalation/server.py`,
     which parks only on the no-live-claimant arm.
-  - **Reconciliation** — `_sweep_block_orphan`
-    (`fused-memory/.../reconciliation/targeted.py`), the `deferred → blocked`
-    edge.
+  - **Reconciliation** — the cancel backstop's dead-orchestrator block route,
+    `CancelBackstop._block`
+    (`fused-memory/.../reconciliation/cancel_backstop.py`), the
+    `deferred → blocked` edge.
   - And the generic MCP surface: `set_task_status` validates only that the
     status string is in the vocabulary, so any client can write `blocked` with
     zero orchestrator involvement.

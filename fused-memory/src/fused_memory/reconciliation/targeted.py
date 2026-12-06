@@ -262,18 +262,13 @@ class TargetedReconciler:
         project_id: str,
         task_before: dict,
         project_root: str,
-        reopen_reason: str | None = None,
         cancel_cause: CancelDispositionEntryVariant | None = None,
     ) -> dict:
         """Run targeted reconciliation for a single task state transition.
 
-        ``reopen_reason`` is plumbed from ``TaskInterceptor._apply_status_transition``
-        and consumed by the cancellation-sweep recursion guard: when the sweep
-        auto-cancels a descendant with ``reopen_reason="parent_cancelled:<A>"``,
-        the resulting transition fires this handler again on the descendant,
-        and the guard short-circuits to prevent redundant re-sweep.
         ``cancel_cause`` is the cancel-children entry a fold/moot executor stamped
-        on this task; it reaches ``_on_task_cancelled``'s structured guard.
+        on this task; ``_on_task_cancelled`` reads it so a child the gate itself
+        cancelled is not swept again.
         """
         run_id = str(uuid_mod.uuid4())
         start = datetime.now(UTC)
