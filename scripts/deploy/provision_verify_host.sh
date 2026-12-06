@@ -121,6 +121,7 @@ step_toolchain() {
         || die "this workstation's uv or node version is unreadable, so there is nothing to match"
     remote "$REF_UV_VERSION" "$REF_NODE_VERSION" <<'REMOTE'
 uv_version="$1"; node_version="$2"
+apt_install libatomic1
 mkdir -p "$HOME/.local/bin"
 if [ "$(uv --version 2>/dev/null | cut -d' ' -f2)" != "$uv_version" ]; then
     curl -LsSf "https://astral.sh/uv/$uv_version/install.sh" | env UV_NO_MODIFY_PATH=1 sh
@@ -146,6 +147,7 @@ fi
 for tool in node npm npx; do
     ln -sfn "$HOME/.local/node/bin/$tool" "$HOME/.local/bin/$tool"
 done
+node --version >/dev/null || fail "node $node_version is installed but does not run"
 say "uv $(uv --version | cut -d' ' -f2); node $(node --version); uv-managed CPython 3.13 at $(uv python find --managed-python 3.13)"
 REMOTE
 }
