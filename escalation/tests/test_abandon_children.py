@@ -10,16 +10,32 @@ from typing import Any
 
 import pytest
 from shared.cancel_dispositions import (
+    CANCEL_CHILDREN_SKILL,
     CancelChildrenInvalidReason,
     CancelChildrenRefusalCode,
+    CancelChildrenView,
+    ChildRelation,
+    ChildRow,
     ExternalChild,
     RepointDisposition,
     children_to_json,
+    rows_to_json,
+)
+from shared.task_statuses import TaskStatus
+
+from escalation.abandon_children import (
+    AbandonDispositions,
+    Clear,
+    Refused,
+    ViewUnavailable,
+    WouldRefuse,
+    parse_abandon_dispositions,
+    preflight_verdict,
+    unverified,
 )
 
-from escalation.abandon_children import AbandonDispositions, parse_abandon_dispositions
-
 HEAD = '5869'
+PROJECT = 'dark_factory'
 
 
 def _parse(
@@ -153,3 +169,231 @@ class TestExternalKeys:
         )
 
         assert refusal['reason_code'] == CancelChildrenInvalidReason.INVALID_CHILD_KEY.value
+
+
+P, C1, C2, Q, D1, SUPERSEDER = 100, 101, 102, 200, 201, 300
+
+
+def _row(task_id: int, *, named_superseder: bool = False) -> ChildRow:
+    return ChildRow(
+        id=task_id,
+        project_id=PROJECT,
+        title=f'child {task_id}',
+        status=TaskStatus.PENDING,
+        relation=ChildRelation.DEPENDENT,
+        declared_files_total=0,
+        declared_files_missing_from_main=(),
+        declared_files_missing_from_main_total=0,
+        depends_on_superseder=False,
+        named_superseder=named_superseder,
+        has_live_children=False,
+    )
+
+
+def _view(
+    task_id: int,
+    *rows: ChildRow,
+    status: TaskStatus = TaskStatus.BLOCKED,
+    enforce: bool = True,
+) -> CancelChildrenView:
+    return CancelChildrenView(
+        task_id=task_id,
+        project_id=PROJECT,
+        status=status,
+        children=rows,
+        external_dependents_checked=True,
+        enforce=enforce,
+    )
+
+
+def _carried(
+    children: dict[str, Any] | None, superseded_by: list[int] | None = None
+) -> AbandonDispositions:
+    parsed = parse_abandon_dispositions(
+        children=children,
+        superseded_by=superseded_by,
+        action='abandon',
+        head_task_id=str(P),
+        project_id=PROJECT,
+    )
+    assert isinstance(parsed, AbandonDispositions)
+    return parsed
+
+
+def _map(*keys: int) -> AbandonDispositions:
+    return _carried({str(key): {'action': 'keep'} for key in keys})
+
+
+def _verdict(
+    *views: CancelChildrenView | ViewUnavailable,
+    dispositions: AbandonDispositions | None = None,
+) -> Clear | Refused | WouldRefuse:
+    return preflight_verdict(
+        {view.task_id: view for view in views},
+        head=P,
+        cascade=frozenset(view.task_id for view in views),
+        dispositions=dispositions or AbandonDispositions(),
+    )
+
+
+def _refused(verdict: object, code: CancelChildrenRefusalCode) -> dict[str, Any]:
+    assert isinstance(verdict, Refused), verdict
+    assert verdict.payload['success'] is False
+    assert verdict.payload['error'] == code.value
+    assert verdict.payload['error_type'] == code.error_type
+    return dict(verdict.payload)
+
+
+class TestUndispositioned:
+    def test_an_uncovered_live_child_refuses_under_enforce(self) -> None:
+        row = _row(C2)
+
+        payload = _refused(_verdict(_view(P, row)), CancelChildrenRefusalCode.UNDISPOSITIONED)
+
+        assert payload['task_id'] == str(P)
+        assert payload['undispositioned'] == [str(C2)]
+        assert payload['undispositioned_total'] == 1
+        assert payload['children'] == rows_to_json([row])
+        assert payload['children_total'] == 1
+        assert payload['defaulted_keep'] == []
+        assert payload['external_dependents_checked'] is True
+        assert payload['skill'] == CANCEL_CHILDREN_SKILL
+        assert "resolve_issue(action='abandon', children=" in payload['hint']
+
+    def test_observe_mode_would_refuse_with_the_same_payload(self) -> None:
+        enforced = _refused(_verdict(_view(P, _row(C2))), CancelChildrenRefusalCode.UNDISPOSITIONED)
+
+        verdict = _verdict(_view(P, _row(C2), enforce=False))
+
+        assert isinstance(verdict, WouldRefuse)
+        assert dict(verdict.payload) == enforced
+
+    def test_a_map_covering_every_live_child_is_clear(self) -> None:
+        assert isinstance(_verdict(_view(P, _row(C2)), dispositions=_map(C2)), Clear)
+
+    def test_a_named_superseder_defaults_to_keep(self) -> None:
+        assert isinstance(_verdict(_view(P, _row(SUPERSEDER, named_superseder=True))), Clear)
+
+    def test_the_refusal_lists_the_defaulted_keeps(self) -> None:
+        view = _view(P, _row(C2), _row(SUPERSEDER, named_superseder=True))
+
+        payload = _refused(_verdict(view), CancelChildrenRefusalCode.UNDISPOSITIONED)
+
+        assert payload['undispositioned'] == [str(C2)]
+        assert payload['defaulted_keep'] == [str(SUPERSEDER)]
+
+    def test_a_cascade_member_needs_no_disposition(self) -> None:
+        verdict = _verdict(_view(P, _row(C1), _row(C2)), _view(C1), dispositions=_map(C2))
+
+        assert isinstance(verdict, Clear)
+
+    def test_a_flat_map_covers_every_cascade_parent(self) -> None:
+        verdict = _verdict(_view(P, _row(C2)), _view(Q, _row(D1)), dispositions=_map(C2, D1))
+
+        assert isinstance(verdict, Clear)
+
+    def test_a_member_parent_is_judged_on_its_own_rows(self) -> None:
+        verdict = _verdict(_view(P, _row(C2)), _view(Q, _row(D1)), dispositions=_map(C2))
+
+        payload = _refused(verdict, CancelChildrenRefusalCode.UNDISPOSITIONED)
+        assert payload['task_id'] == str(Q)
+        assert payload['undispositioned'] == [str(D1)]
+
+
+class TestUnknown:
+    @pytest.mark.parametrize('enforce', [True, False])
+    def test_a_key_no_cascade_parent_lists_refuses(self, enforce: bool) -> None:
+        rows = (_row(C2),)
+
+        verdict = _verdict(_view(P, *rows, enforce=enforce), dispositions=_map(C2, 999))
+
+        payload = _refused(verdict, CancelChildrenRefusalCode.UNKNOWN)
+        assert payload['task_id'] == str(P)
+        assert payload['unknown'] == ['999']
+        assert payload['unknown_total'] == 1
+        assert payload['children'] == rows_to_json(rows)
+
+    def test_a_terminal_member_is_not_a_parent(self) -> None:
+        verdict = _verdict(
+            _view(P), _view(Q, _row(D1), status=TaskStatus.CANCELLED), dispositions=_map(D1)
+        )
+
+        payload = _refused(verdict, CancelChildrenRefusalCode.UNKNOWN)
+        assert payload['unknown'] == [str(D1)]
+
+
+class TestCascadeTargets:
+    def test_a_key_that_is_a_cascade_task(self) -> None:
+        verdict = _verdict(_view(P, _row(C1)), _view(C1), dispositions=_map(C1))
+
+        payload = _refused(verdict, CancelChildrenRefusalCode.INVALID)
+        assert payload['reason_code'] == CancelChildrenInvalidReason.CO_CANCELLED_CHILD.value
+        assert payload['field'] == f'children.{C1}'
+        assert payload['task_id'] == str(P)
+
+    @pytest.mark.parametrize(
+        ('children', 'superseded_by', 'field'),
+        [
+            ({str(C2): {'action': 'repoint', 'onto': [Q]}}, None, f'children.{C2}.onto'),
+            ({str(C2): {'action': 'fold', 'into': Q}}, None, f'children.{C2}.into'),
+            ({str(C2): {'action': 'keep'}}, [Q], 'superseded_by'),
+        ],
+        ids=['onto', 'into', 'superseded_by'],
+    )
+    def test_a_target_that_is_a_cascade_task(
+        self, children: dict[str, Any], superseded_by: list[int] | None, field: str
+    ) -> None:
+        verdict = _verdict(
+            _view(P, _row(C2)), _view(Q), dispositions=_carried(children, superseded_by)
+        )
+
+        payload = _refused(verdict, CancelChildrenRefusalCode.INVALID)
+        assert payload['reason_code'] == CancelChildrenInvalidReason.TARGET_CANCELLED.value
+        assert payload['field'] == field
+        assert payload['value'] == Q
+
+
+class TestTerminalHead:
+    @pytest.mark.parametrize('status', [TaskStatus.CANCELLED, TaskStatus.DONE])
+    def test_a_terminal_head_carrying_dispositions(self, status: TaskStatus) -> None:
+        verdict = _verdict(_view(P, _row(C2), status=status), dispositions=_map(C2))
+
+        payload = _refused(verdict, CancelChildrenRefusalCode.PARENT_TERMINAL)
+        assert payload['task_id'] == str(P)
+        assert payload['status'] == status.value
+        assert f"set_task_status({P}, 'cancelled', children=" in payload['hint']
+        assert 'close_only' in payload['hint']
+
+    def test_a_terminal_head_carrying_nothing_is_not_judged(self) -> None:
+        verdict = _verdict(_view(P, _row(C2), status=TaskStatus.DONE))
+
+        assert isinstance(verdict, Clear)
+
+    def test_a_terminal_head_carrying_nothing_still_checks_members(self) -> None:
+        verdict = _verdict(_view(P, status=TaskStatus.DONE), _view(Q, _row(D1)))
+
+        payload = _refused(verdict, CancelChildrenRefusalCode.UNDISPOSITIONED)
+        assert payload['task_id'] == str(Q)
+
+
+class TestUnverified:
+    def test_an_unavailable_view_refuses_unverified(self) -> None:
+        verdict = _verdict(
+            _view(P, status=TaskStatus.CANCELLED),
+            ViewUnavailable(task_id=Q, reason='fused-memory unreachable'),
+            dispositions=_map(C2),
+        )
+
+        payload = _refused(verdict, CancelChildrenRefusalCode.UNVERIFIED)
+        assert str(Q) in payload['reason']
+        assert 'fused-memory unreachable' in payload['reason']
+
+    def test_unverified_payload(self) -> None:
+        verdict = unverified('timed out', task_id=str(P))
+
+        payload = _refused(verdict, CancelChildrenRefusalCode.UNVERIFIED)
+        assert payload['error_type'] == 'CancelChildrenUnverified'
+        assert payload['reason'] == 'timed out'
+        assert payload['task_id'] == str(P)
+        assert 'retry' in payload['hint']
+        assert 'set_task_status' in payload['hint']
