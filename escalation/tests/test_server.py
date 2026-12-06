@@ -48,6 +48,8 @@ from escalation.server import (
     create_server,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Cross-package orchestrator imports — used by the merge-tool test classes.
 # Guarded so the rest of the file is still collected when the orchestrator

@@ -38,6 +38,7 @@ except ImportError:
 
 pytestmark = [
     pytest.mark.asyncio,
+    pytest.mark.medium,
     pytest.mark.skipif(
         not _ORCHESTRATOR_AVAILABLE, reason='orchestrator package not installed'
     ),
