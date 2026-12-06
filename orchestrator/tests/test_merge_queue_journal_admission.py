@@ -33,6 +33,7 @@ from orchestrator.merge_lane.types import (
     MergeLaneName,
     MergeOutcome,
     MergeRequest,
+    OperatorMergeCancel,
     QueuedBranch,
 )
 from orchestrator.merge_lane.worker import SpeculativeMergeWorker
@@ -310,6 +311,39 @@ async def test_a_terminal_before_buffering_removes_the_accepted_record(
     assert store.load() == []
 
 
+async def test_an_operator_cancel_before_buffering_abandons_the_journaled_request(
+    tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
+) -> None:
+    store_path = tmp_path / 'data' / 'merge_queue.json'
+    store = MergeQueueStore(store_path)
+    queue = JournaledMergeQueue(store)
+    req = await accepted_request(git_ops, lane_config, queue, '204')
+    lane = SpeculativeMergeWorker(git_ops, queue, merge_store=store, verifier=FakeVerifier())
+
+    verdict = lane.cancel_request(req.request_id)
+    await asyncio.sleep(0)
+
+    assert verdict.cancelled
+    assert store.load() == []
+    report = await recover_from_a_fresh_process(store_path, git_ops, lane_config)
+    assert report['recovered'] == 0, report
+
+
+async def test_a_shutdown_cancel_before_buffering_keeps_the_request_for_recovery(
+    tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
+) -> None:
+    store_path = tmp_path / 'data' / 'merge_queue.json'
+    store = MergeQueueStore(store_path)
+    queue = JournaledMergeQueue(store)
+    req = await accepted_request(git_ops, lane_config, queue, '205')
+
+    await settle_and_yield(req, lambda fut: fut.cancel())
+
+    assert [record.request_id for record in store.load()] == [req.request_id]
+    report = await recover_from_a_fresh_process(store_path, git_ops, lane_config)
+    assert report['recovered'] == 1, report
+
+
 def put_shutdown_sentinel(queue: asyncio.Queue[Any]) -> None:
     """Put the ``None`` that the worker's stop() puts to wake its merger."""
     queue.put_nowait(None)
@@ -333,6 +367,10 @@ async def test_the_shutdown_sentinel_is_not_journaled(tmp_path: Path) -> None:
 @pytest.mark.parametrize(('settle', 'shut_down', 'survives'), [
     pytest.param(lambda fut: None, False, False, id='still-pending'),
     pytest.param(lambda fut: fut.cancel(), False, True, id='cancelled'),
+    pytest.param(
+        lambda fut: fut.cancel(OperatorMergeCancel('mr-x')), False, False,
+        id='operator-cancelled',
+    ),
     pytest.param(
         lambda fut: fut.set_result(MergeOutcome('blocked', reason=MERGE_WORKER_SHUTDOWN_REASON)),
         True, True, id='shutdown-outcome',
