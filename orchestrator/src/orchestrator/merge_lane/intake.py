@@ -147,6 +147,11 @@ async def enqueue_merge_request(
     with no corresponding worker pickup.  Losing the event is less confusing
     than a stale "queued" row that persists until the TTL expires.
 
+    The request is crash-durable from that put when *queue* is the harness's
+    ``merge_lane/queue_store.py::JournaledMergeQueue``, which journals each
+    request it accepts.  The merger's later re-admit when it buffers the
+    request is an idempotent second write.
+
     If ``event_store`` is None the request is still enqueued; emission is
     silently skipped (mirrors the None-safe pattern used by
     ``_emit_merge_attempt``).

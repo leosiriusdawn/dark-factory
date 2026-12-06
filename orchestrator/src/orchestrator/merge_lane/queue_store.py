@@ -232,7 +232,7 @@ class MergeQueueStore:
     # Public API
     # ------------------------------------------------------------------
 
-    def admit(self, req: MergeRequest) -> None:  # type: ignore[type-arg]
+    def admit(self, req: MergeRequest) -> None:
         """Journal *req* as accepted by the lane, and remove it at its final terminal.
 
         The removal runs when ``req.result`` settles, unless the request
@@ -261,7 +261,7 @@ class MergeQueueStore:
                 exc_info=True,
             )
 
-    def rerecord_admitted(self, req: MergeRequest) -> None:  # type: ignore[type-arg]
+    def rerecord_admitted(self, req: MergeRequest) -> None:
         """Re-record *req* when it is admitted and unsettled (a relane); else write nothing.
 
         Fail-open, as :meth:`admit` is.
@@ -269,7 +269,7 @@ class MergeQueueStore:
         if req.request_id in self._admitted_request_ids:
             self._record_fail_open(req)
 
-    def _record_fail_open(self, req: MergeRequest) -> None:  # type: ignore[type-arg]
+    def _record_fail_open(self, req: MergeRequest) -> None:
         try:
             self.record(req)
         except Exception:
@@ -479,6 +479,26 @@ class MergeQueueStore:
             )
         except OSError as exc:
             logger.warning('merge_queue_store: failed to save journal: %s', exc)
+
+
+class JournaledMergeQueue(asyncio.Queue[MergeRequest]):
+    """The lane's merge queue, durable from acceptance.
+
+    Every :class:`MergeRequest` put on it is admitted to *store*
+    (:meth:`MergeQueueStore.admit`) as it is queued; ``put`` delegates to
+    :meth:`put_nowait`, so both paths admit.  A worker requeue re-puts a
+    request already admitted, which re-admits it idempotently.  Anything else,
+    such as ``stop()``'s ``None`` sentinel, passes through un-journaled.
+    """
+
+    def __init__(self, store: MergeQueueStore) -> None:
+        super().__init__()
+        self._store = store
+
+    def put_nowait(self, item: MergeRequest) -> None:
+        if isinstance(item, MergeRequest):
+            self._store.admit(item)
+        super().put_nowait(item)
 
 
 # ---------------------------------------------------------------------------

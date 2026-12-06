@@ -310,11 +310,16 @@ async def test_a_terminal_before_buffering_removes_the_accepted_record(
     assert store.load() == []
 
 
+def put_shutdown_sentinel(queue: asyncio.Queue[Any]) -> None:
+    """Put the ``None`` that the worker's stop() puts to wake its merger."""
+    queue.put_nowait(None)
+
+
 async def test_the_shutdown_sentinel_is_not_journaled(tmp_path: Path) -> None:
     store = MergeQueueStore(tmp_path / 'data' / 'merge_queue.json')
     queue = JournaledMergeQueue(store)
 
-    queue.put_nowait(None)
+    put_shutdown_sentinel(queue)
 
     assert store.load() == []
     assert queue.get_nowait() is None
