@@ -7,6 +7,7 @@ be dispatched or re-pended.
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -16,7 +17,8 @@ import pytest
 from escalation.queue import EscalationQueue
 
 from orchestrator.config import OrchestratorConfig
-from orchestrator.scheduler import _CONTINUE, Scheduler, TickContext
+from orchestrator.overrides import OverrideStore
+from orchestrator.scheduler import _CONTINUE, Scheduler, SchedulerCallbacks, TickContext
 
 FIXED_DT = datetime(2026, 7, 10, 12, 0, 0, tzinfo=UTC)
 
@@ -131,3 +133,74 @@ class TestStrandedBlockedSweep:
         await rig.sweep(_BLOCKED_ORIGINAL, {})
 
         rig.set_task_status.assert_awaited_once_with('7', 'pending')
+
+
+def _holding_7(task: dict[str, Any], _status_map: dict[str, str]) -> bool:
+    return str(task['id']) == '7'
+
+
+def _consulting_scheduler(
+    tasks: list[dict[str, Any]], hook: AsyncMock, *, override_store: OverrideStore | None = None
+) -> Scheduler:
+    scheduler = Scheduler(
+        OrchestratorConfig(max_per_module=1),
+        callbacks=SchedulerCallbacks(auto_eval_pair_gate=hook),
+        override_store=override_store,
+    )
+    scheduler.finish_startup()
+    scheduler.get_tasks = AsyncMock(return_value=tasks)
+    return scheduler
+
+
+_UNPAIRED = _pending('A', {})
+
+
+@pytest.mark.asyncio
+class TestPairGateConsult:
+    async def test_only_paired_candidates_are_consulted_and_a_withheld_one_is_skipped(self) -> None:
+        hook = AsyncMock(side_effect=_holding_7)
+        scheduler = _consulting_scheduler([_ORIGINAL, _UNPAIRED], hook)
+
+        result = await scheduler.acquire_next()
+
+        assert result is not None
+        assert result.task_id == 'A'
+        assert not scheduler.lock_table.is_held('7')
+        consulted = [call.args for call in hook.await_args_list]
+        assert [str(task['id']) for task, _ in consulted] == ['7']
+        status_map = consulted[0][1]
+        assert status_map['7'] == 'pending'
+        assert status_map['A'] == 'pending'
+
+    async def test_withheld_lone_candidate_dispatches_nothing(self) -> None:
+        scheduler = _consulting_scheduler([_ORIGINAL], AsyncMock(side_effect=_holding_7))
+
+        assert await scheduler.acquire_next() is None
+
+    async def test_raising_consult_fails_open_with_a_warning(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        scheduler = _consulting_scheduler([_ORIGINAL], AsyncMock(side_effect=RuntimeError('boom')))
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.scheduler'):
+            result = await scheduler.acquire_next()
+
+        assert result is not None
+        assert result.task_id == '7'
+        assert any(
+            record.levelno == logging.WARNING and '7' in record.getMessage()
+            for record in caplog.records
+        )
+
+    async def test_withheld_pinned_task_is_not_dispatched_by_the_pin_loop(self, tmp_path: Path) -> None:
+        store = OverrideStore(tmp_path / 'o.db')
+        store.set_override('/proj', '7', pinned=True, pin_order=0)
+        scheduler = _consulting_scheduler(
+            [_ORIGINAL], AsyncMock(side_effect=_holding_7), override_store=store,
+        )
+        scheduler._project_root = '/proj'
+
+        result = await scheduler.acquire_next()
+
+        assert result is None or result.task_id != '7'
+        assert not scheduler.lock_table.is_held('7')
