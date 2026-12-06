@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from _work_count import instructions_to_run, per_item_growth
 from escalation.models import RESOLUTION_CLASSES
 
 from dashboard.data.escalation_analytics import build_escalation_analytics, load_regime_markers
@@ -1317,117 +1318,88 @@ class TestArchivesReached:
 
 
 # ---------------------------------------------------------------------------
-# step-16: row 7 — perf: cold ~10k-record build_escalation_analytics() < 5s
+# PRD boundary row 7: the corpus walk and analytics build stay linear in the corpus
 # ---------------------------------------------------------------------------
 
-_PERF_SOURCES = ('implementer', 'architect', 'orchestrator-merge-worker', 'harness-orphan-reaper')
-_PERF_RESOLVERS = (
+_CORPUS_SOURCES = ('implementer', 'architect', 'orchestrator-merge-worker', 'harness-orphan-reaper')
+_CORPUS_RESOLVERS = (
     'interactive', 'escalation-watcher-auto', 'auto-dismissed',
-    'harness-orphan-reaper', 'l2-cascade:esc-perf-anchor', 'claude-task-9-steward',
+    'harness-orphan-reaper', 'l2-cascade:esc-scale-2', 'claude-task-9-steward',
 )
+_CORPUS_TASKS = 4
 
 
-def _write_perf_archive(esc_dir: Path, now: datetime, n: int) -> int:
-    """Write *n* synthetic escalation records spread across dated subdirs.
+def _write_scaling_corpus(esc_dir: Path, now: datetime, n: int) -> int:
+    """Write *n* deterministic records, ~10% pending, and return the terminal count.
 
-    Deterministic (no RNG, for a reproducible perf run): mixed levels
-    (0/1/2), mixed ``agent_role`` sources, mixed ``resolved_by`` tiers,
-    ~90% terminal (resolved/dismissed, resolved_at spread across ~90
-    distinct ``archive/YYYY-MM-DD`` dirs) / ~10% pending (root-tier).
-    ``task_id`` repeats with a small period so the workflow block's
-    per-task churn scan sees realistic (bounded, not O(n) group size)
-    re-filing groups. Returns the terminal (resolved/dismissed) count.
+    Every record re-files one of ``_CORPUS_TASKS`` tasks and every level-2 record
+    folds its two predecessors, so per-task churn groups and member lookups grow
+    with *n* and a scan quadratic in either shows up as growth in work per record.
     """
     terminal_count = 0
     for i in range(n):
         is_pending = i % 10 == 9
         timestamp = now - timedelta(days=90 - (i % 90), hours=i % 24, minutes=i % 60)
         esc = {
-            'id': f'esc-perf-{i}', 'task_id': f'perf-{i % 4000}',
-            'agent_role': _PERF_SOURCES[i % len(_PERF_SOURCES)],
-            'severity': 'info', 'category': 'cleanup_needed', 'summary': 'perf fixture',
+            'id': f'esc-scale-{i}', 'task_id': f'scale-{i % _CORPUS_TASKS}',
+            'agent_role': _CORPUS_SOURCES[i % len(_CORPUS_SOURCES)],
+            'severity': 'info', 'category': 'cleanup_needed', 'summary': 'scaling fixture',
             'timestamp': _iso(timestamp),
             'status': 'pending' if is_pending else ('dismissed' if i % 2 == 0 else 'resolved'),
             'level': i % 3,
         }
+        if esc['level'] == 2:
+            esc['members'] = [f'esc-scale-{i - 1}', f'esc-scale-{i - 2}']
         if not is_pending:
             esc['resolved_at'] = _iso(timestamp + timedelta(hours=1 + i % 48))
-            esc['resolved_by'] = _PERF_RESOLVERS[i % len(_PERF_RESOLVERS)]
+            esc['resolved_by'] = _CORPUS_RESOLVERS[i % len(_CORPUS_RESOLVERS)]
             terminal_count += 1
         _write_escalation(esc_dir, esc, archived=not is_pending)
     return terminal_count
 
 
-class TestBuildEscalationAnalyticsPerf:
-    """PRD boundary row 7: a cold ~10k-record archive walk stays within a
-    CPU-time budget.
+class TestEscalationAnalyticsScaling:
+    """PRD row 7: the walk and build execute a constant amount of bytecode per added record."""
 
-    This is an O(n^2) archive-walk regression guard, not a wall-clock SLA
-    — see the in-body comment on the assertion for why the measure is
-    CPU time rather than wall-clock, and how the budget was derived.
-    """
-
-    def test_cold_10k_archive_cpu_budget(self, tmp_path):
-        import time
-
-
+    def test_work_per_added_record_does_not_grow_with_the_corpus(self, tmp_path):
         now = golden_now()
-        esc_dir = tmp_path / 'escalations'
-        terminal_count = _write_perf_archive(esc_dir, now, 10_000)
+        n = 100
+        corpora = {}
+        for size in (n, 2 * n, 4 * n):
+            corpora[size] = tmp_path / f'corpus-{size}' / 'escalations'
+            _write_scaling_corpus(corpora[size], now, size)
+        runs_db = _make_runs_db(tmp_path, [])
 
-        runs_db = _make_runs_db(tmp_path, [
-            ('perf-done-1', 'done', f'{(now - timedelta(days=1)).date().isoformat()}T09:00:00+00:00'),
-        ])
-
-        started = time.process_time()
-        result = _analytics([('dark_factory', esc_dir, runs_db)], now=now)
-        cpu_elapsed = time.process_time() - started
-
-        # The bound guards against an O(n^2) archive-walk regression, NOT a
-        # wall-clock SLA. A wall-clock (time.monotonic) budget here proved
-        # contention-sensitive twice: first to intra-process xdist worker
-        # contention (task 2702/2722, observed 8.32s/5.05s against a then-5s
-        # bound, widened to 15s and gated to single-worker-only), then to
-        # cross-worktree contention from concurrent orchestrator verifies on
-        # the same host (task 3344, observed 34.78s single-worker against
-        # the widened 15s bound; nproc=32 with loadavg 78-138 at the time).
-        # time.process_time() measures actual CPU seconds consumed by this
-        # process — it excludes time spent waiting for a CPU slot or for
-        # disk I/O while other processes (xdist workers, sibling worktree
-        # verifies) are scheduled, so it stays stable regardless of host
-        # contention while still catching a real O(n^2) blowup. No
-        # single-worker gate is needed: the measure itself is
-        # contention-insensitive. The correctness assertions below always
-        # run, including under xdist.
-        #
-        # Budget derivation (task 3344 amendment): observed 0.81-1.09s CPU
-        # across 4 repeated runs on this dev host, taken *while* it was
-        # itself under heavy contention (32 cores, loadavg 150+) — if
-        # anything an overestimate of a quiet-host baseline, since
-        # process_time is expected to be stable regardless of load. Budget
-        # is 5.0s, ~5x that observed baseline: enough slack for slower or
-        # differently-provisioned CI hardware, tight enough that a real
-        # O(n^2) blowup at 10k records — which would cost orders of
-        # magnitude more CPU, not a small multiple — still trips it.
-        assert cpu_elapsed < 5.0, (
-            f'cold build_escalation_analytics used {cpu_elapsed:.2f}s of CPU time '
-            '(budget 5.0s)'
+        growth = per_item_growth(
+            lambda size: instructions_to_run(
+                lambda: _analytics([('dark_factory', corpora[size], runs_db)], now=now)
+            ),
+            n,
         )
 
-        # Well-formed at scale: parse_failures==0 (every fixture record is
-        # valid), one per-project entry with non-empty samples.
-        assert result['parse_failures'] == 0
-        assert len(result['per_project']) == 1
-        project = result['per_project'][0]
-        assert project['project'] == 'dark_factory'
-        samples = project['lifespan']['samples']
-        assert len(samples) > 0
+        assert growth <= 1.1, (
+            f'work per added record grows {growth:.3f}x from {n}-{2 * n} to {2 * n}-{4 * n} records: '
+            'the corpus walk or analytics build has gone superlinear'
+        )
 
-        # terminal_count (9000) is below the default downsample_threshold
-        # (10_000) at this scale, so samples must carry every terminal
-        # record 1:1 — no downsampling triggered.
-        assert len(samples) == terminal_count
-        assert 'samples_downsampled' not in project['lifespan']
+    def test_the_scaling_corpus_is_read_whole_and_kept_at_the_threshold(self, tmp_path):
+        now = golden_now()
+        esc_dir = tmp_path / 'escalations'
+        terminal_count = _write_scaling_corpus(esc_dir, now, 100)
+        runs_db = _make_runs_db(tmp_path, [])
+
+        result = _analytics(
+            [('dark_factory', esc_dir, runs_db)], now=now, downsample_threshold=terminal_count,
+        )
+
+        assert result['parse_failures'] == 0
+        assert [p['project'] for p in result['per_project']] == ['dark_factory']
+        lifespan = result['per_project'][0]['lifespan']
+        assert len(lifespan['samples']) == terminal_count > 0
+        assert 'samples_downsampled' not in lifespan
+        assert 'samples_total' not in lifespan
+        assert lifespan['l1_to_l2_promotion']['count'] > 0
+        assert result['per_project'][0]['workflow']['churn_daily']
 
 
 # ---------------------------------------------------------------------------
