@@ -917,22 +917,16 @@ class TestAStartRefusedByItsPlanIsNotLockContention:
         for _ in range(3):
             rig.scheduler.note_uncounted_requeue(task_id)
 
-    @pytest.mark.parametrize('refused_by', ['plan', 'locks'])
-    async def test_the_scored_scan_neither_skips_nor_parks_a_plan_refusal(
-        self, tmp_path, monkeypatch, refused_by,
-    ):
-        rig = self._rig(tmp_path, monkeypatch)
+    def _holder_refusing_n(self, rig: Rig, refused_by: str) -> dict:
+        """The running holder of f.py: sealed S beside an escaped N (its plan refuses), or writer W (its locks refuse)."""
         if refused_by == 'plan':
             rig.sealed('S', 'f.py')
             self._escape(rig, 'N')
-            holder = running('S', 'f.py')
-        else:
-            rig.writer('W', 'f.py')
-            holder = running('W', 'f.py')
-        offer(rig.scheduler, holder, pending('N', 'f.py'))
+            return running('S', 'f.py')
+        rig.writer('W', 'f.py')
+        return running('W', 'f.py')
 
-        assert await rig.scheduler.acquire_next() is None
-
+    def _assert_n_bumped_only_if_contended(self, rig: Rig, refused_by: str) -> None:
         skipped = [
             event for event in rig.store.fetch_events_by_type(EventType.task_skipped)
             if event['task_id'] == 'N'
@@ -941,6 +935,34 @@ class TestAStartRefusedByItsPlanIsNotLockContention:
         contended = refused_by == 'locks'
         assert bool(skipped) is contended
         assert parked is contended
+
+    @pytest.mark.parametrize('refused_by', ['plan', 'locks'])
+    async def test_the_scored_scan_neither_skips_nor_parks_a_plan_refusal(
+        self, tmp_path, monkeypatch, refused_by,
+    ):
+        rig = self._rig(tmp_path, monkeypatch)
+        offer(rig.scheduler, self._holder_refusing_n(rig, refused_by), pending('N', 'f.py'))
+
+        assert await rig.scheduler.acquire_next() is None
+
+        self._assert_n_bumped_only_if_contended(rig, refused_by)
+
+    @pytest.mark.parametrize('refused_by', ['plan', 'locks'])
+    async def test_a_lower_ranked_winner_neither_skips_nor_parks_a_plan_refused_top(
+        self, tmp_path, monkeypatch, refused_by,
+    ):
+        rig = self._rig(tmp_path, monkeypatch)
+        offer(
+            rig.scheduler,
+            self._holder_refusing_n(rig, refused_by),
+            pending('N', 'f.py', priority='high'),
+            pending('M', 'm.py', priority='low'),
+        )
+
+        assignment = await rig.scheduler.acquire_next()
+
+        assert assignment is not None and assignment.task_id == 'M'
+        self._assert_n_bumped_only_if_contended(rig, refused_by)
 
     async def test_a_pin_refused_by_its_plan_neither_reserves_nor_reports_blocked(self, tmp_path, monkeypatch):
         rig = self._rig(tmp_path, monkeypatch, pinned=('P',))
