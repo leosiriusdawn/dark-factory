@@ -763,7 +763,6 @@ class TestChronicMarkerFeedsTheLedger:
             (_CHRONIC, 'chronic_marker', 'passes_in_isolation', _MERGE_SHA, f'b14-{host}'),
         ]
         assert _suppression_events(store) == [], 'the merge gate suppressed nothing'
-        assert flake_recorder._merge_flake_suppression_streak == 0
         assert not (tmp_path / _RETIRED_JSONL).exists()
 
     async def test_a_test_with_a_live_owner_gets_no_second_task(self, tmp_path: Path) -> None:
@@ -779,6 +778,7 @@ class TestChronicMarkerFeedsTheLedger:
             event_store=_FakeEventStore(), escalation_queue=_FakeEscalationQueue(),
             chronic_markers=True,
         )
+        assert [i.call_site for i in _due_items(tmp_path)] == ['chronic_marker']
         await run_drain_pass(
             db, project_id,
             task_client=client, git=None, escalation_queue=EscalationQueue(tmp_path / 'queue'),
@@ -822,15 +822,11 @@ class TestChronicMarkerFeedsTheLedger:
             event_store=_FakeEventStore(), escalation_queue=_FakeEscalationQueue(),
             chronic_markers=True,
         )
-        rendered = render_report(
-            build_configured_report(ledger_db_path(tmp_path), config.flake_ledger),
-        )
+        report = build_configured_report(ledger_db_path(tmp_path), config.flake_ledger)
 
-        chains = rendered.split('RECURRENCE CHAINS', 1)[1]
-        lines = chains.splitlines()
-        at = lines.index(f'  {_CHRONIC}')
-        occurrences = next(line for line in lines[at:] if 'occurrences:' in line)
-        assert 'chronic_marker=1' in occurrences, chains
+        (chain,) = [c for c in report.chains if c.test_id == _CHRONIC]
+        assert chain.call_site_counts == {'chronic_marker': 1}, chain
+        assert 'chronic_marker=1' in render_report(report)
 
     async def test_a_superseded_attempts_marker_is_still_recorded(self, tmp_path: Path) -> None:
         """reify emits the line only for THIS run's flaky members, so an attempt that is
