@@ -1058,18 +1058,18 @@ class TestTopicAnchoredRecallReloadTier:
         """The live-read property that MAKES the green-tier classification honest."""
         from fused_memory.services.topic_anchor import resolve_topic_anchor_enabled
 
-        memory_service = types.SimpleNamespace(config=FusedMemoryConfig())
-        assert memory_service.config.reconciliation.topic_anchored_recall_enabled is True
-        assert resolve_topic_anchor_enabled(memory_service) is True
+        config = FusedMemoryConfig()
+        assert config.reconciliation.topic_anchored_recall_enabled is True
+        assert resolve_topic_anchor_enabled(config.reconciliation) is True
 
         fresh = FusedMemoryConfig()
         object.__setattr__(fresh.reconciliation, 'topic_anchored_recall_enabled', False)
 
-        report = apply_reload(memory_service.config, fresh)
+        report = apply_reload(config, fresh)
 
         assert 'reconciliation.topic_anchored_recall_enabled' in report['applied']
-        # No service reconstruction: the SAME object now resolves differently.
-        assert resolve_topic_anchor_enabled(memory_service) is False
+        # No reconstruction: the SAME config object now resolves differently.
+        assert resolve_topic_anchor_enabled(config.reconciliation) is False
 
     @pytest.mark.asyncio
     async def test_flip_changes_the_next_searchs_behaviour(self, mock_config, build_memory_service):
