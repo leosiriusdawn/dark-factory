@@ -704,6 +704,22 @@ MERGE_BASE_NEGATIVE_CONTROL_NOTE = (
     'commit is an ancestor of a branch tip before cherry-picking.'
 )
 
+# Task 4815's measured false positive: paragraph 3 of Mem0 4fe669f6-cbfa-464b-8b1f-947def6724ea, deleted token restored.
+TOOL_ENUMERATION_NEGATIVE_CONTROL_NOTE = (
+    'WHY AN IN-SERVER GUARD CANNOT WORK HERE: every sanctioned architect exit '
+    '\u2014 confirm_plan and the whole family of terminal report_* rejection tools '
+    '(report_task_already_done, report_unactionable_task, '
+    'report_blocking_dependency) \u2014 lives ON the plan-tools server. When that '
+    'server is the missing thing, the entire structured-exit vocabulary is '
+    'unreachable by construction.'
+)
+
+# Task 4898: an on-topic note naming only the private handler, the cluster's one sufficient phrase.
+HANDLER_NAME_SUFFICIENT_NOTE = (
+    "The architect's already-done exit is validated in "
+    '_handle_already_done_report before the task is closed.'
+)
+
 
 # ---------------------------------------------------------------------------
 # Shared xdist worker-id resolver
