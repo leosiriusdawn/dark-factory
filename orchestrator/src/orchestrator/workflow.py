@@ -11802,8 +11802,8 @@ class TaskWorkflow:
         """Best-effort chronic pool-infra flake auto-file after a verify
         completes (task 2358).
 
-        Detects a chronic flake from *verify_result*'s ``test_output`` (a
-        CHRONIC-FLAKY marker) and/or the on-disk flaky ledger, and
+        Detects a chronic flake from *verify_result*'s ``test_output``
+        (reify's chronic-flaky WARNING line) and/or the on-disk flaky ledger, and
         auto-files a non-blocking, medium-priority De-flake fix task — see
         ``chronic_flake.py``'s module docstring for the full policy.
 

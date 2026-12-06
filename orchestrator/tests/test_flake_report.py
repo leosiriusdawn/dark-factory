@@ -527,7 +527,7 @@ class TestChains:
         return lambda test_id: rows.get(test_id)
 
     def test_a_test_with_occurrences_but_no_debt_row_still_appears(self):
-        # This is what makes task κ's signal observable: a CHRONIC-FLAKY marker produces
+        # This is what makes task κ's signal observable: a reify chronic-flaky WARNING line produces
         # an occurrence BEFORE any debt exists, and κ's acceptance is that it appears in
         # THE REPORT (and files no second de-flake task).
         occurrences = [_occ(test_id='tests/test_new.py::test_x')]
