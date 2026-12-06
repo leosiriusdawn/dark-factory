@@ -21,7 +21,12 @@ def _free_tool_id() -> int:
 
 
 def instructions_to_run(fn: Callable[[], object]) -> int:
-    """How many bytecode instructions the calling thread executes while running `fn`."""
+    """How many bytecode instructions the calling thread executes while running `fn`.
+
+    Work done inside a C function counts as the one instruction that called it, so
+    a quadratic built from C calls in a per-item loop (`list.index`, `in` on a list,
+    `sorted`) does not register.
+    """
     thread = threading.get_ident()
     count = 0
 
