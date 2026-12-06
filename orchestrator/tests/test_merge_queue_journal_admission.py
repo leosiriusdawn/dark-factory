@@ -1,0 +1,241 @@
+"""The durable merge journal's admission lifecycle (task 4839).
+
+A request is admitted to ``MergeQueueStore`` the moment the lane accepts it, and
+the store itself removes the record when the request settles through a terminal
+that does not survive a restart. Every case observes the journal only through
+``MergeQueueStore.load()``, the view the next start recovers from.
+"""
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from orchestrator.config import OrchestratorConfig
+from orchestrator.merge_lane.queue_store import (
+    MERGE_WORKER_SHUTDOWN_REASON,
+    MergeQueueStore,
+    resolved_with_shutdown,
+    survives_restart,
+)
+from orchestrator.merge_lane.types import (
+    GroupMergeRequest,
+    MergeLaneName,
+    MergeOutcome,
+    MergeRequest,
+    QueuedBranch,
+)
+
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
+
+SettleFuture = Callable[[asyncio.Future[MergeOutcome]], object]
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> MergeQueueStore:
+    return MergeQueueStore(tmp_path / 'data' / 'merge_queue.json')
+
+
+def make_request(
+    tmp_path: Path, task_id: str, *, lane: MergeLaneName = 'normal', module_configs: list[Any] | None = None,
+) -> MergeRequest:
+    config = OrchestratorConfig(project_root=tmp_path)
+    return MergeRequest(
+        task_id=task_id,
+        branch=QueuedBranch.parse(task_id, config.git.branch_prefix),
+        worktree=tmp_path,
+        pre_rebased=False,
+        task_files=None,
+        module_configs=module_configs if module_configs is not None else [],
+        config=config,
+        result=asyncio.get_running_loop().create_future(),
+        snapshot_tip='a' * 40,
+        lane=lane,
+    )
+
+
+def journaled(store: MergeQueueStore) -> dict[str, tuple[str, str | None]]:
+    return {record.request_id: (record.lane, record.snapshot_tip) for record in store.load()}
+
+
+async def settle_and_yield(req: MergeRequest, settle: SettleFuture) -> None:
+    settle(req.result)
+    await asyncio.sleep(0)
+
+
+def shut_down(fut: asyncio.Future[MergeOutcome]) -> None:
+    fut.set_result(MergeOutcome('blocked', reason=MERGE_WORKER_SHUTDOWN_REASON))
+
+
+# ---------------------------------------------------------------------------
+# Admission records the request, and the store removes it at a final terminal
+# ---------------------------------------------------------------------------
+
+
+async def test_an_admitted_request_is_journaled_with_its_lane_and_tip(
+    tmp_path: Path, store: MergeQueueStore,
+) -> None:
+    req = make_request(tmp_path, '101', lane='high')
+
+    store.admit(req)
+
+    assert journaled(store) == {req.request_id: ('high', 'a' * 40)}
+
+
+@pytest.mark.parametrize('settle', [
+    pytest.param(lambda fut: fut.set_result(MergeOutcome('done')), id='done'),
+    pytest.param(lambda fut: fut.set_result(MergeOutcome('superseded')), id='superseded'),
+    pytest.param(
+        lambda fut: fut.set_result(MergeOutcome('blocked', reason='merge conflict')),
+        id='other-blocked',
+    ),
+    pytest.param(lambda fut: fut.set_exception(RuntimeError('merger error')), id='exception'),
+])
+async def test_a_final_terminal_removes_the_admitted_record(
+    tmp_path: Path, store: MergeQueueStore, settle: SettleFuture,
+) -> None:
+    req = make_request(tmp_path, '102')
+    store.admit(req)
+
+    await settle_and_yield(req, settle)
+
+    assert journaled(store) == {}
+
+
+@pytest.mark.parametrize('settle', [
+    pytest.param(shut_down, id='shutdown-outcome'),
+    pytest.param(lambda fut: fut.cancel(), id='bare-cancel'),
+])
+async def test_a_terminal_that_survives_a_restart_keeps_the_admitted_record(
+    tmp_path: Path, store: MergeQueueStore, settle: SettleFuture,
+) -> None:
+    req = make_request(tmp_path, '103')
+    store.admit(req)
+
+    await settle_and_yield(req, settle)
+
+    assert list(journaled(store)) == [req.request_id]
+
+
+async def test_a_second_admit_rerecords_without_a_second_removal(
+    tmp_path: Path, store: MergeQueueStore,
+) -> None:
+    req = make_request(tmp_path, '104')
+    store.admit(req)
+    req.lane = 'high'
+
+    store.admit(req)
+
+    assert journaled(store) == {req.request_id: ('high', 'a' * 40)}
+    await settle_and_yield(req, lambda fut: fut.set_result(MergeOutcome('done')))
+    assert journaled(store) == {}
+
+
+# ---------------------------------------------------------------------------
+# Admission never fails the enqueue
+# ---------------------------------------------------------------------------
+
+
+async def test_admitting_a_request_the_journal_cannot_serialize_does_not_raise(
+    tmp_path: Path, store: MergeQueueStore,
+) -> None:
+    req = make_request(tmp_path, '105', module_configs=[object()])
+
+    store.admit(req)
+
+    assert journaled(store) == {}
+
+
+async def test_admitting_into_an_unwritable_journal_does_not_raise(tmp_path: Path) -> None:
+    journal_dir = tmp_path / 'data'
+    store = MergeQueueStore(journal_dir / 'merge_queue.json')
+    journal_dir.write_text('a regular file where the journal directory should be')
+    req = make_request(tmp_path, '106')
+
+    store.admit(req)
+    await settle_and_yield(req, lambda fut: fut.set_result(MergeOutcome('done')))
+
+
+async def test_a_train_is_not_journaled(tmp_path: Path, store: MergeQueueStore) -> None:
+    single = make_request(tmp_path, '107')
+
+    async def no_statuses(task_ids: list[str]) -> dict[str, str]:
+        return {}
+
+    async def no_mark(task_id: str, sha: str) -> None:
+        return None
+
+    train = GroupMergeRequest(
+        single.task_id, single.branch, single.worktree, single.pre_rebased,
+        single.task_files, single.module_configs, single.config, single.result,
+        train_id='train-1', member_task_ids=['107'], tip_branch=single.branch,
+        tip_task_id='107', status_check=no_statuses, mark_member_done=no_mark,
+    )
+
+    store.admit(train)
+
+    assert journaled(store) == {}
+
+
+# ---------------------------------------------------------------------------
+# A relane re-records only what was admitted
+# ---------------------------------------------------------------------------
+
+
+async def test_rerecording_an_admitted_request_persists_its_new_lane(
+    tmp_path: Path, store: MergeQueueStore,
+) -> None:
+    req = make_request(tmp_path, '108')
+    store.admit(req)
+    req.lane = 'docs'
+
+    store.rerecord_admitted(req)
+
+    assert journaled(store) == {req.request_id: ('docs', 'a' * 40)}
+
+
+async def test_rerecording_a_request_never_admitted_writes_nothing(
+    tmp_path: Path, store: MergeQueueStore,
+) -> None:
+    req = make_request(tmp_path, '109')
+
+    store.rerecord_admitted(req)
+
+    assert journaled(store) == {}
+
+
+# ---------------------------------------------------------------------------
+# Which requests come back on the next start
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(('settle', 'shut_down', 'survives'), [
+    pytest.param(lambda fut: None, False, False, id='still-pending'),
+    pytest.param(lambda fut: fut.cancel(), False, True, id='cancelled'),
+    pytest.param(
+        lambda fut: fut.set_result(MergeOutcome('blocked', reason=MERGE_WORKER_SHUTDOWN_REASON)),
+        True, True, id='shutdown-outcome',
+    ),
+    pytest.param(
+        lambda fut: fut.set_result(MergeOutcome('blocked', reason='merge conflict')),
+        False, False, id='other-blocked-outcome',
+    ),
+    pytest.param(
+        lambda fut: fut.set_result(MergeOutcome('done')), False, False, id='done-outcome',
+    ),
+    pytest.param(
+        lambda fut: fut.set_exception(RuntimeError('merger error')), False, False,
+        id='exception-set',
+    ),
+])
+async def test_only_a_cancelled_or_shut_down_request_survives_a_restart(
+    settle: SettleFuture, shut_down: bool, survives: bool,
+) -> None:
+    result: asyncio.Future[MergeOutcome] = asyncio.get_running_loop().create_future()
+    settle(result)
+
+    assert resolved_with_shutdown(result) is shut_down
+    assert survives_restart(result) is survives

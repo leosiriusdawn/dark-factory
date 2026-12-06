@@ -2169,6 +2169,7 @@
     "orchestrator/tests/test_merge_queue_frozen_prefix.py": {"patch_targets": [], "private_reads": 7},
     "orchestrator/tests/test_merge_queue_host_observability.py": {"patch_targets": [], "private_reads": 32},
     "orchestrator/tests/test_merge_queue_invariant_integration_gate.py": {"patch_targets": [], "private_reads": 0},
+    "orchestrator/tests/test_merge_queue_journal_admission.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_queue_landed_dispatch_gate.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_queue_landed_reconciler.py": {"patch_targets": ["worker.gate_mark_done_on_delivered_checks"], "private_reads": 0},
     "orchestrator/tests/test_merge_queue_lifecycle_registry.py": {"patch_targets": [], "private_reads": 170},
