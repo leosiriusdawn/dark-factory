@@ -8,7 +8,13 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
-from config_reload_script_fakes import FakeEscalationMcp, last_verdict, reload_report
+from config_reload_script_fakes import (
+    TOOL_RAISED,
+    ClosedPort,
+    FakeEscalationMcp,
+    last_verdict,
+    reload_report,
+)
 from reload_orchestrator_config import main
 
 pytestmark = pytest.mark.medium
@@ -329,3 +335,52 @@ def test_an_unrelated_disposition_does_not_touch_the_key(tmp_path, capsys):
 
     assert rc == 0, lines
     assert verdict["checked"] == {SCHEDULE_MODE: "already_live"}
+
+
+# ---------------------------------------------------------------------------
+# Step 2 refusals: a reload that did not confirm a re-read of this config
+# ---------------------------------------------------------------------------
+
+ELSEWHERE = "/elsewhere/dark-factory-orchestrator.yaml"
+BOTH_LANDED = {"merge_test_schedule": {"mode": "log"}, "merge_known_red": {"mode": "on"}}
+BOTH_EXPECTED = (f"{SCHEDULE_MODE}=log", f"{KNOWN_RED_MODE}=on")
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "failure", "prose"),
+    [
+        (lambda config: FakeEscalationMcp(
+            reload_report(reloaded=False, error=None, config_path=config)),
+         "reload_not_committed", "reload did not commit"),
+        (lambda config: FakeEscalationMcp(
+            reload_report(reloaded=False, error="load_config: boom", config_path=config)),
+         "reload_error", "load_config: boom"),
+        (lambda config: FakeEscalationMcp(reload_report(config_path=ELSEWHERE)),
+         "different_config_file", ELSEWHERE),
+        (lambda config: FakeEscalationMcp(reload_report(config_path=config), **TOOL_RAISED),
+         "reload_raised", "reload_config ran and failed"),
+        (lambda config: ClosedPort(), "no_reload_report", "never reached the tool"),
+    ],
+    ids=["not_committed", "error", "different_file", "tool_raised", "closed_port"],
+)
+def test_a_reload_not_confirmed_fails_every_key(tmp_path, capsys, endpoint, failure, prose):
+    config = tmp_path / "dark-factory-orchestrator.yaml"
+    with endpoint(str(config)) as server:
+        _write_config(tmp_path, server.port, BOTH_LANDED)
+        rc, lines, verdict = _run(capsys, config, *BOTH_EXPECTED)
+
+    assert rc == 1, lines
+    assert verdict["checked"] == {SCHEDULE_MODE: failure, KNOWN_RED_MODE: failure}
+    assert verdict["failures"] == [SCHEDULE_MODE, KNOWN_RED_MODE]
+    assert len(lines[-1]) <= NOTE_CAP
+    assert any(prose in line for line in lines[:-1]), lines
+
+
+def test_a_reload_that_never_ran_names_the_keys_left_for_the_next_restart(tmp_path, capsys):
+    config = tmp_path / "dark-factory-orchestrator.yaml"
+    with ClosedPort() as closed:
+        _write_config(tmp_path, closed.port, BOTH_LANDED)
+        _, lines, _ = _run(capsys, config, *BOTH_EXPECTED)
+
+    refusal = next(line for line in lines if "never reached the tool" in line)
+    assert SCHEDULE_MODE in refusal and KNOWN_RED_MODE in refusal, refusal
