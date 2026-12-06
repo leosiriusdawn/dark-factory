@@ -6,6 +6,7 @@ Contract: plans/cancel-with-children-prd.md §4.11.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -36,6 +37,7 @@ from fused_memory.reconciliation.reconciler_escalation import (
     file_reconciler_l1,
 )
 from fused_memory.reconciliation.write_outcome import write_error_code
+from fused_memory.services.orchestrator_detector import is_orchestrator_live_for
 
 __all__ = [
     'BACKSTOP_AGENT_ID',
@@ -45,6 +47,7 @@ __all__ = [
     'MootRoute',
     'Residual',
     'Skip',
+    'StampOutcome',
     'SweepAction',
     'classify',
 ]
@@ -65,6 +68,14 @@ class SweepAction(StrEnum):
     BLOCKED = 'descendant_blocked'
     ESCALATED = 'descendant_escalated'
     ABORTED = 'sweep_aborted'
+    BLOCK_METADATA_STAMP = 'block_metadata_stamp'
+
+
+class StampOutcome(StrEnum):
+    """A block route's metadata stamp that did not land, carried as ``metadata_stamp``."""
+
+    REJECTED = 'rejected'
+    FAILED = 'failed'
 
 
 class AbortReason(StrEnum):
@@ -178,7 +189,9 @@ def render_summary(parent_id: str, residue: Sequence[ChildRow]) -> str:
     return f'Cancelled task {parent_id} left {len(residue)} live child(ren) undispositioned'
 
 
-def render_detail(parent_id: str, residue: Sequence[ChildRow]) -> str:
+def render_detail(
+    parent_id: str, residue: Sequence[ChildRow], blocked: Sequence[str] = (),
+) -> str:
     lines = [
         f'Task {parent_id} was cancelled without a disposition for every live child.',
         f'Undispositioned children: {", ".join(_keys(residue))}.',
@@ -189,6 +202,8 @@ def render_detail(parent_id: str, residue: Sequence[ChildRow]) -> str:
             'Co-cancelled with the parent, but their own cancel did not land: '
             f'{", ".join(_keys(co_cancel_failed))}.'
         )
+    if blocked:
+        lines.append(f'Blocked in-band, as no orchestrator was live: {", ".join(blocked)}.')
     lines.append(
         f'Resolve with `{CANCEL_CHILDREN_SKILL} {parent_id} --late`, then close_only; '
         'never abandon.'
@@ -276,11 +291,19 @@ class CancelBackstop:
             settled_by_moot=frozenset(action['task_id'] for action in mooted),
         )
         actions.extend(skipped)
-        if residue:
-            actions.extend(await self._file(
-                residue, parent_id=parent_id, project_root=project_root,
-                run_id=run_id, measured_at=measured_at,
-            ))
+        if not residue:
+            return actions
+        blocked: list[dict] = []
+        if not await asyncio.to_thread(is_orchestrator_live_for, project_root):
+            blocked = await self._block_dependents(
+                residue, parent_id=parent_id, project_root=project_root, run_id=run_id,
+            )
+        actions.extend(blocked)
+        actions.extend(await self._file(
+            residue, parent_id=parent_id, project_root=project_root,
+            run_id=run_id, measured_at=measured_at,
+            blocked=[action['task_id'] for action in blocked],
+        ))
         return actions
 
     async def _read(
@@ -391,6 +414,115 @@ class CancelBackstop:
             actions.append(action)
         return actions
 
+    async def _block_dependents(
+        self,
+        residue: Sequence[ChildRow],
+        *,
+        parent_id: str,
+        project_root: ProjectRoot,
+        run_id: str,
+    ) -> list[dict]:
+        """With no live orchestrator to see the record, block each dependent residue child
+        in-band too; a spawned_from-only or external child is only named."""
+        actions: list[dict] = []
+        for row in residue:
+            if row.relation not in (ChildRelation.DEPENDENT, ChildRelation.BOTH):
+                continue
+            action = await self._block(
+                row, parent_id=parent_id, project_root=project_root, run_id=run_id,
+            )
+            if action is not None:
+                actions.append(action)
+        return actions
+
+    async def _block(
+        self, row: ChildRow, *, parent_id: str, project_root: ProjectRoot, run_id: str,
+    ) -> dict | None:
+        """Block one child, then stamp the keys targeted.py::_unblock_veto_reason reads. The
+        stamp follows only a landed flip, so those keys appear only on tasks this route
+        blocked; a stamp that does not land never downgrades the flip."""
+        attempt: dict[str, Any] = {
+            'task_id': row.key, 'parent_id': parent_id, 'type': SweepAction.BLOCKED,
+        }
+        try:
+            resp = await self._tasks.set_task_status(row.key, 'blocked', project_root)
+        except Exception as exc:
+            logger.warning(
+                'cancel_backstop: block of %s (parent %s) failed: %s', row.key, parent_id, exc,
+            )
+            await self._journal.add_run_action(
+                run_id, 'skip', 'taskmaster', 'set_task_status',
+                {**attempt, 'error': str(exc)[:200]}, causation_id=run_id,
+            )
+            return None
+        if not interceptor_write_succeeded(resp):
+            error_code = write_error_code(resp)
+            logger.warning(
+                'cancel_backstop: block of %s (parent %s) refused: %s',
+                row.key, parent_id, error_code,
+            )
+            await self._journal.add_run_action(
+                run_id, 'skip', 'taskmaster', 'set_task_status',
+                {**attempt, 'error': error_code}, causation_id=run_id,
+            )
+            return None
+        await self._journal.add_run_action(
+            run_id, 'write', 'taskmaster', 'set_task_status',
+            {**attempt, 'new_status': 'blocked'}, causation_id=run_id,
+        )
+        action: dict[str, Any] = {
+            'type': SweepAction.BLOCKED, 'task_id': row.key, 'parent_id': parent_id,
+        }
+        stamp = await self._stamp_block(
+            row, parent_id=parent_id, project_root=project_root, run_id=run_id,
+        )
+        if stamp is not None:
+            action['metadata_stamp'] = stamp
+        return action
+
+    async def _stamp_block(
+        self, row: ChildRow, *, parent_id: str, project_root: ProjectRoot, run_id: str,
+    ) -> StampOutcome | None:
+        metadata: dict[str, Any] = {
+            'parent_cancelled': parent_id,
+            'needs_recheck_against_main': True,
+            'parent_cancelled_relation': row.relation.value,
+        }
+        if row.escalation_id:
+            metadata['review_escalation_id'] = row.escalation_id
+        detail: dict[str, Any] = {
+            'task_id': row.key, 'parent_id': parent_id, 'type': SweepAction.BLOCK_METADATA_STAMP,
+        }
+        try:
+            resp = await self._tasks.update_task(
+                row.key, project_root, metadata=json.dumps(metadata), append=True,
+            )
+        except Exception as exc:
+            logger.warning(
+                'cancel_backstop: block stamp of %s (parent %s) failed: %s',
+                row.key, parent_id, exc,
+            )
+            await self._journal.add_run_action(
+                run_id, 'skip', 'taskmaster', 'update_task',
+                {**detail, 'error': str(exc)[:200]}, causation_id=run_id,
+            )
+            return StampOutcome.FAILED
+        if not interceptor_write_succeeded(resp):
+            error_code = write_error_code(resp)
+            logger.warning(
+                'cancel_backstop: block stamp of %s (parent %s) refused: %s',
+                row.key, parent_id, error_code,
+            )
+            await self._journal.add_run_action(
+                run_id, 'skip', 'taskmaster', 'update_task',
+                {**detail, 'error': error_code}, causation_id=run_id,
+            )
+            return StampOutcome.REJECTED
+        await self._journal.add_run_action(
+            run_id, 'write', 'taskmaster', 'update_task', detail, causation_id=run_id,
+        )
+        return None
+
     async def _skip(self, row: ChildRow, skip: Skip, *, parent_id: str, run_id: str) -> dict:
         action: dict[str, Any] = {'type': skip.action, 'task_id': row.key, 'parent_id': parent_id}
         if skip.disposition is not None:
@@ -408,6 +540,7 @@ class CancelBackstop:
         project_root: ProjectRoot,
         run_id: str,
         measured_at: str,
+        blocked: Sequence[str],
     ) -> list[dict]:
         """ONE residue record on the parent; its journal row, or a skip row on a raise."""
         factory = self._escalation_queue_factory
@@ -430,7 +563,7 @@ class CancelBackstop:
                 severity='blocking',
                 category='scope_violation',
                 summary=render_summary(parent_id, residue),
-                detail=render_detail(parent_id, residue),
+                detail=render_detail(parent_id, residue, blocked),
                 suggested_action=f'{CANCEL_CHILDREN_SKILL} {parent_id} --late',
                 evidence=render_evidence(residue, measured_at),
                 cancel_children=rows_to_json(residue),
