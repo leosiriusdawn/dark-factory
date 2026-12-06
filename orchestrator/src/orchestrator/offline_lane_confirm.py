@@ -221,9 +221,9 @@ def narrowing(cmd: LaneCommand) -> Narrowing:
     return Narrowing.NONE
 
 
-def appended_ids_argv(cmd: LaneCommand, ids: Sequence[str]) -> list[str]:
+def appended_ids_argv(cmd: LaneCommand, ids: Sequence[str]) -> tuple[str, ...]:
     """*cmd* run with each of *ids* appended as its own argument, so no id is shell-quoted or length-capped."""
-    return ['sh', '-c', f'{cmd.command} "$@"', 'sh', *ids]
+    return ('sh', '-c', f'{cmd.command} "$@"', 'sh', *ids)
 
 
 def _narrowed(cmd: LaneCommand, ids: Sequence[str]) -> str:
@@ -368,10 +368,10 @@ def _compared(mode: ConfirmMode, detect: RunRecord, rerun: RunRecord) -> Confirm
 
 @dataclass(frozen=True)
 class _ConfirmPlan:
-    """A generic command's confirm sub-run, and the first failing id that forbids launching it."""
+    """A generic command's confirm sub-run, and the first detected id that forbids launching it."""
 
-    failing_id: str | None
-    argv: list[str]
+    refused_id: str | None
+    argv: tuple[str, ...]
     junit_path: Path | None
 
 
@@ -382,12 +382,12 @@ async def _confirm_plan(
         case Narrowing.APPENDED_IDS:
             return _ConfirmPlan(_first_unbalanced(ids), appended_ids_argv(cmd, ids), None)
         case Narrowing.PYTEST:
-            failing_id = round_trip_failure(cmd, ids) or await _first_not_failing_in_junit(ids, detect, run_cwd)
+            refused_id = round_trip_failure(cmd, ids) or await _first_not_failing_in_junit(ids, detect, run_cwd)
             command = serial_confirm_command(cmd, ids, invocation_dir=run_cwd, junit_path=junit_path)
-            return _ConfirmPlan(failing_id, ['sh', '-c', command], junit_path)
+            return _ConfirmPlan(refused_id, ('sh', '-c', command), junit_path)
         case Narrowing.NONE:
             command = _serial_confirm_pytest_str(cmd.command, invocation_dir=run_cwd) or cmd.command
-            return _ConfirmPlan(_first_unbalanced(ids), ['sh', '-c', command], None)
+            return _ConfirmPlan(_first_unbalanced(ids), ('sh', '-c', command), None)
 
 
 async def _confirm_generic(
@@ -398,8 +398,8 @@ async def _confirm_generic(
     form = narrowing(cmd) if mode is ConfirmMode.NARROWED else Narrowing.NONE
     ids = node_ids_of(_as_pytest_failures(detect))
     plan = await _confirm_plan(cmd, form, ids, detect, run_cwd, runner.junit_path)
-    if plan.failing_id is not None:
-        return Unconfirmable(UnconfirmableReason.ID_FAILED_ROUND_TRIP, plan.failing_id)
+    if plan.refused_id is not None:
+        return Unconfirmable(UnconfirmableReason.ID_FAILED_ROUND_TRIP, plan.refused_id)
     launched = await runner(
         [*nice_prefix('background'), *plan.argv],
         cwd=run_cwd,
