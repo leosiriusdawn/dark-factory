@@ -9,8 +9,6 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-
-from escalation.abandon_children import AbandonDispositions, parse_abandon_dispositions
 from shared.cancel_dispositions import (
     CancelChildrenInvalidReason,
     CancelChildrenRefusalCode,
@@ -18,6 +16,8 @@ from shared.cancel_dispositions import (
     RepointDisposition,
     children_to_json,
 )
+
+from escalation.abandon_children import AbandonDispositions, parse_abandon_dispositions
 
 HEAD = '5869'
 
