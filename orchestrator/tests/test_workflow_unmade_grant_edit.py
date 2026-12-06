@@ -75,7 +75,7 @@ async def _scene(tmp_path: Path, *, touch_lib_on_branch: bool = False,
     )
     workflow = TaskWorkflow(
         assignment=assignment, config=config, git_ops=git_ops,
-        scheduler=MagicMock(), briefing=MagicMock(), mcp=MagicMock(),  # type: ignore[arg-type]
+        scheduler=MagicMock(), briefing=MagicMock(), mcp=MagicMock(),
         escalation_queue=queue,
     )
     wt_info = await git_ops.create_worktree('42')
@@ -118,9 +118,9 @@ async def _scene(tmp_path: Path, *, touch_lib_on_branch: bool = False,
 
     build_prompt = AsyncMock(return_value='impl')
     workflow.briefing.build_implementer_prompt = build_prompt
-    workflow._check_escalations = MagicMock(return_value=[])  # type: ignore[method-assign]
+    workflow._check_escalations = MagicMock(return_value=[])
     invoke = AsyncMock()
-    workflow._invoke = invoke  # type: ignore[method-assign]
+    workflow._invoke = invoke
     scene = _Scene(workflow, artifacts, queue, worktree, escalation_id, invoke, build_prompt)
 
     async def _make_the_granted_edit(_role, build, *_args, **_kwargs) -> AgentResult:
