@@ -17,7 +17,6 @@ from typing import Any
 import pytest
 from _task_store_shapes import CREATED_AT_COLUMNS, store_without_created_at
 from shared.project_layout import tasks_db
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.backends.task_projection import parse_task_projection
@@ -29,7 +28,7 @@ from fused_memory.backends.task_rows_sql import (
 )
 from fused_memory.config.schema import TaskmasterConfig
 
-pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 _ROW_TO_TASK_COLUMNS = frozenset({
     'tag', 'id', 'title', 'description', 'details', 'test_strategy', 'status',
