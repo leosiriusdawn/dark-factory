@@ -388,7 +388,7 @@ def render_report(
     and leg completed and every requested id ran: the lane never reads an id that did not run as cleared.
     """
     red_legs = [run for run in leg_runs if run.red]
-    lines = [_failure_line(run.module, failure) for run in runs for failure in run.failures]
+    lines = [describe_failure(run.module, failure) for run in runs for failure in run.failures]
     lines += [_leg_failure_line(run) for run in red_legs]
     lines += [line for run in runs for failure in run.failures for line in _section_lines(run, failure)]
     lines += [line for run in red_legs for line in _leg_output_lines(run, f'# failed {run.node}:')]
@@ -397,7 +397,7 @@ def render_report(
         line for run in leg_runs if not run.completed
         for line in _leg_output_lines(run, f'# {run.module} {run.leg} leg reached no verdict; its output ended:')
     ]
-    lines += [f'# {_inert(item.node)}: unrunnable ({item.reason})' for item in unrunnable]
+    lines += [f'# {describe_unrunnable(item)}' for item in unrunnable]
     lines += [f'# {run.module}: rc={run.returncode} ended={run.ended} log={run.log_path}' for run in runs]
     lines += [f'# {run.module} {run.leg}: rc={run.returncode} ended={run.ended} log={run.log_path}' for run in leg_runs]
     if (runs or leg_runs) and not unrunnable and all(run.completed for run in [*runs, *leg_runs]):
@@ -407,10 +407,16 @@ def render_report(
     return lines
 
 
-def _failure_line(module: str, failure: PytestFailure) -> str:
+def describe_failure(module: str, failure: PytestFailure) -> str:
+    """*failure* as the audit report names it: its kind, its node qualified by *module*, and its reason on one line."""
     line = f'{failure.kind.upper()} {PytestNode(module, failure.node_id)}'
     reason = _inert(failure.first_line)
     return f'{line} - {reason}' if reason else line
+
+
+def describe_unrunnable(item: Unrunnable) -> str:
+    """*item* as the audit report names it: the requested id, unlinked, and why it cannot run."""
+    return f'{_inert(item.node)}: unrunnable ({item.reason})'
 
 
 def _leg_failure_line(run: LegRun) -> str:

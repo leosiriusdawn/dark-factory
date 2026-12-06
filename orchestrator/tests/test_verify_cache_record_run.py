@@ -457,7 +457,7 @@ class TestRedUnderRecording:
 
         assert rc == 0, lines
         assert _named_under(lines, '# beta: not recorded: its session ended red (rc=1)') == [
-            '#   FAILED tests/test_b.py:test_one - AssertionError: one',
+            '#   FAILED beta:tests/test_b.py:test_one - AssertionError: one',
         ], lines
         assert not [line for line in lines if '::' in line], lines
         assert await tree.recorded('beta') == set()
@@ -476,7 +476,9 @@ class TestRedUnderRecording:
         assert rc == 1, lines
         failure = _failure_line(lines, 'alpha')
         assert '1 red under recording, green rerun alone unrecorded' in failure, lines
-        assert lines[lines.index(failure) + 1] == '#   FAILED tests/test_a.py:test_one - Failed: Timeout >300.0s', lines
+        assert _named_under(lines, failure) == [
+            '#   FAILED alpha:tests/test_a.py:test_one - Failed: Timeout >300.0s',
+        ], lines
         assert not any(line.startswith('# alpha: not recorded') for line in lines), lines
         assert await tree.recorded('alpha') == set()
         assert await tree.recorded('beta') == {f'{_TEST_FILES["beta"]}::test_one'}
@@ -496,7 +498,9 @@ class TestRedUnderRecording:
         assert rc == 1, lines
         failure = _failure_line(lines, 'alpha')
         assert '1 red under recording, green rerun alone unrecorded' in failure, lines
-        assert _named_under(lines, failure) == ['#   FAILED tests/test_a.py:test_two - AssertionError: test_two'], lines
+        assert _named_under(lines, failure) == [
+            '#   FAILED alpha:tests/test_a.py:test_two - AssertionError: test_two',
+        ], lines
 
     @pytest.mark.defect('12728')
     @pytest.mark.asyncio

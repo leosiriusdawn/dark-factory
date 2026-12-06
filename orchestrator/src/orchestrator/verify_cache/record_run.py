@@ -20,6 +20,8 @@ from orchestrator.verify_cache.audit_nodes import PytestNode
 from orchestrator.verify_cache.audit_run import (
     ModuleRun,
     audit_modules,
+    describe_failure,
+    describe_unrunnable,
     module_env_overlay,
     module_timeout,
     prepare_run,
@@ -48,6 +50,9 @@ from orchestrator.verify_cache.toolchain import (
 
 RECORD_COMMAND = 'verify-cache-record'
 DEFAULT_LOG_DIR = '.df-verify-cache-record'
+
+#: How a line about one of a module's tests is set under the module's own line.
+_UNDER_MODULE = '#   '
 
 #: The C tracer behind per-test coverage contexts adds about a third to a module's
 #: wall (plans/verify-result-cache-prd.md Open question 4), so each module's timeout is scaled.
@@ -145,7 +150,7 @@ async def _rerun_red_unrecorded(
     if selection.unrunnable:
         return _failed(
             red.module, f'its red tests cannot be rerun unrecorded (rc={red.returncode})',
-            [f'#   {item.node}: unrunnable ({item.reason})' for item in selection.unrunnable],
+            [f'{_UNDER_MODULE}{describe_unrunnable(item)}' for item in selection.unrunnable],
         )
     rerun_dir = log_dir / 'unrecorded'
     await asyncio.to_thread(rerun_dir.mkdir, exist_ok=True)
@@ -155,7 +160,7 @@ async def _rerun_red_unrecorded(
             red.module,
             f'its red tests reached no verdict rerun unrecorded: ended={rerun.ended} rc={rerun.returncode} '
             f'log={rerun.log_path}',
-            (*_red_test_lines(red.failures), *tail_lines(rerun)),
+            (*_red_test_lines(red.module, red.failures), *tail_lines(rerun)),
         )
     red_unrecorded = {failure.node_id for failure in rerun.failures}
     green_alone = [failure for failure in red.failures if failure.node_id not in red_unrecorded]
@@ -164,20 +169,16 @@ async def _rerun_red_unrecorded(
             red.module,
             f'{len(green_alone)} red under recording, green rerun alone unrecorded '
             f'(rc={red.returncode}, rerun log={rerun.log_path})',
-            _red_test_lines(green_alone),
+            _red_test_lines(red.module, green_alone),
         )
     return _ModuleReport((
-        f'# {red.module}: not recorded: its session ended red (rc={red.returncode})', *_red_test_lines(red.failures),
+        f'# {red.module}: not recorded: its session ended red (rc={red.returncode})',
+        *_red_test_lines(red.module, red.failures),
     ))
 
 
-def _red_test_lines(failures: Sequence[PytestFailure]) -> tuple[str, ...]:
-    return tuple(_red_test_line(failure) for failure in failures)
-
-
-def _red_test_line(failure: PytestFailure) -> str:
-    line = f'#   {failure.kind.upper()} {failure.node_id}'
-    return f'{line} - {failure.first_line}' if failure.first_line else line
+def _red_test_lines(module: str, failures: Sequence[PytestFailure]) -> tuple[str, ...]:
+    return tuple(f'{_UNDER_MODULE}{describe_failure(module, failure)}' for failure in failures)
 
 
 def _write_coverage_rc(tree: Path, record_dir: Path) -> Path:
