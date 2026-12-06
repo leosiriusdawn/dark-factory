@@ -150,7 +150,7 @@ def unit_main_start(unit: str) -> datetime:
     return datetime.fromtimestamp(int(match.group(1)), UTC)
 
 
-def merge_marker_time(repo: Path, task_id: int) -> Landing | None:
+def merge_marker_landing(repo: Path, task_id: int) -> Landing | None:
     """The newest first-parent main commit merging task/<task_id>, at its committer time, else None."""
     expected = MergeSubject(f'{TASK_BRANCH_PREFIX}{task_id}', MAIN_BRANCH)
     pattern = merge_subject_pattern(
@@ -229,9 +229,9 @@ def provenance_landing(repo: Path, commit: str) -> Landing | NotLanded:
     )
 
 
-def landing_commit_time(repo: Path, task_id: int) -> Landing | NotLanded:
+def find_landing(repo: Path, task_id: int) -> Landing | NotLanded:
     """The task's merge marker on main, else the done_provenance commit of the task, if done and on main."""
-    marker = merge_marker_time(repo, task_id)
+    marker = merge_marker_landing(repo, task_id)
     if marker is not None:
         return marker
     commit = done_provenance_commit(repo, task_id)
@@ -260,18 +260,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         started = unit_main_start(args.unit)
-        landed = landing_commit_time(args.repo, args.task_id)
+        landing = find_landing(args.repo, args.task_id)
     except PredicateUnanswered as exc:
         print(f'unit_started_after_landing: {exc}', file=sys.stderr)
         return EXIT_ERROR
     branch = f'{TASK_BRANCH_PREFIX}{args.task_id}'
-    if isinstance(landed, NotLanded):
+    if isinstance(landing, NotLanded):
         print(f'{args.unit} started {started.isoformat()}; {branch} has not landed on '
-              f'{MAIN_BRANCH} ({landed.reason}): not yet')
+              f'{MAIN_BRANCH} ({landing.reason}): not yet')
         return EXIT_NOT_YET
-    after = started > landed.at
+    after = started > landing.at
     print(f'{args.unit} started {started.isoformat()}; {branch} landed on {MAIN_BRANCH} '
-          f'{landed.at.isoformat()} ({landed.evidence} {landed.commit}): '
+          f'{landing.at.isoformat()} ({landing.evidence} {landing.commit}): '
           f'{"started after" if after else "not yet"}')
     return EXIT_STARTED_AFTER if after else EXIT_NOT_YET
 
