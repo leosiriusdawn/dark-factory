@@ -91,22 +91,23 @@ max_concurrent_tasks: 36
 lock_depth: 12
 
 # HUB-FILE LOCK WIDTH (limit 2 on each hub file listed below; Leo 2026-10-19). A
-# BOUNDED EXPERIMENT, not a standing setting; max_per_module stays 1 everywhere else.
+# STANDING SETTING since gate 7202 (Leo, 2026-12-06: KEEP); max_per_module stays 1
+# everywhere else.
 # Why: each hub file is a heavily contended lock key (workflow.py and harness.py
 # were the two most contended; config.py's case is below), and this is the only
 # lever that lets two orchestrator tasks hold one hub file at once.
 # Correctness rests on BRE (acquire-before-edit) + full-workspace merge-verify,
 # as for lock_depth above; the price is paid at rebase/merge time.
-# The experiment, its 14d baseline and the REVERT CLAUSE live in task
-# 7202: a deterministic always_escalates human gate that fires 7 days
-# after the deploy task closes and re-measures. Read it there before changing or
-# keeping this key.
-# config.py joined the two-holder experiment on Leo's ruling of 2026-11-14 (lock
+# Measured result (gate 7202, 14 d code-live windows after 7302/7736 landed):
+# collisions with a co-holder that the limit of 2 made possible were 0 on
+# workflow.py, 1 on harness.py (8562 vs 8826, 11-21) and 1 on config.py (4687 vs
+# 4693, 12-03), inside the gate's KEEP band of 0-2 per 14 d (about 1 conflict a
+# week). Evidence: data/escalations/brief-7202-2026-12-05.md (untracked) and the
+# esc-7202-2 resolution. Re-open only on a new measurement above that band.
+# config.py joined the two-holder setting on Leo's ruling of 2026-11-14 (lock
 # hand-off study): the scheduling fixes that were ruled waited on each other for
 # this one file; of its last 70 consecutive pairs of landed changes 1.4% touched
-# overlapping lines and 4.3% came within 10 lines (measured 2026-11-12). The review
-# gate is task 7202, whose amendment of 2026-11-14 covers this file and counts a
-# collision with a co-holder that has already landed.
+# overlapping lines and 4.3% came within 10 lines (measured 2026-11-12).
 # Keys are depth-lock_depth paths (4 components, inside lock_depth 12), so they
 # match exactly what ModuleLockTable._limit_for looks up; a deeper key never would.
 # RED TIER: module_overrides is not in RELOADABLE_FIELDS and _limit_for memoises

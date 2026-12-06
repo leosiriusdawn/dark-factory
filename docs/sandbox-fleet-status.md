@@ -76,14 +76,17 @@ cross-checked against the running `orchestrator-*` units.
 | solar-challenge | its own repo and registry | γ7d (`solar_challenge:95`) | landlock |
 | solar-challenge-platform | its own repo and registry | γ7e (`solar_challenge_platform:164`) | landlock |
 | stream-touch | its own repo and registry | pinned at onboarding (stream-touch commit `c5e41768`, 2026-10-21) | landlock |
-| scoping-intake | its own repo and registry | — | none (no `sandbox:` block; unconfined) |
+| scoping-intake | its own repo and registry | gate 12857 (scoping-intake commit `60b0d492`, 2026-12-06) | landlock in config; live from the unit's next restart |
 
 - **Dashboard row.** No unit runs `dashboard/orchestrator.yaml` as a project
   config, so its flip changed no running daemon; one that did would start confined.
 - **scoping-intake row.** `orchestrator-scoping-intake.service` runs
-  `/home/leo/src/scoping-intake/dark-factory-orchestrator.yaml`, which declares
-  no `sandbox:` block; its `runs.db` holds no `sandbox_applied` event. Enabling
-  it is a config change in that project.
+  `/home/leo/src/scoping-intake/dark-factory-orchestrator.yaml`. Until
+  2026-12-06 it declared no `sandbox:` block, and its `runs.db` held no
+  `sandbox_applied` event across 1,792 sandboxed-role invocations. Leo ruled
+  the block in (gate 12857, esc-12857-1 option A); scoping-intake commit
+  `60b0d492` adds it. `sandbox` is restart-tier, so the unit stays unconfined
+  until its next restart; the first `sandbox_applied` event confirms it.
 - **Not factory targets.** autotrade and market-predictor carry a
   `dark-factory-orchestrator.yaml` with no `sandbox:` block, but no orchestrator
   unit runs either; mission-control carries no config. A root that gained a unit
