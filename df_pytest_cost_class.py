@@ -138,14 +138,84 @@ def classify_spawn(
     """The class a spawn of *argv* in *cwd* requires; *path_env* resolves a bare executable name.
 
     A relative program path resolves against *cwd*, the spawn's working
-    directory (this process's own when None). A ``<shell> [options] -c SCRIPT``
-    spawn requires the most any simple command in SCRIPT does.
+    directory (this process's own when None). The spawn requires the most any
+    command it runs does: see ``_commands_run``.
     """
     roots = {'path_env': path_env, 'repo_root': repo_root, 'temp_root': temp_root, 'cwd': cwd}
     return max(
-        (_classify_program(command, **roots) for command in [argv, *_shell_commands(argv)]),
+        (_classify_program(command, **roots) for command in _commands_run(argv)),
         default=CostClass.MEDIUM,
     )
+
+
+def _commands_run(argv: Sequence[str]) -> list[Sequence[str]]:
+    """*argv*, then, recursively, the command each exec wrapper runs and the commands each -c script runs."""
+    run: list[Sequence[str]] = []
+    pending: list[Sequence[str]] = [argv]
+    while pending:
+        command = pending.pop()
+        run.append(command)
+        wrapper = _EXEC_WRAPPERS.get(os.path.basename(command[0]))
+        if wrapper is None:
+            pending.extend(_shell_commands(command))
+        else:
+            wrapped = _wrapped_command(command, wrapper)
+            pending.extend([] if wrapped is None else [wrapped])
+    return run
+
+
+@dataclass(frozen=True)
+class _ExecWrapper:
+    """How a program that runs another command reads its own arguments first.
+
+    *operands* are the positional arguments before the command (timeout's
+    DURATION); *assignments* admits NAME=VALUE before it (env); an option in
+    *lookups* makes the wrapper look the command up without running it.
+    """
+
+    options_with_a_value: frozenset[str] = frozenset()
+    operands: int = 0
+    assignments: bool = False
+    lookups: frozenset[str] = frozenset()
+
+
+_EXEC_WRAPPERS = MappingProxyType({
+    'exec': _ExecWrapper(options_with_a_value=frozenset({'-a'})),
+    'command': _ExecWrapper(lookups=frozenset({'-v', '-V'})),
+    'env': _ExecWrapper(
+        options_with_a_value=frozenset({'-u', '--unset', '-C', '--chdir', '-S', '--split-string'}),
+        assignments=True,
+    ),
+    'timeout': _ExecWrapper(options_with_a_value=frozenset({'-s', '--signal', '-k', '--kill-after'}), operands=1),
+    'nice': _ExecWrapper(options_with_a_value=frozenset({'-n', '--adjustment'})),
+    'ionice': _ExecWrapper(options_with_a_value=frozenset({
+        '-c', '--class', '-n', '--classdata', '-p', '--pid', '-P', '--pgid', '-u', '--uid',
+    })),
+    'setsid': _ExecWrapper(),
+    'stdbuf': _ExecWrapper(options_with_a_value=frozenset({'-i', '-o', '-e', '--input', '--output', '--error'})),
+})
+
+
+def _wrapped_command(argv: Sequence[str], wrapper: _ExecWrapper) -> Sequence[str] | None:
+    """The command *wrapper*'s *argv* runs; None when it only looks one up or names none.
+
+    Any ``-…`` word is an option (an attached value, ``--signal=KILL``, nice's
+    legacy ``-19``, env's lone ``-``); a listed one also takes the next word.
+    """
+    words = list(argv[1:])
+    start = 0
+    while start < len(words) and words[start].startswith('-'):
+        option = words[start]
+        if option in wrapper.lookups:
+            return None
+        if option == '--':
+            start += 1
+            break
+        start += 2 if option in wrapper.options_with_a_value else 1
+    while wrapper.assignments and start < len(words) and _is_assignment(words[start]):
+        start += 1
+    command = words[start + wrapper.operands:]
+    return command or None
 
 
 _SHELLS = frozenset({'sh', 'bash', 'dash', 'zsh'})
@@ -156,7 +226,6 @@ _SHELL_KEYWORDS = frozenset({
     '!', '{', '}', 'if', 'then', 'else', 'elif', 'fi', 'do', 'done', 'while', 'until', 'time',
     'for', 'case', 'esac', 'select', 'function', 'in', 'coproc',
 })
-_COMMAND_PREFIXES = frozenset({'exec', 'env', 'command'})
 
 
 def _shell_script(argv: Sequence[str]) -> str | None:
@@ -214,7 +283,7 @@ def _shell_commands(argv: Sequence[str]) -> list[list[str]]:
     for word in words:
         if _is_separator(word):
             commands.append([])
-        elif commands[-1] or not (word in _SHELL_KEYWORDS or word in _COMMAND_PREFIXES or _is_assignment(word)):
+        elif commands[-1] or not (word in _SHELL_KEYWORDS or _is_assignment(word)):
             commands[-1].append(word)
     return [command for command in commands if command]
 
