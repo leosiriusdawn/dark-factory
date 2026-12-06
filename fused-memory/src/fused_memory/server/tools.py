@@ -2153,39 +2153,6 @@ def create_mcp_server(
                 refs.append(claim.ref)
         return grouped
 
-    async def _claim_task_statuses(
-        claims: list[Any], project_id: str
-    ) -> dict[tuple[str | None, str], str]:
-        """Live status for every task claim, keyed ``(project_id, ref)``.
-
-        One batched read per CLAIMED project, through ``read_task_facts``. An
-        ABSENT key is the unresolvable signal: the sync probe handed to
-        verify_claims returns None for it, which lands the claim on
-        'unverifiable' and therefore tagged. Only FOUND facts get a key, so "no
-        such task", "could not check" and an unusable status all stay absent
-        rather than fabricating a permissive answer.
-        """
-        refs = {
-            TaskRef(claim.project_id, claim.ref)
-            for claim in claims
-            if claim.subject == 'task' and claim.project_id
-        }
-        if not refs:
-            return {}
-        facts = await read_task_facts(refs, reader=_task_facts_reader, known_projects=_kp)
-        for fact in facts.values():
-            if fact.lookup is Lookup.COULD_NOT_CHECK:
-                logger.warning(
-                    'completion_claim_gate (writer_project=%r): live status unresolvable '
-                    'for task %r in project %r (%s)',
-                    project_id, fact.ref.task_id, fact.ref.project_id, fact.reason,
-                )
-        return {
-            (fact.ref.project_id, fact.ref.task_id): fact.status
-            for fact in facts.values()
-            if fact.lookup is Lookup.FOUND and fact.status is not None
-        }
-
     async def _verify_mint_referent(referent: Any, project_id: str) -> dict | None:
         """Guard 4: refuse to mint a node for a task the registry does not have.
 
@@ -2350,17 +2317,15 @@ def create_mcp_server(
             ))
             if not claims:
                 return None
-            statuses = await _claim_task_statuses(claims, project_id)
             tickets = await _claim_ticket_rows(claims)
             commits = await _claim_commit_presence(claims, project_id)
-            # The three probes are pure lookups over the maps resolved above:
+            # The two probes are pure lookups over the maps resolved above:
             # verify_claims is sync (so it stays unit-testable with no I/O), and
             # the authorities are async, so the awaiting happens here and the
             # adjudication there. A MISSING key is the unresolvable signal in
-            # every map.
+            # both maps.
             verdicts = verify_claims(
                 claims,
-                task_status_probe=lambda ref, pid: statuses.get((pid, ref)),
                 ticket_probe=lambda ref: tickets.get(ref, UNRESOLVABLE),
                 commit_probe=lambda ref, pid: commits.get((pid, ref)),
             )

@@ -48,8 +48,11 @@ docs/completion-claim-mood-filter-2026-10/measurement.md.
 
 Verification is split from detection behind INJECTED probes (mirroring
 :func:`middleware.recon_claim_verification_guard.verify_attributed_claims`),
-so the acceptance criterion is unit-testable with no Taskmaster, no ticket DB
-and no git.
+so the acceptance criterion is unit-testable with no ticket DB and no git.
+
+Since task 12460 a claim about a task is read but not judged: extraction still
+binds each marker to its nearest ref, and :func:`judged_claims` then keeps only
+the commit and ticket claims (plans/fused-recall-relations-and-routes-prd.md C8).
 
 This module imports nothing from :mod:`fused_memory.server` — ``server/tools``
 imports IT, and a cycle would be fatal.
@@ -68,7 +71,6 @@ from types import MappingProxyType
 from typing import Any, Literal
 
 from shared.project_id import fold_project_token
-from shared.task_statuses import TERMINAL as TERMINAL_TASK_STATUSES
 
 from fused_memory.middleware._folded_escalation import file_folded_escalation
 from fused_memory.middleware.recon_claim_verification_guard import (
@@ -900,9 +902,9 @@ class ClaimVerdict:
         status: ``'verified'`` (the authority agrees), ``'mismatch'`` (the
             authority CONTRADICTS the claim) or ``'unverifiable'`` (the
             authority could not be consulted).
-        observed: What was actually seen — a live status string, an absent-id
-            report, a registry row summary. Recorded verbatim so a reader can
-            re-check the verdict rather than take it on trust (INV-2).
+        observed: What was actually seen — an absent-id report, a registry row
+            summary, a repository lookup result. Recorded verbatim so a reader
+            can re-check the verdict rather than take it on trust (INV-2).
     """
 
     claim: CompletionClaim
@@ -913,22 +915,18 @@ class ClaimVerdict:
 def verify_claims(
     claims: list[CompletionClaim],
     *,
-    task_status_probe: Callable[[str, str | None], str | None],
     ticket_probe: Callable[[str], dict[str, Any] | None | _Unresolvable],
     commit_probe: Callable[[str, str | None], bool | None],
 ) -> list[ClaimVerdict]:
     """Adjudicate each claim against its authority. Pure, sync, never raises
     on probe RESULTS (a probe that itself raises is the caller's to contain).
 
+    Only a subject in :data:`JUDGED_SUBJECTS` is adjudicated. Any other claim,
+    such as one about a task, raises :class:`ValueError`: callers filter with
+    :func:`judged_claims` first.
+
     Probe contract — TRI-STATE in every case:
 
-    * ``task_status_probe(ref, project_id) -> str | None``: the task's live
-      status, or ``None`` when it cannot be resolved. The literal ``'unknown'``
-      sentinel a NULL/absent DB status maps to counts as unresolvable too.
-      For ``applied_work`` and ``disposition`` claims a terminal status
-      (done/cancelled) verifies and any other real status is a mismatch; for
-      a ``filing_dispatch`` claim, which asserts only that the task exists,
-      any real status verifies.
     * ``ticket_probe(ref) -> dict | None | UNRESOLVABLE``: the registry row,
       ``None`` when the registry says NO SUCH TICKET (a mismatch — this is
       esc-3085-1 instance (2)), or :data:`UNRESOLVABLE` when the registry could
@@ -965,39 +963,12 @@ def verify_claims(
         elif claim.subject == 'commit':
             verdicts.append(_verify_commit(claim, commit_probe))
         else:
-            verdicts.append(_verify_task(claim, task_status_probe))
+            raise ValueError(
+                f'verify_claims judges only subjects in {sorted(JUDGED_SUBJECTS)}; '
+                f'got a {claim.subject!r} claim about {claim.ref!r}. Filter the '
+                'extracted claims with judged_claims before verifying them.'
+            )
     return verdicts
-
-
-#: The kinds whose claim is true of any task that EXISTS, whatever its status.
-#: Filing is a historical event, so a later cancellation does not falsify it.
-#: Every other kind needs a terminal status.
-_EXISTENCE_STANDARD_KINDS: frozenset[ClaimKind] = frozenset({'filing_dispatch'})
-
-
-def _verify_task(
-    claim: CompletionClaim,
-    probe: Callable[[str, str | None], str | None],
-) -> ClaimVerdict:
-    status = probe(claim.ref, claim.project_id)
-    if status is None:
-        return ClaimVerdict(
-            claim, 'unverifiable',
-            f'live status for task {claim.ref} could not be resolved '
-            f'(project={claim.project_id!r})',
-        )
-    if status == 'unknown':
-        # get_statuses' documented sentinel for a NULL/absent status. It is NOT
-        # a live status, so it cannot contradict the claim — but it cannot
-        # confirm it either.
-        return ClaimVerdict(
-            claim, 'unverifiable',
-            f'task {claim.ref} reports status "unknown" '
-            f'(project={claim.project_id!r})',
-        )
-    if claim.kind in _EXISTENCE_STANDARD_KINDS or status in TERMINAL_TASK_STATUSES:
-        return ClaimVerdict(claim, 'verified', status)
-    return ClaimVerdict(claim, 'mismatch', status)
 
 
 def _verify_ticket(
