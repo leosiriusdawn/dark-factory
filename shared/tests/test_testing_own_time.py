@@ -27,7 +27,7 @@ import signal
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import pytest
@@ -798,6 +798,35 @@ def test_the_host_lists_the_children_of_a_process() -> None:
             assert LINUX_HOST.children(grandchild_pid) == []
         finally:
             os.kill(grandchild_pid, signal.SIGKILL)
+
+
+def test_the_host_fails_loudly_where_the_kernel_does_not_list_a_threads_children(
+    tmp_path: Path,
+) -> None:
+    """On a kernel built without CONFIG_PROC_CHILDREN a live thread has no
+    children file. Read as no children, a tree clock would meter its root
+    alone, so the host raises instead."""
+    (tmp_path / "123" / "task" / "123").mkdir(parents=True)
+    host = replace(LINUX_HOST, proc=tmp_path)
+
+    with pytest.raises(FileNotFoundError):
+        host.children(123)
+
+
+def test_the_host_skips_a_thread_gone_before_its_children_are_read(tmp_path: Path) -> None:
+    """One thread is listed but gone by the time its children are read, which
+    a dangling link stands in for; the children of the other are listed."""
+    threads = tmp_path / "123" / "task"
+    (threads / "123").mkdir(parents=True)
+    (threads / "123" / "children").write_text("201 202 ")
+    (threads / "124").symlink_to(tmp_path / "gone")
+    host = replace(LINUX_HOST, proc=tmp_path)
+
+    assert host.children(123) == [201, 202]
+
+
+def test_the_host_lists_no_children_of_a_process_that_is_gone(tmp_path: Path) -> None:
+    assert replace(LINUX_HOST, proc=tmp_path).children(123) == []
 
 
 @_on_the_host

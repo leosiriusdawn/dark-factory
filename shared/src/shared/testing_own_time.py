@@ -113,17 +113,21 @@ class ProcessTreeHost(WaitHost, Protocol):
         ...
 
 
+@dataclass(frozen=True)
 class _LinuxHost:
     """The host's wall clock and sleep, the child's state and then its times
-    from its ``/proc`` files, in the order :meth:`WaitHost.child` requires, and
-    each process's children from its threads' ``/proc`` files."""
+    from its files in the procfs mounted at *proc*, in the order
+    :meth:`WaitHost.child` requires, and each process's children from its
+    threads' files there."""
+
+    proc: Path = Path("/proc")
 
     def wall(self) -> float:
         return time.monotonic()
 
     def child(self, pid: int) -> ChildSnapshot:
-        state = state_letter(Path(f"/proc/{pid}/stat").read_text())
-        on_cpu_ns, run_delay_ns, _ = Path(f"/proc/{pid}/schedstat").read_text().split()
+        state = state_letter((self.proc / str(pid) / "stat").read_text())
+        on_cpu_ns, run_delay_ns, _ = (self.proc / str(pid) / "schedstat").read_text().split()
         return ChildSnapshot(
             on_cpu=int(on_cpu_ns) / 1e9,
             run_delay=int(run_delay_ns) / 1e9,
@@ -131,16 +135,22 @@ class _LinuxHost:
         )
 
     def children(self, pid: int) -> list[int]:
+        """As :meth:`ProcessTreeHost.children` requires. A thread gone before
+        its children are read is skipped; a live thread whose children cannot
+        be read, as on a kernel built without CONFIG_PROC_CHILDREN, raises."""
         try:
-            threads = list(Path(f"/proc/{pid}/task").iterdir())
-        except OSError:
+            threads = list((self.proc / str(pid) / "task").iterdir())
+        except (FileNotFoundError, ProcessLookupError):
             return []
         pids = []
         for thread in threads:
             try:
-                pids.extend(int(child) for child in (thread / "children").read_text().split())
+                listed = (thread / "children").read_text()
             except OSError:
+                if thread.exists():
+                    raise
                 continue
+            pids.extend(int(child) for child in listed.split())
         return pids
 
     def sleep(self, seconds: float) -> None:
