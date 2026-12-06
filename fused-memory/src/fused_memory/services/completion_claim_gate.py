@@ -110,12 +110,6 @@ ClaimKind = Literal['applied_work', 'filing_dispatch', 'disposition']
 ClaimSubject = Literal['task', 'commit', 'ticket']
 VerdictStatus = Literal['verified', 'mismatch', 'unverifiable']
 
-#: The claim subjects this check judges. A claim about a task is still READ, so
-#: each marker binds to its nearest ref, but not judged: the write echo's
-#: task_facts reports the task's live status instead
-#: (plans/fused-recall-relations-and-routes-prd.md C8).
-JUDGED_SUBJECTS: frozenset[ClaimSubject] = frozenset({'commit', 'ticket'})
-
 #: The tag stamped onto an episode carrying at least one non-verified claim.
 #: It rides the same channel ``temporal_context`` does — a plain
 #: ``add_episode`` parameter, then a durable-queue payload key, then a
@@ -912,6 +906,14 @@ class ClaimVerdict:
     observed: str
 
 
+@dataclass(frozen=True, slots=True)
+class _ClaimProbes:
+    """The authorities :func:`verify_claims` was handed, one per judged subject."""
+
+    ticket: Callable[[str], dict[str, Any] | None | _Unresolvable]
+    commit: Callable[[str, str | None], bool | None]
+
+
 def verify_claims(
     claims: list[CompletionClaim],
     *,
@@ -953,29 +955,20 @@ def verify_claims(
     Short-circuits on an empty claim list, so the common write path never
     touches an authority at all.
     """
-    if not claims:
-        return []
-
-    verdicts: list[ClaimVerdict] = []
     for claim in claims:
-        if claim.subject == 'ticket':
-            verdicts.append(_verify_ticket(claim, ticket_probe))
-        elif claim.subject == 'commit':
-            verdicts.append(_verify_commit(claim, commit_probe))
-        else:
+        if claim.subject not in JUDGED_SUBJECTS:
             raise ValueError(
                 f'verify_claims judges only subjects in {sorted(JUDGED_SUBJECTS)}; '
                 f'got a {claim.subject!r} claim about {claim.ref!r}. Filter the '
                 'extracted claims with judged_claims before verifying them.'
             )
-    return verdicts
+
+    probes = _ClaimProbes(ticket=ticket_probe, commit=commit_probe)
+    return [_VERIFIERS[claim.subject](claim, probes) for claim in claims]
 
 
-def _verify_ticket(
-    claim: CompletionClaim,
-    probe: Callable[[str], dict[str, Any] | None | _Unresolvable],
-) -> ClaimVerdict:
-    row = probe(claim.ref)
+def _verify_ticket(claim: CompletionClaim, probes: _ClaimProbes) -> ClaimVerdict:
+    row = probes.ticket(claim.ref)
     if isinstance(row, _Unresolvable):
         return ClaimVerdict(
             claim, 'unverifiable',
@@ -992,11 +985,8 @@ def _verify_ticket(
     )
 
 
-def _verify_commit(
-    claim: CompletionClaim,
-    probe: Callable[[str, str | None], bool | None],
-) -> ClaimVerdict:
-    present = probe(claim.ref, claim.project_id)
+def _verify_commit(claim: CompletionClaim, probes: _ClaimProbes) -> ClaimVerdict:
+    present = probes.commit(claim.ref, claim.project_id)
     if present is None:
         return ClaimVerdict(
             claim, 'unverifiable',
@@ -1014,6 +1004,17 @@ def _verify_commit(
         f'no commit {claim.ref} in any registered repository '
         f'(claimed project {claim.project_id!r})',
     )
+
+
+_VERIFIERS: Mapping[ClaimSubject, Callable[[CompletionClaim, _ClaimProbes], ClaimVerdict]] = (
+    MappingProxyType({'ticket': _verify_ticket, 'commit': _verify_commit})
+)
+
+#: The claim subjects this check judges: exactly those with a verifier. A claim
+#: about a task is still READ, so each marker binds to its nearest ref, but not
+#: judged: the write echo's task_facts reports the task's live status instead
+#: (plans/fused-recall-relations-and-routes-prd.md C8).
+JUDGED_SUBJECTS: frozenset[ClaimSubject] = frozenset(_VERIFIERS)
 
 
 def build_unverified_flag(
