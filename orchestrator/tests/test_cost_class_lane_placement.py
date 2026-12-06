@@ -19,7 +19,7 @@ import df_pytest_cost_class
 import pytest
 from _orch_helpers import env_resolving_running_interpreter
 from shared.lane_probe import LANE_ROLE_VARIABLE, OFFLINE_LANE_ROLE
-from shared.pytest_mark_grammar import marker_name, pytestmark_elements
+from shared.pytest_mark_grammar import marker_name
 
 from orchestrator.config import LaneCommand, OrchestratorConfig, _discover_module_configs
 from orchestrator.pytest_markers import (
@@ -27,6 +27,7 @@ from orchestrator.pytest_markers import (
     applies_any_marker_anywhere,
     expression_definitely_deselects,
     expression_definitely_selects,
+    module_level_marker_names,
     resolve_marker_expression,
 )
 from orchestrator.verify_cache.modes import VERIFY_ROLES
@@ -187,11 +188,10 @@ def test_off_gate_marks_run_on_exactly_one_lane_entry(monkeypatch: pytest.Monkey
 
 def _top_level_test_marks(source: str) -> dict[str, frozenset[str]]:
     """Each top-level test function's static marker names: the module ``pytestmark`` plus its own decorators."""
-    tree = ast.parse(source)
-    module_marks = {marker_name(element) for element in pytestmark_elements(tree.body)}
+    module_marks = module_level_marker_names(source)
     return {
-        node.name: frozenset(name for name in module_marks | {marker_name(d) for d in node.decorator_list} if name)
-        for node in tree.body
+        node.name: module_marks | {name for name in map(marker_name, node.decorator_list) if name}
+        for node in ast.parse(source).body
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name.startswith('test')
     }
 
@@ -200,7 +200,7 @@ def _top_level_test_marks(source: str) -> dict[str, frozenset[str]]:
     ('relpath', 'name'),
     [(relpath, name) for relpath, names in _RULED_OFF_GATE_TESTS.items() for name in names],
 )
-def test_a_ruled_large_test_leaves_its_gate_for_its_modules_lane_entry(
+def test_a_ruled_large_test_leaves_every_gate_for_one_lane_entry(
     relpath: str, name: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     item = f'{relpath}::{name}'
@@ -208,24 +208,21 @@ def test_a_ruled_large_test_leaves_its_gate_for_its_modules_lane_entry(
     assert name in tests, f'{item} is not a top-level test; update _RULED_OFF_GATE_TESTS'
     marks = tests[name]
     assert 'large' in marks, f'{item} carries {sorted(marks)}, not large'
-    governing = [
-        (prefix, test_command, cmd)
+    gates = {
+        prefix: _gate_expression(test_command, cmd) or ''
         for prefix, (test_command, cmd) in _pytest_modules().items()
         if _covers(_Run.of(cmd), relpath)
-    ]
-    assert len(governing) == 1, f'{item} is collected by modules {[prefix for prefix, _, _ in governing]}, not one'
-    ((prefix, test_command, cmd),) = governing
-    expression = _gate_expression(test_command, cmd) or ''
-    assert expression_definitely_deselects(expression, marks), (
-        f'{item}: the {prefix} gate expression {expression!r} does not definitely deselect {sorted(marks)}'
-    )
+    }
+    assert gates, f'{item} is collected by no module'
+    running = {prefix: expr for prefix, expr in gates.items() if not expression_definitely_deselects(expr, marks)}
+    assert running == {}, f'{item} carries {sorted(marks)}, which these gate expressions do not definitely deselect: {running}'
     carriers = [
         entry.name
         for entry, lane in _cost_class_lane_entries(_load_committed_config(monkeypatch))
         if _covers(lane, relpath)
         and expression_definitely_selects(resolve_marker_expression(None, entry.command) or '', marks)
     ]
-    assert carriers == [f'cost-class-off-gate-{prefix}'], f'{item} runs on lane entries {carriers}'
+    assert len(carriers) == 1, f'{item} runs on lane entries {carriers}, not exactly one'
 
 
 @pytest.mark.large

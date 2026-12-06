@@ -3,10 +3,12 @@
 workspace through the real entry points. Each test is one row of that sketch,
 named ``test_row_<N>_<scenario>``.
 
-Rows 12-14 drive real offline-lane audit passes, so they are marked ``large``
-(docs/test-cost-classes.md): the orchestrator gate deselects them and its
-``cost-class-off-gate-orchestrator`` offline-lane entry runs them. The full set
-of rows runs, from ``orchestrator/``, with
+Rows 12-14 are marked ``large``, off the gate, by the gate 12872 ruling
+(option B): they are the slowest rows, each driving real offline-lane audit
+passes. The other rows spawn nested pytest sessions too, through a ``pytest``
+shim under ``tmp_path`` that the cost-class plugin reads as a temp-root fake;
+they stay ``medium`` by that ruling, not because docs/test-cost-classes.md
+classes them so. Every row runs, from ``orchestrator/``, with
 ``pytest -m "large or not large" tests/test_verify_cache_integration_gate.py``."""
 
 from __future__ import annotations
