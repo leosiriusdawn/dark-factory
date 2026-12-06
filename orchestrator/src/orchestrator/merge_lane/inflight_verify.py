@@ -21,7 +21,7 @@ import asyncio
 import contextlib
 import functools
 import logging
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -430,7 +430,6 @@ class InflightVerifyRun:
         budgets = lane.retry_budgets()
         warm = self._is_warm_path
         self._final_result = None
-        self._verdicts = VerdictCapture(self._req.request_id)
         return lane.post_merge_verify(
             lane.git_ops(), self._req, self._merge_wt,
             timeouts=budgets.timeouts,
@@ -560,18 +559,20 @@ class InflightVerifyRun:
 
     def _record_verdict(self, out: MergeOutcome | None) -> None:
         """Publish the verdict's facts on the entry and write its ``merge_observation``
-        row; a record never fails the verify."""
-        try:
-            facts = self._verdicts.verdict_of(out, host=self._lease.name)
-            if facts is None:
-                logger.warning(
-                    'Task %s: no verdict facts reached the lane for request %s (merge %s)',
-                    self._req.task_id, self._req.request_id, self._merge_commit,
-                )
-                return
-            entry = self._slot.entry if self._slot is not None else None
-            if self._slot is not None:
+        row. Neither step fails the verify, and neither stops the other: the row is
+        one per verdict, whatever the entry already holds."""
+        facts = self._verdicts.verdict_of(out, host=self._lease.name)
+        if facts is None:
+            logger.warning(
+                'Task %s: no verdict facts reached the lane for request %s (merge %s)',
+                self._req.task_id, self._req.request_id, self._merge_commit,
+            )
+            return
+        entry = self._slot.entry if self._slot is not None else None
+        if self._slot is not None:
+            with self._recording('verdict facts not published on the entry'):
                 self._slot.publish_verdict_facts(facts)
+        with self._recording('merge_observation row not written'):
             write_merge_observation(
                 self._lane.event_store(),
                 task_id=self._req.task_id,
@@ -580,10 +581,16 @@ class InflightVerifyRun:
                 tree=entry.tree if entry is not None else None,
                 facts=facts,
             )
+
+    @contextlib.contextmanager
+    def _recording(self, failure: str) -> Iterator[None]:
+        """Log a failed step of recording the verdict as *failure*, never raising it."""
+        try:
+            yield
         except Exception:
             logger.exception(
-                'Task %s: verdict facts not recorded for request %s (merge %s)',
-                self._req.task_id, self._req.request_id, self._merge_commit,
+                'Task %s: %s for request %s (merge %s)',
+                self._req.task_id, failure, self._req.request_id, self._merge_commit,
             )
 
     # ── the three abort triggers ────────────────────────────────────────
