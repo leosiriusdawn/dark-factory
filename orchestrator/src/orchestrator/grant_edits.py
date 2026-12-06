@@ -43,6 +43,7 @@ class UnmadeGrantEdit:
                 f'({", ".join(self.files)}). No other plan step asks for it, and the merge gate '
                 f'refuses a branch that leaves a plan file untouched. The resolution reads: {self.resolution}'
             ),
+            'commit': None,
             'files': list(self.files),
             'escalation_id': self.escalation_id,
         }
@@ -59,14 +60,24 @@ def unmade_grant_edits(records: Iterable[Escalation], *, untouched: Collection[s
 
 
 def append_grant_steps(artifacts: TaskArtifacts, edits: Iterable[UnmadeGrantEdit]) -> tuple[str, ...]:
-    """Append each edit's step the plan does not already hold, keeping its confirmation; return the ids added."""
+    """Append each edit's step the plan does not already hold; return the ids added.
+
+    Unlike an architect's step-set edit (``mcp/plan_tools.py::_step_set_edit``), this keeps the
+    plan's confirmation: the step carries out a ruling already resolved, so no re-confirm is due,
+    and the implementer's rulings window (since confirmation) still shows the granting resolution.
+    """
     with artifacts.plan_mutex():
         plan = artifacts.read_plan_model()
         if plan is None:
             return ()
         document = plan.to_json()
         steps = document.setdefault('steps', [])
-        existing = {step.get('id') for step in steps if isinstance(step, dict)}
+        existing = {
+            item.get('id')
+            for column in ('prerequisites', 'steps')
+            for item in document.get(column) or []
+            if isinstance(item, dict)
+        }
         added = [edit.as_step() for edit in edits if edit.step_id not in existing]
         if not added:
             return ()

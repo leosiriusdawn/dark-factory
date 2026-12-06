@@ -123,10 +123,11 @@ class TestUnmadeGrantEditStep:
 
         step = edit.as_step()
 
-        assert {key: step[key] for key in ('id', 'type', 'status', 'files', 'escalation_id')} == {
+        assert {key: step[key] for key in ('id', 'type', 'status', 'commit', 'files', 'escalation_id')} == {
             'id': 'grant-esc-42-4',
             'type': 'impl',
             'status': 'pending',
+            'commit': None,
             'files': ['lib.py', 'tests/test_lib.py'],
             'escalation_id': 'esc-42-4',
         }
@@ -160,6 +161,17 @@ class TestAppendGrantSteps:
 
         assert added == ()
         assert _plan_on_disk(artifacts)['steps'] == steps_before
+
+    def test_a_prerequisite_holding_the_grant_step_id_blocks_the_append(self, tmp_path: Path) -> None:
+        artifacts = _artifacts_with_done_plan(tmp_path)
+        edit = UnmadeGrantEdit(escalation_id='esc-42-4', files=('lib.py',), resolution='edit lib.py')
+        plan = artifacts.read_plan()
+        plan['prerequisites'] = [{'id': edit.step_id, 'description': 'already planned', 'status': 'done'}]
+        artifacts.write_plan(plan)
+        before = _plan_on_disk(artifacts)
+
+        assert append_grant_steps(artifacts, [edit]) == ()
+        assert _plan_on_disk(artifacts) == before
 
     def test_no_plan_means_no_write(self, tmp_path: Path) -> None:
         artifacts = TaskArtifacts(tmp_path)
