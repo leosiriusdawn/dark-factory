@@ -56,17 +56,16 @@ async def qdrant(mock_config):
 
 
 @pytest.fixture
-def get_instance() -> AsyncMock:
-    return AsyncMock()
+def backend(mock_config, qdrant):
+    """A Mem0Backend bound to the in-memory Qdrant (it has no public injection seam).
 
-
-@pytest.fixture
-def backend(mock_config, qdrant, get_instance):
-    """A Mem0Backend bound to the in-memory Qdrant (it has no public injection seam)."""
+    The mem0 instance is stubbed only to fence off the live Qdrant that
+    ``mock_config``'s YAML-sourced ``mem0.qdrant_url`` names.
+    """
     bound = Mem0Backend(mock_config)
     with (
         patch.object(bound, '_get_async_qdrant', AsyncMock(return_value=qdrant)),
-        patch.object(bound, '_get_instance', get_instance),
+        patch.object(bound, '_get_instance', AsyncMock()),
     ):
         yield bound
 
@@ -88,9 +87,7 @@ def _assert_stamped_within(payload: dict, before: datetime, after: datetime) -> 
 
 
 @pytest.mark.asyncio
-async def test_set_payload_merges_and_advances_updated_at(
-    backend, qdrant, mock_config, get_instance,
-):
+async def test_set_payload_merges_and_advances_updated_at(backend, qdrant, mock_config):
     stored_vector = (await _stored(qdrant, mock_config)).vector
 
     before = datetime.now(UTC)
@@ -105,30 +102,33 @@ async def test_set_payload_merges_and_advances_updated_at(
         assert payload[key] == ORIGINAL_PAYLOAD[key]
     assert record.vector == stored_vector
     _assert_stamped_within(payload, before, after)
-    get_instance.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 async def test_delete_payload_removes_exactly_the_keys_and_advances_updated_at(
-    backend, qdrant, mock_config, get_instance,
+    backend, qdrant, mock_config,
 ):
+    stored_vector = (await _stored(qdrant, mock_config)).vector
+
     before = datetime.now(UTC)
     await backend.delete_payload(POINT_ID, ['topic'], SCOPE)
     after = datetime.now(UTC)
 
-    payload = (await _stored(qdrant, mock_config)).payload
+    record = await _stored(qdrant, mock_config)
+    payload = record.payload
     assert payload is not None
     assert 'topic' not in payload
     for key in ('kind', 'category', 'created_at', 'data'):
         assert payload[key] == ORIGINAL_PAYLOAD[key]
+    assert record.vector == stored_vector
     _assert_stamped_within(payload, before, after)
-    get_instance.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 async def test_overwrite_payload_replaces_and_supersedes_a_stale_updated_at(
-    backend, qdrant, mock_config, get_instance,
+    backend, qdrant, mock_config,
 ):
+    stored_vector = (await _stored(qdrant, mock_config)).vector
     replacement = {key: value for key, value in ORIGINAL_PAYLOAD.items() if key != 'kind'}
     replacement['topic'] = 'new'
 
@@ -136,13 +136,14 @@ async def test_overwrite_payload_replaces_and_supersedes_a_stale_updated_at(
     await backend.overwrite_payload(POINT_ID, replacement, SCOPE)
     after = datetime.now(UTC)
 
-    payload = (await _stored(qdrant, mock_config)).payload
+    record = await _stored(qdrant, mock_config)
+    payload = record.payload
     assert payload is not None
     assert 'kind' not in payload
     assert payload['topic'] == 'new'
     assert payload['created_at'] == ORIGINAL_PAYLOAD['created_at']
+    assert record.vector == stored_vector
     _assert_stamped_within(payload, before, after)
-    get_instance.assert_not_awaited()
 
 
 class _TimingOutClient:
