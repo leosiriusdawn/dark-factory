@@ -20,10 +20,12 @@ It runs three steps, and each one refuses before the next can run:
 
 KEY is a dotted config path. VALUE is everything after the first `=`, read as
 JSON when it parses as JSON and as the literal string otherwise: `mode=on` is
-the string "on" and `chain_cap=6` is the int 6.
+the string "on" and `chain_cap=6` is the int 6. A bool matches only a bool, so
+`flag=1` never matches `true`. Each KEY may be expected once.
 
 Exit 0 when every key passes, 1 otherwise, 2 on a usage error. All output goes
-to stdout: one PASS/FAIL line per key, then a last line of compact JSON,
+to stdout: one PASS, FAIL or SKIP line per key (SKIP: on disk, but not
+reloaded because another key is not), then a last line of compact JSON,
 {"verdict", "checked": {key: disposition}, "failures": [key]}, bounded to 400
 characters (the predicate `note` cap in docs/task-authoring.md). The script never
 writes a file, lands an edit or restarts anything, so a re-run after a pass
@@ -35,6 +37,7 @@ import argparse
 import enum
 import json
 import sys
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -102,6 +105,14 @@ class Outcome:
     def failed(self) -> bool:
         return self.disposition not in NEVER_A_FAILURE
 
+    @property
+    def mark(self) -> str:
+        if self.passed:
+            return 'PASS'
+        if self.failed:
+            return 'FAIL'
+        return 'SKIP'
+
 
 class Refused(Exception):
     """The run stopped before a reload confirmed anything: *outcomes* says
@@ -124,6 +135,19 @@ def value_at(doc: object, path: tuple[str, ...]) -> object:
             return ABSENT
         node = node[segment]
     return node
+
+
+def same_value(a: object, b: object) -> bool:
+    """`==` that never lets a bool stand for a number: a bool matches only a
+    bool, numbers compare numerically, and mappings and lists compare entry by
+    entry under the same rule."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(same_value(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(map(same_value, a, b))
+    return a == b
 
 
 def shown(value: object) -> str:
@@ -149,7 +173,7 @@ def read_config(path: Path) -> dict:
 
 def landed_outcome(config: Path, doc: dict, expectation: Expectation) -> Outcome:
     on_disk = value_at(doc, expectation.path)
-    if on_disk == expectation.value:
+    if same_value(on_disk, expectation.value):
         return Outcome(expectation.key, Disposition.LANDED,
                        f'{expectation.key} in {config} is {shown(on_disk)}; '
                        f'not reloaded, since another key has not landed')
@@ -201,27 +225,49 @@ def _reasons(matched: dict[str, dict]) -> str:
     return ', '.join(f'{path} ({e.get("reason")})' for path, e in matched.items())
 
 
-_REPORTED_PROSE: dict[Disposition, Callable[[dict[str, dict]], str]] = {
-    Disposition.UNKNOWN_KEY: lambda matched: (
-        f"the running orchestrator's code does not know {', '.join(matched)}; deploy the code first"),
-    Disposition.IGNORED_KEY: lambda matched: (
-        f'the running orchestrator discards {_reasons(matched)} under an escape hatch'),
-    Disposition.RESTART_REQUIRED: lambda matched: (
-        f'{_changes(matched)}; the value lands at the next restart'),
-    Disposition.APPLIED: _changes,
-}
+def _unknown(matched: dict[str, dict]) -> str:
+    named = ', '.join(
+        path + (f' (did you mean {e["shadow_hint"]}?)' if e.get('shadow_hint') else '')
+        for path, e in matched.items())
+    undeployed = any(not e.get('shadow_hint') for e in matched.values())
+    return f"the running orchestrator's code does not know {named}" + (
+        '; deploy the code first' if undeployed else '')
 
 
-def reported_paths(report: dict) -> list[tuple[Disposition, dict[str, dict]]]:
-    """Every dotted path *report* names, grouped by the disposition it gives
-    an overlapping key, in precedence order: a failing disposition is never
-    masked by a passing one."""
-    return [
-        (Disposition.UNKNOWN_KEY, {e['path']: e for e in report.get('unknown_config_keys') or []}),
-        (Disposition.IGNORED_KEY, {e['path']: e for e in report.get('ignored_config_keys') or []}),
-        (Disposition.RESTART_REQUIRED, report.get('restart_required') or {}),
-        (Disposition.APPLIED, report.get('applied') or {}),
-    ]
+def _ignored(matched: dict[str, dict]) -> str:
+    return f'the running orchestrator discards {_reasons(matched)} under an escape hatch'
+
+
+def _restart_required(matched: dict[str, dict]) -> str:
+    return f'{_changes(matched)}; the value lands at the next restart'
+
+
+def _census_entries(field: str) -> Callable[[dict], dict[str, dict]]:
+    return lambda report: {e['path']: e for e in report.get(field) or []}
+
+
+def _changed_leaves(field: str) -> Callable[[dict], dict[str, dict]]:
+    return lambda report: report.get(field) or {}
+
+
+@dataclass(frozen=True)
+class ReportedDisposition:
+    """The *disposition* a reload report gives a key that overlaps one of the
+    dotted paths *paths_in* finds in it, each mapped to its report entry, and
+    the *prose* that explains it."""
+
+    disposition: Disposition
+    paths_in: Callable[[dict], dict[str, dict]]
+    prose: Callable[[dict[str, dict]], str]
+
+
+REPORTED_IN_PRECEDENCE_ORDER = (
+    ReportedDisposition(Disposition.UNKNOWN_KEY, _census_entries('unknown_config_keys'), _unknown),
+    ReportedDisposition(Disposition.IGNORED_KEY, _census_entries('ignored_config_keys'), _ignored),
+    ReportedDisposition(
+        Disposition.RESTART_REQUIRED, _changed_leaves('restart_required'), _restart_required),
+    ReportedDisposition(Disposition.APPLIED, _changed_leaves('applied'), _changes),
+)
 
 
 def _overlaps(a: tuple[str, ...], b: tuple[str, ...]) -> bool:
@@ -231,11 +277,15 @@ def _overlaps(a: tuple[str, ...], b: tuple[str, ...]) -> bool:
 
 def outcome_in(report: dict, expectation: Expectation) -> Outcome:
     """*expectation*'s disposition in a reload that committed a re-read of its
-    config: that of the first reported path overlapping it, else already live."""
-    for disposition, paths in reported_paths(report):
-        matched = {p: e for p, e in paths.items() if _overlaps(tuple(p.split('.')), expectation.path)}
+    config: that of the first row of REPORTED_IN_PRECEDENCE_ORDER with a path
+    overlapping it, so a failing disposition is never masked by a passing one;
+    else already live."""
+    for reported in REPORTED_IN_PRECEDENCE_ORDER:
+        matched = {
+            p: e for p, e in reported.paths_in(report).items()
+            if _overlaps(tuple(p.split('.')), expectation.path)}
         if matched:
-            return Outcome(expectation.key, disposition, _REPORTED_PROSE[disposition](matched))
+            return Outcome(expectation.key, reported.disposition, reported.prose(matched))
     return Outcome(expectation.key, Disposition.ALREADY_LIVE,
                    'the reload re-read this file and changed nothing under this key')
 
@@ -265,8 +315,8 @@ def compact(verdict: dict) -> str:
 
 
 def bounded_verdict(verdict: dict) -> dict:
-    """*verdict* with `checked` entries dropped, passing ones first, until its
-    compact form fits NOTE_CAP; `omitted` counts the drops."""
+    """*verdict* with `checked` entries dropped, those that are not failures
+    first, until its compact form fits NOTE_CAP; `omitted` counts the drops."""
     checked, failures, bounded = dict(verdict['checked']), list(verdict['failures']), verdict
     while len(compact(bounded)) > NOTE_CAP and checked:
         dropped = ([k for k in checked if k not in failures] or list(checked))[-1]
@@ -281,14 +331,13 @@ def emit(outcomes: list[Outcome], note: str | None = None) -> int:
     if note:
         print(note)
     for outcome in outcomes:
-        mark = 'FAIL' if outcome.failed else 'PASS'
-        print(f'{mark}  {outcome.key}  {outcome.disposition.value}  {outcome.detail}')
+        print(f'{outcome.mark}  {outcome.key}  {outcome.disposition.value}  {outcome.detail}')
     passed = all(o.passed for o in outcomes)
     checked = {o.key: o.disposition.value for o in outcomes}
     verdict = {
         'verdict': 'pass' if passed else 'fail',
         'checked': checked,
-        'failures': list(dict.fromkeys(o.key for o in outcomes if o.failed)),
+        'failures': [o.key for o in outcomes if o.failed],
     }
     print(compact(bounded_verdict(verdict)))
     return 0 if passed else 1
@@ -300,7 +349,13 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument('--config', type=Path, default=DEFAULT_CONFIG)
     parser.add_argument('--expect', action='append', required=True, type=Expectation.parse,
                         metavar='DOTTED.KEY=VALUE')
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    counts = Counter(e.key for e in args.expect)
+    repeated = [key for key, count in counts.items() if count > 1]
+    if repeated:
+        parser.error(f'--expect names {", ".join(repeated)} more than once; '
+                     f'give each key one expected value')
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:

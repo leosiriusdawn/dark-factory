@@ -3,10 +3,12 @@ its `main(argv)` against a real loopback stateful escalation MCP fake whose
 ephemeral port the test's own config names as `escalation.port`."""
 from __future__ import annotations
 
+import socket
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import reload_orchestrator_config
 import yaml
 from config_reload_script_fakes import (
     TOOL_RAISED,
@@ -15,12 +17,41 @@ from config_reload_script_fakes import (
     last_verdict,
     reload_report,
 )
-from reload_orchestrator_config import main
+from orchestrator.config import EscalationConfig
+from orchestrator.predicate_output import PREDICATE_NOTE_MAX_PAYLOAD_CHARS
+from reload_orchestrator_config import DEFAULT_CONFIG, NOTE_CAP, main
 
 pytestmark = pytest.mark.medium
 
-NOTE_CAP = 400
+ROOT_CONFIG = Path(__file__).resolve().parents[2] / "dark-factory-orchestrator.yaml"
 SCHEDULE_MODE = "merge_test_schedule.mode"
+OFF_TO_LOG = {"old": "off", "new": "log"}
+
+
+def _live_orchestrator_ports():
+    """Ports a live orchestrator on this host may listen on: the repository's
+    own escalation.port, and the code default an absent one would fall to."""
+    root = yaml.safe_load(ROOT_CONFIG.read_text())
+    return {(root.get("escalation") or {}).get("port"), EscalationConfig.model_fields["port"].default}
+
+
+@pytest.fixture(autouse=True)
+def _never_the_live_orchestrator(monkeypatch):
+    """Fail any test that reaches for a live orchestrator before a byte is
+    sent, whatever step order a future change gives the script."""
+    live = _live_orchestrator_ports()
+    connect = socket.socket.connect
+
+    def refuse_live(sock, address):
+        if isinstance(address, tuple) and address[1] in live:
+            raise AssertionError(f"a test reached for a live orchestrator at {address}")
+        return connect(sock, address)
+
+    monkeypatch.setattr(socket.socket, "connect", refuse_live)
+
+
+def test_the_note_cap_is_the_predicate_note_cap():
+    assert NOTE_CAP == PREDICATE_NOTE_MAX_PAYLOAD_CHARS
 
 
 def _write_config(tmp_path, port, body):
@@ -98,22 +129,29 @@ def test_a_second_run_after_a_pass_passes_again_and_changes_nothing(tmp_path, ca
 
 
 @pytest.mark.parametrize(
-    ("body", "expect"),
+    ("on_disk", "expected", "disposition"),
     [
-        ({"merge_deep": {"chain_cap": 6}}, "merge_deep.chain_cap=6"),
+        (6, "6", "already_live"),
+        (6.0, "6", "already_live"),
         # A bare `on` is the string, never YAML 1.1's True.
-        ({"merge_known_red": {"mode": "on"}}, "merge_known_red.mode=on"),
+        ("on", "on", "already_live"),
+        (True, "1", "not_landed"),
+        (False, "0", "not_landed"),
+        (1, "true", "not_landed"),
+        ("6", "6", "not_landed"),
+        ({"cap": True}, '{"cap":1}', "not_landed"),
     ],
-    ids=["int", "bare_on_is_a_string"],
+    ids=["int", "int_matches_float", "bare_on_is_a_string", "one_is_not_true",
+         "zero_is_not_false", "true_is_not_one", "int_is_not_a_string", "nested_one_is_not_true"],
 )
-def test_an_expected_value_is_typed(tmp_path, capsys, body, expect):
+def test_an_expected_value_is_typed(tmp_path, capsys, on_disk, expected, disposition):
+    key = "merge_deep.chain_cap"
     with FakeEscalationMcp() as server:
-        config = _write_config(tmp_path, server.port, body)
+        config = _write_config(tmp_path, server.port, {"merge_deep": {"chain_cap": on_disk}})
         server.report = reload_report(config_path=str(config))
-        rc, lines, verdict = _run(capsys, config, expect)
+        _, lines, verdict = _run(capsys, config, f"{key}={expected}")
 
-    assert rc == 0, lines
-    assert verdict["verdict"] == "pass"
+    assert verdict["checked"] == {key: disposition}, lines
 
 
 @pytest.mark.parametrize(
@@ -127,6 +165,19 @@ def test_a_malformed_expect_is_a_usage_error(tmp_path, capsys, expect):
 
     assert exited.value.code == 2
     assert expect in capsys.readouterr().err
+    assert server.received == []
+
+
+@pytest.mark.parametrize("second", ["log", '"off"'], ids=["same_value", "another_value"])
+def test_a_key_expected_twice_is_a_usage_error(tmp_path, capsys, second):
+    with FakeEscalationMcp() as server:
+        config = _schedule_config(tmp_path, server.port)
+        with pytest.raises(SystemExit) as exited:
+            main(["--config", str(config), "--expect", f"{SCHEDULE_MODE}=log",
+                  "--expect", f"{SCHEDULE_MODE}={second}"])
+
+    assert exited.value.code == 2
+    assert SCHEDULE_MODE in capsys.readouterr().err
     assert server.received == []
 
 
@@ -180,6 +231,8 @@ def test_one_unlanded_key_stops_the_reload_for_all(tmp_path, capsys):
     assert rc == 1, lines
     assert verdict["checked"] == {SCHEDULE_MODE: "landed", "merge_known_red.mode": "not_landed"}
     assert verdict["failures"] == ["merge_known_red.mode"]
+    assert lines[0].startswith(f"SKIP  {SCHEDULE_MODE}  landed"), lines
+    assert lines[1].startswith("FAIL  merge_known_red.mode  not_landed"), lines
 
 
 @pytest.mark.parametrize(
@@ -217,18 +270,19 @@ def test_a_config_without_an_escalation_port_is_no_escalation_port(tmp_path, cap
     assert any("escalation.port" in line and str(config) in line for line in lines[:-1]), lines
 
 
-def test_the_default_config_is_the_repository_roots(capsys):
-    # The x_ namespace is never an orchestrator key, so it is never on disk and
-    # the run refuses before it could reach the live orchestrator.
-    key = "x_reload_orchestrator_config_probe.absent"
-    rc = main(["--expect", f"{key}=1"])
-    out = capsys.readouterr().out
-    verdict = last_verdict(SimpleNamespace(returncode=rc, stdout=out))
+def test_the_default_config_is_the_repository_roots():
+    assert DEFAULT_CONFIG == ROOT_CONFIG
 
-    root_config = Path(__file__).resolve().parent.parents[1] / "dark-factory-orchestrator.yaml"
-    assert rc == 1, out
-    assert verdict["checked"] == {key: "not_landed"}
-    assert str(root_config) in out
+
+def test_without_config_the_run_reloads_the_default_config(tmp_path, capsys, monkeypatch):
+    with FakeEscalationMcp() as server:
+        config = _schedule_config(tmp_path, server.port)
+        server.report = reload_report(config_path=str(config))
+        monkeypatch.setattr(reload_orchestrator_config, "DEFAULT_CONFIG", config)
+        rc = main(["--expect", f"{SCHEDULE_MODE}=log"])
+
+    assert rc == 0, capsys.readouterr().out
+    assert server.called_tools() == ["reload_config"]
 
 
 def test_the_last_line_stays_within_the_note_cap(tmp_path, capsys):
@@ -242,12 +296,34 @@ def test_the_last_line_stays_within_the_note_cap(tmp_path, capsys):
     assert set(verdict["checked"]) | set(verdict["failures"]) <= set(keys)
 
 
+def test_the_note_cap_drops_passing_keys_before_failing_ones(tmp_path, capsys):
+    passing = [f"section_{i:02d}.{'p' * 24}" for i in range(6)]
+    failing = [f"section_{i:02d}.{'f' * 24}" for i in range(6, 9)]
+    keys = passing + failing
+    body = {}
+    for key in keys:
+        section, leaf = key.split(".")
+        body[section] = {leaf: "log"}
+    with FakeEscalationMcp() as server:
+        config = _write_config(tmp_path, server.port, body)
+        server.report = reload_report(
+            config_path=str(config), restart_required={key: OFF_TO_LOG for key in failing})
+        rc, lines, verdict = _run(capsys, config, *(f"{key}=log" for key in keys))
+
+    assert rc == 1, lines
+    assert len(lines[-1]) <= NOTE_CAP, lines[-1]
+    assert verdict["failures"] == failing
+    assert {k: v for k, v in verdict["checked"].items() if k in failing} == dict.fromkeys(
+        failing, "restart_required")
+    assert verdict["omitted"] > 0
+    assert len(verdict["checked"]) + verdict["omitted"] == len(keys)
+
+
 # ---------------------------------------------------------------------------
 # Step 3: each key's disposition in a committed reload of this config
 # ---------------------------------------------------------------------------
 
 KNOWN_RED_MODE = "merge_known_red.mode"
-OFF_TO_LOG = {"old": "off", "new": "log"}
 
 
 def _reported(capsys, tmp_path, body, expect, **report_fields):
@@ -274,18 +350,24 @@ def test_a_restart_required_key_fails(tmp_path, capsys):
     ), lines
 
 
+SHADOWED = "git.merge_test_schedule.mode"
+
+
 @pytest.mark.parametrize(
-    ("report_fields", "disposition"),
+    ("report_fields", "disposition", "prose"),
     [
         ({"unknown_config_keys": [{"path": "merge_test_schedule", "shadow_hint": None}]},
-         "unknown_key"),
-        ({"unknown_config_keys": [{"path": SCHEDULE_MODE, "shadow_hint": None}]}, "unknown_key"),
+         "unknown_key", "deploy the code first"),
+        ({"unknown_config_keys": [{"path": SCHEDULE_MODE, "shadow_hint": None}]},
+         "unknown_key", "deploy the code first"),
+        ({"unknown_config_keys": [{"path": SCHEDULE_MODE, "shadow_hint": SHADOWED}]},
+         "unknown_key", f"(did you mean {SHADOWED}?)"),
         ({"ignored_config_keys": [{"path": SCHEDULE_MODE, "reason": "allowlist", "note": None}]},
-         "ignored_key"),
+         "ignored_key", "allowlist"),
     ],
-    ids=["unknown_section", "unknown_leaf", "ignored_leaf"],
+    ids=["unknown_section", "unknown_leaf", "misplaced_leaf", "ignored_leaf"],
 )
-def test_an_unknown_or_ignored_key_fails(tmp_path, capsys, report_fields, disposition):
+def test_an_unknown_or_ignored_key_fails(tmp_path, capsys, report_fields, disposition, prose):
     rc, lines, verdict = _reported(
         capsys, tmp_path, {"merge_test_schedule": {"mode": "log"}}, f"{SCHEDULE_MODE}=log",
         **report_fields,
@@ -294,6 +376,17 @@ def test_an_unknown_or_ignored_key_fails(tmp_path, capsys, report_fields, dispos
     assert rc == 1, lines
     assert verdict["checked"] == {SCHEDULE_MODE: disposition}
     assert verdict["failures"] == [SCHEDULE_MODE]
+    explained = next(line for line in lines if line.startswith(f"FAIL  {SCHEDULE_MODE}"))
+    assert prose in explained, explained
+
+
+def test_a_misplaced_key_is_not_sent_to_deploy_code(tmp_path, capsys):
+    _, lines, _ = _reported(
+        capsys, tmp_path, {"merge_test_schedule": {"mode": "log"}}, f"{SCHEDULE_MODE}=log",
+        unknown_config_keys=[{"path": SCHEDULE_MODE, "shadow_hint": SHADOWED}],
+    )
+
+    assert not any("deploy the code first" in line for line in lines), lines
 
 
 @pytest.mark.parametrize(
@@ -322,6 +415,31 @@ def test_a_section_expectation_takes_its_leaves_disposition(tmp_path, capsys):
 
     assert rc == 1, lines
     assert verdict["checked"] == {"merge_known_red": "restart_required"}
+
+
+KNOWN_RED_OTHER = "merge_known_red.other"
+
+
+@pytest.mark.parametrize(
+    ("report_fields", "disposition"),
+    [
+        ({"restart_required": {KNOWN_RED_OTHER: OFF_TO_LOG}}, "restart_required"),
+        ({"unknown_config_keys": [{"path": KNOWN_RED_OTHER, "shadow_hint": None}]}, "unknown_key"),
+        ({"ignored_config_keys": [{"path": KNOWN_RED_OTHER, "reason": "allowlist", "note": None}]},
+         "ignored_key"),
+    ],
+    ids=["restart_required", "unknown", "ignored"],
+)
+def test_a_failing_disposition_is_never_masked_by_an_applied_one(
+    tmp_path, capsys, report_fields, disposition,
+):
+    rc, lines, verdict = _reported(
+        capsys, tmp_path, {"merge_known_red": {"mode": "log"}}, 'merge_known_red={"mode":"log"}',
+        applied={KNOWN_RED_MODE: OFF_TO_LOG}, **report_fields,
+    )
+
+    assert rc == 1, lines
+    assert verdict["checked"] == {"merge_known_red": disposition}
 
 
 def test_an_unrelated_disposition_does_not_touch_the_key(tmp_path, capsys):
