@@ -1125,6 +1125,80 @@ def test_a_mixed_list_splits_in_find_dropins_order(tmp_path: pathlib.Path):
     assert classification.unrecognised == (override,)
 
 
+def _main_output(capsys: pytest.CaptureFixture) -> str:
+    captured = capsys.readouterr()
+    return _untagged(captured.out + captured.err)
+
+
+def test_a_project_hook_dropin_alone_is_parity(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _CLEAN_UNIT)
+    hook = _plant_fm_dropin(installed, _HOOK_DROPIN, _HOOK_TEXT)
+
+    rc = mod.main(["--installed", str(installed)])
+
+    out = _main_output(capsys)
+    assert rc == 0, out
+    [known_line] = [line for line in out.splitlines() if line.startswith("[known-dropin]")]
+    assert str(hook) in known_line
+    assert "FUSED_MEMORY_PREDONE_HOOK_REIFY" in known_line
+    assert "[ok]" in out
+    assert "[override]" not in out
+
+
+def test_a_hook_named_dropin_setting_more_is_an_override(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _CLEAN_UNIT)
+    hook = _plant_fm_dropin(installed, _HOOK_DROPIN, f"{_HOOK_TEXT}WatchdogSec=600\n")
+
+    rc = mod.main(["--installed", str(installed)])
+
+    out = _main_output(capsys)
+    assert rc == 1, out
+    assert f"  {hook}" in out.splitlines()
+    assert "[override]" in out
+    assert "[known-dropin]" not in out
+
+
+def test_a_project_hook_beside_an_override_lists_only_the_override_as_a_finding(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _CLEAN_UNIT)
+    hook = _plant_fm_dropin(installed, _HOOK_DROPIN, _HOOK_TEXT)
+    override = _plant_fm_dropin(installed, "10-override.conf", _FM_DROPIN)
+
+    rc = mod.main(["--installed", str(installed)])
+
+    out = _main_output(capsys)
+    assert rc == 1, out
+    lines = out.splitlines()
+    [known_line] = [line for line in lines if line.startswith("[known-dropin]")]
+    assert [line for line in lines if str(hook) in line] == [known_line]
+    assert any(line.startswith("[override] 1 drop-in(s) apply to") for line in lines), out
+    assert f"  {override}" in lines
+
+
+def test_fix_succeeds_when_the_only_dropin_is_a_project_hook(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _DRIFTED_WITH_HOST_SPECIFIC)
+    _plant_fm_dropin(installed, _HOOK_DROPIN, _HOOK_TEXT)
+
+    rc = mod.main(["--installed", str(installed), "--fix"])
+
+    out = _main_output(capsys)
+    assert rc == 0, out
+    assert "[known-dropin]" in out
+    service = mod.parse_unit_sections(installed.read_text(encoding="utf-8"))["Service"]
+    assert [d for d in mod.REQUIRED_SERVICE_DIRECTIVES if d not in service] == []
+
+
 # ---------------------------------------------------------------------------
 # LOG_TAG contract  (task 3909)
 # ---------------------------------------------------------------------------
