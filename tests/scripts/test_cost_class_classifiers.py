@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import socket
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
@@ -84,10 +85,11 @@ def _executable(directory: Path, name: str) -> Path:
 
 def _spawn(
     argv: list[str], roots: dict[str, Path], path_env: str | None = None, cwd: Path | None = None,
+    variables: Mapping[str, str] | None = None,
 ) -> CostClass:
     searched = str(roots['elsewhere']) if path_env is None else path_env
     return classify_spawn(
-        argv, path_env=searched, repo_root=roots['repo'], temp_root=roots['temp'],
+        argv, environ={**(variables or {}), 'PATH': searched}, repo_root=roots['repo'], temp_root=roots['temp'],
         cwd=None if cwd is None else str(cwd),
     )
 
@@ -348,6 +350,45 @@ class TestExecWrappers:
     def test_a_wrapped_fake_under_temp_is_medium(self, roots: dict[str, Path]) -> None:
         _executable(roots['temp'], 'uv')
         assert _spawn(['timeout', '5', 'uv', 'run'], roots, path_env=str(roots['temp'])) is CostClass.MEDIUM
+
+
+@pytest.mark.defect('followup:8398:classifier-accuracy-loopback-wrappers-sleep')
+class TestPathAssignments:
+    @pytest.fixture
+    def temp_home(self, roots: dict[str, Path]) -> Path:
+        home = roots['temp'] / 'home'
+        fake_bin = home / '.local' / 'bin'
+        fake_bin.mkdir(parents=True)
+        _executable(fake_bin, 'uv')
+        return home
+
+    @pytest.mark.parametrize('script', [
+        'PATH="$HOME/.local/bin:$PATH" uv run x',
+        'PATH="${HOME}/.local/bin:$PATH" uv run x',
+        'export PATH="$HOME/.local/bin:$PATH"; uv run x',
+        'PATH=$HOME/.local/bin:$PATH\nuv run x',
+        'PATH="$HOME/.local/bin:$PATH" env GATE_ROOT=/g bash -c \'uv sync --frozen\'',
+    ])
+    def test_a_script_putting_a_fake_first_on_path_is_medium(
+        self, script: str, roots: dict[str, Path], temp_home: Path,
+    ) -> None:
+        assert _spawn(['bash', '-c', script], roots, variables={'HOME': str(temp_home)}) is CostClass.MEDIUM
+
+    def test_env_putting_a_fake_first_on_path_is_medium(self, roots: dict[str, Path], temp_home: Path) -> None:
+        argv = ['env', f'PATH={temp_home / ".local" / "bin"}', 'uv', 'run']
+        assert _spawn(argv, roots) is CostClass.MEDIUM
+
+    def test_a_path_assignment_naming_a_real_toolchain_is_large(self, roots: dict[str, Path]) -> None:
+        _executable(roots['temp'], 'uv')
+        _executable(roots['host_bin'], 'uv')
+        argv = ['sh', '-c', f'PATH={roots["host_bin"]} uv run x']
+        assert _spawn(argv, roots, path_env=str(roots['temp'])) is CostClass.LARGE
+
+    def test_a_prefix_assignment_applies_to_its_own_command_only(
+        self, roots: dict[str, Path], temp_home: Path,
+    ) -> None:
+        argv = ['sh', '-c', f'PATH={temp_home / ".local" / "bin"} true; uv run x']
+        assert _spawn(argv, roots) is CostClass.LARGE
 
 
 class TestClassifyConnect:
