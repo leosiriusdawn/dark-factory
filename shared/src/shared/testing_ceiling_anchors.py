@@ -17,6 +17,8 @@ cases they rest on.  The guard tests import them, and
 verify junits every night.  The ini default is read from this package's
 ``pyproject.toml``, not restated.  Corpus and derivations:
 ``plans/pytest-per-test-timeout-measurement-2026-09-17.md``.
+The retirements (:func:`registered_retirements`) are the rows the self-check
+lists but never judges.
 
 Pure stdlib plus ``shared``, registered in ``shared/tests/test_pure_stdlib_leaves.py``.
 Importing it does no I/O.
@@ -29,6 +31,7 @@ import math
 import tomllib
 from collections.abc import Iterable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 
@@ -45,10 +48,12 @@ __all__ = [
     'CeilingAnchor',
     'Population',
     'PopulationKind',
+    'RetiredMeasurement',
     'evidence_floor_secs',
     'longest_spelled_ceiling',
     'min_leg_budget_for_ceiling',
     'registered_anchors',
+    'registered_retirements',
     'required_ceiling_secs',
 ]
 
@@ -213,6 +218,52 @@ def registered_anchors() -> tuple[CeilingAnchor, ...]:
             population=Population(PopulationKind.UNMARKED),
             provenance=f'{_THIS_MODULE}::INI_DEFAULT_MEASURED_WORST_SECS',
         ),
+    )
+
+
+def _require(holds: bool, invariant: str, field: str, value: object) -> None:
+    if not holds:
+        raise ValueError(f'a retired measurement {invariant}; got {field}={value!r}')
+
+
+@dataclass(frozen=True)
+class RetiredMeasurement:
+    """The rows of one verify leg's junit module measured before ``before``, on code since replaced.
+
+    ``leg`` is the verify leg prefix (``shared``, ``tests/scripts``);
+    ``junit_module`` a junit classname module (``tests.test_m``);
+    ``replaced_by`` a citation of the replacing change, for display only.
+    """
+
+    leg: str
+    junit_module: str
+    before: datetime
+    replaced_by: str
+
+    def __post_init__(self) -> None:
+        _require(bool(self.leg), 'names its verify leg', 'leg', self.leg)
+        _require(bool(self.junit_module), 'names its junit module', 'junit_module', self.junit_module)
+        _require('::' not in self.junit_module, 'names a module, not a test', 'junit_module', self.junit_module)
+        _require(self.before.tzinfo is not None, 'is cut at an aware instant', 'before', self.before)
+        _require(bool(self.replaced_by), 'cites what replaced the code', 'replaced_by', self.replaced_by)
+
+    def covers(self, leg: str, classname: str, stamp: datetime) -> bool:
+        """True iff a row of *leg* whose junit classname is *classname*, stamped *stamp*, measured the replaced code."""
+        in_module = classname == self.junit_module or classname.startswith(f'{self.junit_module}.')
+        return leg == self.leg and in_module and stamp < self.before
+
+
+# A row of a covered module stamped before ``before`` measured code that has
+# since been replaced, so it no longer counts against any ceiling.  Corpus and
+# history: plans/pytest-per-test-timeout-measurement-2026-09-17.md.
+_TASK_11079_MERGED = datetime(2026, 12, 5, 4, 3, 40, tzinfo=UTC)
+
+
+def registered_retirements() -> tuple[RetiredMeasurement, ...]:
+    """Every registered retirement, one per leg and module: a later replacement moves ``before``."""
+    return (
+        RetiredMeasurement('shared', 'tests.test_deploy_clock_redirect', _TASK_11079_MERGED, 'task 11079'),
+        RetiredMeasurement('fused-memory', 'tests.test_worker_id_fixture', _TASK_11079_MERGED, 'task 11079'),
     )
 
 
