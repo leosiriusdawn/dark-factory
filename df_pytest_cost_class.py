@@ -15,6 +15,7 @@ import enum
 import functools
 import glob
 import inspect
+import io
 import ipaddress
 import itertools
 import json
@@ -149,7 +150,12 @@ def classify_spawn(
 
 _SHELLS = frozenset({'sh', 'bash', 'dash', 'zsh'})
 _SHELL_LONG_OPTIONS_WITH_A_VALUE = frozenset({'--rcfile', '--init-file'})
-_SHELL_OPERATORS = frozenset({'&&', '||', ';', '|', '&'})
+_SHELL_PUNCTUATION = '();<>|&\n'
+_SHELL_SEPARATOR_CHARACTERS = frozenset(';&|()\n')
+_SHELL_KEYWORDS = frozenset({
+    '!', '{', '}', 'if', 'then', 'else', 'elif', 'fi', 'do', 'done', 'while', 'until', 'time',
+    'for', 'case', 'esac', 'select', 'function', 'in', 'coproc',
+})
 _COMMAND_PREFIXES = frozenset({'exec', 'env', 'command'})
 
 
@@ -189,11 +195,16 @@ def _shell_script(argv: Sequence[str]) -> str | None:
 
 
 def _shell_commands(argv: Sequence[str]) -> list[list[str]]:
-    """The simple commands a ``<shell> [options] -c SCRIPT`` argv runs, best effort; none for any other argv."""
+    """The simple commands a ``<shell> [options] -c SCRIPT`` argv runs, best effort; none for any other argv.
+
+    Newlines, operators and grouping separate commands; a keyword or an
+    assignment opening a command is not its program.
+    """
     script = _shell_script(argv)
     if script is None:
         return []
-    lexer = shlex.shlex(script, posix=True, punctuation_chars=True)
+    lexer = shlex.shlex(_CommentEndsAtItsNewline(script), posix=True, punctuation_chars=_SHELL_PUNCTUATION)
+    lexer.whitespace = ' \t\r'
     lexer.whitespace_split = True
     try:
         words = list(lexer)
@@ -201,11 +212,29 @@ def _shell_commands(argv: Sequence[str]) -> list[list[str]]:
         return []
     commands: list[list[str]] = [[]]
     for word in words:
-        if word in _SHELL_OPERATORS:
+        if _is_separator(word):
             commands.append([])
-        elif commands[-1] or not (word in _COMMAND_PREFIXES or _is_assignment(word)):
+        elif commands[-1] or not (word in _SHELL_KEYWORDS or word in _COMMAND_PREFIXES or _is_assignment(word)):
             commands[-1].append(word)
     return [command for command in commands if command]
+
+
+class _CommentEndsAtItsNewline(io.StringIO):
+    """A script whose ``readline`` leaves the newline unread.
+
+    shlex skips a comment with ``readline``; the newline it leaves still separates commands.
+    """
+
+    def readline(self, size: int | None = -1, /) -> str:
+        line = super().readline(size)
+        if line.endswith('\n'):
+            self.seek(self.tell() - 1)
+        return line
+
+
+def _is_separator(word: str) -> bool:
+    """A redirection (``>&``, ``&>``) holds ``<`` or ``>``, so it is not a separator."""
+    return bool(word) and set(word) <= _SHELL_SEPARATOR_CHARACTERS
 
 
 def _is_assignment(word: str) -> bool:
