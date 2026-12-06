@@ -50,9 +50,14 @@ _SHOWN_VALUE_CHARS = 120
 class Disposition(enum.StrEnum):
     APPLIED = 'applied'
     ALREADY_LIVE = 'already_live'
+    LANDED = 'landed'
+    NOT_LANDED = 'not_landed'
+    CONFIG_UNREADABLE = 'config_unreadable'
+    NO_ESCALATION_PORT = 'no_escalation_port'
 
 
 PASSING = frozenset({Disposition.APPLIED, Disposition.ALREADY_LIVE})
+NEVER_A_FAILURE = PASSING | {Disposition.LANDED}
 
 
 @dataclass(frozen=True)
@@ -89,6 +94,22 @@ class Outcome:
     def passed(self) -> bool:
         return self.disposition in PASSING
 
+    @property
+    def failed(self) -> bool:
+        return self.disposition not in NEVER_A_FAILURE
+
+
+class Refused(Exception):
+    """The run stopped before any reload; *outcomes* says why for each key."""
+
+    def __init__(self, outcomes: list[Outcome]):
+        super().__init__(outcomes)
+        self.outcomes = outcomes
+
+
+class ConfigUnreadable(Exception):
+    """The config file cannot be read as a mapping; the message says why."""
+
 
 def value_at(doc: object, path: tuple[str, ...]) -> object:
     node = doc
@@ -100,8 +121,64 @@ def value_at(doc: object, path: tuple[str, ...]) -> object:
 
 
 def shown(value: object) -> str:
-    text = repr(value)
+    text = 'absent' if value is ABSENT else repr(value)
     return text if len(text) <= _SHOWN_VALUE_CHARS else text[:_SHOWN_VALUE_CHARS] + '...'
+
+
+def every_key(expectations: list[Expectation], disposition: Disposition, detail: str) -> list[Outcome]:
+    return [Outcome(e.key, disposition, detail) for e in expectations]
+
+
+def read_config(path: Path) -> dict:
+    try:
+        doc = yaml.safe_load(path.read_text())
+    except (OSError, yaml.YAMLError) as exc:
+        raise ConfigUnreadable(str(exc)) from exc
+    if not isinstance(doc, dict):
+        raise ConfigUnreadable(f'its document is a {type(doc).__name__}, not a mapping')
+    return doc
+
+
+def landed_outcome(config: Path, doc: dict, expectation: Expectation) -> Outcome:
+    on_disk = value_at(doc, expectation.path)
+    if on_disk == expectation.value:
+        return Outcome(expectation.key, Disposition.LANDED,
+                       f'{expectation.key} in {config} is {shown(on_disk)}; '
+                       f'not reloaded, since another key has not landed')
+    return Outcome(expectation.key, Disposition.NOT_LANDED,
+                   f'{expectation.key} in {config} is {shown(on_disk)}, expected '
+                   f'{shown(expectation.value)}; the edit has not landed, so no reload was attempted')
+
+
+def landed_config(config: Path, expectations: list[Expectation]) -> dict:
+    """*config*'s document once it holds every expected value, else Refused."""
+    try:
+        doc = read_config(config)
+    except ConfigUnreadable as exc:
+        raise Refused(every_key(
+            expectations, Disposition.CONFIG_UNREADABLE, f'{config} is unreadable: {exc}')) from exc
+    outcomes = [landed_outcome(config, doc, e) for e in expectations]
+    if any(o.failed for o in outcomes):
+        raise Refused(outcomes)
+    return doc
+
+
+def escalation_port(doc: dict) -> int | None:
+    port = value_at(doc, ('escalation', 'port'))
+    if isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535:
+        return port
+    return None
+
+
+def reload_port(config: Path, doc: dict, expectations: list[Expectation]) -> int:
+    """The escalation port of the orchestrator *config* configures, else Refused."""
+    port = escalation_port(doc)
+    if port is None:
+        raise Refused(every_key(
+            expectations, Disposition.NO_ESCALATION_PORT,
+            f'escalation.port in {config} is {shown(value_at(doc, ("escalation", "port")))}, '
+            f'not a port in 1..65535; there is no orchestrator to reload'))
+    return port
 
 
 def committed_as(expectations: list[Expectation]) -> str:
@@ -118,25 +195,43 @@ def outcome_in(report: dict, expectation: Expectation) -> Outcome:
 
 
 def check(config: Path, expectations: list[Expectation]) -> list[Outcome]:
-    doc = yaml.safe_load(config.read_text())
-    port = value_at(doc, ('escalation', 'port'))
+    doc = landed_config(config, expectations)
+    port = reload_port(config, doc, expectations)
     report = fetch_reload_report(
         str(port), committed_as=committed_as(expectations), config_path=str(config))
     return [outcome_in(report, e) for e in expectations]
 
 
+def compact(verdict: dict) -> str:
+    return json.dumps(verdict, separators=(',', ':'))
+
+
+def bounded_verdict(verdict: dict) -> dict:
+    """*verdict* with `checked` entries dropped, passing ones first, until its
+    compact form fits NOTE_CAP; `omitted` counts the drops."""
+    checked, failures, bounded = dict(verdict['checked']), list(verdict['failures']), verdict
+    while len(compact(bounded)) > NOTE_CAP and checked:
+        dropped = ([k for k in checked if k not in failures] or list(checked))[-1]
+        del checked[dropped]
+        failures = [k for k in failures if k != dropped]
+        omitted = len(verdict['checked']) - len(checked)
+        bounded = {**verdict, 'checked': dict(checked), 'failures': failures, 'omitted': omitted}
+    return bounded
+
+
 def emit(outcomes: list[Outcome]) -> int:
     for outcome in outcomes:
-        mark = 'PASS' if outcome.passed else 'FAIL'
+        mark = 'FAIL' if outcome.failed else 'PASS'
         print(f'{mark}  {outcome.key}  {outcome.disposition.value}  {outcome.detail}')
-    failures = [o.key for o in outcomes if not o.passed]
+    passed = all(o.passed for o in outcomes)
+    checked = {o.key: o.disposition.value for o in outcomes}
     verdict = {
-        'verdict': 'fail' if failures else 'pass',
-        'checked': {o.key: o.disposition.value for o in outcomes},
-        'failures': failures,
+        'verdict': 'pass' if passed else 'fail',
+        'checked': checked,
+        'failures': list(dict.fromkeys(o.key for o in outcomes if o.failed)),
     }
-    print(json.dumps(verdict, separators=(',', ':')))
-    return 1 if failures else 0
+    print(compact(bounded_verdict(verdict)))
+    return 0 if passed else 1
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -150,7 +245,11 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    return emit(check(args.config, args.expect))
+    try:
+        outcomes = check(args.config, args.expect)
+    except Refused as refusal:
+        outcomes = refusal.outcomes
+    return emit(outcomes)
 
 
 if __name__ == '__main__':
