@@ -18,6 +18,7 @@ from shared.cancel_dispositions import (
     CancelChildrenInvalid,
     CancelChildrenInvalidReason,
     CancelDispositionEntryVariant,
+    DispositionSource,
 )
 from shared.declared_scope import (
     DECLARED_SCOPE_METADATA_KEY,
@@ -1548,6 +1549,7 @@ class TaskInterceptor:
         superseded_by: list[int] | None = None,
         co_cancelled: list[int] | None = None,
         _cancel_cause: CancelDispositionEntryVariant | None = None,
+        _disposition_source: DispositionSource = DispositionSource.CANCELLER,
     ) -> dict:
         """Proxy to Taskmaster, then fire-and-forget targeted reconciliation if triggered.
 
@@ -1589,7 +1591,8 @@ class TaskInterceptor:
         (middleware/cancel_children_gate.py) under its per-parent lock;
         ``children``, ``superseded_by`` and ``co_cancelled`` are the dispositions
         it checks, and ``_cancel_cause`` is the entry a fold/moot executor stamps
-        on the child it cancels. A comma-separated call carries none of them:
+        on the child it cancels; ``_disposition_source`` is the source those entries record,
+        BACKSTOP from the reconciler's backstop. A comma-separated call carries none of them:
         each id is gated with the batch's other members as its co_cancelled.
         """
         task_id = task_id.strip()
@@ -1694,6 +1697,7 @@ class TaskInterceptor:
             superseded_by=superseded_by,
             co_cancelled=co_cancelled,
             cause=_cancel_cause,
+            source=_disposition_source,
             client_op_id=client_op_id,
         )
 
@@ -1712,6 +1716,7 @@ class TaskInterceptor:
         superseded_by: list[int] | None = None,
         co_cancelled: list[int] | None = None,
         cause: CancelDispositionEntryVariant | None = None,
+        source: DispositionSource = DispositionSource.CANCELLER,
         batch_ids: frozenset[int] = frozenset(),
         client_op_id: str | None = None,
     ) -> dict:
@@ -1736,6 +1741,7 @@ class TaskInterceptor:
             cause=cause,
             agent_id=agent_id,
             batch_ids=batch_ids,
+            source=source,
         )
         if not isinstance(request, CancelRequest):
             return request

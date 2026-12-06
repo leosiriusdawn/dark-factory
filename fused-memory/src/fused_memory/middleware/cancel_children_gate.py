@@ -520,6 +520,7 @@ class CancelRequest:
     cause: CancelDispositionEntryVariant | None
     agent_id: str | None
     batch_ids: frozenset[int] = frozenset()
+    source: DispositionSource = DispositionSource.CANCELLER
 
     @property
     def names_children(self) -> bool:
@@ -556,10 +557,12 @@ def parse_cancel_request(
     cause: CancelDispositionEntryVariant | None,
     agent_id: str | None,
     batch_ids: frozenset[int] = frozenset(),
+    source: DispositionSource = DispositionSource.CANCELLER,
 ) -> CancelRequest | dict[str, Any]:
     """The request, or the cancel_children_invalid refusal for a malformed one.
 
-    batch_ids are the decimal ids of the comma-separated call this one belongs to.
+    batch_ids are the decimal ids of the comma-separated call this one belongs to; source
+    is what every entry the request stamps records.
     """
     try:
         carried = (children, superseded_by, co_cancelled)
@@ -589,6 +592,7 @@ def parse_cancel_request(
             cause=cause,
             agent_id=agent_id,
             batch_ids=batch_ids,
+            source=source,
         )
     except CancelChildrenInvalid as invalid:
         return invalid.to_error_dict(task_id=task_id)
@@ -1055,7 +1059,7 @@ def _planned_writes(
         'parent': parent,
         'stamped_at': datetime.now(UTC),
         'stamped_by': request.agent_id,
-        'source': DispositionSource.CANCELLER,
+        'source': request.source,
     }
     entries: dict[ChildKey, CancelDispositionEntryVariant] = {
         key: stamp_entry(disposition, **stamp) for key, disposition in request.children.items()
@@ -1243,9 +1247,15 @@ class CancelChildrenGate:
         transition: Transition,
     ) -> dict[str, Any]:
         """Run under the caller-held parent lock: refuse, or execute the dispositions and
-        hand the parent to *transition* with the plan its write records."""
+        hand the parent to *transition* with the plan its write records. The backstop only
+        ever acts late, so a backstop request on a parent not (or no longer) cancelled is
+        refused here, under the lock, before anything is written."""
         parent = await reader.get_task(request.task_id, request.project_root, request.tag)
         status = parent.get('status')
+        if request.source == DispositionSource.BACKSTOP and status != TaskStatus.CANCELLED:
+            return CancelChildrenInvalid(
+                CancelChildrenInvalidReason.INVALID_VALUE, 'status', status,
+            ).to_error_dict(task_id=request.task_id)
         if status == TaskStatus.CANCELLED and request.carries_dispositions:
             return await self._late(
                 request, parent, reader=reader, writer=writer, transition=transition,
