@@ -766,9 +766,24 @@ def _fork_call() -> CostfulCall:
 
 
 _PROC = Path('/proc')
+# Every TCP port this process bound, on any thread, in scope or not: a test's
+# server thread binds outside the test's scope.
+_BOUND_PORTS: set[int] = set()
+
+
+def _recording_bind(original: Callable[..., None]) -> Callable[..., None]:
+    @functools.wraps(original)
+    def recording_bind(sock: socket.socket, address: Any) -> None:
+        original(sock, address)
+        if sock.family in (socket.AF_INET, socket.AF_INET6):
+            _BOUND_PORTS.add(sock.getsockname()[1])
+    return recording_bind
 
 
 def _listener_here(port: int) -> Listener:
+    """A port this process bound is its own, which spares the /proc read (about 25 ms) for an in-process server."""
+    if port in _BOUND_PORTS:
+        return Listener.OWN
     return listener_on(port, proc=_PROC, pid=os.getpid())
 
 
@@ -861,6 +876,7 @@ def install_interception() -> None:
         original = getattr(owner, name, None)
         if original is not None:
             setattr(owner, name, _intercepting(original, call_of))
+    socket.socket.bind = _recording_bind(socket.socket.bind)
 
 
 def item_cost_class(item: pytest.Item) -> CostClass:
