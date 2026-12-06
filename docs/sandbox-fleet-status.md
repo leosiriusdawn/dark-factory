@@ -87,6 +87,12 @@ cross-checked against the running `orchestrator-*` units.
   the block in (gate 12857, esc-12857-1 option A); scoping-intake commit
   `60b0d492` adds it. `sandbox` is restart-tier, so the unit stays unconfined
   until its next restart; the first `sandbox_applied` event confirms it.
+- **New projects.** `/factory-init` writes `sandbox: {enabled: true, backend:
+  landlock}` into every `dark-factory-orchestrator.yaml` it writes, as a
+  required Stage 5 step, from the template in
+  `skills/factory-init/references/config-templates.md`. So a newly onboarded
+  project is confined from its first run, and gains its census row at the next
+  re-measure (task 12975, after gate 12857).
 - **Not factory targets.** autotrade and market-predictor carry a
   `dark-factory-orchestrator.yaml` with no `sandbox:` block, but no orchestrator
   unit runs either; mission-control carries no config. A root that gained a unit
@@ -111,6 +117,8 @@ systemctl --user list-units 'orchestrator-*.service' --no-legend
 
 - `orchestrator/tests/test_sandbox_fleet_census.py` holds the in-repo half: both
   factory targets pinned, completeness over the repo's orchestrator configs, D7.
+  It also pins the factory-init template's sandbox block
+  (`orchestrator/tests/test_sandbox_fleet_census.py::test_factory_init_template_pins_landlock`).
 - `orchestrator/tests/test_eval_corpus_sandbox.py` holds the eval inheritance
   (boundary row 28): corpus and shadow cells inherit the base config's sandbox,
   and their agents take their fixture project's `role_env_overrides`. It
