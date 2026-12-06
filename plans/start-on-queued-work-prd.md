@@ -286,11 +286,12 @@ dependency, this is an ordinary start, unchanged.
   outside the settle.
 - **Storm escape.** A task that goes back to `pending` without a count (an abandoned start, a widening, a return)
   `early_start.requeue_streak_alert` times in a row is offered only ordinary starts until it next starts, and one
-  escalation says so. If `early_start.refusal_streak_pause` starts on queued work in a row, across tasks, are
-  abandoned for a fault (a failed git read, a failed ledger write or read-back), the feature pauses itself,
-  emits `early_start_paused` and raises one escalation; it resumes when the operator switches it off and on, or at
-  a restart. Refusals that are expected (tips that do not merge together, an attempt no longer sealed, a replay
-  that would conflict) do not count toward the pause.
+  escalation says so. That escalation is resolved when the escape ends: at the task's next start, when its requeue
+  history is cleared, when it is done or cancelled, and at a restart. If `early_start.refusal_streak_pause` starts
+  on queued work in a row, across tasks, are abandoned for a fault (a failed git read, a failed ledger write or
+  read-back), the feature pauses itself, emits `early_start_paused` and raises one escalation; it resumes when the
+  operator switches it off and on, or at a restart. Refusals that are expected (tips that do not merge together, an
+  attempt no longer sealed, a replay that would conflict) do not count toward the pause.
 
 ### 5.5 The base and the launch
 
@@ -457,7 +458,7 @@ by the task named, in the way that invariant requires, and noted on the schedule
 | Attempts | rebuilt: one per restored hold of a recovered request; every other attempt has ended |
 | "Waiting at merge entry" and its escalation | dropped (task T6): the task starts again and the escalation is closed at start-up |
 | Delivered checks at a tip | dropped (task T4): evaluated again |
-| Remembered base refusals; streak counts | dropped (tasks T4 and T5): the set is tried once more, the streak starts again |
+| Remembered base refusals; streak counts | dropped (tasks T4 and T5): the set is tried once more, the streak starts again; each open storm-escape escalation is closed at start-up (task 12881) |
 
 ## 6. Design choices (ruled by Leo)
 
