@@ -38,8 +38,8 @@ Design notes
   runs under a plain python3 with no environment set up.
 - Required directives are an explicit curated allow-list of host-INVARIANT safety
   switches. They are NOT auto-derived from the template, because some template lines
-  are host-specific (e.g. Environment=...PREDONE_HOOK...) and would produce false
-  drift alarms on other machines. Their Environment= part is
+  are host-specific (e.g. ExecStartPre= lines carrying host paths) and would produce
+  false drift alarms on other machines. Their Environment= part is
   ``systemd_unit_parity.py::ENV_POLICY``'s required projection.
 - --fix only APPENDS missing directives; it never removes or reorders existing lines.
   This preserves intentionally host-specific lines (e.g. extra
