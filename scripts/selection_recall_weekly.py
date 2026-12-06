@@ -40,13 +40,37 @@ The metrics, over the window:
 """
 from __future__ import annotations
 
+import argparse
+import functools
+import json
+import sqlite3
+import subprocess
+import sys
+from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
 
-from orchestrator.flake_ledger import FlakeOccurrenceRow
-from orchestrator.red_node_attribution import DiffCause, RedNodeAttribution
+import _checkout as _checkout
+import _repo_root as _repo_root
+from orchestrator.event_store import EventType
+from orchestrator.flake_ledger import FlakeCallSite, FlakeOccurrenceRow, read_occurrences
+from orchestrator.red_node_attribution import (
+    DiffCause,
+    PrevRoleSelection,
+    RedNodeAttribution,
+    attribute_red_node,
+    record_attributions,
+)
+from orchestrator.verify_evidence import VerifySite
 from orchestrator.verify_selection import SelectionReason, TaskSelectionRecord, selection_of
+from shared.project_layout import runs_db
+from shared.whole_tree_guard_family import is_whole_tree_guard_module
+from suite_census_evidence import PytestFunction, archived_junit_evidence, verify_modules
+from suite_census_outcomes import census_outcomes
 
 MAIN_SIDE_BEFORE = timedelta(minutes=10)
 MAIN_SIDE_AFTER = timedelta(hours=6)
@@ -206,3 +230,171 @@ def render_markdown(project: str, metrics: WeeklyMetrics) -> str:
         f'## Task-role selection: {project}\n\n{summary}\n\n'
         f'### Escapes by diff cause\n\n{causes}\n\n### Skipped runtime by skip reason\n\n{reasons}\n'
     )
+
+
+@dataclass(frozen=True)
+class _Event:
+    id: int
+    task_id: str | None
+    at: datetime
+    data: Mapping[str, Any]
+
+
+def _events(
+    conn: sqlite3.Connection, event_type: EventType, *, since: datetime | None, until: datetime, task_ids: Sequence[str] = (),
+) -> list[_Event]:
+    """*event_type* rows stamped in [since, until] (any age when *since* is None), of *task_ids* when given, oldest first."""
+    sql = 'SELECT id, task_id, timestamp, data FROM events WHERE event_type = ?'
+    params: list[Any] = [event_type.value]
+    if since is not None:
+        sql += ' AND timestamp >= ?'
+        params.append((since - timedelta(seconds=1)).isoformat())
+    if task_ids:
+        sql += f' AND task_id IN ({", ".join("?" * len(task_ids))})'
+        params.extend(task_ids)
+    rows = [
+        _Event(row_id, task_id, datetime.fromisoformat(stamp), json.loads(data or '{}'))
+        for row_id, task_id, stamp, data in conn.execute(sql, params)
+    ]
+    return sorted(
+        (event for event in rows if (since is None or since <= event.at) and event.at <= until),
+        key=lambda event: (event.at, event.id),
+    )
+
+
+def _prev_selection(verifies: Sequence[_Event], at: datetime) -> PrevRoleSelection | None:
+    """The latest of *verifies* at or before *at* that recorded a selection."""
+    prior = [event for event in verifies if event.at <= at and event.data.get('selection') is not None]
+    if not prior:
+        return None
+    latest = prior[-1]
+    return PrevRoleSelection(latest.id, TaskSelectionRecord.from_dict(latest.data['selection']))
+
+
+def _git_blob(root: Path, sha: str | None, path: str) -> str | None:
+    """*path*'s content at *sha*, or in the work tree when *sha* is None; None when absent."""
+    if sha is None:
+        file = root / path
+        return file.read_text() if file.is_file() else None
+    shown = subprocess.run(['git', '-C', str(root), 'show', f'{sha}:{path}'], capture_output=True, text=True)
+    return shown.stdout if shown.returncode == 0 else None
+
+
+def _runtimes(root: Path) -> dict[str, float]:
+    """Seconds per test file: Σ its functions' median junit seconds, as scripts/cost_class_baseline.py prices them."""
+    seconds: defaultdict[str, float] = defaultdict(float)
+    for cost in census_outcomes(archived_junit_evidence(root, root)).costs:
+        seconds[PytestFunction.of(cost.test).path] += cost.median_s
+    return dict(seconds)
+
+
+def _attributions(
+    root: Path, conn: sqlite3.Connection, occurrences: Sequence[FlakeOccurrenceRow], until: datetime,
+) -> list[RedNodeAttribution]:
+    reds = [red for red in occurrences if red.call_site == FlakeCallSite.merge_gate]
+    if not reds:
+        return []
+    first = min(datetime.fromisoformat(red.observed_at) for red in reds)
+    main_health = [
+        MainHealthRed(str(event.task_id), event.at)
+        for event in _events(conn, EventType.merge_attempt, since=first - MAIN_SIDE_BEFORE, until=until + MAIN_SIDE_AFTER)
+        if event.data.get('outcome') == 'main_health_red'
+    ]
+    skews = [
+        HostSkew(str(event.data.get('host')), event.at)
+        for event in _events(
+            conn, EventType.verify_host_skew, since=first - RUNNER_FAULT_WINDOW, until=until + RUNNER_FAULT_WINDOW,
+        )
+    ]
+    task_ids = sorted({red.task_id for red in reds if red.task_id is not None})
+    verifies_by_task: defaultdict[str | None, list[_Event]] = defaultdict(list)
+    for event in _events(conn, EventType.workflow_verify, since=None, until=until, task_ids=task_ids):
+        verifies_by_task[event.task_id].append(event)
+    prefixes = verify_modules(root)
+    attributions = []
+    for red in reds:
+        main_side, runner_fault = cause_facts(red, main_health, skews)
+        test_file = resolve_test_file(
+            red.test_id, prefixes, lambda path, sha=red.merge_sha: _git_blob(root, sha, path) is not None,
+        )
+        prev = _prev_selection(verifies_by_task[red.task_id], datetime.fromisoformat(red.observed_at))
+        attributions.append(attribute_red_node(
+            red, test_file=test_file, prev=prev, main_side=main_side, runner_fault=runner_fault,
+        ))
+    return attributions
+
+
+def project_report(root: Path, *, since: datetime, until: datetime) -> str:
+    """Attribute *root*'s merge-gate reds in [since, until], record the attributions, and render its report."""
+    db = runs_db(root)
+    occurrences = [
+        red for red in read_occurrences(db, since=since.isoformat())
+        if datetime.fromisoformat(red.observed_at) <= until
+    ]
+    with closing(sqlite3.connect(f'file:{db}?mode=ro', uri=True)) as conn:
+        verify_rows = _events(conn, EventType.workflow_verify, since=since, until=until)
+        landings = sum(
+            event.data.get('outcome') == 'done'
+            for event in _events(conn, EventType.merge_attempt, since=since, until=until)
+        )
+        attributions = _attributions(root, conn, occurrences, until)
+    record_attributions(db, [row for row in attributions if row.diff_caused is not None])
+    guard_member = functools.cache(
+        lambda sha, path: is_whole_tree_guard_module(_git_blob(root, sha, path)),
+    )
+    metrics = weekly_metrics(
+        verifies=[
+            TaskSelectionRecord.from_dict(event.data['selection'])
+            for event in verify_rows if event.data.get('selection') is not None
+        ],
+        runtimes=_runtimes(root),
+        attributions=attributions,
+        landings=landings,
+        task_role_reds=sum(
+            event.data.get('site') == VerifySite.IMPLEMENT and event.data.get('passed') is False
+            for event in verify_rows
+        ),
+        guard_member=guard_member,
+    )
+    return render_markdown(root.name, metrics)
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument(
+        '--project-root', type=Path, action='append', dest='roots',
+        help='a project root holding data/orchestrator/runs.db; repeatable (default: this checkout)',
+    )
+    parser.add_argument('--days', type=int, default=7, help='window length in days (default: 7)')
+    parser.add_argument(
+        '--until', type=datetime.fromisoformat, default=None, help='window end, ISO-8601 (default: now, UTC)',
+    )
+    parser.add_argument('--out', type=Path, help='markdown file to write (default: stdout)')
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    until: datetime = args.until or datetime.now(UTC)
+    until = until if until.tzinfo is not None else until.replace(tzinfo=UTC)
+    since = until - timedelta(days=args.days)
+    sections = [f'# Task-role selection recall, {since.isoformat()} to {until.isoformat()}\n']
+    missing = []
+    for root in args.roots or [_repo_root.REPO_ROOT]:
+        if not runs_db(root).is_file():
+            missing.append(runs_db(root))
+            continue
+        sections.append(project_report(root, since=since, until=until))
+    for db in missing:
+        print(f'selection_recall_weekly: no runs.db at {db}', file=sys.stderr)
+    text = '\n'.join(sections)
+    if args.out is None:
+        sys.stdout.write(text)
+    else:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(text)
+    return 1 if missing else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
