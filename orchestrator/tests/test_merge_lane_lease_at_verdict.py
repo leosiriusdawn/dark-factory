@@ -210,6 +210,10 @@ class TestPersistentMergeLaneKeepsItsLease:
     That lane is a singleton the entry's landing still runs in, and its held
     local lease is what stops a second local dispatch from resetting it
     (merge_lane/liveness.py::_acquire_warm_verify_worktree).
+
+    The scene's merge breadth is scoped, so A's green adopts nothing (task
+    10995 adopts only on full-breadth evidence) and H is still verifying on the
+    laptop when A's verdict arrives, however fast the host.
     """
 
     async def test_a_local_verdict_in_the_persistent_lane_holds_local_until_it_lands(
@@ -221,7 +225,7 @@ class TestPersistentMergeLaneKeepsItsLease:
                 'persistent_merge_worktree': True, 'merge_spec_warm_lane_pool': False,
             }),
             verify_host_policy='prefer_remote',
-        ).model_copy(update={'merge_deep': MergeDeepConfig(chain_cap=0)})
+        ).model_copy(update={'merge_deep': MergeDeepConfig(chain_cap=0), 'merge_verify_breadth': 'scoped'})
         assert config.git.persistent_merge_worktree is True
         assert config.git.merge_spec_warm_lane_pool is False
         assert config.merge_deep.chain_cap == 0

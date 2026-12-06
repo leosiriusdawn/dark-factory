@@ -372,11 +372,12 @@ class Scene:
             'git_user_name': 'Verify Host', 'git_user_email': 'verify@example.invalid',
             'git_version': 'git version 2.43.0', 'bash_version': 'GNU bash, version 5.2.21',
             'flock_version': 'flock from util-linux 2.39.3', 'npm_version': '10.9.9',
+            'sqlite3_version': '3.45.1 2024-01-30',
             'uv_managed_python_313': '/opt/uv/python/cpython-3.13/bin/python3.13',
             'systemd_run_scope_rc': 0, 'linger': 'yes',
             'landlock_abi': 6, 'var_tmp_writable': True,
             'mem_available_kib': 32 * GIB_IN_KIB, 'swap_total_kib': 8 * GIB_IN_KIB,
-            'disk_free_gib': 100, 'sync_write_ms': 2.0,
+            'disk_free_gib': 100, 'sync_write_ms': 2.0, 'kernel_release': '7.0.0-44-generic',
             'checkouts': {root: {'exists': True, 'receive_deny_current_branch': 'updateInstead'} for root in roots},
             'df_orchestrator_executable': True,
             'wrapper_text': self.contract.render_wrapper(self.spec),
@@ -486,8 +487,9 @@ class TestToolchain:
     @pytest.mark.parametrize('change', [
         _set('environment.uv_version', '0.11.5'), _set('environment.node_version', 'v20.11.1'),
         _set('npm_version', None), _set('git_version', None), _set('flock_version', None),
-        _set('bash_version', None), _set('uv_managed_python_313', None),
-    ], ids=['uv_differs', 'node_major_differs', 'no_npm', 'no_git', 'no_flock', 'no_bash', 'no_python_313'])
+        _set('bash_version', None), _set('uv_managed_python_313', None), _set('sqlite3_version', None),
+    ], ids=['uv_differs', 'node_major_differs', 'no_npm', 'no_git', 'no_flock', 'no_bash', 'no_python_313',
+            'no_sqlite3'])
     def test_fails(self, scene: Scene, change: Any) -> None:
         assert scene.changed('toolchain', change) == 'fail'
 
@@ -505,7 +507,8 @@ class TestSystemd:
 class TestKernel:
     @pytest.mark.parametrize('change', [
         _set('landlock_abi', 1), _set('landlock_abi', -1), _set('var_tmp_writable', False),
-    ], ids=['landlock_abi_1', 'no_landlock', 'var_tmp_read_only'])
+        _set('kernel_release', '6.8.0-155-generic'), _set('kernel_release', 'unknown'),
+    ], ids=['landlock_abi_1', 'no_landlock', 'var_tmp_read_only', 'kernel_6_8', 'kernel_unparsed'])
     def test_fails(self, scene: Scene, change: Any) -> None:
         assert scene.changed('kernel', change) == 'fail'
 
@@ -514,6 +517,11 @@ class TestKernel:
         assert scene.changed('kernel', _set('landlock_abi', minimum - 1)) == 'fail'
         assert scene.changed('kernel', _set('landlock_abi', minimum)) == 'ok'
         assert f'Landlock ABI {minimum}' in scene.verdict('kernel').needed
+
+    def test_the_kernel_floor_is_inclusive(self, scene: Scene) -> None:
+        floor = '.'.join(map(str, scene.contract.MIN_KERNEL))
+        assert scene.changed('kernel', _set('kernel_release', f'{floor}.0-1-generic')) == 'ok'
+        assert f'kernel {floor} or newer' in scene.verdict('kernel').needed
 
 
 class TestMemory:

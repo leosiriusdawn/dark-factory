@@ -121,7 +121,7 @@ step_toolchain() {
         || die "this workstation's uv or node version is unreadable, so there is nothing to match"
     remote "$REF_UV_VERSION" "$REF_NODE_VERSION" <<'REMOTE'
 uv_version="$1"; node_version="$2"
-apt_install libatomic1
+apt_install libatomic1 sqlite3
 mkdir -p "$HOME/.local/bin"
 if [ "$(uv --version 2>/dev/null | cut -d' ' -f2)" != "$uv_version" ]; then
     curl -LsSf "https://astral.sh/uv/$uv_version/install.sh" | env UV_NO_MODIFY_PATH=1 sh
@@ -163,9 +163,15 @@ REMOTE
 }
 
 step_kernel() {
-    remote <<'REMOTE'
+    remote "$MIN_KERNEL" <<'REMOTE'
+min_kernel="$1"
 [ -w /var/tmp ] || sudo_n chmod 1777 /var/tmp
-say "/var/tmp writable; Landlock cannot be provisioned, the closing check reports it"
+. /etc/os-release
+apt_install "linux-generic-hwe-$VERSION_ID"
+running="$(uname -r)"
+[ "$(printf '%s\n' "$min_kernel" "${running%%-*}" | sort -V | head -1)" = "$min_kernel" ] \
+    || fail "kernel $running is older than $min_kernel; linux-generic-hwe-$VERSION_ID is installed, reboot the host into it and re-run"
+say "/var/tmp writable; kernel $running; Landlock cannot be provisioned, the closing check reports it"
 REMOTE
 }
 
