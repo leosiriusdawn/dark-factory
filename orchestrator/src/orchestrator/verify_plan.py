@@ -2285,13 +2285,14 @@ def _leg_selection(prefix: str, runs: Sequence[Mapping[str, Any]], replayed: boo
     if replayed:
         return LegSelection(module, LegDisposition.CACHED)
     test_run = next((run for run in runs if _leg_of_reason(run['reason']) is Leg.TEST), None)
-    if test_run is None or test_run['cmd'] is None:
+    if test_run is None or test_run['cmd'] is None or test_run['scope_kind'] not in _RAN_SCOPES:
         return LegSelection(module, LegDisposition.NOT_RUN)
-    if test_run['scope_kind'] == ScopeKind.FULL_SUITE or not test_run['scoped_targets']:
-        return LegSelection(module, LegDisposition.RAN_FULL)
-    if test_run['scope_kind'] == ScopeKind.FILE_SCOPED:
+    if test_run['scope_kind'] == ScopeKind.FILE_SCOPED and test_run['scoped_targets']:
         return LegSelection(module, LegDisposition.RAN_NARROWED, _selected_files(test_run))
-    return LegSelection(module, LegDisposition.NOT_RUN)
+    return LegSelection(module, LegDisposition.RAN_FULL)
+
+
+_RAN_SCOPES = frozenset({ScopeKind.FULL_SUITE, ScopeKind.FILE_SCOPED})
 
 
 def _selected_files(run: Mapping[str, Any]) -> tuple[SelectedFile, ...]:
