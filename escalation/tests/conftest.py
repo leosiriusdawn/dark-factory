@@ -182,6 +182,15 @@ def _isolate_verify_host_roster(monkeypatch):
     monkeypatch.setenv('ORCH_VERIFY_HOSTS_FILE', '/nonexistent/df-verify-hosts.yaml')
 
 
+@pytest.fixture(autouse=True)
+def _isolate_orch_config(monkeypatch):
+    """Escalation tests build OrchestratorConfig from package defaults, as verify does, so the operator's yaml and its git-reading intake (the narrow merge gate's docs-lane pick) never reach them.
+
+    An absent path skips the project layer: orchestrator/tests/conftest.py::code_default_config.
+    """
+    monkeypatch.setenv('ORCH_CONFIG_PATH', '/nonexistent/df-orchestrator.yaml')
+
+
 # ---------------------------------------------------------------------------
 # serve_escalation_mcp — a REAL escalation MCP server over REAL HTTP (task 3644)
 # ---------------------------------------------------------------------------
