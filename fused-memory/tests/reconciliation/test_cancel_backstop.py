@@ -10,9 +10,10 @@ dead orchestrator; nothing private is patched.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
-from collections.abc import AsyncIterator, Collection
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,7 @@ from _fm_cancel_children_stack import (
     StackFactory,
     canceller_entry,
     scripted,
+    stamp_entries,
 )
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
@@ -41,6 +43,9 @@ from shared.cancel_dispositions import (
 )
 from shared.project_layout import escalation_queue_dir
 
+from fused_memory.middleware.task_interceptor import TaskInterceptor
+from fused_memory.models.scope import ProjectRoot
+from fused_memory.reconciliation.cancel_backstop import BackstopTasks, CancelBackstop
 from fused_memory.reconciliation.journal import ReconciliationJournal
 from fused_memory.reconciliation.reconciler_escalation import EscalationQueueFactory
 from fused_memory.reconciliation.targeted import TargetedReconciler
@@ -76,7 +81,7 @@ async def _sweeping_reconciler(
     stack: Stack,
     tmp_path: Path,
     *,
-    escalation_queue_factory: EscalationQueueFactory = EscalationQueue,
+    escalation_queue_factory: EscalationQueueFactory | None = EscalationQueue,
 ) -> TargetedReconciler:
     journal = ReconciliationJournal(tmp_path / f'recon-{stack.project_id}-{id(stack)}')
     await journal.initialize()
@@ -608,3 +613,278 @@ async def test_the_residue_record_is_filed_off_the_event_loop(
 
     assert_store_io_off_the_loop(threads, loop_thread)
     assert len(_residue(stack)) == 1
+
+
+@pytest.mark.asyncio
+async def test_without_an_escalation_package_the_sweep_files_and_warns_nothing(
+    build_stack: StackBuilder, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    stack = await build_stack()
+    _orchestrator_live(stack)
+    parent = await stack.seed('pending', 'P')
+    await stack.seed('pending', 'C', dependencies=[parent])
+    await _bypass_cancel(stack, parent)
+    reconciler = await _sweeping_reconciler(stack, tmp_path, escalation_queue_factory=None)
+
+    with caplog.at_level(logging.WARNING):
+        result = await _reconcile_cancel(reconciler, stack, parent)
+
+    assert 'error' not in result, result
+    assert _of_type(result, 'descendant_escalated') == []
+    assert [row for row in await _run_rows(reconciler, stack) if row['target'] == 'escalation'] == []
+    assert [
+        record for record in caplog.records
+        if record.getMessage().startswith('cancel_backstop:')
+    ] == []
+
+
+# The sweep acts on nothing while the parent is not cancelled, and aborts on what it cannot read.
+
+
+@pytest.mark.asyncio
+async def test_a_parent_no_longer_cancelled_aborts_the_sweep(
+    build_stack: StackBuilder, tmp_path: Path,
+) -> None:
+    stack = await build_stack()
+    parent = await stack.seed('pending', 'P')
+    child = await stack.seed('pending', 'C', dependencies=[parent])
+    reconciler = await _sweeping_reconciler(stack, tmp_path)
+
+    result = await _reconcile_cancel(reconciler, stack, parent)
+
+    assert _of_type(result, 'sweep_aborted') == [
+        {'type': 'sweep_aborted', 'reason': 'parent_not_cancelled', 'parent_id': parent},
+    ]
+    assert _sweep_actions(result) == []
+    unswept = await stack.read(child)
+    assert (unswept['status'], _block_stamp(unswept)) == ('pending', {})
+    assert _residue(stack) == []
+
+
+class _Delegating:
+    """stack.interceptor as the backstop's BackstopTasks; a subclass interposes on one seam."""
+
+    def __init__(self, interceptor: TaskInterceptor) -> None:
+        self._interceptor = interceptor
+
+    async def get_task(self, task_id: str, project_root: str, tag: str | None = None) -> dict:
+        return await self._interceptor.get_task(task_id, project_root, tag)
+
+    async def get_cancel_children(self, *args: Any, **kwargs: Any) -> dict:
+        return await self._interceptor.get_cancel_children(*args, **kwargs)
+
+    async def set_task_status(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._interceptor.set_task_status(*args, **kwargs)
+
+    async def update_task(self, *args: Any, **kwargs: Any) -> dict:
+        return await self._interceptor.update_task(*args, **kwargs)
+
+
+class _UnreadableParent(_Delegating):
+    async def get_task(self, task_id: str, project_root: str, tag: str | None = None) -> dict:
+        raise RuntimeError('task store unavailable')
+
+
+class _RefusedEnumeration(_Delegating):
+    """Answers with the gate's own refusal: a parent named as its own superseder."""
+
+    async def get_cancel_children(self, task_id: str, project_root: str, *_: Any, **__: Any) -> dict:
+        return await self._interceptor.get_cancel_children(
+            task_id, project_root, superseded_by=[int(task_id)],
+        )
+
+
+class _FailedEnumeration(_Delegating):
+    async def get_cancel_children(self, *args: Any, **kwargs: Any) -> dict:
+        raise RuntimeError('enumeration failed')
+
+
+class _BeforeReread(_Delegating):
+    """Runs *between_reads* when the backstop asks for the parent's children a second time."""
+
+    def __init__(
+        self, interceptor: TaskInterceptor, between_reads: Callable[[], Awaitable[None]],
+    ) -> None:
+        super().__init__(interceptor)
+        self._between_reads = between_reads
+        self._reads = 0
+
+    async def get_cancel_children(self, *args: Any, **kwargs: Any) -> dict:
+        self._reads += 1
+        if self._reads == 2:
+            await self._between_reads()
+        return await self._interceptor.get_cancel_children(*args, **kwargs)
+
+
+class _NoReplyToCancel(_Delegating):
+    """A cancel that answers None, as a malformed interceptor reply would."""
+
+    async def set_task_status(self, *args: Any, **kwargs: Any) -> Any:
+        if args[1] == 'cancelled':
+            return None
+        return await self._interceptor.set_task_status(*args, **kwargs)
+
+
+_RUN = 'run-backstop'
+
+
+@dataclass(frozen=True)
+class Swept:
+    actions: list[dict[str, Any]]
+    journal_rows: list[dict[str, Any]]
+
+    def details(self, action_type: str, target: str, operation: str) -> list[dict[str, Any]]:
+        return [
+            row['detail'] for row in self.journal_rows
+            if (row['action_type'], row['target'], row['operation'])
+            == (action_type, target, operation)
+        ]
+
+
+async def _sweep(stack: Stack, tmp_path: Path, tasks: BackstopTasks, parent: str) -> Swept:
+    """One CancelBackstop sweep of *parent* through *tasks*, and its journal rows."""
+    journal = ReconciliationJournal(tmp_path / f'backstop-{stack.project_id}-{id(tasks)}')
+    await journal.initialize()
+    backstop = CancelBackstop(
+        tasks=tasks, journal=journal, escalation_queue_factory=EscalationQueue,
+    )
+    actions = await backstop.sweep(
+        parent_id=parent, project_root=ProjectRoot(stack.root), run_id=_RUN,
+    )
+    return Swept(actions=actions, journal_rows=await journal.get_run_actions(_RUN))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('tasks_type', 'reason'), [
+    (_UnreadableParent, 'parent_unreadable'),
+    (_RefusedEnumeration, 'enumeration_failed'),
+    (_FailedEnumeration, 'enumeration_failed'),
+], ids=['parent-unreadable', 'enumeration-refused', 'enumeration-raised'])
+async def test_an_unreadable_parent_or_family_aborts_the_sweep(
+    build_stack: StackBuilder,
+    tmp_path: Path,
+    tasks_type: Callable[[TaskInterceptor], BackstopTasks],
+    reason: str,
+) -> None:
+    stack = await build_stack()
+    parent = await stack.seed('pending', 'P')
+    child = await stack.seed('pending', 'C', dependencies=[parent])
+    await _bypass_cancel(stack, parent)
+
+    swept = await _sweep(stack, tmp_path, tasks_type(stack.interceptor), parent)
+
+    assert swept.actions == [{'type': 'sweep_aborted', 'reason': reason, 'parent_id': parent}]
+    assert swept.journal_rows == []
+    unswept = await stack.read(child)
+    assert (unswept['status'], _block_stamp(unswept)) == ('pending', {})
+    assert _residue(stack) == []
+
+
+# The one live re-read: a candidate settled since the first read is not named, and a parent
+# reopened since then stops the sweep; a re-read that fails files from the first read.
+
+
+async def _parent_with_one_dependent(stack: Stack) -> tuple[str, str]:
+    parent = await stack.seed('pending', 'P')
+    child = await stack.seed('pending', 'C', dependencies=[parent])
+    await _bypass_cancel(stack, parent)
+    return parent, child
+
+
+@pytest.mark.asyncio
+async def test_a_candidate_cancelled_before_the_re_read_is_skipped_as_settled(
+    build_stack: StackBuilder, tmp_path: Path,
+) -> None:
+    stack = await build_stack()
+    _orchestrator_live(stack)
+    parent, child = await _parent_with_one_dependent(stack)
+
+    async def cancel_child() -> None:
+        await stack.backend.set_task_status(child, 'cancelled', stack.root)
+
+    swept = await _sweep(stack, tmp_path, _BeforeReread(stack.interceptor, cancel_child), parent)
+
+    settled = {'type': 'descendant_skipped_settled', 'task_id': child, 'parent_id': parent}
+    assert swept.actions == [settled]
+    assert swept.details('skip', 'taskmaster', 'cancel_backstop') == [settled]
+    assert swept.details('write', 'escalation', 'submit') == []
+    assert _residue(stack) == []
+
+
+@pytest.mark.asyncio
+async def test_a_candidate_dispositioned_before_the_re_read_is_skipped_as_dispositioned(
+    build_stack: StackBuilder, tmp_path: Path,
+) -> None:
+    stack = await build_stack()
+    _orchestrator_live(stack)
+    parent, child = await _parent_with_one_dependent(stack)
+
+    async def keep_child() -> None:
+        await stamp_entries(stack, child, canceller_entry({'action': 'keep'}, stack.ref(parent)))
+
+    swept = await _sweep(stack, tmp_path, _BeforeReread(stack.interceptor, keep_child), parent)
+
+    assert swept.actions == [{
+        'type': 'descendant_skipped_dispositioned', 'task_id': child, 'parent_id': parent,
+        'action': 'keep',
+    }]
+    assert _residue(stack) == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_re_read_files_the_record_from_the_first_read(
+    build_stack: StackBuilder, tmp_path: Path,
+) -> None:
+    stack = await build_stack()
+    _orchestrator_live(stack)
+    parent, child = await _parent_with_one_dependent(stack)
+
+    async def fail_the_re_read() -> None:
+        raise RuntimeError('re-read failed')
+
+    swept = await _sweep(stack, tmp_path, _BeforeReread(stack.interceptor, fail_the_re_read), parent)
+
+    [record] = _residue(stack)
+    assert [str(row.id) for row in _rows(record)] == [child]
+    assert [action['type'] for action in swept.actions] == ['descendant_escalated']
+
+
+@pytest.mark.asyncio
+async def test_a_parent_reopened_before_the_re_read_stops_the_block_route_and_the_record(
+    build_stack: StackBuilder, tmp_path: Path,
+) -> None:
+    stack = await build_stack()
+    parent, child = await _parent_with_one_dependent(stack)
+
+    async def reopen_parent() -> None:
+        await stack.backend.set_task_status(parent, 'pending', stack.root)
+
+    swept = await _sweep(stack, tmp_path, _BeforeReread(stack.interceptor, reopen_parent), parent)
+
+    assert swept.actions == [
+        {'type': 'sweep_aborted', 'reason': 'parent_not_cancelled', 'parent_id': parent},
+    ]
+    unswept = await stack.read(child)
+    assert (unswept['status'], _block_stamp(unswept)) == ('pending', {})
+    assert _residue(stack) == []
+
+
+@pytest.mark.asyncio
+async def test_a_late_moot_answered_with_no_reply_is_contained_and_the_child_named(
+    build_stack: StackBuilder, tmp_path: Path,
+) -> None:
+    stack = await build_stack()
+    _orchestrator_live(stack)
+    parent = await stack.seed('pending', 'P')
+    child = await stack.seed('pending', 'C1', {'spawned_from': parent, 'escalation_id': 'esc-P-1'})
+    await _bypass_cancel(stack, parent)
+
+    swept = await _sweep(stack, tmp_path, _NoReplyToCancel(stack.interceptor), parent)
+
+    assert (await stack.read(child))['status'] == 'pending'
+    [refused] = swept.details('skip', 'taskmaster', 'set_task_status')
+    assert (refused['type'], refused['task_ids'], refused['error']) == (
+        'descendant_cancelled', [child], 'unknown',
+    )
+    [record] = _residue(stack)
+    assert [str(row.id) for row in _rows(record)] == [child]

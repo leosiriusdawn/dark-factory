@@ -26,17 +26,17 @@ from shared.cancel_dispositions import (
     parse_superseded_by,
     rows_to_json,
 )
+from shared.task_statuses import TaskStatus
 
 from fused_memory.middleware.cancel_children_gate import ExecutionOutcome
 from fused_memory.middleware.metadata_dict import raw_metadata_dict
-from fused_memory.middleware.task_interceptor import interceptor_write_succeeded
 from fused_memory.models.scope import ProjectRoot
 from fused_memory.reconciliation.journal import ReconciliationJournal
 from fused_memory.reconciliation.reconciler_escalation import (
     EscalationQueueFactory,
     file_reconciler_l1,
 )
-from fused_memory.reconciliation.write_outcome import write_error_code
+from fused_memory.reconciliation.write_outcome import WriteOutcome, journalled_write
 from fused_memory.services.orchestrator_detector import is_orchestrator_live_for
 
 __all__ = [
@@ -112,12 +112,17 @@ class BackstopTasks(Protocol):
         children: dict | None = None,
         _disposition_source: DispositionSource = ...,
     ) -> dict:
-        """The claimant pair is never passed; it is declared because the interceptor
-        defaults it with an untyped sentinel that pyright would otherwise check."""
+        """Declared as cancel_children_gate.py::TaskWriter.set_task_status declares it."""
         ...
 
     async def update_task(
-        self, task_id: str, project_root: str, *, metadata: str, append: bool,
+        self,
+        task_id: str,
+        project_root: str,
+        *,
+        metadata: str,
+        append: bool,
+        agent_id: str | None = None,
     ) -> dict: ...
 
 
@@ -168,9 +173,10 @@ def classify(row: ChildRow) -> Skip | MootRoute | Residual:
 
 @dataclass(frozen=True)
 class _Reading:
-    """One enumeration of the parent's live children and when it was taken."""
+    """One enumeration of the parent's live children, its status then, and when it was taken."""
 
     rows: tuple[ChildRow, ...]
+    parent_status: TaskStatus
     measured_at: str
 
 
@@ -259,7 +265,7 @@ class CancelBackstop:
         except Exception as exc:
             logger.warning('cancel_backstop: parent %s unreadable: %s', parent_id, exc)
             return [_aborted(parent_id, AbortReason.PARENT_UNREADABLE)]
-        if parent.get('status') != 'cancelled':
+        if parent.get('status') != TaskStatus.CANCELLED:
             return [_aborted(parent_id, AbortReason.PARENT_NOT_CANCELLED)]
         superseded_by = _superseded_by(parent, parent_id)
         reading = await self._read(parent_id, project_root, superseded_by)
@@ -284,10 +290,12 @@ class CancelBackstop:
                 moot, parent_id=parent_id, project_root=project_root, run_id=run_id,
             )
         actions.extend(mooted)
+        fresh = await self._read(parent_id, project_root, superseded_by)
+        if fresh is not None and fresh.parent_status != TaskStatus.CANCELLED:
+            return [*actions, _aborted(parent_id, AbortReason.PARENT_NOT_CANCELLED)]
         skipped, residue, measured_at = await self._corroborate(
-            candidates, reading,
-            parent_id=parent_id, project_root=project_root,
-            superseded_by=superseded_by, run_id=run_id,
+            candidates, first=reading, fresh=fresh,
+            parent_id=parent_id, run_id=run_id,
             settled_by_moot=frozenset(action['task_id'] for action in mooted),
         )
         actions.extend(skipped)
@@ -325,23 +333,21 @@ class CancelBackstop:
                 parent_id, exc,
             )
             return None
-        return _Reading(rows=view.children, measured_at=measured_at)
+        return _Reading(rows=view.children, parent_status=view.status, measured_at=measured_at)
 
     async def _corroborate(
         self,
         candidates: Sequence[ChildRow],
-        first: _Reading,
         *,
+        first: _Reading,
+        fresh: _Reading | None,
         parent_id: str,
-        project_root: ProjectRoot,
-        superseded_by: tuple[int, ...],
         run_id: str,
         settled_by_moot: frozenset[str],
     ) -> tuple[list[dict], list[ChildRow], str]:
-        """The one live re-read: each candidate's fresh row decides, an absent one is settled,
-        silently when the moot route already reported it. A failed re-read keeps the first
-        read's rows (fail open)."""
-        fresh = await self._read(parent_id, project_root, superseded_by)
+        """Settle each candidate on the one live re-read *fresh*: its fresh row decides, an
+        absent one is settled, silently when the moot route already reported it. A failed
+        re-read keeps the first read's rows (fail open)."""
         if fresh is None:
             logger.warning(
                 'cancel_backstop: re-read for parent %s failed; filing from the first read',
@@ -370,37 +376,25 @@ class CancelBackstop:
         """ONE late moot call on the parent, stamped by the backstop; an action per child it
         cancelled. A refusal or raise is journalled; the re-read makes any child still live
         residue."""
-        attempt: dict[str, Any] = {
-            'type': SweepAction.CANCELLED, 'parent_id': parent_id, 'task_ids': _keys(rows),
-        }
-        try:
-            resp = await self._tasks.set_task_status(
-                parent_id, 'cancelled', project_root,
+        result = await journalled_write(
+            self._journal, run_id,
+            target='taskmaster', operation='set_task_status',
+            detail={'type': SweepAction.CANCELLED, 'parent_id': parent_id, 'task_ids': _keys(rows)},
+            write=lambda: self._tasks.set_task_status(
+                parent_id, TaskStatus.CANCELLED.value, project_root,
                 children={
                     row.key: {'action': 'moot', 'reason': _moot_reason(row, parent_id)}
                     for row in rows
                 },
                 agent_id=BACKSTOP_AGENT_ID,
                 _disposition_source=DispositionSource.BACKSTOP,
-            )
-        except Exception as exc:
-            logger.warning('cancel_backstop: late moot for parent %s failed: %s', parent_id, exc)
-            await self._journal.add_run_action(
-                run_id, 'skip', 'taskmaster', 'set_task_status',
-                {**attempt, 'error': str(exc)[:200]}, causation_id=run_id,
-            )
-            return []
-        if not interceptor_write_succeeded(resp):
-            error_code = write_error_code(resp)
-            logger.warning(
-                'cancel_backstop: late moot for parent %s refused: %s', parent_id, error_code,
-            )
-            await self._journal.add_run_action(
-                run_id, 'skip', 'taskmaster', 'set_task_status',
-                {**attempt, 'error': error_code}, causation_id=run_id,
-            )
+            ),
+            describe=f'cancel_backstop: late moot for parent {parent_id}',
+        )
+        reply = result.reply
+        steps = reply.get('executed', ()) if isinstance(reply, dict) else ()
         actions: list[dict] = []
-        for executed in resp.get('executed', ()):
+        for executed in steps:
             if executed.get('outcome') != ExecutionOutcome.CANCELLED:
                 continue
             action = {
@@ -444,31 +438,19 @@ class CancelBackstop:
         attempt: dict[str, Any] = {
             'task_id': row.key, 'parent_id': parent_id, 'type': SweepAction.BLOCKED,
         }
-        try:
-            resp = await self._tasks.set_task_status(row.key, 'blocked', project_root)
-        except Exception as exc:
-            logger.warning(
-                'cancel_backstop: block of %s (parent %s) failed: %s', row.key, parent_id, exc,
-            )
-            await self._journal.add_run_action(
-                run_id, 'skip', 'taskmaster', 'set_task_status',
-                {**attempt, 'error': str(exc)[:200]}, causation_id=run_id,
-            )
-            return None
-        if not interceptor_write_succeeded(resp):
-            error_code = write_error_code(resp)
-            logger.warning(
-                'cancel_backstop: block of %s (parent %s) refused: %s',
-                row.key, parent_id, error_code,
-            )
-            await self._journal.add_run_action(
-                run_id, 'skip', 'taskmaster', 'set_task_status',
-                {**attempt, 'error': error_code}, causation_id=run_id,
-            )
+        flip = await journalled_write(
+            self._journal, run_id,
+            target='taskmaster', operation='set_task_status', detail=attempt,
+            write=lambda: self._tasks.set_task_status(
+                row.key, TaskStatus.BLOCKED.value, project_root, agent_id=BACKSTOP_AGENT_ID,
+            ),
+            describe=f'cancel_backstop: block of {row.key} (parent {parent_id})',
+        )
+        if flip.outcome is not WriteOutcome.LANDED:
             return None
         await self._journal.add_run_action(
             run_id, 'write', 'taskmaster', 'set_task_status',
-            {**attempt, 'new_status': 'blocked'}, causation_id=run_id,
+            {**attempt, 'new_status': TaskStatus.BLOCKED.value}, causation_id=run_id,
         )
         action: dict[str, Any] = {
             'type': SweepAction.BLOCKED, 'task_id': row.key, 'parent_id': parent_id,
@@ -493,30 +475,18 @@ class CancelBackstop:
         detail: dict[str, Any] = {
             'task_id': row.key, 'parent_id': parent_id, 'type': SweepAction.BLOCK_METADATA_STAMP,
         }
-        try:
-            resp = await self._tasks.update_task(
-                row.key, project_root, metadata=json.dumps(metadata), append=True,
-            )
-        except Exception as exc:
-            logger.warning(
-                'cancel_backstop: block stamp of %s (parent %s) failed: %s',
-                row.key, parent_id, exc,
-            )
-            await self._journal.add_run_action(
-                run_id, 'skip', 'taskmaster', 'update_task',
-                {**detail, 'error': str(exc)[:200]}, causation_id=run_id,
-            )
+        stamp = await journalled_write(
+            self._journal, run_id,
+            target='taskmaster', operation='update_task', detail=detail,
+            write=lambda: self._tasks.update_task(
+                row.key, project_root,
+                metadata=json.dumps(metadata), append=True, agent_id=BACKSTOP_AGENT_ID,
+            ),
+            describe=f'cancel_backstop: block stamp of {row.key} (parent {parent_id})',
+        )
+        if stamp.outcome is WriteOutcome.RAISED:
             return StampOutcome.FAILED
-        if not interceptor_write_succeeded(resp):
-            error_code = write_error_code(resp)
-            logger.warning(
-                'cancel_backstop: block stamp of %s (parent %s) refused: %s',
-                row.key, parent_id, error_code,
-            )
-            await self._journal.add_run_action(
-                run_id, 'skip', 'taskmaster', 'update_task',
-                {**detail, 'error': error_code}, causation_id=run_id,
-            )
+        if stamp.outcome is WriteOutcome.REFUSED:
             return StampOutcome.REJECTED
         await self._journal.add_run_action(
             run_id, 'write', 'taskmaster', 'update_task', detail, causation_id=run_id,
@@ -556,8 +526,10 @@ class CancelBackstop:
             'task_ids': _keys(residue),
             'co_cancel_failed': [row.key for row in residue if _co_cancel_failed(row)],
         }
-        try:
-            escalation_id = await asyncio.to_thread(
+        submitted = await journalled_write(
+            self._journal, run_id,
+            target='escalation', operation='submit', detail=filing,
+            write=lambda: asyncio.to_thread(
                 file_reconciler_l1, factory, project_root,
                 task_id=parent_id,
                 severity='blocking',
@@ -567,17 +539,13 @@ class CancelBackstop:
                 suggested_action=f'{CANCEL_CHILDREN_SKILL} {parent_id} --late',
                 evidence=render_evidence(residue, measured_at),
                 cancel_children=rows_to_json(residue),
-            )
-        except Exception as exc:
-            logger.warning(
-                'cancel_backstop: residue record for parent %s not filed: %s', parent_id, exc,
-            )
-            await self._journal.add_run_action(
-                run_id, 'skip', 'escalation', 'submit',
-                {**filing, 'error': str(exc)[:200]}, causation_id=run_id,
-            )
+            ),
+            describe=f'cancel_backstop: residue record for parent {parent_id}',
+            refusable=False,
+        )
+        if submitted.outcome is not WriteOutcome.LANDED:
             return []
-        filed = {**filing, 'escalation_id': escalation_id}
+        filed = {**filing, 'escalation_id': submitted.reply}
         await self._journal.add_run_action(
             run_id, 'write', 'escalation', 'submit', filed, causation_id=run_id,
         )
