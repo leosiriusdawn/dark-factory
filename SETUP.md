@@ -930,8 +930,9 @@ throughput-and-paging basis rather than a corruption one.
 
 The recorded **cost** of "no", which lands *once a runner is registered*
 and not before: dark_factory sets a `verify_cold_preprovision_command`
-(`uv sync --all-packages && npm ci …`), and `verify.py`'s
-`_PREPROVISION_DONE` memo is in-process with a 5-minute TTL, so every
+(`uv sync --all-packages && npm ci …`), and
+`orchestrator/src/orchestrator/verify_preprovision_coalescer.py::PreprovisionCoalescer`
+remembers a provision only in-process, so every
 stateless `ssh host orchestrator verify-merge …` dispatch pays that
 install cold. **Revisit path:**
 after measuring that cost over its own 14-day window, and only by
