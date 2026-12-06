@@ -1275,11 +1275,13 @@ RESPONSIBILITY_KEEP_NODE_ID_STABLE = (
 
 
 class DebtTrigger(StrEnum):
-    """What made a test debt-eligible on the offline lane (offline-lane PRD D6).  The
-    merge gate's value is a follow-up's to add."""
+    """What made a test debt-eligible: an offline-lane clear or recovery (offline-lane
+    PRD D6), or reify reporting the test chronic (§5.10).  The merge gate's value is a
+    follow-up's to add."""
 
     cleared = 'cleared'
     recovered = 'recovered'
+    reported_chronic = 'reported_chronic'
 
 
 @dataclass(frozen=True)
@@ -1409,6 +1411,13 @@ LANE_TEST_NOT_ON_MERGE_GATE = (
     'change lands.'
 )
 
+#: What a reify chronic-flaky WARNING line observed, worded as the observation (§5.5).
+CHRONIC_MARKER_OBSERVATION: Final = (
+    "reify's tests/infra/run_all.sh reported this test as a chronic flaky member: it "
+    "failed its pool run and passed run_all.sh's serial retry-once, and that retry "
+    'masked the red, so the verify carrying the report passed.'
+)
+
 #: How a de-flake task or a regression escalation states a field nobody recorded.
 NOT_RECORDED: Final = '(not recorded)'
 
@@ -1475,6 +1484,33 @@ def _lane_task_text(row: DebtRow, ctx: DebtContext) -> tuple[str, str]:
     return _deflake_title(row, f'{ctx.trigger.value} {on}'), description
 
 
+def _chronic_marker_task_text(row: DebtRow, ctx: DebtContext) -> tuple[str, str]:
+    """The title and description of a chronic-marker debt's de-flake task (§5.10)."""
+    evidence = _evidence_block(ctx.evidence)
+    description = (
+        f'{CHRONIC_MARKER_OBSERVATION}\n'
+        f'\n'
+        + _field_lines([
+            ('test', row.test_id),
+            ('project', row.project_id),
+            ('opened_at', row.opened_at),
+            ('open_count', row.open_count),
+            ('trigger', ctx.trigger.value),
+            ('heads', _joined(ctx.heads)),
+        ])
+        + (f'\n{evidence}' if evidence else '')
+        + f'\n'
+        f'{RESPONSIBILITY_FIX_ROOT_DEFECT}.\n'
+        f'{RESPONSIBILITY_KEEP_NODE_ID_STABLE}.\n'
+        f'\n'
+        f'{NEVER_WIDEN_A_TIMEOUT}\n'
+        f'\n'
+        f'Auto-filed by the flake ledger when the debt row was opened (PRD '
+        f'plans/flake-ledger-prd.md §5.9, §5.10).'
+    )
+    return _deflake_title(row, 'reported chronic by reify run_all.sh'), description
+
+
 def _merge_gate_task_text(row: DebtRow, ctx: DebtContext | None) -> tuple[str, str]:
     """The title and description of a merge-gate suppression's de-flake task, with an
     evidence block after the field block only when *ctx* carries evidence."""
@@ -1519,6 +1555,7 @@ _DEFLAKE_TASK_TEXT: Final[
     Mapping[FlakeCallSite, Callable[[DebtRow, DebtContext], tuple[str, str]]]
 ] = {
     FlakeCallSite.offline_lane: _lane_task_text,
+    FlakeCallSite.chronic_marker: _chronic_marker_task_text,
 }
 
 
