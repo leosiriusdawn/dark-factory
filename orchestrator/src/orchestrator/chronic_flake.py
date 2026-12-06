@@ -114,8 +114,8 @@ def parse_chronic_flaky_markers(output: str) -> list[ChronicFlakeMarker]:
 
 
 def read_flaky_ledger(path: str | Path) -> list[dict]:
-    """Best-effort read of reify's ``flaky-ledger.jsonl`` (task 5142):
-    one ``{ts, test, role, flaky_count_window}`` JSON object per line.
+    """Best-effort read of reify's ``flaky-ledger.jsonl`` (task 5142): one
+    JSON object per line, shaped as the module docstring's Substrate says.
 
     Tolerant by design — this is evidence-gathering for a non-blocking
     filing decision, never a correctness-critical parse: blank lines,

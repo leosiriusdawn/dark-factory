@@ -3386,8 +3386,8 @@ class ChronicFlakeConfig(BaseModel):
         ge=1,
         description=(
             'Minimum number of flaky occurrences for a test within the '
-            'last `window` ledger-recorded runs before it is considered '
-            'chronic. Must be >= 1. Mirrors reify run_all.sh\'s '
+            'last `window` flaky-ledger rows before it is considered '
+            'chronic. Must be >= 1. Analogous to reify run_all.sh\'s '
             'REIFY_RUN_ALL_FLAKY_CHRONIC_N (default 3) for its chronic-flaky '
             'WARNING line (independent/fallback trigger).'
         ),
@@ -3396,10 +3396,11 @@ class ChronicFlakeConfig(BaseModel):
         default=20,
         ge=1,
         description=(
-            'Number of most-recent ledger-recorded runs considered when '
-            'computing chronic-flake occurrences. Must be >= 1. Mirrors '
-            'reify run_all.sh\'s REIFY_RUN_ALL_FLAKY_CHRONIC_M (default 20) '
-            'for its chronic-flaky WARNING line.'
+            'Number of most-recent flaky-ledger rows considered when '
+            'computing chronic-flake occurrences. Must be >= 1. Analogous to '
+            'reify run_all.sh\'s REIFY_RUN_ALL_FLAKY_CHRONIC_M (default 20), '
+            'which counts distinct run_ids; this counts ledger rows, so the '
+            'two windows differ whenever one run records several flaky members.'
         ),
     )
     rate_limit_days: int = Field(
