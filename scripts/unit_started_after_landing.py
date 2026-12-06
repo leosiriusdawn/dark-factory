@@ -1,18 +1,29 @@
 #!/usr/bin/env python3
-"""Did a systemd user unit start after a task's merge landed on main? A predicate.
+"""Did a systemd user unit start after a task's work landed on main? A predicate.
 
 Compares the unit's ExecMainStartTimestamp, read as systemd's ``@<epoch>``
 (``systemctl --user show <unit> -p ExecMainStartTimestamp --timestamp=unix
---value``), with the committer time of the newest first-parent commit on main
-whose subject is exactly ``Merge task/<id> into main``. Both are whole seconds.
-A start in the landing's own second cannot be shown to have loaded the merged
+--value``), with the time the task landed on main. Both are whole seconds. A
+start in the landing's own second cannot be shown to have loaded the landed
 tree, so it counts as not after. Read-only.
+
+The landing is the committer time of the newest first-parent commit on main
+whose subject is exactly ``Merge task/<id> into main``. A task that landed
+linearly (fast-forwarded or rebased) has no such marker, and only then is the
+task store read: fused-memory's get_task, at $FUSED_MEMORY_MCP_URL (default:
+the dashboard's first fused-memory URL). The landing is then the committer
+time of the done task's ``done_provenance.commit``, if that commit is an
+ancestor of main.
 
 Exit codes (docs/task-authoring.md section 6):
   0   the unit started after the landing
-  75  not yet: it started at or before the landing, or the task has not landed
-  1   error: systemctl or git failed or answered in another shape (an empty
-      start value means the unit is unknown or never started), or a bad argument
+  75  not yet: it started at or before the landing, or the task has not landed:
+      no marker, and the task is not done, its done_provenance names no commit,
+      or that commit is unknown to the repo or not on main
+  1   error: systemctl, git or the task store failed or answered in another
+      shape (an empty start value means the unit is unknown or never started; a
+      done_provenance commit that is not a hex object id is another shape), or
+      a bad argument
 """
 from __future__ import annotations
 
@@ -33,7 +44,8 @@ import _checkout as _checkout
 from _predicate_exit import EXIT_ERROR, EXIT_NOT_YET, PredicateParser
 from dashboard.config import DEFAULT_FUSED_MEMORY_URLS
 from git_env import scrubbed_git_env
-from shared.mcp_session import SyncMcpSession
+from pydantic import ValidationError
+from shared.mcp_session import McpCallError, SyncMcpSession
 from shared.merge_subject import MergeSubject, merge_subject_pattern, parse_merge_subject
 from shared.task_metadata import DoneProvenance
 from shared.task_statuses import TaskStatus
@@ -43,16 +55,18 @@ EXIT_STARTED_AFTER = 0
 MAIN_BRANCH = 'main'
 TASK_BRANCH_PREFIX = 'task/'
 FUSED_MEMORY_URL_ENV = 'FUSED_MEMORY_MCP_URL'
+GET_TASK_TOOL = 'get_task'
 DONE_PROVENANCE_KEY = 'done_provenance'
 _SYSTEMCTL_TIMEOUT_S = 10
 _GIT_TIMEOUT_S = 30
 _MCP_TIMEOUT_S = 30
 _UNIX_TIMESTAMP = re.compile(r'@(\d+)')
 _EPOCH = re.compile(r'\d+')
+_HEX_OBJECT_ID = re.compile(r'[0-9a-f]{7,64}')
 
 
 class PredicateUnanswered(Exception):
-    """systemctl or git could not answer; the message names what was asked and the reply."""
+    """systemctl, git or the task store could not answer; the message names what was asked and the reply."""
 
 
 class UnitStartUnreadable(PredicateUnanswered):
@@ -60,6 +74,10 @@ class UnitStartUnreadable(PredicateUnanswered):
 
 
 class LandingUnreadable(PredicateUnanswered):
+    pass
+
+
+class TaskUnreadable(PredicateUnanswered):
     pass
 
 
@@ -155,13 +173,22 @@ def fused_memory_url(env: Mapping[str, str] = os.environ) -> str:
     return env.get(FUSED_MEMORY_URL_ENV, DEFAULT_FUSED_MEMORY_URLS[0])
 
 
-def _task_status_and_metadata(repo: Path, task_id: int) -> tuple[object, Mapping[str, Any]]:
+def _task_status_and_metadata(repo: Path, task_id: int) -> tuple[str, Mapping[str, Any]]:
     """The task's status and metadata, read with fused-memory's get_task in *repo*'s project."""
-    with SyncMcpSession(
-        fused_memory_url(), client_name='unit-started-after-landing', timeout=_MCP_TIMEOUT_S,
-    ) as session:
-        reply = session.call_tool('get_task', {'id': str(task_id), 'project_root': str(repo.resolve())})
-    return reply.get('status'), reply.get('metadata') or {}
+    project_root = str(repo.resolve())
+    where = f'task {task_id} in {project_root}: {GET_TASK_TOOL}'
+    url = fused_memory_url()
+    try:
+        with SyncMcpSession(url, client_name='unit-started-after-landing', timeout=_MCP_TIMEOUT_S) as session:
+            reply = session.call_tool(GET_TASK_TOOL, {'id': str(task_id), 'project_root': project_root})
+    except McpCallError as exc:
+        raise TaskUnreadable(f'{where} at {url}: {exc}') from exc
+    if reply.get('error') is not None:
+        raise TaskUnreadable(f'{where} answered {reply.get("error_type")}: {reply["error"]}')
+    status, metadata = reply.get('status'), reply.get('metadata')
+    if not isinstance(status, str) or not isinstance(metadata, Mapping):
+        raise TaskUnreadable(f'{where} answered no str status and metadata object: {reply!r:.200}')
+    return status, metadata
 
 
 def done_provenance_commit(repo: Path, task_id: int) -> str | NotLanded:
@@ -171,9 +198,17 @@ def done_provenance_commit(repo: Path, task_id: int) -> str | NotLanded:
         return NotLanded(f'task {task_id} is {status}, not {TaskStatus.DONE}')
     if DONE_PROVENANCE_KEY not in metadata:
         return NotLanded(f'task {task_id} is done with no {DONE_PROVENANCE_KEY}')
-    provenance = DoneProvenance.model_validate(metadata[DONE_PROVENANCE_KEY])
+    raw = metadata[DONE_PROVENANCE_KEY]
+    try:
+        provenance = DoneProvenance.model_validate(raw)
+    except ValidationError as exc:
+        raise TaskUnreadable(f'task {task_id}: {DONE_PROVENANCE_KEY} {raw!r:.200} is malformed: {exc}') from exc
     if provenance.commit is None:
         return NotLanded(f'task {task_id} is done; its {provenance.kind} {DONE_PROVENANCE_KEY} names no commit')
+    if _HEX_OBJECT_ID.fullmatch(provenance.commit) is None:
+        raise TaskUnreadable(
+            f'task {task_id}: {DONE_PROVENANCE_KEY} commit {provenance.commit!r} is not a hex object id'
+        )
     return provenance.commit
 
 
