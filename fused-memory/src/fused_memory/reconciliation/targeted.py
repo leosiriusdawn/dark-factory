@@ -62,6 +62,7 @@ from fused_memory.reconciliation.stale_status_snapshot_edge_sweep import (
 )
 from fused_memory.reconciliation.task_filter import ACTIVE_TASK_STATUSES
 from fused_memory.reconciliation.verify import CodebaseVerifier
+from fused_memory.reconciliation.write_outcome import write_error_code
 from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.orchestrator_detector import is_orchestrator_live_for
 from fused_memory.utils.clip_disclosure import fit_at_word
@@ -200,25 +201,6 @@ _STALE_ECHO_DELETE_LIMIT = 25
 # attempted" claim holds with the same fail-open guarantee as the rest of
 # this method.
 _STAGE2_SUPPRESS_KEY = 'stage2_suppress'
-
-
-def _write_error_code(resp: object) -> str:
-    """The stable aggregation code for an interceptor write this module
-    classified as rejected via ``interceptor_write_succeeded``.
-
-    ``error_type`` (a machine code, e.g. BacklogVerdict's
-    ``ReconciliationBacklogExceeded``) is preferred over ``error`` (a
-    rendered human message) so operators can aggregate journal rows and
-    ``hints_skipped`` actions by equality -- task 1215.  Rejection shapes
-    carrying neither key, and the non-dict shapes, collapse to
-    ``'unknown'`` so a queryable code is always recorded.
-
-    Sole owner of that precedence and that fallback: every classified
-    interceptor write in this module routes through here, and hand-rolled
-    copies had already drifted apart on the fallback (task 4977 review).
-    """
-    code = (resp.get('error_type') or resp.get('error')) if isinstance(resp, dict) else None
-    return str(code) if code else 'unknown'
 
 
 class TargetedReconciler:
@@ -1221,7 +1203,7 @@ class TargetedReconciler:
                         causation_id=run_id,
                     )
                 else:
-                    error_code = _write_error_code(resp)
+                    error_code = write_error_code(resp)
                     reason = resp.get('reason') if isinstance(resp, dict) else None
                     result['actions'].append({
                         'type': 'hints_skipped',
@@ -1567,7 +1549,7 @@ class TargetedReconciler:
                 reopen_reason=reason,
             )
             if not interceptor_write_succeeded(resp):
-                error_code = _write_error_code(resp)
+                error_code = write_error_code(resp)
                 logger.warning(
                     'sweep: cancel rejected for orphan %s (parent %s): error=%r',
                     task_id, parent_id, error_code,
@@ -1655,7 +1637,7 @@ class TargetedReconciler:
             # _unblock_veto_reason vetoes on exactly those keys, so stamping a
             # still-pending task would silently park it.
             if not interceptor_write_succeeded(resp_status):
-                error_code = _write_error_code(resp_status)
+                error_code = write_error_code(resp_status)
                 logger.warning(
                     'sweep: block (status) rejected for descendant %s '
                     '(parent %s): error=%r',
@@ -1721,7 +1703,7 @@ class TargetedReconciler:
         # runs in, and _unblock_veto_reason reads the very keys it writes.  Full
         # rationale for the capture/classify/mark pattern and the
         # rejected-vs-failed split lives in targeted.py::_unblock_dependent;
-        # for the error code itself, in targeted.py::_write_error_code.
+        # for the error code itself, in write_outcome.py::write_error_code.
         try:
             resp_meta = await self.task_interceptor.update_task(
                 task_id=task_id,
@@ -1730,7 +1712,7 @@ class TargetedReconciler:
                 append=True,
             )
             if not interceptor_write_succeeded(resp_meta):
-                error_code = _write_error_code(resp_meta)
+                error_code = write_error_code(resp_meta)
                 logger.warning(
                     'sweep: block (metadata) rejected for descendant %s '
                     '(parent %s): error=%r',
@@ -2314,7 +2296,7 @@ class TargetedReconciler:
             # BacklogVerdict, which carries 'error'/'error_type' but no
             # 'success' key either) must not be reported as applied.
             if not interceptor_write_succeeded(resp):
-                error_code = _write_error_code(resp)
+                error_code = write_error_code(resp)
                 actual_status = resp.get('actual_status') if isinstance(resp, dict) else None
                 logger.warning(
                     'sweep: unblock rejected for dependent %s (satisfied by %s): '
@@ -2428,7 +2410,7 @@ class TargetedReconciler:
                     metadata_mode='merge',
                 )
                 if not interceptor_write_succeeded(resp_meta):
-                    error_code = _write_error_code(resp_meta)
+                    error_code = write_error_code(resp_meta)
                     logger.warning(
                         'sweep: metadata stamp rejected for unblocked dependent %s '
                         '(satisfied by %s): error=%r',
@@ -2551,7 +2533,7 @@ class TargetedReconciler:
             )
             return 'failed'
         if not interceptor_write_succeeded(resp):
-            error_code = _write_error_code(resp)
+            error_code = write_error_code(resp)
             logger.warning(
                 'sweep: claimant clear rejected for dependent %s (satisfied by %s): '
                 'error=%r',
