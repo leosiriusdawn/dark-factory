@@ -19625,6 +19625,9 @@ class Harness:
             unreadable) through asyncio.to_thread: landings() runs a blocking
             git first-parent cross-check that would otherwise stall the loop.
         8. Query cost stats from CostStore (fail-open).
+        8d. Classify the window's task_results spend by outcome (fail-open,
+            None when unreadable); the live task status decides whether a
+            non-done row's task landed.
         9. Read parked-task counts from Scheduler state.
         10. Update EWA using EventStore done_count.
         11. Compute trip flag and anomaly flags.
@@ -19756,6 +19759,16 @@ class Harness:
                 else ChainTelemetry()
             )
 
+            # (8d) Task spend by outcome (task 8265) — the reader is fail-open.
+            task_spend = (
+                await digest_mod.task_spend_in_window(
+                    events_db_path, window_start, window_end,
+                    read_statuses=self.scheduler.get_statuses,
+                )
+                if events_db_path is not None
+                else None
+            )
+
             # (9) Parked-task counts via public Scheduler properties (task 1327).
             parked_live = self.scheduler.parked_live_count
             parked_window_churn = self.scheduler.parked_window_churn_count
@@ -19825,6 +19838,7 @@ class Harness:
                 chain_telemetry=chain_telemetry,
                 lane_record_divergence=lane_record_divergence,
                 landings_count=landings_count,
+                task_spend=task_spend,
             )
 
             digest_mod.write_digest_entry(digest_dir, inputs)
