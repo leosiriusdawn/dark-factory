@@ -49,6 +49,7 @@ sys.path.append(str(Path(__file__).resolve().parent))
 from _predicate_exit import EXIT_ERROR, EXIT_NOT_YET
 
 NOTE_CAP = 400
+ELISION = '…'
 EXPIRY_KEY = 'expires_at'
 _OPS = {'>=': operator.ge, '<=': operator.le, '>': operator.gt, '<': operator.lt, '==': operator.eq}
 _SEGMENT = re.compile(r'^(?P<key>[^\[\]]+)(?:\[(?P<sel>[^\]]+)\])?$')
@@ -188,9 +189,15 @@ def compact_verdict(verdict: dict[str, Any]) -> dict[str, Any]:
     compact = {'gate': verdict['gate'], 'verdict': verdict['verdict'], 'failed': failed,
                'actions': verdict['actions'][:160], **({'not_yet': not_yet} if not_yet else {}),
                **({'error': verdict['error']} if 'error' in verdict else {})}
-    while len(json.dumps(compact, sort_keys=True)) > NOTE_CAP and compact['failed']:
-        compact['failed'] = compact['failed'][:-1] + ['…'] if compact['failed'][-1] != '…' else compact['failed'][:-2] + ['…']
-    return compact
+    trimmed = elide_to_fit(compact, 'not_yet') if not_yet else compact
+    return elide_to_fit(trimmed, 'failed')
+
+
+def elide_to_fit(compact: dict[str, Any], key: str) -> dict[str, Any]:
+    names = compact[key]
+    candidates = [names, *(names[:kept] + [ELISION] for kept in range(len(names) - 1, -1, -1))]
+    fitting = (c for c in candidates if len(json.dumps({**compact, key: c}, sort_keys=True)) <= NOTE_CAP)
+    return {**compact, key: next(fitting, candidates[-1])}
 
 
 def mark(check: dict[str, Any]) -> str:
