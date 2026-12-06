@@ -217,7 +217,7 @@ _MERGED_PARTNER = _done_row({'kind': 'merged', 'commit': 'c0ffee'})
 
 
 class _FakePorts:
-    """The gate's four ports, each an AsyncMock that records its awaits."""
+    """The gate's five ports, each an AsyncMock that records its awaits."""
 
     def __init__(
         self,
@@ -225,11 +225,13 @@ class _FakePorts:
         rows: Mapping[str, Mapping[str, Any] | None] | None = None,
         adds_nothing: bool | None = True,
         block: object | None = None,
+        vetoed: bool = False,
     ) -> None:
         rows = dict(rows or {})
         self.read_task = AsyncMock(side_effect=lambda tid: rows.get(tid))
         self.branch_adds_nothing = AsyncMock(return_value=adds_nothing)
         self.delivered_checks_block = AsyncMock(return_value=block)
+        self.done_flip_vetoed = AsyncMock(return_value=vetoed)
         self.mark_found_on_main = AsyncMock(return_value=True)
 
     def gate(self) -> AutoEvalPairGate:
@@ -237,6 +239,7 @@ class _FakePorts:
             read_task=self.read_task,
             branch_adds_nothing=self.branch_adds_nothing,
             delivered_checks_block=self.delivered_checks_block,
+            done_flip_vetoed=self.done_flip_vetoed,
             mark_found_on_main=self.mark_found_on_main,
         )
 
@@ -273,6 +276,14 @@ class TestDispatchHold:
         assert (task_id, sha) == ('7', 'c0ffee')
         assert '9' in note
         assert 'c0ffee' in note
+        ports.done_flip_vetoed.assert_awaited_once_with('7')
+
+    async def test_open_escalation_vetoes_the_partner_landed_close(self) -> None:
+        ports = _FakePorts(rows={'9': _MERGED_PARTNER}, adds_nothing=True, block=None, vetoed=True)
+
+        assert await ports.gate().dispatch_hold(_ORIGINAL_ROW, {}) is False
+        ports.mark_found_on_main.assert_not_awaited()
+        ports.done_flip_vetoed.assert_awaited_once_with('7')
 
     @pytest.mark.parametrize('adds_nothing', [False, None], ids=['adds-something', 'unreadable'])
     async def test_landed_partner_does_not_close_a_branch_that_may_add_work(
