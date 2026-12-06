@@ -64,11 +64,13 @@ Design notes
 """
 
 import argparse
+import dataclasses
 import pathlib
 import re
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from typing import Final
 
 # A bare module-name import, the same mechanism the three sibling checkers use
 # — do not add a path shim. It resolves in BOTH contexts this script runs in:
@@ -84,7 +86,9 @@ from systemd_unit_parity import (
     UnitFamily,
     emit,
     emit_block,
+    environment_assignments,
     find_dropins,
+    parse_unit_directives,
 )
 
 # ---------------------------------------------------------------------------
@@ -395,6 +399,94 @@ _OVERRIDE_TAIL: tuple[str, ...] = (
     "different one — remove it by hand, or move the setting into the committed "
     "template.",
 )
+
+
+# A project's pre-done hook is a host-local setting the PROJECT owns, so its
+# installer writes it into its own drop-in instead of the committed template.
+# fused-memory/src/fused_memory/middleware/pre_done_hook.py::resolve_hook_command
+# reads the same name: this prefix plus the project id upper-cased.
+PREDONE_HOOK_VARIABLE_PREFIX: Final = "FUSED_MEMORY_PREDONE_HOOK_"
+_PREDONE_HOOK_DROPIN_PREFIX = "predone-hook-"
+_DROPIN_SUFFIX = ".conf"
+
+
+@dataclasses.dataclass(frozen=True)
+class KnownDropin:
+    """A drop-in whose whole content is a contract this checker recognises."""
+
+    path: pathlib.Path
+    description: str
+
+
+@dataclasses.dataclass(frozen=True)
+class DropinClassification:
+    """The applying drop-ins, split into recognised ones and overrides, in listing order."""
+
+    known: tuple[KnownDropin, ...]
+    unrecognised: tuple[pathlib.Path, ...]
+
+
+def recognise_predone_hook_dropin(path: pathlib.Path, text: str) -> KnownDropin | None:
+    """Recognise ``predone-hook-<project_id>.conf`` setting only that project's hook.
+
+    Its whole content must be one ``[Service]`` section holding exactly one
+    ``Environment=`` line that assigns exactly one variable: the hook variable
+    the file name names. A second line is refused even when it assigns nothing,
+    because an empty ``Environment=`` resets the unit's whole environment.
+    """
+    name = path.name
+    if not (name.startswith(_PREDONE_HOOK_DROPIN_PREFIX) and name.endswith(_DROPIN_SUFFIX)):
+        return None
+    project_id = name[len(_PREDONE_HOOK_DROPIN_PREFIX):-len(_DROPIN_SUFFIX)]
+    if not project_id:
+        return None
+    variable = PREDONE_HOOK_VARIABLE_PREFIX + project_id.upper()
+    directives = parse_unit_directives(text)
+    if list(directives) != [SERVICE_SECTION]:
+        return None
+    service = directives[SERVICE_SECTION]
+    if list(service) != ["Environment"] or len(service["Environment"]) != 1:
+        return None
+    assigned = [name for name, _ in environment_assignments(directives, SERVICE_SECTION)]
+    if assigned != [variable]:
+        return None
+    return KnownDropin(path, f"sets only {variable}, project {project_id!r}'s own pre-done hook")
+
+
+# The one list of drop-in contracts this checker recognises; each recogniser
+# returns None for a drop-in that is not its kind.
+KNOWN_DROPIN_RECOGNISERS: tuple[Callable[[pathlib.Path, str], KnownDropin | None], ...] = (
+    recognise_predone_hook_dropin,
+)
+
+
+def classify_dropins(dropins: Sequence[pathlib.Path]) -> DropinClassification:
+    """Split *dropins* into those a KNOWN_DROPIN_RECOGNISERS entry recognises and the rest.
+
+    A drop-in that cannot be read as UTF-8 is unrecognised, so it is still
+    reported as an override.
+    """
+    known: list[KnownDropin] = []
+    unrecognised: list[pathlib.Path] = []
+    for dropin in dropins:
+        recognised = _recognise_dropin(dropin)
+        if recognised is None:
+            unrecognised.append(dropin)
+        else:
+            known.append(recognised)
+    return DropinClassification(tuple(known), tuple(unrecognised))
+
+
+def _recognise_dropin(dropin: pathlib.Path) -> KnownDropin | None:
+    try:
+        text = dropin.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    for recogniser in KNOWN_DROPIN_RECOGNISERS:
+        recognised = recogniser(dropin, text)
+        if recognised is not None:
+            return recognised
+    return None
 
 
 def _report_override(
