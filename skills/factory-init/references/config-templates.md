@@ -11,7 +11,7 @@ Placeholders:
 
 ## dark-factory-orchestrator.yaml
 
-Modelled on the existing project configs (reify, dark-factory). Only `project_root`, `fused_memory.project_id`, the verify commands, and `escalation.port` are strictly required; the rest are sensible, explicit defaults worth writing so the file is self-documenting.
+Modelled on the existing project configs (reify, dark-factory). Only `project_root`, `fused_memory.project_id`, the verify commands, `escalation.port`, and the `sandbox` block (both `enabled` and `backend`, never omitted or trimmed to `enabled` alone) are strictly required; the rest are sensible, explicit defaults worth writing so the file is self-documenting.
 
 ```yaml
 # <PROJECT_ID> — dark-factory orchestrator configuration.
@@ -37,6 +37,14 @@ escalation:
 test_command: "<TEST_CMD>"
 lint_command: "<LINT_CMD>"
 type_check_command: "<TYPECHECK_CMD>"
+
+# OS sandbox for the sandboxed roles (implementer, debugger, simple_task).
+# REQUIRED: dark-factory's orchestrator/src/orchestrator/defaults.yaml ships
+# `enabled: false`, so without this block those roles run unconfined. Why
+# landlock is pinned rather than `auto`: dark-factory docs/sandbox-fleet-status.md.
+sandbox:
+  enabled: true
+  backend: landlock
 
 git:
   main_branch: "main"
