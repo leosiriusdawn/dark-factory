@@ -591,3 +591,186 @@ class TestCascadeSharedCitationPreflight:
         assert set(repoint) == {CHILD}
         assert repoint[CHILD]['outcome'] == 'dangled'
         assert 'dangled_finding_citations' not in repoint[CHILD]
+
+
+F_MOTIVATING = '15327e28-aaaa-4bbb-8ccc-000000000011'
+F_OTHER = '4d2c9b10-dddd-4eee-8fff-000000000012'
+MOTIVATING_ACTION = f'Delete {DOOMED}; keep {SURVIVOR}'
+OTHER_ACTION = 'cite it as evidence for an unrelated contradiction'
+
+
+def _motivated_journal(*, other: bool = False) -> MagicMock:
+    """DOOMED cited by F_MOTIVATING and, when ``other``, by F_OTHER elsewhere."""
+    rows = [
+        _run_row(
+            'run-n',
+            [_finding(DOOMED, F_MOTIVATING, suggested_action=MOTIVATING_ACTION)],
+            project_id='dark_factory',
+            stage='integrity_check',
+        )
+    ]
+    if other:
+        rows.append(
+            _run_row(
+                'run-m',
+                [_finding(DOOMED, F_OTHER, suggested_action=OTHER_ACTION)],
+                project_id='reify',
+            )
+        )
+    return _make_journal({DOOMED: rows})
+
+
+def _exemption_infos(caplog) -> list[str]:
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelname == 'INFO'
+        and r.name.startswith('fused_memory')
+        and 'motivating' in r.getMessage()
+    ]
+
+
+def _finding_ids(citers: list[dict[str, Any]]) -> list[str | None]:
+    return [c['finding_id'] for c in citers]
+
+
+class TestMotivatingFindingIds:
+    """Only OTHER live findings block: the one the retirement acts on does not."""
+
+    @staticmethod
+    def _server(service, journal, *, interceptor=True):
+        return create_mcp_server(
+            service,
+            task_interceptor=_make_interceptor([]) if interceptor else None,
+            known_projects=KNOWN_PROJECTS,
+            recon_journal=journal,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('name', [F_MOTIVATING, F_MOTIVATING.upper()], ids=['lower', 'upper'])
+    async def test_naming_the_only_citer_lets_the_delete_proceed(self, caplog, name):
+        service = _make_service()
+
+        with caplog.at_level('INFO'):
+            result = await _call_delete(
+                self._server(service, _motivated_journal()),
+                agent_id='claude-interactive',
+                motivating_finding_ids=[name],
+            )
+
+        service.delete_memory.assert_awaited_once()
+        assert result['status'] == 'deleted'
+        assert result['motivating_finding_citation_count'] == 1
+        (citer,) = result['motivating_finding_citations']
+        assert citer['finding_id'] == F_MOTIVATING
+        assert citer['suggested_action'] == MOTIVATING_ACTION
+        assert set(citer) == CITER_KEYS
+        assert 'dangled_finding_citations' not in result
+        assert 'dangled_finding_citation_count' not in result
+        assert not [w for w in _fm_warnings(caplog) if 'shared-citation' in w]
+        infos = _exemption_infos(caplog)
+        assert len(infos) == 1
+        for needle in ('claude-interactive', DOOMED, F_MOTIVATING):
+            assert needle in infos[0]
+
+    @pytest.mark.asyncio
+    async def test_without_the_name_the_refusal_shows_what_a_caller_needs(self):
+        service = _make_service()
+
+        result = await _call_delete(self._server(service, _motivated_journal()))
+
+        assert result['error_type'] == 'SharedFindingCitationBlocked'
+        service.delete_memory.assert_not_awaited()
+        assert result['citing_findings'][0]['finding_id'] == F_MOTIVATING
+        assert result['citing_findings'][0]['suggested_action'] == MOTIVATING_ACTION
+        assert 'motivating_finding_ids' in result['hint']
+        assert 'motivating_findings' not in result
+
+    @pytest.mark.asyncio
+    async def test_only_other_findings_block(self):
+        service = _make_service()
+
+        result = await _call_delete(
+            self._server(service, _motivated_journal(other=True)),
+            motivating_finding_ids=[F_MOTIVATING],
+        )
+
+        assert result['error_type'] == 'SharedFindingCitationBlocked'
+        service.delete_memory.assert_not_awaited()
+        assert _finding_ids(result['citing_findings']) == [F_OTHER]
+        assert result['citing_finding_count'] == 1
+        assert _finding_ids(result['motivating_findings']) == [F_MOTIVATING]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'value',
+        [F_MOTIVATING, [42], ['97e49234'], [F_MOTIVATING, None]],
+        ids=['bare-string', 'int', 'truncated', 'none-member'],
+    )
+    async def test_malformed_names_are_refused_before_any_gate(self, value):
+        service = _make_service()
+        journal = _motivated_journal()
+
+        result = await _call_delete(
+            self._server(service, journal), motivating_finding_ids=value,
+        )
+
+        assert result['error_type'] == 'ValidationError'
+        assert 'motivating_finding_ids' in result['error']
+        assert 'finding_id' in result['hint']
+        assert 'get_memory_by_id' not in result['hint']
+        journal.find_runs_citing_memory.assert_not_awaited()
+        service.delete_memory.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('value', [None, []], ids=['none', 'empty'])
+    async def test_none_and_empty_behave_like_omission(self, value):
+        omitted = await _call_delete(self._server(_make_service(), _motivated_journal()))
+
+        given = await _call_delete(
+            self._server(_make_service(), _motivated_journal()),
+            motivating_finding_ids=value,
+        )
+
+        assert given == omitted
+        assert given['error_type'] == 'SharedFindingCitationBlocked'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('interceptor', [True, False], ids=['task-gate', 'no-task-gate'])
+    async def test_no_exemption_is_reported_when_a_later_refusal_wins(
+        self, caplog, interceptor,
+    ):
+        service = _make_service(children=(CHILD,))
+
+        with caplog.at_level('INFO'):
+            result = await _call_delete(
+                self._server(service, _motivated_journal(), interceptor=interceptor),
+                motivating_finding_ids=[F_MOTIVATING],
+            )
+
+        assert result['error_type'] == 'ParentHasChildrenError'
+        service.refuse_if_children.assert_awaited_once()
+        service.delete_memory.assert_not_awaited()
+        assert 'motivating_finding_citations' not in result
+        assert _exemption_infos(caplog) == []
+
+    @pytest.mark.asyncio
+    async def test_override_and_name_are_reported_apart(self, caplog):
+        service = _make_service()
+
+        with caplog.at_level('INFO'):
+            result = await _call_delete(
+                self._server(service, _motivated_journal(other=True)),
+                metadata=OVERRIDE,
+                motivating_finding_ids=[F_MOTIVATING],
+            )
+
+        service.delete_memory.assert_awaited_once()
+        assert _finding_ids(result['dangled_finding_citations']) == [F_OTHER]
+        assert result['dangled_finding_citation_count'] == 1
+        assert _finding_ids(result['motivating_finding_citations']) == [F_MOTIVATING]
+        assert result['motivating_finding_citation_count'] == 1
+        warnings = _finding_dangle_warnings(caplog)
+        assert len(warnings) == 1
+        assert F_OTHER in warnings[0]
+        assert F_MOTIVATING not in warnings[0]
