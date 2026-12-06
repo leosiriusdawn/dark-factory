@@ -29,15 +29,21 @@ Three tests, deliberately split (see the plan's design decision):
   by ``test_the_exempt_set_is_exactly_the_known_defective_fixtures``.
 * Test B materializes the real diff through the production helper
   ``snapshots.get_diff_between_commits`` — the PRD's named user-observable
-  signal — and SKIPS with an explicit reason when the fixture's checkout or a
-  SHA is absent on this machine. Splitting keeps Test A's pin unconditional;
-  a single combined test would be vacuously skipped wherever the reify
-  checkout is missing.
+  signal. Splitting keeps Test A's pin unconditional; a single combined test
+  would be vacuously skipped wherever the reify checkout is missing.
 * Test C pins ACCURACY, which A and B leave open: both accept invented numbers,
   so it re-derives each declared ``diff_stat`` through the production
   ``task_sampler.capture_reference`` and asserts equality. It shares B's
   resolution and skip discipline through ``_resolve_or_skip`` — one definition,
   so a later change to that discipline cannot weaken only one of them.
+
+Tests B and C read the checkouts the fixtures name by absolute path, including
+other projects' checkouts and refs only the operator's clone carries
+(``evals/df_task_*``). That makes them ``host`` class
+(``docs/test-cost-classes.md``): no gate runs them, and the
+``cost-class-off-gate-orchestrator`` offline-lane entry does. They still SKIP
+with an explicit reason when a checkout or a SHA is absent, for a lane machine
+that lacks one.
 
 Follows test_eval_diff_threading.py's convention (drive async entrypoints with
 ``asyncio.run``, no pytest-asyncio marker) and reuses test_eval_recovery.py's
@@ -269,6 +275,7 @@ def test_the_exempt_set_is_exactly_the_known_defective_fixtures() -> None:
         )
 
 
+@pytest.mark.host
 @pytest.mark.parametrize('name', _WITH_REFERENCE)
 def test_backfilled_fixture_reference_diff_materializes(name: str) -> None:
     """Every declared reference produces a real, non-empty diff.
@@ -294,6 +301,7 @@ def test_backfilled_fixture_reference_diff_materializes(name: str) -> None:
     )
 
 
+@pytest.mark.host
 @pytest.mark.parametrize('name', _WITH_REFERENCE)
 def test_declared_diff_stat_matches_the_landed_diff(name: str) -> None:
     """Every declared ``diff_stat`` is the stat the landed diff actually has.

@@ -18,7 +18,7 @@ option 4).
 | `small` (no mark) | import its module; use `tmp_path`, fakes, an in-memory store | spawn a process, sleep ≥ 50 ms, open a socket, walk the tree, read git, read outside the worktree | 1 s | every verify: task, merge and the offline lane |
 | `medium` | use one shared parsed tree (a session fixture), localhost sockets, sqlite on tmp, one subprocess of a first-party script, git | spawn a toolchain, touch the deployed host | 10 s | every verify: task, merge and the offline lane |
 | `large` | spawn any hermetic toolchain (`uv run`, pyright, npx/node, a nested pytest, bwrap); use real services on localhost | touch the deployed host | 120 s | its module's `cost-class-off-gate-<leg>` offline-lane entry, never a gate (see "Not built yet") |
-| `host` | touch the deployed machine: `/etc`, systemctl, `~/.config`, cron, a non-loopback address | nothing more | n/a | its module's `cost-class-off-gate-<leg>` offline-lane entry, never a gate |
+| `host` | touch the deployed machine: `/etc`, systemctl, `~/.config`, cron, a non-loopback address, another checkout on the machine (one an eval fixture names by absolute path, or a ref only the operator's clone carries; a verify host has neither, so the test would skip there and run on the reference, breaking skip parity in `docs/verify-host-preflight.md`) | nothing more | n/a | its module's `cost-class-off-gate-<leg>` offline-lane entry, never a gate |
 
 A test's class is the MAX over its cost marks and the classes its off-gate
 bucket marks imply:
