@@ -572,6 +572,24 @@ def _task_result_from_row(row: sqlite3.Row) -> TaskResultRecord:
     return TaskResultRecord(**values)
 
 
+def task_results_completed_between(
+    conn: sqlite3.Connection, start_iso: str, end_iso: str,
+) -> tuple[TaskResultRecord, ...]:
+    """Every task_results row whose completed_at lies in the inclusive window.
+
+    *conn* is neither opened nor closed here; sqlite3.Error and an unknown
+    outcome's ValueError propagate.
+    """
+    cursor = conn.cursor()
+    cursor.row_factory = sqlite3.Row
+    rows = cursor.execute(
+        f'SELECT {", ".join(_TASK_RESULT_COLUMNS)} FROM task_results '
+        'WHERE completed_at BETWEEN ? AND ?',
+        (start_iso, end_iso),
+    ).fetchall()
+    return tuple(_task_result_from_row(row) for row in rows)
+
+
 _SCHEMA = """\
 CREATE TABLE IF NOT EXISTS runs (
     run_id         TEXT PRIMARY KEY,

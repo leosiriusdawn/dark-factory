@@ -674,6 +674,7 @@ class TestRunSingleCatchHardCancel:
         # registered slot task).
         run_task.cancel()
         report = await _assert_cancel_report(run_task, workflow, WorkflowOutcome.CANCELLED)
+        assert report.hard_cancelled is True
 
         # The live scheduler row was claimed 'in-progress' by
         # _setup_worktree_and_artifacts and never advanced (no terminal
@@ -1015,7 +1016,8 @@ class TestSoftCancelCoversNewAwait:
         # Mirrors a human release_workflow / watcher-triggered soft-cancel
         # arriving while wedged on a wait _await_cancellable never sees.
         workflow._cancel_event.set()
-        await _assert_cancel_report(run_task, workflow, WorkflowOutcome.SOFT_CANCELLED)
+        report = await _assert_cancel_report(run_task, workflow, WorkflowOutcome.SOFT_CANCELLED)
+        assert report.hard_cancelled is False
 
         assert release_calls == ['42'], (
             'kind=soft must release the lane even from a still-working state'
