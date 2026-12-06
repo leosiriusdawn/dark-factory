@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import os
 import socket
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 import pytest
@@ -20,12 +20,14 @@ from df_pytest_cost_class import (
     IMPLIED_COST_CLASSES,
     MODE_ENV,
     CostClass,
+    Listener,
     Mode,
     classify_connect,
     classify_sleep,
     classify_spawn,
     classify_walk,
     declared_cost_class,
+    listener_on,
     resolve_mode,
 )
 
@@ -391,28 +393,162 @@ class TestPathAssignments:
         assert _spawn(argv, roots) is CostClass.LARGE
 
 
-class TestClassifyConnect:
-    def test_a_unix_socket_is_medium(self) -> None:
-        assert classify_connect(socket.AF_UNIX, '/run/user/1000/bus') is CostClass.MEDIUM
-        assert classify_connect(socket.AF_UNIX, b'\0abstract') is CostClass.MEDIUM
+def _asking(asked: list[int], answer: Listener) -> Callable[[int], Listener]:
+    def listener(port: int) -> Listener:
+        asked.append(port)
+        return answer
+    return listener
 
-    @pytest.mark.parametrize(('family', 'address'), [
-        (socket.AF_INET, ('127.0.0.1', 8002)),
-        (socket.AF_INET, ('127.3.4.5', 80)),
-        (socket.AF_INET, ('localhost', 80)),
-        (socket.AF_INET6, ('::1', 80, 0, 0)),
-        (socket.AF_INET6, ('::ffff:127.0.0.1', 80, 0, 0)),
-    ])
-    def test_loopback_is_medium(self, family: socket.AddressFamily, address: tuple[object, ...]) -> None:
-        assert classify_connect(family, address) is CostClass.MEDIUM
+
+_LOOPBACK_ADDRESSES = [
+    (socket.AF_INET, ('127.0.0.1', 8002)),
+    (socket.AF_INET, ('127.3.4.5', 80)),
+    (socket.AF_INET, ('localhost', 80)),
+    (socket.AF_INET6, ('::1', 80, 0, 0)),
+    (socket.AF_INET6, ('::ffff:127.0.0.1', 80, 0, 0)),
+]
+
+
+class TestClassifyConnect:
+    def test_a_unix_socket_is_medium_and_looks_up_no_listener(self) -> None:
+        asked: list[int] = []
+        listener = _asking(asked, Listener.STRANGER)
+        assert classify_connect(socket.AF_UNIX, '/run/user/1000/bus', listener=listener) is CostClass.MEDIUM
+        assert classify_connect(socket.AF_UNIX, b'\0abstract', listener=listener) is CostClass.MEDIUM
+        assert asked == []
+
+    @pytest.mark.parametrize(('family', 'address'), _LOOPBACK_ADDRESSES)
+    @pytest.mark.parametrize('held', [Listener.NONE, Listener.OWN])
+    def test_loopback_nothing_or_this_process_tree_serves_is_medium(
+        self, family: socket.AddressFamily, address: tuple[object, ...], held: Listener,
+    ) -> None:
+        assert classify_connect(family, address, listener=_asking([], held)) is CostClass.MEDIUM
+
+    @pytest.mark.parametrize(('family', 'address'), _LOOPBACK_ADDRESSES)
+    @pytest.mark.defect('followup:8398:classifier-accuracy-loopback-wrappers-sleep')
+    def test_loopback_a_stranger_serves_is_large(
+        self, family: socket.AddressFamily, address: tuple[object, ...],
+    ) -> None:
+        assert classify_connect(family, address, listener=_asking([], Listener.STRANGER)) is CostClass.LARGE
+
+    @pytest.mark.defect('followup:8398:classifier-accuracy-loopback-wrappers-sleep')
+    def test_the_listener_lookup_gets_the_connects_port(self) -> None:
+        asked: list[int] = []
+        classify_connect(socket.AF_INET, ('127.0.0.1', 6333), listener=_asking(asked, Listener.NONE))
+        classify_connect(socket.AF_INET6, ('::1', 6380, 0, 0), listener=_asking(asked, Listener.NONE))
+        assert asked == [6333, 6380]
 
     @pytest.mark.parametrize(('family', 'address'), [
         (socket.AF_INET, ('10.0.0.5', 6379)),
         (socket.AF_INET, ('api.openai.com', 443)),
         (socket.AF_INET6, ('2001:db8::1', 443, 0, 0)),
     ])
-    def test_any_other_address_is_host(self, family: socket.AddressFamily, address: tuple[object, ...]) -> None:
-        assert classify_connect(family, address) is CostClass.HOST
+    def test_any_other_address_is_host_and_looks_up_no_listener(
+        self, family: socket.AddressFamily, address: tuple[object, ...],
+    ) -> None:
+        asked: list[int] = []
+        assert classify_connect(family, address, listener=_asking(asked, Listener.STRANGER)) is CostClass.HOST
+        assert asked == []
+
+
+_TCP_HEADER = (
+    '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n'
+)
+_LISTEN = '0A'
+_ESTABLISHED = '01'
+_LOOPBACK_V4_HEX = '0100007F'
+_LOOPBACK_V6_HEX = '00000000000000000000000001000000'
+
+
+def _tcp_row(local_ip_hex: str, port: int, state: str, inode: int) -> str:
+    return (
+        f'   0: {local_ip_hex}:{port:04X} 00000000:0000 {state} 00000000:00000000 00:00000000 00000000'
+        f'  1000        0 {inode} 1 0000000000000000 100 0 0 10 0\n'
+    )
+
+
+class _FakeProc:
+    """A /proc tree under a temp dir: the TCP tables, and processes with their fds and children."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        (root / 'net').mkdir(parents=True)
+
+    def table(self, name: str, *rows: str) -> None:
+        (self.root / 'net' / name).write_text(_TCP_HEADER + ''.join(rows))
+
+    def process(self, pid: int, *, sockets: tuple[int, ...] = (), children: dict[int, tuple[int, ...]] | None = None) -> None:
+        fd_dir = self.root / str(pid) / 'fd'
+        fd_dir.mkdir(parents=True)
+        (fd_dir / '0').symlink_to('/dev/null')
+        (fd_dir / '1').symlink_to('pipe:[4242]')
+        for number, inode in enumerate(sockets, start=3):
+            (fd_dir / str(number)).symlink_to(f'socket:[{inode}]')
+        for tid, pids in (children or {pid: ()}).items():
+            task = self.root / str(pid) / 'task' / str(tid)
+            task.mkdir(parents=True)
+            (task / 'children').write_text(''.join(f'{child} ' for child in pids))
+
+
+@pytest.mark.defect('followup:8398:classifier-accuracy-loopback-wrappers-sleep')
+class TestListenerOn:
+    PORT = 6333
+
+    @pytest.fixture
+    def proc(self, tmp_path: Path) -> _FakeProc:
+        fake = _FakeProc(tmp_path / 'proc')
+        fake.table('tcp6')
+        return fake
+
+    def _listener(self, proc: _FakeProc, pid: int = 100) -> Listener:
+        return listener_on(self.PORT, proc=proc.root, pid=pid)
+
+    def test_no_row_on_the_port_is_none(self, proc: _FakeProc) -> None:
+        proc.table('tcp', _tcp_row(_LOOPBACK_V4_HEX, self.PORT + 1, _LISTEN, 555))
+        proc.process(100, sockets=(555,))
+        assert self._listener(proc) is Listener.NONE
+
+    def test_a_row_on_the_port_that_is_not_listening_is_none(self, proc: _FakeProc) -> None:
+        proc.table('tcp', _tcp_row(_LOOPBACK_V4_HEX, self.PORT, _ESTABLISHED, 555))
+        proc.process(100)
+        assert self._listener(proc) is Listener.NONE
+
+    def test_a_listener_this_process_holds_is_own(self, proc: _FakeProc) -> None:
+        proc.table('tcp', _tcp_row(_LOOPBACK_V4_HEX, self.PORT, _LISTEN, 555))
+        proc.process(100, sockets=(554, 555))
+        assert self._listener(proc) is Listener.OWN
+
+    def test_a_listener_a_grandchild_holds_is_own(self, proc: _FakeProc) -> None:
+        proc.table('tcp', _tcp_row(_LOOPBACK_V4_HEX, self.PORT, _LISTEN, 777))
+        proc.process(100, children={100: (), 101: (200,)})
+        proc.process(200, children={200: (300,)})
+        proc.process(300, sockets=(777,))
+        assert self._listener(proc) is Listener.OWN
+
+    def test_a_listener_in_the_tcp6_table_only_is_read(self, proc: _FakeProc) -> None:
+        proc.table('tcp')
+        proc.table('tcp6', _tcp_row(_LOOPBACK_V6_HEX, self.PORT, _LISTEN, 888))
+        proc.process(100, sockets=(888,))
+        assert self._listener(proc) is Listener.OWN
+        proc.table('tcp6', _tcp_row(_LOOPBACK_V6_HEX, self.PORT, _LISTEN, 889))
+        assert self._listener(proc) is Listener.STRANGER
+
+    def test_a_listener_no_process_in_the_tree_holds_is_a_stranger(self, proc: _FakeProc) -> None:
+        proc.table('tcp', _tcp_row(_LOOPBACK_V4_HEX, self.PORT, _LISTEN, 999))
+        proc.process(100, sockets=(555,), children={100: (200,)})
+        proc.process(200, sockets=(556,))
+        proc.process(900, sockets=(999,))
+        assert self._listener(proc) is Listener.STRANGER
+
+    def test_a_child_that_vanished_is_skipped(self, proc: _FakeProc) -> None:
+        proc.table('tcp', _tcp_row(_LOOPBACK_V4_HEX, self.PORT, _LISTEN, 555))
+        proc.process(100, sockets=(555,), children={100: (200,)})
+        assert self._listener(proc) is Listener.OWN
+
+    def test_missing_tables_are_none(self, tmp_path: Path) -> None:
+        empty = tmp_path / 'proc'
+        empty.mkdir()
+        assert listener_on(self.PORT, proc=empty, pid=100) is Listener.NONE
 
 
 class TestClassifySleep:
