@@ -29,6 +29,7 @@ from fused_memory.reconciliation.prompts import (
     GRAPHITI_QUEUED_GUIDANCE,
     PROJECT_ID_GUIDELINE,
     REFERENT_DECLARATION_GUIDANCE,
+    SHARED_CITATION_GUARD_BLOCK,
     STALE_KNOWLEDGE_ANNOTATION_NORM,
     get_recon_report_tool_guidance,
     render_escalation_boundary_note,
@@ -305,6 +306,8 @@ every citer it strands. Take it as an individually-reasoned decision per delete,
 a loop default: reaching for it reflexively across a run of refusals is how genuine live \
 pointers get destroyed silently, and a consolidation delete — which has a survivor by \
 definition — must name that survivor instead.
+
+{SHARED_CITATION_GUARD_BLOCK}
 
 ## Terminal-State Pre-Check Discipline
 Before writing a `temporal_fact` whose content states or implies that a task reached a \

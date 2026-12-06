@@ -46,6 +46,7 @@ from fused_memory.reconciliation.prompts import (
     GRAPHITI_QUEUED_GUIDANCE,
     PROJECT_ID_GUIDELINE,
     REFERENT_DECLARATION_GUIDANCE,
+    SHARED_CITATION_GUARD_BLOCK,
     STAGE2_SUPPRESS_GUARD_KIND,
     STALE_KNOWLEDGE_ANNOTATION_NORM,
     get_recon_report_tool_guidance,
@@ -760,6 +761,8 @@ no-action note explaining why no action is needed), you MUST immediately delete 
 flag from Mem0 to prevent it from being re-surfaced in future reconciliation cycles:
 
   `mcp__fused-memory__delete_memory(memory_id=<flag_id>, store='mem0')`
+
+{SHARED_CITATION_GUARD_BLOCK}
 
 Within the same iteration, append one action record to `stats['flag_deleted_records']` \
 in your structured output:

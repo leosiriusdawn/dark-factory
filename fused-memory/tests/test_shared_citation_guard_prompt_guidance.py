@@ -17,7 +17,12 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _fused_memory_tool_surface import (
+    denied_fused_memory_tool_names,
+    fused_memory_tool_names_mentioned,
+)
 
+from fused_memory.reconciliation.cli_stage_runner import STAGE1_DISALLOWED, STAGE2_DISALLOWED
 from fused_memory.reconciliation.journal import ReconciliationJournal
 from fused_memory.reconciliation.prompts.stage1 import STAGE1_SYSTEM_PROMPT
 from fused_memory.reconciliation.prompts.stage2 import STAGE2_SYSTEM_PROMPT
@@ -112,3 +117,15 @@ class TestSharedCitationGuardBlockNamesWireIdentifiers:
         for name in ('delete_memory', 'consolidate_memories'):
             assert 'motivating_finding_ids' in tools[name].inputSchema['properties'], name
         assert 'motivating_finding_ids' in SHARED_CITATION_GUARD_BLOCK
+
+    def test_block_names_no_tool_either_holding_stage_is_denied(self):
+        """Both stages are denied ``consolidate_memories`` (task 5239), so the
+        shared block may name ``delete_memory`` only; same rule as
+        ``test_stage1_consolidation_guidance.py::TestTheSharedNorm``."""
+        from fused_memory.reconciliation.prompts import SHARED_CITATION_GUARD_BLOCK
+
+        named = fused_memory_tool_names_mentioned(SHARED_CITATION_GUARD_BLOCK)
+        denied = denied_fused_memory_tool_names(STAGE1_DISALLOWED, STAGE2_DISALLOWED)
+
+        assert 'delete_memory' in named
+        assert not named & denied
