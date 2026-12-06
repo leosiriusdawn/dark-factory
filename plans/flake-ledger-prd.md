@@ -14,6 +14,8 @@ escalation's *instruction* — that is task **3774** (§7).
 
 > **Amended 2026-12-06** by task 5854 (option B of esc-3794-4): reify's producer `tests/infra/run_all.sh::_ra_flaky_chronic_check` emits `WARNING: chronic flaky member <name> (flaky in <count> of last <M> recorded runs; N=<n>) -- ...` on STDERR, and never the `=== CHRONIC-FLAKY ... ===` form this PRD assumed (task 2358's premise; measured on reify main 7e64c534ff). `parse_chronic_flaky_markers` now parses that line, anchored at column 0, and reify stays unchanged as §7 requires. Verify merges stderr into `test_output` (`orchestrator/src/orchestrator/verify.py::_run_cmd`). Reify runs run_all.sh only when `DF_VERIFY_ROLE` is `merge` or `background` (reify `scripts/verify.sh`, task 5125), so a consumer reading only task-tier verify output, as `TaskWorkflow._maybe_file_chronic_flakes` does, never sees the line, and κ's `chronic_marker` producer must read merge-verify and/or background main-tip-sweep output.
 
+> **Amended 2026-12-06** by κ (task 3794): the chronic marker feed is live, from merge-verify output, and the 3-in-20 gate, the JSONL reader and the legacy filing path are deleted. The decisions sit where they apply: §5.10's κ paragraph, the note under §9's table (B14), and §11 Q2 and Q4.
+
 Goal, in Leo's words: *not to accept flaky tests, but to efficiently detect them, track them, limit
 the damage for as long as they exist, and de-flake them conclusively* — as a **mostly-unattended
 orchestrator subsystem** that escalates only on exceptional difficulty.
@@ -345,6 +347,26 @@ marker becomes an **occurrence producer** (`call_site='chronic_marker'`, verdict
 `passes_in_isolation` — reify's serial-retry pass *is* an isolation pass), which gives reify a
 first-class feed into the ledger without dark-factory reading reify's JSONL at all.
 
+**Amended 2026-12-06 by κ (task 3794).** The marker producer reads MERGE-verify output:
+`orchestrator/src/orchestrator/merge_lane/post_merge_verify.py::_PostMergeVerify._record_observation`
+hands every dispatched attempt, superseded ones included, and the cross-check trust anchor's own local
+run to `orchestrator/src/orchestrator/chronic_flake.py::record_chronic_markers`. That records each
+WARNING line as one `chronic_marker` occurrence (verdict `passes_in_isolation`, runner `unattributed`)
+through `orchestrator/src/orchestrator/flake_recorder.py::record_call_site_observations`, the one
+recorder body, and every marker's test is debt-eligible. Background main-tip-sweep output is not read
+yet: ticket `tkt_0RXTV45FHEBJWF11VNJP4C7F0Y`. The JSONL reader is deleted, not replaced by a ledger
+read, so the paragraph above no longer holds on that point: nothing recomputes a chronic threshold.
+The 3-in-20 gate, the legacy filing path and its rate limit, and the task-tier hook
+`TaskWorkflow._maybe_file_chronic_flakes` are deleted with it. `chronic_marker` has no live signals: it
+emits no `merge_flake_suppressed` event and bumps no storm streak, because dark-factory's gate
+suppressed nothing. reify's own retry absorbed the red inside a green verify. Severity is likewise not
+an input on the debt row: it is reify's own count and window, carried as the occurrence row's evidence
+line and the de-flake task's evidence block. dark-factory recomputes no threshold, adds no debt column,
+and de-flake priority stays `medium`. The de-flake task is worded as reify's retry
+(`orchestrator/src/orchestrator/flake_ledger.py::_chronic_marker_task_text`, trigger
+`reported_chronic`), not as a merge-gate suppression. `chronic_flake.enabled` now defaults to `true`
+and is the feed's hot-reloadable kill switch.
+
 ---
 
 ## 6. Out of scope
@@ -522,6 +544,14 @@ Task λ's observable signal is this table passing end-to-end.
 | B13 | Wire skew is safe | dispatcher new, remote old (field absent) | `flake_suppression is None`; no suppression, no row, no crash |
 | B14 | Marker path feeds the ledger without JSONL | reify chronic-flaky `WARNING` line in verify output; **no** JSONL file present | Occurrence row with `call_site='chronic_marker'`; severity reflected in the report; **no** second de-flake task filed |
 
+**B14, as κ read it (task 3794, 2026-12-06).** "Severity reflected in the report" means the test's
+chain in `orchestrator flake-ledger` shows `chronic_marker=N`, because
+`orchestrator/src/orchestrator/flake_report.py::build_chains` counts per call site. "No second
+de-flake task" is §5.9's `open_debt()` invariant, reached through the due list and
+`orchestrator/src/orchestrator/flake_debt_drain.py::run_drain_pass`. `chronic_flake` has no dedup of
+its own. The row's test is
+`orchestrator/tests/test_merge_queue_flake_recorder.py::TestChronicMarkerFeedsTheLedger`.
+
 ---
 
 ## 10. Decomposition plan
@@ -579,7 +609,13 @@ flake_ledger:
 2. **`test_id` normalisation across producers.** A pytest node-id and a reify script-suite test name
    are both `test_id`s. **Suggested resolution:** store verbatim as observed; normalise only if the
    recurrence trigger is observed to miss a chain. Decide during κ. A renamed test is the limiting case
-   of this question; §5.9's 2026-12-04 amendment applies the same rule to it.
+   of this question; §5.9's 2026-12-04 amendment applies the same rule to it. **Decided by κ (task
+   3794): store verbatim.** A reify `run_all.sh` member name is stored as the `test_id` exactly as the
+   WARNING line gives it, and nothing is normalised. A reify member name and a dark-factory pytest
+   node-id never name the same test. The revisit trigger stands: normalise once the recurrence trigger
+   is observed to miss a chain. The vanished-id census that §5.9 asks for was re-run for this decision,
+   and its figures are in the message of κ's commit "docs(3794 step-10): flake-ledger PRD records κ's
+   chronic-marker decisions".
 3. **Exact gate-blind window/threshold.** The §10 defaults are first estimates with a
    minimum-observations floor. **Suggested resolution:** ship, then re-derive from real
    `unconfirmable` counts after ~30 days, alongside T's own re-derivation (§5.6). **Decided by θ
@@ -589,7 +625,11 @@ flake_ledger:
    `orchestrator/src/orchestrator/flake_health.py::FlakeHealthSweep`.
 4. **Whether `ChronicFlakeConfig.ledger_relpath` is deleted or deprecated-in-place.** **Suggested
    resolution:** deprecate in place (leave the field, stop reading it) so no client project's config
-   fails validation on upgrade. Decide during κ.
+   fails validation on upgrade. Decide during κ. **Decided by κ (task 3794): deprecate in place, all
+   four retired leaves.** `threshold`, `window`, `rate_limit_days` and `ledger_relpath` stay on
+   `orchestrator/src/orchestrator/config.py::ChronicFlakeConfig` with their defaults. Each is marked
+   deprecated in its description and is read nowhere, so no config that declares one fails validation.
+   `enabled` is repurposed as the marker feed's kill switch (§5.10).
 
 ---
 
