@@ -389,12 +389,13 @@ async def fetch_task_page(
     function because it is a different contract, carried by a different read
     mode.
 
-    **Ascending id is the only ordering key.**  *page_size*/*offset* are a
-    POST-FETCH in-memory slice in ``server/tools.py::get_tasks``, over a list
-    already ordered by ascending ``id``.  They cut wire bytes but not backend
-    work.  ``get_tasks`` offers NO ``ORDER BY updated_at``, so "the N most
-    recently updated" is not expressible server-side, which is why reaching
-    the high-id end takes a COMPUTED *offset* rather than a ``LIMIT``.
+    **Ascending id is the only ordering key.**  *page_size*/*offset* become
+    the ``LIMIT``/``OFFSET`` of the store's own statement,
+    ``fused-memory/src/fused_memory/backends/task_rows_sql.py::task_rows_query``,
+    which is ordered by ascending ``id``, so only the window's rows are read
+    into fused-memory.  ``get_tasks`` offers NO ``ORDER BY updated_at``, so
+    "the N most recently updated" is not expressible server-side, which is why
+    reaching the high-id end takes a COMPUTED *offset*.
 
     *statuses* narrowing, the *fields* projection, the offline marker, the
     absence of any cache and the per-request *timeout* budget behave

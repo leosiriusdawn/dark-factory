@@ -90,12 +90,20 @@ from fused_memory.backends.task_backend_types import (
     SetTaskStatusResult,
     StatusWriteNotPersistedResult,
     TaskFactsRow,
+    TaskPageResult,
     UpdateTaskResult,
     ValidateDependenciesResult,
 )
 from fused_memory.backends.task_projection import (
     SCHEMA_OPTIONAL_ROW_KEYS,
+    TaskProjection,
     parse_task_projection,
+)
+from fused_memory.backends.task_rows_sql import (
+    TASK_COLUMNS,
+    TaskWindow,
+    metadata_object_doc,
+    task_rows_query,
 )
 from fused_memory.backends.task_text_markup_gate import refuse_leaked_task_text
 from fused_memory.config.schema import TaskmasterConfig
@@ -942,6 +950,13 @@ async def _claimant_columns_present(conn: aiosqlite.Connection) -> bool:
     return 'claimant_run_id' in col_names and 'heartbeat_at' in col_names
 
 
+async def _task_row_columns(conn: aiosqlite.Connection) -> tuple[str, ...]:
+    """The ``task_rows_sql.TASK_COLUMNS`` this store's ``tasks`` table really has, in that order."""
+    info_rows = await (await conn.execute('PRAGMA table_info(tasks)')).fetchall()
+    present = {r[1] for r in info_rows}
+    return tuple(column for column in TASK_COLUMNS if column in present)
+
+
 async def _candidate_key_index_present(conn: aiosqlite.Connection) -> bool:
     """True iff the ``ux_tasks_candidate_key`` partial UNIQUE index exists on ``tasks``.
 
@@ -1531,9 +1546,7 @@ def _metadata_lookup_sql(status_count: int | None) -> str:
 WITH scoped AS (
     SELECT id, title, status, priority, updated_at,
            COALESCE(metadata, '') <> '' AS has_metadata,
-           CASE WHEN json_valid(metadata) THEN
-               CASE WHEN json_type(metadata) = 'object' THEN metadata END
-           END AS doc
+           {metadata_object_doc('metadata')} AS doc
     FROM tasks
     WHERE tag = :tag {status_clause}
 ),
@@ -1734,8 +1747,13 @@ async def _read_task_facts(
     }
 
 
-async def _fetch_dependencies(read_all: _ReadAll, tag: str) -> dict[int, list[int]]:
+async def _fetch_dependencies(
+    read_all: _ReadAll, tag: str, task_ids: Sequence[int] | None = None,
+) -> dict[int, list[int]]:
     """Return ``{task_id: [depends_on, ...]}`` for *tag*, each list ascending.
+
+    ``task_ids`` narrows the read to those tasks' edges; ``None`` reads the
+    whole tag.
 
     Intra-call read skew: callers issue the tasks-row SELECT and this
     dependencies SELECT as two separate reads on the shared read
@@ -1747,10 +1765,17 @@ async def _fetch_dependencies(read_all: _ReadAll, tag: str) -> dict[int, list[in
     note already treats as benign for cross-call reads; it self-heals on
     the next call and no in-tree caller depends on stronger atomicity here.
     """
-    rows = await read_all(
-        'SELECT task_id, depends_on FROM dependencies WHERE tag = ?',
-        (tag,),
-    )
+    if task_ids is None:
+        rows = await read_all(
+            'SELECT task_id, depends_on FROM dependencies WHERE tag = ?',
+            (tag,),
+        )
+    else:
+        rows = await read_all(
+            'SELECT task_id, depends_on FROM dependencies WHERE tag = ? '
+            'AND task_id IN (SELECT value FROM json_each(?))',
+            (tag, json.dumps(list(task_ids))),
+        )
     out: dict[int, list[int]] = {}
     for row in rows:
         out.setdefault(row['task_id'], []).append(row['depends_on'])
@@ -1864,6 +1889,10 @@ class SqliteTaskBackend:
         # claimant write (the heartbeat-refresh hot path) is unnecessary.
         # Absent entries default to False (fail-safe) in the write paths.
         self._claimant_columns_cache: dict[str, bool] = {}
+        # The TASK_COLUMNS each project's tasks table really has, read once in
+        # `_get_write_access` after `_migrate`: a store stamped v6 whose ALTER
+        # never landed lacks the created_at pair, and `_migrate` never revisits it.
+        self._task_row_columns_cache: dict[str, tuple[str, ...]] = {}
         # Cached result of `_candidate_key_index_present` per project_root
         # (reviewer follow-up to fm-task-dedup self-heal amendment):
         # populated in `_get_write_access` right after `_migrate` runs, and
@@ -2020,6 +2049,7 @@ class SqliteTaskBackend:
             # __init__ for why this is safe to compute a single time here
             # rather than on every claimant write.
             self._claimant_columns_cache[project_root] = await _claimant_columns_present(conn)
+            self._task_row_columns_cache[project_root] = await _task_row_columns(conn)
             self._candidate_key_index_cache[project_root] = await _candidate_key_index_present(conn)
             access = AtomicConnection(conn)
             self._write_accesses[project_root] = access
@@ -2125,29 +2155,45 @@ class SqliteTaskBackend:
 
     # ── Read helpers ───────────────────────────────────────────────────
 
-    async def _get_tasks_internal(
-        self, project_root: str, tag: str,
-        statuses: list[str] | None = None,
-    ) -> list[dict[str, Any]]:
+    async def _read_task_rows(
+        self, project_root: str, tag: str, *,
+        statuses: list[str] | None,
+        projection: TaskProjection | None,
+        window: TaskWindow | None,
+    ) -> TaskPageResult:
+        """The projected wire tasks ``task_rows_query`` selects, and how many tasks the filter matched.
+
+        ``statuses=[]`` matches nothing and runs no query. Dependencies are
+        read only when the projection keeps them, and only for the returned
+        tasks unless those are the whole tag.
+        """
         if statuses is not None and not statuses:
-            return []
+            return {'tasks': [], 'total': 0}
         access = await self._get_read_access(project_root)
-        if statuses is None:
-            rows = await access.read_all(
-                'SELECT * FROM tasks WHERE tag = ? ORDER BY id',
-                (tag,),
-            )
+        query = task_rows_query(
+            tag=tag, statuses=statuses, projection=projection, window=window,
+            columns=self._task_row_columns_cache[project_root],
+        )
+        rows = await access.read_all(query.sql, query.params)
+        if window is None:
+            total = len(rows)
         else:
-            placeholders = ','.join('?' * len(statuses))
-            rows = await access.read_all(
-                f'SELECT * FROM tasks WHERE tag = ? AND status IN ({placeholders}) ORDER BY id',
-                (tag, *statuses),
+            total = rows[0]['total']
+            rows = [row for row in rows if row['id'] is not None]
+        if projection is not None and 'dependencies' not in projection.row_keys:
+            deps: dict[int, list[int]] = {}
+        else:
+            whole_tag = window is None and statuses is None
+            deps = await _fetch_dependencies(
+                access.read_all, tag, None if whole_tag else [row['id'] for row in rows],
             )
-        deps = await _fetch_dependencies(access.read_all, tag)
-        return [
+        tasks = [
             _row_to_task(row, deps.get(row['id'], []), project_root=project_root)
             for row in rows
         ]
+        if projection is not None:
+            tasks = [projection.apply(task) for task in tasks]
+        return {'tasks': tasks, 'total': total}
 
     # ── Public surface ─────────────────────────────────────────────────
 
@@ -2158,11 +2204,37 @@ class SqliteTaskBackend:
     ) -> GetTasksResult:
         projection = parse_task_projection(fields)
         await self.ensure_connected()
-        tag = tag or DEFAULT_TAG
-        tasks = await self._get_tasks_internal(project_root, tag, statuses=statuses)
-        if projection is not None:
-            tasks = [projection.apply(task) for task in tasks]
-        return {'tasks': tasks}
+        page = await self._read_task_rows(
+            project_root, tag or DEFAULT_TAG,
+            statuses=statuses, projection=projection, window=None,
+        )
+        return {'tasks': page['tasks']}
+
+    async def get_task_page(
+        self, project_root: str, tag: str | None = None,
+        statuses: list[str] | None = None,
+        fields: Sequence[str] | None = None,
+        *,
+        limit: int,
+        offset: int,
+    ) -> TaskPageResult:
+        """The ``[offset:offset + limit]`` window of what ``get_tasks`` would return, and its full length.
+
+        The window, the projection and the total come from one statement, so
+        they describe one snapshot, and only the windowed rows and their
+        dependencies reach Python.
+
+        Raises:
+            InvalidTaskProjectionField: as for :meth:`get_tasks`.
+            ValueError: ``limit`` or ``offset`` fails ``task_rows_sql.py::window_count_error``.
+        """
+        projection = parse_task_projection(fields)
+        window = TaskWindow(limit=limit, offset=offset)
+        await self.ensure_connected()
+        return await self._read_task_rows(
+            project_root, tag or DEFAULT_TAG,
+            statuses=statuses, projection=projection, window=window,
+        )
 
     async def get_task(
         self, task_id: str, project_root: str, tag: str | None = None,
@@ -2302,7 +2374,7 @@ class SqliteTaskBackend:
         """Return ``{id_str: status_str}`` for tasks, reading ONLY ``id`` and ``status``.
 
         This is the O(K) status-only path — it never calls
-        ``_get_tasks_internal``, ``_row_to_task``, or ``json.loads``,
+        ``_read_task_rows``, ``_row_to_task``, or ``json.loads``,
         so metadata columns are never decoded.
 
         Reads the cached read access (:meth:`_get_read_access`), the same

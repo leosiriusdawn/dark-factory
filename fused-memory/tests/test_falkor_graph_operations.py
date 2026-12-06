@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any, cast
 import graphiti_core
 import pytest
 from _ast_guard import parse_python_module
-from _falkor_plans import anchors_on_a_labelled_node, match_pattern
+from _falkor_plans import anchors_on_a_labelled_node, match_pattern, projects_whole_property_map
 from _query_recorder import IssuedQuery, recording_driver
 from _unused_embedder import UnusedEmbedder
 from graphiti_core.driver.driver import GraphDriver, GraphDriverSession
@@ -407,6 +407,15 @@ class TestEdgeGetByUuid:
         assert not anchors_on_a_labelled_node(pattern), query.cypher
 
     @pytest.mark.asyncio
+    async def test_does_not_ask_for_the_whole_property_map(self) -> None:
+        """``properties(e)`` replies with the fact embedding, which graphiti then drops."""
+        driver, issued = hardened_driver([CANNED_EDGE_RECORD])
+
+        await EntityEdge.get_by_uuid(driver, 'edge-uuid')
+
+        assert not projects_whole_property_map(issued[0].cypher), issued[0].cypher
+
+    @pytest.mark.asyncio
     async def test_forwards_graphiti_params(self) -> None:
         driver, issued = hardened_driver([CANNED_EDGE_RECORD])
 
@@ -466,6 +475,14 @@ class TestEdgeGetByUuids:
         pattern = match_pattern(query.cypher)
         assert 'e.uuid IN $uuids' in pattern
         assert not anchors_on_a_labelled_node(pattern), query.cypher
+
+    @pytest.mark.asyncio
+    async def test_does_not_ask_for_the_whole_property_map(self) -> None:
+        driver, issued = hardened_driver([CANNED_EDGE_RECORD])
+
+        await EntityEdge.get_by_uuids(driver, ['edge-uuid'])
+
+        assert not projects_whole_property_map(issued[0].cypher), issued[0].cypher
 
     @pytest.mark.asyncio
     async def test_returns_every_row(self) -> None:
