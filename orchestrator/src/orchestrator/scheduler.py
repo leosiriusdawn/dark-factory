@@ -7698,9 +7698,11 @@ class Scheduler:
         reserves only to be displaced in the same tick.
         Every lock-blocked pin also reports ``pin_blocked``
         (:meth:`_note_pin_blocked`).  A pin its own plan refuses (a
-        ``QueuedWorkRefusal``) is not lock-blocked: it neither reserves nor
-        reports.  With ``pin_reservations_enabled`` off, a blocked pin neither
-        reserves nor reports, as before task 6040.
+        ``QueuedWorkRefusal``) is not lock-blocked, so it neither reserves
+        anew nor reports; like a PSI-deferred pin, it keeps the reservation
+        the bound left it and still counts as a head
+        (:meth:`_holds_pin_reservation`).  With ``pin_reservations_enabled``
+        off, a blocked pin neither reserves nor reports, as before task 6040.
         Returns ``TickOutcome(TaskAssignment)`` on a successful dispatch,
         else ``_CONTINUE`` to fall through to the timed-gate and scored loops.
         The dispatched row is the store's row re-read after the claim
@@ -7734,7 +7736,7 @@ class Scheduler:
                 # once-per-tick decision/helper the timed-gate and scored
                 # loops use, so every loop shares one hold and one event.
                 self._note_heavy_deferral(ctx, ctx.psi_hold, pin.task_id)
-                if self.lock_table.reservation_source(pin.task_id) is ReservationSource.PIN:
+                if self._holds_pin_reservation(pin.task_id):
                     heads += 1
                 continue
             modules = self._get_modules(pin.task)
@@ -7752,7 +7754,11 @@ class Scheduler:
                         return await self._finish_dispatch(
                             pin.task_id, winner.task, modules, tier=pin.tier,
                         )
-            if outcome is not _ClaimOutcome.LOCKS_REFUSED or not self.config.pin_reservations_enabled:
+            if outcome is not _ClaimOutcome.LOCKS_REFUSED:
+                if self._holds_pin_reservation(pin.task_id):
+                    heads += 1
+                continue
+            if not self.config.pin_reservations_enabled:
                 continue
             is_head = (
                 pin.task_id in reservable
@@ -7769,6 +7775,10 @@ class Scheduler:
                 )
                 self._bound_pin_reservations(ctx, reservable)
         return _CONTINUE
+
+    def _holds_pin_reservation(self, task_id: str) -> bool:
+        """A pin keeping the reservation :meth:`_bound_pin_reservations` left it still counts as a head."""
+        return self.lock_table.reservation_source(task_id) is ReservationSource.PIN
 
     async def _phase_select_timed_gates(self, ctx: TickContext) -> object:
         """Dispatch the oldest open timed gate (orchestrator/timed_gates.py) ahead of scoring.
