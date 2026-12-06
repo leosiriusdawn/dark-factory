@@ -18,6 +18,7 @@ from _graphiti_fake import FakeGraphitiClient
 from graphiti_core.edges import EntityEdge
 from graphiti_core.errors import NodeNotFoundError
 from graphiti_core.nodes import EpisodicNode
+from shared.testing_virtual_clock import virtual_clock_test
 
 from fused_memory.backends.graphiti_client import GraphitiBackend
 
@@ -184,8 +185,8 @@ async def _assert_named_timeout(backend: GraphitiBackend, timed: _TimedCall) -> 
         assert part in message, f'{part!r} missing from the timeout message {message!r}'
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize('timed', _READS, ids=lambda timed: timed.id)
+@virtual_clock_test
 async def test_a_read_timeout_propagates_naming_store_op_and_budget(
     read_budgeted_backend, timed,
 ):
@@ -206,13 +207,13 @@ def write_budgeted_backend(mock_config, make_backend, make_graph_driver) -> Grap
     return make_backend(mock_config, driver=make_graph_driver({_GROUP: _OneEpisodeGraph()}))
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize('timed', _WRITES, ids=lambda timed: timed.id)
+@virtual_clock_test
 async def test_a_write_timeout_names_store_op_and_budget(write_budgeted_backend, timed):
     await _assert_named_timeout(write_budgeted_backend, timed)
 
 
-@pytest.mark.asyncio
+@virtual_clock_test
 async def test_an_add_episode_timeout_names_store_op_and_budget(
     mock_config, make_backend_over_fake_graphiti,
 ):

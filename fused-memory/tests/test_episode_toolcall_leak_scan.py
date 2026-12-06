@@ -24,6 +24,7 @@ import pytest_asyncio
 from _fm_falkor_live import FALKOR_HOST, FALKOR_PORT, falkor_skipif, unique_graph_name
 from _graph_access_fake import FakeGraphAccess, HangingRawGraph
 from falkordb.asyncio import FalkorDB
+from shared.testing_virtual_clock import virtual_clock_test
 
 from fused_memory.backends.episode_toolcall_leak_scan import (
     EpisodeToolcallLeak,
@@ -211,7 +212,7 @@ class TestPopulationDenominator:
 
 
 class TestFailsLoud:
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_a_read_that_never_answers_raises_timeout(self) -> None:
         access = FakeGraphAccess({GROUP: HangingRawGraph()}, read_budget_s=0.05, write_budget_s=0.05)
         handle = access.graph(GROUP)
