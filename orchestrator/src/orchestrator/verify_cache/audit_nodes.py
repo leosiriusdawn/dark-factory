@@ -14,7 +14,8 @@ from orchestrator.verify_evidence import Leg, module_leg_name
 NODE_SEPARATOR = '::'
 LEG_FILE = '__leg__.py'
 
-_AUDITED_LEGS = (Leg.LINT, Leg.TYPE)
+#: The legs a LegNode names: the lint and type legs, whose reds name no test.
+LEG_NODE_LEGS = (Leg.LINT, Leg.TYPE)
 
 
 @dataclass(frozen=True)
@@ -40,7 +41,7 @@ class LegNode:
     leg: Leg
 
     def __post_init__(self) -> None:
-        if self.leg not in _AUDITED_LEGS:
+        if self.leg not in LEG_NODE_LEGS:
             raise ValueError(
                 f'module {self.module!r}: a leg node names a lint or type leg, not the {self.leg} leg; '
                 'a failing test is a PytestNode',
@@ -62,7 +63,7 @@ def parse_node(text: str) -> AuditNode | None:
     module, separator, rest = text.partition(NODE_SEPARATOR)
     if not separator or not module or not rest or module.endswith('.py'):
         return None
-    for leg in _AUDITED_LEGS:
+    for leg in LEG_NODE_LEGS:
         if rest == f'{LEG_FILE}{NODE_SEPARATOR}{leg}':
             return LegNode(module, leg)
     return PytestNode(module, rest)

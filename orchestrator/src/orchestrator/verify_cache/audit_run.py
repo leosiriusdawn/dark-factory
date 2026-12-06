@@ -1,5 +1,6 @@
-"""Run the merge role's per-module test commands on one tree, uncached, and report each failure under its module.
+"""Run the merge role's per-module test, lint and type legs on one tree, uncached, and report each failure under its module.
 
+A red lint or type leg names no test, so it is reported as one leg node (verify_cache/audit_nodes.py).
 Given node ids, the run is the lane's narrowed confirm: only those tests run, each module in
 the merge gate's isolated-rerun form.
 """
@@ -30,8 +31,15 @@ from orchestrator.verify import (
     failure_sections,
     parse_pytest_failures,
 )
-from orchestrator.verify_cache.audit_nodes import NODE_SEPARATOR, PytestNode, parse_node
+from orchestrator.verify_cache.audit_nodes import (
+    LEG_NODE_LEGS,
+    NODE_SEPARATOR,
+    LegNode,
+    PytestNode,
+    parse_node,
+)
 from orchestrator.verify_cache.modes import VERIFY_CACHE_ENV, CacheMode
+from orchestrator.verify_evidence import COMMAND_FIELD_BY_LEG, Leg
 
 AUDIT_COMMAND = 'verify-cache-audit'
 DEFAULT_LOG_DIR = '.df-verify-cache-audit'
@@ -80,13 +88,53 @@ class ModuleRun:
         return self.returncode == PYTEST_OK or (self.returncode == PYTEST_TESTS_FAILED and bool(self.failures))
 
 
+@dataclass(frozen=True)
+class LegRun:
+    """One module's lint or type leg run: any exit is its verdict, as the merge gate reads it."""
+
+    module: str
+    leg: Leg
+    returncode: int
+    ended: ModuleEnd
+    log_path: Path
+    output_tail: tuple[str, ...] = ()
+
+    @property
+    def completed(self) -> bool:
+        return self.ended is ModuleEnd.EXIT
+
+    @property
+    def red(self) -> bool:
+        return self.completed and self.returncode != 0
+
+    @property
+    def node(self) -> LegNode:
+        return LegNode(self.module, self.leg)
+
+
+def _by_prefix(config: OrchestratorConfig) -> list[ModuleConfig]:
+    return sorted(config.module_configs_or_empty.values(), key=lambda mc: mc.prefix)
+
+
 def audit_modules(config: OrchestratorConfig) -> tuple[ModuleConfig, ...]:
     """The modules whose test leg the full-breadth merge role runs, in prefix order.
 
-    Lint and type legs name no test, so the lane could only read their red as unconfirmable.
+    The record lane (verify_cache/record_run.py) shares it, so it means the test leg only;
+    ``audit_legs`` lists the lint and type legs.
     """
-    declared = (mc for mc in config.module_configs_or_empty.values() if mc.test_command)
-    return tuple(sorted(declared, key=lambda mc: mc.prefix))
+    return tuple(mc for mc in _by_prefix(config) if mc.test_command)
+
+
+class AuditLeg(NamedTuple):
+    mc: ModuleConfig
+    leg: Leg
+
+
+def audit_legs(config: OrchestratorConfig) -> tuple[AuditLeg, ...]:
+    """Every lint and type leg the full-breadth merge role runs, in prefix order, lint before type."""
+    return tuple(
+        AuditLeg(mc, leg) for mc in _by_prefix(config) for leg in LEG_NODE_LEGS if getattr(mc, COMMAND_FIELD_BY_LEG[leg])
+    )
 
 
 class UnrunnableReason(StrEnum):
@@ -226,11 +274,27 @@ async def run_module(tree: Path, mc: ModuleConfig, env: dict[str, str], timeout:
     """Run *mc*'s test command in *tree* as the merge gate runs a leg (verify.py::_run_cmd), its output in its own log."""
     if not mc.test_command:
         raise ValueError(f'module {mc.prefix!r} declares no test_command')
-    log_path = log_dir / f'{mc.prefix.replace("/", "--")}.log'
+    log_path = log_dir / f'{_slug(mc.prefix)}.log'
     returncode, message, timed_out = await _run_cmd(mc.test_command, tree, timeout, env=env, log_path=log_path)
     log = await asyncio.to_thread(_parse_log, log_path)
     ended = _module_end(returncode, timed_out)
     return ModuleRun(mc.prefix, returncode, ended, log.failures, log_path, log.sections, _output_tail(log.text, message))
+
+
+async def run_leg(tree: Path, mc: ModuleConfig, leg: Leg, env: dict[str, str], timeout: float, log_dir: Path) -> LegRun:
+    """Run *mc*'s *leg* command in *tree* as the merge gate runs a leg (verify.py::_run_cmd), its output in its own log."""
+    command = getattr(mc, COMMAND_FIELD_BY_LEG[leg])
+    if not command:
+        raise ValueError(f'module {mc.prefix!r} declares no {COMMAND_FIELD_BY_LEG[leg]}')
+    log_path = log_dir / f'{_slug(mc.prefix)}.{leg}.log'
+    returncode, message, timed_out = await _run_cmd(command, tree, timeout, env=env, log_path=log_path)
+    text = await asyncio.to_thread(_log_text, log_path)
+    return LegRun(mc.prefix, leg, returncode, _module_end(returncode, timed_out), log_path, _output_tail(text, message))
+
+
+def _slug(prefix: str) -> str:
+    """*prefix* as one log file name stem."""
+    return prefix.replace('/', '--')
 
 
 def _module_end(returncode: int, timed_out: bool) -> ModuleEnd:
@@ -245,9 +309,14 @@ class _ParsedLog(NamedTuple):
     sections: dict[PytestFailure, str]
 
 
+def _log_text(log_path: Path) -> str:
+    """*log_path*'s text; a log never written holds nothing."""
+    return log_path.read_bytes().decode(errors='replace') if log_path.exists() else ''
+
+
 def _parse_log(log_path: Path) -> _ParsedLog:
-    """*log_path*'s text, the failures it names and their sections; a log never written holds nothing."""
-    text = log_path.read_bytes().decode(errors='replace') if log_path.exists() else ''
+    """*log_path*'s text, the failures it names and their sections."""
+    text = _log_text(log_path)
     failures = parse_pytest_failures(text)
     return _ParsedLog(text, failures, failure_sections(text, failures))
 
@@ -270,23 +339,31 @@ def _clipped(line: str) -> str:
 
 
 def render_report(
-    runs: Sequence[ModuleRun], elapsed: float, unrunnable: Sequence[Unrunnable] = (),
+    runs: Sequence[ModuleRun], elapsed: float, unrunnable: Sequence[Unrunnable] = (), leg_runs: Sequence[LegRun] = (),
 ) -> list[str]:
-    """The report's lines: each failure module-qualified, their quoted sections, the quoted end of each
-    no-verdict module's output, each requested id that could not run, each module's end, then a
-    pytest-shaped summary.
+    """The report's lines: each failure module-qualified, then each red leg as its leg node, their quoted
+    sections and output, the quoted end of each no-verdict module's and leg's output, each requested id
+    that could not run, each module's and leg's end, then a pytest-shaped summary.
 
     The summary line is the lane's proof of a complete session, so it is printed only when every module
-    completed and every requested id ran: the lane never reads an id that did not run as cleared.
+    and leg completed and every requested id ran: the lane never reads an id that did not run as cleared.
     """
+    red_legs = [run for run in leg_runs if run.red]
     lines = [_failure_line(run.module, failure) for run in runs for failure in run.failures]
+    lines += [_leg_failure_line(run) for run in red_legs]
     lines += [line for run in runs for failure in run.failures for line in _section_lines(run, failure)]
+    lines += [line for run in red_legs for line in _leg_output_lines(run, f'# failed {run.node}:')]
     lines += [line for run in runs for line in tail_lines(run)]
+    lines += [
+        line for run in leg_runs if not run.completed
+        for line in _leg_output_lines(run, f'# {run.module} {run.leg} leg reached no verdict; its output ended:')
+    ]
     lines += [f'# {_inert(item.node)}: unrunnable ({item.reason})' for item in unrunnable]
     lines += [f'# {run.module}: rc={run.returncode} ended={run.ended} log={run.log_path}' for run in runs]
-    if runs and not unrunnable and all(run.completed for run in runs):
+    lines += [f'# {run.module} {run.leg}: rc={run.returncode} ended={run.ended} log={run.log_path}' for run in leg_runs]
+    if (runs or leg_runs) and not unrunnable and all(run.completed for run in [*runs, *leg_runs]):
         kinds = [failure.kind for run in runs for failure in run.failures]
-        failed, errors = kinds.count(FailureKind.FAILED), kinds.count(FailureKind.ERROR)
+        failed, errors = kinds.count(FailureKind.FAILED) + len(red_legs), kinds.count(FailureKind.ERROR)
         lines.append(f'== {failed} failed, {errors} errors in {elapsed:.1f}s ==')
     return lines
 
@@ -295,6 +372,19 @@ def _failure_line(module: str, failure: PytestFailure) -> str:
     line = f'{failure.kind.upper()} {PytestNode(module, failure.node_id)}'
     reason = _inert(failure.first_line)
     return f'{line} - {reason}' if reason else line
+
+
+def _leg_failure_line(run: LegRun) -> str:
+    last = next((line for line in reversed(run.output_tail) if line.strip()), '')
+    reason = f'{COMMAND_FIELD_BY_LEG[run.leg]} exited {run.returncode}' + (f': {last}' if last else '')
+    return f'{FailureKind.FAILED.upper()} {run.node} - {_inert(reason)}'
+
+
+def _leg_output_lines(run: LegRun, header: str) -> list[str]:
+    """The end of *run*'s output under *header*, quoted so it outlives the tree in the lane's own record of this run."""
+    if not run.output_tail:
+        return []
+    return [header, *(f'{_QUOTE}{unlinked(line)}' for line in run.output_tail)]
 
 
 def _section_lines(run: ModuleRun, failure: PytestFailure) -> list[str]:
@@ -354,23 +444,24 @@ async def prepare_run(tree: Path, config: OrchestratorConfig, log_root: Path) ->
 
 
 async def run_audit(tree: Path, config: OrchestratorConfig, log_root: Path, nodes: Sequence[str] = ()) -> int:
-    """Run the audit modules on *tree* in turn, print the report, and return 0 iff every module exited 0
-    and every one of *nodes* ran.
+    """Run the audit modules' test legs on *tree* in turn, then every module's lint and type legs, print
+    the report, and return 0 iff every run exited 0 and every one of *nodes* ran.
 
-    With no *nodes* every audit module runs. Given *nodes* as the report prints them
+    With no *nodes* every audit module and leg runs. Given *nodes* as the report prints them
     (``<module>::<module-relative node id>``), only those tests run (``select_modules``); an id that
     cannot run is reported and fails the run.
 
-    A run with no module to run is a failure, never a vacuous green, and provisions nothing.
+    A run with nothing to run is a failure, never a vacuous green, and provisions nothing.
     Otherwise the tree is first provisioned as the merge gate provisions its own
     (verify.py::_provision_main_tip_worktree); a failed provision is a non-zero exit naming
-    no test, so the lane reads it as Unconfirmable. Each run's module logs go to a fresh
+    no test, so the lane reads it as Unconfirmable. Each run's logs go to a fresh
     directory under *log_root*.
     """
     selection = select_modules(tree, config, nodes)
-    if not selection.modules:
+    legs = () if nodes else audit_legs(config)
+    if not selection.modules and not legs:
         if not nodes:
-            print(f'# no module under {tree} declares a test_command', flush=True)
+            print(f'# no module under {tree} declares a test, lint or type command', flush=True)
         _print_lines(render_report((), 0.0, selection.unrunnable))
         return 1
     log_dir = await prepare_run(tree, config, log_root)
@@ -383,8 +474,13 @@ async def run_audit(tree: Path, config: OrchestratorConfig, log_root: Path, node
         )
         for mc in selection.modules
     ]
-    _print_lines(render_report(runs, time.monotonic() - started, selection.unrunnable))
-    return 0 if all(run.returncode == 0 for run in runs) and not selection.unrunnable else 1
+    leg_runs = [
+        await run_leg(tree, mc, leg, module_env_overlay(config, mc), module_timeout(config, mc), log_dir)
+        for mc, leg in legs
+    ]
+    _print_lines(render_report(runs, time.monotonic() - started, selection.unrunnable, leg_runs))
+    exits = [run.returncode for run in runs] + [run.returncode for run in leg_runs]
+    return 0 if all(rc == 0 for rc in exits) and not selection.unrunnable else 1
 
 
 def _print_lines(lines: Sequence[str]) -> None:
