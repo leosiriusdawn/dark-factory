@@ -55,7 +55,7 @@ class _EvalCell:
 @pytest.fixture
 def landlock_host(monkeypatch, tmp_path: Path) -> None:
     sandbox_dispatch.set_backend('landlock')
-    monkeypatch.setattr('orchestrator.agents.landlock.is_landlock_available', lambda: True)
+    monkeypatch.setattr('shared.sandbox.landlock.is_landlock_available', lambda: True)
     monkeypatch.setenv('HOME', str(tmp_path / 'home'))
 
 

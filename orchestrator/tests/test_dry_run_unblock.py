@@ -3508,7 +3508,7 @@ class TestInvestigationIsConfined:
     async def test_enabled_sandbox_confines_the_investigation_to_its_task_dir(
         self, tmp_path, landlock_backend,
     ):
-        with patch('orchestrator.agents.landlock.is_landlock_available', return_value=True):
+        with patch('shared.sandbox.landlock.is_landlock_available', return_value=True):
             kwargs = await _capture_investigation_call(
                 tmp_path, _TaskDocScheduler(), config=_make_config(sandbox_enabled=True),
             )
@@ -3546,7 +3546,7 @@ class TestInvestigationIsConfined:
         scheduler = _TaskDocScheduler()
         mock_invoke = AsyncMock(return_value=_make_agent_result())
         with (
-            patch('orchestrator.agents.landlock.is_landlock_available', return_value=False),
+            patch('shared.sandbox.landlock.is_landlock_available', return_value=False),
             patch('orchestrator.dry_run_unblock.invoke_agent', new=mock_invoke),
         ):
             await run_dry_run_unblock(
@@ -3572,7 +3572,7 @@ class TestInvestigationIsConfined:
         from orchestrator.dry_run_unblock import run_dry_run_unblock
 
         with (
-            patch('orchestrator.agents.landlock.is_landlock_available', return_value=False),
+            patch('shared.sandbox.landlock.is_landlock_available', return_value=False),
             patch('orchestrator.dry_run_unblock.invoke_agent', new=AsyncMock()),
         ):
             await run_dry_run_unblock(
@@ -3619,7 +3619,7 @@ class TestInvestigationReadsNoAmbientSettings:
     @pytest.mark.asyncio
     async def test_the_sandboxed_spawn_reads_no_settings_file(self, tmp_path, landlock_backend):
         """The sandboxed path builds its own argv, so it is pinned separately."""
-        with patch('orchestrator.agents.landlock.is_landlock_available', return_value=True):
+        with patch('shared.sandbox.landlock.is_landlock_available', return_value=True):
             argv, _ = await _capture_investigation_spawn(
                 tmp_path, config=_make_config(sandbox_enabled=True),
             )

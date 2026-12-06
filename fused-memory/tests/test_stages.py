@@ -347,10 +347,9 @@ class TestDisallowedToolLists:
         Asserted from here, beside the Stage-3 half, because both answer ONE
         question — is this tool classified everywhere gating is deny-list
         only — and a future destructive memory tool needs to meet both
-        reminders together. Cross-package import guarded per the
-        `orchestrator.agents.landlock` precedent in
-        `tests/reconciliation/test_recon_sandbox_guard.py`: fused-memory must
-        stay installable without the orchestrator.
+        reminders together. The orchestrator import goes through
+        `pytest.importorskip` because fused-memory must stay installable
+        without the orchestrator.
         """
         dry_run_unblock = pytest.importorskip('orchestrator.dry_run_unblock')
 

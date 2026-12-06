@@ -14,39 +14,12 @@ process tree, so a child process that bypasses the tool-layer (e.g. a
 ``python3 heredoc`` spawned from within the agent) still cannot write to
 production source files.
 
-Resolution order mirrors ``orchestrator.agents.sandbox_dispatch``
-(Landlock > bwrap) but is **fail-CLOSED** at the terminal case: when neither
-backend is available and the caller has opted in to sandboxing, this module
-raises ``RemediationSandboxUnavailable`` so that the caller can refuse to launch
-an unconfined agent.  An identity wrap (return inner_cmd unchanged) is never
+Resolution is ``shared.sandbox.backends.resolve_available_backend('auto')``
+(Landlock > bwrap); this module adds the **fail-CLOSED** refusal: when neither
+backend is available and the caller has opted in to sandboxing, it raises
+``RemediationSandboxUnavailable`` so that the caller can refuse to launch an
+unconfined agent.  An identity wrap (return inner_cmd unchanged) is never
 returned — that would silently reopen the hole this module was created to close.
-
-Imports of the orchestrator sandbox backends are LAZY and guarded:
-- Runtime resolution works via the shared uv-workspace venv (orchestrator is
-  installed in the same venv as fused-memory).
-- A hard ``pyproject.toml`` dependency on orchestrator is intentionally absent
-  to avoid the memory→orchestrator layering inversion.
-- An ``ImportError`` on either backend also raises ``RemediationSandboxUnavailable``
-  (fail-closed: if the substrate is unreachable, refuse to run unconfined).
-
-OPERATIONAL PRECONDITION — venv install contract
--------------------------------------------------
-This module's default-on confinement (``sandbox_recon_agents=True``) depends on
-``orchestrator`` being importable at runtime.  The canonical deployment is the
-shared uv-workspace venv in which both ``fused-memory`` and ``orchestrator`` are
-installed.  **If fused-memory is ever installed in a venv that does NOT include
-orchestrator** (e.g. a stripped CI image or a standalone deployment), the
-``ImportError`` guard raises ``RemediationSandboxUnavailable``, which
-``run_stage_via_cli`` treats as fail-CLOSED: *every* reconciliation stage returns
-an error ``StageResult`` and reconciliation halts entirely.  This is the correct
-safety posture but will be operationally surprising if the venv requirement is
-not met.
-
-Operators deploying fused-memory outside the workspace venv MUST either:
-  1. Install orchestrator in the same venv (``uv add orchestrator`` / workspace
-     member), OR
-  2. Set ``reconciliation.sandbox_recon_agents = false`` in config.yaml to
-     explicitly opt out of confinement on that host.
 
 CONFIG-DIR CONTAINMENT — the INV-1 machine check (task 4003)
 ------------------------------------------------------------
@@ -98,6 +71,8 @@ import os
 from collections.abc import Callable
 from pathlib import Path
 
+from shared.sandbox.backends import build_wrapped_command, resolve_available_backend
+
 logger = logging.getLogger(__name__)
 
 
@@ -118,8 +93,9 @@ def _writable_roots(cwd: Path, writable_extras: list[str] | None) -> list[str]:
 
     Computed backend-agnostically on purpose — the containment invariant must
     hold whether Landlock or bwrap wins resolution, so only roots BOTH grant,
-    with the SAME meaning, may appear here (``build_landlock_command`` at
-    landlock.py:69-108, ``build_bwrap_command`` at sandbox.py:56-101).
+    with the SAME meaning, may appear here
+    (``shared/src/shared/sandbox/landlock.py::build_landlock_command``,
+    ``shared/src/shared/sandbox/bwrap.py::build_bwrap_command``).
 
     ``/tmp`` is deliberately NOT one of them, even though ``landlock_exec``
     grants it blanket. ``build_bwrap_command`` mounts ``--tmpfs /tmp`` before its
@@ -145,7 +121,7 @@ def _writable_roots(cwd: Path, writable_extras: list[str] | None) -> list[str]:
       and skips, so an extra naming a missing dir is a vacuous grant and must not
       satisfy containment. ``<cwd>/.task`` is the opposite case: both backends
       ``os.makedirs(..., exist_ok=True)`` it immediately before granting it
-      (landlock.py:96-97, sandbox.py:110-112), so it is granted whether or not it
+      (the same two builders), so it is granted whether or not it
       exists yet. Filtering it out on a fresh cwd would fail-CLOSED a config dir
       whose write would in fact succeed — and since ``run_stage_via_cli`` treats
       that as fatal, every reconciliation stage would return an error. That is a
@@ -342,8 +318,7 @@ def resolve_recon_sandbox_wrap(
 
     Raises:
         RemediationSandboxUnavailable: When neither Landlock nor bwrap is
-            available, when the orchestrator backends cannot be imported, OR
-            when ``config_dir`` is outside the writable set.
+            available, OR when ``config_dir`` is outside the writable set.
     """
     # The containment check runs ONCE, before the backend branch, because the
     # invariant is backend-independent BY CONSTRUCTION: `_writable_roots` counts
@@ -363,54 +338,21 @@ def resolve_recon_sandbox_wrap(
     if config_dir is not None:
         _assert_config_dir_writable(config_dir, cwd, granted_extras)
 
-    # ── Landlock branch ───────────────────────────────────────────────────────
-    try:
-        from orchestrator.agents.landlock import (  # type: ignore[import]
-            build_landlock_command,
-            is_landlock_available,
-        )
-    except ImportError as exc:
+    backend = resolve_available_backend('auto')
+    if backend == 'none':
         raise RemediationSandboxUnavailable(
-            f'Cannot import orchestrator.agents.landlock — refusing to run '
-            f'reconciliation agent unconfined. '
-            f'Install orchestrator in the same venv or set '
-            f'reconciliation.sandbox_recon_agents=false to opt out. '
-            f'(ImportError: {exc})'
-        ) from exc
-
-    if is_landlock_available():
-        # writable_modules=[] → no repo source dir is writable; only the
-        # built-in scratch (/tmp, ~/.claude, /dev) and the gitignored .task/
-        # subdirectory of cwd (added unconditionally by build_landlock_command).
-        def _landlock_wrap(cmd: list[str]) -> list[str]:
-            return build_landlock_command(cmd, cwd, [], writable_extras=granted_extras)
-        return _landlock_wrap
-
-    # ── bwrap fallback ────────────────────────────────────────────────────────
-    try:
-        from orchestrator.agents.sandbox import (  # type: ignore[import]
-            build_bwrap_command,
-            is_bwrap_available,
+            'Reconciliation sandboxing is enabled (sandbox_recon_agents=true) but '
+            'neither Landlock nor bwrap is available on this host.  Refusing to '
+            'launch reconciliation agent unconfined — an unconfined agent can '
+            'write to production source files without going through review→verify→merge.  '
+            'Options: (1) upgrade to a kernel ≥5.13 with Landlock support, '
+            '(2) install bubblewrap (bwrap), or '
+            '(3) set reconciliation.sandbox_recon_agents=false to opt out explicitly.'
         )
-    except ImportError as exc:
-        raise RemediationSandboxUnavailable(
-            f'Landlock unavailable and cannot import orchestrator.agents.sandbox '
-            f'for bwrap fallback — refusing to run reconciliation agent unconfined. '
-            f'(ImportError: {exc})'
-        ) from exc
+    logger.info('reconciliation agent sandbox: %s', backend)
 
-    if is_bwrap_available():
-        def _bwrap_wrap(cmd: list[str]) -> list[str]:
-            return build_bwrap_command(cmd, cwd, [], writable_extras=granted_extras)
-        return _bwrap_wrap
-
-    # ── Fail-closed: neither backend available ────────────────────────────────
-    raise RemediationSandboxUnavailable(
-        'Reconciliation sandboxing is enabled (sandbox_recon_agents=true) but '
-        'neither Landlock nor bwrap is available on this host.  Refusing to '
-        'launch reconciliation agent unconfined — an unconfined agent can '
-        'write to production source files without going through review→verify→merge.  '
-        'Options: (1) upgrade to a kernel ≥5.13 with Landlock support, '
-        '(2) install bubblewrap (bwrap), or '
-        '(3) set reconciliation.sandbox_recon_agents=false to opt out explicitly.'
-    )
+    # writable_modules=[]: no repo source dir is writable; only the backend's
+    # built-in scratch and the gitignored <cwd>/.task, plus the granted extras.
+    def _sandbox_wrap(cmd: list[str]) -> list[str]:
+        return build_wrapped_command(backend, cmd, cwd, [], writable_extras=granted_extras)
+    return _sandbox_wrap

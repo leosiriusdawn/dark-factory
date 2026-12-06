@@ -7,7 +7,7 @@ kernel 6.17 self-init segfault.
 
 Usage::
 
-    python -m orchestrator.agents.landlock_exec \\
+    python -m shared.sandbox.landlock_exec \\
         --writable /path/mod_a \\
         --writable /path/mod_b \\
         [--writable ...] \\
@@ -145,8 +145,9 @@ def _add_path(
 
     The skip is unavoidable — ``landlock_add_rule`` needs an O_PATH fd, so there
     is nothing to open for a path that does not exist — but it must not be
-    SILENT for a caller-supplied grant. ``build_bwrap_command`` logs a WARNING
-    naming the dropped extra (sandbox.py); this backend said nothing at all, so
+    SILENT for a caller-supplied grant.
+    ``shared/src/shared/sandbox/bwrap.py::build_bwrap_command`` logs a WARNING
+    naming the dropped extra; this backend said nothing at all, so
     the same missing grant (e.g. ``~/.claude/fleet`` on first run, computed by
     ``write_set.compute_write_set`` but never created) degraded loudly under one
     backend and invisibly under the other. Whichever backend wins resolution is

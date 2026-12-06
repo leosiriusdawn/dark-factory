@@ -22,7 +22,7 @@ EACCES denials are recorded in `docs/sandbox-containment-probe-report.md` (γ4).
 **Landlock** is the supported fleet backend, and every factory target that
 enables the sandbox pins `backend: landlock` explicitly. `auto` would take the
 first available of landlock, bwrap and none
-(`orchestrator/src/orchestrator/agents/sandbox_dispatch.py::resolve_active_backend`),
+(`shared/src/shared/sandbox/backends.py::resolve_available_backend`),
 so a host that lost landlock would drop to bwrap, under which Bun v1.3.13
 segfaulted on kernel 6.17. bwrap is **legacy passthrough** (D10): it inherits
 the write set through the backend-agnostic `writable_modules`/`writable_extras`
@@ -33,8 +33,8 @@ params, but gets no parity work and is not what the fleet runs.
 - Landlock enforcement is **validated on x86_64 only**; the fleet host reports
   `uname -m` = `x86_64`. Both implementations hardcode syscall numbers 444–446
   and declare an x86_64 assumption, with no runtime architecture gate
-  (`orchestrator/src/orchestrator/agents/landlock.py::SYS_landlock_create_ruleset`,
-  `orchestrator/src/orchestrator/agents/landlock_exec.py`).
+  (`shared/src/shared/sandbox/landlock.py::SYS_landlock_create_ruleset`,
+  `shared/src/shared/sandbox/landlock_exec.py`).
 - 444–446 are the kernel's unified numbers, the same in `asm-generic/unistd.h`
   (aarch64, riscv64, …) and on i386, so the constants are probably not what a
   port must change; validation and an architecture gate are. x32, alpha and
@@ -47,7 +47,10 @@ Fail-closed on any host. If the landlock ABI probe fails (kernel older than
 `orchestrator/src/orchestrator/agents/sandbox_dispatch.py::resolve_backend_or_refuse`
 raises `SandboxUnavailable` and the sandboxed-role dispatch is **refused**
 rather than run unconfined, with one escalation per backend-state change (D4).
-`backend: none` is the explicit escape hatch.
+`backend: none` is the explicit escape hatch. Reconciliation stage agents
+resolve through the same shared function and refuse with
+`RemediationSandboxUnavailable`
+(`fused-memory/src/fused_memory/reconciliation/sandbox_guard.py::resolve_recon_sandbox_wrap`).
 
 ## What it does not cover (PRD §"Out of scope (explicit)")
 

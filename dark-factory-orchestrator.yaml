@@ -1022,7 +1022,7 @@ verify_env:
 
   # ARM THE REAL-KERNEL SANDBOX ENFORCEMENT SURFACE (task 4635, esc-4559-9).
   #
-  # THE GAP THIS CLOSES. orchestrator/tests/test_landlock.py and
+  # THE GAP THIS CLOSES. shared/tests/test_landlock.py and
   # test_sandbox_enforcement_matrix.py each probe /var/tmp with an actual
   # ``tempfile.mkdtemp(dir='/var/tmp')`` write before running the real-kernel
   # Landlock enforcement rows (TestLandlockEnforcement, TestLandlockRefer,

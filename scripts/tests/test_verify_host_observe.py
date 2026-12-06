@@ -12,8 +12,8 @@ from typing import Any
 
 import pytest
 from cli_subprocess_timeout import cli_timeout_from_env
-from orchestrator.agents.landlock import SYS_landlock_create_ruleset
-from orchestrator.agents.landlock_exec import LANDLOCK_CREATE_RULESET_VERSION
+from shared.sandbox.landlock import SYS_landlock_create_ruleset
+from shared.sandbox.landlock_exec import LANDLOCK_CREATE_RULESET_VERSION
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
