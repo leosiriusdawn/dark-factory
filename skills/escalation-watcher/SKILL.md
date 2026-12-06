@@ -2102,8 +2102,16 @@ resolution, and is never a flake.
 **First, a cancel-children residue record is not a scope widening.** One is filed per cancelled
 parent whose children were never dispositioned: its `cancel_children` field lists them, and its
 `suggested_action` is `/cancel-with-children <parent> --late`. Invoke that skill with `--late`
-through the Skill tool, then close the record with `action='close_only'`. Never `resume` it and
-never `abandon` it: the parent is already cancelled.
+through the Skill tool, then close with `action='close_only'` the record that skill's Late mode
+step 4 names: the L2 that holds the residue record when one does, else the record itself. Never
+`resume` it and never `abandon` it: the parent is already cancelled.
+
+The L1 auto rotation promotes each residue record as its own 1-member L2: root_cause
+`cancel-children-residue:<parent>`, `task_id` the parent. An L2 carries no `cancel_children`
+of its own, so read every member with `get_escalation`, and run the late mode for the parent of
+EACH member that carries `cancel_children` before you close the L2. Its cascade closes every
+member, so a parent whose late run was skipped keeps its children undecided. Close the L2, not
+a member: closing a member alone leaves the L2 pending.
 
 Otherwise the agent discovered it needs to touch files beyond its assigned scope.
 
