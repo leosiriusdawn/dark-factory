@@ -7,6 +7,7 @@ kwargs would produce, not on the role attribute alone.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +22,7 @@ UNCALLED_BUILTINS = frozenset({
 })
 
 
-def claude_argv(dispatch_kwargs: dict[str, Any]) -> list[str]:
+def claude_argv(dispatch_kwargs: Mapping[str, Any]) -> list[str]:
     """The argv ``build_claude_argv`` assembles from *dispatch_kwargs*.
 
     Keys the builder does not take (``timeout_seconds``, ``backend``, ...) are

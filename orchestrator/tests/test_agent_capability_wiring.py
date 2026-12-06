@@ -347,6 +347,7 @@ def config(git_repo: Path) -> OrchestratorConfig:
     return OrchestratorConfig(
         project_root=git_repo,
         max_concurrent_tasks=1,
+        strict_mcp_config=False,
         git=GitConfig(
             main_branch='main',
             branch_prefix='task/',
@@ -668,8 +669,8 @@ class TestInvokeScopesSelfContainedRolesStrictly:
     --strict-mcp-config under the PRODUCTION config, so the CLI does not
     union in the ambient project/user .mcp.json (task 3849).
 
-    The ``config`` fixture leaves strict_mcp_config at its False production
-    default, so strictness here can only come from the role. Config-level
+    The ``config`` fixture passes strict_mcp_config=False explicitly, so
+    strictness here can only come from the role. Config-level
     strictness is pinned by
     test_eval_mcp_isolation.py::test_invoke_strict_config_scopes_every_role.
     """

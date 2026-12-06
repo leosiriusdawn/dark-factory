@@ -166,6 +166,7 @@ def test_the_built_shadow_profile_has_no_isolation_gap(tmp_path: Path) -> None:
     assert shadow_isolation_available(base, resolve_backend=_landlock) is True
 
 
+@pytest.mark.usefixtures('code_default_config')
 def test_a_production_profile_leg_is_ambient_mcp_and_live_memory(tmp_path: Path) -> None:
     verdict = probe_isolation((_production_implementer_leg(tmp_path),))
 

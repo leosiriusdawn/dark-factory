@@ -1473,6 +1473,13 @@ sandbox:
   enabled: true
   backend: landlock
 
+# Keep the ambient .mcp.json (playwright) out of every orchestrator role
+# session (task 10451). The orchestrator-built config already supplies
+# fused-memory and escalation; plan-tools and verdict-tools are injected per
+# role. Like `sandbox.*`, it is not hot-reloadable: it takes effect at the
+# next orchestrator restart.
+strict_mcp_config: true
+
 # Post-merge staleness hook — U2 restart-on-merge for the orchestrator fleet
 # itself. Flips the (previously dormant, enabled=False-by-default) coordinator
 # on for dark-factory's own daemon. All six orchestrator-*.service units are
