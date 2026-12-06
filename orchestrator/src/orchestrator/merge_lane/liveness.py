@@ -554,8 +554,8 @@ def _safety_valve_due(attempt_count: int, every_n: int) -> bool:
 
 # Prefix for per-host verify-unreachable escalation sentinels (task 1795).
 # Each host gets its own sentinel: ``__verify_host_unreachable__<host>``.
-# This keeps divergence-quarantine alarms (DriftDetector) and
-# unreachability alarms (RunnerUnavailable) in separate dedup namespaces.
+# This keeps drift-check divergence alarms (DriftDetector, sentinel __drift__)
+# and unreachability alarms (RunnerUnavailable) in separate dedup namespaces.
 _VERIFY_HOST_UNREACHABLE_SENTINEL_PREFIX = '__verify_host_unreachable__'
 
 

@@ -5273,10 +5273,8 @@ class SpeculativeMergeWorker:
         # self._lifecycle.current(rid) and the _finalizing_head_entry() /
         # _resolve_merging_requests() helpers below.
         # Lever C drift detective: land counter.  _drift_land_count increments
-        # on every 'done' land; the remote runners DriftDetector.check
-        # quarantines in _run_drift_check go to HostQuarantine's set below.
-        # Additive across submissions; the dedup'd L1 escalation in
-        # DriftDetector is the durable cross-restart protection.
+        # on every 'done' land; additive across submissions.  A confirmed
+        # drift divergence files a deduplicated escalation and benches no host.
         self._drift_land_count: int = 0
         # The lane's remote verify hosts out of the pool (tasks 1795, 3043,
         # 6565), and the sole lane-side writer of the shared quarantine set
@@ -6321,9 +6319,10 @@ class SpeculativeMergeWorker:
         cached allocator rather than re-using an empty one.
 
         :meth:`HostQuarantine.allocator_over` builds it over the lane's one
-        quarantine set, shared by reference, so HostAllocator-driven
-        (RunnerUnavailable) and DriftDetector-driven quarantines share one
-        source of truth.
+        quarantine set, shared by reference, so RunnerUnavailable benches and
+        land-time cross-check divergence quarantines share one source of
+        truth.  The drift check benches no host, and nothing persists the set
+        across a process restart.
 
         The remotes are the constructor's ``remote_runners`` when it was given
         them, and are built from *config* otherwise.
