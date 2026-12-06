@@ -10,6 +10,11 @@ from shared.billing_mode import BillingMode
 
 from orchestrator.config import RELOADABLE_FIELDS, OrchestratorConfig, diff_config
 
+# Code defaults only: pydantic-settings deep-merges dict leaves across sources,
+# so the operational yaml's env_overrides/role_env_overrides routes would merge
+# into the explicit values below.
+pytestmark = pytest.mark.usefixtures('code_default_config')
+
 CANARY_KEY = 'sk-canary-test'
 _CONFIG_LOGGER = 'orchestrator.config'
 
@@ -31,7 +36,6 @@ def _billing_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [m for m in _warnings(caplog) if 'billing_mode' in m]
 
 
-@pytest.mark.usefixtures('code_default_config')
 def test_code_default_is_pool():
     assert OrchestratorConfig().billing_mode is BillingMode.POOL
 
