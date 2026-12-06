@@ -14,6 +14,7 @@ from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.cancel_dispositions import ChildRelation, ChildRow, rows_to_json
 from shared.project_layout import escalation_queue_dir
+from shared.task_statuses import TaskStatus
 
 from fused_memory.models.scope import ProjectRoot
 from fused_memory.reconciliation.reconciler_escalation import (
@@ -68,7 +69,7 @@ def _child_row() -> ChildRow:
         id=7,
         project_id='proj',
         title='follow-up',
-        status='pending',
+        status=TaskStatus.PENDING,
         relation=ChildRelation.SPAWNED_FROM,
         declared_files_total=1,
         declared_files_missing_from_main=('gone.py',),
@@ -99,8 +100,10 @@ def test_evidence_and_cancel_children_round_trip_onto_the_filed_record(tmp_path)
     )
 
     record = EscalationQueue(escalation_queue_dir(tmp_path)).get(filed_id)
+    assert record is not None
     assert record.level == 1
     assert record.evidence == evidence
+    assert record.cancel_children is not None
     assert record.cancel_children == cancel_children
     assert [ChildRow.model_validate(row) for row in record.cancel_children] == [_child_row()]
 
@@ -109,6 +112,7 @@ def test_a_filing_without_evidence_or_children_leaves_both_at_their_defaults(tmp
     filed_id = _file(_root(tmp_path))
 
     record = EscalationQueue(escalation_queue_dir(tmp_path)).get(filed_id)
+    assert record is not None
     assert record.evidence == []
     assert record.cancel_children is None
 
