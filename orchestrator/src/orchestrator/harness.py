@@ -11753,9 +11753,13 @@ class Harness:
         A sibling task is submitted via ``submit_task(planning_mode=True)``
         (curator dedupe bypass) with ``metadata.force_full_path=True`` to
         prevent the redo from taking an optimistic path itself, and flipped
-        to pending. Only once that redo exists and is released are the
-        original branch + worktree renamed with a ``-skip-attempt`` suffix,
-        so no failure path leaves the original renamed without a redo.
+        to pending. The original's ``metadata.auto_eval_pair`` back-link is
+        written as soon as the redo is released, so the original side of the
+        pair is visible to the dispatch and resume gates
+        (``orchestrator/src/orchestrator/auto_eval_pair.py``) before the redo
+        can run. Only once that redo exists and is released are the original
+        branch + worktree renamed with a ``-skip-attempt`` suffix, so no
+        failure path leaves the original renamed without a redo.
 
         Then any still-'pending' prior redo siblings sharing the same
         ``spawned_from`` are cancelled (task 2075) so at most one live redo
@@ -11870,6 +11874,22 @@ class Harness:
             )
             return
 
+        # Cross-reference the new id back onto the original task.
+        # ``task_metadata`` is the dispatch-time snapshot, so only the owned
+        # key is written; see
+        # orchestrator/src/orchestrator/workflow.py::TaskWorkflow._stamp_optimistic_path.
+        try:
+            await self.scheduler.update_task(
+                original_id,
+                metadata={'auto_eval_pair': str(new_task_id)},
+                metadata_mode='merge',
+            )
+        except Exception as exc:
+            logger.warning(
+                'Task %s: auto-eval back-link update failed (%s)',
+                original_id, exc,
+            )
+
         # Only now that the redo is released: set the original's worktree +
         # branch aside under new_branch for forensic comparison.
         old_path = self.git_ops.worktree_base / original_id
@@ -11924,22 +11944,6 @@ class Harness:
                     '%s failed (%s) — continuing',
                     original_id, stale_id, exc,
                 )
-
-        # Cross-reference the new id back onto the original task.
-        # ``task_metadata`` is the dispatch-time snapshot, so only the owned
-        # key is written; see
-        # orchestrator/src/orchestrator/workflow.py::TaskWorkflow._stamp_optimistic_path.
-        try:
-            await self.scheduler.update_task(
-                original_id,
-                metadata={'auto_eval_pair': str(new_task_id)},
-                metadata_mode='merge',
-            )
-        except Exception as exc:
-            logger.warning(
-                'Task %s: auto-eval back-link update failed (%s)',
-                original_id, exc,
-            )
 
         # Track for budget accounting.
         self._auto_eval_redo_task_ids.add(str(new_task_id))
