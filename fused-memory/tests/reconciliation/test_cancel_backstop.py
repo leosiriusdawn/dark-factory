@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 from _fm_cancel_children_stack import (
+    CHECKOUT_FILE,
     ScriptedBackend,
     Stack,
     StackBuilder,
@@ -29,7 +30,14 @@ from _fm_cancel_children_stack import (
 )
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
-from shared.cancel_dispositions import CancelDispositionEntryVariant, ChildRow
+from shared.cancel_dispositions import (
+    CancelDispositionEntryVariant,
+    ChildRow,
+    DispositionSource,
+    InvalidEntries,
+    MootEntry,
+    parse_entries,
+)
 from shared.project_layout import escalation_queue_dir
 
 from fused_memory.reconciliation.journal import ReconciliationJournal
@@ -106,14 +114,19 @@ def _of_type(result: dict[str, Any], action_type: str) -> list[dict[str, Any]]:
     return [action for action in result['actions'] if action.get('type') == action_type]
 
 
+async def _run_rows(reconciler: TargetedReconciler, stack: Stack) -> list[dict[str, Any]]:
+    """Every journal row of the one reconcile run."""
+    runs = await reconciler.journal.get_recent_runs(stack.project_id, limit=5)
+    assert len(runs) == 1, runs
+    return await reconciler.journal.get_run_actions(runs[0].id)
+
+
 async def _journal_details(
     reconciler: TargetedReconciler, stack: Stack, action_type: str, target: str, operation: str,
 ) -> list[dict[str, Any]]:
     """The details of the one reconcile run's journal rows for one (verb, target, operation)."""
-    runs = await reconciler.journal.get_recent_runs(stack.project_id, limit=5)
-    assert len(runs) == 1, runs
     return [
-        row['detail'] for row in await reconciler.journal.get_run_actions(runs[0].id)
+        row['detail'] for row in await _run_rows(reconciler, stack)
         if (row['action_type'], row['target'], row['operation']) == (action_type, target, operation)
     ]
 
@@ -139,6 +152,13 @@ async def _bypass_cancel(stack: Stack, parent: str, superseded_by: Collection[st
 
 async def _statuses(stack: Stack, *tasks: str) -> dict[str, str]:
     return {task: (await stack.read(task))['status'] for task in tasks}
+
+
+def _only_entry(task: dict[str, Any]) -> CancelDispositionEntryVariant:
+    parsed = parse_entries((task.get('metadata') or {}).get('cancel_dispositions'))
+    assert not isinstance(parsed, InvalidEntries), parsed
+    [entry] = parsed
+    return entry
 
 
 # Row 15: a cancel that dispositioned every child leaves nothing for the backstop.
@@ -256,6 +276,97 @@ async def test_an_int_spawned_from_child_is_enumerated(
 
     await _reconcile_cancel(reconciler, stack, parent)
 
+    [record] = _residue(stack)
+    assert [str(row.id) for row in _rows(record)] == [child]
+
+
+# Row 17: a review follow-up with nothing of its scope on main is mooted late, by the backstop.
+
+_BACKSTOP = 'reconciliation-sweep'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'files', [['gone/never.py'], None], ids=['declared-files-absent', 'no-declared-files'],
+)
+async def test_a_review_followup_with_nothing_on_main_is_mooted_late(
+    build_stack: StackBuilder, tmp_path: Path, files: list[str] | None,
+) -> None:
+    stack = await build_stack()
+    _orchestrator_live(stack)
+    parent = await stack.seed('pending', 'P')
+    metadata: dict[str, Any] = {'spawned_from': parent, 'escalation_id': 'esc-P-1'}
+    if files is not None:
+        metadata['files'] = files
+    child = await stack.seed('pending', 'C1', metadata)
+    await _bypass_cancel(stack, parent)
+    reconciler = await _sweeping_reconciler(stack, tmp_path)
+
+    result = await _reconcile_cancel(reconciler, stack, parent)
+
+    mooted = await stack.read(child)
+    assert mooted['status'] == 'cancelled'
+    entry = _only_entry(mooted)
+    assert isinstance(entry, MootEntry)
+    assert (entry.parent, entry.source, entry.stamped_by) == (
+        stack.ref(parent), DispositionSource.BACKSTOP, _BACKSTOP,
+    )
+    [cancelled] = _sweep_actions(result)
+    assert (cancelled['type'], cancelled['task_id']) == ('descendant_cancelled', child)
+    [written] = await _journal_details(reconciler, stack, 'write', 'taskmaster', 'set_task_status')
+    assert (written['type'], written['task_id']) == ('descendant_cancelled', child)
+    assert _residue(stack) == []
+    assert all('reopen_reason' not in action for action in result['actions'])
+    assert all('reopen_reason' not in row['detail'] for row in await _run_rows(reconciler, stack))
+    assert 'reopen_reason' not in (mooted.get('metadata') or {})
+
+
+@pytest.mark.asyncio
+async def test_a_followup_with_scope_on_main_no_review_or_live_children_is_residue(
+    build_stack: StackBuilder, tmp_path: Path,
+) -> None:
+    stack = await build_stack()
+    _orchestrator_live(stack)
+    parent = await stack.seed('pending', 'P')
+    on_main = await stack.seed('pending', 'C_main', {
+        'spawned_from': parent, 'escalation_id': 'esc-P-1', 'files': [CHECKOUT_FILE],
+    })
+    unreviewed = await stack.seed('pending', 'C_plain', {
+        'spawned_from': parent, 'files': ['gone/never.py'],
+    })
+    with_children = await stack.seed('pending', 'C_parent', {
+        'spawned_from': parent, 'escalation_id': 'esc-P-2',
+    })
+    await stack.seed('pending', 'G', dependencies=[with_children])
+    await _bypass_cancel(stack, parent)
+    reconciler = await _sweeping_reconciler(stack, tmp_path)
+
+    result = await _reconcile_cancel(reconciler, stack, parent)
+
+    assert _of_type(result, 'descendant_cancelled') == []
+    assert set((await _statuses(stack, on_main, unreviewed, with_children)).values()) == {
+        'pending',
+    }
+    [record] = _residue(stack)
+    assert [str(row.id) for row in _rows(record)] == [on_main, unreviewed, with_children]
+
+
+@pytest.mark.asyncio
+async def test_a_moot_whose_late_cancel_does_not_land_is_residue(
+    build_stack: StackBuilder, tmp_path: Path,
+) -> None:
+    stack = await build_stack(backend_factory=ScriptedBackend)
+    _orchestrator_live(stack)
+    parent = await stack.seed('pending', 'P')
+    child = await stack.seed('pending', 'C1', {'spawned_from': parent, 'escalation_id': 'esc-P-1'})
+    scripted(stack).lose_status_for = {child}
+    await _bypass_cancel(stack, parent)
+    reconciler = await _sweeping_reconciler(stack, tmp_path)
+
+    result = await _reconcile_cancel(reconciler, stack, parent)
+
+    assert (await stack.read(child))['status'] == 'pending'
+    assert _of_type(result, 'descendant_cancelled') == []
     [record] = _residue(stack)
     assert [str(row.id) for row in _rows(record)] == [child]
 
