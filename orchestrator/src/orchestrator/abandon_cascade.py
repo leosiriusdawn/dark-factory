@@ -1,8 +1,8 @@
 """Run an abandon's cancels against fused-memory.
 
-Reads the cascade's get_cancel_children views and judges the pre-flight over them, and
-re-files a cancel the gate refuses late; stateless functions that take the scheduler,
-loop and queue they use. The pure decisions are
+Reads the cascade's get_cancel_children views, judges the pre-flight over them, cancels
+the cascade's tasks children before parents, and re-files a cancel the gate refuses
+late; stateless functions that take the scheduler, loop and queue they use. The pure decisions are
 escalation/src/escalation/abandon_children.py; the contract is
 plans/cancel-with-children-prd.md §4.12.
 """
@@ -11,27 +11,32 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Coroutine, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from escalation.abandon_children import (
     AbandonDispositions,
     Clear,
     PreflightVerdict,
+    TaskCancelArgs,
     ViewUnavailable,
+    cascade_order,
+    cascade_task_args,
     child_row_evidence,
     preflight_verdict,
     unverified,
 )
 from escalation.categories import EscalationCategory
-from escalation.models import Escalation, EvidenceEntry
+from escalation.models import Escalation, EvidenceEntry, cascade_resolved_by
 from shared.cancel_dispositions import (
     CANCEL_CHILDREN_SKILL,
     CancelChildrenRefusalCode,
     CancelChildrenView,
     rows_to_json,
 )
+from shared.eval_lane import eval_lane_provenance
 from shared.task_submit import looks_like_task_id
 
 from orchestrator.born_at_l2 import BornAtL2Alarm, file_deduped_born_at_l2
@@ -45,10 +50,14 @@ if TYPE_CHECKING:
 __all__ = [
     'ABANDON_REFUSAL_ROLE',
     'PREFLIGHT_TIMEOUT_SECS',
+    'CascadeStep',
+    'cascade_steps',
+    'cascade_task_ids',
     'fetch_views',
     'file_abandon_refusal',
     'preflight',
     'preflight_from_worker_thread',
+    'run_cascade',
 ]
 
 logger = logging.getLogger(__name__)
@@ -124,6 +133,84 @@ def preflight_from_worker_thread(
     except Exception as exc:
         logger.warning('abandon pre-flight of %s raised', list(task_ids), exc_info=True)
         return unverified(f'the pre-flight raised {exc!r}', task_id=head)
+
+
+def cascade_task_ids(queue: EscalationQueue | None, head: Escalation) -> list[str]:
+    """The tasks an abandoned L2 cancels: its own, then each member's that it closed or
+    that is still open. An eval-lane member names a production task it must not touch."""
+    closed_by_head = cascade_resolved_by(head.id)
+    members = [] if queue is None else [queue.get(member) for member in head.members]
+    member_tasks = [
+        member.task_id for member in members
+        if member is not None
+        and (member.status == 'pending' or member.resolved_by == closed_by_head)
+        and eval_lane_provenance(member.task_id, member.worktree) is None
+    ]
+    return list(dict.fromkeys([head.task_id, *member_tasks]))
+
+
+@dataclass(frozen=True)
+class CascadeStep:
+    """One task's cancel in an abandoned cascade, and the arguments it carries."""
+
+    task_id: str
+    args: TaskCancelArgs
+
+
+async def cascade_steps(
+    scheduler: Scheduler,
+    task_ids: Sequence[str],
+    *,
+    children_json: dict[str, dict] | None,
+    superseded_by: Sequence[int] | None,
+) -> list[CascadeStep]:
+    """The cascade's cancels, children before parents, each with its own arguments.
+
+    The views are read once, before any cancel: a member cancelled first is still named in
+    its parent's co_cancelled. An id the task store cannot name is cancelled last, bare.
+    """
+    views = await fetch_views(scheduler, task_ids, superseded_by)
+    cascade = frozenset(views)
+    spelled = {int(task): task for task in task_ids if looks_like_task_id(task)}
+    gated = [
+        CascadeStep(spelled[task], cascade_task_args(
+            task, views[task],
+            children_json=children_json, superseded_by=superseded_by, cascade=cascade,
+        ))
+        for task in cascade_order(views, cascade)
+    ]
+    ungated = [
+        CascadeStep(task, TaskCancelArgs())
+        for task in dict.fromkeys(task_ids) if not looks_like_task_id(task)
+    ]
+    return [*gated, *ungated]
+
+
+def _map_size(args: TaskCancelArgs) -> int:
+    return len(args.children or {}) + len(args.co_cancelled or ())
+
+
+async def run_cascade(
+    steps: Sequence[CascadeStep],
+    *,
+    cancel_one: Callable[[CascadeStep], Coroutine[Any, Any, None]],
+    bound: Callable[[int], float],
+    spawn: Callable[[Coroutine[Any, Any, None]], asyncio.Task[None]],
+) -> None:
+    """Run each step's cancel in order, waiting at most *bound* of its map size.
+
+    A cancel still running past its bound counts as returned and is left running: the
+    next task's cancel names it in co_cancelled, so its gate stamps it for the backstop.
+    """
+    for step in steps:
+        running = spawn(cancel_one(step))
+        limit = bound(_map_size(step.args))
+        done, _ = await asyncio.wait({running}, timeout=limit)
+        if not done:
+            logger.warning(
+                'abandon cascade: the cancel of task %s is still running after %s s; '
+                'continuing without it', step.task_id, limit,
+            )
 
 
 def _refusal_summary(rejection: CancelChildrenRejection) -> str:

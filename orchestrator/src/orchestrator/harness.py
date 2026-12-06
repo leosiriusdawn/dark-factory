@@ -13,7 +13,7 @@ import logging
 import os
 import time
 from collections import Counter, deque
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import Enum, StrEnum
@@ -17389,6 +17389,13 @@ class Harness:
         if event:
             event.set()
 
+    def _spawn_background(self, coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
+        """Start *coro* on the running loop, held in ``_background_tasks`` until it ends."""
+        task = asyncio.get_running_loop().create_task(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
+
     def _schedule_coro_threadsafe(self, coro, *, label: str) -> None:
         """Schedule *coro* on the orchestrator event loop from any thread.
 
@@ -17420,9 +17427,7 @@ class Harness:
             running = None
 
         if running is not None:
-            t = running.create_task(coro)
-            self._background_tasks.add(t)
-            t.add_done_callback(self._background_tasks.discard)
+            self._spawn_background(coro)
             return
 
         loop = self._loop
@@ -17703,6 +17708,21 @@ class Harness:
                 escalation.id, action, escalation.task_id,
             )
             return
+        cascade_head = (
+            self._abandon_cascade_head(escalation, parent) if action == 'abandon' else None
+        )
+        if cascade_head is escalation:
+            self._schedule_coro_threadsafe(
+                self._abandon_cascade(escalation, effect.target_status),
+                label=f'abandon-cascade {escalation.id} target={effect.target_status}',
+            )
+            return
+        if cascade_head is not None:
+            logger.info(
+                'escalation %s: task %s is cancelled by the cascade arm of %s',
+                escalation.id, escalation.task_id, cascade_head.id,
+            )
+            return
         self._schedule_coro_threadsafe(
             self._action_teardown_and_set_status(
                 escalation.task_id, effect.target_status, action,
@@ -17719,6 +17739,36 @@ class Harness:
                 f'action-teardown task {escalation.task_id} '
                 f'action={action} target={effect.target_status}'
             ),
+        )
+
+    @staticmethod
+    def _abandon_cascade_head(escalation, parent: Escalation | None) -> Escalation | None:
+        """The L2 whose cascade arm writes this abandon's statuses, or None for a lone record.
+
+        A cascade member's is its parent; an L2 with members is its own. The head's arm
+        cancels every cascade task children before parents (``_abandon_cascade``), so a
+        member's own callback writes nothing.
+        """
+        if parent is not None:
+            return parent
+        return escalation if escalation.members else None
+
+    async def _abandon_cascade(self, head: Escalation, target_status: str) -> None:
+        """Cancel every task *head*'s abandon covers, children before parents (PRD §4.12)."""
+        steps = await abandon_cascade.cascade_steps(
+            self.scheduler,
+            abandon_cascade.cascade_task_ids(self._escalation_queue, head),
+            children_json=head.children,
+            superseded_by=head.superseded_by,
+        )
+        await abandon_cascade.run_cascade(
+            steps,
+            cancel_one=lambda step: self._action_teardown_and_set_status(
+                step.task_id, target_status, 'abandon',
+                escalation_id=head.id, cancel=step.args,
+            ),
+            bound=self.scheduler.cancel_call_timeout,
+            spawn=self._spawn_background,
         )
 
     async def _action_teardown_and_set_status(
