@@ -184,6 +184,124 @@ class TestParseChronicFlakyMarkers:
         assert parse_chronic_flaky_markers(output) == []
 
 
+# ── Task 3794: reify's WARNING lines become flake-ledger occurrences ──────────
+
+
+_MARKER_HEAD = '3e2d1c0b9a8f7e6d5c4b3a2f1e0d9c8b7a6f5e4d'
+_MARKER_TASK = '4242'
+_MARKER_NOW = datetime(2026, 12, 6, 12, 30, tzinfo=UTC)
+_RETIRED_JSONL = 'data/verify-logs/flaky-ledger.jsonl'
+
+
+def _marker_config(project_root, *, enabled: bool = True) -> OrchestratorConfig:
+    from orchestrator.config import ChronicFlakeConfig
+
+    return OrchestratorConfig(
+        project_root=project_root, chronic_flake=ChronicFlakeConfig(enabled=enabled),
+    )
+
+
+async def _record(output: str, config: OrchestratorConfig) -> object:
+    from orchestrator.chronic_flake import record_chronic_markers
+
+    return await record_chronic_markers(
+        output, config, head_sha=_MARKER_HEAD, observing_task_id=_MARKER_TASK, now=_MARKER_NOW,
+    )
+
+
+def _marker_rows(project_root):
+    from orchestrator.flake_ledger import ledger_db_path, read_occurrences
+
+    return read_occurrences(ledger_db_path(project_root))
+
+
+def _marker_due(project_root):
+    from orchestrator.flake_ledger import ledger_db_path, read_due_items
+
+    items = read_due_items(
+        ledger_db_path(project_root), now=datetime(2100, 1, 1, tzinfo=UTC), limit=10_000,
+    )
+    return [] if items is None else items
+
+
+@pytest.mark.asyncio
+class TestRecordChronicMarkers:
+    """``record_chronic_markers`` turns each reify chronic-flaky WARNING line in a verify's
+    output into one ``chronic_marker`` occurrence plus one due item, through the one
+    recorder body (plans/flake-ledger-prd.md §5.10, B14).  There is no JSONL ledger."""
+
+    async def test_one_warning_line_is_one_occurrence_and_one_due_item(self, tmp_path):
+        from orchestrator.flake_ledger import (
+            DebtTrigger,
+            FlakeCallSite,
+            due_item_context,
+        )
+
+        jsonl = tmp_path / _RETIRED_JSONL
+        assert not jsonl.exists()
+        output = _reify_chronic_warning('test_reify_member.sh', count=4, window=20, threshold=3)
+
+        await _record(f'running run_all.sh\n{output}\nall checks passed\n', _marker_config(tmp_path))
+
+        [row] = _marker_rows(tmp_path)
+        assert row.test_id == 'test_reify_member.sh'
+        assert (row.verdict, row.call_site) == ('passes_in_isolation', 'chronic_marker')
+        assert (row.merge_sha, row.task_id) == (_MARKER_HEAD, _MARKER_TASK)
+        assert row.psi_cpu_some10 is None
+        assert row.observed_at == _MARKER_NOW.isoformat()
+        first_line = json.loads(row.detail)['evidence']['first_line']
+        assert 'flaky in 4 of last 20 recorded runs' in first_line
+
+        [item] = _marker_due(tmp_path)
+        assert (item.test_id, item.call_site) == ('test_reify_member.sh', 'chronic_marker')
+        assert (item.head, item.observing_task_id) == (_MARKER_HEAD, _MARKER_TASK)
+        ctx = due_item_context(item)
+        assert ctx is not None
+        assert ctx.call_site is FlakeCallSite.chronic_marker
+        assert ctx.trigger is DebtTrigger.reported_chronic
+        assert [e.first_line for e in ctx.evidence] == [first_line]
+        assert not jsonl.exists()
+
+    async def test_two_warning_lines_are_two_occurrences_and_two_due_items(self, tmp_path):
+        output = '\n'.join([
+            _reify_chronic_warning('test_a.sh', count=3, window=20, threshold=3),
+            _reify_chronic_warning('test_b.sh', count=5, window=20, threshold=3),
+        ])
+
+        await _record(output, _marker_config(tmp_path))
+
+        assert sorted(r.test_id for r in _marker_rows(tmp_path)) == ['test_a.sh', 'test_b.sh']
+        assert sorted(i.test_id for i in _marker_due(tmp_path)) == ['test_a.sh', 'test_b.sh']
+
+    @pytest.mark.parametrize(
+        'output',
+        [
+            pytest.param('all good\nnothing to see\n', id='no-warning'),
+            pytest.param(f'    {_REIFY_WARNING}', id='indented'),
+        ],
+    )
+    async def test_output_with_no_marker_records_nothing(self, tmp_path, output):
+        await _record(output, _marker_config(tmp_path))
+
+        assert _marker_rows(tmp_path) == []
+        assert _marker_due(tmp_path) == []
+
+    async def test_a_disabled_feed_records_nothing(self, tmp_path):
+        await _record(_REIFY_WARNING, _marker_config(tmp_path, enabled=False))
+
+        assert _marker_rows(tmp_path) == []
+        assert _marker_due(tmp_path) == []
+
+    async def test_an_unopenable_ledger_is_logged_and_never_raised(self, tmp_path, caplog):
+        not_a_dir = tmp_path / 'project-root-is-a-file'
+        not_a_dir.write_text('')
+
+        with caplog.at_level(logging.WARNING):
+            assert await _record(_REIFY_WARNING, _marker_config(not_a_dir)) is None
+
+        assert any(r.levelno >= logging.WARNING for r in caplog.records)
+
+
 # ── Step-5 / Step-6: Flaky ledger read + chronic-test computation ─────────────
 
 
