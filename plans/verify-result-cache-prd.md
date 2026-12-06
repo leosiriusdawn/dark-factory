@@ -388,6 +388,29 @@ result at verdict time, not at landing, so nothing in 5036's Appendix A is touch
   cost the duty projects to about 54%. The AFTER figure is appended here by the
   follow-up of ticket tkt_0RXP05XRWPKTDJCBES7F47S4YD, from the same figure, starting
   at the first pass whose `outcome.mode` is `narrowed`.
+- *Amendment — 2026-12-06 (task 9094).* The audit command also runs each module's
+  lint and type leg verbatim, serially after every test leg, with the test leg's env
+  and timeout. A red leg names no test, so it prints as one node,
+  `<module>::__leg__.py::<leg>` (`verify_cache/audit_nodes.py::LegNode`). The node
+  carries `.py::` because the lane reads a detect's failures through
+  `verify.py::parse_pytest_failures`, whose FAILED surface needs it; a bare
+  `<module>::<leg>` would read as a red naming no test. `audit.py` attributes that
+  node to `module:<prefix>:<leg>`, so a leak evicts only that leg's entries. The
+  narrowed confirm reruns the whole named leg, which has no per-test narrowing; a
+  module declaring no command for that leg is unrunnable (`no_such_leg`). A leg that
+  times out or is killed names no failure and withholds the summary, as a test module
+  does. So does a leg exiting anything but 0 or 1
+  (`verify_cache/audit_run.py::LEG_VIOLATIONS_FOUND`), although the merge gate reads
+  every non-zero exit as red: ruff, pyright and the lint helper scripts exit 1 for
+  violations found and 2 or more when they checked nothing, as does uv's failed spawn.
+  A leak is an accusation that can trip the kill switch, and a lane-tree toolchain
+  fault reproduces deterministically in the confirm, so without this one fault hitting
+  two replayed legs would disable the cache. Residual: an uncaught exception in a
+  Python helper script also exits 1, and still reads as a red leg. Why the legs are
+  audited at all: `merge_lane/gates.py::_type_covered_modules` counts a replayed type unit
+  as coverage, and 117 of 183 replayable units in merge verifies from 2026-12-03 to
+  2026-12-06 were lint or type units (measured while planning task 9094), so an
+  unaudited leg leak would go unseen.
 
 ### Modes and rollout
 
@@ -693,6 +716,7 @@ points with an injected registry path.
 | 22 | a green serves across hosts (A6) | entry for `alpha` recorded on the dispatcher host only; first R's keyed inputs are equal, then R's interpreter version differs | equal inputs: R's result lists `alpha` legs `cache_hit` with that entry's evidence id and the dispatcher wrote `consumed`; differing toolchain: R misses `alpha` and its green becomes a second entry |
 | 23 | the dispatcher's mode wins (A5.2) | role mode `log`, remote mode `on`, R's own config says `on` | R runs every unit; units read `would_hit`; nothing is consumed |
 | 24 | an unbacked hit is no verdict (I9) | entry shipped to R, then evicted before R answers | R's result is refused as a no-verdict naming the unit and key; the re-dispatch ships a view without the entry and the unit runs |
+| 25 | audit leak on a lint or type leg → evict + fix task | landing consumed alpha's lint (or type) entry E, its leg reading an input E's key misses; audit red on that leg | E evicted, alpha's test entry kept; fix task names `alpha::__leg__.py::<leg>` and carries the leak record; streak 1 |
 
 ## Decomposition plan
 

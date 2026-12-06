@@ -8,9 +8,8 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 
-from orchestrator.verify_cache.audit_run import AuditNode
+from orchestrator.verify_cache.audit_nodes import parse_node
 from orchestrator.verify_cache.registry import MIN_DISABLING_LEAKS, Entry, PolicyState, Registry
-from orchestrator.verify_evidence import Leg, module_leg_name
 from orchestrator.verify_spec_shared import canonical_json
 
 logger = logging.getLogger(__name__)
@@ -115,8 +114,8 @@ async def attribute(head: str, reproduced: Sequence[str], registry: Registry) ->
 
 
 def _unit_of(node: str) -> str | None:
-    parsed = AuditNode.parse(node)
-    return None if parsed is None else module_leg_name(parsed.module, Leg.TEST)
+    parsed = parse_node(node)
+    return None if parsed is None else parsed.unit_id
 
 
 @dataclass(frozen=True)

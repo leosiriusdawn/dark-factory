@@ -108,13 +108,30 @@ def package_lock(pyright: str = '1.1.400') -> str:
     )
 
 
-def _module_config(prefix: str, *, never: bool = False) -> str:
+def _module_config(prefix: str, *, never: bool = False, leg_checker: str = '') -> str:
+    """*prefix*'s module config: each lint and type leg leaves its marker, then runs *leg_checker*
+    with the leg's name when one is given."""
+    lint, type_check = (
+        f'echo {prefix}:{leg} >> {_MARKERS}' + (f' && {leg_checker} {leg}' if leg_checker else '')
+        for leg in (Leg.LINT, Leg.TYPE)
+    )
     return (
         f'test_command: pytest {prefix}/tests -q\n'
-        f"lint_command: 'echo {prefix}:lint >> {_MARKERS}'\n"
-        f"type_check_command: 'echo {prefix}:type >> {_MARKERS}'\n"
+        f"lint_command: '{lint}'\n"
+        f"type_check_command: '{type_check}'\n"
         + ('verify_cache: never\n' if never else '')
     )
+
+
+def _leg_flag_path(leg: str) -> str:
+    """alpha's *leg* flag: a file outside alpha's subtree and the root blobs that alpha's leg
+    reads through its checker, so its module key never names it."""
+    return f'plans/alpha_{leg}_flag.txt'
+
+
+#: alpha's leg checker, under alpha/: green only while the flag of the leg named by its argument reads ``green``.
+_ALPHA_LEG_CHECKER = 'alpha/leg_flag.sh'
+_ALPHA_LEG_CHECKER_SCRIPT = f'test "$(cat {_leg_flag_path("$1")})" = green\n'
 
 
 def _leg_conftest(prefix: str) -> str:
@@ -220,11 +237,13 @@ _ROOT_FILES = {
     'plans/x.yaml': 'x: 1\n',
     'plans/alpha_flag.txt': _GREEN,
     'plans/beta_flag.txt': _GREEN,
+    **{_leg_flag_path(leg): _GREEN for leg in (Leg.LINT, Leg.TYPE)},
 }
 
 _MODULE_FILES = {
     'alpha/pyproject.toml': '[project]\nname = "alpha"\nversion = "0"\n',
-    'alpha/orchestrator.yaml': _module_config('alpha'),
+    'alpha/orchestrator.yaml': _module_config('alpha', leg_checker=f'sh {_ALPHA_LEG_CHECKER}'),
+    _ALPHA_LEG_CHECKER: _ALPHA_LEG_CHECKER_SCRIPT,
     'alpha/src/alpha/__init__.py': 'A = 1\n',
     'alpha/src/alpha/a.py': 'def f():\n    return 1\n',
     'alpha/src/alpha/b.py': 'def g():\n    return 2\n',
@@ -402,6 +421,10 @@ class GateWorkspace:
         """Commit *module*'s data flag, which its flag test requires to read ``green``."""
         self.flags(**{module: value})
 
+    def leg_flag(self, leg: Leg, value: str) -> None:
+        """Commit alpha's *leg* flag, which alpha's *leg* leg requires to read ``green``."""
+        self.commit(_leg_flag_path(leg), f'{value}\n')
+
     def flags(self, **values: str) -> None:
         """Commit each named module's data flag, all in one commit."""
         paths = [f'plans/{module}_flag.txt' for module in values]
@@ -460,7 +483,7 @@ def audit_lane_command() -> LaneCommand:
     process's own ORCH_* settings, which would otherwise outrank the audited tree's config."""
     unset = ' '.join(f'-u {name}' for name in sorted(os.environ) if name.startswith('ORCH_'))
     return LaneCommand(
-        name=AUDIT_COMMAND, cwd='.', fix_task_priority='high',
+        name=AUDIT_COMMAND, cwd='.', fix_task_priority='high', confirm_appends_ids=True,
         command=(
             f'env {unset} DF_VERIFY_CACHE=off PROJECT_ROOT="$PWD" {shlex.quote(sys.executable)} '
             f'-m orchestrator.cli verify-cache audit-run --config {ROOT_CONFIG}'

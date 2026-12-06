@@ -29,31 +29,37 @@ from orchestrator.offline_lane_confirm import (
     UnconfirmableReason,
 )
 from orchestrator.verify_cache import audit, audit_hook, keys, policy, registry
-from orchestrator.verify_cache.audit_run import AUDIT_COMMAND, AuditNode
+from orchestrator.verify_cache.audit_nodes import LegNode, PytestNode
+from orchestrator.verify_cache.audit_run import AUDIT_COMMAND
 from orchestrator.verify_cache.modes import CacheMode
 from orchestrator.verify_cache.status import render_status
-from orchestrator.verify_evidence import UnitTier
+from orchestrator.verify_evidence import Leg, UnitTier
 
 T0 = datetime(2026, 11, 14, 12, 0, tzinfo=UTC)
 HEAD = 'a1' * 20
 LATER_HEAD = 'b2' * 20
 
-ALPHA_NODE = str(AuditNode('alpha', 'tests/test_a.py::t1'))
-ALPHA_NODE_TWO = str(AuditNode('alpha', 'tests/test_a.py::t2'))
-BETA_NODE = str(AuditNode('beta', 'tests/test_b.py::t1'))
-GAMMA_NODE = str(AuditNode('gamma', 'tests/test_g.py::t1'))
+ALPHA_NODE = str(PytestNode('alpha', 'tests/test_a.py::t1'))
+ALPHA_NODE_TWO = str(PytestNode('alpha', 'tests/test_a.py::t2'))
+BETA_NODE = str(PytestNode('beta', 'tests/test_b.py::t1'))
+GAMMA_NODE = str(PytestNode('gamma', 'tests/test_g.py::t1'))
 UNQUALIFIED_NODE = 'tests/test_a.py::t1'
+ALPHA_LINT_NODE = str(LegNode('alpha', Leg.LINT))
+ALPHA_TYPE_NODE = str(LegNode('alpha', Leg.TYPE))
 
 _BOTH_ON = VerifyCacheConfig(task_mode=CacheMode.ON, merge_mode=CacheMode.ON)
 
 
-def _key(module: str) -> keys.UnitKey:
+def _key(module: str, leg: Leg = Leg.TEST) -> keys.UnitKey:
+    """*module*'s *leg* key; each leg runs its own command, so each has its own spec."""
+    spec = 's' if leg is Leg.TEST else f's-{leg}'
     return keys.UnitKey.of(
-        f'module:{module}:test', UnitTier.MODULE, 's', (('spec', 's'), (f'tree:{module}', module[0] * 40)),
+        f'module:{module}:{leg}', UnitTier.MODULE, spec, (('spec', spec), (f'tree:{module}', module[0] * 40)),
     )
 
 
 KA, KB, KG = _key('alpha'), _key('beta'), _key('gamma')
+KA_LINT = _key('alpha', Leg.LINT)
 
 
 class _Seeded:
@@ -124,6 +130,25 @@ class TestAttribute:
         assert seeded.present(KG)
         assert seeded.policy() == registry.PolicyState()
 
+    def test_a_leg_node_is_attributed_to_its_legs_entry_not_the_modules_test_entry(self, seeded):
+        entry_lint = seeded.green(KA_LINT)
+        seeded.consume(HEAD, entry_lint)
+
+        verdict = asyncio.run(audit.attribute(HEAD, (ALPHA_LINT_NODE,), seeded.registry))
+
+        (attribution,) = verdict.attributions
+        assert attribution.entry == entry_lint
+        assert attribution.record(T0).unit_id == 'module:alpha:lint'
+        assert verdict.unattributed == ()
+
+    def test_a_leg_node_on_a_leg_that_ran_is_unattributed(self, seeded):
+        seeded.consume(HEAD, seeded.green(KA_LINT))
+
+        verdict = asyncio.run(audit.attribute(HEAD, (ALPHA_TYPE_NODE,), seeded.registry))
+
+        assert verdict.attributions == ()
+        assert verdict.unattributed == (ALPHA_TYPE_NODE,)
+
     def test_nothing_reproduced_never_touches_the_registry(self, tmp_path):
         db_path = tmp_path / 'absent' / 'verify_cache.db'
 
@@ -146,6 +171,15 @@ class TestApply:
         assert [leak.identity for leak in response.streak_leaks] == list(response.counted)
         assert not response.policy.is_disabled(seeded.now)
         assert (response.newly_disabled, response.l2_required) == (False, False)
+
+    def test_a_leg_leak_evicts_only_its_legs_key(self, seeded):
+        seeded.consume(HEAD, seeded.green(KA_LINT))
+
+        response = seeded.leak(HEAD, ALPHA_LINT_NODE)
+
+        assert not seeded.present(KA_LINT)
+        assert seeded.present(KA)
+        assert response.policy.streak == 1
 
     def test_the_same_leak_delivered_again_counts_once(self, seeded):
         for _ in range(3):
@@ -420,6 +454,15 @@ class TestAuditHook:
         assert not hooked.seeded.present(KA)
         assert hooked.seeded.policy().streak == 1
         assert hooked.pending() == []
+
+    def test_a_leg_leak_is_noted_on_its_leg_node(self, hooked):
+        hooked.seeded.consume(HEAD, hooked.seeded.green(KA_LINT))
+
+        (note,) = hooked.call(_reproduced(ALPHA_LINT_NODE))
+
+        assert note.node == ALPHA_LINT_NODE
+        for named in ('module:alpha:lint', KA_LINT.key):
+            assert named in note.text, note.text
 
     def test_the_same_leak_on_three_passes_is_reported_each_time_and_counted_once(self, hooked):
         for _ in range(3):

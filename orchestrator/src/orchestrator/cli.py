@@ -504,11 +504,12 @@ def verify_cache_status_cmd(config: OrchestratorConfig):
                    '(default: <project_root>/.df-verify-cache-audit).')
 @click.argument('nodes', nargs=-1)
 def verify_cache_audit_run_cmd(config: OrchestratorConfig, log_dir: Path | None, nodes: tuple[str, ...]):
-    """Run every module's test leg uncached, printing failures as <module>::<node id>.
+    """Run every module's test, lint and type legs uncached, printing failures as <module>::<node id>.
 
+    A red lint or type leg names no test and prints as <module>::__leg__.py::<leg>.
     The offline lane's verify-cache-audit command (plans/verify-result-cache-prd.md § Audit).
     Given NODES, as it prints them, it runs only those tests, each in its module's serial
-    confirm form, as the lane's narrowed confirm does.
+    confirm form, and each named lint or type leg whole, as the lane's narrowed confirm does.
     """
     from orchestrator.verify_cache.audit_run import DEFAULT_LOG_DIR, drop_runner_only_env, run_audit
 
