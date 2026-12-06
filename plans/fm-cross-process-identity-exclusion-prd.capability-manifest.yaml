@@ -1,0 +1,202 @@
+prd: plans/fm-cross-process-identity-exclusion-prd.md
+schema_version: 1
+signal_leaves:
+- β
+- π
+tasks:
+- label: α
+  task_id: null
+  title: identity_holds module (abstract-socket per-group holds) and operator CLI
+  capabilities:
+  - name: abstract-socket-precedent-on-main
+    binding: "`grep:fused-memory/src/fused_memory/server/main.py::_acquire_singleton_lock` the abstract-name bind pattern α generalises"
+    verdict: PASS
+  - name: identity-holds-module
+    binding: built here — fm/backends/identity_holds.py (try_hold, find_holder, hold_name, held_names, scoped_namespace)
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: def (try_hold|find_holder|hold_name|held_names|scoped_namespace)\b
+      paths:
+      - fused-memory/src/fused_memory/backends/identity_holds.py
+      expect: present
+  - name: holder-named-without-connect
+    binding: built here — find_holder reads /proc/net/unix (listening flag) and /proc/*/fd; no connect/SO_PEERCRED (critic probe p1 showed backlog exhaustion)
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: SO_PEERCRED
+      paths:
+      - fused-memory/src/fused_memory/backends/identity_holds.py
+      expect: absent
+  - name: operator-cli
+    binding: built here — python -m fused_memory.maintenance.identity_holds status|hold
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: __main__
+      paths:
+      - fused-memory/src/fused_memory/maintenance/identity_holds.py
+      expect: present
+- label: β
+  task_id: null
+  title: GraphitiBackend.identity_lock excludes across processes (per-group holds, caller-class bounds)
+  capabilities:
+  - name: in-process-lock-on-main
+    binding: "`grep:fused-memory/src/fused_memory/backends/graphiti_client.py::GraphitiBackend.identity_lock` `grep:fused-memory/src/fused_memory/backends/graphiti_client.py::GraphitiBackend.identity_locks` λ's contract the composition extends"
+    verdict: PASS
+  - name: consumers-of-the-bounded-lock
+    binding: "`grep:fused-memory/src/fused_memory/services/memory_service.py::MemoryService._bounded_identity_lock` `grep:fused-memory/src/fused_memory/maintenance/cross_graph_move.py::_identity_locks` the two callers moved onto the caller-class accessor (absorbs 12812)"
+    verdict: PASS
+  - name: holds-module
+    binding: producer:α upstream (C1)
+    verdict: PASS
+  - name: caller-class-accessor
+    binding: built here — IdentityCaller and GraphitiBackend.bounded_identity_locks
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: class IdentityCaller|def bounded_identity_locks
+      paths:
+      - fused-memory/src/fused_memory/backends/graphiti_client.py
+      expect: present
+  - name: two-process-harness
+    binding: "built here — tests/test_identity_lock_cross_process.py over real child processes; `grep:shared/src/shared/testing_own_time.py` bounds parent waits"
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: IdentityLockBusy
+      paths:
+      - fused-memory/tests/test_identity_lock_cross_process.py
+      expect: present
+- label: γ
+  task_id: null
+  title: the queue worker defers a group another process holds (claim gate, ForeignHoldDeferred)
+  capabilities:
+  - name: worker-loop-and-slot-on-main
+    binding: "`grep:fused-memory/src/fused_memory/services/durable_queue.py::DurableWriteQueue._worker_loop` `grep:fused-memory/src/fused_memory/services/durable_queue.py::DurableWriteQueue._process_item` the claim point and the semaphore-wrapped attempt"
+    verdict: PASS
+  - name: worker-identity-lock-site
+    binding: "`grep:fused-memory/src/fused_memory/services/memory_service.py::MemoryService._execute_graphiti_write` the QUEUE_WORKER holder"
+    verdict: PASS
+  - name: foreign-hold-probe
+    binding: producer:β upstream (GraphitiBackend.foreign_hold)
+    verdict: PASS
+  - name: deferral-without-attempt
+    binding: built here — ForeignHoldDeferred mapped back to pending with attempts unchanged
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: ForeignHoldDeferred
+      paths:
+      - fused-memory/src/fused_memory/services/durable_queue.py
+      expect: present
+  - name: foreign-hold-in-queue-stats
+    binding: built here — get_queue_stats per-group foreign_hold
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: foreign_hold
+      paths:
+      - fused-memory/src/fused_memory/services/durable_queue.py
+      expect: present
+- label: δ
+  task_id: null
+  title: raw identity writes, the Phase C re-check and Phase B under the maintenance bound; AST census
+  capabilities:
+  - name: raw-sites-on-main
+    binding: "`grep:fused-memory/scripts/migrate_cross_graph_leak.py::rekey_node_in_place` `grep:fused-memory/scripts/consolidate_namespace_families.py::delete_junk_key` `grep:fused-memory/scripts/purge_knowlive_namespace.py` the three unlocked identity writes"
+    verdict: PASS
+  - name: phase-mutators-on-main
+    binding: "`grep:fused-memory/src/fused_memory/maintenance/cross_graph_move.py::recreate_subgraph_relationships` `grep:fused-memory/src/fused_memory/maintenance/cross_graph_move.py::delete_source_node`"
+    verdict: PASS
+  - name: census-home-on-main
+    binding: "`grep:fused-memory/tests/test_store_mutation_conformance.py` the AST census pattern δ extends"
+    verdict: PASS
+  - name: maintenance-bound
+    binding: producer:β upstream (IdentityCaller.MAINTENANCE)
+    verdict: PASS
+  - name: rekey-locked-mutator
+    binding: built here — REKEY moves into cross_graph_move as a locked public mutator
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: def rekey_node_in_place
+      paths:
+      - fused-memory/scripts/migrate_cross_graph_leak.py
+      expect: absent
+  - name: phase-b-rehearsal-and-chunking
+    binding: OPEN — whether Phase B may release between specs is decided by this leaf's scratch-FalkorDB rehearsal
+    verdict: OPEN
+    delivered_check:
+      kind: manual
+      reason: the rehearsal outcome and the chunk unit are recorded on the task, not expressible as a grep
+- label: ε
+  task_id: null
+  title: server-owned startup duties — graph maintenance only in the server, the served stamp, 6293's tripwire
+  capabilities:
+  - name: maintenance-in-initialize-on-main
+    binding: "`grep:fused-memory/src/fused_memory/backends/graphiti_client.py::GraphitiBackend.initialize` today's maintenance home and its skip_maintenance flag"
+    verdict: PASS
+  - name: server-start-order-on-main
+    binding: "`grep:fused-memory/src/fused_memory/server/main.py::run_server` calls memory_service.initialize() then the loops then start()"
+    verdict: PASS
+  - name: operator-factory-on-main
+    binding: "`grep:fused-memory/src/fused_memory/maintenance/_utils.py::maintenance_service` never calls the server-only maintenance"
+    verdict: PASS
+  - name: process-identity-on-main
+    binding: "`grep:shared/src/shared/process_identity.py::capture` the served stamp's identity"
+    verdict: PASS
+  - name: server-only-maintenance
+    binding: built here — run_startup_maintenance; skip_maintenance removed
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: skip_maintenance
+      paths:
+      - fused-memory/src/fused_memory/backends/graphiti_client.py
+      expect: absent
+  - name: served-stamp
+    binding: built here — DurableWriteQueue.served() over a queue_meta row written by start()
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: def served\b
+      paths:
+      - fused-memory/src/fused_memory/services/durable_queue.py
+      expect: present
+- label: π
+  task_id: null
+  title: 'Deployment: the running server has the code, cross-process exclusion observed live'
+  capabilities:
+  - name: live-observations
+    binding: producer:ε upstream (served stamp, server-only maintenance); producer:α upstream (CLI); producer:β upstream (holds in identity_lock)
+    verdict: PASS
+    delivered_check:
+      kind: manual
+      reason: operational observations on the live server, recorded on the task
+- label: ζ
+  task_id: null
+  title: refuse a FULL opening on a queue folder no server has served; runbook row
+  capabilities:
+  - name: served-stamp
+    binding: producer:ε upstream (DurableWriteQueue.served); π stamped the live folder first
+    verdict: PASS
+  - name: queue-not-served-refusal
+    binding: built here — maintenance_service(open_as=FULL) raises QueueNotServed before yield
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: QueueNotServed
+      paths:
+      - fused-memory/src/fused_memory/maintenance/_utils.py
+      expect: present
+  - name: runbook-row
+    binding: built here — OPERATIONS.md "Cross-process identity holds"
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: Cross-process identity holds
+      paths:
+      - OPERATIONS.md
+      expect: present
