@@ -17,7 +17,7 @@ several of them in one process.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from fused_memory.backends.graph_access import BudgetedGraph, GraphAccess, GraphHandle
@@ -47,20 +47,33 @@ def with_backend_budgets(
 
 
 class FakeGraphAccess(GraphAccess):
-    """A provider over a fixed mapping of group id to raw graph double."""
+    """A provider over a fixed mapping of group id to raw graph double.
+
+    ``list_graphs()`` answers *listing* verbatim when one is given, else the
+    wired names.  ``requested_group_ids`` records every id ``graph()`` was asked
+    for, in order, including one that is not wired.
+    """
 
     def __init__(
         self,
         graphs: Mapping[str, Any],
         *,
+        listing: Iterable[str] | None = None,
         read_budget_s: float = _DEFAULT_READ_BUDGET_S,
         write_budget_s: float = _DEFAULT_WRITE_BUDGET_S,
     ) -> None:
         self._graphs = dict(graphs)
+        self._listing = None if listing is None else tuple(listing)
+        self._requested: list[str] = []
         self._read_budget_s = read_budget_s
         self._write_budget_s = write_budget_s
 
+    @property
+    def requested_group_ids(self) -> tuple[str, ...]:
+        return tuple(self._requested)
+
     def graph(self, group_id: str) -> GraphHandle:
+        self._requested.append(group_id)
         return BudgetedGraph(
             wired_graph(self._graphs, group_id),
             name=group_id,
@@ -69,7 +82,7 @@ class FakeGraphAccess(GraphAccess):
         )
 
     async def list_graphs(self) -> list[str]:
-        return sorted(self._graphs)
+        return sorted(self._graphs) if self._listing is None else list(self._listing)
 
 
 async def wait_forever(*_args: Any, **_kwargs: Any) -> None:
