@@ -5688,7 +5688,8 @@ class SpeculativeMergeWorker:
         # A request's gate attempts leave the lane with it, whichever exit it
         # took, so a resubmission starts its own count (task 8525). Its
         # un-chained mark leaves too, so it may chain again (task 10723), and a
-        # drop (a cancelled Future) ends it although the journal keeps the entry
+        # drop (a cancelled Future) ends it whether or not the journal keeps the
+        # entry: it keeps a bare cancel's and drops an operator cancel's
         # (orchestrator/src/orchestrator/merge_lane/queue_store.py::survives_restart).
         # Only the shutdown outcome keeps it: no verdict, and the request comes back.
         request = _request_of(retired)

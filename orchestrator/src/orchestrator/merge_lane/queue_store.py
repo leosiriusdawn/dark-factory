@@ -59,6 +59,7 @@ from orchestrator.merge_lane.types import (
     InFlightMergeRegistry,
     MergeOutcome,
     MergeRequest,
+    OperatorMergeCancel,
     QueuedBranch,
     TerminalOutcomeRecord,
     WaiterRecord,
@@ -102,22 +103,42 @@ def resolved_with_shutdown(result: asyncio.Future[MergeOutcome]) -> bool:
     return is_merge_worker_shutdown(result.result())
 
 
+def cancelled_by_operator(result: asyncio.Future[MergeOutcome]) -> bool:
+    """Whether *result* was cancelled with an :class:`OperatorMergeCancel` message.
+
+    A cancelled Future's ``result()`` raises a ``CancelledError`` carrying the
+    message ``cancel()`` was given.
+    """
+    if not result.cancelled():
+        return False
+    try:
+        result.result()
+    except asyncio.CancelledError as error:
+        return OperatorMergeCancel.carried_by(error) is not None
+    return False
+
+
 def survives_restart(result: asyncio.Future[MergeOutcome]) -> bool:
     """Whether the request settled through *result* comes back on the next start.
 
-    It does when *result* was cancelled or :func:`resolved_with_shutdown`: its
-    branch is still live, so the durable journal keeps it and the next start
-    restores it.
+    It does when *result* was :func:`resolved_with_shutdown`, or cancelled by
+    anything but an operator (a shutdown cancels a waiter bare): its branch is
+    still live, so the durable journal keeps it and the next start restores it.
 
-    Every other terminal does not: a ``done``, ``superseded`` or other
-    ``blocked`` outcome (drop-guard, ENOSPC, merge conflict, merger error,
-    verification error, chain-generation bound), or an exception. Those
-    failures are deterministic, so keeping them would retry them on every
-    restart and grow ``merge_queue.json`` without bound. A Future still
-    pending has settled nothing and does not count. A true process crash
-    never asks: the journal entry recorded at admission simply stays.
+    Every other terminal does not. An operator's cancel
+    (:func:`cancelled_by_operator`) abandons the merge, so the journal drops
+    it rather than replay it at the next start.  Nor does a ``done``,
+    ``superseded`` or other ``blocked`` outcome (drop-guard, ENOSPC, merge
+    conflict, merger error, verification error, chain-generation bound), or
+    an exception. Those failures are deterministic, so keeping them would
+    retry them on every restart and grow ``merge_queue.json`` without bound.
+    A Future still pending has settled nothing and does not count. A true
+    process crash never asks: the journal entry recorded at admission simply
+    stays.
     """
-    return result.cancelled() or resolved_with_shutdown(result)
+    if result.cancelled():
+        return not cancelled_by_operator(result)
+    return resolved_with_shutdown(result)
 
 
 # ---------------------------------------------------------------------------
