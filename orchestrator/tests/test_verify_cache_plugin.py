@@ -934,7 +934,8 @@ class TestRecordModeReach:
 #: Tests that wrap os.stat/os.lstat with a delegating function of their own,
 #: as fused-memory/tests/test_amendment_delivery_boundary.py::IoTripwire does,
 #: then read a tracked file, stat an untracked one and read a function's source,
-#: on the main thread and on a worker thread.
+#: on the main thread and on a worker thread; and read one line of a source
+#: file linecache already caches.
 _WRAPPED_STAT_FIXTURE_FILES = {
     '.gitignore': 'data/\n',
     'pkg/__init__.py': '',
@@ -944,6 +945,7 @@ _WRAPPED_STAT_FIXTURE_FILES = {
     'tests/test_wrapped_stat.py': '''\
 import asyncio
 import inspect
+import linecache
 import os
 from pathlib import Path
 
@@ -952,6 +954,9 @@ import pkg.src
 REPO = Path(__file__).resolve().parent.parent
 TRACKED = REPO / 'plans' / 'x.yaml'
 UNTRACKED = REPO / 'data' / 'state.json'
+SOURCE = REPO / 'pkg' / 'src.py'
+
+linecache.getlines(str(SOURCE))
 
 
 def _delegating(replaced):
@@ -981,6 +986,12 @@ def test_worker_thread(monkeypatch):
     with monkeypatch.context() as patched:
         _wrap_stats(patched)
         asyncio.run(reads())
+
+
+def test_cached_source_line(monkeypatch):
+    with monkeypatch.context() as patched:
+        _wrap_stats(patched)
+        assert linecache.getline(str(SOURCE), 1) == 'class K:\\n'
 ''',
 }
 _W = 'tests/test_wrapped_stat.py::test_'
@@ -1005,9 +1016,10 @@ class TestRecordModeUnderATestsOwnStatWrapper:
         assert any('data/state.json' in entry for entry in record['unkeyable']), record
 
     @pytest.mark.large
-    def test_a_source_read_through_linecache_is_recorded_under_the_wrapper(self, wrapped_stat):
-        record = wrapped_stat.tests('serial')[f'{_W}main_thread']
+    def test_a_cached_source_line_read_under_the_wrapper_is_recorded(self, wrapped_stat):
+        record = wrapped_stat.tests('serial')[f'{_W}cached_source_line']
 
+        assert record['outcome'] == 'passed', record
         assert 'pkg/src.py' in record['reads'], record
 
 
