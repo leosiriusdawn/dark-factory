@@ -474,6 +474,12 @@ def _admission_leg(*, waited_secs: float, flock_wait_secs: float) -> AdmissionLe
     )
 
 
+def _selection_dict(result: VerifyResult) -> dict[str, Any]:
+    selection = result.task_selection
+    assert selection is not None
+    return selection.to_dict()
+
+
 def _workflow_verify_rows(store: EventStore) -> list[dict[str, Any]]:
     return [row['data'] for row in store.fetch_events_by_type(EventType.workflow_verify)]
 
@@ -516,6 +522,7 @@ class TestImplementSiteWorkflowVerify:
             'slot_wait_secs': 4.5,
             'site': 'implement',
             'runner': 'local',
+            'selection': _selection_dict(passing),
             'plan_hash': verify_evidence.plan_hash(plan),
             'cache_mode': 'off',
             'units': [unit.to_dict() for unit in passing.units or ()],
@@ -557,6 +564,7 @@ class TestPreMergeSiteWorkflowVerify:
             'slot_wait_secs': None,
             'site': 'pre_merge',
             'runner': 'local',
+            'selection': _selection_dict(verdict),
             'plan_hash': verify_evidence.plan_hash(plan),
             'cache_mode': 'off',
             'units': [unit.to_dict() for unit in verdict.units or ()],

@@ -176,6 +176,7 @@ from orchestrator.verify_command_resources import (
 )
 from orchestrator.verify_event_channel import VerifyEventChannel, allocate_verify_event_log
 from orchestrator.verify_preprovision_coalescer import PreprovisionCoalescer
+from orchestrator.verify_selection import FLOOR_SELECTOR, TaskSelectionRecord
 
 logger = logging.getLogger(__name__)
 
@@ -5728,6 +5729,11 @@ class VerifyResult:
     def plan_hash(self) -> str | None:
         """Identity of the plan this verdict ran (verify_evidence.py::plan_hash)."""
         return verify_evidence.plan_hash(self.plan)
+
+    @property
+    def task_selection(self) -> TaskSelectionRecord | None:
+        """What this verdict's plan selected per test file (verify_plan.py::task_selection_record)."""
+        return verify_plan.task_selection_record(self.plan, self.units, FLOOR_SELECTOR)
 
     @property
     def slot_wait_secs(self) -> float | None:

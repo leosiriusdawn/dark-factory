@@ -12,6 +12,7 @@ from types import MappingProxyType
 from typing import Any, Protocol
 
 from orchestrator.verify_cache.modes import CacheMode
+from orchestrator.verify_selection import TaskSelectionRecord
 from orchestrator.verify_spec_shared import canonical_json
 
 #: Run keys that record why a run was planned, never what it executes.
@@ -309,12 +310,15 @@ def verify_event_fields(result: VerifyEvidence | None) -> dict[str, Any]:
 
 
 class TimedVerifyEvidence(VerifyEvidence, Protocol):
-    """VerifyEvidence plus the run's own wall time and admission wait, which a workflow_verify row records."""
+    """VerifyEvidence plus what only a workflow_verify row records: the run's own
+    wall time and admission wait, and what it selected per test file."""
 
     @property
     def duration_secs(self) -> float: ...
     @property
     def slot_wait_secs(self) -> float | None: ...
+    @property
+    def task_selection(self) -> TaskSelectionRecord | None: ...
 
 
 def workflow_verify_event_data(
@@ -334,6 +338,7 @@ def workflow_verify_event_data(
             'a workflow_verify tip_sha is a commit sha or a TipUnresolved reason, never '
             f'empty: got tip_sha={tip_sha!r} for branch={branch!r} site={site}',
         )
+    selection = None if result is None else result.task_selection
     return {
         'passed': passed,
         'tip_sha': None if unresolved else tip_sha,
@@ -345,5 +350,6 @@ def workflow_verify_event_data(
         'slot_wait_secs': None if result is None else result.slot_wait_secs,
         'site': str(site),
         'runner': runner,
+        'selection': None if selection is None else selection.to_dict(),
         **verify_event_fields(result),
     }
