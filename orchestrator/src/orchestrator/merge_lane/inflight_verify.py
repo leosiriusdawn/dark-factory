@@ -559,28 +559,29 @@ class InflightVerifyRun:
 
     def _record_verdict(self, out: MergeOutcome | None) -> None:
         """Publish the verdict's facts on the entry and write its ``merge_observation``
-        row. Neither step fails the verify, and neither stops the other: the row is
-        one per verdict, whatever the entry already holds."""
-        facts = self._verdicts.verdict_of(out, host=self._lease.name)
-        if facts is None:
-            logger.warning(
-                'Task %s: no verdict facts reached the lane for request %s (merge %s)',
-                self._req.task_id, self._req.request_id, self._merge_commit,
-            )
-            return
-        entry = self._slot.entry if self._slot is not None else None
-        if self._slot is not None:
-            with self._recording('verdict facts not published on the entry'):
-                self._slot.publish_verdict_facts(facts)
-        with self._recording('merge_observation row not written'):
-            write_merge_observation(
-                self._lane.event_store(),
-                task_id=self._req.task_id,
-                request_id=self._req.request_id,
-                merge_commit=self._merge_commit,
-                tree=entry.tree if entry is not None else None,
-                facts=facts,
-            )
+        row. No step fails the verify, and a failed publication does not stop the
+        row: the row is one per verdict, whatever the entry already holds."""
+        with self._recording('verdict facts not read'):
+            facts = self._verdicts.verdict_of(out, host=self._lease.name)
+            if facts is None:
+                logger.warning(
+                    'Task %s: no verdict facts reached the lane for request %s (merge %s)',
+                    self._req.task_id, self._req.request_id, self._merge_commit,
+                )
+                return
+            entry = self._slot.entry if self._slot is not None else None
+            if self._slot is not None:
+                with self._recording('verdict facts not published on the entry'):
+                    self._slot.publish_verdict_facts(facts)
+            with self._recording('merge_observation row not written'):
+                write_merge_observation(
+                    self._lane.event_store(),
+                    task_id=self._req.task_id,
+                    request_id=self._req.request_id,
+                    merge_commit=self._merge_commit,
+                    tree=entry.tree if entry is not None else None,
+                    facts=facts,
+                )
 
     @contextlib.contextmanager
     def _recording(self, failure: str) -> Iterator[None]:
