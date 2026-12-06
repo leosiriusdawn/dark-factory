@@ -27,12 +27,18 @@ from escalation.abandon_children import (
     AbandonDispositions,
     Clear,
     Refused,
+    TaskCancelArgs,
     ViewUnavailable,
     WouldRefuse,
+    cascade_order,
+    cascade_task_args,
+    child_row_evidence,
     parse_abandon_dispositions,
     preflight_verdict,
+    refusal_rows,
     unverified,
 )
+from escalation.models import Escalation
 
 HEAD = '5869'
 PROJECT = 'dark_factory'
@@ -174,13 +180,19 @@ class TestExternalKeys:
 P, C1, C2, Q, D1, SUPERSEDER = 100, 101, 102, 200, 201, 300
 
 
-def _row(task_id: int, *, named_superseder: bool = False) -> ChildRow:
+def _row(
+    task_id: int,
+    *,
+    named_superseder: bool = False,
+    project_id: str = PROJECT,
+    relation: ChildRelation = ChildRelation.DEPENDENT,
+) -> ChildRow:
     return ChildRow(
         id=task_id,
-        project_id=PROJECT,
+        project_id=project_id,
         title=f'child {task_id}',
         status=TaskStatus.PENDING,
-        relation=ChildRelation.DEPENDENT,
+        relation=relation,
         declared_files_total=0,
         declared_files_missing_from_main=(),
         declared_files_missing_from_main_total=0,
@@ -397,3 +409,140 @@ class TestUnverified:
         assert payload['task_id'] == str(P)
         assert 'retry' in payload['hint']
         assert 'set_task_status' in payload['hint']
+
+
+def _external_row(task_id: int) -> ChildRow:
+    return _row(task_id, project_id='reify', relation=ChildRelation.EXTERNAL_DEPENDENT)
+
+
+KEEP = {'action': 'keep', 'reason': None}
+G1, M = 111, 400
+
+
+class TestCascadeTaskArgs:
+    def test_a_task_gets_its_own_keys_and_its_cascade_children(self) -> None:
+        view = _view(P, _row(C1), _row(C2), _external_row(Q), _external_row(7))
+        children_json = {
+            str(C2): KEEP,
+            str(D1): KEEP,
+            'reify:7': {'action': 'repoint', 'onto': [SUPERSEDER], 'reason': None},
+        }
+
+        args = cascade_task_args(
+            P, view, children_json=children_json, superseded_by=[SUPERSEDER],
+            cascade=frozenset({P, C1, Q}),
+        )
+
+        assert args == TaskCancelArgs(
+            children={str(C2): KEEP, 'reify:7': children_json['reify:7']},
+            superseded_by=[SUPERSEDER],
+            co_cancelled=[C1],
+        )
+        assert args.kwargs() == {
+            'children': args.children,
+            'superseded_by': [SUPERSEDER],
+            'co_cancelled': [C1],
+        }
+
+    def test_a_bare_abandon_sends_nothing_new(self) -> None:
+        args = cascade_task_args(
+            P, _view(P, _row(C2)), children_json=None, superseded_by=None,
+            cascade=frozenset({P}),
+        )
+
+        assert args.kwargs() == {}
+
+    def test_an_unreadable_view_filters_everything_out(self) -> None:
+        args = cascade_task_args(
+            Q, ViewUnavailable(Q, 'timed out'), children_json={str(D1): KEEP},
+            superseded_by=[SUPERSEDER], cascade=frozenset({P, Q}),
+        )
+
+        assert args == TaskCancelArgs(children=None, superseded_by=[SUPERSEDER], co_cancelled=None)
+
+    def test_from_record_reads_the_persisted_dispositions(self) -> None:
+        record = Escalation(
+            id=f'esc-{P}-1', task_id=str(P), agent_role='harness-test', severity='blocking',
+            category='design_concern', summary='held', children={str(C2): KEEP},
+            superseded_by=[SUPERSEDER],
+        )
+
+        assert TaskCancelArgs.from_record(record) == TaskCancelArgs(
+            children={str(C2): KEEP}, superseded_by=[SUPERSEDER], co_cancelled=None
+        )
+
+    def test_from_a_record_carrying_nothing(self) -> None:
+        record = Escalation(
+            id=f'esc-{P}-1', task_id=str(P), agent_role='harness-test', severity='blocking',
+            category='design_concern', summary='held',
+        )
+
+        assert TaskCancelArgs.from_record(record).kwargs() == {}
+
+
+def _order(*views: CancelChildrenView | ViewUnavailable) -> tuple[int, ...]:
+    return cascade_order(
+        {view.task_id: view for view in views},
+        frozenset(view.task_id for view in views),
+    )
+
+
+class TestCascadeOrder:
+    def test_children_before_parents_two_levels(self) -> None:
+        assert _order(_view(P, _row(C1)), _view(C1, _row(G1)), _view(G1)) == (G1, C1, P)
+
+    def test_a_head_depending_on_a_member_goes_first(self) -> None:
+        assert _order(_view(P), _view(M, _row(P))) == (P, M)
+
+    def test_unrelated_tasks_go_in_ascending_id(self) -> None:
+        assert _order(_view(Q), _view(P), _view(M)) == (P, Q, M)
+
+    def test_a_cycle_breaks_at_the_lowest_id(self) -> None:
+        assert _order(_view(Q, _row(P)), _view(P, _row(Q))) == (P, Q)
+
+    def test_an_unreadable_view_constrains_nothing(self) -> None:
+        assert _order(ViewUnavailable(P, 'timed out'), _view(C1)) == (C1, P)
+
+    def test_an_external_row_is_not_a_cascade_child(self) -> None:
+        assert _order(_view(P, _external_row(Q)), _view(Q)) == (P, Q)
+
+
+class TestChildRowEvidence:
+    def test_the_row_is_one_observation(self) -> None:
+        row = ChildRow(
+            id=C2, project_id=PROJECT, title='wire the probe', status=TaskStatus.BLOCKED,
+            relation=ChildRelation.BOTH, declared_files_total=3,
+            declared_files_missing_from_main=('a.py',), declared_files_missing_from_main_total=1,
+            depends_on_superseder=True, named_superseder=False, has_live_children=True,
+        )
+
+        entry = child_row_evidence(row, measured_at='2026-12-06T00:00:00+00:00')
+
+        assert entry['ref'] == f'task:{PROJECT}:{C2}'
+        assert entry['measured_at'] == '2026-12-06T00:00:00+00:00'
+        for fact in (
+            str(C2), 'wire the probe', 'blocked', 'both', 'declared_files_total=3',
+            'declared_files_missing_from_main_total=1', 'depends_on_superseder=True',
+            'named_superseder=False', 'has_live_children=True',
+        ):
+            assert fact in entry['observation']
+
+
+class TestRefusalRows:
+    def test_an_undispositioned_payload_carries_its_rows(self) -> None:
+        rows = (_row(C2), _row(SUPERSEDER, named_superseder=True))
+
+        assert refusal_rows({'children': rows_to_json(rows)}) == rows
+
+    def test_a_nested_payload_carries_its_grandchildren(self) -> None:
+        rows = (_row(G1),)
+
+        assert refusal_rows({'grandchildren': rows_to_json(rows)}) == rows
+
+    @pytest.mark.parametrize(
+        'payload',
+        [{'field': 'children.12'}, {'children': [{'id': 'not a row'}]}, {'children': 'rows'}],
+        ids=['no_rows', 'malformed_row', 'not_a_list'],
+    )
+    def test_no_rows(self, payload: dict[str, Any]) -> None:
+        assert refusal_rows(payload) == ()
