@@ -1,0 +1,68 @@
+"""How the verify-cache audit names what failed, and which cache unit each name points at.
+
+Every name is ``<module prefix>::<rest>``. A failing pytest test's rest is its module-relative
+node id. A red lint or type leg names no test, so its rest is ``__leg__.py::<leg>``: the
+``.py::`` is what verify.py::parse_pytest_failures, the lane's failure parse, reads as a node.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from orchestrator.verify_evidence import Leg, module_leg_name
+
+NODE_SEPARATOR = '::'
+LEG_FILE = '__leg__.py'
+
+_AUDITED_LEGS = (Leg.LINT, Leg.TYPE)
+
+
+@dataclass(frozen=True)
+class PytestNode:
+    """A failing pytest test: the module prefix, then the module-relative pytest node id."""
+
+    module: str
+    test: str
+
+    def __str__(self) -> str:
+        return f'{self.module}{NODE_SEPARATOR}{self.test}'
+
+    @property
+    def unit_id(self) -> str:
+        return module_leg_name(self.module, Leg.TEST)
+
+
+@dataclass(frozen=True)
+class LegNode:
+    """A red lint or type leg of one module, which names no test."""
+
+    module: str
+    leg: Leg
+
+    def __post_init__(self) -> None:
+        if self.leg not in _AUDITED_LEGS:
+            raise ValueError(
+                f'module {self.module!r}: a leg node names a lint or type leg, not the {self.leg} leg; '
+                'a failing test is a PytestNode',
+            )
+
+    def __str__(self) -> str:
+        return f'{self.module}{NODE_SEPARATOR}{LEG_FILE}{NODE_SEPARATOR}{self.leg}'
+
+    @property
+    def unit_id(self) -> str:
+        return module_leg_name(self.module, self.leg)
+
+
+AuditNode = PytestNode | LegNode
+
+
+def parse_node(text: str) -> AuditNode | None:
+    """The audit node *text* names, or None for an id the audit never prints."""
+    module, separator, rest = text.partition(NODE_SEPARATOR)
+    if not separator or not module or not rest or module.endswith('.py'):
+        return None
+    for leg in _AUDITED_LEGS:
+        if rest == f'{LEG_FILE}{NODE_SEPARATOR}{leg}':
+            return LegNode(module, leg)
+    return PytestNode(module, rest)

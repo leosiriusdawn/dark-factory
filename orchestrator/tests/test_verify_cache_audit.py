@@ -29,7 +29,8 @@ from orchestrator.offline_lane_confirm import (
     UnconfirmableReason,
 )
 from orchestrator.verify_cache import audit, audit_hook, keys, policy, registry
-from orchestrator.verify_cache.audit_run import AUDIT_COMMAND, AuditNode
+from orchestrator.verify_cache.audit_nodes import PytestNode
+from orchestrator.verify_cache.audit_run import AUDIT_COMMAND
 from orchestrator.verify_cache.modes import CacheMode
 from orchestrator.verify_cache.status import render_status
 from orchestrator.verify_evidence import UnitTier
@@ -38,10 +39,10 @@ T0 = datetime(2026, 11, 14, 12, 0, tzinfo=UTC)
 HEAD = 'a1' * 20
 LATER_HEAD = 'b2' * 20
 
-ALPHA_NODE = str(AuditNode('alpha', 'tests/test_a.py::t1'))
-ALPHA_NODE_TWO = str(AuditNode('alpha', 'tests/test_a.py::t2'))
-BETA_NODE = str(AuditNode('beta', 'tests/test_b.py::t1'))
-GAMMA_NODE = str(AuditNode('gamma', 'tests/test_g.py::t1'))
+ALPHA_NODE = str(PytestNode('alpha', 'tests/test_a.py::t1'))
+ALPHA_NODE_TWO = str(PytestNode('alpha', 'tests/test_a.py::t2'))
+BETA_NODE = str(PytestNode('beta', 'tests/test_b.py::t1'))
+GAMMA_NODE = str(PytestNode('gamma', 'tests/test_g.py::t1'))
 UNQUALIFIED_NODE = 'tests/test_a.py::t1'
 
 _BOTH_ON = VerifyCacheConfig(task_mode=CacheMode.ON, merge_mode=CacheMode.ON)

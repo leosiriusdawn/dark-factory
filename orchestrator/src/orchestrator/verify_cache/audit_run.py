@@ -30,6 +30,7 @@ from orchestrator.verify import (
     failure_sections,
     parse_pytest_failures,
 )
+from orchestrator.verify_cache.audit_nodes import NODE_SEPARATOR, PytestNode, parse_node
 from orchestrator.verify_cache.modes import VERIFY_CACHE_ENV, CacheMode
 
 AUDIT_COMMAND = 'verify-cache-audit'
@@ -48,31 +49,11 @@ TAIL_MAX_LINES = 40
 #: How much of one tail line the report quotes, so one long line cannot flood the lane's record.
 TAIL_LINE_MAX_CHARS = 500
 
-_NODE_SEPARATOR = '::'
 _QUOTE = '#   | '
 
 # The verify-cache-audit lane command sets these only so the runner's config load resolves
 # dark-factory-orchestrator.yaml's project_root to the lane tree; the gate's children never carry them.
 RUNNER_ONLY_ENV = ('PROJECT_ROOT',)
-
-
-@dataclass(frozen=True)
-class AuditNode:
-    """An audit failure as the lane sees it: the module prefix, then the module-relative pytest node id."""
-
-    module: str
-    test: str
-
-    def __str__(self) -> str:
-        return f'{self.module}{_NODE_SEPARATOR}{self.test}'
-
-    @classmethod
-    def parse(cls, node: str) -> AuditNode | None:
-        """The audit node *node* names, or None for an id the audit never prints."""
-        module, separator, test = node.partition(_NODE_SEPARATOR)
-        if not separator or not module or not test or module.endswith('.py'):
-            return None
-        return cls(module, test)
 
 
 class ModuleEnd(StrEnum):
@@ -140,7 +121,7 @@ def qualified_test_id(tree: Path, prefix: str, test: str) -> str | None:
     A module rooted at its own directory prints ids relative to it, and one rooted at the tree
     prints them relative to the tree, as ``scripts`` does for ``tests/scripts/...``.
     """
-    file = test.split(_NODE_SEPARATOR, 1)[0]
+    file = test.split(NODE_SEPARATOR, 1)[0]
     if (tree / prefix / file).exists():
         return f'{prefix}/{test}'
     if (tree / file).exists():
@@ -149,7 +130,7 @@ def qualified_test_id(tree: Path, prefix: str, test: str) -> str | None:
 
 
 class _Located(NamedTuple):
-    node: AuditNode
+    node: PytestNode
     qualified: str
 
     @property
@@ -159,8 +140,8 @@ class _Located(NamedTuple):
 
 def _located(tree: Path, prefixes: Collection[str], node: str) -> _Located | Unrunnable:
     """*node* with its tree-relative test id, or why the audit cannot run it."""
-    audit_node = AuditNode.parse(node)
-    if audit_node is None:
+    audit_node = parse_node(node)
+    if not isinstance(audit_node, PytestNode):
         return Unrunnable(node, UnrunnableReason.NOT_AN_AUDIT_NODE)
     if audit_node.module not in prefixes:
         return Unrunnable(node, UnrunnableReason.NO_SUCH_MODULE)
@@ -311,7 +292,7 @@ def render_report(
 
 
 def _failure_line(module: str, failure: PytestFailure) -> str:
-    line = f'{failure.kind.upper()} {AuditNode(module, failure.node_id)}'
+    line = f'{failure.kind.upper()} {PytestNode(module, failure.node_id)}'
     reason = _inert(failure.first_line)
     return f'{line} - {reason}' if reason else line
 
@@ -325,7 +306,7 @@ def _section_lines(run: ModuleRun, failure: PytestFailure) -> list[str]:
     shown = body_lines[:SECTION_MAX_LINES]
     hidden = len(body_lines) - len(shown)
     return [
-        f'# {failure.kind} {AuditNode(run.module, failure.node_id)}:',
+        f'# {failure.kind} {PytestNode(run.module, failure.node_id)}:',
         *(f'{_QUOTE}{unlinked(line)}' for line in shown),
         *([f'{_QUOTE}... {hidden} more lines in {run.log_path}'] if hidden else []),
     ]
@@ -343,7 +324,7 @@ def tail_lines(run: ModuleRun) -> list[str]:
 
 def unlinked(text: str) -> str:
     """*text* with no node separator, so no parser surface, anchored or not, can lift an unqualified id out of it."""
-    return text.replace(_NODE_SEPARATOR, ':')
+    return text.replace(NODE_SEPARATOR, ':')
 
 
 def _inert(text: str) -> str:

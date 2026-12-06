@@ -62,7 +62,8 @@ from orchestrator.offline_lane_records import (
 from orchestrator.offline_lane_runs import ConfirmRunner, ProbeSeam, run_probe
 from orchestrator.verify_cache import keys, registry
 from orchestrator.verify_cache.audit_hook import AUDIT_ESCALATION_SENTINEL, VerifyCacheAuditHook
-from orchestrator.verify_cache.audit_run import AUDIT_COMMAND, AuditNode
+from orchestrator.verify_cache.audit_nodes import PytestNode
+from orchestrator.verify_cache.audit_run import AUDIT_COMMAND
 from orchestrator.verify_evidence import UnitTier
 
 GENERIC = LaneLeg.generic(LANE_COMMAND)
@@ -452,9 +453,9 @@ def test_production_registers_the_verify_cache_audit_hook(tmp_path):
 AUDIT_LEG = LaneLeg.generic(LaneCommand(
     name=AUDIT_COMMAND, command='orchestrator verify-cache audit-run --config cfg.yaml', fix_task_priority='high',
 ))
-ALPHA_NODE = str(AuditNode('alpha', 'tests/test_a.py::t1'))
+ALPHA_NODE = str(PytestNode('alpha', 'tests/test_a.py::t1'))
 ALPHA_KEY = keys.UnitKey.of('module:alpha:test', UnitTier.MODULE, 's', (('spec', 's'), ('tree:alpha', 'a' * 40)))
-BETA_NODE = str(AuditNode('beta', 'tests/test_b.py::t1'))
+BETA_NODE = str(PytestNode('beta', 'tests/test_b.py::t1'))
 BETA_KEY = keys.UnitKey.of('module:beta:test', UnitTier.MODULE, 's', (('spec', 's'), ('tree:beta', 'b' * 40)))
 
 

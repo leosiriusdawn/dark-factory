@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import pytest
-from orchestrator.verify_cache.audit_nodes import LegNode, PytestNode, parse_node
 
 from orchestrator.verify import FailureKind, parse_pytest_failures
+from orchestrator.verify_cache.audit_nodes import LegNode, PytestNode, parse_node
 from orchestrator.verify_evidence import Leg
 
 
