@@ -3,7 +3,7 @@
 workspace through the real entry points. Each test is one row of that sketch,
 named ``test_row_<N>_<scenario>``.
 
-Rows 12-14 are marked ``large``, off the gate, by the gate 12872 ruling
+Rows 12-14 and 25 are marked ``large``, off the gate, by the gate 12872 ruling
 (option B): they are the slowest rows, each driving real offline-lane audit
 passes. The other rows spawn nested pytest sessions too, through a ``pytest``
 shim under ``tmp_path`` that the cost-class plugin reads as a temp-root fake;
@@ -43,7 +43,7 @@ from orchestrator.verify import VerifyResult
 from orchestrator.verify_cache import keys
 from orchestrator.verify_cache.modes import CacheMode
 from orchestrator.verify_cache.registry import Entry
-from orchestrator.verify_evidence import UnitOutcome
+from orchestrator.verify_evidence import Leg, UnitOutcome, module_leg_name
 from orchestrator.verify_plan import ScopeKind
 from orchestrator.verify_runner import RunnerUnavailable
 
@@ -622,3 +622,30 @@ async def test_row_14_non_attributable_audit_red(gate, lane):
     (fix_task,) = lane.filed
     assert 'test_control' in fix_task['details'], fix_task['details']
     assert not [entry.key for entry in recorded.values() if entry.key in fix_task['details']], fix_task['details']
+
+
+@pytest.mark.large
+@pytest.mark.timeout(_audit_row_timeout(passes=2, verifies=2))
+@pytest.mark.asyncio
+@pytest.mark.parametrize('leg', [Leg.LINT, Leg.TYPE])
+async def test_row_25_audit_leak_on_a_lint_or_type_leg_evicts_and_files_fix_task(gate, lane, leg):
+    unit = module_leg_name('alpha', leg)
+    leaked = (await gate.entries(await gate.recorded_gate()))[unit]
+    gate.leg_flag(leg, 'red')
+    landing, l1 = await gate.land()
+    assert landing.passed, landing.summary
+    assert units_by_id(landing)[unit].outcome is UnitOutcome.CACHE_HIT
+    assert leaked.entry_id in _entry_ids(await gate.registry.consumed_for(l1)).values()
+
+    await lane.audit_pass()
+
+    assert await gate.registry.candidates([unit], per_unit=16) == ()
+    assert await gate.registry.candidates([_ALPHA_TEST], per_unit=16) != ()
+    assert (await gate.registry.policy_state()).streak == 1
+    assert lane.filed == []
+
+    await lane.audit_pass(minutes=30)
+
+    (fix_task,) = lane.filed
+    for named in (unit, leaked.key, f'entry {leaked.entry_id}', l1, f'alpha::__leg__.py::{leg}'):
+        assert named in fix_task['details'], fix_task['details']
