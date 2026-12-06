@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -185,19 +186,31 @@ _MARKER_NOW = datetime(2026, 12, 6, 12, 30, tzinfo=UTC)
 _RETIRED_JSONL = 'data/verify-logs/flaky-ledger.jsonl'
 
 
-def _marker_config(project_root, *, enabled: bool = True) -> OrchestratorConfig:
-    from orchestrator.config import ChronicFlakeConfig
-
-    return OrchestratorConfig(
-        project_root=project_root, chronic_flake=ChronicFlakeConfig(enabled=enabled),
-    )
-
-
-async def _record(output: str, config: OrchestratorConfig) -> object:
+async def _record(output: str, project_root: Path, *, enabled: bool = True) -> object:
     from orchestrator.chronic_flake import record_chronic_markers
 
     return await record_chronic_markers(
-        output, config, head_sha=_MARKER_HEAD, observing_task_id=_MARKER_TASK, now=_MARKER_NOW,
+        output,
+        enabled=enabled,
+        project_root=project_root,
+        project_id='dark_factory',
+        head_sha=_MARKER_HEAD,
+        observing_task_id=_MARKER_TASK,
+        now=_MARKER_NOW,
+    )
+
+
+class _UnsplittableOutput(str):
+    """A verify output whose split into lines fails."""
+
+    def splitlines(self, keepends: bool = False) -> list[str]:
+        raise ValueError('test_output cannot be split into lines')
+
+
+def _warned(caplog, logger_name: str, naming: str) -> bool:
+    return any(
+        r.name == logger_name and r.levelno == logging.WARNING and naming in r.getMessage()
+        for r in caplog.records
     )
 
 
@@ -233,7 +246,7 @@ class TestRecordChronicMarkers:
         assert not jsonl.exists()
         output = _reify_chronic_warning('test_reify_member.sh', count=4, window=20, threshold=3)
 
-        await _record(f'running run_all.sh\n{output}\nall checks passed\n', _marker_config(tmp_path))
+        await _record(f'running run_all.sh\n{output}\nall checks passed\n', tmp_path)
 
         [row] = _marker_rows(tmp_path)
         assert row.test_id == 'test_reify_member.sh'
@@ -260,7 +273,7 @@ class TestRecordChronicMarkers:
             _reify_chronic_warning('test_b.sh', count=5, window=20, threshold=3),
         ])
 
-        await _record(output, _marker_config(tmp_path))
+        await _record(output, tmp_path)
 
         assert sorted(r.test_id for r in _marker_rows(tmp_path)) == ['test_a.sh', 'test_b.sh']
         assert sorted(i.test_id for i in _marker_due(tmp_path)) == ['test_a.sh', 'test_b.sh']
@@ -273,25 +286,36 @@ class TestRecordChronicMarkers:
         ],
     )
     async def test_output_with_no_marker_records_nothing(self, tmp_path, output):
-        await _record(output, _marker_config(tmp_path))
+        await _record(output, tmp_path)
 
         assert _marker_rows(tmp_path) == []
         assert _marker_due(tmp_path) == []
 
     async def test_a_disabled_feed_records_nothing(self, tmp_path):
-        await _record(_REIFY_WARNING, _marker_config(tmp_path, enabled=False))
+        await _record(_REIFY_WARNING, tmp_path, enabled=False)
 
         assert _marker_rows(tmp_path) == []
         assert _marker_due(tmp_path) == []
 
-    async def test_an_unopenable_ledger_is_logged_and_never_raised(self, tmp_path, caplog):
+    async def test_an_unopenable_ledger_is_logged_by_the_ledger_and_never_raised(
+        self, tmp_path, caplog,
+    ):
         not_a_dir = tmp_path / 'project-root-is-a-file'
         not_a_dir.write_text('')
 
         with caplog.at_level(logging.WARNING):
-            assert await _record(_REIFY_WARNING, _marker_config(not_a_dir)) is None
+            assert await _record(_REIFY_WARNING, not_a_dir) is None
 
-        assert any(r.levelno >= logging.WARNING for r in caplog.records)
+        assert _warned(caplog, 'orchestrator.flake_ledger', 'call_site=chronic_marker'), (
+            caplog.records
+        )
+
+    async def test_output_that_cannot_be_read_is_logged_and_never_raised(self, tmp_path, caplog):
+        with caplog.at_level(logging.WARNING):
+            assert await _record(_UnsplittableOutput(_REIFY_WARNING), tmp_path) is None
+
+        assert _warned(caplog, 'orchestrator.chronic_flake', _MARKER_HEAD), caplog.records
+        assert _marker_rows(tmp_path) == []
 
 
 # ── Step-15 / Step-16: SchedulerChronicFlakeTaskClient adapter ────────────────

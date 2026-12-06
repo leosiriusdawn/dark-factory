@@ -766,8 +766,12 @@ class _PostMergeVerify:
             escalation_queue=self.escalation_queue,
         )
         await chronic_flake.record_chronic_markers(
-            result.test_output, self.req.config,
-            head_sha=self.merge_sha, observing_task_id=self.task_id,
+            result.test_output,
+            enabled=self.req.config.chronic_flake.enabled,
+            project_root=self.req.config.project_root,
+            project_id=self.req.config.fused_memory.project_id,
+            head_sha=self.merge_sha,
+            observing_task_id=self.task_id,
         )
 
     def _cross_check_remote(self, verify: VerifyResult) -> VerifyRunner | None:

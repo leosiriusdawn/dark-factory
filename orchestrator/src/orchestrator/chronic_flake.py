@@ -25,7 +25,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Protocol, TypeGuard
+from typing import Final, Protocol, TypeGuard
 
 from shared.mcp_envelope import EnvelopeParseError, parse_tool_result, tool_error_text
 from shared.status_paging import (
@@ -49,9 +49,6 @@ from orchestrator.flake_ledger import (
     RecentOccurrence,
 )
 from orchestrator.flake_recorder import record_call_site_observations
-
-if TYPE_CHECKING:
-    from orchestrator.config import OrchestratorConfig
 
 logger = logging.getLogger(__name__)
 
@@ -140,17 +137,19 @@ def chronic_marker_observation(
 
 async def record_chronic_markers(
     verify_output: str,
-    config: OrchestratorConfig,
     *,
+    enabled: bool,
+    project_root: Path,
+    project_id: str,
     head_sha: str,
     observing_task_id: str | None,
     now: datetime | None = None,
 ) -> None:
     """Record each reify chronic-flaky WARNING line in *verify_output* as one
     ``chronic_marker`` occurrence of its test at *head_sha*, every one debt-eligible,
-    through the one recorder body.  A no-op while ``chronic_flake.enabled`` is false.
+    through the one recorder body.  A no-op unless *enabled* (``chronic_flake.enabled``).
     Never raises: a lost observation must not fail a verify or stall the merge queue."""
-    if not config.chronic_flake.enabled:
+    if not enabled:
         return
     try:
         markers = parse_chronic_flaky_markers(verify_output)
@@ -163,8 +162,8 @@ async def record_chronic_markers(
         await record_call_site_observations(
             [suppression for suppression, _ in observations],
             call_site=FlakeCallSite.chronic_marker,
-            project_root=Path(config.project_root),
-            project_id=config.fused_memory.project_id,
+            project_root=project_root,
+            project_id=project_id,
             head_sha=head_sha,
             observing_task_id=observing_task_id,
             debt_eligible={
