@@ -465,7 +465,9 @@ class TestRedUnderRecording:
 
     @pytest.mark.defect('12728')
     @pytest.mark.asyncio
-    async def test_a_test_red_only_under_recording_fails_the_run_and_is_named(self, tree, capsys):
+    async def test_a_test_red_under_recording_but_green_rerun_alone_unrecorded_fails_the_run_and_is_named(
+        self, tree, capsys,
+    ):
         timed_out = _red_output(('tests/test_a.py::test_one', 'Failed: Timeout >300.0s'))
         tree.module('alpha', output=_GREEN, rc=0, shard=_shard(_shard_test('alpha')), recorded=(timed_out, 1))
 
@@ -473,7 +475,7 @@ class TestRedUnderRecording:
 
         assert rc == 1, lines
         failure = _failure_line(lines, 'alpha')
-        assert 'red only under recording' in failure, lines
+        assert '1 red under recording, green rerun alone unrecorded' in failure, lines
         assert lines[lines.index(failure) + 1] == '#   FAILED tests/test_a.py:test_one - Failed: Timeout >300.0s', lines
         assert not any(line.startswith('# alpha: not recorded') for line in lines), lines
         assert await tree.recorded('alpha') == set()
@@ -481,7 +483,7 @@ class TestRedUnderRecording:
 
     @pytest.mark.defect('12728')
     @pytest.mark.asyncio
-    async def test_only_the_tests_red_only_under_recording_are_named_beside_ones_red_unrecorded_too(
+    async def test_only_the_tests_green_rerun_alone_unrecorded_are_named_beside_ones_red_there_too(
         self, tree, capsys,
     ):
         tree.module(
@@ -493,7 +495,7 @@ class TestRedUnderRecording:
 
         assert rc == 1, lines
         failure = _failure_line(lines, 'alpha')
-        assert '1 red only under recording' in failure, lines
+        assert '1 red under recording, green rerun alone unrecorded' in failure, lines
         assert _named_under(lines, failure) == ['#   FAILED tests/test_a.py:test_two - AssertionError: test_two'], lines
 
     @pytest.mark.defect('12728')
