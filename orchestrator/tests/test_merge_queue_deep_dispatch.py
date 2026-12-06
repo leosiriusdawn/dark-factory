@@ -2579,6 +2579,7 @@ class TestPolicyRow7ARedChainMarksItsMembers:
         async with _running_lane(
             scene, verifier=verifier, remotes=[], speculation_depth=2,
         ) as run:
+            lane_started = run.clock.now()
             run.put(*(reqs[name] for name in 'ABCD'))
             outcomes = {
                 name: await wait_responsive(reqs[name].result, label=f'{name} outcome')
@@ -2589,7 +2590,12 @@ class TestPolicyRow7ARedChainMarksItsMembers:
                 name: await wait_responsive(reqs[name].result, label=f'{name} outcome')
                 for name in 'EFGHI'
             }
+            lane_time = run.clock.now() - lane_started
 
+        assert lane_time < scene.config.merge_deep.chain_reservation_timeout_secs, (
+            'row 7 exercises no lane timer, so its lane time must stay below the chain '
+            'reservation timeout; when it did not, a chained reservation expired mid-scene'
+        )
         rows = _verify_rows(scene)
         assert (rows[0]['chain_task_ids'], rows[0]['passed']) == (['A', 'B', 'C', 'D'], False)
         assert rows[0]['chain_depth_reason']['basis'] == 'no_estimate'
