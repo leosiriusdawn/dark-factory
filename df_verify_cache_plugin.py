@@ -31,13 +31,14 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import threading
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum, StrEnum
 from functools import cached_property
 from pathlib import Path
 from types import FrameType, MappingProxyType, ModuleType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Concatenate, ParamSpec
 
 import pytest
 
@@ -303,6 +304,34 @@ class _ItemObservation:
         return self.accesses[when]
 
 
+_P = ParamSpec('_P')
+
+
+class _Bookkeeping(threading.local):
+    """Whether this thread is inside the observer's own bookkeeping."""
+
+    active: bool = False
+
+
+def _bookkeeping(
+    note: Callable[Concatenate[_VerifyCachePlugin, _P], None],
+) -> Callable[Concatenate[_VerifyCachePlugin, _P], None]:
+    """The observer never observes its own bookkeeping: an observed call made
+    on this thread while *note* runs is not recorded. The residual this leaves
+    is in OPERATIONS.md § "Per-test recordings"."""
+    @functools.wraps(note)
+    def guarded(plugin: _VerifyCachePlugin, /, *args: _P.args, **kwargs: _P.kwargs) -> None:
+        state = plugin._bookkeeping
+        if state.active:
+            return
+        state.active = True
+        try:
+            note(plugin, *args, **kwargs)
+        finally:
+            state.active = False
+    return guarded
+
+
 class _VerifyCachePlugin:
     """Observes each item's reads, spawns and connections, and fails a passing
     phase with an unkeyable one when enforcing."""
@@ -317,6 +346,7 @@ class _VerifyCachePlugin:
         self._observation: _ItemObservation | None = None
         self._collection = _ItemObservation()
         self._recorder = None if modes.record_dir is None else _Recorder(modes.record_dir, self._environment_roots)
+        self._bookkeeping = _Bookkeeping()
 
     def pytest_sessionstart(self, session: pytest.Session) -> None:
         """Read the tracked paths before any test, so a git failure ends the
@@ -408,14 +438,21 @@ class _VerifyCachePlugin:
         if self._recorder is not None:
             self._recorder.finish(session.config, self._scope, self._collection)
 
+    @_bookkeeping
     def note_read(self, frame: FrameType | None, path: Any, *, base: str | None = None) -> None:
         if self._watching(frame):
             self._note_read(path, base)
 
+    @_bookkeeping
     def note_direct_read(self, frame: FrameType, path: Any, *, base: str | None = None) -> None:
         """A read counted only when *frame*, its immediate caller, is the test's own code."""
         if self._observation is not None and self._origins.own(frame):
             self._note_read(path, base)
+
+    @_bookkeeping
+    def note_source_read(self, frame: FrameType | None, filename: str) -> None:
+        if self._watching(frame) and os.path.isabs(filename) and os.path.exists(filename):
+            self._note_read(filename, None)
 
     def _note_read(self, path: Any, base: str | None) -> None:
         try:
@@ -428,6 +465,7 @@ class _VerifyCachePlugin:
             functools.partial(_classify_absolute_read, existed=os.path.exists(target)), target, resolved,
         )
 
+    @_bookkeeping
     def note_spawn(self, frame: FrameType | None, arguments: Mapping[str, Any]) -> None:
         if not self._watching(frame):
             return
@@ -440,6 +478,7 @@ class _VerifyCachePlugin:
             return
         self._pend(functools.partial(classify_subprocess, child_cwd, process_cwd=Path(child_cwd), spawn=spawn))
 
+    @_bookkeeping
     def note_listing(self, frame: FrameType | None, path: Any) -> None:
         if not self._watching(frame):
             return
@@ -453,10 +492,12 @@ class _VerifyCachePlugin:
             functools.partial(_classify_absolute_listing, existed=os.path.isdir(target)), target, resolved,
         )
 
+    @_bookkeeping
     def note_connect(self, frame: FrameType | None, family: int, address: object) -> None:
         if self._watching(frame):
             self._pend(functools.partial(classify_connect, family, address, bound=self._bound))
 
+    @_bookkeeping
     def note_bind(self, sock: socket.socket) -> None:
         if sock.family in (socket.AF_INET, socket.AF_INET6):
             self._bound.add(sock.getsockname()[1])
@@ -1097,8 +1138,8 @@ def _observed_getlines(original: Callable[..., Any], plugin: _VerifyCachePlugin)
     never calls is seen here, where every source read lands."""
     @functools.wraps(original)
     def observed_getlines(filename: Any, *args: Any, **kwargs: Any) -> Any:
-        if isinstance(filename, str) and os.path.isabs(filename) and os.path.exists(filename):
-            plugin.note_read(sys._getframe(1), filename)
+        if isinstance(filename, str):
+            plugin.note_source_read(sys._getframe(1), filename)
         return original(filename, *args, **kwargs)
     return observed_getlines
 
