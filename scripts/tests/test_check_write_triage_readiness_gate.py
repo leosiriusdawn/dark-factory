@@ -195,12 +195,13 @@ def test_an_expiry_alone_is_not_a_check_given(tmp_path):
 
 STRICT_RATE = 'production_shape.duplicate_attach.strict_rate'
 UNMET = ('--require', 'j', STRICT_RATE, '>=', '0.5')
+UNMET_LABEL = f'j:{STRICT_RATE} >= 0.5'
 WAITING = f'subcheck ./exit_{EXIT_NOT_YET}'
 
 
 @pytest.mark.parametrize(('report', 'requirement', 'codes', 'rc', 'verdict', 'failed', 'actions'), [
     pytest.param(REPORT, HOLDING, (EXIT_NOT_YET,), EXIT_NOT_YET, 'not_yet', [], '', id='only-a-not-yet'),
-    pytest.param(REPORT, UNMET, (EXIT_NOT_YET,), EXIT_ERROR, 'fail', [f'j:{STRICT_RATE} >= 0.5'], 'F',
+    pytest.param(REPORT, UNMET, (EXIT_NOT_YET,), EXIT_ERROR, 'fail', [UNMET_LABEL], 'F',
                  id='not-yet-beside-an-unmet-requirement'),
     pytest.param(REPORT, (), (1, EXIT_NOT_YET), EXIT_ERROR, 'fail', ['subcheck ./exit_1'], 'F',
                  id='not-yet-beside-a-failing-subcheck'),
@@ -234,3 +235,30 @@ def test_the_runner_loads_by_path_into_a_process_without_scripts_on_its_path(tmp
             'spec.loader.exec_module(importlib.util.module_from_spec(spec))')
     proc = subprocess.run([sys.executable, '-I', '-c', load, str(SCRIPT)], capture_output=True, text=True, cwd=tmp_path)
     assert proc.returncode == 0, proc.stderr
+
+
+MANY = 30
+
+
+def test_many_waiting_subchecks_are_elided_to_fit_the_note_cap(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    p = write(tmp_path, 'r.json', REPORT)
+    waiting = ('--subcheck', exiting(tmp_path, EXIT_NOT_YET)) * MANY
+    rc, v, c = run_main(capsys, '--gate', 'G', '--report', 'j', p, *HOLDING, *waiting)
+    assert rc == EXIT_NOT_YET and len(v['checks']) == MANY + 1
+    assert c['not_yet'][0] == WAITING and c['not_yet'][-1] == '…'
+
+
+def test_a_real_failure_outlives_the_elided_waiting_list(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    p = write(tmp_path, 'r.json', REPORT)
+    waiting = ('--subcheck', exiting(tmp_path, EXIT_NOT_YET)) * MANY
+    rc, _, c = run_main(capsys, '--gate', 'G', '--report', 'j', p, *UNMET, *waiting)
+    assert rc == EXIT_ERROR and c['failed'] == [UNMET_LABEL] and c['not_yet'][-1] == '…'
+
+
+def test_elision_ends_even_when_the_gate_name_alone_overflows_the_note_cap(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    rc = gate.main(['--gate', 'g' * 500, '--subcheck', exiting(tmp_path, 1)])
+    compact = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert rc == EXIT_ERROR and compact['failed'] == ['…']
