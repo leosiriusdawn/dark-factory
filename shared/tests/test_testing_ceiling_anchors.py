@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import dataclasses
+import re
 import tomllib
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -15,10 +18,12 @@ from shared.testing_ceiling_anchors import (
     CeilingAnchor,
     Population,
     PopulationKind,
+    RetiredMeasurement,
     evidence_floor_secs,
     longest_spelled_ceiling,
     min_leg_budget_for_ceiling,
     registered_anchors,
+    registered_retirements,
     required_ceiling_secs,
 )
 from shared.testing_timeout_headroom import UNDER_LOAD_HEADROOM_FACTOR
@@ -293,3 +298,55 @@ def test_the_leg_floor_never_shrinks_as_the_worst_green_run_or_the_ceiling_grows
     for worst in worsts:
         floors = [min_leg_budget_for_ceiling(worst, ceiling) for ceiling in ceilings]
         assert floors == sorted(floors)
+
+
+_CUTOFF = datetime(2026, 11, 21, tzinfo=UTC)
+
+
+def _retirement(**overrides: object) -> RetiredMeasurement:
+    return dataclasses.replace(RetiredMeasurement('shared', 'tests.test_m', _CUTOFF, 'task 1'), **overrides)
+
+
+@pytest.mark.parametrize('classname', ['tests.test_m', 'tests.test_m.TestScan'], ids=['the-module', 'a-class-in-it'])
+def test_a_retirement_covers_its_legs_module_and_its_classes_measured_before_the_cutoff(classname: str) -> None:
+    assert _retirement().covers('shared', classname, _CUTOFF - timedelta(seconds=1))
+
+
+@pytest.mark.parametrize(
+    ('leg', 'classname', 'stamp'),
+    [
+        pytest.param('shared', 'tests.test_m', _CUTOFF, id='stamped-at-the-cutoff'),
+        pytest.param('shared', 'tests.test_m', _CUTOFF + timedelta(days=1), id='stamped-after-the-cutoff'),
+        pytest.param('fused-memory', 'tests.test_m', _CUTOFF - timedelta(days=1), id='another-leg'),
+        pytest.param('shared', 'tests.test_m_extra', _CUTOFF - timedelta(days=1), id='a-sibling-sharing-the-prefix'),
+        pytest.param('shared', 'tests', _CUTOFF - timedelta(days=1), id='the-parent-package'),
+    ],
+)
+def test_a_retirement_covers_no_row_outside_its_leg_module_or_window(
+    leg: str, classname: str, stamp: datetime
+) -> None:
+    assert not _retirement().covers(leg, classname, stamp)
+
+
+@pytest.mark.parametrize(
+    ('field', 'value'),
+    [
+        pytest.param('before', datetime(2026, 11, 21), id='a-naive-cutoff'),
+        pytest.param('leg', '', id='an-empty-leg'),
+        pytest.param('junit_module', '', id='an-empty-module'),
+        pytest.param('replaced_by', '', id='an-empty-citation'),
+        pytest.param('junit_module', 'tests.test_m::test_a', id='a-module-naming-a-test'),
+    ],
+)
+def test_a_malformed_retirement_is_refused_naming_the_field_and_value(field: str, value: object) -> None:
+    with pytest.raises(ValueError, match=re.escape(f'{field}={value!r}')):
+        _retirement(**{field: value})
+
+
+def test_registered_retirements_retire_each_legs_module_at_most_once() -> None:
+    retirements = registered_retirements()
+    keys = [(retirement.leg, retirement.junit_module) for retirement in retirements]
+
+    assert all(isinstance(retirement, RetiredMeasurement) for retirement in retirements)
+    assert isinstance(retirements, tuple)
+    assert len(keys) == len(set(keys)), keys

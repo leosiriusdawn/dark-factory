@@ -762,7 +762,7 @@ MIXED_STRUCTURAL_DIFF: list[str] = [
 # derive_verify_plan enumerates through a `list_pkg_tests` seam. These stand in
 # for verify.py's worktree lister and reader. Never build a lister here by
 # globbing a directory: the census guard (test_whole_tree_scan_timeout_guard.py)
-# would read this module as a whole-tree scanner and demand the 1200s mark.
+# would read this module as a whole-tree scanner and demand the WHOLE_TREE_SCAN_TEST_TIMEOUT mark.
 _GUARD_MARK_SOURCE = (
     'import pytest\n'
     'pytestmark = pytest.mark.whole_tree_guard\n'

@@ -49,4 +49,5 @@ type_check_command: "uv run --project shared pyright tests/repo_guards/"
 # stays below about that ceiling; the key below declares the larger of the two,
 # which at today's W is this one. Gated by
 # tests/scripts/test_module_verify_budgets.py::test_every_leg_outlasts_the_longest_ceiling_its_tests_carry.
-verify_command_timeout_secs: 1500
+# Task 12918 raised this key with the sweep ceiling, 1200 -> 1560; the gate above owns W and the floor.
+verify_command_timeout_secs: 1900

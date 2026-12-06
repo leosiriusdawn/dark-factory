@@ -1042,3 +1042,130 @@ Read by `scripts/timeout_headroom_selfcheck.py --dry-run` on 2026-12-05.
   governed exception `LEGS_SHORT_OF_THEIR_CEILING`: esc-9396-1, owned by
   tkt_0RXSG40HJ0DKZ94VRMXSKXQ4TQ.
 - Orchestrator, shared, scripts and tests/scripts already meet their floors.
+
+## Task 12918 addendum (2026-12-06): retired rows become data; whole_tree_scan re-anchored
+
+### The filing
+
+`esc-timeout-headroom:per_test_headroom:whole_tree_scan:1200-1` asked for
+2460 s:
+
+- Its worst row was `test_deploy_clock_redirect`, 300.467 s FAILED, task 10370
+  attempt-1, tree 6365124918.
+- At that tree the test ran its nested pytest under
+  `subprocess.run(..., timeout=300)`, so the figure is that inner timeout
+  firing. Task 11079 (merged 2026-12-05T04:03:40Z) replaced that code; the
+  test now runs in under 5 s.
+- Its junit had been pruned from the archive by the time the task was
+  planned.
+- So the 2460 s re-size was rejected.
+
+### Breaching rows at planning
+
+Every `whole_tree_scan` member row above 150 s, measured 2026-12-06 over the
+archive as it then stood (2040 runs at planning, 2043 at the final dry run;
+oldest junit 2026-11-26T00:57Z, no remote rows):
+
+| seconds | module | task | stamp | status |
+|---|---|---|---|---|
+| 259.18 | `test_deploy_clock_redirect` | 10370 | 2026-11-26 | retired (11079) |
+| 222.93 | `test_deploy_clock_redirect` | 11770 | 2026-11-27 | retired (11079) |
+| 214.71 | `test_deploy_clock_redirect` | 7365 | 2026-11-28 | retired (11079) |
+| 208.21 | `test_deploy_clock_redirect` | 11989 | 2026-11-27 | retired (11079) |
+| 202.15 | `test_worker_id_fixture` | 9158 | 2026-12-01 | retired (11079) |
+| 193.54 | `test_archive_sole_locator_gate@whole_tree_pass` | 7056 | 2026-11-29T22:29Z | current |
+| 181.99 | `test_deploy_clock_redirect` | 10370 | 2026-11-26 | retired (11079) |
+| 173.39 | `test_deploy_clock_redirect` | 7048 | 2026-11-26 | retired (11079) |
+| 159.85 | `test_worker_id_fixture` | 11998 | 2026-11-28 | retired (11079) |
+| 154.29 | `test_deploy_clock_redirect` | 11929 | 2026-12-01 | retired (11079) |
+
+### Why retirement became data
+
+- The 1200 slot is consumed: a slot never re-files until its bound changes,
+  so leaving the ceiling at 1200 would blind the nightly to every later sweep
+  breach.
+- A re-anchor alone at 1560 (admissible 195 s) would be re-filed at once in
+  the 1560 slot against the retired 222.93/214.71/208.21/202.15 s rows, which
+  stay in the archive until about 2026-12-11.
+- This is the second instance. The first was magicmock's 222.11 s row,
+  retired by task 8254 (above).
+- `shared/src/shared/testing_ceiling_anchors.py::registered_retirements` now
+  holds the rule. A `RetiredMeasurement(leg, junit_module, before,
+  replaced_by)` covers a row of its verify leg whose junit classname is the
+  module or a class in it, stamped strictly before `before`. Two entries:
+  shared `tests.test_deploy_clock_redirect` and fused-memory
+  `tests.test_worker_id_fixture`, both before 2026-12-05T04:03:40Z
+  (task 11079).
+- `scripts/timeout_headroom_selfcheck.py` lists a covered row under the
+  anchor's `retired` and never judges it, like censored and timed-out rows.
+- The key is the junit stamp, not commit ancestry: 1564 of 2043 runs carry no
+  tree of their own and are read at HEAD, which always contains the
+  replacing commit. A stale branch running the old code after the cutoff is
+  still judged, which errs toward a false filing.
+- Two cases err the other way, toward a silenced breach. The cover is the
+  whole junit module, so a sibling test the replacing change never touched
+  is retired with it if it ran before the cutoff (test_worker_id_fixture
+  holds four unit tests besides the nested-pytest one). And the replacing
+  task's own pre-merge verify measured the new code, but is stamped before
+  the cutoff. Measured 2026-12-06 by a dry run over main's archive (2043
+  runs): every row retired today is a nested-pytest test, 18 + 3 rows from
+  the two deploy_clock teardown tests and 15 + 24 rows from
+  `test_worker_id_survives_the_lanes_serial_confirm_rerun` (whole_tree_scan,
+  then ini_default). So the archive holds no silenced breach. Whoever adds a
+  retirement checks the same of the rows it covers.
+
+### Anchors
+
+- `WHOLE_TREE_SCAN_MEASURED_WORST_SECS` = 193.54: the shared-pass row, task
+  7056 attempt-1, local, tip tree, 2026-11-29T22:29Z. It ran today's
+  four-worker pass code (last perf change a62823b3ea, 2026-11-19).
+- `required_ceiling_secs(193.54)` = 1560, so `WHOLE_TREE_SCAN_TEST_TIMEOUT`
+  rises 1200 -> 1560.
+- `orchestrator/tests/test_whole_tree_scan_timeout_guard.py::_ABSOLUTE_FLOOR_SECONDS`
+  rises 1020 -> 1560.
+- This answers the question esc-9396-5/6 left open. With retired rows
+  excluded by data rather than by a date window, the recorded worst is the
+  worst row the nightly itself judges. The 10939-merge window is superseded
+  for this anchor.
+
+### Leg budgets at 1560
+
+| leg | W | budget | floor at 1560 |
+|---|---|---|---|
+| shared | 1060.15 | 2300 -> 2700 | 2700 |
+| tests/scripts | 735.04 | 2000 -> 2300 | 2300 |
+| tests/repo_guards | 279.85 | 1500 -> 1900 | 1900 |
+| fused-memory | 2363.17 | 4700 | 4000 |
+| scripts | 1757.71 | 3500 | 3400 |
+| orchestrator | 4626.17 | 7200 | 6200 |
+| merge-gate-history | 520.95 | root 7200 | 2100 |
+| `__fallback__` | 7033.84 | 7200 | 8600, excused under esc-9396-1 |
+
+W is the recorded figure that
+`tests/scripts/test_module_verify_budgets.py::test_every_leg_outlasts_the_longest_ceiling_its_tests_carry`
+reads. Every raise stays under the 7200 s D17 cap.
+
+### What the nightly self-check reports after this merge
+
+Measured 2026-12-06T02:21Z with this task's code over main's archive (2043
+runs, 1564 read at HEAD, no remote rows). Main's yamls still held the old
+budgets, so the three raised legs were re-judged by hand against this
+branch's yamls.
+
+- `whole_tree_scan` (1560 s, admissible 195 s): no breach. Worst judged row
+  193.544 s, the shared-pass row. 36 rows are listed as retired: 21
+  `test_deploy_clock_redirect`, 15 `test_worker_id_fixture`.
+- `bare_magicmock_repo_scan` (1500 s): no breach, worst 184.337 s.
+- `ini_default` (420 s): breach, worst 253.96 s (client-feed
+  `test_cli_criteria_results`, task 11543). 24 `test_worker_id_fixture` rows
+  are listed as retired. Its slot already holds
+  `esc-timeout-headroom:per_test_headroom:ini_default:420-1`, so nothing is
+  filed. Untouched here.
+- Legs shared (W 455.53, needs 2100 of 2700), tests/scripts (728.77, 2300 of
+  2300), tests/repo_guards (279.85, 1900 of 1900), scripts and fused-memory
+  meet their floors.
+- Orchestrator leg_budget: still a breach, untouched by this task. Archive W
+  6535.26 s needs 8100 at 1560 (7800 at 1200), above the 7200 D17 cap. Its
+  slot `timeout-headroom:leg_budget:orchestrator:7200` is unchanged and
+  already holds `esc-timeout-headroom:leg_budget:orchestrator:7200-1`, so it
+  is not re-filed.

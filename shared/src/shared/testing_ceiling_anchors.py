@@ -17,6 +17,8 @@ cases they rest on.  The guard tests import them, and
 verify junits every night.  The ini default is read from this package's
 ``pyproject.toml``, not restated.  Corpus and derivations:
 ``plans/pytest-per-test-timeout-measurement-2026-09-17.md``.
+The retirements (:func:`registered_retirements`) are the rows the self-check
+lists but never judges.
 
 Pure stdlib plus ``shared``, registered in ``shared/tests/test_pure_stdlib_leaves.py``.
 Importing it does no I/O.
@@ -29,6 +31,7 @@ import math
 import tomllib
 from collections.abc import Iterable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 
@@ -45,10 +48,12 @@ __all__ = [
     'CeilingAnchor',
     'Population',
     'PopulationKind',
+    'RetiredMeasurement',
     'evidence_floor_secs',
     'longest_spelled_ceiling',
     'min_leg_budget_for_ceiling',
     'registered_anchors',
+    'registered_retirements',
     'required_ceiling_secs',
 ]
 
@@ -68,25 +73,22 @@ __all__ = [
 # change for every leg whose tests hold it (min_leg_budget_for_ceiling, gated
 # by tests/scripts/test_module_verify_budgets.py).  Value history:
 # plans/pytest-per-test-timeout-measurement-2026-09-17.md.
-WHOLE_TREE_SCAN_TEST_TIMEOUT = 1200
+WHOLE_TREE_SCAN_TEST_TIMEOUT = 1560
 
 #: The spelling a timeout mark binds the sweep ceiling through.  Censuses read
 #: the ceiling by this NAME, never by the mark's value: a literal equal to the
 #: ceiling today would silently part from it on the next retune.
 WHOLE_TREE_SCAN_TIMEOUT_NAME = 'WHOLE_TREE_SCAN_TEST_TIMEOUT'
 
-# The sweep population (task 9396: 132 modules plus the shared tree pass's
-# builder): orchestrator/tests/test_archive_sole_locator_gate.py::
-# test_durable_archive_path_is_the_sole_archive_locator, the item then billed
-# the shared pass (the builder's row since task 9396), in
-# deploy-memory-metadata-census-20261205T050159Z attempt-1, local, 2026-12-05.
-# Window: archived runs since task 10939's merge (2026-11-30), 1117 runs, no
-# remote rows.  A figure measured on code since replaced retires with that
-# code: test_deploy_clock_redirect's 154.29s nested-pytest tail went with task
-# 11079.  The worst run is kept, never the freshest.  The window excludes a
-# 193.54s shared-pass row of 2026-11-29 on unchanged pass code; whether it
-# re-anchors this ceiling awaits esc-9396-5.  Task 9396 addendum of the corpus.
-WHOLE_TREE_SCAN_MEASURED_WORST_SECS = 121.76
+# The sweep population's worst non-retired member row in the verify archive,
+# the figure the nightly self-check judges: orchestrator
+# tests.test_archive_sole_locator_gate::test_durable_archive_path_is_the_sole_archive_locator@whole_tree_pass,
+# the shared tree pass, in task 7056 attempt-1, local, tip tree,
+# 2026-11-29T22:29Z.  It ran today's four-worker pass code (last perf change
+# a62823b3ea, 2026-11-19).  Rows measured on code since replaced are
+# registered_retirements(), not prose.  The worst run is kept, never the
+# freshest.  Task 12918 addendum of the corpus.
+WHOLE_TREE_SCAN_MEASURED_WORST_SECS = 193.54
 
 # fused-memory/tests/test_check_bare_magicmock_config.py's repo-wide scan
 # classes, which sweep all seven packages' tests/:
@@ -213,6 +215,52 @@ def registered_anchors() -> tuple[CeilingAnchor, ...]:
             population=Population(PopulationKind.UNMARKED),
             provenance=f'{_THIS_MODULE}::INI_DEFAULT_MEASURED_WORST_SECS',
         ),
+    )
+
+
+def _require_retirement(holds: bool, invariant: str, field: str, value: object) -> None:
+    if not holds:
+        raise ValueError(f'a retired measurement {invariant}; got {field}={value!r}')
+
+
+@dataclass(frozen=True)
+class RetiredMeasurement:
+    """The rows of one verify leg's junit module measured before ``before``, on code since replaced.
+
+    ``leg`` is the verify leg prefix (``shared``, ``tests/scripts``);
+    ``junit_module`` a junit classname module (``tests.test_m``);
+    ``replaced_by`` a citation of the replacing change, for display only.
+    """
+
+    leg: str
+    junit_module: str
+    before: datetime
+    replaced_by: str
+
+    def __post_init__(self) -> None:
+        _require_retirement(bool(self.leg), 'names its verify leg', 'leg', self.leg)
+        _require_retirement(bool(self.junit_module), 'names its junit module', 'junit_module', self.junit_module)
+        _require_retirement('::' not in self.junit_module, 'names a module, not a test', 'junit_module', self.junit_module)
+        _require_retirement(self.before.tzinfo is not None, 'is cut at an aware instant', 'before', self.before)
+        _require_retirement(bool(self.replaced_by), 'cites what replaced the code', 'replaced_by', self.replaced_by)
+
+    def covers(self, leg: str, classname: str, stamp: datetime) -> bool:
+        """True iff a row of *leg* whose junit classname is *classname*, stamped *stamp*, measured the replaced code."""
+        in_module = classname == self.junit_module or classname.startswith(f'{self.junit_module}.')
+        return leg == self.leg and in_module and stamp < self.before
+
+
+# A row of a covered module stamped before ``before`` measured code that has
+# since been replaced, so it no longer counts against any ceiling.  Corpus and
+# history: plans/pytest-per-test-timeout-measurement-2026-09-17.md.
+_TASK_11079_MERGED = datetime(2026, 12, 5, 4, 3, 40, tzinfo=UTC)
+
+
+def registered_retirements() -> tuple[RetiredMeasurement, ...]:
+    """Every registered retirement, one per leg and module: a later replacement moves ``before``."""
+    return (
+        RetiredMeasurement('shared', 'tests.test_deploy_clock_redirect', _TASK_11079_MERGED, 'task 11079'),
+        RetiredMeasurement('fused-memory', 'tests.test_worker_id_fixture', _TASK_11079_MERGED, 'task 11079'),
     )
 
 

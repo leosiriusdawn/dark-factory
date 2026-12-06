@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shared.testing_repo_wide_tests import (
     RepoWideFloors,
     RepoWideSignal,
@@ -408,7 +409,8 @@ def test_a_class_level_registered_sweep_ceiling_is_clean(tmp_path: Path) -> None
 
 
 def test_a_literal_timeout_at_the_ceiling_value_is_still_unceilinged(tmp_path: Path) -> None:
-    _write(tmp_path, 'test_x.py', _module('pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(1200)]'))
+    literal = f'pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout({WHOLE_TREE_SCAN_TEST_TIMEOUT})]'
+    _write(tmp_path, 'test_x.py', _module(literal))
 
     assert [module.module for module in _judge(tmp_path).unceilinged_sweepers] == ['test_x.py']
 
