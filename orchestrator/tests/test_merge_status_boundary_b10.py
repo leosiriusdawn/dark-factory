@@ -37,6 +37,7 @@ from escalation.server import create_server
 from fastmcp.tools.function_tool import FunctionTool
 from shared.merge_state import MergeState
 from shared.sqlite_durability import require_wal_journal_mode
+from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
 
 from orchestrator.event_store import EventStore, EventType
 
@@ -44,6 +45,7 @@ pytestmark = pytest.mark.xdist_group('merge_status_boundary_b10')
 
 _BOUND_MS = 50.0
 _SAMPLES = 200
+_STEP_BUDGET = 2_000
 _ABSENT = 'absent-from-every-run'
 
 
@@ -361,6 +363,22 @@ class _IssuedSelect:
             row[3] for row in conn.execute(f'EXPLAIN QUERY PLAN {self.sql}', self.params)
         )
 
+    def vm_steps(self, conn: sqlite3.Connection) -> int:
+        """The SQLite VM steps the SELECT takes to run to completion, a count of work rather than of time."""
+        conn.execute(self.sql, self.params).fetchall()
+        steps = 0
+
+        def step() -> None:
+            nonlocal steps
+            steps += 1
+
+        conn.set_progress_handler(step, 1)
+        try:
+            conn.execute(self.sql, self.params).fetchall()
+        finally:
+            conn.set_progress_handler(None, 1)
+        return steps
+
 
 def _selects_issued(
     store: EventStore, reads: tuple[_Read, ...], monkeypatch: pytest.MonkeyPatch,
@@ -409,6 +427,16 @@ def _plans_off_a_partial_index(
         (read, plan) for read, plan in planned
         if not any(plan.startswith(f'SEARCH events USING INDEX {name} (') for name in partial)
     ]
+
+
+def _reads_over_step_budget(
+    db_path: Path, selects: Iterable[_IssuedSelect],
+) -> list[tuple[_Read, int]]:
+    """Each read whose SELECT takes more than ``_STEP_BUDGET`` VM steps on *db_path*, with its count."""
+    with closing(sqlite3.connect(db_path)) as conn:
+        apply_full_durability_pragmas_sync(conn, busy_timeout_ms=5000)
+        counted = [(select.read, select.vm_steps(conn)) for select in selects]
+    return [(read, steps) for read, steps in counted if steps > _STEP_BUDGET]
 
 
 def _copy_of(db: Path, destination: Path) -> Path:
