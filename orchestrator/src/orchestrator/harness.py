@@ -11211,7 +11211,7 @@ class Harness:
                 steward_invocations=steward_invocations,
                 completed_at=datetime.now(UTC).isoformat(),
                 block_reason=(
-                    self._attributed_cancel_reason(assignment.task_id, lease)
+                    self._consume_cancel_reason(assignment.task_id, lease)
                     if terminal_report.hard_cancelled
                     else terminal_report.reason
                 ),
@@ -11337,7 +11337,7 @@ class Harness:
                 title=assignment.task.get('title', ''),
                 outcome=WorkflowOutcome.CANCELLED,
                 completed_at=datetime.now(UTC).isoformat(),
-                block_reason=self._attributed_cancel_reason(assignment.task_id, lease),
+                block_reason=self._consume_cancel_reason(assignment.task_id, lease),
                 block_phase=_block_phase,
             )
             # Task 3172: emit on the cancel path too.  Before this, the emit
@@ -15595,10 +15595,10 @@ class Harness:
         self._workflow_slot_tasks.pop(task_id, None)
         self._slot_lease_registry().pop(task_id, None)
         self._terminal_cancel_counts.pop(task_id, None)
-        # Belt-and-braces (task 3172): the CancelledError ladder consumes the
-        # cause on the cancel path; this covers every OTHER slot exit so a
-        # stamped-but-unconsumed entry can never leak into a later re-dispatch
-        # of the same task.
+        # Belt-and-braces (task 3172): _consume_cancel_reason consumes the
+        # cause on either hard-cancel exit of _run_slot; this covers every
+        # OTHER slot exit so a stamped-but-unconsumed entry can never leak
+        # into a later re-dispatch of the same task.
         self._cancel_causes().pop(task_id, None)
         # Defensive merge-phase grace clear (task 2753): mirrors the inline
         # clear at the durable-enqueue boundary in _submit_to_merge_queue,
@@ -15613,7 +15613,7 @@ class Harness:
         """True while *lease* is *task_id*'s registered slot, i.e. not force-released."""
         return self._slot_lease_registry().get(task_id) is lease
 
-    def _attributed_cancel_reason(self, task_id: str, lease: SlotLease) -> str:
+    def _consume_cancel_reason(self, task_id: str, lease: SlotLease) -> str:
         """Why this harness hard-cancelled *task_id*'s slot (task 3172 ladder).
 
         Stamped cause, then the shutdown drain, then the honest residue: never
@@ -15758,7 +15758,7 @@ class Harness:
 
         ``reason`` (task 3172) records WHY, stamped into
         ``_workflow_cancel_causes`` immediately before ``task.cancel()`` and
-        consumed once by :meth:`_attributed_cancel_reason` on either exit of
+        consumed once by :meth:`_consume_cancel_reason` on either exit of
         ``_run_slot`` (a cancel run() caught itself, or one landing outside
         it), which surfaces it as the report's ``block_reason``.
         Idempotent under the repeated at/above-threshold polls the

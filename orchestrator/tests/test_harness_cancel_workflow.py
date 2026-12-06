@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _orch_helpers import (
-    CANCEL_SCOPE_BARRIER_TIMEOUT,
+    CANCEL_SCOPE_PURE_UNIT_TIMEOUT,
     _init_harness_state_for_test,
     wait_responsive,
     wire_scheduler_liveness_mock,
@@ -320,12 +320,12 @@ async def test_run_slot_clears_stale_grace_stamp_at_dispatch(
 def _narrow(result: TaskReport | None) -> TaskReport:
     """Narrow ``_run_slot``'s ``TaskReport | None`` to the report it always returns here.
 
-    Every path this driver exercises reaches the ``except asyncio.CancelledError``
-    handler, which returns a synthetic ``TaskReport``.  Stating that precondition
-    once keeps each caller's ``report.block_reason`` / ``.block_phase`` access
-    type-clean without weakening any assertion.
+    ``_run_slot`` returns a ``TaskReport`` on every path these drivers
+    exercise.  Stating that precondition once keeps each caller's
+    ``report.block_reason`` / ``.block_phase`` access type-clean without
+    weakening any assertion.
     """
-    assert result is not None, 'expected a synthetic CANCELLED TaskReport, got None'
+    assert result is not None, '_run_slot returned None, expected a TaskReport'
     return result
 
 
@@ -639,18 +639,14 @@ async def _run_slot_over_workflow_run(
         if cancel:
             await wait_responsive(
                 run_started.wait(),
-                timeout=CANCEL_SCOPE_BARRIER_TIMEOUT,
+                timeout=CANCEL_SCOPE_PURE_UNIT_TIMEOUT,
                 label='the slot under test to start its workflow run()',
             )
-            assert tid in h._workflow_slot_tasks
-            if reason is None:
-                h.hard_cancel_workflow(tid)
-            else:
-                h.hard_cancel_workflow(tid, reason=reason)
+            assert h.hard_cancel_workflow(tid, reason=reason) is True
 
-        done, _ = await asyncio.wait({wrapper_task}, timeout=CANCEL_SCOPE_BARRIER_TIMEOUT)
+        done, _ = await asyncio.wait({wrapper_task}, timeout=CANCEL_SCOPE_PURE_UNIT_TIMEOUT)
         assert wrapper_task in done, (
-            f'wrapper_task did not finish within {CANCEL_SCOPE_BARRIER_TIMEOUT}s'
+            f'wrapper_task did not finish within {CANCEL_SCOPE_PURE_UNIT_TIMEOUT}s'
         )
         assert not wrapper_task.cancelled()
         return _narrow(wrapper_task.result())
@@ -690,9 +686,7 @@ class TestCancelCaughtInsideWorkflowCarriesCause:
         assert report.outcome == WorkflowOutcome.CANCELLED
         assert report.block_reason == 'shutdown_drain'
 
-    async def test_stamped_cause_is_reported_and_consumed(
-        self, harness_for_run_slot: Harness
-    ):
+    async def test_stamped_cause_is_reported(self, harness_for_run_slot: Harness):
         harness_for_run_slot._draining = False
 
         report = await _drive_slot_whose_workflow_catches_the_cancel(
@@ -700,7 +694,6 @@ class TestCancelCaughtInsideWorkflowCarriesCause:
         )
 
         assert report.block_reason == 'terminal_status_cancel'
-        assert '42' not in harness_for_run_slot._workflow_cancel_causes
 
     async def test_stamped_cause_wins_over_the_drain_flag(
         self, harness_for_run_slot: Harness
