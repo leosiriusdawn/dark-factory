@@ -305,6 +305,14 @@ _SHAPES: Mapping[str, _Shape] = MappingProxyType({
     'task_id_hit': _Shape('task_id', _task_id(1), _newest_row_of_task(1)),
 })
 
+_DROPPED_INDEX_CASES = (
+    ('request_id_miss', 'idx_mf_request_id', 'latest_merge_finalized'),
+    ('request_id_miss', 'idx_mf_absorbs', 'merge_finalized_absorbing'),
+    ('request_id_miss', 'idx_mf_superseded_by', 'merge_finalized_superseded_by'),
+    ('branch_miss', 'idx_mf_branch', 'latest_merge_finalized'),
+    ('task_id_miss', 'idx_mf_task_id', 'latest_merge_finalized'),
+)
+
 
 def _replay(store: EventStore, reads: tuple[_Read, ...]) -> list[object]:
     return [read.issue(store) for read in reads]
@@ -403,6 +411,13 @@ def _plans_off_a_partial_index(
     ]
 
 
+def _copy_of(db: Path, destination: Path) -> Path:
+    """*db* copied to *destination* through SQLite's backup API, consistent while the fixture holds the store open."""
+    with closing(sqlite3.connect(db)) as source, closing(sqlite3.connect(destination)) as copy:
+        source.backup(copy)
+    return destination
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('shape', sorted(_SHAPES))
 async def test_b10_cross_run_lookup_median_is_under_50_ms(
@@ -449,13 +464,22 @@ async def test_b10_every_cross_run_read_searches_a_partial_index(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(('shape', 'dropped', 'served_read'), [
-    ('request_id_miss', 'idx_mf_request_id', 'latest_merge_finalized'),
-    ('request_id_miss', 'idx_mf_absorbs', 'merge_finalized_absorbing'),
-    ('request_id_miss', 'idx_mf_superseded_by', 'merge_finalized_superseded_by'),
-    ('branch_miss', 'idx_mf_branch', 'latest_merge_finalized'),
-    ('task_id_miss', 'idx_mf_task_id', 'latest_merge_finalized'),
-])
+@pytest.mark.parametrize('shape', sorted(_SHAPES))
+async def test_b10_every_cross_run_read_stays_within_the_vm_step_budget(
+    production_sized_store: _SeededStore, shape: str, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seeded = production_sized_store
+    reads = await _recorded_reads(seeded.store, shape, tmp_path / 'escalations')
+    selects = _selects_issued(seeded.store, reads, monkeypatch)
+    assert _reads_over_step_budget(seeded.store.db_path, selects) == [], (
+        f'{shape}: reads over the {_STEP_BUDGET}-VM-step budget on a store of '
+        f'{seeded.events} events'
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('shape', 'dropped', 'served_read'), _DROPPED_INDEX_CASES)
 async def test_b10_index_check_flags_the_read_whose_partial_index_is_dropped(
     shape: str, dropped: str, served_read: str, tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -469,3 +493,21 @@ async def test_b10_index_check_flags_the_read_whose_partial_index_is_dropped(
         conn.commit()
     off = _plans_off_a_partial_index(store.db_path, selects)
     assert [read.method for read, _ in off] == [served_read], off
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('shape', 'dropped', 'served_read'), _DROPPED_INDEX_CASES)
+async def test_b10_step_budget_flags_the_read_whose_partial_index_is_dropped(
+    production_sized_store: _SeededStore, shape: str, dropped: str, served_read: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seeded = production_sized_store
+    reads = await _recorded_reads(seeded.store, shape, tmp_path / 'escalations')
+    selects = _selects_issued(seeded.store, reads, monkeypatch)
+    copy = _copy_of(seeded.store.db_path, tmp_path / 'runs.db')
+    assert _reads_over_step_budget(copy, selects) == []
+    with closing(sqlite3.connect(copy)) as conn:
+        conn.execute(f'DROP INDEX {dropped}')
+        conn.commit()
+    over = _reads_over_step_budget(copy, selects)
+    assert [read.method for read, _ in over] == [served_read], over
