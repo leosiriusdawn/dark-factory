@@ -2,7 +2,7 @@
 
 Assertions are on exit codes and on the two trailing JSON lines (full verdict,
 then compact verdict), never on the human lines. Fixtures are stdlib-only JSON
-files written per test; sub-checks run the test interpreter via shlex-tokenized argv, never a shell.
+files written per test; a sub-check is shlex-tokenized argv, never shell=True.
 The "not yet" cases drive main(argv) in-process with tiny executable sh programs
 written to tmp_path and named by a short relative command.
 """
@@ -191,6 +191,12 @@ def test_an_expiry_alone_is_not_a_check_given(tmp_path):
     p = write(tmp_path, 'r.json', {**REPORT, 'expires_at': expiry(1)})
     rc, v, _ = run(tmp_path, '--gate', 'G', '--report', 'j', p)
     assert rc == 1 and v['error'] == 'no checks given'
+
+
+def test_a_malformed_command_line_exits_the_predicate_error_not_argparse_2():
+    with pytest.raises(SystemExit) as exited:
+        gate.main(['--gate', 'g', '--require', 'j', 'a', '>='])
+    assert exited.value.code == EXIT_ERROR
 
 
 STRICT_RATE = 'production_shape.duplicate_attach.strict_rate'

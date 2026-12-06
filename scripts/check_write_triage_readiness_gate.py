@@ -7,13 +7,14 @@ requirement holds; 75 (scripts/_predicate_exit.py::EXIT_NOT_YET) when nothing
 failed but one or more sub-checks exited 75, "not yet", so a predicate task
 declaring `before_done.recheck_secs` re-arms instead of escalating
 (docs/task-authoring.md section 6); and 1 on any real failure, even beside a
-"not yet". The exit code is the machine contract; the branch actions
-(`--on-pass`, `--on-fail`) are advisory prose for the operator, and a "not yet"
-carries neither. The last line of stdout is a compact JSON verdict (gate,
-verdict, failed checks, the waiting sub-checks under `not_yet` when any,
-actions) bounded to the DeterministicRunner's 400-char provenance note; the
-line before it is the full verdict with every observed value, which the runner
-logs and a milestone_check_failed escalation carries in its stdout tail.
+"not yet", and on a malformed command line. The exit code is the machine
+contract; the branch actions (`--on-pass`, `--on-fail`) are advisory prose for
+the operator, and a "not yet" carries neither. The last line of stdout is a
+compact JSON verdict (gate, verdict, failed checks, the waiting sub-checks
+under `not_yet` when any, actions) bounded to the DeterministicRunner's
+400-char provenance note; the line before it is the full verdict with every
+observed value, which the runner logs and a milestone_check_failed escalation
+carries in its stdout tail.
 
 Every input is structured argv, never a mini-language:
   --report  NAME PATH
@@ -46,7 +47,7 @@ from typing import Any
 # (fused-memory/scripts/run_write_triage_config_matrix.py) has no scripts/ entry to find the sibling below.
 sys.path.append(str(Path(__file__).resolve().parent))
 
-from _predicate_exit import EXIT_ERROR, EXIT_NOT_YET
+from _predicate_exit import EXIT_ERROR, EXIT_NOT_YET, PredicateParser
 
 NOTE_CAP = 400
 ELISION = '…'
@@ -175,8 +176,8 @@ def blocking(check: dict[str, Any]) -> bool:
     return not check['ok'] and not waiting(check)
 
 
-def decide(requested: list[dict[str, Any]], checks: list[dict[str, Any]]) -> Verdict:
-    if not requested or any(blocking(c) for c in checks):
+def decide(checks: list[dict[str, Any]], error: str | None) -> Verdict:
+    if error is not None or any(blocking(c) for c in checks):
         return Verdict.FAIL
     if any(waiting(c) for c in checks):
         return Verdict.NOT_YET
@@ -216,7 +217,7 @@ def emit(verdict: dict[str, Any]) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = PredicateParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--gate', required=True)
     parser.add_argument('--report', action='append', default=[], nargs=2, metavar=('NAME', 'PATH'))
     parser.add_argument('--require', action='append', default=[], nargs=4, metavar=('NAME', 'PATH', 'OP', 'VALUE'))
@@ -239,10 +240,11 @@ def main(argv: list[str] | None = None) -> int:
     requested += [check_equals(reports, *e) for e in args.equals]
     requested += [check_subcheck(s, args.subcheck_timeout) for s in args.subcheck]
     checks = expiry + requested
-    verdict = decide(requested, checks)
+    error = None if requested else 'no checks given'
+    verdict = decide(checks, error)
     actions = {Verdict.PASS: args.on_pass, Verdict.NOT_YET: '', Verdict.FAIL: args.on_fail}[verdict]
     return emit({'gate': args.gate, 'verdict': verdict, 'checks': checks, 'actions': actions,
-                 **({} if requested else {'error': 'no checks given'})})
+                 **({} if error is None else {'error': error})})
 
 
 if __name__ == '__main__':
