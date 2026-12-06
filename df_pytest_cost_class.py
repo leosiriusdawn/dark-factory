@@ -528,6 +528,18 @@ def classify_sleep(seconds: float) -> CostClass | None:
     return CostClass.MEDIUM if seconds >= SLEEP_THRESHOLD_SECS else None
 
 
+VIRTUAL_CLOCK_ATTRIBUTE = 'clock_is_virtual'
+
+
+def loop_clock_is_virtual(loop: asyncio.AbstractEventLoop) -> bool:
+    """Whether *loop* declares that its clock jumps instead of waiting, so its sleeps pass no wall time.
+
+    A declaration, not an inference from an overridden ``time()``: a loop
+    that does not declare it is charged in full.
+    """
+    return getattr(loop, VIRTUAL_CLOCK_ATTRIBUTE, False) is True
+
+
 def classify_walk(
     root: str | bytes | os.PathLike[str], *,
     repo_root: Path, temp_root: Path, prefixes: Iterable[Path], cwd: Path,
@@ -797,6 +809,14 @@ def _sleep_call(seconds: float, *_: Any, **__: Any) -> CostfulCall | None:
     return None if required is None else CostfulCall(CallKind.SLEEP, repr(seconds), required)
 
 
+def _asyncio_sleep_call(seconds: float, *_: Any, **__: Any) -> CostfulCall | None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    return None if loop is not None and loop_clock_is_virtual(loop) else _sleep_call(seconds)
+
+
 _PREFIXES = tuple(Path(p) for p in {sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix})
 
 
@@ -855,8 +875,8 @@ def _interception_points() -> tuple[tuple[object, str, CallOf], ...]:
         (socket.socket, 'connect', _connect_call),
         (socket.socket, 'connect_ex', _connect_call),
         (time, 'sleep', _sleep_call),
-        (asyncio, 'sleep', _sleep_call),
-        (asyncio.tasks, 'sleep', _sleep_call),
+        (asyncio, 'sleep', _asyncio_sleep_call),
+        (asyncio.tasks, 'sleep', _asyncio_sleep_call),
         (os, 'walk', _os_walk_call),
         (Path, 'walk', _path_walk_call),
         (Path, 'glob', _path_glob_call),
