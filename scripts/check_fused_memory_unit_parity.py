@@ -61,6 +61,9 @@ Design notes
   3750), so removal has owners with preconditions
   (scripts/remove-lms-arm-worktree-dropin.sh is the precedent) that a
   general-purpose parity checker has no business re-implementing.
+- A drop-in that a ``KNOWN_DROPIN_RECOGNISERS`` entry recognises (a project's
+  own pre-done hook, task 13021) is reported on a ``[known-dropin]`` line and
+  is not a finding; every other drop-in is an ``[override]``.
 """
 
 import argparse
@@ -450,7 +453,7 @@ def recognise_predone_hook_dropin(path: pathlib.Path, text: str) -> KnownDropin 
     assigned = [name for name, _ in environment_assignments(directives, SERVICE_SECTION)]
     if assigned != [variable]:
         return None
-    return KnownDropin(path, f"sets only {variable}, project {project_id!r}'s own pre-done hook")
+    return KnownDropin(path, f"project-owned pre-done hook, sets only {variable}")
 
 
 # The one list of drop-in contracts this checker recognises; each recogniser
@@ -540,7 +543,7 @@ def main(argv: Sequence[str]) -> int:
     """Parse args and run parity check (and optional fix); return a ParityExit.
 
     systemd_unit_parity.py::ParityExit is the one statement of what each code
-    means — a drop-in alone is FINDING, never PARITY.
+    means — an unrecognised drop-in alone is FINDING, never PARITY.
     """
     parser = argparse.ArgumentParser(
         description="Verify/fix parity of installed fused-memory systemd unit."
@@ -584,9 +587,11 @@ def main(argv: Sequence[str]) -> int:
     # membership comparison above. `--installed` names a FILE here (the three
     # sibling checkers take an installed-DIR), so the drop-in directory is
     # derived from it rather than passed in.
-    dropins = find_dropins(installed_path.parent, installed_path.name)
-    if dropins:
-        _report_override(installed_path, dropins)
+    dropins = classify_dropins(find_dropins(installed_path.parent, installed_path.name))
+    for known in dropins.known:
+        _log(f"[known-dropin] {known.path}: {known.description}")
+    if dropins.unrecognised:
+        _report_override(installed_path, list(dropins.unrecognised))
 
     # Also verify that the template itself is not drifted (self-sanity check).
     if template_path.exists():
@@ -598,7 +603,7 @@ def main(argv: Sequence[str]) -> int:
             )
 
     if not drift:
-        if dropins:
+        if dropins.unrecognised:
             # NOT parity, and deliberately not exit 0: the required directives
             # all matched, but what this run could not establish is that the
             # EFFECTIVE configuration matches. Reporting `[ok] ... parity` here
@@ -639,9 +644,9 @@ def main(argv: Sequence[str]) -> int:
             )
             return ParityExit.FINDING
 
-        # An override is neither synthesizable nor removable HERE, so a --fix
-        # run that repaired everything it could must still decline to report
-        # success. The repair was real and is kept; what it cannot establish is
+        # An unrecognised drop-in is neither synthesizable nor removable HERE,
+        # so a --fix run that repaired everything it could must still decline
+        # to report success. The repair was real and is kept; what it cannot establish is
         # that the values it just wrote are the ones that would take effect,
         # because the drop-in lives in a DIFFERENT FILE and systemd merges it
         # over them at load time. Reporting 0 would be the checker
@@ -655,7 +660,7 @@ def main(argv: Sequence[str]) -> int:
         # from the residual-drift report just above: they share exit 1 but send
         # the operator to different places (hand-add a host-specific directive
         # vs. inspect and remove a drop-in).
-        if dropins:
+        if dropins.unrecognised:
             return ParityExit.FINDING
         return ParityExit.PARITY
 
