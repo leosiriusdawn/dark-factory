@@ -5852,6 +5852,14 @@ Known residuals:
   still sees those calls. So I/O that a finalizer, a signal handler, or a user
   object's `__fspath__` or `Mapping`/`Sequence` method runs while the observer
   is doing its bookkeeping on that thread is not observed.
+- While a test's own wrapper over `os.stat`/`os.lstat` is armed, a stat that
+  other infrastructure makes through it (coverage resolving each file it
+  meets for the first time, every ancestor included; pytest reporting a
+  failure) is recorded as that test's, because the wrapper is the test's own
+  code. Such a test is usually refused as unkeyable, depending on which files
+  are first met under its wrapper and so on test order. That costs hit rate,
+  never soundness (task 13026). Arming the wrapper in `monkeypatch.context()`
+  around only the code it guards narrows the window.
 - Any thread whose stack holds only library frames is attributed to the test
   running when it acts: a thread or loop callback still running work of an
   earlier test, and equally a background thread a library starts on its own
