@@ -32,15 +32,10 @@ import subprocess
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-import pytest_asyncio
 from _distinct_git_repo import init_distinct_git_repo
-from _out_of_band_task_writes import write_task_out_of_band
 from _task_facts_rows import task_facts_rows
 
-from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
-from fused_memory.config.schema import TaskmasterConfig
-from fused_memory.middleware.task_interceptor import TaskInterceptor, TicketStoreNotConfiguredError
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.middleware.task_interceptor import TicketStoreNotConfiguredError
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.completion_claim_gate import extract_completion_claims
 from server.pre_write_reads import reads_before
@@ -68,20 +63,15 @@ def _episode_service():
     return mock_service
 
 
-def _server(
-    mock_service,
-    *,
-    statuses: dict | None = None,
-    known_projects: dict | None = None,
-):
-    """Build a hermetic server whose task_interceptor answers `statuses`.
+def _server(mock_service, *, known_projects: dict | None = None):
+    """Build a hermetic server over a stub task_interceptor.
 
-    `statuses` is a {id: status} map, served as get_task_facts rows.
     get_ticket_row is stubbed to the "no such ticket" answer; tests that care
-    about tickets override it.
+    about tickets override it. get_task_facts, which only the reply's
+    task_facts echo reads, knows no task.
     """
     task_interceptor = MagicMock()
-    task_interceptor.get_task_facts = AsyncMock(return_value=task_facts_rows(statuses or {}))
+    task_interceptor.get_task_facts = AsyncMock(return_value=task_facts_rows({}))
     task_interceptor.get_ticket_row = AsyncMock(return_value=None)
     return create_mcp_server(
         mock_service,
@@ -287,7 +277,6 @@ class TestVerifiedClaimsAreInert:
         mock_service = _episode_service()
         server = _server(
             mock_service,
-            statuses={},
             known_projects={_PROJECT_ID: str(root)},
         )
 
@@ -356,7 +345,6 @@ class TestVerifiedClaimsAreInert:
         mock_service = _episode_service()
         server = _server(
             mock_service,
-            statuses={},
             known_projects={'reify': str(reify_root), 'dark_factory': str(df_root)},
         )
 
@@ -385,7 +373,7 @@ class TestVerifiedClaimsAreInert:
         commit_probe = MagicMock(return_value=True)
         commit_probe_factory = MagicMock(return_value=commit_probe)
         monkeypatch.setattr(tools_mod, 'make_registry_commit_probe', commit_probe_factory)
-        server = _server(_episode_service(), statuses={})
+        server = _server(_episode_service())
 
         for sha in ('7bbcd5d815', '1d3aaeb030'):
             await server._tool_manager.call_tool(
@@ -608,7 +596,6 @@ class TestUnresolvableAuthoritiesTag:
         mock_service = _episode_service()
         server = _server(
             mock_service,
-            statuses={},
             known_projects={_PROJECT_ID: str(tmp_path)},
         )
 
@@ -638,7 +625,7 @@ class TestUnresolvableAuthoritiesTag:
             MagicMock(side_effect=RuntimeError('gate exploded')),
         )
         mock_service = _episode_service()
-        server = _server(mock_service, statuses={'5422': 'in-progress'})
+        server = _server(mock_service)
 
         with caplog.at_level(logging.DEBUG):
             result = await server._tool_manager.call_tool(
@@ -843,15 +830,15 @@ _TASK_CLAIMS = [
 class TestTaskClaimsAreNotJudged:
     """A claim about a task is read but not judged (task 12460, C8 of
     plans/fused-recall-relations-and-routes-prd.md): the gate makes no task
-    read, and the write reaches the service exactly as a claim-free one does,
-    whatever the task's live status.
+    read, and the write reaches the service exactly as a claim-free one does.
+    The store answers that the task does not exist, which the retired task part
+    tagged as a mismatch whatever the claim's kind.
     """
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize('status', ['in-progress', 'done', None])
     @pytest.mark.parametrize(('content', 'writer', 'known_projects', 'ref'), _TASK_CLAIMS)
     async def test_a_task_claim_reads_nothing_and_passes_baseline_kwargs(
-        self, caplog, content, writer, known_projects, ref, status,
+        self, caplog, content, writer, known_projects, ref,
     ):
         extracted = extract_completion_claims(
             content, default_project_id=writer, known_project_ids=set(known_projects),
@@ -859,9 +846,7 @@ class TestTaskClaimsAreNotJudged:
         assert [(c.subject, c.ref) for c in extracted] == [('task', ref)], extracted
         mock_service = _episode_service()
         task_interceptor = MagicMock()
-        task_interceptor.get_task_facts = AsyncMock(
-            return_value=task_facts_rows({} if status is None else {ref: status}),
-        )
+        task_interceptor.get_task_facts = AsyncMock(return_value=task_facts_rows({}))
         task_interceptor.get_ticket_row = AsyncMock(return_value=None)
         server = create_mcp_server(
             mock_service, task_interceptor=task_interceptor, known_projects=known_projects,
@@ -882,55 +867,3 @@ class TestTaskClaimsAreNotJudged:
         assert 'unverified_claim' not in result, f'Unexpected flag: {result!r}'
         assert _gate_warnings(caplog) == [], f'Unexpected logs: {_gate_warnings(caplog)!r}'
 
-
-class TestTaskClaimsOverARealStore:
-    """A task claim is not tagged, whatever a real SqliteTaskBackend behind a
-    bare TaskInterceptor says about the task.
-
-    Task 1 is done and task 2 is pending; task 404 does not exist.
-    """
-
-    @pytest_asyncio.fixture
-    async def store(self, tmp_path):
-        backend = SqliteTaskBackend(TaskmasterConfig(project_root=str(tmp_path)))
-        await backend.start()
-        interceptor = TaskInterceptor(backend, None, EventBuffer(db_path=None))
-        root = str(tmp_path / 'df')
-        finished = await backend.add_task(project_root=root, title='Finished claim subject')
-        await backend.add_task(project_root=root, title='Pending claim subject')
-        write_task_out_of_band(root, finished['id'], status='done')
-        try:
-            yield interceptor, root
-        finally:
-            await interceptor.close()
-            await backend.close()
-
-    @staticmethod
-    async def _claim(store, task_id: str):
-        interceptor, root = store
-        mock_service = _episode_service()
-        server = create_mcp_server(
-            mock_service, task_interceptor=interceptor, known_projects={_PROJECT_ID: root},
-        )
-        result = await server._tool_manager.call_tool('add_episode', {
-            'content': _APPLIED_CONTENT.replace('5422', task_id),
-            'agent_id': 'claude-interactive',
-            'project_id': _PROJECT_ID,
-        })
-        return result, mock_service
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        'task_id',
-        [
-            pytest.param('1', id='done'),
-            pytest.param('2', id='pending'),
-            pytest.param('404', id='missing'),
-        ],
-    )
-    async def test_a_task_claim_is_not_tagged(self, store, task_id):
-        result, mock_service = await self._claim(store, task_id)
-
-        mock_service.add_episode.assert_awaited_once()
-        assert 'unverified_claim' not in _service_kwargs(mock_service)
-        assert 'unverified_claim' not in result, f'{result!r}'
