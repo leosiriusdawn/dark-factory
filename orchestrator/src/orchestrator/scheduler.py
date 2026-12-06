@@ -888,6 +888,11 @@ class SchedulerCallbacks:
     ``on_park_stop_trip(facts)`` is called synchronously with the trip's
     facts when the park-stop window reaches its threshold, at most once per
     window of evidence; it reports and never pauses (task 4688).
+
+    ``auto_eval_pair_gate(task, status_map)`` answers True to withhold a
+    paired auto-eval task this tick: its partner is in flight, or the partner
+    landed and this task is being closed found_on_main
+    (``orchestrator/src/orchestrator/auto_eval_pair.py::AutoEvalPairGate``).
     """
 
     on_park_stop_trip: Callable[[ParkStopTripFacts], None] | None = None
@@ -905,6 +910,7 @@ class SchedulerCallbacks:
         Callable[[], Awaitable[PendingEscalationsByTask | None]] | None
     ) = None
     allowance_reserve_refusal: ReserveRefusalQuery | None = None
+    auto_eval_pair_gate: Callable[[Mapping[str, Any], Mapping[str, str]], Awaitable[bool]] | None = None
 
 
 _ConsultSnapshotT = TypeVar('_ConsultSnapshotT')
@@ -1625,6 +1631,7 @@ class Scheduler:
         'build_candidates',
         'landed_outbox_gate',
         'already_landed_gate',
+        'auto_eval_pair_gate',
         'starvation',
         'empty_candidate_gate',
         'psi_gate',
@@ -7464,6 +7471,40 @@ class Scheduler:
                 t for t in ctx.candidates
                 if str(t.get('id', '')) not in ctx.gated_ids
             ]
+        return _CONTINUE
+
+    async def _phase_auto_eval_pair_gate(self, ctx: TickContext) -> object:
+        """Auto-eval pair consult-before-dispatch gate, then the gated filter.
+
+        Reads: ``ctx.candidates``, ``ctx.reserve_holds``, ``ctx.status_map``,
+        ``ctx.gated_ids``. Writes: ``ctx.gated_ids`` (unioned),
+        ``ctx.candidates`` (filtered). Consults the injected
+        ``auto_eval_pair_gate`` for every paired task the landed consults saw;
+        unpaired tasks are never consulted. Fails open per candidate, so a
+        raising consult can never abort the tick (PROPERTY 1). Always
+        continues.
+        """
+        hook = self._callbacks.auto_eval_pair_gate
+        if hook is None:
+            return _CONTINUE
+        withheld: set[str] = set()
+        for t in ctx.landed_consult_tasks():
+            if AutoEvalPair.of(t) is None:
+                continue
+            tid = str(t.get('id', ''))
+            try:
+                if await hook(t, ctx.status_map):
+                    withheld.add(tid)
+            except Exception:
+                logger.warning(
+                    'Auto-eval pair gate raised for task_id=%s — failing open '
+                    '(task treated as not-gated, dispatch continues; PROPERTY 1)',
+                    tid,
+                    exc_info=True,
+                )
+        if withheld:
+            ctx.gated_ids |= withheld
+            ctx.candidates = [t for t in ctx.candidates if str(t.get('id', '')) not in withheld]
         return _CONTINUE
 
     async def _phase_starvation(self, ctx: TickContext) -> object:
