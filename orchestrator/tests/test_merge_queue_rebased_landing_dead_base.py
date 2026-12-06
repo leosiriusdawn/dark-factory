@@ -156,27 +156,32 @@ class _LocalSlotTakenOnceFreed(HostAllocator):
             self.held_local = self.acquire_local(lambda: None)
 
 
-class _MainMovesInsideEveryVerifyOf(_BaseRecordingVerifier):
-    """Moves main inside every verify of *task_id*, and steps the successor's remote verifies around each move.
+class _LockstepMainMoveScene(_BaseRecordingVerifier):
+    """Runs every round as "successor verifying -> main moves -> successor answers".
 
-    Each round runs "successor verifying -> main moves -> successor answers",
-    so every CAS of *task_id* rebases, and the successor's verdict on each
-    rebased head reads a main outside its tree and adopts nothing
+    The k-th verify of *task_id* lands the k-th move of main once the
+    successor's remote, ``self.remote``, has been entered k times, and each
+    remote verify after the first answers green only once its round's move has
+    landed. So every CAS of *task_id* rebases, and the successor's verdict on
+    each rebased head reads a main outside its tree and adopts nothing
     (``merge_lane/worker.py::SpeculativeMergeWorker._adopt_contained_entries``,
-    task 10995). The successor's first verify holds until *first_release*.
+    task 10995). The successor's first verify, and any remote verify no move
+    pairs with, holds until ``end_lockstep``.
     """
 
-    def __init__(
-        self, repo: Path, task_id: str, *, first_release: asyncio.Event, remote_name: str,
-    ) -> None:
+    def __init__(self, repo: Path, task_id: str, *, remote_name: str) -> None:
         super().__init__()
         self._repo = repo
         self._task_id = task_id
-        self._first_release = first_release
+        self._first_release = asyncio.Event()
+        self._entered: collections.defaultdict[int, asyncio.Event] = collections.defaultdict(
+            asyncio.Event,
+        )
         self._moved: collections.defaultdict[int, asyncio.Event] = collections.defaultdict(
             asyncio.Event,
         )
-        self.remote_entered = 0
+        self._lockstep_ended = False
+        self._remote_entered = 0
         self.moves = 0
         self.remote = MagicMock()
         self.remote.name = remote_name
@@ -185,13 +190,19 @@ class _MainMovesInsideEveryVerifyOf(_BaseRecordingVerifier):
         self.remote.cancel_verify = AsyncMock(return_value=0)
         self.remote.probe_clean = AsyncMock(return_value=True)
 
+    def end_lockstep(self) -> None:
+        """Answer every successor verify, pending or later, at once: no move is left to pair with."""
+        self._lockstep_ended = True
+        self._first_release.set()
+        for moved in self._moved.values():
+            moved.set()
+
     async def _successor_verify(self, *args: Any, **kwargs: Any):
-        self.remote_entered += 1
-        entry = self.remote_entered
-        if entry == 1:
-            await self._first_release.wait()
-        else:
-            await self._moved[entry].wait()
+        self._remote_entered += 1
+        entry = self._remote_entered
+        self._entered[entry].set()
+        if not self._lockstep_ended:
+            await (self._first_release if entry == 1 else self._moved[entry]).wait()
         return real_verify_result(True)
 
     async def run_scoped(
@@ -201,9 +212,9 @@ class _MainMovesInsideEveryVerifyOf(_BaseRecordingVerifier):
         if options.get('task_id') == self._task_id:
             self.moves += 1
             moves = self.moves
-            await _until(
-                lambda: self.remote_entered >= moves,
-                what=f'the successor to be verifying under {self._task_id} verify {moves}',
+            await wait_responsive(
+                self._entered[moves].wait(), timeout=_SETTLE_TIMEOUT,
+                label=f'the successor to be verifying under {self._task_id} verify {moves}',
             )
             await _land_foreign_commit(self._repo, f'move {moves}')
             self._moved[moves].set()
@@ -747,14 +758,11 @@ class TestDispatchedRebasedHeadGateAttempts:
     async def test_a_main_moving_inside_every_verify_exhausts_the_cap_and_cascades_the_successor(
         self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
     ) -> None:
-        b_release = asyncio.Event()
-        verifier = _MainMovesInsideEveryVerifyOf(
-            git_repo, 'cap-a', first_release=b_release, remote_name='remote-cap',
-        )
-        remote = verifier.remote
+        scene = _LockstepMainMoveScene(git_repo, 'cap-a', remote_name='remote-cap')
+        remote = scene.remote
         store = _LateArrivalFakeEventStore()
 
-        async with _running_lane(git_ops, verifier=verifier, event_store=store) as (lane, queue):
+        async with _running_lane(git_ops, verifier=scene, event_store=store) as (lane, queue):
             try:
                 _inject_two_host_allocator(lane, remote)
                 cap = lane.MAX_CAS_RETRIES
@@ -764,14 +772,14 @@ class TestDispatchedRebasedHeadGateAttempts:
                 await queue.put(req_b)
 
                 outcome_a = await wait_responsive(req_a.result, label='cap-a outcome')
-                b_release.set()
+                scene.end_lockstep()
                 outcome_b = await wait_responsive(req_b.result, label='cap-b outcome')
             finally:
-                b_release.set()
+                scene.end_lockstep()
 
             assert outcome_a.status == 'blocked', outcome_a
             assert 'Gate retry limit exhausted' in (outcome_a.reason or ''), outcome_a
-            assert verifier.verified.count('cap-a') == cap + 1, verifier.verified
+            assert scene.verified.count('cap-a') == cap + 1, scene.verified
             assert [row['attempt'] for row in _gate_retries(store, 'cap-a')] == list(
                 range(1, cap + 1),
             )
