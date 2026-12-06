@@ -175,6 +175,29 @@ class TestPlanBuiltOn:
 
         assert isinstance(plan, BuiltOnPlan) and plan.ordinary
 
+    def test_with_the_switch_off_an_ordinary_plan_is_still_given(self):
+        plan = plan_built_on(ClaimFacts('N', switch_on=False))
+
+        assert plan == BuiltOnPlan()
+
+    @pytest.mark.parametrize('built_on', ['sealed-holder', 'sealed-dependency'])
+    def test_with_the_switch_off_a_start_on_queued_work_is_refused(self, built_on):
+        attempt = _Attempts()('P')
+        if built_on == 'sealed-holder':
+            facts = ClaimFacts('N', sealed_holders=(_holder(attempt),), switch_on=False)
+        else:
+            facts = ClaimFacts('N', dependencies=(_dependency(attempt),), switch_on=False)
+
+        assert plan_built_on(facts) is Refusal.EARLY_START_OFF
+
+    def test_the_switch_off_refuses_ahead_of_every_other_start_refusal(self):
+        facts = ClaimFacts(
+            'N', sealed_holders=(_holder(_Attempts()('S')),),
+            train_member=True, holds_keys=True, escaped=True, switch_on=False,
+        )
+
+        assert plan_built_on(facts, remembered=lambda _attempts: True) is Refusal.EARLY_START_OFF
+
     def test_edges_from_builds_lock_table_edges_from_the_requesters_attempt(self):
         attempt = _Attempts()
         p, s = attempt('P'), attempt('S')
@@ -261,7 +284,7 @@ class TestDependencyStartRefusal:
             'dependency_not_sealed', 'dependency_script_check', 'dependency_check_failed',
             'dependency_check_unread', 'not_code_task', 'has_milestone', 'train_member',
             'built_on_requester', 'holds_keys', 'own_attempt_sealed', 'storm_escape',
-            'remembered_refusal',
+            'remembered_refusal', 'early_start_off',
         }
 
 

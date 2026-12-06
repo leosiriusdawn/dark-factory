@@ -10,6 +10,7 @@ on unless a case says off.
 
 from __future__ import annotations
 
+import copy
 from enum import StrEnum
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -33,6 +34,7 @@ from _queued_work_rig import (
     store_rows,
 )
 from escalation.queue import EscalationQueue
+from shared.task_read import TaskAbsent, TaskFound
 
 from orchestrator import tip_checks
 from orchestrator.attempt_register import AttemptId, AttemptState
@@ -552,6 +554,30 @@ class TestTheConfirmationOfAStartOnASealedDependency:
         assignment = await rig.scheduler.acquire_next()
 
         assert assignment is not None and assignment.task_id == 'D'
+
+    async def test_a_switch_reloaded_off_mid_scan_refuses_the_dependent_without_raising(
+        self, tmp_path, monkeypatch,
+    ):
+        """The reload lands while W's claim is confirmed; W has gone, and D is claimed next."""
+        rig = build_rig(tmp_path, monkeypatch)
+        rig.sealed('P', 'p.py')
+        dependent = {**_dependent('D', 'd.py', on=('P',)), 'priority': 'low'}
+        offer(rig.scheduler, pending('W', 'w.py', priority='high'), dependent, _sealed_dependency('P', 'p.py'))
+        store_rows(rig.scheduler, statuses={'P': 'in-progress'})
+
+        async def read_task(task_id: str):
+            if task_id == 'W':
+                rig.scheduler.config.early_start.enabled = False
+                return TaskAbsent()
+            return TaskFound(copy.deepcopy(dependent))
+
+        rig.scheduler.read_task = AsyncMock(side_effect=read_task)
+
+        assert await rig.scheduler.acquire_next() is None
+
+        assert rig.scheduler.attempts.current('D') is None
+        assert not rig.scheduler.lock_table.is_held('D')
+        assert rig.scheduler.queued_work_refusal('D') is QueuedWorkRefusal.EARLY_START_OFF
 
 
 class TestTodaysDependencyAnswersKept:
