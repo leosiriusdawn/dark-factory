@@ -931,6 +931,86 @@ class TestRecordModeReach:
         assert any('subprocess runs in the repository' in entry for entry in record['unkeyable']), record
 
 
+#: Tests that wrap os.stat/os.lstat with a delegating function of their own,
+#: as fused-memory/tests/test_amendment_delivery_boundary.py::IoTripwire does,
+#: then read a tracked file, stat an untracked one and read a function's source,
+#: on the main thread and on a worker thread.
+_WRAPPED_STAT_FIXTURE_FILES = {
+    '.gitignore': 'data/\n',
+    'pkg/__init__.py': '',
+    'pkg/src.py': RECORD_FIXTURE_FILES['pkg/src.py'],
+    'plans/x.yaml': 'x: 1\n',
+    'tests/conftest.py': RECORD_FIXTURE_FILES['tests/conftest.py'],
+    'tests/test_wrapped_stat.py': '''\
+import asyncio
+import inspect
+import os
+from pathlib import Path
+
+import pkg.src
+
+REPO = Path(__file__).resolve().parent.parent
+TRACKED = REPO / 'plans' / 'x.yaml'
+UNTRACKED = REPO / 'data' / 'state.json'
+
+
+def _delegating(replaced):
+    def traced(*args, **kwargs):
+        return replaced(*args, **kwargs)
+    return traced
+
+
+def _wrap_stats(patched):
+    for name in ('stat', 'lstat'):
+        patched.setattr(os, name, _delegating(getattr(os, name)))
+
+
+def test_main_thread(monkeypatch):
+    with monkeypatch.context() as patched:
+        _wrap_stats(patched)
+        assert TRACKED.read_text() == 'x: 1\\n'
+        os.stat(UNTRACKED)
+        assert 'return 3' in inspect.getsource(pkg.src.K.m)
+
+
+def test_worker_thread(monkeypatch):
+    async def reads():
+        assert await asyncio.to_thread(TRACKED.read_text) == 'x: 1\\n'
+        await asyncio.to_thread(os.stat, UNTRACKED)
+
+    with monkeypatch.context() as patched:
+        _wrap_stats(patched)
+        asyncio.run(reads())
+''',
+}
+_W = 'tests/test_wrapped_stat.py::test_'
+
+
+@pytest.fixture(scope='class')
+def wrapped_stat(tmp_path_factory: pytest.TempPathFactory) -> RecordRepo:
+    wrapped = RecordRepo(tmp_path_factory.mktemp('wrapped'), _WRAPPED_STAT_FIXTURE_FILES)
+    (wrapped.repo.root / 'data').mkdir()
+    (wrapped.repo.root / 'data' / 'state.json').write_text('{}\n')
+    return wrapped
+
+
+class TestRecordModeUnderATestsOwnStatWrapper:
+    @pytest.mark.large
+    @pytest.mark.parametrize('name', ['main_thread', 'worker_thread'])
+    def test_the_tests_own_accesses_are_recorded_through_its_wrapper(self, wrapped_stat, name):
+        record = wrapped_stat.tests('serial')[f'{_W}{name}']
+
+        assert record['outcome'] == 'passed', record
+        assert 'plans/x.yaml' in record['reads'], record
+        assert any('data/state.json' in entry for entry in record['unkeyable']), record
+
+    @pytest.mark.large
+    def test_a_source_read_through_linecache_is_recorded_under_the_wrapper(self, wrapped_stat):
+        record = wrapped_stat.tests('serial')[f'{_W}main_thread']
+
+        assert 'pkg/src.py' in record['reads'], record
+
+
 _RP = 'tests/test_r.py::test_t'
 _ENV_NODE = 'tests/test_env.py::test_env'
 _REPLAY_FIXTURE_FILES = {
