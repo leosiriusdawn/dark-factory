@@ -20,6 +20,7 @@ from enum import Enum, StrEnum
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, ClassVar, cast
 
+from escalation.abandon_children import AbandonDispositions, PreflightVerdict
 from escalation.actionable_l1 import actionable_l1s
 from escalation.categories import EscalationCategory
 from escalation.disposition import ExitKind
@@ -80,6 +81,7 @@ from shared.transcript_archive import (
 from shared.usage_gate import UsageGate
 
 from orchestrator import (
+    abandon_cascade,
     cross_repo_gate,
     delivered_check_owner,
     pure_gate_resolution,
@@ -18503,6 +18505,20 @@ class Harness:
         if self._locate_plan_artifacts(task_id) is None:
             return GrantDelivery.NO_PLAN_TO_WIDEN
         return None
+
+    def cancel_children_blocker(
+        self, task_ids: Sequence[str], dispositions: AbandonDispositions,
+    ) -> PreflightVerdict:
+        """Whether the gate would refuse an abandon's cancels of *task_ids*, the head first.
+
+        Called from ``escalation/server.py::resolve_issue`` on a FastMCP worker thread
+        before anything is written; it waits on this harness's loop for the cascade's
+        get_cancel_children views and fails closed
+        (``orchestrator/src/orchestrator/abandon_cascade.py::preflight_from_worker_thread``).
+        """
+        return abandon_cascade.preflight_from_worker_thread(
+            self._loop, self.scheduler, task_ids, dispositions,
+        )
 
     def _modules_locked_by(self, task_id: str) -> set[str]:
         """The module locks *task_id* holds in this process's lock table."""

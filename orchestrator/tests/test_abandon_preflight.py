@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -120,7 +120,10 @@ class _Rig:
         return record.status
 
 
-def _rig(harness: Harness, tmp_path: Path, views: dict[int, Any]) -> _Rig:
+_ViewAnswer = CancelChildrenView | ViewUnavailable | Callable[[], Awaitable[Any]]
+
+
+def _rig(harness: Harness, tmp_path: Path, views: dict[int, _ViewAnswer]) -> _Rig:
     """Wire *harness* to the running loop; get_cancel_children answers *views* by task id."""
     harness._loop = asyncio.get_running_loop()
     queue = EscalationQueue(tmp_path / 'esc')
@@ -128,9 +131,13 @@ def _rig(harness: Harness, tmp_path: Path, views: dict[int, Any]) -> _Rig:
     queue.set_resolve_callback(harness._on_escalation_resolved)
     written = asyncio.Event()
 
-    async def _answer(task_id: int, *, superseded_by: Sequence[int] | None) -> Any:
+    async def _answer(
+        task_id: int, *, superseded_by: Sequence[int] | None,
+    ) -> object:
         view = views[task_id]
-        return await view() if callable(view) else view
+        if isinstance(view, CancelChildrenView | ViewUnavailable):
+            return view
+        return await view()
 
     async def _write(*_args: Any, **_kwargs: Any) -> None:
         written.set()
