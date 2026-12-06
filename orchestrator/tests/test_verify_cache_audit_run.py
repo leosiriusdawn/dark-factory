@@ -23,7 +23,12 @@ from shared.proc_group import pid_running
 
 from orchestrator.cli import main
 from orchestrator.config import OrchestratorConfig, load_config
-from orchestrator.offline_lane_confirm import ConfirmMode, confirm_mode, reproduce_line
+from orchestrator.offline_lane_confirm import (
+    CONFIRM_TEST_TIMEOUT_SECS,
+    ConfirmMode,
+    confirm_mode,
+    reproduce_line,
+)
 from orchestrator.offline_lane_records import Leg, Phase, RunRecord, RunRecordStore
 from orchestrator.offline_lane_runs import OutputFormat, launch
 from orchestrator.verify import FailureKind, PytestFailure, parse_pytest_failures
@@ -588,6 +593,17 @@ class TestNarrowedAudit:
         assert not _has_summary(report.splitlines()), report
         assert not (tree.root / 'order.txt').exists(), report
 
+    async def test_a_request_naming_no_runnable_id_never_provisions_the_tree(self, tree, capsys):
+        rc = await audit_run.run_audit(
+            tree.root, tree.provisioning_config(0), tree.root / 'logs', nodes=['gamma::tests/x.py::t'],
+        )
+        report = capsys.readouterr().out
+
+        assert rc == 1, report
+        assert not (tree.root / 'provisioned').exists(), report
+        assert _unrunnable_line('gamma::tests/x.py::t', 'no_such_module') in report.splitlines(), report
+        assert not _has_summary(report.splitlines()), report
+
     async def test_a_runnable_id_still_runs_beside_an_unrunnable_one_and_the_summary_is_withheld(self, tree, capsys):
         (tree.root / 'alpha' / 'tests').mkdir()
         (tree.root / 'alpha' / 'tests' / 'test_a.py').touch()
@@ -793,3 +809,24 @@ class TestCommittedLaneEntry:
         assert entry.confirm_appends_ids is True
         assert confirm_mode(entry, _detect_naming_ids()) is ConfirmMode.NARROWED
         assert reproduce_line(entry, ['m::t.py::x']) == f'cd . && {entry.command} m::t.py::x'
+
+    def test_the_committed_modules_narrow_to_tree_rooted_ids_in_the_serial_form(self, monkeypatch):
+        monkeypatch.delenv('ORCH_PROJECT_ROOT', raising=False)
+        monkeypatch.setenv('PROJECT_ROOT', str(REPO_ROOT))
+        orchestrator_id = 'tests/test_config.py::TestLaneCommandConfirmAppendsIds'
+        scripts_id = 'scripts/tests/test_offline_lane_soak_report.py'
+
+        selection = audit_run.select_modules(
+            REPO_ROOT, load_config(DF_CONFIG_PATH), [f'orchestrator::{orchestrator_id}', f'scripts::{scripts_id}'],
+        )
+
+        commands = {mc.prefix: mc.test_command for mc in selection.modules}
+        assert set(commands) == {'orchestrator', 'scripts'}, commands
+        assert selection.unrunnable == (), selection
+        assert commands['orchestrator'].endswith(f' orchestrator/{orchestrator_id}'), commands
+        assert commands['scripts'].endswith(f' {scripts_id}'), commands
+        assert selection.rerooted == frozenset({'orchestrator'}), selection
+        for prefix, command in commands.items():
+            assert re.search(r'(^| )(-n 0|-p no:xdist)( |$)', command), (prefix, command)
+        assert '--directory' not in commands['orchestrator'], commands
+        assert f'--timeout {CONFIRM_TEST_TIMEOUT_SECS}' in commands['orchestrator'], commands

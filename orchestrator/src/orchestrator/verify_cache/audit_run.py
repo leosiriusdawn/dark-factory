@@ -380,25 +380,32 @@ async def run_audit(tree: Path, config: OrchestratorConfig, log_root: Path, node
     (``<module>::<module-relative node id>``), only those tests run (``select_modules``); an id that
     cannot run is reported and fails the run.
 
-    The tree is first provisioned as the merge gate provisions its own
+    A run with no module to run is a failure, never a vacuous green, and provisions nothing.
+    Otherwise the tree is first provisioned as the merge gate provisions its own
     (verify.py::_provision_main_tip_worktree); a failed provision is a non-zero exit naming
-    no test, so the lane reads it as Unconfirmable. A tree with no module to audit is a
-    failure, never a vacuous green. Each run's module logs go to a fresh directory under *log_root*.
+    no test, so the lane reads it as Unconfirmable. Each run's module logs go to a fresh
+    directory under *log_root*.
     """
+    selection = select_modules(tree, config, nodes)
+    if not selection.modules:
+        if not nodes:
+            print(f'# no module under {tree} declares a test_command', flush=True)
+        _print_lines(render_report((), 0.0, selection.unrunnable))
+        return 1
     log_dir = await prepare_run(tree, config, log_root)
     if log_dir is None:
         return 1
     started = time.monotonic()
-    selection = select_modules(tree, config, nodes)
     runs = [
         _module_relative(
             await run_module(tree, mc, module_env_overlay(config, mc), module_timeout(config, mc), log_dir), selection,
         )
         for mc in selection.modules
     ]
-    if not runs and not nodes:
-        print(f'# no module under {tree} declares a test_command', flush=True)
-        return 1
-    for line in render_report(runs, time.monotonic() - started, selection.unrunnable):
-        print(line, flush=True)
+    _print_lines(render_report(runs, time.monotonic() - started, selection.unrunnable))
     return 0 if all(run.returncode == 0 for run in runs) and not selection.unrunnable else 1
+
+
+def _print_lines(lines: Sequence[str]) -> None:
+    for line in lines:
+        print(line, flush=True)
