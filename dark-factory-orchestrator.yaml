@@ -1849,10 +1849,15 @@ git:
     # PROJECT_ROOT points the head's own config at the lane worktree, so the
     # audited module set is the head's. DF_VERIFY_CACHE=off forces both roles'
     # cache modes off (A3). Its red handler is verify_cache/audit_hook.py.
+    # Every landed head still gets the full audit as its detect. A red pass's
+    # confirm reruns only the detect's failing tests, as `audit-run
+    # <module>::<node id> ...` (confirm_appends_ids; task 12491, Leo ruling 2 on
+    # gate 10458), so nothing may follow --config in the command.
     - name: verify-cache-audit
       command: 'DF_VERIFY_CACHE=off PROJECT_ROOT="$PWD" uv run --project orchestrator orchestrator verify-cache audit-run --config dark-factory-orchestrator.yaml'
       cwd: "."
       fix_task_priority: "high"
+      confirm_appends_ids: true
     # Per-test recordings (plans/verify-result-cache-prd.md A3, task 5656): its own
     # command, writing each green module's recordings to the main checkout's registry.
     - name: verify-cache-record

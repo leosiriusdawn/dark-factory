@@ -372,6 +372,22 @@ def test_passes_per_command_per_day_count_by_utc_date(tmp_path: Path, capsys):
     }
 
 
+def test_sub_run_hours_sum_each_commands_detect_and_confirm_wall_time_over_the_window(tmp_path: Path, capsys):
+    project = SoakProject(tmp_path)
+    project.provision(UNIT, LINT)
+    project.add_pass(UNIT, at=T0 + timedelta(hours=1), detect=(), confirm=(), detect_secs=3600, confirm_secs=1800)
+    project.add_pass(UNIT, at=T0 + timedelta(hours=3), detect=(), detect_secs=1800)
+    project.add_pass(UNIT, at=T0 + timedelta(hours=5), detect=None, blocks=False)
+    project.add_pass(LINT, at=T0 + timedelta(hours=2), detect=(), detect_secs=900)
+
+    _, report, _ = _report(project, capsys, '--since', T0.isoformat(), now=T0 + timedelta(hours=10))
+
+    assert _figure(report, 'sub_run_hours') == {
+        LINT: {'detect': {'runs': 1, 'hours': 0.25}, 'confirm': {'runs': 0, 'hours': 0.0}, 'duty': 0.025},
+        UNIT: {'detect': {'runs': 2, 'hours': 1.5}, 'confirm': {'runs': 1, 'hours': 0.5}, 'duty': 0.2},
+    }
+
+
 # --- (b) filings_resolve and (c) filings_bounded_by_threshold --------------------------
 
 NODE_A = 'tests/test_a.py::test_a'
@@ -996,6 +1012,7 @@ NODE_E = 'tests/test_e.py::test_e'
 UP_PROBE = ProbeResult(ProbeKind.UP, 0, None, 'every dependency answered', 0.4)
 FIGURES = (
     'passes_per_command_per_day',
+    'sub_run_hours',
     'episodes_by_length',
     'filing_delay',
     'lane_debts',

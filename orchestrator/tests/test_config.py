@@ -3601,6 +3601,25 @@ class TestLaneCommandOutageProbe:
         assert command.outage_probe_timeout_secs == 60
 
 
+class TestLaneCommandConfirmAppendsIds:
+    """``LaneCommand.confirm_appends_ids`` declares a command its confirm narrows by appending ids."""
+
+    def test_a_command_declares_no_appended_ids_narrowing_by_default(self):
+        assert LaneCommand(name='x', command='true').confirm_appends_ids is False
+
+    def test_the_declaration_survives_a_yaml_shaped_load(self):
+        config = OrchestratorConfig.model_validate({
+            'git': {'offline_lane_commands': [{
+                'name': 'verify-cache-audit',
+                'command': 'FOO=1 run-audit --config c.yaml',
+                'confirm_appends_ids': True,
+            }]},
+        })
+
+        (command,) = config.git.offline_lane_commands
+        assert command.confirm_appends_ids is True
+
+
 class TestLaneCommandValidation:
     """``LaneCommand`` names key run records and escalations; its cwd stays in the worktree."""
 
