@@ -1101,8 +1101,18 @@ oldest junit 2026-11-26T00:57Z, no remote rows):
 - The key is the junit stamp, not commit ancestry: 1564 of 2043 runs carry no
   tree of their own and are read at HEAD, which always contains the
   replacing commit. A stale branch running the old code after the cutoff is
-  still judged, so the error runs toward a false filing, never a silenced
-  breach.
+  still judged, which errs toward a false filing.
+- Two cases err the other way, toward a silenced breach. The cover is the
+  whole junit module, so a sibling test the replacing change never touched
+  is retired with it if it ran before the cutoff (test_worker_id_fixture
+  holds four unit tests besides the nested-pytest one). And the replacing
+  task's own pre-merge verify measured the new code, but is stamped before
+  the cutoff. Measured 2026-12-06 by a dry run over main's archive (2043
+  runs): every row retired today is a nested-pytest test, 18 + 3 rows from
+  the two deploy_clock teardown tests and 15 + 24 rows from
+  `test_worker_id_survives_the_lanes_serial_confirm_rerun` (whole_tree_scan,
+  then ini_default). So the archive holds no silenced breach. Whoever adds a
+  retirement checks the same of the rows it covers.
 
 ### Anchors
 
