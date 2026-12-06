@@ -19,7 +19,9 @@ A wait reads the wall clock and its child, and sleeps, through a
 :func:`run_on_own_time` runs a command to its exit under such a wait, as
 ``subprocess.run`` would with its output captured. An :class:`OwnTimeClock`
 reads the same own time on demand, for a bound a wait's one budget cannot
-express, such as one that restarts whenever the child makes progress.
+express, such as one that restarts whenever the child makes progress. A
+:class:`ProcessTreeOwnTimeClock` reads the own time of the child and of every
+descendant it starts, for a child that does its work in descendants.
 
 This is the sanctioned bound on a real child process under the
 timing-dependence lint (fused-memory/scripts/_timing_dependence.py): use
@@ -47,6 +49,8 @@ __all__ = [
     "ChildSnapshot",
     "OwnTimeClock",
     "OwnTimeExceeded",
+    "ProcessTreeHost",
+    "ProcessTreeOwnTimeClock",
     "Reading",
     "WaitHost",
     "WallLimitExceeded",
@@ -100,9 +104,19 @@ class WaitHost(Protocol):
     def sleep(self, seconds: float) -> None: ...
 
 
+class ProcessTreeHost(WaitHost, Protocol):
+    """A :class:`WaitHost` that also lists each process's children."""
+
+    def children(self, pid: int) -> list[int]:
+        """The pids of the children of *pid*, started by any of its threads;
+        none once *pid* is gone."""
+        ...
+
+
 class _LinuxHost:
-    """The host's wall clock and sleep, and the child's state and then its times
-    from its ``/proc`` files, in the order :meth:`WaitHost.child` requires."""
+    """The host's wall clock and sleep, the child's state and then its times
+    from its ``/proc`` files, in the order :meth:`WaitHost.child` requires, and
+    each process's children from its threads' ``/proc`` files."""
 
     def wall(self) -> float:
         return time.monotonic()
@@ -115,6 +129,19 @@ class _LinuxHost:
             run_delay=int(run_delay_ns) / 1e9,
             state=state,
         )
+
+    def children(self, pid: int) -> list[int]:
+        try:
+            threads = list(Path(f"/proc/{pid}/task").iterdir())
+        except OSError:
+            return []
+        pids = []
+        for thread in threads:
+            try:
+                pids.extend(int(child) for child in (thread / "children").read_text().split())
+            except OSError:
+                continue
+        return pids
 
     def sleep(self, seconds: float) -> None:
         time.sleep(seconds)
@@ -144,12 +171,18 @@ class Reading:
     uncredited: float
 
     @property
+    def queued(self) -> float:
+        """How much of the wait the child may have spent queued for a CPU: its
+        *run_delay* and its *uncredited*."""
+        return self.run_delay + self.uncredited
+
+    @property
     def own(self) -> float:
-        """The child's own time: the wait's, less *run_delay* and *uncredited*. It
+        """The child's own time: the wait's, less the time it was *queued*. It
         never goes below 0: run delay credited during the wait can cover time
         before it began, and *uncredited* can overlap run delay already
         credited."""
-        return max(0.0, self.elapsed - self.run_delay - self.uncredited)
+        return max(0.0, self.elapsed - self.queued)
 
     def __str__(self) -> str:
         return (
@@ -175,6 +208,18 @@ class _OwnTimeMeter:
             baseline,
             Reading(elapsed=0.0, on_cpu=0.0, run_delay=0.0, state=baseline.state, uncredited=0.0),
         )
+
+    @classmethod
+    def first_seen(cls, child: ChildSnapshot, *, elapsed: float) -> _OwnTimeMeter:
+        """The meter of a child the wait first reads as *child*, *elapsed*
+        seconds in, born since the wait began: all its times so far fall within
+        the wait, and its first reading holds no uncredited queue stint."""
+        unborn = ChildSnapshot(on_cpu=0.0, run_delay=0.0, state=child.state)
+        meter = cls(
+            unborn,
+            Reading(elapsed=elapsed, on_cpu=0.0, run_delay=0.0, state=child.state, uncredited=0.0),
+        )
+        return meter.after_reading(child, elapsed=elapsed)
 
     def after_reading(self, child: ChildSnapshot, *, elapsed: float) -> _OwnTimeMeter:
         """This meter once the wait has read *child*, *elapsed* seconds in.
@@ -232,6 +277,67 @@ class OwnTimeClock:
 
     def __call__(self) -> float:
         return self.reading().own
+
+
+class ProcessTreeOwnTimeClock:
+    """The own time the child *pid* and every descendant it starts have spent
+    since this clock was made, in seconds, each time the clock is called.
+
+    For a child that does its work in descendants, such as a shell script:
+    while a parent waits on a descendant queued for a CPU, the parent is not
+    itself queued, so an :class:`OwnTimeClock` on the parent counts that time as
+    its own. This clock leaves out, at each reading, how much more of the time
+    since the last reading the tree may have spent queued, up to all of it; so
+    its own time never falls and never gains more than the wall clock. A
+    descendant that has exited keeps the time it was queued; one first seen
+    after this clock was made is counted from its birth.
+
+    *pid* must be this process's child, and stay unreaped for as long as the
+    clock is read. The clock reads the tree before it takes its start from the
+    wall clock, and the wall clock before the tree at every reading, so a stall
+    of this process can only understate the tree's own time.
+    """
+
+    def __init__(self, pid: int, *, host: ProcessTreeHost = LINUX_HOST) -> None:
+        self._pid = pid
+        self._host = host
+        self._meters = {
+            each: _OwnTimeMeter.starting_from(child) for each, child in self._tree_now().items()
+        }
+        self._started = host.wall()
+        self._elapsed = 0.0
+        self._queued = 0.0
+        self._own = 0.0
+
+    def __call__(self) -> float:
+        elapsed = self._host.wall() - self._started
+        for each, child in self._tree_now().items():
+            meter = self._meters.get(each)
+            self._meters[each] = (
+                _OwnTimeMeter.first_seen(child, elapsed=elapsed)
+                if meter is None
+                else meter.after_reading(child, elapsed=elapsed)
+            )
+        queued = sum(meter.reading.queued for meter in self._meters.values())
+        interval = elapsed - self._elapsed
+        self._own += interval - min(max(0.0, queued - self._queued), interval)
+        self._elapsed, self._queued = elapsed, queued
+        return self._own
+
+    def _tree_now(self) -> dict[int, ChildSnapshot]:
+        """Each process of the tree still there to read, read now, the root
+        first; a descendant gone before it is read is left out with its own
+        descendants."""
+        tree = {self._pid: self._host.child(self._pid)}
+        unvisited = [self._pid]
+        while unvisited:
+            for each in self._host.children(unvisited.pop()):
+                try:
+                    tree[each] = self._host.child(each)
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                unvisited.append(each)
+        return tree
 
 
 class OwnTimeExceeded(TimeoutError):
