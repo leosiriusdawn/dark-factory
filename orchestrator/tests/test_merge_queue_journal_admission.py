@@ -13,14 +13,21 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _git_fixtures import seed_repo
+from _merge_lane_fakes import FakeVerifier, branch_merge_request, lane_scene_config
 
-from orchestrator.config import OrchestratorConfig
+from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.git_ops import GitOps
+from orchestrator.merge_lane.intake import enqueue_merge_request
 from orchestrator.merge_lane.queue_store import (
     MERGE_WORKER_SHUTDOWN_REASON,
+    JournaledMergeQueue,
     MergeQueueStore,
+    recover_pending_merges,
     resolved_with_shutdown,
     survives_restart,
 )
+from orchestrator.merge_lane.tip_relation import select_recovery_winner
 from orchestrator.merge_lane.types import (
     GroupMergeRequest,
     MergeLaneName,
@@ -28,8 +35,14 @@ from orchestrator.merge_lane.types import (
     MergeRequest,
     QueuedBranch,
 )
+from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
+
+GIT = GitConfig(
+    main_branch='main', branch_prefix='task/', remote='origin', worktree_dir='.worktrees',
+    push_after_advance=False,
+)
 
 SettleFuture = Callable[[asyncio.Future[MergeOutcome]], object]
 
@@ -205,6 +218,106 @@ async def test_rerecording_a_request_never_admitted_writes_nothing(
     store.rerecord_admitted(req)
 
     assert journaled(store) == {}
+
+
+# ---------------------------------------------------------------------------
+# The harness's queue journals a request at acceptance, before any buffering
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def git_repo(tmp_path: Path) -> Path:
+    return seed_repo(tmp_path / 'repo')
+
+
+@pytest.fixture
+def git_ops(git_repo: Path) -> GitOps:
+    return GitOps(GIT, git_repo)
+
+
+@pytest.fixture
+def lane_config(git_repo: Path) -> OrchestratorConfig:
+    return lane_scene_config(git_repo, GIT)
+
+
+async def accepted_request(
+    git_ops: GitOps, config: OrchestratorConfig, queue: JournaledMergeQueue, task_id: str,
+) -> MergeRequest:
+    """A request for a real branch, enqueued and never drained: no merger ever runs."""
+    req = await branch_merge_request(git_ops, config, task_id, filename=f'{task_id}.txt')
+    req.snapshot_tip = await git_ops.resolve_branch_sha(req.branch.full_name)
+    await enqueue_merge_request(queue, req, None)
+    return req
+
+
+async def recover_from_a_fresh_process(
+    store_path: Path, git_ops: GitOps, config: OrchestratorConfig,
+) -> dict[str, Any]:
+    return await recover_pending_merges(
+        MergeQueueStore(store_path), asyncio.Queue(), git_ops, config,
+        main_branch='main', branch_prefix='task/',
+        enqueue_merge_request=enqueue_merge_request,
+        select_recovery_winner=select_recovery_winner,
+    )
+
+
+async def test_an_enqueued_request_is_journaled_before_the_merger_drains_it(
+    tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
+) -> None:
+    store = MergeQueueStore(tmp_path / 'data' / 'merge_queue.json')
+    queue = JournaledMergeQueue(store)
+
+    req = await accepted_request(git_ops, lane_config, queue, '201')
+
+    assert [record.request_id for record in store.load()] == [req.request_id]
+
+
+@pytest.mark.parametrize('graceful_stop', [
+    pytest.param(True, id='graceful-stop'),
+    pytest.param(False, id='hard-kill'),
+])
+async def test_a_request_accepted_but_never_buffered_comes_back_after_a_restart(
+    tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig, graceful_stop: bool,
+) -> None:
+    store_path = tmp_path / 'data' / 'merge_queue.json'
+    store = MergeQueueStore(store_path)
+    queue = JournaledMergeQueue(store)
+    req = await accepted_request(git_ops, lane_config, queue, '202')
+
+    if graceful_stop:
+        await SpeculativeMergeWorker(git_ops, queue, merge_store=store, verifier=FakeVerifier()).stop()
+        assert req.result.result() == MergeOutcome('blocked', reason=MERGE_WORKER_SHUTDOWN_REASON)
+        await asyncio.sleep(0)
+
+    report = await recover_from_a_fresh_process(store_path, git_ops, lane_config)
+
+    assert report['recovered'] == 1, report
+    [recovered] = report['requests']
+    assert (recovered.request_id, recovered.snapshot_tip, recovered.task_id) == (
+        req.request_id, req.snapshot_tip, req.task_id,
+    )
+
+
+async def test_a_terminal_before_buffering_removes_the_accepted_record(
+    tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
+) -> None:
+    store = MergeQueueStore(tmp_path / 'data' / 'merge_queue.json')
+    queue = JournaledMergeQueue(store)
+    req = await accepted_request(git_ops, lane_config, queue, '203')
+
+    await settle_and_yield(req, lambda fut: fut.set_result(MergeOutcome('superseded')))
+
+    assert store.load() == []
+
+
+async def test_the_shutdown_sentinel_is_not_journaled(tmp_path: Path) -> None:
+    store = MergeQueueStore(tmp_path / 'data' / 'merge_queue.json')
+    queue = JournaledMergeQueue(store)
+
+    queue.put_nowait(None)
+
+    assert store.load() == []
+    assert queue.get_nowait() is None
 
 
 # ---------------------------------------------------------------------------
