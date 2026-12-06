@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from shared.cancel_dispositions import ChildRelation, ChildRow, rows_to_json
 from shared.project_layout import escalation_queue_dir
 
 from fused_memory.models.scope import ProjectRoot
@@ -60,6 +61,56 @@ def test_files_one_reconciler_authored_l1_with_the_passed_fields(tmp_path):
     assert record.summary == 'S'
     assert record.detail == 'D'
     assert record.suggested_action == 'dismiss'
+
+
+def _child_row() -> ChildRow:
+    return ChildRow(
+        id=7,
+        project_id='proj',
+        title='follow-up',
+        status='pending',
+        relation=ChildRelation.SPAWNED_FROM,
+        declared_files_total=1,
+        declared_files_missing_from_main=('gone.py',),
+        declared_files_missing_from_main_total=1,
+        depends_on_superseder=False,
+        named_superseder=False,
+        has_live_children=False,
+        escalation_id='esc-3-1',
+    )
+
+
+def test_evidence_and_cancel_children_round_trip_onto_the_filed_record(tmp_path):
+    evidence = [{'observation': 'C7 pending', 'measured_at': '2026-12-06T00:00:00+00:00',
+                 'ref': 'task:proj:7'}]
+    cancel_children = rows_to_json([_child_row()])
+
+    filed_id = file_reconciler_l1(
+        EscalationQueue,
+        _root(tmp_path),
+        task_id='3',
+        severity='blocking',
+        category='scope_violation',
+        summary='S',
+        detail='D',
+        suggested_action='/cancel-with-children 3 --late',
+        evidence=evidence,
+        cancel_children=cancel_children,
+    )
+
+    record = EscalationQueue(escalation_queue_dir(tmp_path)).get(filed_id)
+    assert record.level == 1
+    assert record.evidence == evidence
+    assert record.cancel_children == cancel_children
+    assert [ChildRow.model_validate(row) for row in record.cancel_children] == [_child_row()]
+
+
+def test_a_filing_without_evidence_or_children_leaves_both_at_their_defaults(tmp_path):
+    filed_id = _file(_root(tmp_path))
+
+    record = EscalationQueue(escalation_queue_dir(tmp_path)).get(filed_id)
+    assert record.evidence == []
+    assert record.cancel_children is None
 
 
 def test_files_into_the_layout_escalation_queue_when_relocated(
