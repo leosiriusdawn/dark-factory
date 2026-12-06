@@ -99,6 +99,7 @@ async def test_set_payload_merges_and_advances_updated_at(
 
     record = await _stored(qdrant, mock_config)
     payload = record.payload
+    assert payload is not None
     assert payload['topic'] == 'new'
     for key in ('kind', 'category', 'created_at', 'data'):
         assert payload[key] == ORIGINAL_PAYLOAD[key]
@@ -116,6 +117,7 @@ async def test_delete_payload_removes_exactly_the_keys_and_advances_updated_at(
     after = datetime.now(UTC)
 
     payload = (await _stored(qdrant, mock_config)).payload
+    assert payload is not None
     assert 'topic' not in payload
     for key in ('kind', 'category', 'created_at', 'data'):
         assert payload[key] == ORIGINAL_PAYLOAD[key]
@@ -135,6 +137,7 @@ async def test_overwrite_payload_replaces_and_supersedes_a_stale_updated_at(
     after = datetime.now(UTC)
 
     payload = (await _stored(qdrant, mock_config)).payload
+    assert payload is not None
     assert 'kind' not in payload
     assert payload['topic'] == 'new'
     assert payload['created_at'] == ORIGINAL_PAYLOAD['created_at']
