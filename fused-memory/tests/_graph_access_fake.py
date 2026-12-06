@@ -6,7 +6,8 @@
 ``make_graph_mock`` builds in the production ``BudgetedGraph``, so the budget
 under test is the real one. ``HangingRawGraph`` is the raw graph that never
 answers, for proving a call is budgeted, and ``with_backend_budgets`` gives a
-config the tiny budgets such a proof waits on.
+config the tiny budgets such a proof waits on. ``fake_falkordb`` is the
+FalkorDB connection a real driver runs over, answering from the same mapping.
 
 They live here rather than in ``conftest.py`` for the reason
 ``_graphiti_fake.py`` gives: a uniquely named ``tests/_*.py`` module cannot
@@ -19,6 +20,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Iterable, Mapping
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 from fused_memory.backends.graph_access import BudgetedGraph, GraphAccess, GraphHandle
 from fused_memory.config.schema import FusedMemoryConfig, QueueConfig
@@ -32,6 +34,24 @@ def wired_graph(graphs: Mapping[str, Any], name: str) -> Any:
     if name not in graphs:
         raise KeyError(f'no graph wired for {name!r}; wired: {sorted(graphs)}')
     return graphs[name]
+
+
+def fake_falkordb(
+    graphs: Mapping[str, Any] | None = None, *, listing: Iterable[str] | None = None,
+) -> MagicMock:
+    """A FalkorDB connection double over *graphs*.
+
+    ``select_graph(name)`` answers ``wired_graph(graphs, name)``. ``list_graphs()``
+    answers *listing* verbatim when one is given, else the wired names.
+    """
+    wired: Mapping[str, Any] = {} if graphs is None else graphs
+    names = None if listing is None else tuple(listing)
+    falkor = MagicMock()
+    falkor.select_graph.side_effect = lambda name: wired_graph(wired, name)
+    falkor.list_graphs = AsyncMock(
+        side_effect=lambda: sorted(wired) if names is None else list(names),
+    )
+    return falkor
 
 
 def with_backend_budgets(
