@@ -621,6 +621,26 @@ def test_a_tree_clock_leaves_out_a_descendants_queue_stint_while_the_root_waits_
     assert root_clock() == pytest.approx(6.0)
 
 
+def test_a_tree_clock_leaves_out_the_queue_stint_of_a_descendant_of_a_descendant() -> None:
+    """The root and its child both wait, not runnable, throughout. The
+    child's own child is born at 1 s and queued for a CPU in one stint until
+    4 s, when the kernel credits it; it exits at 5 s. As with a child, the 3 s
+    of that stint are not the tree's own."""
+    host = _tree(
+        _child(_Segment(0.5, "S")),
+        _ScriptedProcess(
+            parent=_CHILD_PIDS[0],
+            segments=(_Segment(1.0, "R"), _Segment(4.0, "S", credited=3.0)),
+            exits_at=5.0,
+        ),
+    )
+    clock = ProcessTreeOwnTimeClock(_ROOT_PID, host=host)
+
+    readings = _read_every_poll_interval(host, clock, until=6.0)
+
+    assert readings[-1] == pytest.approx((6.0, 3.0), abs=_POLL_INTERVAL_S)
+
+
 def test_a_tree_clock_keeps_deducting_the_queue_time_of_a_descendant_that_has_exited() -> None:
     """The child, not runnable, is credited 2 s of run delay between 1 s and
     3 s and exits at 4 s; once it is gone, its run delay still leaves 2 s of
@@ -651,14 +671,29 @@ def test_a_tree_clock_counts_all_the_time_a_descendant_spends_blocked_on_its_own
     assert readings == [(now, pytest.approx(now)) for now, _ in readings]
 
 
-def test_a_tree_clock_never_runs_backwards_nor_faster_than_the_wall_clock() -> None:
-    """Three children are queued for a CPU at once between 1 s and 3 s, so the
-    tree is credited three times the run delay that passes. Its own time can
-    stand still but never fall, and never gain more than the time that passed."""
-    queued_together = _child(
-        _Segment(1.0, "R", run_delay_rate=1.0), _Segment(3.0, "S"), exits_at=4.0
-    )
-    host = _tree(queued_together, queued_together, queued_together)
+@pytest.mark.parametrize(
+    "children",
+    [
+        pytest.param(
+            (_child(_Segment(1.0, "R", run_delay_rate=1.0), _Segment(3.0, "S"), exits_at=4.0),) * 3,
+            id="three-queued-together",
+        ),
+        pytest.param(
+            (_child(_Segment(1.0, "R"), _Segment(3.0, "S", credited=1.0), exits_at=4.0),),
+            id="credited-less-than-its-uncredited-bound",
+        ),
+    ],
+)
+def test_a_tree_clock_never_runs_backwards_nor_faster_than_the_wall_clock(
+    children: tuple[_ScriptedProcess, ...],
+) -> None:
+    """Its own time can stand still but never fall, and never gain more than
+    the time that passed: not when three children are queued for a CPU at once
+    between 1 s and 3 s, so the tree is credited three times the run delay that
+    passes; nor when a child runnable with its times still from 1 s to 3 s,
+    which may all be one queue stint, is then credited only 1 s of it, so the
+    time the tree may have spent queued falls."""
+    host = _tree(*children)
     clock = ProcessTreeOwnTimeClock(_ROOT_PID, host=host)
 
     readings = _read_every_poll_interval(host, clock, until=5.0)
@@ -698,13 +733,14 @@ def test_a_tree_clock_deducts_the_run_delay_a_descendant_was_credited_before_it_
 def test_a_tree_clock_reads_on_when_a_listed_descendant_is_gone_before_it_is_read(
     gone_when_read: type[OSError],
 ) -> None:
-    """The child is listed, but gone once read, so it leaves no time out."""
+    """The child is listed, but gone once read, so neither it nor the child
+    still listed under it leaves any time out."""
+    queued_throughout = (_Segment(0.0, "R", run_delay_rate=1.0),)
     host = _tree(
         _ScriptedProcess(
-            parent=_ROOT_PID,
-            segments=(_Segment(0.0, "R", run_delay_rate=1.0),),
-            gone_when_read=gone_when_read,
+            parent=_ROOT_PID, segments=queued_throughout, gone_when_read=gone_when_read
         ),
+        _ScriptedProcess(parent=_CHILD_PIDS[0], segments=queued_throughout),
     )
     clock = ProcessTreeOwnTimeClock(_ROOT_PID, host=host)
 
