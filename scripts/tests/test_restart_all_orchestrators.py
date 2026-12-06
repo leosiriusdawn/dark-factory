@@ -1270,14 +1270,17 @@ def test_a_drain_check_that_cannot_run_is_traced_as_the_coerced_absent(tmp_path)
     )
 
 
-def test_stale_heartbeat_restarts_after_zero_grace(tmp_path):
-    """STALE (I4 fail-toward-convergence): a unit whose heartbeat exists but
-    is older than the freshness window still restarts once
-    ORCH_DRAIN_UNKNOWN_GRACE_SECS elapses -- here 0, so immediately."""
+def _assert_stale_heartbeat_restarts_after_zero_grace(
+    tmp_path, *, spawn_latency_secs=None,
+) -> int:
+    """Returns how many interpreter starts the sweep made."""
     fleet_dir = tmp_path / "fleet"
+    trace_path = tmp_path / "drain-poll-trace.tsv"
     bin_dir, state_path = _make_fake_systemctl(
         tmp_path, running_units=[UNIT_R], units={UNIT_R: {"scenario": "fresh"}},
     )
+    if spawn_latency_secs is not None:
+        _install_spawn_latency(bin_dir, spawn_latency_secs)
     _write_heartbeat(fleet_dir, UNIT_R, merge_idle=True, ts_epoch=time.time() - 99999)
 
     result = _run_script(
@@ -1286,6 +1289,7 @@ def test_stale_heartbeat_restarts_after_zero_grace(tmp_path):
             "RESTART_VERIFY_TIMEOUT": "5",
             "ORCH_DRAIN_UNKNOWN_GRACE_SECS": "0",
             "ORCH_DRAIN_FRESH_WINDOW_SECS": "120",
+            "ORCH_DRAIN_POLL_TRACE_FILE": str(trace_path),
         },
     )
 
@@ -1295,6 +1299,52 @@ def test_stale_heartbeat_restarts_after_zero_grace(tmp_path):
     state = _load_state(state_path)
     assert ["--user", "restart", UNIT_R] in state["calls"], (
         f"expected a restart call for {UNIT_R}; got calls={state['calls']!r}"
+    )
+    polls = read_drain_poll_trace(trace_path)
+    assert polls == [("stale", UNIT_R)], (
+        f"at zero grace the gate must poll once, read stale and proceed; ledger={polls!r} "
+        f"stdout={result.stdout!r}"
+    )
+    return len(state["calls"]) + len(polls)
+
+
+def test_stale_heartbeat_restarts_after_zero_grace(tmp_path):
+    """STALE (I4 fail-toward-convergence): a unit whose heartbeat exists but
+    is older than the freshness window still restarts once
+    ORCH_DRAIN_UNKNOWN_GRACE_SECS elapses -- here 0, so immediately."""
+    _assert_stale_heartbeat_restarts_after_zero_grace(tmp_path)
+
+
+# Delays every interpreter start so their sleeps alone outlast a whole-run bound, while each start stays well inside the stall bound.
+_STARVED_STALE_GRACE_SPAWN_LATENCY_SECS = 4
+
+
+@pytest.mark.timing(
+    reason=(
+        "interpreter-start latency is under test: a starved but progressing sweep must "
+        "complete and must not trip the stall bound"
+    ),
+)
+def test_the_zero_grace_stale_restart_completes_when_every_interpreter_start_is_starved(tmp_path):
+    """The offline-lane red of task 12979 (pass 20261206T091859-77417b) made
+    deterministic. The sweep is correct and keeps making progress, so it must
+    complete however slow its interpreter starts are."""
+    started = time.monotonic()
+    starts = _assert_stale_heartbeat_restarts_after_zero_grace(
+        tmp_path, spawn_latency_secs=_STARVED_STALE_GRACE_SPAWN_LATENCY_SECS,
+    )
+    sweep_secs = time.monotonic() - started
+    assert sweep_secs >= starts * _STARVED_STALE_GRACE_SPAWN_LATENCY_SECS, (
+        f"the sweep made {starts} interpreter starts (fake systemctl calls plus drain_check.py "
+        f"polls) in {sweep_secs:.2f}s, under {_STARVED_STALE_GRACE_SPAWN_LATENCY_SECS}s each: the "
+        "latency shim did not delay them, so this test is not starved and proves nothing"
+    )
+    assert starts * _STARVED_STALE_GRACE_SPAWN_LATENCY_SECS > _SWEEP_STALL_TIMEOUT_SECS, (
+        f"{starts} starved interpreter starts sleep only "
+        f"{starts * _STARVED_STALE_GRACE_SPAWN_LATENCY_SECS}s in all, inside the "
+        f"{_SWEEP_STALL_TIMEOUT_SECS}s stall bound, so a whole-run bound of that size "
+        "would not have killed this sweep either and this guard proves nothing; raise "
+        "_STARVED_STALE_GRACE_SPAWN_LATENCY_SECS"
     )
 
 
