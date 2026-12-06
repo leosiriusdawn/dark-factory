@@ -4,7 +4,6 @@ config.strict_mcp_config (task 10451)."""
 from __future__ import annotations
 
 from pathlib import Path
-from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -15,7 +14,6 @@ from _review_checkpoint_root import review_scratch_root
 from shared.cli_invoke import AgentResult
 
 from orchestrator.config import OrchestratorConfig
-from orchestrator.event_store import EventStore
 from orchestrator.review_checkpoint import ReviewCheckpoint
 from orchestrator.verify import VerifyResult
 
@@ -41,7 +39,7 @@ def _make_checkpoint(*, strict_mcp_config: bool, project_root: Path) -> ReviewCh
     mcp.mcp_config_json.return_value = {'mcpServers': {}}
 
     checkpoint = ReviewCheckpoint(config, mcp=mcp, usage_gate=None)
-    checkpoint.event_store = cast(EventStore, _RecordingEventStore())
+    checkpoint.event_store = _RecordingEventStore()
     return checkpoint
 
 
