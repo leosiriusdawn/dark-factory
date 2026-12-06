@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock
 import pytest
 from _orch_helpers import HermeticMcpSession
 from _park_test_helpers import make_task
+from escalation.queue import EscalationQueue
 from shared.task_read import TaskAbsent, TaskFound, TaskRead
 
 from orchestrator.attempt_register import AttemptOrigin
@@ -85,11 +86,14 @@ def build_rig(
     project_root: Path | None = None,
     pinned: tuple[str, ...] = (),
     time_source: Callable[[], float] | None = None,
+    escalations: Path | None = None,
 ) -> Rig:
     """A started Scheduler whose status writes are mocked.
 
     *project_root* defaults to *tmp_path*; each id in *pinned* is pinned in
     order; *time_source* is the monotonic clock (the real one when None).
+    *escalations*, when given, is the escalation queue's directory, wired
+    before start-up as the harness wires it.
     """
     config = OrchestratorConfig(
         project_root=project_root or tmp_path,
@@ -111,6 +115,8 @@ def build_rig(
         event_store=store,
         override_store=overrides,
     )
+    if escalations is not None:
+        scheduler.escalation_queue = EscalationQueue(escalations)
     scheduler.finish_startup()
     monkeypatch.setattr(scheduler, 'set_task_status', AsyncMock())
     return Rig(scheduler=scheduler, store=store)

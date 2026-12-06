@@ -39,8 +39,9 @@ from orchestrator.attempt_register import AttemptId, AttemptState
 from orchestrator.event_store import EventType
 from orchestrator.lock_table import EdgeKind
 from orchestrator.pin_reservation import Blocker, BlockerKind
-from orchestrator.queued_work_claim import QueuedWorkRefusal
+from orchestrator.queued_work_claim import QueuedWorkRefusal, storm_escape_l1
 from orchestrator.scheduler import BlastRadiusResult
+from orchestrator.sentinel_l1 import SentinelL1, file_sentinel_l1
 
 pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.asyncio, pytest.mark.medium]
 
@@ -777,6 +778,71 @@ class TestRow15TheStormEscape:
 
         assert rig.scheduler.attempts.current('D') is None
         assert rig.scheduler.queued_work_refusal('D') is QueuedWorkRefusal.STORM_ESCAPE
+
+
+STORM_ESCAPE_DEFECT = 'explore:20261206T004203:3'
+
+
+class TestEveryEndOfAStormEscapeResolvesItsEscalation:
+    """An open storm escalation exists exactly while its task is escaped, whichever way the escape ends."""
+
+    def _rig(self, tmp_path, monkeypatch) -> Rig:
+        rig = build_rig(tmp_path, monkeypatch, escalations=tmp_path / 'escalations')
+        rig.scheduler.config.early_start.requeue_streak_alert = 3
+        rig.sealed('S', 'f.py')
+        return rig
+
+    def _escape(self, rig: Rig) -> None:
+        for _ in range(3):
+            rig.scheduler.note_uncounted_requeue('N')
+        assert len(_storm_escalations(rig)) == 1
+
+    @pytest.mark.defect(STORM_ESCAPE_DEFECT)
+    async def test_a_fresh_scheduler_closes_the_storm_escalation_a_restart_orphaned(
+        self, tmp_path, monkeypatch,
+    ):
+        left = EscalationQueue(tmp_path / 'escalations')
+        file_sentinel_l1(left, storm_escape_l1('N', 3))
+        file_sentinel_l1(left, SentinelL1('__other__', 'infra_issue', 'another condition', 'Held.', 'none'))
+
+        rig = build_rig(tmp_path, monkeypatch, escalations=tmp_path / 'escalations')
+
+        assert _storm_escalations(rig) == []
+        queue = rig.scheduler.escalation_queue
+        assert queue is not None
+        assert [esc.task_id for esc in queue.get_pending()] == ['__other__']
+
+    @pytest.mark.defect(STORM_ESCAPE_DEFECT)
+    async def test_clearing_an_escaped_tasks_requeue_count_resolves_its_escalation(
+        self, tmp_path, monkeypatch,
+    ):
+        rig = self._rig(tmp_path, monkeypatch)
+        self._escape(rig)
+
+        rig.scheduler.clear_requeue_count('N')
+
+        assert _storm_escalations(rig) == []
+        await dispatch(rig, pending('N', 'f.py'), running('S', 'f.py'))
+        assert _built_on(rig, 'N') == [('S', LOCK)]
+
+    @pytest.mark.defect(STORM_ESCAPE_DEFECT)
+    @pytest.mark.parametrize('status', ['done', 'cancelled', 'blocked'])
+    async def test_an_escaped_task_the_store_reports_finished_has_its_escalation_resolved(
+        self, tmp_path, monkeypatch, status,
+    ):
+        rig = self._rig(tmp_path, monkeypatch)
+        self._escape(rig)
+        store_rows(rig.scheduler, statuses={'N': status})
+        offer(rig.scheduler, running('S', 'f.py'))
+
+        assert await rig.scheduler.acquire_next() is None
+
+        if status == 'blocked':
+            assert len(_storm_escalations(rig)) == 1
+            return
+        assert _storm_escalations(rig) == []
+        await dispatch(rig, pending('N', 'f.py'), running('S', 'f.py'))
+        assert _built_on(rig, 'N') == [('S', LOCK)]
 
 
 class TestRow15TheStormEscapeOverRealCycles:
