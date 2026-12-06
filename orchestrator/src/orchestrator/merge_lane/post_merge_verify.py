@@ -23,6 +23,7 @@ from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from orchestrator import chronic_flake
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.flake_recorder import record_merge_flake_suppression
 from orchestrator.git_ops import GitOps
@@ -728,18 +729,18 @@ class _PostMergeVerify:
         return dataclasses.replace(spec, verify_env={**spec.verify_env, **retry_env})
 
     async def _record_observations(self, attempts: list[VerifyResult]) -> None:
-        """Record EVERY attempt's flake observation, oldest first (task ε).
+        """Record EVERY attempt's flake observations, oldest first (task ε).
 
         A superseded attempt's VERDICT is dead, but its OBSERVATION is not
         (§5.5 — record the observation, not the remedy): an attempt whose
         SCOPED red was suppressed can still come back failing on the unscoped
         gate or on ENOSPC and be retried.  §8.3's dedup keeps a replay
-        idempotent, and each attempt stamps its own ``observed_at``.
+        idempotent, and each attempt stamps its own ``observed_at``.  An
+        attempt carrying neither a suppression nor a chronic marker records
+        nothing, so every attempt is handed over unfiltered.
         """
-        for superseded in attempts[:-1]:
-            if getattr(superseded, 'flake_suppression', None) is not None:
-                await self._record_observation(superseded)
-        await self._record_observation(attempts[-1])
+        for attempt in attempts:
+            await self._record_observation(attempt)
 
     async def _record_observation(self, result: VerifyResult) -> None:
         """Record whatever flake observation *result* carries (PRD task ε, §5.8).
@@ -750,8 +751,10 @@ class _PostMergeVerify:
         sits alongside an ``EventStore``, an escalation queue,
         ``project_root``, ``merge_sha`` and ``task_id`` at once — which makes
         the ``flake_occurrence`` row, the ``merge_flake_suppressed`` fact and
-        the INV-4 storm-streak bump unconditional BY CONSTRUCTION.  Never
-        raises (the recorder owns that guarantee).
+        the INV-4 storm-streak bump unconditional BY CONSTRUCTION.  reify's
+        chronic-flaky WARNING lines in the output are recorded here too, as
+        ``chronic_marker`` occurrences (plans/flake-ledger-prd.md §5.10).
+        Never raises (the recorders own that guarantee).
         """
         await record_merge_flake_suppression(
             result,
@@ -761,6 +764,10 @@ class _PostMergeVerify:
             task_id=self.task_id,
             event_store=self.event_store,
             escalation_queue=self.escalation_queue,
+        )
+        await chronic_flake.record_chronic_markers(
+            result.test_output, self.req.config,
+            head_sha=self.merge_sha, observing_task_id=self.task_id,
         )
 
     def _cross_check_remote(self, verify: VerifyResult) -> VerifyRunner | None:
