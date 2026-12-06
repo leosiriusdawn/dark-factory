@@ -57,6 +57,7 @@ from escalation.abandon_children import (
     PreflightVerdict,
     Refused,
     WouldRefuse,
+    cascade_task_ids,
     parse_abandon_dispositions,
     unverified,
 )
@@ -565,15 +566,10 @@ def _granted_files_blocker(harness: Any | None, task_id: str) -> GrantDelivery |
 NO_ORCHESTRATOR_TASK_STATUS_EFFECT = 'none_no_orchestrator'
 
 
-def _cascade_task_ids(rec: Escalation, pending_members: Sequence[Escalation]) -> list[str]:
-    """The head's task id, then each pending member's: every task the abandon cancels, once."""
-    return list(dict.fromkeys([rec.task_id, *(member.task_id for member in pending_members)]))
-
-
 def _abandon_preflight(
     harness: Any | None,
     rec: Escalation,
-    pending_members: Sequence[Escalation],
+    members: Sequence[Escalation | None],
     dispositions: AbandonDispositions,
 ) -> PreflightVerdict | None:
     """Ask *harness* whether the abandon's cancels would be refused; None with no orchestrator.
@@ -591,7 +587,7 @@ def _abandon_preflight(
     if not callable(probe):
         logger.debug('harness has no cancel_children_blocker; abandon of %s not probed', rec.id)
         return Clear()
-    task_ids = _cascade_task_ids(rec, pending_members)
+    task_ids = cascade_task_ids(rec, members)
     try:
         verdict = probe(task_ids, dispositions)
     except Exception as exc:
@@ -3054,8 +3050,9 @@ def create_server(
         # acknowledge_declared_pins-as-a-list was shaped to prevent.  The target
         # needs the filter for the same reason a member does — queue.get falls
         # back to the ARCHIVE, so `rec` itself may already be closed.
+        members = [queue.get(member_id) for member_id in rec.members]
         pending_members = [
-            member for member in map(queue.get, rec.members)
+            member for member in members
             if member is not None and member.status == 'pending'
         ]
         candidates = [rec, *pending_members] if rec.status == 'pending' else pending_members
@@ -3082,7 +3079,7 @@ def create_server(
         # here is the last point at which nothing has been written.
         preflight: PreflightVerdict | None = None
         if action == ABANDON_ACTION and rec.status == 'pending':
-            preflight = _abandon_preflight(harness, rec, pending_members, dispositions)
+            preflight = _abandon_preflight(harness, rec, members, dispositions)
             if isinstance(preflight, Refused):
                 return {**preflight.payload, 'code': preflight.payload['error']}
 

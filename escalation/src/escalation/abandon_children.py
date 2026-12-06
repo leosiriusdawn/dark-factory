@@ -6,7 +6,7 @@ writes nothing. Contract: plans/cancel-with-children-prd.md §4.12.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
@@ -32,9 +32,10 @@ from shared.cancel_dispositions import (
     qualified_task_ref,
     rows_to_json,
 )
+from shared.eval_lane import eval_lane_provenance
 from shared.task_statuses import TERMINAL
 
-from escalation.models import Escalation, EvidenceEntry
+from escalation.models import Escalation, EvidenceEntry, cascade_resolved_by
 
 __all__ = [
     'ABANDON_ACTION',
@@ -47,6 +48,7 @@ __all__ = [
     'WouldRefuse',
     'cascade_order',
     'cascade_task_args',
+    'cascade_task_ids',
     'child_row_evidence',
     'parse_abandon_dispositions',
     'preflight_verdict',
@@ -350,6 +352,18 @@ class TaskCancelArgs:
         return cls(
             children=escalation.children or None, superseded_by=escalation.superseded_by or None
         )
+
+
+def cascade_task_ids(head: Escalation, members: Iterable[Escalation | None]) -> list[str]:
+    """The tasks an abandoned L2 cancels: its own, then each member's that is still open or that its cascade closed; an eval-lane member names a production task it must not touch."""
+    closed_by_head = cascade_resolved_by(head.id)
+    member_tasks = [
+        member.task_id for member in members
+        if member is not None
+        and (member.status == 'pending' or member.resolved_by == closed_by_head)
+        and eval_lane_provenance(member.task_id, member.worktree) is None
+    ]
+    return list(dict.fromkeys([head.task_id, *member_tasks]))
 
 
 def _cascade_children(

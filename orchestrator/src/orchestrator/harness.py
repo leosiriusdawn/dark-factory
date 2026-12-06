@@ -17757,7 +17757,7 @@ class Harness:
         """Cancel every task *head*'s abandon covers, children before parents (PRD §4.12)."""
         steps = await abandon_cascade.cascade_steps(
             self.scheduler,
-            abandon_cascade.cascade_task_ids(self._escalation_queue, head),
+            abandon_cascade.read_cascade_task_ids(self._escalation_queue, head),
             children_json=head.children,
             superseded_by=head.superseded_by,
         )

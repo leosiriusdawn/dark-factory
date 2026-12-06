@@ -24,19 +24,19 @@ from escalation.abandon_children import (
     ViewUnavailable,
     cascade_order,
     cascade_task_args,
+    cascade_task_ids,
     child_row_evidence,
     preflight_verdict,
     unverified,
 )
 from escalation.categories import EscalationCategory
-from escalation.models import Escalation, EvidenceEntry, cascade_resolved_by
+from escalation.models import Escalation, EvidenceEntry
 from shared.cancel_dispositions import (
     CANCEL_CHILDREN_SKILL,
     CancelChildrenRefusalCode,
     CancelChildrenView,
     rows_to_json,
 )
-from shared.eval_lane import eval_lane_provenance
 from shared.task_submit import looks_like_task_id
 
 from orchestrator.born_at_l2 import BornAtL2Alarm, file_deduped_born_at_l2
@@ -52,11 +52,11 @@ __all__ = [
     'PREFLIGHT_TIMEOUT_SECS',
     'CascadeStep',
     'cascade_steps',
-    'cascade_task_ids',
     'fetch_views',
     'file_abandon_refusal',
     'preflight',
     'preflight_from_worker_thread',
+    'read_cascade_task_ids',
     'run_cascade',
 ]
 
@@ -135,18 +135,10 @@ def preflight_from_worker_thread(
         return unverified(f'the pre-flight raised {exc!r}', task_id=head)
 
 
-def cascade_task_ids(queue: EscalationQueue | None, head: Escalation) -> list[str]:
-    """The tasks an abandoned L2 cancels: its own, then each member's that it closed or
-    that is still open. An eval-lane member names a production task it must not touch."""
-    closed_by_head = cascade_resolved_by(head.id)
+def read_cascade_task_ids(queue: EscalationQueue | None, head: Escalation) -> list[str]:
+    """:func:`cascade_task_ids` of *head* over its member records as *queue* reads them."""
     members = [] if queue is None else [queue.get(member) for member in head.members]
-    member_tasks = [
-        member.task_id for member in members
-        if member is not None
-        and (member.status == 'pending' or member.resolved_by == closed_by_head)
-        and eval_lane_provenance(member.task_id, member.worktree) is None
-    ]
-    return list(dict.fromkeys([head.task_id, *member_tasks]))
+    return cascade_task_ids(head, members)
 
 
 @dataclass(frozen=True)
