@@ -1674,7 +1674,8 @@ def _fuse_and_filter(
     Mem0 hits are already category-scoped server-side (``Mem0Backend.search``
     pushdown, task 1083), so the filter is defence-in-depth for them.  A
     Graphiti hit with no category survives when *categories* overlaps
-    ``GRAPHITI_PRIMARY``, and takes that category when the overlap is one.
+    ``GRAPHITI_PRIMARY``, and when the overlap is one it is replaced by a copy
+    carrying that category.  Never mutates *hits* or any element of it.
     """
     def sort_key(r: MemoryResult) -> tuple[float, int, int]:
         primary_rank = 0 if r.source_store == primary_store else 1
@@ -1694,12 +1695,15 @@ def _fuse_and_filter(
             and graphiti_overlap
         )
     ]
-    if len(graphiti_overlap) == 1:
-        inferred = next(iter(graphiti_overlap))
-        for r in ranked:
-            if r.source_store == SourceStore.graphiti and r.category is None:
-                r.category = inferred
-    return ranked
+    if len(graphiti_overlap) != 1:
+        return ranked
+    inferred = next(iter(graphiti_overlap))
+    return [
+        r.model_copy(update={'category': inferred})
+        if r.source_store == SourceStore.graphiti and r.category is None
+        else r
+        for r in ranked
+    ]
 
 
 class DescendantScan(NamedTuple):
