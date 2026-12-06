@@ -77,6 +77,11 @@ pytestmark = pytest.mark.medium
 
 BANNER = AutoReasonCode.member_carries_correction_banner
 
+# recon_ledger calibration rows that ended 'fail': attempt 2, 2026-12-03, gpt-6.1-sol at api.openai.com.
+FAILED_CALIBRATION_IDENTITIES = frozenset({
+    'ffc01af6b5eadfbe617d42d1db658f7f167c73114420693ccd582afec4fedec2',
+})
+
 
 def _member(member_id: str, text: str = 'a lesson', category: str = 'procedural_knowledge'):
     return MemberInput(id=member_id, category=category, text=text)
@@ -289,6 +294,15 @@ class TestIdentity:
         assert adjudicator_identity(AdjudicatorSettings.from_config(base)) != (
             adjudicator_identity(AdjudicatorSettings.from_config(other))
         )
+
+    def test_the_shipped_identity_is_not_one_whose_calibration_failed(
+        self, tmp_path, monkeypatch,
+    ) -> None:
+        monkeypatch.setenv('CONFIG_PATH', str(tmp_path / 'missing.yaml'))
+        live = dataclasses.replace(
+            AdjudicatorSettings.from_config(FusedMemoryConfig()), endpoint_host='api.openai.com',
+        )
+        assert adjudicator_identity(live) not in FAILED_CALIBRATION_IDENTITIES
 
 
 class TestParseVerdict:
