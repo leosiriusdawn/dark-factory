@@ -20,7 +20,7 @@ from enum import Enum, StrEnum
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, ClassVar, cast
 
-from escalation.abandon_children import AbandonDispositions, PreflightVerdict
+from escalation.abandon_children import AbandonDispositions, PreflightVerdict, TaskCancelArgs
 from escalation.actionable_l1 import actionable_l1s
 from escalation.categories import EscalationCategory
 from escalation.disposition import ExitKind
@@ -280,6 +280,7 @@ from orchestrator.run_slots import DispatchScope, RunSlots
 from orchestrator.run_store import RunExitReason, RunStore
 from orchestrator.scheduled_deploy_settle import ScheduledDeploySettler
 from orchestrator.scheduler import (
+    CancelChildrenRejection,
     Scheduler,
     SchedulerCallbacks,
     SetTaskStatusRejected,
@@ -17710,6 +17711,9 @@ class Harness:
                     self._restart_recut_ruling(escalation, parent)
                     if action == 'restart' else None
                 ),
+                cancel=(
+                    TaskCancelArgs.from_record(escalation) if action == 'abandon' else None
+                ),
             ),
             label=(
                 f'action-teardown task {escalation.task_id} '
@@ -17725,6 +17729,7 @@ class Harness:
         *,
         escalation_id: str,
         recut: recut_ruling.RecutRuling | None = None,
+        cancel: TaskCancelArgs | None = None,
     ) -> None:
         """Async helper: execute a non-resume resolution action on a task.
 
@@ -17757,9 +17762,12 @@ class Harness:
             if the task transitions terminally between the recheck and the write.
           - park:    task must be non-terminal; target='blocked'.  Same TOCTOU note.
             Quiescence from the open L2 escalation (Fix #1b skip gate), not from status.
-          - abandon: task must be non-terminal; target='cancelled'.  SetTaskStatusRejected
-            is redundant here (cancelled is terminal and the scheduler's terminal-exit
-            gate would also catch it), but the recheck still avoids a no-op write.
+          - abandon: task must be non-terminal; target='cancelled'.  The write carries
+            ``cancel``'s cancel-with-children arguments.  A CancelChildrenRejection
+            leaves the status unchanged and skips the kill: the refusal is re-filed as
+            a born-at-L2 (``abandon_cascade.py::file_abandon_refusal``) so the
+            still-blocked task has an owner.  Any other SetTaskStatusRejected is
+            logged, and the recheck still avoids a no-op write.
 
         Suppression scope — why suppressing only 'blocked' writes is correct (C3.2):
           A workflow paused at an escalation-event wait has already written 'in-progress'
@@ -17849,7 +17857,24 @@ class Harness:
             self._action_teardown_tasks[task_id] += 1
         try:
             try:
-                await self.scheduler.set_task_status(task_id, target_status)
+                await self.scheduler.set_task_status(
+                    task_id, target_status, **(cancel.kwargs() if cancel else {}),
+                )
+            except CancelChildrenRejection as refusal:
+                logger.warning(
+                    'action-teardown %s: set_task_status(%s, %s) refused by the '
+                    'cancel-with-children gate (%s): re-filing for a human',
+                    action, task_id, target_status, refusal.code.value,
+                )
+                abandon_cascade.file_abandon_refusal(
+                    self._escalation_queue,
+                    refusal,
+                    task_id=task_id,
+                    escalation_id=escalation_id,
+                    event_store=self.event_store,
+                    filing_claimant_run_id=self._filing_claimant_run_id,
+                )
+                return
             except SetTaskStatusRejected as e:
                 logger.warning(
                     'action-teardown %s: set_task_status(%s, %s) rejected: %s',

@@ -1,7 +1,8 @@
 """Run an abandon's cancels against fused-memory.
 
-Reads the cascade's get_cancel_children views and judges the pre-flight over them;
-stateless functions that take the scheduler and loop they use. The pure decisions are
+Reads the cascade's get_cancel_children views and judges the pre-flight over them, and
+re-files a cancel the gate refuses late; stateless functions that take the scheduler,
+loop and queue they use. The pure decisions are
 escalation/src/escalation/abandon_children.py; the contract is
 plans/cancel-with-children-prd.md §4.12.
 """
@@ -11,23 +12,41 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Sequence
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 
 from escalation.abandon_children import (
     AbandonDispositions,
     Clear,
     PreflightVerdict,
     ViewUnavailable,
+    child_row_evidence,
     preflight_verdict,
     unverified,
 )
-from shared.cancel_dispositions import CancelChildrenView
+from escalation.categories import EscalationCategory
+from escalation.models import Escalation, EvidenceEntry
+from shared.cancel_dispositions import (
+    CANCEL_CHILDREN_SKILL,
+    CancelChildrenRefusalCode,
+    CancelChildrenView,
+    rows_to_json,
+)
 from shared.task_submit import looks_like_task_id
 
-from orchestrator.scheduler import Scheduler
+from orchestrator.born_at_l2 import BornAtL2Alarm, file_deduped_born_at_l2
+from orchestrator.scheduler import CancelChildrenRejection, Scheduler
+
+if TYPE_CHECKING:
+    from escalation.queue import EscalationQueue
+
+    from orchestrator.event_store import EventStore
 
 __all__ = [
+    'ABANDON_REFUSAL_ROLE',
     'PREFLIGHT_TIMEOUT_SECS',
     'fetch_views',
+    'file_abandon_refusal',
     'preflight',
     'preflight_from_worker_thread',
 ]
@@ -35,6 +54,7 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 PREFLIGHT_TIMEOUT_SECS = 10.0
+ABANDON_REFUSAL_ROLE = 'harness-abandon-cancel-children'
 
 
 async def fetch_views(
@@ -104,3 +124,81 @@ def preflight_from_worker_thread(
     except Exception as exc:
         logger.warning('abandon pre-flight of %s raised', list(task_ids), exc_info=True)
         return unverified(f'the pre-flight raised {exc!r}', task_id=head)
+
+
+def _refusal_summary(rejection: CancelChildrenRejection) -> str:
+    if rejection.code is CancelChildrenRefusalCode.UNDISPOSITIONED:
+        undispositioned = rejection.payload.get('undispositioned') or []
+        count = rejection.payload.get('undispositioned_total', len(undispositioned))
+        return f'abandon refused: {count} undispositioned children'
+    return f'abandon refused: {rejection.code.value}'
+
+
+def _refusal_detail(rejection: CancelChildrenRejection, task_id: str) -> str:
+    return (
+        f"The cancel of task {task_id} that an abandon asked for was refused "
+        f"({rejection.code.value}), so the task's status was left unchanged.\n\n"
+        f"{rejection.payload.get('hint', '')}\n\n"
+        f'Remedy: decide each child with {CANCEL_CHILDREN_SKILL} {task_id}, then resolve '
+        "this escalation with action='abandon' and children={...}."
+    )
+
+
+_PAYLOAD_FRAME = frozenset({'success', 'error', 'error_type', 'task_id', 'hint'})
+
+
+def _refusal_evidence(
+    rejection: CancelChildrenRejection, *, escalation_id: str, measured_at: str,
+) -> list[EvidenceEntry]:
+    """One entry per refused child row; with none, one entry carrying the refusal's fields."""
+    if rejection.rows:
+        return [child_row_evidence(row, measured_at=measured_at) for row in rejection.rows]
+    fields = ', '.join(
+        f'{name}={rejection.payload[name]!r}'
+        for name in sorted(rejection.payload) if name not in _PAYLOAD_FRAME
+    )
+    return [EvidenceEntry(
+        observation=(
+            f"set_task_status({rejection.task_id}, 'cancelled') refused with "
+            f'{rejection.code.value}: {fields}'
+        ),
+        measured_at=measured_at,
+        ref=f'escalation:{escalation_id}',
+    )]
+
+
+def file_abandon_refusal(
+    queue: EscalationQueue | None,
+    rejection: CancelChildrenRejection,
+    *,
+    task_id: str,
+    escalation_id: str,
+    event_store: EventStore | None,
+    filing_claimant_run_id: str | None,
+) -> Escalation | None:
+    """Re-file an abandon whose cancel the gate refused as a born-at-L2 owning the task.
+
+    The task stays blocked with its abandoned escalation closed, so a human gets a new
+    record carrying the refused child rows. Keyed on the abandoned escalation: duplicate
+    arms of one resolution file once.
+    """
+    alarm = BornAtL2Alarm(
+        root_cause=f'abandon-cancel-children-refused:{task_id}:{escalation_id}',
+        task_id=task_id,
+        role=ABANDON_REFUSAL_ROLE,
+        category=EscalationCategory.SCOPE_VIOLATION,
+        suggested_action=CANCEL_CHILDREN_SKILL,
+        created_reason='abandon-cancel-children-refused',
+    )
+    return file_deduped_born_at_l2(
+        queue,
+        alarm,
+        summary=_refusal_summary(rejection),
+        detail=_refusal_detail(rejection, task_id),
+        event_store=event_store,
+        filing_claimant_run_id=filing_claimant_run_id,
+        evidence=_refusal_evidence(
+            rejection, escalation_id=escalation_id, measured_at=datetime.now(UTC).isoformat(),
+        ),
+        cancel_children=rows_to_json(rejection.rows) or None,
+    )
