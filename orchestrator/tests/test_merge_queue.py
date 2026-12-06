@@ -2145,6 +2145,7 @@ class TestSpeculativeMergeWorker:
         async def spy_verify(*args, **kwargs):
             captured_kwargs.append(kwargs)
             result = AsyncMock()
+            result.test_output = ''
             result.passed = True
             result.summary = ''
             return result
@@ -2185,6 +2186,7 @@ class TestSpeculativeMergeWorker:
         async def spy_verify(*args, **kwargs):
             captured_kwargs.append(kwargs)
             result = AsyncMock()
+            result.test_output = ''
             result.passed = True
             result.summary = ''
             return result
@@ -5939,6 +5941,7 @@ class TestMergeVerifyColdTimeout:
         async def spy_verify(*args, **kwargs):
             captured_kwargs.append(kwargs)
             result = AsyncMock()
+            result.test_output = ''
             result.passed = True
             result.summary = ''
             result.timed_out = False
@@ -5976,6 +5979,7 @@ def _mock_verify_timeout():
     """Return a mock that makes run_scoped_verification time out."""
     async def _fake(*args, **kwargs):
         result = AsyncMock()
+        result.test_output = ''
         result.passed = False
         result.summary = 'Verification timed out'
         result.timed_out = True
@@ -6051,6 +6055,7 @@ class TestMergeVerifyTimeoutLoopBreaker:
             nonlocal verify_call_count
             verify_call_count += 1
             result = AsyncMock()
+            result.test_output = ''
             result.passed = False
             result.summary = 'Verification timed out'
             result.timed_out = True
@@ -10612,6 +10617,7 @@ class TestGroupMergeRequestTrainVerifyRole:
         async def spy_verify(*args, **kwargs):
             captured_kwargs.append(kwargs)
             result = AsyncMock()
+            result.test_output = ''
             result.passed = True
             result.summary = ''
             return result
