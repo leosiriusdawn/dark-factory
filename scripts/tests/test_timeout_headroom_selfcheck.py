@@ -472,6 +472,14 @@ def test_a_finding_whose_slot_is_not_one_file_name_component_is_refused_at_const
 # ---------------------------------------------------------------------------
 
 _NOW = datetime(2026, 11, 22, 1, 30, tzinfo=UTC)
+# Scan durations judged by the real whole_tree_scan anchor, so a re-anchor moves them with it.
+_SWEEP_ADMISSIBLE_SECS = next(
+    anchor for anchor in registered_anchors() if anchor.anchor_id == 'whole_tree_scan'
+).admissible_worst_secs
+_BREACHING_SCAN_SECS = _SWEEP_ADMISSIBLE_SECS + 50
+_WORSE_SCAN_SECS = _SWEEP_ADMISSIBLE_SECS + 150
+_BETTER_SCAN_SECS = _SWEEP_ADMISSIBLE_SECS + 10
+_CLEAN_SCAN_SECS = 20.0
 _FAMILY_MODULE = """
     import pytest
     from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
@@ -604,7 +612,7 @@ def _selfcheck_run(
 
 
 def test_a_breach_with_no_history_files_exactly_one_escalate_info_in_its_slot(tmp_path: Path) -> None:
-    root = _project(tmp_path, scan_seconds=200.0)
+    root = _project(tmp_path, scan_seconds=_BREACHING_SCAN_SECS)
     escalations = _minting(tmp_path)
 
     result = _selfcheck_run(root, escalations)
@@ -626,23 +634,23 @@ def test_a_breach_with_no_history_files_exactly_one_escalate_info_in_its_slot(tm
 
 def test_a_breach_on_a_remote_runner_is_filed_once_in_the_anchors_unchanged_slot(tmp_path: Path) -> None:
     local_slot = _selfcheck_run(
-        _project(tmp_path / 'local', scan_seconds=200.0), _Escalations(), dry_run=True
+        _project(tmp_path / 'local', scan_seconds=_BREACHING_SCAN_SECS), _Escalations(), dry_run=True
     ).findings[0].slot()
-    root = _project(tmp_path / 'remote', scan_seconds=200.0, remote=True)
+    root = _project(tmp_path / 'remote', scan_seconds=_BREACHING_SCAN_SECS, remote=True)
     escalations = _minting(tmp_path)
 
     result = _selfcheck_run(root, escalations)
 
     assert result.ok, result.failure
     assert result.filed == (local_slot,)
-    assert local_slot == 'timeout-headroom:per_test_headroom:whole_tree_scan:1200'
+    assert local_slot == f'timeout-headroom:per_test_headroom:whole_tree_scan:{WHOLE_TREE_SCAN_TEST_TIMEOUT}'
     (args,) = [args for tool, args in escalations.calls if tool == 'escalate_info']
     evidence = args['evidence']
     assert isinstance(evidence, list)
     assert 'runner laptop' in evidence[0]['observation']
     stamp = json.loads(_config(root).stamp_path.read_text(encoding='utf-8'))
     (anchor,) = [entry for entry in stamp['report']['anchors'] if entry['anchor_id'] == 'whole_tree_scan']
-    assert [(row['runner'], row['seconds']) for row in anchor['worst_by_runner']] == [('laptop', 200.0)]
+    assert [(row['runner'], row['seconds']) for row in anchor['worst_by_runner']] == [('laptop', _BREACHING_SCAN_SECS)]
 
 
 @pytest.mark.parametrize(
@@ -651,7 +659,7 @@ def test_a_breach_on_a_remote_runner_is_filed_once_in_the_anchors_unchanged_slot
 def test_the_corpus_tally_counts_remote_runs_and_runs_cut_coarser_than_the_read_floor(
     tmp_path: Path, remote_floor_secs: float | None, coarse_runs: int
 ) -> None:
-    root = _project(tmp_path, scan_seconds=200.0, remote=True, remote_floor_secs=remote_floor_secs)
+    root = _project(tmp_path, scan_seconds=_BREACHING_SCAN_SECS, remote=True, remote_floor_secs=remote_floor_secs)
     _write_scan_junit(root / 'data' / 'verify-logs' / '7011', 60.0)
 
     result = _selfcheck_run(root, _Escalations(), dry_run=True)
@@ -663,14 +671,14 @@ def test_the_corpus_tally_counts_remote_runs_and_runs_cut_coarser_than_the_read_
     assert corpus.record()['coarse_runs'] == coarse_runs
     lines = result.lines()
     (anchor_line,) = [line for line in lines if line.startswith('anchor whole_tree_scan:')]
-    assert 'per runner: local 60.0s, laptop 200.0s' in anchor_line
+    assert f'per runner: local 60.0s, laptop {_BREACHING_SCAN_SECS}s' in anchor_line
     (corpus_line,) = [line for line in lines if line.startswith('read ')]
     assert 'remote runs: laptop 1' in corpus_line
     assert f'{coarse_runs} cut coarser than the read floor' in corpus_line
 
 
 def test_a_breaching_leg_whose_prefix_spans_directories_is_filed(tmp_path: Path) -> None:
-    root = _project(tmp_path, scan_seconds=20.0)
+    root = _project(tmp_path, scan_seconds=_CLEAN_SCAN_SECS)
     _leg_summary(root, infix='tests_scripts', seconds=300.0, cmd='pytest tests/scripts')
     escalations = _minting(tmp_path)
     legs = selfcheck.LegFacts(budgets={'tests/scripts': 100}, ceilings={'tests/scripts': _SWEEP})
@@ -687,7 +695,7 @@ def test_a_breaching_leg_whose_prefix_spans_directories_is_filed(tmp_path: Path)
 
 
 def test_the_dry_run_report_names_the_ceiling_each_leg_holds(tmp_path: Path) -> None:
-    root = _project(tmp_path, scan_seconds=20.0)
+    root = _project(tmp_path, scan_seconds=_CLEAN_SCAN_SECS)
     _leg_summary(root, infix='tests_scripts', seconds=300.0, cmd='pytest tests/scripts')
     legs = selfcheck.LegFacts(budgets={'tests/scripts': 100, 'cockpit': 600}, ceilings={'tests/scripts': _LONGER})
 
@@ -702,7 +710,7 @@ def test_the_dry_run_report_names_the_ceiling_each_leg_holds(tmp_path: Path) -> 
 
 
 def test_a_breach_whose_slot_has_history_is_skipped_and_reported(tmp_path: Path) -> None:
-    root = _project(tmp_path, scan_seconds=200.0)
+    root = _project(tmp_path, scan_seconds=_BREACHING_SCAN_SECS)
     slot = _selfcheck_run(root, _Escalations(), dry_run=True).findings[0].slot()
     escalations = _Escalations(history={slot: [{'id': 'esc-7011-1', 'status': 'resolved'}]})
 
@@ -713,12 +721,12 @@ def test_a_breach_whose_slot_has_history_is_skipped_and_reported(tmp_path: Path)
     assert (result.filed, result.skipped) == ((), (slot,))
 
 
-@pytest.mark.parametrize('second_night_seconds', [300.0, 160.0], ids=['worse', 'better'])
+@pytest.mark.parametrize('second_night_seconds', [_WORSE_SCAN_SECS, _BETTER_SCAN_SECS], ids=['worse', 'better'])
 def test_an_unresized_breach_is_filed_once_across_nights_whose_worst_drifts(
     tmp_path: Path, second_night_seconds: float
 ) -> None:
     history: dict[str, list[dict]] = {}
-    first_night = _selfcheck_run(_project(tmp_path / 'night-1', scan_seconds=200.0), _Escalations(history=history))
+    first_night = _selfcheck_run(_project(tmp_path / 'night-1', scan_seconds=_BREACHING_SCAN_SECS), _Escalations(history=history))
     for slot in first_night.filed:
         history[slot] = [{'id': f'esc-{slot}-1', 'status': 'pending'}]
     second = _Escalations(history=history)
@@ -734,7 +742,7 @@ def test_an_unresized_breach_is_filed_once_across_nights_whose_worst_drifts(
 def test_a_row_a_registered_retirement_covers_is_listed_and_files_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    root = _project(tmp_path, scan_seconds=200.0)
+    root = _project(tmp_path, scan_seconds=_BREACHING_SCAN_SECS)
     retirement = RetiredMeasurement('pkg', 'tests.test_m', datetime(2026, 11, 21, tzinfo=UTC), 'task 1')
     monkeypatch.setattr(selfcheck, 'registered_retirements', lambda: (retirement,))
 
@@ -743,13 +751,13 @@ def test_a_row_a_registered_retirement_covers_is_listed_and_files_nothing(
     assert result.report is not None, result.failure
     assert result.findings == ()
     (anchor,) = [report for report in result.report.anchors if report.anchor_id == 'whole_tree_scan']
-    assert [(row.test_id, row.seconds) for row in anchor.retired] == [('tests.test_m::test_scan', 200.0)]
+    assert [(row.test_id, row.seconds) for row in anchor.retired] == [('tests.test_m::test_scan', _BREACHING_SCAN_SECS)]
     (anchor_line,) = [line for line in result.lines() if line.startswith('anchor whole_tree_scan:')]
     assert '1 retired' in anchor_line
 
 
 def test_a_dry_run_calls_no_write_tool_and_writes_no_stamp(tmp_path: Path) -> None:
-    root = _project(tmp_path, scan_seconds=200.0)
+    root = _project(tmp_path, scan_seconds=_BREACHING_SCAN_SECS)
     escalations = _Escalations()
 
     result = _selfcheck_run(root, escalations, dry_run=True)
@@ -761,7 +769,7 @@ def test_a_dry_run_calls_no_write_tool_and_writes_no_stamp(tmp_path: Path) -> No
 
 
 def test_a_completed_run_writes_the_stamp(tmp_path: Path) -> None:
-    root = _project(tmp_path, scan_seconds=200.0)
+    root = _project(tmp_path, scan_seconds=_BREACHING_SCAN_SECS)
 
     result = _selfcheck_run(root, _minting(tmp_path))
 
@@ -779,7 +787,7 @@ def test_a_completed_run_writes_the_stamp(tmp_path: Path) -> None:
 
 
 def test_a_quiet_night_files_nothing_and_still_stamps(tmp_path: Path) -> None:
-    root = _project(tmp_path, scan_seconds=20.0)
+    root = _project(tmp_path, scan_seconds=_CLEAN_SCAN_SECS)
     escalations = _minting(tmp_path)
 
     result = _selfcheck_run(root, escalations)
@@ -792,7 +800,7 @@ def test_a_quiet_night_files_nothing_and_still_stamps(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize('escalations', [_Escalations(fail_on='get_task_escalations'), _Escalations(answer_error=True)])
 def test_an_escalation_fault_fails_the_run_at_its_stage_and_stamps_it(tmp_path: Path, escalations: _Escalations) -> None:
-    root = _project(tmp_path, scan_seconds=200.0)
+    root = _project(tmp_path, scan_seconds=_BREACHING_SCAN_SECS)
 
     result = _selfcheck_run(root, escalations)
 
@@ -807,7 +815,7 @@ def test_an_escalation_fault_fails_the_run_at_its_stage_and_stamps_it(tmp_path: 
 def test_a_cat_file_child_that_dies_fails_the_run_at_the_archive_stage_and_stamps_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    root = _project(tmp_path, scan_seconds=200.0)
+    root = _project(tmp_path, scan_seconds=_BREACHING_SCAN_SECS)
     install_fake_cat_file(monkeypatch, tmp_path / 'bin', answer='')
 
     result = _selfcheck_run(root, _minting(tmp_path))
@@ -822,7 +830,7 @@ def test_a_cat_file_child_that_dies_fails_the_run_at_the_archive_stage_and_stamp
 def test_an_unforeseen_exception_replaces_the_last_good_stamp_with_an_unexpected_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    root = _project(tmp_path, scan_seconds=20.0)
+    root = _project(tmp_path, scan_seconds=_CLEAN_SCAN_SECS)
     assert _selfcheck_run(root, _minting(tmp_path)).ok
 
     def unreadable_registry() -> tuple[CeilingAnchor, ...]:
@@ -851,7 +859,7 @@ def _restore_orch_config_path_after_the_test(monkeypatch: pytest.MonkeyPatch, pr
 def test_main_dry_run_prints_the_structured_report(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    root = _project(tmp_path, scan_seconds=200.0)
+    root = _project(tmp_path, scan_seconds=_BREACHING_SCAN_SECS)
     _restore_orch_config_path_after_the_test(monkeypatch, root)
 
     code = selfcheck.main(['--project-root', str(root), '--dry-run', '--json'])

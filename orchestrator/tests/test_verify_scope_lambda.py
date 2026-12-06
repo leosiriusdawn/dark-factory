@@ -468,7 +468,7 @@ def _write_guard_module(tmp_path: Path) -> None:
     """Materialise one guard-family member and one unmarked bystander test.
 
     Files are only written here, never globbed: the census guard would read a
-    glob in this module as a whole-tree scan and demand the 1200s mark.
+    glob in this module as a whole-tree scan and demand the WHOLE_TREE_SCAN_TEST_TIMEOUT mark.
     """
     tests = tmp_path / 'orchestrator' / 'tests'
     tests.mkdir(parents=True, exist_ok=True)
