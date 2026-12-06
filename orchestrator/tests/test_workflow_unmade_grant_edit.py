@@ -2,30 +2,43 @@
 
 Task 4669's shape: every plan step was done when an L2 resolution granted a new
 file. The fold widened plan.files only, so EXECUTE found nothing pending, and the
-merge gate blocked on the untouched granted file. EXECUTE entry must turn each
-granted-but-untouched plan file into a pending step the implementer runs.
+merge gate blocked on the untouched granted file. Whenever EXECUTE finds nothing
+pending, each granted-but-untouched plan file must first become a pending step.
 
-The worktree, GitOps and escalation queue are real. Only the implementer turn,
-its prompt builder and the escalation gate are stubbed. GitOps comes from
-``_workflow_helpers._make_git_ops`` so this file imports no merge-lane module:
-it tests EXECUTE, not the lane.
+``TestARecoveredRunMakesTheGrantedEdit`` drives the public ``TaskWorkflow.run()``
+down the measured route: the restart-recovered ``initial_plan``, plus the durable
+merge-retry fast path. ``TestUnmadeGrantEditReachesTheImplementer`` pins the edge
+cases on ``_execute_iterations``, where only the implementer turn and its prompt
+builder are stubbed. Worktrees, GitOps and escalation queues are real. GitOps
+comes from ``_workflow_helpers._make_git_ops``, so this file imports no
+merge-lane module.
 """
 
 from __future__ import annotations
 
+import copy
+import subprocess
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _git_fixtures import LIB_VARIABLE_SEED, seed_repo
+from _info_l0_router_fixtures import TASK_ID, assignment
 from _recording_event_store import _RecordingEventStore
-from _workflow_helpers import _make_git_ops
+from _workflow_helpers import PLAN, AgentStub, FakeBriefing, _make_git_ops
+from _workflow_run import WorkflowRun
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.cli_invoke import AgentResult
 
+from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.escalation_rulings import Ruling
+from orchestrator.event_store import EventType
+from orchestrator.grant_edits import GRANT_STEP_ID_PREFIX
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
@@ -34,23 +47,147 @@ pytestmark = pytest.mark.medium
 _RESOLUTION = 'Resume: add the history-leg assertion to lib.py; the merge gate needs it.'
 
 
+def _resolve_grant(queue: EscalationQueue, granted: str) -> str:
+    escalation_id = queue.make_id(TASK_ID)
+    queue.submit(Escalation(
+        id=escalation_id, task_id=TASK_ID, agent_role='escalation-watcher-auto', severity='blocking',
+        category='integration_skew', summary=f'merge gate needs a {granted} edit', level=2,
+    ))
+    queue.resolve(escalation_id, _RESOLUTION, resolved_by='escalation-watcher', resolution_class='actionable',
+                  granted_files=[granted], resolution_action='resume')
+    return escalation_id
+
+
+def _steps_of_grant(plan: dict, escalation_id: str) -> list[dict]:
+    return [step for step in plan.get('steps', []) if step.get('escalation_id') == escalation_id]
+
+
+def _pending_ids(plan: dict) -> list[str]:
+    return [step['id'] for step in plan.get('steps', []) if step.get('status') == 'pending']
+
+
+class _PlanRecordingBriefing(FakeBriefing):
+    def __init__(self) -> None:
+        self.implementer_plans: list[dict] = []
+
+    async def build_implementer_prompt(
+        self, plan: dict, context: str | None = None,
+        rebase_notice: dict | None = None, task_id: str | None = None,
+        wip_notice: list[dict] | None = None,
+        *, rulings: Sequence[Ruling] = (),
+        scope_drift=None,
+    ) -> str:
+        self.implementer_plans.append(copy.deepcopy(plan))
+        return await super().build_implementer_prompt(plan, context)
+
+
+class _RecoveredRun:
+    """Task 4669's redispatch: a finished plan recovered from disk, plan.files widened by a grant of lib.py."""
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.stub = AgentStub()
+        self.briefing = _PlanRecordingBriefing()
+        self.run = WorkflowRun(
+            tmp_path, monkeypatch, self.stub, self.briefing, assignment(),
+            briefing=ReviewBriefing.DIFF_ONLY, router_enabled=False,
+        )
+        self.repo = tmp_path / 'repo'
+        self.escalation_id = _resolve_grant(self.run.queue, 'lib.py')
+        self.grant_step_id = GRANT_STEP_ID_PREFIX + self.escalation_id
+        self.plan: dict[str, Any] = {}
+
+    async def make_the_prior_dispatch(self) -> Path:
+        """Step-1's commit on the branch, and its finished plan as harness recovery hands it back."""
+        git_ops = self.run.workflow.git_ops
+        worktree = (await git_ops.create_worktree(TASK_ID)).path
+        (worktree / 'test_lib.py').write_text(
+            'from lib import farewell\n\ndef test_farewell():\n    assert farewell("world") == "Goodbye, world"\n',
+        )
+        step_1_sha = await git_ops.commit(worktree, 'test: RED farewell')
+        assert step_1_sha
+        self.plan = {
+            **copy.deepcopy(PLAN), 'task_id': TASK_ID, 'files': ['test_lib.py', 'lib.py'],
+            'steps': [{'id': 'step-1', 'type': 'test', 'description': 'Write failing test for farewell()',
+                       'status': 'done', 'commit': step_1_sha}],
+        }
+        self.run.workflow.initial_plan = copy.deepcopy(self.plan)
+        return worktree
+
+    def main_file(self, name: str) -> str:
+        return subprocess.run(
+            ['git', 'show', f'main:{name}'], cwd=self.repo, capture_output=True, text=True, check=True,
+        ).stdout
+
+    def implementer_turns_before_the_first_merge_submission(self) -> int:
+        store = self.run.event_store
+        merges = [row['id'] for row in store.fetch_events_by_type(EventType.merge_queued)]
+        assert merges
+        return sum(
+            1 for row in store.fetch_events_by_type(EventType.invocation_end)
+            if row['role'] == 'implementer' and row['id'] < merges[0]
+        )
+
+
+@pytest.mark.asyncio
+class TestARecoveredRunMakesTheGrantedEdit:
+    async def test_the_implementer_makes_the_granted_edit_before_the_merge(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        scene = _RecoveredRun(tmp_path, monkeypatch)
+        await scene.make_the_prior_dispatch()
+
+        assert await scene.run.run() == WorkflowOutcome.DONE
+
+        assert scene.stub.calls.count('architect') == 0
+        assert len(scene.briefing.implementer_plans) == 1
+        handed = scene.briefing.implementer_plans[0]
+        assert _pending_ids(handed) == [scene.grant_step_id]
+        assert [step['files'] for step in _steps_of_grant(handed, scene.escalation_id)] == [['lib.py']]
+        assert scene.implementer_turns_before_the_first_merge_submission() == 1
+        assert 'farewell' in scene.main_file('lib.py')
+
+    async def test_a_merge_retry_stamp_does_not_skip_the_unmade_granted_edit(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        scene = _RecoveredRun(tmp_path, monkeypatch)
+        worktree = await scene.make_the_prior_dispatch()
+        prior_artifacts = TaskArtifacts.for_task(worktree, TASK_ID)
+        prior_artifacts.init(TASK_ID, 'X', 'Y')
+        prior_artifacts.write_plan(copy.deepcopy(scene.plan))
+        head = subprocess.run(
+            ['git', 'rev-parse', 'HEAD'], cwd=worktree, capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        scene.run.workflow.task['metadata'] = {
+            **scene.run.workflow.task['metadata'],
+            'merge_retry_pending': {
+                'branch_head': head, 'base_sha': 'main', 'resolved_at': '2026-11-14T21:38:13+00:00',
+            },
+        }
+
+        assert await scene.run.run() == WorkflowOutcome.DONE
+
+        assert scene.stub.calls.count('architect') == 0
+        assert [_pending_ids(plan) for plan in scene.briefing.implementer_plans] == [[scene.grant_step_id]]
+        assert scene.implementer_turns_before_the_first_merge_submission() == 1
+        assert 'farewell' in scene.main_file('lib.py')
+
+
 class _Scene:
     def __init__(self, workflow: TaskWorkflow, artifacts: TaskArtifacts, queue: EscalationQueue,
-                 worktree: Path, escalation_id: str, invoke: AsyncMock, build_prompt: AsyncMock) -> None:
+                 escalation_id: str, invoke: AsyncMock, build_prompt: AsyncMock) -> None:
         self.workflow = workflow
         self.artifacts = artifacts
         self.queue = queue
-        self.worktree = worktree
         self.escalation_id = escalation_id
         self.invoke = invoke
         self.build_prompt = build_prompt
-
-    @property
-    def grant_step_id(self) -> str:
-        return f'grant-{self.escalation_id}'
+        self.grant_step_id = GRANT_STEP_ID_PREFIX + escalation_id
 
     def grant_steps(self) -> list[dict]:
-        return [step for step in self.artifacts.read_plan()['steps'] if str(step['id']).startswith('grant-')]
+        return _steps_of_grant(self.artifacts.read_plan(), self.escalation_id)
+
+    def handed_plans(self) -> list[dict]:
+        return [call.args[0] for call in self.build_prompt.call_args_list]
 
     def execute_skips(self) -> list[dict]:
         store = self.workflow.event_store
@@ -58,8 +195,13 @@ class _Scene:
         return [data for kind, data in store.events if kind == 'phase_skipped' and data['data'].get('reason') == 'no_pending_steps']
 
 
-async def _scene(tmp_path: Path, *, touch_lib_on_branch: bool = False,
-                 plan_files: tuple[str, ...] = ('red.py', 'impl.py', 'lib.py')) -> _Scene:
+async def _scene(tmp_path: Path, *, touch_lib_on_branch: bool = False, branch_commits: bool = True,
+                 step_2_done: bool = True, plan_files: tuple[str, ...] = ('red.py', 'impl.py', 'lib.py'),
+                 edits: dict[str, str] | None = None) -> _Scene:
+    """Task 42 with a granted lib.py; each implementer turn edits the file *edits* maps its first pending step to.
+
+    A grant step always edits lib.py.
+    """
     repo = seed_repo(tmp_path / 'repo', LIB_VARIABLE_SEED)
     config = OrchestratorConfig(
         project_root=repo,
@@ -67,52 +209,50 @@ async def _scene(tmp_path: Path, *, touch_lib_on_branch: bool = False,
     )
     git_ops = _make_git_ops(repo)
     queue = EscalationQueue(tmp_path / 'queue')
-    assignment = TaskAssignment(
-        task_id='42',
-        task={'id': '42', 'title': 'X', 'description': '', 'status': 'pending',
-              'metadata': {'files': ['red.py', 'impl.py']}, 'dependencies': []},
-        modules=['lib'],
-    )
     workflow = TaskWorkflow(
-        assignment=assignment, config=config, git_ops=git_ops,
+        assignment=TaskAssignment(
+            task_id=TASK_ID,
+            task={'id': TASK_ID, 'title': 'X', 'description': '', 'status': 'pending',
+                  'metadata': {'files': ['red.py', 'impl.py']}, 'dependencies': []},
+            modules=['lib'],
+        ),
+        config=config, git_ops=git_ops,
         scheduler=MagicMock(), briefing=MagicMock(), mcp=MagicMock(),
         escalation_queue=queue,
     )
-    wt_info = await git_ops.create_worktree('42')
+    wt_info = await git_ops.create_worktree(TASK_ID)
     worktree = wt_info.path
     workflow.worktree = worktree
     artifacts = TaskArtifacts(worktree)
-    artifacts.init('42', 'X', 'desc')
+    artifacts.init(TASK_ID, 'X', 'desc')
     artifacts.update_base_commit(wt_info.base_commit)
     workflow.artifacts = artifacts
     workflow.event_store = _RecordingEventStore()
 
-    (worktree / 'red.py').write_text('def test_x(): assert True\n')
-    red_sha = await git_ops.commit(worktree, 'test: RED — x')
-    (worktree / 'impl.py').write_text('y = 2\n')
-    impl_sha = await git_ops.commit(worktree, 'feat: GREEN — x')
+    async def _commit(name: str, text: str, message: str) -> str | None:
+        (worktree / name).write_text(text)
+        return await git_ops.commit(worktree, message)
+
+    step_shas: list[str | None] = [None, None]
+    if branch_commits:
+        step_shas = [await _commit('red.py', 'def test_x(): assert True\n', 'test: RED — x'),
+                     await _commit('impl.py', 'y = 2\n', 'feat: GREEN — x')]
+        assert all(step_shas)
     if touch_lib_on_branch:
-        (worktree / 'lib.py').write_text('x = 3\n')
-        assert await git_ops.commit(worktree, 'feat: lib edit made by the resumed implementer')
-    assert red_sha and impl_sha
+        assert await _commit('lib.py', 'x = 3\n', 'feat: lib edit made by the resumed implementer')
     artifacts.write_plan({
-        'task_id': '42', 'title': 'X', 'analysis': 'A', 'files': ['red.py', 'impl.py'], 'prerequisites': [],
+        'task_id': TASK_ID, 'title': 'X', 'analysis': 'A', 'files': ['red.py', 'impl.py'], 'prerequisites': [],
         'steps': [
             {'id': 'step-1', 'type': 'test', 'description': 'red', 'status': 'pending', 'commit': None},
             {'id': 'step-2', 'type': 'impl', 'description': 'green', 'status': 'pending', 'commit': None},
         ],
     })
     artifacts.stamp_plan_provenance(workflow.session_id)
-    artifacts.update_step_status('step-1', 'done', red_sha)
-    artifacts.update_step_status('step-2', 'done', impl_sha)
+    artifacts.update_step_status('step-1', 'done', step_shas[0])
+    if step_2_done:
+        artifacts.update_step_status('step-2', 'done', step_shas[1])
 
-    escalation_id = queue.make_id('42')
-    queue.submit(Escalation(
-        id=escalation_id, task_id='42', agent_role='escalation-watcher-auto', severity='blocking',
-        category='integration_skew', summary='merge gate needs a lib.py edit', level=2,
-    ))
-    queue.resolve(escalation_id, _RESOLUTION, resolved_by='escalation-watcher', resolution_class='actionable',
-                  granted_files=['lib.py'], resolution_action='resume')
+    escalation_id = _resolve_grant(queue, 'lib.py')
     artifacts.set_plan_files(list(plan_files), workflow.session_id)
     workflow.plan = artifacts.read_plan()
 
@@ -121,16 +261,17 @@ async def _scene(tmp_path: Path, *, touch_lib_on_branch: bool = False,
     workflow._check_escalations = MagicMock(return_value=[])
     invoke = AsyncMock()
     workflow._invoke = invoke
-    scene = _Scene(workflow, artifacts, queue, worktree, escalation_id, invoke, build_prompt)
+    scene = _Scene(workflow, artifacts, queue, escalation_id, invoke, build_prompt)
+    edit_for_step = {**(edits or {}), scene.grant_step_id: 'lib.py'}
 
-    async def _make_the_granted_edit(_role, build, *_args, **_kwargs) -> AgentResult:
+    async def _implement_the_first_pending_step(_role, build, *_args, **_kwargs) -> AgentResult:
         await build()
-        (worktree / 'lib.py').write_text('x = 1\nhistory_leg = True\n')
-        sha = await git_ops.commit(worktree, 'feat: make the granted lib.py edit')
-        artifacts.update_step_status(scene.grant_step_id, 'done', sha)
+        step_id = artifacts.get_pending_steps()[0]['id']
+        sha = await _commit(edit_for_step[step_id], f'edited_by = {step_id!r}\n', f'feat: {step_id}')
+        artifacts.update_step_status(step_id, 'done', sha)
         return AgentResult(success=True, output='')
 
-    invoke.side_effect = _make_the_granted_edit
+    invoke.side_effect = _implement_the_first_pending_step
     return scene
 
 
@@ -144,13 +285,29 @@ class TestUnmadeGrantEditReachesTheImplementer:
 
         assert outcome == WorkflowOutcome.DONE
         assert scene.invoke.await_count == 1
-        handed_plan = scene.build_prompt.call_args.args[0]
-        grant_steps = [step for step in handed_plan['steps'] if str(step['id']).startswith('grant-')]
+        [handed_plan] = scene.handed_plans()
+        grant_steps = _steps_of_grant(handed_plan, scene.escalation_id)
         assert [(step['id'], step['status'], step['files']) for step in grant_steps] == [
             (scene.grant_step_id, 'pending', ['lib.py']),
         ]
         assert _RESOLUTION in grant_steps[0]['description']
         assert scene.execute_skips() == []
+
+    async def test_a_planned_step_still_pending_runs_before_any_grant_step(self, tmp_path: Path) -> None:
+        scene = await _scene(tmp_path, step_2_done=False, edits={'step-2': 'impl.py'})
+
+        await scene.workflow._execute_iterations()
+
+        assert [_pending_ids(plan) for plan in scene.handed_plans()] == [['step-2'], [scene.grant_step_id]]
+        assert [step['status'] for step in scene.grant_steps()] == ['done']
+
+    async def test_a_planned_step_that_makes_the_granted_edit_leaves_no_grant_step(self, tmp_path: Path) -> None:
+        scene = await _scene(tmp_path, step_2_done=False, edits={'step-2': 'lib.py'})
+
+        await scene.workflow._execute_iterations()
+
+        assert [_pending_ids(plan) for plan in scene.handed_plans()] == [['step-2']]
+        assert scene.grant_steps() == []
 
     async def test_a_granted_file_the_branch_already_touched_adds_no_step(self, tmp_path: Path) -> None:
         scene = await _scene(tmp_path, touch_lib_on_branch=True)
@@ -189,6 +346,34 @@ class TestUnmadeGrantEditReachesTheImplementer:
 
         assert scene.grant_steps() == []
         assert scene.invoke.await_count == 0
+
+    async def test_an_unreadable_touched_set_adds_no_step(self, tmp_path: Path) -> None:
+        scene = await _scene(tmp_path, branch_commits=False)
+        scene.artifacts.update_base_commit('f' * 40)
+
+        outcome = await scene.workflow._execute_iterations()
+
+        assert outcome == WorkflowOutcome.DONE
+        assert scene.grant_steps() == []
+        assert scene.invoke.await_count == 0
+        assert len(scene.execute_skips()) == 1
+
+    async def test_a_failed_check_leaves_execute_as_it_was(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        scene = await _scene(tmp_path)
+
+        def _unreadable(*_args, **_kwargs):
+            raise OSError('escalation queue unreadable')
+
+        monkeypatch.setattr(scene.queue, 'get_by_task', _unreadable)
+
+        outcome = await scene.workflow._execute_iterations()
+
+        assert outcome == WorkflowOutcome.DONE
+        assert scene.grant_steps() == []
+        assert scene.invoke.await_count == 0
+        assert len(scene.execute_skips()) == 1
 
     async def test_no_escalation_queue_leaves_the_plan_unchanged(self, tmp_path: Path) -> None:
         scene = await _scene(tmp_path)
