@@ -760,8 +760,10 @@ def healthy_verify_clock() -> FakeClock:
 def real_paced_verify_clock() -> FakeClock:
     """A ``healthy_verify_clock`` whose sleeps really wait their full requested
     period, so a started lane's heartbeat and reprobe loops run at production
-    cadence and lane time moves no faster than real time. For a scene that
-    exercises no lane timer."""
+    cadence instead of pumping the clock. ``wait_for_any`` is still capped at
+    ``wait_cap``, so ``monotonic()`` still advances a full abort-poll interval
+    per cap while a verify is pending. For a scene that exercises no lane
+    timer."""
     clock = healthy_verify_clock()
     clock.sleep_cap = math.inf
     return clock

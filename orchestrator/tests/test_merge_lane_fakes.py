@@ -393,8 +393,8 @@ class TestFakeClockSleeps:
 
 class TestRealPacedVerifyClock:
     """``real_paced_verify_clock``: a healthy-verify clock whose sleeps take
-    their full requested period, so a started lane's periodic loops cannot
-    pump lane time faster than the wall clock."""
+    their full requested period, so a started lane's sleeping loops run at
+    production cadence instead of pumping the clock."""
 
     @pytest.mark.asyncio
     @pytest.mark.medium
