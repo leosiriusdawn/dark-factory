@@ -632,6 +632,19 @@ class TestAuditLegs:
         assert not _has_summary(report.splitlines()), report
         assert (await _lane_record(tmp_path, report)).session_complete is False
 
+    async def test_a_leg_whose_tool_never_ran_names_no_failure_and_withholds_the_summary(self, tree, capsys, tmp_path):
+        tree.leg('alpha', _TYPE, output='error: Failed to spawn: `pyright`\n', rc=2)
+
+        rc, report = await _audit(tree, capsys)
+
+        assert rc == 1
+        assert parse_pytest_failures(report) == (), report
+        assert _quoted_under(report, _leg_no_verdict_header('alpha', _TYPE)) == [
+            f'{_QUOTED}error: Failed to spawn: `pyright`',
+        ], report
+        assert not _has_summary(report.splitlines()), report
+        assert (await _lane_record(tmp_path, report)).session_complete is False
+
     async def test_a_legs_child_env_is_the_merge_gates_plus_cache_off(self, tree, capsys, monkeypatch):
         monkeypatch.setenv('ORCH_CONFIG_PATH', '/nonexistent/fake.yaml')
         monkeypatch.setenv('ORCH_AUDIT_PROBE', 'leak')
@@ -882,6 +895,18 @@ class TestRenderReport:
 
         assert not _has_summary(lines), lines
         assert parse_pytest_failures('\n'.join(lines)) == (), lines
+
+    @pytest.mark.parametrize('rc', [2, 3, 4, 126, 127])
+    def test_a_leg_exit_other_than_violations_found_is_no_verdict(self, rc):
+        run = _leg_run('alpha', _TYPE, rc, audit_run.ModuleEnd.EXIT, 'pyright: configuration error')
+
+        lines = audit_run.render_report([_run('beta', 0, audit_run.ModuleEnd.EXIT)], 2.0, leg_runs=[run])
+
+        assert not run.completed
+        assert not run.red
+        assert parse_pytest_failures('\n'.join(lines)) == (), lines
+        assert _leg_no_verdict_header('alpha', _TYPE) in lines, lines
+        assert not _has_summary(lines), lines
 
     def test_a_long_section_is_cut_and_points_at_the_log(self):
         section = ''.join(f'line {n}\n' for n in range(audit_run.SECTION_MAX_LINES + 5))

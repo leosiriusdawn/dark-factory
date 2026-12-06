@@ -399,7 +399,15 @@ result at verdict time, not at landing, so nothing in 5036's Appendix A is touch
   narrowed confirm reruns the whole named leg, which has no per-test narrowing; a
   module declaring no command for that leg is unrunnable (`no_such_leg`). A leg that
   times out or is killed names no failure and withholds the summary, as a test module
-  does. Why: `merge_lane/gates.py::_type_covered_modules` counts a replayed type unit
+  does. So does a leg exiting anything but 0 or 1
+  (`verify_cache/audit_run.py::LEG_VIOLATIONS_FOUND`), although the merge gate reads
+  every non-zero exit as red: ruff, pyright and the lint helper scripts exit 1 for
+  violations found and 2 or more when they checked nothing, as does uv's failed spawn.
+  A leak is an accusation that can trip the kill switch, and a lane-tree toolchain
+  fault reproduces deterministically in the confirm, so without this one fault hitting
+  two replayed legs would disable the cache. Residual: an uncaught exception in a
+  Python helper script also exits 1, and still reads as a red leg. Why the legs are
+  audited at all: `merge_lane/gates.py::_type_covered_modules` counts a replayed type unit
   as coverage, and 117 of 183 replayable units in merge verifies from 2026-12-03 to
   2026-12-06 were lint or type units (measured while planning task 9094), so an
   unaudited leg leak would go unseen.

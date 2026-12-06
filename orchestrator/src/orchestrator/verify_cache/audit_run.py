@@ -48,6 +48,11 @@ DEFAULT_LOG_DIR = '.df-verify-cache-audit'
 PYTEST_OK = 0
 PYTEST_TESTS_FAILED = 1
 
+#: The exit ruff, pyright and the repo's lint helper scripts share for "checked, and found violations".
+#: Their other non-zero exits, and uv's failed spawn, mean the tool never checked anything.
+LEG_CLEAN = 0
+LEG_VIOLATIONS_FOUND = 1
+
 #: How much of one failure's pytest section the report quotes; the rest stays in the module's log.
 SECTION_MAX_LINES = 60
 
@@ -90,7 +95,12 @@ class ModuleRun:
 
 @dataclass(frozen=True)
 class LegRun:
-    """One module's lint or type leg run: any exit is its verdict, as the merge gate reads it."""
+    """One module's lint or type leg run.
+
+    Only a clean exit or LEG_VIOLATIONS_FOUND is a verdict. A tool that never checked anything
+    accuses no cache entry, as a test module's collection error does not, though the merge gate
+    reads every non-zero exit as red.
+    """
 
     module: str
     leg: Leg
@@ -101,11 +111,11 @@ class LegRun:
 
     @property
     def completed(self) -> bool:
-        return self.ended is ModuleEnd.EXIT
+        return self.ended is ModuleEnd.EXIT and self.returncode in (LEG_CLEAN, LEG_VIOLATIONS_FOUND)
 
     @property
     def red(self) -> bool:
-        return self.completed and self.returncode != 0
+        return self.completed and self.returncode == LEG_VIOLATIONS_FOUND
 
     @property
     def node(self) -> LegNode:
