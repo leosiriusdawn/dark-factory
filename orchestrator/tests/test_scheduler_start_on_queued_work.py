@@ -945,6 +945,37 @@ class TestAStartRefusedByItsPlanIsNotLockContention:
         assert rig.scheduler.lock_table.snapshot_pin_reservations() == {}
         assert not rig.store.fetch_events_by_type(EventType.pin_blocked)
 
+    async def test_a_pin_its_plan_refuses_keeps_its_reservation_and_its_head(self, tmp_path, monkeypatch):
+        rig = self._rig(tmp_path, monkeypatch, pinned=('P1', 'P2'))
+        rig.scheduler.config.pin_reservation_max_active = 1
+        rig.writer('W', 'f.py')
+        rig.writer('V', 'g.py')
+        offer(
+            rig.scheduler,
+            running('W', 'f.py'),
+            running('V', 'g.py'),
+            pending('P1', 'f.py', priority='medium'),
+            pending('P2', 'g.py', priority='medium'),
+        )
+
+        assert await rig.scheduler.acquire_next() is None
+        assert rig.scheduler.lock_table.snapshot_pin_reservations().keys() == {'P1'}
+
+        rig.seal('W')
+        self._escape(rig, 'P1')
+        for _ in range(3):
+            assert await rig.scheduler.acquire_next() is None
+
+        assert rig.scheduler.queued_work_refusal('P1') is QueuedWorkRefusal.STORM_ESCAPE
+        assert rig.scheduler.lock_table.snapshot_pin_reservations().keys() == {'P1'}
+        churned = [
+            event
+            for event_type in (EventType.reservation_installed, EventType.reservation_expired)
+            for event in rig.store.fetch_events_by_type(event_type)
+            if event['task_id'] == 'P2'
+        ]
+        assert churned == []
+
 
 class TestRow15TheStormEscapeOverRealCycles:
     """Each uncounted requeue follows a start, so the starts between them must not break the row."""
