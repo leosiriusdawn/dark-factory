@@ -237,6 +237,8 @@ SKILLS_CONSUMING_TESTS = (
     "tests/scripts/test_defect_rule_mirror.py",
     # Reads skills/cancel-with-children/SKILL.md to pin its decision table to the shared render (task 8146).
     "tests/scripts/test_cancel_with_children_skill.py",
+    # Reads skills/factory-init/references/config-templates.md to pin its yaml template's sandbox block (task 12975).
+    "orchestrator/tests/test_sandbox_fleet_census.py",
 )
 
 
