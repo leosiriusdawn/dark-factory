@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 from _fm_helpers import (
+    HANDLER_NAME_SUFFICIENT_NOTE,
     MERGE_BASE_NEGATIVE_CONTROL_NOTE,
     STRADDLING_WRITE_FIXTURE,
     TOOL_ENUMERATION_NEGATIVE_CONTROL_NOTE,
@@ -3043,6 +3044,14 @@ class TestReportTaskAlreadyDoneMainReachabilityCluster:
         # plain git-ancestry-check note unrelated to report_task_already_done
         # must NOT reach min_phrase_hits and mis-route to gate 3011.
         assert find_matching_topic_cluster(MERGE_BASE_NEGATIVE_CONTROL_NOTE, [cluster]) is None
+
+    def test_handler_name_alone_qualifies_the_cluster(self):
+        """The private handler name is the cluster's one sufficient phrase."""
+        clusters = ReconciliationConfig().procedural_knowledge_topic_guard_clusters
+        result = find_matching_topic_cluster(HANDLER_NAME_SUFFICIENT_NOTE, clusters)
+        assert result is not None
+        assert result[0].topic_id == self.TOPIC_ID
+        assert result[1] == ['_handle_already_done_report']
 
     def test_a_tool_name_enumeration_matches_no_seeded_cluster(self):
         """Task 4815: a note merely listing the plan-tools report_* tools is off-topic."""

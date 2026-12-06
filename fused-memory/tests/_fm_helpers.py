@@ -686,9 +686,10 @@ MCP_SAFE_RESPONSE_CHARS = 62_000
 # ---------------------------------------------------------------------------
 # Topic-guard note fixtures (task 3054)
 # ---------------------------------------------------------------------------
-# One note drives both the pure-matcher assertions in test_config_schema.py
-# and the whole-tool assertions in server/test_add_memory_near_duplicate_gate.py,
-# so an edit to it moves both suites and neither silently tests a stale note.
+# Every note but STRADDLING_WRITE_FIXTURE (pure-matcher only) drives both the
+# pure-matcher assertions in test_config_schema.py and the whole-tool
+# assertions in server/test_add_memory_near_duplicate_gate.py, so an edit to
+# one moves both suites and neither silently tests a stale note.
 # ---------------------------------------------------------------------------
 
 STRADDLING_WRITE_FIXTURE = (

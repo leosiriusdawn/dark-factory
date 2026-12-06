@@ -16,8 +16,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-# One shared note drives both this whole-tool suite and the pure-matcher suite
-# in test_config_schema.py, so an edit to it moves both and neither can drift
+# Each note imported here also drives the pure-matcher suite in
+# test_config_schema.py, so an edit to one moves both and neither can drift
 # (task 3054). The bare import resolves because fused-memory/tests/conftest.py
 # inserts the tests dir onto sys.path, which the repo-root
 # `--import-mode=importlib` run needs.
