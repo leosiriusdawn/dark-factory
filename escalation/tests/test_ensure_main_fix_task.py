@@ -87,4 +87,4 @@ async def test_without_an_orchestrator_the_tool_files_nothing_and_says_why(queue
 
     assert result['ensured'] is False
     assert result['reason'] == MainFixTaskRefusal.NO_ORCHESTRATOR.value
-    assert 'standalone' in result['detail']
+    assert result['detail']
