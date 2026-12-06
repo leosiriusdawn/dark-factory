@@ -32,13 +32,14 @@ from escalation.abandon_children import (
     WouldRefuse,
     cascade_order,
     cascade_task_args,
+    cascade_task_ids,
     child_row_evidence,
     parse_abandon_dispositions,
     preflight_verdict,
     refusal_rows,
     unverified,
 )
-from escalation.models import Escalation
+from escalation.models import Escalation, cascade_resolved_by
 
 HEAD = '5869'
 PROJECT = 'dark_factory'
@@ -478,6 +479,61 @@ class TestCascadeTaskArgs:
         )
 
         assert TaskCancelArgs.from_record(record).kwargs() == {}
+
+
+_EVAL_WORKTREE = '/home/leo/src/dark-factory-eval-worktrees/shadow_5383_01JCELL/run-c2fbbe84'
+
+
+def _record(
+    task_id: int | str,
+    seq: int = 1,
+    *,
+    status: str = 'pending',
+    resolved_by: str | None = None,
+    worktree: str | None = None,
+) -> Escalation:
+    return Escalation(
+        id=f'esc-{task_id}-{seq}', task_id=str(task_id), agent_role='harness-test',
+        severity='blocking', category='design_concern', summary='held', status=status,
+        resolved_by=resolved_by, worktree=worktree,
+    )
+
+
+class TestCascadeTaskIds:
+    def test_the_head_comes_first_then_each_pending_member_in_order(self) -> None:
+        members = [_record(Q), _record(C1)]
+
+        assert cascade_task_ids(_record(P), members) == [str(P), str(Q), str(C1)]
+
+    def test_a_member_this_heads_cascade_closed_is_included(self) -> None:
+        head = _record(P)
+        closed = _record(C1, status='dismissed', resolved_by=cascade_resolved_by(head.id))
+
+        assert cascade_task_ids(head, [closed]) == [str(P), str(C1)]
+
+    @pytest.mark.parametrize(
+        'resolved_by',
+        ['interactive', cascade_resolved_by('esc-999-1')],
+        ids=['closed_by_hand', 'closed_by_another_l2'],
+    )
+    def test_a_member_closed_any_other_way_is_excluded(self, resolved_by: str) -> None:
+        member = _record(C1, status='dismissed', resolved_by=resolved_by)
+
+        assert cascade_task_ids(_record(P), [member]) == [str(P)]
+
+    def test_an_unreadable_member_is_skipped(self) -> None:
+        assert cascade_task_ids(_record(P), [None, _record(C1)]) == [str(P), str(C1)]
+
+    @pytest.mark.parametrize(
+        'member',
+        [_record(C1, worktree=_EVAL_WORKTREE), _record('df_task_2430_adv_plan')],
+        ids=['eval_worktree', 'fixture_task_id'],
+    )
+    def test_a_pending_eval_lane_member_is_excluded(self, member: Escalation) -> None:
+        assert cascade_task_ids(_record(P), [member]) == [str(P)]
+
+    def test_a_member_on_the_heads_own_task_collapses(self) -> None:
+        assert cascade_task_ids(_record(P), [_record(P, 2), _record(C1)]) == [str(P), str(C1)]
 
 
 def _order(*views: CancelChildrenView | ViewUnavailable) -> tuple[int, ...]:

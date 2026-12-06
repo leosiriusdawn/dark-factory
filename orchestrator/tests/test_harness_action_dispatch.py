@@ -17,6 +17,7 @@ import asyncio
 import json
 import logging
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -488,7 +489,7 @@ class TestResumeLevelGate:
 # ---------------------------------------------------------------------------
 
 def _make_l1_for_queue(
-    queue: EscalationQueue, esc_id: str, task_id: str,
+    queue: EscalationQueue, esc_id: str, task_id: str, *, worktree: str | None = None,
 ) -> Escalation:
     """Submit a minimal L1 escalation to a real queue."""
     esc = Escalation(
@@ -499,6 +500,7 @@ def _make_l1_for_queue(
         category='design_concern',
         summary='L1 test escalation',
         level=1,
+        worktree=worktree,
     )
     queue.submit(esc)
     return esc
@@ -1840,9 +1842,10 @@ class _CascadeRig:
         self.written: defaultdict[str, asyncio.Event] = defaultdict(asyncio.Event)
         self.set_task_status = AsyncMock(side_effect=self._write)
         harness.scheduler.set_task_status = self.set_task_status
-        harness.scheduler.get_cancel_children = AsyncMock(
+        self.get_cancel_children = AsyncMock(
             side_effect=lambda task_id, *, superseded_by: views[str(task_id)],
         )
+        harness.scheduler.get_cancel_children = self.get_cancel_children
         harness.scheduler.cancel_call_timeout = MagicMock(return_value=step_bound)
 
     async def _write(self, task_id: str, status: str, **_cancel_args: object) -> None:
@@ -1851,9 +1854,16 @@ class _CascadeRig:
         if task_id in self.held:
             await self.held[task_id].wait()
 
-    def submit(self, head_task: str, *member_tasks: str) -> Escalation:
+    def submit(
+        self, head_task: str, *member_tasks: str, eval_lane_tasks: Sequence[str] = (),
+    ) -> Escalation:
         members = [
             _make_l1_for_queue(self.queue, f'esc-{task}-member', task) for task in member_tasks
+        ] + [
+            _make_l1_for_queue(
+                self.queue, f'esc-{task}-eval-member', task, worktree=_EVAL_WORKTREE,
+            )
+            for task in eval_lane_tasks
         ]
         head = Escalation(
             id=f'esc-{head_task}-head',
@@ -1961,6 +1971,20 @@ class TestAbandonCascadeOrder:
 
         assert rig.order == [_C1, _P]
         assert rig.cancel_args(_P) == {'co_cancelled': [int(_C1)]}
+
+    async def test_an_eval_lane_member_names_no_task_to_cancel(
+        self, harness: Harness, tmp_path: Path,
+    ):
+        rig = _CascadeRig(harness, tmp_path, {_P: _family_view(_P, _C1)})
+        head = rig.submit(_P, eval_lane_tasks=[_C1])
+
+        rig.abandon(head)
+        await rig.drain()
+
+        assert rig.order == [_P]
+        read = [call.args[0] for call in rig.get_cancel_children.await_args_list]
+        assert int(_C1) not in read
+        assert rig.cancel_args(_P) == {}
 
     async def test_a_member_cancel_past_its_bound_does_not_hold_the_parent(
         self, harness: Harness, tmp_path: Path,

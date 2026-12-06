@@ -30,7 +30,8 @@ from escalation.queue import EscalationQueue
 from escalation.server import create_server
 from escalation.store_identity import StoreIdentity
 
-HEAD_TASK, MEMBER_TASK, CLOSED_TASK = '100', '101', '102'
+HEAD_TASK, MEMBER_TASK, CLOSED_TASK, EVAL_MEMBER_TASK = '100', '101', '102', '103'
+EVAL_WORKTREE = '/home/leo/src/dark-factory-eval-worktrees/shadow_5383_01JCELL/run-c2fbbe84'
 CHILDREN = {'12': {'action': 'repoint', 'onto': [30]}, '13': {'action': 'keep'}}
 UNDISPOSITIONED = {
     'success': False,
@@ -229,6 +230,21 @@ class TestPreflightPasses:
             '12': {'action': 'repoint', 'onto': [30], 'reason': None},
             '13': {'action': 'keep', 'reason': None},
         }
+
+    async def test_an_eval_lane_member_is_not_probed(self, queue, tmp_path):
+        member = seed_escalation(queue, level=1, task_id=MEMBER_TASK)
+        eval_member = seed_escalation(
+            queue, level=1, task_id=EVAL_MEMBER_TASK, worktree=EVAL_WORKTREE,
+        )
+        head = seed_escalation(
+            queue, level=2, task_id=HEAD_TASK, members=[member.id, eval_member.id],
+        )
+        probe = _answering(Clear())
+
+        await _abandon(_server(queue, tmp_path, _harness(probe)), head.id)
+
+        [(task_ids, _)] = probe.calls
+        assert task_ids == (HEAD_TASK, MEMBER_TASK)
 
     async def test_a_harness_without_the_probe_proceeds(self, queue, tmp_path):
         head, _ = _l2(queue)
