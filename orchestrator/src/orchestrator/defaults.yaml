@@ -870,6 +870,24 @@ unblock_auto:
 #     DF_VLLM_BRIDGE: "off"
 role_env_overrides: {}
 
+# Which Anthropic billing claude invocations run under: "pool" (the OAuth
+# account pool, the default) or "api" (a direct ANTHROPIC_API_KEY, billed as
+# cash). Each invocation's row in the invocations ledger records the mode it
+# EFFECTIVELY ran under: under "api" a role whose env carries no key still
+# leases a pool account and records pool (with a WARNING naming the role).
+# An api invocation skips the OAuth lease entirely, so a key failure is
+# returned to the workflow rather than failing over to the pool.
+#
+# Restart-only (NOT in RELOADABLE_FIELDS): it must flip together with the
+# credential env it describes, which is restart-only too.
+#
+# Route the key through role_env_overrides as "${VAR}" read from .env, never
+# a literal:
+# role_env_overrides:
+#   implementer:
+#     ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY}"
+billing_mode: pool
+
 # Usage cap handling — multi-account failover
 usage_cap:
   enabled: true

@@ -34,6 +34,7 @@ from pydantic_settings import (
     PydanticBaseSettingsSource,
     SettingsConfigDict,
 )
+from shared.billing_mode import BillingMode, bills_api_key
 from shared.project_id import project_id_for_root
 from shared.project_layout import (
     ESCALATION_QUEUE_RELPATH,
@@ -6593,6 +6594,10 @@ class OrchestratorConfig(BaseSettings):
     # 'judge' here. See _build_agent_env (workflow.py).
     role_env_overrides: dict[str, dict[str, str]] = Field(default_factory=dict)
 
+    # Which Anthropic billing claude invocations declare (shared/src/shared/billing_mode.py).
+    # Restart-only: it must flip together with the credential env above.
+    billing_mode: BillingMode = BillingMode.POOL
+
     # Unknown-config-key census escape hatch.  Declared as a REAL model field
     # (not read off the raw tree alone) so the census does not self-flag the very
     # key that configures it — see ConfigKeyCensusConfig.  The allowlist is still
@@ -6737,6 +6742,33 @@ class OrchestratorConfig(BaseSettings):
                     sorted(KNOWN_ROLE_NAMES),
                 )
         return v
+
+    @model_validator(mode='after')
+    def _warn_billing_mode_route_disagreement(self) -> 'OrchestratorConfig':
+        """WARN (never raise) when billing_mode disagrees with the key-carrying env routes.
+
+        Warn-only for the reasons of _warn_unknown_role_env_overrides_keys, and
+        because a raising validator would render the ``${VAR}``-expanded key as
+        pydantic's input_value. Messages name routes, never values.
+        """
+        routes = {'env_overrides': self.env_overrides} | {
+            f"role_env_overrides['{role}']": env
+            for role, env in self.role_env_overrides.items()
+        }
+        key_routes = sorted(route for route, env in routes.items() if bills_api_key(env))
+        if self.billing_mode is BillingMode.API and not key_routes:
+            logger.warning(
+                'billing_mode is api but no env_overrides or role_env_overrides route '
+                'carries a direct ANTHROPIC_API_KEY: every claude invocation will '
+                'bill a pool OAuth account'
+            )
+        elif self.billing_mode is BillingMode.POOL and key_routes:
+            logger.warning(
+                'billing_mode is pool but %s carry a direct ANTHROPIC_API_KEY: the CLI '
+                'prefers the key, so those invocations bill it while their rows record pool',
+                ', '.join(key_routes),
+            )
+        return self
 
     @model_validator(mode='after')
     def _default_verify_admission_slots_dir(self) -> 'OrchestratorConfig':
