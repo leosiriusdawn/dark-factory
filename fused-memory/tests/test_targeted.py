@@ -1739,15 +1739,16 @@ class TestServerWiringContract:
 
     def test_task_interceptor_wired_to_targeted_reconciler(self):
         """server/main.py hands targeted.task_interceptor the TaskInterceptor built over
-        ``targeted``: the name assigned to ``targeted.task_interceptor`` is bound to a
-        ``TaskInterceptor(...)`` call whose second positional argument is ``targeted``.
+        ``targeted``: in the function holding the wiring line, the last assignment to the
+        wired name above that line is a ``TaskInterceptor(...)`` call whose second
+        positional argument is ``targeted``. "Last" is textual order, so a rebinding of
+        the name between the build and the wiring line is caught; one on a branch not
+        taken still counts.
 
         Its consumers are reconciliation/cancel_backstop.py::CancelBackstop, whose late
         moot call must reach the interceptor whose per-parent lock and reconcile trigger
         it shares, and _on_task_blocked, whose metadata writes go through that
-        interceptor's per-project write_lock (task 1136). AST analysis catches the wiring
-        line being removed or pointed at another interceptor, which a test of the wired
-        code path cannot.
+        interceptor's per-project write_lock (task 1136).
         """
         import ast
         import pathlib
@@ -1758,38 +1759,56 @@ class TestServerWiringContract:
         )
         assert main_py.exists(), f'server/main.py not found at {main_py}'
         tree = ast.parse(main_py.read_text())
-        assigns = [node for node in ast.walk(tree) if isinstance(node, ast.Assign)]
 
-        wired = {
-            node.value.id
-            for node in assigns
-            if isinstance(node.value, ast.Name)
-            and any(
+        def wires_targeted(node: ast.Assign) -> bool:
+            return any(
                 isinstance(t, ast.Attribute)
                 and isinstance(t.value, ast.Name)
                 and t.value.id == 'targeted'
                 and t.attr == 'task_interceptor'
                 for t in node.targets
             )
-        }
-        built_over_targeted = {
-            target.id
-            for node in assigns
-            if isinstance(node.value, ast.Call)
-            and isinstance(node.value.func, ast.Name)
-            and node.value.func.id == 'TaskInterceptor'
-            and len(node.value.args) >= 2
-            and isinstance(node.value.args[1], ast.Name)
-            and node.value.args[1].id == 'targeted'
-            for target in node.targets
-            if isinstance(target, ast.Name)
-        }
 
-        assert wired, 'server/main.py must assign targeted.task_interceptor a name'
-        assert wired <= built_over_targeted, (
-            f'targeted.task_interceptor is assigned {sorted(wired)}, but only '
-            f'{sorted(built_over_targeted)} are bound to TaskInterceptor(<backend>, targeted, ...)'
-        )
+        def builds_over_targeted(value: ast.expr) -> bool:
+            return (
+                isinstance(value, ast.Call)
+                and isinstance(value.func, ast.Name)
+                and value.func.id == 'TaskInterceptor'
+                and len(value.args) >= 2
+                and isinstance(value.args[1], ast.Name)
+                and value.args[1].id == 'targeted'
+            )
+
+        def enclosing_function(line: int) -> ast.AST:
+            functions = [
+                node for node in ast.walk(tree)
+                if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+                and node.lineno <= line <= (node.end_lineno or node.lineno)
+            ]
+            return max(functions, key=lambda node: node.lineno, default=tree)
+
+        wirings = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Assign) and wires_targeted(node)
+        ]
+        assert wirings, 'server/main.py must assign targeted.task_interceptor'
+        for wiring in wirings:
+            assert isinstance(wiring.value, ast.Name), (
+                f'line {wiring.lineno}: targeted.task_interceptor must be assigned a name'
+            )
+            name = wiring.value.id
+            bindings = [
+                node for node in ast.walk(enclosing_function(wiring.lineno))
+                if isinstance(node, ast.Assign)
+                and node.lineno < wiring.lineno
+                and any(isinstance(t, ast.Name) and t.id == name for t in node.targets)
+            ]
+            assert bindings, f'line {wiring.lineno}: {name} is never bound above the wiring'
+            last = max(bindings, key=lambda node: node.lineno)
+            assert builds_over_targeted(last.value), (
+                f'line {wiring.lineno} wires {name}, last bound at line {last.lineno} to '
+                f'{ast.unparse(last.value)[:80]}, not TaskInterceptor(<backend>, targeted, ...)'
+            )
 
 
 def _backlog_rejection() -> dict:
@@ -4215,8 +4234,7 @@ async def test_on_task_done_unblocks_blocked_dependent_when_last_dep_completes(
     wired_reconciler.task_interceptor.set_task_status.assert_awaited_once()
     call = wired_reconciler.task_interceptor.set_task_status.await_args
     assert call.kwargs.get('task_id') == '2', (
-        f'Expected set_task_status to bind task_id="2" by keyword (matching '
-        f"_sweep_cancel_orphan/_sweep_block_orphan's convention in this file); "
+        f'Expected set_task_status to bind task_id="2" by keyword; '
         f'got kwargs={call.kwargs!r}, args={call.args!r}'
     )
     assert call.kwargs.get('status') == 'pending', (
@@ -4694,10 +4712,10 @@ async def test_unblock_dependent_vetoed_by_open_escalation(
     unblocking a task pinned by an open escalation would be immediately
     undone.
 
-    Writes a real on-disk escalation via ``EscalationQueue.submit`` (reusing
-    the exact construction ``_sweep_escalate_l1`` performs at
-    targeted.py:1441-1454), so the on-disk shape is production-real rather
-    than a hand-rolled JSON blob.
+    Writes a real on-disk escalation via ``EscalationQueue.submit`` (the
+    queue construction reconciler_escalation.py::file_reconciler_l1 performs),
+    so the on-disk shape is production-real rather than a hand-rolled JSON
+    blob.
     """
     project_root = str(tmp_path)
     esc_id = _seed_open_escalation_on_task_2(project_root)
