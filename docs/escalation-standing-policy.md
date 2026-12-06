@@ -244,11 +244,6 @@ as `live` after a shadow period that only measures.
   been recovered into a task. Proposal: amend that task, then close.
 - `owner_finding_appended` — item 5: a finding the owning pending task can carry.
   Proposal: append it to that task, then close.
-- `completion_claim_true` — class 1a's true arm: an
-  `unverified_completion_claim` whose cited task really is done and landed.
-  Proposal: close it, quoting the task status and the ancestry probe (Leo,
-  2026-11-09, sitting item 522, esc-8475-2; humans always closed these records
-  `close_only`, and none was ever resolved `abandon`).
 - `superseded_main_sweep` — a task-2630 carve-out class: a main-sweep record
   superseded by a newer sweep on a main that is green again. Proposal: close it.
 - `self_cleared_infra` — a task-2630 carve-out class: an `infra_issue` whose
