@@ -588,6 +588,8 @@ def _abandon_preflight(
         logger.debug('harness has no cancel_children_blocker; abandon of %s not probed', rec.id)
         return Clear()
     task_ids = cascade_task_ids(rec, members)
+    if not task_ids:
+        return Clear()
     try:
         verdict = probe(task_ids, dispositions)
     except Exception as exc:

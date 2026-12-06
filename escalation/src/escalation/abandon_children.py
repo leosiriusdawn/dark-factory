@@ -355,7 +355,9 @@ class TaskCancelArgs:
 
 
 def cascade_task_ids(head: Escalation, members: Iterable[Escalation | None]) -> list[str]:
-    """The tasks an abandoned L2 cancels: its own, then each member's that is still open or that its cascade closed; an eval-lane member names a production task it must not touch."""
+    """The tasks an abandoned L2 cancels: its own, then each member's that is still open or that its cascade closed; an eval-lane record, head or member, names a production task it must not touch."""
+    if eval_lane_provenance(head.task_id, head.worktree) is not None:
+        return []
     closed_by_head = cascade_resolved_by(head.id)
     member_tasks = [
         member.task_id for member in members

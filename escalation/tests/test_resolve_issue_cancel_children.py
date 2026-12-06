@@ -246,6 +246,19 @@ class TestPreflightPasses:
         [(task_ids, _)] = probe.calls
         assert task_ids == (HEAD_TASK, MEMBER_TASK)
 
+    async def test_an_eval_lane_head_is_not_probed(self, queue, tmp_path):
+        member = seed_escalation(queue, level=1, task_id=MEMBER_TASK)
+        head = seed_escalation(
+            queue, level=2, task_id=HEAD_TASK, worktree=EVAL_WORKTREE, members=[member.id],
+        )
+        probe = _answering(Refused(UNDISPOSITIONED))
+
+        result = await _abandon(_server(queue, tmp_path, _harness(probe)), head.id)
+
+        assert probe.calls == []
+        assert 'code' not in result
+        assert _status(queue, head.id) == 'dismissed'
+
     async def test_a_harness_without_the_probe_proceeds(self, queue, tmp_path):
         head, _ = _l2(queue)
 

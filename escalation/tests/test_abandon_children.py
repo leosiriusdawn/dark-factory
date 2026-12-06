@@ -532,6 +532,14 @@ class TestCascadeTaskIds:
     def test_a_pending_eval_lane_member_is_excluded(self, member: Escalation) -> None:
         assert cascade_task_ids(_record(P), [member]) == [str(P)]
 
+    @pytest.mark.parametrize(
+        'head',
+        [_record(P, worktree=_EVAL_WORKTREE), _record('df_task_2430_adv_plan')],
+        ids=['eval_worktree', 'fixture_task_id'],
+    )
+    def test_an_eval_lane_head_cancels_nothing(self, head: Escalation) -> None:
+        assert cascade_task_ids(head, [_record(C1)]) == []
+
     def test_a_member_on_the_heads_own_task_collapses(self) -> None:
         assert cascade_task_ids(_record(P), [_record(P, 2), _record(C1)]) == [str(P), str(C1)]
 
