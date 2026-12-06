@@ -70,7 +70,7 @@ from _merge_deep_scene import (
 )
 from _merge_deep_scene import git_repo as git_repo
 from _merge_lane_census import queued_in_lane, queued_request_ids
-from _merge_lane_fakes import FakeVerifier, fails
+from _merge_lane_fakes import FakeVerifier, fails, real_paced_verify_clock
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT, wait_responsive
 from test_merge_queue_deep_reservation import _landed_task_files as _reservation_landed
 from test_merge_queue_deep_reservation import _request as _reservation_request
@@ -2578,6 +2578,7 @@ class TestPolicyRow7ARedChainMarksItsMembers:
 
         async with _running_lane(
             scene, verifier=verifier, remotes=[], speculation_depth=2,
+            clock=real_paced_verify_clock(),
         ) as run:
             lane_started = run.clock.now()
             run.put(*(reqs[name] for name in 'ABCD'))
