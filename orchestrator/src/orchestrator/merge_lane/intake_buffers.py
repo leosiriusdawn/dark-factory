@@ -35,47 +35,6 @@ from orchestrator.task_priority import TaskPriorityLookup
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
-MERGE_WORKER_SHUTDOWN_REASON = 'Merge worker shutting down'
-"""The reason :func:`is_merge_worker_shutdown` matches."""
-
-
-def is_merge_worker_shutdown(outcome: MergeOutcome) -> bool:
-    """Whether *outcome* is the merge worker's graceful-stop / crash outcome.
-
-    stop() and the _merger_loop finally block resolve a still-live request with
-    it. Such a request comes back on the next start; see :func:`survives_restart`.
-    """
-    return outcome.status == 'blocked' and outcome.reason == MERGE_WORKER_SHUTDOWN_REASON
-
-
-def resolved_with_shutdown(result: asyncio.Future[MergeOutcome]) -> bool:
-    """Whether *result* was resolved with :func:`is_merge_worker_shutdown`'s outcome.
-
-    A pending, cancelled or exception-set Future was not.
-    """
-    if not result.done() or result.cancelled() or result.exception() is not None:
-        return False
-    return is_merge_worker_shutdown(result.result())
-
-
-def survives_restart(result: asyncio.Future[MergeOutcome]) -> bool:
-    """Whether the request settled through *result* comes back on the next start.
-
-    It does when *result* was cancelled or :func:`resolved_with_shutdown`: its
-    branch is still live, so the durable journal keeps it and the next start
-    restores it.
-
-    Every other terminal does not: a ``done``, ``superseded`` or other
-    ``blocked`` outcome (drop-guard, ENOSPC, merge conflict, merger error,
-    verification error, chain-generation bound), or an exception. Those
-    failures are deterministic, so keeping them would retry them on every
-    restart and grow ``merge_queue.json`` without bound. A Future still
-    pending has settled nothing and does not count. A true process crash
-    never asks: the journal entry recorded at intake simply stays.
-    """
-    return result.cancelled() or resolved_with_shutdown(result)
-
-
 _COALESCE_LIVE_ORIGINAL_SENTINEL_PREFIX = '__merge_coalesce_live_original__'
 
 
@@ -305,16 +264,14 @@ class MergeIntake:
         self._lifecycle = lifecycle
         self._halt = halt
         self._admission_halted = admission_halted
-        # Durable journal (task 1772): records worker-owned requests on accept,
-        # removes them on terminal.  None-safe so bare-worker tests (no store)
-        # are unaffected.
+        # Durable journal (task 1772): each buffered request is re-admitted to
+        # it (MergeQueueStore.admit, idempotent), which also journals a request
+        # put on a plain queue.  None-safe so bare-worker tests (no store) are
+        # unaffected.
         self._merge_store: Any = merge_store
         self._event_store = event_store
         self._escalation_queue: Any = escalation_queue
         self._assert_merger_owns = assert_merger_owns
-        # Set of request_ids for which a done-callback has already been registered
-        # (avoids duplicate removal callbacks on redispatch / chain of the same id).
-        self._journaled_request_ids: set[str] = set()
         # Per-lane FIFO buffers — items are drained from _queue into these so
         # pick-order can prefer high over normal.  Each deque preserves FIFO
         # within a lane.  Accessed only from the merger coroutine.
@@ -394,18 +351,16 @@ class MergeIntake:
     # ── the drain and the pick ─────────────────────────────────────────────
 
     def buffer_owned_request(self, item: MergeRequest) -> None:
-        """Append *item* to its lane buffer and record it in the durable journal.
+        """Append *item* to its lane buffer and re-admit it to the durable journal.
 
         A request the docs lane returned to the normal lane is placed at its
         aging position instead, so it keeps the age it first queued with.
 
-        Registers a once-only done-callback on ``item.result`` so the journal
-        entry is removed on ANY terminal outcome (done/error/abandoned/
-        superseded).  The ``_journaled_request_ids`` set prevents duplicate
-        callbacks when the same request_id is re-dispatched (e.g. CAS retry).
-
-        Fail-open: store errors are logged and never propagate so a broken
-        journal never stalls the merge pipeline.
+        The re-admit goes through ``MergeQueueStore.admit``, which is
+        idempotent: a request the harness's journaled queue admitted at its
+        put is re-recorded and gets no second terminal removal, and one put on
+        a plain queue is admitted here for the first time.  Fail-open, as
+        admit is, so a broken journal never stalls the merge pipeline.
 
         MQ-reliability kappa (task 2169): this is the worker's first sighting
         of *item* for a FRESH request — its three callers
@@ -437,9 +392,8 @@ class MergeIntake:
             re-entrant *item* for a request_id already deep in the pipeline.
             Coalesced via :meth:`_coalesce_reentrant_drain` and dropped
             BEFORE the transition, the lane-buffer append, and the journal
-            block below — never re-``register()``-ed, never buffered, never
-            re-recorded (which would otherwise clobber the live original's
-            durable journal entry under the shared request_id).
+            re-admit below — never re-``register()``-ed, never buffered,
+            never re-admitted here.
 
         The fall-through path routes the QUEUED -> LANE_BUFFERED hop through
         :attr:`IntakeLifecycle.advance_if_at` (current is always QUEUED at
@@ -461,39 +415,7 @@ class MergeIntake:
         _buffer_in_lane(self._lane_buffers[lane], item)
 
         if self._merge_store is not None:
-            try:
-                self._merge_store.record(item)
-            except Exception:
-                logger.warning(
-                    'merge_queue: _buffer_owned_request: store.record failed for %s',
-                    item.request_id,
-                    exc_info=True,
-                )
-
-            if item.request_id not in self._journaled_request_ids:
-                self._journaled_request_ids.add(item.request_id)
-
-                def _on_terminal(fut: asyncio.Future, *, _rid: str = item.request_id) -> None:  # type: ignore[type-arg]
-                    # Remove from the durable journal unless the request
-                    # survives_restart. Prune _journaled_request_ids on removal so
-                    # the set does not grow without bound and a later re-dispatch
-                    # with a fresh Future can register a new cleanup callback.
-                    try:
-                        if self._merge_store is None or survives_restart(fut):
-                            return
-                        self._merge_store.remove(_rid)
-                    except Exception:
-                        logger.warning(
-                            'merge_queue: _on_terminal: store.remove failed for %s',
-                            _rid,
-                            exc_info=True,
-                        )
-                    # Prune regardless of whether store.remove succeeded: if the
-                    # write failed the entry is still semantically terminal, and a
-                    # future re-dispatch with a new Future will re-register cleanup.
-                    self._journaled_request_ids.discard(_rid)
-
-                item.result.add_done_callback(_on_terminal)
+            self._merge_store.admit(item)
 
     def _coalesce_reentrant_drain(
         self, item: MergeRequest, current_state: ItemLifecycleState,
@@ -503,14 +425,15 @@ class MergeIntake:
         SHARPER RCA option B — mr-8cafbaf0, original incident mr-c69ca480).
 
         Called by :meth:`buffer_owned_request` BEFORE the QUEUED ->
-        LANE_BUFFERED transition, the lane-buffer append, and the
-        ``_merge_store.record``/``_on_terminal`` journal block — dropping
-        *item* here (rather than after) prevents both a divergent second
-        pipeline item under the shared request_id (which would otherwise
-        keep firing rejected transitions for the rest of the live
-        original's lifetime, exactly the reported incident) and a journal
-        clobber of the live original's durable entry under that same
-        request_id.
+        LANE_BUFFERED transition, the lane-buffer append, and the journal
+        re-admit — dropping *item* here (rather than after) prevents a
+        divergent second pipeline item under the shared request_id (which
+        would otherwise keep firing rejected transitions for the rest of the
+        live original's lifetime, exactly the reported incident).  The
+        journal is safe either way: ``MergeQueueStore.admit`` is idempotent
+        by request_id, and the live original's own admission already holds
+        the id's one terminal removal, so a twin's resolution below never
+        removes the live original's record.
 
         Two cases, discriminated by RESULT-FUTURE IDENTITY against the live
         registry object (task 3082) — see :attr:`IntakeLifecycle.live_request`:
@@ -758,14 +681,8 @@ class MergeIntake:
             return RelaneRefused(target, 'not_docs_only')
         from_lane = target.lane
         target.lane = lane
-        if self._merge_store is not None and target.request_id in self._journaled_request_ids:
-            try:
-                self._merge_store.record(target)
-            except Exception:
-                logger.warning(
-                    'merge_queue: relane: store.record failed for %s',
-                    target.request_id, exc_info=True,
-                )
+        if self._merge_store is not None:
+            self._merge_store.rerecord_admitted(target)
         return target, from_lane
 
 
