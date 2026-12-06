@@ -8,6 +8,7 @@ The classes themselves are defined in df_pytest_cost_class.py.
 """
 from __future__ import annotations
 
+import ast
 import os
 import shlex
 import subprocess
@@ -18,6 +19,7 @@ import df_pytest_cost_class
 import pytest
 from _orch_helpers import env_resolving_running_interpreter
 from shared.lane_probe import LANE_ROLE_VARIABLE, OFFLINE_LANE_ROLE
+from shared.pytest_mark_grammar import marker_name, pytestmark_elements
 
 from orchestrator.config import LaneCommand, OrchestratorConfig, _discover_module_configs
 from orchestrator.pytest_markers import (
@@ -36,6 +38,15 @@ DF_CONFIG_PATH = REPO_ROOT / 'dark-factory-orchestrator.yaml'
 pytestmark = pytest.mark.medium
 
 _DEFAULT_TARGETS = ('tests/',)
+
+#: Tests a ruling placed off the gate inside a file that otherwise stays on it (task 12976: they drive real offline-lane passes, each running nested pytest sessions).
+_RULED_OFF_GATE_TESTS = {
+    'orchestrator/tests/test_verify_cache_integration_gate.py': (
+        'test_row_12_audit_leak_evicts_and_files_fix_task',
+        'test_row_13_streak_disables_and_files_l2',
+        'test_row_14_non_attributable_audit_red',
+    ),
+}
 
 
 def _read(relpath: str) -> str | None:
@@ -172,6 +183,49 @@ def test_off_gate_marks_run_on_exactly_one_lane_entry(monkeypatch: pytest.Monkey
                 'either mark: remove the entry or mark the tests'
             )
     assert problems == [], '\n'.join(problems)
+
+
+def _top_level_test_marks(source: str) -> dict[str, frozenset[str]]:
+    """Each top-level test function's static marker names: the module ``pytestmark`` plus its own decorators."""
+    tree = ast.parse(source)
+    module_marks = {marker_name(element) for element in pytestmark_elements(tree.body)}
+    return {
+        node.name: frozenset(name for name in module_marks | {marker_name(d) for d in node.decorator_list} if name)
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name.startswith('test')
+    }
+
+
+@pytest.mark.parametrize(
+    ('relpath', 'name'),
+    [(relpath, name) for relpath, names in _RULED_OFF_GATE_TESTS.items() for name in names],
+)
+def test_a_ruled_large_test_leaves_its_gate_for_its_modules_lane_entry(
+    relpath: str, name: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    item = f'{relpath}::{name}'
+    tests = _top_level_test_marks(_read(relpath) or '')
+    assert name in tests, f'{item} is not a top-level test; update _RULED_OFF_GATE_TESTS'
+    marks = tests[name]
+    assert 'large' in marks, f'{item} carries {sorted(marks)}, not large'
+    governing = [
+        (prefix, test_command, cmd)
+        for prefix, (test_command, cmd) in _pytest_modules().items()
+        if _covers(_Run.of(cmd), relpath)
+    ]
+    assert len(governing) == 1, f'{item} is collected by modules {[prefix for prefix, _, _ in governing]}, not one'
+    ((prefix, test_command, cmd),) = governing
+    expression = _gate_expression(test_command, cmd) or ''
+    assert expression_definitely_deselects(expression, marks), (
+        f'{item}: the {prefix} gate expression {expression!r} does not definitely deselect {sorted(marks)}'
+    )
+    carriers = [
+        entry.name
+        for entry, lane in _cost_class_lane_entries(_load_committed_config(monkeypatch))
+        if _covers(lane, relpath)
+        and expression_definitely_selects(resolve_marker_expression(None, entry.command) or '', marks)
+    ]
+    assert carriers == [f'cost-class-off-gate-{prefix}'], f'{item} runs on lane entries {carriers}'
 
 
 @pytest.mark.large
