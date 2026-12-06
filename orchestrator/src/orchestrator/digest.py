@@ -697,7 +697,8 @@ class CostStats:
     """Cost aggregation for a digest window and trailing-24h.
 
     The cash figures are API-key (``BillingMode.API``) spend; the rest of each
-    total is list-price pool spend, rows with no recorded mode included.
+    total is every other row: pool rows, and rows with no recorded mode (the
+    non-workflow writers, and non-claude backends that bill no Anthropic pool).
     ``cash_by_task_in_window`` is sorted by cost descending, None for task-less
     spend.
     """
@@ -1292,27 +1293,32 @@ def _task_label(task_id: str | None) -> str:
     return '(no task)' if task_id is None else f'task {task_id}'
 
 
+_CASH_TASKS_SHOWN = 10
+
+
 def _cost_lines(cs: CostStats) -> list[str]:
-    lines = [
+    return [
         '## Cost',
         f'- Watcher (window):  ${cs.watcher_cost_in_window:.2f}',
         f'- Total   (window):  ${cs.total_cost_in_window:.2f}',
         f'- Watcher (24h):     ${cs.watcher_cost_24h:.2f}',
         f'- Total   (24h):     ${cs.total_cost_24h:.2f}',
-        f'- Cash (api, window):        ${cs.cash_cost_in_window:.2f}',
-    ]
-    if cs.cash_by_task_in_window:
-        lines.extend(
-            f'  - {_task_label(task_id)}: ${usd:.2f}' for task_id, usd in cs.cash_by_task_in_window
-        )
-    else:
-        lines.append('  - none')
-    lines.extend([
-        f'- List-price (pool, window): ${cs.total_cost_in_window - cs.cash_cost_in_window:.2f}',
-        f'- Cash (api, 24h):           ${cs.cash_cost_24h:.2f}',
-        f'- List-price (pool, 24h):    ${cs.total_cost_24h - cs.cash_cost_24h:.2f}',
+        f'- Cash (api, window):              ${cs.cash_cost_in_window:.2f}',
+        *_cash_by_task_lines(cs.cash_by_task_in_window),
+        f'- Other (pool/unrecorded, window): ${cs.total_cost_in_window - cs.cash_cost_in_window:.2f}',
+        f'- Cash (api, 24h):                 ${cs.cash_cost_24h:.2f}',
+        f'- Other (pool/unrecorded, 24h):    ${cs.total_cost_24h - cs.cash_cost_24h:.2f}',
         '',
-    ])
+    ]
+
+
+def _cash_by_task_lines(cash_by_task: tuple[tuple[str | None, float], ...]) -> list[str]:
+    if not cash_by_task:
+        return ['  - none']
+    shown, rest = cash_by_task[:_CASH_TASKS_SHOWN], cash_by_task[_CASH_TASKS_SHOWN:]
+    lines = [f'  - {_task_label(task_id)}: ${usd:.2f}' for task_id, usd in shown]
+    if rest:
+        lines.append(f'  - … and {len(rest)} more: ${sum(usd for _, usd in rest):.2f}')
     return lines
 
 

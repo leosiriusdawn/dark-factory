@@ -811,13 +811,13 @@ def _cost_section(md: str) -> list[str]:
 
 
 class TestRenderCostCashSplit:
-    """The ## Cost section separates cash (api) from list-price (pool) spend."""
+    """The ## Cost section separates cash (api) from every other row (pool or unrecorded)."""
 
     def _render(self, cost_stats: digest.CostStats) -> list[str]:
         inputs = dataclasses.replace(_make_digest_inputs(), cost_stats=cost_stats)
         return _cost_section(digest.render_digest_markdown(inputs))
 
-    def test_cash_and_list_price_lines_for_window_and_24h(self) -> None:
+    def test_cash_and_other_lines_for_window_and_24h(self) -> None:
         section = self._render(digest.CostStats(
             total_cost_in_window=9.0,
             cash_cost_in_window=3.0,
@@ -830,11 +830,11 @@ class TestRenderCostCashSplit:
                    for line in section), section
         assert any('task 142' in line and line.endswith('$3.00') for line in section), section
         assert any('(no task)' in line and line.endswith('$0.25') for line in section), section
-        assert any(line.startswith('- List-price (pool, window):') and line.endswith('$6.00')
+        assert any(line.startswith('- Other (pool/unrecorded, window):') and line.endswith('$6.00')
                    for line in section), section
         assert any(line.startswith('- Cash (api, 24h):') and line.endswith('$4.00')
                    for line in section), section
-        assert any(line.startswith('- List-price (pool, 24h):') and line.endswith('$6.00')
+        assert any(line.startswith('- Other (pool/unrecorded, 24h):') and line.endswith('$6.00')
                    for line in section), section
 
     def test_per_task_lines_follow_the_window_cash_line(self) -> None:
@@ -856,8 +856,33 @@ class TestRenderCostCashSplit:
                        if line.startswith('- Cash (api, window):'))
         assert section[cash_at].endswith('$0.00')
         assert section[cash_at + 1].strip() == '- none'
-        assert any(line.startswith('- List-price (pool, window):') and line.endswith('$2.00')
+        assert any(line.startswith('- Other (pool/unrecorded, window):') and line.endswith('$2.00')
                    for line in section), section
+
+    def test_per_task_lines_stop_at_ten_and_sum_the_rest(self) -> None:
+        cash_by_task = tuple((str(200 + i), 12.0 - i) for i in range(12))
+        section = self._render(digest.CostStats(
+            total_cost_in_window=200.0,
+            cash_cost_in_window=sum(usd for _, usd in cash_by_task),
+            cash_by_task_in_window=cash_by_task,
+        ))
+
+        task_lines = [line for line in section if line.startswith('  - ')]
+        assert len(task_lines) == 11, section
+        assert all(f'task {200 + i}' in task_lines[i] for i in range(10)), section
+        assert task_lines[10] == '  - … and 2 more: $3.00', section
+
+    def test_ten_tasks_need_no_remainder_line(self) -> None:
+        cash_by_task = tuple((str(200 + i), 1.0) for i in range(10))
+        section = self._render(digest.CostStats(
+            total_cost_in_window=20.0,
+            cash_cost_in_window=10.0,
+            cash_by_task_in_window=cash_by_task,
+        ))
+
+        task_lines = [line for line in section if line.startswith('  - ')]
+        assert len(task_lines) == 10, section
+        assert not any('more' in line for line in task_lines), section
 
     def test_existing_watcher_and_total_lines_are_kept(self) -> None:
         section = self._render(digest.CostStats(
