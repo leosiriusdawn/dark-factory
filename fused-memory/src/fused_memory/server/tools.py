@@ -2060,10 +2060,13 @@ def create_mcp_server(
         'byte-identical to before this call — the pre-flight runs before '
         'the canonical is created precisely so a refusal costs nothing. '
         'Every id in blocked[] carries its own error_type and, where the '
-        'scan got that far, its citing_tasks or citing_findings. A '
-        'SharedFindingCitationBlocked id cannot be cleared by this op, since '
-        'the canonical repoints tasks and never a finding: move it from '
-        'supersedes to retain and retry. A CitationScanFailed entry '
+        'scan got that far, its citing_tasks or citing_findings. For a '
+        "SharedFindingCitationBlocked id, first read each listed finding's "
+        'suggested_action: if one is the finding recommending this fold, '
+        'retry naming its finding_id in motivating_finding_ids. Only '
+        'otherwise move the id from supersedes to retain and retry, since '
+        'the canonical repoints tasks and never a finding. A '
+        'CitationScanFailed entry '
         'means the task DB was unreadable and an unknown citation state '
         'must not be read as "no citations" before an irreversible delete: '
         'retry once the task backend is reachable. There is deliberately no '
@@ -6700,6 +6703,8 @@ def create_mcp_server(
         agent_id: str | None = None,
         session_id: str | None = None,
         metadata: dict | None = None,
+        # `Any` for the reason given at `delete_memory`'s identical parameter.
+        motivating_finding_ids: Any = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Fold a duplicate cluster into ONE canonical entry. IRREVERSIBLE.
@@ -6750,7 +6755,9 @@ def create_mcp_server(
         whole op at the pre-flight (``SharedFindingCitationBlocked``), since
         the canonical can repoint tasks but never a finding. A finding citer
         that appears after the pre-flight suppresses only that id's delete,
-        before its task citations are repointed.
+        before its task citations are repointed. Only OTHER findings block: a
+        finding named in *motivating_finding_ids* is exempted on both passes,
+        see ``docs/shared-citation-guard.md``.
 
         WHAT "A REFUSED CONSOLIDATION LEAVES THE CORPUS BYTE-IDENTICAL"
         COVERS, exactly: refusals from steps (1)-(4) — authorization,
@@ -6846,6 +6853,14 @@ def create_mcp_server(
             session_id: Session context (optional, auto-derived).
             metadata: Extra key-value pairs merged into the canonical's
                 metadata (may carry _causation_id for recon).
+            motivating_finding_ids: The ``finding_id`` (full UUID) of each
+                reconciliation finding whose recommendation this fold
+                carries out, e.g. the ``memory_duplicate`` finding naming the
+                supersedes, or one copied from a refusal's
+                ``citing_findings[].finding_id``. Those findings no longer
+                block a supersede id; every OTHER live finding citer still
+                does. Each exemption is reported under
+                ``motivating_finding_citations``, keyed by deleted id.
 
         Returns:
             ``{'status', 'canonical_id', 'canonical_supersedes', 'topic',
@@ -6946,6 +6961,9 @@ def create_mcp_server(
         )
         if err:
             return err
+        err, motivating_names = _validate_motivating_finding_ids(motivating_finding_ids)
+        if err:
+            return err
         # LOAD-BEARING, unlike add_episode's defensive strip: `cleaned_meta` is
         # the BASE of the canonical's own metadata, so without this the write-time
         # control flag is written into the one record this IRREVERSIBLE op
@@ -6985,7 +7003,9 @@ def create_mcp_server(
             # The read-only memory-level guard (task 5151). Never deferred
             # like CitationRepointRequired: writing the canonical cannot clear
             # a finding citation.
-            finding_outcome = await _finding_citation_guard(supersede_id, 'mem0')
+            finding_outcome = await _finding_citation_guard(
+                supersede_id, 'mem0', motivating_finding_ids=motivating_names,
+            )
             if finding_outcome.rejection:
                 blocked.append(finding_outcome.rejection)
             rejection, _ = await _citation_repoint_gate(
@@ -7066,14 +7086,19 @@ def create_mcp_server(
         # exists to end.
         citation_repoint: dict[str, Any] = {}
         citation_blocked: dict[str, dict[str, Any]] = {}
+        motivating_by_id: dict[str, list[dict[str, Any]]] = {}
         for supersede_id in supersedes_ids:
             # Re-asked live, BEFORE this id's mutating repoint: a finding
             # citer that appeared after the pre-flight suppresses only this
             # id, and leaves its task citations un-rewritten.
-            finding_outcome = await _finding_citation_guard(supersede_id, 'mem0')
+            finding_outcome = await _finding_citation_guard(
+                supersede_id, 'mem0', motivating_finding_ids=motivating_names,
+            )
             if finding_outcome.rejection:
                 citation_blocked[supersede_id] = finding_outcome.rejection
                 continue
+            if finding_outcome.motivating:
+                motivating_by_id[supersede_id] = finding_outcome.motivating
             rejection, stats = await _citation_repoint_gate(
                 supersede_id,
                 'mem0',
@@ -7635,6 +7660,12 @@ def create_mcp_server(
             topic_members_truncated=closure.truncated,
             topic_members_available=closure.available,
             citation_repoint=citation_repoint,
+            # Exemptions are claimed only for ids this call actually deleted.
+            motivating_finding_citations={
+                supersede_id: motivating_by_id[supersede_id]
+                for supersede_id in deleted
+                if supersede_id in motivating_by_id
+            },
             tombstones_written=tombstones_written,
             # What was OWED — the confirmed-gone set, not every supersede.
             # An id whose delete failed was never owed a tombstone, so
