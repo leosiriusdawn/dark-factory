@@ -17,56 +17,28 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _orch_helpers import wait_responsive, wire_scheduler_liveness_mock
-from escalation.abandon_children import AbandonDispositions, Refused, ViewUnavailable
+from escalation.abandon_children import (
+    AbandonDispositions,
+    Refused,
+    UnverifiedCause,
+    ViewUnavailable,
+)
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 from escalation.store_identity import StoreIdentity
 from fastmcp import FastMCP
 from fastmcp.tools.function_tool import FunctionTool
-from shared.cancel_dispositions import (
-    CancelChildrenRefusalCode,
-    CancelChildrenView,
-    ChildRelation,
-    ChildRow,
-)
+from shared.cancel_dispositions import CancelChildrenRefusalCode, CancelChildrenView
 from shared.task_statuses import TaskStatus
+from shared.testing_cancel_children import PROJECT, child_row, family_view
 
+from orchestrator import abandon_cascade
 from orchestrator.harness import Harness
 
 pytestmark = pytest.mark.medium
 
-PROJECT = 'dark_factory'
 P, Q, C2, D1, UNLISTED = 5100, 5200, 5101, 5201, 5999
-
-
-def _row(task_id: int) -> ChildRow:
-    return ChildRow(
-        id=task_id,
-        project_id=PROJECT,
-        title=f'child {task_id}',
-        status=TaskStatus.PENDING,
-        relation=ChildRelation.DEPENDENT,
-        declared_files_total=0,
-        declared_files_missing_from_main=(),
-        declared_files_missing_from_main_total=0,
-        depends_on_superseder=False,
-        named_superseder=False,
-        has_live_children=False,
-    )
-
-
-def _view(
-    task_id: int, *rows: ChildRow, status: TaskStatus = TaskStatus.BLOCKED, enforce: bool = True,
-) -> CancelChildrenView:
-    return CancelChildrenView(
-        task_id=task_id,
-        project_id=PROJECT,
-        status=status,
-        children=rows,
-        external_dependents_checked=True,
-        enforce=enforce,
-    )
 
 
 @pytest.fixture
@@ -124,6 +96,7 @@ _ViewAnswer = CancelChildrenView | ViewUnavailable | Callable[[], Awaitable[Any]
 
 def _rig(harness: Harness, tmp_path: Path, views: dict[int, _ViewAnswer]) -> _Rig:
     """Wire *harness* to the running loop; get_cancel_children answers *views* by task id."""
+    # Bypasses Harness.start(): wires only the loop, the queue and its resolve callback.
     harness._loop = asyncio.get_running_loop()
     queue = EscalationQueue(tmp_path / 'esc')
     harness._escalation_queue = queue
@@ -164,7 +137,7 @@ def _rig(harness: Harness, tmp_path: Path, views: dict[int, _ViewAnswer]) -> _Ri
 @pytest.mark.asyncio
 class TestRefusedBeforeAnyWrite:
     async def test_an_undispositioned_live_child_refuses_under_enforce(self, harness, tmp_path):
-        rig = _rig(harness, tmp_path, {P: _view(P, _row(C2))})
+        rig = _rig(harness, tmp_path, {P: family_view(P, child_row(C2))})
         head = rig.submit(P, level=2)
 
         result = await rig.abandon(head.id)
@@ -176,7 +149,7 @@ class TestRefusedBeforeAnyWrite:
         rig.set_task_status.assert_not_awaited()
 
     async def test_a_key_no_cascade_task_lists_is_unknown(self, harness, tmp_path):
-        rig = _rig(harness, tmp_path, {P: _view(P, _row(C2)), Q: _view(Q, _row(D1))})
+        rig = _rig(harness, tmp_path, {P: family_view(P, child_row(C2)), Q: family_view(Q, child_row(D1))})
         member_p = rig.submit(P, level=1)
         member_q = rig.submit(Q, level=1)
         head = rig.submit(P, level=2, members=[member_p.id, member_q.id])
@@ -197,7 +170,7 @@ class TestRefusedBeforeAnyWrite:
         rig.set_task_status.assert_not_awaited()
 
     async def test_a_parent_already_cancelled_refuses_its_dispositions(self, harness, tmp_path):
-        rig = _rig(harness, tmp_path, {P: _view(P, status=TaskStatus.CANCELLED)})
+        rig = _rig(harness, tmp_path, {P: family_view(P, status=TaskStatus.CANCELLED)})
         head = rig.submit(P, level=2)
 
         result = await rig.abandon(head.id, children={str(C2): {'action': 'keep'}})
@@ -208,7 +181,7 @@ class TestRefusedBeforeAnyWrite:
         rig.set_task_status.assert_not_awaited()
 
     async def test_the_probe_reads_each_view_with_the_superseders(self, harness, tmp_path):
-        rig = _rig(harness, tmp_path, {P: _view(P, _row(C2))})
+        rig = _rig(harness, tmp_path, {P: family_view(P, child_row(C2))})
         head = rig.submit(P, level=2)
 
         await rig.abandon(head.id, superseded_by=[30])
@@ -223,7 +196,7 @@ class TestObserveMode:
     async def test_an_undispositioned_child_is_reported_and_the_parent_cancelled(
         self, harness, tmp_path,
     ):
-        rig = _rig(harness, tmp_path, {P: _view(P, _row(C2), enforce=False)})
+        rig = _rig(harness, tmp_path, {P: family_view(P, child_row(C2), enforce=False)})
         head = rig.submit(P, level=2)
 
         result = await rig.abandon(head.id)
@@ -239,19 +212,21 @@ class TestObserveMode:
 
 @pytest.mark.asyncio
 class TestFailsClosed:
-    async def test_a_view_that_never_arrives_is_unverified(
-        self, harness, tmp_path, monkeypatch,
-    ):
-        monkeypatch.setattr('orchestrator.abandon_cascade.PREFLIGHT_TIMEOUT_SECS', 0.05)
+    @pytest.mark.timing(reason="the pre-flight's wait on the loop expires, failing closed")
+    async def test_a_view_that_never_arrives_is_unverified(self, harness, tmp_path):
         never = asyncio.Event()
         rig = _rig(harness, tmp_path, {P: never.wait})
-        head = rig.submit(P, level=2)
 
-        result = await rig.abandon(head.id)
+        verdict = await asyncio.to_thread(
+            abandon_cascade.preflight_from_worker_thread,
+            asyncio.get_running_loop(), harness.scheduler, [str(P)], AbandonDispositions(),
+            timeout=0.05,
+        )
 
-        assert result['code'] == CancelChildrenRefusalCode.UNVERIFIED.value
-        assert result['task_id'] == str(P)
-        assert rig.status(head.id) == 'pending'
+        assert isinstance(verdict, Refused)
+        assert verdict.payload['error'] == CancelChildrenRefusalCode.UNVERIFIED.value
+        assert verdict.payload['cause'] == UnverifiedCause.TIMED_OUT.value
+        assert verdict.payload['task_id'] == str(P)
         rig.set_task_status.assert_not_awaited()
 
     async def test_an_unreadable_view_is_unverified(self, harness, tmp_path):
@@ -261,16 +236,17 @@ class TestFailsClosed:
         result = await rig.abandon(head.id)
 
         assert result['code'] == CancelChildrenRefusalCode.UNVERIFIED.value
+        assert result['cause'] == UnverifiedCause.VIEW_UNAVAILABLE.value
         assert rig.status(head.id) == 'pending'
 
     async def test_a_call_on_the_loop_thread_refuses_without_blocking(self, harness, tmp_path):
-        rig = _rig(harness, tmp_path, {P: _view(P)})
+        rig = _rig(harness, tmp_path, {P: family_view(P)})
 
         verdict = harness.cancel_children_blocker([str(P)], AbandonDispositions())
 
         assert isinstance(verdict, Refused)
         assert verdict.payload['error'] == CancelChildrenRefusalCode.UNVERIFIED.value
-        assert 'called on the orchestrator loop' in verdict.payload['reason']
+        assert verdict.payload['cause'] == UnverifiedCause.ON_LOOP.value
         rig.get_cancel_children.assert_not_awaited()
 
 
@@ -281,3 +257,4 @@ def test_a_harness_without_a_loop_is_unverified(harness):
 
     assert isinstance(verdict, Refused)
     assert verdict.payload['error'] == CancelChildrenRefusalCode.UNVERIFIED.value
+    assert verdict.payload['cause'] == UnverifiedCause.NO_LOOP.value

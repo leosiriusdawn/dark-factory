@@ -22,7 +22,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from _orch_helpers import wait_responsive, wire_scheduler_liveness_mock
+from _orch_helpers import wire_scheduler_liveness_mock
 from escalation.abandon_children import child_row_evidence
 from escalation.action_effects import ACTION_EFFECTS, ANY, WORKFLOW_NONE, TaskEffect
 from escalation.models import Escalation
@@ -33,11 +33,11 @@ from shared.cancel_dispositions import (
     CANCEL_CHILDREN_SKILL,
     CancelChildrenRefusalCode,
     CancelChildrenView,
-    ChildRelation,
     ChildRow,
     rows_to_json,
 )
-from shared.task_statuses import TaskStatus
+from shared.testing_cancel_children import EVAL_WORKTREE, PROJECT, child_row, family_view
+from shared.testing_virtual_clock import virtual_clock_test
 
 from orchestrator.harness import Harness
 from orchestrator.scheduler import CancelChildrenRejection, SetTaskStatusRejected
@@ -1541,12 +1541,11 @@ class TestRestartClearsMergeRetryPending:
 # no workflow wake, no cascade, no task-status write, whatever the action.
 # ---------------------------------------------------------------------------
 
-_EVAL_WORKTREE = '/home/leo/src/dark-factory-eval-worktrees/shadow_5383_01JCELL/run-c2fbbe84'
 _PRODUCTION_WORKTREE = '/home/leo/src/dark-factory/.worktrees/5383'
 
 _EVAL_LANE_RECORDS = pytest.mark.parametrize(
     ('task_id', 'worktree'),
-    [('5383', _EVAL_WORKTREE), ('df_task_2430_adv_plan', None)],
+    [('5383', EVAL_WORKTREE), ('df_task_2430_adv_plan', None)],
 )
 
 
@@ -1637,7 +1636,7 @@ class TestEvalLaneResolutionIsInert:
         assert isinstance(tool, FunctionTool)
         result = await tool.fn(
             task_id='5383',
-            worktree=_EVAL_WORKTREE,
+            worktree=EVAL_WORKTREE,
             agent_role='implementer',
             category='design_concern',
             summary='refusing seeded wrong step',
@@ -1659,24 +1658,7 @@ class TestEvalLaneResolutionIsInert:
 # Contract: plans/cancel-with-children-prd.md §4.12 (rows 21 and 23).
 # ---------------------------------------------------------------------------
 
-_PROJECT = 'dark_factory'
 _P, _D = '5100', 5201
-
-
-def _child_row(task_id: int) -> ChildRow:
-    return ChildRow(
-        id=task_id,
-        project_id=_PROJECT,
-        title=f'child {task_id}',
-        status=TaskStatus.PENDING,
-        relation=ChildRelation.DEPENDENT,
-        declared_files_total=0,
-        declared_files_missing_from_main=(),
-        declared_files_missing_from_main_total=0,
-        depends_on_superseder=False,
-        named_superseder=False,
-        has_live_children=False,
-    )
 
 
 def _abandon_record(
@@ -1748,7 +1730,7 @@ class TestAbandonCarriesItsDispositions:
     ):
         queue = EscalationQueue(tmp_path / 'esc')
         harness._escalation_queue = queue
-        row = _child_row(_D)
+        row = child_row(_D)
         set_task_status = AsyncMock(side_effect=_undispositioned_rejection(_P, row))
         harness.scheduler.set_task_status = set_task_status
         live_workflow = asyncio.Event()
@@ -1766,7 +1748,7 @@ class TestAbandonCarriesItsDispositions:
         assert refiled.cancel_children == rows_to_json([row])
         expected = child_row_evidence(row, measured_at='unused')
         assert [(e['observation'], e['ref']) for e in refiled.evidence] == [
-            (expected['observation'], f'task:{_PROJECT}:{_D}'),
+            (expected['observation'], f'task:{PROJECT}:{_D}'),
         ]
         set_task_status.assert_awaited_once()
         assert not live_workflow.is_set()
@@ -1777,7 +1759,7 @@ class TestAbandonCarriesItsDispositions:
         queue = EscalationQueue(tmp_path / 'esc')
         harness._escalation_queue = queue
         harness.scheduler.set_task_status = AsyncMock(
-            side_effect=_undispositioned_rejection(_P, _child_row(_D)),
+            side_effect=_undispositioned_rejection(_P, child_row(_D)),
         )
         record = _abandon_record(_P)
 
@@ -1816,14 +1798,7 @@ _KEEP = {'action': 'keep', 'reason': None}
 
 
 def _family_view(task_id: str, *children: str) -> CancelChildrenView:
-    return CancelChildrenView(
-        task_id=int(task_id),
-        project_id=_PROJECT,
-        status=TaskStatus.BLOCKED,
-        children=tuple(_child_row(int(child)) for child in children),
-        external_dependents_checked=True,
-        enforce=True,
-    )
+    return family_view(int(task_id), *(child_row(int(child)) for child in children))
 
 
 class _CascadeRig:
@@ -1835,6 +1810,7 @@ class _CascadeRig:
     ) -> None:
         self.harness = harness
         self.queue = EscalationQueue(tmp_path / 'esc')
+        # Bypasses Harness.start(): wires only the queue and its resolve callback.
         harness._escalation_queue = self.queue
         self.queue.set_resolve_callback(harness._on_escalation_resolved)
         self.order: list[str] = []
@@ -1861,7 +1837,7 @@ class _CascadeRig:
             _make_l1_for_queue(self.queue, f'esc-{task}-member', task) for task in member_tasks
         ] + [
             _make_l1_for_queue(
-                self.queue, f'esc-{task}-eval-member', task, worktree=_EVAL_WORKTREE,
+                self.queue, f'esc-{task}-eval-member', task, worktree=EVAL_WORKTREE,
             )
             for task in eval_lane_tasks
         ]
@@ -1986,24 +1962,22 @@ class TestAbandonCascadeOrder:
         assert int(_C1) not in read
         assert rig.cancel_args(_P) == {}
 
-    async def test_a_member_cancel_past_its_bound_does_not_hold_the_parent(
-        self, harness: Harness, tmp_path: Path,
-    ):
-        rig = _CascadeRig(
-            harness, tmp_path, {_P: _family_view(_P, _C1), _C1: _family_view(_C1)},
-            step_bound=0.05,
-        )
-        release = asyncio.Event()
-        rig.held[_C1] = release
-        head = rig.submit(_P, _C1)
 
-        rig.abandon(head)
-        try:
-            await wait_responsive(
-                rig.written[_P].wait(), label="the parent's cancel after its member's bound",
-            )
-            assert rig.order == [_C1, _P]
-            assert rig.cancel_args(_P) == {'co_cancelled': [int(_C1)]}
-        finally:
-            release.set()
-            await rig.drain()
+@virtual_clock_test
+async def test_a_member_cancel_past_its_bound_does_not_hold_the_parent(
+    harness: Harness, tmp_path: Path,
+):
+    """The member's cancel is held until its parent's is written: only the bound frees it."""
+    bound = 5.0
+    rig = _CascadeRig(
+        harness, tmp_path, {_P: _family_view(_P, _C1), _C1: _family_view(_C1)}, step_bound=bound,
+    )
+    rig.held[_C1] = rig.written[_P]
+    head = rig.submit(_P, _C1)
+
+    rig.abandon(head)
+    await rig.drain()
+
+    assert asyncio.get_running_loop().time() >= bound
+    assert rig.order == [_C1, _P]
+    assert rig.cancel_args(_P) == {'co_cancelled': [int(_C1)]}

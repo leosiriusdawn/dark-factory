@@ -17,12 +17,14 @@ from _escalation_seed import seed_escalation
 from _resolve_issue_call import call_resolve_issue
 from fastmcp import FastMCP
 from shared.cancel_dispositions import CancelChildrenRefusalCode
+from shared.testing_cancel_children import EVAL_WORKTREE
 
 from escalation.abandon_children import (
     AbandonDispositions,
     Clear,
     PreflightVerdict,
     Refused,
+    UnverifiedCause,
     WouldRefuse,
 )
 from escalation.models import Escalation
@@ -31,7 +33,6 @@ from escalation.server import create_server
 from escalation.store_identity import StoreIdentity
 
 HEAD_TASK, MEMBER_TASK, CLOSED_TASK, EVAL_MEMBER_TASK = '100', '101', '102', '103'
-EVAL_WORKTREE = '/home/leo/src/dark-factory-eval-worktrees/shadow_5383_01JCELL/run-c2fbbe84'
 CHILDREN = {'12': {'action': 'repoint', 'onto': [30]}, '13': {'action': 'keep'}}
 UNDISPOSITIONED = {
     'success': False,
@@ -158,15 +159,21 @@ class TestPreflightRefusal:
         assert _status(queue, member.id) == 'pending'
 
     @pytest.mark.parametrize(
-        'probe', [_Probe(_raising), _Probe(lambda: 'clear')], ids=['raises', 'not_a_verdict'],
+        ('probe', 'cause'),
+        [
+            (_Probe(_raising), UnverifiedCause.RAISED),
+            (_Probe(lambda: 'clear'), UnverifiedCause.NOT_A_VERDICT),
+        ],
+        ids=['raises', 'not_a_verdict'],
     )
-    async def test_an_unanswered_probe_fails_closed(self, queue, tmp_path, probe):
+    async def test_an_unanswered_probe_fails_closed(self, queue, tmp_path, probe, cause):
         head, _ = _l2(queue)
 
         result = await _abandon(_server(queue, tmp_path, _harness(probe)), head.id)
 
         assert result['code'] == CancelChildrenRefusalCode.UNVERIFIED.value
         assert result['error_type'] == CancelChildrenRefusalCode.UNVERIFIED.error_type
+        assert result['cause'] == cause.value
         assert result['task_id'] == HEAD_TASK
         assert _status(queue, head.id) == 'pending'
 

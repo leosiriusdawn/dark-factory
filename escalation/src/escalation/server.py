@@ -56,6 +56,7 @@ from escalation.abandon_children import (
     Clear,
     PreflightVerdict,
     Refused,
+    UnverifiedCause,
     WouldRefuse,
     cascade_task_ids,
     parse_abandon_dispositions,
@@ -594,12 +595,17 @@ def _abandon_preflight(
         verdict = probe(task_ids, dispositions)
     except Exception as exc:
         logger.warning('abandon pre-flight for %s failed', rec.id, exc_info=True)
-        return unverified(f'the pre-flight probe raised {exc!r}', task_id=rec.task_id)
+        return unverified(
+            f'the pre-flight probe raised {exc!r}',
+            cause=UnverifiedCause.RAISED,
+            task_id=rec.task_id,
+        )
     if isinstance(verdict, Clear | Refused | WouldRefuse):
         return verdict
     logger.warning('abandon pre-flight for %s answered %r, not a verdict', rec.id, verdict)
     return unverified(
         f'the pre-flight probe answered {type(verdict).__name__}, not a verdict',
+        cause=UnverifiedCause.NOT_A_VERDICT,
         task_id=rec.task_id,
     )
 

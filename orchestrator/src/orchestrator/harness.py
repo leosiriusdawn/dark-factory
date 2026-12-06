@@ -17755,14 +17755,14 @@ class Harness:
 
     async def _abandon_cascade(self, head: Escalation, target_status: str) -> None:
         """Cancel every task *head*'s abandon covers, children before parents (PRD §4.12)."""
-        steps = await abandon_cascade.cascade_steps(
+        layers = await abandon_cascade.cascade_steps(
             self.scheduler,
             abandon_cascade.read_cascade_task_ids(self._escalation_queue, head),
             children_json=head.children,
             superseded_by=head.superseded_by,
         )
         await abandon_cascade.run_cascade(
-            steps,
+            layers,
             cancel_one=lambda step: self._action_teardown_and_set_status(
                 step.task_id, target_status, 'abandon',
                 escalation_id=head.id, cancel=step.args,
@@ -18593,6 +18593,7 @@ class Harness:
         """
         return abandon_cascade.preflight_from_worker_thread(
             self._loop, self.scheduler, task_ids, dispositions,
+            timeout=abandon_cascade.PREFLIGHT_TIMEOUT_SECS,
         )
 
     def _modules_locked_by(self, task_id: str) -> set[str]:

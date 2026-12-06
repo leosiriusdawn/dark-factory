@@ -544,6 +544,7 @@ class CancelChildrenRejection(SetTaskStatusRejected):
 
 _SET_TASK_STATUS_TIMEOUT_SECS = 15.0
 _CANCEL_TIMEOUT_PER_ENTRY_SECS = 0.5
+_GET_CANCEL_CHILDREN_TIMEOUT_SECS = 15.0
 
 
 def cancel_call_timeout(map_size: int) -> float:
@@ -3122,7 +3123,7 @@ class Scheduler:
             arguments['superseded_by'] = list(superseded_by)
         try:
             result = await self.dispatch_tool(
-                GET_CANCEL_CHILDREN_TOOL, arguments, timeout=_SET_TASK_STATUS_TIMEOUT_SECS,
+                GET_CANCEL_CHILDREN_TOOL, arguments, timeout=_GET_CANCEL_CHILDREN_TIMEOUT_SECS,
             )
         except Exception as e:
             logger.warning('get_cancel_children(%s) raised %s: %s', task_id, type(e).__name__, e)

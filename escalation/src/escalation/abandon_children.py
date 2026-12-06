@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from enum import StrEnum
 from types import MappingProxyType
 from typing import Any
 
@@ -44,9 +45,10 @@ __all__ = [
     'PreflightVerdict',
     'Refused',
     'TaskCancelArgs',
+    'UnverifiedCause',
     'ViewUnavailable',
     'WouldRefuse',
-    'cascade_order',
+    'cascade_layers',
     'cascade_task_args',
     'cascade_task_ids',
     'child_row_evidence',
@@ -181,7 +183,18 @@ def _refusal(
     })
 
 
-def unverified(reason: str, *, task_id: str) -> Refused:
+class UnverifiedCause(StrEnum):
+    """Why a pre-flight could not judge the abandon: the payload's structured ``cause``."""
+
+    NO_LOOP = 'no_loop'
+    ON_LOOP = 'on_loop'
+    TIMED_OUT = 'timed_out'
+    RAISED = 'raised'
+    NOT_A_VERDICT = 'not_a_verdict'
+    VIEW_UNAVAILABLE = 'view_unavailable'
+
+
+def unverified(reason: str, *, cause: UnverifiedCause, task_id: str) -> Refused:
     """The fail-closed refusal of a pre-flight that could not read what it judges."""
     return Refused(_refusal(
         CancelChildrenRefusalCode.UNVERIFIED,
@@ -190,6 +203,7 @@ def unverified(reason: str, *, task_id: str) -> Refused:
         "the abandon, or cancel each task through set_task_status(<id>, 'cancelled', "
         'children=...) directly.',
         reason=reason,
+        cause=cause.value,
     ))
 
 
@@ -310,7 +324,9 @@ def preflight_verdict(
         view = views.get(task, ViewUnavailable(task, 'no get_cancel_children view was read'))
         if isinstance(view, ViewUnavailable):
             return unverified(
-                f'get_cancel_children for task {task} failed: {view.reason}', task_id=str(head)
+                f'get_cancel_children for task {task} failed: {view.reason}',
+                cause=UnverifiedCause.VIEW_UNAVAILABLE,
+                task_id=str(head),
             )
         read[task] = view
     if dispositions.carries_dispositions and read[head].status in TERMINAL:
@@ -390,10 +406,17 @@ def cascade_task_args(
 ) -> TaskCancelArgs:
     """One cascade task's arguments: its own keys of the flat map, its cascade children
     co-cancelled, the superseders unfiltered. The gate refuses a key that is not the task's
-    child and a co-cancelled id outside its family, so both are filtered per task."""
-    own_keys = (
-        {row.key for row in view.children} if isinstance(view, CancelChildrenView) else set()
-    )
+    child and a co-cancelled id outside its family, so both are filtered per task.
+
+    An unreadable view filters nothing out of the map: the gate judges it whole, so a key
+    that is not the task's child is refused and re-filed rather than silently dropped.
+    """
+    if not isinstance(view, CancelChildrenView):
+        return TaskCancelArgs(
+            children=dict(children_json) if children_json else None,
+            superseded_by=list(superseded_by) if superseded_by else None,
+        )
+    own_keys = {row.key for row in view.children}
     children = {key: value for key, value in (children_json or {}).items() if key in own_keys}
     return TaskCancelArgs(
         children=children or None,
@@ -402,23 +425,24 @@ def cascade_task_args(
     )
 
 
-def cascade_order(
+def cascade_layers(
     views: Mapping[int, CancelChildrenView | ViewUnavailable], cascade: frozenset[int]
-) -> tuple[int, ...]:
-    """The cascade's tasks, each after every cascade task its view lists as a live child.
+) -> tuple[tuple[int, ...], ...]:
+    """The cascade's tasks in layers, each layer after every cascade task its views list as
+    a live child; no task in a layer is another's child, so a layer's cancels may run at once.
 
-    Ties go to the lowest id; a cycle is broken by taking the lowest id left, so the order
-    is total and deterministic. An unreadable view constrains nothing.
+    Each layer is ascending. A cycle is broken by a layer of the lowest id left alone, so
+    the layering is deterministic. An unreadable view constrains nothing.
     """
     waits_on = {task: _cascade_children(task, views.get(task), cascade) for task in cascade}
     remaining = set(cascade)
-    order: list[int] = []
+    layers: list[tuple[int, ...]] = []
     while remaining:
-        ready = [task for task in remaining if not waits_on[task] & remaining]
-        task = min(ready or remaining)
-        order.append(task)
-        remaining.remove(task)
-    return tuple(order)
+        ready = sorted(task for task in remaining if not waits_on[task] & remaining)
+        layer = tuple(ready) if ready else (min(remaining),)
+        layers.append(layer)
+        remaining.difference_update(layer)
+    return tuple(layers)
 
 
 def child_row_evidence(row: ChildRow, *, measured_at: str) -> EvidenceEntry:

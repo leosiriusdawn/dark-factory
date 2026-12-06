@@ -10,18 +10,17 @@ from __future__ import annotations
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from escalation.abandon_children import ViewUnavailable
 from shared.cancel_dispositions import (
     CancelChildrenRefusalCode,
     CancelChildrenView,
-    ChildRelation,
-    ChildRow,
     rows_to_json,
 )
 from shared.mcp_session import McpSession
-from shared.task_statuses import TaskStatus
+from shared.testing_cancel_children import child_row, family_view
 from shared.testing_mcp_stub import StubMcpServer
 
 from orchestrator.config import OrchestratorConfig
@@ -61,21 +60,8 @@ def _tool_calls(server: StubMcpServer) -> list[tuple[str, dict[str, Any]]]:
     ]
 
 
-def _row(task_id: int) -> ChildRow:
-    return ChildRow(
-        id=task_id, project_id='dark_factory', title=f'child {task_id}',
-        status=TaskStatus.PENDING, relation=ChildRelation.DEPENDENT, declared_files_total=0,
-        declared_files_missing_from_main=(), declared_files_missing_from_main_total=0,
-        depends_on_superseder=False, named_superseder=False, has_live_children=False,
-    )
-
-
 def _view() -> CancelChildrenView:
-    return CancelChildrenView(
-        task_id=TASK, project_id='dark_factory', status=TaskStatus.BLOCKED,
-        children=(_row(12),), superseded_by=(30,), external_dependents_checked=True,
-        enforce=True,
-    )
+    return family_view(TASK, child_row(12), superseded_by=(30,))
 
 
 @pytest.mark.asyncio
@@ -115,6 +101,28 @@ class TestCancelCallTimeout:
         assert scheduler.cancel_call_timeout(7) == cancel_call_timeout(7)
 
 
+async def _dispatched_timeout(tmp_path: Path, **cancel_args: Any) -> float:
+    """The timeout set_task_status hands Scheduler.dispatch_tool for one landed cancel."""
+    with StubMcpServer(stateful=False, tools=_answering(_LANDED)) as server:
+        scheduler = _scheduler(server, tmp_path)
+        with patch.object(scheduler, 'dispatch_tool', wraps=scheduler.dispatch_tool) as dispatch:
+            await scheduler.set_task_status(str(TASK), 'cancelled', **cancel_args)
+    assert dispatch.await_args is not None
+    return dispatch.await_args.kwargs['timeout']
+
+
+@pytest.mark.asyncio
+class TestEachAttemptIsBoundedByItsMap:
+    async def test_a_plain_write_keeps_the_default(self, tmp_path):
+        assert await _dispatched_timeout(tmp_path) == 15
+
+    async def test_children_and_co_cancels_scale_the_bound(self, tmp_path):
+        timeout = await _dispatched_timeout(tmp_path, children=CHILDREN, co_cancelled=[40, 41])
+
+        assert timeout == cancel_call_timeout(len(CHILDREN) + 2)
+        assert timeout > 15
+
+
 def _refusal(code: CancelChildrenRefusalCode, **fields: Any) -> dict[str, Any]:
     return {
         'success': False, 'error': code.value, 'error_type': code.error_type,
@@ -122,7 +130,7 @@ def _refusal(code: CancelChildrenRefusalCode, **fields: Any) -> dict[str, Any]:
     }
 
 
-_ROWS = (_row(12), _row(13))
+_ROWS = (child_row(12), child_row(13))
 _REFUSALS = [
     pytest.param(
         code,
