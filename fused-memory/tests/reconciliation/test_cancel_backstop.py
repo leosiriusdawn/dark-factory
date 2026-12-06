@@ -13,6 +13,7 @@ import json
 import os
 import threading
 from collections.abc import AsyncIterator, Collection
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
@@ -369,6 +370,114 @@ async def test_a_moot_whose_late_cancel_does_not_land_is_residue(
     assert _of_type(result, 'descendant_cancelled') == []
     [record] = _residue(stack)
     assert [str(row.id) for row in _rows(record)] == [child]
+
+
+# Row 19: with no live orchestrator, dependents are also blocked in-band; the record is filed.
+
+_BLOCK_KEYS = ('parent_cancelled', 'needs_recheck_against_main', 'parent_cancelled_relation')
+
+
+def _block_stamp(task: dict[str, Any]) -> dict[str, Any]:
+    metadata = task.get('metadata') or {}
+    return {key: metadata[key] for key in _BLOCK_KEYS if key in metadata}
+
+
+@dataclass(frozen=True)
+class DeadFamily:
+    parent: str
+    dependent: str
+    both: str
+    spawned: str
+
+
+async def _dead_family(stack: Stack) -> DeadFamily:
+    parent = await stack.seed('pending', 'P')
+    return DeadFamily(
+        parent=parent,
+        dependent=await stack.seed('pending', 'C_dep', dependencies=[parent]),
+        both=await stack.seed('pending', 'C_both', {'spawned_from': parent}, [parent]),
+        spawned=await stack.seed('pending', 'C_spawn', {'spawned_from': parent}),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_dead_orchestrator_blocks_dependents_and_still_files_the_record(
+    build_stack: StackBuilder, tmp_path: Path,
+) -> None:
+    stack = await build_stack()
+    family = await _dead_family(stack)
+    await _bypass_cancel(stack, family.parent)
+    reconciler = await _sweeping_reconciler(stack, tmp_path)
+
+    result = await _reconcile_cancel(reconciler, stack, family.parent)
+
+    assert await _statuses(stack, family.dependent, family.both, family.spawned) == {
+        family.dependent: 'blocked', family.both: 'blocked', family.spawned: 'pending',
+    }
+    assert _block_stamp(await stack.read(family.dependent)) == {
+        'parent_cancelled': family.parent,
+        'needs_recheck_against_main': True,
+        'parent_cancelled_relation': 'dependent',
+    }
+    assert _block_stamp(await stack.read(family.both))['parent_cancelled_relation'] == 'both'
+    assert _block_stamp(await stack.read(family.spawned)) == {}
+    [record] = _residue(stack)
+    assert [str(row.id) for row in _rows(record)] == [
+        family.dependent, family.both, family.spawned,
+    ]
+    blocked = _of_type(result, 'descendant_blocked')
+    assert [action['task_id'] for action in blocked] == [family.dependent, family.both]
+    assert all('metadata_stamp' not in action for action in blocked)
+    for operation, row_type in (
+        ('set_task_status', 'descendant_blocked'), ('update_task', 'block_metadata_stamp'),
+    ):
+        written = await _journal_details(reconciler, stack, 'write', 'taskmaster', operation)
+        assert [(row['type'], row['task_id']) for row in written] == [
+            (row_type, family.dependent), (row_type, family.both),
+        ]
+
+
+@pytest.mark.asyncio
+async def test_a_block_whose_status_write_does_not_land_leaves_the_child_unstamped(
+    build_stack: StackBuilder, tmp_path: Path,
+) -> None:
+    stack = await build_stack(backend_factory=ScriptedBackend)
+    family = await _dead_family(stack)
+    scripted(stack).lose_status_for = {family.dependent}
+    await _bypass_cancel(stack, family.parent)
+    reconciler = await _sweeping_reconciler(stack, tmp_path)
+
+    result = await _reconcile_cancel(reconciler, stack, family.parent)
+
+    refused = await stack.read(family.dependent)
+    assert (refused['status'], _block_stamp(refused)) == ('pending', {})
+    assert [action['task_id'] for action in _of_type(result, 'descendant_blocked')] == [family.both]
+    [skipped] = await _journal_details(reconciler, stack, 'skip', 'taskmaster', 'set_task_status')
+    assert (skipped['type'], skipped['task_id']) == ('descendant_blocked', family.dependent)
+    assert skipped['error']
+    assert len(_residue(stack)) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_failed_block_stamp_keeps_the_status_flip_and_says_so(
+    build_stack: StackBuilder, tmp_path: Path,
+) -> None:
+    stack = await build_stack(backend_factory=ScriptedBackend)
+    family = await _dead_family(stack)
+    scripted(stack).fail_update_for = {family.dependent}
+    await _bypass_cancel(stack, family.parent)
+    reconciler = await _sweeping_reconciler(stack, tmp_path)
+
+    result = await _reconcile_cancel(reconciler, stack, family.parent)
+
+    unstamped = await stack.read(family.dependent)
+    assert (unstamped['status'], _block_stamp(unstamped)) == ('blocked', {})
+    by_task = {action['task_id']: action for action in _of_type(result, 'descendant_blocked')}
+    assert by_task[family.dependent]['metadata_stamp'] == 'failed'
+    assert 'metadata_stamp' not in by_task[family.both]
+    [skipped] = await _journal_details(reconciler, stack, 'skip', 'taskmaster', 'update_task')
+    assert (skipped['type'], skipped['task_id']) == ('block_metadata_stamp', family.dependent)
+    assert 'injected update_task failure' in skipped['error']
 
 
 # Row 35: a co_cancelled child whose own cancel did not land is residue, and says so.

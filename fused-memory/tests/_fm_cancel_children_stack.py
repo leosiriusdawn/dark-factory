@@ -249,6 +249,7 @@ class ScriptedBackend(SqliteTaskBackend):
         self.update_calls: Counter[str] = Counter()
         self.lose_status_for: set[str] = set()
         self.fail_read_for: set[str] = set()
+        self.fail_update_for: set[str] = set()
 
     async def get_task(self, task_id: str, project_root: str, tag: str | None = None) -> dict:
         if task_id in self.fail_read_for:
@@ -293,6 +294,8 @@ class ScriptedBackend(SqliteTaskBackend):
         return await super().add_dependency(task_id, depends_on, project_root, tag)
 
     async def update_task(self, task_id: str, project_root: str, *args: Any, **kwargs: Any) -> Any:
+        if task_id in self.fail_update_for:
+            raise RuntimeError(f'injected update_task failure for task {task_id}')
         if (held := self.hold_update.get(task_id)) is not None:
             self.holding.set()
             await held.wait()
