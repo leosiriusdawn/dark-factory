@@ -895,6 +895,57 @@ class TestEveryEndOfAStormEscapeResolvesItsEscalation:
         assert _built_on(rig, 'N') == [('S', LOCK)]
 
 
+class TestAStartRefusedByItsPlanIsNotLockContention:
+    """An escaped N beside sealed S is refused STORM_ESCAPE by its plan; one passed-over tick would park it."""
+
+    def _rig(self, tmp_path, monkeypatch, **kwargs) -> Rig:
+        rig = build_rig(tmp_path, monkeypatch, **kwargs)
+        rig.scheduler.config.fairness.skip_threshold = 1
+        rig.scheduler.config.early_start.requeue_streak_alert = 3
+        return rig
+
+    def _escape(self, rig: Rig, task_id: str) -> None:
+        for _ in range(3):
+            rig.scheduler.note_uncounted_requeue(task_id)
+
+    @pytest.mark.parametrize('refused_by', ['plan', 'locks'])
+    async def test_the_scored_scan_neither_skips_nor_parks_a_plan_refusal(
+        self, tmp_path, monkeypatch, refused_by,
+    ):
+        rig = self._rig(tmp_path, monkeypatch)
+        if refused_by == 'plan':
+            rig.sealed('S', 'f.py')
+            self._escape(rig, 'N')
+            holder = running('S', 'f.py')
+        else:
+            rig.writer('W', 'f.py')
+            holder = running('W', 'f.py')
+        offer(rig.scheduler, holder, pending('N', 'f.py'))
+
+        assert await rig.scheduler.acquire_next() is None
+
+        skipped = [
+            event for event in rig.store.fetch_events_by_type(EventType.task_skipped)
+            if event['task_id'] == 'N'
+        ]
+        parked = Blocker('f.py', 'N', PARKED) in rig.scheduler.lock_table.blockers('L', ['f.py'])
+        contended = refused_by == 'locks'
+        assert bool(skipped) is contended
+        assert parked is contended
+
+    async def test_a_pin_refused_by_its_plan_neither_reserves_nor_reports_blocked(self, tmp_path, monkeypatch):
+        rig = self._rig(tmp_path, monkeypatch, pinned=('P',))
+        rig.sealed('S', 'f.py')
+        self._escape(rig, 'P')
+        offer(rig.scheduler, running('S', 'f.py'), pending('P', 'f.py', priority='medium'))
+
+        assert await rig.scheduler.acquire_next() is None
+
+        assert rig.scheduler.queued_work_refusal('P') is QueuedWorkRefusal.STORM_ESCAPE
+        assert rig.scheduler.lock_table.snapshot_pin_reservations() == {}
+        assert not rig.store.fetch_events_by_type(EventType.pin_blocked)
+
+
 class TestRow15TheStormEscapeOverRealCycles:
     """Each uncounted requeue follows a start, so the starts between them must not break the row."""
 
