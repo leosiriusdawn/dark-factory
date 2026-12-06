@@ -22,10 +22,15 @@ from orchestrator.queued_work_claim import (
     RememberedRefusals,
     RequeueStreaks,
     SealedHolder,
+    StormEscapes,
     UnfinishedDependency,
     dependency_start_refusal,
     plan_built_on,
+    storm_escape_l1,
+    storm_escape_sentinel,
+    storm_escape_task,
 )
+from orchestrator.sentinel_l1 import SentinelL1
 
 LOCK, DEPENDENCY = EdgeKind.LOCK, EdgeKind.DEPENDENCY
 SEALED, WORKING = AttemptState.SEALED, AttemptState.WORKING
@@ -424,8 +429,148 @@ class TestRequeueStreaks:
         streaks = RequeueStreaks()
         for _ in range(3):
             streaks.note('N', 3)
+        streaks.note('M', 3)
 
-        streaks.forget('N')
+        assert streaks.forget('N') is True
+        assert streaks.forget('M') is False
+        assert streaks.forget('X') is False
 
         assert not streaks.escaped('N')
+        assert streaks.streak('M') == 0
         assert [streaks.note('N', 3) for _ in range(3)] == [False, False, True]
+
+    def test_escaped_tasks_lists_exactly_the_escaped_ids(self):
+        streaks = RequeueStreaks()
+        for task_id in ('N', 'M'):
+            for _ in range(3):
+                streaks.note(task_id, 3)
+        streaks.note('R', 3)
+        streaks.started('M')
+
+        assert streaks.escaped_tasks == frozenset({'N'})
+
+
+class _Queue:
+    """Records what a storm escape files and resolves, in order."""
+
+    def __init__(self) -> None:
+        self.filed: list[SentinelL1] = []
+        self.resolved: list[tuple[str, str]] = []
+
+    def escalate(self, l1: SentinelL1) -> None:
+        self.filed.append(l1)
+
+    def resolve(self, sentinel: str, resolution: str) -> None:
+        self.resolved.append((sentinel, resolution))
+
+    def escapes(self) -> StormEscapes:
+        return StormEscapes(escalate=self.escalate, resolve=self.resolve)
+
+
+def _escaped(escapes: StormEscapes, *task_ids: str) -> None:
+    for task_id in task_ids:
+        for _ in range(3):
+            escapes.note(task_id, 3)
+
+
+class TestStormEscapes:
+    def test_the_threshold_th_note_escalates_once(self):
+        queue = _Queue()
+        escapes = queue.escapes()
+
+        for _ in range(5):
+            escapes.note('N', 3)
+
+        assert queue.filed == [storm_escape_l1('N', 3)]
+        assert escapes.escaped('N')
+
+    def test_a_start_ends_an_escape_and_resolves_its_escalation_once(self):
+        queue = _Queue()
+        escapes = queue.escapes()
+        _escaped(escapes, 'N')
+
+        escapes.started('N')
+        escapes.started('N')
+
+        assert not escapes.escaped('N')
+        assert [sentinel for sentinel, _ in queue.resolved] == [storm_escape_sentinel('N')]
+
+    def test_a_start_while_not_escaped_resolves_nothing_and_keeps_the_row(self):
+        queue = _Queue()
+        escapes = queue.escapes()
+        escapes.note('N', 3)
+
+        escapes.started('N')
+
+        assert queue.resolved == []
+        escapes.note('N', 3)
+        escapes.note('N', 3)
+        assert queue.filed == [storm_escape_l1('N', 3)]
+
+    def test_forget_resolves_an_escape_with_the_callers_reason(self):
+        queue = _Queue()
+        escapes = queue.escapes()
+        _escaped(escapes, 'N')
+
+        escapes.forget('N', 'requeue history cleared')
+
+        assert queue.resolved == [(storm_escape_sentinel('N'), 'requeue history cleared')]
+        assert not escapes.escaped('N')
+        _escaped(escapes, 'N')
+        assert queue.filed == [storm_escape_l1('N', 3), storm_escape_l1('N', 3)]
+
+    def test_forget_of_an_unescaped_task_resolves_nothing(self):
+        queue = _Queue()
+        escapes = queue.escapes()
+        escapes.note('N', 3)
+
+        escapes.forget('N', 'requeue history cleared')
+        escapes.forget('M', 'requeue history cleared')
+
+        assert queue.resolved == []
+        _escaped(escapes, 'N')
+        assert queue.filed == [storm_escape_l1('N', 3)]
+
+    def test_a_counted_requeue_keeps_an_escape(self):
+        queue = _Queue()
+        escapes = queue.escapes()
+        _escaped(escapes, 'N')
+
+        escapes.break_row('N')
+
+        assert escapes.escaped('N')
+        assert queue.resolved == []
+
+    def test_escaped_tasks_lists_the_escaped_ids(self):
+        escapes = _Queue().escapes()
+        _escaped(escapes, 'N', 'M')
+        escapes.note('R', 3)
+
+        assert escapes.escaped_tasks == frozenset({'N', 'M'})
+
+    def test_resolve_orphaned_resolves_only_storm_escalations_of_unescaped_tasks(self):
+        queue = _Queue()
+        escapes = queue.escapes()
+        _escaped(escapes, 'HELD')
+
+        escapes.resolve_orphaned([
+            storm_escape_sentinel('ORPHAN'),
+            storm_escape_sentinel('HELD'),
+            '__fm_read_storm__',
+        ])
+
+        assert [sentinel for sentinel, _ in queue.resolved] == [storm_escape_sentinel('ORPHAN')]
+        assert escapes.escaped('HELD')
+
+
+class TestStormEscapeTask:
+    def test_it_reads_the_task_back_from_its_sentinel(self):
+        assert storm_escape_task(storm_escape_sentinel('N')) == 'N'
+
+    @pytest.mark.parametrize(
+        'sentinel',
+        ['__fm_read_storm__', storm_escape_sentinel(''), 'x' + storm_escape_sentinel('N')],
+        ids=['other-sentinel', 'empty-id', 'prefix-later'],
+    )
+    def test_any_other_sentinel_names_no_task(self, sentinel):
+        assert storm_escape_task(sentinel) is None
