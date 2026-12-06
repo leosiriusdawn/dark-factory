@@ -307,6 +307,49 @@ class TestClassifySpawn:
         assert _spawn(argv, roots) is CostClass.MEDIUM
 
 
+@pytest.mark.defect('followup:8398:classifier-accuracy-loopback-wrappers-sleep')
+class TestExecWrappers:
+    @pytest.mark.parametrize('argv', [
+        ['timeout', '60', 'uv', 'run', 'x'],
+        ['timeout', '-s', 'KILL', '60', 'uv', 'run'],
+        ['timeout', '--kill-after=5', '60', 'pytest'],
+        ['nice', '-n', '19', 'ionice', '-c3', 'uv', 'run', 'x'],
+        ['nice', '-n', '19', 'ionice', '-c3', 'sh', '-c', 'pytest -q tests'],
+        ['nice', '-19', 'uv'],
+        ['ionice', '-c', '2', '-n', '7', 'uv'],
+        ['setsid', '-w', 'uv', 'run'],
+        ['stdbuf', '-oL', 'uv', 'run'],
+        ['env', '-i', 'FOO=1', 'uv', 'run'],
+        ['/usr/bin/env', '--', 'uv', 'run'],
+        ['timeout', '5', 'bash', '-c', 'uv run x'],
+    ])
+    def test_a_wrapped_toolchain_is_large(self, argv: list[str], roots: dict[str, Path]) -> None:
+        assert _spawn(argv, roots) is CostClass.LARGE
+
+    @pytest.mark.parametrize('argv', [
+        ['sh', '-c', 'timeout 60 uv run x'],
+        ['sh', '-c', 'nice -n 19 ionice -c3 pytest'],
+        ['sh', '-c', 'FOO=1 exec npx pyright'],
+        ['bash', '-c', "bash -c 'uv run x'"],
+    ])
+    def test_a_wrapped_toolchain_in_a_script_is_large(self, argv: list[str], roots: dict[str, Path]) -> None:
+        assert _spawn(argv, roots) is CostClass.LARGE
+
+    @pytest.mark.parametrize('argv', [
+        ['nice', '-n', '19'],
+        ['env'],
+        ['timeout', '60'],
+        ['sh', '-c', 'command -v uv'],
+        ['nice', '-n', '19', 'ionice', '-c3', 'git', 'status'],
+    ])
+    def test_a_wrapper_running_no_toolchain_is_medium(self, argv: list[str], roots: dict[str, Path]) -> None:
+        assert _spawn(argv, roots) is CostClass.MEDIUM
+
+    def test_a_wrapped_fake_under_temp_is_medium(self, roots: dict[str, Path]) -> None:
+        _executable(roots['temp'], 'uv')
+        assert _spawn(['timeout', '5', 'uv', 'run'], roots, path_env=str(roots['temp'])) is CostClass.MEDIUM
+
+
 class TestClassifyConnect:
     def test_a_unix_socket_is_medium(self) -> None:
         assert classify_connect(socket.AF_UNIX, '/run/user/1000/bus') is CostClass.MEDIUM
