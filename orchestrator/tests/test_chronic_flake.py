@@ -40,14 +40,15 @@ from orchestrator.config import OrchestratorConfig
 
 
 class TestChronicFlakeConfigDefaults:
-    """OrchestratorConfig exposes a ``ChronicFlakeConfig`` submodel with the
-    reify-sourced defaults, shipped OFF (``enabled: false``) until reify:5142
-    lands and is confirmed on the target project's main."""
+    """OrchestratorConfig exposes a ``ChronicFlakeConfig`` submodel whose marker feed
+    ships ON (``enabled: true``, the hot-reloadable kill switch).  The four retired
+    leaves keep their defaults so existing configs still validate
+    (plans/flake-ledger-prd.md §11 Q4)."""
 
-    def test_pydantic_default_enabled_is_false(self):
+    def test_pydantic_default_enabled_is_true(self):
         from orchestrator.config import ChronicFlakeConfig
         field_info = ChronicFlakeConfig.model_fields['enabled']
-        assert field_info.default is False
+        assert field_info.default is True
 
     def test_pydantic_default_threshold(self):
         from orchestrator.config import ChronicFlakeConfig
@@ -72,7 +73,7 @@ class TestChronicFlakeConfigDefaults:
     @pytest.mark.usefixtures("code_default_config")
     def test_reachable_as_orchestrator_config_attribute(self):
         config = OrchestratorConfig()
-        assert config.chronic_flake.enabled is False
+        assert config.chronic_flake.enabled is True
         assert config.chronic_flake.threshold == 3
         assert config.chronic_flake.window == 20
         assert config.chronic_flake.rate_limit_days == 7
@@ -81,14 +82,14 @@ class TestChronicFlakeConfigDefaults:
     @pytest.mark.usefixtures("code_default_config")
     def test_defaults_yaml_block_round_trips(self):
         """The shipped defaults.yaml declares the same chronic_flake: block
-        explicitly (including enabled: false) so the feature is discoverable
-        and retunable in orchestrator.yaml without guessing at Pydantic
-        defaults, mirroring the git:/psi_admission: precedent."""
+        explicitly (including enabled: true) so the kill switch is discoverable
+        in orchestrator.yaml without guessing at Pydantic defaults, mirroring
+        the git:/psi_admission: precedent."""
         config = OrchestratorConfig()
         defaults = load_packaged_defaults()
         assert 'chronic_flake' in defaults
         block = defaults['chronic_flake']
-        assert block['enabled'] is False
+        assert block['enabled'] is True
         assert config.chronic_flake.enabled == block['enabled']
         assert config.chronic_flake.threshold == block['threshold']
         assert config.chronic_flake.window == block['window']
