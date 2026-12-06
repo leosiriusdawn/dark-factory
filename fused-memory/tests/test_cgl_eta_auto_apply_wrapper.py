@@ -2,9 +2,8 @@
 that is wired as the CGL-eta bulk-apply task's before_done predicate action.
 
 Its Python siblings already have coverage (test_cgl_eta_auto_apply_impl.py,
-test_cgl_eta_scheduler_gate.py, test_cgl_eta_finalize_gate.py); the wrapper
-itself had none, so the shell logic that decides WHICH interpreter runs them
-was unpinned. Task 4591 amendment (review suggestion 1): the same task added
+test_cgl_eta_scheduler_gate.py); the wrapper itself had none, so the shell
+logic that decides WHICH interpreter runs them was unpinned. Task 4591 amendment (review suggestion 1): the same task added
 342 lines of uv-resolution coverage to the sibling
 scripts/fused-memory-flag-marker-check.sh while giving the identical
 resolve_uv_bin() block here zero -- and this is the higher-consequence copy,
@@ -39,17 +38,18 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 _FM = Path(__file__).resolve().parents[1]
 WRAPPER = _FM / "scripts" / "cgl_eta_auto_apply.sh"
-CHECK_WRAPPER = _FM.parent / "scripts" / "fused-memory-flag-marker-check.sh"
 
 # Resolved in the PARENT: the tests below hand the child an empty PATH, and
 # subprocess looks argv[0] up in the CHILD's env, so a bare "bash" would be
 # unfindable for reasons that have nothing to do with the wrapper.
 BASH = shutil.which("bash") or "/bin/bash"
 
-# The wrapper's four call sites: halt, impl, finalize, and the EXIT-trap resume.
-_EXPECTED_UV_CALLS = 4
+# The wrapper's three call sites: halt, impl, and the EXIT-trap resume.
+_EXPECTED_UV_CALLS = 3
 
 
 # ---------------------------------------------------------------------------
@@ -93,7 +93,7 @@ def _fake_uv(tmp_path):
     JSON state file. Returns (uv_path, state_path).
 
     The SPACE in the directory name is deliberate: it pins the quoting of
-    "$UV_BIN_RESOLVED" at the wrapper's four call sites. Unquoted, the path
+    "$UV_BIN_RESOLVED" at the wrapper's three call sites. Unquoted, the path
     word-splits and the wrapper tries to exec a directory prefix -- a
     regression a space-free tmp path would never catch.
     """
@@ -177,22 +177,21 @@ def test_wrapper_resolves_uv_by_absolute_path_when_path_omits_it(tmp_path):
     calls = _recorded_calls(state_path)
     assert len(calls) == _EXPECTED_UV_CALLS, (
         f"Expected {_EXPECTED_UV_CALLS} uv invocations (scheduler halt, impl, "
-        f"finalize gate, and the EXIT-trap resume); calls={calls!r} "
+        f"and the EXIT-trap resume); calls={calls!r} "
         f"stderr={result.stderr!r}"
     )
-    # Every call must carry the `run --project <FM> python <script>` shape --
+    # Every call must carry the `run --no-sync --project <FM> python <script>` shape --
     # i.e. it is the resolved absolute uv being invoked, not a shell builtin
     # or some other binary that happened to be reachable.
     for argv in calls:
-        assert argv[:2] == ["run", "--project"], f"argv={argv!r}"
-        assert argv[3] == "python", f"argv={argv!r}"
-        assert argv[4].endswith(".py"), f"argv={argv!r}"
+        assert argv[:3] == ["run", "--no-sync", "--project"], f"argv={argv!r}"
+        assert argv[4] == "python", f"argv={argv!r}"
+        assert argv[5].endswith(".py"), f"argv={argv!r}"
 
-    scripts_invoked = [Path(argv[4]).name for argv in calls]
+    scripts_invoked = [Path(argv[5]).name for argv in calls]
     assert scripts_invoked == [
         "cgl_eta_scheduler_gate.py",     # halt
         "cgl_eta_auto_apply_impl.py",    # the apply itself
-        "cgl_eta_finalize_gate.py",      # best-effort gate close
         "cgl_eta_scheduler_gate.py",     # EXIT-trap resume
     ], f"scripts_invoked={scripts_invoked!r}"
 
@@ -272,13 +271,13 @@ def test_wrapper_fails_loud_when_uv_bin_is_set_but_not_executable(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Structural: the resolve-after-source ordering, shared with the sibling
+# Structural: the resolve-after-source ordering
 # ---------------------------------------------------------------------------
 
 def _code_line_of(src, needle, label, path):
     """Line number of the first NON-COMMENT line containing `needle`.
 
-    Comments are skipped deliberately. Both wrapper headers now DISCUSS this
+    Comments are skipped deliberately. The wrapper header DISCUSSES this
     ordering in prose, quoting `source "$REPO/.env"` verbatim, so a naive
     `src.find(needle)` matches the documentation rather than the code -- which
     makes the assertion below silently vacuous. MEASURED, which is why this
@@ -295,30 +294,33 @@ def _code_line_of(src, needle, label, path):
     )
 
 
-def test_both_wrappers_resolve_uv_after_sourcing_dotenv():
+def test_wrapper_resolves_uv_after_sourcing_dotenv():
     """Task 4591 amendment (review suggestion 4). Pins the ORDER, which is
-    load-bearing and was asymmetric in this file's first cut: uv must be
-    resolved AFTER `set -a; source "$REPO/.env"`, in BOTH wrappers.
+    load-bearing: the wrapper's require_uv_bin CALL must come AFTER
+    `set -a; source "$REPO/.env"`.
 
     Resolving first would ignore a PATH or UV_BIN set in .env -- which is
     precisely the remedy an operator reaches for after a minimal-boot-PATH
-    127 -- so this wrapper would have failed where its sibling succeeded.
-    Asserted structurally because this wrapper hardcodes REPO and so cannot
-    be pointed at a fake .env at runtime. Cheap insurance against a future
-    tidy-up silently reintroducing the asymmetry.
+    127 -- so this wrapper would fail where its siblings succeed. The line
+    that sources scripts/lib/resolve_uv.sh may sit anywhere: it only defines
+    functions, so the invocation point is the invariant. Asserted
+    structurally because this wrapper hardcodes REPO and so cannot be pointed
+    at a fake .env at runtime. The siblings, whose REPO is overridable, pin
+    the same invariant behaviourally next to their own code:
+    scripts/tests/test_flag_marker_check_wrapper.py::test_wrapper_resolves_uv_after_sourcing_dotenv_so_env_can_supply_uv_bin
+    and its namesake in scripts/tests/test_flag_marker_sweep_wrapper.py.
     """
-    for path in (WRAPPER, CHECK_WRAPPER):
-        src = path.read_text()
-        source_line = _code_line_of(
-            src, 'source "$REPO/.env"', "`source .env`", path,
-        )
-        resolve_line = _code_line_of(
-            src, "resolve_uv_bin() {", "resolve_uv_bin() definition", path,
-        )
-        assert source_line < resolve_line, (
-            f"{path.name} resolves uv BEFORE sourcing $REPO/.env. That makes a "
-            f"PATH or UV_BIN set in .env invisible to the resolution -- the "
-            f"exact operator remedy for the boot-PATH 127 this ladder exists "
-            f"for -- and desynchronises it from its sibling wrapper. Move the "
-            f"resolve_uv_bin definition and its guard below the `set +a` block."
-        )
+    src = WRAPPER.read_text()
+    source_line = _code_line_of(
+        src, 'source "$REPO/.env"', "`source .env`", WRAPPER,
+    )
+    resolve_line = _code_line_of(
+        src, "require_uv_bin", "require_uv_bin call", WRAPPER,
+    )
+    assert source_line < resolve_line, (
+        f"{WRAPPER.name} calls require_uv_bin BEFORE sourcing $REPO/.env. That "
+        f"makes a PATH or UV_BIN set in .env invisible to the resolution -- "
+        f"the exact operator remedy for the boot-PATH 127 this ladder exists "
+        f"for -- and desynchronises it from its sibling wrappers. Move the "
+        f"require_uv_bin call below the `set +a` block."
+    )

@@ -13,6 +13,8 @@ import subprocess
 
 import pytest
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 HOOK = pathlib.Path(__file__).resolve().parents[1] / "stop-socket-unless-restarting.sh"
 SERVICE = "orchestrator-reify.service"
 

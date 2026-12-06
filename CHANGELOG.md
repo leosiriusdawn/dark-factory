@@ -8,7 +8,261 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- `submit_task` now stamps a filing whose origin project differs from the project it goes into: `metadata.filed_from_project` is set to the origin, and the description opens with a cross-project provenance sentence naming both projects. The origin is the in-flight reconciliation run named by `metadata._causation_id` (`ReconciliationHarness.project_of_run`), else the declared `filed_from_project`. Before, a Stage 2 filing from one project's reconciliation into another read as the target project's own work. The Stage 2 prompt now tells reconciliation agents to write a cross-project filing in the target project's terms and to set `filed_from_project`. Only the `submit_task` MCP tool stamps; a direct in-process `TaskInterceptor.submit_task` caller gets no stamp (`docs/task-authoring.md` §1 "Filing into another project") (task 4868; tasks 3428, 3432).
+- The five park-stop trip knobs (`park_stop_enabled`, `park_stop_parked_threshold`, `park_stop_parked_window_hours`, `park_stop_streak_threshold`, `park_stop_streak_window_secs`) are now hot-reloadable (green tier), like their `digest_ewa_*` siblings. A widened window does not restore transitions already evicted. A park-stop trip or streak record (agent_role `orchestrator-park-stop`) no longer counts toward the EWA numerator: it joins the starvation watchdog's and the EWA trip's own reports in `digest._OBSERVATION_ROLES` (task 12749).
+- `consolidate_memories`' retain arm now refuses a peer already stamped into another topic instead of silently moving it off that topic's scroll: the peer is left untouched and reported in `retain_failures` as `RetainedPeerInOtherTopic`, with its `current_topic`, while the other peers are still tagged. This matches the automatic consolidation path's `member_different_topic`; both read one predicate, `fused_memory/topic_marker.py::is_stamped_with_other_topic`. A deliberate re-home is one `update_memory` `metadata_patch` (task 5967).
+- A main-health fix task is now pinned at the head of the scheduler's pin queue with `reserve_now` when its filer files it, re-releases a half-filed one, or adopts it while pending, so it dispatches ahead of every operator pin and critical candidate, and parks immediately behind a held module lock at pin rank. A held lock is still never preempted: the fix takes the module first when its holder releases. The pin is a new override owner, `main_health_fix` (`OverrideStore.pin_main_health_fix`): every other pin moves back one place, an operator's row or unpin of the task stands, and a starvation-watchdog pin is taken over with its TTL dropped. The pin survives dispatch and is cleared by the existing terminal sweep when the fix is done or cancelled. `get_pin_queue` can now report `source: 'main_health_fix'`. Rationale: `docs/main-health-fix-run-slot-reserve.md` §7 (task 10399).
+- A held follow-up is now promoted when any waiting task depends on it (`in-progress`, `blocked`, `review`, `merge-deferred` or `infra-hold`, not only `pending`), and when a dependent starts waiting by any landing (a reopen of a `done` or `cancelled` task, or `deferred → blocked`), not only `deferred → pending`. Before, such a dependent waited silently on its held dependency. `followup_hold.WAITING_STATUSES` is now the one waiting set the promotion triggers and the startup backfill share, with `followup_hold.waits_on_its_dependencies` and `followup_hold.starts_waiting` beside it (task 11407; `plans/follow-up-filing-shape-prd.md` §9 open question 7).
+- `scan_memory_content` now reports records containing a caller-supplied needle. Before, every walked record was re-checked with the tool-call-leak detector, so a custom-needle hunt never reported a match and came back as a clean, complete scan (false absence). Custom needles are now the verdict, as a literal, case-sensitive substring match, and they are honoured with `exhaustive=True`, which now skips only the prefilter. The MCP tool's default `limit` is 1000 (pass `null` for an uncapped walk), and each match's `metadata` omits `data`/`memory`/`content`; `get_memory_by_id` returns the full body. A match's `excerpt` is now a window centred where its earliest matched fragment begins, with `…` on each elided side, not always the first 240 characters. An empty-string needle is rejected with a `ValueError`, since every record contains it. A prefiltered custom-needle scan is complete only while `data` has no text index; `exhaustive=True` does not depend on that. The Mem0 content-key tuple and its text reader have one home, `fused_memory/utils/mem0_content_keys.py` (task 4857).
+- The starvation watchdog's `esc-__starvation_auto_pin_cap__` L1 now reports a CHANGE in the capped cohort, not the standing backlog. It is filed only on a new non-live holder, a new module behind a non-live holder (a live holder's lock turnover is never news), or growth past `max(10, 50%)` of the last announcement. It is refreshed in place while open, and resolved when the cohort drains or every holder is live. It is filed only when some blocker's holder is non-live, or when no waiting task has a recorded blocker while locks are held: a progressing holder, including one just dispatched or finishing, never files it. A tick with no lock held (the first ticks after a restart) leaves an open L1 as it is. A cap alarm parked at L2 for a human counts as open: no L1 is filed beside it, it is never rewritten, and it is resolved with the rest. The watchdog's refusal counts, waiting cohort, per-task announcements and last announcement now survive restarts in `scheduler_eligibility.db`, so a restart no longer re-announces the cohort a day later. A hot-reload that stops the cohort firing, or disabling the watchdog, drains it and resolves the L1. The cap stays 3, and the interim `skip_threshold: 150` stays until task 10578. Amends PRD D9 (Leo, 2026-11-13 and 2026-11-16) (task 9636).
+- A task whose starvation-watchdog pin lapsed unstarted can now be pinned again. Before, it was never pinned again while it stayed pending, because the watchdog skipped every task it had announced. The override TTL sweep now records a lapsed watchdog pin, one still pinned when its TTL ran out, of a task still pending and not in flight (so an operator's Unpin of a watchdog pin is not undone when its TTL passes), and the watchdog reconsiders that task when it fires a pinning gate and no override row stands for it. A freed slot goes to the waiting task never pinned first, then the least recently pinned, then the oldest. A re-pin files no second per-task escalation and never joins the cap cohort or its L1. Each task's latest pin (its time, and whether it lapsed) survives restarts in a new `watchdog_pins` table of `scheduler_eligibility.db`; the tasks already announced when it is created count as pins that lapsed then. The cap, TTL, thresholds and tail pin position are unchanged. Amends PRD C4 "Bounds" (task 12331).
+- `update_task` with none of `prompt`, `metadata`, `title`, `description`, `details`, `priority` or `dependencies` now raises `NoFieldsToUpdateError` (wire `error_type='NoFieldsToUpdateError'`) instead of bumping `updated_at` and returning `updated: True`; `dependencies=[]` and `metadata='{}'` still write (task 4867).
+- fused-memory's primary and recon-report MCP servers now refuse a tool call naming an argument the tool does not declare, instead of silently dropping it: a structured `ToolError` with `code='unknown_argument'`, each unknown name with its `closest_declared` name (a spelling guess, so no ready-to-resubmit call is offered) and the `declared` list. Nothing runs, and the server logs one WARNING per refusal. The declared set is read live from the tool's schema; the guard lets the call through unchecked when there is no usable schema. Fixed the in-repo callers that relied on the drop: the dashboard's Unpin no longer clears the whole override row (it sent `fields`; now one `field` per call), and its pin-queue reorder sends `ordered_task_ids` (task 4867).
+- fused-memory's task-mention scan (`fused_memory/utils/canonical_labels.py::scan_content`) now refuses digits glued to a letter or underscore (`task 8c7e163fcf` and `reify:8c7e163` yield nothing, no longer Task 8 and reify:8), reads every number of a `tasks A, B and C` / `tasks A/B` list after the plural task word (not only the first), and, given a project registry, reads `Reify task N` and `in reify, task N` as `reify:N` instead of the local Task N. Write-time derived referents (`utils/referent_resolution.py::resolve_referents`) change accordingly; without a registry the project-name reading is off (task 10082).
+
 ### Added
+
+#### The `/cancel-with-children` skill and its prose sites (task 8146)
+
+A new skill, `skills/cancel-with-children/SKILL.md`, cancels a task together
+with a disposition for every live child: it reads `get_cancel_children`,
+decides each child with the decision table, and makes one
+`set_task_status(<id>, 'cancelled', children=..., superseded_by=...)` call, or
+`resolve_issue(action='abandon', ...)` when an L2 holds the task. Its `--late`
+mode resolves a cancel-children residue record, followed by `close_only`.
+`setup-host.sh` §8 wires it into `~/.claude/skills` (re-run it on an existing
+host). Contract: `plans/cancel-with-children-prd.md` §4.13, §4.15 and §5.
+
+- The skill's table is rendered from
+  `shared/src/shared/cancel_dispositions.py::DECISION_TABLE` and pinned to that
+  render by `tests/scripts/test_cancel_with_children_skill.py`.
+- Recon Stage 2 renders the shared cancel-children rules inside its Authority
+  Model, lists `get_cancel_children` among its tools, and points every cancel
+  instruction, in the system prompt and the user payload, at those rules. The
+  blanket "update dependent tasks" instruction is gone.
+- The escalation-watcher's supersession carve-out cancels through the skill,
+  and `irreversible_deletion` narrows to cancels that lose content (D7). A
+  `scope_violation` residue record is resolved with the skill's `--late` mode,
+  then `close_only`.
+- A review-all `cancel` lead action may carry `children`; the clerk passes it,
+  with `target` as `superseded_by`, in one `set_task_status`.
+
+#### The later gates age a task from its first-eligible stamp (task 9934)
+
+The scheduler keeps each task's first-eligible stamp in a new `first_eligible`
+table in `scheduler_eligibility.db`, taken the first tick the task is a dispatch
+candidate and never later than the task's held watchdog anchor. Dispatch,
+re-pend, metadata writes and restarts leave it unchanged. It is dropped only
+after a live status read answers `done` or `cancelled` for a task gone from
+the active fetch: one `get_statuses` read per tick, never on absence alone.
+
+- `Scheduler.task_priority` answers the stamp as `age_anchor`, so
+  `merge_queued.age_from` is `anchor` for a task the scheduler has ranked.
+- A one-time start-up step, `2c0-first-eligible-seed`, runs before `2c`/`2d`
+  and seeds the table once per project (`first_eligible_seed` marker table).
+  Candidates are seeded from their watchdog anchor, or from their first
+  dispatch when a re-pended task's is older. In-progress, review,
+  merge-deferred and blocked tasks are seeded from their first `lock_acquired`
+  or `task_started` event, whichever is earlier, across runs; failing that,
+  all but blocked ones from `updatedAt`. Seeded rows carry `seeded_from`, and
+  one INFO line logs the count per source. A failed seed, including an absent
+  or unreadable dispatch history, fails the step (an L1). Ticks of that run
+  still stamp, and the next start's seed moves any such stamp earlier where
+  older evidence exists, never later
+  (`orchestrator/src/orchestrator/eligibility_clock.py::EligibilityClock.seed`).
+
+#### The filing curator can combine two candidates of one batch (task 8416)
+
+The curator may now combine two candidates the worker drains in one batch,
+lifting batch rule 2: `action='combine'` with `batch_target_index=<B>`,
+`target_id` null, `target_fingerprint` set to B's title and a
+`rewritten_task`. B must itself be created. It is then rewritten through the
+ordinary combine path, under every combine guard.
+
+- A combine whose target sibling was not created (dropped, combined, failed
+  or refused) is created on its own with a reason starting
+  `batch-target-not-create`. It also writes a combine-audit refusal row with
+  `refused_reason: batch-target-not-create`. A combine onto a parked sibling
+  parks with it, as a drop does.
+- A within-batch drop onto a sibling now writes a combine-audit row. That row
+  records the target unchanged: `new` equals `old`, and `items_after` equals
+  `items_before`.
+- Every combine-audit row carries `action` (`combine` or `drop`). A row
+  without the key predates it and was a combine.
+- The parser keeps `batch_target_index` only on a batch edge. A drop or
+  combine that sets both `target_id` and `batch_target_index` degrades to
+  `ambiguous-<action>`.
+- The curator prompt harness is now `curator-v2`. Heuristics artifacts pinned
+  under `curator-v1` stop resolving, and the in-code baseline is used until
+  they are re-pinned.
+
+#### A status-count read for census callers (task 9309)
+
+- fused-memory's new `get_status_counts(project_root, tag=None)` MCP read returns `{'counts': {status: n}, 'total': n}` from one SQL `GROUP BY`. A `NULL` status counts as `'unknown'`. It is the preferred census read for count-only callers, who before had to page the whole `get_statuses` map (task 9309).
+
+#### Held follow-ups are promoted (task 8418)
+
+A held follow-up now leaves the hold by promotion: one write drops its holder
+edge and stamps `followup_hold.promoted {by, at, ref}`, and every held task it
+depends on is promoted with it. `pending_since` is left as it is. See
+`docs/task-authoring.md` §3.4.
+
+- Triggers: an edge from a pending, unheld task (`add_dependency`, a
+  born-with dependency, an `update_task` replacement); a landing on `pending`
+  from `deferred` (`commit_planning`, `set_task_status`, the deferral sweep);
+  a citation (`x_finding_key` or `prd_path` written by `update_task`); a
+  combine of a candidate outside the hold rule; a human
+  `remove_dependency(task, holder)` or replacement dropping the holder id; and
+  `release_holder=True`, which promotes every active held follow-up before
+  targeted reconciliation runs, so a cancel-release no longer files one L1
+  per held follow-up.
+- Two new event types: `followup_promoted {task_id, by, ref}` and
+  `followup_promotion_deferred {task_id, by, ref, guard, reason}`.
+- Two new refusals: `followup_holder_edge_strip_refused`, for a machine-role
+  `update_task` replacement that drops the holder edge, and
+  `followup_promotion_deferred`, for a human removal a guard defers.
+- A promotion guard hook, `followup_hold.py::register_promotion_guard`; none
+  is registered by default. A guard that raises counts as a deferral.
+- A promotion that another write set off never fails that write: its error
+  is reported in `post_write_warnings` (`post_create_warnings` on a filing),
+  and the write's event and reconciliation still run. `release_holder=True`
+  on a holder already at the release status releases whatever is still
+  held, so a release that stopped partway can be finished.
+- `update_task` keeps a held task's `followup_hold` record: a write that
+  would drop or rewrite it, a `replace` included, carries the stored record.
+- `TaskInterceptor.hold_emit(project_root)` gives a caller outside the
+  interceptor the journaling `emit` every promotion function takes.
+
+#### New `park_refused` event and `park_refused_emit_interval_secs` (task 6328)
+
+**Old behaviour.** Only the scored scan's top candidate earns skips and fairness
+parks. A candidate below it that was refused its locks by a same-tier (or
+lower-tier) park earned nothing and left no trace: no skip, no park, no event. It
+waited as long as the park's owner did. 6040 waited about 70 h behind 5221's
+critical park, while 5221 waited on 3096's hold of `harness.py`.
+
+**New behaviour.**
+
+- **New `park_refused` event** for a dispatch candidate refused by parks alone, none
+  of which outranks it. Higher-tier fairness parks (fairness working as designed),
+  pin reservations (they report through `pin_blocked`) and any held blocker are out
+  of the class. Payload `{task_id, priority, episode_secs, blockers: [{module, owner,
+  kind}], park_owners: [{owner, source, tier|pin_order, park_age_secs,
+  waiting_on}]}`; `waiting_on` is the owner's own blockers, or `null` when the owner
+  is not in the tick's task list. Dispatch decisions are unchanged.
+- **New config key `park_refused_emit_interval_secs`**, default `1800`, `gt=0`,
+  green tier. The first event comes once the refusal has lasted one interval, then at
+  most once per interval. A dispatch, a refusal by anything else, or the task leaving
+  the dispatch candidates ends the episode; a scoped tick (task 8480) does not.
+- **New read `ModuleLockTable.top_park_rank(owner)`**: the strongest rank among the
+  stack tops the owner holds.
+
+The operator lever is to pin the waiting task: OPERATIONS.md §5, "A task waiting on a
+peer's park". Why visibility rather than an automatic reservation:
+`plans/scheduler-dispatch-scoring-and-lock-layer-prd.md` §7, "Annotation (task 6328)".
+
+#### Low follow-ups are held behind a per-project follow-up holder (task 8417)
+
+`submit_task` now files a low or polish agent follow-up or reviewer suggestion
+already held: it is created with a dependency edge on its project's follow-up
+holder, a never-dispatching deterministic gate minted on first need, so it is
+never ready on its own. Tasks carrying `execution_class`, `prd_path`,
+`x_finding_key` or `human_decomposed` (every planning-mode birth) are not held.
+Promotion, which releases held tasks one at a time, is task 8418. See
+`docs/task-authoring.md` §3.4.
+
+- New config key `followup_hold.backfill_enabled`, default `true`,
+  restart-only. The first fused-memory start after deploy holds the existing
+  pending follow-up stock of every known project before serving, except a
+  follow-up that an active, non-deferred task in any known project waits on,
+  directly or through other stock follow-ups. A second start holds nothing.
+- `set_task_status` gained `release_holder` (strict bool, default `false`).
+  `done`, `cancelled` or `deferred` on a holder is refused with
+  `followup_holder_protected` unless it is the literal `true`, because each of
+  them releases every held follow-up. `update_task` refuses, with the
+  same error, a write that strips the holder's `followup_holder` or
+  `deferred_watch` or sets its `trigger_met`. Until task 8418 lands, a
+  cancel-release also makes targeted reconciliation file one L1 escalation
+  per held follow-up, or block each one when the orchestrator is stopped.
+- A held filing's stored ticket outcome (`result_json`) carries `held_by`, the
+  holder's id. `resolve_ticket` does not return it.
+- A holder's mint journals `task_created` with `source:
+  'followup-holder-mint'`.
+- Three new event types: `followup_held {task_id, holder_id}` per held filing,
+  `followup_hold_backfilled {project_id, count}` once per project per start
+  (count possibly 0), and `followup_holder_protected {holder_id,
+  attempted_status, protection, held_count}` per refusal.
+- `followup_holder` and `followup_hold` are registered metadata submodels in
+  `shared/src/shared/followup_hold_records.py`, written only by fused-memory.
+
+#### Cross-graph leak census (task 6849)
+
+`python -m fused_memory.maintenance.cross_graph_leak_census [--group-id G] [--json]`
+counts, per graph and per label (`Entity`, `Episodic`), the nodes whose `group_id`
+names another graph or no graph at all: task 2115's cross-graph leak. Every
+group-scoped read is blind to such nodes, so this restores the leak signal task 5662
+removed from the task-family census. It is read-only, and it exits non-zero when any
+graph was not read whole, not when leaks are found. The per-node manifest and the
+remedy stay with `fused-memory/scripts/migrate_cross_graph_leak.py`'s dry run.
+
+Both censuses now share one completeness rule, `graph_sweep.sweep_complete`. A sweep
+that read no graph at all, such as an empty listing from a wrong `FALKORDB_URI`, now
+reports `complete=False` and exits 1. This is a change for
+`python -m fused_memory.maintenance.task_family_census`, which used to exit 0 there.
+
+Baseline: the CLI was not run against the live store, because ad-hoc access to
+production FalkorDB is `redis-cli` reads only. This is the architect's measurement,
+taken on 2026-11-17 with read-only `GRAPH.RO_QUERY` via `redis-cli` inside
+`docker-falkordb-1`. Leaked `Entity` nodes: 0 in each of reify, dark_factory,
+know_live, knowlive, market_predictor and pump_web_ui. Foreign `Episodic` residue
+(CGL's EPISODIC_SKIP): dark_factory 78, reify 114, know_live 39.
+
+#### Weekly duplicate-cluster report with a consecutive-run regrowth diff (task 3136)
+
+A new systemd user timer, `scripts/fused-memory-duplicate-audit.timer` (Sun 06:30),
+runs `fused-memory/scripts/duplicate_cluster_report.py`. That script runs the
+detector once per project and category, read-only, with `--no-metrics`. It saves each
+plan, writes `report-<STAMP>.json` and `summary-<STAMP>.txt` under
+`fused-memory/data/duplicate-cluster-reports/<project>/`, and diffs each report against
+that project's previous one. The diff covers cluster lineage by member overlap
+(`new`/`grew`/`shrank`/`split`/dissolved), splits added members into re-emitted and
+pre-existing, and lists per-category `incomparable_reasons`. Regrowth is also totalled
+per category, and the headline leaves out categories the previous report did not
+sweep. Each category's detector stderr is kept beside its plan as
+`plan-<STAMP>-<category>.stderr.log`. A previous report that cannot be read is
+refused before that project's sweep starts. The report is
+`authoritative: false` and files nothing. Gate filing from the report is descoped by
+the 2026-11-17 ruling (esc-10244-1), recorded as `recall_caveat.gate_filing_ruling`.
+`--plan` mode rebuilds a report from saved plans with
+no store access, which seeds the 2026-08-11 T0 baseline. Settings live in
+`fused-memory/config/duplicate-audit.yaml`, including the recall caveat every report
+carries. See OPERATIONS.md §12, "Weekly duplicate-cluster report (Sun 06:30)".
+
+The detector (`fused-memory/scripts/audit_duplicate_memories.py`) changes in three ways:
+
+- **Retention carve-out.** A cluster member carrying a non-empty `metadata.parent_id`
+  (`child_record`) or `metadata.topic` (`topic_stamped`) is never a delete candidate,
+  so `--apply` can no longer delete it. Such members are listed in the group's
+  `retained_members`, and the plan's `retained_carveout` counts them. Before this, a
+  stamped member of a mixed or differing-topic cluster could be deleted.
+- **Report-feed fields.** The stdout plan gains per-group `members` facts (`id`,
+  `created_at`, `topic`, `canonical`, `parent_id`, `kind`), a plan-level `child_counts`
+  over every scanned child record, and `scan_coverage`. Existing keys keep their
+  meaning.
+- **One `created_at` reading.** Survivor ordering and the report's member ages both
+  parse through `fused_memory.utils.created_at.parse_created_at`, which reads a naive
+  timestamp as UTC. The detector used to read one as host-local time.
+
+#### `mem0.persist_history` keeps mem0's change history off the shared DB (task 6100)
+
+New restart-only leaf `Mem0BackendConfig.persist_history`. It defaults to True, and
+under that default the config mem0 receives is byte-identical to before. At False,
+each mem0 instance keeps its history in a private in-memory SQLite DB instead of the
+process-shared `$MEM0_DIR/history.db`. The conftest `mock_config` and
+`fused-memory/scripts/bake_off_storage_shape.py::run_bake_off` now turn it off, and no
+longer patch mem0's private `instance.db.add_history`.
 
 #### `consolidate_memories` teaches the write-time topic guard its topic (task 3135)
 
@@ -364,6 +618,17 @@ but never fail a submission. The rule itself lives in a new pure module,
 `escalation/src/escalation/merge_lane_resolution.py`, so it is testable without building a
 server, a queue, a registry and a fake worker.
 
+**`lane_source` has a fourth value, `'unavailable'` (task 5564).** `lane_source` is one of
+`'argument'`, `'task_metadata'`, `'default'` (the task was read and asked for nothing) or
+`'unavailable'` (the task-store read failed or timed out, so what the task carries is
+unknown). Previously a failed read's `{}` was reported as `'default'`, so a main-health
+hotfix relying on `metadata.merge_lane='high'` that was silently downgraded on a degraded
+store looked identical to a healthy no-op submission. The lane itself is unchanged —
+still `'normal'`, fail-open — only the reported provenance is more honest. The spelling
+mirrors `TaskMetadataResult.unavailable`, and the value alone carries the "lane is
+`'normal'` BECAUSE the read failed" fact, so no extra response key was added.
+`resolve_merge_lane` takes the flag as `metadata_unavailable` and stays pure.
+
 **`merge_lane` is now a Tier-A blessed metadata key**, so `parse_metadata` no longer emits
 `code=unknown_key` on every carrier, and `docs/task-authoring.md` §8 states what the key
 means and why `'high'` stays reserved. Blessed rather than promoted to a typed
@@ -514,6 +779,247 @@ entry, bounding but not closing it), and `x_memory_citation_tombstones` on citin
 landed, have since landed under task 3134 (below).
 
 ### Changed
+
+#### The starvation watchdog fires only on a stuck signal, and now acts on what it finds (task 3821, esc-4851-3)
+
+Read `STARVATION_WATCHDOG` series from before and after this change under different
+meanings. Before it, most firings measured backlog depth. The 488/741/915/1171-record
+storms were all `skip_count=0`.
+
+**Old behaviour.**
+- The clock was an in-memory `first_seen`, stamped from the monotonic clock. A restart or
+  a one-tick candidacy gap wiped it, so after every restart the whole backlog was
+  stamped as one cohort.
+- An `idle_only` gate fired on age alone (`idle_only_secs`, 72h), so that cohort, and
+  every low task that later crossed 72h, fired together.
+- A firing filed only a level-0 info escalation. It emitted no event and took no action.
+- Every alarm advanced the EWA breaker's numerator.
+
+**New behaviour.**
+- **Durable eligibility clock.** One wall-clock `eligible_since` anchor per task, stamped
+  at first dispatch candidacy, lives in `data/orchestrator/scheduler_eligibility.db`
+  (`shared.project_layout.scheduler_eligibility_db`). Restarts and transient gaps keep
+  it. Dispatch, leaving `pending`, or going terminal drops it.
+- **Every gate needs the age floor AND an in-candidacy stuck signal.** Age alone never
+  fires. The gate vocabulary is now `dual`, `lock_refused` and `park_blocked`, and
+  `idle_only` is retired:
+  - `dual`: top-candidate skips `>= skip_threshold` and age `>= idle_secs`. Unchanged,
+    except that it now runs on the durable clock.
+  - `lock_refused`: lock refusals `>= skip_threshold` and age `>= idle_only_secs`. A
+    refusal is a scan in which the task was refused its locks while a lower-ranked
+    candidate dispatched. PSI-deferred and no-winner scans count nothing.
+  - `park_blocked`: the task's live park has a module held by another task, and the park
+    is at least `park_blocked_age_secs` old (new, default 4h). It takes precedence over
+    the other gates and names `blocking_holder` and `blocking_module`.
+
+  The thresholds themselves are unchanged. `idle_secs` and `idle_only_secs` stay
+  259200.
+- **Corroboration and dedup.** A finding is delivered only if a live `get_statuses`
+  read still shows `pending`. Open watchdog escalations are reloaded at startup, so a
+  restart neither re-files an alarm nor leaves it unresolved.
+- **`starvation_detected` event.** Every delivered firing emits it. The payload carries
+  `gate`, `eligible_age_secs`, `skip_count`, `lock_refusals`, `blockers`,
+  `auto_pinned`, `pin_order`, `source` and `disposition`. A `park_blocked` firing also
+  carries `blocking_holder`, `blocking_module` and `park_age_secs`.
+- **Bounded, owned auto-pin.** A `dual` or `lock_refused` firing pins the task at the
+  tail of the queue. The pin's override row has `source='starvation_watchdog'` and
+  `ttl_until` = fire time + `auto_pin_ttl_secs` (new, default 24h), and it also files a
+  level-0 info trail. Watchdog pins are bounded:
+  - At most `auto_pin_max_concurrent` (new, default 3) exist at once.
+  - A firing past the cap is recorded as `cap_reached` and files no escalation of its
+    own. Instead, one level-1 escalation under `__starvation_auto_pin_cap__` names the
+    newly capped cohort. A capped task is not marked escalated: it is announced once,
+    then pinned (with its level-0 trail) on the first pass that finds a slot free. The
+    cap escalation is resolved once no capped task still waits on a slot.
+  - An existing operator row is never touched, and that firing is recorded as
+    `operator_override`.
+  - A watchdog pin is released, whichever process created it, when its task dispatches
+    or is seen in any status other than `pending`.
+
+  `park_blocked` takes no pin. It files a level-1 info escalation.
+- **`overrides.source`.** The overrides table gains `source TEXT NOT NULL DEFAULT
+  'operator'`. Both `OverrideStore` and fused-memory's override tools add the column to
+  legacy databases idempotently. Operator writes always take ownership, and
+  `get_pin_queue` reports `source`.
+- **EWA numerator.** `digest.counts_toward_ewa_numerator` excludes the watchdog's role
+  (`orchestrator-starvation-watchdog`). Its alarms still advance the digest gate.
+
+#### Only a pending owner whose dependencies are not known unsatisfied may hold parks (task 6518, esc-6040-7)
+
+**Old behaviour.** Park GC expired a park only when its owner was terminal, missing from
+the task read, or blocked by a LOCAL dependency. A blocked, deferred, in-review,
+merge-deferred or running owner kept its parks indefinitely, and a cross-project or
+delivered-check dependency was never consulted, because park GC ran before the phases
+that fill those caches.
+
+**New behaviour.** One owner-state predicate,
+`orchestrator/src/orchestrator/scheduler.py::Scheduler._park_hold_refusal`, decides whether
+an owner may hold parks, pin reservations included: it must be `pending`, and no
+dependency may be known to be unsatisfied. An UNKNOWN dependency (resolver failed,
+dependency absent from the resolver's answer, delivered check not evaluated this tick)
+keeps the park.
+
+- **New `reservation_expired` reasons**: `not_pending:<status>` (any status other than
+  `pending`, terminal excepted), `deps_unsatisfied:external` (the resolver reports a
+  cross-project dependency other than `done`, sentinels included) and
+  `deps_unsatisfied:delivered_check` (a dependency's delivered check ran and failed).
+  `deps_unsatisfied` for a local dependency, `terminal:<status>` and `missing` are
+  unchanged. `LIKE 'deps_unsatisfied%'` catches every dependency expiry.
+- **Park GC moved** after `external_dep_policy` and `delivered_check_gate` in
+  `_TICK_PHASE_ORDER`, with the park-eviction drain still immediately ahead of it, so
+  the dependency arm reads this tick's caches. It still runs before `reserve_now` and the
+  dispatch loops, and on an idle tick.
+- **`request_park_eviction`** is no longer refused (`live_owner`) for an owner park GC
+  would expire: the drain evicts it first and emits `reservation_force_evicted`. It is
+  refused exactly for the owners park GC keeps.
+- **`reserve_now`** on an owner that fails the predicate installs nothing: its flag is
+  consumed and the new `reserve_now_refused` event carries `{reason}` in the vocabulary
+  above.
+- **A released pin head** completes the fairness parks its skips earned only while it
+  is still a dispatch candidate that tick, so a blocked or deferred head drops its whole
+  footprint instead of re-parking it.
+- Dispatch is unchanged: it still treats an unknown dependency as not satisfied. Dispatch
+  and park GC read one tri-state dependency predicate,
+  `orchestrator/src/orchestrator/dependency_verdict.py::deps_verdict`.
+
+**Operator-visible signal.** `reservation_expired` rows with the new reasons in
+`runs.db`, and no fairness `reservation_installed` for a non-pending owner. The design
+note is the task 6518 amendment in `plans/scheduler-dispatch-scoring-and-lock-layer-prd.md`
+§7.
+
+#### Referent repair defers a degraded target lookup instead of minting off it (task 5191)
+
+When zeta's lookup of a repair target fails, the finding carries
+`uuid_lookup_degraded=True` (task 4506). The write-time repair pass (eta) now treats
+"could not look" as neither "absent" nor "present". See
+`fused-memory/src/fused_memory/services/memory_service.py::MemoryService._repair_edge_findings`
+and `::MemoryService._record_referent_repair_pass`.
+
+- **A degraded finding is recorded as `outcome='failed'` and nothing is written.**
+  Previously it went through `ensure_entity_node` -> `reassign_edge` and was booked
+  `minted=True`. So `nodes_minted` no longer counts backend errors as mints, and the
+  whole-set-fallback plausibility guard no longer refuses with a "no node of that name
+  exists" reason it could not check.
+- **A repair pass with zero repairs and at least one `'failed'` record now leaves the
+  per-group storm streak unchanged instead of resetting it.** This changes a rule task
+  3672 pinned: a backend blip can no longer disarm an in-progress storm alarm. A
+  `'failed'` record still never increments the streak, and a pass that both repaired
+  and failed still increments.
+
+#### Task-family census reads each graph once (task 5662)
+
+`maintenance/task_family_census.py` now makes one backend read per graph instead
+of one per fragmented family, and the structure that existed only to reconcile
+its two reads is gone.
+
+- The per-family `find_entity_nodes_by_name_substring` probe (one un-indexed
+  `CONTAINS` scan per fragmented family, 296 of them on the 2026-09-19 sweep) is
+  replaced by one group-scoped paged read per graph, the new
+  `GraphitiBackend.enumerate_ranked_entity_nodes`. `enumerate_entity_nodes` is
+  unchanged (task 5264, decision 7).
+- Membership and edge counts now come from the same rows, so `UnconfirmedFamily`
+  is unreachable and was deleted, and `FragmentedFamily` now raises `ValueError`
+  below two variants. **Output shape change:** the JSON loses top-level
+  `total_unconfirmed` and per-graph `unconfirmed`, and the summary line loses its
+  `unconfirmed=` token. This supersedes the "two reads disagreeing" paragraph of
+  the task-5264 entry above.
+- `nodes_scanned` now counts same-group nodes only. A node whose `group_id`
+  property names another project (task 2115's leak) is out of the census's
+  scope and is counted nowhere in its output. The deleted `unconfirmed` count
+  was the census's only trace of such a node. A separate read-only leak
+  detector is proposed as follow-up ticket `tkt_0RVQ5JNVSFM3WGVERS1Q2BEHZ0`.
+- The survivor ordering is now one structured spec in `graphiti_client.py`,
+  `_PROVENANCE_RANK_KEYS`, rendered both as the shared Cypher `ORDER BY`
+  (unchanged text) and as the Python sort. A unit test checks the Python sort
+  against openCypher's `ORDER BY` semantics. A live-FalkorDB test, run only
+  with `-m integration`, checks that the two agree on a real server. A rank
+  column whose non-NULL values mix types that Python cannot compare fails that
+  graph with `SurvivorRankTypeError`, which names the column and the types.
+
+#### Store preflight refuses an existing-but-empty target, not just a missing one (task 5468)
+
+The seven fused-memory store scripts that preflight their target now refuse an
+EMPTY one as well as a missing one: an escalation queue directory with no entries, or
+a `tasks.db` holding no tasks. That empty store is exactly the residue a mis-targeted
+run leaves behind, because both substrates auto-create themselves. An unreadable
+target still fails open. The wrappers are renamed `assert_queue_dir_populated` and
+`assert_task_store_populated`, and the general `assert_target_store_exists` is gone.
+See `fused-memory/src/fused_memory/utils/target_store_preflight.py`.
+
+#### Pinned tasks earn a pin reservation; reservation events carry `source`; new `pin_blocked` (task 6040)
+
+**Old behaviour.** A pinned task that failed `try_acquire` was skipped silently. It
+earned no reservation, accrued no skip count and emitted no event. Every module that
+freed up could be taken by whichever task scored next, so a pin on a hot file could
+starve indefinitely. Task 3659 is the replay: pinned, behind a holder on one module and
+a critical fairness park on it, while a medium task took its other module.
+
+**New behaviour.**
+
+- **Pin reservation.** The lowest-`pin_order` pins that are pinned, present, eligible,
+  not landed-outbox gated, not deterministic and lock-blocked are HEADS. At most
+  `pin_reservation_max_active` of them exist. A head reserves its current module set
+  on the ordinary park stacks, at a pin rank band that sits above every priority tier
+  and is ordered by `pin_order`. It installs inline in the pin loop, so a later pin or
+  scored candidate in the same tick cannot take a module the head is waiting for. It
+  shadows any fairness park, critical included, and restores it when used or released.
+  The pin owner's own fairness park on a module stays beneath its pin reservation, so a
+  release by the pin phase leaves that park exactly where it was; an owner whose skip
+  count has reached its tier's threshold also completes, at release, the fairness parks
+  the pin reservation had made redundant. It never preempts a HELD lock. A dispatch
+  consumes it, and EASY-backfill borrows through it as through a fairness park. It is
+  derived state, so the first tick after a restart rebuilds it. A pin still accrues no
+  skip count from the pin loop.
+- **`data.source` on every `reservation_*` event**: `'pin'` or `'fairness'`, derived
+  from the park's rank. `reserve_now` parks read `'fairness'`. This is the only new key
+  on `reservation_used`, `reservation_restored`, `reservation_expired`,
+  `reservation_force_evicted` and `reservation_force_evict_refused`. Pin-sourced
+  `reservation_installed`, `reservation_shadowed` and `reservation_install_blocked`
+  carry `pin_order` IN PLACE OF the tier fields `priority` / `preempted_by_priority`:
+  a pin rank lies above every tier, so the owner's tier would misdescribe it. On
+  `reservation_restored`, `source` is that of the restored entries themselves.
+- **New `reservation_expired` reasons** for releases decided in the pin phase:
+  `unpinned`, `gated`, `ineligible`, `deterministic`, `pin_displaced` (outranked by a
+  lower `pin_order` or past the cap) and `pin_reservations_disabled`. These remove only
+  the owner's pin entries. Terminal, missing and deps-unsatisfied pins are released by
+  park GC with its existing reasons, which remove every park the owner holds.
+- **New `pin_blocked` event**, payload `{task_id, pin_order, head, blockers: [{module,
+  owner, kind: held|parked}]}`. The blockers are read before the head's own
+  reservation installs. It fires when a pin becomes blocked, then at most once per
+  `pin_blocked_emit_interval_secs` while it stays blocked. Dispatching or leaving the
+  pin queue resets it, and a PSI-held tick neither emits nor resets it.
+- **New snapshot key `pin_reservations`**, `{task_id: {modules, installed_at}}`, in
+  `get_state_snapshot()` and `scheduler_state.json` (so `get_scheduler_state` too).
+  `parks` still reports every active top, pin owners included.
+- **Three green-tier knobs**, hot-reloadable and read at tick time:
+  `pin_reservations_enabled` (default `true`), `pin_reservation_max_active` (default
+  `1`, `ge=1`) and `pin_blocked_emit_interval_secs` (default `3600`). The kill switch
+  restores the pre-change pin loop: no reservation, no `pin_blocked`, and leftover pin
+  reservations are released once with reason `pin_reservations_disabled`.
+
+The design rationale is the annotation to
+`plans/scheduler-dispatch-scoring-and-lock-layer-prd.md` §7 and the module docstring of
+`orchestrator/src/orchestrator/pin_reservation.py`.
+
+**Migration for historical series.** Consumers filtering `reservation_installed` (or any
+`reservation_*` event) should add `json_extract(data, '$.source') = 'fairness'` to keep
+post-change series comparable with pre-change ones. Pre-change rows carry no `source`,
+and all of them are fairness. The change boundary is this task's merge commit.
+
+#### The plan-target drop-guard judges the tip the merge commit merged, not the submitted worktree's HEAD (task 4956)
+
+- **Plan-target drop-guard** — before: the guard took the task's HEAD from the submitted
+  worktree. A worktree left on a foreign commit (a recycled lane, or a resubmit passing a
+  checkout on main) made it cite files the branch never owned, against a speculative base
+  that predated them. After: it reads the merge commit's second parent, the tip
+  `GitOps.merge_to_main` actually merged, and fails open with a WARNING when there is
+  none. Measured: reify task 6249 / `mr-f09b27f5`. Replaying the guard with task_head
+  `995f13fd` (main just after a sibling landed) against the speculative base `433ebac3`
+  reproduces exactly the two cited files; the true branch tip `238c380e` yields none.
+
+**Operator consequence.** A `Merge commit is missing plan target files` block that cites
+paths outside the task's `metadata.files` is no longer expected. Before this fix, the
+correct response to one was to resubmit unchanged.
 
 #### `consolidate_memories` lists its closure as `{id, canonical}` rows, and its step contract now numbers authorization first (task 5275)
 
@@ -1441,3 +1947,50 @@ emit `reservation_installed` with `reason='reserve_now'`; removed in
 `deb8f426ab` — historical event-store rows predating task 1230 may still
 contain it.)  The renamed event's pre-1230 form (`reservation_installed` +
 `data.reason='reserve_now'`) had zero in-repo consumers.
+
+### Fixed
+
+#### Fairness parks can no longer deadlock pending owners (task 7799)
+
+Two pending owners could each hold a partial park and need a key the other had parked.
+Each one's acquire was refused by the other's park, and only the score-top ever retried
+its install, so neither moved until someone deferred one of them or the orchestrator
+restarted. solar_challenge hit this four times between 10-27 and 11-01, once for about
+31 h. Park entries now have one order, `scheduler.py::_ParkKey`: rank, then older
+numeric id, then id. A foreign park blocks a requester that owns parks only when its key
+precedes the requester's best key, and install shadows or blocks by the same key. A
+requester that owns no park is still blocked by every park. Every park wait therefore
+points at a strictly smaller key, and no cycle can form. What an operator will see:
+`reservation_shadowed` events now also occur between same-tier owners (the older id
+shadows), and a park owner can pass a lower-key park on a key it has not parked.
+`request_park_eviction` behaves as before. Rationale:
+`plans/scheduler-dispatch-scoring-and-lock-layer-prd.md` §7, Amendment (task 7799).
+
+#### resolve_escalation_shas reports git faults as failed_shas (task 7485)
+
+- **A git fault is never read as "no twin".** `GitOps.resolve_rebased_citation` used to
+  return None, the "already on main, not a commit, or no twin" answer, when git could not
+  answer: a `project_root` that is not a git repository, an unknown main branch, or a
+  failed `diff-tree`, `patch-id` or `log` mid-lookup. It now raises the new
+  `GitQueryFailed` for each of these (`WorktreeMissing` when `project_root` no longer
+  exists). Only empty output stays a fact.
+- **Only tokens that name a commit count against the cap.** One `git cat-file
+  --batch-check` (`GitOps.commits_named`) checks every cited token's object type before
+  `MAX_CITED_SHAS_RESOLVED` is applied. UUID segments, digit runs and hashes are dropped,
+  so they no longer push a real SHA into `skipped_shas`.
+- **New response key `failed_shas: [{cited, error}]`**, in cited order, for each token git
+  could not answer for. Nothing may be concluded about those tokens. Each fault is also
+  logged at WARNING with its traceback. When git cannot check the tokens at all, every
+  token counts against the cap, so the response stays bounded.
+
+#### plan.json writers serialise on a cross-writer mutex (task 5745)
+
+Every plan.json read-modify-write now holds `TaskArtifacts.plan_mutex`: the 13 plan-tools
+mutators, the TaskArtifacts plan methods, `read_plan`'s normalization write-back, and the
+markup stamp. It is a reentrant `fcntl.flock` on a `plan.json.mutex` sidecar, keyed on the
+resolved plan path and honoured across threads and processes; the wait is bounded at 60s
+and then raises `FileMutexTimeout`, a `RuntimeError` rather than an `OSError`. The write that
+ends a read-modify-write, `write_plan(plan, mutex_held=True)`, verifies the calling thread
+holds the mutex and otherwise raises `PlanMutexNotHeld` before writing, so a forgotten lock
+fails loudly instead of losing an update. This closes the lost update task 4597 left pinned by
+`TestTheCrossWriterWindowIsKnown`, now `TestTheStampSerialisesWithEveryPlanWriter`.

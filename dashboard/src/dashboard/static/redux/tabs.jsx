@@ -1,5 +1,5 @@
 /* Remaining tabs: orchestrators, performance, memory, recon, merge, costs, burndown */
-const { Sparkline: SP, LineChart: LC, StackedAreaChart: SA, BarChart: BC, HBarChart: HBC, Donut: DN, StatTile: ST, PALETTE: CP, deriveVelocitySeries, defaultSmoothingForWindow, smoothingLabelToSeconds, SMOOTHING_OPTIONS, formatCountTick } = window.DF_CHARTS;
+const { Sparkline: SP, LineChart: LC, StackedAreaChart: SA, BarChart: BC, HBarChart: HBC, Donut: DN, StatTile: ST, PALETTE: CP, deriveVelocitySeries, defaultSmoothingForWindow, smoothingLabelToSeconds, SMOOTHING_OPTIONS } = window.DF_CHARTS;
 const { Glyph: GL, ProjectGroup, Pip, DatumReading, Segmented, ChipGroup } = window.DF_SHELL;
 const DF = window.DF_DATA;
 const { rtCell, rtAge } = window.DF_RUNTIME_FMT;
@@ -19,20 +19,35 @@ const { orchEmptyLabel } = window.DF_ORCH_FILTER || { orchEmptyLabel: () => 'No 
 // a chart with no bands rather than fail. index.html's load order is the
 // enforced contract, pinned per-module by test_index_html.py: both scripts are
 // asserted served-200 and asserted to load before this file.
-const { strandBadgeState, agentCellState, locksCellState } = window.DF_TASK_ROW_CELLS;
+const { strandBadgeState, agentCellState, locksCellState, schedulerLocksDatum } = window.DF_TASK_ROW_CELLS;
 // The Datum readers. Module scope, no fallback, bound under datum.js's own
 // names — see the CANONICAL note in datum.js's header.
-const { plainDatum, derivedDatum, unknownDatum, servedDatum } = window.DF_DATUM;
-const { burndownStacks, burndownLegend, parityBannerState, burndownDatum, forecastText } = window.DF_BURNDOWN_BANDS;
+const { plainDatum, derivedDatum, servedDatum, datumView } = window.DF_DATUM;
+const { burndownStacks, burndownLegend, parityBannerState, burndownDatum, forecastText, heldReading, projectBurndownBlock } = window.DF_BURNDOWN_BANDS;
 const { reconRunCounts, reconSuccessPct, reconStatusTone } = window.DF_RECON_STATUS;
 // Every OrchTab count is a named reading over the served census — task_snapshot.js.
-const { projectCensus, censusOver, projectRows, viewRows, unrequestedTerminalRows, censusSegments, censusHistory, terminalOfTotal, CENSUS_VIEWS: TASK_CENSUS_VIEWS, CENSUS_TILES: TASK_CENSUS_TILES } = window.DF_TASK_SNAPSHOT;
-// data.js's one copy of the on-demand terminal window's key.
-const { ON_DEMAND_KEYS: LOADER_ON_DEMAND_KEYS } = window.DF_DATA_LOADER;
+const { projectCensus, censusOver, projectRows, viewRows, terminalSelectingProjects, createTerminalWindowHooks, censusSegments, censusHistory, terminalOfTotal, CENSUS_VIEWS: TASK_CENSUS_VIEWS, CENSUS_TILES: TASK_CENSUS_TILES } = window.DF_TASK_SNAPSHOT;
 // Windowed headers are labelled from the payload's served-window echo — window_chip.js.
 const { windowEcho, windowLabel, recentMergesCaption } = window.DF_WINDOW_CHIP;
-const { projectInQueue, inQueueOver, inQueueHistory, latencyCaption } = window.DF_MERGE_QUEUE;
-const { useState: uS, useEffect: uE } = React;
+const {
+  projectInQueue, inQueueOver, inQueueHistory, latencyCaption,
+  queuedSince, projectSpeculative, speculativeOver, hitRateText, recentTotal,
+  attemptCount, attemptsOver, attemptsHistory, worstP95Over, projectAttempts, totalHint,
+  projectLandingRate, landingRateCaption, landingRateReading,
+} = window.DF_MERGE_QUEUE;
+const { writeQueue, queueHint, newestHourOps, opsTotals, opsCaption, opsTotalText, planRoute, planRouteText, planRouteHealth } = window.DF_MEMORY_READINGS;
+// The one health -> tone mapping the Overview's rows read too — system_health.js.
+const { healthTone } = window.DF_SYSTEM_HEALTH;
+// PerfTab reads the served cards, and why a tile over them is empty — performance_cards.js.
+const { projectCards, cardsAbsentReason, cardsShortfall } = window.DF_PERFORMANCE_CARDS;
+// PerfTab reads each project's hourly series, and their mean sparks — performance_history.js.
+const { projectHistory, meanHistorySpark } = window.DF_PERFORMANCE_HISTORY;
+const { useState: uS } = React;
+// The persisted UI-preference hooks — persisted_state.js.
+const { createPersistedHooks } = window.DF_PERSISTED_STATE;
+const { usePersistedState, useOpenSet } = createPersistedHooks(React);
+// OrchTab requests and lists terminal windows through task_snapshot.js's hook.
+const { useTerminalWindows } = createTerminalWindowHooks(React, window.DF_DATA_LOADER);
 
 // Which endpoint each rendered number arrived on. plainDatum's provenance is
 // endpoint-granular until PRD leaf beta puts a served Datum on the wire, and the
@@ -43,9 +58,9 @@ const { useState: uS, useEffect: uE } = React;
 // paths data.js polls are greppable from the tiles that render them.
 const EP = Object.freeze({
   orchestrators: '/api/v2/dashboard/orchestrators', performance:  '/api/v2/dashboard/performance',
-  memory:        '/api/v2/dashboard/memory',        memoryGraphs: '/api/v2/dashboard/memory-graphs',
+  memory:        '/api/v2/dashboard/memory',
   recon:         '/api/v2/dashboard/recon',         mergeQueue:   '/api/v2/dashboard/merge-queue',
-  costs:         '/api/v2/dashboard/costs',         scheduler:    '/api/v2/dashboard/scheduler',
+  costs:         '/api/v2/dashboard/costs',
   burndown:      '/api/v2/dashboard/burndown',
 });
 
@@ -54,39 +69,6 @@ const EP = Object.freeze({
 // repeats the `x == null ? '—' : …` sentinel that used to sit at every site.
 const fmtCount = n => n.toLocaleString();
 const fmtUsd = n => `$${n.toFixed(2)}`;
-
-// shared open-state helper for furl/unfurl, persisted to localStorage by key
-function useOpenSet(ids, defaultOpen = true, storageKey = null) {
-  const [openMap, setOpenMap] = uS(() => {
-    let stored = {};
-    if (storageKey) {
-      try { stored = JSON.parse(localStorage.getItem(storageKey) || '{}') || {}; } catch (e) {}
-    }
-    const init = {};
-    for (const id of ids) init[id] = id in stored ? !!stored[id] : defaultOpen;
-    return init;
-  });
-  uE(() => {
-    if (storageKey) {
-      try { localStorage.setItem(storageKey, JSON.stringify(openMap)); } catch (e) {}
-    }
-  }, [storageKey, openMap]);
-  const toggle = id => setOpenMap(m => ({ ...m, [id]: !m[id] }));
-  const setAll = v => setOpenMap(Object.fromEntries(ids.map(id => [id, v])));
-  return [openMap, toggle, setAll];
-}
-
-// generic persisted state hook
-function usePersistedState(storageKey, defaultValue) {
-  const [v, setV] = uS(() => {
-    try {
-      const raw = localStorage.getItem(storageKey);
-      return raw === null ? defaultValue : JSON.parse(raw);
-    } catch (e) { return defaultValue; }
-  });
-  uE(() => { try { localStorage.setItem(storageKey, JSON.stringify(v)); } catch (e) {} }, [storageKey, v]);
-  return [v, setV];
-}
 
 function GroupAllToggle({ allOpen, onSetAll }) {
   return (
@@ -117,7 +99,8 @@ const fmtAgeSecs = secs => {
 
 // ── Cross-project aggregation helpers (no synthetic fallbacks) ──
 // PERFORMANCE is keyed by project: a served `cards` Datum (paths/escalation/hist/ttc)
-// plus three *_history series. These return null when there's no data (UI renders '—').
+// beside one history_labels axis its series align to, read through performance_history.js.
+// These return null when there's no data (UI renders '—').
 // A project whose cards Datum is a hole has no block, so it carries no weight.
 const cardBlocks = perf => Object.values(perf || {}).map(p => p.cards?.value).filter(Boolean);
 function _weightedMean(samples) {
@@ -159,10 +142,35 @@ const onePassPct = cards => cards.paths.find(x => x.path === 'one-pass')?.pct ??
 const sumOf = xs => xs.reduce((s, x) => s + x, 0);
 const pathTotal = cards => sumOf(cards.paths.map(x => x.count));
 
-// A PerfTab panel head reading the project's cards Datum, so the chart under it
+// A panel head reading the Datum its chart draws, so the chart under it
 // carries the same age badge and reason as the pips. A hole draws no chart.
-function CardsPanelHead({ title, cards, reading }) {
-  return <div className="panel-head"><span className="title">{title}</span><span className="meta"><DatumReading datum={cards} format={reading} /></span></div>;
+function DatumPanelHead({ title, datum, reading }) {
+  return <div className="panel-head"><span className="title">{title}</span><span className="meta"><DatumReading datum={datum} format={reading} /></span></div>;
+}
+
+// A compact number: its reading over its label, and an optional hint line.
+function NumberCell({ label, hint, datum, format, color }) {
+  return (
+    <div>
+      <div className="mono" style={{ fontSize: 18, color }}><DatumReading datum={datum} format={format} /></div>
+      <div style={{ fontSize: 10, color: 'var(--fg-3)' }}>{label}</div>
+      {hint && <div style={{ fontSize: 10, color: 'var(--fg-3)' }}>{hint}</div>}
+    </div>
+  );
+}
+
+// The count of numbers sets both the card's columns and its flex weight in a .number-cards row.
+const NUMBER_BASIS_PX = 88;
+
+function NumberCard({ title, meta, numbers }) {
+  return (
+    <div className="panel" style={{ flexGrow: numbers.length, flexBasis: numbers.length * NUMBER_BASIS_PX }}>
+      <div className="panel-head"><span className="title">{title}</span>{meta && <span className="meta">{meta}</span>}</div>
+      <div className="panel-body" style={{ display: 'grid', gridTemplateColumns: `repeat(${numbers.length}, 1fr)`, gap: 12 }}>
+        {numbers.map(n => <NumberCell key={n.label} {...n} />)}
+      </div>
+    </div>
+  );
 }
 
 // ── Deps + locks chip lists ──
@@ -175,9 +183,8 @@ function DepChip({ dep }) {
   );
 }
 
-function LockChip({ path, label, holder, holderProject, currentTaskId, currentProject, parkedBy, parkedOwnerLive }) {
-  const isOwn = holder && holder === currentTaskId && (holderProject || currentProject) === currentProject;
-  const { cls, hint, ownerLabel } = window.DF_SCHED_UTILS.lockChipState({ holder, isMine: isOwn, parkedBy, parkedOwnerLive });
+function LockChip({ path, label, module, currentTaskId, currentProject }) {
+  const { cls, hint, ownerLabel } = window.DF_SCHED_UTILS.lockChipStateFor(module, currentTaskId, currentProject);
   return (
     <span className={`chip ${cls}`} title={`${path} · ${hint}`}>
       {label != null ? label : path.split('/').pop()}
@@ -189,7 +196,8 @@ function LockChip({ path, label, holder, holderProject, currentTaskId, currentPr
 
 // Generic chips list with truncate-or-expand. blockers (incomplete deps / taken locks) sort first.
 function ChipList({ items, renderChip, maxInline = 2, persistKey, expandLayout = 'multiline', alwaysToggle = false }) {
-  const [expanded, setExpanded] = persistKey ? usePersistedState(persistKey, false) : uS(false);
+  // Unconditional: picking hooks on persistKey threw "Rendered fewer hooks than expected".
+  const [expanded, setExpanded] = usePersistedState(persistKey, false);
   if (!items || items.length === 0) return <span className="chip-empty">—</span>;
 
   if (expanded) {
@@ -219,16 +227,6 @@ function DepsCell({ task }) {
   return <ChipList items={sorted} renderChip={(d) => <DepChip key={d.id} dep={d} />} maxInline={2} persistKey={`df.deps.${task.id}`} />;
 }
 
-// Is anything KNOWN about this project's locks? DF.SCHEDULER is the only source
-// of lock state, so the question is "has the scheduler endpoint delivered a
-// snapshot that claims to cover this project?". One reporting the project
-// offline carries no lock rows for it, and drawing that empty set as chips is
-// the "nothing is held" lie locksCellState exists to refuse.
-const schedLocksDatum = project =>
-  DF.SCHEDULER.offline || (DF.SCHEDULER.offline_projects || []).includes(project)
-    ? unknownDatum('scheduler snapshot does not cover this project')
-    : plainDatum(DF.SCHEDULER, EP.scheduler);
-
 // ── The Locks column of a task row ──
 // `datum` says whether anything is KNOWN about this task's locks. The chips come
 // from DF.SCHEDULER, so a project whose scheduler is offline produced an empty
@@ -242,24 +240,19 @@ const schedLocksDatum = project =>
 // harness in this repo can run. This function only draws the answer: the
 // placeholder carrying its reason, or the existing ChipList untouched.
 function LocksCell({ task, datum }) {
-  const { buildSchedLockInfo, disambiguateLabels } = window.DF_SCHED_UTILS || {};
+  const { buildSchedLockInfo, disambiguateLabels, lockHeldAgainst } = window.DF_SCHED_UTILS || {};
   const lockInfo = buildSchedLockInfo
     ? buildSchedLockInfo(task, DF.SCHEDULER)
     : { rawTaskId: String(task.id).split('/T-').pop(), lockSet: [], moduleByPath: new Map() };
   const cell = locksCellState(datum, lockInfo);
   if (cell.placeholder) return <span className="chip-empty" title={cell.title || undefined}>{cell.placeholder}</span>;
   const { rawTaskId, lockSet, moduleByPath } = lockInfo;
-  const sorted = [...lockSet].sort((a, b) => {
-    const ma = moduleByPath.get(a), mb = moduleByPath.get(b);
-    const ha = ma && ma.holder, hb = mb && mb.holder;
-    const blockedA = ha && ha !== rawTaskId ? 0 : 1;
-    const blockedB = hb && hb !== rawTaskId ? 0 : 1;
-    return blockedA - blockedB; // blocked-by-other first
-  });
+  const blockedRank = path => (lockHeldAgainst(moduleByPath.get(path), rawTaskId, task.project) ? 0 : 1);
+  const sorted = [...lockSet].sort((a, b) => blockedRank(a) - blockedRank(b)); // blocked-by-other first
   const labelMap = disambiguateLabels ? disambiguateLabels(sorted) : null;
   return <ChipList items={sorted} renderChip={(modPath) => {
     const m = moduleByPath.get(modPath);
-    return <LockChip key={modPath} path={modPath} label={labelMap ? labelMap.get(modPath) : modPath.split('/').pop()} holder={m && m.holder} holderProject={m && m.holder_project} currentTaskId={rawTaskId} currentProject={task.project} parkedBy={m && m.parked_by} parkedOwnerLive={m && m.parked_owner_live} />;
+    return <LockChip key={modPath} path={modPath} label={labelMap ? labelMap.get(modPath) : modPath.split('/').pop()} module={m} currentTaskId={rawTaskId} currentProject={task.project} />;
   }} maxInline={2} persistKey={`df.locks.${task.id}`} expandLayout="column" alwaysToggle={true} />;
 }
 
@@ -285,6 +278,8 @@ function OrchTab({ projectFilter, search }) {
     const cur = getFilter(pid);
     setFilterMap({ ...filterMap, [pid]: { ...cur, [key]: !cur[key] } });
   };
+  const wanted = terminalSelectingProjects(matches.map(o => ({ project: o.project, filter: getFilter(o.pid) })));
+  const terminalWindowOf = useTerminalWindows(DF, wanted);
 
   return (
     <div className="grid cols-12" style={{ gap: 12 }}>
@@ -298,7 +293,7 @@ function OrchTab({ projectFilter, search }) {
       {matches.map(o => {
         const census = projectCensus(DF, o.project);
         const filter = getFilter(o.pid);
-        const { rows, placeholder, notes } = viewRows(projectRows(DF, o.project), unrequestedTerminalRows(DF[LOADER_ON_DEMAND_KEYS.terminal.key(o.project)]), filter);
+        const { rows, placeholder, notes } = viewRows(projectRows(DF, o.project), terminalWindowOf(o.project), filter);
         const filtered = rows.filter(matchesSearch);
 
         const summary = (
@@ -387,7 +382,7 @@ function OrchTab({ projectFilter, search }) {
                             <td style={{ color: 'var(--fg-2)', fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{rtCell(t.phase)}</td>
                             <td style={{ color: 'var(--fg-2)', fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{rtCell(t.lane_state)}</td>
                             <td><DepsCell task={t} /></td>
-                            <td><LocksCell task={t} datum={schedLocksDatum(o.project)} /></td>
+                            <td><LocksCell task={t} datum={schedulerLocksDatum(DF.SCHEDULER, o.project, DF.__receipt)} /></td>
                             <td>
                               <span className={`badge ${
                                 t.status === 'blocked' ? 'bad' :
@@ -418,7 +413,7 @@ function OrchTab({ projectFilter, search }) {
                   <div>
                     <div style={{ fontSize: 11, color: 'var(--fg-3)', marginBottom: 4 }}>Started · {o.started}</div>
                     <div style={{ fontSize: 11, color: 'var(--fg-3)', marginBottom: 4 }}>Updated · {window.DF_SHELL.timeago(o.last_update)}</div>
-                    <div style={{ fontSize: 11, color: 'var(--fg-3)', marginBottom: 4 }}>Completed / day · {windowLabel(windowEcho(DF.__receipt, EP.burndown))}</div>
+                    <div style={{ fontSize: 11, color: 'var(--fg-3)', marginBottom: 4 }}>Closed / day (any path: gates, recon and bulk closes included) · {windowLabel(windowEcho(DF.__receipt, EP.burndown))}</div>
                     <div style={{ height: 50 }}><SP values={DF.BURNDOWN_BY_PROJECT[o.project]?.completed_per_day?.values || []} color={CP.accent} /></div>
                   </div>
                 </div>
@@ -448,78 +443,29 @@ function PerfTab({ projectFilter }) {
           const onePass = aggOnePassPct(subset);
           const escalation = aggEscalationRate(subset, 'interactive_rate');
           const totalTasks = cardBlocks(subset).reduce((s, c) => s + (c.ttc?.count || 0), 0);
+          const absentReason = cardsAbsentReason(DF, projectFilter);
+          const shortfall = cardsShortfall(DF, projectFilter);
+          const caveated = (value, hint) => (value == null || !shortfall
+            ? hint
+            : <span title={shortfall}>{hint} · partial fleet</span>);
+          const countHint = value => (value == null ? null : `${totalTasks} tasks (window)`);
           const fmtPct = v => `${v.toFixed(1)}`;
-          // Aggregate historical sparks across the in-scope projects.
-          // Per-project hour buckets must be aligned by label before summing.
-          const histKeys = Object.keys(subset);
-          const buildAggSpark = field => {
-            const bucketMap = {};
-            histKeys.forEach(pid => {
-              const h = subset[pid][field] || { labels: [], values: [], p50: [], p95: [] };
-              const labels = h.labels || [];
-              const values = field === 'time_centiles_history' ? (h.p95 || []) : (h.values || []);
-              labels.forEach((lbl, i) => {
-                bucketMap[lbl] = (bucketMap[lbl] || 0) + (values[i] || 0);
-              });
-            });
-            return Object.keys(bucketMap).sort().map(k => bucketMap[k]);
-          };
-          const buildP50Spark = () => {
-            const bucketMap = {};
-            histKeys.forEach(pid => {
-              const h = subset[pid].time_centiles_history || { labels: [], p50: [] };
-              (h.labels || []).forEach((lbl, i) => {
-                // For ttc: average across projects per bucket (medians don't sum).
-                bucketMap[lbl] = bucketMap[lbl] || { sum: 0, n: 0 };
-                bucketMap[lbl].sum += (h.p50 || [])[i] || 0;
-                bucketMap[lbl].n += 1;
-              });
-            });
-            return Object.keys(bucketMap).sort()
-              .map(k => Math.round(bucketMap[k].sum / Math.max(1, bucketMap[k].n)));
-          };
-          const buildP95Spark = () => {
-            const bucketMap = {};
-            histKeys.forEach(pid => {
-              const h = subset[pid].time_centiles_history || { labels: [], p95: [] };
-              (h.labels || []).forEach((lbl, i) => {
-                bucketMap[lbl] = bucketMap[lbl] || { sum: 0, n: 0 };
-                bucketMap[lbl].sum += (h.p95 || [])[i] || 0;
-                bucketMap[lbl].n += 1;
-              });
-            });
-            return Object.keys(bucketMap).sort()
-              .map(k => Math.round(bucketMap[k].sum / Math.max(1, bucketMap[k].n)));
-          };
-          const buildPctSpark = field => {
-            const bucketMap = {};
-            histKeys.forEach(pid => {
-              const h = subset[pid][field] || { labels: [], values: [] };
-              (h.labels || []).forEach((lbl, i) => {
-                bucketMap[lbl] = bucketMap[lbl] || { sum: 0, n: 0 };
-                bucketMap[lbl].sum += (h.values || [])[i] || 0;
-                bucketMap[lbl].n += 1;
-              });
-            });
-            return Object.keys(bucketMap).sort()
-              .map(k => Math.round(bucketMap[k].sum / Math.max(1, bucketMap[k].n) * 10) / 10);
-          };
-          const p50Spark = buildP50Spark();
-          const p95Spark = buildP95Spark();
-          const onePassSpark = buildPctSpark('one_pass_history');
-          const escalationSpark = buildPctSpark('escalation_history');
+          const p50Spark = meanHistorySpark(subset, 'p50');
+          const p95Spark = meanHistorySpark(subset, 'p95');
+          const onePassSpark = meanHistorySpark(subset, 'one_pass');
+          const escalationSpark = meanHistorySpark(subset, 'escalation');
           return (
             <>
               <ST label="p50 time-to-completion"
-                datum={derivedDatum(p50, EP.performance, 'no tasks in this window')} format={fmtMs}
-                hint={`${totalTasks} tasks (window)`} history={p50Spark} sparkColor={CP.accent} />
+                datum={derivedDatum(p50, EP.performance, absentReason)} format={fmtMs}
+                hint={caveated(p50, countHint(p50))} history={p50Spark} sparkColor={CP.accent} />
               <ST label="p95 time-to-completion"
-                datum={derivedDatum(p95, EP.performance, 'no tasks in this window')} format={fmtMs}
-                hint={`${totalTasks} tasks (window)`} history={p95Spark} sparkColor={CP.warn} />
-              <ST label="One-pass success" datum={derivedDatum(onePass, EP.performance, 'no tasks in this window')} format={fmtPct} unit={onePass == null ? '' : '%'}
-                hint={onePass == null ? 'no tasks' : 'across all paths'} history={onePassSpark} sparkColor={CP.ok} />
-              <ST label="Human escalation rate" datum={derivedDatum(escalation, EP.performance, 'no tasks in this window')} format={fmtPct} unit={escalation == null ? '' : '%'}
-                hint="interactive" history={escalationSpark} sparkColor={CP.warn} />
+                datum={derivedDatum(p95, EP.performance, absentReason)} format={fmtMs}
+                hint={caveated(p95, countHint(p95))} history={p95Spark} sparkColor={CP.warn} />
+              <ST label="One-pass success" datum={derivedDatum(onePass, EP.performance, absentReason)} format={fmtPct} unit={onePass == null ? '' : '%'}
+                hint={caveated(onePass, onePass == null ? null : 'across all paths')} history={onePassSpark} sparkColor={CP.ok} />
+              <ST label="Human escalation rate" datum={derivedDatum(escalation, EP.performance, absentReason)} format={fmtPct} unit={escalation == null ? '' : '%'}
+                hint={caveated(escalation, 'interactive')} history={escalationSpark} sparkColor={CP.warn} />
             </>
           );
         })()}
@@ -528,8 +474,7 @@ function PerfTab({ projectFilter }) {
       <div className="col-span-12"><GroupAllToggle allOpen={allOpen} onSetAll={setAll} /></div>
 
       {projects.map(pid => {
-        const p = DF.PERFORMANCE[pid];
-        const cards = servedDatum(p.cards, EP.performance, `the performance payload has no cards Datum for ${pid}`);
+        const cards = projectCards(DF, pid);
         const block = cards.value;
         const summary = (
           <>
@@ -544,7 +489,7 @@ function PerfTab({ projectFilter }) {
             <ProjectGroup id={pid} label={pid} open={openMap[pid]} onToggle={() => toggle(pid)} summary={summary}>
               <div className="grid cols-12" style={{ gap: 12 }}>
                 <div className="col-span-4 panel">
-                  <CardsPanelHead title="Completion paths" cards={cards} reading={c => `${pathTotal(c)} tasks`} />
+                  <DatumPanelHead title="Completion paths" datum={cards} reading={c => `${pathTotal(c)} tasks`} />
                   {block && <div className="panel-body" style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
                     <DN data={block.paths.map(x => ({ label: x.path, value: x.count, color: CP.paths[x.path] }))} size={120} thickness={20} centerValue={String(pathTotal(block))} centerLabel="tasks" />
                     <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: 4 }}>
@@ -591,8 +536,8 @@ function PerfTab({ projectFilter }) {
                       ))}
                     </div>
                     {(() => {
-                      const h = p.time_centiles_history || { labels: [], p50: [], p95: [] };
-                      if (!h.labels || h.labels.length < 2) {
+                      const h = projectHistory(DF.PERFORMANCE, pid);
+                      if (h.labels.length < 2) {
                         return (
                           <div style={{ fontSize: 10, color: 'var(--fg-3)' }}>
                             ttc trend — not enough history yet
@@ -621,11 +566,11 @@ function PerfTab({ projectFilter }) {
                 </div>
 
                 <div className="col-span-6 panel">
-                  <CardsPanelHead title="Review cycles · outer loop" cards={cards} reading={c => `${sumOf(c.hist_outer.values)} done`} />
+                  <DatumPanelHead title="Review cycles · outer loop" datum={cards} reading={c => `${sumOf(c.hist_outer.values)} done`} />
                   {block && <div className="panel-body"><BC labels={block.hist_outer.labels} values={block.hist_outer.values} height={140} /></div>}
                 </div>
                 <div className="col-span-6 panel">
-                  <CardsPanelHead title="Verify attempts · inner loop" cards={cards} reading={c => `${sumOf(c.hist_inner.values)} done`} />
+                  <DatumPanelHead title="Verify attempts · inner loop" datum={cards} reading={c => `${sumOf(c.hist_inner.values)} done`} />
                   {block && <div className="panel-body"><BC labels={block.hist_inner.labels} values={block.hist_inner.values} height={140} color={CP.info} /></div>}
                 </div>
               </div>
@@ -639,8 +584,9 @@ function PerfTab({ projectFilter }) {
 
 // ── Memory ──
 function MemoryTab({ projectFilter, onNavigate }) {
+  const queue = writeQueue(DF);
+  const route = planRoute(DF);
   const projects = Object.entries(DF.MEMORY_STATUS.projects).filter(([pid]) => projectFilter.length === 0 || projectFilter.includes(pid));
-  const ts = DF.MEMORY_TIMESERIES;
   return (
     <div className="grid cols-12" style={{ gap: 12 }}>
       <div className="col-span-12 grid cols-5">
@@ -650,37 +596,35 @@ function MemoryTab({ projectFilter, onNavigate }) {
         <ST label="Mem0 memories" datum={plainDatum(DF.MEMORY_STATUS.mem0.memory_count, EP.memory)} format={fmtCount}
             hint={`${DF.MEMORY_STATUS.graphiti.episode_count.toLocaleString()} episodes`}
             history={(DF.MEMORY_STATUS.mem0.spark?.values || []).slice(-30)} sparkColor={CP.info} />
-        <ST label="Write queue" datum={plainDatum(DF.MEMORY_STATUS.queue.counts.pending, EP.memory)}
-            hint={DF.MEMORY_STATUS.queue.oldest_pending_age_seconds != null
-              ? `${DF.MEMORY_STATUS.queue.oldest_pending_age_seconds}s oldest`
-              : 'idle'}
+        <ST label="Write queue" datum={queue} format={q => fmtCount(q.pending)}
+            hint={queueHint(queue)}
             history={(DF.MEMORY_STATUS.queue.spark?.values || []).slice(-30)} sparkColor={CP.warn} />
-        {(() => {
-          // Combined ops (read+write) — last hour bucket, plus a per-hour spark.
-          const combined = ts.reads.map((r, i) => r + (ts.writes[i] || 0));
-          const last = combined.length ? combined[combined.length - 1] : null;
-          return (
-            <ST label="Ops / hr" datum={derivedDatum(last, EP.memoryGraphs, 'no hourly buckets in the last 24h')} format={fmtCount}
-                history={combined} sparkColor={CP.accent} hint="last 24h" />
-          );
-        })()}
+        <ST label="Ops / hr" datum={newestHourOps(DF)} format={fmtCount}
+            history={DF.MEMORY_OPS.total} sparkColor={CP.accent} hint="last 24h" />
         <ST label="fused-memory"
             datum={plainDatum(DF.MEMORY_STATUS.uptime_seconds, EP.memory)} format={secs => `up ${window.DF_SHELL.fmtUptime(secs)}`}
             hint={DF.MEMORY_STATUS.started_at || '—'} />
       </div>
 
+      <div className="col-span-12 mono" data-testid="memory-plan-route" style={{ fontSize: 12, color: CP[healthTone(planRouteHealth(route))] }}>
+        <DatumReading datum={route} format={planRouteText} />
+      </div>
+
       <div className="col-span-8 panel">
-        <div className="panel-head"><span className="title">Reads vs writes · last 24h</span></div>
+        <div className="panel-head">
+          <span className="title">Reads vs writes · last 24h</span>
+          <span className="meta"><DatumReading datum={opsTotals(DF)} format={opsCaption} /></span>
+        </div>
         <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <div style={{ display: 'flex', gap: 16, fontSize: 11 }}>
             <span style={{ color: 'var(--fg-2)' }}><span style={{ display: 'inline-block', width: 10, height: 2, background: CP.accent, marginRight: 5, verticalAlign: 'middle' }}></span>reads</span>
             <span style={{ color: 'var(--fg-2)' }}><span style={{ display: 'inline-block', width: 10, height: 2, background: CP.ok, marginRight: 5, verticalAlign: 'middle' }}></span>writes</span>
           </div>
           <div style={{ flex: 1, minHeight: 220 }}>
-            <LC labels={ts.labels} series={[
-              { values: ts.reads, color: CP.accent },
-              { values: ts.writes, color: CP.ok },
-            ]} height={240} formatY={formatCountTick} formatX={window.DF_SHELL.fmtDateTime} />
+            <LC labels={DF.MEMORY_OPS.labels} series={[
+              { values: DF.MEMORY_OPS.reads, color: CP.accent },
+              { values: DF.MEMORY_OPS.writes, color: CP.ok },
+            ]} height={240} countAxis formatX={window.DF_SHELL.fmtDateTime} />
           </div>
         </div>
       </div>
@@ -688,9 +632,9 @@ function MemoryTab({ projectFilter, onNavigate }) {
       <div className="col-span-4 panel">
         <div className="panel-head"><span className="title">Operations · 24h</span></div>
         <div className="panel-body" style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-          <DN data={DF.MEMORY_OPS_BREAKDOWN.map((d, i) => ({ ...d, color: [CP.accent, CP.ok, CP.warn, CP.info, CP.accent2, CP.bad][i % 6] }))} size={130} thickness={18} centerValue={DF.MEMORY_OPS_BREAKDOWN.reduce((s,d)=>s+d.value,0).toLocaleString()} centerLabel="ops" />
+          <DN data={DF.MEMORY_OPS.by_operation.map((d, i) => ({ ...d, color: [CP.accent, CP.ok, CP.warn, CP.info, CP.accent2, CP.bad][i % 6] }))} size={130} thickness={18} centerValue={opsTotalText(DF)} centerLabel="ops" />
           <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: 5 }}>
-            {DF.MEMORY_OPS_BREAKDOWN.map((d, i) => (
+            {DF.MEMORY_OPS.by_operation.map((d, i) => (
               <div key={d.label} style={{ display: 'grid', gridTemplateColumns: '8px 1fr auto', gap: 6, alignItems: 'center', fontSize: 11 }}>
                 <span style={{ width: 8, height: 8, background: [CP.accent, CP.ok, CP.warn, CP.info, CP.accent2, CP.bad][i % 6], borderRadius: 2 }}></span>
                 <span className="mono" style={{ color: 'var(--fg-2)' }}>{d.label}</span>
@@ -798,7 +742,7 @@ function ReconTab({ projectFilter, search }) {
                   : 'idle'}
                 history={(r.buffer.spark?.values || []).slice(-30)} sparkColor={CP.warn} />
             <ST label="Active agents" datum={plainDatum(r.burst_state.length, EP.recon)}
-                hint={`${r.burst_state.filter(b=>b.state!=='idle').length} non-idle`}
+                hint={`${r.agent_activity.non_idle} non-idle`}
                 history={(r.agents_spark?.values || []).slice(-30)} sparkColor={CP.accent} />
             <ST label="In progress" datum={plainDatum(counts.inFlight, EP.recon)}
                 hint={`of ${counts.total} recent runs (all projects)`}
@@ -863,7 +807,7 @@ function ReconTab({ projectFilter, search }) {
         </div>
         <div className="panel-body flush">
           <table className="tbl">
-            <thead><tr><th>Run</th><th>Project</th><th>Trigger</th><th>Type</th><th>Status</th><th className="num">Events</th><th className="num">Duration</th><th>When</th><th className="num">Journal</th></tr></thead>
+            <thead><tr><th>Run</th><th>Project</th><th>Trigger</th><th>Type</th><th>Status</th><th className="num">Events</th><th className="num">Duration</th><th>When</th></tr></thead>
             <tbody>
               {runs.map(rn => (
                 <tr key={rn.id}>
@@ -875,7 +819,6 @@ function ReconTab({ projectFilter, search }) {
                   <td className="num">{rn.events_processed ?? rn.events ?? 0}</td>
                   <td className="num">{rn.duration_seconds != null ? `${rn.duration_seconds.toFixed(1)}s` : '—'}</td>
                   <td style={{ color: 'var(--fg-3)' }}>{window.DF_SHELL.timeago(rn.started_at)}</td>
-                  <td className="num"><span className="badge accent">{rn.journal_entry_count ?? 0}</span></td>
                 </tr>
               ))}
             </tbody>
@@ -904,50 +847,48 @@ function HaltPill({ halt }) {
 }
 
 // ── Merge Queue ──
+// ι=1894: live retries-per-landing + drift-at-detection metrics
+function liveMergeNumbers(metrics) {
+  const m = metrics || {};
+  const dd = m.drift_at_detection || {};
+  const driftVal = dd.last != null ? dd.last : (dd.mean != null ? Number(dd.mean).toFixed(1) : null);
+  return [
+    {
+      label: 'Retries / landing', datum: plainDatum(m.retries_per_landing, EP.mergeQueue), format: n => Number(n).toFixed(2),
+      hint: m.landings_total != null ? `${m.landings_total} landings` : 'offline',
+    },
+    {
+      label: 'Drift @ detect', datum: derivedDatum(driftVal, EP.mergeQueue, 'no drift detections'),
+      hint: dd.count ? `${dd.count} detections` : 'no conflicts',
+    },
+  ];
+}
+
 function MergeTab({ projectFilter }) {
   const projects = Object.entries(DF.MERGE_QUEUE).filter(([pid]) => projectFilter.length === 0 || projectFilter.includes(pid));
   const projIds = projects.map(([pid]) => pid);
   const [openMap, toggle, setAll] = useOpenSet(projIds, true, 'df.open.merge');
   const allOpen = projIds.every(p => openMap[p]);
-  const totals = projects.reduce((acc, [_, d]) => ({
-    count: acc.count + sumOf(d.outcomes.values),
-    hits: acc.hits + d.speculative.hit_count,
-    discards: acc.discards + d.speculative.discard_count,
-  }), { count: 0, hits: 0, discards: 0 });
   return (
     <div className="grid cols-12" style={{ gap: 12 }}>
       {(() => {
-        // Aggregate the per-project queue-depth time-series by index. Different
-        // projects can have different bucket counts; we line them up at the
-        // tail so the most-recent buckets stay aligned.
-        const allDepths = projects.map(([, d]) => d.depth?.values || []);
-        const maxLen = allDepths.reduce((m, a) => Math.max(m, a.length), 0);
-        const aggDepth = Array.from({ length: maxLen }, (_, i) =>
-          allDepths.reduce((s, a) => {
-            const off = a.length - maxLen;
-            const val = a[i + off];
-            return s + (val || 0);
-          }, 0),
-        );
-        // Worst-case p95 across projects (max — informative for SLO).
-        const p95s = projects.map(([, d]) => d.latency?.p95).filter(v => v != null && v > 0);
-        const p95 = p95s.length ? Math.max(...p95s) : null;
-        const hitPct = totals.hits + totals.discards > 0
-          ? Math.round(totals.hits / (totals.hits + totals.discards) * 100)
-          : null;
+        const merges = attemptsOver(DF, projIds);
+        const inQueue = inQueueOver(DF, projIds);
+        const speculative = speculativeOver(DF, projIds);
+        const worst = worstP95Over(DF, projIds);
         return (
           <div className="col-span-12 grid cols-4">
-            <ST label="Merges (window)" datum={plainDatum(totals.count, EP.mergeQueue)}
-                history={aggDepth} sparkColor={CP.accent} />
-            <ST label="In queue now" datum={inQueueOver(DF, projIds)}
+            <ST label="Merges (window)" datum={merges} hint={totalHint(merges)}
+                history={attemptsHistory(DF, projIds)} sparkColor={CP.accent} />
+            <ST label="In queue now" datum={inQueue} hint={totalHint(inQueue)}
                 history={inQueueHistory(DF, projIds).slice(-30)} sparkColor={CP.warn} />
             <ST label="Speculative hit rate"
-                datum={derivedDatum(hitPct, EP.mergeQueue, 'no speculative attempts')} unit={hitPct != null ? '%' : ''}
-                hint={`${totals.hits}/${totals.hits + totals.discards} attempts`}
+                datum={speculative} format={hitRateText}
+                hint={datumView(speculative).isHole ? undefined : `${speculative.value.hit_count}/${speculative.value.total} attempts`}
                 history={[]} sparkColor={CP.ok} />
             <ST label="p95 latency · worst project"
-                datum={derivedDatum(p95, EP.mergeQueue, 'no merges in this window')} format={fmtMs}
-                hint={p95s.length ? `${p95s.length} projects` : 'no merges'}
+                datum={worst} format={w => fmtMs(w.p95_ms)}
+                hint={totalHint(worst, datumView(worst).isHole ? undefined : `${worst.value.timed_projects} projects`)}
                 history={[]} sparkColor={CP.warn} />
           </div>
         );
@@ -956,111 +897,88 @@ function MergeTab({ projectFilter }) {
       <div className="col-span-12"><GroupAllToggle allOpen={allOpen} onSetAll={setAll} /></div>
 
       {projects.map(([pid, d]) => {
-        const hitPct = Math.round(d.speculative.hit_rate * 100);
+        const speculative = projectSpeculative(DF, pid);
+        const windowTotal = recentTotal(DF, pid);
+        const attempts = projectAttempts(DF, pid);
+        const landingRate = projectLandingRate(DF, pid);
+        const rates = landingRate.value;
+        const tried = attempts.value;
         const summary = (
           <>
             <HaltPill halt={d.halt} />
-            <Pip datum={plainDatum(sumOf(d.outcomes.values), EP.mergeQueue)} color={CP.accent} label="attempts" />
+            <Pip datum={attempts} color={CP.accent} format={attemptCount} label="attempts" />
             <Pip datum={projectInQueue(DF, pid)} color={CP.warn} label="queued" />
-            <Pip datum={plainDatum(d.latency.p50, EP.mergeQueue)} color={CP.ok} format={fmtMs} label="p50" />
-            <span style={{ color: 'var(--fg-3)' }}>· {hitPct}% spec hit</span>
+            <Pip datum={attempts} color={CP.ok} format={a => fmtMs(a.latency.p50)} label="p50" />
+            <span style={{ color: 'var(--fg-3)' }}>· <DatumReading datum={speculative} format={hitRateText} /> spec hit</span>
           </>
         );
         return (
-          <div key={pid} className="col-span-12">
+          <div key={pid} className="col-span-12 stack-host">
             <ProjectGroup id={pid} label={pid} open={openMap[pid]} onToggle={() => toggle(pid)} summary={summary}>
-              <div className="grid cols-12" style={{ gap: 12 }}>
+              <div className="grid cols-12 stack-narrow" style={{ gap: 12 }}>
                 <div className="col-span-7 panel">
-                  <div className="panel-head"><span className="title">Merge attempts · 15-min buckets</span></div>
-                  <div className="panel-body"><LC labels={d.depth.labels.map(String)} series={[{ values: d.depth.values, color: CP.accent }]} height={180} formatY={formatCountTick} formatX={window.DF_SHELL.fmtDateTime} /></div>
+                  <DatumPanelHead title={`Throughput · ${landingRateCaption(rates)}`} datum={landingRate} reading={landingRateReading} />
+                  {rates && rates.values.length > 0 && <div className="panel-body"><LC labels={rates.labels.map(String)} series={[{ values: rates.values, color: CP.accent }]} height={180} formatX={window.DF_SHELL.fmtDateTime} /></div>}
                 </div>
 
                 <div className="col-span-5 panel">
-                  <div className="panel-head"><span className="title">Outcomes</span></div>
-                  <div className="panel-body" style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-                    <DN data={d.outcomes.labels.map((l, i) => ({ label: l, value: d.outcomes.values[i], color: (d.outcomes.colors || [])[i] || CP.accent }))} size={120} thickness={18} centerValue={d.outcomes.values.reduce((s,v)=>s+v,0)} centerLabel="merges" />
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 5, flex: 1 }}>
-                      {d.outcomes.labels.map((l, i) => (
-                        <div key={l} style={{ display: 'grid', gridTemplateColumns: '8px 1fr auto', gap: 6, alignItems: 'center', fontSize: 11 }}>
-                          <span style={{ width: 8, height: 8, background: (d.outcomes.colors || [])[i] || CP.accent, borderRadius: 2 }}></span>
-                          <span style={{ color: 'var(--fg-2)' }}>{l}</span>
-                          <span className="mono">{d.outcomes.values[i]}</span>
-                        </div>
-                      ))}
+                  <DatumPanelHead title="Outcomes" datum={attempts} reading={a => `${attemptCount(a)} merges`} />
+                  {tried && (
+                    <div className="panel-body" style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                      <DN data={tried.outcomes.labels.map((l, i) => ({ label: l, value: tried.outcomes.values[i], color: tried.outcomes.colors[i] || CP.accent }))} size={120} thickness={18} centerValue={attemptCount(tried)} centerLabel="merges" />
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 5, flex: 1 }}>
+                        {tried.outcomes.labels.map((l, i) => (
+                          <div key={l} style={{ display: 'grid', gridTemplateColumns: '8px 1fr auto', gap: 6, alignItems: 'center', fontSize: 11 }}>
+                            <span style={{ width: 8, height: 8, background: tried.outcomes.colors[i] || CP.accent, borderRadius: 2 }}></span>
+                            <span style={{ color: 'var(--fg-2)' }}>{l}</span>
+                            <span className="mono">{tried.outcomes.values[i]}</span>
+                          </div>
+                        ))}
+                      </div>
                     </div>
-                  </div>
+                  )}
                 </div>
 
-                <div className="col-span-6 panel">
-                  <div className="panel-head"><span className="title">Latency centiles</span><span className="meta">{latencyCaption(d.latency)}</span></div>
-                  <div className="panel-body" style={{ display: 'grid', gridTemplateColumns: 'repeat(4,1fr)', gap: 12 }}>
-                    {[['p50',d.latency.p50],['p95',d.latency.p95],['p99',d.latency.p99],['mean',d.latency.mean_ms]].map(([l,v]) => (
-                      <div key={l}><div className="mono" style={{ fontSize: 18 }}>{fmtMs(v)}</div><div style={{ fontSize: 10, color: 'var(--fg-3)' }}>{l}</div></div>
-                    ))}
-                  </div>
-                </div>
-                <div className="col-span-6 panel">
-                  <div className="panel-head"><span className="title">Speculative merge</span></div>
-                  <div className="panel-body" style={{ display: 'grid', gridTemplateColumns: 'repeat(3,1fr)', gap: 12 }}>
-                    <div><div className="mono" style={{ fontSize: 18, color: CP.ok }}>{d.speculative.hit_count}</div><div style={{ fontSize: 10, color: 'var(--fg-3)' }}>hits</div></div>
-                    <div><div className="mono" style={{ fontSize: 18, color: CP.warn }}>{d.speculative.discard_count}</div><div style={{ fontSize: 10, color: 'var(--fg-3)' }}>discards</div></div>
-                    <div><div className="mono" style={{ fontSize: 18 }}>{Math.round(d.speculative.hit_rate*100)}%</div><div style={{ fontSize: 10, color: 'var(--fg-3)' }}>hit rate</div></div>
-                  </div>
-                </div>
-
-                {/* ι=1894: live retries-per-landing + drift-at-detection metrics */}
-                <div className="col-span-6 panel">
-                  <div className="panel-head"><span className="title">Live merge metrics</span></div>
-                  <div className="panel-body" style={{ display: 'grid', gridTemplateColumns: 'repeat(2,1fr)', gap: 12 }}>
-                    {(() => {
-                      const m = d.metrics || {};
-                      const rpl = m.retries_per_landing;
-                      const dd = m.drift_at_detection || {};
-                      const driftVal = dd.last != null ? dd.last : (dd.mean != null ? Number(dd.mean).toFixed(1) : null);
-                      return (
-                        <>
-                          <ST label="Retries / landing"
-                              datum={plainDatum(rpl, EP.mergeQueue)} format={n => Number(n).toFixed(2)}
-                              unit=""
-                              hint={m.landings_total != null ? `${m.landings_total} landings` : 'offline'}
-                              history={[]} sparkColor={CP.warn} />
-                          <ST label="Drift @ detect"
-                              datum={derivedDatum(driftVal, EP.mergeQueue, 'no drift detections')}
-                              unit=""
-                              hint={dd.count ? `${dd.count} detections` : 'no conflicts'}
-                              history={[]} sparkColor={CP.bad} />
-                        </>
-                      );
-                    })()}
-                  </div>
+                <div className="col-span-12 number-cards">
+                  <NumberCard title="Latency centiles" meta={tried ? latencyCaption(tried.latency) : ''}
+                      numbers={[['p50', 'p50'], ['p95', 'p95'], ['p99', 'p99'], ['mean', 'mean_ms']].map(([label, key]) => ({ label, datum: attempts, format: a => fmtMs(a.latency[key]) }))} />
+                  <NumberCard title="Speculative merge" numbers={[
+                    { label: 'hits', datum: speculative, format: c => c.hit_count, color: CP.ok },
+                    { label: 'discards', datum: speculative, format: c => c.discard_count, color: CP.warn },
+                    { label: 'hit rate', datum: speculative, format: hitRateText },
+                  ]} />
+                  <NumberCard title="Live merge metrics" numbers={liveMergeNumbers(d.metrics)} />
                 </div>
 
                 {d.active.length > 0 && (
-                  <div className="col-span-6 panel">
+                  <div className="col-span-12 panel">
                     <div className="panel-head"><span className="title">Currently queued</span></div>
                     <div className="panel-body flush">
                       <table className="tbl"><thead><tr><th>Task</th><th>Title</th><th>State</th><th>Branch</th><th className="num">Age</th><th className="num">Pos</th><th>Waiter</th><th className="num">When</th></tr></thead>
                         <tbody>
-                          {d.active.map((row, i) => (
-                            <tr key={i}>
-                              <td className="mono">{row.task_id}</td>
-                              <td><DatumReading datum={servedDatum(row.title, EP.mergeQueue, 'this merge row carries no title Datum')} /></td>
-                              <td><span className={`badge ${row.state === 'in_flight' ? 'warn' : 'info'}`}>{row.state}</span></td>
-                              <td className="mono" style={{ color: 'var(--fg-3)', fontSize: 11 }}>{row.branch}</td>
-                              <td className="num" style={{ color: 'var(--fg-3)' }}>{row.age_secs != null ? fmtAgeSecs(row.age_secs) : '—'}</td>
-                              <td className="num">{row.position != null ? row.position : '—'}</td>
-                              <td>{row.waiter_alive != null ? (row.waiter_alive ? <span className="badge ok">alive</span> : <span className="badge bad">dead</span>) : '—'}</td>
-                              <td className="num" style={{ color: 'var(--fg-3)' }}>{row.timestamp ? window.DF_SHELL.fmtDateTime(row.timestamp) : '—'}</td>
-                            </tr>
-                          ))}
+                          {d.active.map((row, i) => {
+                            const since = queuedSince(d, row);
+                            return (
+                              <tr key={i}>
+                                <td className="mono">{row.task_id}</td>
+                                <td><DatumReading datum={servedDatum(row.title, EP.mergeQueue, 'this merge row carries no title Datum')} /></td>
+                                <td><span className={`badge ${row.state === 'in_flight' ? 'warn' : 'info'}`}>{row.state}</span></td>
+                                <td className="mono" style={{ color: 'var(--fg-3)', fontSize: 11 }}>{row.branch}</td>
+                                <td className="num" style={{ color: 'var(--fg-3)' }}>{row.age_secs != null ? fmtAgeSecs(row.age_secs) : '—'}</td>
+                                <td className="num">{row.position != null ? row.position : '—'}</td>
+                                <td>{row.waiter_alive != null ? (row.waiter_alive ? <span className="badge ok">alive</span> : <span className="badge bad">dead</span>) : '—'}</td>
+                                <td className="num" style={{ color: 'var(--fg-3)' }}>{since ? window.DF_SHELL.fmtDateTime(since) : '—'}</td>
+                              </tr>
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>
                   </div>
                 )}
 
-                <div className={d.active.length > 0 ? 'col-span-6 panel' : 'col-span-12 panel'}>
-                  <div className="panel-head"><span className="title">Recent merges</span><span className="meta">{recentMergesCaption(d.recent.length, d.recent_total, windowEcho(DF.__receipt, EP.mergeQueue))}</span></div>
+                <div className="col-span-12 panel">
+                  <div className="panel-head"><span className="title">Recent merges</span><span className="meta" title={windowTotal.reason || undefined}>{recentMergesCaption(d.recent.length, windowTotal.value, windowEcho(DF.__receipt, EP.mergeQueue))}</span></div>
                   <div className="panel-body flush">
                     <table className="tbl"><thead><tr><th>Task</th><th>Title</th><th>Outcome</th><th className="num">Duration</th><th className="num">When</th></tr></thead>
                       <tbody>
@@ -1287,7 +1205,7 @@ function BurnTab({ projectFilter, displayWindow }) {
             deltaDir={pendingNow < pendingThen ? 'down' : 'up'}
             history={b.pending} sparkColor={CP.warn} />
         <ST label="Forecast clear" datum={burndownDatum(DF, b, 'forecast')} format={forecastText}
-            hint="7d vs lifetime velocity" history={b.pending} sparkColor={CP.ok} />
+            hint="backlog drain at the 7d vs lifetime close rate, not landings" history={b.pending} sparkColor={CP.ok} />
       </div>
 
       <div className="col-span-12" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
@@ -1312,7 +1230,7 @@ function BurnTab({ projectFilter, displayWindow }) {
                 <span key={l} style={{ color: 'var(--fg-2)' }}><span style={{ display: 'inline-block', width: 10, height: 10, background: c, marginRight: 5, verticalAlign: 'middle', borderRadius: 2 }}></span>{l}</span>
               ))}
             </div>
-            <SA labels={b.labels} stacks={burndownStacks(b, CP)} height={300} formatX={window.DF_SHELL.fmtDateTime} />
+            <SA labels={b.labels} stacks={burndownStacks(b, CP)} height={300} countAxis formatX={window.DF_SHELL.fmtDateTime} />
           </div>
         </div>
       )}
@@ -1322,10 +1240,10 @@ function BurnTab({ projectFilter, displayWindow }) {
           <div className="panel-head"><span className="title">Per project · summary</span></div>
           <div className="panel-body flush">
             <table className="tbl">
-              <thead><tr><th>Project</th><th className="num">Completed</th><th className="num">Running</th><th className="num">Blocked</th><th className="num">Pending</th><th>Trend</th></tr></thead>
+              <thead><tr><th>Project</th><th className="num">Completed</th><th className="num">Running</th><th className="num">Blocked</th><th className="num">Pending</th><th className="num">Held</th><th>Trend</th></tr></thead>
               <tbody>
                 {projects.map(p => {
-                  const pb = DF.BURNDOWN_BY_PROJECT[p.id];
+                  const pb = projectBurndownBlock(DF, p.id);
                   if (!pb) return null;
                   const pbLatest = burndownDatum(DF, pb, 'latest');
                   return (
@@ -1335,6 +1253,7 @@ function BurnTab({ projectFilter, displayWindow }) {
                       <td className="num" style={{ color: CP.accent }}><DatumReading datum={pbLatest} format={r => r.counts.in_progress} /></td>
                       <td className="num" style={{ color: CP.bad }}><DatumReading datum={pbLatest} format={r => r.counts.blocked} /></td>
                       <td className="num" style={{ color: CP.warn }}><DatumReading datum={pbLatest} format={r => r.counts.pending} /></td>
+                      <td className="num" style={{ color: CP.info }}><DatumReading datum={pbLatest} format={heldReading} /></td>
                       <td style={{ width: 200 }}><div style={{ height: 22 }}><SP values={deriveVelocitySeries(pb.done, pb.labels, smoothSecs)} color={CP.accent} /></div></td>
                     </tr>
                   );
@@ -1346,7 +1265,7 @@ function BurnTab({ projectFilter, displayWindow }) {
       )}
 
       {view === 'per-project' && projects.map(p => {
-        const pb = DF.BURNDOWN_BY_PROJECT[p.id];
+        const pb = projectBurndownBlock(DF, p.id);
         if (!pb) return null;
         const pbLatest = burndownDatum(DF, pb, 'latest');
         const last = i => pb[i][pb[i].length-1];
@@ -1356,6 +1275,7 @@ function BurnTab({ projectFilter, displayWindow }) {
             <Pip datum={pbLatest} format={r => r.counts.in_progress} color={CP.accent} label="running" />
             {last('blocked') > 0 && <Pip datum={pbLatest} format={r => r.counts.blocked} color={CP.bad} label="blocked" />}
             <Pip datum={pbLatest} format={r => r.counts.pending} color={CP.warn} label="pending" />
+            <Pip datum={pbLatest} format={heldReading} color={CP.info} />
             <span style={{ color: 'var(--fg-3)' }}>· <DatumReading datum={pbLatest} format={r => `${r.velocity.toFixed(1)}/day`} /></span>
           </>
         );
@@ -1374,10 +1294,11 @@ function BurnTab({ projectFilter, displayWindow }) {
                         <span key={l} style={{ color: 'var(--fg-2)' }}><span style={{ display: 'inline-block', width: 10, height: 10, background: c, marginRight: 5, verticalAlign: 'middle', borderRadius: 2 }}></span>{l}</span>
                       ))}
                     </div>
-                    {/* Bands must be indexed by THIS project's own snapshot row: b.labels is
-                        the sorted union across all projects (redux_api.py shape_burndown), so
-                        pairing it with pb.* both overruns and index-shifts them. */}
-                    <SA labels={pb.labels} stacks={burndownStacks(pb, CP)} height={220} formatX={window.DF_SHELL.fmtDateTime} />
+                    {/* Bands must be indexed by THIS project's own snapshot row, which pb.labels
+                        is, restored from its label_spans: b.labels is the sorted union across all
+                        projects (redux_api.py shape_burndown), so pairing it with pb.* both
+                        overruns and index-shifts them. */}
+                    <SA labels={pb.labels} stacks={burndownStacks(pb, CP)} height={220} countAxis formatX={window.DF_SHELL.fmtDateTime} />
                   </div>
                 </div>
 
@@ -1385,7 +1306,7 @@ function BurnTab({ projectFilter, displayWindow }) {
                   <div className="panel-head"><span className="title">Velocity</span></div>
                   <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                      <div><div className="mono" style={{ fontSize: 22, color: CP.ok }}><DatumReading datum={pbLatest} format={r => r.velocity.toFixed(1)} /></div><div style={{ fontSize: 10, color: 'var(--fg-3)' }}>completed/day</div></div>
+                      <div><div className="mono" style={{ fontSize: 22, color: CP.ok }}><DatumReading datum={pbLatest} format={r => r.velocity.toFixed(1)} /></div><div style={{ fontSize: 10, color: 'var(--fg-3)' }}>closed/day (any path)</div></div>
                       <div><div className="mono" style={{ fontSize: 22, color: CP.warn }}><DatumReading datum={pbLatest} format={r => r.counts.pending} /></div><div style={{ fontSize: 10, color: 'var(--fg-3)' }}>pending now</div></div>
                     </div>
                     <div>

@@ -29,25 +29,17 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
 
 import pytest
+from nested_pytest_session import arming_conftest, run_nested_pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-# APPEND, never insert(0, ...): the repo root must stay LAST on sys.path or the
-# subproject directories (orchestrator/, shared/, ...) resolve as namespace
-# packages shadowing their own src/<pkg>/ — the failure the root conftest.py
-# docstring exists to prevent.
-if str(REPO_ROOT) not in sys.path:
-    sys.path.append(str(REPO_ROOT))
-
-from nested_pytest_session import binding_conftest, run_nested_pytest  # noqa: E402
-
-import df_pytest_isolation  # noqa: E402
-from df_pytest_isolation import (  # noqa: E402
+import df_pytest_isolation
+from df_pytest_isolation import (
     CLOCK_PROVENANCE_SESSION_KEY,
     CLOCK_PROVENANCE_SOURCE_KEY,
     FLEET_LEASE_RELPATH,
@@ -62,7 +54,11 @@ from df_pytest_isolation import (  # noqa: E402
     deploy_clock_snapshot,
     deploy_clock_violation_reason,
     fixture_marker,
+    run_session_token,
 )
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+pytestmark = [pytest.mark.whole_tree_guard]
 
 # NOT `from df_pytest_isolation import _df_deploy_clocks_unwritten`. Importing a
 # fixture into a TEST module binds it as a module-scoped fixture that SHADOWS
@@ -315,7 +311,7 @@ class TestClockStampProvenance:
         tests assert against THESE objects rather than against strings — which
         is what makes those tests drift pins rather than tautologies.
         """
-        assert PYTEST_SESSION_TOKEN_ENV == 'DF_PYTEST_SESSION_TOKEN'
+        assert PYTEST_SESSION_TOKEN_ENV == 'DF_PYTEST_SESSION_ID'
         assert CLOCK_PROVENANCE_SOURCE_KEY == 'source'
         assert CLOCK_PROVENANCE_SESSION_KEY == 'pytest_session'
 
@@ -594,6 +590,10 @@ _THIS_SESSION = 'aa11bb22cc33dd44ee55ff6677889900'
 _OTHER_SESSION = '00998877ff66ee55dd44cc33bb22aa11'
 _FLEET_SOURCE = 'restart-all-orchestrators.sh'
 _WATCHDOG_SOURCE = 'orchestrator-watchdog.py'
+# The two falsified headlines' signatures (task 5282): the foreign-token one
+# names a concurrent session; every other one accuses this run.
+_CONCURRENT_MARK = 'CONCURRENT pytest session'
+_THIS_RUN_MARK = 'this test run falsified'
 
 
 def _stamp(*, token: str, source: str = _FLEET_SOURCE, ts: int = 1787849070) -> bytes:
@@ -664,6 +664,8 @@ class TestDeployClockChangeReport:
         assert 'falsified a REAL deploy clock' in message, message
         assert _FLEET_SOURCE in message, 'the writer must be named for triage'
         assert 'this run' in message, message
+        assert _THIS_RUN_MARK in message, message
+        assert _CONCURRENT_MARK not in message, message
 
     def test_an_external_stamp_is_a_redeploy_not_a_falsification(
         self, tmp_path: Path,
@@ -690,14 +692,12 @@ class TestDeployClockChangeReport:
         assert 'not at fault' in message.lower(), message
         assert _FLEET_SOURCE in message, 'the writer must be named for triage'
 
-    def test_a_foreign_session_token_still_fails(self, tmp_path: Path) -> None:
-        """Deliberately conservative: this guard never absolves another session.
-
-        A token that is neither empty nor ours means some OTHER pytest session
-        wrote the shared main-checkout clock. That session's own guard sees its
-        own token and fails, so the signal is never lost — and this run must not
-        become the arbiter of another run's bug on the strength of a token it
-        cannot verify.
+    def test_a_foreign_token_fails_and_names_a_concurrent_session(
+        self, tmp_path: Path,
+    ) -> None:
+        """Keep-and-clarify (task 5282): a foreign token still FAILS the run, but
+        its headline names a concurrent session instead of accusing this run.
+        ``deploy_clock_change_report`` owns the ruling and its reasons.
         """
         before = deploy_clock_snapshot(tmp_path)
         _write(tmp_path, _FLEET_RELPATH, _stamp(token=_OTHER_SESSION))
@@ -709,7 +709,12 @@ class TestDeployClockChangeReport:
         assert report is not None
         verdict, message = report
         assert verdict is ClockVerdict.FALSIFIED
-        assert 'another pytest session' in message.lower(), message
+        assert 'falsified a REAL deploy clock' in message, message
+        assert _CONCURRENT_MARK in message, message
+        assert _THIS_RUN_MARK not in message, message
+        assert _OTHER_SESSION in message, (
+            'the token is what a reader greps the other run\'s log for'
+        )
 
     def test_a_legacy_provenance_free_stamp_still_fails(self, tmp_path: Path) -> None:
         """Today's behaviour, preserved: no provenance means no exemption."""
@@ -721,7 +726,10 @@ class TestDeployClockChangeReport:
         )
 
         assert report is not None
-        assert report[0] is ClockVerdict.FALSIFIED
+        verdict, message = report
+        assert verdict is ClockVerdict.FALSIFIED
+        assert _THIS_RUN_MARK in message, message
+        assert _CONCURRENT_MARK not in message, message
 
     def test_a_created_external_stamp_is_a_redeploy(self, tmp_path: Path) -> None:
         """CREATED-from-absent is the 3797 SHAPE but not necessarily its cause:
@@ -811,7 +819,10 @@ class TestDeployClockChangeReport:
         )
 
         assert report is not None
-        assert report[0] is ClockVerdict.FALSIFIED
+        verdict, message = report
+        assert verdict is ClockVerdict.FALSIFIED
+        assert _THIS_RUN_MARK in message, message
+        assert _CONCURRENT_MARK not in message, message
 
     @pytest.mark.parametrize('token,expected', [
         ('', ClockVerdict.EXTERNAL_REDEPLOY),
@@ -1146,6 +1157,36 @@ class TestViolationReasonIsTheFalsifiedHalfOfTheReport:
         assert 'this run' in reason, reason
 
 
+_FRESH_TOKEN = re.compile(r'[0-9a-f]{32}')
+
+
+class TestRunSessionToken:
+    """One deploy-clock token per pytest RUN, shared by its xdist workers.
+
+    Per-worker tokens made a sibling worker's stamp read as another session's
+    (task 5282). The token must never be falsy: an empty ambient token would
+    make every test-spawned writer stamp '' and read as a real redeploy.
+    """
+
+    def test_an_xdist_worker_adopts_the_run_wide_testrunuid(self) -> None:
+        assert run_session_token({'testrunuid': 'abc123'}) == 'abc123'
+
+    def test_a_plain_or_nested_session_mints_its_own(self) -> None:
+        first, second = run_session_token(None), run_session_token(None)
+
+        assert _FRESH_TOKEN.fullmatch(first), first
+        assert _FRESH_TOKEN.fullmatch(second), second
+        assert first != second
+
+    @pytest.mark.parametrize('workerinput', [
+        {'testrunuid': ''}, {}, {'testrunuid': 123},
+    ])
+    def test_an_unusable_testrunuid_falls_back_to_a_fresh_token(
+        self, workerinput: dict[str, object],
+    ) -> None:
+        assert _FRESH_TOKEN.fullmatch(run_session_token(workerinput))
+
+
 class TestGuardIsLiveInThisRun:
     """The fixture is WIRED, not merely defined.
 
@@ -1176,21 +1217,21 @@ class TestGuardIsLiveInThisRun:
         assert marker.autouse is True, 'the guard must be autouse — nothing requests it'
 
     def test_the_guard_fixture_is_registered_in_this_run(self, request) -> None:
-        """The conftest binding is real WIRING, not a dormant definition.
+        """The conftest's arm call is real WIRING, not a dormant definition.
 
-        pytest only collects fixtures bound into a conftest's namespace, which
-        is why df_pytest_isolation's fixtures are imported there under
-        ``# noqa: F401 — the binding IS the wiring``. Deleting that import
-        breaks nothing visible except this assertion.
+        pytest only collects fixtures a plugin or conftest registers, which is
+        why each test-root conftest calls ``arm_test_root_isolation(config)`` from its
+        ``pytest_configure``. Deleting that call breaks nothing visible except
+        this assertion.
         """
         try:
             request.getfixturevalue(_GUARD_NAME)
         except pytest.FixtureLookupError:
             pytest.fail(
-                f'{_GUARD_NAME} is not registered for this rootdir. Wire the '
-                'test-root conftest to import it from df_pytest_isolation '
-                '(`# noqa: F401 — the binding IS the wiring`); without that, '
-                'this whole suite runs with no deploy-clock guard.',
+                f'{_GUARD_NAME} is not registered for this rootdir. Call '
+                'arm_test_root_isolation(config) from the test-root conftest\'s '
+                'pytest_configure; without that, this whole suite runs with no '
+                'deploy-clock guard.',
                 pytrace=False,
             )
 
@@ -1198,7 +1239,7 @@ class TestGuardIsLiveInThisRun:
         """The attribution mechanism is ARMED in this very process (task 4823).
 
         The guard is autouse and session-scoped, so by the time any test runs it
-        has already stamped ``$DF_PYTEST_SESSION_TOKEN``. That ambient value is
+        has already stamped ``$DF_PYTEST_SESSION_ID``. That ambient value is
         the whole mechanism: every spawner here builds its child env from
         ``dict(os.environ)``, so descendants — including the ones nobody has
         written yet — are tagged for free, exactly as
@@ -1263,6 +1304,7 @@ _NESTED_STAMP_BODY = '{"ts": 1786033966, "iso": "2026-08-06T16:32:46+00:00"}'
 # warning). A boolean cannot express the last two at once.
 _NESTED_SCENARIOS = (
     'clean', 'violating', 'external', 'own_token', 'external_plus_own_token',
+    'foreign_token',
 )
 
 
@@ -1291,7 +1333,24 @@ def _nested_test_source(*, scenario: str) -> str:
             "    _stamp(RELPATH, _provenance(''))\n"
             "    _stamp(FM_RELPATH, _provenance(os.environ[TOKEN_ENV]))\n"
         ),
+        # A stamp carrying a token that is neither empty nor this run's: what a
+        # concurrent run's forgetful spawner leaves on the shared clock.
+        'foreign_token': f"    _stamp(RELPATH, _provenance({_OTHER_SESSION!r}))\n",
     }[scenario]
+    return (
+        _nested_preamble()
+        + 'def test_a_forgetful_spawner():\n'
+        '    """PASSES. The damage is to the checkout, not to this result."""\n'
+        + write
+    )
+
+
+def _nested_preamble() -> str:
+    """The nested module's imports, constants and clock-stamping helpers.
+
+    ``_stamp(relpath, body)`` writes under the nested root; ``_provenance(session)``
+    builds a provenance-bearing body from this module's imported key constants.
+    """
     return (
         'import json\n'
         'import os\n'
@@ -1317,9 +1376,37 @@ def _nested_test_source(*, scenario: str) -> str:
         '    })\n'
         '\n'
         '\n'
-        'def test_a_forgetful_spawner():\n'
-        '    """PASSES. The damage is to the checkout, not to this result."""\n'
-        + write
+    )
+
+
+# Two xdist workers, each stamping with its own ambient token, with BOTH writes
+# landing after BOTH guards snapshotted and before EITHER tears down. File
+# barriers make that overlap deterministic rather than timing luck.
+_XDIST_WORKERS = ('gw0', 'gw1')
+
+
+def _xdist_test_source() -> str:
+    """Source for the nested module run under ``-n 2 --dist each``."""
+    return (
+        _nested_preamble()
+        + 'import time\n'
+        '\n'
+        f'WORKERS = {_XDIST_WORKERS!r}\n'
+        '\n'
+        '\n'
+        'def _barrier(name):\n'
+        '    root = Path(__file__).resolve().parent\n'
+        "    (root / f'{name}-{os.environ[\"PYTEST_XDIST_WORKER\"]}').touch()\n"
+        '    deadline = time.monotonic() + 60\n'
+        "    while not all((root / f'{name}-{w}').exists() for w in WORKERS):\n"
+        '        assert time.monotonic() < deadline, f"barrier {name} timed out"\n'
+        '        time.sleep(0.05)\n'
+        '\n'
+        '\n'
+        'def test_every_worker_stamps_with_its_ambient_token():\n'
+        "    _barrier('snapshotted')\n"
+        '    _stamp(RELPATH, _provenance(os.environ[TOKEN_ENV]))\n'
+        "    _barrier('stamped')\n"
     )
 
 
@@ -1332,14 +1419,14 @@ def _nested_run(tmp_path: Path, *, scenario: str) -> subprocess.CompletedProcess
 
     No ``env=``: the child inherits this session's environment, which is the
     point.  The nested session's own guard fixture overwrites
-    ``$DF_PYTEST_SESSION_TOKEN`` with a fresh uuid and restores the prior value
+    ``$DF_PYTEST_SESSION_ID`` with a fresh uuid and restores the prior value
     on teardown, so the ``own_token`` scenario genuinely reads the NESTED token
     rather than this one's — which is what makes it a test of attribution rather
     than of inheritance.
     """
     assert scenario in _NESTED_SCENARIOS, scenario
     return run_nested_pytest(tmp_path / scenario, {
-        'conftest.py': binding_conftest(_GUARD_NAME),
+        'conftest.py': arming_conftest(_GUARD_NAME),
         'test_forgetful.py': _nested_test_source(scenario=scenario),
     })
 
@@ -1347,6 +1434,7 @@ def _nested_run(tmp_path: Path, *, scenario: str) -> subprocess.CompletedProcess
 class TestTheGuardFailsTheRunEndToEnd:
     """A violation must cost the RUN, not merely log something."""
 
+    @pytest.mark.large
     def test_a_stamped_clock_fails_a_session_whose_tests_all_passed(
         self, tmp_path: Path,
     ) -> None:
@@ -1367,6 +1455,7 @@ class TestTheGuardFailsTheRunEndToEnd:
         # terminal-width wrapping rather than to the guard's behaviour.
         assert Path(_FLEET_RELPATH).name in combined, combined
 
+    @pytest.mark.large
     def test_the_same_harness_without_the_write_exits_zero(self, tmp_path: Path) -> None:
         """Non-vacuity control: the identical nested tree, minus the clock write.
 
@@ -1392,6 +1481,7 @@ class TestTheGuardAttributesTheStampEndToEnd:
     the real fixture rather than through the helper.
     """
 
+    @pytest.mark.large
     def test_an_external_redeploy_warns_and_leaves_the_run_green(
         self, tmp_path: Path,
     ) -> None:
@@ -1432,12 +1522,13 @@ class TestTheGuardAttributesTheStampEndToEnd:
         )
         assert 'falsified a REAL deploy clock' not in combined, combined
 
+    @pytest.mark.large
     def test_a_write_carrying_the_sessions_own_token_still_fails_the_run(
         self, tmp_path: Path,
     ) -> None:
         """Task 3797, preserved and STRENGTHENED: now proven, not inferred.
 
-        The nested test reads ``$DF_PYTEST_SESSION_TOKEN`` at run time, so the
+        The nested test reads ``$DF_PYTEST_SESSION_ID`` at run time, so the
         stamp carries the NESTED session's own token — the exact signature of a
         test spawning a writer that forgot to redirect its clock. The run must
         still end non-zero even though its only test passed.
@@ -1452,6 +1543,7 @@ class TestTheGuardAttributesTheStampEndToEnd:
         assert '1 passed' in combined, combined
         assert 'falsified a REAL deploy clock' in combined, combined
 
+    @pytest.mark.large
     def test_a_real_redeploy_in_flight_does_not_buy_a_falsification_a_pass(
         self, tmp_path: Path,
     ) -> None:
@@ -1479,6 +1571,53 @@ class TestTheGuardAttributesTheStampEndToEnd:
         # The BASENAME, for the same wrapping reason as the sibling assertions
         # above: the failure must name the clock that was actually falsified.
         assert Path(_FM_RELPATH).name in combined, combined
+
+    @pytest.mark.large
+    def test_a_foreign_token_still_fails_the_run_and_names_a_concurrent_session(
+        self, tmp_path: Path,
+    ) -> None:
+        """The task 5282 ruling, driven through the real FIXTURE: a foreign
+        token is clarified, never downgraded, so the run still exits non-zero.
+        """
+        result = _nested_run(tmp_path, scenario='foreign_token')
+        combined = result.stdout + result.stderr
+
+        assert result.returncode != 0, (
+            'a stamp carrying another run\'s token left this run green — the '
+            f'foreign-token case was downgraded. output={combined!r}'
+        )
+        assert '1 passed' in combined, combined
+        assert 'falsified a REAL deploy clock' in combined, combined
+        assert _CONCURRENT_MARK in combined, combined
+
+    @pytest.mark.large
+    def test_every_xdist_worker_attributes_a_sibling_workers_stamp_to_this_run(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A sibling worker of the SAME run is this run, never a concurrent one.
+
+        ``--dist each`` sends the one test to both workers; the harness passes
+        no ``env=``, so the child inherits PYTEST_ADDOPTS. Measured on the
+        per-worker-token fixture (2026-10-03): one worker reported its own
+        token and the other a foreign one.
+        """
+        monkeypatch.setenv('PYTEST_ADDOPTS', '-n 2 --dist each')
+        result = run_nested_pytest(tmp_path / 'xdist', {
+            'conftest.py': arming_conftest(_GUARD_NAME),
+            'test_xdist_stamp.py': _xdist_test_source(),
+        })
+        combined = result.stdout + result.stderr
+
+        assert result.returncode != 0, combined
+        assert '2 passed' in combined, combined
+        assert '2 errors' in combined, (
+            f'both workers\' guards must fire. output={combined!r}'
+        )
+        assert 'falsified a REAL deploy clock' in combined, combined
+        assert _CONCURRENT_MARK not in combined, (
+            'a sibling xdist worker\'s stamp was reported as a concurrent '
+            f'session\'s. output={combined!r}'
+        )
 
 
 # The sibling that used to reach into THIS module for the marker helper. Named

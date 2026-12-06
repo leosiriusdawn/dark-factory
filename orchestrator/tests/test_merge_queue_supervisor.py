@@ -12,8 +12,8 @@ test_merge_queue_multihost_wiring.py.
 These real-git cases observe the lane through an injected ``VerifyPort``
 rather than a patch of ``run_scoped_verification``.  What that does and
 does NOT stub of the post-merge gate chain is stated once, with the
-measurement behind it, in ``_merge_lane_verifier_doubles.py``'s module
-docstring.
+measurement behind it, in
+``orchestrator/tests/_merge_lane_fakes.py::FakeVerifier``'s docstring.
 """
 
 from __future__ import annotations
@@ -23,40 +23,31 @@ import contextlib
 from pathlib import Path
 
 import pytest
-from _merge_lane_fakes import FakeClock, FakeVerifier, RecordingEscalations
+from _git_fixtures import seed_repo
+from _merge_lane_fakes import FakeClock, FakeVerifier, RecordingEscalations, lane_scene_config
 from _orch_helpers import wait_responsive
 
 from orchestrator.config import GitConfig, OrchestratorConfig
-from orchestrator.git_ops import GitOps, _run
-from orchestrator.merge_queue import (
+from orchestrator.git_ops import GitOps
+from orchestrator.merge_lane.types import QueuedBranch
+from orchestrator.merge_lane.worker import (
     DecidedItem,
     InflightEntry,
     MergeOutcome,
     MergeRequest,
     SpeculativeMergeWorker,
 )
-from orchestrator.merge_types import QueuedBranch
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Fixtures — mirror test_merge_queue_restart_hook.py
 # ---------------------------------------------------------------------------
 
 
-async def _setup_repo(repo: Path) -> None:
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
-
-
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_repo(repo))
-    return repo
+    return seed_repo(tmp_path / 'repo')
 
 
 @pytest.fixture
@@ -77,7 +68,7 @@ def git_ops(git_config: GitConfig, git_repo: Path) -> GitOps:
 
 @pytest.fixture
 def config(git_repo: Path, git_config: GitConfig) -> OrchestratorConfig:
-    return OrchestratorConfig(project_root=git_repo, git=git_config)
+    return lane_scene_config(git_repo, git_config)
 
 
 async def _make_branch_with_file(
@@ -394,50 +385,55 @@ async def test_verifier_restart_preserves_inflight_and_redispatch(
     git_ops: GitOps,
     config: OrchestratorConfig,
 ) -> None:
-    """Within-cap verifier restart must NOT clear _inflight or _redispatch.
+    """Within-cap verifier restart must NOT clear _inflight or the redispatch park.
 
     The supervisor path (_spawn_loop + _on_loop_task_done restart branch) must
-    never touch self._inflight, self._redispatch, or the seeded entries' result
+    never touch self._inflight, self._intake.pending_redispatch(), or the seeded entries' result
     Futures.  The restarted _verifier_loop naturally resumes draining them
     (_finalize_inflight's `if not req.result.done()` guard makes re-finalization
     idempotent).
 
     Procedure:
-      1. Seed worker._redispatch with a SpeculativeItem marker.
-      2. Seed worker._inflight with an InflightEntry marker (verify_task=None).
+      1. Seed worker._intake.pending_redispatch() with one DecidedItem (request 'sv7-park').
+      2. Seed worker._inflight with an InflightEntry (verify_task=None) wrapping
+         a second, distinct DecidedItem (request 'sv7-task').
       3. Replace _verifier_loop with an idle stub.
       4. Build a dead task (RuntimeError) and invoke _on_loop_task_done directly.
-      5. Assert: escalation submitted, new task spawned, _redispatch and _inflight
+      5. Assert: escalation submitted, new task spawned, redispatch park and _inflight
          unchanged, Future not resolved.
     """
     queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
     eq = RecordingEscalations()
     worker = SpeculativeMergeWorker(git_ops, queue, escalation_queue=eq)
+    loop = asyncio.get_running_loop()
 
-    # Build a minimal MergeRequest with a pending Future
-    future: asyncio.Future[MergeOutcome] = asyncio.get_running_loop().create_future()
-    req = MergeRequest(
-        task_id='sv7-task',
-        branch=QueuedBranch.parse('task/sv7', config.git.branch_prefix),
-        worktree=git_ops.project_root,  # doesn't need to be a real worktree
-        pre_rebased=False,
-        task_files=None,
-        module_configs=[],
-        config=config,
-        result=future,
-    )
+    def decided_item(task_id: str, result: asyncio.Future[MergeOutcome]) -> DecidedItem:
+        request = MergeRequest(
+            task_id=task_id,
+            branch=QueuedBranch.parse(f'task/{task_id}', config.git.branch_prefix),
+            worktree=git_ops.project_root,  # doesn't need to be a real worktree
+            pre_rebased=False,
+            task_files=None,
+            module_configs=[],
+            config=config,
+            result=result,
+        )
+        return DecidedItem(
+            request=request,
+            base_sha='abc123dead',
+            speculative=False,
+            immediate_outcome=MergeOutcome('blocked', reason='test-filler'),
+        )
 
-    # Build a minimal DecidedItem
-    item = DecidedItem(
-        request=req,
-        base_sha='abc123dead',
-        speculative=False,
-        immediate_outcome=MergeOutcome('blocked', reason='test-filler'),
-    )
+    # Two distinct requests: snapshot() renders one row per request_id, so a
+    # single item seeded into both containers would collapse to one row.
+    future: asyncio.Future[MergeOutcome] = loop.create_future()
+    inflight_item = decided_item('sv7-task', future)
+    parked_item = decided_item('sv7-park', loop.create_future())
 
     # Build a minimal InflightEntry (passthrough: verify_task=None)
     inflight_entry = InflightEntry(
-        item=item,
+        item=inflight_item,
         lease=None,
         verify_task=None,
         merge_wt=None,
@@ -445,7 +441,7 @@ async def test_verifier_restart_preserves_inflight_and_redispatch(
     )
 
     # Seed the instance deques
-    worker._redispatch.append(item)
+    worker._intake.request_redispatch(parked_item)
     worker._inflight.append(inflight_entry)
 
     # Replace _verifier_loop with an idle stub so the spawned restart task

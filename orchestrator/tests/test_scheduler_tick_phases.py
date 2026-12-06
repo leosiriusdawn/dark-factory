@@ -9,16 +9,23 @@ suite that exercises full ticks end-to-end.
 
 import dataclasses
 import inspect
+import logging
 from datetime import UTC, datetime, timedelta
+from typing import cast
 from unittest.mock import AsyncMock
 
 import pytest
 from _recording_event_store import _RecordingEventStore
 from shared.psi import PsiSample
 
-from orchestrator.config import OrchestratorConfig
-from orchestrator.overrides import OverrideRow, OverrideStore
-from orchestrator.scheduler import _CONTINUE, Scheduler, TickContext, TickOutcome
+from orchestrator.attempt_register import AttemptOrigin
+from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig, apply_reload
+from orchestrator.delivered_checks import ChecksAtCommit
+from orchestrator.event_store import EventStore
+from orchestrator.overrides import OverrideRow, OverrideSource, OverrideStore
+from orchestrator.pause_policy import PauseClass
+from orchestrator.scheduler import _CONTINUE, PsiHold, Scheduler, TickContext, TickOutcome
+from orchestrator.tip_checks import TipChecks
 
 
 @pytest.fixture
@@ -64,8 +71,10 @@ class TestTickContextShape:
         assert default_ctx.candidates == []
         assert default_ctx.gated_ids == set()
         assert default_ctx.stale_ids == set()
-        assert default_ctx.psi_hold is False
+        assert default_ctx.psi_hold is None
         assert default_ctx.dispatch_deferred_emitted is False
+        assert default_ctx.sealed_tasks == frozenset()
+        assert default_ctx.tip_checks == {}
 
 
 class TestHygienePhases:
@@ -121,7 +130,7 @@ class TestHygienePhases:
         # A non-delivered streak for the same dependent — must STILL be GC'd.
         scheduler._streak_local_backfill.counts[('10', '9')] = 2
         # '10' is tracked (pending-age anchor) but drops out of the fetch.
-        scheduler._pending_anchor['10'] = 10
+        scheduler.age_anchors.observe([{'id': '10', 'status': 'pending'}], max_id=10)
 
         ctx = TickContext(
             tasks=[],
@@ -138,7 +147,7 @@ class TestHygienePhases:
         assert scheduler._streak_local_backfill.value(('10', '9')) == 0
         # Bookkeeping cleanup preserved — '10' is still stale-swept.
         assert '10' in ctx.stale_ids
-        assert '10' not in scheduler._pending_anchor
+        assert '10' not in scheduler.age_anchors.tracked_ids()
 
     @pytest.mark.asyncio
     async def test_phase_stale_sweep_still_gcs_delivered_streaks_on_terminal_status(
@@ -148,7 +157,7 @@ class TestHygienePhases:
         GC'd — the protection is narrowed to non-terminal transient absence,
         not a blanket exemption (task 2743)."""
         scheduler._streak_delivered_fail.counts[('11', '21')] = 2
-        scheduler._pending_anchor['11'] = 11
+        scheduler.age_anchors.observe([{'id': '11', 'status': 'pending'}], max_id=11)
 
         ctx = TickContext(
             tasks=[],
@@ -161,7 +170,7 @@ class TestHygienePhases:
         # Terminal → still cleaned up (no leak on genuine completion).
         assert scheduler._streak_delivered_fail.value(('11', '21')) == 0
         assert '11' in ctx.stale_ids
-        assert '11' not in scheduler._pending_anchor
+        assert '11' not in scheduler.age_anchors.tracked_ids()
 
     @pytest.mark.asyncio
     async def test_phase_stale_sweep_protects_external_streaks_on_transient_absence(
@@ -183,7 +192,7 @@ class TestHygienePhases:
         scheduler._streak_hold.counts['10'] = 2
         scheduler._streak_local_backfill.counts[('10', '9')] = 2
         # '10' is tracked (pending-age anchor) but drops out of the fetch.
-        scheduler._pending_anchor['10'] = 10
+        scheduler.age_anchors.observe([{'id': '10', 'status': 'pending'}], max_id=10)
 
         ctx = TickContext(
             tasks=[],
@@ -201,7 +210,7 @@ class TestHygienePhases:
         assert scheduler._streak_local_backfill.value(('10', '9')) == 0
         # Bookkeeping cleanup preserved — '10' is still stale-swept.
         assert '10' in ctx.stale_ids
-        assert '10' not in scheduler._pending_anchor
+        assert '10' not in scheduler.age_anchors.tracked_ids()
 
     @pytest.mark.asyncio
     async def test_phase_stale_sweep_still_gcs_external_streaks_on_terminal_status(
@@ -213,7 +222,7 @@ class TestHygienePhases:
         (task 2746)."""
         scheduler._streak_external_unresolved.counts[('11', 'dark_factory:5')] = 2
         scheduler._streak_resolver_degraded.counts['11'] = 2
-        scheduler._pending_anchor['11'] = 11
+        scheduler.age_anchors.observe([{'id': '11', 'status': 'pending'}], max_id=11)
 
         ctx = TickContext(
             tasks=[],
@@ -227,7 +236,7 @@ class TestHygienePhases:
         assert scheduler._streak_external_unresolved.value(('11', 'dark_factory:5')) == 0
         assert scheduler._streak_resolver_degraded.value('11') == 0
         assert '11' in ctx.stale_ids
-        assert '11' not in scheduler._pending_anchor
+        assert '11' not in scheduler.age_anchors.tracked_ids()
 
     @pytest.mark.asyncio
     async def test_phase_cooldown_gc_drops_expired(self, scheduler: Scheduler):
@@ -263,6 +272,31 @@ class TestBackfillDepStatusPhase:
         # over the pending (task, dep) pairs — proves the shared helper is consumed,
         # not a re-collapsed hand loop.
         assert scheduler._streak_local_backfill.counts[('T', '9')] == 1
+
+
+class TestUnfinishedDepGraphPhase:
+    """Isolation test for the unfinished_dep_graph phase: the pass's graph, from the completed statuses."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('dependency_status', 'unfinished'),
+        [('in-progress', True), ('done', False)],
+        ids=['unfinished', 'done-though-the-fetch-left-it-out'],
+    )
+    async def test_phase_builds_the_graph_from_the_status_map(
+        self, scheduler: Scheduler, dependency_status, unfinished,
+    ):
+        dependent = {'id': 'D', 'status': 'pending', 'dependencies': ['P']}
+        ctx = TickContext(
+            tasks=[dependent],
+            status_map={'D': 'pending', 'P': dependency_status},
+            tasks_by_id={'D': dependent},
+        )
+
+        result = await scheduler._phase_unfinished_dep_graph(ctx)
+
+        assert result is _CONTINUE
+        assert scheduler._depends_on('D', 'P') is unfinished
 
 
 class TestPolicySelectionPrepPhases:
@@ -327,6 +361,67 @@ class TestPolicySelectionPrepPhases:
         assert ctx.delivered_check_cache == {}
         assert result is _CONTINUE
 
+    @staticmethod
+    async def _queued_work_ctx(scheduler: Scheduler, *, switch: bool) -> TickContext:
+        """D pending on P, whose attempt is sealed, with the pass's dependency graph built."""
+        scheduler.config.early_start.enabled = switch
+        scheduler.attempts.seal(scheduler.attempts.create('P', AttemptOrigin.CLAIM))
+        dependent = {'id': 'D', 'status': 'pending', 'dependencies': ['P'], 'metadata': {}}
+        dependency = {'id': 'P', 'status': 'in-progress', 'dependencies': [], 'metadata': {}}
+        ctx = TickContext(
+            tasks=[dependent, dependency],
+            status_map={'D': 'pending', 'P': 'in-progress'},
+            tasks_by_id={'D': dependent, 'P': dependency},
+        )
+        await scheduler._phase_backfill_dep_status(ctx)
+        await scheduler._phase_unfinished_dep_graph(ctx)
+        return ctx
+
+    @pytest.mark.asyncio
+    async def test_phase_queued_work_reads_names_sealed_tasks_and_their_tip_verdicts(
+        self, scheduler: Scheduler, monkeypatch,
+    ):
+        verdict = AsyncMock(return_value=ChecksAtCommit.PASSED)
+        monkeypatch.setattr(TipChecks, 'verdict', verdict)
+        ctx = await self._queued_work_ctx(scheduler, switch=True)
+
+        result = await scheduler._phase_queued_work_reads(ctx)
+
+        assert ctx.sealed_tasks == frozenset({'P'})
+        assert ctx.tip_checks == {'P': ChecksAtCommit.PASSED}
+        assert result is _CONTINUE
+
+    @pytest.mark.asyncio
+    async def test_phase_queued_work_reads_with_the_switch_off_reads_nothing(
+        self, scheduler: Scheduler, monkeypatch,
+    ):
+        verdict = AsyncMock(return_value=ChecksAtCommit.PASSED)
+        monkeypatch.setattr(TipChecks, 'verdict', verdict)
+        ctx = await self._queued_work_ctx(scheduler, switch=False)
+
+        result = await scheduler._phase_queued_work_reads(ctx)
+
+        verdict.assert_not_awaited()
+        assert ctx.sealed_tasks == frozenset()
+        assert ctx.tip_checks == {}
+        assert result is _CONTINUE
+
+    @pytest.mark.asyncio
+    async def test_phase_queued_work_reads_degrades_to_empty_reads_on_raise(
+        self, scheduler: Scheduler, monkeypatch, caplog,
+    ):
+        """Fail-safe: nobody starts on a sealed dependency this pass."""
+        monkeypatch.setattr(TipChecks, 'verdict', AsyncMock(side_effect=RuntimeError('boom')))
+        ctx = await self._queued_work_ctx(scheduler, switch=True)
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.scheduler'):
+            result = await scheduler._phase_queued_work_reads(ctx)
+
+        assert ctx.sealed_tasks == frozenset()
+        assert ctx.tip_checks == {}
+        assert result is _CONTINUE
+        assert any(record.levelno == logging.WARNING for record in caplog.records)
+
     @pytest.mark.asyncio
     async def test_phase_build_candidates_fills_ctx(self, scheduler: Scheduler):
         task = {'id': 'A', 'status': 'pending', 'dependencies': []}
@@ -342,8 +437,22 @@ class TestPolicySelectionPrepPhases:
         assert any(str(t.get('id')) == 'A' for t in ctx.candidates)
         assert 'A' in ctx.candidate_signals
 
+    @staticmethod
+    def _starvation_ctx(**overrides) -> TickContext:
+        task = {'id': 'A', 'status': 'pending', 'dependencies': []}
+        fields = {
+            'tasks': [task],
+            'status_map': {'A': 'pending'},
+            'tasks_by_id': {'A': task},
+            'candidates': [task],
+            'tasks_read_at': datetime(2026, 11, 25, tzinfo=UTC),
+        }
+        return TickContext(**(fields | overrides))
+
     @pytest.mark.asyncio
-    async def test_phase_starvation_scans_candidates(self, scheduler: Scheduler):
+    async def test_phase_starvation_scans_candidates(
+        self, scheduler: Scheduler, caplog: pytest.LogCaptureFixture
+    ):
         calls: list[str] = []
 
         async def _spy(task_id, **kwargs):
@@ -352,17 +461,35 @@ class TestPolicySelectionPrepPhases:
         scheduler._callbacks = dataclasses.replace(
             scheduler._callbacks, on_starvation_warn=_spy
         )
-        task = {'id': 'A', 'status': 'pending', 'dependencies': []}
-        ctx = TickContext(
-            tasks=[task],
-            status_map={'A': 'pending'},
-            tasks_by_id={'A': task},
-            candidates=[task],
-        )
 
-        result = await scheduler._phase_starvation(ctx)
+        with caplog.at_level(logging.WARNING, logger='orchestrator.scheduler'):
+            result = await scheduler._phase_starvation(self._starvation_ctx())
 
         assert result is _CONTINUE
+        assert not [
+            r for r in caplog.records
+            if 'Starvation watchdog pass raised' in r.getMessage()
+        ]
+
+    @pytest.mark.asyncio
+    async def test_phase_starvation_without_tasks_read_at_logs_the_invariant(
+        self, scheduler: Scheduler, caplog: pytest.LogCaptureFixture
+    ):
+        with caplog.at_level(logging.WARNING, logger='orchestrator.scheduler'):
+            result = await scheduler._phase_starvation(
+                self._starvation_ctx(tasks_read_at=None)
+            )
+
+        assert result is _CONTINUE
+        raised = [
+            r for r in caplog.records
+            if 'Starvation watchdog pass raised' in r.getMessage()
+        ]
+        assert len(raised) == 1
+        exc_info = raised[0].exc_info
+        assert exc_info is not None
+        assert isinstance(exc_info[1], ValueError)
+        assert 'tasks_read_at is unset' in str(exc_info[1])
 
     @pytest.mark.asyncio
     async def test_phase_reserve_now_installs_parks_and_clears_flag(self, tmp_path):
@@ -379,7 +506,7 @@ class TestPolicySelectionPrepPhases:
         }
         reserve_row = OverrideRow(
             boost_tier=None, pinned=False, pin_order=None, reserve_now=True,
-            ttl_until=None,
+            ttl_until=None, source=OverrideSource.OPERATOR,
         )
         ctx = TickContext(
             tasks=[task],
@@ -412,7 +539,7 @@ class TestPolicySelectionPrepPhases:
 
         row = OverrideRow(
             boost_tier='high', pinned=False, pin_order=None, reserve_now=False,
-            ttl_until=None,
+            ttl_until=None, source=OverrideSource.OPERATOR,
         )
         ctx = TickContext(
             tasks=[], status_map={}, tasks_by_id={},
@@ -442,7 +569,7 @@ class TestPolicySelectionPrepPhases:
 
         row = OverrideRow(
             boost_tier='high', pinned=False, pin_order=None, reserve_now=False,
-            ttl_until=None,
+            ttl_until=None, source=OverrideSource.OPERATOR,
         )
         ctx = TickContext(
             tasks=[], status_map={}, tasks_by_id={},
@@ -615,7 +742,7 @@ class TestSelectionPhases:
         }
         pinned_row = OverrideRow(
             boost_tier=None, pinned=True, pin_order=0, reserve_now=False,
-            ttl_until=None,
+            ttl_until=None, source=OverrideSource.OPERATOR,
         )
         ctx = TickContext(
             tasks=[task],
@@ -647,7 +774,7 @@ class TestSelectionPhases:
         }
         unpinned_row = OverrideRow(
             boost_tier=None, pinned=False, pin_order=None, reserve_now=False,
-            ttl_until=None,
+            ttl_until=None, source=OverrideSource.OPERATOR,
         )
         ctx = TickContext(
             tasks=[task],
@@ -675,7 +802,9 @@ class TestSelectionPhases:
         defers its own heavy candidate against the SAME ctx — exactly one
         event per tick, as when both loops lived in one method body."""
         event_store = _RecordingEventStore()
-        config = OrchestratorConfig(max_per_module=1)
+        config = OrchestratorConfig(
+            max_per_module=1, psi_admission=PsiAdmissionConfig(cpu_some_avg10=85.0),
+        )
         store = OverrideStore(tmp_path / 'o.db')
         scheduler = Scheduler(config, event_store=event_store, override_store=store)  # type: ignore[arg-type]
         scheduler.finish_startup()
@@ -691,7 +820,7 @@ class TestSelectionPhases:
         }
         pinned_row = OverrideRow(
             boost_tier=None, pinned=True, pin_order=0, reserve_now=False,
-            ttl_until=None,
+            ttl_until=None, source=OverrideSource.OPERATOR,
         )
         ctx = TickContext(
             tasks=[pinned_task, scored_task],
@@ -700,11 +829,15 @@ class TestSelectionPhases:
             candidates=[scored_task],
             overrides={'P': pinned_row},
             effective_priorities={'P': 'medium', 'S': 'medium'},
-            psi_sample=PsiSample(
-                cpu_some10=90.0, mem_some10=0.0, mem_full10=0.0,
-                io_some10=0.0, read_ok=True,
+            psi_hold=PsiHold(
+                metric='cpu_some_avg10',
+                sample=PsiSample(
+                    cpu_some10=90.0, mem_some10=0.0, mem_full10=0.0,
+                    io_some10=0.0, read_ok=True,
+                ),
+                in_flight=1,
+                floor=1,
             ),
-            psi_hold=True,
         )
 
         pins_result = await scheduler._phase_select_pins(ctx)
@@ -734,20 +867,73 @@ class TestSelectionPhases:
         """DA-D6 fail-open: an unreadable PSI sample (``read_ok=False``) must
         never hold dispatch, even though every raw metric looks saturated —
         ``saturated()`` is unconditionally False when ``read_ok`` is False."""
-        scheduler._read_psi_sample = lambda: PsiSample(
-            cpu_some10=99.0, mem_some10=99.0, mem_full10=99.0, io_some10=99.0,
-            read_ok=False,
-        )
+        reads: list[PsiSample] = []
+
+        def _unreadable() -> PsiSample:
+            reads.append(PsiSample(
+                cpu_some10=99.0, mem_some10=99.0, mem_full10=99.0, io_some10=99.0,
+                read_ok=False,
+            ))
+            return reads[-1]
+
+        scheduler._read_psi_sample = _unreadable
         scheduler._dispatched.update({'X', 'Y'})  # in_flight >= min_inflight_floor
         ctx = TickContext(tasks=[], status_map={}, tasks_by_id={})
 
         result = await scheduler._phase_psi_gate(ctx)
 
         assert result is _CONTINUE
-        assert ctx.psi_sample is not None
-        assert ctx.psi_sample.read_ok is False
-        assert ctx.psi_hold is False, 'an unreadable PSI sample must fail OPEN'
-        assert ctx.psi_in_flight == len(scheduler._dispatched)
+        assert len(reads) == 1, 'the gate sampled PSI'
+        assert ctx.psi_hold is None, 'an unreadable PSI sample must fail OPEN'
+
+    @pytest.mark.asyncio
+    async def test_deferral_reports_the_hold_the_gate_decided_across_a_reload(self):
+        """A hot reload landing between ``_phase_psi_gate`` and a deferral
+        (``apply_reload`` mutates ``config.psi_admission`` in place) changes
+        neither the outcome nor the report: the event names the metric and
+        floor the gate decided on, even when the reload turned that arm off."""
+        event_store = _RecordingEventStore()
+        config = OrchestratorConfig(
+            max_per_module=1,
+            psi_admission=PsiAdmissionConfig(cpu_some_avg10=85.0, min_inflight_floor=1),
+        )
+        scheduler = Scheduler(config, event_store=cast(EventStore, event_store))
+        scheduler.finish_startup()
+        scheduler._read_psi_sample = lambda: PsiSample(
+            cpu_some10=90.0, mem_some10=0.0, mem_full10=0.0, io_some10=0.0, read_ok=True,
+        )
+        scheduler._dispatched.add('inflight1')
+        task = {
+            'id': 'H', 'status': 'pending', 'dependencies': [],
+            'metadata': {'files': ['mod_h/x.py']}, 'priority': 'medium',
+        }
+        ctx = TickContext(
+            tasks=[task],
+            status_map={'H': 'pending'},
+            tasks_by_id={'H': task},
+            candidates=[task],
+            candidate_signals={'H': None},
+            effective_priorities={'H': 'medium'},
+            transitive_counts={'H': 0},
+        )
+
+        await scheduler._phase_psi_gate(ctx)
+        reloaded = apply_reload(
+            scheduler.config,
+            OrchestratorConfig(
+                max_per_module=1,
+                psi_admission=PsiAdmissionConfig(cpu_some_avg10=None, min_inflight_floor=5),
+            ),
+        )
+        result = await scheduler._phase_select_scored(ctx)
+
+        assert reloaded['reloaded'] is True
+        assert scheduler.config.psi_admission.cpu_some_avg10 is None
+        assert isinstance(result, TickOutcome)
+        assert result.assignment is None, 'the tick-start hold still governs this tick'
+        [deferred] = [e for e in event_store.events if e[0] == 'dispatch_deferred']
+        assert deferred[1]['data']['metric'] == 'cpu_some_avg10'
+        assert deferred[1]['data']['floor'] == 1
 
 
 class TestTickPhaseOrderLiteral:
@@ -763,8 +949,15 @@ class TestTickPhaseOrderLiteral:
         assert isinstance(order, tuple)
         assert all(isinstance(label, str) for label in order)
 
-        # (1) drain_park_eviction before park_gc.
-        assert order.index('drain_park_eviction') < order.index('park_gc')
+        # (1) drain_park_eviction immediately before park_gc, so an operator
+        # eviction is not pre-empted by an automatic expiry; park_gc after
+        # both dependency-cache phases (its dependency arm reads their
+        # caches) and before every phase that installs parks or dispatches.
+        assert order.index('park_gc') == order.index('drain_park_eviction') + 1
+        assert order.index('external_dep_policy') < order.index('park_gc')
+        assert order.index('delivered_check_gate') < order.index('park_gc')
+        for later in ('reserve_now', 'empty_candidate_gate', 'select_pins', 'select_scored'):
+            assert order.index('park_gc') < order.index(later), later
         # (2) cooldown_gc before BOTH candidate-dispatch loops.
         assert order.index('cooldown_gc') < order.index('select_pins')
         assert order.index('cooldown_gc') < order.index('select_scored')
@@ -795,6 +988,31 @@ class TestTickPhaseOrderLiteral:
             < order.index('reserve_now')
             < order.index('override_diff')
         )
+        # (6) the already-landed consult (task 4900) is its own phase,
+        # timed separately from the landed-outbox consult it follows.
+        assert order.count('already_landed_gate') == 1
+        assert (
+            order.index('already_landed_gate') == order.index('landed_outbox_gate') + 1
+        )
+        assert order.index('build_candidates') < order.index('landed_outbox_gate')
+        assert order.index('already_landed_gate') < order.index('starvation')
+        # (7) the reads a start on queued work decides on (task 12588) run
+        # once, after the delivered-check gate and before both candidate loops.
+        assert order.count('queued_work_reads') == 1
+        assert order.index('delivered_check_gate') < order.index('queued_work_reads')
+        assert order.index('queued_work_reads') < order.index('build_candidates')
+        assert order.index('queued_work_reads') < order.index('select_pins')
+        # (8) the pass's unfinished-dependency graph is built once, from the
+        # status map backfill_dep_status completed, before anything reads it.
+        assert order.count('unfinished_dep_graph') == 1
+        assert order.index('unfinished_dep_graph') == order.index('backfill_dep_status') + 1
+        assert order.index('unfinished_dep_graph') < order.index('queued_work_reads')
+        # (9) the auto-eval pair consult (task 12768) runs once, straight after
+        # the already-landed consult, so its gated ids join the same set
+        # before the starvation watchdog and every dispatch loop read it.
+        assert order.count('auto_eval_pair_gate') == 1
+        assert order.index('auto_eval_pair_gate') == order.index('already_landed_gate') + 1
+        assert order.index('auto_eval_pair_gate') < order.index('starvation')
 
         # Every label genuinely drives dispatch — it maps to a real
         # coroutine method on Scheduler, not just a decorative string.
@@ -881,6 +1099,57 @@ class TestTickTelemetry:
         assert all(isinstance(v, int) for v in phases.values())
 
     @pytest.mark.asyncio
+    async def test_the_two_landed_consults_are_timed_as_separate_phases(
+        self, tmp_path,
+    ):
+        event_store = EventStore(tmp_path / 'runs.db', run_id='tick-phases')
+        scheduler = Scheduler(OrchestratorConfig(max_per_module=1), event_store=event_store)
+        scheduler.finish_startup()
+        task = {
+            'id': 'A', 'title': 'Task A', 'status': 'pending', 'dependencies': [],
+            'metadata': {'files': ['backend']}, 'priority': 'medium',
+        }
+        scheduler.get_tasks = AsyncMock(return_value=[task])
+        scheduler._landed_outbox_gate = AsyncMock(return_value=False)
+        scheduler._already_landed_gate = AsyncMock(return_value=False)
+
+        await scheduler.acquire_next()
+        await scheduler.work_product.join()
+
+        ticks = event_store.fetch_events_by_type('scheduler_tick')
+        assert len(ticks) == 1
+        phases = ticks[0]['data']['phases']
+        assert isinstance(phases['landed_outbox_gate'], int)
+        assert isinstance(phases['already_landed_gate'], int)
+
+    @pytest.mark.asyncio
+    async def test_already_landed_consult_still_sees_outbox_gated_candidates(
+        self, scheduler: Scheduler,
+    ):
+        """The phase split changes timing visibility only: the already-landed
+        consult is still asked about every candidate the outbox gate saw."""
+        tasks = [
+            {
+                'id': tid, 'title': f'Task {tid}', 'status': 'pending',
+                'dependencies': [], 'metadata': {'files': [f'mod_{tid}']},
+                'priority': 'medium',
+            }
+            for tid in ('Z', 'Y')
+        ]
+        scheduler.get_tasks = AsyncMock(return_value=tasks)
+        scheduler._landed_outbox_gate = AsyncMock(side_effect=lambda tid: tid == 'Z')
+        already_landed = AsyncMock(return_value=False)
+        scheduler._already_landed_gate = already_landed
+
+        result = await scheduler.acquire_next()
+
+        assert result is not None
+        assert result.task_id == 'Y'
+        assert not scheduler.lock_table.is_held('Z')
+        consulted = {call.args[0] for call in already_landed.await_args_list}
+        assert consulted == {'Z', 'Y'}
+
+    @pytest.mark.asyncio
     async def test_early_return_tick_still_emits(self, scheduler: Scheduler):
         """A tick that ends before the phase loop is still a tick.
 
@@ -913,7 +1182,7 @@ class TestTickTelemetry:
         """
         event_store = _RecordingEventStore()
         scheduler.event_store = event_store  # type: ignore[assignment]
-        scheduler.pause('test-pause')
+        scheduler.pause('test-pause', PauseClass.OPERATOR)
         scheduler.get_tasks = AsyncMock(return_value=[])
 
         result = await scheduler.acquire_next()

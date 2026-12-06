@@ -15,57 +15,58 @@ Covers the PRD boundary-test sketch (``plans/found-on-main-provenance-integrity-
 scenarios #5 and #6, plus a control:
 
   #5  A no-ff merge marker survives as an ancestor of main forever, but a
-      LATER commit on main reverts exactly the deliverable it introduced
-      (the task-1175 shape).  The branch ref is already deleted (post-merge
-      cleanup), so only the CANDIDATE-mode merge-marker path can attribute
-      this landing; ``commit_effect_present_in_main``'s real second-parent
-      check must reject it — no ``mark_done``, one ``provenance_unattributed``
-      escalation (reason ``effect_absent``).
-  ctrl Same shape but the deliverable is NOT reverted — the effect-present
-      guard accepts, the gate marks the task done anchored on the marker
-      sha, and no escalation is filed.
+      LATER commit on main reverts exactly the deliverable it introduced.
+      The branch ref is already deleted (post-merge cleanup), so only the
+      merge-marker arm can attribute this landing, and it judges the marker
+      by ``validate_attributed_landing``'s patch-id commit check (task
+      12742): the marker's own change is non-empty and in main's history, so
+      the task is stamped done.  That is D1's accepted revert-blind residual
+      (``docs/prds/landed-not-done-recovery.effect-present-caller-enumeration.md``
+      §5); an EMPTY marker (the task-1175 shape) is what the check refuses.
+  ctrl Same shape but the deliverable is NOT reverted — the gate marks the
+      task done anchored on the marker sha, and no escalation is filed.
   #6  A branch's changed files coincidentally match main's independent
-      content (the content-equivalence fallback engages) but no commit on
-      main cites the task — DISCOVERY mode rejects with ``no_citation``.
-      The deleted ``citation or get_main_sha()`` fallback must not
-      resurface: no fabricated anchor, no ``mark_done``, one escalation.
+      content, but no commit on main cites the task and none is the tip's
+      patch-id twin.  The live tip is not an ancestor of main, so the gate's
+      off-main-tip arm asks ``branch_work_landed`` (task 4648): the branch's
+      own commit is not patch-id contained in main, so it is ``not_landed``.
+      The deleted ``citation or get_main_sha()`` fallback must not resurface:
+      no fabricated anchor, no ``mark_done``, and no escalation, since
+      nothing of the branch is on main to attribute.
+  twin #6's narrowing (esc-4862-1): when main's independent commit IS the
+      tip's patch-id twin, that real commit carries the branch's diff, so
+      the gate marks done anchored on it — never on main HEAD.
 """
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _git_fixtures import seed_repo
 
 from orchestrator.git_ops import _run
 from orchestrator.harness import Harness
+from orchestrator.merge_lane.landing_evidence import (
+    LandingMethod,
+    LandingReason,
+    branch_work_landed,
+    validate_landing_evidence,
+)
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 
 # ---------------------------------------------------------------------------
-# Real git repo fixture (mirrors test_git_ops.py's git_repo/_setup_repo).
+# Real git repo fixture (mirrors test_git_ops.py::git_repo, via _git_fixtures.seed_repo).
 # ---------------------------------------------------------------------------
 
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
     """Create a temporary git repository with an initial commit on main."""
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_repo(repo))
-    return repo
-
-
-async def _setup_repo(repo: Path) -> None:
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
+    return seed_repo(tmp_path / 'repo')
 
 
 # ---------------------------------------------------------------------------
@@ -81,9 +82,10 @@ def _build_harness(mock_orch_config) -> Harness:
     ``GitOps(config.git, config.project_root, ...)``.  Callers point
     ``mock_orch_config.project_root`` at a real git repo BEFORE calling this
     so every git_ops call (``resolve_branch_sha``, ``is_ancestor``,
-    ``find_merge_marker``, ``commit_effect_present_in_main``,
-    ``branch_content_in_main``, ``find_task_citation_commit``) runs a real
-    git subprocess against genuine repository state instead of a mock.
+    ``find_merge_marker``, ``net_diff_is_empty``, ``is_ancestor_checked``,
+    ``find_task_citation_commit``, and the patch-id reads behind
+    ``branch_work_landed``) runs a real git subprocess against genuine
+    repository state instead of a mock.
     """
     mock_orch_config.max_concurrent_tasks = 2
     mock_orch_config.fused_memory.project_id = 'test'
@@ -123,6 +125,13 @@ def _wire_gate_harness(mock_orch_config, repo: Path, *, task_id: str) -> Harness
     # auto-child — which would silently suppress every filing below.
     h._escalation_queue.find_terminal_by_citation = MagicMock(return_value=None)
     return h
+
+
+async def _drive_gate(h: Harness, task_id: str) -> tuple[bool, MagicMock]:
+    """Run the already-landed gate once for *task_id*; return its result and
+    the escalation queue's ``submit`` recorder."""
+    result = await h._already_landed_dispatch_gate(task_id)
+    return result, cast(MagicMock, h._escalation_queue).submit
 
 
 # ---------------------------------------------------------------------------
@@ -183,34 +192,40 @@ async def _land_via_merge_marker(
     return marker_sha
 
 
-async def _land_content_equivalent_without_citation(repo: Path, task_id: str) -> None:
-    """Build a branch whose changed files coincidentally match main's own
+async def _land_content_equivalent_without_citation(
+    repo: Path, task_id: str, *, main_commit_is_twin: bool,
+) -> str:
+    """Build a branch whose changed file coincidentally matches main's own
     INDEPENDENT content (the content-equivalence fallback), with NO commit
-    anywhere citing *task_id* — PRD boundary-test #6 (no attributable
-    citation -> no stamp).  The branch is left live (not merged, not
+    anywhere citing *task_id*.  The branch is left live (not merged, not
     deleted) so the ancestry and marker paths both fall through to the
     content-equivalence fallback.
+
+    Main's independent commit adds the same ``shared.txt``.  When
+    *main_commit_is_twin* is False it also adds ``main_only.txt``, so its
+    diff differs from the branch tip's and main holds no
+    ``git patch-id --stable`` twin of the tip — PRD boundary-test #6 as
+    narrowed by esc-4862-1.  When True its diff equals the tip's, so it IS
+    the tip's twin.  A later unrelated main commit keeps that commit
+    distinct from main HEAD.
+
+    Returns main's independent commit sha.
     """
     branch = f'task/{task_id}'
     rc, _, err = await _run(['git', 'checkout', '-b', branch], cwd=repo)
     assert rc == 0, f'checkout {branch} failed: {err}'
     (repo / 'shared.txt').write_text('coincidental content\n')
-    rc, _, err = await _run(['git', 'add', 'shared.txt'], cwd=repo)
-    assert rc == 0, f'git add failed: {err}'
-    rc, _, err = await _run(
-        ['git', 'commit', '-m', 'wip: add shared.txt on branch'], cwd=repo,
-    )
-    assert rc == 0, f'branch commit failed: {err}'
+    await _commit_all(repo, 'wip: add shared.txt on branch')
 
     rc, _, err = await _run(['git', 'checkout', 'main'], cwd=repo)
     assert rc == 0, f'checkout main failed: {err}'
     (repo / 'shared.txt').write_text('coincidental content\n')
-    rc, _, err = await _run(['git', 'add', 'shared.txt'], cwd=repo)
-    assert rc == 0, f'git add failed: {err}'
-    rc, _, err = await _run(
-        ['git', 'commit', '-m', 'chore: unrelated shared.txt on main'], cwd=repo,
-    )
-    assert rc == 0, f'main commit failed: {err}'
+    if not main_commit_is_twin:
+        (repo / 'main_only.txt').write_text('only main adds this\n')
+    independent = await _commit_all(repo, 'chore: unrelated shared.txt on main')
+    (repo / 'NOTES.md').write_text('a later unrelated note\n')
+    await _commit_all(repo, 'docs: a later unrelated note on main')
+    return independent
 
 
 # ---------------------------------------------------------------------------
@@ -220,54 +235,30 @@ async def _land_content_equivalent_without_citation(repo: Path, task_id: str) ->
 class TestAlreadyLandedGateRealGitBoundaries:
     """Real-git end-to-end coverage for PRD boundary-tests #5 and #6."""
 
-    async def test_reverted_merge_marker_escalates_no_mark_done(
+    async def test_reverted_merge_marker_is_stamped_done_revert_blind(
         self, mock_orch_config, git_repo,
     ) -> None:
-        """PRD boundary-test #5 / the task-1175 shape, end-to-end: a merge
-        marker on main whose SECOND-PARENT (branch) content was later
-        reverted by a further commit on main.  The branch ref is deleted
-        post-merge, so only the merge-marker CANDIDATE-mode path can
-        attribute this landing; ``validate_landing_evidence``'s FIX 1'
-        effect-present guard must reject it against REAL git state — no
-        ``mark_done``, and exactly one ``provenance_unattributed``
-        escalation carrying the branch, the marker sha, and reason
-        ``effect_absent``.
+        """PRD boundary-test #5, end-to-end: a merge marker on main whose
+        branch content a later main commit reverted.  The marker's own
+        change is non-empty and in main's history, so the patch-id commit
+        check accepts and the task is stamped done on the marker sha with no
+        escalation — D1's accepted revert-blind residual (task 12742).
         """
         task_id = '1175'
-        branch = f'task/{task_id}'
         marker_sha = await _land_via_merge_marker(
             git_repo, task_id, revert_deliverable=True,
         )
         h = _wire_gate_harness(mock_orch_config, git_repo, task_id=task_id)
+        mark_done = AsyncMock()
+        h.scheduler.mark_done = mark_done
 
-        result = await h._already_landed_dispatch_gate(task_id)
+        result, submit = await _drive_gate(h, task_id)
 
-        assert result is False
-        cast(AsyncMock, h.scheduler.mark_done).assert_not_awaited()
-        cast(MagicMock, h._escalation_queue).submit.assert_called_once()
-        esc = cast(MagicMock, h._escalation_queue).submit.call_args[0][0]
-        assert esc.category == 'provenance_unattributed'
-        assert esc.task_id == task_id
-        assert branch in esc.detail
-        assert marker_sha in esc.detail
-        # Task 3116 part A, end-to-end.  The gate is still SAFE here, and the
-        # three assertions below pin what an operator can ACT on: the
-        # machine-readable reason code (``effect_absent``), the labelled
-        # ``diverged paths`` block — whose header is the structural evidence
-        # that the paths are rendered under their own label rather than buried
-        # in the ``probe: {...}`` dict repr — and the real deliverable path
-        # this scenario's fixture created, which the probe had to compute.
-        # Each fails if the step-4 enrichment or the step-6 rendering
-        # regresses.
-        #
-        # The operator PROSE around them is deliberately not asserted: it is
-        # not a contract, part (b) moved the semantics underneath it (the
-        # check no longer decides on byte-identity), and pinning the wording
-        # here would let the assertion outlive a real regression while
-        # blocking the corrective edit at its source.
-        assert 'effect_absent' in esc.detail
-        assert 'diverged paths' in esc.detail
-        assert 'deliverable.py' in esc.detail
+        assert result is True
+        mark_done.assert_awaited_once()
+        assert mark_done.await_args is not None
+        assert mark_done.await_args.kwargs['sha'] == marker_sha
+        submit.assert_not_called()
 
     async def test_intact_merge_marker_marks_done_no_escalation(
         self, mock_orch_config, git_repo,
@@ -294,32 +285,90 @@ class TestAlreadyLandedGateRealGitBoundaries:
         assert call.kwargs['sha'] == marker_sha
         cast(MagicMock, h._escalation_queue).submit.assert_not_called()
 
-    async def test_content_equivalent_no_citation_escalates_no_mark_done(
+    async def test_content_equivalent_no_citation_is_not_landed_no_mark_done(
         self, mock_orch_config, git_repo,
     ) -> None:
-        """PRD boundary-test #6, end-to-end: branch content coincidentally
-        matches main (content-equivalence fallback engages) but no commit
-        on main cites the task — DISCOVERY mode rejects with reason
-        ``no_citation`` against REAL git state.  The gate must not
-        fabricate an anchor from main HEAD (the deleted
-        ``or get_main_sha()`` fallback); it escalates instead of stamping
-        done.
+        """PRD boundary-test #6, end-to-end, as narrowed by esc-4862-1:
+        branch content coincidentally matches main, but no commit on main
+        cites the task AND main holds no patch-id twin of the branch tip.
+
+        What the gate's producer decides, measured on this fixture: the
+        branch's own commit has no patch-id equivalent in main, so
+        ``branch_work_landed`` answers ``not_landed``.  The gate must not
+        fabricate an anchor from main HEAD (the deleted ``or
+        get_main_sha()`` fallback), must not stamp done, and files no
+        escalation: there is no landed work to attribute.  The legacy
+        DISCOVERY producer's own answer on the same fixture is still
+        ``no_citation`` with the declined fallback ``unanchored``.
         """
         task_id = '77'
         branch = f'task/{task_id}'
-        await _land_content_equivalent_without_citation(git_repo, task_id)
+        await _land_content_equivalent_without_citation(
+            git_repo, task_id, main_commit_is_twin=False,
+        )
         h = _wire_gate_harness(mock_orch_config, git_repo, task_id=task_id)
+        tip = await h.git_ops.resolve_branch_sha(branch)
 
-        result = await h._already_landed_dispatch_gate(task_id)
+        decided = await branch_work_landed(
+            h.git_ops, task_id, branch, branch_tip_sha=tip, pattern_template=None,
+        )
+        assert decided.reason is LandingReason.not_landed
+        legacy = await validate_landing_evidence(
+            h.git_ops, task_id, branch, branch_tip_sha=tip,
+        )
+        assert legacy.reason == 'no_citation'
+        assert legacy.probe['content_fallback'] == 'unanchored'
+
+        result, submit = await _drive_gate(h, task_id)
 
         assert result is False
         cast(AsyncMock, h.scheduler.mark_done).assert_not_awaited()
-        cast(MagicMock, h._escalation_queue).submit.assert_called_once()
-        esc = cast(MagicMock, h._escalation_queue).submit.call_args[0][0]
-        assert esc.category == 'provenance_unattributed'
-        assert esc.task_id == task_id
-        assert branch in esc.detail
-        assert 'no_citation' in esc.detail
+        submit.assert_not_called()
+
+    async def test_content_equivalent_patch_id_twin_marks_done_on_the_twin(
+        self, mock_orch_config, git_repo,
+    ) -> None:
+        """The accepting side of #6's narrowing (esc-4862-1): the same
+        uncited, content-equivalent branch, but main's independent commit IS
+        the tip's ``git patch-id --stable`` twin — a real main commit
+        carrying the branch's diff, not a fabricated anchor.  The gate's
+        producer, ``branch_work_landed``, finds the branch's commit
+        contained and attributes it to that twin (DISCOVERY's own fallback
+        would attribute the same commit as ``content_equivalence``), and the
+        gate marks the task done anchored on that twin, never on main HEAD
+        or the branch tip, with no escalation.
+        """
+        task_id = '78'
+        branch = f'task/{task_id}'
+        twin = await _land_content_equivalent_without_citation(
+            git_repo, task_id, main_commit_is_twin=True,
+        )
+        h = _wire_gate_harness(mock_orch_config, git_repo, task_id=task_id)
+        mark_done = AsyncMock()
+        h.scheduler.mark_done = mark_done
+        tip = await h.git_ops.resolve_branch_sha(branch)
+        assert twin not in (tip, await h.git_ops.get_main_sha())
+
+        verdict = await validate_landing_evidence(
+            h.git_ops, task_id, branch, branch_tip_sha=tip,
+        )
+        assert verdict.method is LandingMethod.content_equivalence
+        assert verdict.evidence_sha == twin
+        decided = await branch_work_landed(
+            h.git_ops, task_id, branch, branch_tip_sha=tip, pattern_template=None,
+        )
+        assert decided.method is LandingMethod.patch_id
+        assert decided.evidence_sha == twin
+
+        result, submit = await _drive_gate(h, task_id)
+
+        assert result is True
+        mark_done.assert_awaited_once()
+        call = mark_done.await_args
+        assert call is not None
+        assert call.kwargs['kind'] == 'found_on_main'
+        assert call.kwargs['sha'] == twin
+        submit.assert_not_called()
 
 
 async def _commit_all(repo: Path, message: str) -> str:
@@ -345,7 +394,7 @@ def _lines(prefix: str, count: int) -> str:
 
 
 async def _land_branch_marker(
-    repo: Path, task_id: str, mutate, main_edit=None,
+    repo: Path, task_id: str, mutate, main_edit=None, branch_followup=None,
 ) -> str:
     """Land ``task/{task_id}`` via a ``Merge task/N into main`` no-ff marker.
 
@@ -355,6 +404,9 @@ async def _land_branch_marker(
     deleted after the merge, exactly as ``cleanup_worktree`` does before
     ``set_task_status('done')`` lands, so only the marker can attribute the
     landing.  Returns the marker sha.
+
+    *branch_followup*, when given, is a second branch commit made the same
+    way after *mutate*'s.
 
     *main_edit*, when given, is called with *repo* back on main AFTER the
     branch commit and BEFORE the merge, and its result is committed on main.
@@ -371,6 +423,9 @@ async def _land_branch_marker(
     assert rc == 0, f'checkout {branch} failed: {err}'
     mutate(repo)
     await _commit_all(repo, f'impl({task_id}): branch work')
+    if branch_followup is not None:
+        branch_followup(repo)
+        await _commit_all(repo, f'impl({task_id}): branch follow-up')
     rc, _, err = await _run(['git', 'checkout', 'main'], cwd=repo)
     assert rc == 0, f'checkout main failed: {err}'
     if main_edit is not None:
@@ -389,19 +444,22 @@ async def _land_branch_marker(
 
 
 class TestAlreadyLandedGateSurvivalSemantics:
-    """End-to-end: the false-positive class part (b) removes (task 3116).
+    """End-to-end: later main edits never unland a merge marker (tasks 3116, 12742).
 
-    Every scenario here is a CLEAN LANDING that the pre-task byte-identity
+    Every scenario here is a CLEAN LANDING that the pre-3116 byte-identity
     check rejected.  The cost of each rejection was not a cheap re-check: the
     task was left pending, DISPATCHED to an agent on the next tick for a full
     plan/verify/review cycle, and a spurious ``task_failure`` escalation was
     filed — and because byte-identity, once broken, is never restored, the
     condition is ABSORBING, so it repeated every tick.  Three live tasks
-    (3653, 3640, 3717) burned days and ~5.80 USD this way.
+    (3653, 3640, 3717) burned days and ~5.80 USD this way.  Since task 12742
+    the marker is judged by the patch-id commit check, which asks only
+    whether its own change is non-empty and in main's history, so no later
+    main edit, a revert included, refuses it; an empty marker still is.
 
     These drive the REAL gate over REAL git state, which is the only place the
-    whole chain — marker discovery, CANDIDATE-mode validation, survival
-    measurement, escalation filing — is exercised together.
+    whole chain — marker discovery, the patch-id commit check, escalation
+    filing — is exercised together.
     """
 
     async def test_cotouched_hot_file_no_longer_reads_as_a_revert(
@@ -415,7 +473,7 @@ class TestAlreadyLandedGateSurvivalSemantics:
         every line the branch added to the shared file.  Byte-identity said
         otherwise purely because main carries an unrelated neighbour's edit to
         a co-touched file, and that false positive is what cost a full
-        spurious dispatch.  The gate must now accept: mark_done awaited, no
+        spurious dispatch.  The gate must accept: mark_done awaited, no
         escalation.
 
         The fixture ORDER is what makes this shape real, and is asserted
@@ -424,12 +482,9 @@ class TestAlreadyLandedGateSurvivalSemantics:
         does the neighbour prepend its line on main.  So the fork point
         precedes the neighbour commit, ``git merge --no-ff`` auto-integrates
         two genuinely independent edits, and main HEAD carries BOTH — while
-        parent2's pre-merge blob carries only the branch's.  That is exactly
-        the divergence byte-identity rejected and survival accepts: the probe
-        must still NAME ``shared.manifest`` as diverged while reporting
-        ``present``.  ``test_git_ops.py``'s
-        ``test_merge_names_only_the_co_touched_hot_file`` is the unit-level
-        template for the same shape.
+        parent2's pre-merge blob carries only the branch's.
+        ``test_git_ops.py``'s ``test_merge_names_only_the_co_touched_hot_file``
+        pins the survival primitive on the same shape.
         """
         task_id = '3640'
         (git_repo / 'shared.manifest').write_text(_lines('shared', 40))
@@ -457,13 +512,6 @@ class TestAlreadyLandedGateSurvivalSemantics:
         )
 
         h = _wire_gate_harness(mock_orch_config, git_repo, task_id=task_id)
-        probe = await h.git_ops.describe_commit_effect_in_main(marker_sha)
-        assert 'shared.manifest' in probe.diverged_paths, (
-            'the co-touched hot file must diverge from parent2 — that '
-            'divergence IS the false positive byte-identity rejected'
-        )
-        assert 'deliverable.py' not in probe.diverged_paths
-        assert probe.present is True, 'survival must accept what byte-identity rejected'
 
         result = await h._already_landed_dispatch_gate(task_id)
 
@@ -507,12 +555,9 @@ class TestAlreadyLandedGateSurvivalSemantics:
     async def test_deletion_deliverable_is_accepted_when_it_holds(
         self, mock_orch_config, git_repo,
     ) -> None:
-        """(d) A deliverable that is a FILE DELETION adds no lines at all, so
-        an added-lines-survive test is trivially true for it.
-
-        Reached through the REAL gate, not just the unit tests: the vacuous
-        arm must decide it by the mechanism that applies — is the file still
-        absent at main — and accept.
+        """(d) A deliverable that is a FILE DELETION adds no lines, yet the
+        marker's own change is non-empty and the marker is in main's history,
+        so the REAL gate stamps the task done on the marker sha.
         """
         task_id = '3717'
         (git_repo / 'obsolete.py').write_text(_lines('obsolete', 20))
@@ -532,31 +577,93 @@ class TestAlreadyLandedGateSurvivalSemantics:
         assert call.kwargs['sha'] == marker_sha
         cast(MagicMock, h._escalation_queue).submit.assert_not_called()
 
-    async def test_resurrected_deletion_is_still_caught_as_a_revert(
+    async def test_resurrected_deletion_is_stamped_done_revert_blind(
         self, mock_orch_config, git_repo,
     ) -> None:
-        """(d), the safety half: putting back the file the deliverable removed
-        IS a genuine revert, and a zero-added-lines branch must not be waved
-        through on the vacuous path.
-
-        This is the task-1175 clobber in deletion shape — the exact failure
-        that would make part (b) "a green light that proves nothing".
+        """(d), revert half: putting back the file the deliverable removed is a
+        genuine revert, and it is D1's accepted revert-blind residual (task
+        12742): the marker's own change, a deletion, is non-empty and in
+        main's history, so the task is stamped done on the marker sha.
         """
         task_id = '3718'
         (git_repo / 'obsolete.py').write_text(_lines('obsolete', 20))
         await _commit_all(git_repo, 'seed the file this task will delete')
-        await _land_branch_marker(
+        marker_sha = await _land_branch_marker(
             git_repo, task_id, lambda repo: (repo / 'obsolete.py').unlink(),
         )
         (git_repo / 'obsolete.py').write_text(_lines('obsolete', 20))
         await _commit_all(git_repo, 'resurrect the deleted file on main')
 
         h = _wire_gate_harness(mock_orch_config, git_repo, task_id=task_id)
-        result = await h._already_landed_dispatch_gate(task_id)
+        mark_done = AsyncMock()
+        h.scheduler.mark_done = mark_done
+        result, submit = await _drive_gate(h, task_id)
+
+        assert result is True
+        mark_done.assert_awaited_once()
+        assert mark_done.await_args is not None
+        assert mark_done.await_args.kwargs['sha'] == marker_sha
+        submit.assert_not_called()
+
+    async def test_rewritten_marker_is_stamped_done_without_asking_survival(
+        self, mock_orch_config, git_repo,
+    ) -> None:
+        """Every line the marker added was rewritten on main, so survival
+        would reject; the patch-id commit check never asks it."""
+        task_id = '12742'
+        marker_sha = await _land_branch_marker(
+            git_repo, task_id,
+            lambda repo: (repo / 'deliverable.py').write_text(_lines('deliv', 12)),
+        )
+        (git_repo / 'deliverable.py').write_text(_lines('rewritten', 12))
+        await _commit_all(git_repo, 'refactor: rewrite the deliverable')
+        h = _wire_gate_harness(mock_orch_config, git_repo, task_id=task_id)
+        mark_done = AsyncMock()
+        h.scheduler.mark_done = mark_done
+        assert await h.git_ops.commit_effect_present_in_main(marker_sha) is False
+        survival_reads = {
+            name: AsyncMock(wraps=getattr(h.git_ops, name))
+            for name in (
+                'commit_effect_present_in_main',
+                'describe_commit_effect_in_main',
+                'branch_content_in_main',
+            )
+        }
+        for name, spy in survival_reads.items():
+            setattr(h.git_ops, name, spy)
+
+        result, submit = await _drive_gate(h, task_id)
+
+        assert result is True
+        mark_done.assert_awaited_once()
+        assert mark_done.await_args is not None
+        assert mark_done.await_args.kwargs['sha'] == marker_sha
+        submit.assert_not_called()
+        for spy in survival_reads.values():
+            spy.assert_not_awaited()
+
+    async def test_empty_marker_is_refused_as_a_no_op_landing(
+        self, mock_orch_config, git_repo,
+    ) -> None:
+        """The task-1175 shape: the branch adds a file, then removes it, so
+        its marker's own change is empty."""
+        task_id = '1177'
+
+        def _add_scratch(repo: Path) -> None:
+            (repo / 'scratch.py').write_text(_lines('scratch', 5))
+
+        marker_sha = await _land_branch_marker(
+            git_repo, task_id, _add_scratch,
+            branch_followup=lambda repo: (repo / 'scratch.py').unlink(),
+        )
+        h = _wire_gate_harness(mock_orch_config, git_repo, task_id=task_id)
+
+        result, submit = await _drive_gate(h, task_id)
 
         assert result is False
         cast(AsyncMock, h.scheduler.mark_done).assert_not_awaited()
-        cast(MagicMock, h._escalation_queue).submit.assert_called_once()
-        esc = cast(MagicMock, h._escalation_queue).submit.call_args[0][0]
+        submit.assert_called_once()
+        esc = submit.call_args[0][0]
         assert esc.category == 'provenance_unattributed'
-        assert 'vacuous_effect_absent' in esc.detail
+        assert marker_sha in esc.detail
+        assert 'no_op_landing' in esc.detail

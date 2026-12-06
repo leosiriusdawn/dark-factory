@@ -18,50 +18,69 @@ if TYPE_CHECKING:
     from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
     from fused_memory.services.memory_service import MemoryService
 
+from shared.cancel_dispositions import GET_CANCEL_CHILDREN_TOOL
+from shared.elision import elide_at_word
+from shared.task_claimant import DEFAULT_CLAIMANT_HEARTBEAT_TTL, has_live_claimant
+from shared.task_statuses import TERMINAL as TERMINAL_STATUSES
+
 from fused_memory.backends.task_backend_errors import (
     DuplicateCandidateKeyError,
     LeakedEnvelopeMarkupError,
 )
-from fused_memory.mcp_tools.scheduler_state import read_scheduler_state
-from fused_memory.middleware.task_interceptor import TERMINAL_STATUSES
+from fused_memory.middleware.task_creation_journal import read_run_creation_outcomes
 from fused_memory.models.reconciliation import (
     ReconciliationEvent,
     StageId,
     StageReport,
     Watermark,
 )
-from fused_memory.models.scope import ProjectRoot, ProjectScope, resolve_main_checkout
+from fused_memory.models.scope import ProjectRoot, ProjectScope
+from fused_memory.reconciliation.blocked_gate_audit_section import (
+    render_blocked_gate_audit_section,
+)
+from fused_memory.reconciliation.capped_task_list import render_capped_task_list
+from fused_memory.reconciliation.citation_verifier import STAGE_STAT_PREFIX
 from fused_memory.reconciliation.cli_stage_runner import (
     STAGE2_DISALLOWED,
     STAGE3_DISALLOWED,
     STAGE3_REPORT_SCHEMA,
 )
+from fused_memory.reconciliation.cross_run_citation_scan import scan_cross_run_citations
+from fused_memory.reconciliation.dangling_citation import build_dangling_citation_finding
 from fused_memory.reconciliation.flag_dedup import (
-    _content_fingerprint,
-    _normalize_content_description,
     acknowledge_resolved_flags,
-    compute_flag_signature,
-    confirm_task_present,
-    filter_blocked_snapshot_findings,
     filter_contamination_ceiling_findings,
     filter_false_phantom_task_creation_flags,
-    safe_get_task,
+    filter_task_count_snapshot_findings,
+)
+from fused_memory.reconciliation.flag_identity import (
+    compute_flag_signature,
+    content_fingerprint,
+    normalize_description,
+)
+from fused_memory.reconciliation.flag_record_contract import STAGE1_FLAG_MARKER_KIND
+from fused_memory.reconciliation.known_projects_section import render_known_projects_section
+from fused_memory.reconciliation.live_workflow_section import (
+    render_live_workflow_section,
 )
 from fused_memory.reconciliation.mem0_tombstone import (
+    is_foreign_kind_record,
     is_protected_audit_record,
     is_protected_mirror_record,
     record_mem0_deletion_tombstones,
 )
-from fused_memory.reconciliation.policies import is_snapshot_write_blocked
 from fused_memory.reconciliation.prompts import (
-    _STAGE2_PROJECT_ID_GUIDELINE,
-    _STAGE3_PROJECT_ID_GUIDELINE,
+    FLAG_FOR_STAGE2_MARKER_KIND,
+    PROJECT_ID_GUIDELINE,
 )
 from fused_memory.reconciliation.prompts.stage2 import build_stage2_system_prompt
 from fused_memory.reconciliation.recon_pool_map import (
     STAGE2_CYCLE_SUMMARY_RECON_POOL as _STAGE2_CYCLE_SUMMARY_RECON_POOL,
 )
-from fused_memory.reconciliation.stages.base import BaseStage
+from fused_memory.reconciliation.stage2_counter_grounding import (
+    ground_stage2_counters,
+)
+from fused_memory.reconciliation.stages.base import BaseStage, RequiredSection
 from fused_memory.reconciliation.standing_decision_constants import (
     EXPIRY_REASON_GROWTH,
     STATE_ACTIVE,
@@ -70,39 +89,22 @@ from fused_memory.reconciliation.standing_decision_writer import (
     expire_entity_standing_decision,
 )
 from fused_memory.reconciliation.summary_pool import (
+    trailing_incomplete_agent_run_ids,
     write_cycle_summary,
 )
-from fused_memory.reconciliation.task_count_snapshot_cadence import (
-    SNAPSHOT_PRUNE_ENUMERATED_STAT_KEY,
-    SNAPSHOT_PRUNE_ENUMERATION_OK_STAT_KEY,
-    SNAPSHOT_PRUNE_TRUNCATED_STAT_KEY,
-    SNAPSHOT_PRUNED_STAT_KEY,
-    SNAPSHOT_WRITTEN_STAT_KEY,
-    TASK_COUNT_SNAPSHOT_CATEGORY,
-    TASK_COUNT_SNAPSHOT_KIND,
-    build_task_count_snapshot_content,
-    build_task_count_snapshot_unavailable_content,
-)
 from fused_memory.reconciliation.task_filter import (
-    MAX_ACTIVE_TASKS_RENDERED,
     FilteredTaskTree,
+    available_tree,
     detect_task_dump_contamination,
     filter_task_tree,
     format_task_list,
     id_key,
     render_active_section,
+    render_retained_done_tasks,
     select_done_since_boundary,
+    tree_unavailable_notice,
 )
-from fused_memory.services.live_workflow_detector import (
-    corroboration_for_task,
-    detect_live_workflow,
-    is_pure_gate_metadata,
-    worktree_index_kwargs,
-)
-from fused_memory.services.orchestrator_detector import (
-    is_orchestrator_live_for,
-    orchestrator_started_at,
-)
+from fused_memory.reconciliation.tree_read_instant import resolve_tree_read_instant
 from fused_memory.utils.async_utils import gather_collect
 
 try:
@@ -293,299 +295,6 @@ async def _acknowledge_resolved_stage1_markers(
         return 0
 
 
-#: resolve_ticket statuses that constitute a confirmed task creation (task 3046).
-_TASK_CREATED_SUCCESS_STATUSES: frozenset[str] = frozenset({'created', 'combined'})
-
-
-def _action_record_keys(
-    records: object,
-    default_project_id: str | None = None,
-    valid_statuses: frozenset[str] = _TASK_CREATED_SUCCESS_STATUSES,
-) -> set[tuple[str | None, str]]:
-    """Return the deduped ``(project_id, task_id)`` keys of *records* (task 3046).
-
-    *records* is an action-record list such as
-    ``report.stats['task_created_records']`` — the action-shaped record list
-    the '## Task-Creation Accounting' prompt section mandates Stage 2 append to
-    at the moment each ``resolve_ticket`` call confirms a creation, modeled
-    directly on ``flag_deleted_records``. A record keys only when its
-    ``status`` (case/whitespace-insensitive) is in *valid_statuses* AND it
-    carries a non-empty ``task_id``; ``failed`` is NEVER counted regardless of
-    whether a ``task_id`` is present.
-
-    This is the ``resolve_ticket``-confirmed SUBSET of the '## Verifying Task
-    Operations' confirmation rule, not the whole of it: that section also lets
-    an agent count a creation via a ``get_task`` fallback when
-    ``resolve_ticket``'s ``status`` is neither ``created``/``combined``/
-    ``failed`` but a ``task_id`` is present and a follow-up ``get_task`` call
-    verifies it. That fallback path has no dedicated ``task_created_records``
-    status value and is intentionally NOT keyed here — it still contributes to
-    the agent's own self-reported ``tasks_created``, and this helper's result
-    is only ever used to raise that self-report, never lower it, so a
-    ``get_task``-verified creation is never double-counted and never
-    suppressed by this helper (task-3046 amendment: '## Verifying Task
-    Operations' intentionally covers a strictly larger set of countable
-    creations than this Python subset does — the two are not claimed to be
-    equivalent).
-
-    Deduplication is keyed on ``(project_id, str(task_id))``, NOT on
-    ``task_id`` alone: Cross-Project Routing means the same numeric id can
-    legitimately be filed under two different projects in the same cycle
-    (Taskmaster ids are per-project), and that is two distinct tasks, not a
-    duplicate report of one. ``project_id`` is normalised the same way as
-    ``task_id`` — ``str(...).strip()`` — so ``' dark_factory'`` and
-    ``'dark_factory'`` collapse to one key instead of inflating the count
-    (task-3046 amendment). A record with no ``project_id`` (or one that is
-    blank after stripping) falls back to *default_project_id* — typically
-    the caller's own ``self.project_id`` — so an omitted field cannot
-    masquerade as a second, distinct cross-project filing of the same task.
-
-    Returning the KEY SET rather than only its length is what task 3051 needs:
-    ``_corroborate_record_keys`` iterates the actual ``(project_id, task_id)``
-    pairs so each can be confirmed against its OWN project via
-    ``taskmaster.get_task`` before it is allowed to raise a counter.
-    *valid_statuses* is a parameter rather than a constant read for the same
-    reason the key set is returned — task 4018's ``tasks_hints_updated``
-    records work (now in task 4873's scope) reuses this helper with its own accepted-status vocabulary,
-    so it is a call site rather than a second copy of these rules.
-
-    Best-effort and non-raising throughout, mirroring
-    ``_acknowledge_resolved_stage1_markers`` above: *records* must be a
-    non-empty ``list`` or this returns an empty set; non-``dict`` entries and
-    entries that raise while being inspected are silently skipped rather
-    than aborting the scan — a malformed record degrades to "not counted",
-    never to an exception that would corrupt an otherwise-good stage report.
-    """
-    if not isinstance(records, list) or not records:
-        return set()
-
-    seen: set[tuple[str | None, str]] = set()
-    for record in records:
-        if not isinstance(record, dict):
-            continue
-        try:
-            status = record.get('status')
-            if (
-                not isinstance(status, str)
-                or status.strip().lower() not in valid_statuses
-            ):
-                continue
-            task_id = record.get('task_id')
-            if task_id is None:
-                continue
-            task_id_str = str(task_id).strip()
-            if not task_id_str:
-                continue
-            project_id = record.get('project_id')
-            if project_id is None:
-                project_id_str = default_project_id
-            else:
-                project_id_str = str(project_id).strip() or default_project_id
-        except Exception:
-            continue
-        seen.add((project_id_str, task_id_str))
-
-    return seen
-
-
-def _count_valid_task_created_records(
-    records: object,
-    default_project_id: str | None = None,
-) -> int:
-    """Return the deduped count of confirmed task creations in *records* (task 3046).
-
-    A thin documented alias for ``len(_action_record_keys(...))`` — every
-    substantive rule (which statuses count, how keys are built and deduped,
-    the ``default_project_id`` fallback, the non-raising posture) is stated
-    once on :func:`_action_record_keys` so the two cannot drift into two
-    explanations of one rule.
-    """
-    return len(_action_record_keys(records, default_project_id))
-
-
-def _coerce_tasks_created_count(value: object) -> int:
-    """Best-effort int coercion for a self-reported ``tasks_created`` value (task 3046).
-
-    Stage 2 self-reports ``tasks_created`` as free-form LLM JSON, so it can
-    plausibly arrive as a clean ``int``, a numeric ``str`` (``"3"``), or a
-    ``float`` (``3.0``) instead. This coerces all three to ``int``. A
-    ``bool`` is explicitly rejected — never trusted as a count, even though
-    ``isinstance(True, int)`` holds in Python — and anything that fails
-    coercion (``None``, a non-numeric string, a list, ...) falls back to
-    ``0``, exactly like an absent value.
-
-    Without this, a non-``int`` self-report would collapse to ``0`` under a
-    bare ``isinstance(x, int)`` check, and a smaller record-derived
-    ``observed`` count could then look like an UNDERCOUNT and overwrite a
-    legitimately larger self-report — a silent downward move the
-    upward-only repair is explicitly designed never to make (task 2230 /
-    W5-mu).
-    """
-    if isinstance(value, bool):
-        return 0
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        return int(value)
-    if isinstance(value, str):
-        stripped = value.strip()
-        try:
-            return int(stripped)
-        except ValueError:
-            pass
-        try:
-            return int(float(stripped))
-        except ValueError:
-            return 0
-    return 0
-
-
-class _RecordCorroboration(NamedTuple):
-    """Outcome of corroborating a set of action-record keys (task 3051).
-
-    The three buckets PARTITION the input keys — ``corroborated`` +
-    ``uncorroborated`` + ``unresolvable`` always equals the number of
-    well-formed keys handed in — so no key can be silently dropped and an
-    operator can tell "the agent invented records" (uncorroborated: we asked
-    and the task is not there) from "we could not check" (unresolvable: no
-    project root to ask against, or no taskmaster at all).
-    """
-
-    #: The keys ``taskmaster.get_task`` positively confirmed exist.
-    corroborated_keys: set[tuple[str | None, str]]
-    #: Keys looked up whose result did NOT positively confirm presence.
-    uncorroborated: int
-    #: Keys no lookup could be issued for (unresolvable project, or the
-    #: corroboration pass could not run at all).
-    unresolvable: int
-
-    @property
-    def corroborated(self) -> int:
-        """Number of positively-confirmed keys (derived, cannot drift)."""
-        return len(self.corroborated_keys)
-
-
-def _normalize_record_keys(keys: object) -> list[tuple[Any, Any]]:
-    """Best-effort projection of *keys* to a list of well-formed 2-tuples.
-
-    Non-raising: a non-iterable, or an entry that is not a 2-tuple, degrades
-    to "no such key" rather than to an exception.
-    """
-    if not isinstance(keys, Iterable):
-        return []
-    normalized: list[tuple[Any, Any]] = []
-    try:
-        for key in keys:
-            if isinstance(key, tuple) and len(key) == 2:
-                normalized.append(key)
-    except TypeError:
-        return []
-    return normalized
-
-
-async def _corroborate_record_keys(
-    taskmaster: Any,
-    known_projects: dict[str, str] | None,
-    keys: object,
-) -> _RecordCorroboration:
-    """Confirm each ``(project_id, task_id)`` key against its OWN project (task 3051).
-
-    Structurally mirrors
-    :func:`~fused_memory.reconciliation.flag_dedup.filter_false_phantom_task_creation_flags`:
-    resolve each key's ``project_id`` to a root via *known_projects*, batch
-    every resolvable lookup into ONE flat ``asyncio.gather`` of
-    :func:`~fused_memory.reconciliation.flag_dedup.safe_get_task` coroutines,
-    and classify each result with
-    :func:`~fused_memory.reconciliation.flag_dedup.confirm_task_present`.
-    Resolving per key (rather than against this stage's own root) is what makes
-    a task filed by Cross-Project Routing corroborable at all: Taskmaster ids
-    are per-project sequential integers, so the wrong root routinely lands on
-    an unrelated task that merely shares the id.
-
-    Fail-CLOSED on the increment: a key whose lookup raises, returns not-found,
-    returns an inconclusive error, or cannot be issued at all is NOT
-    corroborated, mirroring ``confirm_task_present``'s documented posture that
-    "an uncertain or absent result must never be treated as corroboration that
-    a task exists".
-
-    What corroboration proves, and what it does not: a corroborated key names
-    a task that EXISTS in that project. It does not prove THIS cycle created
-    it — an id copied from the payload, or the target of a ``combined``
-    ticket, corroborates too — so this closes the fabricated-id hole only.
-    Binding a record to this run's own creation is task 4873's scope.
-
-    Fail-SAFE for the stage: the whole body is wrapped defensively and
-    degrades to "nothing corroborated, everything unresolvable" rather than
-    raising, matching the non-raising contract
-    :func:`_acknowledge_resolved_stage1_markers` and
-    :func:`_action_record_keys` already document. That is safe because the
-    only consumer — the ``tasks_created`` repair in
-    :meth:`TaskKnowledgeSync._apply_post_flight_guards` — is UPWARD-ONLY, so
-    withholding corroboration can only ever leave a self-reported counter
-    untouched; it can never move one down.
-
-    A falsy *taskmaster* or falsy/empty *known_projects* short-circuits with
-    zero I/O and every key counted unresolvable, so the lost repair is
-    reported rather than silently absorbed.
-
-    Args:
-        taskmaster: Object with an async ``get_task(task_id, project_root)``
-            method, typically ``self.taskmaster``.
-        known_projects: Map of ``project_id -> project_root``, typically
-            ``self.known_projects``.
-        keys: The deduped ``(project_id, task_id)`` pairs from
-            :func:`_action_record_keys`.
-
-    Returns:
-        A :class:`_RecordCorroboration` partitioning the well-formed keys.
-    """
-    normalized = _normalize_record_keys(keys)
-    total = len(normalized)
-    if not taskmaster or not known_projects or not total:
-        return _RecordCorroboration(set(), 0, total)
-
-    try:
-        resolvable: list[tuple[tuple[Any, Any], str]] = []
-        unresolvable = 0
-        for key in normalized:
-            project_id = key[0]
-            root = known_projects.get(project_id) if project_id else None
-            if not root:
-                # No root to ask against -> we could not CHECK (distinct from
-                # having checked and found nothing).  Issues no lookup.
-                unresolvable += 1
-                continue
-            resolvable.append((key, root))
-
-        if not resolvable:
-            return _RecordCorroboration(set(), 0, unresolvable)
-
-        # PLAIN gather — safe_get_task normalises every exception to an error
-        # dict, so no return_exceptions=True is needed (see
-        # tests/test_gather_convention_guard.py).
-        results: list[Any] = await asyncio.gather(
-            *[safe_get_task(taskmaster, key[1], root) for key, root in resolvable]
-        )
-
-        corroborated_keys: set[tuple[str | None, str]] = set()
-        uncorroborated = 0
-        for (key, _root), result in zip(resolvable, results, strict=True):
-            if confirm_task_present(result):
-                corroborated_keys.add(key)
-            else:
-                uncorroborated += 1
-
-        return _RecordCorroboration(corroborated_keys, uncorroborated, unresolvable)
-    except Exception:
-        logger.warning(
-            'reconciliation._corroborate_record_keys: corroboration pass failed for '
-            '%d record key(s) — degrading to nothing corroborated.',
-            total,
-            exc_info=True,
-        )
-        return _RecordCorroboration(set(), 0, total)
-
-
 def _marker_is_within_run_window(created_at: object, run_window_start: object) -> bool:
     """Return True iff *created_at* falls within the current run window.
 
@@ -660,9 +369,10 @@ class Stage2FlagPartition(NamedTuple):
         stale_mismatched_run_id_ids: ``id`` strings for records whose
             ``metadata.run_id`` is present and truthy but does not match the
             current ``run_id`` AND whose ``created_at`` is out of the run
-            window.  These are normal prior-cycle residue, excluded from what
-            is rendered to the Stage 2 LLM and reaped the same way (see
-            ``stale_missing_run_id_ids`` above).
+            window, excluding ``carried_forward_ids``.  These are normal
+            prior-cycle residue, excluded from what is rendered to the Stage 2
+            LLM and reaped the same way (see ``stale_missing_run_id_ids``
+            above).
         rescued_ids: ``id`` strings for markers rescued by the run-window guard
             (a subset of ``current``).  Non-empty indicates Stage 1 producer
             drift within the CURRENT cycle — the LLM omitted or mis-stamped
@@ -671,12 +381,18 @@ class Stage2FlagPartition(NamedTuple):
             exclusively by the two rescue branches inside
             :func:`_query_stage2_flags`; this is the single source of truth for
             the rescued count (task-1381).
+        carried_forward_ids: ``id`` strings for prior-run markers routed to
+            ``current`` because their run's Stage 2 agent did not complete and
+            none has completed since (a subset of ``current``).  The single
+            source for the ``stage2_markers_carried_forward`` stat (task 5984;
+            see plans/recon-stage-startup-wedge-rca-2026-09-27.md).
     """
 
     current: list[dict]
     stale_missing_run_id_ids: list[str]
     stale_mismatched_run_id_ids: list[str]
     rescued_ids: list[str]
+    carried_forward_ids: list[str]
 
     @property
     def stale_all_ids(self) -> list[str]:
@@ -689,6 +405,8 @@ async def _query_stage2_flags(
     project_id: str,
     current_run_id: str,
     run_window_start: datetime | None = None,
+    *,
+    carry_forward_run_ids: Collection[str] = frozenset(),
 ) -> Stage2FlagPartition:
     """Query Mem0 for active Stage-2-destined flags and partition by run_id.
 
@@ -697,7 +415,7 @@ async def _query_stage2_flags(
     alias and is not checked here; see task-1139 reviewer note on dead code).
     Any other memories are discarded.
 
-    Results are partitioned into four groups:
+    Results are partitioned into five groups:
 
     * **current** — full dict records whose ``metadata.run_id`` is present,
       non-empty, and matches ``current_run_id`` after ``str()`` coercion.
@@ -719,6 +437,10 @@ async def _query_stage2_flags(
       the run-window guard; see :attr:`Stage2FlagPartition.rescued_ids` for
       full semantics.  This is the single source of truth for the rescued
       count (task-1381).
+    * **carried_forward_ids** — subset of **current** containing out-of-window
+      markers whose string ``run_id`` is in *carry_forward_run_ids* (runs whose
+      Stage 2 agent did not complete; task 5984).  The run-window rescue takes
+      precedence, so each marker counts as rescued, carried or stale, never two.
 
     Both stale buckets are excluded from what is rendered to the Stage 2 LLM;
     residue is reaped by the in-cycle Mem0 age-GC sweep
@@ -756,7 +478,7 @@ async def _query_stage2_flags(
         carries the top-N risk — see follow-up task for a proper
         ``scroll_by_metadata`` API on Mem0Backend.
 
-    Returns ``([], [], [], [])`` on search failure (best-effort; logs WARNING).
+    Returns ``([], [], [], [], [])`` on search failure (best-effort; logs WARNING).
     """
     try:
         results = await memory_service.search(
@@ -779,7 +501,7 @@ async def _query_stage2_flags(
             'skipping active-query path this cycle',
             extra={'project_id': project_id},
         )
-        return Stage2FlagPartition([], [], [], [])
+        return Stage2FlagPartition([], [], [], [], [])
 
     if len(results) == 100:
         logger.warning(
@@ -794,6 +516,7 @@ async def _query_stage2_flags(
     stale_missing_run_id_ids: list[str] = []
     stale_mismatched_run_id_ids: list[str] = []
     rescued_ids: list[str] = []
+    carried_forward_ids: list[str] = []
 
     def _rescue(flag: dict, rid: str) -> None:
         """Route a rescued marker to current and record its id.
@@ -874,6 +597,9 @@ async def _query_stage2_flags(
                     extra={'project_id': project_id, 'current_run_id': run_id_str, 'marker_id': r.id},
                 )
                 _rescue(flag_dict, r.id)
+            elif isinstance(_rid_val, str) and _rid_val in carry_forward_run_ids:
+                current_flags.append(flag_dict)
+                carried_forward_ids.append(r.id)
             else:
                 if run_window_start is not None and (
                     not _created_at_val or not isinstance(_created_at_val, str)
@@ -898,7 +624,13 @@ async def _query_stage2_flags(
                 'current_run_id': run_id_str,
             },
         )
-    return Stage2FlagPartition(current_flags, stale_missing_run_id_ids, stale_mismatched_run_id_ids, rescued_ids)
+    return Stage2FlagPartition(
+        current_flags,
+        stale_missing_run_id_ids,
+        stale_mismatched_run_id_ids,
+        rescued_ids,
+        carried_forward_ids,
+    )
 
 
 def _query_recon_report_findings(
@@ -1047,20 +779,6 @@ async def write_stage2_cycle_summary(
     )
 
 
-# Audit tag for _write_task_count_snapshot's deterministic write (task 2325)
-# — makes the Mem0 task_count_snapshot write structural (a plain Python
-# add_memory call at the end of run()) instead of depending on the Stage-2
-# LLM remembering the memory-stored Snapshot Discipline norm. Mirrors
-# write_cycle_summary's internal-service idiom (task 2229).
-_TASK_COUNT_SNAPSHOT_WRITE_SOURCE = 'stage2_task_count_snapshot_write'
-
-# Audit tag for _prune_task_count_snapshots's prune-before-write delete pass
-# (task 2429) — makes the recurring task_count_snapshot near-duplicate
-# accumulation self-correcting: every kind='task_count_snapshot' Mem0 record
-# is deleted immediately before _write_task_count_snapshot's add_memory call,
-# so at most one canonical snapshot survives per project per cycle.
-_TASK_COUNT_SNAPSHOT_PRUNE_SOURCE = 'stage2_task_count_snapshot_prune'
-
 # Age-based GC for the stage2_persistence_marker Channel-3 persistence-counter
 # family (task 2095), mirroring the stage1_flag_marker age-GC above (task 1944).
 # _track_flag_persistence writes one stage2_persistence_marker per surviving
@@ -1090,16 +808,17 @@ _STAGE2_PERSISTENCE_MARKER_GC_SWEEP_SOURCE = 'stage2_persistence_marker_gc_sweep
 # under {'source': 'stage1_flag_marker'} vs 1 under
 # {'kind': 'stage1_flag_marker'} — marker a5732b3b, agent_id
 # 'recon-stage-task_knowledge_sync', 37 days old at measurement time).
-# That write is now REJECTED outright by the task-2596 add_memory gate
-# (server/tools.py:2978-2993, error flag_marker_write_blocked) for any
-# 'recon-stage-*' agent_id — the leaked marker predates that gate rather
-# than evidencing a live bypass; the only residual write hole is a
-# non-'recon-stage-*' agent_id, which the gate's prefix check does not
-# reach. See _STAGE1_FLAG_MARKER_MEM0_ENUM_FILTER_VARIANTS below. 14 days
+# That write is now REJECTED outright for any 'recon-stage-*' agent_id
+# (flag_record_contract.py::recon_stage_flag_kind_refusal, error
+# flag_marker_write_blocked), and any other new marker write is normalized
+# to carry both keys at the MemoryService seam
+# (flag_record_contract.py::normalize_flag_record_metadata, task 4863) — the
+# leaked marker predates both rather than evidencing a live bypass. See
+# _STAGE1_FLAG_MARKER_MEM0_ENUM_FILTER_VARIANTS below. 14 days
 # reuses the STAGE2_PERSISTENCE_MARKER_MAX_AGE_DAYS / task-1944 convention
 # as a conservative, consistent aging cutoff rather than deleting
 # immediately.
-_STAGE1_FLAG_MARKER_MEM0_SOURCE = 'stage1_flag_marker'
+_STAGE1_FLAG_MARKER_MEM0_SOURCE = STAGE1_FLAG_MARKER_KIND
 STAGE1_FLAG_MARKER_MEM0_MAX_AGE_DAYS: int = 14
 _STAGE1_FLAG_MARKER_GC_SWEEP_SOURCE = 'stage1_flag_marker_gc_sweep'
 
@@ -1111,12 +830,13 @@ _STAGE1_FLAG_MARKER_GC_SWEEP_SOURCE = 'stage1_flag_marker_gc_sweep'
 # agent via the add_memory MCP tool, which set 'kind' but omitted 'source'
 # entirely — the same un-normalized-LLM-metadata failure class task 2966
 # already documented for flag_for_stage2 (see the type-drift note below).
-# That specific write shape now predates the task-2596 add_memory gate
-# (server/tools.py:2978-2993), which rejects it outright for any
-# 'recon-stage-*' agent_id; the residual write hole is a
-# non-'recon-stage-*' agent_id, which nothing at the add_memory boundary
-# normalizes. A {'source': ...}-only filter therefore silently misses that
-# cohort forever: measured live counts are know_live: 0 under
+# That write shape is now refused for any 'recon-stage-*' agent_id, and
+# every other new write is normalized to carry both keys at the
+# MemoryService seam (flag_record_contract.py::normalize_flag_record_metadata,
+# task 4863). Records written before that normalization still carry only one
+# key, so this dual-spelling union remains the safety net for them: a
+# {'source': ...}-only filter would silently miss that legacy cohort
+# forever: measured live counts are know_live: 0 under
 # {'source': 'stage1_flag_marker'} vs 1 under {'kind': 'stage1_flag_marker'}.
 # Qdrant payload filters are AND-only within one dict, so a
 # source=X OR kind=X predicate cannot be expressed in a single call — each
@@ -1193,14 +913,16 @@ _STAGE1_FLAG_MARKER_MEM0_ENUM_FILTER_VARIANTS: tuple[dict, ...] = (
 # deliberately sequenced AFTER task 4375 (dependency 4374 -> 4375, ratified
 # 2026-08-25): landing it first would have roughly DOUBLED the rate of the
 # measured, irreversible audit-record loss (288 records destroyed, 40 of them
-# kind='cadence_check'). With 4375 on main the age cutoff is only gate 1 of
-# the four-part composite eligibility rule in _sweep_stale_mem0_pool — the
-# task-3041 protected-mirror invariant (gate 2), PROTECTED_AUDIT_KINDS
-# (gate 3) and the terminal-task closure gate (gate 4, the primary defence)
-# all still apply unchanged at 7 days, so a record this TTL newly exposes is
-# reaped only if it is ALSO unprotected and cites a task confirmed terminal.
+# kind='cadence_check'). With 4375 on main the age cutoff is only the first
+# gate of a composite eligibility rule, so a record this TTL newly exposes is
+# reaped only if it ALSO clears the remaining gates, the terminal-task closure
+# gate being the primary defence.
 # See _sweep_stale_mem0_flag_for_stage2_markers' docstring for the full rule.
 _FLAG_FOR_STAGE2_MEM0_MAX_AGE_DAYS: int = 7
+# A flag_for_stage2 marker citing no task may be retired once older than this.
+# It sits well past the TTL above because no task closure can vouch that such
+# a member is a relay marker (task 4995).
+_FLAG_FOR_STAGE2_TASKLESS_MAX_AGE_DAYS: int = 30
 _FLAG_FOR_STAGE2_GC_SWEEP_SOURCE = 'flag_for_stage2_gc_sweep'
 _FLAG_FOR_STAGE2_ENUM_FILTERS: dict = {'flag_for_stage2': True}
 
@@ -1248,15 +970,14 @@ ENTITY_STANDING_DECISION_GROWTH_EXPIRED_STAT_KEY = (
 )
 
 # Consecutive-failure streak (in full+completed cycles) at which the growth
-# sweep files a recon escalation (INV-4). Mirrors the task-count-snapshot
-# miss-streak threshold; recomputed from the journal each cycle (no stored
-# counter), so any successful sweep resets it.
+# sweep files a recon escalation (INV-4). Recomputed from the journal each
+# cycle (no stored counter), so any successful sweep resets it.
 GROWTH_SWEEP_FAILURE_STREAK_THRESHOLD: int = 3
 
 # Escalation category for the growth-sweep failure streak (INV-4). Free-form str
 # on ``Escalation.category``; kept distinct from the Stage-1/Stage-2 recon
-# categories (reconciliation_stale_human_operator / reconciliation_stale_flag /
-# recon_stale_task_count_snapshot) so it can be filtered independently.
+# categories (reconciliation_stale_human_operator / reconciliation_stale_flag)
+# so it can be filtered independently.
 ENTITY_STANDING_DECISION_GROWTH_SWEEP_ESCALATION_CATEGORY = (
     'reconciliation_growth_sweep_failure'
 )
@@ -1448,6 +1169,87 @@ async def _gc_recon_markers(
         return 0
 
 
+class _TasklessRetirement(NamedTuple):
+    """When a pool member citing no task may pass the terminal-closure gate (task 4995)."""
+
+    max_age_days: int
+    marker_kind: str
+
+    def permits(self, metadata, created_at: datetime, now: datetime) -> bool:
+        if not isinstance(metadata, dict) or is_foreign_kind_record(metadata, self.marker_kind):
+            return False
+        return created_at < now - timedelta(days=self.max_age_days)
+
+
+_FLAG_FOR_STAGE2_TASKLESS_RETIREMENT = _TasklessRetirement(
+    max_age_days=_FLAG_FOR_STAGE2_TASKLESS_MAX_AGE_DAYS,
+    marker_kind=FLAG_FOR_STAGE2_MARKER_KIND,
+)
+
+
+def _cited_task_key(metadata) -> str:
+    """The stripped ``metadata['task_id']``, or ``''`` when the member cites no task."""
+    task_id = metadata.get('task_id') if isinstance(metadata, dict) else None
+    return '' if task_id is None else str(task_id).strip()
+
+
+def _closure_permits_retirement(
+    metadata,
+    created_at: datetime,
+    *,
+    terminal_ids: frozenset[str],
+    taskless_retirement: _TasklessRetirement | None,
+    now: datetime,
+) -> bool:
+    """The terminal-closure gate's verdict on one age-stale member (tasks 4375, 4995).
+
+    A member citing a task passes only on an exact-string match against
+    *terminal_ids*, so a comma-joined or non-Taskmaster id never does. A
+    member citing no task passes only under *taskless_retirement*.
+    """
+    key = _cited_task_key(metadata)
+    if key:
+        return key in terminal_ids
+    return taskless_retirement is not None and taskless_retirement.permits(
+        metadata, created_at, now,
+    )
+
+
+def _warn_retained_by_kind(
+    log_name: str,
+    source: str,
+    *,
+    cohort: str,
+    count: int,
+    kinds: set[str],
+    disposition: str,
+    project_id: str,
+    run_id: str,
+) -> None:
+    """Emit one aggregate WARNING for a *cohort* of records a sweep kept.
+
+    Carries the distinct *kinds* because they are the actionable part: they
+    name the vocabulary the pool filter collided with. Fail-safe: it never
+    raises into the sweep and never alters the sweep's count.
+    """
+    try:
+        logger.warning(
+            'reconciliation.%s: RETAINED %d %s (kinds=%s) matched by this %s pool '
+            'filter — %s Per-record ids are logged at DEBUG.',
+            log_name, count, cohort, ','.join(sorted(kinds)) or '<none>', source,
+            disposition,
+            extra={'project_id': project_id, 'run_id': run_id, 'log_name': log_name},
+        )
+    except Exception:
+        logger.warning(
+            'reconciliation.%s: %s diagnostic raised; skipping (fail-safe, does '
+            'not affect the sweep count).',
+            log_name, cohort,
+            exc_info=True,
+            extra={'project_id': project_id, 'run_id': run_id},
+        )
+
+
 async def _sweep_stale_mem0_pool(
     memory_service,
     project_id: str,
@@ -1462,6 +1264,8 @@ async def _sweep_stale_mem0_pool(
     count_short_circuit: bool = False,
     enum_filters: dict | Sequence[dict] | None = None,
     terminal_task_ids: Collection[str] | None = None,
+    taskless_retirement: _TasklessRetirement | None = None,
+    pool_kind: str | None = None,
 ) -> int:
     """Shared age-GC skeleton for a single-source Mem0 marker pool.
 
@@ -1539,38 +1343,37 @@ async def _sweep_stale_mem0_pool(
     The ``None``-vs-``[]`` sentinel is load-bearing:
 
     - ``None`` (the default) means "NO gate requested" and leaves this
-      skeleton byte-for-byte as it was for the two age-only callers
-      (:func:`_sweep_stale_persistence_markers`,
-      :func:`_sweep_stale_mem0_flag_markers`), which are age-only by design.
+      skeleton byte-for-byte as it was for the two age-based callers with no
+      closure gate (:func:`_sweep_stale_persistence_markers`,
+      :func:`_sweep_stale_mem0_flag_markers`; the latter also withholds
+      foreign kinds through *pool_kind*).
     - An EMPTY collection means "gate active, nothing is terminal" and
-      therefore retires nothing this cycle. :func:`_resolve_terminal_task_ids`
-      is explicitly fail-safe to ``[]`` on a falsy taskmaster, a raising
-      ``get_statuses``, or an unexpected result shape — so a Taskmaster outage
-      degrades to a FULL KEEP, not to unconditional age-deletion during
-      exactly the window in which nothing can be verified. Collapsing the two
-      sentinels would invert that.
+      therefore retires no task-citing member this cycle.
+      :func:`_resolve_terminal_task_ids` is explicitly fail-safe to ``[]`` on
+      a falsy taskmaster, a raising ``get_statuses``, or an unexpected result
+      shape — so a Taskmaster outage degrades to a FULL KEEP of task-citing
+      members, not to unconditional age-deletion during exactly the window in
+      which nothing can be verified. Collapsing the two sentinels would invert
+      that.
 
     Matching is exact-string against ``str(task_id).strip()``, deliberately
     reusing ``_gc_recon_markers``' documented precedent and its consequence: a
     marker whose stored ``task_id`` is a comma-joined multi-task list never
     matches even when every cited task is terminal, and is KEPT. So is a
-    marker with no ``task_id`` at all, an empty one, or a non-Taskmaster
-    pseudo-id. That is a KEEP-direction leak and it is deliberate — this
-    module's documented posture is "uncertain => keep, never delete on
-    partial/failed information", and bounded recoverable growth outranks
-    permanent loss.
+    non-Taskmaster pseudo-id. That is a KEEP-direction leak and it is
+    deliberate — this module's documented posture is "uncertain => keep, never
+    delete on partial/failed information", and bounded recoverable growth
+    outranks permanent loss.
 
-    **The leak is SIZED, not merely asserted bounded** (amendment pass;
-    reviewer finding robustness/unbounded-growth, which correctly noted the
-    original census measured ``kind`` and ``source`` coverage but never
-    ``task_id``). Direct Qdrant scroll of every live ``flag_for_stage2`` pool,
-    2026-09-02: **56 live records across 5 projects, 41 (73%) carry a
-    non-empty ``task_id`` and 15 (27%) do not** — dark_factory 3/11, reify
-    12/24, autopilot_video 0/12, know_live 0/9, solar_challenge_platform 0
-    (pool empty). So the permanently-un-retireable cohort is a minority of the
-    pool, and the sweep still retires the ~73% majority once their cited task
-    closes; it does not degrade to retiring nothing. The 27% is real growth
-    and is why the aggregate WARNING below exists.
+    A member citing NO task (a missing, ``None`` or empty ``task_id``) has no
+    closure to wait for. It is KEPT unless the caller passes
+    *taskless_retirement*, under which it is retired once past that policy's
+    age ceiling, provided it declares no ``kind`` or the policy's
+    ``marker_kind``. Comma-joined, pseudo-id and open-task citations are still
+    KEPT at any age.
+
+    The task-less cohort, 15 of 56 live ``flag_for_stage2`` records in the
+    2026-09-02 census, now has that bounded path (task 4995).
 
     The matching HISTORICAL census — ``task_id`` coverage on the 289 records
     this sweep already destroyed — is **unmeasurable, permanently**:
@@ -1584,10 +1387,9 @@ async def _sweep_stale_mem0_pool(
 
     The leak is surfaced, not hidden: when the gate withholds at
     least one AGE-STALE member, ONE aggregate WARNING per sweep names the
-    retained count, so a persistently growing number becomes visible as the
-    signal that this pool needs a real closure path for task_id-less markers.
+    retained count, so a persistently growing number becomes visible.
     The gate is evaluated only for members that already cleared the age
-    cutoff, so that count means "old enough to retire but cannot be" and never
+    cutoff, so that count means "old enough to retire but withheld" and never
     "not yet old enough" — a still-young marker citing an open task is the
     healthy steady state of a live pool and must not inflate the signal.
 
@@ -1674,6 +1476,18 @@ async def _sweep_stale_mem0_pool(
             See the "Terminal-task-closure gate" note above for the
             ``None``-vs-``[]`` distinction and the deliberate KEEP-direction
             consequences.
+        taskless_retirement: Opt-in policy under which an age-stale member
+            citing no task may pass the closure gate (task 4995). ``None``
+            (default) keeps every such member. Has no effect when
+            *terminal_task_ids* is ``None``, because then every age-stale
+            member is already eligible.
+        pool_kind: Opt-in pool-membership arm (task 6241). When given, a
+            member for which
+            :func:`~fused_memory.reconciliation.mem0_tombstone.is_foreign_kind_record`
+            holds is kept at any age, checked after the two protected-record
+            guards and before the age test, and reported in one aggregate
+            WARNING per sweep. ``None`` (default) skips the arm, for a pool
+            whose filter is wide by design.
 
     Returns:
         Number of memories successfully deleted (0 if nothing is stale, on
@@ -1838,7 +1652,8 @@ async def _sweep_stale_mem0_pool(
                 extra={'project_id': project_id, 'run_id': run_id},
             )
 
-    cutoff = _assume_utc(now or datetime.now(UTC)) - timedelta(days=max_age_days)
+    reference_now = _assume_utc(now or datetime.now(UTC))
+    cutoff = reference_now - timedelta(days=max_age_days)
 
     # Full member dicts, not bare ids: the tombstone write below needs the
     # victim's metadata/created_at at classification time (task 3041). Kept
@@ -1859,6 +1674,8 @@ async def _sweep_stale_mem0_pool(
     # to avoid. The per-member detail is not lost, only demoted to DEBUG.
     protected_audit = 0
     protected_audit_kinds: set[str] = set()
+    foreign_kind = 0
+    foreign_kinds: set[str] = set()
     for member in members:
         mid = member.get('id')
         if not mid:
@@ -1922,6 +1739,23 @@ async def _sweep_stale_mem0_pool(
             )
             continue
 
+        if pool_kind is not None and is_foreign_kind_record(member_metadata, pool_kind):
+            kind = member_metadata.get('kind')
+            foreign_kind += 1
+            foreign_kinds.add(kind if isinstance(kind, str) else repr(kind))
+            logger.debug(
+                'reconciliation.%s: SKIPPING foreign-kind record memory_id=%s '
+                '(kind=%r) — not a member of this pool (task 6241).',
+                log_name, mid, kind,
+                extra={
+                    'project_id': project_id,
+                    'memory_id': mid,
+                    'run_id': run_id,
+                    'log_name': log_name,
+                },
+            )
+            continue
+
         raw = member.get('created_at')
         if raw is None:
             continue
@@ -1946,64 +1780,57 @@ async def _sweep_stale_mem0_pool(
             #   The gate is a `continue` either way, so the SET OF DELETED
             #   RECORDS is identical under either ordering — only the
             #   diagnostic's meaning changes.
-            #
-            # Exact-string match on the stripped task_id, reusing
-            # _gc_recon_markers' precedent verbatim — so a comma-joined
-            # multi-task task_id, a non-Taskmaster pseudo-id, an empty string
-            # and a missing key all fail the test and are KEPT. Never raises
-            # on a weird payload.
-            if terminal_ids is not None:
-                raw_task_id = (
-                    member_metadata.get('task_id')
-                    if isinstance(member_metadata, dict)
-                    else None
-                )
-                key = str(raw_task_id).strip() if raw_task_id is not None else ''
-                if not key or key not in terminal_ids:
-                    retained_unclosed += 1
-                    continue
+            if terminal_ids is not None and not _closure_permits_retirement(
+                member_metadata,
+                created_at,
+                terminal_ids=terminal_ids,
+                taskless_retirement=taskless_retirement,
+                now=reference_now,
+            ):
+                retained_unclosed += 1
+                continue
 
             stale_members.append(member)
 
     if protected_audit > 0:
-        # Protected-audit-record diagnostic (task 4375 amendment pass). Same
-        # shape and same fail-safe wrapper as the two other aggregate
-        # diagnostics in this function: emitted ONCE per sweep, purely
-        # informational, and it must never alter `members` or the returned
-        # count. The distinct kinds are carried because they are the actionable
-        # part — they say WHICH audit vocabulary this pool's filter is
-        # colliding with, which is what a filter fix would have to target.
-        try:
-            logger.warning(
-                'reconciliation.%s: RETAINED %d protected audit record(s) '
-                '(kinds=%s) matched by this %s pool filter — deliberately-'
-                'permanent audit-log records, kept regardless of age (task '
-                '4375). Expected and recurring: this pool filter is wide by '
-                'design, so a steady count here is healthy, not a failure. '
-                'Per-record ids are logged at DEBUG.',
-                log_name, protected_audit,
-                ','.join(sorted(protected_audit_kinds)) or '<none>', source,
-                extra={
-                    'project_id': project_id,
-                    'run_id': run_id,
-                    'log_name': log_name,
-                },
-            )
-        except Exception:
-            logger.warning(
-                'reconciliation.%s: protected-audit-record diagnostic raised; '
-                'skipping (fail-safe, does not affect the sweep count).',
-                log_name,
-                exc_info=True,
-                extra={'project_id': project_id, 'run_id': run_id},
-            )
+        _warn_retained_by_kind(
+            log_name, source,
+            cohort='protected audit record(s)',
+            count=protected_audit,
+            kinds=protected_audit_kinds,
+            disposition=(
+                'deliberately-permanent audit-log records, kept regardless of '
+                'age (task 4375). Expected and recurring: this pool filter is '
+                'wide by design, so a steady count here is healthy, not a '
+                'failure.'
+            ),
+            project_id=project_id,
+            run_id=run_id,
+        )
+
+    if foreign_kind > 0:
+        _warn_retained_by_kind(
+            log_name, source,
+            cohort='record(s) declaring a foreign kind',
+            count=foreign_kind,
+            kinds=foreign_kinds,
+            disposition=(
+                'not members of this pool, never deleted by this sweep (task '
+                '6241). Each stays until removed by hand: delete a dead record '
+                'with the fused-memory MCP delete_memory tool, or register a '
+                'permanent audit kind in mem0_tombstone.PROTECTED_AUDIT_KINDS.'
+            ),
+            project_id=project_id,
+            run_id=run_id,
+        )
 
     if retained_unclosed > 0:
         # Retained-unclosed diagnostic (task 4375). The gate's KEEP direction
         # is deliberate and correct — permanent loss outranks bounded,
-        # recoverable growth — but a marker with no task_id, a pseudo-id, or a
-        # comma-joined task_id can now NEVER be retired, so the cohort only
-        # grows. Surfaced rather than hidden, per the project's
+        # recoverable growth — but a marker citing a pseudo-id or a
+        # comma-joined task_id can NEVER be retired, and one citing no task
+        # waits out a longer ceiling or, declaring a foreign kind, is kept
+        # forever (task 4995). Surfaced rather than hidden, per the project's
         # loud-over-silent-degradation invariant.
         #
         # Modelled on the task-3915 under-tagged-drift block above: purely
@@ -2014,11 +1841,11 @@ async def _sweep_stale_mem0_pool(
         try:
             logger.warning(
                 'reconciliation.%s: RETAINED %d age-stale %s record(s) — their '
-                'referencing task is not terminal, or they cite no resolvable '
-                'task id (missing/empty/comma-joined/non-Taskmaster). This is '
-                'the deliberate fail-safe KEEP direction, not a failure; a '
-                'persistently growing count means this pool needs a closure '
-                'path for task_id-less markers (task 4375).',
+                'cited task is not terminal, their task id is unresolvable '
+                '(comma-joined/non-Taskmaster), or they cite no task and are '
+                'younger than the task-less ceiling or declare a foreign kind. '
+                'This is the deliberate fail-safe KEEP direction, not a '
+                'failure (tasks 4375, 4995).',
                 log_name, retained_unclosed, source,
                 extra={
                     'project_id': project_id,
@@ -2226,6 +2053,13 @@ async def _sweep_stale_mem0_flag_markers(
     :func:`_sweep_stale_mem0_pool`'s docstring for the full all-variants-zero
     rule and why this is safe to fail open.
 
+    Withholds foreign-kind records (task 6241): a member declaring a ``kind``
+    other than ``stage1_flag_marker`` belongs to another pool and is kept at
+    any age, with one WARNING per sweep, so this collector and
+    ``fused-memory/scripts/sweep_orphan_flag_markers.py`` agree on what the
+    pool is. The decision and its accepted cost are recorded in
+    ``docs/flag-marker-sweep-recurring.md``.
+
     Args:
         memory_service: Service with ``get_memories_by_metadata``,
             ``delete_memory``, and ``count_memories_by_metadata``.
@@ -2254,6 +2088,7 @@ async def _sweep_stale_mem0_flag_markers(
         scroll_limit=scroll_limit,
         count_short_circuit=True,
         enum_filters=_STAGE1_FLAG_MARKER_MEM0_ENUM_FILTER_VARIANTS,
+        pool_kind=_STAGE1_FLAG_MARKER_MEM0_SOURCE,
     )
 
 
@@ -2380,7 +2215,9 @@ async def _sweep_stale_mem0_flag_for_stage2_markers(
     3. Its ``kind`` is not in ``mem0_tombstone.PROTECTED_AUDIT_KINDS`` (task
        4375, Part B).
     4. Its ``task_id`` is confirmed TERMINAL via *terminal_task_ids* (task
-       4375, Part A).
+       4375, Part A) or, when it cites NO task, it is older than
+       ``_FLAG_FOR_STAGE2_TASKLESS_MAX_AGE_DAYS`` and declares no ``kind`` or
+       ``FLAG_FOR_STAGE2_MARKER_KIND`` (task 4995).
 
     Gate 4 is the PRIMARY defence and gate 3 is defence in depth for the
     residual intersection, not the other way round: every one of the 40
@@ -2471,9 +2308,10 @@ async def _retire_flag_for_stage2_members(
     """The ``flag_for_stage2`` retirement core shared by the per-cycle sweep and the done hook.
 
     Fixes what makes a delete a ``flag_for_stage2`` retirement — the pool label,
-    the deleter tag, the count short-circuit — and leaves eligibility entirely
-    to :func:`_sweep_stale_mem0_pool`'s composite rule. Callers choose only
-    which members to enumerate and which tasks count as terminal.
+    the deleter tag, the count short-circuit, the task-less retirement policy —
+    and leaves eligibility entirely to :func:`_sweep_stale_mem0_pool`'s
+    composite rule. Callers choose only which members to enumerate and which
+    tasks count as terminal.
     """
     return await _sweep_stale_mem0_pool(
         memory_service,
@@ -2488,6 +2326,7 @@ async def _retire_flag_for_stage2_members(
         count_short_circuit=True,
         enum_filters=enum_filters,
         terminal_task_ids=terminal_task_ids,
+        taskless_retirement=_FLAG_FOR_STAGE2_TASKLESS_RETIREMENT,
     )
 
 
@@ -2673,11 +2512,11 @@ async def _sweep_entity_standing_decision_growth(
 
 
 # ── Growth-sweep failure-streak escalation (task 2899 ζ, INV-4) ──────────────
-# Pure helpers mirroring task_count_snapshot_cadence's streak-on-miss shape,
-# INVERTED to streak-on-failure: the counted flag is True=sweep-failed (a
-# Graphiti error left >=1 active row unverified this cycle), not False=miss. The
-# streak is recomputed from journalled prior-run stats each cycle (no persisted
-# counter), so any successful sweep resets it and it survives a restart.
+# Pure helpers for a streak-on-failure rule: the counted flag is
+# True=sweep-failed (a Graphiti error left >=1 active row unverified this
+# cycle). The streak is recomputed from journalled prior-run stats each cycle
+# (no persisted counter), so any successful sweep resets it and it survives a
+# restart.
 
 
 def _extract_growth_sweep_failed(stage_report: object) -> bool | None:
@@ -2760,9 +2599,8 @@ async def _maybe_escalate_growth_sweep_failures(
     """File a level-1 recon escalation on a sustained growth-sweep failure streak.
 
     Mirrors ``stage1_stall_detector.maybe_escalate_stalled_tasks`` (a Stage may
-    file a recon escalation directly via ``self._escalation_queue``) and the
-    harness's ``_maybe_escalate_stale_task_count_snapshot`` journal-recompute:
-    the consecutive-failure streak is recomputed each cycle from
+    file a recon escalation directly via ``self._escalation_queue``). The
+    consecutive-failure streak is recomputed each cycle from
     ``journal.get_recent_runs`` rather than a stored counter, so it resets on any
     successful sweep and survives a restart with no new schema.
 
@@ -2771,7 +2609,7 @@ async def _maybe_escalate_growth_sweep_failures(
       cycle returns ``False`` WITHOUT a journal read (cheap steady state).
     * Prior runs are filtered to full-cycle COMPLETED runs only, EXCLUDING the
       current *run_id* (a remediation/targeted or still-running run neither
-      counts toward nor resets the streak — matching the snapshot cadence).
+      counts toward nor resets the streak).
     * On reaching *threshold*, a single ``Escalation`` (level=1) is filed under
       a STABLE per-project synthetic key ``recon-esd-growth-sweep:<project_id>``
       and deduped via ``escalation_queue.has_open_l1`` so a persistent streak
@@ -2850,480 +2688,6 @@ async def _maybe_escalate_growth_sweep_failures(
         return False
 
 
-async def _verify_task_count_snapshot_written(
-    memory_service,
-    project_id: str,
-    run_window_start: datetime | None,
-    *,
-    scroll_limit: int = 1000,
-) -> bool | None:
-    """Best-effort freshness check: was a task_count_snapshot written this run window?
-
-    Enumerates existing ``kind='task_count_snapshot'`` Mem0 records via
-    ``get_memories_by_metadata`` (deterministic Qdrant scroll, NOT semantic
-    search) and checks whether any record's ``created_at`` falls within the
-    current run window via :func:`_marker_is_within_run_window`.
-
-    The existing snapshot write does not reliably carry ``metadata.run_id``,
-    so this checks the write's *timestamp* against the run window rather than
-    matching on run_id (which would read 0 forever).
-
-    Follows this module's never-raises, best-effort, WARNING-on-failure
-    contract, including the crucial distinction between a
-    CONFIRMED miss (``False``) and an inconclusive check (``None``).
-
-    Unlike that helper, this one passes an explicit ``limit`` (mirroring
-    :func:`_sweep_stale_persistence_markers`'s ``scroll_limit`` idiom —
-    task_count_snapshot has no GC or pool-cap, so its record count grows
-    unbounded over cycles) and treats a
-    saturated page as INCONCLUSIVE rather than a confirmed miss: Qdrant's
-    scroll orders by point id, not ``created_at``, so once matches exceed
-    *scroll_limit* the freshest record can fall outside the returned page —
-    misreading that as a confirmed miss would eventually fire a false
-    stale-snapshot escalation even though a fresh snapshot exists. A ``True``
-    result is unaffected by truncation: finding a match anywhere in a
-    (possibly partial) page is still real evidence of a fresh write.
-
-    Args:
-        memory_service: Service with ``get_memories_by_metadata``.
-        project_id: Project scope for the query.
-        run_window_start: Start of the current run window, or ``None`` when
-            unknown.
-        scroll_limit: Max records to enumerate in one scroll (default 1000,
-            matching the sibling GC helpers in this module).
-
-    Returns:
-        ``True`` when a record's ``created_at`` falls within the run window
-        (confirmed fresh). ``False`` when the query succeeded, the page was
-        NOT saturated (fewer than *scroll_limit* records), and no record
-        falls within the window (confirmed miss). ``None`` when
-        *run_window_start* is ``None`` (window unknown), the query itself
-        raised (transient failure), or no match was found in a saturated
-        (possibly-truncated) page — "unknown", never miscounted as a
-        confirmed miss.
-    """
-    if run_window_start is None:
-        return None
-    try:
-        members = await memory_service.get_memories_by_metadata(
-            project_id=project_id,
-            filters={'kind': TASK_COUNT_SNAPSHOT_KIND},
-            limit=scroll_limit,
-        )
-    except Exception:
-        logger.warning(
-            'reconciliation._verify_task_count_snapshot_written: '
-            'get_memories_by_metadata failed for project_id=%s; absence NOT '
-            'confirmed (transient failure, not treated as a miss)',
-            project_id,
-            extra={'project_id': project_id},
-        )
-        return None
-    found = any(
-        _marker_is_within_run_window(member.get('created_at'), run_window_start)
-        for member in members
-    )
-    if found:
-        return True
-    if len(members) >= scroll_limit:
-        logger.warning(
-            'reconciliation._verify_task_count_snapshot_written: enumerated '
-            '%d of scroll_limit=%d task_count_snapshot records with none in '
-            'the current run window — Qdrant scroll is point-id ordered, NOT '
-            'created_at ordered, so a truncated page may exclude the '
-            'freshest record; treating as unknown rather than a confirmed '
-            'miss. Re-run with a higher scroll_limit.',
-            len(members), scroll_limit,
-            extra={'project_id': project_id},
-        )
-        return None
-    return False
-
-
-async def _prune_task_count_snapshots(
-    memory_service,
-    project_id: str,
-    run_id: str,
-    *,
-    scroll_limit: int = 1000,
-    stats: dict | None = None,
-) -> int:
-    """Delete every existing ``kind='task_count_snapshot'`` Mem0 record (task 2429).
-
-    Called by :func:`_write_task_count_snapshot` immediately before its
-    ``add_memory`` call, so the net effect of one cycle is exactly one
-    canonical snapshot surviving per project — self-correcting the
-    near-duplicate accumulation that manual/LLM-driven cleanups failed to
-    keep pruned.
-
-    Enumerates deterministically via ``memory_service.get_memories_by_metadata``
-    (Qdrant payload-filter scroll) — NEVER semantic search, which silently
-    drops low-similarity rows and is unsuitable for exhaustive GC. Unlike
-    :func:`_sweep_stale_persistence_markers`, this applies NO age cutoff:
-    every enumerated ``kind='task_count_snapshot'`` match is deleted —
-    including LLM-authored duplicates — so the caller's subsequent
-    ``add_memory`` leaves exactly one canonical snapshot.
-
-    Multi-cycle convergence on a large backlog (task 2429 review): when the
-    existing backlog exceeds *scroll_limit* records — precisely the
-    accumulation this change targets — only the first *scroll_limit*
-    matches are pruned in a given cycle (see the saturation WARNING
-    below); the remainder drains at up to *scroll_limit* per subsequent
-    cycle rather than being fully pruned in one run. This is an accepted
-    trade-off, not a bug: it is loudly logged (no silent truncation) and
-    strictly improves on the unbounded pre-2429 accumulation either way.
-
-    Best-effort and never raises: an enumeration failure or a per-item
-    delete failure degrades to a WARNING log and is excluded from the
-    returned count, rather than aborting the caller's write.
-
-    Args:
-        memory_service: Service with ``get_memories_by_metadata`` and
-            ``delete_memory``.
-        project_id: Project scope for enumeration and delete calls.
-        run_id: Current reconciliation run identifier used as ``causation_id``
-            in the audit journal.
-        scroll_limit: Max records to enumerate in one scroll (default 1000).
-        stats: Optional dict to populate with this cycle's runtime-observability
-            counts — see ``task_count_snapshot_cadence.SNAPSHOT_PRUNE_ENUMERATED_STAT_KEY``
-            / ``SNAPSHOT_PRUNED_STAT_KEY`` / ``SNAPSHOT_PRUNE_ENUMERATION_OK_STAT_KEY``
-            / ``SNAPSHOT_PRUNE_TRUNCATED_STAT_KEY`` (task 2646; the last one
-            added in the amendment round). Left untouched when ``None`` (the
-            default).
-
-    Returns:
-        Number of memories successfully deleted (0 if nothing matched, or
-        on enumeration failure).
-    """
-    enumeration_ok = True
-    try:
-        members = await memory_service.get_memories_by_metadata(
-            project_id=project_id,
-            filters={'kind': TASK_COUNT_SNAPSHOT_KIND},
-            limit=scroll_limit,
-        )
-    except Exception:
-        logger.warning(
-            'reconciliation._prune_task_count_snapshots: '
-            'get_memories_by_metadata failed for project_id=%s; skipping prune',
-            project_id,
-            extra={'project_id': project_id, 'run_id': run_id},
-        )
-        enumeration_ok = False
-        members = []
-
-    # Silent-empty enumeration guard (task 2655, 5th recorded recurrence).
-    # Mem0Backend.scroll_by_metadata swallows TimeoutError and returns []
-    # (mem0_client.py:392-407), while its sibling count_by_metadata lets
-    # timeouts propagate (mem0_client.py:296-339) -- so an empty,
-    # NON-exceptional scroll page is ambiguous: it could be a genuine empty
-    # pool, or a swallowed Qdrant read timeout that would otherwise let the
-    # caller's canonical write proceed without ever pruning the prior
-    # snapshot(s), growing the byte-identical duplicate pile. Cross-check
-    # via count_memories_by_metadata, which propagates timeouts: a raised
-    # cross-check, or a confirmed count > 0, is the swallowed-timeout
-    # fingerprint. Only runs on an empty scroll -- a non-empty page skips
-    # the extra count call entirely. Best-effort: never raises.
-    #
-    # Benign false-positive note (reviewer finding, amendment round): the
-    # fingerprint assumes scroll and count agree for committed records. If a
-    # task_count_snapshot was authored earlier in this SAME cycle by the
-    # still-live Stage-2 LLM path (see the duplicate-write note in run()) and
-    # Qdrant's scroll vs. count views momentarily disagree under eventual
-    # consistency, this guard can flip enumeration_ok to 0 against an
-    # otherwise healthy pool. That is an accepted, self-correcting trigger --
-    # it costs one skipped write, recovered next cycle -- so not every
-    # enumeration_ok == 0 log below is a confirmed Qdrant timeout.
-    if enumeration_ok and not members:
-        try:
-            snapshot_count = await memory_service.count_memories_by_metadata(
-                project_id=project_id,
-                filters={'kind': TASK_COUNT_SNAPSHOT_KIND},
-            )
-            enumeration_confirmed_empty = snapshot_count <= 0
-        except Exception:
-            logger.warning(
-                'reconciliation._prune_task_count_snapshots: '
-                'count_memories_by_metadata cross-check failed for project_id=%s '
-                'after an empty scroll; treating enumeration as not-ok rather '
-                'than a confirmed empty pool (possible swallowed Qdrant read '
-                'timeout, task 2655)',
-                project_id,
-                extra={'project_id': project_id, 'run_id': run_id},
-            )
-            enumeration_ok = False
-        else:
-            if not enumeration_confirmed_empty:
-                logger.warning(
-                    'reconciliation._prune_task_count_snapshots: '
-                    'get_memories_by_metadata scroll returned 0 task_count_snapshot '
-                    'records for project_id=%s but count_memories_by_metadata '
-                    'reports %d existing -- swallowed Qdrant read timeout '
-                    'fingerprint (task 2655); treating enumeration as not-ok '
-                    'rather than a genuine empty pool',
-                    project_id, snapshot_count,
-                    extra={'project_id': project_id, 'run_id': run_id},
-                )
-                enumeration_ok = False
-
-    if len(members) >= scroll_limit:
-        logger.warning(
-            'reconciliation._prune_task_count_snapshots: enumerated %d of scroll_limit=%d '
-            'task_count_snapshot records — scroll cap reached; older stale snapshots may '
-            'remain unpruned this cycle; re-run with a higher scroll_limit.',
-            len(members), scroll_limit,
-            extra={'project_id': project_id, 'run_id': run_id},
-        )
-
-    ids = [member['id'] for member in members if member.get('id')]
-
-    success_count = 0
-    if ids:
-        # Two-tier check via gather_collect (fused_memory.utils.async_utils).
-        # Pass 1 (inside gather_collect): re-raises structured-cancellation
-        # signals — this preserves the structured-cancellation contract and
-        # prevents this delete pass from silently converting a shutdown
-        # signal into an under-counted deletion tally.
-        # Pass 2 (below): per-item degrade-to-warning on ordinary Exceptions.
-        results = await gather_collect(
-            memory_service.delete_memory(
-                memory_id=mid,
-                store='mem0',
-                project_id=project_id,
-                causation_id=run_id,
-                _source=_TASK_COUNT_SNAPSHOT_PRUNE_SOURCE,
-            )
-            for mid in ids
-        )
-
-        for mid, result in zip(ids, results, strict=True):
-            if isinstance(result, Exception):
-                logger.warning(
-                    'reconciliation._prune_task_count_snapshots: delete failed for memory_id=%s; not counted',
-                    mid,
-                    extra={'project_id': project_id, 'memory_id': mid, 'run_id': run_id},
-                )
-            else:
-                success_count += 1
-
-        if success_count:
-            logger.info(
-                'reconciliation._prune_task_count_snapshots: pruned %d stale task_count_snapshot '
-                'record(s) for project_id=%s prior to canonical write',
-                success_count, project_id,
-                extra={'project_id': project_id, 'run_id': run_id},
-            )
-
-    if stats is not None:
-        stats[SNAPSHOT_PRUNE_ENUMERATED_STAT_KEY] = len(members)
-        stats[SNAPSHOT_PRUNED_STAT_KEY] = success_count
-        stats[SNAPSHOT_PRUNE_ENUMERATION_OK_STAT_KEY] = 1 if enumeration_ok else 0
-        stats[SNAPSHOT_PRUNE_TRUNCATED_STAT_KEY] = 1 if len(members) >= scroll_limit else 0
-
-    return success_count
-
-
-async def _write_task_count_snapshot(
-    memory_service,
-    taskmaster,
-    project_root: str,
-    project_id: str,
-    run_id: str,
-    run_window_start: datetime | None,
-    *,
-    stats: dict | None = None,
-) -> bool | None:
-    """Deterministically write this cycle's task_count_snapshot Mem0 record.
-
-    Makes the Mem0 ``task_count_snapshot`` write structural (task 2325): a
-    plain Python ``add_memory`` call performed unconditionally at the end of
-    ``run()`` for non-blocked projects, rather than depending on the Stage-2
-    LLM remembering the memory-stored "Snapshot Discipline" norm.
-
-    Self-pruning (task 2429): immediately before ``add_memory``, calls
-    :func:`_prune_task_count_snapshots` to delete every existing
-    ``kind='task_count_snapshot'`` record for this project, so the net
-    effect of one cycle is at most ONE canonical snapshot surviving —
-    self-correcting the near-duplicate accumulation that manual/LLM-driven
-    cleanups repeatedly failed to keep pruned. The prune runs after the
-    ``taskmaster is None`` early-return and after ``content`` is derived, so
-    a skipped/failed fetch never deletes existing snapshots without a
-    replacement in hand; the prune helper is itself best-effort and never
-    raises, so a prune failure cannot abort this write.
-
-    Accepted zero-snapshot window (task 2429 review): if the prune
-    succeeds but the subsequent ``add_memory`` call itself then fails
-    (e.g. a transient mem0 outage), this cycle deletes the prior
-    snapshot(s) without landing a replacement, leaving zero
-    ``task_count_snapshot`` records until the next cycle's write
-    succeeds. This is an accepted, self-correcting trade-off rather than
-    an oversight: the alternative (write-then-prune-all-but-the-just-
-    written-id) avoids the window but must exclude the just-written id
-    under Qdrant scroll eventual-consistency, which is more complex and
-    race-prone for no material safety gain (see the task 2429 plan's
-    design decisions). The window is also no worse than today's
-    escalation path — a failed write already makes
-    ``_verify_task_count_snapshot_written`` return ``None``
-    (inconclusive) rather than a confirmed miss, so it cannot spuriously
-    grow the consecutive-miss streak that drives the stale-snapshot
-    escalation. Pinned by
-    ``test_add_memory_failure_after_successful_prune_returns_none``.
-
-    Enumeration-failure write-gate (task 2655; supersedes task 2646's note
-    that the write proceeds regardless of the prune's enumeration outcome):
-    if :func:`_prune_task_count_snapshots` reports
-    ``SNAPSHOT_PRUNE_ENUMERATION_OK_STAT_KEY == 0`` — including the silent-
-    empty-scroll case caught by its count cross-check — this function logs a
-    structured WARNING and returns ``None`` BEFORE calling ``add_memory``.
-    Writing a fresh snapshot when the prior one(s) could not be confirmed
-    enumerated/pruned is exactly what grows the byte-identical duplicate
-    pile (the recurring incident this task exists to fix); skipping is
-    self-correcting, since the next healthy cycle enumerates and prunes all
-    accumulated duplicates before writing one. Pinned by
-    ``TestWriteTaskCountSnapshotEnumerationGate``.
-
-    Counts are derived by self-fetching via ``taskmaster.get_tasks`` and
-    filtering with :func:`filter_task_tree` — mirroring
-    ``assemble_payload``'s own self-fetch fallback idiom — rather than
-    reusing any tree stashed by ``assemble_payload``, which can be
-    short-circuited or skipped and would then be stale.
-
-    Uses the internal ``memory_service.add_memory`` idiom directly, NOT the
-    MCP layer, so the ``ReconSnapshotWriteRejected`` temporal_facts guard
-    never applies here.
-
-    Best-effort: never raises. Returns ``True`` (wrote) or ``None``
-    (skipped — no taskmaster — or failed); NEVER ``False``, so a failed
-    best-effort write stays "inconclusive" for the caller rather than being
-    recorded as a confirmed miss (which would spuriously grow the
-    consecutive-miss streak that drives the stale-snapshot escalation).
-
-    Args:
-        memory_service: Service with ``add_memory``.
-        taskmaster: Service with ``get_tasks``, or ``None``.
-        project_root: Project root for the ``get_tasks`` call.
-        project_id: Project scope for the write.
-        run_id: Current reconciliation run identifier — both the write's
-            ``metadata.run_id`` and its ``causation_id``.
-        run_window_start: Start of the current run window, or ``None`` when
-            unknown — used only to derive the content's ``as_of`` date.
-        stats: Optional dict forwarded to ``_prune_task_count_snapshots`` to
-            populate with this cycle's prune runtime-observability counts
-            (task 2646). Populated only when the prune is actually reached —
-            left untouched if *taskmaster* is ``None`` or the fetch/filter
-            step fails before the prune call. Callers reading these keys
-            back out of ``report.stats`` MUST use ``.get(key, default)``
-            rather than direct indexing — see the "Conditional presence"
-            note on
-            ``task_count_snapshot_cadence.SNAPSHOT_PRUNE_TRUNCATED_STAT_KEY``
-            (amendment round, task 2646 review). Also read back internally
-            (task 2655) immediately after the prune call to decide the
-            enumeration-failure write-gate below — a throwaway local dict is
-            used for this when the caller passes ``None``, so the gate reads
-            correctly even when the caller doesn't want the stats.
-
-    Returns:
-        ``True`` on a successful write; ``None`` when *taskmaster* is
-        ``None``, the prune could not confirm a clean enumeration (task
-        2655 write-gate), or any step of the fetch/filter/write fails.
-    """
-    if taskmaster is None:
-        return None
-    try:
-        tasks_data = await taskmaster.get_tasks(project_root=project_root)
-        tree = filter_task_tree(tasks_data)
-        as_of = (
-            run_window_start.date().isoformat()
-            if isinstance(run_window_start, datetime)
-            else None
-        )
-        # Task 2738: SqliteTaskBackend.get_tasks auto-creates an empty
-        # tasks.db and returns {'tasks': []} for ANY project_root (never
-        # raising), so a zero-count tree at a non-git project_root (e.g. a
-        # project whose repo was deleted) is a false census, not a
-        # genuinely empty project -- indistinguishable from one at the data
-        # layer. Gate ONLY on total_count == 0 so the common non-empty path
-        # stays byte-identical and never pays the git-subprocess cost.
-        # Note: resolve_main_checkout raises ValueError for two distinct
-        # causes -- project_root not inside any git working tree, OR the
-        # `git` executable being missing from the host entirely (it wraps
-        # FileNotFoundError) -- and does not distinguish between them. On a
-        # host with no git binary, EVERY zero-count project would take this
-        # branch, including a genuinely empty git-backed one that would
-        # otherwise get its legitimate numeric "0 total" record. This repo's
-        # hosts always have git installed, so it is not a live bug here, and
-        # "unavailable" is the fail-safe direction if it ever were (loud
-        # sentinel over a silently-wrong zero census) -- but be aware the two
-        # causes are conflated should resolve_main_checkout ever need to
-        # expose them separately.
-        snapshot_unavailable = False
-        if tree.total_count == 0:
-            try:
-                resolve_main_checkout(project_root)
-            except ValueError:
-                snapshot_unavailable = True
-        if snapshot_unavailable:
-            content = build_task_count_snapshot_unavailable_content(
-                project_id, project_root, as_of=as_of,
-            )
-        else:
-            content = build_task_count_snapshot_content(
-                project_id,
-                total=tree.total_count,
-                done=tree.done_count,
-                cancelled=tree.cancelled_count,
-                active=len(tree.active_tasks),
-                other=tree.other_count,
-                highest_task_id=tree.max_task_id,
-                as_of=as_of,
-            )
-        # prune_stats is ALWAYS a real dict (never None) so the write-gate
-        # below can read SNAPSHOT_PRUNE_ENUMERATION_OK_STAT_KEY back
-        # regardless of whether the caller wanted the observability stats
-        # (task 2655). When the caller passed a real `stats` dict (e.g.
-        # run()'s report.stats), prune_stats IS that same object, so the
-        # four prune stats still surface there unchanged.
-        prune_stats = stats if stats is not None else {}
-        await _prune_task_count_snapshots(
-            memory_service, project_id, run_id, stats=prune_stats,
-        )
-        if prune_stats.get(SNAPSHOT_PRUNE_ENUMERATION_OK_STAT_KEY) == 0:
-            logger.warning(
-                'reconciliation._write_task_count_snapshot: '
-                'prune enumeration failed for project_id=%s run_id=%s; '
-                'skipping this cycle\'s snapshot write to avoid growing the '
-                'duplicate pile (task 2655) -- the next healthy cycle will '
-                'prune and write normally',
-                project_id, run_id,
-                extra={'project_id': project_id, 'run_id': run_id},
-            )
-            return None
-        metadata = {
-            'kind': TASK_COUNT_SNAPSHOT_KIND,
-            'stage': 'task_knowledge_sync',
-            'run_id': run_id,
-        }
-        if snapshot_unavailable:
-            metadata['snapshot_status'] = 'unavailable'
-        await memory_service.add_memory(
-            content=content,
-            category=TASK_COUNT_SNAPSHOT_CATEGORY,
-            project_id=project_id,
-            metadata=metadata,
-            causation_id=run_id,
-            _source=_TASK_COUNT_SNAPSHOT_WRITE_SOURCE,
-        )
-    except Exception:
-        logger.warning(
-            'reconciliation._write_task_count_snapshot: '
-            'deterministic write failed for project_id=%s run_id=%s',
-            project_id, run_id,
-            extra={'project_id': project_id, 'run_id': run_id},
-        )
-        return None
-    return True
-
-
 async def _track_flag_persistence(
     memory_service,
     project_id: str,
@@ -3370,7 +2734,9 @@ async def _track_flag_persistence(
     TTL/terminal-task schedule, not by an immediate per-cycle delete.  The
     counter therefore no longer observes Stage 2 delete failures from
     previous cycles; it only counts Stage 1 re-flags that survive within the
-    current cycle's ``run_id``.
+    current cycle's ``run_id``, plus markers carried forward from a run whose
+    Stage 2 agent did not complete (task 5984), which gain one count per
+    Stage 2 run they are rendered to.
     """
     if not flag_ids:
         return {}
@@ -3538,340 +2904,30 @@ async def _write_escalation_markers(
             )
 
 
-async def _render_live_workflow_section(
-    tasks: list[dict],
-    project_root: ProjectRoot,
-    *,
-    now: datetime | None = None,
-) -> str:
-    """Render the '### Live-Workflow Signals' payload section for *tasks*.
-
-    For each task in *tasks*, calls :func:`detect_live_workflow` and collects
-    tasks whose :attr:`WorkflowLiveness.is_live` is True.  Returns an empty
-    string when no task is live (keeps the payload tight).
-
-    Each live task is listed with the firing signal names so the Stage 2 LLM
-    can see which evidence contributed to the live designation:
-
-    ```
-    ### Live-Workflow Signals
-    - task/4321: worktree, recent-commit
-    ```
-
-    Detector errors per task are swallowed and logged at WARNING level (the task
-    is treated as not-live for that call — fail-safe, matching the harness gate).
-
-    Each task's ``status`` is forwarded to the detector, so never-dispatched
-    statuses (deferred/done/cancelled — see
-    :data:`~fused_memory.services.live_workflow_detector.ORCH_LIVE_INELIGIBLE_STATUSES`)
-    drop the project-wide orchestrator_live signal for that task while leaving
-    its per-task worktree/commit signals unaffected.
-
-    Each task's ``metadata.task_kind`` is also forwarded.  A BLOCKED
-    deterministic task (``task_kind == 'deterministic'``) never acquires a
-    worktree/branch of its own — it is routed to ``DeterministicRunner``
-    instead — so the project-wide orchestrator_live signal is dropped for it
-    too, the same way it is for never-dispatched statuses.  A normal blocked
-    task (``task_kind`` absent or not ``'deterministic'``) keeps the signal
-    ONLY when it carries genuine per-task evidence (a registered worktree or a
-    recent commit), since it may legitimately auto-unblock mid-pipeline; a
-    blocked normal task whose ONLY evidence is the bare project-wide
-    orchestrator lock also has the signal dropped (task 2409 — closes the
-    repeated re-deferral loop this caused for tasks 2335/2196).
-
-    A PENDING deterministic PURE GATE — ``always_escalates`` truthy with no
-    ``before_done``, classified by :func:`is_pure_gate_metadata` and forwarded
-    as ``pure_gate`` — likewise has the project-wide signal dropped (task
-    3751).  Its entire ``DeterministicRunner`` run is "file one born-at-L2
-    escalation, stamp ``gate_escalated_at``, set status blocked": no script, no
-    systemd, no ``git_ops``, and (like every deterministic task) no
-    worktree/branch, so the bare lock can never be task-specific evidence for
-    it.  A pending deterministic task carrying a ``before_done`` KEEPS the
-    signal: that path runs a blocking deploy/predicate script while the status
-    is still ``'pending'`` (``Harness._run_deterministic_slot`` never flips it
-    to ``'in-progress'``) with no git evidence to reveal it.  Confirmed
-    incident: task 3845 was listed here with ONLY the bare ``orchestrator``
-    signal for 3+ consecutive reconciliation cycles, blocking its disposition.
-
-    **In-progress corroboration gate (task 2963).** For an ``in-progress`` task
-    whose only live signals are a lingering registered worktree and/or the
-    project-wide orchestrator lock (no ``recent_commit``), a fleet redeploy that
-    KILLED the workflow leaves both those signals falsely asserting liveness.
-    This renderer therefore computes an explicit per-task corroboration verdict
-    (:func:`corroboration_for_task`) for every in-progress task and passes it to
-    the detector as ``corroborated``.  Corroboration requires at least one FRESH
-    per-task signal, ANY sufficient: (1) a live claimant/heartbeat, (2) the
-    task_id present in the scheduler's ``current_holders``/``parks`` snapshot, or
-    (3) a ``routing.latest.decided_at`` newer than the orchestrator's start time
-    (parsed from the lock).  When none corroborates, the detector downgrades the
-    task to ``indeterminate`` (``is_live=False``) and the
-    ``if not liveness.is_live: continue`` below drops it from the section — so a
-    stranded post-redeploy task is no longer reported live, unblocking recon's
-    stranded-remediation path.  The scheduler-state snapshot and the
-    orchestrator start-time are hoisted once per render (like the orchestrator
-    hoist); both are fail-safe → ``None``.  Non-in-progress tasks pass
-    ``corroborated=None`` so the gate stays inert (behavior unchanged).
-
-    PER-RENDER HOISTS.  Four inputs to :func:`detect_live_workflow` are
-    invariant across every task in one render, so each is computed ONCE here
-    and threaded down through ``kwargs``:
-
-    1. :func:`is_orchestrator_live_for` — one lock file per project_root.
-    2. :func:`read_scheduler_state` — one snapshot per project_root.
-    3. :func:`orchestrator_started_at` — one restart boundary per project_root.
-    4. :func:`worktree_index_kwargs` — the whole-repo ``git worktree list
-       --porcelain``.
-
-    The fourth is the expensive one and the reason task 3778 exists.  The
-    first three are local file reads; the fourth forks git and parses its
-    entire output, and it was being re-run inside the detector for EVERY task.
-    Measured on the dark_factory repo at ~513 registered worktrees: ~40 ms per
-    call x ~500 tasks ≈ 20 s of a 29.2 s render — work that is not merely
-    repeated but *identical* every time, and which blocked the event loop for
-    its whole duration.
-
-    The first three are batched behind ONE ``asyncio.to_thread`` hop.  They are
-    small local file reads, but this coroutine exists to STOP occupying the
-    event loop, and removing the blocking git loop while leaving stray
-    synchronous file I/O behind would just shrink the stall rather than end it.
-    One hop rather than three keeps the thread-pool churn flat.
-
-    All four are wrapped fail-safe.  The worktree index owns its own wrapper,
-    :func:`worktree_index_kwargs`, because the same three-valued contract has
-    to hold for the harness integrity gate's identical hoist: *unknown* omits
-    the kwarg and restores exactly the pre-hoist behaviour (each task probes for
-    itself), while a known-empty repo arrives as ``{'worktree_index': {}}``, a
-    real answer that suppresses the per-task probes.  Every route to *unknown*
-    is logged at WARNING **by the detector, not here** — the anticipated
-    failures (spawn error, non-zero rc, timeout) by
-    :func:`worktree_index_for`, an unexpected exception by
-    :func:`worktree_index_kwargs`.  None of them is swallowed, because an
-    unknown index silently costs ~20 s per render, which is precisely the class
-    of degradation this task was filed to make visible.
-
-    FAN-OUT CAP.  Only the first
-    :data:`~fused_memory.reconciliation.task_filter.MAX_ACTIVE_TASKS_RENDERED`
-    tasks are probed; an overflow is clipped and reported at WARNING
-    (``reconciliation.live_workflow_render_capped``, naming total/rendered/
-    omitted — no silent truncation, mirroring the ``MAX_DONE_AUDIT_RENDERED``
-    treatment below).
-
-    A clipped render also says so IN THE SECTION HEADER (``### Live-Workflow
-    Signals (probed the first 50 of 512 active tasks …)``), because the WARNING
-    and the safety argument below are both invisible to the reader that acts on
-    this payload.  Both stage prompts state the rule "absent from this section
-    ⇒ no live signal"; under a cap, absence acquires a second meaning — *past
-    the cap, never probed* — and the payload is the only place that can
-    disclose which one applies.  The header is bare when nothing was clipped,
-    so the common case reads exactly as before.
-
-    Capping here is SAFE.  This section is *advisory* input to the Stage 2 LLM
-    about tasks it can see in the Active Task Tree, and that tree is rendered
-    from the identical prefix slice (``render_active_section`` does
-    ``tree.active_tasks[:max_tasks]`` with the same constant, task_filter.py:1614).
-    A task past the cap is therefore one the LLM was never shown and cannot act
-    on, so declining to probe it removes work without removing information.
-    The load-bearing guard against racing a live pipeline is NOT this section
-    but :func:`recon_write_policy.check` Gate 2, which is per-task, uncapped,
-    and evaluated at write time.
-
-    The bound is the deterministic prefix slice, NOT ``render_active_section``'s
-    returned ``visible_active`` list, for two reasons.  (1) That function
-    returns ``[]`` whenever its 50_000-char budget clamp trips
-    (task_filter.py:1622-1635) — reusing it would silently delete this entire
-    section on exactly the largest, most contended cycles.  The prefix slice is
-    the superset of what can appear and never collapses.  (2) It is computed in
-    ``assemble_payload``, while ``memory_consolidator`` calls this renderer by a
-    different path; the slice is reproducible from ``tasks`` alone.
-
-    The cap lives in the RENDERER rather than at its two call sites so
-    task_knowledge_sync and memory_consolidator cannot drift apart.
-
-    Args:
-        tasks: Task dicts from the active/proactive-sample pool.  Only tasks
-            with a parseable ``id`` are inspected (non-int ids are skipped).
-            Clipped to the first ``MAX_ACTIVE_TASKS_RENDERED`` entries — see
-            the fan-out cap paragraph above.
-        project_root: Absolute path to the project root, forwarded to the
-            detector and used to read the orchestrator lock + scheduler-state
-            snapshot for the in-progress corroboration gate.
-        now: Injectable reference time for deterministic tests.  Also the
-            reference used for the claimant-heartbeat freshness check in the
-            in-progress corroboration gate.
-
-    Returns:
-        A Markdown section string (e.g. ``'### Live-Workflow Signals\\n...\\n'``),
-        or ``''`` when no tasks are live.  The header carries a
-        ``(probed the first N of M active tasks …)`` scope note when — and only
-        when — the fan-out cap clipped the input; see the fan-out cap
-        paragraph.  It stays a prefix of the bare header either way, so a
-        consumer grepping for ``'### Live-Workflow Signals'`` is unaffected.
-    """
-    if not tasks:
-        return ''
-
-    # Bound the fan-out (task 3778). The caller hands us the FULL active-task
-    # pool, but the Active Task Tree the Stage 2 LLM actually sees is rendered
-    # from the identical prefix slice of the same constant, so probing past it
-    # is git work whose result is discarded. Clip explicitly and report the
-    # drop at WARNING — never a silent truncation. See the docstring's
-    # "Fan-out cap" paragraph for why this is safe and why the prefix slice
-    # (not render_active_section's visible_active) is the right bound.
-    total_active = len(tasks)
-    header_scope = ''
-    if total_active > MAX_ACTIVE_TASKS_RENDERED:
-        omitted = total_active - MAX_ACTIVE_TASKS_RENDERED
-        tasks = tasks[:MAX_ACTIVE_TASKS_RENDERED]
-        # Say so IN THE SECTION, not just in the log. Both stage prompts tell
-        # the LLM that absence from this section means "no live signal"; once
-        # the fan-out is capped, absence has a second meaning ("past the cap,
-        # never probed") that only the payload itself can disclose to the
-        # reader acting on it.
-        header_scope = (
-            f' (probed the first {MAX_ACTIVE_TASKS_RENDERED} of {total_active} '
-            f'active tasks — the same cap the Active Task Tree applies, so every '
-            f'task shown there was probed)'
-        )
-        logger.warning(
-            'reconciliation.live_workflow_render_capped: probed %d of %d active '
-            'task(s); %d omitted by the MAX_ACTIVE_TASKS_RENDERED=%d cap (the '
-            'same cap the Active Task Tree applies, so no visible task is missed)',
-            MAX_ACTIVE_TASKS_RENDERED,
-            total_active,
-            omitted,
-            MAX_ACTIVE_TASKS_RENDERED,
-            extra={
-                'total_active': total_active,
-                'rendered': MAX_ACTIVE_TASKS_RENDERED,
-                'omitted': omitted,
-            },
-        )
-
-    # Hoist the project-level orchestrator check: it is constant for this
-    # project_root (one lock file regardless of how many tasks are inspected).
-    # Swallow any detector errors here — the per-task detect_live_workflow calls
-    # will gracefully degrade on subsequent orchestrator checks.
-    def _read_local_hoists() -> tuple[bool | None, dict | None, datetime | None]:
-        # Three small local-file reads, batched into ONE thread hop below.
-        try:
-            orch_live: bool | None = is_orchestrator_live_for(project_root)
-        except Exception:
-            orch_live = None  # let detect_live_workflow derive it per-task
-        try:
-            sched: dict | None = read_scheduler_state(Path(project_root))
-        except Exception:
-            sched = None
-        try:
-            started: datetime | None = orchestrator_started_at(project_root)
-        except Exception:
-            started = None
-        return orch_live, sched, started
-
-    project_orch_live, scheduler_state, orch_started = await asyncio.to_thread(
-        _read_local_hoists
-    )
-
-    kwargs: dict = {} if now is None else {'now': now}
-    if project_orch_live is not None:
-        kwargs['_orchestrator_live'] = project_orch_live
-
-    # Hoist the per-render corroboration inputs (task 2963), mirroring the
-    # orchestrator hoist above: both the scheduler-state snapshot and the
-    # orchestrator restart-boundary timestamp are constant for this
-    # project_root, so read each once. Both are wrapped fail-safe → None on any
-    # error (corroboration_for_task tolerates None inputs; a None simply means
-    # that corroboration signal cannot fire — never a raise). now_eff is the
-    # reference time threaded into the claimant-freshness check.
-    now_eff = now or datetime.now(UTC)
-
-    # Hoist the whole-repo worktree list (task 3778) — the FOURTH per-render
-    # invariant and by far the most expensive. See the docstring's "Per-render
-    # hoists" paragraph: this one `git worktree list --porcelain` was running
-    # inside detect_live_workflow for EVERY task, ~40 ms x ~500 tasks ≈ 20 s of
-    # a measured 29 s render. worktree_index_kwargs owns the whole three-valued
-    # contract — fail-safe, logging, and the unknown → omit-the-kwarg rule.
-    kwargs.update(await worktree_index_kwargs(str(project_root)))
-
-    live_lines: list[str] = []
-
-    for task in tasks:
-        raw_id = task.get('id')
-        if raw_id is None:
-            continue
-        task_id = str(raw_id)
-        raw_metadata = task.get('metadata')
-        metadata = raw_metadata if isinstance(raw_metadata, dict) else {}
-        task_kind = metadata.get('task_kind')
-        # `metadata` is already the isinstance-guarded dict above, so a task
-        # with absent/non-dict metadata yields pure_gate=False — fail-safe
-        # toward live. See the docstring's pending-pure-gate paragraph.
-        pure_gate = is_pure_gate_metadata(metadata)
-
-        # Per-task corroboration gate (task 2963). For an IN-PROGRESS task,
-        # compute an explicit corroboration verdict so the detector can downgrade
-        # a killed-but-lingering task — whose only live signals are a stale
-        # registered worktree and/or the project-wide orchestrator lock (no
-        # recent_commit) — to indeterminate (is_live=False), which the
-        # `if not liveness.is_live: continue` below then drops from the section.
-        # A fresh per-task signal (live claimant/heartbeat, scheduler
-        # holder/park, or a post-restart routing decision) keeps corroborated
-        # True and the task listed. Non-in-progress tasks pass corroborated=None
-        # so the gate stays inert (behavior unchanged). Fail-safe TOWARD live:
-        # any assembler error leaves corroborated=None.
-        corroborated: bool | None = None
-        if task.get('status') == 'in-progress':
-            try:
-                corroborated = corroboration_for_task(
-                    task, task_id, now=now_eff,
-                    scheduler_state=scheduler_state,
-                    orchestrator_started_at=orch_started,
-                )
-            except Exception:
-                corroborated = None
-
-        try:
-            liveness = await detect_live_workflow(
-                task_id, project_root,
-                status=task.get('status'), task_kind=task_kind,
-                pure_gate=pure_gate,
-                corroborated=corroborated, **kwargs
-            )
-        except Exception:
-            logger.warning(
-                'reconciliation._render_live_workflow_section: '
-                'detector error for task_id=%s; treating as not-live',
-                task_id,
-            )
-            continue
-
-        if not liveness.is_live:
-            continue
-
-        # Collect which signals fired for human-readable display.
-        signals: list[str] = []
-        if liveness.worktree_registered:
-            signals.append('worktree')
-        if liveness.recent_commit:
-            signals.append('recent-commit')
-        if liveness.orchestrator_live:
-            signals.append('orchestrator')
-        signal_str = ', '.join(signals) if signals else 'live'
-        live_lines.append(f'- {liveness.branch}: {signal_str}')
-
-    if not live_lines:
-        return ''
-
-    return f'### Live-Workflow Signals{header_scope}\n' + '\n'.join(live_lines) + '\n'
-
-
 class TaskKnowledgeSync(BaseStage):
     """Stage 2: Reconcile tasks against memory, attach hints, fix inconsistencies."""
+
+    # ── Inference-bearing payload sections (task 5113) ──────────────────────
+    # INCLUSION CRITERION — a section belongs here iff prompts/stage2.py tells
+    # the model to draw an inference from that section's ABSENCE ("If
+    # `### Live-Workflow Signals` is absent from the payload, no task the
+    # `### Active Task Tree` lists is live this cycle …"). Every payload builder
+    # renders these via
+    # _render_required_sections(). Enforced by
+    # tests/reconciliation/test_stage2_payload_section_parity.py, whose module
+    # docstring holds the section census: why each other conditional section
+    # stays out.
+    REQUIRED_SECTIONS: tuple[RequiredSection, ...] = (
+        RequiredSection('### Live-Workflow Signals', '_build_live_workflow_section'),
+    )
 
     # Remediation support — set by harness for second pass
     remediation_mode: bool = False
 
     # Active task tree — set by harness before run() (task 455)
     filtered_task_tree: FilteredTaskTree | None = None
+    # Set with filtered_task_tree: the instant that tree, and every heartbeat_at in it, was read.
+    filtered_task_tree_fetched_at: datetime | None = None
 
     # Minimum number of tasks to proactively spot-check each run
     MIN_TASK_SAMPLE: int = 5
@@ -3891,14 +2947,6 @@ class TaskKnowledgeSync(BaseStage):
     # Sentinel None means run() has not yet been called; assemble_payload raises
     # loudly in that case so test authors are reminded to set this attribute.
     _current_run_id: str | None = None
-
-    # Start of the current run's window (journal started_at) — stashed by
-    # assemble_payload() (task-2047 Gap 2) so run() can forward it, after
-    # super().run() returns, to _write_task_count_snapshot's freshness check.
-    # Mirrors the _current_run_id stash pattern. Reset to None at the top of
-    # run() so a prior run's value can never leak into a cycle whose
-    # assemble_payload call is skipped or short-circuited.
-    _run_window_start: datetime | None = None
 
     # Count of Stage 2 markers with absent/empty metadata.run_id that were routed
     # to the stale_missing_run_id bucket in the current assemble_payload() call
@@ -3920,6 +2968,10 @@ class TaskKnowledgeSync(BaseStage):
     # returns (same per-run counter reset-then-inject pattern used throughout this
     # class).
     _rescued_in_window_markers: int = 0
+
+    # Count of prior-run markers carried forward because their run's Stage 2
+    # agent did not complete (task 5984); same reset-then-inject pattern.
+    _markers_carried_forward: int = 0
 
     # Count of systemic_pattern findings polled from the recon_report channel
     # (task-1966) that were newly APPENDED to combined_flags in the current
@@ -3956,7 +3008,6 @@ class TaskKnowledgeSync(BaseStage):
         prior_reports: list[StageReport],
         run_id: str,
         model: str | None = None,
-        resume_session_id: str | None = None,
     ) -> StageReport:
         """Capture run_id, run briefing-refresh hook, delegate to BaseStage.run(), then
         apply the same-run Stage 1 human_operator_required dedup post-processor.
@@ -3977,12 +3028,8 @@ class TaskKnowledgeSync(BaseStage):
         # (mirrors _current_run_id overwrite pattern).
         self._stale_missing_run_id_markers = 0
         self._rescued_in_window_markers = 0
+        self._markers_carried_forward = 0
         self._recon_report_systemic_polled = 0
-        # Reset BEFORE super().run() (task-2047 Gap 2) so a run whose
-        # assemble_payload call is skipped or short-circuited can never forward
-        # a PRIOR run's run_window_start into this cycle's sweep — falls back to
-        # the age-only sweep instead (backward compatible).
-        self._run_window_start = None
         # Amendment round 2 (reviewer finding: robustness): reset BEFORE
         # super().run() so a run whose assemble_payload call is skipped or
         # short-circuited can never leave a PRIOR run's combined_flags visible
@@ -3991,7 +3038,6 @@ class TaskKnowledgeSync(BaseStage):
         await self._maybe_queue_briefing_refresh_tasks(run_id=run_id)
         report = await super().run(
             events, watermark, prior_reports, run_id, model=model,
-            resume_session_id=resume_session_id,
         )
 
         # --- missing-run_id marker stat (task 1257) ---
@@ -4004,6 +3050,7 @@ class TaskKnowledgeSync(BaseStage):
         # swept), but the count is observable here for operator diagnostics.
         # Explicit zero so downstream consumers never need .get(..., 0) fallbacks.
         report.stats['rescued_in_window_markers'] = self._rescued_in_window_markers
+        report.stats['stage2_markers_carried_forward'] = self._markers_carried_forward
         # --- recon_report systemic_pattern channel poll stat (task-1966) ---
         # Explicit zero so downstream consumers never need .get(..., 0) fallbacks.
         report.stats['stage2_recon_report_systemic_polled'] = self._recon_report_systemic_polled
@@ -4036,7 +3083,7 @@ class TaskKnowledgeSync(BaseStage):
                 report.stats['stage2_stage1_dups_suppressed'] = len(suppressed)
 
         # --- post-flight guards (task 1137) ---
-        await self._apply_post_flight_guards(report, prior_reports, run_id)
+        await self._apply_post_flight_guards(report, run_id)
 
         # --- deterministic per-cycle summary write (task 2229 W5-λ) ---
         # Python writes the authoritative cycle_summary ledger row directly
@@ -4095,92 +3142,6 @@ class TaskKnowledgeSync(BaseStage):
         # mirror was in fact written — the "_ledger_" qualifier makes that
         # distinction explicit instead of implying "no summary at all".
         report.stats['stage2_cycle_summary_ledger_written'] = 1 if ledger_written else 0
-
-        # --- task_count_snapshot deterministic write + freshness stat (task 2325,
-        # follow-up to task 2278) ---
-        # Makes the Mem0 task_count_snapshot write structural rather than
-        # depending on the Stage-2 LLM remembering the memory-stored "Snapshot
-        # Discipline" norm: for a non-blocked project we WRITE the snapshot
-        # ourselves (deterministic Python, no LLM involved) and trust that
-        # write directly rather than re-querying Mem0 for it — Qdrant's scroll
-        # is point-id-ordered, so an immediate re-read can false-miss a write
-        # we just performed. Blocked projects (SNAPSHOT_WRITE_BLOCKED_PROJECTS
-        # — the per-project census is not in use there, so absence is
-        # correct-by-design) and any write failure fall back to the
-        # pre-existing best-effort freshness read below.
-        # run_window_start forwards whatever assemble_payload stashed on
-        # self._run_window_start this cycle.
-        # written is None when blocked+unverified, the run window is unknown,
-        # or the freshness query itself failed transiently, in which case the
-        # stat key is left absent entirely so the harness
-        # (_maybe_escalate_stale_task_count_snapshot) can distinguish a
-        # CONFIRMED miss (0) from "unknown" (never miscounted as a miss).
-        #
-        # Duplicate-write note (reviewer finding, amendment round): a
-        # memory-stored Stage-2 norm ("the corrected 2026-07-01 norm",
-        # dark_factory procedural_knowledge) separately tells the Stage-2 LLM
-        # to author this same kind='task_count_snapshot' observation as its
-        # own final action each cycle. This task does not retire that norm
-        # in-repo (it is runtime Mem0 content, not source under this task's
-        # locks), so for a non-blocked project the LLM path and this
-        # deterministic path can both fire in the same cycle. That is
-        # tolerated, not silently assumed away: (a) task_count_snapshot has
-        # no pool cap/GC (unlike e.g. stage1_flag_marker), so an extra record
-        # is inert rather than a leak; (b) neither this stat nor the
-        # harness's evaluate_snapshot_cadence()/build_stale_snapshot_finding()
-        # (task_count_snapshot_cadence.py) look at record *count* — only
-        # presence-within-window (verify path, skipped here on a successful
-        # write) or the directly-trusted True below — so a duplicate cannot
-        # change either outcome; (c) historically the LLM has fired only
-        # sporadically (a handful of snapshots recorded over several weeks of
-        # reify reconciliation cycles), so same-cycle collisions are expected
-        # to stay rare even though the norm itself has not been retired.
-        run_window_start = getattr(self, '_run_window_start', None)
-        task_count_snapshot_written: bool | None = None
-        if not is_snapshot_write_blocked(self.project_id):
-            task_count_snapshot_written = await _write_task_count_snapshot(
-                self.memory, self.taskmaster, self.project_root, self.project_id,
-                run_id, run_window_start, stats=report.stats,
-            )
-        # Task 2655 step-6: if the prune couldn't enumerate (enumeration_ok
-        # == 0 -- the swallowed-Qdrant-timeout fingerprint), _write_task_
-        # count_snapshot already skipped its write above (step-4) rather than
-        # risk another duplicate. Don't fall back to verify in that case
-        # either: _verify_task_count_snapshot_written's scroll swallows
-        # timeouts the same way and would mis-read the empty page as a
-        # CONFIRMED miss (False), spuriously growing the harness's
-        # consecutive-stale-snapshot streak. Leave the stat key absent
-        # (inconclusive) instead. When the key is absent entirely (taskmaster
-        # None, or write-blocked project -- the prune never ran) or
-        # enumeration_ok == 1, behavior is unchanged: verify still runs.
-        #
-        # Accepted trade-off (reviewer finding, amendment round): a
-        # SUSTAINED enumeration failure (e.g. a Qdrant read timeout that
-        # persists across cycles) is now invisible to the harness's
-        # consecutive-stale-snapshot escalation -- every affected cycle skips
-        # both the write and the verify fallback, so 'task_count_snapshot_
-        # written' stays absent (never a CONFIRMED miss) and the streak never
-        # advances. The only signal is the per-cycle WARNING logged in
-        # _prune_task_count_snapshots / _write_task_count_snapshot. Before
-        # this change a sustained timeout still produced a fresh (duplicated)
-        # snapshot each cycle, so freshness was maintained at the cost of the
-        # duplicate pile this task exists to stop. A bounded backstop --
-        # escalate once consecutive enumeration_ok == 0 cycles cross a
-        # threshold, mirroring the harness's existing consecutive-miss streak
-        # -- would close this blind spot; it needs a harness-side consumer of
-        # the prune stats and is left as a possible follow-up rather than
-        # folded into this task.
-        if (
-            task_count_snapshot_written is None
-            and report.stats.get(SNAPSHOT_PRUNE_ENUMERATION_OK_STAT_KEY) != 0
-        ):
-            task_count_snapshot_written = await _verify_task_count_snapshot_written(
-                self.memory, self.project_id, run_window_start,
-            )
-        if task_count_snapshot_written is not None:
-            report.stats[SNAPSHOT_WRITTEN_STAT_KEY] = (
-                1 if task_count_snapshot_written else 0
-            )
 
         # --- recon_ledger marker GC: single DELETE pass (task 2228 W5-κ) ---
         # Collapses what were two separate stage1_flag_marker sweeps —
@@ -4270,15 +3231,9 @@ class TaskKnowledgeSync(BaseStage):
         # cycle, per-project, alongside the three sibling GC passes; explicit
         # value so downstream consumers never need a .get(..., 0) fallback.
         #
-        # Retirement here is COMPOSITE, not age-only (task 4375): a marker is
-        # deleted only when it is past the 14-day cutoff AND is not a
-        # protected cycle_summary mirror AND its kind is not in
-        # PROTECTED_AUDIT_KINDS AND its task_id is confirmed terminal in the
-        # list hoisted above. The terminal gate is the primary arm — it was
-        # added because 40 kind='cadence_check' audit records in
-        # autopilot_video were destroyed by the age-only sweep, all citing a
-        # task that is merely 'deferred'. The two sibling Mem0 sweeps above
-        # are deliberately age-only and are NOT gated.
+        # Unlike the two age-based sibling sweeps above, retirement here is
+        # composite and gated on the terminal ids hoisted above (tasks 4375,
+        # 4995); _sweep_stale_mem0_flag_for_stage2_markers' docstring owns the rule.
         report.stats['stale_mem0_flag_for_stage2_markers_gc_swept'] = (
             await _sweep_stale_mem0_flag_for_stage2_markers(
                 self.memory, self.project_id, run_id,
@@ -4311,8 +3266,8 @@ class TaskKnowledgeSync(BaseStage):
 
         The consecutive-failure streak escalation is evaluated ONLY on a full,
         non-remediation cycle with a wired escalation queue: a remediation/targeted
-        pass must not inflate or reset the streak (mirroring the task-count-snapshot
-        cadence), and an unwired queue has nothing to file to. The filer itself is
+        pass must not inflate or reset the streak, and an unwired queue has
+        nothing to file to. The filer itself is
         journal-recompute + ``has_open_l1``-deduped and never raises.
         """
         result = await _sweep_entity_standing_decision_growth(
@@ -4332,88 +3287,25 @@ class TaskKnowledgeSync(BaseStage):
                 result['failed'],
             )
 
-    async def _apply_post_flight_guards(
-        self,
-        report: StageReport,
-        prior_reports: list[StageReport],
-        run_id: str,
-    ) -> None:
-        """Acknowledge resolved Stage 1 flag markers and normalize Stage 2 counters.
+    async def _apply_post_flight_guards(self, report: StageReport, run_id: str) -> None:
+        """Acknowledge resolved Stage 1 flag markers and ground Stage 2's counters.
 
-        ``report.stats['stage1_analytical_findings_processed']`` and
-        ``report.stats['stage1_mem0_flags_processed']`` are Stage 2's
-        self-reported flag-processing counters. The clamps that used to
-        check them against ground truth here were removed by task 2230
-        (W5-mu) and not replaced: neither counter is in
-        ``_COMPUTED_STAT_KEYS`` (stage_stats.py), so ``derive_stage_stats``
-        cannot recompute either from the write journal and
-        ``stats_verifier`` leaves both untouched. They remain purely
-        self-reported with no computed ground truth; this method only
-        normalizes their presence via ``setdefault(..., 0)`` below so
-        Stage 3's audit always sees a deterministic pair.
+        The flag-processing counters ``stage1_analytical_findings_processed``
+        and ``stage1_mem0_flags_processed`` stay purely self-reported (their
+        clamps were removed by task 2230 / W5-mu); they are only normalized to
+        a present value so Stage 3's audit sees a deterministic pair.
 
-        Terminal-state, stall-guard-freshness, post-action-mismatch, and
-        live-workflow writes are also no longer reclassified here: that write
-        class is now rejected pre-write, server-side, by ``ReconWritePolicy``
-        (task 2224), so post-hoc detection is redundant.
-
-        ``report.stats['tasks_created']`` (task 3046) is also normalized here,
-        plus repaired — UPWARD ONLY — from ``report.stats['task_created_records']``,
-        the action-shaped record list the '## Task-Creation Accounting' prompt
-        section mandates Stage 2 append to at the moment each ``resolve_ticket``
-        call confirms a creation. ``submit_task``/``resolve_ticket`` are not
-        journaled, so unlike the flag counters above, ``tasks_created`` has no
-        write-journal-derived ground truth to fall back on; a self-reported
-        undercount (e.g. a task filed mid-cycle via the Proactive Task Sample or
-        Cross-Project Routing, as in run 507bc25b) would otherwise stand
-        uncorrected. The self-reported value is coerced to ``int`` via
-        :func:`_coerce_tasks_created_count` (a numeric-``str``/``float`` self-report
-        normalizes in place; a ``bool`` or anything else uncoercible normalizes to
-        ``0``) *before* comparison, so a legitimately larger non-``int`` self-report
-        (e.g. ``"3"``) can never look like an undercount and get overwritten
-        downward — the coerced value is always what ends up in
-        ``report.stats['tasks_created']``, so normalization is real even when no
-        repair fires.
-
-        That record list is NOT trusted as unverified ground truth (task 3051).
-        It is itself pure LLM self-report — nothing journals it — so a mistaken
-        or hallucinated entry would otherwise inflate ``tasks_created`` with no
-        external check, violating the standard that a stat may only increment
-        after the underlying MCP operation is confirmed to have succeeded. Each
-        deduped ``(project_id, task_id)`` key from :func:`_action_record_keys`
-        (project-scoped via its ``default_project_id``, so a record with an
-        omitted ``project_id`` collapses onto this stage's own
-        ``self.project_id`` rather than masquerading as a second cross-project
-        filing) is therefore resolved to its OWN project's root via
-        ``self.known_projects`` and confirmed with ``taskmaster.get_task`` by
-        :func:`_corroborate_record_keys` before it may raise the counter.
-
-        The fail direction is CLOSED on the increment and SAFE for the stage: a
-        key whose lookup raises, returns not-found, returns an inconclusive
-        error, or cannot be issued at all does not count, but because the
-        repair is upward-only that can only ever WITHHOLD a repair — it never
-        moves a counter down (task 2230 / W5-mu deliberately removed symmetric
-        clamping of Stage 2's self-reported counters from this method), never
-        raises, and never aborts the stage.
-
-        Four record stats are always published so the outcome is auditable
-        rather than silent: ``task_created_records_valid`` (the deduped
-        STRUCTURALLY-valid record count, unchanged in meaning — pre-
-        corroboration), plus ``task_created_records_corroborated`` /
-        ``_uncorroborated`` / ``_unresolvable``, which partition it and let an
-        operator distinguish "the agent invented records" from "we could not
-        check". When the CORROBORATED count exceeds the coerced self-reported
-        ``tasks_created``, the pre-repair raw value is stashed under
-        ``report.stats['tasks_created_reported']``, ``tasks_created`` is
-        overwritten, and a WARNING is logged.
+        The task counters are grounded in code-side evidence by
+        :mod:`fused_memory.reconciliation.stage2_counter_grounding`, which owns
+        the rules. ``tasks_created`` has ground truth in the creation journal
+        TaskInterceptor writes for every submission that carried this run's
+        ``_causation_id``; the agent's record list remains a second channel,
+        each claim confirmed with ``get_task`` in its own project. Repairs move
+        a counter UPWARD only.
 
         Args:
             report: The ``StageReport`` returned by ``super().run()``.
                 Mutated in place.
-            prior_reports: Stage reports for all earlier stages in this cycle.
-                Unused now that the analytical flag-counter clamp has been
-                removed; kept for signature compatibility with the sole call
-                site.
             run_id: Current reconciliation run identifier.
         """
         # ── Stage-1 flag-marker acknowledgment (task-2029 scenario b) ──────────
@@ -4432,83 +3324,20 @@ class TaskKnowledgeSync(BaseStage):
             getattr(self, '_stage2_combined_flags', []) or [],
         )
 
-        # Normalize: ensure both Stage 2 counters are always present in stats so
-        # Stage 3's audit sees a deterministic, present pair via recon_report's
-        # free-form stats passthrough.  setdefault preserves any agent-reported
-        # value.
         report.stats.setdefault('stage1_analytical_findings_processed', 0)
         report.stats.setdefault('stage1_mem0_flags_processed', 0)
 
-        # ── tasks_created accounting repair (task 3046) ─────────────────────
-        # tasks_created is a purely SELF-REPORTED counter: submit_task/resolve_ticket
-        # are not journaled (TaskInterceptor._journal_around covers only
-        # set_task_status/update_task/remove_tasks/add_dependency/remove_dependency),
-        # so derive_stage_stats cannot recompute it and stats_verifier leaves it
-        # untouched (not in _COMPUTED_STAT_KEYS).  task_created_records is the
-        # action-shaped record list the prompt now mandates — mirroring
-        # flag_deleted_records — itself an LLM claim, so each key is
-        # corroborated below (task 3051) before it may raise the counter; an increment missed on a mid-cycle
-        # proactive/cross-project filing is recovered here instead of lost
-        # (run 507bc25b reported tasks_created=0 while filing task 3045).
-        report.stats.setdefault('tasks_created', 0)
-        record_keys = _action_record_keys(
-            report.stats.get('task_created_records'),
-            default_project_id=self.project_id,
+        journal = await read_run_creation_outcomes(
+            self.journal.write_journal, run_id, default_project_id=self.project_id,
         )
-        observed = len(record_keys)
-        report.stats['task_created_records_valid'] = observed
-        reported = report.stats.get('tasks_created')
-        # Coerce before comparing (task-3046 amendment): a non-int self-report
-        # (e.g. "3" or 3.0) must not collapse to 0 and look like an undercount
-        # relative to the corroborated count — that would silently move a
-        # legitimately larger self-report DOWN, which the upward-only contract
-        # forbids.  The coerced value is written back unconditionally so the
-        # "normalize" half of this block is real even when no repair fires.
-        reported_int = _coerce_tasks_created_count(reported)
-        report.stats['tasks_created'] = reported_int
-
-        # Corroborate before repairing (task 3051).  The record list is LLM
-        # self-report, so it may only RAISE the counter for records whose task
-        # get_task confirms actually exists, each checked against its own
-        # project's root.  Fail-closed on the increment, never on the stage.
-        corroboration = await _corroborate_record_keys(
-            self.taskmaster, self.known_projects, record_keys,
-        )
-        report.stats['task_created_records_corroborated'] = corroboration.corroborated
-        report.stats['task_created_records_uncorroborated'] = corroboration.uncorroborated
-        report.stats['task_created_records_unresolvable'] = corroboration.unresolvable
-
-        if corroboration.corroborated > reported_int:
-            report.stats['tasks_created_reported'] = reported
-            report.stats['tasks_created'] = corroboration.corroborated
-            logger.warning(
-                'reconciliation.stage2_tasks_created_undercount: run_id=%s project_id=%s '
-                'self-reported tasks_created=%r but %d task_created_records were confirmed '
-                'to exist via get_task — repairing upward to %d.',
-                run_id, self.project_id, reported,
-                corroboration.corroborated, corroboration.corroborated,
-            )
-
-        # Loud degradation (task 3051): a record that could not be confirmed
-        # never raises the counter, so the repair task 3046 would have made is
-        # WITHHELD.  Withholding it silently would trade one invisible failure
-        # (an inflated counter) for another (a lost repair), so report it —
-        # under an event name distinct from the undercount repair above, and
-        # with the split spelled out, so an operator can tell "the agent
-        # invented records" (uncorroborated) from "we could not check"
-        # (unresolvable: no project root to ask against, or no taskmaster).
-        shortfall = corroboration.uncorroborated + corroboration.unresolvable
-        if shortfall:
-            logger.warning(
-                'reconciliation.stage2_task_created_records_uncorroborated: run_id=%s '
-                'project_id=%s %d of %d structurally-valid task_created_records could not '
-                'be confirmed to exist via get_task '
-                '(uncorroborated=%d unresolvable=%d) — those records did NOT raise '
-                'tasks_created, which stands at %r.',
-                run_id, self.project_id, shortfall, observed,
-                corroboration.uncorroborated, corroboration.unresolvable,
-                report.stats['tasks_created'],
-            )
+        report.stats.update(await ground_stage2_counters(
+            report.stats,
+            taskmaster=self.taskmaster,
+            known_projects=self.known_projects,
+            project_id=self.project_id,
+            run_id=run_id,
+            journal=journal,
+        ))
 
     async def _maybe_queue_briefing_refresh_tasks(self, run_id: str = '') -> None:
         """Best-effort: queue 'Refresh briefing' tasks for each briefing-known-gaps mismatch.
@@ -4527,17 +3356,14 @@ class TaskKnowledgeSync(BaseStage):
             if not mismatches:
                 return
             # Avoid a redundant get_tasks round-trip when the harness has
-            # already injected the full task tree into self.filtered_task_tree.
+            # already injected a FETCHED task tree into self.filtered_task_tree.
             existing_tasks: list[dict] | None = None
-            if self.filtered_task_tree is not None:
+            tree = available_tree(self.filtered_task_tree)
+            if tree is not None:
                 existing_tasks = list(
-                    itertools.chain(
-                        self.filtered_task_tree.active_tasks,
-                        self.filtered_task_tree.done_tasks,
-                        self.filtered_task_tree.cancelled_tasks,
-                    )
+                    itertools.chain(tree.active_tasks, tree.done_tasks, tree.cancelled_tasks)
                 )
-            summary = await _queue_briefing_refresh_tasks(
+            summary = await queue_briefing_refresh_tasks(
                 self.taskmaster,
                 self.scope.project_root,
                 mismatches,
@@ -4573,6 +3399,29 @@ class TaskKnowledgeSync(BaseStage):
             },
         )
 
+    async def _resolve_task_tree(self) -> tuple[FilteredTaskTree, datetime]:
+        """The task tree this payload renders, paired with the instant it was read.
+
+        Uses the harness-injected tree when there is one (task 455); otherwise
+        self-fetches from taskmaster and stamps the instant after the fetch.
+        """
+        if self.filtered_task_tree is not None:
+            read_at = resolve_tree_read_instant(
+                self.filtered_task_tree_fetched_at,
+                event='reconciliation.task_tree_read_instant_missing',
+                extra={'project_id': self.project_id, 'run_id': self._current_run_id},
+            )
+            return self.filtered_task_tree, read_at
+
+        # filter_task_tree accepts `object`; either GetTasksResult or {} is fine.
+        tasks_data: object = {}
+        if self.taskmaster:
+            try:
+                tasks_data = await self.taskmaster.get_tasks(project_root=self.project_root)
+            except Exception:
+                tasks_data = {}
+        return filter_task_tree(tasks_data), datetime.now(UTC)
+
     async def assemble_payload(
         self,
         events: list[ReconciliationEvent],
@@ -4599,34 +3448,13 @@ class TaskKnowledgeSync(BaseStage):
 
         stage1_report = prior_reports[0] if prior_reports else None
 
-        # Dual-path: use harness-injected tree or self-fetch (task 455)
-        if self.filtered_task_tree is not None:
-            # Harness path: tree already fetched and filtered before run()
-            filtered = self.filtered_task_tree
-        else:
-            # Fallback path: self-fetch via taskmaster
-            # filter_task_tree accepts `object`; either GetTasksResult or {} is fine.
-            tasks_data: object = {}
-            if self.taskmaster:
-                try:
-                    tasks_data = await self.taskmaster.get_tasks(project_root=self.project_root)
-                except Exception:
-                    tasks_data = {}
-            filtered = filter_task_tree(tasks_data)
+        filtered, tree_read_at = await self._resolve_task_tree()
+        unavailable_notice = tree_unavailable_notice(filtered)
 
         # Defensive invariant check (task-782): see _check_filtered_tree_invariant.
         self._check_filtered_tree_invariant(filtered)
 
-        # Render "Recently Completed Tasks" section.
-        # Invariant: filter_task_tree() always appends to done_tasks when it increments
-        # done_count (capped at MAX_DONE_TASKS_RETAINED=30), so done_tasks is guaranteed
-        # non-empty whenever done_count > 0.  No fallback summary branch is needed.
-        # _check_filtered_tree_invariant() warns for externally-constructed trees that
-        # violate this.
-        if filtered.done_tasks:
-            recently_completed_text = format_task_list(filtered.done_tasks)
-        else:
-            recently_completed_text = format_task_list([])  # 'No tasks.'
+        recently_completed_text = render_retained_done_tasks(filtered)
 
         # Done-task provenance section — feeds verified evidence to the agent
         # so 'shipped via X' edges come from commit diffs instead of being
@@ -4647,22 +3475,29 @@ class TaskKnowledgeSync(BaseStage):
 
         proactive_sample_section = ''
         if not self.remediation_mode:
-            # Pool intentionally excludes unknown-status tasks (dropped by
-            # filter_task_tree) and caps done_tasks at MAX_DONE_TASKS_RETAINED.
-            sample = _select_proactive_sample(
-                itertools.chain(
-                    filtered.active_tasks, filtered.done_tasks, filtered.cancelled_tasks
-                ),
-                self.MIN_TASK_SAMPLE,
-            )
-            proactive_sample_section = (
-                f'\n### Proactive Task Sample ({len(sample)} tasks)\n{format_task_list(sample)}\n'
-            )
+            if unavailable_notice is not None:
+                proactive_sample_section = (
+                    f'\n### Proactive Task Sample\n{unavailable_notice}\n'
+                )
+            else:
+                # Pool intentionally excludes unknown-status tasks (dropped by
+                # filter_task_tree) and caps done_tasks at MAX_DONE_TASKS_RETAINED.
+                sample = _select_proactive_sample(
+                    itertools.chain(
+                        filtered.active_tasks, filtered.done_tasks, filtered.cancelled_tasks
+                    ),
+                    self.MIN_TASK_SAMPLE,
+                )
+                proactive_sample_section = (
+                    f'\n### Proactive Task Sample ({len(sample)} tasks)\n'
+                    f'{format_task_list(sample)}\n'
+                )
 
         # Done-Task Completion-Memory Audit — enumerate EVERY task that
-        # transitioned to `done` since the prior successful cycle boundary
-        # (watermark.last_full_run_completed) via an updatedAt-window scan over
-        # the UNCAPPED filtered.all_done_tasks.  This supersedes reliance on the
+        # transitioned to `done` inside the task-change window, which starts when
+        # the previous full run STARTED (why not its completion:
+        # tests/reconciliation/test_recon_window_anchor.py), via an updatedAt scan
+        # over the UNCAPPED filtered.all_done_tasks.  This supersedes reliance on the
         # 5-item Proactive Task Sample for done-task completion-memory coverage,
         # which systematically missed done tasks as throughput grew (the sample
         # sorts done tasks last, so they rarely survive the top-5 cut).  Gated on
@@ -4670,58 +3505,53 @@ class TaskKnowledgeSync(BaseStage):
         # (remediation is a focused second pass, not general sync).
         done_audit_section = ''
         if not self.remediation_mode:
-            boundary = watermark.last_full_run_completed
-            audit_tasks = select_done_since_boundary(filtered.all_done_tasks, boundary)
-            total_audit = len(audit_tasks)
-            boundary_label = (
-                boundary.isoformat()
-                if boundary is not None
-                else 'no prior full-run boundary (first cycle — all done tasks in scope)'
-            )
-            # Defensive render cap: never a silent truncation.  select_done_since_boundary
-            # sorts most-recent-first (and parse-failures to the front), so a clip
-            # drops only the oldest tasks, and the note + WARNING log make the
-            # clipped coverage explicit (no-silent-caps principle).
-            rendered_audit = audit_tasks
-            overflow_note = ''
-            if total_audit > self.MAX_DONE_AUDIT_RENDERED:
-                rendered_audit = audit_tasks[: self.MAX_DONE_AUDIT_RENDERED]
-                omitted = total_audit - self.MAX_DONE_AUDIT_RENDERED
-                overflow_note = (
-                    f'\n_NOTE: {omitted} additional done task(s) since the boundary were '
-                    f'omitted from this render by the MAX_DONE_AUDIT_RENDERED='
-                    f'{self.MAX_DONE_AUDIT_RENDERED} cap. Coverage was clipped — NOT complete '
-                    f'this cycle; the oldest since-boundary tasks were dropped first._'
+            if unavailable_notice is not None:
+                done_audit_section = (
+                    f'\n### Done-Task Completion-Memory Audit\n{unavailable_notice}\n'
                 )
-                logger.warning(
-                    'reconciliation.done_task_audit_render_capped',
-                    extra={
+            else:
+                boundary = watermark.last_task_change_timestamp
+                audit_tasks = select_done_since_boundary(filtered.all_done_tasks, boundary)
+                total_audit = len(audit_tasks)
+                boundary_label = (
+                    boundary.isoformat()
+                    if boundary is not None
+                    else 'no prior full-run boundary (first cycle — all done tasks in scope)'
+                )
+                # select_done_since_boundary sorts most-recent-first (and parse-failures
+                # to the front), so a clip drops only the oldest tasks.
+                audit_body = render_capped_task_list(
+                    audit_tasks,
+                    cap=self.MAX_DONE_AUDIT_RENDERED,
+                    cap_name='MAX_DONE_AUDIT_RENDERED',
+                    omitted_noun='done task(s) since the boundary',
+                    dropped_first='the oldest since-boundary tasks',
+                    log_event='reconciliation.done_task_audit_render_capped',
+                    log_extra={
                         'project_id': self.project_id,
                         'run_id': self._current_run_id,
                         'total_since_boundary': total_audit,
-                        'rendered': self.MAX_DONE_AUDIT_RENDERED,
-                        'omitted': omitted,
                         'boundary': boundary_label,
                     },
                 )
-            done_audit_section = (
-                f'\n### Done-Task Completion-Memory Audit '
-                f'({total_audit} since last cycle)\n'
-                f'Boundary (last full-run completed): {boundary_label}\n'
-                f'{format_task_list(rendered_audit)}\n'
-                f'{overflow_note}'
+                done_audit_section = (
+                    f'\n### Done-Task Completion-Memory Audit '
+                    f'({total_audit} since last cycle)\n'
+                    f'Boundary (previous full run started): {boundary_label}\n'
+                    f'{audit_body}'
+                )
+
+        # Every blocked gate, not the MIN_TASK_SAMPLE survivors: in-progress tasks
+        # sort ahead of blocked ones and evict them from the sample. Remediation-gated
+        # like its siblings; selection and cap live in blocked_gate_audit_section.
+        gate_audit_section = ''
+        if not self.remediation_mode:
+            gate_audit_section = render_blocked_gate_audit_section(
+                filtered.active_tasks, project_id=self.project_id, run_id=self._current_run_id
             )
 
-        # Live-Workflow Signals section: check active tasks for live workflows so the
-        # Stage 2 LLM can skip set_task_status / stranded-work escalation for those tasks.
-        # Only active tasks are inspected (done/cancelled tasks cannot have live workflows).
-        # Empty string when no active tasks are live (keeps the payload tight).
-        live_workflow_section = ''
-        if filtered.active_tasks:
-            live_workflow_section = await _render_live_workflow_section(
-                filtered.active_tasks,
-                self.scope.project_root,
-            )
+        # Inference-bearing sections (see REQUIRED_SECTIONS), bound here so their probes run first.
+        required_sections = await self._render_required_sections(filtered, tree_read_at)
 
         # Call render_active_section once to get both the visible-task list (for
         # hint-attention slice-then-filter below) and the fully assembled Active
@@ -4732,7 +3562,8 @@ class TaskKnowledgeSync(BaseStage):
         visible_active, active_tree_text = render_active_section(filtered)
 
         # Compute the hint-attention section: active tasks whose memory_hints
-        # need conversion from legacy list format (or are missing entirely).
+        # need conversion from legacy list format (or are missing entirely), less
+        # any task live-claimed when the tree was read (task 5093).
         # Gated on `if not self.remediation_mode:` — mirrors proactive_sample_section
         # (above) because hint conversion is a general-sync activity, not a Stage 1
         # remediation task. Rendered conditionally within that gate — omitted on the
@@ -4741,9 +3572,9 @@ class TaskKnowledgeSync(BaseStage):
         # always used for the prompt template slot regardless of remediation_mode.
         hint_conversion_section = ''
         if not self.remediation_mode:
-            tasks_needing_hint_attention = [
-                t for t in visible_active if _needs_hint_attention(t)
-            ]
+            tasks_needing_hint_attention = select_tasks_needing_hint_attention(
+                visible_active, claims_read_at=tree_read_at
+            )
             if tasks_needing_hint_attention:
                 hint_conversion_section = (
                     '\n### Tasks Needing Memory Hint Attention\n'
@@ -4752,8 +3583,8 @@ class TaskKnowledgeSync(BaseStage):
                 )
 
         # FIX A — merge Mem0 active-query flags into the flagged section.
-        # _query_stage2_flags is best-effort: search failures yield ([], [], [], []) internally.
-        # Returns a Stage2FlagPartition with four fields:
+        # _query_stage2_flags is best-effort: search failures yield ([], [], [], [], []) internally.
+        # Returns a Stage2FlagPartition with five fields:
         #   .current          — markers whose run_id matches the current run, OR whose
         #                       Mem0 created_at is within the run window (task-1369 guard)
         #   .stale_missing_run_id_ids  — prior-cycle markers with absent/empty run_id
@@ -4761,6 +3592,8 @@ class TaskKnowledgeSync(BaseStage):
         #   .rescued_ids      — ids of markers rescued by the run-window guard (subset of
         #                       .current); single source of truth for the rescued count
         #                       (task-1381, replaces the re-derivation over active_flags)
+        #   .carried_forward_ids — prior-run markers kept in .current because their run's
+        #                       Stage 2 agent did not complete (task 5984)
         # Both stale buckets contain only genuine prior-cycle residue (in-window same-
         # cycle markers are rescued to .current by the run-window guard) and are simply
         # excluded from `current` below, so they are never rendered to the LLM. They are
@@ -4793,17 +3626,15 @@ class TaskKnowledgeSync(BaseStage):
                 'run-window sweep guard disabled this cycle',
                 extra={'project_id': self.project_id, 'run_id': self._current_run_id},
             )
-        # Stash on the instance (task-2047 Gap 2) so run() can forward this cycle's
-        # run_window_start into the task_count_snapshot write/verify helpers
-        # (_write_task_count_snapshot / _verify_task_count_snapshot_written) after
-        # super().run() returns — mirrors the _current_run_id stash pattern. Stays
-        # None (set at the top of run()) when the journal lookup above failed or
-        # returned a non-datetime started_at, which disables the run-window guard
-        # and falls those helpers back to their window-agnostic behaviour.
-        self._run_window_start = run_window_start
+        carry_forward_run_ids = await trailing_incomplete_agent_run_ids(
+            getattr(self.memory, 'recon_ledger', None),
+            self.project_id,
+            self.stage_id.value,
+        )
         partition = await _query_stage2_flags(
             self.memory, self.project_id, run_id_for_markers,
             run_window_start=run_window_start,
+            carry_forward_run_ids=carry_forward_run_ids,
         )
         active_flags = partition.current
         self._stale_missing_run_id_markers = len(partition.stale_missing_run_id_ids)
@@ -4813,6 +3644,17 @@ class TaskKnowledgeSync(BaseStage):
         # the partition predicate here, so any future change to the guard logic
         # automatically flows through to this counter without drift.
         self._rescued_in_window_markers = len(partition.rescued_ids)
+        self._markers_carried_forward = len(partition.carried_forward_ids)
+        if self._markers_carried_forward:
+            logger.info(
+                'reconciliation.stage2_markers_carried_forward',
+                extra={
+                    'project_id': self.project_id,
+                    'run_id': run_id_for_markers,
+                    'count': self._markers_carried_forward,
+                    'owed_run_ids': sorted(carry_forward_run_ids),
+                },
+            )
 
         surviving = active_flags  # active-query path is pass-through (no scope filter)
 
@@ -4826,7 +3668,7 @@ class TaskKnowledgeSync(BaseStage):
         # single GC pass (:func:`_gc_recon_markers`, called from run()) on its
         # TTL/terminal-task schedule rather than an immediate same-cycle
         # delete.  FIX D therefore only fires on Stage 1 re-flags surviving
-        # within the current run_id.
+        # within the current run_id, and on carried-forward markers (task 5984).
         surviving_ids = [f['id'] for f in surviving]
 
         persistence_counts = await _track_flag_persistence(
@@ -5004,7 +3846,9 @@ class TaskKnowledgeSync(BaseStage):
                 stale_ids,
             )
 
-        known_projects_section = self._format_known_projects_section()
+        known_projects_section = render_known_projects_section(
+            self.known_projects, current_project_id=self.project_id
+        )
 
         # Step 5 in the Your Task block below prescribes a PLAIN ADDITIVE
         # attach (append=True, metadata_mode OMITTED) for every task in the
@@ -5047,14 +3891,15 @@ class TaskKnowledgeSync(BaseStage):
 
 ### Recently Completed Tasks
 {recently_completed_text}
-{provenance_section}{proactive_sample_section}{done_audit_section}{hint_conversion_section}{live_workflow_section}
+{provenance_section}{proactive_sample_section}{done_audit_section}{gate_audit_section}{hint_conversion_section}{required_sections}
 
 ## Your Task
 Reconcile task state against memory:
 1. For completed tasks: verify knowledge was captured. If sparse, search for related memories \
 to check context, then write appropriate memories.
 2. For tasks whose assumptions were invalidated by Stage 1 findings: modify, re-scope, or \
-delete tasks. Update dependent tasks.
+cancel tasks as the system prompt's cancelling rules direct: `{GET_CANCEL_CHILDREN_TOOL}` first, \
+then one `set_task_status` carrying `children`.
 3. For AI-generated tasks: cross-reference against knowledge graph for factual consistency.
 4. Attach memory_hints to tasks that would benefit from knowledge context at execution time. \
 Use entity references + semantic queries, NOT inline content. Request the ADDITIVE merge by \
@@ -5071,40 +3916,57 @@ list-format row to the canonical `{{entities, queries}}` dict shape. Do NOT use 
 6. Proactively review the **Proactive Task Sample** regardless of Stage 1 findings: check \
 in-progress tasks for completion knowledge to capture, blocked tasks for unblock conditions \
 that may now be met, and done tasks for missing knowledge capture. **For each done task, \
-call count_memories_by_metadata(project_id, {{'task_id': str(task_id), 'stage2_suppress': True}}) \
+call `count_memories_by_metadata(project_id=..., filters={{'task_id': str(task_id), 'stage2_suppress': True}})` \
 FIRST** — if count > 0, skip the task entirely (no search, no write, no finding).
 7. Check if any knowledge implies new tasks should be created or existing tasks unblocked.
 8. Hints on completed tasks are static — don't update them.
-9. When you have completed your work, produce your final structured report as your response.
 
-{_STAGE2_PROJECT_ID_GUIDELINE.format(project_id=self.project_id)}
+{PROJECT_ID_GUIDELINE.format(project_id=self.project_id)}
 Use project_root="{self.project_root}" for tasks scoped to this project.
 For cross-project routing see "Known Projects" above.
 """
 
-    def _format_known_projects_section(self) -> str:
-        """Render the cross-project routing context for the Stage 2 LLM.
+    async def _build_live_workflow_section(
+        self, filtered: FilteredTaskTree, tree_read_at: datetime,
+    ) -> str:
+        """Return the Live-Workflow Signals section for *filtered*, or ``''``.
 
-        Emits a ``### Known Projects`` markdown section listing every
-        configured project_id and its project_root, marking the current
-        one.  Returns the empty string when fewer than two projects are
-        known — there is no "cross-project" dimension to surface in that
-        case, and the section would only add noise.
+        Takes the payload's RESOLVED tree — harness-injected or self-fetched by
+        :meth:`assemble_payload` — and the instant it was read, which is why it
+        is not a zero-arg reader of ``self.filtered_task_tree`` like Stage 1's
+        same-named renderer. Claimant heartbeats are aged at *tree_read_at*,
+        not at render time (task 6027). An empty active list renders ``''``
+        with no I/O.
         """
-        known = self.known_projects
-        if len(known) < 2:
-            return ''
-        # Stable ordering: current project first, then alphabetical.
-        ordered = [(self.project_id, known[self.project_id])] if self.project_id in known else []
-        for pid in sorted(p for p in known if p != self.project_id):
-            ordered.append((pid, known[pid]))
-        # Pad the project_id column to a consistent width for readability.
-        width = max(len(pid) for pid, _ in ordered)
-        lines = []
-        for pid, root in ordered:
-            marker = '  (current)' if pid == self.project_id else ''
-            lines.append(f'- {pid:<{width}}  → {root}{marker}')
-        return '\n### Known Projects (for cross-project routing)\n' + '\n'.join(lines) + '\n'
+        return await render_live_workflow_section(
+            filtered.active_tasks, self.scope.project_root, claims_read_at=tree_read_at,
+            max_worktree_age_hours=self.config.live_workflow_max_worktree_age_hours,
+        )
+
+    async def _render_required_sections(
+        self, filtered: FilteredTaskTree, tree_read_at: datetime,
+    ) -> str:
+        """Render every inference-bearing payload section for *filtered*, in registry order.
+
+        Every Stage-2 payload builder MUST interpolate this — enforced
+        structurally by
+        ``tests/reconciliation/test_stage2_payload_section_parity.py``. See
+        :attr:`REQUIRED_SECTIONS` for which sections qualify.
+
+        Renderers receive the payload's resolved *filtered* tree AND
+        *tree_read_at*, the instant it was read (harness-injected, or stamped
+        after the self-fetch), because :meth:`assemble_payload` may self-fetch
+        the tree rather than use the harness-injected attribute. Each renderer
+        keeps its own conditional-empty contract, so ``''`` is a normal result
+        and no separator is added. The sections render on remediation passes
+        too: the harness sets the tree there as well.
+        """
+        return ''.join(
+            [
+                await getattr(self, section.renderer)(filtered, tree_read_at)
+                for section in self.REQUIRED_SECTIONS
+            ]
+        )
 
     @staticmethod
     def _warn_if_count_tasks_mismatch(
@@ -5187,15 +4049,14 @@ class IntegrityCheck(BaseStage):
         prior_reports: list[StageReport],
         run_id: str,
         model: str | None = None,
-        resume_session_id: str | None = None,
     ) -> StageReport:
         """Execute Stage 3 and post-process with task-dump spot-check.
 
         Calls super().run() first (LLM agent + report extraction), then:
-        1. Applies filter_blocked_snapshot_findings() to suppress false-positive
-           task-count snapshot findings for projects with blocked-by-design write
-           paths (e.g. autopilot_video).  Records
-           report.stats['blocked_snapshot_findings_dropped'] = before - after.
+        1. Applies filter_task_count_snapshot_findings() to drop false-positive
+           findings that a task-count snapshot is missing or stale (no project
+           keeps one).  Records
+           report.stats['task_count_snapshot_findings_dropped'] = before - after.
         2. Applies filter_false_phantom_task_creation_flags() to drop
            phantom-tasks_created findings corroborated by a task that was
            legitimately created in a different known project via cross-project
@@ -5207,7 +4068,10 @@ class IntegrityCheck(BaseStage):
            missing or stale, for projects whose ceiling is retired-by-design
            (e.g. autopilot_video; task 2818/2826).  Records
            report.stats['contamination_ceiling_findings_dropped'] = before - after.
-        4. Calls record_task_dump_spot_check() to record a non-destructive
+        4. Calls scan_cross_run_citations() and appends one finding per
+           confirmed-absent mem0 citation on a settled run's finding, recording
+           the scan's stage3_cross_run_* stats (task 5749).
+        5. Calls record_task_dump_spot_check() to record a non-destructive
            observability stat when the cached task tree contains contamination
            signals.
 
@@ -5215,22 +4079,19 @@ class IntegrityCheck(BaseStage):
         """
         report = await super().run(
             events, watermark, prior_reports, run_id, model=model,
-            resume_session_id=resume_session_id,
         )
 
-        # Layer 3 (finding-side) gate for blocked-snapshot false positives.
+        # Layer 3 (finding-side) gate for task-count snapshot false positives.
         # Mirrors the filter_stale_count_snapshot_corrections idiom in
-        # MemoryConsolidator.run() (stages/memory_consolidator.py:115-150).
+        # stages/memory_consolidator.py::MemoryConsolidator.run.
         if report.items_flagged:
             _before = len(report.items_flagged)
-            report.items_flagged = filter_blocked_snapshot_findings(
-                report.items_flagged, project_id=self.project_id
-            )
-            report.stats['blocked_snapshot_findings_dropped'] = (
+            report.items_flagged = filter_task_count_snapshot_findings(report.items_flagged)
+            report.stats['task_count_snapshot_findings_dropped'] = (
                 _before - len(report.items_flagged)
             )
         else:
-            report.stats['blocked_snapshot_findings_dropped'] = 0
+            report.stats['task_count_snapshot_findings_dropped'] = 0
 
         # Layer 3 (finding-side) gate for false phantom-tasks_created findings
         # (task-2525): drop a finding only when a cited task is positively
@@ -5265,13 +4126,19 @@ class IntegrityCheck(BaseStage):
         else:
             report.stats['contamination_ceiling_findings_dropped'] = 0
 
+        scan = await scan_cross_run_citations(
+            self.journal, self.memory, project_id=self.project_id
+        )
+        report.items_flagged.extend(build_dangling_citation_finding(r) for r in scan.dangling)
+        report.stats.update(scan.as_stats(STAGE_STAT_PREFIX[self.stage_id]))
+
         self.record_task_dump_spot_check(report)
         return report
 
     def record_task_dump_spot_check(self, report: StageReport) -> None:
         """Spot-check the harness-injected filtered_task_tree for contamination signals.
 
-        If self.filtered_task_tree is set, builds a synthetic raw-dump dict from the
+        If self.filtered_task_tree is set and was really fetched, builds a synthetic raw-dump dict from the
         tree's task lists, runs detect_task_dump_contamination against it, and — when
         contamination is detected — records report.stats['task_dump_spot_check'] and
         emits a WARNING for operator triage.
@@ -5280,10 +4147,10 @@ class IntegrityCheck(BaseStage):
         Only records the stat key when contaminated=True (clean cycles leave stats
         untouched, matching the Stage 1 census-inconsistency pattern).
         """
-        if self.filtered_task_tree is None:
+        tree = available_tree(self.filtered_task_tree)
+        if tree is None:
             return
 
-        tree = self.filtered_task_tree
         # Build a synthetic dump from the tree's task lists, stamping self.project_id so
         # the dump mirrors what get_tasks now returns (task-1661 envelope stamp).
         #
@@ -5331,6 +4198,9 @@ class IntegrityCheck(BaseStage):
             flagged.extend(stage2_report.items_flagged)
 
         flagged_text = _format_flagged(flagged, run_stage='stage3')
+        known_projects_section = render_known_projects_section(
+            self.known_projects, current_project_id=self.project_id
+        )
 
         return f"""## Stage 3: Cross-System Integrity Check
 ## Project: {self.project_id}
@@ -5342,18 +4212,17 @@ class IntegrityCheck(BaseStage):
 {_format_report(stage2_report)}
 
 ### Items Flagged for Cross-System Verification ({len(flagged)})
-{flagged_text}
+{flagged_text}{known_projects_section}
 
 ## Your Task
 Verify consistency across all three systems:
 1. Spot-check: do recently modified tasks align with current memory state?
 2. Spot-check: do recently written memories align with task state?
 3. For flagged items: investigate and classify as consistent/inconsistent.
-4. Report all findings. Inconsistencies found here will be addressed in the next cycle's \
-Stage 1 and Stage 2.
-5. When you have completed your work, produce your final structured report as your response.
+4. Record each inconsistency with `mcp__recon-report__add_finding`. Inconsistencies found here \
+will be addressed in the next cycle's Stage 1 and Stage 2.
 
-{_STAGE3_PROJECT_ID_GUIDELINE.format(project_id=self.project_id)}
+{PROJECT_ID_GUIDELINE.format(project_id=self.project_id)}
 Use project_root="{self.project_root}" for tasks scoped to this project.
 """
 
@@ -5366,6 +4235,7 @@ def _format_report(report: StageReport | None) -> str:
         f'Stage: {report.stage.value}\n'
         f'Duration: {duration:.1f}s | LLM calls: {report.llm_calls} | '
         f'Tokens: {report.tokens_used}\n'
+        f'Agent outcome: {report.agent_outcome or "unrecorded"}\n'
         f'Stats: {json.dumps(report.stats, default=str)}\n'
         f'Items flagged: {len(report.items_flagged)}'
     )
@@ -5410,16 +4280,12 @@ def _flag_content_fingerprint(item: dict) -> str | None:
     polled recon_report_systemic finding (keyed on ``description``).
 
     Deliberately NOT a call site of
-    :func:`~fused_memory.reconciliation.flag_dedup.compute_content_fingerprint_signature`:
+    :func:`~fused_memory.reconciliation.flag_identity.compute_content_fingerprint_signature`:
     that helper is gated on ``task_id``/``cited_tasks`` being absent and
     returns a ``(fp, flag_type)`` tuple for marker write/match in
     ``dedup_flags``, whereas this helper is ungated (any item with non-blank
     text qualifies, regardless of task_id) and returns the bare ``fp`` for a
-    same-cycle payload-assembly join. Both delegate to the same underlying
-    :func:`~fused_memory.reconciliation.flag_dedup._content_fingerprint` /
-    :func:`~fused_memory.reconciliation.flag_dedup._normalize_content_description`
-    primitives — if that normalization contract ever changes, cross-check
-    both call sites so the two dedup keys don't silently drift apart.
+    same-cycle payload-assembly join.
 
     Text is read as ``item.get('content') or item.get('description') or ''``
     so either field name resolves to the same fingerprint for identical text
@@ -5432,9 +4298,7 @@ def _flag_content_fingerprint(item: dict) -> str | None:
     Pure, sync, no I/O.
     """
     text = str(item.get('content') or item.get('description') or '')
-    if not _normalize_content_description(text):
-        return None
-    return _content_fingerprint(text)
+    return content_fingerprint(text) if normalize_description(text) else None
 
 
 def _format_flagged(
@@ -5455,9 +4319,11 @@ def _format_flagged(
     stage-specific shortfall warning.
 
     Edge case: if the very first item's JSON alone exceeds *budget_chars*, a
-    truncated fragment is always rendered (with a ``… [item truncated]`` marker)
-    so the LLM receives at least some signal rather than an opaque footer-only
-    body.  ``rendered`` stays 0 (the fragment is not a full render) and the
+    truncated fragment is always rendered so the LLM receives at least some
+    signal rather than an opaque footer-only body.  The fragment is cut by
+    ``shared/elision.py::elide_at_word``, whose counted marker keeps the line
+    within *budget_chars*; a budget too small to hold that marker raises its
+    ``ValueError``.  ``rendered`` stays 0 (the fragment is not a full render) and the
     warning's ``extra`` includes ``first_item_fragmented=True`` so
     callers/telemetry can distinguish fragmented-first-item from all-dropped.
     """
@@ -5477,11 +4343,8 @@ def _format_flagged(
                 # First item alone exceeds the budget.  Always show at least a
                 # truncated fragment so the LLM has some signal rather than an
                 # opaque footer-only body.
-                marker = '… [item truncated]'
-                available = budget_chars - len('- ') - len(marker)
-                if available > 0:
-                    lines.append(f'- {json_str[:available]}{marker}')
-                    first_item_fragmented = True
+                lines.append(f'- {elide_at_word(json_str, budget_chars - len("- "))}')
+                first_item_fragmented = True
             dropped = len(items) - idx
             # Footer shows only items that are completely absent (not the
             # fragmented first item, which already appears as a truncated line).
@@ -5726,7 +4589,7 @@ def _select_proactive_sample(tasks: Iterable[dict], n: int) -> list[dict]:
     filter_task_tree already pre-validates to be dict-only.
     """
     # Import from task_filter — the single source of truth for status priority
-    from fused_memory.reconciliation.task_filter import _STATUS_PRIORITY  # noqa: PLC0415
+    from fused_memory.reconciliation.task_filter import _STATUS_PRIORITY
 
     def sort_key(t: dict) -> tuple[int, int]:
         status = t.get('status', 'pending')
@@ -5776,6 +4639,24 @@ def _needs_hint_attention(task: dict) -> bool:
     if isinstance(task_hints, list):
         return True
     return not task_hints
+
+
+def select_tasks_needing_hint_attention(
+    tasks: Iterable[dict], *, claims_read_at: datetime
+) -> list[dict]:
+    """The tasks rendered as ``### Tasks Needing Memory Hint Attention``.
+
+    A task claimed by a live orchestrator run is left out, because a Stage 2
+    hint write would race that run's own metadata writers (task 5093). Claim
+    freshness is judged at *claims_read_at*, the instant the task snapshot was
+    read, not at wall clock.
+    """
+    return [
+        t
+        for t in tasks
+        if _needs_hint_attention(t)
+        and not has_live_claimant(t, claims_read_at, DEFAULT_CLAIMANT_HEARTBEAT_TTL)
+    ]
 
 
 async def _run_briefing_known_gaps_script(project_root: ProjectRoot) -> list[dict] | None:
@@ -5855,7 +4736,7 @@ async def _run_briefing_known_gaps_script(project_root: ProjectRoot) -> list[dic
         return None
 
 
-async def _queue_briefing_refresh_tasks(
+async def queue_briefing_refresh_tasks(
     taskmaster: TaskBackendProtocol,
     project_root: ProjectRoot,
     mismatches: list[dict],
@@ -5863,6 +4744,10 @@ async def _queue_briefing_refresh_tasks(
     run_id: str = '',
 ) -> dict:
     """Create 'Refresh briefing: remove task N from known_gaps' tasks for each mismatch.
+
+    Each mismatch is a dict carrying the ``task_id`` still listed in a
+    briefing's known_gaps, its ``subproject``, its ``title``, and the gap
+    text ``what``; one refresh task is filed per mismatch.
 
     Skips creation when a task with status 'pending' and the same canonical title
     already exists (exact-title de-dup, case-sensitive string equality).

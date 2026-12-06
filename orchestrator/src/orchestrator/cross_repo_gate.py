@@ -35,22 +35,22 @@ and explained in :func:`classify_cross_repo`'s docstring.  The stamp survives
 here only as an owner-NAMING fallback (:func:`_resolve_owner`), which is reached
 only once one of the two real legs has already fired.
 
-KNOWN DUPLICATION: :func:`_extract_metadata` is the fourth hand-copy of the
-dict-or-JSON-string metadata coercion (``Scheduler._normalize_task_metadata``,
-``substrate_gate.carries_substrate_probe`` / ``extract_probe_set``,
-``TaskInterceptor._extract_metadata_dict``).  Unifying them into one shared
-dependency-light helper needs edits in packages this task does not hold, so it
-is filed as a follow-up; until it lands, a wire-format change is a four-site
-audit and this copy's tri-state contract (below) is the one that differs.
+Task metadata is read through ``shared.task_metadata_wire.coerce_task_metadata``,
+whose unreadable (``None``) result is what defines :data:`SKIP` here.
+
+The module also renders the L1 text a BLOCK verdict is filed with
+(:func:`block_escalation_text`), so the claim each signal licenses lives beside
+the signal's definition rather than in the harness that files it.
 """
 
 from __future__ import annotations
 
-import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from shared.task_metadata_wire import coerce_task_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +65,11 @@ SKIP = 'skip'     # metadata PRESENT but UNREADABLE — never "verified clean"
 # Signal names recorded on a blocking verdict.
 SIGNAL_MARKER = 'cross_repo_marker'
 SIGNAL_ALL_FILES_FOREIGN = 'all_files_foreign'
+# Marks the fail-closed verdict built when classify_cross_repo raises; not a leg that fired.
+SIGNAL_CLASSIFY_ERROR = 'classify_error'
+
+# The crash's traceback is logged under this line, and its L1 tells the operator to search for it.
+_CLASSIFY_ERROR_LOG_LINE = 'cross_repo_gate: classify_cross_repo raised for task %s'
 
 
 # ---------------------------------------------------------------------------
@@ -86,6 +91,8 @@ class CrossRepoVerdict:
             guess a project name from a path.  An honest "unresolved" in the L1
             beats a placeholder a human would have to disbelieve.
         signals: The evidence legs that fired, e.g. ``('cross_repo_marker',)``.
+            The one exception is :data:`SIGNAL_CLASSIFY_ERROR`, which marks an
+            UNVERIFIED verdict (the classifier raised), not a leg that fired.
         foreign_paths: The declared entries the path-containment leg judged
             foreign (empty when no path evidence was weighed).
         reason: Human-readable explanation, rendered into the L1 detail.
@@ -103,56 +110,22 @@ class CrossRepoVerdict:
         return self.verdict == BLOCK
 
 
-# ---------------------------------------------------------------------------
-# Metadata extraction
-# ---------------------------------------------------------------------------
+def classify_error_verdict(task_id: str, exc: Exception) -> CrossRepoVerdict:
+    """Log *exc*'s traceback and return the fail-CLOSED verdict for a crashed classify.
 
-
-def _extract_metadata(task: dict[str, Any]) -> dict[str, Any] | None:
-    """Return ``task['metadata']`` as a dict, or None when PRESENT-but-unreadable.
-
-    Applies the same JSON-string→dict coercion as
-    ``substrate_gate.carries_substrate_probe`` / ``extract_probe_set`` (and
-    ``Scheduler._normalize_task_metadata``) so both dispatch gates read task
-    metadata through identical rules — a wire-format change cannot make one
-    gate see a marker the other misses.  (See the module docstring's KNOWN
-    DUPLICATION note: "identical rules" is currently maintained by hand.)
-
-    Three-way, and the distinction is load-bearing for both callers:
-
-    * ``{}`` when metadata is ABSENT or ``None`` — readable, declares nothing.
-      This is the ordinary shape of most tasks, so it must be SILENT: it is not
-      a defect, and treating it as one would warn on every metadata-free
-      dispatch and admit every such task to the gate.
-    * a dict — read fine, weigh whatever it carries.
-    * ``None`` when metadata is PRESENT but cannot be read as a dict: a non-dict
-      value, a string that fails to parse, or a string decoding to a non-dict.
-      Callers must treat this as "no evidence readable", never "carries
-      nothing" — that is the whole of the SKIP contract.
-
-    Note this differs from ``Scheduler._normalize_task_metadata``, which
-    collapses BOTH the absent and the unreadable case to ``{}`` (loudly, since
-    task 3121).  The distinction is kept here because the gate's SKIP verdict
-    is defined by it.
+    Nothing about the task was read, so it names no owner and no paths; its
+    only signal is :data:`SIGNAL_CLASSIFY_ERROR`.  The log line is the one its
+    L1 (:func:`block_escalation_text`) tells the operator to search for.
     """
-    raw = task.get('metadata')
-
-    if raw is None:
-        return {}
-
-    if isinstance(raw, str):
-        try:
-            parsed = json.loads(raw)
-        except (json.JSONDecodeError, TypeError, ValueError):
-            return None
-        if not isinstance(parsed, dict):
-            return None
-        return parsed
-
-    if not isinstance(raw, dict):
-        return None
-
-    return raw
+    crash = f'{type(exc).__name__}: {exc}'
+    logger.warning(_CLASSIFY_ERROR_LOG_LINE + ': %s', task_id, crash, exc_info=exc)
+    return CrossRepoVerdict(
+        verdict=BLOCK,
+        owner_project=None,
+        signals=(SIGNAL_CLASSIFY_ERROR,),
+        foreign_paths=(),
+        reason=f'cross-repo unverifiable / classify_cross_repo raised {crash}',
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -188,9 +161,10 @@ def carries_cross_repo_signal(task: dict[str, Any]) -> bool:
     marker does.  Returning False there would be the sharper version of the same
     defect — the gate would silently skip a task whose markers it could not
     read, which is precisely the outcome :data:`SKIP` exists to make loud.  So
-    the tri-state of :func:`_extract_metadata` is honored end to end: absent
-    metadata (``{}``) is the ordinary shape and stays out of the gate silently;
-    present-but-unreadable enters it.
+    the tri-state of ``shared.task_metadata_wire.coerce_task_metadata`` is
+    honored end to end: absent metadata (``{}``) is the ordinary shape of most
+    tasks and stays out of the gate silently — admitting it would warn on every
+    metadata-free dispatch — while present-but-unreadable enters it.
 
     ``'possible_scope_mismatch'`` is NOT a signal here.  It cannot contribute to
     a block (see :func:`classify_cross_repo` — there is no leg for it), so
@@ -205,7 +179,7 @@ def carries_cross_repo_signal(task: dict[str, Any]) -> bool:
 
     Never raises — it runs on every dispatch and must not take down a slot.
     """
-    meta = _extract_metadata(task)
+    meta = coerce_task_metadata(task.get('metadata'))
     if meta is None:
         # Present but unreadable — admit it so the gate reports a loud SKIP.
         return True
@@ -314,7 +288,7 @@ def _all_entries_foreign(entries: list[str], root: Path) -> bool:
     Imported function-locally (mirroring workflow.py's call site) so this
     module stays import-light at module scope — it runs on every dispatch.
     """
-    from orchestrator.merge_gates import is_cross_repo_task  # noqa: PLC0415
+    from orchestrator.merge_lane.gates import is_cross_repo_task
 
     return is_cross_repo_task(entries, root, None)
 
@@ -380,7 +354,8 @@ def classify_cross_repo(
     wave a task through with no trace that its markers could not be read, which
     is precisely the no-silent-fail-soft failure this gate exists to prevent.
     ABSENT metadata is a different thing entirely — it is readable and simply
-    declares nothing, so it is a silent ALLOW (see :func:`_extract_metadata`).
+    declares nothing, so it is a silent ALLOW (see
+    ``shared.task_metadata_wire.coerce_task_metadata``).
 
     In production the scheduler normalizes ``task['metadata']`` to a dict at the
     wire boundary (``Scheduler._normalize_task_metadata``, itself loud since
@@ -395,9 +370,9 @@ def classify_cross_repo(
     additionally fails CLOSED should that ever prove wrong.
     """
     root = Path(project_root)
-    meta = _extract_metadata(task)
+    raw = task.get('metadata')
+    meta = coerce_task_metadata(raw)
     if meta is None:
-        raw = task.get('metadata')
         logger.warning(
             'cross_repo_gate: task %s metadata is not a readable dict '
             '(type=%s, repr=%.200r) — classifying SKIP; markers, if any, were '
@@ -457,3 +432,112 @@ def classify_cross_repo(
         foreign_paths=foreign_paths,
         reason='; '.join(reasons),
     )
+
+
+# ---------------------------------------------------------------------------
+# L1 escalation text
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class BlockEscalationText:
+    """The summary and detail a BLOCK verdict's L1 is filed with (untruncated)."""
+
+    summary: str
+    detail: str
+
+
+def block_escalation_text(task_id: str, verdict: CrossRepoVerdict) -> BlockEscalationText:
+    """Render the L1 text for a BLOCK *verdict* on *task_id*.
+
+    A classifier crash established nothing about the task, so it gets its own
+    rendering; every other BLOCK is a misfile rendered by what its signals prove.
+
+    Raises:
+        ValueError: *verdict* is not a BLOCK — there is nothing to file.
+    """
+    if not verdict.blocked:
+        raise ValueError(
+            f'block_escalation_text requires a BLOCK verdict; '
+            f'got verdict={verdict.verdict!r} for task {task_id}'
+        )
+    if SIGNAL_CLASSIFY_ERROR in verdict.signals:
+        return _classify_error_text(task_id, verdict)
+    return _misfile_text(task_id, verdict)
+
+
+def _misfile_text(task_id: str, verdict: CrossRepoVerdict) -> BlockEscalationText:
+    owner = verdict.owner_project
+    signals = tuple(verdict.signals or ())
+
+    # Claim exactly what the evidence establishes, and no more.
+    #
+    # The path-containment leg proves only "every declared path is absolute
+    # and resolves outside project_root" — with no cross-project registry it
+    # CANNOT distinguish a sibling project's checkout from a path that
+    # belongs to no project at all (~/.claude/skills/…, /etc/…, a stray
+    # $HOME path).  Asserting foreign OWNERSHIP there, and telling the
+    # operator to refile under "the owning project", would be unactionable
+    # advice for a task whose paths have no owner.  _resolve_owner already
+    # refuses to invent a name; this prose holds the same line.
+    #
+    # The marker leg is different: metadata.cross_repo is the submit path's
+    # own assertion that the declared files ARE owned elsewhere, so ownership
+    # may be stated as fact even when nothing named the owner.
+    if owner:
+        claim = f'declares work owned by {owner}'
+        remedy = (
+            f'The fix is to refile this task under {owner} (and cancel or '
+            f're-scope this one), not to unblock it here.'
+        )
+    elif SIGNAL_MARKER in signals:
+        claim = 'declares work owned by another project (owner unresolved)'
+        remedy = (
+            'The submit path marked this task cross-repo but named no owner '
+            '(no metadata.cross_repo_project companion). The fix is to identify '
+            'the owning project and refile the task there, not to unblock it here.'
+        )
+    else:
+        claim = "declares only paths outside this orchestrator's project_root"
+        remedy = (
+            'This gate has no cross-project registry, so it CANNOT tell whether '
+            'these paths belong to another project or to no project at all. Two '
+            'remedies, depending on which it is: refile the task under the owning '
+            'project if one owns them, or correct metadata.files to the in-tree '
+            'paths this task actually delivers. Do not simply unblock it here.'
+        )
+
+    summary = f'CROSS_REPO_MISFILE: task {task_id} {claim}'
+    paths = '\n'.join(f'  - {path}' for path in verdict.foreign_paths) or '  (none declared)'
+    detail = (
+        f'Dispatch-time cross-repo admission gate blocked this task BEFORE any '
+        f'agent spun up.\n'
+        f'Owning project: {owner if owner else "UNRESOLVED — nothing in the task metadata named it"}\n'
+        f'Signals: {", ".join(signals) or "(none)"}\n'
+        f'Observed: {verdict.reason}\n'
+        f'Paths judged outside project_root:\n{paths}\n'
+        f'This orchestrator owns a single project_root and cannot legitimately land '
+        f'work outside it. {remedy}'
+    )
+    return BlockEscalationText(summary=summary, detail=detail)
+
+
+def _classify_error_text(task_id: str, verdict: CrossRepoVerdict) -> BlockEscalationText:
+    summary = (
+        f'CROSS_REPO_UNVERIFIED: task {task_id} could not be checked: the cross-repo '
+        f'classifier could not run, so nothing about its paths was established'
+    )
+    detail = (
+        'Dispatch-time cross-repo admission gate blocked this task BEFORE any agent '
+        'spun up, because classify_cross_repo raised and the gate fails CLOSED.\n'
+        f'Signals: {", ".join(verdict.signals)}\n'
+        f'Observed: {verdict.reason}\n'
+        'Nothing about this task was established: no owner was sought and no declared '
+        'path was judged. This block is NOT evidence that the task is misfiled, so do '
+        'not refile, re-scope or cancel it on this L1. '
+        'The fix is in the orchestrator: find the traceback logged as '
+        f'"{_CLASSIFY_ERROR_LOG_LINE % task_id}", fix the '
+        'classifier or the metadata shape that crashed it, then unblock the task so '
+        'the gate can run again.'
+    )
+    return BlockEscalationText(summary=summary, detail=detail)

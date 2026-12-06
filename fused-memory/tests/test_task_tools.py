@@ -10,8 +10,15 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 import yaml
+from reconciliation.harness_fixtures import open_harness
+from shared.filing_origin import FILED_FROM_PROJECT_KEY
 
+from fused_memory.middleware.cross_project_provenance import cross_project_line
+from fused_memory.middleware.task_text_write_guard import text_fp_of
+from fused_memory.reconciliation.active_runs import ActiveRunRegistry
 from fused_memory.server.tools import create_mcp_server
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 _TOOLS_LOGGER = 'fused_memory.server.tools'
 
@@ -191,6 +198,7 @@ async def test_update_task_param_forwarding(
         'dependencies': None,
         'agent_id': None,
         'client_op_id': None,
+        'expected_text_fp': None,
     }
     expected_kwargs = {**base_kwargs, **expected_overrides}
     task_interceptor.update_task.assert_called_once_with(**expected_kwargs)
@@ -419,7 +427,7 @@ async def test_update_task_replace_retires_a_key_on_a_done_task_across_surfaces(
     key; dropping done_provenance is refused with the same canonical dict the
     interceptor returns. Metadata is sent as a dict, so the tool's own
     json.dumps coercion is on the path."""
-    from _fm_helpers import _init_git_repo
+    from _fm_git_repos import _init_git_repo
 
     from fused_memory.backends.task_backend_errors import done_provenance_via_update_task_error
     from fused_memory.middleware.task_interceptor import interceptor_write_succeeded
@@ -472,6 +480,99 @@ async def test_update_task_replace_retires_a_key_on_a_done_task_across_surfaces(
     assert 'stale_key' not in task['metadata']
     assert task['metadata']['done_provenance'] == stamped['done_provenance']
     assert task['metadata']['files'] == ['x.py']
+
+
+async def _seed_task_with_done_provenance(interceptor, root: str) -> dict:
+    """Add task 1 carrying a done_provenance and return its stored metadata."""
+    await interceptor.taskmaster.add_task(
+        project_root=root, title='T',
+        metadata=json.dumps({
+            'done_provenance': {'kind': 'merged', 'commit': 'a' * 40},
+            'files': ['x.py'],
+        }),
+    )
+    return (await interceptor.get_task('1', root))['metadata']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('payload', 'received'),
+    [('not json{', 'invalid_json'), ('"bare"', 'string'), ('7', 'number')],
+)
+async def test_update_task_non_object_metadata_rejection_byte_identical_across_surfaces(
+    real_task_stack, tmp_path, payload, received,
+):
+    """A metadata payload that is not a JSON object is refused with the same
+    canonical dict through the MCP tool and the interceptor, and the stored
+    blob, done_provenance included, is left untouched (task 6130).
+
+    The payloads are ones FastMCP's argument pre-parse hands to the tool body
+    as strings; '[]' and 'null' are decoded before the tool runs and are
+    pinned separately below."""
+    from fused_memory.backends.task_backend_errors import metadata_not_an_object_error
+    from fused_memory.middleware.task_interceptor import interceptor_write_succeeded
+
+    server, interceptor = real_task_stack
+    root = str(tmp_path)
+    before = await _seed_task_with_done_provenance(interceptor, root)
+
+    dict_tools = await server._tool_manager.call_tool(
+        'update_task', {'id': '1', 'project_root': root, 'metadata': payload},
+    )
+    dict_interceptor = await interceptor.update_task(
+        '1', root, metadata=payload, metadata_mode='replace',
+    )
+
+    expected = metadata_not_an_object_error('1', received)
+    assert dict_tools == expected, f'tools.py surface diverged from canonical shape: {dict_tools}'
+    assert dict_interceptor == expected, (
+        f'interceptor surface diverged from canonical shape: {dict_interceptor}'
+    )
+    assert interceptor_write_succeeded(dict_tools) is False
+    assert interceptor_write_succeeded(dict_interceptor) is False
+    assert (await interceptor.get_task('1', root))['metadata'] == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('payload', ['[]', '["a"]'])
+async def test_update_task_array_metadata_fails_mcp_argument_validation(
+    real_task_stack, tmp_path, payload,
+):
+    """'[]' is the payload that wiped done_provenance in the original bug
+    (task 6130). Through the MCP tool, FastMCP's argument pre-parse decodes it
+    to a list, which fails argument validation before the tool body runs, and
+    the stored blob, done_provenance included, is left untouched."""
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    server, interceptor = real_task_stack
+    root = str(tmp_path)
+    before = await _seed_task_with_done_provenance(interceptor, root)
+
+    with pytest.raises(ToolError, match=r'validation errors? for update_taskArguments\nmetadata\.'):
+        await server._tool_manager.call_tool(
+            'update_task', {'id': '1', 'project_root': root, 'metadata': payload},
+        )
+    assert (await interceptor.get_task('1', root))['metadata'] == before
+
+
+@pytest.mark.asyncio
+async def test_update_task_null_metadata_reads_as_omitted_at_mcp_surface(
+    real_task_stack, tmp_path,
+):
+    """Through the MCP tool, a 'null' metadata payload is decoded to an
+    omitted metadata argument (task 6130): the call writes no metadata, so the
+    stored blob, done_provenance included, is left untouched. With no other
+    field it is a fieldless call, which task 4867 refuses instead of
+    reporting a success that wrote nothing."""
+    server, interceptor = real_task_stack
+    root = str(tmp_path)
+    before = await _seed_task_with_done_provenance(interceptor, root)
+
+    result = await server._tool_manager.call_tool(
+        'update_task', {'id': '1', 'project_root': root, 'metadata': 'null'},
+    )
+    assert result['error_type'] == 'NoFieldsToUpdateError', result
+    assert (await interceptor.get_task('1', root))['metadata'] == before
 
 
 @pytest.mark.asyncio
@@ -683,6 +784,36 @@ async def test_update_task_status_none_still_allowed(
     task_interceptor.update_task.assert_called_once()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'ignored_arguments',
+    [{}, {'append': True}, {'metadata_mode': 'merge'}, {'tag': 'master'}],
+    ids=['bare', 'append-only', 'metadata_mode-only', 'tag-only'],
+)
+async def test_update_task_with_no_mutating_field_returns_typed_error(
+    real_task_stack, tmp_path, ignored_arguments,
+):
+    """Task 4867: a fieldless update_task reports failure, never ``updated``.
+
+    esc-3147-7 and esc-3671-7 came from a misnamed ``metadata`` argument being
+    dropped, so the call wrote nothing and still reported success. The
+    refusal reaches callers as the same ``error_type`` dict every other raw
+    backend refusal uses, through the real tool, interceptor and backend. No
+    task is created: the refusal is a floor that precedes the row lookup.
+    """
+    server, _interceptor = real_task_stack
+
+    result = await server._tool_manager.call_tool(
+        'update_task',
+        {'id': '1', 'project_root': str(tmp_path), **ignored_arguments},
+    )
+
+    assert result['error_type'] == 'NoFieldsToUpdateError', result
+    assert result['error'].startswith('TASKMASTER_TOOL_ERROR: '), result
+    assert 'metadata' in result['error'], result
+    assert 'updated' not in result, result
+
+
 # ------------------------------------------------------------------
 # Defensive tool registration (always registered, even without Taskmaster)
 # ------------------------------------------------------------------
@@ -823,6 +954,10 @@ async def test_set_task_status_accepts_merge_deferred(
         reopen_reason=None,
         agent_id=None,
         client_op_id=None,
+        deferral=None,
+        expected_stamped_at=None,
+        restamp_only=False,
+        release_holder=False,
     )
 
 
@@ -925,7 +1060,121 @@ async def test_update_task_accepts_agent_id_and_forwards_existing_kwargs_unchang
         dependencies=None,
         agent_id='recon-stage-7',
         client_op_id=None,
+        expected_text_fp=None,
     )
+
+
+@pytest.mark.asyncio
+async def test_update_task_forwards_expected_text_fp_verbatim(
+    mcp_server_with_tasks, task_interceptor,
+):
+    await mcp_server_with_tasks._tool_manager.call_tool(
+        'update_task',
+        {
+            'id': '1',
+            'project_root': '/project',
+            'details': 'New body.',
+            'expected_text_fp': 'tfp:abc',
+        },
+    )
+
+    _, kwargs = task_interceptor.update_task.call_args
+    assert kwargs['expected_text_fp'] == 'tfp:abc'
+
+
+async def _real_backend_task(real_task_stack, tmp_path, details: str):
+    from _fm_git_repos import _init_git_repo
+
+    server, interceptor = real_task_stack
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    _init_git_repo(repo)
+    root = str(repo)
+    await interceptor.taskmaster.add_task(
+        project_root=root, title='T', description='Summary.', details=details,
+    )
+
+    async def read() -> dict:
+        return await server._tool_manager.call_tool(
+            'get_task', {'id': '1', 'project_root': root},
+        )
+
+    async def write(**params: object) -> dict:
+        return await server._tool_manager.call_tool(
+            'update_task',
+            {
+                'id': '1', 'project_root': root,
+                'agent_id': 'recon-stage-task_knowledge_sync', **params,
+            },
+        )
+
+    return read, write
+
+
+@pytest.mark.asyncio
+async def test_two_recon_writers_on_one_read_cannot_clobber_each_other(
+    real_task_stack, tmp_path,
+):
+    """Task 4650's user-observable signal: two writers compose against the
+    same read; the first lands and reads back, the second is refused instead
+    of overwriting it, and lands only after re-reading."""
+    read, write = await _real_backend_task(real_task_stack, tmp_path, 'Original body.')
+
+    token_a = (await read())['task_text_fp']
+    token_b = (await read())['task_text_fp']
+
+    landed_a = await write(details='Body from writer A.', expected_text_fp=token_a)
+    assert landed_a['text_verified'] is True, landed_a
+
+    refused_b = await write(details='Body from writer B.', expected_text_fp=token_b)
+    assert refused_b['error_type'] == 'TaskTextBaseStale', refused_b
+    assert (await read())['details'] == 'Body from writer A.'
+
+    reread = await read()
+    landed_b = await write(
+        details=reread['details'] + ' Amended by writer B.',
+        expected_text_fp=reread['task_text_fp'],
+    )
+    assert landed_b['text_verified'] is True, landed_b
+    assert (await read())['details'] == 'Body from writer A. Amended by writer B.'
+
+
+@pytest.mark.asyncio
+async def test_a_recon_append_onto_description_hears_the_backend_floor_first(
+    real_task_stack, tmp_path,
+):
+    read, write = await _real_backend_task(real_task_stack, tmp_path, 'Original body.')
+
+    refused = await write(description='More summary.', append=True)
+
+    assert refused['error_type'] == 'AppendUnsupportedFieldError', refused
+    assert (await read())['description'] == 'Summary.'
+
+
+@pytest.mark.asyncio
+async def test_a_recon_details_append_reads_back_verified_on_the_real_backend(
+    real_task_stack, tmp_path,
+):
+    read, write = await _real_backend_task(real_task_stack, tmp_path, 'Original body.')
+
+    landed = await write(details='Appended section.', append=True)
+
+    assert landed['text_verified'] is True, landed
+    assert (await read())['details'] == 'Original body.\n\nAppended section.'
+
+
+@pytest.mark.asyncio
+async def test_a_recon_trimming_replace_reads_back_verified_on_the_real_backend(
+    real_task_stack, tmp_path,
+):
+    read, write = await _real_backend_task(
+        real_task_stack, tmp_path, 'Para A. Para B is a false premise.',
+    )
+
+    landed = await write(details='Para A.', expected_text_fp=(await read())['task_text_fp'])
+
+    assert landed['text_verified'] is True, landed
+    assert (await read())['details'] == 'Para A.'
 
 
 # ------------------------------------------------------------------
@@ -1721,7 +1970,7 @@ async def test_resolve_ticket_idempotent_passthrough_strips_whitespace(
 
     The MCP wire schema enforces ``ticket: str``, so int passthrough is
     only meaningful at the interceptor layer; it's covered by the
-    ``_looks_like_task_id`` unit tests in test_task_interceptor.py.
+    ``looks_like_task_id`` unit tests in shared/tests/test_task_submit.py.
     """
     from unittest.mock import AsyncMock
     task_interceptor.resolve_ticket = AsyncMock()
@@ -2015,6 +2264,33 @@ async def test_get_task_stamps_project_id(mcp_server_with_tasks, task_intercepto
 
 
 @pytest.mark.asyncio
+async def test_get_task_carries_the_task_text_fingerprint(
+    mcp_server_with_tasks, task_interceptor,
+):
+    row = {'id': '4650', 'description': 'Summary.', 'details': 'Body.', 'status': 'pending'}
+    task_interceptor.get_task = AsyncMock(return_value=row)
+
+    result = await mcp_server_with_tasks._tool_manager.call_tool(
+        'get_task', {'id': '4650', 'project_root': '/project'},
+    )
+
+    assert result['task_text_fp'] == text_fp_of(row)
+
+
+@pytest.mark.asyncio
+async def test_get_task_error_carries_no_task_text_fingerprint(
+    mcp_server_with_tasks, task_interceptor,
+):
+    task_interceptor.get_task = AsyncMock(return_value={'error': 'Task 4650 not found'})
+
+    result = await mcp_server_with_tasks._tool_manager.call_tool(
+        'get_task', {'id': '4650', 'project_root': '/project'},
+    )
+
+    assert 'task_text_fp' not in result
+
+
+@pytest.mark.asyncio
 async def test_remove_dependency_qualified_not_ticket_rejected_and_forwarded(
     mcp_server_with_tasks, task_interceptor,
 ):
@@ -2046,57 +2322,54 @@ _FIVE_TASKS = [
 ]
 
 
-@pytest.mark.asyncio
-async def test_get_tasks_pagination_slices_and_reports_metadata(
-    mcp_server_with_tasks, task_interceptor
-):
-    """get_tasks with page_size slices the task list and attaches a pagination envelope.
+def _page_seam(tasks: list[dict], total: int) -> AsyncMock:
+    return AsyncMock(return_value={'tasks': tasks, 'total': total})
 
-    Provenance stamps (project_id, project_root) must survive pagination.
-    Three sub-scenarios in one fixture setup:
-      (a) first page  → tasks 1-2, has_more=True
-      (b) last page   → task 5 only, has_more=False
-      (c) beyond end  → empty list, returned=0, has_more=False
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('offset', 'page', 'has_more'),
+    [(0, _FIVE_TASKS[:2], True), (4, _FIVE_TASKS[4:], False), (10, [], False)],
+)
+async def test_get_tasks_pagination_reads_its_window_from_the_page_seam(
+    mcp_server_with_tasks, task_interceptor, offset, page, has_more,
+):
+    """get_tasks with page_size asks get_task_page for the window and wraps it unchanged.
+
+    The store applies the window, so the unpaged get_tasks read is never
+    made. Provenance stamps (project_id, project_root) and the pagination
+    envelope survive; the page seam's total is not copied to the top level.
     """
     task_interceptor.get_tasks = AsyncMock(return_value={'tasks': list(_FIVE_TASKS)})
+    task_interceptor.get_task_page = _page_seam(list(page), 5)
 
-    # (a) First page: offset=0, page_size=2
     result = await mcp_server_with_tasks._tool_manager.call_tool(
         'get_tasks',
-        {'project_root': '/home/leo/src/dark-factory', 'page_size': 2, 'offset': 0},
+        {
+            'project_root': '/home/leo/src/dark-factory', 'page_size': 2, 'offset': offset,
+            'statuses': ['pending'], 'fields': ['id', 'title'],
+        },
     )
-    assert result.get('tasks') == _FIVE_TASKS[:2], f'Expected first 2 tasks, got: {result.get("tasks")}'
-    assert result.get('pagination') == {
-        'total': 5,
-        'offset': 0,
-        'page_size': 2,
-        'returned': 2,
-        'has_more': True,
-    }, f'Unexpected pagination dict: {result.get("pagination")}'
-    # Provenance stamps must survive pagination
-    assert result.get('project_id') == 'dark_factory'
-    assert result.get('project_root') == '/home/leo/src/dark-factory'
 
-    # (b) Last item: offset=4, page_size=2 → only task 5
-    task_interceptor.get_tasks = AsyncMock(return_value={'tasks': list(_FIVE_TASKS)})
-    result2 = await mcp_server_with_tasks._tool_manager.call_tool(
-        'get_tasks',
-        {'project_root': '/home/leo/src/dark-factory', 'page_size': 2, 'offset': 4},
-    )
-    assert result2.get('tasks') == _FIVE_TASKS[4:], f'Expected last task, got: {result2.get("tasks")}'
-    assert result2['pagination']['returned'] == 1
-    assert result2['pagination']['has_more'] is False
-    assert result2['pagination']['total'] == 5
-
-    # (c) Past end: offset=10
-    task_interceptor.get_tasks = AsyncMock(return_value={'tasks': list(_FIVE_TASKS)})
-    result3 = await mcp_server_with_tasks._tool_manager.call_tool(
-        'get_tasks',
-        {'project_root': '/home/leo/src/dark-factory', 'page_size': 2, 'offset': 10},
-    )
-    assert result3.get('tasks') == [], f'Expected empty list, got: {result3.get("tasks")}'
-    assert result3['pagination']['returned'] == 0
-    assert result3['pagination']['has_more'] is False
+    task_interceptor.get_task_page.assert_awaited_once()
+    kwargs = task_interceptor.get_task_page.call_args.kwargs
+    assert kwargs['limit'] == 2
+    assert kwargs['offset'] == offset
+    assert kwargs['statuses'] == ['pending']
+    assert kwargs['fields'] == ['id', 'title']
+    task_interceptor.get_tasks.assert_not_awaited()
+    assert result == {
+        'tasks': page,
+        'project_id': 'dark_factory',
+        'project_root': '/home/leo/src/dark-factory',
+        'pagination': {
+            'total': 5,
+            'offset': offset,
+            'page_size': 2,
+            'returned': len(page),
+            'has_more': has_more,
+        },
+    }
 
 
 @pytest.mark.asyncio
@@ -2153,6 +2426,27 @@ async def test_get_tasks_pagination_validation_and_backward_compat(
     task_interceptor.get_tasks.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('arguments', 'named'),
+    [({'page_size': 2**63}, 'page_size'), ({'page_size': 2, 'offset': 2**63}, 'offset')],
+)
+async def test_get_tasks_rejects_a_window_count_sqlite_cannot_bind(
+    mcp_server_with_tasks, task_interceptor, arguments, named,
+):
+    """A count past SQLite's integer range is a ValidationError naming it, before the store."""
+    task_interceptor.get_task_page = _page_seam([], 0)
+
+    result = await mcp_server_with_tasks._tool_manager.call_tool(
+        'get_tasks', {'project_root': '/home/leo/src/dark-factory', **arguments},
+    )
+
+    assert result.get('error_type') == 'ValidationError', result
+    assert named in result['error']
+    assert str(2**63) in result['error']
+    task_interceptor.get_task_page.assert_not_awaited()
+
+
 # ---------------------------------------------------------------------------
 # get_tasks statuses filter (task 1758)
 # ---------------------------------------------------------------------------
@@ -2170,7 +2464,7 @@ async def test_get_tasks_status_filter_forwarded_and_composes(
     """get_tasks tool: statuses forwarded to interceptor; composes with pagination; validation.
 
     (a) statuses=['pending'] forwarded as kwarg; result tasks + provenance stamps pass through.
-    (b) statuses=['pending'] + page_size=1 → pagination slices the already-filtered list.
+    (b) statuses=['pending'] + page_size=1 → get_task_page windows the filtered population.
     (c) no statuses (default) → interceptor called with statuses=None, full result returned.
     (d) statuses=[] → forwarded as-is (NOT a ValidationError).
     (e) statuses='done' (non-list) → ValidationError, interceptor NOT awaited.
@@ -2192,12 +2486,17 @@ async def test_get_tasks_status_filter_forwarded_and_composes(
     assert result_a.get('project_id') == 'dark_factory', f'Missing project_id: {result_a}'
     assert result_a.get('project_root') == '/home/leo/src/dark-factory', f'Missing project_root: {result_a}'
 
-    # (b) Compose: statuses + page_size → pagination slices the already-filtered list
+    # (b) Compose: statuses + page_size → the page seam windows the filtered population
     task_interceptor.get_tasks = AsyncMock(return_value={'tasks': list(_PENDING_TASKS)})
+    task_interceptor.get_task_page = _page_seam(_PENDING_TASKS[:1], 2)
     result_b = await mcp_server_with_tasks._tool_manager.call_tool(
         'get_tasks',
         {'project_root': '/home/leo/src/dark-factory', 'statuses': ['pending'], 'page_size': 1},
     )
+    kwargs_b = task_interceptor.get_task_page.call_args.kwargs
+    assert (kwargs_b['statuses'], kwargs_b['limit'], kwargs_b['offset']) == (['pending'], 1, 0)
+    task_interceptor.get_tasks.assert_not_awaited()
+    assert 'total' not in result_b
     assert result_b.get('tasks') == _PENDING_TASKS[:1], (
         f'Expected first 1 task from filtered list, got: {result_b.get("tasks")}'
     )
@@ -2382,6 +2681,247 @@ async def test_submit_task_accepts_none_metadata(
     )
     assert result == {'task_id': '12'}
     task_interceptor.submit_task.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# Retired-key guard — retired_key_modules_error at the MCP boundary (task 4529)
+#
+# The unit matrix lives in test_retired_key_modules_guard.py. These drive the
+# REAL stack: a NEW submission carrying metadata.modules is rejected on both
+# creation paths and persists nothing, while update_task and commit_planning
+# stay tolerant of the historical carriers already in the corpus
+# (plans/metadata-modules-retirement-prd.md decision 3). Paths are UNOWNED by
+# any project prefix so the interceptor's path-scope guard never answers first.
+# ---------------------------------------------------------------------------
+
+
+async def _seed_modules_carrier(interceptor, root, status='pending'):
+    """Write a historical carrier straight through the backend, bypassing the
+    submit-time guard exactly as every pre-retirement record did."""
+    added = await interceptor.taskmaster.add_task(
+        project_root=root, title='Legacy carrier',
+        metadata=json.dumps({'files': ['src/a.py'], 'modules': ['src']}),
+        status=status,
+    )
+    return added['id']
+
+
+_MODULES_CARRIER_METADATA = {'modules': ['widget'], 'files': ['widget/src/widget/app.py']}
+
+
+async def _submit_carrier_shaped(server, root, planning_mode, metadata):
+    """Submit the one payload both paired tests share, varying only metadata.
+    The description quotes the retired key, which must never trip the guard."""
+    return await server._tool_manager.call_tool(
+        'submit_task',
+        {
+            'project_root': root,
+            'title': 'Declare widget scope',
+            'description': 'metadata.modules is retired; scope is declared in files',
+            'planning_mode': planning_mode,
+            'metadata': metadata,
+        },
+    )
+
+
+_ENCODINGS = pytest.mark.parametrize('encode', [dict, json.dumps], ids=['dict', 'json'])
+_CREATION_PATHS = pytest.mark.parametrize(
+    'planning_mode', [True, False], ids=['planning', 'curator'],
+)
+
+
+@_ENCODINGS
+@_CREATION_PATHS
+@pytest.mark.asyncio
+async def test_submit_task_modules_carrier_returns_retired_key_modules_error(
+    planning_mode, encode, real_task_stack, tmp_path,
+):
+    server, interceptor = real_task_stack
+    root = str(tmp_path)
+
+    result = await _submit_carrier_shaped(
+        server, root, planning_mode, encode(_MODULES_CARRIER_METADATA),
+    )
+
+    assert result.get('error_type') == 'RetiredMetadataKey', f'got {result!r}'
+    assert result['retired_key'] == 'modules'
+    assert result['replacement_key'] == 'files'
+    assert result['error']
+    assert result['hint']
+    assert 'ticket' not in result
+    assert 'task_id' not in result
+    assert await interceptor.get_statuses(root) == {}
+
+
+@_ENCODINGS
+@_CREATION_PATHS
+@pytest.mark.asyncio
+async def test_submit_task_without_modules_key_succeeds(
+    planning_mode, encode, real_task_stack, tmp_path,
+):
+    """Paired positive: the rejected payload minus ``modules`` is accepted, so
+    dropping the key is the whole fix."""
+    server, interceptor = real_task_stack
+    root = str(tmp_path)
+    metadata = {k: v for k, v in _MODULES_CARRIER_METADATA.items() if k != 'modules'}
+
+    result = await _submit_carrier_shaped(server, root, planning_mode, encode(metadata))
+
+    assert 'error' not in result, f'got {result!r}'
+    if planning_mode:
+        assert result.get('status') == 'deferred', f'got {result!r}'
+        persisted = (await interceptor.get_task(result['task_id'], root))['metadata']
+        assert persisted['files'] == metadata['files']
+        assert 'modules' not in persisted
+    else:
+        assert result['ticket'].startswith('tkt_'), f'got {result!r}'
+
+
+@pytest.mark.asyncio
+async def test_update_task_rewrite_of_existing_modules_carrier_is_not_rejected_by_retired_key_modules_error(
+    real_task_stack, tmp_path,
+):
+    """Amendments re-write an existing carrier whole, so the update path must
+    stay tolerant of the key it already holds."""
+    from fused_memory.middleware.task_interceptor import interceptor_write_succeeded
+
+    server, interceptor = real_task_stack
+    root = str(tmp_path)
+    task_id = await _seed_modules_carrier(interceptor, root)
+
+    replaced = await server._tool_manager.call_tool(
+        'update_task',
+        {
+            'id': task_id, 'project_root': root,
+            'metadata': {'files': ['src/a.py'], 'modules': ['src'], 'note': 'rewritten'},
+            'metadata_mode': 'replace',
+        },
+    )
+    assert interceptor_write_succeeded(replaced), replaced
+
+    merged = await server._tool_manager.call_tool(
+        'update_task',
+        {'id': task_id, 'project_root': root, 'metadata': {'note': 'amended'}},
+    )
+    assert interceptor_write_succeeded(merged), merged
+
+    persisted = (await interceptor.get_task(task_id, root))['metadata']
+    assert persisted['modules'] == ['src']
+    assert persisted['note'] == 'amended'
+
+
+@pytest.mark.asyncio
+async def test_commit_planning_of_modules_carrier_is_not_rejected_by_retired_key_modules_error(
+    real_task_stack, tmp_path,
+):
+    """A deferred historical carrier still commits: commit_planning releases
+    existing rows and mints no new carrier."""
+    server, interceptor = real_task_stack
+    root = str(tmp_path)
+    task_id = await _seed_modules_carrier(interceptor, root, status='deferred')
+
+    result = await server._tool_manager.call_tool(
+        'commit_planning', {'project_root': root, 'task_ids': task_id},
+    )
+
+    assert 'error' not in result, result
+    assert await interceptor.get_statuses(root, ids=[task_id]) == {task_id: 'pending'}
+
+
+# ---------------------------------------------------------------------------
+# Simple-task files guard δ — simple_task_files_error at the MCP boundary (task 4524)
+#
+# The unit matrix lives in test_simple_task_files_guard.py. These drive the
+# REAL stack: a complexity='simple' submission with no declared files is
+# rejected on both creation paths and persists nothing, while declaring files
+# (or not declaring simple) is accepted. Paths are UNOWNED by any project
+# prefix so the interceptor's path-scope guard never answers first.
+# ---------------------------------------------------------------------------
+
+
+async def _submit_simple_shaped(server, root, planning_mode, metadata):
+    """Submit the one payload the δ tests share, varying only metadata."""
+    return await server._tool_manager.call_tool(
+        'submit_task',
+        {
+            'project_root': root,
+            'title': 'Rename widget helper',
+            'description': 'Rename the widget helper for clarity',
+            'planning_mode': planning_mode,
+            'metadata': metadata,
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    'metadata',
+    [{'complexity': 'simple'}, {'complexity': 'simple', 'files': []}, {'complexity': ' Simple '}],
+    ids=['files-absent', 'files-empty', 'non-canonical-spelling'],
+)
+@_ENCODINGS
+@_CREATION_PATHS
+@pytest.mark.asyncio
+async def test_submit_task_simple_without_files_returns_simple_task_files_error(
+    planning_mode, encode, metadata, real_task_stack, tmp_path,
+):
+    server, interceptor = real_task_stack
+    root = str(tmp_path)
+
+    result = await _submit_simple_shaped(server, root, planning_mode, encode(metadata))
+
+    assert result.get('error_type') == 'SimpleTaskFilesRequired', f'got {result!r}'
+    assert result['required_key'] == 'files'
+    assert result['error']
+    assert result['hint']
+    assert 'ticket' not in result
+    assert 'task_id' not in result
+    assert await interceptor.get_statuses(root) == {}
+
+
+@_ENCODINGS
+@_CREATION_PATHS
+@pytest.mark.asyncio
+async def test_submit_task_simple_with_files_succeeds(
+    planning_mode, encode, real_task_stack, tmp_path,
+):
+    """Paired positive: the rejected payload plus ``files`` is accepted, so
+    declaring the files is the whole fix."""
+    server, interceptor = real_task_stack
+    root = str(tmp_path)
+    metadata = {'complexity': 'simple', 'files': ['widget/src/widget/app.py']}
+
+    result = await _submit_simple_shaped(server, root, planning_mode, encode(metadata))
+
+    assert 'error' not in result, f'got {result!r}'
+    if planning_mode:
+        assert result.get('status') == 'deferred', f'got {result!r}'
+        persisted = (await interceptor.get_task(result['task_id'], root))['metadata']
+        assert persisted['complexity'] == 'simple'
+        assert persisted['files'] == metadata['files']
+    else:
+        assert result['ticket'].startswith('tkt_'), f'got {result!r}'
+
+
+@pytest.mark.parametrize(
+    'metadata', [{'complexity': 'full'}, {}], ids=['full', 'no-complexity'],
+)
+@_ENCODINGS
+@_CREATION_PATHS
+@pytest.mark.asyncio
+async def test_submit_task_non_simple_without_files_is_not_rejected_by_simple_task_files_error(
+    planning_mode, encode, metadata, real_task_stack, tmp_path,
+):
+    """A fileless full-path task stays legal: its architect derives scope."""
+    server, _ = real_task_stack
+    root = str(tmp_path)
+
+    result = await _submit_simple_shaped(server, root, planning_mode, encode(metadata))
+
+    assert 'error' not in result, f'got {result!r}'
+    if planning_mode:
+        assert result.get('status') == 'deferred', f'got {result!r}'
+    else:
+        assert result['ticket'].startswith('tkt_'), f'got {result!r}'
 
 
 # ---------------------------------------------------------------------------
@@ -2615,6 +3155,7 @@ async def test_commit_planning_stamps_manifest_and_copies_delivered_checks(
         'missing_labels': [],
         'errors': [],
     }
+    assert 'manifest_stamping_action_required' not in result
 
     alpha_task = await server._tool_manager.call_tool(
         'get_task', {'id': alpha_id, 'project_root': root},
@@ -2669,6 +3210,68 @@ async def test_commit_planning_stamps_manifest_and_copies_delivered_checks(
     reloaded = yaml.safe_load(sidecar_path.read_text(encoding='utf-8'))
     by_label = {t['label']: t['task_id'] for t in reloaded['tasks']}
     assert by_label == {'alpha': int(alpha_id), 'beta': int(beta_id)}
+
+
+@pytest.mark.asyncio
+async def test_commit_planning_surfaces_unlabeled_task_without_blocking_flip(
+    real_task_stack, tmp_path,
+):
+    """A PRD-bound task whose label sits under a near-miss key never blocks
+    the flip, but the response carries a top-level action list naming it.
+    Repairing the key and re-running commit_planning on the now-pending task
+    stamps the label and clears the action list."""
+    plans_dir = tmp_path / 'plans'
+    plans_dir.mkdir()
+    sidecar_path = plans_dir / 'foo-prd.capability-manifest.yaml'
+    sidecar_path.write_text(_FOO_PRD_SIDECAR_YAML, encoding='utf-8')
+
+    server, _interceptor = real_task_stack
+    root = str(tmp_path)
+
+    submitted = await server._tool_manager.call_tool(
+        'submit_task',
+        {
+            'project_root': root,
+            'title': 'Producer alpha',
+            'planning_mode': True,
+            'metadata': {
+                'files': ['src/alpha.py'],
+                'prd_path': 'plans/foo-prd.md',
+                'prd_label': 'alpha',
+            },
+        },
+    )
+    assert submitted['status'] == 'deferred', f'got {submitted!r}'
+    task_id = submitted['task_id']
+
+    result = await server._tool_manager.call_tool(
+        'commit_planning', {'project_root': root, 'task_ids': task_id},
+    )
+
+    task = await server._tool_manager.call_tool(
+        'get_task', {'id': task_id, 'project_root': root},
+    )
+    assert task['status'] == 'pending'
+    assert result['manifest_stamping']['near_miss_keys'] == [
+        {'task_id': task_id, 'key': 'prd_label', 'value': 'alpha', 'sidecar_label': 'alpha'},
+    ]
+    action = result['manifest_stamping_action_required']
+    assert action
+    assert any(task_id in line for line in action)
+
+    await server._tool_manager.call_tool(
+        'update_task',
+        {'id': task_id, 'project_root': root, 'metadata': {'prd_task_label': 'alpha'}},
+    )
+    rerun = await server._tool_manager.call_tool(
+        'commit_planning', {'project_root': root, 'task_ids': task_id},
+    )
+
+    assert rerun['manifest_stamping']['stamped'] == ['alpha']
+    assert 'manifest_stamping_action_required' not in rerun
+    reloaded = yaml.safe_load(sidecar_path.read_text(encoding='utf-8'))
+    by_label = {t['label']: t['task_id'] for t in reloaded['tasks']}
+    assert by_label == {'alpha': int(task_id), 'beta': None}
 
 
 @pytest.mark.asyncio
@@ -3272,3 +3875,114 @@ async def test_client_op_id_defaults_to_none_when_omitted(
         f'{tool_name} must forward client_op_id=None when omitted; '
         f'got {kwargs.get("client_op_id")!r}'
     )
+
+
+# ------------------------------------------------------------------
+# submit_task cross-project provenance stamp (task 4868)
+#
+# A reconciliation run of one project filing into another names its origin
+# through the run its _causation_id carries; the boundary stamps
+# metadata.filed_from_project and opens the description with a line naming
+# both projects, so the filing never reads as the target project's own
+# (the task-3057 defect).
+# ------------------------------------------------------------------
+
+_RECON_STARTED_AT = '2026-12-05T00:00:00+00:00'
+_REIFY_RECON_PROSE = 'Filed by reify reconciliation Stage 2 (run run-reify) from Stage 1 finding f-1'
+_STAMP_KNOWN = {'dark_factory': '/srv/dark-factory', 'reify': '/srv/reify'}
+
+
+@pytest.mark.asyncio
+async def test_submit_task_stamps_another_projects_recon_filing_end_to_end(
+    real_task_stack, tmp_path,
+):
+    _server, interceptor = real_task_stack
+    root = str(tmp_path)
+    harness_dir = tmp_path / 'recon'
+    harness_dir.mkdir()
+    registry = ActiveRunRegistry()
+
+    async with open_harness(harness_dir, taskmaster=None, active_runs=registry) as harness:
+        server = create_mcp_server(
+            AsyncMock(),
+            task_interceptor=interceptor,
+            reconciliation_harness=harness,
+            known_projects={'dark_factory': root, 'reify': '/srv/reify'},
+        )
+        with registry.track('run-reify', 'reify', _RECON_STARTED_AT):
+            submitted = await server._tool_manager.call_tool(
+                'submit_task',
+                {
+                    'project_root': root,
+                    'planning_mode': True,
+                    'agent_id': 'recon-stage-task_knowledge_sync',
+                    'title': 'T',
+                    'description': _REIFY_RECON_PROSE,
+                    'metadata': {'_causation_id': 'run-reify', 'execution_class': 'code_tdd'},
+                },
+            )
+
+    assert submitted.get('status') == 'deferred', f'got {submitted!r}'
+    task = await interceptor.get_task(submitted['task_id'], root)
+    assert task['description'] == (
+        cross_project_line('reify', 'dark_factory') + '\n\n' + _REIFY_RECON_PROSE
+    )
+    assert task['metadata'][FILED_FROM_PROJECT_KEY] == 'reify'
+
+
+@pytest.mark.asyncio
+async def test_submit_task_forwards_a_recon_filing_into_its_own_project_unchanged(
+    task_interceptor, tmp_path,
+):
+    task_interceptor.submit_task = AsyncMock(return_value={'ticket': 'tkt_x'})
+    registry = ActiveRunRegistry()
+
+    async with open_harness(tmp_path, taskmaster=None, active_runs=registry) as harness:
+        server = create_mcp_server(
+            AsyncMock(),
+            task_interceptor=task_interceptor,
+            reconciliation_harness=harness,
+            known_projects=_STAMP_KNOWN,
+        )
+        with registry.track('run-df', 'dark_factory', _RECON_STARTED_AT):
+            result = await server._tool_manager.call_tool(
+                'submit_task',
+                {
+                    'project_root': _STAMP_KNOWN['dark_factory'],
+                    'agent_id': 'recon-stage-task_knowledge_sync',
+                    'title': 'T',
+                    'description': 'Own work',
+                    'metadata': {'_causation_id': 'run-df', 'execution_class': 'code_tdd'},
+                },
+            )
+
+    assert 'error' not in result, f'got {result!r}'
+    kwargs = task_interceptor.submit_task.call_args.kwargs
+    assert kwargs['description'] == 'Own work'
+    assert FILED_FROM_PROJECT_KEY not in kwargs['metadata']
+
+
+@pytest.mark.asyncio
+async def test_submit_task_without_reconciliation_stamps_a_declared_origin(task_interceptor):
+    task_interceptor.submit_task = AsyncMock(return_value={'ticket': 'tkt_x'})
+    server = create_mcp_server(
+        AsyncMock(), task_interceptor=task_interceptor, known_projects=_STAMP_KNOWN,
+    )
+
+    result = await server._tool_manager.call_tool(
+        'submit_task',
+        {
+            'project_root': _STAMP_KNOWN['dark_factory'],
+            'agent_id': 'claude-interactive',
+            'title': 'T',
+            'description': 'Work from reify',
+            'metadata': {FILED_FROM_PROJECT_KEY: 'reify'},
+        },
+    )
+
+    assert 'error' not in result, f'got {result!r}'
+    kwargs = task_interceptor.submit_task.call_args.kwargs
+    assert kwargs['description'] == (
+        cross_project_line('reify', 'dark_factory') + '\n\nWork from reify'
+    )
+    assert kwargs['metadata'][FILED_FROM_PROJECT_KEY] == 'reify'

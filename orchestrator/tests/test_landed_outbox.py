@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import logging
 import stat
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -36,8 +37,13 @@ from unittest.mock import MagicMock
 import pytest
 
 from orchestrator.git_ops import GitOps
-from orchestrator.landed_outbox import LandedOutbox, LandedRow
-from orchestrator.merge_queue import SpeculativeMergeWorker
+from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow
+from orchestrator.merge_lane.vouching_verdict import (
+    ORDINARY_LANDING,
+    LandingAttribution,
+    VouchingVerdict,
+)
+from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
 # ---------------------------------------------------------------------------
 # step-1 — record() + lookup() round-trip across a simulated restart
@@ -224,7 +230,7 @@ def _restore_merge_provenance_binding():
     (not at module scope) so this fixture itself does not exist — and thus
     cannot break collection — until step-10 defines MergeProvenance.
     """
-    from orchestrator.landed_outbox import MergeProvenance
+    from orchestrator.merge_lane.landed_outbox import MergeProvenance
 
     original = MergeProvenance._outbox
     yield
@@ -237,7 +243,7 @@ class TestMergeProvenanceFacade:
     def test_lookup_with_nothing_bound_returns_none(
         self, _restore_merge_provenance_binding: None,
     ) -> None:
-        from orchestrator.landed_outbox import MergeProvenance
+        from orchestrator.merge_lane.landed_outbox import MergeProvenance
 
         MergeProvenance._outbox = None  # explicit: nothing bound
         assert MergeProvenance.lookup('42') is None
@@ -245,7 +251,7 @@ class TestMergeProvenanceFacade:
     def test_lookup_routes_to_bound_outbox(
         self, tmp_path: Path, _restore_merge_provenance_binding: None,
     ) -> None:
-        from orchestrator.landed_outbox import MergeProvenance
+        from orchestrator.merge_lane.landed_outbox import MergeProvenance
 
         outbox = LandedOutbox(tmp_path / 'landed_outbox.json')
         row = LandedRow(task_id='42', branch_tip_sha='a', advanced_sha='b', landed_at=1.0)
@@ -270,7 +276,7 @@ class TestMergeProvenanceConsume:
     def test_consume_prunes_bound_outbox_durably(
         self, tmp_path: Path, _restore_merge_provenance_binding: None,
     ) -> None:
-        from orchestrator.landed_outbox import MergeProvenance
+        from orchestrator.merge_lane.landed_outbox import MergeProvenance
 
         path = tmp_path / 'landed_outbox.json'
         outbox = LandedOutbox(path)
@@ -290,7 +296,7 @@ class TestMergeProvenanceConsume:
     def test_consume_with_nothing_bound_is_noop(
         self, _restore_merge_provenance_binding: None,
     ) -> None:
-        from orchestrator.landed_outbox import MergeProvenance
+        from orchestrator.merge_lane.landed_outbox import MergeProvenance
 
         MergeProvenance._outbox = None  # explicit: nothing bound
         # Fail-safe: must not raise (mirrors lookup's unbound contract).
@@ -299,7 +305,7 @@ class TestMergeProvenanceConsume:
     def test_consume_absent_id_is_idempotent_noop(
         self, tmp_path: Path, _restore_merge_provenance_binding: None,
     ) -> None:
-        from orchestrator.landed_outbox import MergeProvenance
+        from orchestrator.merge_lane.landed_outbox import MergeProvenance
 
         outbox = LandedOutbox(tmp_path / 'landed_outbox.json')
         MergeProvenance.bind(outbox)
@@ -321,7 +327,7 @@ class TestSpeculativeMergeWorkerHoldsLandedOutbox:
     def test_worker_holds_and_binds_landed_outbox(
         self, tmp_path: Path, _restore_merge_provenance_binding: None,
     ) -> None:
-        from orchestrator.landed_outbox import MergeProvenance
+        from orchestrator.merge_lane.landed_outbox import MergeProvenance
 
         git_ops = MagicMock(spec=GitOps)
         git_ops.project_root = tmp_path
@@ -402,6 +408,82 @@ class TestLandedOutboxSchemaDrift:
 
         assert outbox.lookup('bad-non-dict') is None
         assert outbox.all() == []
+
+
+# ---------------------------------------------------------------------------
+# task 7810 — a landed row carries which request landed and on whose verdict
+# ---------------------------------------------------------------------------
+
+
+class TestLandedRowChainFacts:
+    """The write-ahead row carries the chain facts across a restart, so the
+    startup recovery can finalize a landing that SIGTERM cut off between the
+    advance and the finalize."""
+
+    def test_chain_facts_survive_reopen(self, tmp_path: Path) -> None:
+        path = tmp_path / 'landed_outbox.json'
+        row = LandedRow(
+            task_id='42',
+            branch_tip_sha='aaa',
+            advanced_sha='bbb',
+            landed_at=123.0,
+            request_id='mr-link',
+            attribution=LandingAttribution(
+                landed_via_chain=1,
+                vouched_by=VouchingVerdict(request_id='mr-tip', merge_sha='tipsha', host='laptop'),
+            ),
+        )
+
+        LandedOutbox(path).record(row)
+        reopened = LandedOutbox(path)
+
+        assert reopened.lookup('42') == row
+        assert reopened.all() == [row]
+
+    def test_legacy_row_loads_with_no_chain_facts(self, tmp_path: Path) -> None:
+        path = tmp_path / 'landed_outbox.json'
+        path.write_text(
+            json.dumps({'7': {'branch_tip_sha': 'a', 'advanced_sha': 'b', 'landed_at': 1.0}}),
+            encoding='utf-8',
+        )
+
+        row = LandedOutbox(path).lookup('7')
+
+        assert row == LandedRow(
+            task_id='7', branch_tip_sha='a', advanced_sha='b', landed_at=1.0,
+            request_id=None, attribution=ORDINARY_LANDING,
+        )
+
+    @pytest.mark.parametrize(
+        'vouched_by',
+        ['not-a-mapping', {'merge_sha': 'tipsha', 'host': 'laptop'}],
+        ids=['non-mapping', 'missing-request-id'],
+    )
+    def test_malformed_vouch_is_dropped_as_schema_drift(
+        self, tmp_path: Path, caplog, vouched_by: object,
+    ) -> None:
+        path = tmp_path / 'landed_outbox.json'
+        path.write_text(
+            json.dumps({
+                'bad-vouch': {
+                    'branch_tip_sha': 'a',
+                    'advanced_sha': 'b',
+                    'landed_at': 1.0,
+                    'request_id': 'mr-link',
+                    'landed_via_chain': 1,
+                    'vouched_by': vouched_by,
+                },
+            }),
+            encoding='utf-8',
+        )
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+            outbox = LandedOutbox(path)
+
+        assert outbox.lookup('bad-vouch') is None
+        assert outbox.all() == []
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert any('bad-vouch' in m and 'schema-drifted' in m for m in warnings), warnings
 
 
 # ---------------------------------------------------------------------------
@@ -547,8 +629,6 @@ class TestDelegatesToSharedAtomicWriter:
 
     def test_fail_open_boundary_is_unchanged(self, tmp_path: Path, caplog) -> None:
         """A delegated OSError increments save_failures, logs ERROR, escapes nothing."""
-        import logging
-
         import shared.safe_io as _safe_io
 
         outbox = LandedOutbox(tmp_path / 'landed_outbox.json')

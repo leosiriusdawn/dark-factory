@@ -35,17 +35,20 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
+from _delivered_check_fixtures import install_delivered_check_script, script_check
 from _recording_event_store import _RecordingEventStore
 from escalation.queue import EscalationQueue
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.harness import Harness
+
+pytestmark = pytest.mark.medium
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Import-resolution smoke test (prerequisite pre-1)
@@ -141,37 +144,11 @@ def _commit_marker(project_root: Path, rel_path: str, token: str) -> str:
     return _run_git(project_root, 'rev-parse', 'main').stdout.strip()
 
 
-def _write_exec_script(project_root: Path, rel_path: str, body: str) -> None:
-    """Write *body* to *rel_path* under *project_root* and mark it
-    executable (0o755) — the real recovery leg of row 7: a missing script
-    produces a genuine ``FileNotFoundError`` from the subprocess spawn
-    (-> ``DeliveredCheckResult.ERRORED``); writing + chmod-ing it here makes
-    the real (unmocked) runner succeed on the very next tick. Deliberately
-    NOT committed to git — the script kind is evaluated against the WORKING
-    CHECKOUT, not the committed ``main`` tree (unlike the grep kind; see
-    ``orchestrator.delivered_checks``'s module docstring).
-    """
-    target = project_root / rel_path
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(body, encoding='utf-8')
-    os.chmod(target, 0o755)
-
-
 def _grep_check(name: str, token: str, paths: list[str]) -> dict:
     """Build a grep-kind ``delivered_checks`` entry — the same shape
     gamma's ``commit_planning`` stamps from a capability-manifest sidecar
     (``fused-memory/tests/test_manifest_stamping.py``)."""
     return {'name': name, 'kind': 'grep', 'pattern': token, 'expect': 'present', 'paths': paths}
-
-
-def _script_check(name: str, script_rel_path: str, *, timeout_secs: float = 5) -> dict:
-    """Build a script-kind ``delivered_checks`` entry — the same shape
-    gamma's ``commit_planning`` stamps from a capability-manifest sidecar's
-    script capability."""
-    return {
-        'name': name, 'kind': 'script', 'script': script_rel_path,
-        'args': [], 'timeout_secs': timeout_secs,
-    }
 
 
 class _LocalDepMcpSession:
@@ -252,7 +229,12 @@ class _LocalDepMcpSession:
 
 
 def _register_producer(
-    session: _LocalDepMcpSession, task_id: str, *, status: str, checks: list[dict],
+    session: _LocalDepMcpSession,
+    task_id: str,
+    *,
+    status: str,
+    checks: list[dict],
+    metadata: dict | None = None,
 ) -> dict:
     """Append a producer task carrying ``metadata.delivered_checks`` to the
     session's in-memory task list. *status* is 'done' or 'cancelled' —
@@ -266,13 +248,20 @@ def _register_producer(
         'metadata': {
             'files': [f'local_dep/producer_{task_id}.py'],
             'delivered_checks': checks,
+            **(metadata or {}),
         },
     }
     session.tasks.append(task)
     return task
 
 
-def _register_dependent(session: _LocalDepMcpSession, task_id: str, *, dep_id: str) -> dict:
+def _register_dependent(
+    session: _LocalDepMcpSession,
+    task_id: str,
+    *,
+    dep_id: str,
+    metadata: dict | None = None,
+) -> dict:
     """Append a pending dependent task with a single LOCAL dependency on
     *dep_id* to the session's in-memory task list. ``metadata.files`` is a
     unique plain file path so ``ModuleLockTable.try_acquire`` succeeds."""
@@ -281,7 +270,7 @@ def _register_dependent(session: _LocalDepMcpSession, task_id: str, *, dep_id: s
         'title': f'Dependent task {task_id}',
         'status': 'pending',
         'dependencies': [{'id': dep_id}],
-        'metadata': {'files': [f'local_dep/dependent_{task_id}.py']},
+        'metadata': {'files': [f'local_dep/dependent_{task_id}.py'], **(metadata or {})},
     }
     session.tasks.append(task)
     return task
@@ -399,10 +388,10 @@ class TestRealGitGrepGate:
         project_root = _init_git_repo(tmp_path, marker_rel_path=_MARKER_REL_PATH_34)
         session = _LocalDepMcpSession()
         _register_producer(
-            session, 'P34', status='done',
+            session, '9034', status='done',
             checks=[_grep_check(_CAP_NAME_34, _CAP_TOKEN_34, [_MARKER_REL_PATH_34])],
         )
-        _register_dependent(session, 'D34', dep_id='P34')
+        _register_dependent(session, '9134', dep_id='9034')
 
         harness = _build_harness(project_root, session, tmp_path / 'escalations')
 
@@ -416,7 +405,7 @@ class TestRealGitGrepGate:
             'row 4: a delivered_check_gate_held event must be recorded for '
             'the withheld dependent'
         )
-        assert harness.scheduler._streak_delivered_hold.value('D34') >= 1, (
+        assert harness.scheduler._streak_delivered_hold.value('9134') >= 1, (
             'row 4: _streak_delivered_hold must bump for the withheld dependent'
         )
 
@@ -424,7 +413,7 @@ class TestRealGitGrepGate:
         _commit_marker(project_root, _MARKER_REL_PATH_34, _CAP_TOKEN_34)
 
         result = await _run_tick(harness)
-        assert result == 'D34', (
+        assert result == '9134', (
             f'row 3: once the real `git grep` finds the token on main, the '
             f'dependent must dispatch; got {result!r}'
         )
@@ -466,10 +455,10 @@ class TestScriptRunnerErrorFailSafe:
         project_root = _init_git_repo(tmp_path)
         session = _LocalDepMcpSession()
         _register_producer(
-            session, 'P7', status='done',
-            checks=[_script_check(_CAP_NAME_7, _SCRIPT_REL_PATH_7)],
+            session, '9007', status='done',
+            checks=[script_check(_CAP_NAME_7, _SCRIPT_REL_PATH_7)],
         )
-        _register_dependent(session, 'D7', dep_id='P7')
+        _register_dependent(session, '9107', dep_id='9007')
 
         harness = _build_harness(project_root, session, tmp_path / 'escalations')
 
@@ -486,18 +475,18 @@ class TestScriptRunnerErrorFailSafe:
                 f'tick {tick}: an ERRORED check must NOT emit a '
                 f'delivered_check_gate_held event (row 7 fail-safe contract)'
             )
-            assert harness.scheduler._streak_delivered_fail.value(('D7', 'P7')) == 0, (
+            assert harness.scheduler._streak_delivered_fail.value(('9107', '9007')) == 0, (
                 f'tick {tick}: an ERRORED check must NOT bump _streak_delivered_fail'
             )
-            assert _l2_for(harness, 'D7') == [], (
+            assert _l2_for(harness, '9107') == [], (
                 f'tick {tick}: an ERRORED check must NOT file a born-at-L2 escalation'
             )
 
         # --- real recovery: create the script as an executable exit-0 file ---
-        _write_exec_script(project_root, _SCRIPT_REL_PATH_7, '#!/bin/sh\nexit 0\n')
+        install_delivered_check_script(project_root, _SCRIPT_REL_PATH_7, '#!/bin/sh\nexit 0\n')
 
         result = await _run_tick(harness)
-        assert result == 'D7', (
+        assert result == '9107', (
             f'once the script exists and exits 0, the dependent must '
             f'dispatch; got {result!r}'
         )
@@ -534,10 +523,10 @@ class TestCancelledProducerSameLaneAsDone:
         project_root = _init_git_repo(tmp_path, marker_rel_path=_MARKER_REL_PATH_10)
         session = _LocalDepMcpSession()
         _register_producer(
-            session, 'P10', status='cancelled',
+            session, '9010', status='cancelled',
             checks=[_grep_check(_CAP_NAME_10, _CAP_TOKEN_10, [_MARKER_REL_PATH_10])],
         )
-        _register_dependent(session, 'D10', dep_id='P10')
+        _register_dependent(session, '9110', dep_id='9010')
 
         harness = _build_harness(
             project_root, session, tmp_path / 'escalations',
@@ -551,7 +540,7 @@ class TestCancelledProducerSameLaneAsDone:
                 f'tick {tick}: a cancelled dep with a failing check must '
                 f'withhold dispatch exactly like a done one; got {result!r}'
             )
-            assert _l2_for(harness, 'D10') == [], (
+            assert _l2_for(harness, '9110') == [], (
                 f'tick {tick}: no L2 escalation must exist before grace_cycles '
                 f'({_GRACE_CYCLES_10}) is reached'
             )
@@ -564,7 +553,7 @@ class TestCancelledProducerSameLaneAsDone:
             f'got {result!r}'
         )
 
-        escs = _l2_for(harness, 'D10')
+        escs = _l2_for(harness, '9110')
         assert len(escs) == 1, (
             f'expected exactly one pending born-at-L2 escalation for the '
             f'dependent on tick {_GRACE_CYCLES_10}; got {escs!r}'
@@ -572,24 +561,24 @@ class TestCancelledProducerSameLaneAsDone:
         esc = escs[0]
         assert 'DEP_CAPABILITY_NOT_DELIVERED' in esc.summary, esc.summary
         assert _CAP_NAME_10 in esc.summary, esc.summary
-        assert 'P10' in esc.summary, esc.summary
+        assert '9010' in esc.summary, esc.summary
         assert 'cancelled' in esc.summary, esc.summary
 
         d10_status = next(
-            (t['status'] for t in session.tasks if str(t.get('id')) == 'D10'), None,
+            (t['status'] for t in session.tasks if str(t.get('id')) == '9110'), None,
         )
         assert d10_status == 'blocked', (
-            f"expected D10.status=='blocked' after the grace-streak escalation; "
+            f"expected 9110.status=='blocked' after the grace-streak escalation; "
             f"got {d10_status!r}"
         )
 
         # --- land the capability + re-pend -> dispatches (trusts main, not
         # the status label) ---
         _commit_marker(project_root, _MARKER_REL_PATH_10, _CAP_TOKEN_10)
-        await _flip_status(session, 'D10', 'pending')
+        await _flip_status(session, '9110', 'pending')
 
         result = await _run_tick(harness)
-        assert result == 'D10', (
+        assert result == '9110', (
             f'once the capability lands on main, a cancelled dep must '
             f'satisfy the gate exactly like a done one; got {result!r}'
         )
@@ -625,6 +614,8 @@ def _drive_to_l2(
     check: dict,
     producer_id: str,
     dependent_id: str,
+    producer_metadata: dict | None = None,
+    dependent_metadata: dict | None = None,
 ) -> tuple[Harness, _LocalDepMcpSession]:
     """Build one producer/dependent pair on its own real git repo.
 
@@ -636,8 +627,10 @@ def _drive_to_l2(
     root.mkdir(parents=True, exist_ok=True)
     project_root = _init_git_repo(root, marker_rel_path=marker_rel_path)
     session = _LocalDepMcpSession()
-    _register_producer(session, producer_id, status='done', checks=[check])
-    _register_dependent(session, dependent_id, dep_id=producer_id)
+    _register_producer(
+        session, producer_id, status='done', checks=[check], metadata=producer_metadata,
+    )
+    _register_dependent(session, dependent_id, dep_id=producer_id, metadata=dependent_metadata)
     harness = _build_harness(
         project_root, session, escalation_dir, grace_cycles=_GRACE_CYCLES_3500,
     )
@@ -683,9 +676,9 @@ class TestAuthoringDefectIsDistinguishable:
             check=_grep_check(
                 _MISAUTHORED_CAP, _MISAUTHORED_PATTERN, [_MISAUTHORED_REL_PATH],
             ),
-            producer_id='P3500A', dependent_id='D3500A',
+            producer_id='93501', dependent_id='94501',
         )
-        bad_escs = await _tick_through_grace(bad_harness, 'D3500A')
+        bad_escs = await _tick_through_grace(bad_harness, '94501')
 
         assert len(bad_escs) == 1, bad_escs
         bad = bad_escs[0]
@@ -700,7 +693,7 @@ class TestAuthoringDefectIsDistinguishable:
         assert _MISAUTHORED_REL_PATH in bad.detail, bad.detail
 
         bad_status = next(
-            (t['status'] for t in bad_session.tasks if str(t.get('id')) == 'D3500A'), None,
+            (t['status'] for t in bad_session.tasks if str(t.get('id')) == '94501'), None,
         )
         assert bad_status == 'blocked'
 
@@ -711,9 +704,9 @@ class TestAuthoringDefectIsDistinguishable:
             check=_grep_check(
                 _UNDELIVERED_CAP, _UNDELIVERED_TOKEN, [_UNDELIVERED_REL_PATH],
             ),
-            producer_id='P3500B', dependent_id='D3500B',
+            producer_id='93502', dependent_id='94502',
         )
-        good_escs = await _tick_through_grace(good_harness, 'D3500B')
+        good_escs = await _tick_through_grace(good_harness, '94502')
 
         assert len(good_escs) == 1, good_escs
         good = good_escs[0]
@@ -724,7 +717,7 @@ class TestAuthoringDefectIsDistinguishable:
         assert 'AUTHORING DIAGNOSIS' not in good.detail, good.detail
 
         good_status = next(
-            (t['status'] for t in good_session.tasks if str(t.get('id')) == 'D3500B'), None,
+            (t['status'] for t in good_session.tasks if str(t.get('id')) == '94502'), None,
         )
         assert good_status == 'blocked'
 
@@ -753,9 +746,9 @@ class TestAuthoringDefectIsDistinguishable:
                 'expect': 'present',
                 'paths': ['src/row3500_never_created.py'],
             },
-            producer_id='P3500E', dependent_id='D3500E',
+            producer_id='93505', dependent_id='94505',
         )
-        escs = await _tick_through_grace(harness, 'D3500E')
+        escs = await _tick_through_grace(harness, '94505')
 
         assert len(escs) == 1, escs
         esc = escs[0]
@@ -764,7 +757,7 @@ class TestAuthoringDefectIsDistinguishable:
         assert 'src/row3500_never_created.py' in esc.detail, esc.detail
         assert 'AUTHORING DIAGNOSIS' not in esc.detail, esc.detail
         status = next(
-            (t['status'] for t in session.tasks if str(t.get('id')) == 'D3500E'), None,
+            (t['status'] for t in session.tasks if str(t.get('id')) == '94505'), None,
         )
         assert status == 'blocked'
 
@@ -793,9 +786,9 @@ class TestAuthoringDefectIsDistinguishable:
             check=_grep_check(
                 _MISAUTHORED_CAP, _MISAUTHORED_PATTERN, [_MISAUTHORED_REL_PATH],
             ),
-            producer_id='P3500C', dependent_id='D3500C',
+            producer_id='93503', dependent_id='94503',
         )
-        escs = await _tick_through_grace(harness, 'D3500C')
+        escs = await _tick_through_grace(harness, '94503')
 
         assert len(escs) == 1, escs
         esc = escs[0]
@@ -803,7 +796,7 @@ class TestAuthoringDefectIsDistinguishable:
         assert esc.level == 2 and esc.severity == 'critical'
         assert 'AUTHORING DIAGNOSIS' not in esc.detail, esc.detail
         status = next(
-            (t['status'] for t in session.tasks if str(t.get('id')) == 'D3500C'), None,
+            (t['status'] for t in session.tasks if str(t.get('id')) == '94503'), None,
         )
         assert status == 'blocked'
 
@@ -835,9 +828,9 @@ class TestAuthoringDefectIsDistinguishable:
             check=_grep_check(
                 _MISAUTHORED_CAP, _MISAUTHORED_PATTERN, [_MISAUTHORED_REL_PATH],
             ),
-            producer_id='P3500F', dependent_id='D3500F',
+            producer_id='93506', dependent_id='94506',
         )
-        escs = await _tick_through_grace(harness, 'D3500F')
+        escs = await _tick_through_grace(harness, '94506')
 
         assert len(escs) == 1 and 'AUTHORING DIAGNOSIS' in escs[0].detail
         assert loop_running_in_lint_thread == [False]
@@ -853,13 +846,189 @@ class TestAuthoringDefectIsDistinguishable:
             check=_grep_check(
                 _MISAUTHORED_CAP, _MISAUTHORED_PATTERN, [_MISAUTHORED_REL_PATH],
             ),
-            producer_id='P3500D', dependent_id='D3500D',
+            producer_id='93504', dependent_id='94504',
         )
-        assert len(await _tick_through_grace(harness, 'D3500D')) == 1
+        assert len(await _tick_through_grace(harness, '94504')) == 1
 
         # Re-pend and drive a second full grace arc: still exactly one open L2.
-        await _flip_status(session, 'D3500D', 'pending')
+        await _flip_status(session, '94504', 'pending')
         for _ in range(_GRACE_CYCLES_3500):
             await _run_tick(harness)
 
-        assert len(_l2_for(harness, 'D3500D')) == 1
+        assert len(_l2_for(harness, '94504')) == 1
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# TestRecordNamesTheCheckOwner — task 7514 (absorbing 4934)
+# ─────────────────────────────────────────────────────────────────────────────
+
+_OWNER_PRD = 'docs/prds/x.md'
+_OWNER_SIDECAR = 'docs/prds/x.capability-manifest.yaml'
+_OWNER_CAP = 'row7514_token_cap'
+_OWNER_TOKEN = 'ROW7514_CAPABILITY_TOKEN_V1'
+_OWNER_MARKER = 'src/row7514_marker.py'
+
+
+def _commit_owner_sidecar(project_root: Path, *, producer_id: str, check: dict) -> None:
+    doc = {
+        'prd': _OWNER_PRD,
+        'schema_version': 1,
+        'tasks': [
+            {
+                'label': 'alpha',
+                'task_id': int(producer_id),
+                'capabilities': [
+                    {
+                        'name': check['name'],
+                        'binding': 'grep for the capability token',
+                        'verdict': 'PASS',
+                        'delivered_check': {
+                            key: value for key, value in check.items() if key != 'name'
+                        },
+                    },
+                ],
+            },
+        ],
+    }
+    target = project_root / _OWNER_SIDECAR
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(yaml.safe_dump(doc, sort_keys=False), encoding='utf-8')
+    _run_git(project_root, 'add', _OWNER_SIDECAR)
+    _run_git(project_root, 'commit', '-m', 'declare the capability manifest sidecar')
+
+
+class TestRecordNamesTheCheckOwner:
+    """The L2 names the dependency that declares the failing check, as data
+    and in prose, and names the blocked dependent only to re-pend it. The
+    7085 shape: the dependent has a PRD and checks of its own, which are NOT
+    the failing ones."""
+
+    _PRODUCER = '5405'
+    _DEPENDENT = '5542'
+
+    def _check(self) -> dict:
+        return _grep_check(_OWNER_CAP, _OWNER_TOKEN, [_OWNER_MARKER])
+
+    @pytest.mark.asyncio
+    async def test_the_record_names_the_dependency_and_its_sidecar(self, tmp_path: Path) -> None:
+        check = self._check()
+        harness, session = _drive_to_l2(
+            tmp_path / 'repo', tmp_path / 'esc',
+            marker_rel_path=_OWNER_MARKER,
+            check=check,
+            producer_id=self._PRODUCER, dependent_id=self._DEPENDENT,
+            producer_metadata={'prd_path': _OWNER_PRD},
+            dependent_metadata={
+                'prd_path': 'docs/prds/other.md',
+                'delivered_checks': [_grep_check('own_cap', 'OWN_TOKEN', [_OWNER_MARKER])],
+            },
+        )
+        _commit_owner_sidecar(
+            harness.config.project_root, producer_id=self._PRODUCER, check=check,
+        )
+
+        escs = await _tick_through_grace(harness, self._DEPENDENT)
+
+        assert len(escs) == 1, escs
+        esc = escs[0]
+        assert esc.delivered_check_owner == {
+            'task_id': self._PRODUCER,
+            'check_name': _OWNER_CAP,
+            'sidecar': {'path': _OWNER_SIDECAR, 'on_main': 'declares'},
+        }
+        lines = esc.detail.splitlines()
+        assert f'Check owner: task {self._PRODUCER}, the dependency.' in esc.detail
+        assert [line for line in lines if self._DEPENDENT in line] == [lines[-1]]
+        assert lines[-1].startswith('Blocked dependents are NOT auto-re-pended')
+        assert esc.summary.startswith(
+            f'DEP_CAPABILITY_NOT_DELIVERED: task {self._DEPENDENT} — dep {self._PRODUCER} '
+            f'done but check {_OWNER_CAP!r} fails on main@'
+        )
+        status = next(t['status'] for t in session.tasks if str(t['id']) == self._DEPENDENT)
+        assert status == 'blocked'
+
+        rehydrated = EscalationQueue(tmp_path / 'esc').get(esc.id)
+        assert rehydrated is not None
+        assert rehydrated.delivered_check_owner == esc.delivered_check_owner
+
+    @pytest.mark.asyncio
+    async def test_a_removed_path_is_diagnosed_for_a_path_kind_check(self, tmp_path: Path) -> None:
+        """Task 4934's consequence: the real descriptor, not a parsed copy of
+        its rendering, reaches the lint, so a path check naming a file the
+        mainline deleted is diagnosed too."""
+        check = {
+            'name': 'row7514_path_cap',
+            'kind': 'path',
+            'expect': 'present',
+            'paths': [_OWNER_MARKER],
+        }
+        harness, _session = _drive_to_l2(
+            tmp_path / 'repo', tmp_path / 'esc',
+            marker_rel_path=_OWNER_MARKER,
+            check=check,
+            producer_id=self._PRODUCER, dependent_id=self._DEPENDENT,
+        )
+        root = harness.config.project_root
+        (root / 'src' / 'row7514_successor.py').write_text('# replacement\n', encoding='utf-8')
+        _run_git(root, 'rm', '-q', _OWNER_MARKER)
+        _run_git(root, 'add', 'src/row7514_successor.py')
+        _run_git(root, 'commit', '-m', 'delete the capability file')
+
+        escs = await _tick_through_grace(harness, self._DEPENDENT)
+
+        assert len(escs) == 1, escs
+        detail = escs[0].detail
+        assert 'AUTHORING DIAGNOSIS' in detail
+        assert 'removed_path' in detail
+        assert detail.index('AUTHORING DIAGNOSIS') < detail.index('Check owner:')
+
+    @pytest.mark.asyncio
+    async def test_an_owner_without_a_prd_path_has_no_sidecar(self, tmp_path: Path) -> None:
+        harness, _session = _drive_to_l2(
+            tmp_path / 'repo', tmp_path / 'esc',
+            marker_rel_path=_OWNER_MARKER,
+            check=self._check(),
+            producer_id=self._PRODUCER, dependent_id=self._DEPENDENT,
+        )
+
+        escs = await _tick_through_grace(harness, self._DEPENDENT)
+
+        assert len(escs) == 1, escs
+        assert escs[0].delivered_check_owner == {
+            'task_id': self._PRODUCER,
+            'check_name': _OWNER_CAP,
+            'sidecar': None,
+        }
+        assert f'Sidecar: none (task {self._PRODUCER} has no prd_path)' in escs[0].detail
+
+    @pytest.mark.asyncio
+    async def test_a_raising_verify_never_costs_the_escalation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import orchestrator.delivered_check_owner as owner_module
+
+        def _boom(*args, **kwargs):
+            raise RuntimeError('verify exploded')
+
+        monkeypatch.setattr(owner_module, 'verify_check_owner', _boom)
+        harness, session = _drive_to_l2(
+            tmp_path / 'repo', tmp_path / 'esc',
+            marker_rel_path=_OWNER_MARKER,
+            check=self._check(),
+            producer_id=self._PRODUCER, dependent_id=self._DEPENDENT,
+            producer_metadata={'prd_path': _OWNER_PRD},
+        )
+
+        escs = await _tick_through_grace(harness, self._DEPENDENT)
+
+        assert len(escs) == 1, escs
+        esc = escs[0]
+        assert esc.level == 2 and esc.severity == 'critical'
+        assert esc.delivered_check_owner == {
+            'task_id': self._PRODUCER,
+            'check_name': _OWNER_CAP,
+            'sidecar': {'path': _OWNER_SIDECAR, 'on_main': 'unverified'},
+        }
+        assert esc.detail.splitlines()[-1].startswith('Blocked dependents are NOT auto-re-pended')
+        status = next(t['status'] for t in session.tasks if str(t['id']) == self._DEPENDENT)
+        assert status == 'blocked'

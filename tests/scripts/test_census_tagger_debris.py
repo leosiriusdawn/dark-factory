@@ -3,8 +3,8 @@
 PRD task epsilon of plans/module-tagger-retirement-prd.md (decision 3). The
 census enumerates every task record carrying ``metadata.files_tagged_at`` — the
 stamp the retired module tagger left behind — across all six project corpora,
-and classifies each on three axes so DF 3113 P4a and DF 3427 can consume a
-machine-readable candidate set instead of a prose claim.
+and classifies each on three axes so a consumer can join a machine-readable
+candidate set instead of a prose claim.
 
 NO TEST HERE ASSERTS A COUNT OR TASK ID DERIVED FROM THE LIVE DATABASES.
 This norm is inherited verbatim from both sibling suites —
@@ -32,6 +32,7 @@ import sqlite3
 import subprocess
 import sys
 from collections import Counter
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -43,6 +44,7 @@ from _task_db_scan import (
 from audit_wiped_metadata_files import (
     _EVENT_PLAN_SOURCES,
     CONFIRMED_NULL_SHA_DONE_PATH,
+    EVENT_LOG_UNREAD,
     FIDELITY_FILE_LEVEL,
     FIDELITY_LOCK_LEVEL,
     NO_MERGE_EVENT,
@@ -73,9 +75,18 @@ from census_tagger_debris import (
     classify_record,
     load_scope_events,
     load_stamped_records,
+    main,
     render_markdown,
     write_artifacts,
 )
+from shared.project_id import project_id_for_root
+from shared.task_store_schema import TASK_STORE_DDL
+from shared.tasks_db_readonly import TaskDbProblem, TaskDbUnreadable
+from tasks_db_schema import columns_outside, introspect, introspect_ddl
+
+from shared import project_layout
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # The classification vocabulary and the pure three-axis classifier.
@@ -134,7 +145,7 @@ def _lock(timestamp: str, modules: tuple[str, ...], event_id: int = 1) -> ScopeE
 def test_classification_vocabulary_constants_have_exact_string_values():
     """(a) The seven labels are the artifact's public vocabulary.
 
-    DF 3113 P4a and DF 3427 will read these strings out of the committed JSON,
+    The artifact's consumers read these strings out of the committed JSON,
     so a rename is a breaking change to a consumer that cannot see this repo's
     constants. Pinning the literals here makes that breakage a failing test
     rather than a silently-unjoinable artifact.
@@ -280,7 +291,7 @@ def test_absent_evidence_is_explicitly_null_not_a_missing_key():
 # straight from metadata.files, which for a never-reconciled tagger-stamped
 # record IS the guess. A post-stamp lock is therefore an ECHO of the guess, not
 # evidence against it, and v1 was reporting the majority of live victims to
-# DF 3113 P4a / DF 3427 as already repaired.
+# the artifact's consumers as already repaired.
 #
 # Every input below is synthetic. The echo test is depth-INVARIANT by
 # construction: files_to_modules truncates each path to `depth` components, so
@@ -292,7 +303,7 @@ def test_absent_evidence_is_explicitly_null_not_a_missing_key():
 
 
 def test_lock_reconciled_is_a_third_axis_2_value_beside_the_two_v1_labels():
-    """(a) The two v1 labels KEEP their spellings — DF 3113 P4a and DF 3427
+    """(a) The two v1 labels KEEP their spellings — the artifact's consumers
     join on these strings out of the committed JSON, so renaming either would
     break a consumer that cannot see this module's constants. The new class is
     additive."""
@@ -583,7 +594,9 @@ def test_evidence_carries_the_deciding_events_fidelity_on_both_axes():
 # only), and the two test directories cannot share imports for the same reason
 # recorded in the header comment above
 # orchestrator/tests/test_deterministic_runner.py::POLLUTED_PREDICATE_OUTPUT.
-# The schemas mirror the live ones so the census exercises real column shapes.
+# The schemas mirror the live ones so the census exercises real column shapes;
+# the subset guard right after ``_make_tasks_db`` checks ``_TASKS_SCHEMA``
+# against ``shared/src/shared/task_store_schema.py::TASK_STORE_DDL``.
 #
 # Two deliberate departures from that sibling:
 #   * ``_make_runs_db`` honours an explicit per-event ``timestamp``, falling
@@ -663,6 +676,11 @@ def _make_tasks_db(dir_path: Path, rows: list[dict]) -> Path:
     finally:
         conn.close()
     return db_path
+
+
+def test_make_tasks_db_declares_only_columns_production_declares(tmp_path):
+    with closing(sqlite3.connect(_make_tasks_db(tmp_path, []))) as fixture_conn:
+        assert columns_outside(introspect(fixture_conn), introspect_ddl(TASK_STORE_DDL)) == ()
 
 
 def _make_runs_db(dir_path: Path, events: list[dict]) -> Path:
@@ -1128,7 +1146,8 @@ def test_census_record_carries_every_field_a_consumer_joins_on(tmp_path):
 
     The merge signature is the audit's own verdict over this task's
     merge_finalized history — a second, independently derived piece of
-    evidence, in the vocabulary DF 3113 P4a and DF 3427 already consume.
+    evidence, in the vocabulary audit_wiped_metadata_files.py and
+    repair_wiped_metadata_files.py already speak.
     """
     root = _make_project(
         tmp_path,
@@ -1184,28 +1203,32 @@ def test_merge_signature_defaults_to_no_merge_event_not_to_a_clean_verdict(tmp_p
     assert record.merge_signature == NO_MERGE_EVENT
 
 
-def test_a_missing_event_log_degrades_loudly_not_into_a_clean_project(tmp_path):
-    """(c) NO-SILENT-FAIL-SOFT. Without runs.db, "no scope event postdates the
-    stamp" is UNKNOWN, not measured — but every stamped record must still be
-    reported, and the coverage block must say the event log was unreadable.
-    Reporting the same rows with a silent clean verdict would tell DF 3427 the
-    tagger's guesses were never superseded, which is a claim this run did not
-    make."""
+@pytest.mark.parametrize("event_log", ["absent", "corrupt"])
+def test_an_unread_event_log_degrades_loudly_not_into_a_clean_project(tmp_path, event_log):
+    """(c) NO-SILENT-FAIL-SOFT. Without a readable runs.db, "no scope event
+    postdates the stamp" is UNKNOWN, not measured — but every stamped record
+    must still be reported, and the coverage block must say the event log was
+    unreadable. Reporting the same rows with a silent clean verdict would tell
+    a consumer the tagger's guesses were never superseded, which is a claim this
+    run did not make. The merge verdict is the audit's EVENT_LOG_UNREAD, never
+    NO_MERGE_EVENT, which claims a READ log holds no merge_finalized (INV-13)."""
     root = _make_project(
         tmp_path,
-        with_runs_db=False,
+        with_runs_db=event_log == "corrupt",
         tasks=[
             {"id": 1, "status": "pending", "metadata": {"files_tagged_at": _STAMP}},
             {"id": 2, "status": "done", "metadata": {"files_tagged_at": _STAMP}},
         ],
     )
+    if event_log == "corrupt":
+        project_layout.runs_db(root).write_bytes(b"this is not a database")
     census = census_project(str(root))
 
     assert [record.task_id for record in census.records] == [1, 2]
     for record in census.records:
         assert record.reconciliation == NEVER_RECONCILED
         assert record.wipe_signature == NO_PRIOR_SCOPE
-        assert record.merge_signature == NO_MERGE_EVENT
+        assert record.merge_signature == EVENT_LOG_UNREAD
     assert census.coverage.event_log_read is False
     assert census.coverage.stamped_records == 2
 
@@ -1214,18 +1237,20 @@ def test_an_unreadable_tasks_db_raises_rather_than_reporting_a_partial_result(tm
     """(d) THE ONE-AUDIT-PER-ROOT-OR-RAISE CONTRACT.
 
     sweep_project_roots documents that its callback returns exactly one result
-    per root or raises sqlite3.Error, because that equality is what makes "no
-    results but some unreadable" mean precisely "every root failed" — the gate
-    exit 3 rests on. Returning a partial or empty census here would re-open the
-    false green that exit code exists to close.
+    per root or raises one of UNREADABLE_STORE_ERRORS, because that equality is
+    what makes "no results but some unreadable" mean precisely "every root
+    failed" — the gate exit 3 rests on. Returning a partial or empty census here
+    would re-open the false green that exit code exists to close.
     """
     root = tmp_path / "corrupt"
     tasks_dir = root / ".taskmaster" / "tasks"
     tasks_dir.mkdir(parents=True)
     (tasks_dir / "tasks.db").write_bytes(b"this is not a database")
 
-    with pytest.raises(sqlite3.Error):
+    with pytest.raises(TaskDbUnreadable) as refused:
         census_project(str(root))
+
+    assert refused.value.reason is TaskDbProblem.NOT_A_DATABASE
 
 
 def test_coverage_is_always_reported_even_for_a_project_with_no_stamps(tmp_path):
@@ -1365,13 +1390,31 @@ def test_an_undecided_axis_emits_fidelity_present_and_null(tmp_path):
         assert row[key]["fidelity"] is None
 
 
-def test_project_id_is_the_root_basename_with_underscores(tmp_path):
-    """The six corpora spell their ids with underscores where the directory
-    uses hyphens (solar-challenge-platform -> solar_challenge_platform). The
-    artifact must use the id spelling its consumers already key on."""
-    root = _make_project(tmp_path, name="solar-challenge-platform", tasks=[])
+def test_project_id_is_the_shared_rule_over_the_root_basename(tmp_path):
+    """The six corpora spell their ids lower-case with underscores where the
+    directory uses hyphens (Solar-Challenge-Platform -> solar_challenge_platform).
+    The artifact must use the id spelling its consumers already key on, which
+    is shared.project_id's one rule."""
+    root = _make_project(tmp_path, name="Solar-Challenge-Platform", tasks=[])
 
-    assert census_project(str(root)).coverage.project_id == "solar_challenge_platform"
+    project_id = census_project(str(root)).coverage.project_id
+
+    assert project_id == "solar_challenge_platform" == project_id_for_root(root)
+
+
+def test_a_relative_root_is_censused_under_its_directorys_id(tmp_path, monkeypatch):
+    root = _make_project(tmp_path, name="Know-Live", tasks=[])
+    monkeypatch.chdir(root)
+
+    assert census_project(".").coverage.project_id == "know_live"
+
+
+def test_main_sweeps_a_relative_project_root(tmp_path, monkeypatch, capsys):
+    root = _make_project(tmp_path, name="Know-Live", tasks=[])
+    monkeypatch.chdir(root)
+
+    assert main(["--project-root", ".", "--json"]) == EXIT_OK
+    assert "know_live" in json.loads(capsys.readouterr().out)["projects"]
 
 
 # ---------------------------------------------------------------------------
@@ -1432,7 +1475,7 @@ def test_params_says_how_the_artifact_was_produced(tmp_path):
 
 
 def test_zero_valued_classification_cells_are_present_not_omitted(tmp_path):
-    """(c) A MISSING key must not be readable as a zero. DF 3427 will read the
+    """(c) A MISSING key must not be readable as a zero. A consumer reads the
     live-victim cell straight out of this artifact; if the cell vanished when
     it hit zero, "no victims" and "the schema changed" would look identical."""
     report = build_report([_census(tmp_path, tasks=[_stamped(1, status="pending")])])
@@ -1618,10 +1661,11 @@ def test_the_markdown_says_which_file_is_authoritative(tmp_path):
     """(c) The markdown is CAPPED and the JSON is not, so the markdown must
     say so — otherwise a consumer could read a truncated table as the whole
     population."""
-    markdown = render_markdown(build_report([_census(tmp_path, tasks=[_stamped(1)])]))
+    report = build_report([_census(tmp_path, tasks=[_stamped(1)])])
+    markdown = render_markdown(report)
 
     assert "module-tagger-debris-census.json" in markdown
-    assert "3113" in markdown and "3427" in markdown
+    assert f"Consumers: {', '.join(report['params']['consumers'])}." in markdown
 
 
 def test_the_markdown_names_an_unreadable_event_log_rather_than_omitting_it(tmp_path):
@@ -2041,6 +2085,21 @@ def test_the_artifact_cannot_silently_lag_a_schema_bump(artifact):
     an old shape under a new version number. This is what forces the pair to
     move together."""
     assert artifact["schema_version"] == SCHEMA_VERSION
+
+
+def test_the_committed_artifact_carries_the_builders_static_params(artifact):
+    """A params change made without regenerating leaves consumers reading a
+    stale self-description, which is why the schema-bump test exists too."""
+    expected = build_report([])["params"]
+
+    for key in sorted(expected.keys() - {"project_roots", "regen_command"}):
+        assert artifact["params"][key] == expected[key], key
+
+
+def test_the_committed_markdown_is_the_render_of_the_committed_json(artifact):
+    """A render_markdown edit made without regenerating leaves the twin
+    describing the JSON in words the renderer no longer produces."""
+    assert render_markdown(artifact) == _ARTIFACT_MD.read_text(encoding="utf-8")
 
 
 def test_all_six_corpora_are_present_in_both_halves(artifact):

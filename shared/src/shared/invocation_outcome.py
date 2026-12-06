@@ -4,14 +4,13 @@ Consolidates the cap/near-cap/auth-failure/CLI-error/wedge classification
 logic previously scattered across ``shared.usage_gate`` (Claude/Codex/Gemini
 cap string tables, ``detect_cap_hit``) and ``shared.cli_invoke``
 (``NON_CAP_CLI_ERROR_MARKERS``, ``is_zero_output_timeout``) into one total,
-pure classifier: :func:`classify_invocation`. Text-mode callers, whose
-streams carry no structured status, get the strict auth-rejection sibling
-:func:`classify_text_auth_rejection`.
+pure classifier: :func:`classify_invocation`.
 
-This module is additive only — it does not modify ``usage_gate.py`` or
-``cli_invoke.py``. Rewiring those consumers to call ``classify_invocation``
-is a follow-up task; until then the string tables are intentionally
-duplicated between the old and new homes.
+This module is the single home of those string tables and of the
+classifier: ``usage_gate.py`` and ``cli_invoke.py`` consume them from here
+and keep no copies, which
+``shared/tests/test_invocation_outcome.py::TestSingleSourceOwnership``
+asserts.
 
 Provenance note: consolidating the auth-failure path here originally LOST the
 401/403 response-body snippet — b68eea415b (task 2134 step-4) replaced
@@ -25,7 +24,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from typing import TYPE_CHECKING
 
 # Real (non-TYPE_CHECKING) imports: BOTH predicates are CALLED by tiers below,
@@ -54,11 +53,9 @@ __all__ = [
     'ServerError',
     'ZeroOutputWedge',
     'Failure',
-    'REAL_CLI_AUTH_REJECTIONS',
-    'TextAuthRejection',
     'auth_failure_reason',
     'classify_invocation',
-    'classify_text_auth_rejection',
+    'scrub_credentials',
 ]
 
 
@@ -129,6 +126,13 @@ _CREDENTIAL_SCRUBS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 
+def scrub_credentials(text: str) -> str:
+    """Mask every ``_CREDENTIAL_SCRUBS`` shape in ``text``, in order."""
+    for pattern, replacement in _CREDENTIAL_SCRUBS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
 def _sanitise_auth_body(text: str, *, limit: int = 120) -> str:
     """Collapse ``text`` to one scrubbed line of at most ``limit`` characters.
 
@@ -144,10 +148,7 @@ def _sanitise_auth_body(text: str, *, limit: int = 120) -> str:
     ``{12,}`` match floor (``sk-ant-api03-abc`` cut to ``sk-ant-a``), which
     would silently leak the surviving prefix past a scrub applied afterwards.
     """
-    snippet = ' '.join(text.split())
-    for pattern, replacement in _CREDENTIAL_SCRUBS:
-        snippet = pattern.sub(replacement, snippet)
-    return snippet[:limit]
+    return scrub_credentials(' '.join(text.split()))[:limit]
 
 
 def auth_failure_reason(outcome: AuthFailed) -> str:
@@ -235,6 +236,18 @@ _MONTH_ABBR = {
     'dec': 12,
 }
 
+# The strptime ladder every absolute reset clock time is read through.
+_CLOCK_TIME_FORMATS = ('%I:%M %p', '%I%p', '%I:%M%p', '%I %p')
+
+# ASSUMPTION about how codex renders its usage-window reset ("... try again
+# at 1:07 PM."): in the ChatGPT login's local time, naming no zone. On the
+# factory host that is the host's local zone, which astimezone(None) resolves.
+_CODEX_RESET_ZONE: tzinfo | None = None
+
+# codex rounds that reset to the minute, so it can be parsed just after it
+# passed; within this grace it means "now", not the same time tomorrow.
+_CODEX_RESET_ROLLOVER_GRACE = timedelta(minutes=10)
+
 # ORIGIN — _parse_resets_at and _extract_cap_message below started life in
 # usage_gate.py (their regex/parsing logic originated there) and were for a
 # time forked between the two modules with no drift guard. Task 4357 retired
@@ -250,7 +263,7 @@ _MONTH_ABBR = {
 # ETA.
 #
 # Single ownership is now mechanically enforced, by
-# shared/tests/test_auth_failed.py::TestSingleResetsParserOwnership — a
+# tests/repo_guards/test_auth_failed_parser_ownership.py::TestSingleResetsParserOwnership — a
 # re-fork here or a re-export elsewhere fails it. So this pair is no longer
 # the un-guarded exception to the string tables' TestSingleSourceOwnership
 # coverage (CAP_HIT_PREFIXES / CAP_CONFIRM_KEYWORDS / NEAR_CAP_PREFIXES /
@@ -266,6 +279,7 @@ def _parse_resets_at(text: str, *, now: datetime | None = None) -> datetime | No
     - "resets in 3h" / "resets in 45m" / "resets in 2d"
     - "resets [on] Mar 30, 6pm (Europe/London)" (date + time + tz)
     - "resets 9pm (Europe/London)" / "resets 3:00 AM (US/Pacific)"
+    - codex's "try again at 1:07 PM" (no zone: host local, rollover grace)
 
     Returns ``None`` when no pattern matches — PRD 7.1.a: an unknown reset
     time must be reported as explicitly unknown, never fabricated as
@@ -319,7 +333,7 @@ def _parse_resets_at(text: str, *, now: datetime | None = None) -> datetime | No
             month = _MONTH_ABBR.get(month_str)
             if month is None:
                 raise ValueError(f'Unknown month: {month_str}')
-            for fmt in ('%I:%M %p', '%I%p', '%I:%M%p', '%I %p'):
+            for fmt in _CLOCK_TIME_FORMATS:
                 try:
                     parsed_time = datetime.strptime(time_str, fmt).time()
                     break
@@ -358,7 +372,7 @@ def _parse_resets_at(text: str, *, now: datetime | None = None) -> datetime | No
             time_str = m.group(1).strip()
             tz_str = m.group(2).strip()
             tz = zoneinfo.ZoneInfo(tz_str)
-            for fmt in ('%I:%M %p', '%I%p', '%I:%M%p', '%I %p'):
+            for fmt in _CLOCK_TIME_FORMATS:
                 try:
                     parsed_time = datetime.strptime(time_str, fmt).time()
                     break
@@ -380,6 +394,34 @@ def _parse_resets_at(text: str, *, now: datetime | None = None) -> datetime | No
         except Exception:
             pass
 
+    # codex: "... or try again at 1:07 PM." with no parenthesised zone.
+    m = re.search(
+        r'try\s+again\s+at\s+(\d{1,2}(?::\d{2})?\s*[ap]m)(?!\s*\()',
+        text,
+        re.IGNORECASE,
+    )
+    if m:
+        time_str = m.group(1).strip()
+        for fmt in _CLOCK_TIME_FORMATS:
+            try:
+                parsed_time = datetime.strptime(time_str, fmt).time()
+                break
+            except ValueError:
+                continue
+        else:
+            return None
+
+        now_local = now.astimezone(_CODEX_RESET_ZONE)
+        target = now_local.replace(
+            hour=parsed_time.hour,
+            minute=parsed_time.minute,
+            second=0,
+            microsecond=0,
+        )
+        if target < now_local - _CODEX_RESET_ROLLOVER_GRACE:
+            target += timedelta(days=1)
+        return target.astimezone(UTC)
+
     # No pattern matched: unknown reset time (PRD 7.1.a) — explicit None,
     # never a fabricated now+1h.
     return None
@@ -399,6 +441,34 @@ def _parse_resets_at(text: str, *, now: datetime | None = None) -> datetime | No
 # Defined ABOVE NON_CAP_CLI_ERROR_MARKERS because it is spliced into it.
 CLI_INPUT_REQUIRED_MARKERS = [
     'input must be provided either through stdin or as a prompt argument',
+]
+
+# An unresolvable `--resume` (task 3578). Like the --session-id collision
+# below, the CLI resolves the session id against the on-disk transcript store
+# and exits BEFORE contacting the API, so a usage cap can never be the cause.
+# Without this positive non-cap attribution the zero-cost/instant heuristic in
+# invoke_with_cap_retry reports a SYNTHETIC cap hit and churns a HEALTHY
+# account through compounding cooldowns for a local error the API never saw.
+# Shared with ``shared.cli_invoke.is_resume_rejected`` (task 5579), the gate on
+# invoke_with_cap_retry's fresh retry of a resume, so the string that rules out
+# a cap and the string that licenses discarding the session are one definition.
+#
+# A genuine rejection exits in about 1s, inside the net's 5000 ms window, so
+# this marker both prevents a synthetic cap and licenses the fresh retry
+# (task 5579). Third instance of this class, after reify-3604 (--session-id
+# collision) and the 2026-07-29 ServerError escape.
+#
+# Text and its STDERR placement MEASURED against Claude Code CLI 2.1.236 on
+# 2026-08-19, not guessed: the CLI prints
+# `No conversation found with session ID: <uuid>` on stderr and exits 1.
+# classify scans `combined = f'{stderr}\n{output}'`, so stderr is seen.
+# Re-measured on CLI 2.1.314 on 2026-10-31: identical text, stderr, exit 1,
+# empty stdout
+# (shared/src/shared/testing_resume_rejection.py::measured_resume_rejection).
+#
+# Defined ABOVE NON_CAP_CLI_ERROR_MARKERS because it is spliced into it.
+RESUME_REJECTED_MARKERS = [
+    'no conversation found with session id',
 ]
 
 # Concrete CLI/usage errors that exit instantly with no output but are NOT
@@ -425,26 +495,7 @@ NON_CAP_CLI_ERROR_MARKERS = [
     'invalid value',
     'no such file or directory',
     'permission denied',
-    # An unresolvable `--resume` (task 3578). Like the --session-id collision
-    # above, the CLI resolves the session id against the on-disk transcript
-    # store and exits BEFORE contacting the API, so a usage cap can never be the
-    # cause. Without this positive non-cap attribution the zero-cost/instant
-    # heuristic in invoke_with_cap_retry reports a SYNTHETIC cap hit and churns
-    # a HEALTHY account through compounding cooldowns for a local error the API
-    # never saw.
-    #
-    # LATENT-FRAGILITY hardening, zero live occurrences: real resume failures
-    # currently exceed the net's 5000 ms floor, so nothing is being fixed here —
-    # the fragility is that the floor is the only thing standing in the way.
-    # Third instance of this class, after reify-3604 (--session-id collision)
-    # and the 2026-07-29 ServerError escape.
-    #
-    # Text and its STDERR placement MEASURED against Claude Code CLI 2.1.236 on
-    # 2026-08-19, not guessed: the CLI prints
-    # `No conversation found with session ID: <uuid>` on stderr and exits 1.
-    # classify scans `combined = f'{stderr}\n{output}'`, so stderr is seen.
-    'no conversation found with session id',
-] + CLI_INPUT_REQUIRED_MARKERS
+] + RESUME_REJECTED_MARKERS + CLI_INPUT_REQUIRED_MARKERS
 
 # Substrings (case-insensitive) indicating the requested model does not
 # exist / is not available (task beta, plans/adaptive-model-routing-prd.md).
@@ -456,7 +507,7 @@ MODEL_NOT_FOUND_MARKERS = [
 ]
 
 # Patterns that indicate a usage cap has been hit (from Claude Code CLI
-# output). Copied from usage_gate.py:48 (CAP_HIT_PREFIXES).
+# output).
 CAP_HIT_PREFIXES = [
     "You've hit your",
     "You've used",
@@ -472,32 +523,33 @@ CAP_HIT_PREFIXES = [
 # cases.  'upgrade your plan' and 'upgrade your subscription' are natural SaaS
 # cap-message phrases unlikely to appear in non-cap contexts.  The primary
 # defense remains the CAP_HIT_PREFIXES / NEAR_CAP_PREFIXES prefix match.
-# Copied from usage_gate.py:78 (CAP_CONFIRM_KEYWORDS).
 CAP_CONFIRM_KEYWORDS = ['resets', 'usage limit', 'upgrade your plan', 'upgrade your subscription']
 
-# Patterns for near-cap warnings (pause proactively). Copied from
-# usage_gate.py:81 (NEAR_CAP_PREFIXES).
+# Patterns for near-cap warnings (pause proactively).
 NEAR_CAP_PREFIXES = [
     "You're close to",
 ]
 
-# Codex (OpenAI) cap-hit patterns. Copied from usage_gate.py:86 (CODEX_CAP_PATTERNS).
+# Codex (OpenAI) patterns that name a cap by themselves.
 CODEX_CAP_PATTERNS = [
     'usage limit reached',
-    'rate limit',
-    'quota exceeded',
     'insufficient_quota',
     'rate_limit_exceeded',
+    'hit your usage limit',  # ChatGPT usage window, measured on codex-cli 0.154.0 (task 5403)
 ]
 
-# Gemini (Google) cap-hit patterns. Copied from usage_gate.py:90 (GEMINI_CAP_PATTERNS).
+# Gemini (Google) patterns that name a cap by themselves.
 GEMINI_CAP_PATTERNS = [
-    'quota exceeded',
-    'rate limit',
     'resource exhausted',
     'RESOURCE_EXHAUSTED',
     'quota_exceeded',
 ]
+
+# A reply can use these phrases about any code, so for codex/gemini they name a cap only beside a
+# confirm keyword (the CAP_CONFIRM_KEYWORDS policy). Keywords measured from codex-cli 0.154.0's own
+# errors ("try again at/in", "Check your plan and billing details"); gemini shares them unmeasured.
+GENERIC_CAP_PHRASES = ['rate limit', 'quota exceeded']
+GENERIC_CAP_CONFIRM_KEYWORDS = ['try again', 'billing']
 
 
 def _extract_cap_message(text: str, prefix: str) -> str:
@@ -508,7 +560,7 @@ def _extract_cap_message(text: str, prefix: str) -> str:
     TestSingleSourceOwnership, which only asserts the plain string-table
     constants are single-sourced here with no mirrored copies elsewhere;
     single ownership of this function is covered by
-    ``shared/tests/test_auth_failed.py::TestSingleResetsParserOwnership``.
+    ``tests/repo_guards/test_auth_failed_parser_ownership.py::TestSingleResetsParserOwnership``.
     """
     lower = text.lower()
     idx = lower.find(prefix.lower())
@@ -519,6 +571,26 @@ def _extract_cap_message(text: str, prefix: str) -> str:
     if end == -1:
         end = min(idx + 200, len(text))
     return text[idx:end].strip()
+
+
+def _backend_cap_match(
+    combined_lower: str, standalone_patterns: list[str], strict_confirm: bool,
+) -> str | None:
+    """The codex/gemini cap pattern *combined_lower* matches, or None.
+
+    A standalone pattern wins outright; a GENERIC_CAP_PHRASES hit counts
+    only under the same regime rule as the claude guard in
+    ``classify_invocation``.
+    """
+    for pattern in standalone_patterns:
+        if pattern.lower() in combined_lower:
+            return pattern
+    confirmed = not strict_confirm or any(
+        kw in combined_lower for kw in GENERIC_CAP_CONFIRM_KEYWORDS
+    )
+    if not confirmed:
+        return None
+    return next((p for p in GENERIC_CAP_PHRASES if p in combined_lower), None)
 
 
 def classify_invocation(
@@ -610,16 +682,17 @@ def classify_invocation(
             return CliLocalError(marker=marker)
 
     # Backend-specific cap patterns checked first, ahead of the claude prefix
-    # logic below (mirrors usage_gate.py:386-397). Codex/Gemini error bodies
-    # don't carry a parseable reset time, so resets_at is always None here.
+    # logic below (mirrors usage_gate.py:386-397). codex's ChatGPT usage
+    # window names its reset ("try again at 1:07 PM"), read by _parse_resets_at.
     if backend == 'codex':
-        for pattern in CODEX_CAP_PATTERNS:
-            if pattern.lower() in combined_lower:
-                return CapHit(resets_at=None, reason=f'Codex cap hit: {pattern}')
+        pattern = _backend_cap_match(combined_lower, CODEX_CAP_PATTERNS, strict_confirm)
+        if pattern is not None:
+            return CapHit(resets_at=_parse_resets_at(combined), reason=f'Codex cap hit: {pattern}')
     elif backend == 'gemini':
-        for pattern in GEMINI_CAP_PATTERNS:
-            if pattern.lower() in combined_lower:
-                return CapHit(resets_at=None, reason=f'Gemini cap hit: {pattern}')
+        # No measured gemini cap text names a reset time, so none is parsed.
+        pattern = _backend_cap_match(combined_lower, GEMINI_CAP_PATTERNS, strict_confirm)
+        if pattern is not None:
+            return CapHit(resets_at=None, reason=f'Gemini cap hit: {pattern}')
 
     # Claude cap/near-cap detection: require both a prefix match AND a
     # secondary confirmation keyword (defence against false positives on
@@ -681,64 +754,3 @@ def classify_invocation(
         return ZeroOutputWedge()
 
     return Failure(kind='unclassified')
-
-
-@dataclass(frozen=True)
-class TextAuthRejection:
-    """One measured text-mode auth rejection.
-
-    ``message`` is the verbatim text, ``lead`` the opening a stream must start
-    with to count as this rejection, and ``status`` the HTTP status measured
-    for that text.
-    """
-
-    message: str
-    lead: str
-    status: int
-
-    def __post_init__(self) -> None:
-        if not self.lead or not self.message.startswith(self.lead):
-            raise ValueError(
-                f'lead {self.lead!r} must be a non-empty opening of message {self.message!r}'
-            )
-
-
-# The SINGLE source for text-mode auth rejections: the classifier and the
-# shared and scripts tests all read it. Add an entry only with a transcript to
-# cite. Keep the U+00B7 byte-exact.
-REAL_CLI_AUTH_REJECTIONS: tuple[TextAuthRejection, ...] = (
-    # Text-mode stdout at exit 1, 2026-09-29 legibility trickle
-    # (esc-legibility-trickle-dark_factory-6). The same text was the JSON
-    # `result` beside api_error_status 403 on CLI 2.1.168, 2026-06-08.
-    TextAuthRejection(
-        message='Your organization has disabled Claude subscription access for Claude Code'
-        ' · Use an Anthropic API key instead, or ask your admin to enable access',
-        lead='Your organization has disabled Claude subscription access',
-        status=403,
-    ),
-    # Every call from max-b, 2026-04-20.
-    TextAuthRejection(
-        message='Your organization does not have access to Claude',
-        lead='Your organization does not have access to Claude',
-        status=403,
-    ),
-)
-
-
-def classify_text_auth_rejection(output: str, stderr: str) -> AuthFailed | None:
-    """Recognise a measured auth rejection from text-mode ``claude -p`` streams.
-
-    Exists beside :func:`classify_invocation` because text mode carries no
-    ``api_error_status``: the rejection is plain text at exit 1. Matching is
-    anchored at the start of the stripped stream (``output`` first, then
-    ``stderr``) because a failed invocation's stream can QUOTE the sentence,
-    and in a loop-less caller an AUTH_FAILED transition lasts the whole
-    process. Consumer: ``scripts/legibility/account_pool.py::pool_invoke``.
-    """
-    for stream in (output, stderr):
-        text = stream.strip()
-        opening = text.lower()
-        for rejection in REAL_CLI_AUTH_REJECTIONS:
-            if opening.startswith(rejection.lead.lower()):
-                return AuthFailed(status=rejection.status, body=_sanitise_auth_body(text))
-    return None

@@ -2,39 +2,60 @@
 
 import asyncio
 import logging
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import aclosing
 from typing import Any, TypeVar
 
 from mem0 import AsyncMemory
+from mem0.embeddings.openai import OpenAIEmbedding
+from qdrant_client import QdrantClient
 
+from fused_memory.backends.retiring_client import RetiringClient
+from fused_memory.backends.sdk_request_timeout import bounded_attempts
+from fused_memory.backends.timeout_budget import await_within, socket_timeout_outlasting
 from fused_memory.config.env_precedence import warn_if_ambient_base_url_is_overridden
+from fused_memory.config.request_attempts import RequestAttemptsConfig
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.models.scope import Scope
+from fused_memory.utils.mem0_content_keys import MEM0_TEXT_KEY, mem0_payload_text
+from fused_memory.utils.toolcall_xml_leak import PREFILTER_NEEDLES, find_toolcall_xml_leak
 
 logger = logging.getLogger(__name__)
 
-#: Return type of whatever a timed call is awaiting — see Mem0Backend._timed.
+#: Return type of whatever a timed call is awaiting — see Mem0Backend._timed_read.
 _T = TypeVar('_T')
-
-# The canonical Qdrant payload key for a memory's text, with the historical
-# fallbacks. Mirrors memory_service._MEM0_CONTENT_KEYS and
-# scripts/clear_malformed_empty_memory._CONTENT_KEYS so "what counts as a
-# memory's content" is judged identically everywhere.
-_MEM0_TEXT_KEY = 'data'
-_MEM0_TEXT_KEYS = (_MEM0_TEXT_KEY, 'memory', 'content')
 
 # How much of a matching record's text to echo back in a scan hit.
 _EXCERPT_LEN = 240
 
 
-def _extract_payload_text(payload: dict[str, Any]) -> str | None:
-    """Return a Qdrant payload's memory text, in canonical key order."""
-    for key in _MEM0_TEXT_KEYS:
-        value = payload.get(key)
-        if isinstance(value, str) and value:
-            return value
-    return None
+#: A scan verdict: the fragments of *text* that make it a match (empty: no match).
+_ScanVerdict = Callable[[str], list[str]]
+
+
+def _leak_verdict(text: str) -> list[str]:
+    return [hit.fragment for hit in find_toolcall_xml_leak(text)]
+
+
+def _needle_verdict_for(needles: Sequence[str]) -> _ScanVerdict:
+    """The distinct *needles* that occur in a text, case-sensitively, in caller order."""
+    distinct = tuple(dict.fromkeys(needles))
+
+    def present(text: str) -> list[str]:
+        return [needle for needle in distinct if needle in text]
+
+    return present
+
+
+def _excerpt_around(text: str, fragments: Sequence[str]) -> str:
+    """At most ``_EXCERPT_LEN`` chars of *text*, centred where its earliest *fragments* hit begins.
+
+    A ``…`` marks each side the window elides, so a window never reads as the whole text.
+    """
+    anchor = min(text.find(fragment) for fragment in fragments)
+    begin = max(0, min(anchor - _EXCERPT_LEN // 2, len(text) - _EXCERPT_LEN))
+    end = begin + _EXCERPT_LEN
+    return ('…' if begin else '') + text[begin:end] + ('…' if end < len(text) else '')
 
 
 #: Default cap on how many pages a single full-enumeration scroll may walk.
@@ -104,11 +125,11 @@ def is_missing_collection_error(exc: BaseException) -> bool:
     construction (404 AND the message), so a 404 raised about some other
     Qdrant resource can never be read as an empty collection.
 
-    Callers that degrade on this predicate should still say so out loud (log
-    the missing collection), so an operator can tell "collection absent" from
-    "collection genuinely empty".
+    :meth:`Mem0Backend._timed_collection_read` is the degrade-and-disclose
+    home for the Scope-addressed metadata reads; any other caller that
+    degrades on this predicate should likewise log the missing collection.
     """
-    from qdrant_client.http.exceptions import UnexpectedResponse  # noqa: PLC0415
+    from qdrant_client.http.exceptions import UnexpectedResponse
 
     if not isinstance(exc, UnexpectedResponse) or exc.status_code != 404:
         return False
@@ -204,11 +225,25 @@ def split_managed_metadata(
     return managed, custom
 
 
-# mem0's own default embedding dimensionality, shared by its Qdrant vector
-# store (mem0/configs/vector_stores/qdrant.py) and its OpenAI embedder
-# (mem0/embeddings/openai.py). Emitting the embedder key at this value would
-# be a behaviour CHANGE, not a no-op — see _build_config_dict.
-_MEM0_DEFAULT_EMBEDDING_DIMS = 1536
+# mem0's MemoryConfig.history_db_path value for a private, per-instance SQLite
+# history DB (SQLiteManager's own default).
+_MEM0_IN_MEMORY_HISTORY_DB = ':memory:'
+
+
+def build_vector_store_client(qdrant_url: str, *, read_budget_s: float, write_budget_s: float) -> QdrantClient:
+    """The sync Qdrant client mem0's vector stores run on, its socket timeout outlasting both the read and the write budget."""
+    return QdrantClient(url=qdrant_url, timeout=socket_timeout_outlasting(read_budget_s, write_budget_s))
+
+
+def _bound_embedder_attempts(instance: AsyncMemory, attempts: RequestAttemptsConfig) -> None:
+    """mem0 builds its embedder's ``OpenAI(api_key, base_url)`` with no timeout or retry option, so its client is the only seam.
+
+    with_options keeps mem0's own endpoint resolution; any other embedder class fails loudly rather than unbounded.
+    """
+    embedder = instance.embedding_model
+    if not isinstance(embedder, OpenAIEmbedding):
+        raise TypeError(f'mem0 built a {type(embedder).__name__} embedder; only an OpenAIEmbedding can be bounded')
+    embedder.client = embedder.client.with_options(**bounded_attempts(attempts))
 
 
 class Mem0Backend:
@@ -230,29 +265,35 @@ class Mem0Backend:
     stringifies EMPTY, so a bare one reaches an operator's log, and
     ``MemoryService._store_failure_diagnostics['error']``, as no text at all.
     Propagating a fault while discarding the one detail that attributes it is
-    only half a fix, so both halves are enforced in one place: :meth:`_timed`
-    is the sole ``asyncio.wait_for`` call site on this class, reached through
-    :meth:`_timed_read` / :meth:`_timed_write`.
+    only half a fix, so both halves are enforced in one place: every timed
+    call on this class goes through :meth:`_timed_read` / :meth:`_timed_write`
+    to ``backends/timeout_budget.py::await_within``, the single home of the
+    message format.  mem0's instance construction (its collection listing and
+    payload-index creates) runs off the event loop under the write budget as
+    ``create_instance``, and the Qdrant client mem0's vector store uses is this
+    backend's own, built by :func:`build_vector_store_client` from the very
+    budgets :meth:`_timed_read` / :meth:`_timed_write` apply, so a
+    slow mem0 leg fails on its named budget
+    (tests/test_mem0_vector_store_client.py).  The one exception left: the
+    direct async client's socket timeout is still the read budget, so its
+    calls can still fail unattributed: its writes, and :meth:`list_projects`'
+    untimed listing (gap (2) of task 8196; see :meth:`_ensure_collection`).
 
     This paragraph is the CANONICAL statement of the rule, and a method's own
     ``Raises:`` line adds only the consequence specific to IT — so there is one
     copy of the rule to keep accurate rather than one per method.  Several
     methods predating task 5265 do still restate their own propagation inline;
     that is tolerated drift, not licence to add more.
-
-    ``GraphitiBackend`` still swallows its own inner ``TimeoutError`` on
-    ``search`` and several sibling reads.  That asymmetry is deliberate, not an
-    oversight: it is entangled with a second, independent degrade mechanism in
-    ``services/memory_service.py``, so it was held out of scope here and is
-    tracked separately.
     """
 
     def __init__(self, config: FusedMemoryConfig):
         self.config = config
         self._instances: dict[str, AsyncMemory] = {}
+        self._instance_creations: dict[str, asyncio.Task[AsyncMemory]] = {}
         self._read_timeout: float = config.queue.backend_read_timeout_seconds
         self._write_timeout: float = config.queue.backend_write_timeout_seconds
         self._async_qdrant_client = None  # Lazy async client for count/list ops
+        self._vector_store_client: RetiringClient[QdrantClient] | None = None
 
     def _build_config_dict(self, collection_name: str) -> dict[str, Any]:
         """Build a Mem0 config dict from the unified config."""
@@ -264,25 +305,20 @@ class Mem0Backend:
                 'config': {
                     'url': cfg.mem0.qdrant_url,
                     'collection_name': collection_name,
-                    # Note the deliberate asymmetry with the embedder's
-                    # 'embedding_dims' below: DIFFERENT key name, different
-                    # upstream semantics, different emission rule. This one
-                    # controls the dimensionality Qdrant CREATES the collection
-                    # with, and mem0's own default is already 1536
-                    # (mem0/configs/vector_stores/qdrant.py), so emitting it
-                    # unconditionally is a no-op at the shipped config.
+                    # The width the collection is created at. The embedder
+                    # below deliberately gets no width key, so mem0 never
+                    # sends `dimensions` (plans/local-embedder-cutover-prd.md
+                    # §6 C3). mem0 would CREATE the collection at this width,
+                    # but never does: _ensure_collection has already created
+                    # it from the same cfg.embedder.dimensions.
                     #
-                    # OPERATOR HAZARD at a NON-1536 embedder.dimensions on an
-                    # EXISTING deployment: neither key was plumbed before, so
-                    # such a config was inert — mem0 created the collection at
-                    # its own 1536 default and requested 1536-wide vectors.
-                    # Both now follow the config, but mem0's
-                    # QdrantDB.create_col short-circuits when the collection
-                    # already exists ('Collection ... already exists. Skipping
-                    # creation.'), leaving a 1536-wide collection that every
-                    # N-wide upsert then fails against at runtime. Changing
-                    # embedder.dimensions requires recreating and re-embedding
-                    # the Qdrant collection; it is not a live-migratable knob.
+                    # OPERATOR HAZARD on an EXISTING deployment: a collection
+                    # keeps the width it was created at. _ensure_collection's
+                    # exists-check skips it, and so does mem0's
+                    # QdrantDB.create_col, so every upsert at a new width
+                    # fails at runtime. Changing embedder.dimensions requires
+                    # recreating and re-embedding the Qdrant collection; it is
+                    # not a live-migratable knob.
                     'embedding_model_dims': cfg.embedder.dimensions,
                 },
             },
@@ -338,57 +374,116 @@ class Mem0Backend:
                 # the two endpoints stay independent.
                 'openai_base_url': cfg.embedder.providers.openai.api_url,
             }
-            # Emitted ONLY at a non-default dimensionality. This guard is
-            # mandatory, not stylistic: mem0/embeddings/openai.py does
-            #     self._pass_dimensions_to_api = self.config.embedding_dims is not None
-            # so emitting the key at all — even as 1536 — would start sending a
-            # `dimensions` field on EVERY embeddings request under the shipped
-            # config, which is not byte-identical. Do not "simplify" this away.
-            # (Note the key name: the embedder takes `embedding_dims`;
-            # `embedding_model_dims` is the vector store's, set above.)
-            if cfg.embedder.dimensions != _MEM0_DEFAULT_EMBEDDING_DIMS:
-                embedder_config['embedding_dims'] = cfg.embedder.dimensions
             config_dict['embedder'] = {
                 'provider': 'openai',
                 'config': embedder_config,
             }
 
+        # Emitted ONLY when persistence is off: omitting the key keeps the
+        # shipped config byte-identical, and mem0 resolves its own shared
+        # $MEM0_DIR/history.db.
+        if not cfg.mem0.persist_history:
+            config_dict['history_db_path'] = _MEM0_IN_MEMORY_HISTORY_DB
+
         return config_dict
 
     async def _get_instance(self, scope: Scope) -> AsyncMemory:
-        """Lazily create and cache an AsyncMemory instance for a project."""
-        project_id = scope.project_id
-        if project_id not in self._instances:
-            collection_name = scope.mem0_collection_name(self.config.mem0.collection_prefix)
-            config_dict = self._build_config_dict(collection_name)
-            instance = AsyncMemory.from_config(config_dict)
-            self._instances[project_id] = instance
-            logger.info(f'Mem0 instance created for project {project_id} (collection: {collection_name})')
-        return self._instances[project_id]
+        """Lazily create and cache an AsyncMemory instance for a project.
 
-    @staticmethod
-    async def _timed(awaitable: Awaitable[_T], op: str, timeout: float) -> _T:
-        """Await *awaitable* under *timeout*, raising a timeout that names itself.
-
-        THE single ``asyncio.wait_for`` call site on this class, so both halves
-        of the class-wide timeout posture — propagate, and say what timed out
-        — have exactly one home (INV-5).  *op* is the method name as a reader
-        grepping a log would look for it; *timeout* is echoed rather than read
-        back off ``self`` so the message can never name a budget other than the
-        one actually applied.
+        Concurrent first calls for a project await ONE shared creation, so its
+        failure reaches all of them at once and the next call starts afresh.
+        The creation is shielded: a cancelled caller does not cancel it for
+        the others.
         """
+        project_id = scope.project_id
+        instance = self._instances.get(project_id)
+        if instance is not None:
+            return instance
+        creation = self._instance_creations.get(project_id)
+        if creation is None:
+            creation = asyncio.create_task(self._create_instance(scope))
+            self._instance_creations[project_id] = creation
+            creation.add_done_callback(lambda _: self._instance_creations.pop(project_id))
+        return await asyncio.shield(creation)
+
+    async def _create_instance(self, scope: Scope) -> AsyncMemory:
+        """Build and cache *scope*'s instance; :meth:`close` retires its client, closed once this build lets go, and a build on a retired client is discarded and started afresh."""
+        collection_name = scope.mem0_collection_name(self.config.mem0.collection_prefix)
+        config_dict = self._build_config_dict(collection_name)
+        await self._ensure_collection(collection_name)
+        shared = self._shared_vector_store_client()
+        with shared.held() as client:
+            config_dict['vector_store']['config']['client'] = client
+            instance = await self._timed_write(asyncio.to_thread(AsyncMemory.from_config, config_dict), 'create_instance')
+        if shared.retired:
+            return await self._create_instance(scope)
+        _bound_embedder_attempts(instance, self.config.embedder.request_attempts)
+        self._instances[scope.project_id] = instance
+        logger.info(f'Mem0 instance created for project {scope.project_id} (collection: {collection_name})')
+        return instance
+
+    async def _ensure_collection(self, collection_name: str) -> None:
+        """Create the collection if absent, under this backend's own budgets (tests/test_mem0_collection_provisioning.py).
+
+        Gap, owned by task 8196: the direct async client's socket timeout is
+        ``int(read budget)``, so a create slower than that fails as an
+        unattributed ``ResponseHandlingException`` before the write budget.
+        """
+        from qdrant_client.http import models as qmodels
+        from qdrant_client.http.exceptions import UnexpectedResponse
+
+        client = await self._get_async_qdrant()
+        if await self._timed_read(client.collection_exists(collection_name), 'collection_exists'):
+            return
         try:
-            return await asyncio.wait_for(awaitable, timeout=timeout)
-        except TimeoutError as exc:
-            raise TimeoutError(f'Mem0 {op} timed out after {timeout}s') from exc
+            await self._timed_write(
+                client.create_collection(
+                    collection_name=collection_name,
+                    vectors_config=qmodels.VectorParams(
+                        size=self.config.embedder.dimensions,
+                        distance=qmodels.Distance.COSINE,
+                    ),
+                ),
+                'create_collection',
+            )
+        except UnexpectedResponse as exc:
+            # 409: another creator won between the exists check and the create.
+            if exc.status_code != 409:
+                raise
 
     async def _timed_read(self, awaitable: Awaitable[_T], op: str) -> _T:
-        """:meth:`_timed` under this backend's READ budget."""
-        return await self._timed(awaitable, op, self._read_timeout)
+        """``await_within`` under this backend's READ budget."""
+        return await await_within(
+            awaitable, store='Mem0', op=op, budget_s=self._read_timeout,
+        )
 
     async def _timed_write(self, awaitable: Awaitable[_T], op: str) -> _T:
-        """:meth:`_timed` under this backend's WRITE budget."""
-        return await self._timed(awaitable, op, self._write_timeout)
+        """``await_within`` under this backend's WRITE budget."""
+        return await await_within(
+            awaitable, store='Mem0', op=op, budget_s=self._write_timeout,
+        )
+
+    async def _timed_collection_read(
+        self, awaitable: Awaitable[_T], op: str, collection_name: str, *, if_absent: _T,
+    ) -> _T:
+        """:meth:`_timed_read`, reading a provably-absent collection as *if_absent*.
+
+        Only :func:`is_missing_collection_error` degrades: it returns
+        *if_absent* and logs the collection at INFO.  A timeout and every other
+        failure propagate per the class TIMEOUT POSTURE.
+        """
+        try:
+            return await self._timed_read(awaitable, op)
+        except Exception as exc:
+            if not is_missing_collection_error(exc):
+                raise
+            logger.info(
+                'Mem0 %s: collection %s does not exist; reading it as empty',
+                op,
+                collection_name,
+                extra={'collection': collection_name},
+            )
+            return if_absent
 
     async def add(
         self,
@@ -692,6 +787,16 @@ class Mem0Backend:
             'delete',
         )
 
+    def _shared_vector_store_client(self) -> RetiringClient[QdrantClient]:
+        """Get or create the sync Qdrant client every mem0 instance's vector store shares."""
+        if self._vector_store_client is None:
+            self._vector_store_client = RetiringClient(build_vector_store_client(
+                self.config.mem0.qdrant_url,
+                read_budget_s=self._read_timeout,
+                write_budget_s=self._write_timeout,
+            ))
+        return self._vector_store_client
+
     async def _get_async_qdrant(self):
         """Get or create a shared async Qdrant client for lightweight ops."""
         if self._async_qdrant_client is None:
@@ -789,14 +894,14 @@ class Mem0Backend:
                 '_build_payload_filter requires at least one filter or text needle; '
                 'an empty filter would select every point in the collection',
             )
-        from qdrant_client.http import models as qmodels  # noqa: PLC0415
+        from qdrant_client.http import models as qmodels
 
         must: list[qmodels.Condition] = [
             qmodels.FieldCondition(key=k, match=qmodels.MatchValue(value=v))
             for k, v in (filters or {}).items()
         ]
         should: list[qmodels.Condition] = [
-            qmodels.FieldCondition(key=_MEM0_TEXT_KEY, match=qmodels.MatchText(text=needle))
+            qmodels.FieldCondition(key=MEM0_TEXT_KEY, match=qmodels.MatchText(text=needle))
             for needle in (text_needles or ())
         ]
         # `or None` on BOTH arms — the omit-an-unused-arm rule, stated once.
@@ -848,10 +953,13 @@ class Mem0Backend:
         Qdrant payload, so ``filters={'source': 'X', 'flag_id': 'Y'}`` matches
         against ``payload.source == 'X' AND payload.flag_id == 'Y'``.
 
-        Returns the exact match count.  Empty ``filters`` is rejected (would
-        otherwise count every memory in the collection — almost certainly a
-        bug at the caller).
+        Returns the exact match count; an unprovisioned collection reads as 0
+        (see :meth:`_timed_collection_read`).  Empty ``filters`` is rejected
+        (would otherwise count every memory in the collection — almost
+        certainly a bug at the caller).
         """
+        from qdrant_client.http import models as qmodels
+
         if not filters:
             raise ValueError(
                 'count_by_metadata requires at least one filter; '
@@ -860,13 +968,15 @@ class Mem0Backend:
         collection_name = scope.mem0_collection_name(self.config.mem0.collection_prefix)
         client = await self._get_async_qdrant()
         qdrant_filter = self._build_payload_filter(filters)
-        result = await self._timed_read(
+        result = await self._timed_collection_read(
             client.count(
                 collection_name=collection_name,
                 count_filter=qdrant_filter,
                 exact=True,
             ),
             'count_by_metadata',
+            collection_name,
+            if_absent=qmodels.CountResult(count=0),
         )
         return result.count
 
@@ -918,7 +1028,8 @@ class Mem0Backend:
             returned that point without one.  A vector-less point is still
             returned (degraded, not dropped) so the caller can count and
             report it rather than losing it silently; the ``'vector'`` key is
-            absent entirely when *with_vectors* is False.
+            absent entirely when *with_vectors* is False.  An unprovisioned
+            collection reads as ``[]`` (see :meth:`_timed_collection_read`).
 
         Raises:
             ValueError: If *filters* is empty.
@@ -935,7 +1046,7 @@ class Mem0Backend:
         collection_name = scope.mem0_collection_name(self.config.mem0.collection_prefix)
         client = await self._get_async_qdrant()
         qdrant_filter = self._build_payload_filter(filters)
-        points, _next_offset = await self._timed_read(
+        points, _next_offset = await self._timed_collection_read(
             client.scroll(
                 collection_name=collection_name,
                 scroll_filter=qdrant_filter,
@@ -944,6 +1055,8 @@ class Mem0Backend:
                 limit=limit,
             ),
             'scroll_by_metadata',
+            collection_name,
+            if_absent=([], None),
         )
 
         result = [self._normalise_point(point, with_vectors=with_vectors) for point in points]
@@ -971,7 +1084,7 @@ class Mem0Backend:
         limit: int | None = None,
         max_pages: int = DEFAULT_SCROLL_MAX_PAGES,
     ) -> dict[str, Any]:
-        """Literal substring scan over Qdrant payload TEXT for leaked tool-call XML.
+        """Literal substring scan over Qdrant payload TEXT (leaked tool-call XML by default).
 
         (a) THIS IS NOT SEMANTIC SEARCH AND NOT METADATA EQUALITY. It is the
         gap that made the corpus unsweepable: :meth:`search` ranks by
@@ -980,7 +1093,7 @@ class Mem0Backend:
         live 2026-07-26 probe returned zero). :meth:`count_by_metadata` /
         :meth:`scroll_by_metadata` match payload KEYS by equality, which
         cannot see inside the memory text at all. This method walks the
-        records and applies the shared detector to their content.
+        records and judges their text.
 
         (b) PREFILTER. Unless *exhaustive*, one
         ``FieldCondition(key='data', match=MatchText(text=needle))`` per
@@ -989,23 +1102,38 @@ class Mem0Backend:
         literal, case-sensitive, order-preserving SUBSTRING match — measured
         on qdrant 1.17.1 over 19,321 points at ~70-90 ms for an exact count.
 
-        (c) THE PREFILTER IS AN OPTIMISATION ONLY. Every returned record is
-        RE-VERIFIED with :func:`find_toolcall_xml_leak`, which is the
-        authoritative verdict. This matters because those are un-indexed-field
-        FALLBACK semantics: creating a text payload index on ``data`` would
-        SILENTLY flip ``MatchText`` to tokenized word-matching. That failure is
-        safe here rather than merely unlikely — tokenized matching is strictly
-        MORE permissive for these needles (a record containing a literal
+        (c) THE PREFILTER IS AN OPTIMISATION ONLY. Every walked record is
+        judged in Python, and that is the authoritative verdict: the caller's
+        *needles*, when given, as a literal, case-sensitive substring match;
+        otherwise :func:`find_toolcall_xml_leak`. The verdict can only discard
+        records the prefilter returned, never recover ones it skipped, so a
+        prefiltered scan is exact only while the prefilter selects a SUPERSET
+        of the verdict's matches. That rests on un-indexed-field FALLBACK
+        semantics: creating a text payload index on ``data`` would SILENTLY
+        flip ``MatchText`` to tokenized word-matching.
+
+        For the DEFAULT SENTINELS that flip is safe: tokenized matching is
+        strictly MORE permissive for them (a record containing a literal
         serialized opening tag necessarily contains its constituent word
-        tokens), so the prefilter remains a superset and the Python detector
-        still yields the exact answer. Only speed degrades, never correctness.
+        tokens), so the superset holds and only speed degrades. For CUSTOM
+        *needles* it is NOT safe: a needle that is not a whole token, such as
+        the mid-word ``'econciliatio'``, is a literal substring but no token
+        match, so an indexed prefilter would silently skip records the verdict
+        would report. A prefiltered custom-needle scan is therefore exact only
+        under un-indexed substring semantics; ``exhaustive=True`` is the
+        index-independent path. The prefilter also reads only the ``data``
+        key, so prefiltered mode finds text stored there alone; *exhaustive*
+        mode also sees the ``memory``/``content`` fallbacks.
         ``tests/test_mem0_client.py::TestMem0BackendScanPayloadTextIntegration``
-        is the tripwire that fails loudly if those semantics ever change.
+        is the tripwire that fails loudly if those semantics change, but it
+        runs against its own test collection and cannot see an index created
+        on a production one.
 
         (d) ``exhaustive=True`` skips the prefilter entirely and walks the
-        whole collection. Use it when the answer must not depend on prefilter
-        semantics at all — notably when establishing the TRUE incidence rate,
-        so that claim rests on nothing but the shared detector.
+        whole collection; it changes nothing else. Use it when the answer must
+        not depend on prefilter semantics at all — notably when establishing
+        the TRUE incidence rate, so that claim rests on nothing but the
+        Python verdict.
 
         (e) BOTH MODES PAGINATE, and the walk is DELEGATED to
         :meth:`scroll_collection_pages` rather than re-implemented here — one
@@ -1033,11 +1161,14 @@ class Mem0Backend:
 
         Args:
             scope: Project/agent/session scope (selects the collection).
-            needles: Literal substrings for the prefilter. ``None`` or empty
-                defaults to
+            needles: Literal substrings that are both the prefilter and the
+                verdict: a walked record matches when it contains one. ``None``
+                or empty defaults to
                 :data:`~fused_memory.utils.toolcall_xml_leak.PREFILTER_NEEDLES`
-                — never to "no needles", which would scan for nothing and
-                report a clean corpus. Ignored when *exhaustive*.
+                for the prefilter and the leak detector for the verdict —
+                never to "no needles", which would scan for nothing and report
+                a clean corpus. *exhaustive* skips only their prefilter use.
+                No needle may be the empty string.
             filters: Optional key→value payload equality filters, AND-ed in
                 via ``must`` exactly as :meth:`count_by_metadata` builds them,
                 to narrow the scan (e.g. ``{'category': ...}``). Applies in
@@ -1059,14 +1190,19 @@ class Mem0Backend:
                 that a caller's exit-code predicate reads as a complete,
                 successful sweep. Rejecting it is the same no-silent-wrong-value
                 rule that makes a scan timeout propagate rather than collapse
-                into an empty list.
+                into an empty list. Also if any needle is ``''``: the empty
+                string is a substring of every text, so one stray ``''`` would
+                turn a needle hunt into an echo of the whole walked population.
 
         Returns:
             ``{'matches': [...], 'scanned': int, 'truncated': bool,
             'collection': str}`` where each match is ``{'id', 'created_at',
             'matched_fragments', 'excerpt', 'metadata'}``. ``scanned`` counts
             every point walked, including non-matching ones, so it is a correct
-            denominator for an incidence rate.
+            denominator for an incidence rate. ``excerpt`` is at most
+            ``_EXCERPT_LEN`` characters of the text, centred where its earliest
+            matched fragment begins, with ``…`` on each elided side; a tail
+            leak or a needle deep in a record is therefore visible in it.
 
             ``collection`` is the Qdrant collection this call actually
             scrolled — the same name passed to every ``client.scroll`` below,
@@ -1124,11 +1260,12 @@ class Mem0Backend:
                 'non-positive limit walks zero points and would report an empty '
                 'result as a clean corpus'
             )
-
-        from fused_memory.utils.toolcall_xml_leak import (  # noqa: PLC0415
-            PREFILTER_NEEDLES,
-            find_toolcall_xml_leak,
-        )
+        if needles and '' in needles:
+            raise ValueError(
+                f"scan_payload_text needles must not contain '', got {needles!r}; the "
+                'empty string is a substring of every text, so it would report every '
+                'walked record as a match'
+            )
 
         collection_name = scope.mem0_collection_name(self.config.mem0.collection_prefix)
 
@@ -1140,6 +1277,7 @@ class Mem0Backend:
         # this mode wants — expressed as scroll_filter=None, not as an
         # unfiltered Filter.
         needle_arm = None if exhaustive else list(needles or PREFILTER_NEEDLES)
+        verdict = _needle_verdict_for(needles) if needles else _leak_verdict
         scroll_filter = (
             self._build_payload_filter(filters, text_needles=needle_arm)
             if (filters or needle_arm)
@@ -1158,7 +1296,7 @@ class Mem0Backend:
             # `aclosing` rather than a bare `async for` because `async for`
             # closes the generator only when the ITERATION ends or raises: a
             # failure in the LOOP BODY below (a malformed payload reaching the
-            # detector) or a cancellation would otherwise leave the pager
+            # verdict) or a cancellation would otherwise leave the pager
             # suspended mid-walk for the event loop's async-generator hooks to
             # finalise at some later, unpredictable point.  This makes the
             # close deterministic on EVERY exit path.
@@ -1175,15 +1313,15 @@ class Mem0Backend:
                 async for point in pages:
                     scanned += 1
                     payload: dict[str, Any] = dict(point.payload) if point.payload else {}
-                    hits = find_toolcall_xml_leak(_extract_payload_text(payload))
-                    if not hits:
+                    text = mem0_payload_text(payload)
+                    fragments = verdict(text)
+                    if not fragments:
                         continue
-                    text = _extract_payload_text(payload) or ''
                     matches.append({
                         'id': point.id,
                         'created_at': payload.get('created_at'),
-                        'matched_fragments': [hit.fragment for hit in hits],
-                        'excerpt': text[:_EXCERPT_LEN] + ('…' if len(text) > _EXCERPT_LEN else ''),
+                        'matched_fragments': fragments,
+                        'excerpt': _excerpt_around(text, fragments),
                         'metadata': payload,
                     })
         except ScrollPointBudgetExhausted:
@@ -1223,6 +1361,7 @@ class Mem0Backend:
         max_pages: int = DEFAULT_SCROLL_MAX_PAGES,
         max_points: int | None = None,
         with_vectors: bool = False,
+        with_payload: bool = True,
     ) -> AsyncGenerator[Any, None]:
         """Yield every Qdrant point in *collection_name*, paging on ``next_offset``.
 
@@ -1288,6 +1427,10 @@ class Mem0Backend:
                 only by pulling a point past the cap.
             with_vectors: Fetch each point's stored vector.  Costs bandwidth,
                 so it is opt-in.
+            with_payload: Fetch each point's payload.  ``False`` is an
+                ids-only walk, how id enumeration keeps its data access
+                minimal; it exists for ``services/id_resolver.py`` (PRD C2's
+                single substrate extension).
 
         Yields:
             Raw Qdrant point objects, in page order.  Annotated
@@ -1372,7 +1515,7 @@ class Mem0Backend:
                 client.scroll(
                     collection_name=collection_name,
                     scroll_filter=scroll_filter,
-                    with_payload=True,
+                    with_payload=with_payload,
                     with_vectors=with_vectors,
                     limit=page_limit,
                     offset=offset,
@@ -1559,15 +1702,75 @@ class Mem0Backend:
             )
         return dict(records[0].payload or {})
 
+    async def get_points_by_ids(
+        self, memory_ids: Sequence[str], scope: Scope,
+    ) -> dict[str, dict[str, Any]]:
+        """Several points' raw payloads in ONE ``retrieve``: ``{id: payload}``, absent ids omitted.
+
+        The batched sibling of :meth:`get_point_by_id`, with the same payload
+        shape and timeout posture; no ids is no read.
+        """
+        if not memory_ids:
+            return {}
+        collection_name = scope.mem0_collection_name(self.config.mem0.collection_prefix)
+        client = await self._get_async_qdrant()
+        records = await self._timed_read(
+            client.retrieve(
+                collection_name=collection_name,
+                ids=list(memory_ids),
+                with_payload=True,
+                with_vectors=False,
+            ),
+            'get_points_by_ids',
+        )
+        return {str(record.id): dict(record.payload or {}) for record in records}
+
+    async def cosine_to_points(
+        self, query: str, memory_ids: Sequence[str], scope: Scope,
+    ) -> dict[str, float]:
+        """The cosine of *query* to each listed point: ``{id: cosine}``, absent ids omitted.
+
+        On the same scale as :meth:`search`'s scores (``store_score``): the
+        query is embedded by the project's own mem0 embedder exactly as mem0
+        search embeds it, and scored by the same Qdrant cosine.  No ids is no
+        embedding; an unprovisioned collection reads as no scores.
+        """
+        from qdrant_client.http import models as qmodels
+
+        if not memory_ids:
+            return {}
+        instance = await self._get_instance(scope)
+        vector = await self._timed_read(
+            asyncio.to_thread(instance.embedding_model.embed, query, 'search'),
+            'cosine_to_points',
+        )
+        collection_name = scope.mem0_collection_name(self.config.mem0.collection_prefix)
+        client = await self._get_async_qdrant()
+        response = await self._timed_collection_read(
+            client.query_points(
+                collection_name=collection_name,
+                query=vector,
+                query_filter=qmodels.Filter(must=[qmodels.HasIdCondition(has_id=list(memory_ids))]),
+                limit=len(memory_ids),
+                with_payload=False,
+                with_vectors=False,
+            ),
+            'cosine_to_points',
+            collection_name,
+            if_absent=qmodels.QueryResponse(points=[]),
+        )
+        return {str(point.id): float(point.score) for point in response.points}
+
     async def close(self) -> None:
-        """Close all cached AsyncMemory instances and release their connections."""
+        """Drop the cached AsyncMemory instances and release the two Qdrant clients this backend owns.
+
+        The vector-store client is retired, closing once no build still holds it.
+        """
         import contextlib
-        for instance in self._instances.values():
-            with contextlib.suppress(Exception):
-                client = getattr(getattr(instance, 'vector_store', None), 'client', None)
-                if client is not None and hasattr(client, 'close'):
-                    await client.close()
         self._instances.clear()
+        if self._vector_store_client is not None:
+            self._vector_store_client.retire()
+            self._vector_store_client = None
         if self._async_qdrant_client is not None:
             with contextlib.suppress(Exception):
                 await self._async_qdrant_client.close()

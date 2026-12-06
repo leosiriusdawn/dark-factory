@@ -3,24 +3,28 @@
 
 READ-ONLY / REPORT-ONLY: this module and its CLI never mutate a task record,
 an event record, or a plan artifact. Every corpus connection it opens is a
-read-only SQLite URI (``sqlite3.connect(f"file:{path}?mode=ro", uri=True)``),
-the identical spelling as ``audit_wiped_metadata_files.load_task_records``,
-so the sweep is structurally incapable of writing to the live WAL databases
-the six running orchestrators hold open. REMEDIATION IS A SEPARATE, REVIEWED
-FOLLOW-UP — nothing here repairs, backfills or clears a stamp.
+read-only SQLite URI: the task store goes through
+``shared/src/shared/tasks_db_readonly.py::connect_ro``, the same open
+``audit_wiped_metadata_files.load_task_records`` uses, and the runs.db event log
+through :func:`_connect_readonly`
+(``sqlite3.connect(f"file:{path}?mode=ro", uri=True)``), so the sweep is
+structurally incapable of writing to the live WAL databases the six running
+orchestrators hold open. Nothing here repairs, backfills or clears a stamp;
+whether repair is needed is decided in the PRD's "Debris repair disposition".
 
 WHAT THIS IS FOR. PRD task epsilon of ``plans/module-tagger-retirement-prd.md``
 (decision 3). The retired module tagger stamped ``metadata.files_tagged_at``
 onto task records alongside a GUESSED file scope. This census enumerates every
 surviving stamp across all six project corpora and classifies each on three
-axes, so its two consumers can join a machine-readable candidate set instead of
-re-deriving one from prose:
+axes. Its consumer, DF 7271, used it to decide no dedicated tagger-debris repair
+is needed: DF 3113's heal
+(``orchestrator/src/orchestrator/workflow.py::TaskWorkflow._heal_metadata_files_if_diverged``)
+restores metadata.files from plan.files at the plan boundary. The measured
+basis, and the simple-task residual, is the PRD's "Debris repair disposition".
 
-  * DF 3113 P4a — the forward fix for the DONE-path ``metadata.files`` wipe.
-  * DF 3427 — the debris repair pipeline.
-
-Both already speak the audit's ``merge_finalized`` wipe-signature vocabulary,
-so every census row carries that verdict too, keyed to the same task ids.
+Every census row also carries the audit's ``merge_finalized`` wipe-signature
+verdict, keyed to the same task ids, so a consumer can join it to the audit's
+candidate sets.
 
 CORPUS ACCESS — WHY tasks.db, READ-ONLY (task 4525, esc-4525-1).
 Task 4525's text asks for "the fused-memory read path or each project's own
@@ -69,13 +73,18 @@ from collections.abc import Collection, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
-# Tier 1 — the ONE tasks.db locator. Tier 3 — the warn-and-continue per-root
+import _checkout as _checkout
+
+# Tier 1 — the ONE tasks.db and runs.db locators, and the guard that turns an
+# underivable default root into the no-root exit. Tier 3 — the warn-and-continue per-root
 # loop and the shared no-root message. run_audit_cli is deliberately NOT
 # adopted; the exit-ladder block near main() records why.
 # discover_project_roots comes second-hand through the audit's documented
 # re-export, the same route repair_wiped_metadata_files.py takes.
 from _task_db_scan import (
     NO_PROJECT_ROOT_RESOLVED_MESSAGE,
+    discover_or_report_no_default_root,
+    runs_db_path,
     sweep_project_roots,
     tasks_db_path,
 )
@@ -89,14 +98,13 @@ from _task_db_scan import (
 # ``from audit_wiped_metadata_files import`` block.
 from audit_wiped_metadata_files import (
     _EVENT_PLAN_SOURCES,
+    EVENT_LOG_UNREAD,
     FIDELITY_LOCK_LEVEL,
-    NO_MERGE_EVENT,
     _coerce_file_list,
     _decode_files,
     classify_wipe_signature,
     discover_project_roots,
     load_merge_signatures,
-    runs_db_path,
 )
 
 # The terminal allowlist is IMPORTED, never re-spelled. The census exists to
@@ -106,10 +114,15 @@ from audit_wiped_metadata_files import (
 # repair is not asking.
 from repair_wiped_metadata_files import TERMINAL_STATUSES
 
+# The artifact keys on the id spelling its consumers already use: the one
+# project-id rule, never the directory name.
+from shared.project_id import project_id_for_root
+from shared.tasks_db_readonly import connect_ro
+
 # ---------------------------------------------------------------------------
 # The classification vocabulary.
 #
-# These six strings are the artifact's PUBLIC contract: DF 3113 P4a and DF 3427
+# These six strings are the artifact's PUBLIC contract: the artifact's consumers
 # read them out of the committed JSON, where they cannot see this module's
 # constants. tests/scripts/test_census_tagger_debris.py pins each literal so a
 # rename fails CI rather than silently producing an unjoinable artifact.
@@ -300,10 +313,12 @@ class CensusRecord(NamedTuple):
 
     ``merge_signature`` is the audit's OWN ``classify_wipe_signature`` verdict
     over this task's ``merge_finalized`` history — a second, independently
-    derived piece of evidence in a vocabulary DF 3113 P4a and DF 3427 already
-    consume, so they can join this artifact to their existing candidate sets
-    without a translation layer. It is deliberately NOT the same field as
-    ``wipe_signature``, which is this census's own axis-3 label.
+    derived piece of evidence in a vocabulary audit_wiped_metadata_files.py and
+    repair_wiped_metadata_files.py already speak, so a consumer can join this
+    artifact to the audit's candidate sets without a translation layer. When the event log could not be read it is
+    the audit's ``EVENT_LOG_UNREAD``, never a verdict over a log nobody read.
+    It is deliberately NOT the same field as ``wipe_signature``, which is this
+    census's own axis-3 label.
     """
 
     project_id: str
@@ -537,18 +552,20 @@ def classify_record(
 
 
 # ---------------------------------------------------------------------------
-# Corpus readers. Every connection below is mode=ro; see the module docstring.
+# Corpus readers. Every connection below is mode=ro: tasks.db through
+# shared/src/shared/tasks_db_readonly.py::connect_ro, runs.db through
+# _connect_readonly.
 # ---------------------------------------------------------------------------
 
 
 def _connect_readonly(path: str) -> sqlite3.Connection:
-    """Open *path* through a read-only SQLite URI.
+    """Open the runs.db event log at *path* through a read-only SQLite URI.
 
-    The IDENTICAL spelling as
-    ``scripts/audit_wiped_metadata_files.py::load_task_records``.
-    Kept as a single named helper so every corpus connection this module opens
-    is provably the same one, and so the "cannot write" property is testable
-    against the opener itself rather than re-asserted per call site.
+    The event-log opener only. The task store goes through
+    ``shared/src/shared/tasks_db_readonly.py::connect_ro`` instead, whose
+    refusals speak of tasks.db and would mislead about runs.db. Kept as a named
+    helper so the "cannot write" property is testable against the opener itself
+    rather than re-asserted per call site.
     """
     return sqlite3.connect(f"file:{path}?mode=ro", uri=True)
 
@@ -581,7 +598,7 @@ def load_stamped_records(tasks_db_path: str) -> dict[tuple[str, int], StampedRec
     and the repair.
     """
     records: dict[tuple[str, int], StampedRecord] = {}
-    conn = _connect_readonly(tasks_db_path)
+    conn = connect_ro(tasks_db_path)
     try:
         cursor = conn.execute("SELECT tag, id, status, metadata FROM tasks")
         for tag, task_id, status, metadata in cursor:
@@ -720,16 +737,6 @@ class ProjectCensus(NamedTuple):
     coverage: CensusCoverage
 
 
-def project_id_for(project_root: str) -> str:
-    """``/home/leo/src/solar-challenge-platform`` -> ``solar_challenge_platform``.
-
-    The six corpora spell their project ids with underscores where the
-    directory uses hyphens. The artifact must key on the id spelling its
-    consumers already use, not on the directory name.
-    """
-    return Path(project_root).name.replace("-", "_")
-
-
 def _sort_key(record: CensusRecord, lead: str) -> tuple[str, int, str]:
     """Sort by (*lead*, NUMERIC task id) so 100 follows 20 rather than preceding it.
 
@@ -758,26 +765,28 @@ def census_project(project_root: str) -> ProjectCensus:
 
     A missing or unreadable runs.db is TOLERATED but never hidden: every record
     still appears, degraded to NEVER_RECONCILED / NO_PRIOR_SCOPE /
-    NO_MERGE_EVENT, and ``coverage.event_log_read`` goes False so a consumer
+    EVENT_LOG_UNREAD, and ``coverage.event_log_read`` goes False so a consumer
     can see the axes were unknown rather than measured clean.
 
-    A tasks.db error PROPAGATES. That is the contract
-    ``_task_db_scan.sweep_project_roots`` documents at :444-472 — exactly one
-    result per root, or raise — and its exit-3 gate rests on the resulting
-    ``len(audits) + len(unreadable) == len(roots)`` equality. Returning a
-    partial census here would silently re-open the false green exit 3 closes.
+    A tasks.db error PROPAGATES — any of
+    ``_task_db_scan.py::UNREADABLE_STORE_ERRORS``, exactly what
+    ``_task_db_scan.py::sweep_project_roots`` skips. That is the contract it
+    documents — exactly one result per root, or raise — and its exit-3 gate
+    rests on the resulting ``len(audits) + len(unreadable) == len(roots)``
+    equality. Returning a partial census here would silently re-open the false
+    green exit 3 closes.
     """
-    project_id = project_id_for(project_root)
+    project_id = project_id_for_root(Path(project_root).resolve())
     tasks_db = tasks_db_path(project_root)
 
-    conn = _connect_readonly(str(tasks_db))
+    conn = connect_ro(tasks_db)
     try:
         (total_tasks,) = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()
     finally:
         conn.close()
     stamped = load_stamped_records(str(tasks_db))
 
-    # runs_db_path is IMPORTED from the audit, which already resolves
+    # runs_db_path is IMPORTED from _task_db_scan, which resolves
     # <root>/data/orchestrator/runs.db. That is how the 0-byte data/runs.db
     # decoy task 4525 warns about is avoided — by reuse, not by a new constant
     # this module would have to keep correct on its own.
@@ -828,9 +837,9 @@ def census_project(project_root: str) -> ProjectCensus:
                 metadata_files=record.metadata_files,
                 metadata_files_match_prior_plan=verdict.metadata_files_match_prior_plan,
                 merge_signature=(
-                    classify_wipe_signature(merge_signatures[str(record.task_id)])
-                    if str(record.task_id) in merge_signatures
-                    else NO_MERGE_EVENT
+                    classify_wipe_signature(merge_signatures.get(str(record.task_id), []))
+                    if event_log_read
+                    else EVENT_LOG_UNREAD
                 ),
             )
         )
@@ -905,6 +914,9 @@ def census_project(project_root: str) -> ProjectCensus:
 # ---------------------------------------------------------------------------
 
 SCHEMA_VERSION = 3
+
+# Why 7271 and no repair owner: plans/module-tagger-retirement-prd.md "Debris repair disposition".
+ARTIFACT_CONSUMERS: tuple[str, ...] = ("dark_factory 7271",)
 
 # The vocabulary, ordered. Iterating THIS rather than the observed data is what
 # makes a zero-valued cell present rather than absent — a missing key must
@@ -1029,7 +1041,7 @@ def build_report(
                     "true is evidence, false proves nothing either way."
                 ),
             },
-            "consumers": ["dark_factory 3113 P4a", "dark_factory 3427"],
+            "consumers": list(ARTIFACT_CONSUMERS),
             "regen_command": " ".join(
                 [_REGEN_COMMAND_HEAD, *(f"--project-root {root}" for root in roots)]
             ),
@@ -1122,7 +1134,8 @@ def render_markdown(report: dict) -> str:
         f"  the `{NEVER_RECONCILED}` caveat below.",
         "- **merge_signature** — the audit's own `merge_finalized` verdict",
         "  (`audit_wiped_metadata_files.classify_wipe_signature`), carried as correlating",
-        "  evidence in the vocabulary both consumers already speak.",
+        "  evidence in the vocabulary `audit_wiped_metadata_files.py` and",
+        "  `repair_wiped_metadata_files.py` already speak.",
         "",
         f"### Why `{LOCK_RECONCILED}` is a weaker signal than `{RECONCILED}`",
         "",
@@ -1424,7 +1437,7 @@ def main(argv: list[str] | None = None) -> int:
     """Sweep the roots, classify every stamp, and publish the artifact pair."""
     args = _build_parser().parse_args(argv)
 
-    roots = discover_project_roots(args.project_roots)
+    roots = discover_or_report_no_default_root(lambda: discover_project_roots(args.project_roots))
     if not roots:
         print(NO_PROJECT_ROOT_RESOLVED_MESSAGE, file=sys.stderr)
         return EXIT_NO_ROOT

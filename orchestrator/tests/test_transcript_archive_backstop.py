@@ -37,12 +37,14 @@ from shared.transcript_archive import ArchiveBeforeDelete
 
 from orchestrator.config import TranscriptArchiveConfig
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
     repo = tmp_path / 'repo'
     repo.mkdir()
-    asyncio.run(_init_transcript_repo(repo))
+    _init_transcript_repo(repo)
     return repo
 
 

@@ -39,6 +39,8 @@ from orchestrator.evals.runner import (
 )
 from orchestrator.workflow import TaskWorkflow
 
+pytestmark = pytest.mark.medium
+
 # The non-routable null sentinel the eval profile pins fused_memory.url to:
 # 127.0.0.1:1 gives an immediate ECONNREFUSED (fast-fail, no slow DNS/timeout)
 # and can never be the production dark_factory memory store.
@@ -203,7 +205,7 @@ async def test_run_eval_forwards_memory_endpoint_to_build_eval_orch_config(tmp_p
     monkeypatch.setattr('orchestrator.evals.runner.build_eval_orch_config', _rec)
     monkeypatch.setattr(
         'orchestrator.evals.runner.load_task',
-        lambda _path: {'id': 't', 'project_root': str(tmp_path)},
+        lambda _path: {'id': 't', 'project_root': str(tmp_path), 'plan': {'steps': [{'id': 's1', 'status': 'pending'}]}},
     )
 
     cfg = EvalConfig(name='t', backend='claude', model='sonnet', effort='high')

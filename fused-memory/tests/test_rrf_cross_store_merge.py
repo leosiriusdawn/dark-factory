@@ -42,18 +42,18 @@ import os
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from _fm_helpers import QDRANT_URL, MockEdge, load_script_module, qdrant_skipif
+from _fm_helpers import MockEdge, load_script_module
+from _fm_qdrant_live import QDRANT_URL, qdrant_skipif
 from qdrant_client import QdrantClient
 
 from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.models.enums import QueryType, SourceStore
 from fused_memory.models.memory import ReadRouteResult
 from fused_memory.models.scope import Scope
-from fused_memory.services.memory_service import RRF_K, MemoryService
+from fused_memory.services.memory_service import RRF_K
 
 pytestmark = [
     qdrant_skipif(),
-    pytest.mark.timeout(120),
     # Real Qdrant + real OpenAI embedder: the integration/offline lane per task
     # 3019 / the integration-test-lane PRD, never a merge-lane gate.
     pytest.mark.integration,
@@ -116,20 +116,11 @@ def clean_collection(rrf_config, rrf_project_id):
     client.close()
 
 
-def _service(config, mem0_backend, *, graphiti_edges: int, primary: SourceStore):
-    """A MemoryService over the real Mem0 backend and a stubbed Graphiti.
-
-    Built via ``__new__`` rather than the constructor: ``search`` touches only
-    the attributes set here, and the real constructor would stand up a durable
-    queue and its SQLite files for nothing.
-    """
-    svc = MemoryService.__new__(MemoryService)
-    svc.config = config
-    svc.mem0 = mem0_backend
-    svc.planned_episode_registry = None
-    svc._write_journal = None
-
-    svc.graphiti = MagicMock()
+def _service(
+    config, build_memory_service, mem0_backend, *, graphiti_edges: int, primary: SourceStore,
+):
+    """A MemoryService over the real Mem0 backend and a stubbed Graphiti."""
+    svc = build_memory_service(config, graphiti=MagicMock(), mem0=mem0_backend)
     svc.graphiti.search = AsyncMock(return_value=[
         MockEdge(fact=f'Graphiti edge {n} about unrelated fleet redeploy', uuid=f'g-{n}')
         for n in range(1, graphiti_edges + 1)
@@ -178,7 +169,7 @@ def test_the_ephemeral_collection_is_one_the_reaper_can_reclaim(
 )
 @pytest.mark.asyncio
 async def test_seeded_mem0_needle_reaches_the_merged_top5(
-    rrf_config, rrf_project_id, clean_collection, monkeypatch,
+    rrf_config, rrf_project_id, clean_collection, monkeypatch, build_memory_service,
 ):
     """The α signal: a real Mem0 hit survives a Graphiti-primary merge.
 
@@ -194,9 +185,6 @@ async def test_seeded_mem0_needle_reaches_the_merged_top5(
 
     scope = Scope(project_id=rrf_project_id)
     backend = Mem0Backend(rrf_config)
-    inst = await backend._get_instance(scope)
-    # Shared SQLite history writer: xdist-contended and irrelevant here.
-    inst.db.add_history = lambda *a, **kw: None
 
     try:
         for content in (*DISTRACTORS, NEEDLE):
@@ -207,7 +195,7 @@ async def test_seeded_mem0_needle_reaches_the_merged_top5(
             )
 
         svc = _service(
-            rrf_config, backend, graphiti_edges=5, primary=SourceStore.graphiti,
+            rrf_config, build_memory_service, backend, graphiti_edges=5, primary=SourceStore.graphiti,
         )
         merged = await svc.search(
             NEEDLE_QUERY, project_id=rrf_project_id, limit=5,

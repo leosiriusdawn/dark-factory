@@ -7,8 +7,12 @@ import threading
 import time
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
+
+if TYPE_CHECKING:
+    from orchestrator.overrides import OverrideStore
 
 
 class TestSchema:
@@ -51,7 +55,7 @@ class TestSchema:
 
 class TestSetGet:
     def test_set_boost_then_get_overrides_returns_row(self, tmp_path: Path) -> None:
-        from orchestrator.overrides import OverrideRow, OverrideStore
+        from orchestrator.overrides import OverrideRow, OverrideSource, OverrideStore
 
         store = OverrideStore(tmp_path / 'scheduler_overrides.db')
         store.set_override('proj', 'task-A', boost_tier='high')
@@ -64,6 +68,7 @@ class TestSetGet:
                 pin_order=None,
                 reserve_now=False,
                 ttl_until=None,
+                source=OverrideSource.OPERATOR,
             )
         }
 
@@ -207,7 +212,7 @@ class TestPinning:
             try:
                 barrier.wait()  # both threads enter set_override at the same time
                 store.set_override('proj', task_id, pinned=True)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 errors.append(exc)
 
         t1 = threading.Thread(target=pin_task, args=('A',))
@@ -492,6 +497,53 @@ class TestSweeps:
             store.clear_expired('proj', now=datetime(2026, 5, 14))
 
 
+class TestExpiredIds:
+    """``expired_ids`` names exactly the rows ``clear_expired`` would delete, and deletes none."""
+
+    NOW = datetime(2026, 5, 14, 12, 0, tzinfo=UTC)
+
+    def _store_with_ttls(self, tmp_path: Path):
+        from orchestrator.overrides import OverrideStore
+
+        store = OverrideStore(tmp_path / 'scheduler_overrides.db')
+        store.set_override('proj', 'past', boost_tier='high', ttl_until=self.NOW - timedelta(hours=1))
+        store.set_override('proj', 'past-offset', boost_tier='high',
+                           ttl_until=datetime(2026, 5, 14, 16, 0, tzinfo=timezone(timedelta(hours=5))))
+        store.set_override('proj', 'equal', boost_tier='high', ttl_until=self.NOW)
+        store.set_override('proj', 'future', boost_tier='high', ttl_until=self.NOW + timedelta(hours=1))
+        store.set_override('proj', 'no-ttl', boost_tier='high')
+        store.set_override('other', 'other-past', boost_tier='high', ttl_until=self.NOW - timedelta(hours=1))
+        return store
+
+    def test_names_exactly_what_clear_expired_then_deletes(self, tmp_path: Path) -> None:
+        store = self._store_with_ttls(tmp_path)
+
+        named = store.expired_ids('proj', self.NOW)
+
+        assert named == ['past', 'past-offset']
+        assert store.clear_expired('proj', self.NOW) == named
+
+    def test_deletes_nothing(self, tmp_path: Path) -> None:
+        store = self._store_with_ttls(tmp_path)
+        before = (store.get_overrides('proj'), store.get_overrides('other'))
+
+        store.expired_ids('proj', self.NOW)
+
+        assert (store.get_overrides('proj'), store.get_overrides('other')) == before
+
+    def test_compares_in_utc_whatever_the_callers_offset(self, tmp_path: Path) -> None:
+        store = self._store_with_ttls(tmp_path)
+        same_instant = self.NOW.astimezone(timezone(timedelta(hours=-7)))
+
+        assert store.expired_ids('proj', same_instant) == store.expired_ids('proj', self.NOW)
+
+    def test_rejects_naive_now_as_clear_expired_does(self, tmp_path: Path) -> None:
+        store = self._store_with_ttls(tmp_path)
+
+        with pytest.raises(ValueError, match='timezone'):
+            store.expired_ids('proj', datetime(2026, 5, 14))
+
+
 class TestFromConfig:
     def test_from_config_returns_store_at_canonical_db_path(self, tmp_path: Path) -> None:
         from orchestrator.config import OrchestratorConfig
@@ -531,7 +583,7 @@ class TestSeparateDB:
         SQLite file from taskmaster state.  If someone ever consolidates the
         storage, this test will fail and force a conscious decision.
         """
-        from orchestrator.overrides import OverrideRow, OverrideStore
+        from orchestrator.overrides import OverrideRow, OverrideSource, OverrideStore
 
         db_path = tmp_path / 'scheduler_overrides.db'
         store = OverrideStore(db_path)
@@ -561,4 +613,404 @@ class TestSeparateDB:
             pin_order=1,
             reserve_now=False,
             ttl_until=None,
+            source=OverrideSource.OPERATOR,
         )
+
+
+_LEGACY_OVERRIDES_SCHEMA = """\
+CREATE TABLE overrides (
+    project_root  TEXT NOT NULL,
+    task_id       TEXT NOT NULL,
+    boost_tier    TEXT,
+    pinned        INTEGER NOT NULL DEFAULT 0,
+    pin_order     INTEGER,
+    reserve_now   INTEGER NOT NULL DEFAULT 0,
+    ttl_until     TEXT,
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    PRIMARY KEY (project_root, task_id)
+);
+"""
+
+
+def _write_legacy_overrides_db(db_path: Path) -> None:
+    """A pre-``source`` overrides DB holding one pinned row for task 'L'."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.executescript(_LEGACY_OVERRIDES_SCHEMA)
+        conn.execute(
+            'INSERT INTO overrides (project_root, task_id, boost_tier, pinned, '
+            'pin_order, reserve_now, ttl_until, created_at, updated_at) '
+            "VALUES ('proj', 'L', NULL, 1, 7, 0, NULL, 'then', 'then')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class TestOverrideSource:
+    def test_operator_pin_reads_back_operator_owned(self, tmp_path: Path) -> None:
+        from orchestrator.overrides import OverrideSource, OverrideStore
+
+        store = OverrideStore(tmp_path / 'scheduler_overrides.db')
+        store.set_override('proj', 'A', pinned=True)
+
+        assert store.get_overrides('proj')['A'].source is OverrideSource.OPERATOR
+        [(tid, row)] = store.get_pin_queue('proj')
+        assert tid == 'A'
+        assert row.source is OverrideSource.OPERATOR
+
+    def test_legacy_db_migrates_to_operator_source(self, tmp_path: Path) -> None:
+        from orchestrator.overrides import OverrideSource, OverrideStore
+
+        db_path = tmp_path / 'scheduler_overrides.db'
+        _write_legacy_overrides_db(db_path)
+
+        store = OverrideStore(db_path)
+        row = store.get_overrides('proj')['L']
+        assert row.source is OverrideSource.OPERATOR
+        assert row.pinned is True
+        assert row.pin_order == 7
+
+        OverrideStore(db_path)
+        assert OverrideStore(db_path).get_pin_queue('proj') == [('L', row)]
+
+    def test_source_vocabulary_is_closed(self) -> None:
+        from enum import StrEnum
+
+        from orchestrator.overrides import OverrideSource
+
+        assert issubclass(OverrideSource, StrEnum)
+        assert {s.value for s in OverrideSource} == {
+            'operator', 'starvation_watchdog', 'main_health_fix',
+        }
+
+
+def _raw_row(db_path: Path, task_id: str) -> tuple[object, ...] | None:
+    conn = sqlite3.connect(str(db_path))
+    try:
+        return conn.execute(
+            'SELECT * FROM overrides WHERE project_root=? AND task_id=?',
+            ('proj', task_id),
+        ).fetchone()
+    finally:
+        conn.close()
+
+
+class TestWatchdogPin:
+    def test_create_appends_after_operator_pins(self, tmp_path: Path) -> None:
+        from orchestrator.overrides import OverrideSource, OverrideStore
+
+        store = OverrideStore(tmp_path / 'scheduler_overrides.db')
+        store.set_override('proj', 'O1', pinned=True)
+        store.set_override('proj', 'O2', pinned=True)
+        ttl = datetime(2026, 10, 29, 12, 0, tzinfo=UTC)
+
+        assert store.create_watchdog_pin('proj', 'T', ttl_until=ttl) == 3
+
+        queue = dict(store.get_pin_queue('proj'))
+        assert [tid for tid, _ in store.get_pin_queue('proj')] == ['O1', 'O2', 'T']
+        assert queue['O1'].pin_order == 1
+        assert queue['O2'].pin_order == 2
+        watchdog_row = queue['T']
+        assert watchdog_row.pinned is True
+        assert watchdog_row.source is OverrideSource.STARVATION_WATCHDOG
+        assert watchdog_row.ttl_until == ttl
+
+    def test_create_never_touches_an_existing_row(self, tmp_path: Path) -> None:
+        from orchestrator.overrides import OverrideStore
+
+        db_path = tmp_path / 'scheduler_overrides.db'
+        store = OverrideStore(db_path)
+        store.set_override('proj', 'T', boost_tier='high')
+        before = _raw_row(db_path, 'T')
+
+        created = store.create_watchdog_pin(
+            'proj', 'T', ttl_until=datetime(2026, 10, 29, tzinfo=UTC),
+        )
+
+        assert created is None
+        assert _raw_row(db_path, 'T') == before
+
+    def test_create_rejects_naive_ttl(self, tmp_path: Path) -> None:
+        from orchestrator.overrides import OverrideStore
+
+        store = OverrideStore(tmp_path / 'scheduler_overrides.db')
+        with pytest.raises(ValueError, match='timezone'):
+            store.create_watchdog_pin('proj', 'T', ttl_until=datetime(2026, 10, 29))
+
+    def test_release_deletes_only_watchdog_owned_rows(self, tmp_path: Path) -> None:
+        from orchestrator.overrides import OverrideStore
+
+        store = OverrideStore(tmp_path / 'scheduler_overrides.db')
+        ttl = datetime(2026, 10, 29, tzinfo=UTC)
+        store.create_watchdog_pin('proj', 'W', ttl_until=ttl)
+        store.set_override('proj', 'O', pinned=True)
+
+        assert store.release_watchdog_pin('proj', 'W') is True
+        assert 'W' not in store.get_overrides('proj')
+
+        assert store.release_watchdog_pin('proj', 'O') is False
+        assert 'O' in store.get_overrides('proj')
+
+    def test_operator_write_takes_ownership_of_a_watchdog_pin(
+        self, tmp_path: Path
+    ) -> None:
+        from orchestrator.overrides import OverrideSource, OverrideStore
+
+        store = OverrideStore(tmp_path / 'scheduler_overrides.db')
+        store.create_watchdog_pin(
+            'proj', 'W', ttl_until=datetime(2026, 10, 29, tzinfo=UTC),
+        )
+        store.set_override('proj', 'W', boost_tier='high')
+
+        assert store.get_overrides('proj')['W'].source is OverrideSource.OPERATOR
+        assert store.release_watchdog_pin('proj', 'W') is False
+        assert store.get_overrides('proj')['W'].pinned is True
+
+    def test_count_pins_counts_pinned_rows_of_one_source(self, tmp_path: Path) -> None:
+        from orchestrator.overrides import OverrideSource, OverrideStore
+
+        store = OverrideStore(tmp_path / 'scheduler_overrides.db')
+        ttl = datetime(2026, 10, 29, tzinfo=UTC)
+        store.create_watchdog_pin('proj', 'W1', ttl_until=ttl)
+        store.create_watchdog_pin('proj', 'W2', ttl_until=ttl)
+        store.set_override('proj', 'O1', pinned=True)
+        store.set_override('proj', 'B', boost_tier='low')
+        store.create_watchdog_pin('other', 'W3', ttl_until=ttl)
+
+        assert store.count_pins('proj', OverrideSource.STARVATION_WATCHDOG) == 2
+        assert store.count_pins('proj', OverrideSource.OPERATOR) == 1
+
+
+def _queue(
+    store: OverrideStore, project_root: str = 'proj'
+) -> list[tuple[str, int | None]]:
+    return [(tid, row.pin_order) for tid, row in store.get_pin_queue(project_root)]
+
+
+def _rows_without_updated_at(db_path: Path) -> list[tuple[object, ...]]:
+    conn = sqlite3.connect(str(db_path))
+    try:
+        return conn.execute(
+            'SELECT project_root, task_id, boost_tier, pinned, pin_order, '
+            'reserve_now, ttl_until, created_at, source '
+            'FROM overrides ORDER BY project_root, task_id'
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+class TestMainHealthFixPin:
+    def test_empty_queue_pins_the_fix_first_with_reserve_now(
+        self, tmp_path: Path
+    ) -> None:
+        from orchestrator.overrides import OverrideSource, OverrideStore
+
+        store = OverrideStore(tmp_path / 'scheduler_overrides.db')
+
+        assert store.pin_main_health_fix('proj', 'H') == 1
+
+        row = store.get_overrides('proj')['H']
+        assert row.pinned is True
+        assert row.pin_order == 1
+        assert row.reserve_now is True
+        assert row.ttl_until is None
+        assert row.source is OverrideSource.MAIN_HEALTH_FIX
+
+    def test_fix_goes_ahead_of_operator_pins_which_keep_their_settings(
+        self, tmp_path: Path
+    ) -> None:
+        from orchestrator.overrides import OverrideSource, OverrideStore
+
+        store = OverrideStore(tmp_path / 'scheduler_overrides.db')
+        ttl = datetime(2026, 12, 1, tzinfo=UTC)
+        store.set_override('proj', 'O1', pinned=True, boost_tier='high')
+        store.set_override('proj', 'O2', pinned=True, reserve_now=True, ttl_until=ttl)
+
+        assert store.pin_main_health_fix('proj', 'H') == 1
+
+        assert _queue(store) == [('H', 1), ('O1', 2), ('O2', 3)]
+        overrides = store.get_overrides('proj')
+        assert overrides['O1'].source is OverrideSource.OPERATOR
+        assert overrides['O1'].boost_tier == 'high'
+        assert overrides['O1'].reserve_now is False
+        assert overrides['O1'].ttl_until is None
+        assert overrides['O2'].source is OverrideSource.OPERATOR
+        assert overrides['O2'].boost_tier is None
+        assert overrides['O2'].reserve_now is True
+        assert overrides['O2'].ttl_until == ttl
+
+    def test_regrant_keeps_position_and_rearms_reserve_now(
+        self, tmp_path: Path
+    ) -> None:
+        from orchestrator.overrides import OverrideStore
+
+        store = OverrideStore(tmp_path / 'scheduler_overrides.db')
+        store.set_override('proj', 'O1', pinned=True)
+        store.pin_main_health_fix('proj', 'H')
+        store.reorder_pin_queue('proj', ['O1', 'H'])
+        store.clear_override('proj', 'H', field='reserve_now')
+
+        assert store.pin_main_health_fix('proj', 'H') == 2
+
+        assert _queue(store) == [('O1', 1), ('H', 2)]
+        assert store.get_overrides('proj')['H'].reserve_now is True
+
+    def test_immediate_double_grant_changes_nothing_but_updated_at(
+        self, tmp_path: Path
+    ) -> None:
+        from orchestrator.overrides import OverrideStore
+
+        db_path = tmp_path / 'scheduler_overrides.db'
+        store = OverrideStore(db_path)
+        store.set_override('proj', 'O1', pinned=True)
+        store.pin_main_health_fix('proj', 'H')
+        before = _rows_without_updated_at(db_path)
+
+        assert store.pin_main_health_fix('proj', 'H') == 1
+
+        assert _rows_without_updated_at(db_path) == before
+
+    def test_newest_fix_goes_first(self, tmp_path: Path) -> None:
+        from orchestrator.overrides import OverrideStore
+
+        store = OverrideStore(tmp_path / 'scheduler_overrides.db')
+        store.set_override('proj', 'O1', pinned=True)
+        store.pin_main_health_fix('proj', 'H')
+
+        assert store.pin_main_health_fix('proj', 'H2') == 1
+
+        assert _queue(store) == [('H2', 1), ('H', 2), ('O1', 3)]
+
+    @pytest.mark.parametrize(
+        ('boost_tier', 'pinned'),
+        [('low', None), (None, True)],
+        ids=['boost-only', 'pinned'],
+    )
+    def test_operator_row_for_the_task_is_never_written(
+        self, tmp_path: Path, boost_tier: str | None, pinned: bool | None
+    ) -> None:
+        from orchestrator.overrides import OverrideStore
+
+        db_path = tmp_path / 'scheduler_overrides.db'
+        store = OverrideStore(db_path)
+        store.set_override('proj', 'O1', pinned=True)
+        store.set_override('proj', 'H', boost_tier=boost_tier, pinned=pinned)
+        before = _rows_without_updated_at(db_path)
+        before_raw = _raw_row(db_path, 'H')
+
+        assert store.pin_main_health_fix('proj', 'H') is None
+
+        assert _raw_row(db_path, 'H') == before_raw
+        assert _rows_without_updated_at(db_path) == before
+
+    def test_operator_unpin_of_the_fix_stands(self, tmp_path: Path) -> None:
+        from orchestrator.overrides import OverrideStore
+
+        store = OverrideStore(tmp_path / 'scheduler_overrides.db')
+        store.pin_main_health_fix('proj', 'H')
+        store.clear_override('proj', 'H', field='pinned')
+
+        assert store.pin_main_health_fix('proj', 'H') is None
+
+        row = store.get_overrides('proj')['H']
+        assert row.pinned is False
+        assert row.pin_order is None
+
+    def test_a_whole_row_clear_of_the_fix_is_granted_again(
+        self, tmp_path: Path
+    ) -> None:
+        from orchestrator.overrides import OverrideStore
+
+        store = OverrideStore(tmp_path / 'scheduler_overrides.db')
+        store.set_override('proj', 'O1', pinned=True)
+        store.pin_main_health_fix('proj', 'H')
+        store.clear_override('proj', 'H')
+
+        assert store.pin_main_health_fix('proj', 'H') == 1
+
+        assert [tid for tid, _ in _queue(store)] == ['H', 'O1']
+
+    def test_a_row_of_an_owner_without_a_rule_raises_and_writes_nothing(
+        self, tmp_path: Path
+    ) -> None:
+        from orchestrator.overrides import OverrideStore
+
+        db_path = tmp_path / 'scheduler_overrides.db'
+        store = OverrideStore(db_path)
+        store.set_override('proj', 'O1', pinned=True)
+        store.set_override('proj', 'H', pinned=True)
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute(
+                "UPDATE overrides SET source='future_owner' WHERE task_id='H'"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        before = _rows_without_updated_at(db_path)
+
+        with pytest.raises(ValueError, match="'future_owner'"):
+            store.pin_main_health_fix('proj', 'H')
+
+        assert _rows_without_updated_at(db_path) == before
+
+    def test_watchdog_row_is_taken_over_at_the_head_without_ttl(
+        self, tmp_path: Path
+    ) -> None:
+        from orchestrator.overrides import OverrideSource, OverrideStore
+
+        store = OverrideStore(tmp_path / 'scheduler_overrides.db')
+        store.set_override('proj', 'O1', pinned=True)
+        store.create_watchdog_pin(
+            'proj', 'H', ttl_until=datetime(2026, 12, 1, tzinfo=UTC),
+        )
+
+        assert store.pin_main_health_fix('proj', 'H') == 1
+
+        assert _queue(store) == [('H', 1), ('O1', 2)]
+        row = store.get_overrides('proj')['H']
+        assert row.ttl_until is None
+        assert row.reserve_now is True
+        assert row.source is OverrideSource.MAIN_HEALTH_FIX
+        assert store.release_watchdog_pin('proj', 'H') is False
+
+    def test_operator_pin_at_order_zero_moves_behind_the_fix(
+        self, tmp_path: Path
+    ) -> None:
+        from orchestrator.overrides import OverrideStore
+
+        store = OverrideStore(tmp_path / 'scheduler_overrides.db')
+        store.set_override('proj', 'O0', pinned=True, pin_order=0)
+
+        assert store.pin_main_health_fix('proj', 'H') == 0
+
+        assert _queue(store) == [('H', 0), ('O0', 1)]
+
+    def test_other_projects_rows_are_neither_shifted_nor_read(
+        self, tmp_path: Path
+    ) -> None:
+        from orchestrator.overrides import OverrideStore
+
+        db_path = tmp_path / 'scheduler_overrides.db'
+        store = OverrideStore(db_path)
+        store.set_override('other', 'X0', pinned=True, pin_order=0)
+        store.set_override('other', 'X1', pinned=True, pin_order=1)
+        other_before = store.get_overrides('other')
+
+        assert store.pin_main_health_fix('proj', 'H') == 1
+
+        assert store.get_overrides('other') == other_before
+        assert _queue(store, 'other') == [('X0', 0), ('X1', 1)]
+
+    def test_terminal_sweep_deletes_the_fix_row(self, tmp_path: Path) -> None:
+        from orchestrator.overrides import OverrideStore
+
+        store = OverrideStore(tmp_path / 'scheduler_overrides.db')
+        store.pin_main_health_fix('proj', 'H')
+
+        assert store.clear_terminal('proj', {'H'}) == ['H']
+
+        assert 'H' not in store.get_overrides('proj')

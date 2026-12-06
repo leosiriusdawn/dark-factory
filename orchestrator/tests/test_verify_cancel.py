@@ -19,8 +19,11 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
+from df_pytest_isolation import read_leaked_pid, read_proc_state, wait_pids_exited
 
 from orchestrator.verify_runner import HEARTBEAT_STOP_JOIN_SECS
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Step-1: pgid-file path & lifecycle
@@ -442,6 +445,142 @@ class TestCancelRequestReportsWhatItKilled:
 
 
 # ---------------------------------------------------------------------------
+# Task 5301: kill_process_tree — the snapshot -> walk -> SIGKILL -> killpg
+# algorithm shared by cancel_request and the boundary suite's kill_holder_tree
+# (orchestrator/tests/_verify_boundary_harness.py::kill_holder_tree).
+# Every seam appends to ONE ordered event log, so ordering is asserted, not
+# merely membership.
+# ---------------------------------------------------------------------------
+
+
+class TestKillProcessTree:
+    """kill_process_tree contract with injected ppid_map_provider, kill, killpg spies."""
+
+    TREE = {200: 100, 201: 100, 300: 200, 999: 1}
+
+    def _run(self, root, ppid_map, *, backstop_pgid, kill_raises=None, killpg_raises=None):
+        """Run kill_process_tree with every seam logging to one ordered event list.
+
+        Events are ``('snapshot',)``, ``('kill', pid, sig)`` and
+        ``('killpg', pgid, sig)``.  *kill_raises* maps pid -> exception.
+        """
+        from orchestrator.verify_cancel import kill_process_tree
+
+        events: list[tuple] = []
+        kill_raises = kill_raises or {}
+
+        def provider():
+            events.append(('snapshot',))
+            return ppid_map
+
+        def kill(pid, sig):
+            events.append(('kill', pid, sig))
+            if pid in kill_raises:
+                raise kill_raises[pid]
+
+        def killpg(pgid, sig):
+            events.append(('killpg', pgid, sig))
+            if killpg_raises is not None:
+                raise killpg_raises
+
+        refused = kill_process_tree(
+            root,
+            backstop_pgid=backstop_pgid,
+            ppid_map_provider=provider,
+            kill=kill,
+            killpg=killpg,
+        )
+        return refused, events
+
+    @staticmethod
+    def _killed(events):
+        return [event[1] for event in events if event[0] == 'kill']
+
+    def test_snapshot_precedes_every_signal(self):
+        """(a) The /proc snapshot is the first event, taken exactly once."""
+        _, events = self._run(100, self.TREE, backstop_pgid=100)
+
+        assert events[0] == ('snapshot',), (
+            f'a signal preceded the ppid snapshot: {events} -- killing the '
+            f'root first reparents survivors and severs the /proc chain'
+        )
+        assert events.count(('snapshot',)) == 1
+
+    def test_sigkills_root_and_transitive_descendants_then_backstops_once(self):
+        """(b) Exactly the tree is SIGKILLed; the killpg backstop fires once, last."""
+        import signal
+
+        refused, events = self._run(100, self.TREE, backstop_pgid=100)
+
+        assert refused == frozenset()
+        killed = self._killed(events)
+        assert sorted(killed) == [100, 200, 201, 300], (
+            'every transitive descendant plus the root, each once, and never '
+            'the unrelated pid 999'
+        )
+        assert all(event[2] == signal.SIGKILL for event in events if event[0] == 'kill')
+        killpg_positions = [i for i, event in enumerate(events) if event[0] == 'killpg']
+        assert [events[i] for i in killpg_positions] == [('killpg', 100, signal.SIGKILL)]
+        last_kill = max(i for i, event in enumerate(events) if event[0] == 'kill')
+        assert killpg_positions[0] > last_kill, (
+            f'the killpg backstop must follow the per-pid sweep: {events}'
+        )
+
+    def test_no_backstop_pgid_skips_killpg_but_still_sweeps(self):
+        """(c) ``backstop_pgid=None`` never calls killpg; the per-pid sweep still runs."""
+        refused, events = self._run(100, self.TREE, backstop_pgid=None)
+
+        assert refused == frozenset()
+        assert [event for event in events if event[0] == 'killpg'] == []
+        assert sorted(self._killed(events)) == [100, 200, 201, 300]
+
+    def test_permission_refusals_are_returned_and_do_not_stop_the_sweep(self):
+        """(d) ProcessLookupError is success; PermissionError pids come back as a frozenset."""
+        refused, events = self._run(
+            100,
+            self.TREE,
+            backstop_pgid=100,
+            kill_raises={200: ProcessLookupError(), 201: PermissionError()},
+        )
+
+        assert isinstance(refused, frozenset)
+        assert refused == frozenset({201}), (
+            'only the live-but-unkillable pid is a refusal; an already-dead '
+            'pid counts as success'
+        )
+        assert sorted(self._killed(events)) == [100, 200, 201, 300], (
+            'a refusal must not abort the sweep -- every remaining target is '
+            'still signalled'
+        )
+
+    @pytest.mark.parametrize(
+        'killpg_exc', [OSError('group gone'), ProcessLookupError()], ids=['OSError', 'ProcessLookupError'],
+    )
+    def test_killpg_errors_are_suppressed_without_touching_the_result(self, killpg_exc):
+        """(e) A raising killpg backstop is suppressed; the refused set is unaffected."""
+        refused, events = self._run(
+            100,
+            self.TREE,
+            backstop_pgid=100,
+            kill_raises={201: PermissionError()},
+            killpg_raises=killpg_exc,
+        )
+
+        assert refused == frozenset({201})
+        assert [event[0] for event in events].count('killpg') == 1
+
+    def test_backstop_pgid_is_a_required_keyword(self):
+        """(f) Every caller must state its group-safety policy -- None included."""
+        from orchestrator.verify_cancel import kill_process_tree
+
+        def declawed(*_args):
+            raise AssertionError('a call missing backstop_pgid must not signal anything')
+
+        with pytest.raises(TypeError):
+            kill_process_tree(100, ppid_map_provider=dict, kill=declawed, killpg=declawed)  # type: ignore[call-arg]
+
+
+# ---------------------------------------------------------------------------
 # Step-7: start_own_process_group — setsid + fallback
 # ---------------------------------------------------------------------------
 
@@ -643,7 +782,7 @@ class _ChunkedLocksPath(Path):
         self._snapshots: list[str | OSError] = list(snapshots)
         self.reads: int = 0
 
-    def read_text(self, *args, **kwargs) -> str:  # noqa: ARG002 -- signature parity
+    def read_text(self, *args, **kwargs) -> str:  # signature parity
         self.reads += 1
         if not self._snapshots:
             raise AssertionError(
@@ -1651,79 +1790,6 @@ time.sleep(300)
 '''
 
 
-def _is_running(pid: int) -> bool:
-    """Return True if *pid* is alive AND not a zombie.
-
-    ``os.kill(pid, 0)`` succeeding is not enough: it also returns success for
-    zombies (state 'Z') and for processes that were just SIGKILLed but not
-    yet torn down — both are still visible in /proc even though they have
-    already been killed. SIGKILL delivery, orphan reparenting, and the final
-    reap are all asynchronous, so treating a zombie as "alive" turns this
-    check into a wall-clock race under host load rather than a test of
-    whether reaping actually happened. A zombie has already been killed; its
-    lingering /proc entry just means its parent hasn't called wait() yet.
-    """
-    import os
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        # Covers ProcessLookupError (no such pid) — a subclass of OSError —
-        # alongside PermissionError and friends.
-        return False
-    try:
-        stat = Path(f'/proc/{pid}/stat').read_text()
-        # Format: "pid (comm) state ...". comm may itself contain ')' or
-        # spaces, so split on the LAST ')' to reliably find the state field.
-        state = stat.rsplit(')', 1)[1].split()[0]
-    except (OSError, IndexError):
-        # Vanished between kill(0) and reading /proc (FileNotFoundError is
-        # itself an OSError subclass), or /proc unreadable — either way it
-        # is not confirmed running.
-        return False
-    return state != 'Z'
-
-
-def _poll_until(predicate, timeout, interval=0.1):
-    """Poll *predicate* (a zero-arg callable) until truthy, or *timeout* expires.
-
-    Checks immediately, then every *interval* seconds; returns True the
-    moment *predicate()* is truthy, False once *timeout* elapses first. This
-    is the one poll/backoff primitive for the module — both
-    :func:`_wait_for_file` and :func:`_wait_until_all_dead` are expressed in
-    terms of it, rather than each hand-rolling its own deadline loop (the
-    same shape recurs as ``_wait_until`` in test_harness_resume_scheduler.py
-    and ``wait_until`` in test_lane_lock_leak_guard.py).
-    """
-    import time
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return True
-        time.sleep(interval)
-    return False
-
-
-def _wait_for_file(path, timeout=10.0, interval=0.1):
-    """Poll until *path* exists or *timeout* expires. Return True if found."""
-    return _poll_until(path.exists, timeout, interval)
-
-
-def _wait_until_all_dead(pids, timeout=5.0, interval=0.02):
-    """Poll until every pid in *pids* is dead per :func:`_is_running`.
-
-    Returns whatever pids are still alive once *timeout* expires (empty if
-    all died sooner). Used instead of a fixed sleep so the check only waits
-    as long as the async SIGKILL/reparent/reap sequence actually takes on
-    this host, while still failing loudly if a pid never dies: a genuinely
-    un-reaped ``start_new_session`` escapee keeps sleeping (state 'S'/'R')
-    and will still be in the returned list at the deadline.
-    """
-    _poll_until(
-        lambda: not any(_is_running(pid) for pid in pids), timeout, interval
-    )
-    return [pid for pid in pids if _is_running(pid)]
-
-
 @pytest.mark.timeout(60)
 def test_cancel_request_reaps_start_new_session_escapes(tmp_path):
     """cancel_request reaps root AND start_new_session-escaped descendants.
@@ -1747,22 +1813,22 @@ def test_cancel_request_reaps_start_new_session_escapes(tmp_path):
         [sys.executable, '-c', _ESCAPE_TREE_SCRIPT, str(pgid_file_path)],
     )
 
-    # Wait for root to write its pgid file (means setsid + child spawned)
-    assert _wait_for_file(pgid_file_path, timeout=10), (
-        'root process did not write pgid file within 10s'
-    )
+    # Root writes its pgid after setsid, before spawning the child
+    pgid = read_leaked_pid(pgid_file_path, timeout=10.0)
 
-    # Give the child a moment to spawn the grandchild
+    # Give root a moment to spawn the child, and the child the grandchild
     time.sleep(0.5)
 
     # Take a PPID snapshot to find escaped descendants BEFORE killing
     from orchestrator.verify_cancel import collect_descendants, read_ppid_map
     ppid_map = read_ppid_map()
-    pgid = int(pgid_file_path.read_text().strip())
     all_pids = collect_descendants(pgid, ppid_map) | {pgid}
 
     # Verify the tree is alive before cancelling
-    assert _is_running(pgid), f'root pid {pgid} not running before cancel'
+    root_state = read_proc_state(pgid)
+    assert root_state is not None and not root_state.exited, (
+        f'root pid {pgid} not running before cancel (state={root_state})'
+    )
 
     # Run cancel_request (uses real /proc walk internally)
     rc = cancel_request(pgid_file_path)
@@ -1770,25 +1836,14 @@ def test_cancel_request_reaps_start_new_session_escapes(tmp_path):
     assert rc == 0, f'cancel_request returned {rc}, expected 0'
     assert not pgid_file_path.exists(), 'pgid file must be removed on success'
 
-    # Reap the root zombie so this pytest process doesn't leak a child entry,
-    # and to confirm root actually exited (rather than merely left the
-    # tracked-pid set for some other reason). Note this is no longer
-    # load-bearing for the alive check below: _is_running already treats
-    # state 'Z' as dead, so a not-yet-reaped root zombie wouldn't be
-    # misreported as alive even without this wait.
+    # Reap root so this pytest process doesn't leak a child entry. The bounded
+    # poll counts a zombie as exited (df_pytest_isolation.py::wait_pids_exited).
     root_proc.wait(timeout=5)
 
-    # Poll (rather than sleep a fixed amount) until every tracked pid is
-    # confirmed dead. SIGKILL delivery, orphan reparenting to init, and the
-    # final reap are all asynchronous — a fixed sleep races host scheduling
-    # load, while a bounded poll only waits as long as actually needed and
-    # still fails loudly if a pid is never reaped (see _wait_until_all_dead).
-    # timeout is intentionally left at _wait_until_all_dead's own default
-    # (single source of truth) rather than repeated here.
-    still_alive = _wait_until_all_dead(all_pids)
-    assert still_alive == [], (
+    still_running = wait_pids_exited(all_pids, timeout=5.0)
+    assert still_running == {}, (
         f'These pids survived cancel_request (start_new_session escapes not reaped?): '
-        f'{still_alive}. (On the off chance one of these pid numbers was '
+        f'{still_running}. (On the off chance one of these pid numbers was '
         f'recycled by the host to an unrelated process during the poll '
         f'window rather than being a genuine escapee, cross-check it '
         f'against read_ppid_map() output captured around this time.)'

@@ -15,22 +15,32 @@ Steps covered by this file:
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import re
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
 from _orch_helpers import _init_harness_state_for_test
+from _roles_helpers import tool_is_granted
+from escalation import watcher
+from escalation.actionable_l1 import actionable_l1s
+from escalation.models import RESOLUTION_CLASSES
 from escalation.queue import EscalationQueue
+from escalation.triage_ack import TRIAGE_ACK_STALENESS
+from shared.project_layout import escalation_queue_dir
+from shared.repo_paths import DARK_FACTORY_ROOT_ENV
 
 from orchestrator.agents.skill_prompt import load_skill_system_prompt
+from orchestrator.agents.watcher_rearm_outcome_guidance import WATCHER_REARM_OUTCOME_GUIDANCE
 from orchestrator.config import OrchestratorConfig
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.harness import (
     _WATCHER_ALLOWED_TOOLS,
     _WATCHER_DISALLOWED_TOOLS,
@@ -38,8 +48,12 @@ from orchestrator.harness import (
     _WATCHER_MAX_BACKOFF_SECS,
     _WATCHER_TIMEOUT_GRACE_SECS,
     Harness,
+    WatcherRecoveryEvidence,
 )
-from orchestrator.repo_paths import DARK_FACTORY_ROOT_ENV
+from orchestrator.pause_policy import PAUSE_POLICY, PauseClass
+from orchestrator.scheduler import Scheduler
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # step-3: Config field presence and defaults
@@ -652,25 +666,14 @@ class TestRunWatcherRotation:
     ) -> None:
         """The banner's --queue-dir is the SAME path the orchestrator itself uses.
 
-        Task 3605 (review amendment).  escalation.queue_dir is an unconstrained
-        str with nothing forcing it relative, and the harness's own authoritative
-        resolution (_emit_digest) is `Path(project_root) / queue_dir`, which
-        returns an absolute RHS unchanged.  Building the banner's copy by f-string
-        concatenation instead would render '/project//abs/queue' — harmless while
-        it was only a display line, but this banner now hands the agent an
-        executable `--queue-dir` it is told to run verbatim, so a divergence arms
-        an inotify watcher on a directory that never receives escalations and
-        times out (exit 124) every slice for the whole rotation: a silent no-op,
-        precisely what watcher-rearm.sh's guards exist to prevent.
-
-        Asserted against `Path(project_root) / queue_dir` rather than a literal, so
-        this cannot pass by re-deriving the bug it is pinning.
+        Task 3605 (review amendment).  The banner hands the agent an executable
+        `--queue-dir` it is told to run verbatim, so a divergence arms an inotify
+        watcher on a directory that never receives escalations.  Both the banner
+        line and the argument must be shared.project_layout.escalation_queue_dir.
         """
         from shared.cli_invoke import AgentResult
 
         h = _make_rotation_harness(tmp_path)
-        abs_queue = tmp_path / 'elsewhere' / 'escalations'
-        h.config.escalation.queue_dir = str(abs_queue)
         df_root = tmp_path / 'df-tooling-checkout'
         captured: dict = {}
 
@@ -685,18 +688,13 @@ class TestRunWatcherRotation:
             await h._run_watcher_rotation()
 
         prompt = captured['prompt']
-        expected = str(
-            Path(h.config.project_root) / h.config.escalation.queue_dir
-        )
+        expected = str(escalation_queue_dir(h.config.project_root))
         assert f'--queue-dir {expected}' in prompt, (
             'the re-arm command must name the queue the harness itself watches; '
             f'expected --queue-dir {expected} in:\n{prompt}'
         )
         assert f'Escalation queue: {expected}' in prompt, (
             'the banner line and the re-arm argument must be the same string'
-        )
-        assert f'{h.config.project_root}{abs_queue}' not in prompt, (
-            'an absolute queue_dir must not be concatenated onto project_root'
         )
 
     @pytest.mark.asyncio
@@ -870,6 +868,39 @@ class TestRunWatcherRotation:
         assert 'ask the operator' in prompt
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize('root_resolves', [True, False], ids=['resolved', 'unresolved'])
+    async def test_user_prompt_carries_rearm_outcome_guidance(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, root_resolves: bool
+    ) -> None:
+        """The outcome-branching block reaches prompt= whether or not the tooling root resolved.
+
+        Task 3606: the re-arm command the banner hands over is useless without
+        what to do with its result, in both banner branches.
+        """
+        from shared.cli_invoke import AgentResult
+
+        if not root_resolves:
+            monkeypatch.delenv(DARK_FACTORY_ROOT_ENV, raising=False)
+        h = _make_rotation_harness(tmp_path)
+        resolved_root = tmp_path / 'df-tooling-checkout' if root_resolves else None
+        captured: dict = {}
+
+        async def fake_invoke(usage_gate, label, *, invoke_fn, **kwargs):
+            captured['prompt'] = kwargs.get('prompt', '')
+            return AgentResult(success=True, output='')
+
+        with (
+            patch('orchestrator.harness.invoke_with_cap_retry', fake_invoke),
+            patch('orchestrator.harness.resolve_dark_factory_root', return_value=resolved_root),
+        ):
+            await h._run_watcher_rotation()
+
+        assert WATCHER_REARM_OUTCOME_GUIDANCE in captured['prompt'], (
+            'the rotation prompt must carry WATCHER_REARM_OUTCOME_GUIDANCE verbatim; '
+            f'got:\n{captured["prompt"]}'
+        )
+
+    @pytest.mark.asyncio
     async def test_rotation_start_logs_bash_max_timeout_ms(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -919,23 +950,6 @@ def _make_loop_harness(tmp_path: Path) -> Harness:
     return h
 
 
-@contextlib.contextmanager
-def _patch_monotonic_for_this_thread(fake: Callable[[], float]) -> Iterator[None]:
-    """Serve *fake* as ``time.monotonic`` to the entering thread only (task 5676).
-
-    ``orchestrator.harness.time`` is the stdlib module, so the patch is
-    process-global; every other thread keeps reading the real clock.
-    """
-    real_monotonic = time.monotonic
-    owner = threading.get_ident()
-
-    def monotonic() -> float:
-        return fake() if threading.get_ident() == owner else real_monotonic()
-
-    with patch('orchestrator.harness.time.monotonic', new=monotonic):
-        yield
-
-
 def _build_monotonic_timestamps(
     durations: list[float],
     *,
@@ -944,11 +958,11 @@ def _build_monotonic_timestamps(
     """Build paired (start, end) monotonic timestamps for a sequence of rotations.
 
     Each entry *d* in *durations* contributes ``[t0, t0 + d]`` to the list,
-    representing the two ``time.monotonic()`` calls made inside the supervisor
+    representing the two clock reads made inside the supervisor
     for each rotation (one before, one after).
 
     When *expect_cancelled* is ``True`` (the default), one trailing ``t0``
-    is appended to cover the start-of-rotation ``time.monotonic()`` call
+    is appended to cover the start-of-rotation clock read
     that happens before the cancelling (n+1)th ``fake_rotation`` raises
     ``CancelledError``.
 
@@ -977,8 +991,7 @@ async def _run_supervisor_with_rotation_durations(
     """Drive _watcher_supervisor_loop with controlled per-rotation durations.
 
     Each entry in *rotation_durations_secs* becomes one paired (start, end)
-    timestamp served by a thread-scoped ``time.monotonic`` patch, so only the
-    calling thread consumes the script.
+    timestamp served through the loop's injected ``clock``.
 
     When *expect_cancelled* is ``True`` (the default), a final start timestamp
     is appended and ``fake_rotation`` raises ``CancelledError`` on the (n+1)th
@@ -1021,36 +1034,35 @@ async def _run_supervisor_with_rotation_durations(
     if expect_cancelled:
         with (
             patch('orchestrator.harness.asyncio.sleep', recording_sleep),
-            _patch_monotonic_for_this_thread(fake_monotonic),
             pytest.raises(asyncio.CancelledError),
         ):
-            await h._watcher_supervisor_loop()
+            await h._watcher_supervisor_loop(clock=fake_monotonic)
     else:
         with (
             patch('orchestrator.harness.asyncio.sleep', recording_sleep),
-            _patch_monotonic_for_this_thread(fake_monotonic),
         ):
-            await h._watcher_supervisor_loop()
+            await h._watcher_supervisor_loop(clock=fake_monotonic)
 
     return sleep_durations
 
 
 # ---------------------------------------------------------------------------
-# task 5676: the scripted supervisor clock serves only the test's own thread
+# task 5720: the supervisor reads only its injected clock
 # ---------------------------------------------------------------------------
 
-class TestScriptedSupervisorClockIgnoresOtherThreads:
+class TestWatcherSupervisorInjectedClock:
 
     @pytest.mark.asyncio
-    async def test_background_monotonic_reader_does_not_consume_scripted_timestamps(
+    async def test_loop_reads_injected_clock_while_another_thread_reads_time_monotonic(
         self, tmp_path: Path,
     ) -> None:
-        """A foreign thread reading ``time.monotonic()`` mid-loop must not
-        consume the supervisor's exact-length timestamp script.
+        """The loop reads only the clock it is given, so a background thread
+        reading the process clock throughout cannot perturb it.
 
-        The digest hook blocks each iteration until the reader has read the
-        clock inside the patched window, so the steal is forced
-        deterministically rather than left to GIL scheduling.
+        The reader thread is kept on purpose as a guard on this file's helpers:
+        it fails only if a scripted clock goes back to being installed by
+        patching the process-wide ``time.monotonic``, where a foreign read
+        would drain the script or raise.
         """
         h = _make_loop_harness(tmp_path)
         h.config = h.config.model_copy(update={
@@ -1083,7 +1095,7 @@ class TestScriptedSupervisorClockIgnoresOtherThreads:
             if not read_in_window.wait(timeout=5.0):
                 pytest.fail(
                     'monotonic-reader thread never read the clock inside the '
-                    'patched window; the regression test cannot prove anything'
+                    'loop iteration; the test cannot prove anything'
                 )
             window_open.clear()
 
@@ -1094,18 +1106,21 @@ class TestScriptedSupervisorClockIgnoresOtherThreads:
         )
         reader.start()
         try:
-            sleep_durations = await _run_supervisor_with_rotation_durations(h, [1.0] * 4)
+            sleep_durations = await _run_supervisor_with_rotation_durations(
+                h, [1.0, 1.0, 121.0, 1.0],
+            )
         finally:
             stop.set()
             reader.join(timeout=5.0)
 
         assert not reader.is_alive(), 'monotonic-reader thread did not stop within 5s'
         assert reader_errors == [], (
-            f'monotonic-reader thread hit the scripted clock and raised: {reader_errors!r}'
+            f'monotonic-reader thread raised while reading the clock: {reader_errors!r}'
         )
-        assert sleep_durations == pytest.approx([1.0, 2.0, 4.0, 8.0]), (
-            f'Expected the scripted exponential floor [1.0, 2.0, 4.0, 8.0] with a '
-            f'concurrent foreign clock reader; got {sleep_durations}'
+        assert sleep_durations == pytest.approx([1.0, 2.0, 1.0, 1.0]), (
+            f'Expected the healthy third rotation to reset the degenerate floor '
+            f'([1.0, 2.0, 1.0, 1.0]); the real clock would give [1.0, 2.0, 4.0, 8.0]. '
+            f'Got {sleep_durations}'
         )
 
 
@@ -1406,15 +1421,15 @@ class TestWatcherCrashloopTrip:
         })
 
         rotation_calls = 0
-        pause_calls: list[str] = []
+        pause_calls: list[tuple[str, PauseClass]] = []
 
         async def fake_rotation() -> AgentResult:
             nonlocal rotation_calls
             rotation_calls += 1
             return AgentResult(success=False, output='')
 
-        async def fake_pause_scheduler(reason: str) -> None:
-            pause_calls.append(reason)
+        async def fake_pause_scheduler(reason: str, pause_class: PauseClass) -> None:
+            pause_calls.append((reason, pause_class))
 
         async def fake_sleep(duration: float) -> None:
             pass  # instant, no blocking
@@ -1422,15 +1437,14 @@ class TestWatcherCrashloopTrip:
         h._run_watcher_rotation = fake_rotation          # type: ignore[method-assign]
         h.pause_scheduler = fake_pause_scheduler         # type: ignore[method-assign]
 
-        # patch monotonic to return a stable time (all exits within the window)
+        # a stable clock (all exits within the window)
         stable_time = time.monotonic()
-        with patch('orchestrator.harness.asyncio.sleep', fake_sleep), \
-             _patch_monotonic_for_this_thread(lambda: stable_time):
+        with patch('orchestrator.harness.asyncio.sleep', fake_sleep):
             # Loop should exit after max_restarts unclean exits
-            await h._watcher_supervisor_loop()
+            await h._watcher_supervisor_loop(clock=lambda: stable_time)
 
         # pause_scheduler called exactly once with the crashloop reason
-        assert pause_calls == ['watcher_crashloop'], (
+        assert pause_calls == [('watcher_crashloop', PauseClass.WATCHER_GUARD)], (
             f'Expected pause_scheduler("watcher_crashloop") once; got {pause_calls}'
         )
         # Loop exited (returned) — no further rotations after the trip
@@ -1452,7 +1466,7 @@ class TestWatcherCrashloopTrip:
         })
 
         rotation_calls = 0
-        pause_calls: list[str] = []
+        pause_calls: list[tuple[str, PauseClass]] = []
 
         async def fake_rotation() -> AgentResult:
             nonlocal rotation_calls
@@ -1461,8 +1475,8 @@ class TestWatcherCrashloopTrip:
                 raise asyncio.CancelledError()
             return AgentResult(success=False, output='')
 
-        async def fake_pause_scheduler(reason: str) -> None:
-            pause_calls.append(reason)
+        async def fake_pause_scheduler(reason: str, pause_class: PauseClass) -> None:
+            pause_calls.append((reason, pause_class))
 
         h._run_watcher_rotation = fake_rotation          # type: ignore[method-assign]
         h.pause_scheduler = fake_pause_scheduler         # type: ignore[method-assign]
@@ -1490,7 +1504,7 @@ class TestWatcherCrashloopTrip:
             'watcher_subprocess_restart_backoff_secs': 0.0,
         })
 
-        pause_calls: list[str] = []
+        pause_calls: list[tuple[str, PauseClass]] = []
         rotation_calls = 0
 
         # Monotonic clock advances to put first exits outside the window.
@@ -1512,8 +1526,8 @@ class TestWatcherCrashloopTrip:
                 raise asyncio.CancelledError()
             return AgentResult(success=False, output='')
 
-        async def fake_pause_scheduler(reason: str) -> None:
-            pause_calls.append(reason)
+        async def fake_pause_scheduler(reason: str, pause_class: PauseClass) -> None:
+            pause_calls.append((reason, pause_class))
 
         h._run_watcher_rotation = fake_rotation          # type: ignore[method-assign]
         h.pause_scheduler = fake_pause_scheduler         # type: ignore[method-assign]
@@ -1526,11 +1540,10 @@ class TestWatcherCrashloopTrip:
 
         with (
             patch('orchestrator.harness.asyncio.sleep', AsyncMock()),
-            _patch_monotonic_for_this_thread(fake_monotonic),
             pytest.raises(asyncio.CancelledError),
         ):
             # Loop should cancel (not trip) because old exits are evicted
-            await h._watcher_supervisor_loop()
+            await h._watcher_supervisor_loop(clock=fake_monotonic)
 
         assert pause_calls == [], (
             'Old exits outside window should be evicted; pause_scheduler must NOT trip'
@@ -1559,7 +1572,7 @@ class TestWatcherCrashloopTrip:
         })
 
         rotation_calls = 0
-        pause_calls: list[str] = []
+        pause_calls: list[tuple[str, PauseClass]] = []
 
         async def fake_rotation() -> AgentResult:
             nonlocal rotation_calls
@@ -1570,8 +1583,8 @@ class TestWatcherCrashloopTrip:
                 raise asyncio.CancelledError()
             return AgentResult(success=False, output='')
 
-        async def raising_pause_scheduler(reason: str) -> None:
-            pause_calls.append(reason)
+        async def raising_pause_scheduler(reason: str, pause_class: PauseClass) -> None:
+            pause_calls.append((reason, pause_class))
             raise RuntimeError('pause failed')
 
         h._run_watcher_rotation = fake_rotation              # type: ignore[method-assign]
@@ -1580,15 +1593,14 @@ class TestWatcherCrashloopTrip:
         stable_time = time.monotonic()
         with (
             patch('orchestrator.harness.asyncio.sleep', AsyncMock()),
-            _patch_monotonic_for_this_thread(lambda: stable_time),
         ):
             # Supervisor must return even though pause_scheduler raises.
             # In RED state: CancelledError fires at max_restarts*2+1 rotations, and
             # rotation_calls != max_restarts assertion reveals the defect.
-            await h._watcher_supervisor_loop()
+            await h._watcher_supervisor_loop(clock=lambda: stable_time)
 
         # pause_scheduler was called exactly once with the crashloop reason
-        assert pause_calls == ['watcher_crashloop'], (
+        assert pause_calls == [('watcher_crashloop', PauseClass.WATCHER_GUARD)], (
             f'Expected pause_scheduler("watcher_crashloop") once; got {pause_calls}'
         )
         # No 4th rotation after the failing trip (supervisor stopped)
@@ -1645,10 +1657,9 @@ class TestWatcherMisconfiguredGuard:
 
         with (
             patch('orchestrator.harness.asyncio.sleep', AsyncMock()),
-            _patch_monotonic_for_this_thread(fake_monotonic),
             pytest.raises(asyncio.CancelledError),
         ):
-            await h._watcher_supervisor_loop()
+            await h._watcher_supervisor_loop(clock=fake_monotonic)
 
         assert len(h._watcher_degenerate_clean_exits) == 1, (
             f'Expected 1 degenerate-clean entry after fast rotation; '
@@ -1691,10 +1702,9 @@ class TestWatcherMisconfiguredGuard:
 
         with (
             patch('orchestrator.harness.asyncio.sleep', AsyncMock()),
-            _patch_monotonic_for_this_thread(fake_monotonic),
             pytest.raises(asyncio.CancelledError),
         ):
-            await h._watcher_supervisor_loop()
+            await h._watcher_supervisor_loop(clock=fake_monotonic)
 
         assert len(h._watcher_degenerate_clean_exits) == 0, (
             f'Expected 0 degenerate-clean entries for slow rotation; '
@@ -1719,7 +1729,7 @@ class TestWatcherMisconfiguredGuard:
         })
 
         rotation_calls = 0
-        pause_calls: list[str] = []
+        pause_calls: list[tuple[str, PauseClass]] = []
 
         # All rotations are fast-clean (duration 1s < 120s).
         # Guard: cancel after max_misconfig * 2 rotations to prevent an infinite loop
@@ -1733,8 +1743,8 @@ class TestWatcherMisconfiguredGuard:
                 raise asyncio.CancelledError()
             return AgentResult(success=True, output='', timed_out=False)
 
-        async def fake_pause_scheduler(reason: str) -> None:
-            pause_calls.append(reason)
+        async def fake_pause_scheduler(reason: str, pause_class: PauseClass) -> None:
+            pause_calls.append((reason, pause_class))
 
         h._run_watcher_rotation = fake_rotation          # type: ignore[method-assign]
         h.pause_scheduler = fake_pause_scheduler         # type: ignore[method-assign]
@@ -1752,12 +1762,11 @@ class TestWatcherMisconfiguredGuard:
 
         with (
             patch('orchestrator.harness.asyncio.sleep', AsyncMock()),
-            _patch_monotonic_for_this_thread(fake_monotonic),
         ):
             # Loop should exit after max_misconfig fast-clean exits (no CancelledError)
-            await h._watcher_supervisor_loop()
+            await h._watcher_supervisor_loop(clock=fake_monotonic)
 
-        assert pause_calls == ['watcher_misconfigured'], (
+        assert pause_calls == [('watcher_misconfigured', PauseClass.WATCHER_GUARD)], (
             f'Expected pause_scheduler("watcher_misconfigured") once; got {pause_calls}'
         )
         assert rotation_calls == max_misconfig, (
@@ -1792,7 +1801,7 @@ class TestWatcherMisconfiguredGuard:
             'watcher_max_crashloop_restarts': 99,  # disable crashloop trip
         })
 
-        pause_calls: list[str] = []
+        pause_calls: list[tuple[str, PauseClass]] = []
         rotation_calls = 0
 
         # Drive 2 fast-clean exits at old_time, then jump past window,
@@ -1832,19 +1841,18 @@ class TestWatcherMisconfiguredGuard:
                 raise asyncio.CancelledError()
             return AgentResult(success=True, output='', timed_out=False)
 
-        async def fake_pause_scheduler(reason: str) -> None:
-            pause_calls.append(reason)
+        async def fake_pause_scheduler(reason: str, pause_class: PauseClass) -> None:
+            pause_calls.append((reason, pause_class))
 
         h._run_watcher_rotation = fake_rotation          # type: ignore[method-assign]
         h.pause_scheduler = fake_pause_scheduler         # type: ignore[method-assign]
 
         with (
             patch('orchestrator.harness.asyncio.sleep', AsyncMock()),
-            _patch_monotonic_for_this_thread(fake_monotonic),
             pytest.raises(asyncio.CancelledError),
         ):
             # Loop should cancel (not trip) because old entries are evicted
-            await h._watcher_supervisor_loop()
+            await h._watcher_supervisor_loop(clock=fake_monotonic)
 
         assert pause_calls == [], (
             'Old degenerate exits outside window should be evicted; '
@@ -1891,7 +1899,7 @@ class TestWatcherMisconfiguredGuard:
         })
 
         rotation_calls = 0
-        pause_calls: list[str] = []
+        pause_calls: list[tuple[str, PauseClass]] = []
 
         # Guard: cancel after max_misconfig * 2 iterations to prevent an infinite
         # loop when the defensive wrapper is absent (makes failure fast).
@@ -1902,8 +1910,8 @@ class TestWatcherMisconfiguredGuard:
                 raise asyncio.CancelledError()
             return AgentResult(success=True, output='', timed_out=False)
 
-        async def raising_pause_scheduler(reason: str) -> None:
-            pause_calls.append(reason)
+        async def raising_pause_scheduler(reason: str, pause_class: PauseClass) -> None:
+            pause_calls.append((reason, pause_class))
             raise RuntimeError('pause failed')
 
         h._run_watcher_rotation = fake_rotation              # type: ignore[method-assign]
@@ -1920,12 +1928,11 @@ class TestWatcherMisconfiguredGuard:
 
         with (
             patch('orchestrator.harness.asyncio.sleep', AsyncMock()),
-            _patch_monotonic_for_this_thread(fake_monotonic),
         ):
             # Supervisor must return even though pause_scheduler raises.
-            await h._watcher_supervisor_loop()
+            await h._watcher_supervisor_loop(clock=fake_monotonic)
 
-        assert pause_calls == ['watcher_misconfigured'], (
+        assert pause_calls == [('watcher_misconfigured', PauseClass.WATCHER_GUARD)], (
             f'Expected pause_scheduler("watcher_misconfigured") once; got {pause_calls}'
         )
         assert rotation_calls == max_misconfig, (
@@ -2066,10 +2073,10 @@ class TestWatcherMisconfiguredGuard:
             'watcher_max_crashloop_restarts': 99,  # disable crashloop trip
         })
 
-        pause_calls: list[str] = []
+        pause_calls: list[tuple[str, PauseClass]] = []
 
-        async def fake_pause_scheduler(reason: str) -> None:
-            pause_calls.append(reason)
+        async def fake_pause_scheduler(reason: str, pause_class: PauseClass) -> None:
+            pause_calls.append((reason, pause_class))
 
         h.pause_scheduler = fake_pause_scheduler  # type: ignore[method-assign]
 
@@ -2079,7 +2086,7 @@ class TestWatcherMisconfiguredGuard:
             h, [1.0, 1.0, 1.0], expect_cancelled=False
         )
 
-        assert pause_calls == ['watcher_misconfigured'], (
+        assert pause_calls == [('watcher_misconfigured', PauseClass.WATCHER_GUARD)], (
             f'Expected pause_scheduler("watcher_misconfigured") once; got {pause_calls}'
         )
         # Key assertion: floor sequence proves pre-guard increment ordering.
@@ -2141,7 +2148,7 @@ class TestWatcherMisconfiguredGuard:
         Mirrors test_degenerate_clean_floor_does_not_overflow_at_high_consecutive
         for the unclean-exit exponential backoff site (same overflow bug, different
         code path — uses consecutive_unclean instead of consecutive_degenerate_clean).
-        No time.monotonic patch needed: the unclean path is duration-independent.
+        No scripted clock needed: the unclean path is duration-independent.
 
         RED: without the exponent clamp the unclean-path OverflowError is caught by
         the broad ``except Exception`` handler (harness.py) and the loop degrades
@@ -2267,10 +2274,9 @@ class TestWatcherMisconfiguredGuard:
 
         with (
             patch('orchestrator.harness.asyncio.sleep', fake_sleep),
-            _patch_monotonic_for_this_thread(lambda: next(monotonic_iter)),
             pytest.raises(asyncio.CancelledError),
         ):
-            await h._watcher_supervisor_loop()
+            await h._watcher_supervisor_loop(clock=lambda: next(monotonic_iter))
 
         base = h.config.watcher_subprocess_restart_backoff_secs
         assert len(sleep_durations) == 4, (
@@ -2425,6 +2431,7 @@ def _make_run_wired_harness(tmp_path: Path) -> tuple:
     return h, parent
 
 
+@pytest.mark.usefixtures('no_leftover_verify_scopes')
 class TestWatcherSupervisorRunWiring:
     """Behavioral run()-lifecycle test replacing the brittle source-guard meta-tests.
 
@@ -2617,15 +2624,14 @@ class TestMaybeWriteDigestSurfacesMissingState:
 
         h._run_watcher_rotation = fake_rotation  # type: ignore[method-assign]
 
-        # time.monotonic: return 0.0 for all calls (start=end=0.0, duration=0).
+        # clock: return 0.0 for all calls (start=end=0.0, duration=0).
         # asyncio.sleep: instant no-op so the degenerate-clean backoff floor
         # doesn't actually sleep.
         with (
-            _patch_monotonic_for_this_thread(lambda: 0.0),
             patch('orchestrator.harness.asyncio.sleep', new=AsyncMock()),
             pytest.raises(AttributeError, match='_escalation_event_count'),
         ):
-            await h._watcher_supervisor_loop()
+            await h._watcher_supervisor_loop(clock=lambda: 0.0)
 
     @pytest.mark.asyncio
     async def test_supervisor_loop_wrapper_surfaces_non_counter_attribute_error(
@@ -2666,12 +2672,11 @@ class TestMaybeWriteDigestSurfacesMissingState:
         # propagates the error regardless of its origin.
         digest_mock = AsyncMock(side_effect=AttributeError('scheduler'))
         with (
-            _patch_monotonic_for_this_thread(lambda: 0.0),
             patch('orchestrator.harness.asyncio.sleep', new=AsyncMock()),
             patch.object(h, '_maybe_write_digest', digest_mock),
             pytest.raises(AttributeError, match='scheduler'),
         ):
-            await h._watcher_supervisor_loop()
+            await h._watcher_supervisor_loop(clock=lambda: 0.0)
 
 
 # ---------------------------------------------------------------------------
@@ -2693,6 +2698,7 @@ def _make_harness_with_queue(tmp_path: Path) -> tuple[Harness, EscalationQueue]:
     h._watcher_supervisor_task = None
     h._watcher_unclean_exits = deque()
     h._watcher_degenerate_clean_exits = deque()
+    h.scheduler = Scheduler(config)
 
     queue = EscalationQueue(tmp_path / 'esc')
     h._escalation_queue = queue
@@ -2791,6 +2797,33 @@ class TestFileWatcherOutageL2:
         # Must not raise
         h._file_watcher_outage_l2('watcher_crashloop')
 
+    def test_filing_emits_escalation_created_for_the_l2(self, tmp_path: Path) -> None:
+        h, queue = _make_harness_with_queue(tmp_path)
+        h.event_store = MagicMock(spec=EventStore)
+
+        h._file_watcher_outage_l2('watcher_crashloop')
+
+        (l2,) = [e for e in queue.get_pending() if e.level == 2]
+        h.event_store.emit.assert_called_once()
+        (event_type,) = h.event_store.emit.call_args.args
+        assert event_type is EventType.escalation_created
+        assert h.event_store.emit.call_args.kwargs['task_id'] == '__watcher_supervisor__'
+        data = h.event_store.emit.call_args.kwargs['data']
+        assert data['escalation_id'] == l2.id
+        assert (data['level'], data['severity']) == (2, 'urgent')
+        assert data['category'] == 'infra_issue'
+        assert data['reason'] == 'watcher-supervisor-outage'
+
+    def test_pending_count_failure_files_nothing_and_does_not_raise(
+        self, tmp_path: Path,
+    ) -> None:
+        h, queue = _make_harness_with_queue(tmp_path)
+
+        with patch.object(queue, 'get_pending', side_effect=RuntimeError('boom')):
+            h._file_watcher_outage_l2('watcher_crashloop')
+
+        assert queue.get_pending() == []
+
 
 # ---------------------------------------------------------------------------
 # task 1501: _resolve_watcher_outage_l2 resolves the open outage L2
@@ -2810,19 +2843,21 @@ class TestResolveWatcherOutageL2:
         l2_id = l2s_before[0].id
 
         # Resolve
-        h._resolve_watcher_outage_l2()
+        h._resolve_watcher_outage_l2(WatcherRecoveryEvidence.HEALTHY_ROTATION)
 
         # Must no longer be in pending
         l2s_after = [e for e in queue.get_pending() if e.level == 2]
         assert len(l2s_after) == 0, (
             f'Expected 0 pending L2s after resolve; got {l2s_after}'
         )
-        # Must be resolved in the full queue
+        # Must be resolved in the full queue, recording the caller's evidence
         resolved = queue.get(l2_id)
         assert resolved is not None, f'escalation {l2_id} not found in queue'
         assert resolved.status == 'resolved', (
             f'Expected status="resolved"; got {resolved.status!r}'
         )
+        assert resolved.resolution == WatcherRecoveryEvidence.HEALTHY_ROTATION
+        assert resolved.resolution_class is not None, 'a level-2 close must be classified'
 
     def test_noop_when_no_open_l2(self, tmp_path: Path) -> None:
         """When no pending L2 with root_cause='watcher_supervisor_down', must be a no-op."""
@@ -2832,7 +2867,7 @@ class TestResolveWatcherOutageL2:
         pending_before = list(queue.get_pending())
 
         # Must not raise
-        h._resolve_watcher_outage_l2()
+        h._resolve_watcher_outage_l2(WatcherRecoveryEvidence.DRAINED_QUEUE)
 
         # Queue unchanged
         pending_after = list(queue.get_pending())
@@ -2848,7 +2883,7 @@ class TestResolveWatcherOutageL2:
         h._escalation_queue = None
 
         # Must not raise
-        h._resolve_watcher_outage_l2()
+        h._resolve_watcher_outage_l2(WatcherRecoveryEvidence.HEALTHY_ROTATION)
 
 
 # ---------------------------------------------------------------------------
@@ -2877,7 +2912,7 @@ class TestCheckWatcherGuardFilesL2Outage:
         )
 
         assert tripped is True, 'Guard should have tripped'
-        h.pause_scheduler.assert_awaited_once_with('watcher_crashloop')
+        h.pause_scheduler.assert_awaited_once_with('watcher_crashloop', PauseClass.WATCHER_GUARD)
 
         l2s = [e for e in queue.get_pending() if e.level == 2]
         assert len(l2s) == 1, (
@@ -3002,7 +3037,9 @@ class TestEnforceCostCeilingsFilesL2:
 
         await h._enforce_cost_ceilings()
 
-        h.pause_scheduler.assert_awaited_once_with('cost_ceiling_watcher_exceeded')
+        h.pause_scheduler.assert_awaited_once_with(
+            'cost_ceiling_watcher_exceeded', PauseClass.COST_CEILING,
+        )
 
         l2s = [e for e in queue.get_pending() if e.level == 2]
         assert len(l2s) == 1, (
@@ -3023,6 +3060,7 @@ class TestEnforceCostCeilingsFilesL2:
 def _make_loop_harness_with_queue(tmp_path: Path) -> tuple[Harness, EscalationQueue]:
     """Extend _make_loop_harness with a real EscalationQueue for recovery tests."""
     h = _make_loop_harness(tmp_path)
+    h.scheduler = Scheduler(h.config)
     queue = EscalationQueue(tmp_path / 'esc')
     h._escalation_queue = queue
     return h, queue
@@ -3037,7 +3075,8 @@ class TestWatcherSupervisorLoopRecoveryResolvesL2:
 
         Pre-file an outage L2, drive _watcher_supervisor_loop with one rotation
         lasting >= watcher_misconfigured_min_rotation_secs (healthy-clean path),
-        then assert the L2 is no longer pending (it was resolved).
+        then assert the L2 is no longer pending and records HEALTHY_ROTATION
+        as the evidence that cleared it.
         """
         h, queue = _make_loop_harness_with_queue(tmp_path)
         min_secs = 30.0
@@ -3057,6 +3096,7 @@ class TestWatcherSupervisorLoopRecoveryResolvesL2:
             if e.level == 2 and e.root_cause == h._WATCHER_OUTAGE_ROOT_CAUSE
         ]
         assert len(pending_before) == 1, 'Pre-condition: outage L2 must be filed before loop runs'
+        l2_id = pending_before[0].id
 
         # Drive with one healthy-clean rotation (duration > min_secs)
         await _run_supervisor_with_rotation_durations(h, [min_secs + 1.0])
@@ -3069,6 +3109,9 @@ class TestWatcherSupervisorLoopRecoveryResolvesL2:
             f'Expected outage L2 to be resolved after healthy-clean rotation; '
             f'still pending: {pending_after}'
         )
+        resolved = queue.get(l2_id)
+        assert resolved is not None
+        assert resolved.resolution == WatcherRecoveryEvidence.HEALTHY_ROTATION
 
     @pytest.mark.asyncio
     async def test_degenerate_clean_does_NOT_resolve_outage_l2(self, tmp_path: Path) -> None:
@@ -3111,69 +3154,114 @@ class TestWatcherSupervisorLoopRecoveryResolvesL2:
 
 
 # ---------------------------------------------------------------------------
-# task 1501: _WATCHER_ALLOWED_TOOLS must include promote_to_l2
+# Tools SKILL.md depends on are granted and not disallowed (tasks 1501, 2629,
+# 3176, 3726, 3999, 4081, 10426)
 # ---------------------------------------------------------------------------
 
+_FILING_PAIR = ('mcp__fused-memory__submit_task', 'mcp__fused-memory__resolve_ticket')
+_RECORD_AND_MERGE_STATE_READS = (
+    'mcp__escalation__get_escalation',
+    'mcp__escalation__get_task_escalation_history',
+    'mcp__escalation__merge_status',
+    'mcp__escalation__get_merge_queue',
+)
+_REQUIRED_GRANTS: tuple[tuple[str, str], ...] = (
+    ('mcp__escalation__promote_to_l2',
+     'the rotation promotes out-of-scope L1s to a human L2 stream (task 1501)'),
+    ('Task',
+     'the sonnet rotation delegates deep RCA to an opus subagent (task 2629)'),
+    ('Bash(git cat-file:*)',
+     'the orphan-reaper auto-close probes objects and <ref>:<path>s in its '
+     'investigation step and close conditions 2 and 3 (task 4081)'),
+    ('mcp__escalation__get_task_escalations',
+     "the drain reads archived L2s' member_ids to keep already-promoted L1s "
+     'out of work_batch (task 3999)'),
+    *((tool, "SKILL.md's Read-only investigation toolset lists it; the "
+             'single-record read calls get_escalation and the task_failure '
+             'handler reads merge_status.failure_diagnostic (task 3176)')
+      for tool in _RECORD_AND_MERGE_STATE_READS),
+    *((tool, 'filing a finding needs submit_task, which yields only a ticket, '
+             'and resolve_ticket, which yields the task id the resolution '
+             'must cite (task 3726)')
+      for tool in _FILING_PAIR),
+    ('mcp__fused-memory__search_tasks',
+     "SKILL.md's existence checks call it, so a refused lookup would read as "
+     "'no matching task' (task 10426)"),
+)
+
+
+def _disallow_entry_blocks(entry: str, tool: str) -> bool:
+    """Whether disallow-list *entry* blocks *tool*, beyond an exact match.
+
+    A bare tool name blocks every scoped form of it (`Bash` blocks
+    `Bash(git log:*)`), an `mcp__<family>__*` wildcard blocks its family, and
+    a `Bash(<prefix>:*)` rule blocks any Bash rule whose command starts with
+    that prefix (`Bash(git:*)` blocks `Bash(git cat-file:*)`).
+    """
+    if entry == tool or entry == tool.partition('(')[0] or tool_is_granted(tool, {entry}):
+        return True
+    if not (entry.startswith('Bash(') and entry.endswith(':*)') and tool.startswith('Bash(')):
+        return False
+    prefix = entry.removeprefix('Bash(').removesuffix(':*)')
+    return tool.removeprefix('Bash(').startswith(prefix)
+
+
 class TestWatcherAllowedTools:
-    """_WATCHER_ALLOWED_TOOLS includes the L2-promotion tool (task 1501)."""
+    """The rotation's allowed/disallowed tool lists match what SKILL.md uses."""
 
-    def test_promote_to_l2_in_allowed_tools(self) -> None:
-        """mcp__escalation__promote_to_l2 must be in _WATCHER_ALLOWED_TOOLS.
-
-        The autonomous L1-watcher agent can promote escalations to L2 when they
-        exceed its scope — this requires the promote_to_l2 MCP tool in its
-        allowed-tools allowlist (consumer-per-level contract from
-        plans/escalation-l2-tiering.md).
-        """
-        assert 'mcp__escalation__promote_to_l2' in _WATCHER_ALLOWED_TOOLS, (
-            'mcp__escalation__promote_to_l2 must be in _WATCHER_ALLOWED_TOOLS '
-            'so the autonomous watcher can promote L1→L2 escalations; '
-            f'current list: {_WATCHER_ALLOWED_TOOLS}'
-        )
-
-    def test_task_in_allowed_tools(self) -> None:
-        """'Task' must be in _WATCHER_ALLOWED_TOOLS, and not in the disallowed list.
-
-        The sonnet top-level rotation (task 2629) delegates hard or
-        investigation-class items to an opus subagent via the Task tool
-        (SKILL.md "Delegating deep RCA to an opus subagent") instead of
-        running the whole rotation on opus. Task is not blocked by
-        bypassPermissions, so the delegation works today without this entry
-        — but a future tightening of the tool policy (e.g. an exhaustive
-        allowlist, or adding Task to _WATCHER_DISALLOWED_TOOLS) could
-        silently break this cost-optimization design with no test failing.
-        This assertion makes the dependency explicit and enforced.
-        """
-        assert 'Task' in _WATCHER_ALLOWED_TOOLS, (
-            "'Task' must be in _WATCHER_ALLOWED_TOOLS so the watcher rotation "
-            'can delegate deep RCA to an opus subagent (task 2629); '
-            f'current list: {_WATCHER_ALLOWED_TOOLS}'
-        )
-        assert 'Task' not in _WATCHER_DISALLOWED_TOOLS, (
-            "'Task' must not be in _WATCHER_DISALLOWED_TOOLS — that would "
-            'silently break the opus-subagent deep-RCA delegation (task 2629); '
-            f'current list: {_WATCHER_DISALLOWED_TOOLS}'
-        )
-
-    def test_archive_inclusive_read_tool_is_granted(self) -> None:
-        """get_task_escalations must be allowed, and not disallowed.
-
-        allowed_tools reaches the CLI as --allowed-tools, an ALLOWLIST
+    @pytest.mark.parametrize(
+        ('tool', 'why'), _REQUIRED_GRANTS, ids=[tool for tool, _ in _REQUIRED_GRANTS],
+    )
+    def test_required_tool_is_granted_and_not_disallowed(self, tool: str, why: str) -> None:
+        """allowed_tools reaches the CLI as --allowed-tools, an ALLOWLIST
         (shared/src/shared/cli_invoke.py), and MCP tools are not covered by
-        permission-bypass mode (SKILL.md "Headless-mode permission gotchas").
-        Without this entry the drain protocol's archive-inclusive read
-        (task 3999) is permission-denied: a silent no-op.
-        """
-        tool = 'mcp__escalation__get_task_escalations'
+        permission-bypass mode (SKILL.md "Headless-mode permission gotchas"),
+        so an unnamed MCP tool is permission-denied: a silent no-op. The
+        Bash and Task entries work under bypassPermissions today, but a
+        tightened policy, or a broad disallow rule, would strand them with
+        no other test failing."""
         assert tool in _WATCHER_ALLOWED_TOOLS, (
-            f'{tool} must be in _WATCHER_ALLOWED_TOOLS so the drain can read '
-            "archived L2s' member_ids and keep already-promoted L1s out of "
-            f'work_batch (task 3999); current list: {_WATCHER_ALLOWED_TOOLS}'
+            f'{tool} must be in _WATCHER_ALLOWED_TOOLS: {why}; '
+            f'current list: {_WATCHER_ALLOWED_TOOLS}'
         )
-        assert tool not in _WATCHER_DISALLOWED_TOOLS, (
-            f'{tool} must not be in _WATCHER_DISALLOWED_TOOLS — that would '
-            'silently blind the drain to archived L2s (task 3999); '
-            f'current list: {_WATCHER_DISALLOWED_TOOLS}'
+        blockers = [e for e in _WATCHER_DISALLOWED_TOOLS if _disallow_entry_blocks(e, tool)]
+        assert not blockers, (
+            f'{tool} is blocked by _WATCHER_DISALLOWED_TOOLS entries {blockers}: {why}'
+        )
+
+    def test_declare_pin_is_not_granted(self) -> None:
+        """Wildcard-aware: an `mcp__escalation__*` grant would cover it too."""
+        assert not tool_is_granted(
+            'mcp__escalation__declare_pin', set(_WATCHER_ALLOWED_TOOLS),
+        ), (
+            'mcp__escalation__declare_pin must not be granted to the rotation, '
+            'directly or by an mcp__escalation__* wildcard: see '
+            'skills/escalation-watcher-auto/SKILL.md "Declared pins" (task 3176); '
+            f'current list: {_WATCHER_ALLOWED_TOOLS}'
+        )
+
+    def test_skill_tool_is_denied(self) -> None:
+        """The bare 'Skill' tool is denied, and never pre-granted.
+
+        On 2026-08-08 a resumed rotation invoked Skill{escalation-watcher}
+        and force-released the L2 watcher lease. The rotation runs under
+        bypassPermissions, where only the deny list blocks a tool, and an
+        allowlist entry is a permission pre-grant.
+        """
+        assert 'Skill' in _WATCHER_DISALLOWED_TOOLS, (
+            "'Skill' must be in _WATCHER_DISALLOWED_TOOLS: on 2026-08-08 a "
+            'resumed rotation invoked Skill{escalation-watcher} and '
+            'force-released the watcher lease, and under bypassPermissions '
+            f'only the deny list blocks; current list: {_WATCHER_DISALLOWED_TOOLS}'
+        )
+        granted = [
+            t for t in _WATCHER_ALLOWED_TOOLS
+            if t == 'Skill' or t.startswith('Skill(')
+        ]
+        assert granted == [], (
+            f'_WATCHER_ALLOWED_TOOLS pre-grants the Skill tool via {granted}; '
+            'the 2026-08-08 incident (Skill{escalation-watcher} took the '
+            'watcher lease) needs it denied, not granted'
         )
 
 
@@ -3193,13 +3281,26 @@ def _fenced_code_blocks(text: str) -> list[str]:
 
 
 def _skill_section(text: str, heading: str) -> str:
-    """The `heading` line up to (not including) the next line starting '### '."""
+    """`heading` up to the next heading of the same or a shallower level,
+    ignoring lines inside ``` fences. `heading` must occur exactly once."""
     lines = text.splitlines()
+    occurrences = lines.count(heading)
+    if occurrences != 1:
+        raise AssertionError(
+            f'SKILL.md has {occurrences} heading lines {heading!r}; '
+            'a section must be found by exactly one'
+        )
     start = lines.index(heading)
-    end = next(
-        (i for i in range(start + 1, len(lines)) if lines[i].startswith('### ')),
-        len(lines),
-    )
+    level = len(heading) - len(heading.lstrip('#'))
+    boundary = re.compile(rf'#{{1,{level}}} ')
+    in_fence = False
+    end = len(lines)
+    for i in range(start + 1, len(lines)):
+        if lines[i].lstrip().startswith('```'):
+            in_fence = not in_fence
+        elif not in_fence and boundary.match(lines[i]):
+            end = i
+            break
     return '\n'.join(lines[start:end])
 
 
@@ -3218,11 +3319,13 @@ class TestWatcherSkillDrainProtocol:
             for token in re.findall(r'mcp__[a-z-]+__[a-z0-9_]+', block)
         }
         assert called, 'found no MCP tool calls in SKILL.md code blocks'
-        ungranted = sorted(called - set(_WATCHER_ALLOWED_TOOLS))
+        granted = set(_WATCHER_ALLOWED_TOOLS)
+        ungranted = sorted(t for t in called if not tool_is_granted(t, granted))
         assert not ungranted, (
             'SKILL.md code blocks call MCP tools missing from '
-            '_WATCHER_ALLOWED_TOOLS; --allowed-tools is an allowlist, so each '
-            f'call is permission-denied (a silent no-op): {ungranted}'
+            '_WATCHER_ALLOWED_TOOLS; grant them in '
+            'harness.py::_WATCHER_ALLOWED_TOOLS or reword the skill: '
+            f'{ungranted}'
         )
 
     def test_drain_rebuilds_already_promoted_archive_inclusively(self) -> None:
@@ -3302,6 +3405,352 @@ class TestWatcherSkillDrainProtocol:
 
 
 # ---------------------------------------------------------------------------
+# task 3726: the Tier-1 mutating-tool bullet and the grant move in lockstep
+# ---------------------------------------------------------------------------
+
+_READ_ONLY_GRANTED_MCP_TOOLS = frozenset({
+    *_RECORD_AND_MERGE_STATE_READS,
+    'mcp__escalation__get_pending_escalations',
+    'mcp__escalation__get_task_escalations',
+    'mcp__fused-memory__get_task',
+    'mcp__fused-memory__get_tasks',
+    'mcp__fused-memory__search',
+    'mcp__fused-memory__search_tasks',
+})
+_TIER1_BULLET = '- **Tier-1 admin actions ONLY.**'
+
+
+def _tier1_mcp_tools(text: str) -> set[str]:
+    bullets = [line for line in text.splitlines() if line.startswith(_TIER1_BULLET)]
+    assert len(bullets) == 1, (
+        f'SKILL.md must carry exactly one {_TIER1_BULLET!r} Hard Constraints '
+        f'line; found {len(bullets)}'
+    )
+    return set(re.findall(r'`(mcp__[a-z-]+__[a-z0-9_]+)`', bullets[0]))
+
+
+class TestWatcherTier1BulletMatchesGrant:
+    """The Tier-1 bullet names exactly the granted mutating MCP tools.
+
+    The bullet ends "Nothing else mutates state", so a granted mutating tool
+    it omits is one the rotation is told never to use, and a tool it names
+    but the grant lacks is permission-denied.
+    """
+
+    def test_tier1_bullet_is_parseable(self) -> None:
+        assert _tier1_mcp_tools(_watcher_skill_text()), (
+            f'the {_TIER1_BULLET!r} line names no backticked mcp__ tools'
+        )
+
+    def test_tier1_bullet_matches_granted_mutating_tools(self) -> None:
+        declared = _tier1_mcp_tools(_watcher_skill_text())
+        granted = {
+            tool for tool in _WATCHER_ALLOWED_TOOLS if tool.startswith('mcp__')
+        } - _READ_ONLY_GRANTED_MCP_TOOLS
+        assert granted == declared, (
+            'harness.py::_WATCHER_ALLOWED_TOOLS and the SKILL.md Hard '
+            'Constraints Tier-1 bullet must change in lockstep. '
+            'Granted but forbidden to the agent by the Tier-1 bullet: '
+            f'{sorted(granted - declared)}. '
+            'Declared in the Tier-1 bullet but not granted: '
+            f'{sorted(declared - granted)}. '
+            'A newly granted READ tool belongs in _READ_ONLY_GRANTED_MCP_TOOLS.'
+        )
+
+
+# ---------------------------------------------------------------------------
+# task 3726: the convert-to-tracked-work (file-and-resolve) disposition
+# ---------------------------------------------------------------------------
+
+_CONVERT_HEADING = '### Convert to tracked work (file-and-resolve)'
+_CURATOR_ORIGIN_ROLES = ('fused-memory/task-curator', 'fused-memory/ticket-janitor')
+_RESOLUTION_CLASS_LITERAL = r'resolution_class\s*=\s*["\']([a-z-]+)["\']'
+
+
+def _convert_section() -> str:
+    return _skill_section(_watcher_skill_text(), _CONVERT_HEADING)
+
+
+class TestWatcherConvertToTrackedWork:
+    """A work-shaped L1 is filed as a task and closed citing that task id.
+
+    Pins only call shapes and structured tokens of the section: tool names,
+    metadata keys, resolve_ticket status values and resolution classes.
+    """
+
+    def test_files_through_the_two_phase_api(self) -> None:
+        code = '\n'.join(_fenced_code_blocks(_convert_section()))
+        missing = [tool for tool in _FILING_PAIR if f'{tool}(' not in code]
+        assert not missing, (
+            'the Convert section must show submit_task (yields a ticket) then '
+            'resolve_ticket (yields the task id the close cites) as calls in a '
+            f'code block; missing: {missing}'
+        )
+
+    def test_submit_call_carries_the_r4_idempotency_keys(self) -> None:
+        submit_blocks = [
+            block
+            for block in _fenced_code_blocks(_convert_section())
+            if 'submit_task(' in block
+        ]
+        assert submit_blocks, 'the Convert section has no submit_task( code block'
+        submit_code = '\n'.join(submit_blocks)
+        missing = [
+            key
+            for key in ('escalation_id', 'suggestion_hash')
+            if not re.search(rf'["\']{key}["\']\s*:', submit_code)
+        ]
+        assert not missing, (
+            'the submit_task metadata must carry the R4 idempotency keys as '
+            'dict keys — they are the interceptor\'s only dedupe handle on a '
+            're-file (orchestrator/src/orchestrator/agents/roles.py::'
+            f'submit_only_instructions); missing: {missing}'
+        )
+
+    def test_branches_on_every_resolve_ticket_status(self) -> None:
+        resolve_code = '\n'.join(
+            block
+            for block in _fenced_code_blocks(_convert_section())
+            if 'resolve_ticket(' in block
+        )
+        assert resolve_code, 'the Convert section has no resolve_ticket( code block'
+        missing = [
+            status
+            for status in ('created', 'combined', 'failed', 'refused', 'awaiting_curation')
+            if not re.search(rf'["\']{status}["\']', resolve_code)
+        ]
+        assert not missing, (
+            'the resolve_ticket code block must branch on every status it can '
+            'return, each as a quoted literal '
+            '(fused-memory/src/fused_memory/server/tools.py::resolve_ticket); '
+            '`refused` is terminal, carries no task_id and is never retried, '
+            '`awaiting_curation` is parked and never re-submitted; '
+            f'missing: {missing}'
+        )
+
+    def test_close_is_stamped_converted(self) -> None:
+        classes = [
+            cls
+            for block in _fenced_code_blocks(_convert_section())
+            if 'mcp__escalation__resolve_issue(' in block
+            for cls in re.findall(_RESOLUTION_CLASS_LITERAL, block)
+        ]
+        assert classes and set(classes) == {'converted'}, (
+            'a close citing a curator-created task is resolution_class '
+            "'converted' (escalation/src/escalation/models.py::"
+            f'RESOLUTION_CLASSES); found {classes}'
+        )
+        assert 'converted' in RESOLUTION_CLASSES
+
+    def test_unconvertible_outcomes_promote(self) -> None:
+        code = '\n'.join(_fenced_code_blocks(_convert_section()))
+        assert 'mcp__escalation__promote_to_l2(' in code, (
+            'a refused/failed filing, a submit error or a pin-refused close '
+            'must end in a promote_to_l2 call, never a park'
+        )
+
+    def test_curator_origin_records_are_never_refiled(self) -> None:
+        section = _convert_section()
+        missing = [role for role in _CURATOR_ORIGIN_ROLES if role not in section]
+        assert not missing, (
+            'the Convert section must exclude curator-origin records by '
+            'agent_role: re-filing through the curator that produced them '
+            f'loops watcher -> curator -> watcher; missing: {missing}'
+        )
+
+    def test_every_resolution_class_in_the_skill_is_server_vocabulary(self) -> None:
+        classes = {
+            cls
+            for block in _fenced_code_blocks(_watcher_skill_text())
+            for cls in re.findall(_RESOLUTION_CLASS_LITERAL, block)
+        }
+        assert classes, 'found no resolution_class literals in SKILL.md code blocks'
+        unknown = sorted(classes - RESOLUTION_CLASSES)
+        assert not unknown, (
+            'escalation/src/escalation/server.py::resolve_issue rejects a '
+            'resolution_class outside escalation.models.RESOLUTION_CLASSES, '
+            f'so these templates fail at runtime: {unknown}'
+        )
+
+
+# ---------------------------------------------------------------------------
+# task 3726: cleanup_needed files the cleanup instead of claiming tracking
+# ---------------------------------------------------------------------------
+
+_CLEANUP_HEADING = '#### `cleanup_needed`'
+
+
+class TestWatcherCleanupNeededFilesWork:
+    """The cleanup_needed handler files through the Convert disposition.
+
+    Its old close claimed the cleanup was "tracked in digest", but no
+    component reads the rotation's digest, so nothing tracked it.
+    """
+
+    def test_cleanup_routes_through_the_convert_disposition(self) -> None:
+        section = _skill_section(_watcher_skill_text(), _CLEANUP_HEADING)
+        assert '](#convert-to-tracked-work-file-and-resolve)' in section, (
+            'the cleanup_needed handler must link the Convert to tracked work '
+            'section, the one home of the submit/resolve filing procedure'
+        )
+
+    def test_cleanup_close_is_stamped_converted(self) -> None:
+        section = _skill_section(_watcher_skill_text(), _CLEANUP_HEADING)
+        classes = [
+            cls
+            for block in _fenced_code_blocks(section)
+            if 'resolve_issue(' in block
+            for cls in re.findall(_RESOLUTION_CLASS_LITERAL, block)
+        ]
+        assert classes and set(classes) == {'converted'}, (
+            'a cleanup_needed close cites the task filed for the cleanup, so '
+            f"it is resolution_class 'converted'; found {classes}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# task 3726: every L1 in work_batch ends resolved, filed-and-resolved or promoted
+# ---------------------------------------------------------------------------
+
+_TERMINAL_HEADING = '### Terminal dispositions — never park'
+_GRACEFUL_DEGRADATION_HEADING = '## Graceful Degradation'
+
+
+class TestWatcherTerminalDispositions:
+    """The L1 decision tree is total: three named exits, no park.
+
+    A park (e.g. esc-5665-2's invented "hold for a 3rd occurrence") is the
+    hole a missing exit leaves; the section names the three tools that
+    close it.
+    """
+
+    def test_names_the_three_terminal_dispositions(self) -> None:
+        section = _skill_section(_watcher_skill_text(), _TERMINAL_HEADING)
+        missing = [
+            tool
+            for tool in ('resolve_issue', 'submit_task', 'promote_to_l2')
+            if tool not in section
+        ]
+        assert not missing, (
+            'the terminal-dispositions section must name resolve it '
+            '(resolve_issue), file-and-resolve it (submit_task) and promote it '
+            f'(promote_to_l2); missing: {missing}'
+        )
+
+    def test_graceful_degradation_covers_the_filing_pair(self) -> None:
+        section = _skill_section(_watcher_skill_text(), _GRACEFUL_DEGRADATION_HEADING)
+        missing = [tool for tool in _FILING_PAIR if tool not in section]
+        assert not missing, (
+            'Graceful Degradation must feature-detect the filing pair like '
+            'promote_to_l2, so the skill is safe to load before orchestrators '
+            f'restart onto the new allowlist; missing: {missing}'
+        )
+
+
+# ---------------------------------------------------------------------------
+# task 3726: the remaining explicit park sites end in a terminal disposition
+# ---------------------------------------------------------------------------
+
+_DECLARED_PINS_HEADING = '### Declared pins: a close can be REFUSED (`declared_pin_refused`)'
+_CURATOR_RUNG_HEADING = '#### Curator-origin records — promote, never re-file'
+
+
+class TestWatcherNoParkingSites:
+    """Sites that used to park a record, or report it to the unread digest."""
+
+    def test_candidate_pin_is_promoted(self) -> None:
+        section = _skill_section(_watcher_skill_text(), _DECLARED_PINS_HEADING)
+        assert 'promote_to_l2' in section, (
+            'a candidate pin (load-bearing, no pin_declared_by) must be '
+            'promoted: promotion is the only channel by which a human learns '
+            'to run declare_pin, and no component reads the digest'
+        )
+
+    def test_curator_origin_rung_promotes_and_never_refiles(self) -> None:
+        section = _skill_section(_watcher_skill_text(), _CURATOR_RUNG_HEADING)
+        code = '\n'.join(_fenced_code_blocks(section))
+        assert 'mcp__escalation__promote_to_l2(' in code, (
+            'the curator-origin rung must end in a promote_to_l2 call'
+        )
+        assert 'submit_task(' not in code, (
+            'the curator-origin rung must never file through the curator that '
+            'produced the record: that loops watcher -> curator -> watcher'
+        )
+        missing = [role for role in _CURATOR_ORIGIN_ROLES if role not in section]
+        assert not missing, (
+            'the rung discriminates on producer agent_role '
+            '(curator_escalator.py::_curator_escalation, ticket_janitor.py); '
+            f'missing: {missing}'
+        )
+
+
+# ---------------------------------------------------------------------------
+# task 3726: every per-category routing handler ends in a terminal disposition
+# ---------------------------------------------------------------------------
+
+_ROUTING_TABLE_HEADING = '## Per-Category Routing Table'
+_REVIEW_SUGGESTIONS_HEADING = '#### `review_suggestions`'
+_TERMINAL_CALLS = ('mcp__escalation__resolve_issue(', 'mcp__escalation__promote_to_l2(')
+_TERMINAL_LINKS = ('](#convert-to-tracked-work-file-and-resolve)', '](#promote-to-l2)')
+
+
+def _handler_headings(section: str) -> list[str]:
+    headings = []
+    in_fence = False
+    for line in section.splitlines():
+        if line.lstrip().startswith('```'):
+            in_fence = not in_fence
+        elif not in_fence and line.startswith('#### '):
+            headings.append(line)
+    return headings
+
+
+def _ends_in_terminal_disposition(handler: str) -> bool:
+    code = '\n'.join(_fenced_code_blocks(handler))
+    return any(call in code for call in _TERMINAL_CALLS) or any(
+        link in handler for link in _TERMINAL_LINKS
+    )
+
+
+class TestWatcherRoutingHandlersAreTerminal:
+    """Every `####` routing handler shows a terminal call or links one.
+
+    A terminal call is a fenced resolve_issue/promote_to_l2 call; a terminal
+    link points at the Convert or Promote section. A tool named only in prose
+    does not count: a handler can name resolve_issue to forbid it.
+
+    A link counts wherever it sits, prose included, so a handler that links
+    Promote to L2 only to forbid promoting would pass. Telling an instruction
+    from a mention would mean parsing prose, which these tests do not do.
+    """
+
+    def test_every_routing_handler_ends_in_a_terminal_disposition(self) -> None:
+        text = _watcher_skill_text()
+        headings = _handler_headings(_skill_section(text, _ROUTING_TABLE_HEADING))
+        assert headings, f'found no #### handlers under {_ROUTING_TABLE_HEADING!r}'
+        parks = [
+            heading
+            for heading in headings
+            if not _ends_in_terminal_disposition(_skill_section(text, heading))
+        ]
+        assert not parks, (
+            'these routing handlers have no fenced resolve_issue/promote_to_l2 '
+            'call and no link to Convert to tracked work or Promote to L2, so '
+            'each is a park that Harness._watcher_has_actionable_l1 re-arms on '
+            f'every poll: {parks}'
+        )
+
+    def test_review_suggestions_are_filed_not_skipped(self) -> None:
+        section = _skill_section(_watcher_skill_text(), _REVIEW_SUGGESTIONS_HEADING)
+        assert '](#convert-to-tracked-work-file-and-resolve)' in section, (
+            'a review_suggestions record exists only because '
+            'TaskWorkflow._route_review_suggestions_to_curator had no curator '
+            'transport, so the curator never received the suggestions; filing '
+            'them through Convert to tracked work completes that route'
+        )
+
+
+# ---------------------------------------------------------------------------
 # task 2629 step-3: _watcher_has_actionable_l1 — empty-queue rotation precheck
 # ---------------------------------------------------------------------------
 
@@ -3327,25 +3776,51 @@ def _submit_sample_l2(
     return esc.id
 
 
+def _submit_triaged_l1(
+    queue: EscalationQueue,
+    task_id: str,
+    *,
+    triaged_at: str,
+    updated_at: str | None = None,
+    category: str = 'infra_issue',
+) -> str:
+    """Submit a pending L1 carrying an explicit triage stamp and return its id."""
+    from escalation.models import Escalation
+    esc = Escalation(
+        id=queue.make_id(task_id),
+        task_id=task_id,
+        agent_role='test-agent',
+        severity='blocking',
+        category=category,
+        summary='sample triaged L1 for actionable-L1 precheck test',
+        level=1,
+        triaged_at=triaged_at,
+        triage_note='left pending on purpose',
+        updated_at=updated_at,
+    )
+    queue.submit(esc)
+    return esc.id
+
+
+def _stamped_triaged_at(queue: EscalationQueue, escalation_id: str) -> datetime:
+    stamped = queue.get(escalation_id)
+    assert stamped is not None and stamped.triaged_at
+    return datetime.fromisoformat(stamped.triaged_at)
+
+
+_TRIAGED_AT = datetime(2026, 12, 2, 10, 4, 40, tzinfo=UTC)
+
+
 class TestWatcherHasActionableL1:
     """Harness._watcher_has_actionable_l1() — pre-boot empty-queue precheck.
 
-    "Actionable L1" = at least one pending level-1 escalation whose id is
-    NOT already a member of a pending level-2 cluster.  Fails OPEN (returns
-    True) whenever the escalation queue is unset or unreadable — a precheck
-    bug must never silently drop L1 handling.
+    The rule it applies is escalation/src/escalation/actionable_l1.py::actionable_l1s;
+    TestLaunchCheckAndWaitAgree pins it scenario by scenario.  These tests pin
+    what the precheck adds around the rule: it fails OPEN (returns True)
+    whenever the escalation queue is unset or unreadable, or the precheck
+    itself fails — a precheck bug must never silently drop L1 handling — and
+    it logs the L1s it launched for.
     """
-
-    def test_empty_queue_returns_false(self, tmp_path: Path) -> None:
-        """No escalations at all — nothing actionable, skip the launch."""
-        h, _queue = _make_harness_with_queue(tmp_path)
-        assert h._watcher_has_actionable_l1() is False
-
-    def test_one_pending_l1_no_l2_returns_true(self, tmp_path: Path) -> None:
-        """A single pending L1 with no L2 clusters at all — actionable."""
-        h, queue = _make_harness_with_queue(tmp_path)
-        _submit_sample_l1(queue)
-        assert h._watcher_has_actionable_l1() is True
 
     def test_queue_none_fails_open_true(self, tmp_path: Path) -> None:
         """_escalation_queue is None (unset) — fail open, launch anyway."""
@@ -3359,95 +3834,260 @@ class TestWatcherHasActionableL1:
         with patch.object(queue, 'get_pending', side_effect=RuntimeError('boom')):
             assert h._watcher_has_actionable_l1() is True
 
-    def test_only_l1_is_promoted_member_returns_false(self, tmp_path: Path) -> None:
-        """The only pending L1 is already a member of a pending L2 — not actionable.
-
-        Promoted member L1s remain status==pending at level 1 (SKILL.md), so a
-        naive level==1-and-pending check would relaunch every poll interval
-        while any L2 cluster has unresolved members.
-        """
+    def test_wall_clock_raising_fails_open_true(self, tmp_path: Path) -> None:
+        """A failing clock must not hide the only L1 — fail open, launch anyway."""
         h, queue = _make_harness_with_queue(tmp_path)
-        l1_id = _submit_sample_l1(queue, 'task-promoted')
-        _submit_sample_l2(queue, 'task-promoted-cluster', members=[l1_id])
-        assert h._watcher_has_actionable_l1() is False
+        _submit_triaged_l1(queue, 'task-acked', triaged_at=_TRIAGED_AT.isoformat())
 
-    def test_one_promoted_one_not_returns_true(self, tmp_path: Path) -> None:
-        """Two pending L1s, one promoted into an L2 and one not — actionable."""
-        h, queue = _make_harness_with_queue(tmp_path)
-        promoted_id = _submit_sample_l1(queue, 'task-promoted')
-        _submit_sample_l1(queue, 'task-unpromoted')
-        _submit_sample_l2(queue, 'task-promoted-cluster', members=[promoted_id])
-        assert h._watcher_has_actionable_l1() is True
+        def broken_clock() -> datetime:
+            raise RuntimeError('clock unavailable')
 
-    def test_member_missed_by_a_dispositioned_l2_cascade_returns_true(
-        self, tmp_path: Path,
+        assert h._watcher_has_actionable_l1(wall_clock=broken_clock) is True
+
+    def test_actionable_launch_logs_the_l1_ids(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """A pending L1 whose resolved L2's cascade missed it — actionable.
-
-        The rotation's drain closes such a stranded member (SKILL.md
-        "Draining pending escalations"), so launching for it is how it leaves
-        the queue. Excluding archived L2s' members here would strand it.
-        """
+        """Each launch names the L1s it was launched for, and only those."""
         h, queue = _make_harness_with_queue(tmp_path)
-        l1_id = _submit_sample_l1(queue, 'task-stranded')
-        l2_id = _submit_sample_l2(queue, 'task-stranded', members=[l1_id])
-        resolve = EscalationQueue.resolve
-
-        def resolve_missing_the_member(
-            self: EscalationQueue, escalation_id: str, *args, **kwargs,
-        ):
-            if escalation_id == l1_id:
-                raise OSError('simulated cascade failure')
-            return resolve(self, escalation_id, *args, **kwargs)
-
-        with patch.object(EscalationQueue, 'resolve', resolve_missing_the_member):
-            queue.resolve(l2_id, 'human answered the cluster')
-
-        l2, l1 = queue.get(l2_id), queue.get(l1_id)
-        assert l2 is not None and l2.status == 'resolved'
-        assert l1 is not None and l1.status == 'pending'
-        assert h._watcher_has_actionable_l1() is True
-
-    def test_only_l0_returns_false(self, tmp_path: Path) -> None:
-        """Only a pending level-0 escalation — not actionable at L1.
-
-        L0->L1 promotion is owned by the separate _reap_orphan_l0_escalations
-        loop, so an L0-only queue must not trigger a rotation launch.
-        """
-        from escalation.models import Escalation
-        h, queue = _make_harness_with_queue(tmp_path)
-        esc = Escalation(
-            id=queue.make_id('task-l0'),
-            task_id='task-l0',
-            agent_role='test-agent',
-            severity='blocking',
-            category='infra_issue',
-            summary='sample L0 for actionable-L1 precheck test',
-            level=0,
+        acked_id = _submit_triaged_l1(
+            queue, 'task-acked', triaged_at=_TRIAGED_AT.isoformat(),
         )
-        queue.submit(esc)
-        assert h._watcher_has_actionable_l1() is False
+        fresh_id = _submit_sample_l1(queue, 'task-fresh-l1')
+        with caplog.at_level(logging.INFO, logger='orchestrator.harness'):
+            assert h._watcher_has_actionable_l1(
+                wall_clock=lambda: _TRIAGED_AT + timedelta(hours=1),
+            ) is True
+        messages = [r.getMessage() for r in caplog.records]
+        assert any(fresh_id in m for m in messages), messages
+        assert not any(acked_id in m for m in messages), messages
 
-    def test_only_pending_l2_no_l1_returns_false(self, tmp_path: Path) -> None:
-        """Only a pending L2 cluster, no standalone pending L1 at all — not actionable.
 
-        Complements test_only_l0_returns_false: that test reaches the
-        `if not l1_ids: return False` guard via an L0-only queue. This test
-        reaches the same guard directly via a pure-L2 queue — the common
-        steady state this precheck exists to handle, where an L2 cluster has
-        unresolved members but the queue holds no pending level-1 escalation
-        of its own (e.g. its members were resolved individually and archived).
-        """
+class _NeverRead:
+    """An event source a timeout=0 watch() must never read: it returns after its scan."""
+
+    def read(self, timeout: int | None = None) -> list:
+        raise AssertionError(f'watch() read its event source (timeout={timeout!r})')
+
+
+def _scene_empty(queue: EscalationQueue) -> datetime:
+    return _TRIAGED_AT
+
+
+def _scene_one_untriaged_l1(queue: EscalationQueue) -> datetime:
+    _submit_sample_l1(queue)
+    return _TRIAGED_AT
+
+
+def _scene_only_promoted_l1(queue: EscalationQueue) -> datetime:
+    """Promoted member L1s stay pending at level 1 (SKILL.md), so a naive
+    level-and-status check would relaunch while any L2 has unresolved members."""
+    l1_id = _submit_sample_l1(queue, 'task-promoted')
+    _submit_sample_l2(queue, 'task-promoted-cluster', members=[l1_id])
+    return _TRIAGED_AT
+
+
+def _scene_promoted_and_unpromoted(queue: EscalationQueue) -> datetime:
+    promoted_id = _submit_sample_l1(queue, 'task-promoted')
+    _submit_sample_l1(queue, 'task-unpromoted')
+    _submit_sample_l2(queue, 'task-promoted-cluster', members=[promoted_id])
+    return _TRIAGED_AT
+
+
+def _scene_member_missed_by_resolved_l2_cascade(queue: EscalationQueue) -> datetime:
+    """The rotation's drain closes such a stranded member (SKILL.md "Draining
+    pending escalations"), so launching for it is how it leaves the queue."""
+    l1_id = _submit_sample_l1(queue, 'task-stranded')
+    l2_id = _submit_sample_l2(queue, 'task-stranded', members=[l1_id])
+    resolve = EscalationQueue.resolve
+
+    def resolve_missing_the_member(
+        self: EscalationQueue, escalation_id: str, *args, **kwargs,
+    ):
+        if escalation_id == l1_id:
+            raise OSError('simulated cascade failure')
+        return resolve(self, escalation_id, *args, **kwargs)
+
+    with patch.object(EscalationQueue, 'resolve', resolve_missing_the_member):
+        queue.resolve(l2_id, 'human answered the cluster', resolution_class='actionable')
+
+    l2, l1 = queue.get(l2_id), queue.get(l1_id)
+    assert l2 is not None and l2.status == 'resolved'
+    assert l1 is not None and l1.status == 'pending'
+    return _TRIAGED_AT
+
+
+def _scene_only_l0(queue: EscalationQueue) -> datetime:
+    """L0->L1 promotion is owned by _reap_orphan_l0_escalations, not a rotation."""
+    from escalation.models import Escalation
+    queue.submit(Escalation(
+        id=queue.make_id('task-l0'),
+        task_id='task-l0',
+        agent_role='test-agent',
+        severity='blocking',
+        category='infra_issue',
+        summary='sample L0 for actionable-L1 precheck test',
+        level=0,
+    ))
+    return _TRIAGED_AT
+
+
+def _scene_only_pending_l2(queue: EscalationQueue) -> datetime:
+    """The steady state the precheck exists for: an L2 whose members were
+    resolved individually, and no pending L1 of its own."""
+    _submit_sample_l2(queue, 'task-l2-only-cluster', members=['task-already-resolved-1'])
+    return _TRIAGED_AT
+
+
+def _scene_triaged_unchanged(queue: EscalationQueue) -> datetime:
+    """A rotation stamped the L1 and left it pending; nothing changed since."""
+    l1_id = _submit_sample_l1(queue, 'task-acked')
+    queue.stamp_triage(l1_id, triage_note='held by another record')
+    return _stamped_triaged_at(queue, l1_id)
+
+
+def _scene_veto_streak_sentinel_beside_unrelated_l2(queue: EscalationQueue) -> datetime:
+    """The 2026-12-02 scoping-intake shape: the stamped veto-streak alarm is
+    held by an L2 whose members name a different L1."""
+    covered_id = _submit_sample_l1(queue, '1130')
+    _submit_sample_l2(queue, '1130', members=[covered_id])
+    _submit_triaged_l1(
+        queue,
+        '__recovery_veto_streak__1130',
+        triaged_at=_TRIAGED_AT.isoformat(),
+        category='risk_identified',
+    )
+    return _TRIAGED_AT
+
+
+def _scene_triaged_then_amended(queue: EscalationQueue) -> datetime:
+    l1_id = _submit_sample_l1(queue, 'task-reframed')
+    queue.stamp_triage(l1_id, triage_note='left pending on purpose')
+    triaged = _stamped_triaged_at(queue, l1_id)
+    queue.amend(l1_id, summary='reframed')
+    amended = queue.get(l1_id)
+    assert amended is not None and amended.updated_at
+    assert datetime.fromisoformat(amended.updated_at) > triaged
+    return triaged
+
+
+def _scene_triaged_stamp_stale(queue: EscalationQueue) -> datetime:
+    _submit_triaged_l1(queue, 'task-stale-ack', triaged_at=_TRIAGED_AT.isoformat())
+    return _TRIAGED_AT
+
+
+def _scene_untriaged_beside_triaged(queue: EscalationQueue) -> datetime:
+    _submit_triaged_l1(queue, 'task-acked', triaged_at=_TRIAGED_AT.isoformat())
+    _submit_sample_l1(queue, 'task-fresh-l1')
+    return _TRIAGED_AT
+
+
+class TestLaunchCheckAndWaitAgree:
+    """The launch check and the rotation's --level 1 wait apply one rule.
+
+    Each scene is built on a real EscalationQueue, then both readers judge it
+    at the same virtual wall-clock instant: Harness._watcher_has_actionable_l1
+    (via queue.get_pending) and escalation.watcher.watch(level=1) (off the
+    queue dir on disk).  When the wait fires, it must fire on a record the
+    launch check counts, not a covered or stamped one beside it.  With
+    timeout=0 the wait returns right after its initial scan, so no event
+    source is read.
+    """
+
+    @pytest.mark.parametrize(
+        ('scene', 'offset', 'expected'),
+        [
+            pytest.param(_scene_empty, timedelta(hours=1), False, id='empty-queue'),
+            pytest.param(_scene_one_untriaged_l1, timedelta(hours=1), True, id='one-untriaged-l1'),
+            pytest.param(_scene_only_promoted_l1, timedelta(hours=1), False, id='only-promoted-l1'),
+            pytest.param(
+                _scene_promoted_and_unpromoted, timedelta(hours=1), True,
+                id='promoted-plus-unpromoted',
+            ),
+            pytest.param(
+                _scene_member_missed_by_resolved_l2_cascade, timedelta(hours=1), True,
+                id='member-missed-by-resolved-l2-cascade',
+            ),
+            pytest.param(_scene_only_l0, timedelta(hours=1), False, id='only-l0'),
+            pytest.param(_scene_only_pending_l2, timedelta(hours=1), False, id='only-pending-l2'),
+            pytest.param(
+                _scene_triaged_unchanged, timedelta(hours=1), False,
+                id='triaged-unchanged-fresh',
+            ),
+            pytest.param(
+                _scene_veto_streak_sentinel_beside_unrelated_l2, timedelta(hours=1), False,
+                id='veto-streak-sentinel-beside-unrelated-l2',
+            ),
+            pytest.param(
+                _scene_triaged_then_amended, timedelta(minutes=1), True,
+                id='triaged-then-amended',
+            ),
+            pytest.param(
+                _scene_triaged_stamp_stale, TRIAGE_ACK_STALENESS + timedelta(seconds=1), True,
+                id='triaged-stamp-stale',
+            ),
+            pytest.param(
+                _scene_untriaged_beside_triaged, timedelta(hours=1), True,
+                id='untriaged-beside-triaged',
+            ),
+        ],
+    )
+    def test_both_readers_reach_the_expected_verdict(
+        self,
+        tmp_path: Path,
+        scene: Callable[[EscalationQueue], datetime],
+        offset: timedelta,
+        expected: bool,
+    ) -> None:
         h, queue = _make_harness_with_queue(tmp_path)
-        _submit_sample_l2(
-            queue, 'task-l2-only-cluster', members=['task-already-resolved-1']
+        anchor = scene(queue)
+
+        def clock() -> datetime:
+            return anchor + offset
+
+        launch = h._watcher_has_actionable_l1(wall_clock=clock)
+        fired = watcher.watch(
+            queue.queue_dir,
+            _NeverRead(),
+            task_id=None,
+            level=1,
+            timeout=0,
+            current_excludes=lambda: frozenset(),
+            clock=time.monotonic,
+            wall_clock=clock,
         )
-        assert h._watcher_has_actionable_l1() is False
+
+        actionable_ids = {esc.id for esc in actionable_l1s(queue.get_pending(), now=clock())}
+
+        assert launch is expected
+        assert (fired is not None) is expected
+        assert fired is None or fired.id in actionable_ids
 
 
 # ---------------------------------------------------------------------------
 # task 2629 step-5: _watcher_supervisor_loop consults the empty-queue precheck
 # ---------------------------------------------------------------------------
+
+async def _run_one_drained_supervisor_iteration(h: Harness) -> tuple[AsyncMock, list[float]]:
+    """Drive one supervisor iteration that ends at the empty-queue poll sleep.
+
+    Returns the rotation spy and the recorded sleep durations; the fake sleep
+    raises CancelledError so the loop stops after its first poll.
+    """
+    sleep_durations: list[float] = []
+    rotation_spy = AsyncMock()
+
+    async def fake_sleep(duration: float) -> None:
+        sleep_durations.append(duration)
+        raise asyncio.CancelledError()
+
+    with (
+        patch.object(h, '_run_watcher_rotation', rotation_spy),
+        patch('orchestrator.harness.asyncio.sleep', fake_sleep),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await h._watcher_supervisor_loop()
+    return rotation_spy, sleep_durations
+
 
 class TestWatcherSupervisorLoopEmptyQueueSkip:
     """_watcher_supervisor_loop skips the rotation launch when the L1 queue
@@ -3460,19 +4100,8 @@ class TestWatcherSupervisorLoopEmptyQueueSkip:
         the loop sleeps watcher_empty_queue_poll_secs and re-checks.
         """
         h, _queue = _make_loop_harness_with_queue(tmp_path)
-        sleep_durations: list[float] = []
-        rotation_spy = AsyncMock()
-        h._run_watcher_rotation = rotation_spy  # type: ignore[method-assign]
 
-        async def fake_sleep(duration: float) -> None:
-            sleep_durations.append(duration)
-            raise asyncio.CancelledError()
-
-        with (
-            patch('orchestrator.harness.asyncio.sleep', fake_sleep),
-            pytest.raises(asyncio.CancelledError),
-        ):
-            await h._watcher_supervisor_loop()
+        rotation_spy, sleep_durations = await _run_one_drained_supervisor_iteration(h)
 
         rotation_spy.assert_not_called()
         assert sleep_durations == [h.config.watcher_empty_queue_poll_secs], (
@@ -3485,11 +4114,11 @@ class TestWatcherSupervisorLoopEmptyQueueSkip:
         """Empty L1 queue with a stale outage L2 open -> the skip path both
         skips the rotation launch AND resolves the outage L2.
 
-        Reaching the empty-queue skip branch proves the supervisor loop is
-        alive and the queue is readable (the precheck fails open on a
-        None/erroring queue), which is exactly the 'watcher is up again'
-        signal the outage L2 represents -- so a stale L2 must not linger as
-        a false alarm just because the L1 queue happens to be drained.
+        With no scheduler pause holding, reaching the empty-queue skip branch
+        evidences that the supervisor loop is alive and the queue is readable
+        (the precheck fails open on a None/erroring queue), so a stale L2
+        must not linger as a false alarm just because the L1 queue happens to
+        be drained. The resolution records DRAINED_QUEUE as that evidence.
         """
         h, queue = _make_loop_harness_with_queue(tmp_path)
 
@@ -3502,20 +4131,9 @@ class TestWatcherSupervisorLoopEmptyQueueSkip:
             if e.level == 2 and e.root_cause == h._WATCHER_OUTAGE_ROOT_CAUSE
         ]
         assert len(pending_before) == 1, 'Pre-condition: outage L2 must be filed before loop runs'
+        l2_id = pending_before[0].id
 
-        sleep_durations: list[float] = []
-        rotation_spy = AsyncMock()
-        h._run_watcher_rotation = rotation_spy  # type: ignore[method-assign]
-
-        async def fake_sleep(duration: float) -> None:
-            sleep_durations.append(duration)
-            raise asyncio.CancelledError()
-
-        with (
-            patch('orchestrator.harness.asyncio.sleep', fake_sleep),
-            pytest.raises(asyncio.CancelledError),
-        ):
-            await h._watcher_supervisor_loop()
+        rotation_spy, sleep_durations = await _run_one_drained_supervisor_iteration(h)
 
         rotation_spy.assert_not_called()
         assert sleep_durations == [h.config.watcher_empty_queue_poll_secs], (
@@ -3530,6 +4148,26 @@ class TestWatcherSupervisorLoopEmptyQueueSkip:
         assert len(pending_after) == 0, (
             f'Expected the stale outage L2 to be resolved on the empty-queue skip path; '
             f'still pending: {pending_after}'
+        )
+        resolved = queue.get(l2_id)
+        assert resolved is not None
+        assert resolved.resolution == WatcherRecoveryEvidence.DRAINED_QUEUE
+
+    @pytest.mark.asyncio
+    async def test_skip_when_only_l1_is_triaged_and_unchanged(self, tmp_path: Path) -> None:
+        """The only pending L1 carries a fresh, unchanged triage stamp ->
+        no rotation launch; the loop takes the empty-queue poll sleep.
+        """
+        h, queue = _make_loop_harness_with_queue(tmp_path)
+        l1_id = _submit_sample_l1(queue, 'task-acked')
+        queue.stamp_triage(l1_id, triage_note='left pending on purpose')
+
+        rotation_spy, sleep_durations = await _run_one_drained_supervisor_iteration(h)
+
+        rotation_spy.assert_not_called()
+        assert sleep_durations == [h.config.watcher_empty_queue_poll_secs], (
+            f'Expected exactly one recorded sleep of watcher_empty_queue_poll_secs '
+            f'({h.config.watcher_empty_queue_poll_secs}); got {sleep_durations}'
         )
 
     @pytest.mark.asyncio
@@ -3565,10 +4203,9 @@ class TestWatcherSupervisorLoopEmptyQueueSkip:
 
         with (
             patch('orchestrator.harness.asyncio.sleep', recording_sleep),
-            _patch_monotonic_for_this_thread(fake_monotonic),
             pytest.raises(asyncio.CancelledError),
         ):
-            await h._watcher_supervisor_loop()
+            await h._watcher_supervisor_loop(clock=fake_monotonic)
 
         assert rotation_calls >= 1, (
             'Expected _run_watcher_rotation to be invoked when an actionable L1 is pending'
@@ -3577,6 +4214,134 @@ class TestWatcherSupervisorLoopEmptyQueueSkip:
             f'Expected the healthy-clean restart-backoff sleep (proving the rotation '
             f'actually ran, not the empty-queue skip path); got {sleep_durations}'
         )
+
+
+# ---------------------------------------------------------------------------
+# task 5315: no recovery evidence clears the outage L2 while a pause holds
+# ---------------------------------------------------------------------------
+
+def _pending_outage_l2_id(h: Harness, queue: EscalationQueue) -> str:
+    l2_id = queue.find_pending_l2_by_root_cause(h._WATCHER_OUTAGE_ROOT_CAUSE)
+    assert l2_id is not None, 'Pre-condition: an outage L2 must be pending'
+    return l2_id
+
+
+class TestWatcherOutageL2HeldOpenWhileSchedulerPaused:
+    """While the scheduler holds a pause, neither a drained precheck nor a
+    healthy rotation resolves the shared watcher-outage L2; after a resume
+    the next drained poll does.
+    """
+
+    @pytest.mark.asyncio
+    async def test_cost_ceiling_pause_with_drained_queue_keeps_outage_l2_open(
+        self, tmp_path: Path,
+    ) -> None:
+        """The real watcher cost trip, then a drained precheck, leaves the L2 open.
+
+        _enforce_cost_ceilings pauses with COST_CEILING and files both the
+        scheduler-pause L1 and the outage L2. Promoting that L1 into a cluster
+        drains the actionable queue, which is the state in which the precheck
+        used to mark the L2 'watcher recovered' while the hold still stood,
+        and _enforce_cost_ceilings' paused early return never re-files it.
+        """
+        h, queue = _make_loop_harness_with_queue(tmp_path)
+        h._run_store = None
+        h.event_store = None
+        cost_store = MagicMock()
+        cost_store.cost_totals_in_window = AsyncMock(
+            return_value=(0.0, h.config.watcher_daily_cost_ceiling_usd + 1.0),
+        )
+        h.cost_store = cost_store
+
+        await h._enforce_cost_ceilings()
+
+        pause_l1_ids = [e.id for e in queue.get_pending() if e.level == 1]
+        assert len(pause_l1_ids) == 1, f'Expected the one scheduler-pause L1; got {pause_l1_ids}'
+        _submit_sample_l2(queue, 'task-pause-cluster', members=pause_l1_ids)
+
+        assert h._watcher_has_actionable_l1() is False
+        assert h.scheduler.is_paused
+        assert h.scheduler.pause_class is PauseClass.COST_CEILING
+        l2_id = _pending_outage_l2_id(h, queue)
+
+        rotation_spy, sleep_durations = await _run_one_drained_supervisor_iteration(h)
+
+        rotation_spy.assert_not_called()
+        assert sleep_durations == [h.config.watcher_empty_queue_poll_secs]
+        held = queue.get(l2_id)
+        assert held is not None
+        assert held.status == 'pending'
+        assert held.resolution is None
+        assert h.scheduler.is_paused
+
+    @pytest.mark.asyncio
+    async def test_healthy_rotation_during_cost_ceiling_pause_keeps_outage_l2_open(
+        self, tmp_path: Path,
+    ) -> None:
+        """Rotations keep running during a cost-ceiling hold; a healthy one
+        must not mark the outage L2 recovered while the hold stands.
+        """
+        h, queue = _make_loop_harness_with_queue(tmp_path)
+        min_secs = 30.0
+        h.config = h.config.model_copy(update={'watcher_misconfigured_min_rotation_secs': min_secs})
+        h.scheduler.pause('cost_ceiling_watcher_exceeded', PauseClass.COST_CEILING)
+        h._file_watcher_outage_l2('cost_ceiling_watcher_exceeded')
+        _submit_sample_l1(queue)
+        l2_id = _pending_outage_l2_id(h, queue)
+
+        sleep_durations = await _run_supervisor_with_rotation_durations(h, [min_secs + 1.0])
+
+        assert sleep_durations == [h.config.watcher_subprocess_restart_backoff_secs], (
+            f'Expected the healthy-clean restart-backoff sleep (proving the rotation '
+            f'ran its full course); got {sleep_durations}'
+        )
+        held = queue.get(l2_id)
+        assert held is not None
+        assert held.status == 'pending'
+        assert held.resolution is None
+
+    @pytest.mark.parametrize('evidence', list(WatcherRecoveryEvidence))
+    @pytest.mark.parametrize(
+        'pause_class', [c for c in PauseClass if PAUSE_POLICY[c].may_halt],
+    )
+    def test_no_evidence_clears_outage_l2_under_any_pause(
+        self,
+        tmp_path: Path,
+        pause_class: PauseClass,
+        evidence: WatcherRecoveryEvidence,
+    ) -> None:
+        """The gate is uniform: any pause class blocks every evidence kind."""
+        h, queue = _make_harness_with_queue(tmp_path)
+        h.scheduler.pause('held', pause_class)
+        h._file_watcher_outage_l2('watcher_crashloop')
+        l2_id = _pending_outage_l2_id(h, queue)
+
+        h._resolve_watcher_outage_l2(evidence)
+
+        held = queue.get(l2_id)
+        assert held is not None
+        assert held.status == 'pending'
+        assert held.resolution is None
+
+    @pytest.mark.asyncio
+    async def test_drained_poll_after_resume_resolves_with_drained_evidence(
+        self, tmp_path: Path,
+    ) -> None:
+        """Once a human resumes, the next drained poll clears the held L2."""
+        h, queue = _make_loop_harness_with_queue(tmp_path)
+        h.scheduler.pause('cost_ceiling_watcher_exceeded', PauseClass.COST_CEILING)
+        h._file_watcher_outage_l2('cost_ceiling_watcher_exceeded')
+        l2_id = _pending_outage_l2_id(h, queue)
+        h.scheduler.resume()
+
+        rotation_spy, sleep_durations = await _run_one_drained_supervisor_iteration(h)
+
+        rotation_spy.assert_not_called()
+        assert sleep_durations == [h.config.watcher_empty_queue_poll_secs]
+        resolved = queue.get(l2_id)
+        assert resolved is not None
+        assert resolved.status == 'resolved'
+        assert resolved.resolution == WatcherRecoveryEvidence.DRAINED_QUEUE
 
 
 # ---------------------------------------------------------------------------
@@ -3614,20 +4379,8 @@ class TestDigestRunsRegardlessOfEmptyQueuePrecheck:
 
         digest_spy = AsyncMock()
         h._maybe_write_digest = digest_spy  # type: ignore[method-assign]
-        rotation_spy = AsyncMock()
-        h._run_watcher_rotation = rotation_spy  # type: ignore[method-assign]
 
-        sleep_durations: list[float] = []
-
-        async def fake_sleep(duration: float) -> None:
-            sleep_durations.append(duration)
-            raise asyncio.CancelledError()
-
-        with (
-            patch('orchestrator.harness.asyncio.sleep', fake_sleep),
-            pytest.raises(asyncio.CancelledError),
-        ):
-            await h._watcher_supervisor_loop()
+        rotation_spy, sleep_durations = await _run_one_drained_supervisor_iteration(h)
 
         rotation_spy.assert_not_called()
         assert sleep_durations == [h.config.watcher_empty_queue_poll_secs], (
@@ -3684,10 +4437,9 @@ class TestDigestRunsRegardlessOfEmptyQueuePrecheck:
 
         with (
             patch('orchestrator.harness.asyncio.sleep', recording_sleep),
-            _patch_monotonic_for_this_thread(fake_monotonic),
             pytest.raises(asyncio.CancelledError),
         ):
-            await h._watcher_supervisor_loop()
+            await h._watcher_supervisor_loop(clock=fake_monotonic)
 
         assert rotation_calls == 1, (
             f'Expected exactly one rotation on the actionable-L1 path; got {rotation_calls}'

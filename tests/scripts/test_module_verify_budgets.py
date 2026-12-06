@@ -57,9 +57,11 @@ see drift between. This file now imports ``min_budget``,
 ``FAMILY_PUBLISHER_PATHS``, ``FAMILY_READER_PATH`` and ``published_pairs`` from
 ``module_budget_family`` — a non-test sibling, on the ``setup_host_sections`` /
 ``systemd_unit_invariants`` precedent already established in this directory —
-and takes its setup from the ``root_config`` / ``discover_module_configs`` /
-``executed_for_touched`` fixtures in ``tests/scripts/conftest.py``. Every guard
-in the family still fails entirely on its own.
+reads ``RULED_BUDGET_CENSUS`` and ``ORCHESTRATOR_BUDGET_CENSUS`` from the non-test
+``verify_budget_census_records`` (task 6172), and takes its setup from the
+``root_config`` / ``discover_module_configs`` / ``executed_for_touched``
+fixtures in ``tests/scripts/conftest.py``. Every guard in the family still
+fails entirely on its own.
 
 The SECOND half named the wrong remedy for a real hazard. The
 ``ORCH_CONFIG_PATH`` anchor IS load-bearing exactly as described, and its
@@ -107,11 +109,14 @@ import ast
 import os
 import pathlib
 import textwrap
-from collections.abc import Callable
-from typing import NamedTuple
+from collections.abc import Callable, Iterator
+from types import MappingProxyType
 
 import pytest
+import verify_budget_census_records as census_records
 import yaml
+from fleet_chain_suites import fleet_pytest_suite_names
+from git_listing import listed_files
 from module_budget_family import (
     FAMILY_PUBLISHER_PATHS,
     FAMILY_READER_PATH,
@@ -120,13 +125,20 @@ from module_budget_family import (
     published_pairs,
 )
 from orchestrator.config import ModuleConfig, OrchestratorConfig
+from orchestrator.verify_plan import FileKind, classify_file
+from shared.governed_exceptions import Debt, TicketRef, governed_exceptions
+from shared.testing_ceiling_anchors import longest_spelled_ceiling, min_leg_budget_for_ceiling
 
 from orchestrator import verify
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 
-# MEASURED wall-clock, in seconds: the WORST run of each module's own VERBATIM
-# test_command, copied byte-for-byte out of that module's orchestrator.yaml.
+# MEASURED wall-clock, in seconds: the WORST run of a command each module's leg
+# runs — its own VERBATIM test_command, copied byte-for-byte out of that
+# module's orchestrator.yaml, unless the entry's caveat below or its inline
+# comment names a different command.
 #
 # WHERE THE PROVENANCE LIVES — deliberately NOT here. Each module's own
 # orchestrator.yaml carries the full per-run table (every run's wall-clock,
@@ -160,19 +172,33 @@ REPO_ROOT = pathlib.Path(__file__).parents[2]
 # all. Everything else — the run-by-run figures each is drawn from — is in the
 # owning yaml.
 #
-#   fused-memory  (i) NO GREEN RUN EXISTS. All six runs are rc=1 on the
-#                 PRE-EXISTING failure escalation esc-3473-1 records, red at
-#                 base main 5a7770d239 before this task touched anything. The
-#                 sizing rule says "worst across recorded GREEN runs"; here it
-#                 is applied to RED runs, on the grounds that the failure is one
-#                 fast assertion in a suite that ran to COMPLETION (no -x) and
-#                 adds no measurable wall-clock. An assumption with an error bar,
-#                 not a clean measurement; the 2.6x multiple absorbs it.
-#                 (ii) The ONLY in-scope module under pytest-xdist (addopts =
-#                 "-n auto --dist loadgroup -m 'not integration'"). W is an XDIST
-#                 figure, so a future change to -n or to the dist mode
-#                 INVALIDATES it rather than merely shifting it — RE-MEASURE, do
-#                 not scale.
+#   fused-memory  W is the max of a PRODUCTION CENSUS of task-role verify
+#                 legs, not a hand run of test_command, and that max is a GREEN
+#                 run (task 7882). It is an `-n 8` figure: task legs run with
+#                 the `-n` cap verify appends from
+#                 dark-factory-orchestrator.yaml::verify_admission_pytest_n,
+#                 not with addopts' `-n auto`. A change to that knob, or to
+#                 addopts' `-n` or dist mode, INVALIDATES it rather than merely
+#                 shifting it — RE-MEASURE, do not scale. The census command
+#                 and its figures live in fused-memory/orchestrator.yaml's
+#                 provenance block, their single home.
+#
+#   __fallback__  W is a TASK-ROLE SEGMENTED CHAIN run, not a module leg: the
+#                 repo-root test_command's segments summed, task 10419
+#                 attempt-1, 2026-12-01, the worst green run in the archive's
+#                 __fallback__ summaries. It is short of its floor and
+#                 excused by LEGS_SHORT_OF_THEIR_CEILING (esc-9396-1).
+#
+#   merge-gate-history  W is ONE HAND RUN of
+#                 dark-factory-orchestrator.yaml::merge_gate_history_test_command
+#                 from task 9396's worktree, 2026-12-05T14:43Z, loadavg
+#                 261.72 at start, rc=0, segments 196.78 + 255.12 + 39.75s.
+#                 No archived run exists for this leg; re-measure from the
+#                 archive once one does.
+#
+#   fused-memory  RE-DERIVED by task 9396 from the verify archive (the
+#                 self-check dry-run), not from the task-7882 census below;
+#                 the figure is still a task-role `-n 8` green run.
 #
 #   dashboard     NO PRIOR FIGURE OF ANY KIND existed for this suite (task 3062
 #                 attempt-2 timed out before dashboard's segment started), so
@@ -200,21 +226,17 @@ REPO_ROOT = pathlib.Path(__file__).parents[2]
 #                 and (f) the cold fall-through. Do not infer a measurement floor
 #                 here that does not exist.
 #
-#   shared        W was RE-MEASURED by task 5131 under a real NINE-WAY gather
-#                 at base 1b3c50e98f, so unlike the other entries drawn from
-#                 the task-3473 sweep it is NOT from the 5a7770d239 epoch. Collection grew 3243 ->
-#                 4802 (+48%) over that epoch, but the worst-run wall clock
-#                 grew only ~35.5% (219.08s -> 296.88s) — LESS than the count
-#                 ratio predicts. Do NOT scale this figure by a test-count
-#                 ratio next time it goes stale — RE-MEASURE instead. That
-#                 same +48% growth also makes
-#                 MEASURED_FLEET_SEGMENT_SECS['shared'] = 120.21 in
-#                 test_fallback_verify_config.py (n=1, 2026-07-31, task 3062)
-#                 known-stale by the same evidence — a DIFFERENT command
-#                 feeding a DIFFERENT floor (task 4902 precedent keeps the
-#                 two tables separate homes), so it is not corrected here;
-#                 filed as a follow-up re-measure (tkt_0RTA9W8FEYMNAC7RQ4Y0QR857R)
-#                 instead.
+#   shared        W is the worst GREEN run of the verbatim test_command in the
+#                 verify archive: task 8254 attempt 1, merge role, read on
+#                 2026-11-26 by `scripts/timeout_headroom_selfcheck.py
+#                 --dry-run` (task 11824). Like fused-memory's, it is a
+#                 PRODUCTION figure, not a hand sweep. RE-MEASURE by repeating
+#                 that dry-run, never by scaling; every run and its summary
+#                 path is in shared/orchestrator.yaml's provenance block. The
+#                 different-command MEASURED_FLEET_SEGMENT_SECS['shared'] =
+#                 120.21 in test_fallback_verify_config.py is known-stale and
+#                 kept a separate home (task 4902 precedent); its re-measure
+#                 is tkt_0RTA9W8FEYMNAC7RQ4Y0QR857R.
 #
 #   orchestrator  NOT SIZED LIKE ANY OTHER ENTRY HERE, in two ways, both
 #                 deliberate.
@@ -239,7 +261,9 @@ REPO_ROOT = pathlib.Path(__file__).parents[2]
 #                 other six, named here so the divergence reads as a decision
 #                 rather than an arithmetic slip.
 #                 ORCHESTRATOR_BUDGET_CENSUS.regime / regime_since carry the
-#                 scope, and its comment block lists all three regimes found.
+#                 scope, and its comment block in
+#                 tests/scripts/verify_budget_census_records.py lists all
+#                 three regimes found.
 #                 THE CORPUS IS EPHEMERAL, which bounds what any re-measure
 #                 can recover: it is `.worktrees/*/.task/verify/*.summary.json`
 #                 and worktrees are reset. MEASURED 2026-09-16 — re-running
@@ -267,27 +291,40 @@ REPO_ROOT = pathlib.Path(__file__).parents[2]
 #                 below are exercised for this module like every other — only
 #                 (b) and (c) are excepted.
 #
-# ONE METHODOLOGICAL LIMIT ON THE WHOLE TABLE, save two entries. The concurrent
-# arm of the sweep was a 6-WAY wave (the six modules this task closed) for
-# every entry EXCEPT `shared`, whose W was RE-MEASURED under a real NINE-WAY
-# gather (task 5131, see its entry above) — production's own gather width.
-# Production's ``verify.run_full_verification`` gathers over EVERY registered
-# module config — nine today, including the dominant `orchestrator` segment —
-# so for the five 6-way entries the measured wave remains a LOWER BOUND on the
-# fully-concurrent cost, not a reproduction of it. See the same note in each
-# of those five yamls' provenance blocks for what bounds the gap; shared's own
-# provenance block records the nine-way gather directly, so no such note
-# applies there. Nor does it apply to `orchestrator`, whose figure did not come
-# from that sweep AT ALL — it is a fleet census of production verify runs (see
-# its entry above), so the 6-way/9-way distinction is simply not the axis its
-# error bar lies on.
+# ONE METHODOLOGICAL LIMIT ON FOUR ENTRIES. The concurrent arm of the task-3473
+# sweep was a 6-WAY wave, and four entries still come from it: escalation,
+# dashboard, sampler and cockpit. Production's
+# ``verify.run_full_verification`` gathers over EVERY registered module
+# config, including the dominant `orchestrator` segment, so for those four the
+# measured wave remains a LOWER BOUND on the fully-concurrent cost, not a
+# reproduction of it. See the same note in each of those four yamls'
+# provenance blocks for what bounds the gap. It does not apply to `shared`,
+# `orchestrator` or `fused-memory`, whose figures did not come from that sweep
+# AT ALL — each is drawn from production verify runs (see their entries
+# above), so the 6-way/9-way distinction is not the axis their error bars lie
+# on — nor to `client-feed`, re-measured separately by task 11846.
+#: The repo-root fallback chain and the merge gate's history leg: legs that are
+#: no registered module config, judged here beside the module legs.
+FALLBACK_LEG = '__fallback__'
+MERGE_HISTORY_LEG = 'merge-gate-history'
+NON_MODULE_LEGS = frozenset({FALLBACK_LEG, MERGE_HISTORY_LEG})
+
 MEASURED_MODULE_SUITE_WORST_SECS: dict[str, float] = {
-    'shared': 296.88,
+    'shared': 1060.1538237752393,
     'escalation': 354.56,
-    'fused-memory': 439.80,
+    # Raised 1695.08 -> 2363.17 by task 9396: the worst GREEN run of the
+    # verbatim test_command in the verify archive, task 11882 attempt-1, task
+    # role (verify's -n 8 cap), 2026-11-27, read by
+    # `scripts/timeout_headroom_selfcheck.py --dry-run` on 2026-12-05.
+    'fused-memory': 2363.1722706481814,
     'dashboard': 653.54,
     'sampler': 22.49,
     'cockpit': 130.50,
+    'client-feed': 140.89,
+    # Worst green archive run of the verbatim test_command, task 9158
+    # attempt-2, task role, 2026-12-01 (self-check dry-run, task 9396); it
+    # superseded task 11824's 258.77 scoped run. Runs in its orchestrator.yaml.
+    'tests/repo_guards': 279.85364110860974,
     # REFRESHED 2026-09-14 from ORCHESTRATOR_BUDGET_CENSUS (5288.0 was a
     # RETIRED-REGIME figure — D17 orders the refresh). This is the prevailing
     # regime's worst GREEN full-suite run.
@@ -302,6 +339,10 @@ MEASURED_MODULE_SUITE_WORST_SECS: dict[str, float] = {
     # staleness; now it is a derivation over a dated, regime-scoped,
     # reproducible census that names the command to repeat.
     'orchestrator': 4626.166946739017,
+    # NON-MODULE LEGS (NON_MODULE_LEGS), judged only by
+    # test_every_leg_outlasts_the_longest_ceiling_its_tests_carry; see CAVEATS.
+    '__fallback__': 7033.842506135814,
+    'merge-gate-history': 520.95,
 }
 
 # Single, EXPLICIT, documented exception to assertions (b) and (c) below —
@@ -388,98 +429,6 @@ RULED_INTERIM_BUDGET_EXCEPTIONS: dict[str, str] = {
 CENSUS_FLOOR_REFUSAL_CEILING = 7200
 
 
-class BudgetCensus(NamedTuple):
-    """One module's verify-duration census, frozen with its own provenance.
-
-    THE POINT OF THE SHAPE. The prose entry in
-    ``RULED_INTERIM_BUDGET_EXCEPTIONS`` could say "7200 is an operator
-    estimate" and nothing could check it. These fields are asserted against, so
-    the excepted branch stops asserting prose and starts asserting a
-    DERIVATION.
-
-    ``census_command`` and ``measured_at`` are not decoration: they are what
-    make the next figure a REPEAT rather than a re-derivation, which is exactly
-    what ``MEASURED_MODULE_SUITE_WORST_SECS``' own provenance block demands.
-    Re-measure by re-running that command, and replace the whole record.
-
-    ``regime``/``regime_since`` exist because a bare trailing window is WRONG
-    here, and provably so. A 14-day window from 2026-09-14 reaches back to
-    08-31 and straddles the retired 3-slot / 3600-ceiling regime, whose max was
-    4991s -> a floor of 7500, which trips the refusal ceiling above on evidence
-    from a configuration that no longer exists. D17's rule says "under the
-    PREVAILING config", so the window is
-    ``intersection(trailing-14d, prevailing regime)`` and the assertion
-    ``window_start >= regime_since`` holds it there. That assertion goes INERT
-    on its own once 14 days of prevailing-regime data exist, which is the point
-    — it narrows the window only while narrowing is needed, and says why.
-    """
-
-    window_start: str
-    window_end: str
-    regime: str
-    regime_since: str
-    n: int
-    p50: float
-    p90: float
-    max_secs: float
-    timed_out: int
-    census_command: str
-    measured_at: str
-
-
-# MEASURED 2026-09-14 by the verbatim command below, over the PREVAILING
-# config regime. RE-MEASURE BY REPEATING THAT COMMAND and replacing this whole
-# record, so the next figure is a repeat rather than a re-derivation.
-#
-# THE THREE REGIMES THE CENSUS FOUND, which is why this one is scoped:
-#   pre-2026-09-03          n=26  p50=1551  p90=2385  max=3225   t/o=1   floor 4900
-#   09-03 .. 09-12T08       n=26  p50=3090  p90=4223  max=4991   t/o=14  floor 7500
-#   since 09-12T08 (THIS)   n=14  p50=3275  p90=3685  max=4626   t/o=0   floor 7000
-# The middle regime corroborates the segmentation on its own evidence: 14
-# timeouts against this regime's 0, which is the distress commit 36c4c71eb4
-# relieved by raising the ceiling 3600 -> 7200.
-#
-# DIVERGENCE FROM D17's STATED FIGURES, recorded rather than smoothed over.
-# The ruling expected max=3753 -> floor 5700. Measured max is 4626 -> floor
-# 7000, because a green run landed at 2026-09-14T09:35 (task 3541) after the
-# ruling was written, making 3753 the second-highest. n/p50/p90 all match the
-# ruling's shape. Consequence filed as esc-3353-15: headroom against the
-# refusal ceiling is 174s of floor (7000 vs 7200), i.e. a single green run
-# above 4800s trips assertion (3) above. That is the ruling's INTENDED
-# behaviour — the finding surfaces instead of the budget silently rising — so
-# when it fires, read it as the escalate branch working.
-#
-# EVERY IN-WINDOW RUN IS UNSTAMPED. Deliverable 1 of this task adds the host
-# load stamp; it had not merged when this was measured, so all 14 records
-# carry no load reading and the census's load bands are all empty. The figures
-# here are therefore durations under UNKNOWN host load — which is precisely the
-# gap D1 closes for the next re-measure.
-ORCHESTRATOR_BUDGET_CENSUS = BudgetCensus(
-    window_start='2026-09-12T08:00:00+00:00',
-    window_end='2026-09-15T00:00:00+00:00',
-    regime='prevailing config since the 3600 -> 7200 fleet-ceiling raise',
-    regime_since='2026-09-12T08:00:00+00:00',
-    n=14,
-    p50=3274.9211449669992,
-    p90=3684.5928532374005,
-    max_secs=4626.166946739017,
-    timed_out=0,
-    census_command=(
-        'uv run --project shared python scripts/verify_budget_census.py '
-        '--root /home/leo/src/dark-factory --module orchestrator '
-        '--label test --role task '
-        '--window 2026-09-12T08:00:00+00:00..2026-09-15T00:00:00+00:00'
-    ),
-    measured_at='2026-09-14',
-)
-
-# Keyed by prefix, like every other justification dict here, so the
-# parametrized branch below stays total rather than special-casing one name.
-RULED_BUDGET_CENSUS: dict[str, BudgetCensus] = {
-    'orchestrator': ORCHESTRATOR_BUDGET_CENSUS,
-}
-
-
 # RULED_COLD_BUDGET_DECLARATIONS: keyed by prefix so the justification lives at
 # the definition site, exactly like RULED_INTERIM_BUDGET_EXCEPTIONS above and
 # MODULE_BUDGET_EXCLUSIONS below. A module listed here DECLARES its own
@@ -524,11 +473,14 @@ SAMPLE_TOUCHED_FILE: dict[str, str] = {
     'dashboard': 'dashboard/src/dashboard/__init__.py',
     'sampler': 'sampler/src/sampler/__init__.py',
     'cockpit': 'cockpit/src/cockpit/__init__.py',
+    'client-feed': 'client-feed/src/client_feed/__init__.py',
     'orchestrator': 'orchestrator/src/orchestrator/__init__.py',
+    # No production file lives under tests/, so this diff routes to the module's full suite.
+    'tests/repo_guards': 'tests/repo_guards/conftest.py',
 }
 
 
-@pytest.mark.parametrize('prefix', sorted(MEASURED_MODULE_SUITE_WORST_SECS))
+@pytest.mark.parametrize('prefix', sorted(MEASURED_MODULE_SUITE_WORST_SECS.keys() - NON_MODULE_LEGS))
 def test_module_carries_its_own_measured_verify_budget(
     prefix: str,
     root_config: OrchestratorConfig,
@@ -684,7 +636,7 @@ def test_module_carries_its_own_measured_verify_budget(
         # something. root_warm is operator-tunable and currently sits ON this
         # module's ruled figure; the floor that actually holds the budget up
         # is the measurement assertion below, not this one.
-        census = RULED_BUDGET_CENSUS[prefix]
+        census = census_records.RULED_BUDGET_CENSUS[prefix]
 
         # (4) THE WINDOW IS REGIME-SCOPED. Asserted BEFORE the derivation it
         # feeds, because a straddling window makes every figure below describe
@@ -931,6 +883,7 @@ KNOWN_MODULE_CONFIG_PREFIXES = frozenset(
         'orchestrator',
         'scripts',
         'tests/scripts',
+        'tests/repo_guards',
     }
 )
 
@@ -948,11 +901,14 @@ KNOWN_MODULE_CONFIG_PREFIXES = frozenset(
 # task 3703 fixed the owner, and now records the repair as history instead.
 MEASURED_BY_SIBLING_GUARD: dict[str, str] = {
     'scripts': (
-        'MEASURED_SUITE_WORST_SECS = 930.59 in '
-        'tests/scripts/test_scripts_module_config.py (task 3458), sourced from '
-        "scripts/orchestrator.yaml's own PER-MODULE VERIFY BUDGET block, whose "
-        'floor is DERIVED from that constant by module_budget_family.min_budget, '
-        'the family\'s one implementation of that expression.'
+        'The measured worst run is recorded in scripts/orchestrator.yaml, '
+        'whose PER-MODULE VERIFY BUDGET block carries every run behind it; the '
+        'owning guard is tests/scripts/test_scripts_module_config.py (task '
+        '3458), which pins MEASURED_SUITE_WORST_SECS with '
+        'MIN_MODULE_BUDGET_SECS DERIVED from it by '
+        'module_budget_family.min_budget, the family\'s one implementation of '
+        'that expression. NO FIGURE IS QUOTED HERE, for the reason the '
+        'tests/scripts entry gives.'
     ),
     'tests/scripts': (
         'The measured worst run is recorded in tests/scripts/orchestrator.yaml, '
@@ -1085,7 +1041,7 @@ def test_every_discovered_module_config_declares_its_own_verify_budget(
     tabled = (
         set(MODULE_BUDGET_EXCLUSIONS)
         | set(MEASURED_BY_SIBLING_GUARD)
-        | set(MEASURED_MODULE_SUITE_WORST_SECS)
+        | (set(MEASURED_MODULE_SUITE_WORST_SECS) - NON_MODULE_LEGS)
     )
     dead = tabled - set(discovered)
     assert not dead, (
@@ -1848,6 +1804,44 @@ def test_the_published_pair_reader_rejects_every_way_the_derivation_can_rot(
     )
 
 
+def test_the_ruled_census_is_the_shared_record_the_fleet_table_reads() -> None:
+    """The ruled table's entry IS the record the fleet table reads, not a re-literalised copy.
+
+    Task 6172. ``verify_budget_census_records.py::RULED_BUDGET_CENSUS`` and
+    ``test_fallback_verify_config.py::MEASURED_FLEET_SEGMENT_SECS`` both consume
+    task 3353's orchestrator census through ``ORCHESTRATOR_BUDGET_CENSUS``.
+    Asserted by IDENTITY rather than equality: a second ``BudgetCensus(...)``
+    literal inside the table, carrying equal values today, is exactly the drift
+    a single home exists to prevent, and equality would pass it.
+    """
+    ruled = census_records.RULED_BUDGET_CENSUS['orchestrator']
+    assert ruled is census_records.ORCHESTRATOR_BUDGET_CENSUS, (
+        "tests/scripts/verify_budget_census_records.py::RULED_BUDGET_CENSUS"
+        "['orchestrator'] is not the record at "
+        'tests/scripts/verify_budget_census_records.py::ORCHESTRATOR_BUDGET_CENSUS '
+        '(task 6172). That record is the single home the fleet table also reads; '
+        'reference it, never copy it'
+    )
+
+
+def test_the_ruled_census_table_and_the_ruled_exceptions_name_the_same_modules() -> None:
+    """The census report and this gate pick the D17 modules from one key set.
+
+    Task 7929.
+    """
+    census_keys = set(census_records.RULED_BUDGET_CENSUS)
+    exception_keys = set(RULED_INTERIM_BUDGET_EXCEPTIONS)
+    assert census_keys == exception_keys, (
+        'tests/scripts/verify_budget_census_records.py::RULED_BUDGET_CENSUS and '
+        'tests/scripts/test_module_verify_budgets.py::RULED_INTERIM_BUDGET_EXCEPTIONS '
+        f'name different modules: {sorted(census_keys ^ exception_keys)} (task 7929). '
+        'scripts/verify_budget_census.py decides which modules get the D17 census '
+        'floor from RULED_BUDGET_CENSUS, while this gate branches on '
+        'RULED_INTERIM_BUDGET_EXCEPTIONS, so the census report would state one '
+        'floor while the gate enforces another'
+    )
+
+
 class TestCensusBudgetFloor:
     """`census_budget_floor` — the family's ONE spelling of D17's derivation.
 
@@ -1923,6 +1917,115 @@ class TestCensusBudgetFloor:
         silently switch derivations and still evaluate green — which is the
         exact drift that namespace exists to catch.
         """
-        import module_budget_family as family  # noqa: PLC0415
+        import module_budget_family as family
 
         assert family.HELPER_NAME == 'min_budget'
+
+
+FAMILY_RUNNING_LEGS_FLOOR = frozenset(
+    {'orchestrator', 'fused-memory', 'shared', 'scripts', 'tests/scripts', FALLBACK_LEG, MERGE_HISTORY_LEG},
+)
+
+_LEGS_SHORT_OF_THEIR_CEILING = MappingProxyType({
+    FALLBACK_LEG: (
+        'the repo-root fallback chain runs every suite in one leg: its worst green run '
+        '(task 10419 attempt-1, 7033.84s) plus even the 300s verify CLI default needs '
+        'more than 7200s, which ruling D17 (CENSUS_FLOOR_REFUSAL_CEILING) forbids '
+        'raising past; esc-9396-1'
+    ),
+})
+LEGS_SHORT_OF_THEIR_CEILING = governed_exceptions(
+    'tests.scripts.legs_short_of_their_ceiling',
+    'A verify leg whose budget cannot outlast its worst green run plus the longest '
+    'anchored per-test ceiling its tests hold.',
+    _LEGS_SHORT_OF_THEIR_CEILING.keys(),
+    default=Debt(TicketRef('tkt_0RXSG40HJ0DKZ94VRMXSKXQ4TQ')),
+    default_covers=1,
+)
+
+
+def _readable(path: pathlib.Path) -> str | None:
+    try:
+        return path.read_text(encoding='utf-8')
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _collectable_test_sources(trees: tuple[str, ...]) -> Iterator[str | None]:
+    for tree in trees:
+        for path in listed_files(REPO_ROOT, f'{tree}/*.py'):
+            if classify_file(path.as_posix(), None) is FileKind.COLLECTABLE_TEST:
+                yield _readable(path)
+
+
+def _every_leg(
+    module_configs: dict[str, ModuleConfig], root_config: OrchestratorConfig,
+) -> dict[str, tuple[float | None, tuple[str, ...]]]:
+    """Each leg's verify budget and the trees its test command runs, by leg name."""
+    root_budget = root_config.verify_command_timeout_secs
+    history_command = root_config.merge_gate_history_test_command
+    assert root_config.test_command and history_command
+    return {
+        **{prefix: (config.verify_command_timeout_secs, (prefix,)) for prefix, config in module_configs.items()},
+        FALLBACK_LEG: (root_budget, tuple(sorted(fleet_pytest_suite_names(root_config.test_command)))),
+        MERGE_HISTORY_LEG: (root_budget, tuple(sorted(fleet_pytest_suite_names(history_command)))),
+    }
+
+
+def test_every_leg_outlasts_the_longest_ceiling_its_tests_carry(
+    discover_module_configs: Callable[[], dict[str, ModuleConfig]],
+    root_config: OrchestratorConfig,
+) -> None:
+    """A per-test ceiling must be able to fire before verify kills the leg that runs it.
+
+    Each leg, whether a registered module leg, the repo-root fallback chain or
+    the merge gate's history leg, must budget at least
+    ``min_leg_budget_for_ceiling(W, ceiling)``. W is the leg's recorded worst
+    green run, and the ceiling is the longest registered anchor any of its
+    collectable tests spells
+    (``shared/src/shared/testing_ceiling_anchors.py::longest_spelled_ceiling``).
+    A hang starting as late as W must still reach that ceiling, or it surfaces
+    as a retried, unattributed infra_timeout (task 8402). A leg whose tests
+    spell no anchored ceiling is not judged. An excepted leg must still be
+    short, so a stale entry fails. The fallback and history legs take the
+    root budget: ``orchestrator/src/orchestrator/merge_lane/history_leg.py``
+    builds a ModuleConfig with none of its own.
+    """
+    published = published_pairs()
+    judged: set[str] = set()
+    short: dict[str, str] = {}
+    for leg, (budget, trees) in sorted(_every_leg(discover_module_configs(), root_config).items()):
+        anchor = longest_spelled_ceiling(_collectable_test_sources(trees))
+        if anchor is None:
+            continue
+        judged.add(leg)
+        worst = MEASURED_MODULE_SUITE_WORST_SECS.get(leg)
+        if worst is None and leg in published:
+            worst = published[leg].worst
+        floor = None if worst is None else min_leg_budget_for_ceiling(worst, anchor.ceiling_secs)
+        if budget is None or floor is None or budget < floor:
+            short[leg] = (
+                f'{leg}: verify budget {budget}s, W={worst}s, holds {anchor.anchor_id} '
+                f'({anchor.ceiling_secs:g}s), min_leg_budget_for_ceiling(W, ceiling)={floor}s'
+            )
+
+    missing = FAMILY_RUNNING_LEGS_FLOOR - judged
+    assert not missing, (
+        f'no anchored ceiling found under the legs {sorted(missing)}: the ceiling scan '
+        f'has regressed, and the budget check below would pass vacuously. '
+        f'Judged legs: {sorted(judged)}'
+    )
+    stale = sorted(_LEGS_SHORT_OF_THEIR_CEILING.keys() - short.keys())
+    assert not stale, (
+        f'LEGS_SHORT_OF_THEIR_CEILING excuses {stale}, which now meet their floor: '
+        'delete the entries.'
+    )
+    unexcused = [text for leg, text in sorted(short.items()) if leg not in _LEGS_SHORT_OF_THEIR_CEILING]
+    assert not unexcused, (
+        'every leg must budget at least min_leg_budget_for_ceiling(W, ceiling), so the '
+        'longest per-test ceiling its tests carry fires before verify kills the leg. '
+        'Raise the leg budget to the derived floor (never past 7200s, ruling D17: '
+        'escalate instead); never lower the ceiling below its anchor\'s requirement '
+        '(shared/src/shared/testing_ceiling_anchors.py::registered_anchors).\n'
+        + '\n'.join(unexcused)
+    )

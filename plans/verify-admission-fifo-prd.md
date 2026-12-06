@@ -103,11 +103,16 @@ Ordering key under `order='arrival'`: `(role_class, plan_arrival, leg_seq)`.
   key set is asserted equal to `shared.verify_admission`'s gated roles (heuristic 11 SPOT;
   INV-5) — `is_gated_role` stays the single authority for *which* roles are gated.
 - `plan_arrival` is per **plan**, not per leg. `run_scoped_verification` caps a plan's
-  concurrent modules with `_fanout_sem` (`max_concurrent_module_verifies`, 4), so a plan's
-  5th module reaches the gate only after an earlier one finishes; a per-leg stamp would send
-  it to the back. A retry inside one `run_verification` call reuses the plan's stamp. A new
-  verify call after a debugger fix is a new plan with a new stamp — no task-level aging (a
-  repeat failer must not own the head of the queue).
+  concurrent modules with `_fanout_sem` (`max_concurrent_module_verifies`, 4), and a module
+  holds its fan-out slot until its whole `run_verification` returns, tail included, so the
+  plan's 5th module reaches the gate only after an earlier module has finished. With the
+  plan's stamp, that leg takes its plan's place among the legs waiting when it arrives; a
+  per-leg stamp would send it behind every later plan already waiting. The gate reserves no
+  turn for a leg that has not arrived (decision 9), so a turn that frees before the leg
+  arrives goes to the next waiter, which can be a later plan's leg. A retry inside one
+  `run_verification` call reuses the plan's stamp. A new verify call after a debugger fix is
+  a new plan with a new stamp — no task-level aging (a repeat failer must not own the head of
+  the queue).
 - **Background promotion**: a background waiter older than `promote_after_secs` is ranked as
   class 0 **with its original `plan_arrival`**. It can never overtake a task that arrived
   before it; it stops being overtaken by tasks that arrived after it. So background is
@@ -163,7 +168,7 @@ Driven through `gate_for(tmp_path)` and the real flock — no patching of privat
 | 2 | same, `order='unordered'`, many trials | every permutation occurs |
 | 3 | background plan arrives before task plan T; slot held | T granted first |
 | 4 | background waiter older than `promote_after_secs`; tasks T1 (older), T2 (younger) waiting | T1, background, T2 |
-| 5 | plan with 6 modules under `_fanout_sem` 4; plan Q arrives after it | the plan's 5th and 6th legs are granted before Q |
+| 5 | `order='arrival'`; plan with 6 modules under `_fanout_sem` 4; plan Q arrives after it and waits | each of the plan's later legs that arrives while Q still waits is granted before Q; a turn that frees before the plan's next leg arrives goes to Q (decision 9) |
 | 6 | a queued waiter is cancelled | it is absent from `snapshot()`; the next waiter is granted; no slot leaks (probe with `wait=False`) |
 | 7 | an admitted waiter is cancelled mid flock poll | turn passes on; the late-acquired flock is released |
 | 8 | `role='merge'` | returns immediately; gate snapshot and executor untouched |
@@ -201,6 +206,23 @@ Driven through `gate_for(tmp_path)` and the real flock — no patching of privat
    (its bash semaphore recorded 58 waits in a month, p50 3 s). Reify has one service class,
    so arrival order is the whole policy there. `REIFY_SLOT_EVENT_LOG` stays off — the new
    events measure the queue that matters.
+9. **Work-conserving gate: a later leg keeps its plan's place only once it is queued**
+   (2026-12-03, task 12537, from esc-12522-1). The gate grants a free slot to the best waiter
+   queued at that moment, under every order, and holds no turn for a plan's legs that are
+   still behind `_fanout_sem`. Declined: reserving a turn for a plan's unarrived legs. It
+   idles a saturated slot, and the gate would have to know each plan's module count.
+   Declined: releasing the fan-out slot when the gated test leg ends. A module's lint/type
+   legs and tail would then run alongside the next module, which breaks the per-worktree
+   bound that `orchestrator/src/orchestrator/verify.py::_module_fanout_semaphore` exists for.
+   The cost is bounded: an unarrived leg can be passed only by turns that free during its
+   plan's tail-plus-head gap. Once it is queued, under `arrival` it again ranks ahead of every
+   later plan's waiters of its role class. Under `priority` the gate compares role class and
+   `orchestrator/src/orchestrator/task_priority.py::order_key` before plan arrival (Delta
+   note), so a later plan's waiter whose role class or order key sorts ahead of the leg's still
+   goes first. Both halves are pinned at the gate by
+   `orchestrator/tests/test_verify_admission_gate.py::TestArrivalOrder`; the queued half is
+   pinned end to end by
+   `orchestrator/tests/test_verify_admission_order_integration.py::TestPlanEvent::test_a_plans_later_legs_keep_its_place_ahead_of_a_later_plan`.
 
 ## Pre-conditions for activating
 
@@ -264,6 +286,7 @@ recorded, not fixed here.
   way write the decision to fused-memory. The consumer that makes α's per-leg `rc`,
   `granted_at` and `plan_id` load-bearing (G1).
   *Signal:* a filed task id or a recorded declination, each carrying the measured share.
+  Decided 2026-10-31: not worth a task — see plans/verify-admission-fifo-prd.delta-decision.md.
 
 ## Out of scope
 
@@ -285,3 +308,25 @@ snapshot; fixing `evals/metrics.py`'s default role.
    should consider granting a plan's cheapest leg first — an ordering *inside* a plan moves
    no wait between plans. Decide in δ's follow-up, not here.
 4. Retire `'unordered'` once arrival order has run for a quarter without a rollback.
+
+## Delta note (2026-12-01, task 8261): priority order
+
+`verify_admission_order: priority` (plans/priority-at-later-gates-prd.md 6.3; Leo's rulings of
+2026-11-02 and 2026-11-13) amends this PRD as follows. Under `arrival` and `unordered` the gate is
+unchanged.
+
+- **Decision 7 ("no priority key") is reversed.** Under `priority` the gate orders waiters by
+  `orchestrator/src/orchestrator/task_priority.py::order_key` within a role class, ahead of the
+  plan's arrival. The "priority-aware ordering (declined)" item under Out of scope is superseded.
+- **Decision 3 is amended.** Under `priority` a promoted background leg is class 0 and ranks as the
+  oldest `high` waiter, so only pinned and critical legs go before it. Its promotion clock starts at
+  the plan's arrival, not the leg's.
+- **Decision 2 ("no task-level aging") is amended.** A task that fails its verify and comes back
+  keeps its age (R4, uncapped), so within its tier it moves back towards the head. The kept age
+  depends on the scheduler's lookup supplying `age_anchor` (α2 of
+  plans/priority-at-later-gates-prd.md). Until α2 lands, a task leg's age runs from its plan's
+  arrival, so a returning task re-enters its tier at the back.
+- **The wait alarm stays at 12 h** (`verify_admission_wait_alarm_secs`), independent of the
+  promotion period. The alarm reports how long a leg has waited, while promotion only limits its
+  rank. The period is derived as the p95 wait, so an alarm tied to it would fire for about one leg
+  in twenty.

@@ -48,6 +48,8 @@ from legibility import config as legibility_config
 from legibility import inventory, sampling
 from shared.transcript_archive import archive_task_transcripts
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 # scripts/tests/../../ = the repo root, where docs/legibility/legibility.yaml
 # (the SHIPPED config E5 reads its roots/prefixes from) lives.
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -79,7 +81,7 @@ def _touch(path: Path, mtime: float, content: bytes = b'x') -> None:
 SHIPPED_LEGIBILITY_YAML = REPO_ROOT / 'docs' / 'legibility' / 'legibility.yaml'
 
 # A real orchestrated-task worktree cwd. Its encoding contains '--worktrees-',
-# which is what makes sampling.classify_agent_class return 'orchestrated-task'
+# which is what makes detectors.classify_agent_class return 'orchestrated-task'
 # and what inventory._enumerate's cheap <enc> pre-filter matches on.
 WORKTREE_CWD = '/home/leo/src/dark-factory/.worktrees/2732'
 SESSION_DATE = date(2026, 8, 17)
@@ -188,8 +190,7 @@ class TestE5MiningEnumeratesTheArchive:
 
         # ...and the session lands in the orchestrated-task stratum, which is
         # the whole point of mining the fleet archive.
-        first_turn = sampling._find_first_user_turn(record.path)
-        assert sampling.classify_agent_class(first_turn, record.path) == 'orchestrated-task'
+        assert sampling.score_session(record).stratum == 'orchestrated-task'
 
     def test_empty_roots_default_is_byte_parity_with_today(self, tmp_path):
         """PARITY — the archive is opt-in. With the empty code default the walk
@@ -470,7 +471,7 @@ class TestE8RetentionGcPrunesByCap:
 
     def test_default_caps_are_a_no_op(self, tmp_path, caplog, capsys):
         """(b) DEFAULT CAPS — the same real archive under the shipped defaults
-        (90 days / 50000 dirs) is untouched: nothing removed, nothing even
+        (90 days / 100000 dirs) is untouched: nothing removed, nothing even
         classified as prunable, and not one prune line emitted."""
         archive_root, archived = _archive_five_real_task_dirs(tmp_path)
         caplog.set_level(logging.INFO, logger='gc_agent_transcripts')
@@ -490,7 +491,7 @@ class TestE8RetentionGcPrunesByCap:
             'max_task_dirs': gct.DEFAULT_MAX_TASK_DIRS,
         }
         assert gct.DEFAULT_MAX_AGE_DAYS == 90
-        assert gct.DEFAULT_MAX_TASK_DIRS == 50000
+        assert gct.DEFAULT_MAX_TASK_DIRS == 100000
         assert report['scanned'] == 5
         assert report['kept'] == 5
         assert report['pruned'] == 0

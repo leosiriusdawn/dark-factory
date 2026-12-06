@@ -6,6 +6,7 @@ Step-3 adds the orchestrator_live signal, OR-aggregation, and the convenience wr
 
 from __future__ import annotations
 
+import json
 import logging
 import subprocess
 from datetime import UTC, datetime, timedelta
@@ -15,20 +16,30 @@ import pytest
 
 # RED in step-1: module does not exist yet; import will fail until step-2.
 from _fm_helpers import as_async_run_git as _as_async_run_git
+from shared.scheduler_state import SchedulerStateSnapshot
+from shared.task_claimant import DEFAULT_CLAIMANT_HEARTBEAT_TTL, carries_claimant
 
 import fused_memory.services.live_workflow_detector as detector_module
 from fused_memory.services.live_workflow_detector import (
-    DEFAULT_HEARTBEAT_TTL,
     DEFAULT_MAX_WORKTREE_AGE_HOURS,
+    ClaimantLabel,
+    Corroboration,
+    CorroborationInputs,
     WorkflowLiveness,
     _routing_decided_after_restart,
-    _task_in_scheduler_holders_or_parks,
+    claimant_label,
     corroboration_for_task,
+    corroboration_verdict,
     detect_live_workflow,
     has_live_workflow_corroboration,
+    is_corroboration_gated,
     is_pure_gate_metadata,
+    is_unclaimed_awaiting_dependency,
     is_workflow_live_for_task,
+    read_corroboration_inputs,
 )
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -1080,6 +1091,208 @@ class TestPendingDeterministicPureGateOrchestratorSuppression:
 
 
 # ---------------------------------------------------------------------------
+# Unclaimed-awaiting-dependency classifier (task 8330)
+# ---------------------------------------------------------------------------
+
+
+def _awaiting_task(**overrides: object) -> dict:
+    """reify task 8162's shape: pending, unclaimed, no heartbeat, one local dependency."""
+    task: dict = {
+        'id': '8162',
+        'status': 'pending',
+        'claimant_run_id': None,
+        'heartbeat_at': None,
+        'dependencies': [9739],
+    }
+    task.update(overrides)
+    return task
+
+
+# Claimant values covering None, blank strings, a non-str value and a real id;
+# the detector must read them as shared.task_claimant.carries_claimant does.
+_CLAIMANT_SHAPES = [None, '', '   ', '\t\n', 0, 'run-x/y/pid=1']
+
+
+class TestIsUnclaimedAwaitingDependency:
+    """is_unclaimed_awaiting_dependency: positive evidence that a task has no claimant,
+    no heartbeat and at least one local dependency the scheduler cannot count satisfied.
+
+    Fail-safe toward live: absent, unreadable or ambiguous input returns False.
+    """
+
+    def test_reify_8162_shape_is_awaiting(self):
+        assert is_unclaimed_awaiting_dependency(_awaiting_task(), {'9739': 'pending'}) is True
+
+    @pytest.mark.parametrize(
+        'dep_status', ['pending', 'in-progress', 'blocked', 'deferred', 'review', 'infra-hold'],
+    )
+    def test_every_non_terminal_non_merge_deferred_dep_status_is_unmet(self, dep_status):
+        assert is_unclaimed_awaiting_dependency(_awaiting_task(), {'9739': dep_status}) is True
+
+    @pytest.mark.parametrize('dep_status', ['done', 'cancelled'])
+    def test_terminal_dep_is_satisfied(self, dep_status):
+        assert is_unclaimed_awaiting_dependency(_awaiting_task(), {'9739': dep_status}) is False
+
+    def test_all_deps_terminal_is_not_awaiting(self):
+        task = _awaiting_task(dependencies=[9739, 9740])
+        statuses = {'9739': 'done', '9740': 'cancelled'}
+        assert is_unclaimed_awaiting_dependency(task, statuses) is False
+
+    def test_one_unmet_dep_among_satisfied_ones_is_awaiting(self):
+        task = _awaiting_task(dependencies=[9739, 9740])
+        statuses = {'9739': 'done', '9740': 'pending'}
+        assert is_unclaimed_awaiting_dependency(task, statuses) is True
+
+    def test_merge_deferred_dep_is_not_evidence(self):
+        """The scheduler's same-train allowance (dependency_verdict._local_verdict)
+        may count a merge-deferred dep satisfied, so it proves nothing here."""
+        assert is_unclaimed_awaiting_dependency(_awaiting_task(), {'9739': 'merge-deferred'}) is False
+
+    def test_dep_absent_from_status_map_is_not_evidence(self):
+        assert is_unclaimed_awaiting_dependency(_awaiting_task(), {}) is False
+
+    def test_unknown_sentinel_is_not_evidence(self):
+        assert is_unclaimed_awaiting_dependency(_awaiting_task(), {'9739': 'unknown'}) is False
+
+    def test_claimant_disqualifies(self):
+        task = _awaiting_task(claimant_run_id='run-x/y/pid=1')
+        assert is_unclaimed_awaiting_dependency(task, {'9739': 'pending'}) is False
+
+    def test_blank_claimant_counts_as_no_claimant(self):
+        task = _awaiting_task(claimant_run_id='  ')
+        assert is_unclaimed_awaiting_dependency(task, {'9739': 'pending'}) is True
+
+    def test_heartbeat_disqualifies_even_without_claimant(self):
+        task = _awaiting_task(heartbeat_at='2026-11-04T10:00:00+00:00')
+        assert is_unclaimed_awaiting_dependency(task, {'9739': 'pending'}) is False
+
+    @pytest.mark.parametrize(
+        'task',
+        [_awaiting_task(dependencies=[]), {k: v for k, v in _awaiting_task().items() if k != 'dependencies'}],
+        ids=['empty', 'key_absent'],
+    )
+    def test_no_dependencies_is_not_awaiting(self, task):
+        assert is_unclaimed_awaiting_dependency(task, {'9739': 'pending'}) is False
+
+    @pytest.mark.parametrize('task', [None, 'x'], ids=['none', 'str'])
+    def test_non_mapping_task_is_not_awaiting(self, task):
+        assert is_unclaimed_awaiting_dependency(task, {'9739': 'pending'}) is False
+
+    @pytest.mark.parametrize('statuses', [None, [('9739', 'pending')]], ids=['none', 'list'])
+    def test_non_mapping_status_map_is_not_awaiting(self, statuses):
+        assert is_unclaimed_awaiting_dependency(_awaiting_task(), statuses) is False
+
+    def test_csv_string_dependencies_resolve(self):
+        task = _awaiting_task(dependencies='9739, 9740')
+        assert is_unclaimed_awaiting_dependency(task, {'9739': 'done', '9740': 'pending'}) is True
+
+    @pytest.mark.parametrize('dep_id', [9739, '9739'], ids=['int', 'str'])
+    def test_int_and_str_dep_ids_match_the_string_key(self, dep_id):
+        task = _awaiting_task(dependencies=[dep_id])
+        assert is_unclaimed_awaiting_dependency(task, {'9739': 'pending'}) is True
+
+    @pytest.mark.parametrize('claimant', _CLAIMANT_SHAPES)
+    def test_no_claimant_reading_is_the_shared_one(self, claimant):
+        task = _awaiting_task(claimant_run_id=claimant)
+        assert is_unclaimed_awaiting_dependency(task, {'9739': 'pending'}) == (
+            not carries_claimant({'claimant_run_id': claimant})
+        )
+
+
+# ---------------------------------------------------------------------------
+# Pending-normal awaiting-dependency orchestrator_live suppression (task 8330)
+# ---------------------------------------------------------------------------
+
+
+class TestPendingAwaitingDependencyOrchestratorSuppression:
+    """detect_live_workflow(status='pending', task_kind in (None, 'normal'),
+    unclaimed_awaiting_dependency=True) drops the bare project-wide lock — rule 6.
+
+    The scheduler never dispatches a task with an unmet local dependency, so for an
+    unclaimed pending task the lock cannot be evidence of a dispatch a recon write
+    could race. Any per-task git evidence keeps the signal.
+    """
+
+    _NOW = datetime(2026, 1, 1, tzinfo=UTC)
+
+    async def _detect(self, tmp_path, *, worktree_stdout=None, log_rc=1, log_stdout='', **kwargs):
+        side_effect, _ = _git_side_effect(
+            worktree_stdout=worktree_stdout or _worktree_porcelain_no_branch(),
+            log_rc=log_rc,
+            log_stdout=log_stdout,
+        )
+        with patch.object(detector_module, 'run_git', side_effect=_as_async_run_git(side_effect)):
+            return await detect_live_workflow(
+                _TASK_ID, str(tmp_path), now=self._NOW, _orchestrator_live=True, **kwargs,
+            )
+
+    @pytest.mark.parametrize('task_kind', ['normal', None], ids=['normal', 'absent'])
+    @pytest.mark.asyncio
+    async def test_bare_lock_dropped_for_unclaimed_task_awaiting_dependency(self, tmp_path, task_kind):
+        result = await self._detect(
+            tmp_path, status='pending', task_kind=task_kind, unclaimed_awaiting_dependency=True,
+        )
+
+        assert result.orchestrator_live is False
+        assert result.is_live is False
+        assert result.indeterminate is False
+
+    @pytest.mark.asyncio
+    async def test_registered_worktree_keeps_the_signal(self, tmp_path):
+        result = await self._detect(
+            tmp_path,
+            worktree_stdout=_worktree_porcelain_with_branch(_BRANCH),
+            status='pending', task_kind='normal', unclaimed_awaiting_dependency=True,
+        )
+
+        assert result.orchestrator_live is True
+        assert result.worktree_registered is True
+        assert result.is_live is True
+
+    @pytest.mark.asyncio
+    async def test_recent_commit_keeps_the_signal(self, tmp_path):
+        result = await self._detect(
+            tmp_path,
+            log_rc=0, log_stdout=(self._NOW - timedelta(hours=1)).isoformat(),
+            status='pending', task_kind='normal', unclaimed_awaiting_dependency=True,
+        )
+
+        assert result.orchestrator_live is True
+        assert result.recent_commit is True
+        assert result.is_live is True
+
+    @pytest.mark.parametrize(
+        'awaiting_kwargs',
+        [{'unclaimed_awaiting_dependency': False}, {}],
+        ids=['false', 'omitted'],
+    )
+    @pytest.mark.asyncio
+    async def test_dispatch_eligible_pending_task_keeps_the_signal(self, tmp_path, awaiting_kwargs):
+        result = await self._detect(tmp_path, status='pending', task_kind='normal', **awaiting_kwargs)
+
+        assert result.orchestrator_live is True
+        assert result.is_live is True
+
+    @pytest.mark.parametrize('task_kind', ['deterministic', 'other'])
+    @pytest.mark.asyncio
+    async def test_other_task_kinds_keep_the_signal(self, tmp_path, task_kind):
+        result = await self._detect(
+            tmp_path, status='pending', task_kind=task_kind, unclaimed_awaiting_dependency=True,
+        )
+
+        assert result.orchestrator_live is True
+
+    @pytest.mark.parametrize('status', ['in-progress', 'review', 'merge-deferred'])
+    @pytest.mark.asyncio
+    async def test_non_pending_statuses_keep_the_signal(self, tmp_path, status):
+        result = await self._detect(
+            tmp_path, status=status, task_kind='normal', unclaimed_awaiting_dependency=True,
+        )
+
+        assert result.orchestrator_live is True
+
+
+# ---------------------------------------------------------------------------
 # reify#5245 hardening: reaped-worktree / bare-branch / stranded-orchestrator
 # false-positive (task 2767)
 # ---------------------------------------------------------------------------
@@ -1263,10 +1476,9 @@ class TestBareStrandedOrchestratorSuppression:
     by the bare project-wide orchestrator_live signal — that signal only
     reflects a running orchestrator process is dispatching SOME task in the
     project, not necessarily this one.  Status-agnostic (unlike rules 1-3):
-    recon_write_policy Gate 2 calls the detector without task_kind and with
-    whatever status the task currently holds, so the suppression must fire
-    regardless of status (excluding the statuses/combinations already handled
-    by rules 1-3).
+    a bare branch with a reaped worktree is per-task proof whatever the task's
+    status or kind, so the suppression fires regardless of status (excluding
+    the statuses/combinations already handled by rules 1-3).
     """
 
     def _side_effect(
@@ -1706,32 +1918,63 @@ def _routing_metadata(decided_at: str | None) -> dict:
     }
 
 
-class TestTaskInSchedulerHoldersOrParks:
-    """_task_in_scheduler_holders_or_parks: task_id in parks-keys OR holders-values."""
+def _snap(**wire_fields: object) -> SchedulerStateSnapshot:
+    return SchedulerStateSnapshot.from_json(wire_fields)
+
+
+def _scheduler_corroborates(
+    task_id: str | int, scheduler_state: SchedulerStateSnapshot | None,
+) -> bool:
+    return has_live_workflow_corroboration(
+        task_id,
+        claimant_live=False,
+        scheduler_state=scheduler_state,
+        routing_latest_decided_at=None,
+        orchestrator_started_at=None,
+    )
+
+
+class TestSchedulerHoldersOrParksCorroboration:
+    """The scheduler signal: task_id is a parks key OR a lock holder the snapshot names."""
 
     def test_true_when_task_id_is_parks_key(self):
-        state = {'parks': {_CORROB_TASK_ID: {'reason': 'x'}}, 'current_holders': {}}
-        assert _task_in_scheduler_holders_or_parks(_CORROB_TASK_ID, state) is True
+        state = _snap(parks={_CORROB_TASK_ID: {'modules': ['x']}})
+        assert _scheduler_corroborates(_CORROB_TASK_ID, state) is True
 
     def test_true_when_task_id_is_current_holders_value(self):
         # current_holders is {module: task_id}; the task_id is a VALUE, not a key.
-        state = {'parks': {}, 'current_holders': {'reconciliation': _CORROB_TASK_ID}}
-        assert _task_in_scheduler_holders_or_parks(_CORROB_TASK_ID, state) is True
+        state = _snap(current_holders={'reconciliation': _CORROB_TASK_ID})
+        assert _scheduler_corroborates(_CORROB_TASK_ID, state) is True
+
+    @pytest.mark.parametrize('named', ['A', 'B'])
+    def test_true_for_every_holder_of_a_shared_key(self, named):
+        state = _snap(
+            current_holders={'OPERATIONS.md': named},
+            held_by_task={'A': ['OPERATIONS.md'], 'B': ['OPERATIONS.md']},
+        )
+        assert _scheduler_corroborates('A', state) is True
+        assert _scheduler_corroborates('B', state) is True
+
+    def test_int_task_id_matches_a_held_by_task_key(self):
+        assert _scheduler_corroborates(2763, _snap(held_by_task={'2763': ['m']})) is True
 
     def test_false_when_in_neither(self):
-        state = {'parks': {'9999': {}}, 'current_holders': {'mod': '9999'}}
-        assert _task_in_scheduler_holders_or_parks(_CORROB_TASK_ID, state) is False
+        state = _snap(
+            parks={'9999': {}},
+            current_holders={'mod': '9999'},
+            held_by_task={'9999': ['mod']},
+        )
+        assert _scheduler_corroborates(_CORROB_TASK_ID, state) is False
 
-    def test_no_raise_when_state_none(self):
-        assert _task_in_scheduler_holders_or_parks(_CORROB_TASK_ID, None) is False
+    def test_false_when_state_none(self):
+        assert _scheduler_corroborates(_CORROB_TASK_ID, None) is False
 
-    def test_no_raise_when_keys_missing(self):
-        assert _task_in_scheduler_holders_or_parks(_CORROB_TASK_ID, {}) is False
+    def test_false_when_no_producer_has_written(self):
+        assert _scheduler_corroborates(_CORROB_TASK_ID, SchedulerStateSnapshot.empty()) is False
 
-    def test_int_task_id_coerced_to_str(self):
-        # scheduler_state keys/values are strings (JSON); an int task_id still matches.
-        state = {'parks': {'2763': {}}, 'current_holders': {}}
-        assert _task_in_scheduler_holders_or_parks(2763, state) is True
+    def test_int_task_id_matches_str_key(self):
+        # Snapshot keys/values are strings (JSON); an int task_id still matches.
+        assert _scheduler_corroborates(2763, _snap(parks={'2763': {}})) is True
 
 
 class TestRoutingDecidedAfterRestart:
@@ -1778,7 +2021,7 @@ class TestHasLiveWorkflowCorroboration:
         assert has_live_workflow_corroboration(
             _CORROB_TASK_ID,
             claimant_live=False,
-            scheduler_state={'parks': {_CORROB_TASK_ID: {}}, 'current_holders': {}},
+            scheduler_state=_snap(parks={_CORROB_TASK_ID: {}}),
             routing_latest_decided_at=None,
             orchestrator_started_at=None,
         ) is True
@@ -1796,7 +2039,7 @@ class TestHasLiveWorkflowCorroboration:
         assert has_live_workflow_corroboration(
             _CORROB_TASK_ID,
             claimant_live=False,
-            scheduler_state={'parks': {}, 'current_holders': {}},
+            scheduler_state=SchedulerStateSnapshot.empty(),
             routing_latest_decided_at='2026-07-23T09:00:00Z',  # before started
             orchestrator_started_at=self._STARTED,
         ) is False
@@ -1807,8 +2050,31 @@ class TestCorroborationForTask:
 
     _STARTED = datetime(2026, 7, 23, 10, 0, 0, tzinfo=UTC)
 
-    def test_default_heartbeat_ttl_is_ten_minutes(self):
-        assert timedelta(minutes=10) == DEFAULT_HEARTBEAT_TTL
+    def _default_ttl_task(self, heartbeat_at: datetime) -> dict:
+        return {
+            'id': _CORROB_TASK_ID,
+            'status': 'in-progress',
+            'claimant_run_id': 'run-1/sess-1/pid=42',
+            'heartbeat_at': heartbeat_at.isoformat(),
+        }
+
+    def test_default_ttl_just_inside_is_corroborated(self):
+        task = self._default_ttl_task(
+            _CORROB_NOW - DEFAULT_CLAIMANT_HEARTBEAT_TTL + timedelta(seconds=1),
+        )
+        assert corroboration_for_task(
+            task, _CORROB_TASK_ID, now=_CORROB_NOW,
+            scheduler_state=None, orchestrator_started_at=None,
+        ) is True
+
+    def test_default_ttl_just_outside_is_not_corroborated(self):
+        task = self._default_ttl_task(
+            _CORROB_NOW - DEFAULT_CLAIMANT_HEARTBEAT_TTL - timedelta(seconds=1),
+        )
+        assert corroboration_for_task(
+            task, _CORROB_TASK_ID, now=_CORROB_NOW,
+            scheduler_state=None, orchestrator_started_at=None,
+        ) is False
 
     def test_fresh_heartbeat_true(self):
         task = {
@@ -1832,7 +2098,7 @@ class TestCorroborationForTask:
         }
         assert corroboration_for_task(
             task, _CORROB_TASK_ID, now=_CORROB_NOW,
-            scheduler_state={'parks': {}, 'current_holders': {}},
+            scheduler_state=SchedulerStateSnapshot.empty(),
             orchestrator_started_at=self._STARTED,
         ) is False
 
@@ -1866,7 +2132,7 @@ class TestCorroborationForTask:
         task = {'id': _CORROB_TASK_ID, 'status': 'in-progress', 'claimant_run_id': None}
         assert corroboration_for_task(
             task, _CORROB_TASK_ID, now=_CORROB_NOW,
-            scheduler_state={'parks': {_CORROB_TASK_ID: {}}, 'current_holders': {}},
+            scheduler_state=_snap(parks={_CORROB_TASK_ID: {}}),
             orchestrator_started_at=self._STARTED,
         ) is True
 
@@ -1879,6 +2145,280 @@ class TestCorroborationForTask:
             task, _CORROB_TASK_ID, now=_CORROB_NOW,
             scheduler_state=None, orchestrator_started_at=None,
         ) is False
+
+
+_DETECTOR_LOGGER = 'fused_memory.services.live_workflow_detector'
+
+
+def _detector_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        r.getMessage() for r in caplog.records
+        if r.name == _DETECTOR_LOGGER and r.levelno == logging.WARNING
+    ]
+
+
+class TestReadCorroborationInputs:
+    """read_corroboration_inputs: the two on-disk reads, with a failed read never read as absence."""
+
+    _STARTED = datetime(2026, 7, 23, 10, 0, 0, tzinfo=UTC)
+
+    def _orchestrator_dir(self, tmp_path):
+        directory = tmp_path / 'data' / 'orchestrator'
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory
+
+    def _write_lock(self, tmp_path):
+        (self._orchestrator_dir(tmp_path) / 'orchestrator.lock').write_text(
+            f'PID 12345 started {self._STARTED.isoformat()}\n', encoding='utf-8',
+        )
+
+    def _write_scheduler_state(self, tmp_path, text: str):
+        (self._orchestrator_dir(tmp_path) / 'scheduler_state.json').write_text(
+            text, encoding='utf-8',
+        )
+
+    def test_real_files_are_parsed_and_complete(self, tmp_path):
+        state = {'parks': {_CORROB_TASK_ID: {}}, 'current_holders': {'mod': _CORROB_TASK_ID}}
+        self._write_lock(tmp_path)
+        self._write_scheduler_state(tmp_path, json.dumps(state))
+
+        inputs = read_corroboration_inputs(tmp_path)
+
+        assert inputs == CorroborationInputs(
+            scheduler_state=SchedulerStateSnapshot.from_json(state),
+            orchestrator_started_at=self._STARTED,
+            complete=True,
+        )
+
+    def test_absent_files_are_a_successful_read(self, tmp_path):
+        inputs = read_corroboration_inputs(tmp_path)
+
+        assert inputs == CorroborationInputs(
+            scheduler_state=SchedulerStateSnapshot.empty(),
+            orchestrator_started_at=None,
+            complete=True,
+        )
+
+    def test_corrupt_scheduler_state_is_incomplete_not_empty(self, tmp_path, caplog):
+        self._write_lock(tmp_path)
+        self._write_scheduler_state(tmp_path, 'not json {')
+
+        with caplog.at_level(logging.WARNING, logger=_DETECTOR_LOGGER):
+            inputs = read_corroboration_inputs(tmp_path)
+
+        assert inputs.complete is False
+        assert inputs.scheduler_state is None
+        assert inputs.orchestrator_started_at == self._STARTED
+        warnings = _detector_warnings(caplog)
+        assert any('read_scheduler_state' in message for message in warnings), warnings
+
+    def test_raising_start_time_read_is_incomplete(self, tmp_path, monkeypatch, caplog):
+        def _raise(_project_root):
+            raise OSError('lock unreadable')
+
+        monkeypatch.setattr(detector_module, 'orchestrator_started_at', _raise)
+
+        with caplog.at_level(logging.WARNING, logger=_DETECTOR_LOGGER):
+            inputs = read_corroboration_inputs(tmp_path)
+
+        assert inputs.complete is False
+        assert inputs.orchestrator_started_at is None
+        assert inputs.scheduler_state == SchedulerStateSnapshot.empty()
+        warnings = _detector_warnings(caplog)
+        assert any('orchestrator_started_at' in message for message in warnings), warnings
+
+
+class TestCorroborationInputsInvariant:
+    """A complete read always carries a snapshot: None there would read as 'no holder or park'."""
+
+    def test_complete_without_a_snapshot_is_refused(self):
+        with pytest.raises(ValueError, match=r'complete=True.*scheduler_state=None'):
+            CorroborationInputs(
+                scheduler_state=None, orchestrator_started_at=None, complete=True,
+            )
+
+    def test_incomplete_without_a_snapshot_is_allowed(self):
+        inputs = CorroborationInputs(
+            scheduler_state=None, orchestrator_started_at=None, complete=False,
+        )
+
+        assert inputs.complete is False
+
+
+class TestIsCorroborationGated:
+    """is_corroboration_gated: the task-2963 gate applies only to an in-progress task dict."""
+
+    def test_in_progress_mapping_is_gated(self):
+        assert is_corroboration_gated('in-progress', {'id': _CORROB_TASK_ID}) is True
+
+    @pytest.mark.parametrize(
+        'status', ['pending', 'blocked', 'review', 'done', 'cancelled', 'deferred', None],
+    )
+    def test_other_statuses_are_not_gated(self, status):
+        assert is_corroboration_gated(status, {'id': _CORROB_TASK_ID}) is False
+
+    @pytest.mark.parametrize('task', [None, 'task 2763', ['in-progress']])
+    def test_non_mapping_task_is_not_gated(self, task):
+        assert is_corroboration_gated('in-progress', task) is False
+
+
+_COMPLETE_INPUTS = CorroborationInputs(
+    scheduler_state=SchedulerStateSnapshot.empty(),
+    orchestrator_started_at=None,
+    complete=True,
+)
+_INCOMPLETE_INPUTS = CorroborationInputs(
+    scheduler_state=None,
+    orchestrator_started_at=None,
+    complete=False,
+)
+
+
+class TestCorroborationVerdict:
+    """corroboration_verdict: the guard, the assembler and the UNKNOWN contract in one call."""
+
+    def _task(self, heartbeat_at: datetime) -> dict:
+        return {
+            'id': _CORROB_TASK_ID,
+            'status': 'in-progress',
+            'claimant_run_id': 'run-1/sess-1/pid=42',
+            'heartbeat_at': heartbeat_at.isoformat(),
+        }
+
+    def _fresh_task(self) -> dict:
+        return self._task(_CORROB_NOW - timedelta(minutes=1))
+
+    def _stale_task(self) -> dict:
+        return self._task(_CORROB_NOW - timedelta(minutes=30))
+
+    def _verdict(self, task: object, *, status='in-progress', inputs=_COMPLETE_INPUTS, now=_CORROB_NOW):
+        return corroboration_verdict(
+            task, _CORROB_TASK_ID, status=status, now=now, inputs=inputs,
+        )
+
+    def test_non_in_progress_status_is_not_gated(self):
+        assert self._verdict(self._stale_task(), status='pending') is Corroboration.NOT_GATED
+
+    def test_non_mapping_task_is_not_gated(self):
+        assert self._verdict(None) is Corroboration.NOT_GATED
+
+    def test_fresh_heartbeat_is_corroborated(self):
+        assert self._verdict(self._fresh_task()) is Corroboration.CORROBORATED
+
+    def test_stale_heartbeat_over_complete_inputs_is_uncorroborated(self):
+        assert self._verdict(self._stale_task()) is Corroboration.UNCORROBORATED
+
+    def test_stale_heartbeat_over_incomplete_inputs_is_unknown(self):
+        verdict = self._verdict(self._stale_task(), inputs=_INCOMPLETE_INPUTS)
+        assert verdict is Corroboration.UNKNOWN
+
+    def test_positive_evidence_survives_incomplete_inputs(self):
+        verdict = self._verdict(self._fresh_task(), inputs=_INCOMPLETE_INPUTS)
+        assert verdict is Corroboration.CORROBORATED
+
+    def test_assembler_error_is_unknown_and_logged(self, monkeypatch, caplog):
+        def _raise(*_args, **_kwargs):
+            raise RuntimeError('assembler exploded')
+
+        monkeypatch.setattr(detector_module, 'corroboration_for_task', _raise)
+
+        with caplog.at_level(logging.WARNING, logger=_DETECTOR_LOGGER):
+            verdict = self._verdict(self._stale_task())
+
+        assert verdict is Corroboration.UNKNOWN
+        warnings = _detector_warnings(caplog)
+        assert any(_CORROB_TASK_ID in message for message in warnings), warnings
+
+    def test_supplied_now_is_honoured_not_the_wall_clock(self):
+        snapshot_at = datetime.now(UTC) - timedelta(days=30)
+        task = self._task(snapshot_at - timedelta(minutes=1))
+
+        verdict = self._verdict(task, now=snapshot_at)
+
+        assert verdict is Corroboration.CORROBORATED
+
+
+class TestCorroborationDetectorInput:
+    """Corroboration.detector_input: UNKNOWN resolves to whichever side LIVE protects."""
+
+    @pytest.mark.parametrize(
+        ('verdict', 'live_is_protective', 'expected'),
+        [
+            (Corroboration.NOT_GATED, True, None),
+            (Corroboration.NOT_GATED, False, None),
+            (Corroboration.CORROBORATED, True, True),
+            (Corroboration.CORROBORATED, False, True),
+            (Corroboration.UNCORROBORATED, True, False),
+            (Corroboration.UNCORROBORATED, False, False),
+            (Corroboration.UNKNOWN, True, None),
+            (Corroboration.UNKNOWN, False, False),
+        ],
+    )
+    def test_detector_input_table(self, verdict, live_is_protective, expected):
+        assert verdict.detector_input(live_is_protective=live_is_protective) is expected
+
+
+class TestClaimantLabel:
+    """claimant_label: the display-only claimant state of a task dict, total over its input."""
+
+    _NOW = datetime(2026, 8, 18, 22, 20, tzinfo=UTC)
+    _RUN = 'run-a1d3b5dba75a/3879-011fcff1/pid=1807449'
+
+    def _label(self, task: object, **kwargs) -> ClaimantLabel:
+        return claimant_label(task, now=self._NOW, **kwargs)
+
+    def test_fresh_heartbeat_is_live(self):
+        task = {'claimant_run_id': self._RUN, 'heartbeat_at': (self._NOW - timedelta(seconds=30)).isoformat()}
+        assert self._label(task) is ClaimantLabel.LIVE
+
+    def test_heartbeat_older_than_the_ttl_is_stale(self):
+        task = {'claimant_run_id': self._RUN, 'heartbeat_at': (self._NOW - timedelta(minutes=45)).isoformat()}
+        assert self._label(task) is ClaimantLabel.STALE
+
+    def test_claimant_without_heartbeat_is_stale(self):
+        assert self._label({'claimant_run_id': self._RUN, 'heartbeat_at': None}) is ClaimantLabel.STALE
+
+    def test_claimant_with_unparseable_heartbeat_is_stale(self):
+        task = {'claimant_run_id': self._RUN, 'heartbeat_at': 'not-a-timestamp'}
+        assert self._label(task) is ClaimantLabel.STALE
+
+    def test_null_claimant_is_none(self):
+        assert self._label({'claimant_run_id': None, 'heartbeat_at': None}) is ClaimantLabel.NONE
+
+    def test_blank_claimant_is_none(self):
+        assert self._label({'claimant_run_id': '   ', 'heartbeat_at': None}) is ClaimantLabel.NONE
+
+    def test_empty_task_is_none(self):
+        assert self._label({}) is ClaimantLabel.NONE
+
+    @pytest.mark.parametrize('claimant', _CLAIMANT_SHAPES)
+    def test_none_label_follows_the_shared_reading(self, claimant):
+        label = self._label({'claimant_run_id': claimant, 'heartbeat_at': None})
+        assert (label is ClaimantLabel.NONE) == (
+            not carries_claimant({'claimant_run_id': claimant})
+        )
+
+    @pytest.mark.parametrize('unreadable', [None, 'task 3254'])
+    def test_unreadable_task_is_unknown_never_none(self, unreadable: object):
+        assert self._label(unreadable) is ClaimantLabel.UNKNOWN
+
+    def test_explicit_ttl_is_honoured(self):
+        task = {'claimant_run_id': self._RUN, 'heartbeat_at': (self._NOW - timedelta(minutes=45)).isoformat()}
+        assert self._label(task, heartbeat_ttl=timedelta(hours=2)) is ClaimantLabel.LIVE
+
+    def test_default_ttl_is_the_corroboration_ttl(self):
+        just_inside = {
+            'claimant_run_id': self._RUN,
+            'heartbeat_at': (self._NOW - DEFAULT_CLAIMANT_HEARTBEAT_TTL + timedelta(seconds=1)).isoformat(),
+        }
+        assert self._label(just_inside) is ClaimantLabel.LIVE
+
+    def test_default_ttl_just_outside_is_stale(self):
+        just_outside = {
+            'claimant_run_id': self._RUN,
+            'heartbeat_at': (self._NOW - DEFAULT_CLAIMANT_HEARTBEAT_TTL - timedelta(seconds=1)).isoformat(),
+        }
+        assert self._label(just_outside) is ClaimantLabel.STALE
 
 
 class TestCorroborationGate:
@@ -2629,7 +3169,7 @@ class TestWorktreeIndexForLogsEveryUnknownLoudly:
 class TestWorktreeIndexKwargs:
     """`worktree_index_kwargs` is the SINGLE home of the hoist wiring.
 
-    Both fan-out call sites (`_render_live_workflow_section` and the harness
+    Both fan-out call sites (`render_live_workflow_section` and the harness
     integrity gate) splat it into `detect_live_workflow`, so the three-valued
     contract — and its fail-safe — lives in one place rather than being spelled
     out twice (task 3778 review, heuristic 11 SPOT).

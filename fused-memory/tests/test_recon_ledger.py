@@ -8,11 +8,11 @@ plus the server/main.py build-helper wiring test (step-19). Consumers ι/κ/λ
 switch reads to the ledger under a later write-both/read-new cutover.
 
 Task 2227 (consumer ι) step-01 adds the MemoryService.recon_ledger
-construction-contract test: a fresh service has no ledger until
-set_recon_ledger() wires one on, mirroring set_write_journal(). The actual
-server/main.py call site (wiring the built store onto memory_service inside
+construction-contract test: a service built without recon_ledger= has no
+ledger. The actual
+server/main.py call site (wiring the built store into memory_service inside
 the recon_ledger_enabled branch, before the same local is passed to
-_collect_checkpoint_targets) is a one-line addition verified by code review,
+collect_checkpoint_targets) is a one-line addition verified by code review,
 not by a source-inspection meta-test — see commit da8e5a4c96 (TDD-architect
 rule 5: grep-source meta-tests break on benign refactors with no real
 regression) for why this repo removed that pattern previously.
@@ -50,7 +50,6 @@ from fused_memory.reconciliation.standing_decision_constants import (
     STREAK_WINDOW_PAYLOAD_KEY,
 )
 from fused_memory.server import main as server_main
-from fused_memory.services.memory_service import MemoryService
 
 EXPECTED_COLUMNS = {
     'project_id',
@@ -645,7 +644,7 @@ async def test_checkpoint_returns_three_int_tuple(store):
     """checkpoint() runs PRAGMA wal_checkpoint(TRUNCATE) directly and returns
     a (busy, log, checkpointed) tuple of three ints — locks the return
     contract independently of its indirect coverage via
-    _collect_checkpoint_targets membership."""
+    collect_checkpoint_targets membership."""
     result = await store.checkpoint()
 
     assert isinstance(result, tuple)
@@ -734,23 +733,11 @@ async def test_build_recon_ledger_store_initializes_schema(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_memory_service_recon_ledger_defaults_to_none(mock_config):
-    """A fresh MemoryService has no ledger wired until set_recon_ledger()
-    attaches one — mirrors the _write_journal/set_write_journal default."""
-    svc = MemoryService(mock_config)
+def test_memory_service_recon_ledger_defaults_to_none(mock_config, build_memory_service):
+    """A MemoryService built without recon_ledger= has no ledger wired."""
+    svc = build_memory_service(mock_config)
 
     assert svc.recon_ledger is None
-
-
-def test_memory_service_set_recon_ledger_wires_store(mock_config, tmp_path):
-    """set_recon_ledger(store) attaches the given store as .recon_ledger,
-    mirroring set_write_journal(journal) -> ._write_journal."""
-    svc = MemoryService(mock_config)
-    store = ReconLedgerStore(tmp_path / 'reconciliation.db')
-
-    svc.set_recon_ledger(store)
-
-    assert svc.recon_ledger is store
 
 
 # ---------------------------------------------------------------------------
@@ -1615,6 +1602,65 @@ async def test_get_mem0_tombstone_absent_returns_none(store):
 
 
 @pytest.mark.asyncio
+async def test_mem0_tombstones_with_prefix_lists_only_this_projects_matching_tombstones(store):
+    """A uuid prefix reaches the tombstone rows whose memory id starts with it (task 5323).
+
+    The store is keyed by the FULL memory id, so a prefix needs its own
+    listing. Project, record kind and the prefix itself each scope it, and
+    each row is the same record the exact-id read returns.
+    """
+    reify_b = 'bff81530-0000-4000-8000-00000000000b'
+    reify_a = 'bff81530-0000-4000-8000-00000000000a'
+    for project_id, memory_id in (
+        ('reify', reify_b),
+        ('reify', reify_a),
+        ('other', 'bff81530-0000-4000-8000-00000000000c'),
+        ('reify', 'cafe0000-0000-4000-8000-000000000001'),
+    ):
+        await record_mem0_deletion_tombstone(
+            _tombstone_ms(store),
+            project_id,
+            memory_id,
+            victim_metadata={},
+            victim_created_at=None,
+            deleter='stage1_cycle_summary_trim',
+            deleting_run_id='run-deleter',
+        )
+    await store.upsert(ReconLedgerRecord(
+        project_id='reify',
+        record_kind='stage1_flag_marker',
+        payload_json='{}',
+        state='active',
+        created_at='2026-06-01T00:00:00+00:00',
+        task_id='bff81530-0000-4000-8000-00000000000d',
+        flag_type='f1',
+    ))
+
+    rows = await store.mem0_tombstones_with_prefix('reify', 'bff81530')
+
+    assert [row.task_id for row in rows] == [reify_a, reify_b]
+    assert rows == [await store.get_mem0_tombstone('reify', memory_id) for memory_id in (reify_a, reify_b)]
+
+
+@pytest.mark.asyncio
+async def test_mem0_tombstones_with_prefix_is_a_literal_case_sensitive_match(store):
+    """LIKE would fold case and read %/_ as wildcards; the prefix must not."""
+    await record_mem0_deletion_tombstone(
+        _tombstone_ms(store),
+        'reify',
+        'bff81530-0000-4000-8000-00000000000a',
+        victim_metadata={},
+        victim_created_at=None,
+        deleter='stage1_cycle_summary_trim',
+        deleting_run_id='run-deleter',
+    )
+
+    assert await store.mem0_tombstones_with_prefix('reify', 'BFF81530') == []
+    assert await store.mem0_tombstones_with_prefix('reify', 'bff8153_') == []
+    assert await store.mem0_tombstones_with_prefix('reify', 'bff%') == []
+
+
+@pytest.mark.asyncio
 async def test_repeat_tombstone_for_same_victim_keeps_one_row(store):
     """A second tombstone for the same victim upserts in place (row count 1).
 
@@ -1895,7 +1941,9 @@ async def test_no_ledger_wired_writes_no_batch_and_does_not_raise():
 
 
 @pytest.mark.asyncio
-async def test_tombstone_round_trips_from_writer_to_memory_service(store, mock_config):
+async def test_tombstone_round_trips_from_writer_to_memory_service(
+    build_memory_service, store, mock_config,
+):
     """The auditor-facing payload, end to end, with NO mock in the middle.
 
     Every other tombstone test mocks one side of a seam: the writer's payload
@@ -1907,8 +1955,7 @@ async def test_tombstone_round_trips_from_writer_to_memory_service(store, mock_c
     REAL ReconLedgerStore and reads it back through a REAL MemoryService, and
     pins the key set EXACTLY (not a subset) so a lost or renamed field fails.
     """
-    service = MemoryService(mock_config)
-    service.set_recon_ledger(store)
+    service = build_memory_service(mock_config, recon_ledger=store)
 
     await record_mem0_deletion_tombstone(
         service,
@@ -1926,6 +1973,7 @@ async def test_tombstone_round_trips_from_writer_to_memory_service(store, mock_c
         victim_created_at='2026-07-01T00:00:00+00:00',
         deleter='stage1_cycle_summary_trim',
         deleting_run_id='run-deleter',
+        deleting_agent_id='claude-interactive',
         now=datetime(2026, 7, 20, tzinfo=UTC),
     )
 
@@ -1937,6 +1985,7 @@ async def test_tombstone_round_trips_from_writer_to_memory_service(store, mock_c
     assert set(tombstone) == {
         'deleter',
         'deleting_run_id',
+        'deleting_agent_id',
         'deleted_at',
         'absorbed_by',
         'kind',
@@ -1950,6 +1999,7 @@ async def test_tombstone_round_trips_from_writer_to_memory_service(store, mock_c
     }
     assert tombstone['deleter'] == 'stage1_cycle_summary_trim'
     assert tombstone['deleting_run_id'] == 'run-deleter'
+    assert tombstone['deleting_agent_id'] == 'claude-interactive'
     assert tombstone['deleted_at'] == '2026-07-20T00:00:00+00:00'
     # A TRIM sweep absorbs nothing into anything, so the reverse pointer is
     # present and None (task 3133). Present, because only presence tells an
@@ -1965,3 +2015,211 @@ async def test_tombstone_round_trips_from_writer_to_memory_service(store, mock_c
     # The ROW's own timestamps, kept separate so neither clobbers the victim's.
     assert tombstone['tombstone_created_at'] == '2026-07-20T00:00:00+00:00'
     assert tombstone['tombstone_expires_at'] == '2026-08-19T00:00:00+00:00'
+
+
+# ---------------------------------------------------------------------------
+# list_by_kind: the generic (project, kind, state) reader (task 5239), and the
+# TTL contract a kind gets for free by always stamping expires_at.
+# ---------------------------------------------------------------------------
+
+
+def _kind_row(
+    *,
+    project: str = 'proj-p',
+    kind: str = 'kind-a',
+    state: str = 'proposed',
+    task_id: str = '',
+    flag_type: str = 'topic-a',
+    run_id: str = 'run-1',
+    created_at: str = '2026-07-01T00:00:00+00:00',
+    expires_at: str | None = '2026-07-08T00:00:00+00:00',
+    payload: str = '{"k": 1}',
+) -> ReconLedgerRecord:
+    return ReconLedgerRecord(
+        project_id=project,
+        record_kind=kind,
+        task_id=task_id,
+        flag_type=flag_type,
+        run_id=run_id,
+        payload_json=payload,
+        state=state,
+        created_at=created_at,
+        expires_at=expires_at,
+    )
+
+
+@pytest.mark.asyncio
+async def test_list_by_kind_returns_only_rows_matching_project_kind_and_state(store):
+    """Each of the three selectors excludes a row that differs only in it."""
+    wanted = _kind_row()
+    other_project = _kind_row(project='proj-q')
+    other_kind = _kind_row(kind='kind-b')
+    other_state = _kind_row(state='executed', flag_type='topic-b')
+    await store.upsert_many([wanted, other_project, other_kind, other_state])
+
+    assert await store.list_by_kind('proj-p', 'kind-a', 'proposed') == [wanted]
+
+
+@pytest.mark.asyncio
+async def test_list_by_kind_round_trips_every_field(store):
+    record = _kind_row(
+        task_id='',
+        flag_type='topic-x',
+        run_id='run-9',
+        payload='{"member_ids": ["a", "b"], "claim": "c"}',
+        created_at='2026-07-02T03:04:05+00:00',
+        expires_at='2026-07-09T03:04:05+00:00',
+    )
+    await store.upsert(record)
+
+    (fetched,) = await store.list_by_kind('proj-p', 'kind-a', 'proposed')
+
+    assert isinstance(fetched, ReconLedgerRecord)
+    assert fetched == record
+    assert fetched.payload_json == record.payload_json
+    assert fetched.created_at == '2026-07-02T03:04:05+00:00'
+    assert fetched.expires_at == '2026-07-09T03:04:05+00:00'
+    assert fetched.flag_type == 'topic-x'
+    assert fetched.run_id == 'run-9'
+
+
+@pytest.mark.asyncio
+async def test_list_by_kind_is_empty_when_nothing_matches(store):
+    await store.upsert(_kind_row(kind='kind-b'))
+
+    assert await store.list_by_kind('proj-p', 'kind-a', 'proposed') == []
+
+
+@pytest.mark.asyncio
+async def test_list_by_kind_orders_by_created_at_then_identity(store):
+    late = _kind_row(flag_type='topic-0', created_at='2026-07-03T00:00:00+00:00')
+    early_b = _kind_row(flag_type='topic-b', created_at='2026-07-01T00:00:00+00:00')
+    early_a_run2 = _kind_row(
+        flag_type='topic-a', run_id='run-2', created_at='2026-07-01T00:00:00+00:00'
+    )
+    early_a_run1 = _kind_row(
+        flag_type='topic-a', run_id='run-1', created_at='2026-07-01T00:00:00+00:00'
+    )
+    await store.upsert_many([late, early_b, early_a_run2, early_a_run1])
+
+    listed = await store.list_by_kind('proj-p', 'kind-a', 'proposed')
+
+    assert listed == [early_a_run1, early_a_run2, early_b, late]
+
+
+@pytest.mark.asyncio
+async def test_gc_reaps_an_expired_consolidation_proposal_row_and_keeps_a_live_one(store):
+    """A kind that always stamps expires_at needs no reaper of its own."""
+    expired = _kind_row(
+        kind='consolidation_proposal',
+        flag_type='topic-old',
+        created_at='2026-07-01T00:00:00+00:00',
+        expires_at='2026-07-08T00:00:00+00:00',
+    )
+    live = _kind_row(
+        kind='consolidation_proposal',
+        flag_type='topic-new',
+        created_at='2026-07-10T00:00:00+00:00',
+        expires_at='2026-07-17T00:00:00+00:00',
+    )
+    await store.upsert_many([expired, live])
+
+    await store.gc('proj-p', now='2026-07-12T00:00:00+00:00', terminal_task_ids=[])
+
+    assert await store.list_by_kind('proj-p', 'consolidation_proposal', 'proposed') == [live]
+
+
+# ---------------------------------------------------------------------------
+# list_by_flag_type: every row of one (project, kind, task_id, flag_type)
+# across run ids and states (task 5240).
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_list_by_flag_type_returns_every_state_and_run_in_created_order(store):
+    refused = _kind_row(
+        state='refused', run_id='run-b', created_at='2026-07-02T00:00:00+00:00',
+    )
+    addressed = _kind_row(
+        state='addressed', run_id='run-a', created_at='2026-07-03T00:00:00+00:00',
+    )
+    proposed = _kind_row(
+        state='proposed', run_id='run-c', created_at='2026-07-01T00:00:00+00:00',
+    )
+    decoys = [
+        _kind_row(flag_type='topic-b', run_id='run-d'),
+        _kind_row(kind='kind-b', run_id='run-e'),
+        _kind_row(project='proj-q', run_id='run-f'),
+        _kind_row(task_id='42', run_id='run-g'),
+    ]
+    await store.upsert_many([refused, addressed, proposed, *decoys])
+
+    listed = await store.list_by_flag_type('proj-p', 'kind-a', 'topic-a')
+
+    assert listed == [proposed, refused, addressed]
+    assert [r.state for r in listed] == ['proposed', 'refused', 'addressed']
+
+
+@pytest.mark.asyncio
+async def test_list_by_flag_type_ties_on_created_at_order_by_run_id(store):
+    run2 = _kind_row(run_id='run-2')
+    run1 = _kind_row(run_id='run-1')
+    await store.upsert_many([run2, run1])
+
+    assert await store.list_by_flag_type('proj-p', 'kind-a', 'topic-a') == [run1, run2]
+
+
+@pytest.mark.asyncio
+async def test_list_by_flag_type_honours_an_explicit_task_id(store):
+    scoped = _kind_row(task_id='42')
+    unscoped = _kind_row(run_id='run-2')
+    await store.upsert_many([scoped, unscoped])
+
+    assert await store.list_by_flag_type('proj-p', 'kind-a', 'topic-a', task_id='42') == [
+        scoped
+    ]
+
+
+@pytest.mark.asyncio
+async def test_list_by_flag_type_unknown_flag_type_is_empty(store):
+    await store.upsert(_kind_row())
+
+    assert await store.list_by_flag_type('proj-p', 'kind-a', 'topic-zzz') == []
+
+
+# ---------------------------------------------------------------------------
+# upsert_if_state: an overwrite that applies only while the stored row is
+# still in the named state (task 5239 amendment).
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_upsert_if_state_inserts_a_row_that_does_not_exist(store):
+    record = _kind_row()
+
+    assert await store.upsert_if_state(record, existing_state='proposed') is True
+    assert await store.list_by_kind('proj-p', 'kind-a', 'proposed') == [record]
+
+
+@pytest.mark.asyncio
+async def test_upsert_if_state_overwrites_a_row_in_that_state(store):
+    await store.upsert(_kind_row(payload='{"k": 1}'))
+    newer = _kind_row(payload='{"k": 2}', created_at='2026-07-02T00:00:00+00:00')
+
+    assert await store.upsert_if_state(newer, existing_state='proposed') is True
+    assert await store.list_by_kind('proj-p', 'kind-a', 'proposed') == [newer]
+
+
+@pytest.mark.asyncio
+async def test_upsert_if_state_leaves_a_row_in_another_state_untouched(store):
+    acted_on = _kind_row(state='executed', payload='{"k": 1}')
+    await store.upsert(acted_on)
+
+    written = await store.upsert_if_state(
+        _kind_row(payload='{"k": 2}'), existing_state='proposed'
+    )
+
+    assert written is False
+    assert await store.get_by_identity(
+        'proj-p', 'kind-a', flag_type='topic-a', run_id='run-1'
+    ) == acted_on

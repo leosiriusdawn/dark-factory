@@ -4,7 +4,10 @@ Joins three sources — the per-root task snapshot unit
 (``dashboard.data.task_snapshot``, which owns every read of the task tree),
 per-task runtime state (via the orchestrator's escalation MCP,
 ``get_task_runtime_state``), and optional burst state from reconciliation —
-into the ``ACTIVE_TASKS`` shape consumed by the React dashboard's tasks tab.
+into the per-root task rows that ``/api/v2/dashboard/tasks`` serves as
+``TASKS_SNAPSHOT[p].rows`` and that
+``dashboard/src/dashboard/data/scheduler.py::collect_scheduler_state`` joins
+against.
 
 THIS MODULE READS NOTHING ITSELF beyond the runtime fan-out and the batched
 external-status tail. A root's task state arrives as a ``TaskSnapshot``,
@@ -13,9 +16,11 @@ half, whether that measurement succeeded and why not. What lives here is the
 WALK — the budget, the admission width, the rotation, the canonical
 re-assembly — and the SHAPING of one root's rows out of one unit.
 
-Output shape (per task) matches ``data.js`` mock fixtures. A task's
-description/details are NOT on it: the Task Detail pane fetches them for the
-selected task from ``dashboard/src/dashboard/api/task_prose.py::api_task_prose``.
+Output shape (per row); the ``TASKS_SNAPSHOT`` seed comment in
+``dashboard/src/dashboard/static/redux/data.js`` documents the same shape for
+the client. A task's description/details are NOT on it: the Task Detail pane
+fetches them for the selected task from
+``dashboard/src/dashboard/api/task_prose.py::api_task_prose``.
 
     {
         'id': 'dark_factory/T-19',
@@ -28,8 +33,13 @@ selected task from ``dashboard/src/dashboard/api/task_prose.py::api_task_prose``
         'heartbeat_at': '2026-08-08T12:00:00+00:00',  # MCP get_tasks claim column; None if never
         'stranded': False,          # tasks.task_is_stranded(task, now) — in-progress with no live
                                     # claimant (null/blank claimant, or a heartbeat older than
-                                    # STRANDED_HEARTBEAT_TTL). Independent of 'agent': a leftover
+                                    # DEFAULT_CLAIMANT_HEARTBEAT_TTL). Independent of 'agent': a leftover
                                     # worktree makes 'agent' truthy while nothing is running.
+        'created_at': '2026-11-12T09:10:17.253Z',  # FILING TIME (tasks.created_at); None when
+                                                   # the store predates the columns or the row
+                                                   # is not yet backfilled
+        'created_at_source': 'stamped',  # its PROXY: how that time was learned —
+                                         # shared/src/shared/task_created_at.py::CreatedAtSource
         'started': 14,              # minutes since TaskRuntimeEntry.started (runtime snapshot);
                                     # None when the entry's own started is None
                                     # (per-task read failure)
@@ -59,6 +69,8 @@ selected task from ``dashboard/src/dashboard/api/task_prose.py::api_task_prose``
         'meta_files': ['src/...py', ...],  # taskmaster metadata.files; retained on API for
                                            # debugging/tooling — no frontend UI reads it directly
         'train': {'id': 'demo', 'order': 0},  # present when metadata.train is set; None otherwise
+        'deferral': {...},  # ONLY on a deferred row: dashboard.data.deferral_summary's summary,
+                            # or None when the row carries no record
     }
 
 Lock state is surfaced via the scheduler endpoint (see /api/v2/dashboard/scheduler).
@@ -70,8 +82,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Mapping
-from dataclasses import replace
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
@@ -81,14 +93,17 @@ from shared.task_runtime_state import TaskRuntimeEntry, TaskRuntimeSnapshot
 from shared.timestamps import parse_timestamp_or_warn
 
 from dashboard.config import DashboardConfig
+from dashboard.data.deferral_summary import UNREAD, HoldReads, deferral_row_fields
+from dashboard.data.prd_attribution import coalesce_prd
 from dashboard.data.task_runtime import fetch_task_runtime
 from dashboard.data.task_snapshot import (
     SnapshotFailure,
-    SnapshotHealth,
     TaskSnapshot,
     acquire_snapshot,
-    classify,
+    clear_snapshot_cache,
+    known_statuses_if_referenced_read,
     unmeasured_snapshot,
+    withhold_rows,
 )
 from dashboard.data.tasks import fetch_external_statuses, task_is_stranded
 from dashboard.data.utils import resolve_now
@@ -125,15 +140,16 @@ RuntimeStatus = Literal[
 # every time one of them moves.
 #
 # The per-unit half of that pair lives in ``task_snapshot`` now, with the
-# reads it bounds: ``PER_CALL_TIMEOUT`` and the ``PER_PROJECT_MCP_CALLS``
+# reads it bounds: ``PER_CALL_TIMEOUT`` and the ``PER_PROJECT_MCP_STAGES``
 # roster. A per-read budget left behind in a module that no longer issues the
 # read would be a second copy waiting to drift.
 
 # Whole-operation bound for ONE project root, enforced by ``asyncio.wait_for``
 # in ``collect_tasks_with_counts``.
 #
-# ``task_snapshot.PER_CALL_TIMEOUT`` (4.4) * 3 bounded operations = 13.2 <=
-# 14.0, leaving 0.8 s of slack so this deadline is a real backstop for non-MCP
+# ``task_snapshot.PER_CALL_TIMEOUT`` (4.4) * 3 sequential stages
+# (``task_snapshot.PER_PROJECT_MCP_STAGES``: rows with counts, the referenced
+# read, the terminal window) = 13.2 <= 14.0, leaving 0.8 s of slack so this deadline is a real backstop for non-MCP
 # overhead (JSON decode, row shaping, event-loop scheduling) rather than
 # coinciding exactly with the sum of its parts — the same reasoning as
 # healthz's ``_DB_PROBE_TIMEOUT * 3 = 2.7 <= _HEALTHZ_TOTAL_BUDGET = 3.0``.
@@ -150,7 +166,11 @@ RuntimeStatus = Literal[
 # residual is exactly what this ``wait_for`` layer exists to cap: the two
 # layers are complementary, not redundant (the same two-layer note
 # ``dashboard/src/dashboard/data/task_runtime.py``'s module docstring carries).
-_TASKS_PER_PROJECT_BUDGET = 14.0
+TASKS_PER_PROJECT_BUDGET = 14.0
+"""Shipped per-root deadline of the Tasks tab and census projection; shorter than ``mcp_fanout.LOCK_ACQUIRE_TIMEOUT_SECONDS``.
+
+The collectors read it only through ``TASKS_BUDGET.per_project``, copied at import, so patching this name changes nothing: pass ``budget=`` instead.
+"""
 
 # Whole-handler deadline for the entire multi-project aggregation.
 #
@@ -160,7 +180,7 @@ _TASKS_PER_PROJECT_BUDGET = 14.0
 # structural worst case of roughly ``roots * 3 posts * 10 s`` with no cap at
 # all.
 #
-# DELIBERATELY UNCHANGED at 20.0 while ``_TASKS_PER_PROJECT_BUDGET`` doubled.
+# DELIBERATELY UNCHANGED at 20.0 while ``TASKS_PER_PROJECT_BUDGET`` doubled.
 # The obvious "fix" for a cold render that runs out of budget is to widen this
 # toward ``data.js``'s 30 000 ms abort, and it is the wrong one: the measured
 # payload is ~14 MB, and the 10 s of remaining headroom is what serialises and
@@ -211,12 +231,13 @@ _TASKS_PER_PROJECT_BUDGET = 14.0
 # called in-process against the live fused-memory with the production roots,
 # served 30.4 MB: 9 roots, all fresh on both halves, and 3128 active rows.
 # ACTIVE_TASKS was 15.2 MB, and the same rows again under
-# TASKS_SNAPSHOT[p].rows were another 15.2 MB, until γ3 (task 5590) retires
-# ACTIVE_TASKS. Main's live endpoint, at the same hour, served 17.4 MB
-# for 3634 rows. 506 of those rows were terminal, at 2.2 MB, so that 2.2 MB is
-# all that leaving terminal rows out of the default render saved on the wire.
-# The PRD baseline's 9.4 MB terminal-window row measures the READ (its caption:
-# the dashboard's own fetch_tasks), not the capped slice of it that shipped.
+# TASKS_SNAPSHOT[p].rows were another 15.2 MB, until γ3 (task 5590) retired
+# ACTIVE_TASKS (sizes not re-measured since). Main's live endpoint, at the same
+# hour, served 17.4 MB for 3634 rows. 506 of those rows were terminal, at
+# 2.2 MB, so that 2.2 MB is all that leaving terminal rows out of the default
+# render saved on the wire. The PRD baseline's 9.4 MB terminal-window row
+# measures the READ (its caption: the dashboard's own fetch_tasks), not the
+# capped slice of it that shipped.
 _TASKS_TOTAL_BUDGET = 20.0
 
 # How many project roots ``collect_tasks_with_counts`` may have in flight.
@@ -227,16 +248,14 @@ _TASKS_TOTAL_BUDGET = 20.0
 # SAME trailing roots were reported degraded on every render (the journal's
 # repeated ``project pump-web-ui: skipped — the 20.0s Tasks budget was
 # already spent``). At width W the worst case becomes roughly
-# ``ceil(N / W) * _TASKS_PER_PROJECT_BUDGET``.
+# ``ceil(N / W) * TASKS_PER_PROJECT_BUDGET``.
 #
-# WHY BOUNDED rather than a plain unbounded ``gather``: ``burndown.py``
-# records the measurement (see ``_SNAPSHOT_PAGE_SIZE`` and
-# ``_fetch_snapshot_tasks``). A full fan-out over every root goes against a
-# SINGLE fused-memory server where the requests serialise SERVER-side anyway,
-# on the SAME shared httpx client the 3 s render polls use — "a live
-# httpx.PoolTimeout risk for request-path handlers". Unbounded concurrency
-# would therefore buy this endpoint nothing (the server is the bottleneck)
-# while spending every other endpoint's connections.
+# WHY BOUNDED rather than a plain unbounded ``gather``: a full fan-out over
+# every root goes against a SINGLE fused-memory server where the requests
+# serialise SERVER-side anyway, on the SAME shared httpx client the 3 s render
+# polls use — a live httpx.PoolTimeout risk for request-path handlers.
+# Unbounded concurrency would therefore buy this endpoint nothing (the server
+# is the bottleneck) while spending every other endpoint's connections.
 #
 # NOTE that ``app._build_http_limits`` scales ``max_connections`` with the
 # fleet size, which makes the POOL look like the constraint it is not. Raising
@@ -248,52 +267,61 @@ _TASKS_TOTAL_BUDGET = 20.0
 # ``ceil(9/4) = 3`` waves. ``test_tasks_budget.py`` (f) holds it in (1, 8].
 _TASKS_ROOT_CONCURRENCY = 4
 
-def _project_label(root: Path) -> str:
-    """Display label for a project root path: the directory's basename."""
-    return root.name or str(root)
 
+@dataclass(frozen=True, slots=True)
+class TasksBudget:
+    """The three bounds a per-root fan-out runs under.
 
-def _all_project_roots(config: DashboardConfig) -> list[Path]:
-    """All known project roots, deduped, primary first."""
-    seen: set[Path] = {config.project_root}
-    roots: list[Path] = [config.project_root]
-    for r in config.known_project_roots:
-        if r not in seen:
-            seen.add(r)
-            roots.append(r)
-    return roots
-
-
-def project_roots_for_label(config: DashboardConfig, label: str) -> list[Path]:
-    """Every configured root whose display label is *label*, primary first.
-
-    A LIST, because the label is the directory basename and two configured
-    roots can share one — the collision ``collect_tasks_with_counts`` keys by
-    root to survive. A caller that needs one root must refuse rather than guess
-    when the list is not exactly one long.
+    Both collectors here take one as ``budget=``, and ``/prds`` ships its own
+    (``dashboard/src/dashboard/api/prds.py::PRDS_BUDGET``). Every bound must
+    be able to serve a root: a non-positive time bound serves nothing, and a
+    zero-width semaphore admits no root and hangs the walk.
     """
-    return [root for root in _all_project_roots(config) if _project_label(root) == label]
 
+    per_project: float
+    total: float
+    root_concurrency: int
+
+    def __post_init__(self) -> None:
+        for name, seconds in (('per_project', self.per_project), ('total', self.total)):
+            if not seconds > 0:
+                raise ValueError(f'TasksBudget.{name} must be positive, got {seconds!r}')
+        if self.root_concurrency < 1:
+            raise ValueError(
+                f'TasksBudget.root_concurrency must be at least 1, got {self.root_concurrency!r}'
+            )
+
+
+TASKS_BUDGET = TasksBudget(
+    per_project=TASKS_PER_PROJECT_BUDGET,
+    total=_TASKS_TOTAL_BUDGET,
+    root_concurrency=_TASKS_ROOT_CONCURRENCY,
+)
+"""The shipped budget; ``dashboard/tests/test_tasks_budget.py`` checks its constants' mutual constraints."""
 
 # Admission-order rotation offset for `collect_tasks_with_counts`, advanced by
 # one slot per render. Module state, like the `_*_cache` objects elsewhere in
-# this package, with a matching `_reset_root_rotation()` test hook.
+# this package, reset by `reset_task_snapshot_state()`.
 _root_rotation_offset: int = 0
 
 
-def _reset_root_rotation() -> None:
-    """Reset the admission-order rotation. Test hook.
+def reset_task_snapshot_state() -> None:
+    """The ONE reset of the task-snapshot collectors' per-process state.
 
-    Same shape as the ``_*_cache_clear`` hooks in ``tasks.py``: rotation is
-    module state, so a test that asserts an ORDER has to be able to start from
-    a known offset rather than inherit whatever the previous test left.
+    That state is the unit cache, the last-good store, the unit-row memo and
+    the admission rotation. It is for tests and admin use; tests reach it
+    through ``dashboard/tests/conftest.py::fresh_task_snapshot_state``. A test
+    that asserts an ORDER or a cold read must start from a known state rather
+    than inherit whatever the previous test left.
     """
     global _root_rotation_offset
+    clear_snapshot_cache()
+    _unit_row_memo.clear()
     _root_rotation_offset = 0
 
 
-def _rotated_project_roots(config: DashboardConfig) -> list[Path]:
-    """``_all_project_roots`` rotated left by one more slot on each call.
+def _rotated_project_roots(config: DashboardConfig) -> tuple[Path, ...]:
+    """``DashboardConfig.all_project_roots`` rotated left by one more slot on each call.
 
     WHAT THIS CLOSES. `collect_tasks_with_counts` cannot always serve every
     root inside `_TASKS_TOTAL_BUDGET`, and with a FIXED walk order the roots
@@ -321,18 +349,11 @@ def _rotated_project_roots(config: DashboardConfig) -> list[Path]:
     Reproducibility in an incident is worth more here than any property a
     random order would buy.
 
-    SEPARATE HELPER, deliberately. ``_all_project_roots`` stays byte-identical
-    and primary-first: ``app.py``, ``scheduler.py``, ``collect_done_counts``
-    and ``test_app.py``'s patch point all depend on that ordering, so rotating
-    in place would silently repoint every one of them at a different project.
-    Only ``collect_tasks_with_counts``' admission loop calls this.
-
-    Rotation changes ADMISSION order only. Output is re-assembled in canonical
-    ``_all_project_roots`` order by the caller, so the rendered table does not
-    reshuffle on every 3 s poll.
+    Rotation changes ADMISSION order only: the caller re-assembles output in
+    ``DashboardConfig.all_project_roots`` order.
     """
     global _root_rotation_offset
-    roots = _all_project_roots(config)
+    roots = config.all_project_roots
     if not roots:
         return roots
     offset = _root_rotation_offset % len(roots)
@@ -380,26 +401,6 @@ def _minutes_since(iso: str | None, *, now: datetime | None = None) -> int | Non
     return max(minutes, 0)
 
 
-def _coalesce_prd(metadata: dict) -> str | None:
-    """Coalesce PRD provenance from *metadata* into a single normalized string.
-
-    Checks ``prd_path``, then ``prd``, then ``prd_ref`` (in that precedence
-    order); the first value that is a non-empty string after stripping a
-    trailing ``#anchor`` or ``§section`` suffix and surrounding whitespace
-    wins. Non-string values are skipped. A value that cleans to ``''`` (e.g.
-    it was only a suffix) falls through to the next key. Returns ``None``
-    when no key yields a non-empty result.
-    """
-    for key in ('prd_path', 'prd', 'prd_ref'):
-        raw = metadata.get(key)
-        if not isinstance(raw, str):
-            continue
-        cleaned = raw.split('#', 1)[0].split('§', 1)[0].strip()
-        if cleaned:
-            return cleaned
-    return None
-
-
 def _build_task_row(
     project: str,
     task: dict,
@@ -407,8 +408,8 @@ def _build_task_row(
     rt: dict,
     uid: str,
     *,
-    prd: str | None = None,
     now: datetime | None = None,
+    hold_reads: HoldReads = UNREAD,
 ) -> dict:
     """Build the common row fields shared by active and done task rows.
 
@@ -425,6 +426,10 @@ def _build_task_row(
     (a terminal row is simply never stranded — the shared predicate gates on
     ``status == 'in-progress'``).
 
+    Every row also carries the filing-time pair ``created_at``/
+    ``created_at_source``, ``None`` when the store predates the columns or
+    the row is not yet backfilled (see ``tasks.py::_shape_task``).
+
     ``stranded`` is deliberately independent of ``agent``: see the comment at
     the ``agent`` assignment in :func:`_runtime_fields`.
 
@@ -432,24 +437,21 @@ def _build_task_row(
     (``agent``/``loops``/``attempts``/``lane``/``phase``/``lane_state``/
     ``runtime_offline``/``runtime_status`` — ``started`` is handled separately by the caller,
     since active rows use ``rt['started']`` while terminal rows hard-code
-    ``0``). Missing keys default to ``None``/``False`` so a bare ``{}`` (used
-    by direct unit tests of this function) is still valid.
-
-    *prd*, if given, is used verbatim as the row's ``prd`` value instead of
-    re-deriving it from *task*'s metadata via ``_coalesce_prd`` — callers
-    that already computed it (e.g. the terminal-bucket loop, to decide
-    live-PRD membership) can pass it through to avoid doing the same
-    split/strip work twice. Omitting it (or passing ``None``, the actual
-    no-provenance value) falls back to deriving it from metadata, which is
-    safe because re-deriving a true ``None`` is idempotent.
+    ``0``). Missing keys default to ``None``/``False`` so a bare ``{}`` is
+    still valid: :func:`_unit_rows` passes one to get the placeholders a
+    render's runtime fields replace.
 
     *now* is the reference instant for the strand verdict — this function
     never reads the clock itself, so every row in one pass is judged against
-    the same instant. ``_shape_one_project`` passes the rows' own ``as_of``
+    the same instant. ``_unit_rows`` is passed the rows' own ``as_of``
     (the instant they were measured, matching ``task_snapshot._strand_split``),
     NOT the render instant, so a stale half is not re-judged against a later
     clock; ``shape_terminal_rows`` passes the render instant, which a terminal
     row never consults (the predicate gates on ``in-progress``).
+
+    ``deferral`` is present only on a deferred row, worded against
+    *hold_reads* by ``dashboard.data.deferral_summary``, and ``None`` when the
+    row carries no record.
     """
     metadata = task.get('metadata') or {}
     meta_files = list(metadata.get('files') or [])
@@ -482,10 +484,13 @@ def _build_task_row(
         'claimant_run_id': task.get('claimant_run_id'),
         'heartbeat_at': task.get('heartbeat_at'),
         'stranded': task_is_stranded(task, now=now),
+        'created_at': task.get('created_at'),
+        'created_at_source': task.get('created_at_source'),
         'meta_files': meta_files,
         'train': train,
         'external_deps': external_deps,
-        'prd': prd if prd is not None else _coalesce_prd(metadata),
+        'prd': coalesce_prd(metadata),
+        **deferral_row_fields(task, now=resolve_now(now), reads=hold_reads),
     }
 
 
@@ -578,7 +583,7 @@ def _resolve_deps(
     by_id: dict[int, dict],
     project: str,
     *,
-    status_map: Mapping[int, str] | None = None,
+    statuses: Mapping[int, str] | None = None,
 ) -> list[dict]:
     """Resolve *task*'s ``dependencies`` ids into ``{id, title, done}`` dicts.
 
@@ -590,7 +595,7 @@ def _resolve_deps(
     Resolution order, most to least informative:
 
     1. a full row in *by_id* — real title, real status;
-    2. otherwise, an id present in *status_map* — an honest PARTIAL entry:
+    2. otherwise, an id present in *statuses* — an honest PARTIAL entry:
        the ``done`` flag is authoritative, the title degrades to ``''``.
        BRANCH (2) IS THE COMMON CASE, not a rare fallback: it fires for EVERY
        terminal dependency, since none of them is in the narrowed rows, so
@@ -602,14 +607,18 @@ def _resolve_deps(
     3. otherwise dropped, unchanged.  The id exists nowhere the dashboard can
        see, and fabricating a chip for it would be worse than omitting it.
 
+    *statuses* is the unit's referenced read
+    (``task_snapshot.TaskSnapshot.referenced_statuses``): one ids-filtered
+    ``get_statuses`` naming exactly the dependencies outside the rows, so it
+    is bounded by what the rows reference rather than by the tree.
+
     Why the title degrades rather than being fetched: ``get_tasks`` exposes no
     ``ids`` filter, so resolving one missing title costs an entire extra tree
-    read — precisely the unbounded fetch this design removed.  The compact
-    status map is the only BOUNDED source available, and the ``done`` flag is
-    the load-bearing half of the chip (it drives the strike-through), so a
-    titleless-but-correct chip beats a missing one.  ``''`` is already what
-    this function emits for a row with no title, so no consumer needs a new
-    guard.
+    read — precisely the unbounded fetch this design removed. ``get_statuses``
+    does take ids, and the ``done`` flag is the load-bearing half of the chip
+    (it drives the strike-through), so a titleless-but-correct chip beats a
+    missing one.  ``''`` is already what this function emits for a row with
+    no title, so no consumer needs a new guard.
     """
     deps: list[dict] = []
     for dep_id in task.get('dependencies') or []:
@@ -621,7 +630,7 @@ def _resolve_deps(
                 'done': dep_task.get('status') == 'done',
             })
             continue
-        dep_status = (status_map or {}).get(dep_id)
+        dep_status = (statuses or {}).get(dep_id)
         if dep_status is None:
             continue
         deps.append({
@@ -632,8 +641,107 @@ def _resolve_deps(
     return deps
 
 
+@dataclass(frozen=True, slots=True)
+class UnitRow:
+    """One active row's unit-derived wire fields, held by :class:`UnitRowMemo`.
+
+    Never handed to a consumer: every render copies it (:func:`_with_render_facts`).
+    """
+
+    task_id: int
+    fields: dict
+
+
+def _unit_rows(
+    project: str, snapshot: TaskSnapshot, *, judged_at: datetime,
+) -> tuple[UnitRow, ...]:
+    """The unit-derived half of *snapshot*'s active rows, judged at *judged_at*.
+
+    PURE given its arguments. Each row's runtime fields and ``started`` hold
+    the placeholders an empty runtime dict gives :func:`_build_task_row`;
+    :func:`_with_render_facts` overlays a render's own.
+    """
+    tasks = snapshot.rows.value or []
+    # Lookup table for dep title/status resolution within the same project.
+    by_id: dict[int, dict] = {t['id']: t for t in tasks if isinstance(t.get('id'), int)}
+    hold_reads = HoldReads(
+        carrier_statuses=known_statuses_if_referenced_read(snapshot),
+        holder_liveness=snapshot.holder_liveness,
+    )
+    unit_rows: list[UnitRow] = []
+    for task in tasks:
+        task_id = task.get('id')
+        if not isinstance(task_id, int):
+            continue
+        row = _build_task_row(
+            project, task, task_id, {}, task_uid(project, task_id),
+            now=judged_at, hold_reads=hold_reads,
+        )
+        row['started'] = None
+        row['deps'] = _resolve_deps(
+            task, by_id, project, statuses=snapshot.referenced_statuses,
+        )
+        unit_rows.append(UnitRow(task_id, row))
+    return tuple(unit_rows)
+
+
+def _with_render_facts(unit_row: UnitRow, rt: dict) -> dict:
+    """A new wire row: *unit_row*'s fields under one render's runtime fields *rt*.
+
+    Every key of *rt* is already on the row, so each keeps its wire position.
+    Every container on the row is copied too, so a render owns its row as
+    wholly as when it shaped its own. The external-dep tail of
+    :func:`collect_tasks_with_counts` overwrites ``external_deps`` statuses in
+    place, and a consumer that mutated a shared ``deps`` or ``meta_files``
+    would otherwise corrupt every later render of the unit.
+    """
+    row = dict(unit_row.fields)
+    row.update(rt)
+    row['meta_files'] = list(row['meta_files'])
+    row['deps'] = [dict(dep) for dep in row['deps']]
+    row['external_deps'] = [dict(entry) for entry in row['external_deps']]
+    if row['train'] is not None:
+        row['train'] = dict(row['train'])
+    if row.get('deferral') is not None:
+        row['deferral'] = dict(row['deferral'])
+    return row
+
+
+class UnitRowMemo:
+    """Each project's unit-derived rows, shaped once per unit.
+
+    Keyed by the unit's IDENTITY, one entry per project label. A unit is never
+    mutated, and a refreshed, stale-fallback or unmeasured unit is always a new
+    object, so identity is exactly "the same generation".
+    """
+
+    def __init__(self) -> None:
+        self._held: dict[str, tuple[TaskSnapshot, tuple[UnitRow, ...]]] = {}
+
+    def rows_for(self, project: str, snapshot: TaskSnapshot) -> tuple[UnitRow, ...]:
+        """*snapshot*'s unit rows, judged at its rows' ``as_of``; reshaped only for a new unit."""
+        held = self._held.get(project)
+        if held is not None and held[0] is snapshot:
+            return held[1]
+        judged_at = snapshot.rows.as_of
+        if judged_at is None:
+            raise ValueError(
+                f'project {project}: a unit whose rows carry no as_of has no instant '
+                'to judge them at, so its rows cannot be memoised'
+            )
+        rows = _unit_rows(project, snapshot, judged_at=judged_at)
+        self._held[project] = (snapshot, rows)
+        return rows
+
+    def clear(self) -> None:
+        self._held.clear()
+
+
+_unit_row_memo = UnitRowMemo()
+
+
 def _shape_one_project(
-    project_root: Path,
+    project: str,
     snapshot: TaskSnapshot,
     *,
     now: datetime,
@@ -641,10 +749,12 @@ def _shape_one_project(
 ) -> list[dict]:
     """Shape one project's ACTIVE rows out of an already-acquired *snapshot*.
 
-    PURE given its arguments: it reads no clock, issues no MCP call and
-    touches no cache. Acquiring the unit is I/O and lives in
-    ``task_snapshot.acquire_snapshot``; turning it into rows is arithmetic and
-    lives here. The split is what lets the shaping be exercised against a
+    PURE given its arguments: it reads no clock and issues no MCP call. The
+    unit-derived half of each row is memoised per unit identity
+    (:class:`UnitRowMemo`), which is transparent because a unit is never
+    mutated; every returned row, and every container in it, is new. Acquiring
+    the unit is I/O and lives in ``task_snapshot.acquire_snapshot``; turning
+    it into rows is arithmetic and lives here. The split is what lets the shaping be exercised against a
     canned unit and the reads be exercised against a canned substrate, with
     neither test having to stand in for the other.
 
@@ -654,13 +764,14 @@ def _shape_one_project(
       that half was never measured. ``None`` yields an EMPTY list, never a
       fabricated row: the unit's own ``Datum`` is what tells the consumer
       whether an empty table means "no active work" or "we could not look".
-    * ``snapshot.status_map`` — the raw ``{id: status}`` map, which is
-      ``_resolve_deps``' only bounded fallback for a dependency outside the
-      fetched rows. The rows are narrowed to ``shared.task_statuses.ACTIVE``
-      server-side, so a DONE dependency is never among them and this fallback
-      is the common case rather than a rare one; skipping it would silently
-      drop dependency chips, the exact regression that fallback was added to
-      prevent.
+    * ``snapshot.referenced_statuses`` — the statuses of the tasks the rows
+      name but do not hold, which is ``_resolve_deps``' only bounded source
+      for a dependency outside the fetched rows and, with the rows' own
+      statuses, the carriers' statuses for deferral verdicts. The rows are
+      narrowed to ``shared.task_statuses.ACTIVE`` server-side, so a DONE
+      dependency is never among them and this source is the common case
+      rather than a rare one; skipping it would silently drop dependency
+      chips.
 
     A STALE rows half is shaped exactly like a fresh one. The rows really were
     measured — just earlier — and the ``Datum`` carrying them says when; the
@@ -685,39 +796,31 @@ def _shape_one_project(
     degrade to an honest ``None`` via :func:`_runtime_fields`, which is a
     DIFFERENT fault domain from the task-tree read the snapshot reports on.
     """
-    project = _project_label(project_root)
-    tasks = snapshot.rows.value or []
-    if not tasks:
+    if not snapshot.rows.value:
         return []
-    # ``value is not None <=> as_of is not None`` holds by construction on the
-    # unit; the fallback only keeps a row shaped if that triad were ever broken.
-    judged_at = snapshot.rows.as_of if snapshot.rows.as_of is not None else now
-
     runtime_status = _probe_status(runtime)
     runtime_index: dict[int, TaskRuntimeEntry] = (
         {e.task_id: e for e in runtime.tasks} if runtime is not None and not runtime.offline else {}
     )
-
-    # Lookup table for dep title/status resolution within the same project.
-    by_id: dict[int, dict] = {t['id']: t for t in tasks if isinstance(t.get('id'), int)}
-
-    active: list[dict] = []
-    for task in tasks:
-        task_id = task.get('id')
-        if not isinstance(task_id, int):
-            continue
-        rt = _runtime_fields(runtime_index, runtime_status, task_id, now=now)
-        uid = task_uid(project, task_id)
-        row = _build_task_row(project, task, task_id, rt, uid, now=judged_at)
-        # active rows: started from the runtime entry; deps from task tree.
-        row['started'] = rt['started']
-        row['deps'] = _resolve_deps(task, by_id, project, status_map=snapshot.status_map)
-        active.append(row)
-    return active
+    # ``value is not None <=> as_of is not None`` holds by construction on the
+    # unit; the fallback only keeps a row shaped if that triad were ever broken,
+    # judged at this render's clock and so never memoised.
+    unit_rows = (
+        _unit_row_memo.rows_for(project, snapshot)
+        if snapshot.rows.as_of is not None
+        else _unit_rows(project, snapshot, judged_at=now)
+    )
+    return [
+        _with_render_facts(
+            unit_row,
+            _runtime_fields(runtime_index, runtime_status, unit_row.task_id, now=now),
+        )
+        for unit_row in unit_rows
+    ]
 
 
 def shape_terminal_rows(
-    project_root: Path,
+    project: str,
     rows: list[dict],
     *,
     now: datetime,
@@ -750,7 +853,6 @@ def shape_terminal_rows(
     ``lower_bound`` state is what tells it the list is a window rather than a
     population.
     """
-    project = _project_label(project_root)
     runtime_status = _probe_status(None)
     shaped: list[dict] = []
     for task in rows:
@@ -784,8 +886,171 @@ async def _acquire_and_shape(
     have no provenance, and a snapshot with no rows renders nothing.
     """
     snapshot = await acquire_snapshot(client, config, project_root, now=now)
-    rows = _shape_one_project(project_root, snapshot, now=now, runtime=runtime)
+    rows = _shape_one_project(
+        config.project_labels.of(project_root), snapshot, now=now, runtime=runtime,
+    )
     return rows, snapshot
+
+
+_RootShare = Callable[[Path], Awaitable[tuple[list[dict], TaskSnapshot]]]
+"""ONE root's whole share of a render: its rows (possibly none) and its unit."""
+
+
+async def _serve_roots_within_budget(
+    config: DashboardConfig,
+    share: _RootShare,
+    *,
+    now: datetime,
+    deadline: float,
+    budget: TasksBudget,
+) -> list[tuple[Path, list[dict], TaskSnapshot]]:
+    """Run *share* for every configured root inside the Tasks *budget*.
+
+    THE budgeted per-root fan-out, shared by every collector of the snapshot
+    units so they honour the same invariants: one bad root must not blank the
+    render, a root the budget never reached still owes the wire a unit, and
+    rotation keeps the starved set from being the same roots every render.
+    What a root's share DOES is the caller's: :func:`collect_tasks_with_counts`
+    acquires and shapes, :func:`collect_census_snapshots` acquires and
+    withholds the rows.
+
+    *deadline* is a ``loop.time()`` instant the CALLER takes, so a caller with
+    work before the fan-out (the runtime probe) can spend the same budget on
+    it. *now* is the caller's single resolved instant, stamped on every unit
+    this fan-out builds for a root it could not serve.
+
+    Returns one ``(root, rows, unit)`` per configured root, in CANONICAL root
+    order — neither completion order nor admission order.
+    """
+    loop = asyncio.get_running_loop()
+    # ROTATED for admission, canonical for output. The rotation is what stops
+    # the same trailing roots being starved on every render; see
+    # _rotated_project_roots. `roots` below is the canonical order the results
+    # are re-assembled in.
+    roots = config.all_project_roots
+    labels = config.project_labels
+    admission_order = _rotated_project_roots(config)
+    # Admission control, not a work queue: the coroutines are all created up
+    # front and the semaphore decides how many shares are running at once.
+    # See _TASKS_ROOT_CONCURRENCY for why the width is bounded.
+    slots = asyncio.Semaphore(budget.root_concurrency)
+
+    def _unreached(
+        root: Path, reason: str, failure: SnapshotFailure,
+    ) -> tuple[list[dict], TaskSnapshot]:
+        """No rows, plus the unit a root this render did not measure still owes."""
+        return [], unmeasured_snapshot(root, now=now, reason=reason, failure=failure)
+
+    async def _one(root: Path) -> tuple[list[dict], TaskSnapshot]:
+        """Serve ONE root, returning its rows and its unit — never mutating shared state.
+
+        Every branch returns a result instead of appending to an outer list.
+        Appending from inside a concurrent coroutine would order the payload by
+        COMPLETION, and the Tasks tab renders the rows in payload order, so the
+        table would reshuffle on every 3 s poll. The results are re-assembled
+        in ROOT order below.
+
+        The result carries NO label: it is paired with the root that produced
+        it, which is the only identity that is unique (see the re-assembly
+        below).
+
+        Every non-happy branch still returns a UNIT, never a marker flag: a
+        root the budget never reached owes the wire an entry exactly as much
+        as a healthy one, and its kind is what routes it to a banner. The
+        reason is composed HERE, where the branch knows which budget expired
+        and how much of it remained, and is then carried verbatim by both the
+        WARNING and the unit — one sentence, one place, two readers.
+        """
+        label = labels.of(root)
+        async with slots:
+            # AFTER admission, deliberately: a root that queued for a slot has
+            # already spent part of the whole-handler budget, and handing it a
+            # `remaining` measured before the wait would let the walk overrun
+            # the deadline by up to one wave.
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                # Never got its turn. A silently missing project reads as "no
+                # active work" on the Tasks tab, which is the same class of
+                # invisible failure the fan-out logging policy was raised to
+                # WARNING to close.
+                reason = (
+                    f'skipped — the {budget.total:.1f}s Tasks budget was '
+                    'already spent before this project was reached'
+                )
+                logger.warning(
+                    'project %s: %s; its rows and census are UNKNOWN for this '
+                    'render (not zero, and not offline)',
+                    label, reason,
+                )
+                return _unreached(root, reason, SnapshotFailure.BUDGET)
+            try:
+                return await asyncio.wait_for(
+                    share(root), timeout=min(remaining, budget.per_project),
+                )
+            except TimeoutError:
+                reason = (
+                    f'exceeded its {budget.per_project:.1f}s share of the '
+                    f'{budget.total:.1f}s Tasks budget '
+                    f'({remaining:.1f}s remained)'
+                )
+                logger.warning(
+                    'project %s: %s — its rows and census are UNKNOWN for this '
+                    'render (not zero, and not offline)',
+                    label, reason,
+                )
+                return _unreached(root, reason, SnapshotFailure.BUDGET)
+            except Exception:
+                # DEFENSE IN DEPTH, and deliberately broad. The fan-out
+                # normally converts a failed read into the offline marker, so
+                # nothing here is a demonstrated crash — but without this
+                # clause ANY unexpected exception (a decode error, a shaping
+                # bug, an httpx transport error that escaped the fan-out)
+                # unwinds the whole GATHER and 500s the handler, throwing away
+                # every healthy project. That is the same "one bad root blanks
+                # the whole tab" failure TASKS_OFFLINE exists to close,
+                # relocated from the banner to the handler, and one root must
+                # not be able to cause it.
+                #
+                # It must stay INSIDE _one for that to hold: hoisted to the
+                # gather (as return_exceptions=True) it would still catch the
+                # exception, but only after asyncio.gather had already been
+                # given the chance to propagate it, and the per-root offline/
+                # degraded routing would have nothing to key on.
+                #
+                # OFFLINE, not degraded: the read demonstrably FAILED, which is
+                # what offline means. degraded is reserved for "the budget
+                # never let us find out" — the distinction the two branches
+                # above draw, and merging them here would undo it.
+                #
+                # exc_info is load-bearing: an exception absorbed into a
+                # routine offline marker with no traceback is a bug that
+                # renders as an outage forever. The log is what separates
+                # "fused-memory is down" from "our own shaping code raised".
+                logger.warning(
+                    'project %s: unexpected error while serving its share — the '
+                    'project is marked offline for this render so the remaining '
+                    'roots still render; this is a BUG, not an outage',
+                    label, exc_info=True,
+                )
+                return _unreached(
+                    root,
+                    'unexpected error while serving this project (see the '
+                    'WARNING and its traceback)',
+                    SnapshotFailure.UNREACHABLE,
+                )
+
+    # return_exceptions=False is correct here BECAUSE the broad `except
+    # Exception` above lives INSIDE _one: nothing can escape to the gather, so
+    # there is no exception for it to swallow, and a real escape (a bug in this
+    # assembly code, a CancelledError) must still propagate rather than be
+    # silently converted into a result object.
+    results = await asyncio.gather(*(_one(root) for root in admission_order))
+    # Keyed by ROOT, never by label: the root is the identity each result was
+    # produced for, so the pairing holds however the roots are labelled. Roots
+    # are deduped by `DashboardConfig.all_project_roots`, so this pairing is
+    # total and 1:1; `strict=True` says so rather than trusting it.
+    by_root = dict(zip(admission_order, results, strict=True))
+    return [(root, *by_root[root]) for root in roots]
 
 
 async def collect_tasks_with_counts(
@@ -794,12 +1059,13 @@ async def collect_tasks_with_counts(
     *,
     resolve_external: bool = False,
     now: datetime | None = None,
-) -> tuple[list[dict], dict[str, TaskSnapshot]]:
+    budget: TasksBudget = TASKS_BUDGET,
+) -> dict[str, TaskSnapshot]:
     """Aggregate every root's active rows and its task snapshot in one pass.
 
-    Returns ``(active_rows, snapshots_by_label)``, with an entry in the second
-    for EVERY configured root — including the ones this render never reached,
-    which carry a ``BUDGET``-kind unit rather than being absent.
+    Returns ``snapshots_by_label``, with an entry for EVERY configured root —
+    including the ones this render never reached, which carry a
+    ``BUDGET``-kind unit rather than being absent.
 
     ONE ENTRY PER ROOT, not a row list beside three parallel lists of labels.
     The previous 5-tuple made "which projects are offline" and "which
@@ -809,36 +1075,33 @@ async def collect_tasks_with_counts(
     A project therefore cannot be named offline while its census says it was
     measured, because there is only one thing to read.
 
-    The entries are keyed by project LABEL, which is the directory basename,
-    so two configured roots sharing one collapse to a single entry. That is
-    pre-existing and deliberate: the label is what the wire and the front end
-    address a project by, and the ROW assembly below is still keyed by root,
-    so no root's rows are lost to the collision.
+    The entries are keyed by project label, unique across the configured roots
+    (see ``dashboard/project_labels.py::ProjectLabels``).
 
     **The units it returns carry the SHAPED rows**, not the raw rows
-    ``acquire_snapshot`` cached. Each measured unit comes back with
-    ``rows.value`` replaced by the very list of row dicts this function adds
-    to ``active_rows``. So ``active_rows`` IS the concatenation, in canonical
-    root order, of every unit's ``rows.value``, by construction rather than
-    by a rule a caller must remember. The external-dep tail's in-place status
-    overwrite therefore shows through both. ``dataclasses.replace`` on the
-    frozen records gives the wire its own unit and leaves the cached one's
-    raw rows for the next render to shape; ``TaskSnapshot.rows`` records why
-    the two cannot be one list. A unit whose rows were never measured keeps
+    ``acquire_snapshot`` cached. Each measured unit's ``rows.value`` is that
+    root's shaped row list: the very dicts the external-dep tail then
+    overwrites in place, so that overwrite reaches the wire through the
+    units. ``dataclasses.replace`` on the frozen records gives the wire its
+    own unit and leaves the cached one's raw rows untouched: the next render
+    of a new unit shapes them, and :class:`UnitRowMemo` reuses the
+    unit-derived half of an unchanged one. ``TaskSnapshot.rows`` records why
+    the shaped and raw rows cannot be one list. A
+    unit whose rows were never measured keeps
     ``value is None``, because ``[]`` would claim a measured zero.
 
     **Bounded as a whole, not merely per call.**  A ``loop.time()`` deadline
-    (``_TASKS_TOTAL_BUDGET``) is taken up front and each project is run under
-    ``asyncio.wait_for`` at ``min(remaining, _TASKS_PER_PROJECT_BUDGET)``,
+    (``budget.total``) is taken up front and each project is run under
+    ``asyncio.wait_for`` at ``min(remaining, budget.per_project)``,
     copying ``app.healthz``'s loop shape rather than inventing one.
 
     **Concurrent at a bounded width.**  The walk used to be SEQUENTIAL, which
     made this function's worst case the SUM of every project's worst case —
     so at the 9 roots of the 2026-08-27 incident the total budget could not
     fit them all and the trailing roots degraded on every render.  Roots are
-    now admitted through an ``asyncio.Semaphore(_TASKS_ROOT_CONCURRENCY)``, so
-    the worst case is roughly ``ceil(roots / _TASKS_ROOT_CONCURRENCY) *
-    _TASKS_PER_PROJECT_BUDGET``.  The deadline is still what BOUNDS it —
+    now admitted through an ``asyncio.Semaphore(budget.root_concurrency)``, so
+    the worst case is roughly ``ceil(roots / budget.root_concurrency) *
+    budget.per_project``.  The deadline is still what BOUNDS it —
     concurrency changes the cost, not the guarantee.  The width is bounded
     rather than unbounded because the fan-out targets a single fused-memory
     server (where the requests serialise server-side regardless) over the
@@ -870,7 +1133,7 @@ async def collect_tasks_with_counts(
     ``fetch_external_statuses`` call (skipped when the union is empty), and
     overwrites each entry's status.  Deps absent from the map keep the honest
     ``'unknown'`` sentinel.  Defaults to ``False`` so the scheduler-page path
-    (``collect_active_tasks``) issues no extra MCP round-trip.
+    (``scheduler.collect_scheduler_state``) issues no extra MCP round-trip.
 
     That call runs AFTER the per-project walk and is inside the same deadline:
     it is both CHECKED (skipped outright once the budget is spent) and BOUNDED
@@ -890,172 +1153,46 @@ async def collect_tasks_with_counts(
     ``config.escalation_urls`` — and each project's runtime snapshot is
     threaded into its share, mirroring the single-``now`` threading.
 
-    Per root the DEFAULT render spends two of the three bounded operations in
-    ``task_snapshot.PER_PROJECT_MCP_CALLS``; the third is reserved for the
-    ``?terminal=`` request, which is the only one that asks for terminal rows.
+    Per root the DEFAULT render spends the unit's two stages of
+    ``task_snapshot.PER_PROJECT_MCP_STAGES``; the last stage is reserved for
+    the ``?terminal=`` request, which is the only one that asks for terminal
+    rows.
 
     The count and the rows are two halves of ONE unit read under one TTL and
     stamped with one instant, so the skew between them is measured and
     reported (``snapshot.skew_seconds``) rather than implied by two caches at
     different TTLs. That skew used to be up to ~15 s and undisclosed.
+
+    *budget* bounds the walk; production callers pass none and get the
+    shipped :data:`TASKS_BUDGET`.
     """
     effective_now = resolve_now(now)
     # The deadline is taken BEFORE the runtime fan-out, so that fan-out is
     # inside the budget too rather than being free time the projects then pay
     # for. Same shape as app.healthz's whole-handler deadline.
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + _TASKS_TOTAL_BUDGET
+    deadline = loop.time() + budget.total
+    labels = config.project_labels
     runtime_by_label = await fetch_task_runtime(client, config.escalation_urls)
-    all_active: list[dict] = []
-    snapshots: dict[str, TaskSnapshot] = {}
 
-    # ROTATED for admission, canonical for output. The rotation is what stops
-    # the same trailing roots being starved on every render; see
-    # _rotated_project_roots. `roots` below is the canonical order the results
-    # are re-assembled in.
-    roots = _all_project_roots(config)
-    admission_order = _rotated_project_roots(config)
-    # Admission control, not a work queue: the coroutines are all created up
-    # front and the semaphore decides how many are inside _acquire_and_shape
-    # at once. See _TASKS_ROOT_CONCURRENCY for why the width is bounded.
-    slots = asyncio.Semaphore(_TASKS_ROOT_CONCURRENCY)
-
-    def _unreached(
-        root: Path, reason: str, failure: SnapshotFailure,
-    ) -> tuple[list[dict], TaskSnapshot]:
-        """No rows, plus the unit a root this render did not measure still owes."""
-        return [], unmeasured_snapshot(
-            root, now=effective_now, reason=reason, failure=failure,
+    async def _share(root: Path) -> tuple[list[dict], TaskSnapshot]:
+        return await _acquire_and_shape(
+            client, config, root,
+            now=effective_now,
+            runtime=runtime_by_label.get(labels.of(root)),
         )
 
-    async def _one(root: Path) -> tuple[list[dict], TaskSnapshot]:
-        """Serve ONE root, returning its rows and its unit — never mutating shared state.
-
-        Every branch returns a result instead of appending to the outer list.
-        Appending from inside a concurrent coroutine would order the payload by
-        COMPLETION, and the Tasks tab renders ``all_active`` directly, so the
-        table would reshuffle on every 3 s poll. The caller re-assembles these
-        results in ROOT order below.
-
-        The result carries NO label: the caller pairs each one with the root
-        that produced it, which is the only identity that is unique (see the
-        re-assembly below).
-
-        Every non-happy branch still returns a UNIT, never a marker flag: a
-        root the budget never reached owes the wire an entry exactly as much
-        as a healthy one, and its kind is what routes it to a banner. The
-        reason is composed HERE, where the branch knows which budget expired
-        and how much of it remained, and is then carried verbatim by both the
-        WARNING and the unit — one sentence, one place, two readers.
-        """
-        label = _project_label(root)
-        async with slots:
-            # AFTER admission, deliberately: a root that queued for a slot has
-            # already spent part of the whole-handler budget, and handing it a
-            # `remaining` measured before the wait would let the walk overrun
-            # the deadline by up to one wave.
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                # Never got its turn. A silently missing project reads as "no
-                # active work" on the Tasks tab, which is the same class of
-                # invisible failure the fan-out logging policy was raised to
-                # WARNING to close.
-                reason = (
-                    f'skipped — the {_TASKS_TOTAL_BUDGET:.1f}s Tasks budget was '
-                    'already spent before this project was reached'
-                )
-                logger.warning(
-                    'project %s: %s; its rows and census are UNKNOWN for this '
-                    'render (not zero, and not offline)',
-                    label, reason,
-                )
-                return _unreached(root, reason, SnapshotFailure.BUDGET)
-            try:
-                active, snapshot = await asyncio.wait_for(
-                    _acquire_and_shape(
-                        client, config, root,
-                        now=effective_now,
-                        runtime=runtime_by_label.get(label),
-                    ),
-                    timeout=min(remaining, _TASKS_PER_PROJECT_BUDGET),
-                )
-            except TimeoutError:
-                reason = (
-                    f'exceeded its {_TASKS_PER_PROJECT_BUDGET:.1f}s share of the '
-                    f'{_TASKS_TOTAL_BUDGET:.1f}s Tasks budget '
-                    f'({remaining:.1f}s remained)'
-                )
-                logger.warning(
-                    'project %s: %s — its rows and census are UNKNOWN for this '
-                    'render (not zero, and not offline)',
-                    label, reason,
-                )
-                return _unreached(root, reason, SnapshotFailure.BUDGET)
-            except Exception:
-                # DEFENSE IN DEPTH, and deliberately broad. The fan-out
-                # normally converts a failed read into the offline marker, so
-                # nothing here is a demonstrated crash — but without this
-                # clause ANY unexpected exception (a decode error, a shaping
-                # bug, an httpx transport error that escaped the fan-out)
-                # unwinds the whole GATHER and 500s the handler, throwing away
-                # every healthy project. That is the same "one bad root blanks
-                # the whole tab" failure TASKS_OFFLINE exists to close,
-                # relocated from the banner to the handler, and one root must
-                # not be able to cause it.
-                #
-                # It must stay INSIDE _one for that to hold: hoisted to the
-                # gather (as return_exceptions=True) it would still catch the
-                # exception, but only after asyncio.gather had already been
-                # given the chance to propagate it, and the per-root offline/
-                # degraded routing below would have nothing to key on.
-                #
-                # OFFLINE, not degraded: the read demonstrably FAILED, which is
-                # what offline means. degraded is reserved for "the budget
-                # never let us find out" — the distinction the two branches
-                # above draw, and merging them here would undo it.
-                #
-                # exc_info is load-bearing: an exception absorbed into a
-                # routine offline marker with no traceback is a bug that
-                # renders as an outage forever. The log is what separates
-                # "fused-memory is down" from "our own shaping code raised".
-                logger.warning(
-                    'project %s: unexpected error while shaping its rows — the '
-                    'project is marked offline for this render so the remaining '
-                    'roots still render; this is a BUG, not an outage',
-                    label, exc_info=True,
-                )
-                return _unreached(
-                    root,
-                    'unexpected error while shaping this project (see the '
-                    'WARNING and its traceback)',
-                    SnapshotFailure.UNREACHABLE,
-                )
-        return active, snapshot
-
-    # return_exceptions=False is correct here BECAUSE the broad `except
-    # Exception` above lives INSIDE _one: nothing can escape to the gather, so
-    # there is no exception for it to swallow, and a real escape (a bug in this
-    # assembly code, a CancelledError) must still propagate rather than be
-    # silently converted into a result object.
-    results = await asyncio.gather(*(_one(root) for root in admission_order))
-    # Keyed by ROOT, never by label. `_project_label` is the directory
-    # BASENAME, so two configured roots can share one (``/a/proj`` and
-    # ``/b/proj``) — and a label-keyed dict collapses them, which would extend
-    # the survivor's rows into `all_active` TWICE (duplicate `task_uid`s, the
-    # React tab's map key) and drop the other root's rows entirely. Roots are
-    # deduped by `_all_project_roots`, so this pairing is total and 1:1;
-    # `strict=True` says so rather than trusting it. (`snapshots` below is
-    # label-keyed because the wire addresses projects by label; the collision
-    # costs an ENTRY there, never a row.)
-    by_root = dict(zip(admission_order, results, strict=True))
-
-    # CANONICAL ROOT order — neither completion order nor admission order.
-    # This is the only place the shared accumulators are written.
-    for root in roots:
-        rows, snapshot = by_root[root]
+    all_active: list[dict] = []
+    snapshots: dict[str, TaskSnapshot] = {}
+    served = await _serve_roots_within_budget(
+        config, _share, now=effective_now, deadline=deadline, budget=budget,
+    )
+    # This is the only place the shared accumulators are written, in the
+    # canonical root order the fan-out hands back.
+    for root, rows, snapshot in served:
         if snapshot.rows.value is not None:
             snapshot = replace(snapshot, rows=replace(snapshot.rows, value=rows))
-        snapshots[_project_label(root)] = snapshot
+        snapshots[labels.of(root)] = snapshot
         all_active.extend(rows)
 
     if resolve_external:
@@ -1079,7 +1216,7 @@ async def collect_tasks_with_counts(
                 'external dep statuses skipped for %d id(s) — the %.1fs Tasks '
                 'budget was spent by the per-project walk; every external dep '
                 "keeps its 'unknown' sentinel for this render",
-                len(dep_ids), _TASKS_TOTAL_BUDGET,
+                len(dep_ids), budget.total,
             )
         elif dep_ids:
             # BOUNDED, not merely deadline-checked. The check above only
@@ -1102,7 +1239,7 @@ async def collect_tasks_with_counts(
                     'external dep statuses for %d id(s) exceeded the %.1fs '
                     'remaining of the %.1fs Tasks budget — every external dep '
                     "keeps its 'unknown' sentinel for this render",
-                    len(dep_ids), ext_remaining, _TASKS_TOTAL_BUDGET,
+                    len(dep_ids), ext_remaining, budget.total,
                 )
                 status_map = {}
             map_offline = bool(status_map.get('offline'))
@@ -1115,46 +1252,46 @@ async def collect_tasks_with_counts(
                     else:
                         entry['status'] = status_map.get(entry['id'], 'unknown')
 
-    return all_active, snapshots
+    return snapshots
 
 
-async def collect_active_tasks(
+async def collect_census_snapshots(
     client: httpx.AsyncClient,
     config: DashboardConfig,
     *,
     now: datetime | None = None,
-) -> tuple[list[dict], list[str]]:
-    """Collect active tasks across all known projects.
+    budget: TasksBudget = TASKS_BUDGET,
+) -> dict[str, TaskSnapshot]:
+    """Every root's task snapshot with its rows WITHHELD: the census-only render.
 
-    Returns ``(active_tasks, offline_projects)`` where *offline_projects* is
-    the list of project labels whose read DEMONSTRABLY failed.  The handler
-    turns a non-empty *offline_projects* into ``offline: True`` on the
-    dashboard payload.
+    What ``GET /api/v2/dashboard/tasks?projection=census`` serves, and the
+    dashboard chrome's census source on every tab that renders no task rows.
+    Returns an entry, keyed by label, for EVERY configured root, exactly as
+    :func:`collect_tasks_with_counts` does.
 
-    The labels are DERIVED from each root's unit through
-    ``task_snapshot.classify``, not carried alongside it: there is one place
-    that decides what "offline" means, and this narrower contract reads it
-    rather than restating it.
+    It reads the SAME units: ``acquire_snapshot`` under the same 15 s cache,
+    admitted through the same budgeted fan-out (:func:`_serve_roots_within_budget`),
+    so a root's census, its failure kind and therefore its banner are the ones
+    the full render reports for it. What it skips is everything only rows
+    need: the runtime probe, row shaping and the external-dep read.
 
-    *now* is forwarded to ``collect_tasks_with_counts`` so every row's
-    ``started`` derives from a single shared instant; see that function's
-    docstring for details. Defaults to the live clock.
+    A measured rows half comes back as ``task_snapshot.withhold_rows`` leaves
+    it — an ``unknown`` ``Datum`` naming the projection — so no raw MCP row,
+    which carries the whole ``metadata`` blob, can reach the wire through a
+    caller forgetting to strip it. An unmeasured half keeps its producer's
+    reason.
 
-    Lock state is surfaced via the scheduler endpoint — see
-    /api/v2/dashboard/scheduler.
-
-    The whole-handler budget applies here too, but a DEGRADED root is absorbed
-    rather than forwarded: this narrower two-element contract has nowhere to
-    put it, and a degraded project is emphatically NOT offline, so
-    reclassifying it into *offline_projects* would be a lie.  It is still
-    logged at WARNING by ``collect_tasks_with_counts``.  Callers that need to
-    distinguish "unknown" from "reachable and empty" — or that want the census
-    at all — must use ``collect_tasks_with_counts`` directly and read the
-    units.
+    *budget* bounds the walk exactly as it does for the full collector.
     """
-    active, snapshots = await collect_tasks_with_counts(client, config, now=now)
-    offline = [
-        label for label, snapshot in snapshots.items()
-        if classify(snapshot) is SnapshotHealth.OFFLINE
-    ]
-    return active, offline
+    effective_now = resolve_now(now)
+    deadline = asyncio.get_running_loop().time() + budget.total
+
+    async def _share(root: Path) -> tuple[list[dict], TaskSnapshot]:
+        snapshot = await acquire_snapshot(client, config, root, now=effective_now)
+        return [], withhold_rows(snapshot)
+
+    served = await _serve_roots_within_budget(
+        config, _share, now=effective_now, deadline=deadline, budget=budget,
+    )
+    labels = config.project_labels
+    return {labels.of(root): snapshot for root, _rows, snapshot in served}

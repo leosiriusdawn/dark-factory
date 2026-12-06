@@ -1,6 +1,6 @@
 """Contract tests for ``conftest.py`` correctness.
 
-This module guards six invariants that would silently regress under refactoring
+This module guards nine invariants that would silently regress under refactoring
 and are NOT already covered by other tests:
 
 1. **sys.path ordering / module resolution** — ``conftest.py`` must insert
@@ -41,15 +41,27 @@ and are NOT already covered by other tests:
    collaborator defaults the folded-in factories depended on are pinned here
    too.  See ``TestMakeStewardFixture``.
 
+7. **No real cold pre-provision** — ``_isolate_orch_config`` empties the host-reaching ``verify_cold_preprovision_command``, so no test runs a real ``uv sync``; an explicit kwarg still opts in.
+
+8. **The shared mock-derived stray-dir guard is bound** — see
+   ``TestTheMockDerivedStrayDirGuardIsWired``.
+
+9. **No real roster file** — ``_isolate_orch_config`` pins ``ORCH_VERIFY_HOSTS_FILE`` absent, and refuses any load
+   that would still resolve the session's default ``verify-hosts.yaml`` (one that stripped the pin).
+
 Tests of plain attribute defaults (e.g. ``mock.usage_cap.enabled is False``)
 are deliberately omitted — they would just duplicate literals from
 ``conftest.py`` two lines away.
 """
 
+import os
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+
+from orchestrator.config import load_config
+from orchestrator.verify_host_roster_file import roster_file_path
 
 
 def test_syspath_block_precedes_guarded_imports():
@@ -325,6 +337,71 @@ def test_mock_orch_config_overrides_db_path_default(mock_orch_config, tmp_path):
     assert db_path.suffix == '.db', (
         f'expected overrides_db_path to have .db suffix, got {db_path.name!r}'
     )
+
+
+def test_no_test_inherits_a_cold_preprovision_command(tmp_path, monkeypatch):
+    """A bare config carries no cold pre-provision command, whatever the yaml says.
+
+    The yaml here sets one deliberately, so the assertion does not hang on the
+    operational yaml's current value.
+    """
+    from orchestrator.config import OrchestratorConfig
+
+    yaml_path = tmp_path / 'orch.yaml'
+    yaml_path.write_text('verify_cold_preprovision_command: "uv sync --all-packages"\n')
+    monkeypatch.setenv('ORCH_CONFIG_PATH', str(yaml_path))
+
+    assert OrchestratorConfig().verify_cold_preprovision_command == ''
+
+
+def test_the_autouse_pin_hides_a_roster_at_the_default_path(tmp_path, monkeypatch):
+    """A roster at the default path never reaches load_config.
+
+    The roster names the yaml's project, and ORCH_VERIFY_RUNNERS stays at the
+    autouse '[]', so a read would load a runner rather than conflict.
+    """
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'xdg'))
+    default_roster = tmp_path / 'xdg' / 'orchestrator' / 'verify-hosts.yaml'
+    default_roster.parent.mkdir(parents=True)
+    default_roster.write_text(
+        'hosts:\n'
+        '  box:\n'
+        '    ssh_host: verify-box\n'
+        '    df_checkout_path: /srv/box/dark-factory\n'
+        '    projects:\n'
+        '      p:\n'
+        '        git_remote: verify-box-p\n'
+    )
+    yaml_path = tmp_path / 'orch.yaml'
+    yaml_path.write_text('fused_memory: {project_id: p}\n')
+
+    assert load_config(yaml_path).verify_runners == []
+    assert roster_file_path(os.environ) != default_roster
+
+
+@pytest.mark.skipif(
+    not (os.environ.get('XDG_CONFIG_HOME') or os.environ.get('HOME')),
+    reason='the session locates no operator roster, so the guard has none to refuse',
+)
+def test_a_load_that_strips_the_pin_fails_rather_than_reading_the_operators_roster(
+    tmp_path, monkeypatch,
+):
+    """A test that rebuilds its environment without ORCH_VERIFY_HOSTS_FILE is refused."""
+    monkeypatch.delenv('ORCH_VERIFY_HOSTS_FILE')
+    yaml_path = tmp_path / 'orch.yaml'
+    yaml_path.write_text('fused_memory: {project_id: p}\n')
+
+    with pytest.raises(AssertionError, match="operator's roster file"):
+        load_config(yaml_path)
+
+
+def test_an_explicit_preprovision_command_still_wins():
+    """Feature tests opt into provisioning with an explicit kwarg."""
+    from orchestrator.config import OrchestratorConfig
+
+    config = OrchestratorConfig(verify_cold_preprovision_command='touch x')
+
+    assert config.verify_cold_preprovision_command == 'touch x'
 
 
 class TestMakeStewardFixture:
@@ -747,4 +824,16 @@ class TestMakeStewardFixture:
         assert real_queue.queue_dir == own_dir, (
             f'the fixture must not re-stamp queue_dir on a caller-supplied queue — '
             f'expected {own_dir}, got {real_queue.queue_dir}'
+        )
+
+
+class TestTheMockDerivedStrayDirGuardIsWired:
+    """The shared guard from ``df_pytest_isolation`` is live in this suite (task 5145)."""
+
+    def test_it_is_registered_for_every_test(self, request):
+        assert '_df_no_mock_derived_stray_dirs' in request.fixturenames, (
+            'call arm_test_root_isolation(config) from '
+            'orchestrator/tests/conftest.py\'s pytest_configure, which arms '
+            '_df_no_mock_derived_stray_dirs. Without it an orchestrator run can materialise an '
+            'AsyncMock/ or MagicMock/ tree silently (tasks 3223 and 4592).'
         )

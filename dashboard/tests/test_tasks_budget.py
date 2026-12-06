@@ -3,9 +3,11 @@
 Companion to ``test_healthz_deadline.py::test_healthz_budget_is_structurally
 _deliverable``, and deliberately written in the same idiom: assert on the
 SHIPPED constants (no monkeypatching, no fakes, no event loop), derive every
-count from an introspectable roster rather than hard-coding it, and parse the
-caller-side ceiling out of the source that actually ships rather than
-restating it.
+count from an introspectable roster rather than hard-coding it, and take the
+caller-side ceiling from the code that actually ships rather than restating
+it: the abort data.js arms for /tasks, read by running its production poll
+through ``dashboard/tests/js/_abort_delay_probe.mjs`` rather than parsed out
+of its source.
 
 The bug class this closes is arithmetic, not behavioural: a budget whose
 parts do not fit inside its whole cannot deliver its own degraded payload.
@@ -27,47 +29,34 @@ budget walks into (c), and tightening ``data.js``'s abort to accommodate
 
 from __future__ import annotations
 
-import re
-from pathlib import Path
+import pytest
+from _browser_abort import browser_abort_ms
 
-from dashboard.data import active_tasks, task_snapshot, tasks
+from dashboard.data import active_tasks, mcp_fanout, task_lookup, task_snapshot, tasks
 
 # The tightest real caller of /api/v2/dashboard/tasks is the dashboard's own
-# poll loop, whose fetch wrapper aborts at DEFAULT_TIMEOUT_MS. Parsed out of
-# the shipped source rather than hard-coded, for the same reason the healthz
-# test derives its probe count from _healthz_db_targets(): a hard-coded copy
-# silently stops tracking reality the moment the real value moves.
-_DATA_JS = (
-    Path(active_tasks.__file__).parent.parent / 'static' / 'redux' / 'data.js'
-)
-_ABORT_MS_RE = re.compile(r'DEFAULT_TIMEOUT_MS\s*=\s*(\d+)')
+# poll loop, whose fetch wrapper aborts the request after the delay data.js
+# arms for it. That delay is measured by running data.js's production poll
+# (dashboard/tests/js/_abort_delay_probe.mjs) rather than hard-coded, for the
+# same reason the healthz test derives its probe count from
+# _healthz_db_targets(): a hard-coded copy silently stops tracking reality the
+# moment the real value moves.
+_TASKS_ENDPOINT = '/api/v2/dashboard/tasks'
 
 
-def _browser_abort_ms() -> int:
-    """The browser-side fetch abort, in ms, read from the shipped data.js."""
-    source = _DATA_JS.read_text(encoding='utf-8')
-    match = _ABORT_MS_RE.search(source)
-    # A rename of the JS constant must fail LOUDLY here rather than silently
-    # skipping the ceiling check — a check that quietly stops checking is
-    # indistinguishable from a passing one.
-    assert match is not None, (
-        f'could not find DEFAULT_TIMEOUT_MS in {_DATA_JS} — if the constant '
-        'was renamed, update _ABORT_MS_RE; do not delete this assertion, or '
-        'the handler budget loses its only ceiling'
-    )
-    return int(match.group(1))
-
-
+@pytest.mark.large
 def test_tasks_budget_is_structurally_deliverable() -> None:
     """Every layer of the Tasks-tab budget must fit inside the layer above it.
 
     Seven independent arithmetic facts, each of which can regress on its own:
 
-    (a) the per-project MCP calls fit inside the per-project budget — with the
-        call count DERIVED from ``PER_PROJECT_MCP_CALLS``, so adding a fourth
-        bounded operation without raising the budget fails here, and with the
-        per-call term taken from the Tasks-tab-LOCAL
-        ``task_snapshot.PER_CALL_TIMEOUT`` rather than the shared default;
+    (a) the per-project MCP stages fit inside the per-project budget — with
+        the stage count DERIVED from ``PER_PROJECT_MCP_STAGES``, so adding a
+        fourth sequential stage without raising the budget fails here, and
+        with the per-call term taken from the Tasks-tab-LOCAL
+        ``task_snapshot.PER_CALL_TIMEOUT`` rather than the shared default.
+        Operations within one stage run concurrently, each under its own
+        ``wait_for(PER_CALL_TIMEOUT)``, so a stage costs one per-call term;
     (b) one project fits inside the whole-handler budget, so the handler can
         never return an all-degraded payload by arithmetic alone;
     (c) the whole-handler budget fits inside the browser's fetch abort, so the
@@ -94,21 +83,21 @@ def test_tasks_budget_is_structurally_deliverable() -> None:
     """
     per_call = task_snapshot.PER_CALL_TIMEOUT
     shared_per_call = tasks.DEFAULT_PER_CALL_TIMEOUT
-    calls = task_snapshot.PER_PROJECT_MCP_CALLS
-    per_project = active_tasks._TASKS_PER_PROJECT_BUDGET
-    total = active_tasks._TASKS_TOTAL_BUDGET
-    concurrency = active_tasks._TASKS_ROOT_CONCURRENCY
+    stages = task_snapshot.PER_PROJECT_MCP_STAGES
+    per_project = active_tasks.TASKS_BUDGET.per_project
+    total = active_tasks.TASKS_BUDGET.total
+    concurrency = active_tasks.TASKS_BUDGET.root_concurrency
 
-    assert len(calls) > 0, (
-        'PER_PROJECT_MCP_CALLS must enumerate the real per-project bounded '
-        'operations '
-        '— an empty roster makes assertion (a) vacuously true'
+    assert len(stages) > 0 and all(stages), (
+        'PER_PROJECT_MCP_STAGES must enumerate the real per-project bounded '
+        'stages, each naming at least one operation '
+        '— an empty roster or stage makes assertion (a) vacuously true'
     )
 
     # (a) the parts fit the whole, per project.
-    assert per_call * len(calls) <= per_project, (
-        f'{per_call}s * {len(calls)} per-project MCP calls '
-        f'({", ".join(calls)}) exceeds the per-project budget of '
+    assert per_call * len(stages) <= per_project, (
+        f'{per_call}s * {len(stages)} sequential per-project MCP stages '
+        f'({stages}) exceeds the per-project budget of '
         f'{per_project}s — a project cannot complete its own calls inside '
         'its own deadline'
     )
@@ -121,11 +110,12 @@ def test_tasks_budget_is_structurally_deliverable() -> None:
     )
 
     # (c) the handler's degraded payload must survive the browser's abort.
-    abort_ms = _browser_abort_ms()
+    abort_ms = browser_abort_ms(_TASKS_ENDPOINT)
     assert total * 1000 < abort_ms, (
         f'whole-handler budget {total}s ({total * 1000}ms) is not strictly '
-        f'below the browser fetch abort of {abort_ms}ms (data.js '
-        'DEFAULT_TIMEOUT_MS) — the degraded payload would be aborted before '
+        f'below the browser fetch abort of {abort_ms}ms (the abort data.js '
+        f'arms for {_TASKS_ENDPOINT}, per _abort_delay_probe.mjs) — the '
+        'degraded payload would be aborted before '
         'it could be rendered, which is the 15s-behind-a-5s-caller bug that '
         'test_healthz_deadline.py exists to prevent'
     )
@@ -147,9 +137,9 @@ def test_tasks_budget_is_structurally_deliverable() -> None:
         'OFFLINE on a cold render and shipped 208 of 3045 active rows). It '
         'must NOT buy that by raising this shared constant: '
         'DEFAULT_PER_CALL_TIMEOUT feeds DEFAULT_WHOLE_OPERATION_BUDGET, which '
-        'task_lookup.LOOKUP_BUDGET_SECONDS and escalations._TASK_CARDS_BUDGET '
-        'both bind BY REFERENCE — so a bump here silently widens route '
-        'budgets this work must not touch (task 4788 territory). Widen '
+        'task_lookup.LOOKUP_BUDGET_SECONDS binds BY REFERENCE — so a bump '
+        'here silently widens the /merge-queue and /escalations lookup budget '
+        'this work must not touch (task 4788 territory). Widen '
         'task_snapshot.PER_CALL_TIMEOUT instead.'
     )
     assert per_call > shared_per_call, (
@@ -161,7 +151,7 @@ def test_tasks_budget_is_structurally_deliverable() -> None:
 
     # (f) CONCURRENCY: parallel, but bounded.
     assert concurrency > 1, (
-        f'_TASKS_ROOT_CONCURRENCY is {concurrency} — at 1 this is the '
+        f'TASKS_BUDGET.root_concurrency is {concurrency} — at 1 this is the '
         'SEQUENTIAL walk that caused the starvation this constant exists to '
         'fix: with N roots the wall clock is the SUM of the per-root costs, '
         'so the tail roots consistently exhausted _TASKS_TOTAL_BUDGET and '
@@ -169,14 +159,10 @@ def test_tasks_budget_is_structurally_deliverable() -> None:
         'entire point of the constant.'
     )
     assert concurrency <= 8, (
-        f'_TASKS_ROOT_CONCURRENCY is {concurrency} — the walk must stay '
-        'BOUNDED. burndown.py records the measurement: a full fan-out over '
-        'every root hits a SINGLE fused-memory server where the requests '
-        'serialise server-side, on the SAME shared httpx client the 3s render '
-        'polls use, which is "a live httpx.PoolTimeout risk for request-path '
-        'handlers" (see burndown._SNAPSHOT_PAGE_SIZE and '
-        '_fetch_snapshot_tasks). An unbounded gather trades this endpoint\'s '
-        'latency for every other endpoint\'s availability.'
+        f'TASKS_BUDGET.root_concurrency is {concurrency} — the walk must stay '
+        'BOUNDED; see the WHY BOUNDED comment on '
+        'active_tasks._TASKS_ROOT_CONCURRENCY. An unbounded gather trades '
+        'this endpoint\'s latency for every other endpoint\'s availability.'
     )
 
     # (g) at least one project's budget fits inside the whole. See the
@@ -186,4 +172,36 @@ def test_tasks_budget_is_structurally_deliverable() -> None:
         f'whole-handler budget {total}s is smaller than one project\'s '
         f'{per_project}s — no root could ever complete, so every render '
         'would be all-degraded regardless of concurrency or rotation'
+    )
+
+
+@pytest.mark.parametrize(
+    'enclosing_deadline',
+    [
+        pytest.param(
+            active_tasks.TASKS_BUDGET.per_project,
+            id='active_tasks.TASKS_BUDGET.per_project',
+        ),
+        pytest.param(
+            task_lookup.LOOKUP_BUDGET_SECONDS,
+            id='task_lookup.LOOKUP_BUDGET_SECONDS',
+        ),
+    ],
+)
+def test_lock_acquire_bound_is_unreachable_under_each_bounded_caller(
+    enclosing_deadline: float,
+) -> None:
+    """Each caller the reachability paragraph names must time out before the lock bound.
+
+    One param per enclosing deadline that the paragraph above
+    ``mcp_fanout.LOCK_ACQUIRE_TIMEOUT_SECONDS`` calls unreachable; the
+    derivation lives there, not here.
+    """
+    lock_bound = mcp_fanout.LOCK_ACQUIRE_TIMEOUT_SECONDS
+
+    assert lock_bound > enclosing_deadline, (
+        f'lock bound {lock_bound}s <= enclosing deadline {enclosing_deadline}s; '
+        'see the reachability paragraph above '
+        'mcp_fanout.LOCK_ACQUIRE_TIMEOUT_SECONDS and update it deliberately '
+        'rather than retuning a constant just to pass'
     )

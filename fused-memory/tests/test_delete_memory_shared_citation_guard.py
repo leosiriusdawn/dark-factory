@@ -21,7 +21,9 @@ from fused_memory.reconciliation.journal import ReconciliationJournal
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.memory_service import DescendantScan
 
-DOOMED = '2531b4d8-1111-4aaa-8bbb-000000000001'
+pytestmark = [pytest.mark.whole_tree_guard]
+
+DOOMED ='2531b4d8-1111-4aaa-8bbb-000000000001'
 SURVIVOR = '9f3ac071-3333-4eee-8fff-000000000003'
 CHILD = '7a4e15c2-4444-4bbb-8ccc-000000000004'
 GRANDCHILD = 'c0ffee11-5555-4ddd-8eee-000000000005'
@@ -31,6 +33,16 @@ PROJECT_ROOT = '/tmp/root'
 KNOWN_PROJECTS = {'dark_factory': PROJECT_ROOT}
 
 CITER_KEYS = {'run_id', 'project_id', 'run_status', 'stage', 'finding_id', 'flag_type'}
+
+# A confirmed mem0 delete with nothing cited: the service's answer plus the
+# tombstone report every such delete carries (task 4861).
+PLAIN_DELETE = {
+    'status': 'deleted',
+    'store': 'mem0',
+    'id': DOOMED,
+    'tombstones_written': 1,
+    'tombstones_expected': 1,
+}
 
 
 def _parse_result(result):
@@ -208,7 +220,7 @@ class TestSharedFindingCitationBlocked:
 
         result = await _call_delete(mcp_server)
 
-        assert result == {'status': 'deleted', 'store': 'mem0', 'id': DOOMED}
+        assert result == PLAIN_DELETE
         service.delete_memory.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -245,7 +257,7 @@ class TestSharedCitationGuardScopingAndFailures:
 
         result = await _call_delete(mcp_server)
 
-        assert result == {'status': 'deleted', 'store': 'mem0', 'id': DOOMED}
+        assert result == PLAIN_DELETE
         service.delete_memory.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -328,7 +340,7 @@ class TestSharedCitationGuardScopingAndFailures:
 
         result = await _call_delete(mcp_server)
 
-        assert result == {'status': 'deleted', 'store': 'mem0', 'id': DOOMED}
+        assert result == PLAIN_DELETE
         journal.find_runs_citing_memory.assert_awaited_once_with(DOOMED)
 
 
@@ -402,7 +414,9 @@ class TestAllowDanglingFindingCitations:
 
         assert result['error_type'] == 'SharedFindingCitationBlocked'
         service.delete_memory.assert_not_awaited()
-        assert result['ignored_override'] == {'allow_dangling_citations': 'true'}
+        assert result['ignored_override'] == {
+            'allow_dangling_citations': 'true', 'is_remedy': True,
+        }
         assert 'literal boolean True' in result['hint']
 
     @pytest.mark.asyncio
@@ -428,6 +442,27 @@ class TestAllowDanglingFindingCitations:
         assert result['error_type'] == 'ParentHasChildrenError'
         service.delete_memory.assert_not_awaited()
         assert 'dangled_finding_citations' not in result
+        assert not [w for w in _fm_warnings(caplog) if DOOMED in w and 'dangl' in w]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('metadata', [None, OVERRIDE], ids=['plain', 'override'])
+    async def test_a_missing_finding_cited_target_answers_memory_not_found(
+        self, caplog, metadata,
+    ):
+        """The finding refusal offers the override, and the override retries
+        into ``MemoryNotFound``; so that is the refusal given, with no dangle
+        claimed for a delete that cannot run."""
+        service = _make_service()
+        service.memory_exists = AsyncMock(return_value=False)
+        extra = {} if metadata is None else {'metadata': metadata}
+
+        with caplog.at_level('WARNING'):
+            result = await _call_delete(self._server(service), **extra)
+
+        assert result['error_type'] == 'MemoryNotFound'
+        assert 'citing_findings' not in result
+        assert 'dangled_finding_citations' not in result
+        service.delete_memory.assert_not_awaited()
         assert not [w for w in _fm_warnings(caplog) if DOOMED in w and 'dangl' in w]
 
 

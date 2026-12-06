@@ -44,6 +44,7 @@ import pytest
 from _orch_helpers import (
     CANCEL_SCOPE_BARRIER_TIMEOUT,
     CANCEL_SCOPE_PURE_UNIT_TIMEOUT,
+    VERIFY_CLI_PER_TEST_TIMEOUT,
     _init_harness_state_for_test,
     wire_scheduler_liveness_mock,
 )
@@ -58,6 +59,7 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.harness import Harness, TaskReport
 from orchestrator.scheduler import TaskAssignment
+from orchestrator.slot_lease import SlotLease
 from orchestrator.workflow_types import (
     CancellationScope,
     TerminalReport,
@@ -66,6 +68,8 @@ from orchestrator.workflow_types import (
     WorkflowState,
     outcome_allows_status,
 )
+
+pytestmark = pytest.mark.medium
 
 
 def _make_recording_on_terminal(
@@ -380,7 +384,10 @@ class TestCancellationScopeSoftCancel:
         on_terminal = _make_recording_on_terminal(log)
         event = asyncio.Event()
         event.set()
-        scope = CancellationScope(cancel_event=event, on_terminal=on_terminal)
+        scope = CancellationScope(
+            cancel_event=event, on_terminal=on_terminal,
+            cancel_grace_secs=CANCEL_SCOPE_PURE_UNIT_TIMEOUT,
+        )
 
         body_cancelled = False
 
@@ -417,7 +424,10 @@ class TestCancellationScopeSoftCancel:
         log: list[tuple[str, str | None]] = []
         on_terminal = _make_recording_on_terminal(log)
         event = asyncio.Event()  # never set — the body raises on its own
-        scope = CancellationScope(cancel_event=event, on_terminal=on_terminal)
+        scope = CancellationScope(
+            cancel_event=event, on_terminal=on_terminal,
+            cancel_grace_secs=CANCEL_SCOPE_PURE_UNIT_TIMEOUT,
+        )
 
         async def _body() -> None:
             await asyncio.sleep(0)
@@ -438,7 +448,10 @@ class TestCancellationScopeSoftCancel:
         log: list[tuple[str, str | None]] = []
         on_terminal = _make_recording_on_terminal(log)
         event = asyncio.Event()  # never set — body wins on its own
-        scope = CancellationScope(cancel_event=event, on_terminal=on_terminal)
+        scope = CancellationScope(
+            cancel_event=event, on_terminal=on_terminal,
+            cancel_grace_secs=CANCEL_SCOPE_PURE_UNIT_TIMEOUT,
+        )
 
         sentinel = object()
 
@@ -472,7 +485,10 @@ class TestCancellationScopeHardCancel:
         log: list[tuple[str, str | None]] = []
         on_terminal = _make_recording_on_terminal(log)
         event = asyncio.Event()  # never set — only the outer task is cancelled
-        scope = CancellationScope(cancel_event=event, on_terminal=on_terminal)
+        scope = CancellationScope(
+            cancel_event=event, on_terminal=on_terminal,
+            cancel_grace_secs=CANCEL_SCOPE_PURE_UNIT_TIMEOUT,
+        )
 
         async def _body() -> None:
             await asyncio.sleep(3600)
@@ -507,7 +523,10 @@ class TestCancellationScopeHardCancel:
         log: list[tuple[str, str | None]] = []
         on_terminal = _make_recording_on_terminal(log)
         event = asyncio.Event()
-        scope = CancellationScope(cancel_event=event, on_terminal=on_terminal)
+        scope = CancellationScope(
+            cancel_event=event, on_terminal=on_terminal,
+            cancel_grace_secs=CANCEL_SCOPE_PURE_UNIT_TIMEOUT,
+        )
 
         async def _body() -> None:
             await asyncio.sleep(0)
@@ -527,7 +546,10 @@ class TestCancellationScopeHardCancel:
         log: list[tuple[str, str | None]] = []
         on_terminal = _make_recording_on_terminal(log, delay=0.05)
         event = asyncio.Event()
-        scope = CancellationScope(cancel_event=event, on_terminal=on_terminal)
+        scope = CancellationScope(
+            cancel_event=event, on_terminal=on_terminal,
+            cancel_grace_secs=CANCEL_SCOPE_PURE_UNIT_TIMEOUT,
+        )
 
         async def _body() -> None:
             await asyncio.sleep(3600)
@@ -570,7 +592,7 @@ def git_repo(tmp_path: Path) -> Path:
     """A bare-minimum git repo with an initial commit."""
     repo = tmp_path / 'repo'
     repo.mkdir()
-    asyncio.run(_init_repo(repo))
+    _init_repo(repo)
     return repo
 
 
@@ -613,7 +635,7 @@ def task_assignment() -> TaskAssignment:
 
 
 @pytest.mark.asyncio
-@pytest.mark.timeout(180)  # task 3307: must exceed 2x CANCEL_SCOPE_BARRIER_TIMEOUT (45s) below
+@pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)  # task 3307: must exceed 2x CANCEL_SCOPE_BARRIER_TIMEOUT (45s) below
 class TestRunSingleCatchHardCancel:
     """Boundary row 14: ``run()`` must RETURN a ``TerminalReport`` on a
     harness-style hard-cancel, never let ``CancelledError`` escape — and
@@ -652,6 +674,7 @@ class TestRunSingleCatchHardCancel:
         # registered slot task).
         run_task.cancel()
         report = await _assert_cancel_report(run_task, workflow, WorkflowOutcome.CANCELLED)
+        assert report.hard_cancelled is True
 
         # The live scheduler row was claimed 'in-progress' by
         # _setup_worktree_and_artifacts and never advanced (no terminal
@@ -953,7 +976,7 @@ class TestOnTerminalCleanups:
 
 
 @pytest.mark.asyncio
-@pytest.mark.timeout(180)  # task 3307: must exceed 2x CANCEL_SCOPE_BARRIER_TIMEOUT (45s) below
+@pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)  # task 3307: must exceed 2x CANCEL_SCOPE_BARRIER_TIMEOUT (45s) below
 class TestSoftCancelCoversNewAwait:
     """Boundary row 15(a): a soft-cancel during a long await NOT wrapped by
     ``_await_cancellable`` is still caught by the ``CancellationScope``'s own
@@ -993,7 +1016,8 @@ class TestSoftCancelCoversNewAwait:
         # Mirrors a human release_workflow / watcher-triggered soft-cancel
         # arriving while wedged on a wait _await_cancellable never sees.
         workflow._cancel_event.set()
-        await _assert_cancel_report(run_task, workflow, WorkflowOutcome.SOFT_CANCELLED)
+        report = await _assert_cancel_report(run_task, workflow, WorkflowOutcome.SOFT_CANCELLED)
+        assert report.hard_cancelled is False
 
         assert release_calls == ['42'], (
             'kind=soft must release the lane even from a still-working state'
@@ -1157,6 +1181,8 @@ def _make_harness_for_run_slot() -> Harness:
     h._merge_queue = None  # type: ignore[assignment]
     h._merge_worker = None
     h._merge_inflight_registry = None  # type: ignore[assignment]
+    h._task_verify_dispatcher = MagicMock()
+    h._verify_cache = MagicMock()
     h.cost_store = None
     h._run_store = None
     h._run_id = None
@@ -1167,7 +1193,7 @@ def _make_harness_for_run_slot() -> Harness:
     return h
 
 
-@pytest.mark.timeout(180)  # task 3307: must exceed 2x CANCEL_SCOPE_BARRIER_TIMEOUT (45s) below
+@pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)  # task 3307: must exceed 2x CANCEL_SCOPE_BARRIER_TIMEOUT (45s) below
 class TestHarnessSyntheticCancelRetirement:
     """RED (step-13): ``TaskReport`` sheds ``synthetic_cancel`` — it can no
     longer be constructed with the field, and the harness's hard-cancel
@@ -1216,7 +1242,7 @@ class TestHarnessSyntheticCancelRetirement:
             mock_wf.run = _wedge
             mock_wf_cls.return_value = mock_wf
 
-            wrapper_task = asyncio.create_task(h._run_slot(assignment, sem))
+            wrapper_task = asyncio.create_task(h._run_slot(assignment, SlotLease(assignment.task_id, h.scheduler, sem)))
 
             # Poll until _run_slot registers itself in _workflow_slot_tasks.
             # task 3307: monotonic-deadline poll (house idiom, e.g.

@@ -11,20 +11,18 @@ Covers:
 
 from __future__ import annotations
 
-import ast
 import asyncio
-import functools
 import logging
 import os
+from collections import Counter
+from collections.abc import Callable
 from datetime import UTC, datetime
-from pathlib import Path
-from typing import NamedTuple
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from _usage_gate_test_helpers import make_mock_cost_store
 from _usage_gate_test_helpers import spawn_fault as _spawn_fault
 
-from shared import invocation_outcome
 from shared.cli_invoke import AgentResult
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.invocation_outcome import (
@@ -41,12 +39,15 @@ from shared.usage_gate import (
     UsageGate,
 )
 
+pytestmark = pytest.mark.medium
+
 
 def _make_gate(
     account_names: list[str],
     *,
     wait_for_reset: bool = False,
     auth_reprobe_secs: int = 3600,
+    cost_store=None,
 ) -> UsageGate:
     acct_cfgs = []
     env_vars: dict[str, str] = {}
@@ -60,7 +61,7 @@ def _make_gate(
         auth_reprobe_secs=auth_reprobe_secs,
     )
     with patch.dict(os.environ, env_vars):
-        gate = UsageGate(config)
+        gate = UsageGate(config, cost_store=cost_store)
     gate._run_probe = AsyncMock(return_value=True)
     return gate
 
@@ -286,255 +287,6 @@ class TestAuthFailedPersistsResetsAt:
         assert 'resets_at' not in details
 
 
-#: shared/tests/test_auth_failed.py -> parents[0]=shared/tests, parents[1]=shared,
-#: parents[2]=repo root. Mirrors capability_manifest_corpus.REPO_ROOT; correct
-#: inside a `.worktrees/<id>` checkout too.
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-
-#: The ONE module allowed to define — and so to call unqualified — the bare
-#: `_parse_resets_at` / `_extract_cap_message` names. Everywhere else the
-#: convention (already followed by shared/src/shared/usage_gate.py's
-#: `import ... as _parse_resets_at_strict`) is to import under the explicit
-#: alias, so a reader can tell at the call site WHICH copy is running.
-_STRICT_PARSE_OWNER = 'shared/src/shared/invocation_outcome.py'
-
-#: The names `_STRICT_PARSE_OWNER` single-sources.
-_OWNED_NAMES = ('_parse_resets_at', '_extract_cap_message')
-
-#: Roots whose ABSENCE means the walk below is broken rather than the tree
-#: merely reorganised: these two held the retired fork and its re-export.
-_REQUIRED_SRC_ROOTS = ('shared/src', 'orchestrator/src')
-
-
-def _production_src_roots() -> list[Path]:
-    """Every workspace package's `<pkg>/src` tree.
-
-    DISCOVERED rather than hardcoded: a fixed list covers only the trees
-    someone remembered to name, so a re-fork in a package added later — or in
-    one simply overlooked, `dashboard/src` being the pointed example, since
-    the dashboard is the consumer a fabricated reset time would mislead —
-    would sail past a guard still reporting green. Scoped to `<pkg>/src` on
-    purpose: `.worktrees/` sits at the REPO root, so unlike a root-level rglob
-    (the trap capability_manifest_corpus.py documents) this walk cannot wander
-    into a sibling task's checkout.
-    """
-    roots = sorted(p for p in _REPO_ROOT.glob('*/src') if p.is_dir())
-    found = {str(p.relative_to(_REPO_ROOT)) for p in roots}
-    # Loud, not silently narrowed: a guard that quietly stops scanning a tree
-    # it can no longer find is worse than no guard.
-    missing = [rel for rel in _REQUIRED_SRC_ROOTS if rel not in found]
-    assert not missing, f'production source root(s) missing under {_REPO_ROOT}: {missing}'
-    return roots
-
-
-class _Site(NamedTuple):
-    """One place the scan found an owned name. `detail` is the defined name
-    for a definition, the source line for a call."""
-
-    path: str
-    lineno: int
-    detail: str
-
-    def __str__(self) -> str:
-        return f'{self.path}:{self.lineno}: {self.detail}'
-
-
-class _OwnedNameSites(NamedTuple):
-    calls: tuple[_Site, ...]
-    definitions: tuple[_Site, ...]
-
-
-@functools.cache
-def _owned_name_sites() -> _OwnedNameSites:
-    """Module-level DEFINITIONS and bare-name CALLS of the owned names, across
-    every production source tree.
-
-    AST-based, not grep-based: the retired fork and its history are discussed
-    at length in comments and docstrings across `usage_gate.py` and
-    `invocation_outcome.py`, and a textual scan would count that prose as
-    callers. Only `ast.Call` nodes and MODULE-LEVEL `ast.FunctionDef` nodes
-    count, so `_parse_resets_at_strict(...)` (a different name) and every
-    mention in prose are excluded by construction.
-
-    The substring pre-filter is an optimisation, never a narrowing: every node
-    reported here carries an owned name as a literal identifier, so a file
-    whose text contains neither name cannot hold one. Measured on this tree,
-    it is what makes scanning all 426 production files (0.10s) cheaper than
-    parsing the 188 in two trees (1.84s).
-    """
-    calls: list[_Site] = []
-    definitions: list[_Site] = []
-    for root in _production_src_roots():
-        for path in sorted(root.rglob('*.py')):
-            source = path.read_text(encoding='utf-8')
-            if not any(name in source for name in _OWNED_NAMES):
-                continue
-            rel = str(path.relative_to(_REPO_ROOT))
-            lines = source.splitlines()
-            tree = ast.parse(source, filename=str(path))
-            definitions.extend(
-                _Site(rel, node.lineno, node.name)
-                for node in tree.body
-                if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
-                and node.name in _OWNED_NAMES
-            )
-            # ast.walk is breadth-first, so a single file's hits are not
-            # source-ordered; both lists are sorted before being returned.
-            for node in ast.walk(tree):
-                if not isinstance(node, ast.Call):
-                    continue
-                func = node.func
-                if isinstance(func, ast.Name):
-                    called = func.id
-                elif isinstance(func, ast.Attribute):
-                    called = func.attr
-                else:
-                    continue
-                if called in _OWNED_NAMES:
-                    calls.append(_Site(rel, node.lineno, lines[node.lineno - 1].strip()))
-    return _OwnedNameSites(tuple(sorted(calls)), tuple(sorted(definitions)))
-
-
-class TestSingleResetsParserOwnership:
-    """`shared.invocation_outcome` is the SINGLE owner of `_parse_resets_at`
-    and `_extract_cap_message`.
-
-    WHAT IS MECHANICALLY ENFORCED, stated exactly so the claim and the scan
-    cannot drift apart: across EVERY workspace member's `<pkg>/src` tree, no
-    module but the owner may define either name at module level or call either
-    bare name; and `orchestrator/src/orchestrator/usage_gate.py` — the shim
-    that used to re-export both — may not bind either name. Test trees,
-    `scripts/` and prose anywhere are deliberately NOT scanned: a copy in one
-    of those cannot reach production.
-
-    Task 4042 moved the fabricating `usage_gate._parse_resets_at` fork's ONE
-    live call site — `_handle_auth_failure` — onto the non-fabricating
-    `shared.invocation_outcome` copy, because restoring the 401/403 body
-    snippet re-armed the `'resets' in reason.lower()` branch: a body merely
-    CONTAINING the substring "resets" without a parseable phrase would
-    otherwise persist an invented `now + 1h` recovery time onto a revoked
-    token (PRD 7.1.a — see `TestAuthFailedPersistsResetsAt` above).
-
-    Task 4357 then retired the fork itself, along with its caller-free
-    `_extract_cap_message` twin and the orchestrator re-export that kept both
-    importable. This class is what keeps the tree converged: with the fork
-    gone, the failure mode that would restore the fabrication regression is
-    RE-forking — someone re-adding a module-local parser, or re-exporting one
-    — and nothing else in the tree catches that.
-
-    Do not relax any assertion here. If a second copy is genuinely wanted,
-    that is a design change: argue it, don't let a guard erode.
-    """
-
-    def test_scan_finds_the_owner_defining_and_calling_both_names(self):
-        # Anti-vacuity: proves the AST walk resolves BOTH node kinds it
-        # reports, so a future rename cannot turn the guards below into no-ops
-        # that pass because they found nothing at all.
-        sites = _owned_name_sites()
-        assert sites.calls, 'AST scan found no call of either owned name — guard is vacuous'
-        owner_defs = {s.detail for s in sites.definitions if s.path == _STRICT_PARSE_OWNER}
-        assert owner_defs == set(_OWNED_NAMES), (
-            f'AST scan did not find both owned names defined in {_STRICT_PARSE_OWNER} '
-            f'(found {sorted(owner_defs)}) — the definition guard is vacuous.'
-        )
-
-    def test_only_the_owner_calls_the_bare_names(self):
-        # Exact match on the structured `path`, not a prefix match on a
-        # rendered string — and NO assertion on the call COUNT: a legitimate
-        # new call inside the owner's own module must not fail this guard.
-        offenders = [
-            str(site) for site in _owned_name_sites().calls
-            if site.path != _STRICT_PARSE_OWNER
-        ]
-        assert offenders == [], (
-            'new production caller(s) of a bare owned name: '
-            f'{offenders}. Outside {_STRICT_PARSE_OWNER} the bare names resolve '
-            'to nothing at all (NameError) — unless a module-local fork has '
-            'been re-introduced, which is the regression this guards: the '
-            'retired fork invented `now + 1h` on parse failure. Import the '
-            'strict copy as `_parse_resets_at_strict` instead — see '
-            'TestAuthFailedPersistsResetsAt for why.'
-        )
-
-    def test_handle_auth_failure_uses_the_single_parser(self):
-        # Belt-and-braces on the specific regression: the module that owns
-        # _handle_auth_failure must reach the strict copy under its alias.
-        import shared.usage_gate as usage_gate_module
-
-        assert usage_gate_module._parse_resets_at_strict is invocation_outcome._parse_resets_at
-
-    def test_no_production_module_redefines_the_names(self):
-        """No module but the owner may DEFINE either function.
-
-        Scans every production tree rather than only `usage_gate.py` where
-        the fork used to live: with the fork gone, a re-fork is as likely to
-        appear in whichever module next wants to parse a reset string —
-        `dashboard/src/dashboard/data/costs.py`, the consumer a fabricated
-        value would mislead, being the pointed candidate.
-
-        An AST `FunctionDef` scan rather than `hasattr`/`vars()`: a module
-        legitimately imports the strict parser under an alias, and a name
-        bound by `import ... as _parse_resets_at_strict` must not be mistaken
-        for a local definition. Scanning defs also catches a re-fork that is
-        never imported anywhere — i.e. before it has a caller for
-        `test_only_the_owner_calls_the_bare_names` to find.
-        """
-        refork = [
-            str(site) for site in _owned_name_sites().definitions
-            if site.path != _STRICT_PARSE_OWNER
-        ]
-        assert refork == [], (
-            f'{refork} re-define(s) a name owned by {_STRICT_PARSE_OWNER}. Both '
-            'live ONLY there; a second copy is exactly the un-guarded drift '
-            'surface task 4357 removed, and the copy that used to live in '
-            'shared/src/shared/usage_gate.py fabricated `now + 1h` on parse '
-            'failure.'
-        )
-
-    def test_orchestrator_shim_does_not_reexport_the_retired_names(self):
-        """The orchestrator shim is public-surface-only.
-
-        `shared.usage_gate.__all__` lists no underscore names, so the star
-        import cannot reintroduce these — only an explicit re-export tuple
-        could, which is how they used to survive there.
-
-        An AST scan of the FILE rather than `import orchestrator.usage_gate`
-        + `hasattr`, for two independent reasons. (1) Layering: `shared/`
-        must not import `orchestrator/` (program decision #4 — the same note
-        appears in `test_server_error.py` and
-        `test_invocation_outcome_boundary.py`). (2) That import is not even
-        available here: verify runs `cd shared && uv run pytest` FIRST in its
-        chain, which syncs the workspace venv down to `shared`'s own
-        dependencies, so `orchestrator` is not installed and the import
-        raises `ModuleNotFoundError` — the guard would go red for a reason
-        with nothing to do with what it guards, and go green again only if
-        some earlier command happened to leave an `--all-packages` venv
-        behind. Reading the source keeps the assertion true of the file,
-        which is what "does not re-export" actually means.
-        """
-        path = _REPO_ROOT / 'orchestrator/src/orchestrator/usage_gate.py'
-        assert path.is_file(), f'orchestrator usage_gate shim missing: {path}'
-        tree = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
-        bound: set[str] = set()
-        for node in tree.body:
-            if isinstance(node, ast.Import | ast.ImportFrom):
-                # A `from ... import *` alias is literally named '*' and binds
-                # nothing statically — it cannot reintroduce these two, since
-                # shared.usage_gate.__all__ lists no underscore names.
-                bound.update(alias.asname or alias.name for alias in node.names)
-            elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-                bound.add(node.name)
-            elif isinstance(node, ast.Assign):
-                bound.update(t.id for t in node.targets if isinstance(t, ast.Name))
-        leaked = sorted(bound & set(_OWNED_NAMES))
-        assert leaked == [], (
-            f'orchestrator/src/orchestrator/usage_gate.py re-exports {leaked}. '
-            f'Both live ONLY in {_STRICT_PARSE_OWNER}; re-exporting them from a '
-            'second module is what let the retired fabricating fork stay '
-            'importable.'
-        )
-
-
 @pytest.mark.asyncio
 class TestBeforeInvokeSkipsAuthFailed:
 
@@ -594,6 +346,12 @@ def _leasable_names(gate: UsageGate) -> list[str]:
     while (lease := gate.try_lease(exclude=seen)) is not None:
         seen.append(lease.name)
     return seen
+
+
+async def _until(predicate: Callable[[], bool], *, timeout: float = 5.0) -> None:
+    async with asyncio.timeout(timeout):
+        while not predicate():
+            await asyncio.sleep(0.01)
 
 
 class TestAuthFailedAccountNames:
@@ -916,6 +674,167 @@ class TestSighupTriggersReprobe:
             await gate._on_sighup_async()
         # New semantics: SIGHUP always probes every account.
         gate._run_probe.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+class TestSighupKeepsUnverifiedTokensBlocked:
+    """Task 5946: SIGHUP used to force-reset an AUTH_FAILED account to
+    AVAILABLE before probing it, so a dead token was re-admitted whatever the
+    probe said. Only a probe that ran and succeeded may un-block it.
+    """
+
+    @pytest.mark.parametrize(
+        'probe',
+        [
+            pytest.param(AsyncMock(return_value=False), id='probe-ran-and-failed'),
+            pytest.param(AsyncMock(side_effect=_spawn_fault()), id='probe-could-not-spawn'),
+        ],
+    )
+    async def test_unconfirmed_probe_keeps_the_account_out_of_service(self, probe: AsyncMock):
+        gate = _make_gate(_ROSTER)
+        try:
+            _settle_only(gate, 'acct-2', _ORG_DISABLED)
+            gate._run_probe = probe
+
+            with patch('shared.usage_gate.load_dotenv'):
+                await gate._on_sighup_async()
+
+            assert gate._run_probe.await_count == 3
+            assert gate.auth_failed_account_names == ('acct-2',)
+            assert _leasable_names(gate) == ['acct-1', 'acct-3']
+        finally:
+            await gate.shutdown()
+
+    async def test_confirmed_probe_readmits_the_account_and_records_auth_resumed(self):
+        store = make_mock_cost_store()
+        gate = _make_gate(_ROSTER, cost_store=store)
+        try:
+            gate._run_probe = AsyncMock(return_value=True)
+            _settle_only(gate, 'acct-2', _ORG_DISABLED)
+
+            with patch('shared.usage_gate.load_dotenv'):
+                await gate._on_sighup_async()
+            await asyncio.sleep(0)
+
+            assert gate.auth_failed_account_names == ()
+            assert 'acct-2' in _leasable_names(gate)
+            resumed = [
+                call for call in store.save_account_event.await_args_list
+                if call.kwargs['event_type'] == 'auth_resumed'
+                and call.kwargs['account_name'] == 'acct-2'
+            ]
+            assert len(resumed) == 1
+        finally:
+            await gate.shutdown()
+
+    async def test_a_capped_account_keeps_the_hard_reset(self):
+        """CAPPED deliberately keeps SIGHUP's reset to AVAILABLE so a real
+        dispatch can reclassify an auth failure masked by CAPPED (see the
+        UsageGate "Phase precedence" docstring).
+        """
+        gate = _make_gate(_ROSTER)
+        try:
+            _settle_only(gate, 'acct-1', CapHit(resets_at=None, reason="You've hit your limit"))
+            gate._run_probe = AsyncMock(return_value=False)
+
+            with patch('shared.usage_gate.load_dotenv'):
+                await gate._on_sighup_async()
+
+            assert 'acct-1' in _leasable_names(gate)
+        finally:
+            await gate.shutdown()
+
+    async def test_a_pool_left_all_auth_failed_stays_paused_with_its_reason(self):
+        gate = _make_gate(_ROSTER)
+        try:
+            for name in _ROSTER:
+                _settle_only(gate, name, _ORG_DISABLED)
+            reason = gate.paused_reason
+            assert gate.is_paused
+            assert reason
+            gate._run_probe = AsyncMock(return_value=False)
+
+            with patch('shared.usage_gate.load_dotenv'):
+                await gate._on_sighup_async()
+
+            assert gate.is_paused is True
+            assert gate.paused_reason == reason
+        finally:
+            await gate.shutdown()
+
+    async def test_a_sighup_that_reopens_the_pool_clears_the_reason(self):
+        gate = _make_gate(_ROSTER)
+        try:
+            for name in _ROSTER:
+                _settle_only(gate, name, _ORG_DISABLED)
+            gate._run_probe = AsyncMock(return_value=True)
+
+            with patch('shared.usage_gate.load_dotenv'):
+                await gate._on_sighup_async()
+
+            assert gate.is_paused is False
+            assert gate.paused_reason == ''
+        finally:
+            await gate.shutdown()
+
+    async def test_a_failed_sighup_probe_leaves_the_accounts_reprobe_loop_running(self):
+        """After a failed SIGHUP probe the account's own re-probe loop is its
+        only automatic way back, so SIGHUP must neither reset nor cancel it.
+        """
+        gate = _make_gate(_ROSTER, auth_reprobe_secs=1)
+        try:
+            with patch('shared.usage_gate.load_dotenv'):
+                _settle_only(gate, 'acct-2', _ORG_DISABLED)
+                gate._run_probe = AsyncMock(return_value=False)
+                await gate._on_sighup_async()
+                assert gate.auth_failed_account_names == ('acct-2',)
+
+                gate._run_probe = AsyncMock(return_value=True)
+                await _until(lambda: gate.auth_failed_account_names == ())
+
+            assert 'acct-2' in _leasable_names(gate)
+        finally:
+            await gate.shutdown()
+
+    async def test_a_sighup_during_the_loops_probe_waits_for_it_to_finish(self):
+        """Overlapping probes of one account would count a single host fault
+        twice toward the spawn-fault latch. SIGHUP's probe queues behind the
+        loop's instead of overlapping it, and still runs once it is free.
+        """
+        gate = _make_gate(_ROSTER, auth_reprobe_secs=1)
+        calls: Counter[str] = Counter()
+        running: Counter[str] = Counter()
+        peak: Counter[str] = Counter()
+        release = asyncio.Event()
+
+        async def held_probe(acct: AccountState) -> bool:
+            calls[acct.name] += 1
+            running[acct.name] += 1
+            peak[acct.name] = max(peak[acct.name], running[acct.name])
+            try:
+                await release.wait()
+            finally:
+                running[acct.name] -= 1
+            return False
+
+        try:
+            with patch('shared.usage_gate.load_dotenv'):
+                _settle_only(gate, 'acct-2', _ORG_DISABLED)
+                gate._run_probe = held_probe
+                await _until(lambda: running['acct-2'] == 1)
+
+                sighup = asyncio.create_task(gate._on_sighup_async())
+                await _until(lambda: running['acct-1'] == running['acct-3'] == 1)
+                assert peak['acct-2'] == 1
+
+                release.set()
+                await sighup
+
+            assert calls['acct-2'] == 2
+            assert peak['acct-2'] == 1
+            assert gate.auth_failed_account_names == ('acct-2',)
+        finally:
+            await gate.shutdown()
 
 
 @pytest.mark.asyncio

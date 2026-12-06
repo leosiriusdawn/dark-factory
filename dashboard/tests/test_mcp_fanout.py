@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 import threading
 import time
 import types
@@ -22,8 +23,17 @@ import types
 import httpx
 import pytest
 from _dashboard_helpers import drain, never_resolving_refresh, wedge_one_bypass
+from shared.testing_virtual_clock import virtual_clock_test
 
-from dashboard.data.mcp_fanout import TTLCache, first_success
+from dashboard.data.mcp_fanout import (
+    TTLCache,
+    first_success,
+    log_fanout_failure,
+    note_fanout_success,
+)
+from dashboard.project_labels import ProjectLabels
+
+pytestmark = pytest.mark.medium
 
 
 def _offline_result(errors: list[str]) -> dict:
@@ -57,6 +67,16 @@ def _hanging_call(hang_url: str, attempted: list[str]):
         return 'ok'
 
     return call
+
+
+def _assert_next_failure_opens_a_streak(caplog, log_label: str, url: str, why: str) -> None:
+    """The next real failure for *(log_label, url)* logs its opening WARNING, not a repeat."""
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger='dashboard.data.mcp_fanout'):
+        log_fanout_failure(log_label, url, RuntimeError('real failure'))
+    (record,) = [r for r in caplog.records if r.name == 'dashboard.data.mcp_fanout']
+    assert record.levelno == logging.WARNING, why
+    assert record.getMessage().startswith(f'{log_label} failed for {url}: '), why
 
 
 @pytest.fixture(autouse=True)
@@ -346,7 +366,6 @@ class TestFirstSuccessInvalidatesOnCancellation:
     """
 
     async def test_caller_wait_for_cancels_and_session_is_invalidated(self, caplog):
-        from dashboard.data import mcp_fanout
         from dashboard.data.memory import _get_session, _sessions
 
         _get_session('http://a')
@@ -382,11 +401,6 @@ class TestFirstSuccessInvalidatesOnCancellation:
             r for r in caplog.records
             if r.levelno == logging.WARNING and r.name == 'dashboard.data.mcp_fanout'
         ], 'a cancellation is not an endpoint failure and must not be reported'
-        assert mcp_fanout._failure_streaks == {}, (
-            'a cancellation must leave the streak counters untouched, or it '
-            "demotes the next real failure's opening WARNING to DEBUG"
-        )
-
         assert 'http://a' not in _sessions, (
             'a cancelled in-flight url must have its wedged session '
             'invalidated, or every subsequent poll reuses it and hangs'
@@ -395,9 +409,13 @@ class TestFirstSuccessInvalidatesOnCancellation:
             'the cancellation must propagate, not be swallowed into a '
             f'fall-through to the next url, got {attempted}'
         )
+        _assert_next_failure_opens_a_streak(
+            caplog, 'test', 'http://a',
+            'a cancellation must leave no streak behind, or it demotes the '
+            "next real failure's opening WARNING to DEBUG",
+        )
 
-    async def test_direct_task_cancel_propagates_and_invalidates(self):
-        from dashboard.data import mcp_fanout
+    async def test_direct_task_cancel_propagates_and_invalidates(self, caplog):
         from dashboard.data.memory import _get_session, _sessions
 
         _get_session('http://a')
@@ -421,9 +439,10 @@ class TestFirstSuccessInvalidatesOnCancellation:
 
         assert 'http://a' not in _sessions
         assert attempted == ['http://a']
-        assert mcp_fanout._failure_streaks == {}, (
+        _assert_next_failure_opens_a_streak(
+            caplog, 'test', 'http://a',
             'a task.cancel() is not an endpoint failure either — see the '
-            'streak reasoning in the test above'
+            'streak reasoning in the test above',
         )
 
 # ── (c) all-fail → offline_result(errors) ────────────────────────────
@@ -583,6 +602,21 @@ class TestFanoutFailureThrottling:
             f'recovery should report the streak length, got {messages[1]}'
         )
 
+    def test_success_after_n_failures_logs_one_recovery_line_naming_n(self, caplog):
+        with caplog.at_level(logging.DEBUG, logger='dashboard.data.mcp_fanout'):
+            for _ in range(3):
+                log_fanout_failure('probe', 'http://a', RuntimeError('down'))
+            caplog.clear()
+            note_fanout_success('probe', 'http://a')
+            note_fanout_success('probe', 'http://a')
+
+        messages = [
+            r.getMessage() for r in caplog.records if r.name == 'dashboard.data.mcp_fanout'
+        ]
+        assert messages == ['probe recovered for http://a after 3 consecutive failure(s)'], (
+            f'one closing bracket per streak, naming its length, got {messages}'
+        )
+
     async def test_reset_sessions_clears_streak_state(self, caplog):
         from dashboard.data.memory import reset_sessions
 
@@ -603,7 +637,7 @@ class TestFanoutFailureThrottling:
         )
 
     async def test_log_failures_false_suppresses_the_fanout_report(self, caplog):
-        """The two app.py proxies log their own detailed WARNING at the call site."""
+        """app.py's MCP-write proxy logs its own detailed WARNING at the call site."""
         async def call(_url):
             raise httpx.ConnectError('refused')
 
@@ -730,6 +764,12 @@ class TestPreformattedFanoutError:
 # ── (c5) per-project-root label discrimination ───────────────────────
 
 
+_BASENAME_LABELS = ProjectLabels.of_roots(())
+_TEAM_A = '/srv/team-a/app'
+_TEAM_B = '/srv/team-b/app'
+_TEAM_LABELS = ProjectLabels.of_roots([_TEAM_A, _TEAM_B])
+
+
 class TestFanoutLabel:
     """``fanout_label`` composes the throttle key's per-project-root discriminator.
 
@@ -745,14 +785,14 @@ class TestFanoutLabel:
     def test_composes_base_and_project_basename(self):
         from dashboard.data.mcp_fanout import fanout_label
 
-        assert fanout_label('fetch_tasks', '/home/leo/src/dark-factory') == (
+        assert fanout_label('fetch_tasks', '/home/leo/src/dark-factory', _BASENAME_LABELS) == (
             'fetch_tasks[dark-factory]'
         ), 'must generalize scheduler.py\'s existing base[label] shape'
 
     def test_trailing_slash_is_stripped(self):
         from dashboard.data.mcp_fanout import fanout_label
 
-        assert fanout_label('fetch_tasks', '/a/b/') == 'fetch_tasks[b]', (
+        assert fanout_label('fetch_tasks', '/a/b/', _BASENAME_LABELS) == 'fetch_tasks[b]', (
             'a configured root with a trailing slash must not yield an empty label'
         )
 
@@ -762,14 +802,14 @@ class TestFanoutLabel:
         from dashboard.data.mcp_fanout import fanout_label
 
         # Callers pass both: metrics passes a Path-derived str, scheduler a Path.
-        assert fanout_label('list_tickets', Path('/a/b')) == fanout_label(
-            'list_tickets', '/a/b'
+        assert fanout_label('list_tickets', Path('/a/b'), _BASENAME_LABELS) == fanout_label(
+            'list_tickets', '/a/b', _BASENAME_LABELS,
         ) == 'list_tickets[b]'
 
     def test_root_without_a_basename_falls_back_to_the_full_string(self):
         from dashboard.data.mcp_fanout import fanout_label
 
-        assert fanout_label('fetch_tasks', '/') == 'fetch_tasks[/]', (
+        assert fanout_label('fetch_tasks', '/', _BASENAME_LABELS) == 'fetch_tasks[/]', (
             'a basename-less root must not degrade to a content-free "[]"'
         )
 
@@ -777,74 +817,94 @@ class TestFanoutLabel:
         from dashboard.data.mcp_fanout import fanout_label
 
         # This is the property the throttle key actually depends on.
-        assert fanout_label('fetch_tasks', '/srv/proj-a') != fanout_label(
-            'fetch_tasks', '/srv/proj-b'
+        assert fanout_label('fetch_tasks', '/srv/proj-a', _BASENAME_LABELS) != fanout_label(
+            'fetch_tasks', '/srv/proj-b', _BASENAME_LABELS,
         )
 
     def test_label_is_composed_from_the_single_project_label_definition(self):
-        """``fanout_label`` must delegate the basename rule, not re-derive it.
+        """``fanout_label`` must delegate to ``ProjectLabels``, not re-derive the rule.
 
-        ``project_label`` is the one definition ``active_tasks._project_label``
-        and ``redux_api._project_label`` are meant to collapse onto; a future
-        edit that inlines the rule here again would silently re-fork it.
+        ``ProjectLabels`` is the one definition every dashboard module labels
+        projects with; a future edit that inlines a rule here again would
+        silently re-fork it.
         """
         from pathlib import Path
 
-        from dashboard.data.mcp_fanout import fanout_label, project_label
-
-        for root in ('/home/leo/src/dark-factory', '/a/b/', '/', Path('/srv/proj-a')):
-            assert fanout_label('fetch_tasks', root) == f'fetch_tasks[{project_label(root)}]'
-
-    def test_same_basename_roots_share_a_label_by_design(self):
-        """Discrimination is by basename, so same-named roots still collapse.
-
-        Documented, inherited behaviour rather than an oversight: scheduler's
-        ``label_to_root`` and redux_api's per-project payload already key on the
-        same basename, so diverging to full paths here alone would make this one
-        log label inconsistent with every other project label the UI renders.
-        Pinned so the assumption is executable, not only prose in the docstring.
-        """
         from dashboard.data.mcp_fanout import fanout_label
 
-        assert fanout_label('fetch_tasks', '/srv/team-a/app') == fanout_label(
-            'fetch_tasks', '/srv/team-b/app'
-        ) == 'fetch_tasks[app]'
+        configured = (_TEAM_A, Path(_TEAM_B))
+        unconfigured = ('/home/leo/src/dark-factory', '/a/b/', '/', Path('/srv/proj-a'))
+        for root in (*configured, *unconfigured):
+            assert fanout_label('fetch_tasks', root, _TEAM_LABELS) == (
+                f'fetch_tasks[{_TEAM_LABELS.of(root)}]'
+            )
+
+    def test_same_basename_roots_get_distinct_labels(self):
+        from dashboard.data.mcp_fanout import fanout_label
+
+        team_a = fanout_label('fetch_tasks', _TEAM_A, _TEAM_LABELS)
+
+        assert team_a == 'fetch_tasks[team-a/app]'
+        assert team_a != fanout_label('fetch_tasks', _TEAM_B, _TEAM_LABELS)
 
     async def test_distinct_roots_keep_independent_streaks_on_one_url(self, caplog):
         """End-to-end: the discriminated labels really do decouple the streaks."""
-        from dashboard.data.mcp_fanout import fanout_label
+        warnings = await _streak_warnings(
+            caplog, failing_root='/srv/proj-a', healthy_root='/srv/proj-b', labels=_BASENAME_LABELS,
+        )
 
-        url = 'http://shared-fused-memory:8765'
-
-        async def failing(_url):
-            raise httpx.ConnectError('refused')
-
-        async def healthy(_url):
-            return 'ok'
-
-        with caplog.at_level(logging.DEBUG, logger='dashboard.data.mcp_fanout'):
-            for _ in range(3):
-                await first_success(
-                    [url], failing,
-                    log_label=fanout_label('fetch_tasks', '/srv/proj-a'),
-                    offline_result=_offline_result,
-                )
-                await first_success(
-                    [url], healthy,
-                    log_label=fanout_label('fetch_tasks', '/srv/proj-b'),
-                    offline_result=_offline_result,
-                )
-
-        warnings = [
-            r.getMessage() for r in caplog.records
-            if r.levelno == logging.WARNING and r.name == 'dashboard.data.mcp_fanout'
-        ]
         assert len(warnings) == 1, (
             f"root B's success must not pop root A's streak, got {warnings}"
         )
         assert 'proj-a' in warnings[0], (
             f'the operator must be able to tell which root is down, got {warnings[0]}'
         )
+
+    async def test_same_basename_roots_keep_independent_streaks_on_one_url(self, caplog):
+        """Same-basename roots are told apart by their unique labels, not collapsed."""
+        warnings = await _streak_warnings(
+            caplog, failing_root=_TEAM_A, healthy_root=_TEAM_B, labels=_TEAM_LABELS,
+        )
+
+        assert len(warnings) == 1, (
+            f"team-b's success must not pop team-a's streak, got {warnings}"
+        )
+        assert 'team-a/app' in warnings[0], (
+            f'the operator must be able to tell which root is down, got {warnings[0]}'
+        )
+
+
+async def _streak_warnings(
+    caplog, *, failing_root: str, healthy_root: str, labels: ProjectLabels,
+) -> list[str]:
+    """Three poll cycles of one failing and one healthy root on ONE shared URL."""
+    from dashboard.data.mcp_fanout import fanout_label
+
+    url = 'http://shared-fused-memory:8765'
+
+    async def failing(_url):
+        raise httpx.ConnectError('refused')
+
+    async def healthy(_url):
+        return 'ok'
+
+    with caplog.at_level(logging.DEBUG, logger='dashboard.data.mcp_fanout'):
+        for _ in range(3):
+            await first_success(
+                [url], failing,
+                log_label=fanout_label('fetch_tasks', failing_root, labels),
+                offline_result=_offline_result,
+            )
+            await first_success(
+                [url], healthy,
+                log_label=fanout_label('fetch_tasks', healthy_root, labels),
+                offline_result=_offline_result,
+            )
+
+    return [
+        r.getMessage() for r in caplog.records
+        if r.levelno == logging.WARNING and r.name == 'dashboard.data.mcp_fanout'
+    ]
 
 
 # ── (d) success path: no invalidation, exactly one call ──────────────
@@ -923,12 +983,12 @@ class TestTTLCacheFreshHit:
 
 class TestTTLCacheCallableTTLExpiry:
     async def test_callable_ttl_expiry_triggers_refetch(self):
-        """Proves the mechanism fetch_tasks relies on for its runtime monkeypatch.
+        """Proves the mechanism a runtime-monkeypatched TTL constant relies on.
 
-        _FETCH_TASKS_TTL_SECONDS is monkeypatched at runtime in
-        test_tasks.py::test_fetch_tasks_ttl_expiry_refetches; TTLCache must
-        resolve a callable ttl_seconds at each freshness check (not once at
-        construction) for that to keep working.
+        task_snapshot.SNAPSHOT_TTL_SECONDS is monkeypatched at runtime in
+        test_task_snapshot.py; TTLCache must resolve a callable ttl_seconds at
+        each freshness check (not once at construction) for that to keep
+        working.
         """
         ttl_box = {'v': 60.0}
         cache = TTLCache(ttl_seconds=lambda: ttl_box['v'])
@@ -1263,7 +1323,7 @@ class TestTTLCacheBoundedLockAcquisition:
     queued behind it, while the other 8 TTLCache-backed roots stayed healthy
     throughout.
 
-    Every test here monkeypatches the new ``_LOCK_ACQUIRE_TIMEOUT_SECONDS``
+    Every test here monkeypatches the new ``LOCK_ACQUIRE_TIMEOUT_SECONDS``
     module constant down to a short REAL value and relies on the real clock —
     no fake clock anywhere in this class. The wedging refresh stub parks on a
     genuinely unresolved ``asyncio.Event`` that is NEVER set; a sleep-based
@@ -1306,7 +1366,7 @@ class TestTTLCacheBoundedLockAcquisition:
     ):
         import dashboard.data.mcp_fanout as fanout_mod
 
-        monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
+        monkeypatch.setattr(fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
         cache: TTLCache[str] = TTLCache(ttl_seconds=60.0)
         first_task, refresh, calls = await self._wedge_key(cache)
 
@@ -1329,7 +1389,7 @@ class TestTTLCacheBoundedLockAcquisition:
     ):
         import dashboard.data.mcp_fanout as fanout_mod
 
-        monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
+        monkeypatch.setattr(fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
         cache: TTLCache[str] = TTLCache(ttl_seconds=60.0)
         first_task, refresh, calls = await self._wedge_key(cache)
 
@@ -1354,7 +1414,7 @@ class TestTTLCacheBoundedLockAcquisition:
     async def test_a_wedged_key_degrades_only_itself(self, monkeypatch):
         import dashboard.data.mcp_fanout as fanout_mod
 
-        monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
+        monkeypatch.setattr(fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
         cache: TTLCache[str] = TTLCache(ttl_seconds=60.0)
         first_task, refresh_a, _ = await self._wedge_key(cache, key='a')
 
@@ -1384,7 +1444,7 @@ class TestTTLCacheBoundedLockAcquisition:
     def test_lock_acquire_timeout_is_a_finite_named_module_constant(self):
         import dashboard.data.mcp_fanout as fanout_mod
 
-        timeout = fanout_mod._LOCK_ACQUIRE_TIMEOUT_SECONDS
+        timeout = fanout_mod.LOCK_ACQUIRE_TIMEOUT_SECONDS
         assert isinstance(timeout, float)
         assert 0 < timeout < 120, (
             'a future None (or non-positive/unbounded) value would silently '
@@ -1407,7 +1467,7 @@ class TestTTLCacheBypassRechecksFreshness:
     ):
         import dashboard.data.mcp_fanout as fanout_mod
 
-        monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
+        monkeypatch.setattr(fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
         cache: TTLCache[str] = TTLCache(ttl_seconds=60.0)
 
         # Guarantee the acquisition times out — the same reach-into-privates
@@ -1448,7 +1508,7 @@ class TestTTLCacheBypassRechecksFreshness:
     ):
         import dashboard.data.mcp_fanout as fanout_mod
 
-        monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
+        monkeypatch.setattr(fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
         cache: TTLCache[str] = TTLCache(ttl_seconds=60.0)
 
         lock = cache._locks.setdefault('k', asyncio.Lock())
@@ -1484,6 +1544,28 @@ async def _named_refresh() -> str:
     return 'value'
 
 
+async def _force_bypass(cache, key, refresh):
+    """Force exactly one bypass for *key*: hold its lock, call get_or_refresh, release.
+
+    Always passes ``cache_ok=False`` so the key never actually warms up —
+    a ``cache_ok=True`` bypass would store a value and let the very next
+    call take the lock-free warm fast path, never touching the lock (or
+    the bypass logging) again.
+    """
+    lock = cache._locks.setdefault(key, asyncio.Lock())
+    await lock.acquire()
+    try:
+        return await asyncio.wait_for(
+            cache.get_or_refresh(key, refresh, cache_ok=lambda v: False), 5.0
+        )
+    finally:
+        lock.release()
+
+
+def _fanout_records(caplog) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.name == 'dashboard.data.mcp_fanout']
+
+
 class TestTTLCacheLockBypassLogging:
     """A lock-acquisition bypass must be VISIBLE, but not a log flood.
 
@@ -1495,34 +1577,16 @@ class TestTTLCacheLockBypassLogging:
     the repeats, WARNING again on recovery.
     """
 
-    @staticmethod
-    async def _force_bypass(cache, key, refresh):
-        """Force exactly one bypass for *key*: hold its lock, call get_or_refresh, release.
-
-        Always passes ``cache_ok=False`` so the key never actually warms up —
-        a ``cache_ok=True`` bypass would store a value and let the very next
-        call take the lock-free warm fast path, never touching the lock (or
-        this logging) again.
-        """
-        lock = cache._locks.setdefault(key, asyncio.Lock())
-        await lock.acquire()
-        try:
-            return await asyncio.wait_for(
-                cache.get_or_refresh(key, refresh, cache_ok=lambda v: False), 5.0
-            )
-        finally:
-            lock.release()
-
     async def test_first_bypass_warns_naming_the_key_and_the_refresh(
         self, monkeypatch, caplog
     ):
         import dashboard.data.mcp_fanout as fanout_mod
 
-        monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
+        monkeypatch.setattr(fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
         cache: TTLCache[str] = TTLCache(ttl_seconds=60.0)
 
         with caplog.at_level(logging.WARNING, logger='dashboard.data.mcp_fanout'):
-            await self._force_bypass(cache, 'my-key', _named_refresh)
+            await _force_bypass(cache, 'my-key', _named_refresh)
 
         warnings = [
             r for r in caplog.records
@@ -1540,12 +1604,12 @@ class TestTTLCacheLockBypassLogging:
     ):
         import dashboard.data.mcp_fanout as fanout_mod
 
-        monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
+        monkeypatch.setattr(fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
         cache: TTLCache[str] = TTLCache(ttl_seconds=60.0)
 
         with caplog.at_level(logging.DEBUG, logger='dashboard.data.mcp_fanout'):
             for _ in range(5):
-                await self._force_bypass(cache, 'k', _named_refresh)
+                await _force_bypass(cache, 'k', _named_refresh)
 
         records = [r for r in caplog.records if r.name == 'dashboard.data.mcp_fanout']
         warnings = [r for r in records if r.levelno == logging.WARNING]
@@ -1565,13 +1629,13 @@ class TestTTLCacheLockBypassLogging:
     ):
         import dashboard.data.mcp_fanout as fanout_mod
 
-        monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
+        monkeypatch.setattr(fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
         monkeypatch.setattr(fanout_mod, '_LOCK_BYPASS_REWARN_EVERY', 3)
         cache: TTLCache[str] = TTLCache(ttl_seconds=60.0)
 
         with caplog.at_level(logging.WARNING, logger='dashboard.data.mcp_fanout'):
             for _ in range(3):
-                await self._force_bypass(cache, 'k', _named_refresh)
+                await _force_bypass(cache, 'k', _named_refresh)
 
         warnings = [
             r for r in caplog.records
@@ -1585,13 +1649,13 @@ class TestTTLCacheLockBypassLogging:
     async def test_streaks_are_tracked_per_key(self, monkeypatch, caplog):
         import dashboard.data.mcp_fanout as fanout_mod
 
-        monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
+        monkeypatch.setattr(fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
         cache: TTLCache[str] = TTLCache(ttl_seconds=60.0)
 
         with caplog.at_level(logging.WARNING, logger='dashboard.data.mcp_fanout'):
-            await self._force_bypass(cache, 'a', _named_refresh)
-            await self._force_bypass(cache, 'a', _named_refresh)  # demoted to DEBUG
-            await self._force_bypass(cache, 'b', _named_refresh)  # independent streak
+            await _force_bypass(cache, 'a', _named_refresh)
+            await _force_bypass(cache, 'a', _named_refresh)  # demoted to DEBUG
+            await _force_bypass(cache, 'b', _named_refresh)  # independent streak
 
         warnings = [
             r for r in caplog.records
@@ -1607,13 +1671,13 @@ class TestTTLCacheLockBypassLogging:
     ):
         import dashboard.data.mcp_fanout as fanout_mod
 
-        monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
+        monkeypatch.setattr(fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
         cache: TTLCache[str] = TTLCache(ttl_seconds=60.0)
         key = 'recovering-key'
 
         with caplog.at_level(logging.WARNING, logger='dashboard.data.mcp_fanout'):
-            await self._force_bypass(cache, key, _named_refresh)
-            await self._force_bypass(cache, key, _named_refresh)  # demoted to DEBUG
+            await _force_bypass(cache, key, _named_refresh)
+            await _force_bypass(cache, key, _named_refresh)  # demoted to DEBUG
 
             # Nobody holds the lock now, so this acquires NORMALLY. cache_ok
             # stays False so the key remains cold and the NEXT call also
@@ -1624,7 +1688,7 @@ class TestTTLCacheLockBypassLogging:
             await cache.get_or_refresh(key, _named_refresh, cache_ok=lambda v: False)
 
             # A later bypass re-arms the opening WARNING.
-            await self._force_bypass(cache, key, _named_refresh)
+            await _force_bypass(cache, key, _named_refresh)
 
         messages = [
             r.getMessage() for r in caplog.records
@@ -1635,18 +1699,39 @@ class TestTTLCacheLockBypassLogging:
             f'the streak needs a visible closing bracket naming the key, got {messages[1]}'
         )
 
+    async def test_a_normal_acquisition_after_n_bypasses_logs_one_recovery_naming_n(
+        self, monkeypatch, caplog
+    ):
+        import dashboard.data.mcp_fanout as fanout_mod
+
+        monkeypatch.setattr(fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
+        cache: TTLCache[str] = TTLCache(ttl_seconds=60.0)
+
+        for _ in range(3):
+            await _force_bypass(cache, 'k', _named_refresh)
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG, logger='dashboard.data.mcp_fanout'):
+            await cache.get_or_refresh('k', _named_refresh, cache_ok=lambda v: False)
+            await cache.get_or_refresh('k', _named_refresh, cache_ok=lambda v: False)
+
+        recoveries = [r for r in _fanout_records(caplog) if 'recovered' in r.getMessage()]
+        assert [r.getMessage() for r in recoveries] == [
+            "lock for key 'k' recovered after 3 consecutive bypass(es)",
+        ], 'one closing bracket per streak, naming its length'
+        assert recoveries[0].levelno == logging.WARNING
+
     async def test_clear_resets_bypass_streak_state(self, monkeypatch, caplog):
         import dashboard.data.mcp_fanout as fanout_mod
 
-        monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
+        monkeypatch.setattr(fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
         cache: TTLCache[str] = TTLCache(ttl_seconds=60.0)
 
-        await self._force_bypass(cache, 'k', _named_refresh)
+        await _force_bypass(cache, 'k', _named_refresh)
         cache.clear()
         caplog.clear()  # drop the opening WARNING captured above
 
         with caplog.at_level(logging.WARNING, logger='dashboard.data.mcp_fanout'):
-            await self._force_bypass(cache, 'k', _named_refresh)
+            await _force_bypass(cache, 'k', _named_refresh)
 
         warnings = [
             r for r in caplog.records
@@ -1659,55 +1744,52 @@ class TestTTLCacheLockBypassLogging:
 
 
 class TestTTLCacheBypassStreaksPruning:
-    """A bypass-streak counter must not outlive both its lock and its value.
+    """A bypass streak must not outlive both its lock and its value.
 
-    Before this, ``_bypass_streaks`` was only ever cleared wholesale by
-    ``clear()`` -- nothing pruned individual keys. ``_note_lock_acquired``
-    pops a key only on a NORMAL cold acquisition, and a key that self-heals
-    via a bypassed store is thereafter served from the warm path, so its
-    streak entry would survive indefinitely. This contradicts the class
-    docstring's "Key space is bounded by disuse, not by cardinality" claim
-    for this third per-key dict (task 3857 review, extended here).
+    ``_note_lock_acquired`` closes a streak only on a NORMAL cold
+    acquisition, and a key that self-heals via a bypassed store is thereafter
+    served from the warm path, so without a prune its streak would survive
+    indefinitely. This contradicts the class docstring's "Key space is
+    bounded by disuse, not by cardinality" claim (task 3857 review, extended
+    here). A pruned streak is observable as its re-armed opening WARNING.
     """
 
     async def test_a_bypass_streak_is_pruned_once_its_lock_and_value_are_both_gone(
-        self, monkeypatch
+        self, monkeypatch, caplog
     ):
         import dashboard.data.mcp_fanout as fanout_mod
 
-        monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
+        monkeypatch.setattr(fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
         cache: TTLCache[str] = TTLCache(ttl_seconds=60.0)
 
-        # Force one bypass for 'k' (cache_ok=False so nothing is stored and
-        # the key stays cold), leaving an open streak entry behind.
-        lock = cache._locks.setdefault('k', asyncio.Lock())
-        await lock.acquire()
-        try:
-            await asyncio.wait_for(
-                cache.get_or_refresh('k', _named_refresh, cache_ok=lambda v: False),
-                5.0,
-            )
-        finally:
-            lock.release()
-
-        assert cache._bypass_streaks.get('k') == 1, 'precondition: an open streak exists'
+        with caplog.at_level(logging.DEBUG, logger='dashboard.data.mcp_fanout'):
+            await _force_bypass(cache, 'k', _named_refresh)
+        (opening,) = _fanout_records(caplog)
+        assert opening.levelno == logging.WARNING, 'precondition: a streak opened'
+        lock = cache._locks['k']
         assert not lock.locked(), 'precondition: the lock was released'
         assert not getattr(lock, '_waiters', None), 'precondition: nobody is queued'
         assert 'k' not in cache._store, 'precondition: nothing cacheable was stored'
 
         cache._evict_expired()
-
         assert 'k' not in cache._locks, 'precondition: the idle lock is reclaimed'
-        assert 'k' not in cache._bypass_streaks, (
-            'a bypass streak for a key with no live lock and no cached value '
-            'must be pruned, not left to persist forever'
-        )
 
-    async def test_a_streak_survives_while_its_lock_is_still_live(self, monkeypatch):
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG, logger='dashboard.data.mcp_fanout'):
+            await _force_bypass(cache, 'k', _named_refresh)
+        (next_bypass,) = _fanout_records(caplog)
+        assert next_bypass.levelno == logging.WARNING, (
+            'a bypass streak for a key with no live lock and no cached value '
+            'must be pruned, so the next bypass opens a fresh streak at '
+            f'WARNING rather than repeating at DEBUG; got {next_bypass.getMessage()}'
+        )
+        assert '(1 consecutive)' in next_bypass.getMessage()
+
+    async def test_a_streak_survives_while_its_lock_is_still_live(self, monkeypatch, caplog):
         """The prune must not fire early and demote an ACTIVE streak's next warning."""
         import dashboard.data.mcp_fanout as fanout_mod
 
-        monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
+        monkeypatch.setattr(fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
         cache: TTLCache[str] = TTLCache(ttl_seconds=60.0)
 
         lock = cache._locks.setdefault('k', asyncio.Lock())
@@ -1717,17 +1799,24 @@ class TestTTLCacheBypassStreaksPruning:
                 cache.get_or_refresh('k', _named_refresh, cache_ok=lambda v: False),
                 5.0,
             )
-            assert cache._bypass_streaks.get('k') == 1
 
             # An unrelated cold miss triggers a sweep while 'k's lock is
             # STILL held by this test.
             await cache.get_or_refresh('other', _named_refresh)
 
-            assert 'k' in cache._bypass_streaks, (
+            caplog.clear()
+            with caplog.at_level(logging.DEBUG, logger='dashboard.data.mcp_fanout'):
+                await asyncio.wait_for(
+                    cache.get_or_refresh('k', _named_refresh, cache_ok=lambda v: False),
+                    5.0,
+                )
+            (next_bypass,) = _fanout_records(caplog)
+            assert next_bypass.levelno == logging.DEBUG, (
                 "a streak whose lock is still live must survive the sweep -- "
                 "pruning it here would demote the next bypass's WARNING to "
                 "DEBUG for a wedge that never actually recovered"
             )
+            assert '(2 consecutive)' in next_bypass.getMessage()
         finally:
             lock.release()
 
@@ -1750,7 +1839,7 @@ class TestTTLCacheBoundsBypassConcurrency:
     ):
         import dashboard.data.mcp_fanout as fanout_mod
 
-        monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
+        monkeypatch.setattr(fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
         cache: TTLCache[str] = TTLCache(ttl_seconds=60.0)
         calls = {'n': 0}
         entered = asyncio.Event()
@@ -1805,7 +1894,7 @@ class TestTTLCacheBoundsBypassConcurrency:
             # because the constant is read as a module global at call time
             # (the _FANOUT_REWARN_EVERY idiom), so the raise takes effect
             # on the very next read.
-            monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 5.0)
+            monkeypatch.setattr(fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', 5.0)
 
             more = [
                 asyncio.create_task(
@@ -1853,10 +1942,10 @@ class TestTTLCacheBoundedBypassInheritance:
     ``cache._bypass_tasks['k']`` stayed pending. Confirmed.
 
     Invariant pinned here: a caller waits at most
-    ``_LOCK_ACQUIRE_TIMEOUT_SECONDS`` on the lock, and at most that again on
+    ``LOCK_ACQUIRE_TIMEOUT_SECONDS`` on the lock, and at most that again on
     any single refresh it did not start -- and never on one already known
     to have outlived that bound. Every method monkeypatches
-    ``_LOCK_ACQUIRE_TIMEOUT_SECONDS`` to 0.05 and uses the REAL clock.
+    ``LOCK_ACQUIRE_TIMEOUT_SECONDS`` to 0.05 and uses the REAL clock.
     These tests deliberately create tasks that never complete -- on the
     pre-fix code the pile is larger (a joiner that should have been
     promoted instead hangs forever too) -- so teardown cancels every
@@ -1923,7 +2012,7 @@ class TestTTLCacheBoundedBypassInheritance:
         """
         import dashboard.data.mcp_fanout as fanout_mod
 
-        monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
+        monkeypatch.setattr(fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
         cache: TTLCache[str] = TTLCache(ttl_seconds=60.0)
         calls = {'n': 0}
         entered = asyncio.Event()
@@ -1979,7 +2068,7 @@ class TestTTLCacheBoundedBypassInheritance:
         """
         import dashboard.data.mcp_fanout as fanout_mod
 
-        monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
+        monkeypatch.setattr(fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
         cache: TTLCache[str] = TTLCache(ttl_seconds=60.0)
         _refresh, entered, calls = self._always_wedging_refresh()
 
@@ -2032,7 +2121,7 @@ class TestTTLCacheBoundedBypassInheritance:
         """
         import dashboard.data.mcp_fanout as fanout_mod
 
-        monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
+        monkeypatch.setattr(fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
         cache: TTLCache[str] = TTLCache(ttl_seconds=60.0)
         _refresh, entered, calls = self._always_wedging_refresh()
 
@@ -2067,11 +2156,15 @@ class TestTTLCacheBoundedBypassInheritance:
                 f'here, so it lands at DEBUG under the existing throttle, '
                 f'got levels {[logging.getLevelName(r.levelno) for r in rearm_records]}'
             )
-            assert cache._bypass_streaks.get('k', 0) > 2, (
+            rearm_counts = [
+                int(count)
+                for r in rearm_records
+                for count in re.findall(r'\((\d+) consecutive\)', r.getMessage())
+            ]
+            assert rearm_counts and max(rearm_counts) > 2, (
                 'the re-arm must be counted through the same per-key streak '
                 "counter as the two lock-acquisition timeouts (second's and "
-                f"third's), not a separate uncounted path; streak="
-                f"{cache._bypass_streaks.get('k')}"
+                f"third's), not a separate uncounted path; counts={rearm_counts}"
             )
         finally:
             current = cache._bypass_tasks.get('k')
@@ -2095,7 +2188,7 @@ class TestTTLCacheBoundedBypassInheritance:
         """
         import dashboard.data.mcp_fanout as fanout_mod
 
-        monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
+        monkeypatch.setattr(fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
         cache: TTLCache[str] = TTLCache(ttl_seconds=60.0)
         calls = {'n': 0}
         release = asyncio.Event()
@@ -2126,7 +2219,7 @@ class TestTTLCacheBoundedBypassInheritance:
             )
             assert (
                 calls['n']
-                <= 2 + elapsed / fanout_mod._LOCK_ACQUIRE_TIMEOUT_SECONDS
+                <= 2 + elapsed / fanout_mod.LOCK_ACQUIRE_TIMEOUT_SECONDS
             ), (
                 f"at most about one new refresh per bound-window is "
                 f"expected, got {calls['n']} over {elapsed:.3f}s"
@@ -2165,10 +2258,18 @@ class TestTTLCacheBoundsLiveBypassesPerKey:
     a rate bound holds forever while the TOTAL still diverges. These tests
     assert the TOTAL, over many bound-windows.
 
-    Every method monkeypatches ``_LOCK_ACQUIRE_TIMEOUT_SECONDS`` to a small
-    value and uses the REAL clock. They deliberately create tasks that
-    never complete, so teardown cancels everything outstanding.
+    Every method monkeypatches ``LOCK_ACQUIRE_TIMEOUT_SECONDS`` to
+    ``BOUND_SECONDS``, runs on
+    shared/src/shared/testing_virtual_clock.py::virtual_clock_test and
+    drives callers by count via ``_drive_callers``, so a host stall can only
+    speed up the re-arm chain, never stop it short. They deliberately
+    create tasks that never complete, so teardown cancels everything
+    outstanding.
     """
+
+    BOUND_SECONDS = 0.02
+    CALLER_INTERVAL_SECONDS = BOUND_SECONDS / 2
+    HOST_STALL_SECONDS = 0.35
 
     @staticmethod
     async def _cancel_all(*tasks):
@@ -2178,6 +2279,19 @@ class TestTTLCacheBoundsLiveBypassesPerKey:
         if live:
             await asyncio.gather(*live, return_exceptions=True)
 
+    @classmethod
+    async def _drive_callers(cls, cache, key, refresh, *, count):
+        """Start *count* callers of *key*, one every half bound-window of LOOP time.
+
+        The count, not a host clock, fixes how many arrive.
+        """
+        waiters = []
+        for _ in range(count):
+            waiters.append(asyncio.create_task(cache.get_or_refresh(key, refresh)))
+            await asyncio.sleep(cls.CALLER_INTERVAL_SECONDS)
+        return waiters
+
+    @virtual_clock_test
     async def test_total_live_refreshes_stay_under_the_cap_across_many_windows(
         self, monkeypatch
     ):
@@ -2190,7 +2304,9 @@ class TestTTLCacheBoundsLiveBypassesPerKey:
         """
         import dashboard.data.mcp_fanout as fanout_mod
 
-        monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.02)
+        monkeypatch.setattr(
+            fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', self.BOUND_SECONDS
+        )
         # Pinned explicitly, and asserted against the LITERAL below rather
         # than against the constant: an assertion phrased as
         # `calls['n'] <= fanout_mod._MAX_LIVE_BYPASSES_PER_KEY` is vacuous
@@ -2217,18 +2333,16 @@ class TestTTLCacheBoundsLiveBypassesPerKey:
             # ~15 bound-windows, with fresh callers arriving throughout --
             # far more than enough for the pre-fix one-per-window growth to
             # blow past the cap.
-            start = time.monotonic()
-            while time.monotonic() - start < 0.30:
-                waiters.append(
-                    asyncio.create_task(cache.get_or_refresh('k', _refresh))
-                )
-                await asyncio.sleep(0.01)
-            elapsed = time.monotonic() - start
-            windows = elapsed / fanout_mod._LOCK_ACQUIRE_TIMEOUT_SECONDS
+            loop = asyncio.get_running_loop()
+            start = loop.time()
+            waiters = await self._drive_callers(cache, 'k', _refresh, count=30)
+            elapsed = loop.time() - start
+            windows = elapsed / fanout_mod.LOCK_ACQUIRE_TIMEOUT_SECONDS
 
             assert windows >= 5, (
-                f'precondition: the run must cover several bound-windows to '
-                f'distinguish a TOTAL bound from a RATE bound, got {windows:.1f}'
+                f'precondition: the driven callers must span several '
+                f'bound-windows of loop time to distinguish a TOTAL bound '
+                f'from a RATE bound -- raise count, got {windows:.1f}'
             )
             assert calls['n'] <= 3, (
                 'a wedged key must never start more than 3 live refreshes '
@@ -2244,6 +2358,7 @@ class TestTTLCacheBoundsLiveBypassesPerKey:
             lock.release()
             await self._cancel_all(*waiters, *cache._live_bypasses.get('k', []))
 
+    @virtual_clock_test
     async def test_the_cap_is_per_key_so_a_wedge_cannot_starve_other_keys(
         self, monkeypatch
     ):
@@ -2255,7 +2370,9 @@ class TestTTLCacheBoundsLiveBypassesPerKey:
         """
         import dashboard.data.mcp_fanout as fanout_mod
 
-        monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.02)
+        monkeypatch.setattr(
+            fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', self.BOUND_SECONDS
+        )
         cache: TTLCache[str] = TTLCache(ttl_seconds=60.0)
         wedged = asyncio.Event()  # never set
 
@@ -2271,14 +2388,9 @@ class TestTTLCacheBoundsLiveBypassesPerKey:
 
         waiters = []
         try:
-            start = time.monotonic()
-            while time.monotonic() - start < 0.20:
-                waiters.append(
-                    asyncio.create_task(
-                        cache.get_or_refresh('wedged', _wedging_refresh)
-                    )
-                )
-                await asyncio.sleep(0.01)
+            waiters = await self._drive_callers(
+                cache, 'wedged', _wedging_refresh, count=20
+            )
 
             assert cache._live_bypasses.get('wedged'), (
                 'precondition: the wedged key must have live bypasses pinned'
@@ -2297,6 +2409,7 @@ class TestTTLCacheBoundsLiveBypassesPerKey:
             wedged_lock.release()
             await self._cancel_all(*waiters, *cache._live_bypasses.get('wedged', []))
 
+    @virtual_clock_test
     async def test_declining_to_re_arm_at_the_cap_is_logged(self, monkeypatch, caplog):
         """A silent cap would hide the next occurrence.
 
@@ -2305,14 +2418,24 @@ class TestTTLCacheBoundsLiveBypassesPerKey:
         the cap is a distinct, operator-relevant state -- the key is now
         deliberately NOT getting fresh attempts -- so it gets its own
         worded record, throttled through the same per-key streak counter.
+
+        The first refresh stalls the host for ``HOST_STALL_SECONDS``, so a
+        caller driver bounded by wall-clock time fails here on every run.
         """
         import dashboard.data.mcp_fanout as fanout_mod
 
-        monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.02)
+        monkeypatch.setattr(
+            fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', self.BOUND_SECONDS
+        )
+        monkeypatch.setattr(fanout_mod, '_MAX_LIVE_BYPASSES_PER_KEY', 3)
         cache: TTLCache[str] = TTLCache(ttl_seconds=60.0)
+        calls = {'n': 0}
         wedged = asyncio.Event()  # never set
 
         async def _refresh():
+            calls['n'] += 1
+            if calls['n'] == 1:
+                time.sleep(self.HOST_STALL_SECONDS)
             await wedged.wait()
             raise AssertionError('unreachable: the wedged event is never set')
 
@@ -2322,13 +2445,13 @@ class TestTTLCacheBoundsLiveBypassesPerKey:
         waiters = []
         try:
             with caplog.at_level(logging.DEBUG, logger='dashboard.data.mcp_fanout'):
-                start = time.monotonic()
-                while time.monotonic() - start < 0.30:
-                    waiters.append(
-                        asyncio.create_task(cache.get_or_refresh('k', _refresh))
-                    )
-                    await asyncio.sleep(0.01)
+                waiters = await self._drive_callers(cache, 'k', _refresh, count=30)
 
+            assert calls['n'] == 3, (
+                'precondition: the key must reach the live-bypass cap (3 '
+                'started refreshes) before a decline can be logged, got '
+                f"{calls['n']}"
+            )
             records = [
                 r for r in caplog.records if r.name == 'dashboard.data.mcp_fanout'
             ]
@@ -2350,6 +2473,7 @@ class TestTTLCacheBoundsLiveBypassesPerKey:
             lock.release()
             await self._cancel_all(*waiters, *cache._live_bypasses.get('k', []))
 
+    @virtual_clock_test
     async def test_a_finished_bypass_frees_a_cap_slot(self, monkeypatch):
         """The cap counts LIVE work, not lifetime attempts.
 
@@ -2361,7 +2485,9 @@ class TestTTLCacheBoundsLiveBypassesPerKey:
         """
         import dashboard.data.mcp_fanout as fanout_mod
 
-        monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.02)
+        monkeypatch.setattr(
+            fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', self.BOUND_SECONDS
+        )
         monkeypatch.setattr(fanout_mod, '_MAX_LIVE_BYPASSES_PER_KEY', 3)
         cache: TTLCache[str] = TTLCache(ttl_seconds=60.0)
         calls = {'n': 0}
@@ -2377,12 +2503,7 @@ class TestTTLCacheBoundsLiveBypassesPerKey:
 
         waiters = []
         try:
-            start = time.monotonic()
-            while time.monotonic() - start < 0.20:
-                waiters.append(
-                    asyncio.create_task(cache.get_or_refresh('k', _refresh))
-                )
-                await asyncio.sleep(0.01)
+            waiters = await self._drive_callers(cache, 'k', _refresh, count=20)
 
             assert calls['n'] <= 3
 
@@ -2436,7 +2557,7 @@ class TestTTLCacheEvictsDeadBypassEntries:
     ``monkeypatch.setattr(fanout_mod, 'time', types.SimpleNamespace(monotonic=...))``
     (module-local per pre-1) -- so the entry's ``started_at`` and the
     sweep's ``now`` read the SAME clock and stay self-consistent, while
-    asyncio's own timers (and thus ``_LOCK_ACQUIRE_TIMEOUT_SECONDS`` itself)
+    asyncio's own timers (and thus ``LOCK_ACQUIRE_TIMEOUT_SECONDS`` itself)
     keep running on the real clock.
     """
 
@@ -2445,7 +2566,7 @@ class TestTTLCacheEvictsDeadBypassEntries:
     ):
         import dashboard.data.mcp_fanout as fanout_mod
 
-        monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
+        monkeypatch.setattr(fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
         cache: TTLCache[str] = TTLCache(ttl_seconds=lambda: 20.0)
         clock = {'t': 0.0}
         monkeypatch.setattr(
@@ -2463,7 +2584,7 @@ class TestTTLCacheEvictsDeadBypassEntries:
         # Hold key 'a''s lock directly so the caller below times out
         # acquiring it and becomes the bypass creator -- the same idiom
         # TestTTLCacheBypassRechecksFreshness already uses. The REAL clock
-        # still drives _LOCK_ACQUIRE_TIMEOUT_SECONDS (mcp_fanout's own
+        # still drives LOCK_ACQUIRE_TIMEOUT_SECONDS (mcp_fanout's own
         # `time` name is stubbed, not asyncio's loop clock -- see pre-1).
         lock = cache._locks.setdefault('a', asyncio.Lock())
         await lock.acquire()
@@ -2510,7 +2631,7 @@ class TestTTLCacheEvictsDeadBypassEntries:
         """
         import dashboard.data.mcp_fanout as fanout_mod
 
-        monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
+        monkeypatch.setattr(fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
         cache: TTLCache[str] = TTLCache(ttl_seconds=lambda: 20.0)
         clock = {'t': 0.0}
         monkeypatch.setattr(
@@ -2570,7 +2691,7 @@ class TestTTLCacheEvictsDeadBypassEntries:
         """
         import dashboard.data.mcp_fanout as fanout_mod
 
-        monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
+        monkeypatch.setattr(fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
         cache: TTLCache[str] = TTLCache(ttl_seconds=60.0)
 
         lock = cache._locks.setdefault('a', asyncio.Lock())
@@ -2607,7 +2728,7 @@ class TestTTLCacheSweepsOnTheBypassPath:
     async def test_a_bypass_reclaims_an_unrelated_ancient_entry(self, monkeypatch):
         import dashboard.data.mcp_fanout as fanout_mod
 
-        monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
+        monkeypatch.setattr(fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
         cache: TTLCache[str] = TTLCache(ttl_seconds=lambda: 20.0)
         clock = {'t': 0.0}
         monkeypatch.setattr(
@@ -2621,7 +2742,7 @@ class TestTTLCacheSweepsOnTheBypassPath:
 
         # Hold the target key's lock directly so the bypass path fires -- the
         # same idiom TestTTLCacheBypassRechecksFreshness already uses. The
-        # REAL clock still drives _LOCK_ACQUIRE_TIMEOUT_SECONDS (mcp_fanout's
+        # REAL clock still drives LOCK_ACQUIRE_TIMEOUT_SECONDS (mcp_fanout's
         # own `time` name is stubbed, not asyncio's loop clock -- see pre-1).
         lock = cache._locks.setdefault('k', asyncio.Lock())
         await lock.acquire()
@@ -2661,7 +2782,7 @@ class TestTTLCacheBypassCannotClobberANewerValue:
     ):
         import dashboard.data.mcp_fanout as fanout_mod
 
-        monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
+        monkeypatch.setattr(fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
         cache: TTLCache[str] = TTLCache(ttl_seconds=60.0)
 
         original_entered = asyncio.Event()
@@ -2752,7 +2873,7 @@ class TestTTLCacheDetachedRefreshReaping:
     ):
         import dashboard.data.mcp_fanout as fanout_mod
 
-        monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
+        monkeypatch.setattr(fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
         cache: TTLCache[str] = TTLCache(ttl_seconds=60.0)
         bypass, caller = await wedge_one_bypass(cache, 'k')
         assert not bypass.done(), 'precondition: the bypass is genuinely in flight'
@@ -2827,7 +2948,7 @@ class TestTTLCacheReapSurvivesAHostileUnwind:
     ):
         import dashboard.data.mcp_fanout as fanout_mod
 
-        monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
+        monkeypatch.setattr(fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
         cache: TTLCache[str] = TTLCache(ttl_seconds=60.0)
 
         # Hostile first: the roster is built in key-insertion order, so this
@@ -2908,7 +3029,7 @@ class TestTTLCacheReapDoesNotWaitForeverForACleanupThatWontUnwind:
     ):
         import dashboard.data.mcp_fanout as fanout_mod
 
-        monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
+        monkeypatch.setattr(fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
         monkeypatch.setattr(fanout_mod, '_REAP_UNWIND_TIMEOUT_SECONDS', 0.2)
         cache: TTLCache[str] = TTLCache(ttl_seconds=60.0)
 
@@ -3019,7 +3140,7 @@ class TestTTLCacheReapIsScopedToTheRunningLoop:
     ):
         import dashboard.data.mcp_fanout as fanout_mod
 
-        monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
+        monkeypatch.setattr(fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
         cache: TTLCache[str] = TTLCache(ttl_seconds=60.0)
 
         foreign = self._seed_bypass_on_a_closed_loop(cache, 'from-a-dead-loop')
@@ -3124,7 +3245,7 @@ class TestTTLCacheSparesABypassRunningOnAnotherLiveLoop:
     ):
         import dashboard.data.mcp_fanout as fanout_mod
 
-        monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
+        monkeypatch.setattr(fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
         cache: TTLCache[str] = TTLCache(ttl_seconds=60.0)
 
         with self._a_loop_running_in_another_thread() as foreign_loop:
@@ -3199,7 +3320,7 @@ class TestReapIsolatesEachCache:
     ):
         import dashboard.data.mcp_fanout as fanout_mod
 
-        monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
+        monkeypatch.setattr(fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
         # Bound to a local on purpose: the registry is a WeakSet, so an
         # unreferenced cache drops straight back out of it and the sweep never
         # meets the exploder at all.

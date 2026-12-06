@@ -16,11 +16,12 @@ fixes that:
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _git_fixtures import RepoSeed, seed_repo
+from _unreadable_head import make_head_unreadable
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.artifacts import TaskArtifacts
@@ -28,6 +29,8 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # step-1 RED: GitOps.get_commit_changed_files
@@ -37,28 +40,16 @@ from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 # git_repo/config/git_ops fixtures.
 
 
+# Ignoring .task/ keeps GitOps.commit's `git add -A` from staging .task/metadata.json,
+# which a reconcile test's `git reset --hard <base>` would wipe, breaking read_base_commit().
+_TASK_IGNORING_LIB_SEED = RepoSeed(
+    files=(('.gitignore', '.task/\n'), ('lib.py', 'x = 1\n')), message='Initial',
+)
+
+
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_init_repo(repo))
-    return repo
-
-
-async def _init_repo(repo: Path) -> None:
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    # Mirror this repo's root .gitignore `.task/` entry (see
-    # GitOps.commit's / GitOps.has_uncommitted_work's docstrings): without
-    # this, `git add -A` in git_ops.commit() would stage .task/metadata.json
-    # into the test's real commits, and the reconcile tests' `git reset
-    # --hard <base>` (simulating a rebase orphaning a commit) would then
-    # wipe .task/ along with it — silently breaking read_base_commit().
-    (repo / '.gitignore').write_text('.task/\n')
-    (repo / 'lib.py').write_text('x = 1\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial'], cwd=repo)
+    return seed_repo(tmp_path / 'repo', _TASK_IGNORING_LIB_SEED)
 
 
 @pytest.fixture
@@ -108,7 +99,7 @@ class TestGetCommitChangedFiles:
         result = await git_ops.get_commit_changed_files(root_sha)
 
         # The root commit ("Initial") introduces both the fixture's
-        # .gitignore and lib.py — see _init_repo.
+        # .gitignore and lib.py — see _TASK_IGNORING_LIB_SEED.
         assert sorted(result) == ['.gitignore', 'lib.py']
 
     async def test_nonexistent_sha_returns_empty_list(self, git_repo, git_ops):
@@ -357,6 +348,33 @@ class TestReconcileDoneStepCommits:
         await workflow._reconcile_done_step_commits()  # must not raise
 
         assert artifacts.read_plan()['steps'][0]['commit'] == 'deadbeef'
+
+    async def test_unreadable_head_files_no_escalation_and_persists_nothing(
+        self, config, git_ops, task_assignment,
+    ):
+        """An unreadable worktree HEAD (unborn branch: ``git rev-parse HEAD``
+        exits 128) must not make every done step look orphaned (task 4068)."""
+        wt_info = await git_ops.create_worktree(task_assignment.task_id)
+        wt = wt_info.path
+        escalation_queue = MagicMock()
+        escalation_queue.make_id.return_value = 'esc-42-1'
+        workflow, artifacts = _make_workflow(
+            config, git_ops, task_assignment, wt, escalation_queue=escalation_queue,
+        )
+        artifacts.update_base_commit(wt_info.base_commit)
+
+        (wt / 'feature.py').write_text('implementation\n')
+        step_commit = await git_ops.commit(wt, 'feat: GREEN — step-1 implementation')
+        assert step_commit, 'Setup: expected a real commit to be made'
+
+        workflow.plan = _write_done_step_plan(artifacts, 'step-1', step_commit)
+        await make_head_unreadable(wt)
+
+        await workflow._reconcile_done_step_commits()
+
+        escalation_queue.submit.assert_not_called()
+        assert artifacts.read_emitted_step_escalations() == set()
+        assert artifacts.read_plan()['steps'][0]['commit'] == step_commit
 
     # -----------------------------------------------------------------
     # step-5 RED: flag-for-review (non-blocking info escalation) branch

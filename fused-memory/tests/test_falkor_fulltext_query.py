@@ -22,14 +22,18 @@ import inspect
 from typing import TYPE_CHECKING, cast
 
 import pytest
+from _query_recorder import recording_driver
 from graphiti_core.driver.falkordb_driver import STOPWORDS, FalkorDriver
 from graphiti_core.search import search_utils
 from graphiti_core.search.search_filters import SearchFilters
 
 from fused_memory.backends import graphiti_client
 from fused_memory.backends.falkor_fulltext import (
+    EdgeFulltextQueries,
+    build_edge_queries,
     build_query,
     escape_group_id,
+    is_identifier_term,
     is_searchable_term,
 )
 from fused_memory.backends.graphiti_client import _MultiTenantFalkorDriver
@@ -431,14 +435,6 @@ EMPTY_TERM_CORPUS: list[str] = [
 ]
 
 
-class _QueryIssued(Exception):
-    """Raised by the recording driver the instant a query reaches the database.
-
-    Makes "a query was issued" observable in BOTH directions: the negative test
-    asserts it never fires, the positive control asserts it does.
-    """
-
-
 class TestEmptyTermListShortCircuits:
     """The second failure mode: an empty operand group ``()`` is also unparseable.
 
@@ -447,24 +443,6 @@ class TestEmptyTermListShortCircuits:
     ``(@group_id:"dark_factory") ()`` and RediSearch rejects that too.  So the
     repair has to short-circuit, not merely filter.
     """
-
-    @staticmethod
-    def _recording_driver() -> tuple[_MultiTenantFalkorDriver, list[str]]:
-        """A hardened driver that records-and-raises instead of querying.
-
-        Returns the driver and the list its query method appends the built
-        RediSearch query to.  No connection is opened and nothing is stubbed
-        except ``execute_query``, so the assembly path under test is the real one.
-        """
-        driver = object.__new__(_MultiTenantFalkorDriver)
-        issued: list[str] = []
-
-        async def _record(*_args: object, **kwargs: object):
-            issued.append(cast('str', kwargs.get('query')))
-            raise _QueryIssued
-
-        driver.execute_query = _record  # pyright: ignore[reportAttributeAccessIssue]
-        return driver, issued
 
     @pytest.mark.parametrize('text', EMPTY_TERM_CORPUS)
     def test_empty_term_list_returns_the_no_query_sentinel(self, text: str) -> None:
@@ -505,12 +483,12 @@ class TestEmptyTermListShortCircuits:
         survived somewhere the short-circuit no longer runs.
 
         No connection is opened.  ``provider`` and ``search_interface`` are class
-        attributes (measured: ``GraphProvider.FALKORDB`` and ``None``), so
+        attributes (``GraphProvider.FALKORDB`` and ``FalkorEdgeSearch``, which
+        delegates ``node_fulltext_search`` to graphiti's built-in branch), so
         ``object.__new__`` is enough for ``fulltext_query()`` to route through our
-        hardened ``build_fulltext_query`` and for the non-``search_interface``
-        branch to execute.
+        hardened ``build_fulltext_query`` and for the built-in branch to execute.
         """
-        driver, issued = self._recording_driver()
+        driver, issued = recording_driver(_MultiTenantFalkorDriver)
 
         result = await search_utils.node_fulltext_search(
             driver, 'the and of', SearchFilters(), ['dark_factory']
@@ -535,15 +513,15 @@ class TestEmptyTermListShortCircuits:
         query issuance for searchable content is what makes the zero-call
         assertion mean "the sentinel short-circuited" rather than "nothing ran".
         """
-        driver, issued = self._recording_driver()
+        driver, issued = recording_driver(_MultiTenantFalkorDriver)
 
-        with pytest.raises(_QueryIssued):
-            await search_utils.node_fulltext_search(
-                driver, 'note RediSearch 3334', SearchFilters(), ['dark_factory']
-            )
+        await search_utils.node_fulltext_search(
+            driver, 'note RediSearch 3334', SearchFilters(), ['dark_factory']
+        )
 
-        assert len(issued) == 1
-        assert issued[0] == '(@group_id:"dark_factory") (note | RediSearch | 3334)'
+        assert [query.params['query'] for query in issued] == [
+            '(@group_id:"dark_factory") (note | RediSearch | 3334)'
+        ]
 
     def test_upstream_by_contrast_emits_the_unparseable_empty_group(self) -> None:
         """Baseline proving the short-circuit is load-bearing, not decorative.
@@ -664,3 +642,70 @@ class TestMultiTenantDriverWiring:
         """The 128 default must reach ``build_query``, not be silently unbounded."""
         long_text = ' '.join(f'w{i}' for i in range(200))
         assert self._driver().build_fulltext_query(long_text, ['g']) == ''
+
+
+class TestIsIdentifierTerm:
+    """A term carrying a digit is an identifier: a task id, a sha, ``C1``."""
+
+    @pytest.mark.parametrize('term', ['877', 'C1', '3ef4c09f', '٣'])
+    def test_digit_bearing_terms_are_identifiers(self, term: str) -> None:
+        assert is_identifier_term(term)
+
+    @pytest.mark.parametrize('term', ['alpha', '_'])
+    def test_digit_free_terms_are_not_identifiers(self, term: str) -> None:
+        assert not is_identifier_term(term)
+
+
+class TestBuildEdgeQueries:
+    """The edge BM25 leg's two RediSearch queries, from ALREADY-sanitized text."""
+
+    def test_union_carries_the_group_filter(self) -> None:
+        assert build_edge_queries('alpha beta', ['g'], 128).union == '(@group_id:"g") (alpha | beta)'
+
+    @pytest.mark.parametrize(
+        'text',
+        [
+            'task 3334 note about RediSearch',
+            'the quick brown fox',
+            'Please note _ is the Python throwaway variable',
+            'café naïve 日本語 note',
+        ],
+    )
+    @pytest.mark.parametrize('group_ids', [['dark_factory'], None])
+    def test_union_is_build_query(self, text: str, group_ids: list[str] | None) -> None:
+        assert build_edge_queries(text, group_ids, 128).union == build_query(text, group_ids, 128)
+
+    def test_union_keeps_the_unsearchable_term_hardening(self) -> None:
+        assert build_edge_queries('note _ alpha', None, 128).union == ' (note | alpha)'
+
+    @pytest.mark.parametrize(
+        ('text', 'intersection'),
+        [
+            ('task 877 context and related decisions', '(877)'),
+            ('why are graphiti edges 3ef4c09f and 912e58e8 orphaned', '(3ef4c09f 912e58e8)'),
+            ('esc 2184 1', '(2184 1)'),
+            ('task context and related decisions', ''),
+        ],
+    )
+    def test_identifiers_intersect_the_digit_bearing_terms_in_query_order(
+        self, text: str, intersection: str
+    ) -> None:
+        assert build_edge_queries(text, ['g'], 128).intersection == intersection
+
+    def test_an_intersection_without_a_union_is_refused(self) -> None:
+        with pytest.raises(ValueError, match='without a union'):
+            EdgeFulltextQueries(union='', intersection='(877)')
+
+    def test_no_searchable_term_gives_no_queries(self) -> None:
+        assert build_edge_queries('the and of', ['g'], 128) == EdgeFulltextQueries(
+            union='', intersection=''
+        )
+
+    def test_63_terms_survive_the_length_guard_with_one_group(self) -> None:
+        queries = build_edge_queries(' '.join(f'w{i}' for i in range(63)), ['g'], 128)
+        assert queries.union != ''
+        assert queries.intersection != ''
+
+    def test_the_identifier_tier_dies_with_an_over_length_union(self) -> None:
+        queries = build_edge_queries(' '.join(f'w{i}' for i in range(64)), ['g'], 128)
+        assert queries == EdgeFulltextQueries(union='', intersection='')

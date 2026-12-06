@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _orch_helpers import pydantic_spec
 
-from orchestrator.artifacts import ReviewAggregation
+from orchestrator.artifacts import ReviewAggregation, TaskArtifacts
 from orchestrator.config import OrchestratorConfig
 from orchestrator.workflow import TaskWorkflow
 
@@ -188,8 +188,8 @@ class TestAdjudicateResettled:
         ``_invoke`` must therefore carry no verdict tooling and pass the
         decisions schema.
         """
+        from orchestrator.agents.resettled_adjudicator import RESETTLED_ADJUDICATOR
         from orchestrator.agents.roles import REVIEWER_COMPREHENSIVE
-        from orchestrator.workflow import _RESETTLED_ADJUDICATOR
 
         wf = _make_workflow(tmp_path=tmp_path)
         wf._invoke = AsyncMock(return_value=_result(
@@ -200,7 +200,7 @@ class TestAdjudicateResettled:
         assert wf._invoke.await_args is not None, 'adjudicator never invoked'
         role = wf._invoke.await_args.args[0]
         # Identity + the specific properties that make StructuredOutput reachable.
-        assert role is _RESETTLED_ADJUDICATOR
+        assert role is RESETTLED_ADJUDICATOR
         assert role is not REVIEWER_COMPREHENSIVE
         # No verdict tooling (indeed no MCP family at all), so `_invoke` wires no
         # verdict-tools server, and an empty allowed_tools means the synthetic
@@ -242,8 +242,7 @@ class TestSuppressResettledSuggestions:
 
     @staticmethod
     def _with_artifacts(wf, root):
-        wf.artifacts = MagicMock()
-        wf.artifacts.root = root
+        wf.artifacts = TaskArtifacts(root / 'wt', root)
         return wf
 
     async def test_round_zero_is_noop(self, tmp_path):

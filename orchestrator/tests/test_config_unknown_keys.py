@@ -97,6 +97,15 @@ def test_unknown_nested_key_under_git(tmp_path):
     assert hint is None
 
 
+def test_inert_timeouts_deep_reviewer_is_reported_unknown(tmp_path):
+    """timeouts.deep_reviewer was a knob no dispatch site read (task 7382);
+    retired, a yaml still setting it is reported rather than silently inert."""
+    p = _write_yaml(tmp_path, {'timeouts': {'deep_reviewer': 2400, 'steward': 1800}})
+    paths = {uk.path for uk in census_unknown_config_keys(p)}
+    assert 'timeouts.deep_reviewer' in paths
+    assert 'timeouts.steward' not in paths
+
+
 # --- (e) dict-data fields carry arbitrary keys → never flagged ----------------
 
 
@@ -174,11 +183,10 @@ def test_load_config_clean_config_empty_census(tmp_path, monkeypatch):
     assert config.unknown_key_census == []
 
 
-def test_direct_construction_yields_empty_census(tmp_path, monkeypatch):
+@pytest.mark.usefixtures("code_default_config")
+def test_direct_construction_yields_empty_census():
     """A directly-constructed OrchestratorConfig() never ran load_config, so the
     census sentinel stays None and the property normalizes to []."""
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv('ORCH_CONFIG_PATH', '')
     config = OrchestratorConfig()
     assert config.unknown_key_census == []
 
@@ -469,9 +477,8 @@ def test_load_config_stashes_both_censuses(tmp_path, monkeypatch):
     )
 
 
-def test_direct_construction_yields_empty_ignored_census(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv('ORCH_CONFIG_PATH', '')
+@pytest.mark.usefixtures("code_default_config")
+def test_direct_construction_yields_empty_ignored_census():
     assert OrchestratorConfig().ignored_key_census == []
 
 

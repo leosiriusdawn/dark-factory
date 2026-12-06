@@ -22,12 +22,16 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
+from _git_fixtures import seed_repo
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import ReapedInteractiveWorktree, _run
 from orchestrator.harness import Harness
 from orchestrator.run_store import RunStore
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Test factory (mirrors test_harness_warm_lane_gc._make_harness)
@@ -52,15 +56,6 @@ def _make_harness(tmp_path: Path) -> tuple[Harness, MagicMock]:
 # ---------------------------------------------------------------------------
 # Real-repo fixtures + helpers (mirrors test_interactive_worktree_reaper.py)
 # ---------------------------------------------------------------------------
-
-
-async def _init_repo(repo: Path) -> None:
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
 
 
 async def _commit_file(repo: Path, name: str, content: str, message: str) -> str:
@@ -233,14 +228,16 @@ def _neutralise_heavy_startup(harness: Harness) -> None:
     harness._lifecycle.stop_all = AsyncMock()
 
     harness._dismiss_stale_escalations = AsyncMock()
-    harness._rehydrate_merge_halt = MagicMock()
+    harness._rehydrate_merge_halt = AsyncMock()
     harness._file_restored_pause_escalation = MagicMock()
     harness._tag_task_modules = AsyncMock()
+    harness.scheduler.seed_first_eligible = AsyncMock()
     harness._recover_crashed_tasks = AsyncMock()
     harness._reconcile_stranded_in_progress = AsyncMock(return_value=0)
     harness._enforce_cost_ceilings = AsyncMock()
 
 
+@pytest.mark.usefixtures('no_leftover_verify_scopes')
 class TestInteractiveReaperStartupSweep:
     """An unconditional interactive-worktree reaper sweep runs once at
     ``run()`` startup, independent of the ``warm_lane_gc_enabled``
@@ -330,9 +327,7 @@ class TestInteractiveReaperEndToEndSummarySignal:
         """Over a real repo: a TTL-expired idle worktree is reaped and gone
         from `git worktree list`; a within-TTL live worktree remains; a
         summary INFO line reports the count of worktrees reaped."""
-        repo = tmp_path / 'repo'
-        repo.mkdir()
-        await _init_repo(repo)
+        repo = seed_repo(tmp_path / 'repo')
 
         harness, _rs = _make_harness(repo)
         git_ops = harness.git_ops

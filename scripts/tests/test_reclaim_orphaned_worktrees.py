@@ -25,14 +25,11 @@ import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 
+import pytest
 import reclaim_orphaned_worktrees as row
 from reclaim_orphaned_worktrees import parse_parking_dir_name
 
-from df_pytest_isolation import (
-    _GIT_REDIRECT_ENV,
-    _GIT_REDIRECT_ENV_PREFIXES,
-    git_redirect_env,
-)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 LOG_PREFIX = "reclaim_orphaned_worktrees:"
 SCRIPT = Path(__file__).parent.parent / "reclaim_orphaned_worktrees.py"
@@ -691,7 +688,9 @@ def test_cli_default_parking_root_derived_from_repo(tmp_path):
 # ---------------------------------------------------------------------------
 
 # An environment poisoned with every name that retargets git away from the path
-# it is given, plus one indexed `git -c` pair. `-C <path>` / `cwd=` only change
+# it is given, plus one indexed GIT_CONFIG_COUNT pair and git's own `-c`
+# propagation channel, GIT_CONFIG_PARAMETERS (read at command-line precedence,
+# so it can inject a core.hooksPath). `-C <path>` / `cwd=` only change
 # DIRECTORY; GIT_DIR and its siblings SKIP repository discovery outright, so an
 # ambient GIT_DIR redirects EVERY git call this module makes regardless of
 # --repo / --parking-root / cwd. Measured against the pre-guard script: under
@@ -710,6 +709,7 @@ POISONED_GIT_ENV = {
     "GIT_CONFIG_COUNT": "1",
     "GIT_CONFIG_KEY_0": "core.hooksPath",
     "GIT_CONFIG_VALUE_0": "/decoy/hooks",
+    "GIT_CONFIG_PARAMETERS": "'core.hooksPath=/decoy/hooks'",
 }
 
 # Names the scrub must LEAVE ALONE. The ceiling is a DIFFERENT defence's own
@@ -722,75 +722,6 @@ PRESERVED_GIT_ENV = {
     "GIT_AUTHOR_NAME": "Reclaim Test",
     "GIT_COMMITTER_EMAIL": "test@example.com",
 }
-
-
-def test_scrubbed_git_env_drops_every_redirecting_name():
-    """No redirecting name — exact or indexed-prefix — survives the scrub."""
-    scrubbed = row.scrubbed_git_env(dict(POISONED_GIT_ENV))
-
-    for name in POISONED_GIT_ENV:
-        assert name not in scrubbed, f"{name} survived the scrub"
-
-
-def test_scrubbed_git_env_forces_lc_all_c_over_ambient_locale():
-    """LC_ALL=C is FORCED (porcelain stability), overriding an ambient locale —
-    the one behaviour carried over verbatim from the pre-guard env build."""
-    scrubbed = row.scrubbed_git_env({"LC_ALL": "en_US.UTF-8", "GIT_DIR": "/decoy/.git"})
-
-    assert scrubbed["LC_ALL"] == "C"
-
-
-def test_scrubbed_git_env_preserves_unrelated_vars():
-    """Everything that is not a git-redirecting name passes through verbatim —
-    the scrub is a targeted removal, not a hermetic env rebuild (the systemd
-    unit's PATH/HOME must survive)."""
-    scrubbed = row.scrubbed_git_env(
-        {"PATH": "/usr/bin:/bin", "HOME": "/home/leo", "GIT_DIR": "/decoy/.git"}
-    )
-
-    assert scrubbed["PATH"] == "/usr/bin:/bin"
-    assert scrubbed["HOME"] == "/home/leo"
-
-
-def test_scrubbed_git_env_preserves_ceiling_and_identity_vars():
-    """GIT_CEILING_DIRECTORIES and the identity vars are DELIBERATELY kept."""
-    scrubbed = row.scrubbed_git_env({**POISONED_GIT_ENV, **PRESERVED_GIT_ENV})
-
-    for name, value in PRESERVED_GIT_ENV.items():
-        assert scrubbed[name] == value, f"{name} must survive the scrub"
-
-
-def test_scrubbed_git_env_does_not_mutate_input():
-    """Pure: the caller's mapping (in production, ``os.environ``) is untouched."""
-    environ = dict(POISONED_GIT_ENV)
-    before = dict(environ)
-
-    row.scrubbed_git_env(environ)
-
-    assert environ == before
-
-
-def test_scrubbed_git_env_matches_shared_redirect_classifier():
-    """DRIFT PIN. This module is STDLIB-ONLY by design (the systemd wrapper runs
-    plain `python3`, and df_pytest_isolation imports pytest), so the redirecting
-    names are DUPLICATED into the script rather than imported. This test is the
-    only legal place to import the shared definition, and it pins the copy
-    against it in BOTH directions: a name added to df_pytest_isolation's list
-    that the script does not scrub, or a name the script scrubs that the shared
-    classifier does not consider redirecting, fails here."""
-    assert row._GIT_REDIRECT_ENV == _GIT_REDIRECT_ENV
-    assert row._GIT_REDIRECT_ENV_PREFIXES == _GIT_REDIRECT_ENV_PREFIXES
-
-    # ...and behaviourally, over a mapping derived from the SHARED list (so a
-    # widening there poisons this mapping too): every name the shared classifier
-    # calls redirecting is absent from the scrub's output.
-    derived = {name: "/decoy" for name in _GIT_REDIRECT_ENV}
-    derived.update({f"{prefix}0": "/decoy" for prefix in _GIT_REDIRECT_ENV_PREFIXES})
-    redirecting = git_redirect_env(derived)
-    assert redirecting, "the shared classifier must classify the derived mapping"
-
-    scrubbed = row.scrubbed_git_env(derived)
-    assert [name for name in redirecting if name in scrubbed] == []
 
 
 def test_run_git_chokepoint_scrubs_ambient_redirection(tmp_path, monkeypatch):
@@ -823,6 +754,31 @@ def test_run_git_chokepoint_scrubs_ambient_redirection(tmp_path, monkeypatch):
     for name, value in PRESERVED_GIT_ENV.items():
         assert env[name] == value, f"{name} must survive to git"
     assert env["LC_ALL"] == "C"
+
+
+def test_run_git_ignores_ambient_git_config_parameters(tmp_path, monkeypatch):
+    """REAL git: a config injected through git's own `-c` channel never reaches
+    the chokepoint's git. The premise control proves this host's git honours
+    GIT_CONFIG_PARAMETERS, so the final assertion cannot pass vacuously."""
+    repo = _init_repo(tmp_path)
+    poisoned = POISONED_GIT_ENV["GIT_CONFIG_PARAMETERS"]
+
+    premise = subprocess.run(
+        ["git", "-C", str(repo), "config", "--get", "core.hooksPath"],
+        env={**os.environ, "GIT_CONFIG_PARAMETERS": poisoned},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert premise.stdout.strip() == "/decoy/hooks", (
+        f"this git does not honour GIT_CONFIG_PARAMETERS: {premise!r}"
+    )
+
+    monkeypatch.setenv("GIT_CONFIG_PARAMETERS", poisoned)
+    rc, out, _ = row._run_git(["config", "--get", "core.hooksPath"], cwd=repo)
+
+    assert "/decoy/hooks" not in out
+    assert rc == 1, f"core.hooksPath should be unset in the sandbox (rc={rc}, out={out!r})"
 
 
 def _decoy_and_sandbox(tmp_path):

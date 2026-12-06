@@ -12,12 +12,21 @@ scripts/tests/conftest.py) — mirroring test_census_verify_sandbox_cwd.py.
 """
 from __future__ import annotations
 
-import census as mod
-import coder
-import filing_policy
-from legibility import census_trigger
+import subprocess
 
-import config as config_mod
+import pytest
+from legibility import census as mod
+from legibility import (
+    census_run,
+    census_trigger,
+    disposition,
+    filing_policy,
+    landing_gate,
+    session_runner,
+)
+from legibility import config as config_mod
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 
 def _write_legibility_yaml(config_path, *, project_id="target_project", project_root=None):
@@ -44,13 +53,32 @@ def _make_fake_main_run_census():
 
     def fake_run_census(**kwargs):
         calls.append(kwargs)
-        return mod.CensusOutcome(
-            status="done", report_path="plans/confusion-census-2026-09-27.md",
-            filed_ticket_ids=[], stop_reason="exhausted",
+        return census_run.Done(
+            report_path="plans/confusion-census-2026-09-27.md",
+            record_path="plans/confusion-census-2026-09-27.json",
+            run_id="census-dark_factory-20260927",
+            stop_reason="exhausted",
+            gate=landing_gate.GateVerdict(landing_gate.GateStatus.PASSED, ("true",), 0),
+            filing=disposition.FilingReport(
+                disposition.Disposal((), ()), disposition.Resolutions(), disposition.Backfill(),
+            ),
         )
 
     fake_run_census.calls = calls
     return fake_run_census
+
+
+def _commit_all(repo):
+    """Make *repo* a git repo with one commit: main() resolves as_of_sha
+    from the censused project's HEAD."""
+    for args in (
+        ("init", "-q", "-b", "main"),
+        ("config", "user.email", "test@example.com"),
+        ("config", "user.name", "Test"),
+        ("add", "-A"),
+        ("commit", "-q", "-m", "fixture"),
+    ):
+        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
 
 
 def _poison(name):
@@ -61,19 +89,36 @@ def _poison(name):
     return _fn
 
 
+class _InertRunner:
+    """The pooled session runner main() opens, for a run whose stages are
+    never invoked (run_census is faked)."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        pass
+
+    def invoker(self, stage):
+        return _poison(f"the {stage.name} invoke")
+
+
 def _setup_main(tmp_path, monkeypatch):
-    """A target project with its own legibility.yaml, and every side effect
+    """A target git repo with its own legibility.yaml, and every side effect
     main() would really perform stubbed out. Returns (target, fake_run_census)."""
     target = tmp_path / "target"
     target.mkdir()
     _write_legibility_yaml(
         target / "docs" / "legibility" / "legibility.yaml", project_root=target,
     )
-    monkeypatch.setattr(coder, "_invoke_cli", _poison("coder._invoke_cli"))
+    _commit_all(target)
+    monkeypatch.setattr(
+        session_runner, "open_pooled_runner", lambda *_args, **_kwargs: _InertRunner(),
+    )
     # Every test here passes --force, which must never reach the gate.
     monkeypatch.setattr(census_trigger, "decide_for_project", _poison("decide_for_project"))
     fake_run_census = _make_fake_main_run_census()
-    monkeypatch.setattr(mod, "run_census", fake_run_census)
+    monkeypatch.setattr(census_run, "run_census", fake_run_census)
     return target, fake_run_census
 
 
@@ -108,7 +153,10 @@ def test_main_defaults_the_harness_to_the_census_checkouts_own_config(tmp_path, 
 
 def test_main_fails_loud_on_an_unloadable_harness_config(tmp_path, monkeypatch, capsys):
     target, _ = _setup_main(tmp_path, monkeypatch)
-    monkeypatch.setattr(mod, "run_census", _poison("run_census"))
+    monkeypatch.setattr(census_run, "run_census", _poison("run_census"))
+    monkeypatch.setattr(
+        session_runner, "open_pooled_runner", _poison("session_runner.open_pooled_runner"),
+    )
     missing = tmp_path / "no-such-harness.yaml"
 
     exit_code = mod.main([

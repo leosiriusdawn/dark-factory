@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import sqlite3
+from collections import Counter
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -14,6 +15,7 @@ from unittest.mock import AsyncMock, patch
 import aiosqlite
 import httpx
 import pytest
+from shared.followup_hold_records import FOLLOWUP_HOLDER_METADATA_KEY
 from shared.task_statuses import ACTIVE, TaskStatus
 
 import dashboard.data.burndown as burndown_module
@@ -24,6 +26,7 @@ from dashboard.data.burndown import (
     aggregate_burndown_projects,
     aggregate_burndown_series,
     collect_snapshot,
+    compute_parity_alarm,
     compute_window_completion,
     downsample,
     ensure_snapshot_columns,
@@ -65,10 +68,12 @@ class _CannedStore:
     project root so one instance serves a whole collector cycle and the REAL
     ``task_snapshot.acquire_snapshot`` runs above it:
 
-    * ``get_statuses`` answers the root's ``{id: status}`` map — the SAME rows
-      ``get_tasks`` serves, plus any *census_only* extras — with NO
-      ``pagination`` key, the substrate's spelling of COMPLETE.  Census and
-      rows therefore agree by construction unless a test says otherwise.
+    * The root's ``{id: status}`` population is the SAME rows ``get_tasks``
+      serves, plus any *census_only* extras. ``get_status_counts`` tallies it,
+      and ``get_statuses`` answers the ids it names (all of it without ids)
+      with NO ``pagination`` key, the substrate's spelling of COMPLETE.
+      Census and rows therefore agree by construction unless a test says
+      otherwise.
     * ``get_tasks`` applies ``args['statuses']`` as a server-side filter.
     * A root mapped to an exception INSTANCE raises it on every call, and
       every call ``fail_when(root, tool)`` accepts raises ``fail_with``.  Both
@@ -115,9 +120,14 @@ class _CannedStore:
             raise rows
         if self.fail_when(root, tool):
             raise self.fail_with
+        statuses = {str(row['id']): row['status'] for row in rows}
+        statuses.update(self.census_only.get(root, {}))
+        if tool == 'get_status_counts':
+            counts = Counter(statuses.values())
+            return {'counts': dict(counts), 'total': sum(counts.values())}
         if tool == 'get_statuses':
-            statuses = {str(row['id']): row['status'] for row in rows}
-            statuses.update(self.census_only.get(root, {}))
+            if 'ids' in args:
+                statuses = {k: v for k, v in statuses.items() if k in set(args['ids'])}
             return {'statuses': statuses}
         if tool == 'get_tasks':
             wanted = args.get('statuses')
@@ -154,7 +164,7 @@ def _assert_one_gap(rows_by_project: dict[str, list], root, *reason_fragments: s
         assert fragment in (row['reason'] or ''), (
             f'{root}: reason {row["reason"]!r} does not carry {fragment!r}'
         )
-    for column in ('review', 'merge_deferred', 'infra_hold', 'in_progress_rows'):
+    for column in ('review', 'merge_deferred', 'infra_hold', 'in_progress_rows', 'held'):
         assert row[column] is None, f'{root}: gap row {column} must be NULL, got {row[column]!r}'
     return row
 
@@ -170,15 +180,12 @@ def _assert_one_value(rows_by_project: dict[str, list], root):
 
 @pytest.fixture(autouse=True)
 def _isolate_caches():
-    """Neither the snapshot unit cache nor the fetch_tasks cache may cross a test."""
+    """The snapshot unit cache may not cross a test."""
     import dashboard.data.task_snapshot as snapshot_mod
-    import dashboard.data.tasks as tasks_mod
 
-    snapshot_mod._snapshot_cache_clear()
-    tasks_mod._fetch_tasks_cache_clear()
+    snapshot_mod.clear_snapshot_cache()
     yield
-    snapshot_mod._snapshot_cache_clear()
-    tasks_mod._fetch_tasks_cache_clear()
+    snapshot_mod.clear_snapshot_cache()
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -655,7 +662,9 @@ class TestEnsureSnapshotColumns:
         db = tmp_path / 'pre_delta1.db'
         _pre_delta1_burndown_db(db)
         project_root = tmp_path / 'project'
-        _write_orch_config(project_root, 'max_concurrent_tasks: 24\n')
+        _write_orch_config(
+            project_root, 'max_concurrent_tasks: 24\nmain_health_fix_reserved_slots: 0\n'
+        )
         config = DashboardConfig(project_root=project_root)
         store = _CannedStore({project_root: [_live_now(id=1), _stranded(id=2)]})
 
@@ -1359,11 +1368,49 @@ class TestCollectSnapshotTaskSourceAndCap:
     """The collector persists the rows' live/stranded split and stamps the cap.
 
     The split needs the claimant columns only ``get_tasks`` rows carry; the
-    concurrency cap is read once per root and stored ON the row because
-    ``max_concurrent_tasks`` varies across restarts and projects: resolving it
-    at render time would compare a historical in-progress census against
-    today's cap and mislabel both directions.
+    concurrency cap — the run-slot capacity, ``read_run_slot_capacity`` — is
+    read once per root and stored ON the row because it varies across restarts
+    and projects: resolving it at render time would compare a historical
+    in-progress census against today's cap and mislabel both directions.
     """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(('live_count', 'alarms'), [(37, False), (38, True)])
+    async def test_a_fix_on_the_reserve_slot_is_not_a_breach(
+        self, burndown_env, caplog, dummy_client, live_count, alarms,
+    ):
+        """36 general slots + the default reserve of 1: 37 live is full, 38 breaches."""
+        db_path, config, conn = burndown_env
+        _write_orch_config(Path(str(config.project_root)), 'max_concurrent_tasks: 36\n')
+        tasks = [_live_now(id=i) for i in range(1, live_count + 1)]
+
+        with (
+            _serve(_CannedStore({config.project_root: tasks})),
+            patch('dashboard.data.burndown.find_running_orchestrators', return_value=[]),
+            caplog.at_level(logging.WARNING, logger='dashboard.data.burndown'),
+        ):
+            await collect_snapshot(conn, config, client=dummy_client)
+
+        async with conn.execute(
+            'SELECT in_progress_live, concurrency_cap FROM snapshots'
+        ) as cur:
+            row = await cur.fetchone()
+        assert row is not None
+        assert row['concurrency_cap'] == 37
+
+        breach = [
+            r.getMessage() for r in caplog.records
+            if r.levelno == logging.WARNING and 'cap' in r.getMessage().lower()
+        ]
+        assert bool(breach) is alarms, breach
+        if alarms:
+            assert '38 live in-progress vs cap 37' in breach[0], breach[0]
+
+        parity = compute_parity_alarm({
+            'in_progress_live': [row['in_progress_live']],
+            'concurrency_cap': [row['concurrency_cap']],
+        })
+        assert parity['parity_alarm'] is alarms
 
     @pytest.mark.asyncio
     async def test_persists_the_live_stranded_split(self, burndown_env, dummy_client):
@@ -1407,8 +1454,12 @@ class TestCollectSnapshotTaskSourceAndCap:
     async def test_persists_the_cap_in_force_at_snapshot_time(
         self, burndown_env, dummy_client,
     ):
+        """The stored cap is the full run-slot capacity, reserve included."""
         db_path, config, conn = burndown_env
-        _write_orch_config(Path(str(config.project_root)), 'max_concurrent_tasks: 24\n')
+        _write_orch_config(
+            Path(str(config.project_root)),
+            'max_concurrent_tasks: 24\nmain_health_fix_reserved_slots: 2\n',
+        )
 
         with (
             _serve(_CannedStore({config.project_root: [_live_now(id=1)]})),
@@ -1419,7 +1470,7 @@ class TestCollectSnapshotTaskSourceAndCap:
         async with conn.execute('SELECT concurrency_cap FROM snapshots') as cur:
             row = await cur.fetchone()
         assert row is not None
-        assert row['concurrency_cap'] == 24
+        assert row['concurrency_cap'] == 26
 
     @pytest.mark.asyncio
     async def test_unknown_cap_persists_null_without_a_breach_warning(
@@ -1461,7 +1512,10 @@ class TestCollectSnapshotTaskSourceAndCap:
         live in-progress, and against what cap — so the log line stands alone.
         """
         db_path, config, conn = burndown_env
-        _write_orch_config(Path(str(config.project_root)), 'max_concurrent_tasks: 2\n')
+        _write_orch_config(
+            Path(str(config.project_root)),
+            'max_concurrent_tasks: 2\nmain_health_fix_reserved_slots: 0\n',
+        )
 
         tasks = [_live_now(id=1), _live_now(id=2), _live_now(id=3), _stranded(id=4)]
 
@@ -1493,7 +1547,10 @@ class TestCollectSnapshotTaskSourceAndCap:
     ):
         """The cap is INCLUSIVE — running exactly at capacity is healthy."""
         db_path, config, conn = burndown_env
-        _write_orch_config(Path(str(config.project_root)), 'max_concurrent_tasks: 2\n')
+        _write_orch_config(
+            Path(str(config.project_root)),
+            'max_concurrent_tasks: 2\nmain_health_fix_reserved_slots: 0\n',
+        )
 
         with (
             _serve(_CannedStore({config.project_root: [_live_now(id=1), _live_now(id=2)]})),
@@ -1514,7 +1571,10 @@ class TestCollectSnapshotTaskSourceAndCap:
     ):
         """Stranded rows hold no slot, so only the live count breaches (PRD decision 9)."""
         db_path, config, conn = burndown_env
-        _write_orch_config(Path(str(config.project_root)), 'max_concurrent_tasks: 2\n')
+        _write_orch_config(
+            Path(str(config.project_root)),
+            'max_concurrent_tasks: 2\nmain_health_fix_reserved_slots: 0\n',
+        )
 
         tasks = [
             _live_now(id=1), _live_now(id=2),
@@ -1565,7 +1625,7 @@ class TestCollectSnapshotTaskSourceAndCap:
 
             with (
                 _serve(_CannedStore({config.project_root: many, root_a: many, root_b: many})),
-                patch('dashboard.data.burndown.read_max_concurrent_tasks', side_effect=fake_cap),
+                patch('dashboard.data.burndown.read_run_slot_capacity', side_effect=fake_cap),
                 patch('dashboard.data.burndown.find_running_orchestrators', return_value=[]),
             ):
                 await collect_snapshot(conn, config, client=dummy_client)
@@ -1679,7 +1739,7 @@ class TestCollectSnapshotWritesTheCensus:
             assert row_reads == [sorted(ACTIVE)], (
                 f'{root}: exactly one status-narrowed row read, got {row_reads}'
             )
-            assert store.calls_to('get_statuses', root), f'{root}: the census was never read'
+            assert store.calls_to('get_status_counts', root), f'{root}: the census was never read'
         assert all('statuses' in call['args'] for call in store.calls_to('get_tasks')), (
             'a get_tasks call without a statuses filter reads the whole tree'
         )
@@ -1761,7 +1821,7 @@ class TestCollectSnapshotWritesGapRows:
         _, config, conn = burndown_env
         store = _CannedStore(
             {config.project_root: [_live_now(id=1)]},
-            fail_when=lambda root, tool: tool == 'get_statuses',
+            fail_when=lambda root, tool: tool == 'get_status_counts',
             fail_with=PermissionError('census denied'),
         )
 
@@ -1916,6 +1976,145 @@ class TestCollectSnapshotWritesGapRows:
 
 
 # ---------------------------------------------------------------------------
+# held: pending tasks held behind the project's follow-up holder (task 8419)
+# ---------------------------------------------------------------------------
+
+_HOLDER_ID = 50
+_HOLDER_METADATA = {
+    FOLLOWUP_HOLDER_METADATA_KEY: {'project_id': 'p', 'minted_at': '2026-11-20T00:00:00+00:00'},
+}
+
+
+def _holder(task_id: int = _HOLDER_ID) -> dict:
+    return _raw_task(task_id, 'pending', metadata=_HOLDER_METADATA)
+
+
+async def _held_of(conn, root) -> int | None:
+    return _assert_one_value(await _rows_by_project(conn), root)['held']
+
+
+class TestCollectSnapshotWritesHeld:
+    """``held`` counts the PENDING rows whose dependencies name the holder.
+
+    Read from the snapshot unit's active rows, by the holder edge: NULL when no
+    holder row exists, 0 when a holder holds nothing.
+    """
+
+    async def test_held_counts_the_pending_dependents_of_the_holder(
+        self, burndown_env, dummy_client,
+    ):
+        _, config, conn = burndown_env
+        fixture = [
+            _holder(),
+            _raw_task(1, 'pending', dependencies=[_HOLDER_ID]),
+            _raw_task(2, 'pending', dependencies=[str(_HOLDER_ID), 7]),
+            _raw_task(3, 'pending', dependencies=[7, _HOLDER_ID]),
+            _raw_task(4, 'blocked', dependencies=[_HOLDER_ID]),
+            _raw_task(5, 'pending', dependencies=[7]),
+            _raw_task(7, 'pending'),
+        ]
+
+        await _collect(conn, config, dummy_client, _CannedStore({config.project_root: fixture}))
+
+        row = _assert_one_value(await _rows_by_project(conn), config.project_root)
+        assert row['held'] == 3
+        assert row['pending'] == 6
+
+    async def test_no_holder_row_is_null_beside_a_measured_pending(
+        self, burndown_env, dummy_client,
+    ):
+        _, config, conn = burndown_env
+        fixture = [_raw_task(1, 'pending', dependencies=[_HOLDER_ID]), _raw_task(2, 'pending')]
+
+        await _collect(conn, config, dummy_client, _CannedStore({config.project_root: fixture}))
+
+        row = _assert_one_value(await _rows_by_project(conn), config.project_root)
+        assert row['held'] is None
+        assert row['pending'] == 2
+
+    async def test_a_holder_with_no_dependents_holds_zero(self, burndown_env, dummy_client):
+        _, config, conn = burndown_env
+        fixture = [_holder(), _raw_task(1, 'pending')]
+
+        await _collect(conn, config, dummy_client, _CannedStore({config.project_root: fixture}))
+
+        assert await _held_of(conn, config.project_root) == 0
+
+    async def test_an_unmeasured_rows_half_is_a_gap_with_held_null(
+        self, burndown_env, dummy_client,
+    ):
+        _, config, conn = burndown_env
+        store = _CannedStore(
+            {config.project_root: [_holder(), _raw_task(1, 'pending', dependencies=[_HOLDER_ID])]},
+            fail_when=lambda root, tool: tool == 'get_tasks',
+            fail_with=PermissionError('rows denied'),
+        )
+
+        await _collect(conn, config, dummy_client, store)
+
+        _assert_one_gap(await _rows_by_project(conn), config.project_root, 'rows denied')
+
+    async def test_the_row_read_asks_for_the_holder_marker(self, burndown_env, dummy_client):
+        _, config, conn = burndown_env
+        store = _CannedStore({config.project_root: [_holder()]})
+
+        await _collect(conn, config, dummy_client, store)
+
+        (call,) = store.calls_to('get_tasks', config.project_root)
+        assert f'metadata.{FOLLOWUP_HOLDER_METADATA_KEY}' in call['args']['fields']
+
+    async def test_a_migrated_pre_eta_store_keeps_old_rows_null_and_writes_new_held(
+        self, tmp_path, dummy_client,
+    ):
+        db = tmp_path / 'pre_eta.db'
+        _pre_delta1_burndown_db(db)
+        project_root = tmp_path / 'project'
+        project_root.mkdir()
+        config = DashboardConfig(project_root=project_root)
+        store = _CannedStore({project_root: [
+            _holder(), _raw_task(1, 'pending', dependencies=[_HOLDER_ID]),
+        ]})
+
+        async with aiosqlite.connect(str(db)) as conn:
+            await ensure_snapshot_columns(conn)
+            await conn.commit()
+            await _collect(conn, config, dummy_client, store)
+            cur = await conn.execute('SELECT project_id, held FROM snapshots ORDER BY id')
+            rows = list(await cur.fetchall())
+
+        assert rows == [
+            (_PRE_DELTA1_ROW['project_id'], None),
+            (str(project_root.resolve()), 1),
+        ]
+
+    async def test_the_series_carries_held_with_null_where_unrecorded(self, tmp_path):
+        db = tmp_path / 'burndown.db'
+        _create_burndown_db(db)
+        conn = sqlite3.connect(str(db))
+        _insert_value(conn, 'proj', _hours_before_read(3), held=4)
+        _insert_value(conn, 'proj', _hours_before_read(2))
+        _insert_value(conn, 'proj', _hours_before_read(1), held=0)
+        conn.commit()
+        conn.close()
+
+        series = await _series_of(db)
+
+        assert series['held'] == [4, None, 0]
+        assert len(series['held']) == len(series['labels'])
+
+    async def test_an_unmigrated_peer_db_reads_held_none_per_row(self, tmp_path):
+        db = tmp_path / 'peer.db'
+        _migrated_pre_delta1_db(db)
+        assert 'held' not in _columns(db)
+
+        series = await _series_of(db)
+
+        assert len(series['labels']) == 1
+        assert series['held'] == [None]
+        assert series['pending'] == [_PRE_DELTA1_ROW['pending']]
+
+
+# ---------------------------------------------------------------------------
 # downsample
 # ---------------------------------------------------------------------------
 
@@ -2014,6 +2213,46 @@ class TestDownsample:
                 assert row is not None
                 assert row[0] == 1  # only the recent one
 
+    async def test_retains_relative_to_an_explicit_now(self, tmp_path):
+        """Both cutoffs are measured from *now*; against today's wall clock the
+        recent hour would collapse to one row and the 89-day row would expire."""
+        db_path = tmp_path / 'burndown.db'
+        _create_burndown_db(db_path)
+        now = datetime(2026, 3, 1, 12, 0, tzinfo=UTC)
+        old_hour = (now - timedelta(days=10)).replace(minute=0, second=0, microsecond=0)
+        gap_only_hour = old_hour - timedelta(hours=1)
+        recent_hour = (now - timedelta(days=1)).replace(minute=0, second=0, microsecond=0)
+
+        def at(hour: datetime, minute: int) -> str:
+            return (hour + timedelta(minutes=minute)).isoformat()
+
+        kept_89d = (now - timedelta(days=89)).isoformat()
+        sync_conn = sqlite3.connect(str(db_path))
+        _insert_value(sync_conn, 'proj', at(old_hour, 10))
+        _insert_gap(sync_conn, 'proj', at(old_hour, 50))
+        _insert_gap(sync_conn, 'proj', at(gap_only_hour, 10))
+        _insert_gap(sync_conn, 'proj', at(gap_only_hour, 50))
+        _insert_value(sync_conn, 'proj', at(recent_hour, 10))
+        _insert_value(sync_conn, 'proj', at(recent_hour, 50))
+        _insert_value(sync_conn, 'proj', kept_89d)
+        _insert_value(sync_conn, 'proj', (now - timedelta(days=100)).isoformat())
+        sync_conn.commit()
+        sync_conn.close()
+
+        async with aiosqlite.connect(str(db_path)) as conn:
+            await downsample(conn, now=now)
+            async with conn.execute('SELECT ts, state FROM snapshots ORDER BY ts') as cur:
+                got = [tuple(row) for row in await cur.fetchall()]
+
+        expected = [
+            (kept_89d, 'value'),
+            (at(gap_only_hour, 50), 'gap'),
+            (at(old_hour, 10), 'value'),
+            (at(recent_hour, 10), 'value'),
+            (at(recent_hour, 50), 'value'),
+        ]
+        assert got == expected, f'expected {expected}, got {got}'
+
 
 # ---------------------------------------------------------------------------
 # get_burndown_projects
@@ -2084,11 +2323,11 @@ class TestGetBurndownSeries:
         assert len(result['pending']) == 3
         # Exact inventory, so a key can neither vanish nor appear unnoticed.
         # The split + cap are task 3543's (see tests/test_burndown_parity_alarm.py
-        # for their semantics); the last four are task 5591's.
+        # for their semantics); the next four are task 5591's, and held is 8419's.
         assert set(result.keys()) == {
             'labels', 'done', 'cancelled', 'blocked', 'deferred', 'in_progress', 'pending',
             'in_progress_live', 'in_progress_stranded', 'concurrency_cap',
-            'review', 'merge_deferred', 'infra_hold', 'in_progress_rows',
+            'review', 'merge_deferred', 'infra_hold', 'in_progress_rows', 'held',
         }
 
     @pytest.mark.asyncio
@@ -2365,7 +2604,9 @@ class TestReadSideSeesMeasuredRowsOnly:
         """Wire compatibility with ``redux_api.shape_burndown`` (task 5592 owns it):
         a gap row contributes nothing — not zeros — to either block."""
         from dashboard.data.redux_api import shape_burndown
+        from dashboard.project_labels import ProjectLabels
 
+        no_configured_roots = ProjectLabels.of_roots(())
         with_gap, without_gap = tmp_path / 'with_gap.db', tmp_path / 'without_gap.db'
         for path in (with_gap, without_gap):
             _migrated_pre_delta1_db(path)
@@ -2378,8 +2619,8 @@ class TestReadSideSeesMeasuredRowsOnly:
             conn.commit()
             conn.close()
 
-        shaped = shape_burndown({'/p/proj': await _series_of(with_gap)})
-        expected = shape_burndown({'/p/proj': await _series_of(without_gap)})
+        shaped = shape_burndown({'/p/proj': await _series_of(with_gap)}, labels=no_configured_roots)
+        expected = shape_burndown({'/p/proj': await _series_of(without_gap)}, labels=no_configured_roots)
 
         assert shaped['BURNDOWN_BY_PROJECT'] == expected['BURNDOWN_BY_PROJECT']
         assert shaped['BURNDOWN'] == expected['BURNDOWN']
@@ -2940,8 +3181,8 @@ class TestCollectSnapshotExplicitRollback:
         """An unexpected exception inside collect_snapshot must trigger conn.rollback()
         and re-raise the original exception.
 
-        Injection point: patch `dashboard.data.burndown.datetime` so that
-        `datetime.now(UTC).isoformat()` raises RuntimeError('clock failure').
+        Injection point: patch `dashboard.data.burndown.resolve_now` so that
+        the cycle's clock read raises RuntimeError('clock failure').
         This fires before any per-project try/except, so the outer except
         must catch it, call rollback, then re-raise.
 
@@ -2963,16 +3204,13 @@ class TestCollectSnapshotExplicitRollback:
 
         conn.rollback = rollback_spy
 
-        # Patch datetime.now to raise RuntimeError — fires before any per-project try/except
-        class _FakeDatetime:
-            @staticmethod
-            def now(tz=None):
-                raise RuntimeError('clock failure')
-
         try:
             with (
                 _patch('dashboard.data.burndown.find_running_orchestrators', return_value=[]),
-                _patch('dashboard.data.burndown.datetime', _FakeDatetime),
+                _patch(
+                    'dashboard.data.burndown.resolve_now',
+                    side_effect=RuntimeError('clock failure'),
+                ),
                 pytest.raises(RuntimeError, match='clock failure'),
             ):
                 await collect_snapshot(conn, config, client=dummy_client)
@@ -3005,11 +3243,9 @@ class TestCollectSnapshotPerRootBudget:
         pre-empts a unit still inside its own bounds. Ceiling: half one
         collector cycle, so cycle N is done before cycle N+1 starts even when a
         root spends its whole budget."""
-        import dashboard.loops as loops_module
-
         budget = burndown_module._SNAPSHOT_PER_ROOT_BUDGET
         floor = burndown_module._SNAPSHOT_UNIT_WORST_CASE_SECONDS
-        ceiling = loops_module._SAMPLE_INTERVAL_SECONDS / 2
+        ceiling = burndown_module.SAMPLE_INTERVAL_SECONDS / 2
 
         assert budget >= floor, (
             f'_SNAPSHOT_PER_ROOT_BUDGET ({budget}) is below the snapshot unit\'s own '
@@ -3018,8 +3254,8 @@ class TestCollectSnapshotPerRootBudget:
         )
         assert budget <= ceiling, (
             f'_SNAPSHOT_PER_ROOT_BUDGET ({budget}) is above HALF one collector '
-            f'cycle ({ceiling} s = _SAMPLE_INTERVAL_SECONDS / 2 = '
-            f'{loops_module._SAMPLE_INTERVAL_SECONDS} / 2).'
+            f'cycle ({ceiling} s = SAMPLE_INTERVAL_SECONDS / 2 = '
+            f'{burndown_module.SAMPLE_INTERVAL_SECONDS} / 2).'
         )
 
 

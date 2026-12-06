@@ -27,6 +27,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from fused_memory.config.schema import Mem0UpdateConfig
+from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import AddMemoryResponse
 from fused_memory.services.consolidation_ops import (
     TOPIC_MEMBER_LIMIT,
@@ -42,6 +43,7 @@ PROJECT_ID = 'dark_factory'
 AGENT = 'recon-stage-memory_consolidator'
 RUN_ID = 'run-abc'
 TOPIC = 'memory-consolidation'
+OTHER_TOPIC = 'another-topic'
 CONTENT = 'Consolidation folds a duplicate cluster into one canonical claim.'
 CATEGORY = 'procedural_knowledge'
 SESSION_ID = 'session-xyz'
@@ -87,6 +89,7 @@ def make_service(
     scroll_rows=None,
     minted_ids=(CANONICAL,),
     topic_total=None,
+    peer_topics=None,
 ):
     """A MemoryService mock modelling one topic under consolidation.
 
@@ -107,6 +110,9 @@ def make_service(
     replaces the topic's rows wholesale, for the shapes *members* cannot
     express — a topic naming no canonical, or naming two.
 
+    *peer_topics* maps an id to the `topic` its payload carries instead of
+    the default TOPIC; `None` means the key is absent.
+
     The scroll honours `filters` and `limit` as the real one does.
     *scroll_error* fails every scroll; *closure_scroll_error* fails only
     the topic-wide listing, so a read that also names `canonical` still
@@ -117,6 +123,14 @@ def make_service(
     read_errors = read_errors or {}
     update_errors = update_errors or {}
     update_raises = update_raises or {}
+    peer_topics = peer_topics or {}
+
+    def _stamped(row):
+        if row['id'] in peer_topics:
+            row['metadata']['topic'] = peer_topics[row['id']]
+            if row['metadata']['topic'] is None:
+                del row['metadata']['topic']
+        return row
 
     svc = AsyncMock()
     svc.config.mem0_update = Mem0UpdateConfig()
@@ -138,7 +152,9 @@ def make_service(
         if memory_id in read_errors:
             raise read_errors[memory_id]
         canonical = {'canonical': True} if memory_id in canonical_peers else {}
-        return _point_row(memory_id, **canonical, **landed.get(memory_id, {}))
+        row = _stamped(_point_row(memory_id, **canonical))
+        row['metadata'].update(landed.get(memory_id, {}))
+        return row
 
     svc.get_memory_by_id = AsyncMock(side_effect=_get)
 
@@ -169,7 +185,9 @@ def make_service(
             list(scroll_rows)
             if scroll_rows is not None
             else [
-                _scroll_row(m, **({'canonical': True} if m in canonical_peers else {}))
+                _stamped(
+                    _scroll_row(m, **({'canonical': True} if m in canonical_peers else {}))
+                )
                 for m in members
             ]
         )
@@ -284,6 +302,32 @@ class TestTheCanonicalIsMinted:
         assert result['topic'] == TOPIC
         svc.update_memory.assert_not_awaited()
 
+    @pytest.mark.asyncio
+    async def test_the_mint_opts_out_of_mem0_retry_deferral(self):
+        """A canonical deferred for retry would land after this op refused,
+        and a re-run would then mint a second canonical for the topic."""
+        svc = make_service()
+
+        await call_execute(svc)
+
+        assert svc.add_memory.await_args.kwargs['defer_transient_mem0_failure'] is False
+
+    @pytest.mark.asyncio
+    async def test_a_mint_left_pending_retry_refuses_and_patches_nothing(self):
+        svc = make_service()
+        svc.add_memory = AsyncMock(
+            return_value=AddMemoryResponse(
+                memory_ids=[], stores_pending_retry=[SourceStore.mem0]
+            )
+        )
+
+        result = await call_execute(svc)
+
+        assert result['error_type'] == 'CanonicalWriteFailed'
+        assert result['topic'] == TOPIC
+        svc.update_memory.assert_not_awaited()
+        svc.delete_memory.assert_not_awaited()
+
 
 class TestThePeersAreTaggedInPlace:
     """Each peer keeps its Qdrant point id, so every citation, parent
@@ -317,6 +361,76 @@ class TestThePeersAreTaggedInPlace:
             assert 'parent_id' not in call.kwargs['metadata_patch']
 
 
+class TestExtraPeerMetaRidesTheTopicPatch:
+    """`extra_peer_meta` carries caller provenance (the executor's run stamp)
+    onto each retained peer in the SAME write as the topic (task 5240)."""
+
+    STAMP = {'x_auto_consolidated_run': RUN_ID}
+
+    @pytest.mark.asyncio
+    async def test_the_stamp_lands_in_the_one_topic_patch(self):
+        svc = make_service()
+
+        await call_execute(svc, extra_peer_meta=self.STAMP)
+
+        assert _patched_ids(svc) == [M1, M2]
+        for call in svc.update_memory.await_args_list:
+            assert call.kwargs['metadata_patch'] == {
+                'topic': TOPIC,
+                'x_auto_consolidated_run': RUN_ID,
+            }
+            assert call.kwargs['content'] is None
+            assert call.kwargs['metadata_mode'] == 'merge'
+
+    @pytest.mark.asyncio
+    async def test_apply_retain_arm_takes_it_directly(self):
+        svc = make_service()
+
+        arm = await apply_retain_arm(svc, **_arm_args(extra_peer_meta=self.STAMP))
+
+        assert isinstance(arm, RetainArmApplied)
+        assert arm.retained == [M1, M2]
+        patches = [c.kwargs['metadata_patch'] for c in svc.update_memory.await_args_list]
+        assert patches == [{'topic': TOPIC, 'x_auto_consolidated_run': RUN_ID}] * 2
+
+    @pytest.mark.asyncio
+    async def test_none_keeps_the_topic_alone(self):
+        svc = make_service()
+
+        await call_execute(svc, extra_peer_meta=None)
+
+        patches = [c.kwargs['metadata_patch'] for c in svc.update_memory.await_args_list]
+        assert patches == [{'topic': TOPIC}] * 2
+
+    @pytest.mark.parametrize(
+        'bad_key', ['run_stamp', 'topic', 'canonical', 'parent_id'],
+    )
+    @pytest.mark.asyncio
+    async def test_a_non_experimental_key_raises_before_any_write(self, bad_key):
+        svc = make_service()
+
+        with pytest.raises(ValueError, match=bad_key):
+            await call_execute(svc, extra_peer_meta={bad_key: 'v'})
+
+        svc.add_memory.assert_not_awaited()
+        svc.update_memory.assert_not_awaited()
+        svc.get_memory_by_id.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_tag_only_stamps_peers_and_leaves_the_incumbent_alone(self):
+        svc = make_service(members=[INCUMBENT, M1, M2], canonical_peers=[INCUMBENT])
+
+        await call_execute(svc, canonical_content=None, extra_peer_meta=self.STAMP)
+
+        svc.add_memory.assert_not_awaited()
+        assert INCUMBENT not in _patched_ids(svc)
+        for call in svc.update_memory.await_args_list:
+            assert call.kwargs['metadata_patch'] == {
+                'topic': TOPIC,
+                'x_auto_consolidated_run': RUN_ID,
+            }
+
+
 class TestAPeerThatCannotBeTaggedIsNamed:
     """One failure costs one peer, never the arm: the peers that CAN be
     tagged are, because re-running to catch the rest would re-write the
@@ -337,6 +451,37 @@ class TestAPeerThatCannotBeTaggedIsNamed:
         ]
         assert result['retain_failures'][0]['id'] == M1
         assert M1 not in _patched_ids(svc)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'metadata',
+        [{'topic': TOPIC, 'canonical': 1}, {'topic': TOPIC, 'canonical': 'true'}, None],
+        ids=['canonical-int-1', 'canonical-string-true', 'metadata-null'],
+    )
+    async def test_a_peer_without_the_bool_marker_is_tagged_not_refused(
+        self, metadata
+    ):
+        """Only the bool True claims canonical, so such a peer is ordinary —
+        including a row whose metadata is not a mapping at all, which
+        degrades to "not canonical" rather than raising out of the arm."""
+        svc = make_service()
+        read = svc.get_memory_by_id.side_effect
+
+        async def _get_with_peer_metadata(*args, **kwargs):
+            row = await read(*args, **kwargs)
+            if row['id'] == M1:
+                row['metadata'] = metadata
+            return row
+
+        svc.get_memory_by_id.side_effect = _get_with_peer_metadata
+
+        result = await call_execute(svc)
+
+        assert not [
+            f for f in result['retain_failures']
+            if f['error_type'] == 'RetainedPeerIsCanonical'
+        ]
+        assert M1 in _patched_ids(svc)
 
     @pytest.mark.asyncio
     async def test_a_peer_that_cannot_be_read_fails_closed(self):
@@ -383,6 +528,72 @@ class TestAPeerThatCannotBeTaggedIsNamed:
         assert by_return['retain_failures'][0]['error_type'] == 'MemoryNotFound'
         assert by_raise['retain_failures'][0]['error_type'] == 'TimeoutError'
         assert by_raise['retain_failures'][0]['id'] == M1
+
+    @pytest.mark.asyncio
+    async def test_a_peer_in_another_topic_is_refused_not_restamped(self):
+        """A record holds exactly one topic, so tagging it here would
+        silently move it off the other topic's scroll — the automatic
+        path's `member_different_topic`, refused here too."""
+        svc = make_service(peer_topics={M1: OTHER_TOPIC})
+
+        result = await call_execute(svc)
+
+        failures = result['retain_failures']
+        assert [(f['id'], f['error_type']) for f in failures] == [
+            (M1, 'RetainedPeerInOtherTopic')
+        ]
+        assert failures[0]['current_topic'] == OTHER_TOPIC
+        assert M1 not in _patched_ids(svc)
+        read_back = await svc.get_memory_by_id(project_id=PROJECT_ID, memory_id=M1)
+        assert read_back['metadata']['topic'] == OTHER_TOPIC
+
+    @pytest.mark.asyncio
+    async def test_the_other_peers_are_still_tagged(self):
+        svc = make_service(peer_topics={M1: OTHER_TOPIC})
+
+        result = await call_execute(svc)
+
+        assert result['retained'] == [M2]
+        assert _patched_ids(svc) == [M2]
+
+    @pytest.mark.asyncio
+    async def test_an_unstamped_peer_is_tagged(self):
+        svc = make_service(peer_topics={M1: None})
+
+        result = await call_execute(svc)
+
+        assert not [
+            f for f in result['retain_failures']
+            if f['error_type'] == 'RetainedPeerInOtherTopic'
+        ]
+        assert M1 in _patched_ids(svc)
+
+    @pytest.mark.asyncio
+    async def test_a_peer_already_in_the_topic_is_tagged(self):
+        """An idempotent re-run re-tags a peer already stamped with this
+        topic; the guard must not refuse it."""
+        svc = make_service(peer_topics={M1: TOPIC})
+
+        result = await call_execute(svc)
+
+        assert not [
+            f for f in result['retain_failures']
+            if f['error_type'] == 'RetainedPeerInOtherTopic'
+        ]
+        assert M1 in _patched_ids(svc)
+
+    @pytest.mark.asyncio
+    async def test_a_canonical_of_another_topic_is_named_once(self):
+        """One fact, one code: the canonical check comes first, as in the
+        automatic predicate's `elif`."""
+        svc = make_service(canonical_peers=[M1], peer_topics={M1: OTHER_TOPIC})
+
+        result = await call_execute(svc)
+
+        assert [(f['id'], f['error_type']) for f in result['retain_failures']] == [
+            (M1, 'RetainedPeerIsCanonical')
+        ]
+        assert M1 not in _patched_ids(svc)
 
 
 class TestTheClosureIsScrolledNeverSearched:
@@ -725,7 +936,8 @@ class TestLiveRead:
     `mem0_update.*` is green-tier — hot-reloadable with no restart — and
     `reload_config` delivers that by mutating the SHARED config object in
     place. A helper that bound `memory_service.config`, or any leaf of it,
-    to a local would make all five leaves restart-only in disguise while
+    to a local would make every green-tier `mem0_update.*` leaf
+    restart-only in disguise while
     every other test in this file still passed.
 
     Mirrors `tests/server/test_update_memory_authz_gate.py::TestLiveRead`,

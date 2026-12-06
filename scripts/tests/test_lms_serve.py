@@ -24,6 +24,8 @@ import lms_serve
 import lms_vram
 import pytest
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 MEASURED_GPU = lms_vram.GpuReading(total_mib=24576, used_mib=7362, free_mib=16761)
 
 _CONSTRAINED_DECODING_TOKENS = (

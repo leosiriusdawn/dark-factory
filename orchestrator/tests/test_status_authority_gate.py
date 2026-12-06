@@ -43,6 +43,7 @@ import pytest
 from _orch_helpers import (
     LIVE_CLAIMANT,
     claimant_row,
+    wire_clear_claim_then_set_status,
     wire_scheduler_liveness_mock,
 )
 from escalation.action_effects import ACTION_EFFECTS, ANY, effect_for
@@ -54,6 +55,8 @@ from orchestrator.harness import Harness
 # _cascade_unblock_member / _reconcile_stranded_in_progress guards); kept as
 # a direct import to document the guard under test.
 from orchestrator.task_status import is_infra_held  # noqa: F401
+
+pytestmark = pytest.mark.medium
 
 _BASE_SHA = 'a' * 40  # branch_base_sha in metadata — non-degenerate-branch fixtures
 _TIP_SHA = 'b' * 40   # tip SHA different from base -> non-degenerate
@@ -85,6 +88,7 @@ def harness(tmp_path: Path, mock_orch_config) -> Harness:
     # so every row would read as having a live claimant and every
     # resume flip would be silently skipped. Wire the real accessors.
     wire_scheduler_liveness_mock(h.scheduler)
+    wire_clear_claim_then_set_status(h.scheduler)
     h.scheduler.get_status = AsyncMock(return_value='blocked')
     h.scheduler.get_statuses = AsyncMock(return_value=({}, None))
     h.scheduler.set_task_status = AsyncMock()

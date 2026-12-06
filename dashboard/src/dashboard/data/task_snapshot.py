@@ -1,4 +1,4 @@
-"""ONE task snapshot per project root: two reads, two ``Datum``s, one TTL.
+"""ONE task snapshot per project root: three reads, two ``Datum``s, one TTL.
 
 Declared by ``plans/dashboard-one-datum-one-path-prd.md``. Before this module
 the Tasks tab acquired a project's state through three separately-cached reads
@@ -7,17 +7,24 @@ three parallel project lists — none of which carried the instant it was
 measured, so a zero could equally mean "measured zero", "the read failed" or
 "the budget expired".
 
-The unit here is the fix. Both halves — the ACTIVE ROWS and the compact
-``{id: status}`` map that becomes the census — are read under one TTL and
-stamped with one instant, and each crosses the wire inside a
+The unit here is the fix. Both halves — the ACTIVE ROWS and the per-status
+counts that become the census — are read under one TTL and stamped with one
+instant, and each crosses the wire inside a
 :class:`~dashboard.data.datum.Datum` that says how fresh it is and, when it is
 not fresh, why. A consumer never has to infer provenance from a value.
 
-WHAT LIVES HERE AND WHY. This module owns the two reads, the budgets that
+A third read follows the rows: the REFERENCED read, one ids-filtered
+``get_statuses`` for the tasks the rows name but do not hold (their outside
+dependencies and the carriers of their carried_by holds). It is raw material
+for row shaping, not a half: it has no ``Datum``, no last good, and never
+reaches the wire. Nothing on this path walks the whole population.
+
+WHAT LIVES HERE AND WHY. This module owns the three reads, the budgets that
 bound them, and the state machine that turns a read outcome into a ``Datum``.
 It does NOT shape task rows: ``active_tasks`` does that, consuming
-``snapshot.rows.value`` and ``snapshot.status_map``. The split is the point —
-row shaping is pure given a snapshot, and acquiring a snapshot is pure I/O.
+``snapshot.rows.value`` and ``snapshot.referenced_statuses``. The split is the
+point — row shaping is pure given a snapshot, and acquiring a snapshot is pure
+I/O.
 
 TWO STRUCTURES, ONE OWNER. The TTL cache decides WHETHER to re-read; the
 last-good store decides WHAT to serve when a read fails. ``TTLCache`` alone
@@ -29,11 +36,10 @@ different clocks: the TTL is 15 s, the last good is held for
 :data:`_RETENTION_BOUND_SECONDS`.
 
 A FULLY-STALE UNIT IS ITSELF CACHED for the TTL (``cache_ok`` is left at its
-always-true default). That is what replaces ``_FETCH_TASKS_NEGATIVE_TTL_SECONDS``'
-retry suppression on this path, and it is strictly longer: a wedged root costs
-one attempt per 15 s instead of one per 3 s browser poll. The price is up to
-15 s of recovery latency — a recovered root is noticed on the next refresh,
-not on the next poll — and that is deliberate.
+always-true default). That is the only retry suppression on this path: a wedged
+root costs one attempt per 15 s instead of one per 3 s browser poll. The price
+is up to 15 s of recovery latency — a recovered root is noticed on the next
+refresh, not on the next poll — and that is deliberate.
 """
 
 from __future__ import annotations
@@ -49,18 +55,25 @@ from types import MappingProxyType
 from typing import Any, Generic, TypeVar
 
 import httpx
-from shared.task_statuses import ACTIVE, TERMINAL
+from shared.followup_hold_records import FOLLOWUP_HOLDER_METADATA_KEY
+from shared.process_identity import Liveness
+from shared.streak import KeyedStreaks
+from shared.task_statuses import ACTIVE, TERMINAL, TaskStatus
 
 from dashboard.config import DashboardConfig
 from dashboard.data.census import (
     CensusVocabularyError,
     TaskCensus,
     TaskView,
-    build_census,
+    census_from_counts,
 )
 from dashboard.data.datum import Datum, DatumState, aged_at, unknown_datum, validate_datum
+from dashboard.data.deferral_summary import carrier_ids, read_liveness, session_holders
 from dashboard.data.mcp_fanout import TTLCache
+from dashboard.data.prd_attribution import LINEAGE_METADATA_KEYS
 from dashboard.data.tasks import (
+    SHAPED_ROW_FIELDS,
+    fetch_status_counts,
     fetch_statuses,
     fetch_task_page,
     fetch_tasks,
@@ -71,50 +84,92 @@ logger = logging.getLogger(__name__)
 
 # --- Budget constants -------------------------------------------------------
 
-PER_PROJECT_MCP_CALLS: tuple[str, ...] = (
-    'get_tasks[active]',
-    'get_statuses[walk]',
-    'get_tasks[terminal]',
+UNIT_MCP_STAGES: tuple[tuple[str, ...], ...] = (
+    ('get_tasks[active]', 'get_status_counts'),
+    ('get_statuses[referenced]',),
 )
-"""The bounded OPERATIONS one project root can cost, as a roster.
+"""The bounded OPERATIONS one snapshot unit costs, as sequential stages.
 
-OPERATIONS, not HTTP requests, and the distinction is load-bearing: the status
-map is walked in :data:`~dashboard.data.tasks.STATUSES_SAFE_PAGE_SIZE` pages,
-so ``get_statuses[walk]`` is ``ceil(N / 2000)`` requests on the wire — three on
-this repo's own tree. It is nonetheless ONE entry here because it is bounded as
-one, by a single ``asyncio.wait_for(PER_CALL_TIMEOUT)`` around the whole walk.
-Counting requests instead would make ``test_tasks_budget.py``'s arithmetic read
-``4.4 * 4 > 14.0`` and invite a bound-raising that no measurement supports.
+Operations within a stage run concurrently, each under its own
+``asyncio.wait_for(PER_CALL_TIMEOUT)``; a stage starts when the one before it
+has finished. So a unit's worst case is ``PER_CALL_TIMEOUT * len(stages)``,
+not ``PER_CALL_TIMEOUT`` times the number of operations. The referenced read
+is a stage of its own because its ids come from the rows read.
 
-A named tuple rather than a literal ``3``: the invariant then tracks reality,
-so adding a fourth bounded operation without raising the budget fails a
-structural test instead of silently overrunning in production.
+OPERATIONS, not HTTP requests: an id set larger than
+``shared/src/shared/status_paging.py::STATUSES_SAFE_PAGE_SIZE`` is read in
+pages, and the referenced read is still ONE entry here because one
+``wait_for`` bounds the whole of it.
+"""
 
-The DEFAULT render spends only the first two. ``get_tasks[terminal]`` is
-reserved for the ``?terminal=`` request, which is the only one that asks for
-terminal rows.
+PER_PROJECT_MCP_STAGES: tuple[tuple[str, ...], ...] = (
+    *UNIT_MCP_STAGES,
+    ('get_tasks[terminal]',),
+)
+"""Every bounded stage one project root can cost: the unit's, then the terminal window.
+
+A roster rather than a literal ``3``: the invariant then tracks reality, so
+adding a stage without raising the budget fails a structural test
+(``test_tasks_budget.py``) instead of silently overrunning in production.
+
+The DEFAULT render spends only :data:`UNIT_MCP_STAGES`. ``get_tasks[terminal]``
+is reserved for the ``?terminal=`` request, which is the only one that asks
+for terminal rows.
 """
 
 PER_CALL_TIMEOUT = 4.4
 """Budget for ONE bounded operation, applied at both layers it has.
 
 As the ``timeout=`` keyword it bounds each HTTP request; as the
-``asyncio.wait_for`` around a half-read it bounds the whole operation, which
-for the paged map walk is the only place its total cost is capped. The two
+``asyncio.wait_for`` around one read it bounds the whole operation, which
+for a paged ids read is the only place its total cost is capped. The two
 layers are complementary rather than redundant, the same idiom
 ``task_runtime.py`` and ``collect_tasks_with_counts`` already use.
 
-MEASURED 2026-09-07 against the live fused-memory (localhost:8002), 9
-configured roots, caches cleared per root, per-call timeout temporarily raised
-to 10.0 so a slow root reported its real latency instead of a ReadTimeout:
-per-CALL max 2.696 s, per-ROOT wall max 2.876 s (dark-factory 5128 tasks,
-reify 7279), p95 across roots 1.695 s. Everything else was under 0.1 s — the
-distribution is two big trees and seven small ones, not a uniform cost.
+CALIBRATION: 4.4 is 1.5 x the 2026-09-07 per-root wall max (2.876 s;
+dark-factory 5,128 tasks, reify 7,279), rounded up. That derivation is the
+one fact the value rests on.
 
-4.4 = 1.5 * the 2.876 s per-root wall max, rounded up to one decimal.
+RE-MEASURED 2026-12-03 (task 12458) against the live fused-memory, at 1-min
+load 116-329 (median 159) on 32 cores. That is this host's normal range: its
+sar median over the ten days before was ~132 on 32 cores, under 32 in ~6% of
+samples, so oversubscription is the steady state, not an outlier. The run
+issued its reads one root at a time with the per-call timeout lifted to 15 s,
+while production fans roots out ``active_tasks.TASKS_BUDGET.root_concurrency``
+at a time; the full per-refresh table is in the docs(12458) commit message.
+Rows-read medians: dark-factory (12,497 tasks) 1.54 s, reify (11,008 tasks)
+1.09 s, not rising with load across that range. Stage wall
+(``max(rows, counts) + referenced``) p95 4.46 s, max 6.09 s, leaving out the
+2 refreshes a fused-memory restart caught. 4 of 76 big-root refreshes overran
+the bound: those 2, and 2 in one minute in which every read of both trees ran
+about 3-14x its median at once. Every overrun fell in a window
+where all reads in flight were slow together; none was one slow read amid
+normal ones. The PRD confirmation read (``prd_population.ids_to_confirm``),
+with lineage aged up to ``task_lineage.LINEAGE_TTL_SECONDS``, asked 0 ids in
+all 66 refreshes, so it issued no call.
+
+DECISION: unchanged. The bound clears the measured service time with the 1.5x
+margin it was calibrated on. A rows-read overrun is served as
+``SnapshotFailure.BUDGET``, a degraded root showing its last good rows, aged.
+A counts or referenced overrun degrades only its own half: the census is
+served aged (``SnapshotHealth.COUNT_STALE``, or ``COUNT_UNKNOWN`` before any
+count was measured), or the outside dependency chips and carrier verdicts go
+unknown. Each is retried at the next :data:`SNAPSHOT_TTL_SECONDS` refresh: the
+designed outcome for a stall. No value the shipped budgets admit reaches a
+stall's tail: ``test_tasks_budget.py`` assertion (a) caps this term at
+``active_tasks.TASKS_PER_PROJECT_BUDGET / len(PER_PROJECT_MCP_STAGES)``, and
+that per-root budget must stay under
+``mcp_fanout.LOCK_ACQUIRE_TIMEOUT_SECONDS``. Reopen the decision when the
+rows-read median at this host's normal load reaches ``PER_CALL_TIMEOUT / 1.5``.
+
+THE BINDING READ is the active rows read. The count read that replaced the
+full status walk is the cheap one: issued beside the rows read, it finished
+first in all 76 big-root refreshes of the 2026-12-03 run, at median 0.63 s
+and p95 2.66 s outside the restart, against the 0.8-8.1 s task 9310's ruling
+measured for the walk.
 
 WHY 2.0 IS TOO SMALL, on evidence rather than on principle: at
-``tasks.DEFAULT_PER_CALL_TIMEOUT`` the same measurement's truly-cold render
+``tasks.DEFAULT_PER_CALL_TIMEOUT`` the 2026-09-07 measurement's truly-cold render
 marked dark-factory, reify AND autopilot-video OFFLINE and shipped 208 of 3045
 active rows — the Tasks tab reporting the three largest projects unreachable
 while fused-memory was serving them fine. Offline is a claim that a read
@@ -122,32 +177,31 @@ demonstrably failed; a per-call budget below the honest service time turns
 that claim into a lie on every cold render.
 
 WHY THE SERVER COST SCALES WITH TREE SIZE even though the row read is
-status-narrowed: there is no field projection at any layer and the backend
-query is ``SELECT *`` feeding a fixed 14-key row — see ``fetch_tasks``'
-docstring, and task 4390, the open follow-up to add projection. Until that
-lands, narrowing the STATUSES does not narrow the WORK.
+status-narrowed: the row read projects to :data:`ROW_READ_FIELDS`, which cuts
+the wire bytes and both JSON decodes, but the backend still reads whole rows
+and projects after ``_row_to_task``. Narrowing the STATUSES or the FIELDS does
+not narrow the backend WORK.
 
 WHY THIS IS TASKS-TAB-LOCAL rather than a bump of the shared
 ``tasks.DEFAULT_PER_CALL_TIMEOUT``: that constant feeds
 ``tasks.DEFAULT_WHOLE_OPERATION_BUDGET``, which
-``task_lookup.LOOKUP_BUDGET_SECONDS`` and ``escalations._TASK_CARDS_BUDGET``
-both bind BY REFERENCE (task 4788). Raising the shared default to fix the
-Tasks tab would silently widen unrelated route budgets, neither of which
-fetches a 5 000-task tree. ``test_tasks_budget.py`` assertion (e) pins both
-halves.
+``task_lookup.LOOKUP_BUDGET_SECONDS`` (task 4788) and
+``task_prose._TASK_PROSE_BUDGET`` both bind BY REFERENCE. Raising the shared
+default to fix the Tasks tab would silently widen unrelated route budgets,
+none of which fetches a 5 000-task tree. ``test_tasks_budget.py`` assertion
+(e) pins both halves.
 """
 
 SNAPSHOT_TTL_SECONDS = 15.0
-"""How long one acquired unit is served before both halves are re-read.
+"""How long one acquired unit is served before all of its reads are re-issued.
 
-THE ONLY TTL ON THIS PATH. The 5 s ``fetch_statuses`` cache was removed and
-the row read passes ``cached=False``, so nothing underneath holds a value that
-could be older than the ``as_of`` this unit stamps on it.
+THE ONLY TTL ON THIS PATH. Nothing beneath the unit caches, so no read
+underneath can return a value older than the ``as_of`` this unit stamps on it.
 
 15 s sits inside the PRD's 15-30 s staleness window for a monitoring view, and
 is five times ``data.js``'s 3 s poll, so a browser polling two endpoints that
-both reach this unit costs one pair of reads per root per 15 s rather than one
-per poll.
+both reach this unit costs one unit's reads per root per 15 s rather than one
+set per poll.
 """
 
 FRESHNESS_BOUND_SECONDS = 30
@@ -165,11 +219,29 @@ newer than the cache allows, so its cadence is not the one that governs here.
 _RETENTION_BOUND_SECONDS = 24 * 60 * 60
 """How old a last-good value may be and still be served as ``stale``."""
 
+ROW_READ_STATUSES: frozenset[TaskStatus] = ACTIVE
+"""The statuses the unit's rows half asks for, applied server-side as
+``WHERE status IN (...)``."""
+
+ROW_READ_FIELDS: tuple[str, ...] = (
+    *SHAPED_ROW_FIELDS,
+    *(f'metadata.{key}' for key in (
+        'files', 'train', 'external_deps', 'deferral', 'infra_hold',
+        'task_kind', 'always_escalates', 'milestone', 'milestone_deps_satisfied_at',
+        'pending_since', 'pending_since_backfilled', 'source', FOLLOWUP_HOLDER_METADATA_KEY,
+        *LINEAGE_METADATA_KEYS,
+    )),
+)
+"""The wire fields every dashboard row read asks ``get_tasks`` for:
+:data:`~dashboard.data.tasks.SHAPED_ROW_FIELDS`, plus the metadata keys the
+readers of those rows touch. ``tests/test_row_read_projection.py`` fails when a reader reads a key
+this omits."""
+
 
 class SnapshotFailure(enum.StrEnum):
     """WHY a unit is not wholly measured — structured, never parsed from prose.
 
-    The three project lists ``/api/v2/dashboard/tasks`` emits encode facts the
+    The project lists ``/api/v2/dashboard/tasks`` emits encode facts the
     codebase insists must not be merged: offline means a read DEMONSTRABLY
     failed, degraded means a budget expired and the state is simply unknown.
     ``Datum.reason`` is by contract the producer's VERBATIM failure text, so
@@ -177,9 +249,12 @@ class SnapshotFailure(enum.StrEnum):
     reworded fan-out message would move a project between banners.
 
     The kind reported on a unit is the ROWS half's, because that is the half
-    that decides whether a PROJECT is offline. The map's own fate is carried
-    by the census ``Datum``'s state: rows fresh beside a non-fresh census is
-    exactly the count-unknown case, and needs no third enum member.
+    that decides whether a PROJECT is offline. The count read's own fate is
+    carried by the census ``Datum``'s state: rows fresh beside a non-fresh
+    census is the count-unknown or count-stale case, told apart by that
+    ``Datum``'s own state, and needs no third enum member. The referenced
+    read's fate is carried by ``referenced_statuses`` being ``None``; it never
+    moves a project between banners.
     """
 
     NONE = 'none'
@@ -210,20 +285,31 @@ class TaskSnapshot:
 
     Attributes:
         census: Every status's population, as a ``Datum``.
-        rows: The project's ACTIVE rows, as a ``Datum``, in one of two shapes
-            depending on which unit holds it. The unit :func:`acquire_snapshot`
-            returns and caches holds the RAW MCP rows. The unit
-            ``active_tasks.collect_tasks_with_counts`` returns holds the shaped
-            ``TaskRow`` list, the same row dicts as ``ACTIVE_TASKS``, and that
-            one crosses the wire. The two cannot be one list. Shaping reads the
-            integer ids, ``dependencies`` and ``metadata`` that only a raw row
-            carries, so the cache must keep raw rows for the next render to
-            shape. And a render's shaped rows belong to that render: they are
-            joined to its runtime probe and its clock, and its external-dep
-            tail overwrites them in place, so a cache shared across renders
-            must never hold them. Raw rows on the wire would ship the whole
-            ``metadata`` blob a second time beside ``ACTIVE_TASKS`` and break
-            the PRD's ``Datum[list[TaskRow]]`` contract.
+        rows: The project's ACTIVE rows, as a ``Datum``, in one of three
+            shapes depending on which unit holds it:
+
+            * RAW — the unit :func:`acquire_snapshot` returns and caches holds
+              the raw MCP rows;
+            * SHAPED — the unit ``active_tasks.collect_tasks_with_counts``
+              returns holds the shaped ``TaskRow`` list, and that one crosses
+              the wire on the full render;
+            * WITHHELD — the unit ``active_tasks.collect_census_snapshots``
+              returns holds no rows at all: :func:`withhold_rows` replaced a
+              measured half with an ``unknown`` ``Datum`` naming the census
+              projection.
+
+            Raw and shaped cannot be one list. Shaping reads the integer ids,
+            ``dependencies`` and ``metadata`` that only a raw row carries, so
+            the cache must keep raw rows for the next render to shape. And a
+            render's shaped rows belong to that render: they are joined to its
+            runtime probe and its clock, and its external-dep tail overwrites
+            them in place, so a cache shared across renders must never hold
+            them. Only their unit-derived half may be shared
+            (``dashboard/src/dashboard/data/active_tasks.py::UnitRowMemo``).
+            Raw rows on the wire would ship the whole ``metadata`` blob
+            and break the PRD's ``Datum[list[TaskRow]]`` contract, which is
+            why neither wire-bound collector ever returns the cached unit
+            as-is.
         in_progress_live: In-progress rows with a live claimant, or ``None``
             when the rows were never measured — never a fabricated zero.
         in_progress_stranded: The complement of the above, by the same
@@ -231,13 +317,23 @@ class TaskSnapshot:
         skew_seconds: How far apart the two halves' ``as_of`` instants are.
             ``None`` when either half has none: a gap between one measured
             instant and no instant is not zero.
-        status_map: The raw ``{id: status}`` map. The unit's RAW MATERIAL, not
-            part of its wire shape — ``active_tasks._resolve_deps`` needs it
-            in-process as its only bounded fallback for a dependency outside
-            the fetched rows, and skipping that fallback silently drops
-            dependency chips.
+        referenced_statuses: ``{id: status}`` for the tasks the rows name but
+            do not hold: outside dependencies and the carriers of deferred
+            carried_by rows. An id the store does not hold is absent. The
+            unit's RAW MATERIAL, not part of its wire shape —
+            ``active_tasks._resolve_deps`` needs it in-process as its only
+            bounded source for a dependency outside the fetched rows, and
+            skipping it silently drops dependency chips. ``None`` means not
+            measured: the read failed, this refresh's rows read failed, or
+            the unit is an :func:`unmeasured_snapshot`. Read it through
+            :func:`known_statuses` or :func:`known_statuses_if_referenced_read`.
         failure: Why this unit is not wholly measured; see
             :class:`SnapshotFailure`.
+        holder_liveness: Each deferred held_by_session row's holder liveness,
+            read from /proc once per unit. RAW MATERIAL like
+            ``referenced_statuses``, not part of the wire shape. Empty when
+            the unit read none, which every reader takes as "not read", never
+            as "live".
     """
 
     census: Datum[TaskCensus]
@@ -245,11 +341,12 @@ class TaskSnapshot:
     in_progress_live: int | None
     in_progress_stranded: int | None
     skew_seconds: int | None
-    status_map: Mapping[int, str]
+    referenced_statuses: Mapping[int, str] | None
     failure: SnapshotFailure
+    holder_liveness: Mapping[int, Liveness | None] = MappingProxyType({})
 
     def to_wire(self) -> dict[str, object]:
-        """Render the five contract keys; the raw map stops here."""
+        """Render the five contract keys; the raw material stops here."""
         return {
             'census': self.census.to_wire(),
             'rows': self.rows.to_wire(),
@@ -261,8 +358,8 @@ class TaskSnapshot:
 
 # One unit per project root. ``TTLCache`` rather than a hand-rolled lock: it
 # carries the per-key single-flight that keeps two concurrent endpoint polls
-# from each issuing their own pair of reads, the bounded lock bypass, and the
-# ``_evict_expired`` reclamation that eight other call sites already depend on.
+# from each issuing their own unit reads, the bounded lock bypass, and the
+# ``_evict_expired`` reclamation that every other call site already depends on.
 # The key space — project-root strings — is small and bounded.
 _snapshot_cache: TTLCache[TaskSnapshot, str] = TTLCache(
     ttl_seconds=lambda: SNAPSHOT_TTL_SECONDS
@@ -289,30 +386,39 @@ class _LastGood:
 _last_good: dict[str, dict[str, _LastGood]] = {}
 
 
-def _snapshot_cache_clear() -> None:
-    """Clear the snapshot unit cache AND the last-good store (test/admin hook).
+def clear_snapshot_cache() -> None:
+    """Clear the snapshot unit cache AND the last-good store, and the referenced-read failure runs.
 
-    Both, because a test that clears only the TTL would still be served the
-    previous test's values as ``stale`` — the one thing a clear hook exists to
-    prevent.
+    Both stores, because a test that clears only the TTL would still be served
+    the previous test's values as ``stale`` — the one thing a clear hook exists
+    to prevent. ``active_tasks.reset_task_snapshot_state`` composes it.
     """
     _snapshot_cache.clear()
     _last_good.clear()
+    _referenced_failures.forget(_referenced_failures.tracked_keys)
 
 
 async def _bounded(coro: Awaitable[Any], *, label: str) -> _HalfRead[Any]:
     """Run one half-read under its whole-operation budget, total by contract.
 
     Every outcome becomes a ``_HalfRead`` rather than an exception, because the
-    two halves are gathered together and one half's failure must never cancel
-    or blank the other — ``rows`` fresh beside a failed map is a supported,
-    user-visible state, not an error.
+    reads of a stage are gathered together and one read's failure must never
+    cancel or blank another — ``rows`` fresh beside a failed count read is a
+    supported, user-visible state, not an error.
 
     The two failure kinds are kept apart at the point they are DISTINGUISHABLE:
     an offline marker means the read demonstrably failed, while a ``wait_for``
     expiry means this process ran out of budget and the server may be perfectly
     healthy. Collapsing them is what made the 2026-07-30 event get misdiagnosed
     as an orchestrator outage.
+
+    The ``wait_for`` is deliberately bounded at ``PER_CALL_TIMEOUT`` itself, NOT
+    at ``memory.py::enclosing_deadline``. The equal bound keeps every
+    client-side timeout, a saturated pool included, in ``BUDGET``; a larger one
+    would let the fan-out fold it into an offline marker, reported as
+    ``UNREACHABLE``. ``PER_CALL_TIMEOUT`` is also the operation term in
+    ``test_tasks_budget.py``'s assertion (a). Pinned by
+    ``test_saturated_pool_is_diagnosable.py::test_task_snapshot_reports_a_saturated_pool_as_budget_not_offline``.
     """
     try:
         result = await asyncio.wait_for(coro, PER_CALL_TIMEOUT)
@@ -321,7 +427,7 @@ async def _bounded(coro: Awaitable[Any], *, label: str) -> _HalfRead[Any]:
             None, SnapshotFailure.BUDGET,
             f'{label} read exceeded its {PER_CALL_TIMEOUT}s budget',
         )
-    except Exception as exc:  # noqa: BLE001 — a failed half degrades, never raises
+    except Exception as exc:  # a failed half degrades, never raises
         return _HalfRead(
             None, SnapshotFailure.UNREACHABLE,
             f'{label} read raised {type(exc).__name__}: {exc}',
@@ -392,22 +498,23 @@ def _datum(
     )
 
 
-def _census_half(map_half: _HalfRead[Mapping[int, str]]) -> _HalfRead[TaskCensus]:
-    """Tally a measured status map, degrading a vocabulary drift into visibility.
+def _census_half(counts_half: _HalfRead[Mapping[str, int]]) -> _HalfRead[TaskCensus]:
+    """Tally measured per-status counts, degrading a vocabulary drift into visibility.
 
-    ``build_census`` is pure and cannot degrade itself; its docstring assigns
-    that job to this layer. Catching the drift here is what turns it from fatal
-    into a visible ``Datum`` carrying the producer's message verbatim.
+    ``census_from_counts`` is pure and cannot degrade itself, like
+    ``build_census``, whose docstring assigns that job to this layer. Catching
+    the drift here is what turns it from fatal into a visible ``Datum``
+    carrying the producer's message verbatim.
 
-    Keyed on whether there is a MAP TO TALLY rather than on the failure kind —
+    Keyed on whether there are COUNTS TO TALLY rather than on the failure kind —
     the same condition by the record's own invariant, but this is the half the
-    tally actually needs, and it carries the map's kind and reason through
-    unchanged when there is none.
+    tally actually needs, and it carries the count read's kind and reason
+    through unchanged when there are none.
     """
-    if map_half.value is None:
-        return _HalfRead(None, map_half.failure, map_half.reason)
+    if counts_half.value is None:
+        return _HalfRead(None, counts_half.failure, counts_half.reason)
     try:
-        return _HalfRead(build_census(map_half.value), SnapshotFailure.NONE, None)
+        return _HalfRead(census_from_counts(counts_half.value), SnapshotFailure.NONE, None)
     except CensusVocabularyError as drift:
         return _HalfRead(None, SnapshotFailure.UNREACHABLE, str(drift))
 
@@ -428,7 +535,7 @@ def _strand_split(rows: Datum[list[dict]]) -> tuple[int | None, int | None]:
 
     Through ``tasks.task_is_stranded`` rather than ``shared.task_claimant``
     directly: that wrapper is the single dashboard-side strand predicate,
-    binding ``STRANDED_HEARTBEAT_TTL`` and the request-scoped clock onto the
+    binding ``DEFAULT_CLAIMANT_HEARTBEAT_TTL`` and the request-scoped clock onto the
     shared function so the task-row badge and this split cannot disagree.
 
     Judged at ``rows.as_of`` — the instant the rows were MEASURED — not at the
@@ -447,13 +554,15 @@ def _strand_split(rows: Datum[list[dict]]) -> tuple[int | None, int | None]:
 
 def _assemble(
     rows: Datum[list[dict]],
-    map_half: _HalfRead[Mapping[int, str]],
+    counts_half: _HalfRead[Mapping[str, int]],
     *,
+    referenced_statuses: Mapping[int, str] | None,
     failure: SnapshotFailure,
     now: datetime,
     project_root: str,
+    holder_liveness: Mapping[int, Liveness | None] = MappingProxyType({}),
 ) -> TaskSnapshot:
-    """Turn a rows ``Datum`` and a map outcome into one stamped, contract-checked unit.
+    """Turn a rows ``Datum`` and a count outcome into one stamped, contract-checked unit.
 
     THE one place a ``TaskSnapshot`` is built, so a unit standing in for a
     root this render never reached is assembled by exactly the code that
@@ -468,7 +577,7 @@ def _assemble(
     :class:`SnapshotFailure` gives.
     """
     census: Datum[TaskCensus] = _datum(
-        _census_half(map_half), now=now, project_root=project_root, name='census',
+        _census_half(counts_half), now=now, project_root=project_root, name='census',
     )
     live, stranded = _strand_split(rows)
     snapshot = TaskSnapshot(
@@ -477,10 +586,12 @@ def _assemble(
         in_progress_live=live,
         in_progress_stranded=stranded,
         skew_seconds=_skew_seconds(census, rows),
-        status_map=MappingProxyType(
-            dict(map_half.value) if isinstance(map_half.value, Mapping) else {}
+        referenced_statuses=(
+            None if referenced_statuses is None
+            else MappingProxyType(dict(referenced_statuses))
         ),
         failure=failure,
+        holder_liveness=MappingProxyType(dict(holder_liveness)),
     )
     # Check the contract HERE, where the producer still has the context to
     # name what it built, rather than letting a break surface as a shaping
@@ -497,38 +608,112 @@ async def _read_unit(
     *,
     now: datetime,
 ) -> TaskSnapshot:
-    """Read both halves concurrently and assemble one stamped unit.
+    """Read the unit's stages in order and assemble one stamped unit.
 
-    *project_root* reaches the two reads EXACTLY as the caller spelled it —
-    both accept ``str | bytes | PathLike`` — while the last-good store is
-    keyed by its string form. Normalising before the read would hand a fake
-    substrate a different type from the one production passes it, which is
-    how a call-site regression passes its tests.
+    The rows and the counts are read concurrently (:data:`UNIT_MCP_STAGES`'
+    first stage); the referenced read then asks about the ids those rows name,
+    if this refresh measured any (:func:`_read_referenced`).
+
+    *project_root* reaches every read EXACTLY as the caller spelled it — each
+    accepts ``str | bytes | PathLike`` — while the last-good store is keyed by
+    its string form. Normalising before the read would hand a fake substrate a
+    different type from the one production passes it, which is how a
+    call-site regression passes its tests.
     """
-    rows_half, map_half = await asyncio.gather(
+    rows_half, counts_half = await asyncio.gather(
         _bounded(
             fetch_tasks(
                 client, config, project_root,
-                statuses=sorted(ACTIVE),
+                statuses=sorted(ROW_READ_STATUSES),
+                fields=ROW_READ_FIELDS,
                 timeout=PER_CALL_TIMEOUT,
-                # UNCACHED, deliberately. ``_fetch_tasks_cache`` would serve
-                # rows up to 20 s old under an ``as_of`` this unit stamps at
-                # the present instant — the envelope's one unforgivable lie.
-                # The unit's own TTL is what bounds the read cost instead.
-                cached=False,
             ),
             label='active rows',
         ),
         _bounded(
-            fetch_statuses(client, config, project_root, timeout=PER_CALL_TIMEOUT),
-            label='status map',
+            fetch_status_counts(client, config, project_root, timeout=PER_CALL_TIMEOUT),
+            label='status counts',
         ),
     )
     root = str(project_root)
-    return _assemble(
-        _datum(rows_half, now=now, project_root=root, name='rows'),
-        map_half, failure=rows_half.failure, now=now, project_root=root,
+    rows = _datum(rows_half, now=now, project_root=root, name='rows')
+    referenced_statuses, holder_liveness = await asyncio.gather(
+        _read_referenced(client, config, project_root, rows_half),
+        _read_holder_liveness(rows),
     )
+    return _assemble(
+        rows, counts_half, referenced_statuses=referenced_statuses,
+        failure=rows_half.failure, now=now, project_root=root,
+        holder_liveness=holder_liveness,
+    )
+
+
+def referenced_ids(rows: list[dict]) -> frozenset[int]:
+    """The ids *rows* name but do not hold: their dependencies and their carriers.
+
+    A carrier counts only on a deferred carried_by row
+    (``deferral_summary.carrier_ids``), the one place a carrier's status is
+    read.
+    """
+    named = {
+        dep for row in rows for dep in row.get('dependencies') or []
+        if isinstance(dep, int)
+    }
+    held = {row['id'] for row in rows if isinstance(row.get('id'), int)}
+    return frozenset((named | carrier_ids(rows)) - held)
+
+
+_referenced_failures: KeyedStreaks[str] = KeyedStreaks(threshold=1)
+"""Each root's run of failed referenced reads; :func:`_read_referenced` owns it."""
+
+
+async def _read_referenced(
+    client: httpx.AsyncClient,
+    config: DashboardConfig,
+    project_root: str | bytes | os.PathLike[str],
+    rows_half: _HalfRead[list[dict]],
+) -> Mapping[int, str] | None:
+    """The statuses of :func:`referenced_ids`, ``{}`` when there are none, ``None`` when unread.
+
+    Reads only the rows THIS refresh measured. After a failed rows read the
+    unit serves its last good rows, and asking the same struggling store about
+    them would spend a second ``PER_CALL_TIMEOUT`` on a unit that is already
+    degraded; its outside dependency chips and carrier verdicts are unknown
+    instead. No call either when the rows reference nothing outside themselves.
+
+    Its failure stays off the wire: the census and the rows are unaffected,
+    and every reader takes ``None`` as "not measured". So it is logged, at
+    WARNING when a root's run of failures opens and at DEBUG while the run
+    lasts, since every unit refresh of a root in an outage fails again.
+    """
+    if rows_half.value is None:
+        return None
+    ids = referenced_ids(rows_half.value)
+    if not ids:
+        return {}
+    half = await _bounded(
+        fetch_statuses(client, config, project_root, ids=ids, timeout=PER_CALL_TIMEOUT),
+        label='referenced statuses',
+    )
+    root = str(project_root)
+    if half.value is not None:
+        _referenced_failures.success(root)
+        return half.value
+    log = logger.warning if _referenced_failures.failure(root).fired else logger.debug
+    log(
+        'project root %s: the referenced status read for %d id(s) failed, so '
+        'outside dependency chips and carrier verdicts are unknown for this unit: %s',
+        project_root, len(ids), half.reason,
+    )
+    return None
+
+
+async def _read_holder_liveness(rows: Datum[list[dict]]) -> Mapping[int, Liveness | None]:
+    """Read every deferred session holder's liveness, on a worker thread: /proc reads block."""
+    holders = session_holders(rows.value or [])
+    if not holders:
+        return {}
+    return await asyncio.to_thread(read_liveness, holders)
 
 
 def unmeasured_snapshot(
@@ -565,14 +750,49 @@ def unmeasured_snapshot(
     return _assemble(
         unknown_datum(reason, FRESHNESS_BOUND_SECONDS),
         _HalfRead(None, failure, reason),
+        referenced_statuses=None,
         failure=failure, now=now, project_root=str(project_root),
+    )
+
+
+ROWS_WITHHELD_REASON = (
+    'rows not requested: this poll asked /tasks for the census only '
+    '(?projection=census)'
+)
+"""Why a census-projection unit carries no rows, shown verbatim in a rows tab.
+
+A rows tab opened while the browser is still polling the census reads this
+as its hole placeholder's title until its own full fetch lands.
+"""
+
+
+def withhold_rows(snapshot: TaskSnapshot) -> TaskSnapshot:
+    """*snapshot* with a MEASURED rows half replaced by an ``unknown`` ``Datum``.
+
+    The ``?projection=census`` render's one transformation of a unit. The rows
+    are withheld rather than omitted so the wire keeps the five-key shape and a
+    consumer is told WHY there are none. Fresh and stale rows alike are
+    withheld: both are measured values the projection chose not to ship.
+
+    A rows half that was never measured is returned unchanged. Its reason is
+    already the producer's verbatim failure, and overwriting it with "not
+    requested" would hide a real outage behind a choice nobody made.
+
+    The census, the live/stranded split, the skew and the failure kind are
+    untouched, so every banner routed from this unit routes exactly as the
+    full render's does.
+    """
+    if snapshot.rows.value is None:
+        return snapshot
+    return replace(
+        snapshot, rows=unknown_datum(ROWS_WITHHELD_REASON, FRESHNESS_BOUND_SECONDS),
     )
 
 
 class SnapshotHealth(enum.StrEnum):
     """How a consumer must present one root, from its unit alone.
 
-    The four members are the four banners ``/api/v2/dashboard/tasks`` can put
+    The five members are the five banners ``/api/v2/dashboard/tasks`` can put
     a project under, and the codebase insists they stay distinct:
 
     * ``OK`` — both halves measured.
@@ -580,23 +800,32 @@ class SnapshotHealth(enum.StrEnum):
     * ``DEGRADED`` — a budget expired first, so this root's state is simply
       UNKNOWN. Nothing was proven unreachable. Merging this into ``OFFLINE``
       tells an operator to restart a healthy service.
-    * ``COUNT_UNKNOWN`` — the rows are current but the census is not. Without
-      a name of its own such a root renders as healthy with a confident
-      "0 done", which is the invisible failure the envelope exists to remove.
+    * ``COUNT_UNKNOWN`` — the row read did not fail but the census has NO
+      value to show. Without a name of its own such a root renders as healthy
+      with a confident "0 done", which is the invisible failure the envelope
+      exists to remove.
+    * ``COUNT_STALE`` — the row read did not fail and the census carries its
+      last measured value at its own ``as_of``, which every census surface
+      renders with an age badge. Announcing it as unknown would contradict
+      those surfaces. Says nothing about the rows' freshness: a unit
+      :func:`as_served` aged past :data:`FRESHNESS_BOUND_SECONDS` lands here
+      with BOTH halves stale, each carrying its own age.
     """
 
     OK = 'ok'
     OFFLINE = 'offline'
     DEGRADED = 'degraded'
     COUNT_UNKNOWN = 'count_unknown'
+    COUNT_STALE = 'count_stale'
 
 
 def classify(snapshot: TaskSnapshot) -> SnapshotHealth:
     """Route one unit to its banner, from its kind and its states.
 
     THE single place the routing is decided, so the handler's project lists,
-    ``collect_active_tasks``' offline labels and every test that asserts a
-    partition all read the same rule. Keyed on the STRUCTURED failure kind and
+    ``dashboard/src/dashboard/data/scheduler.py::collect_scheduler_state``'s
+    offline and degraded lists, and every test that asserts a partition all
+    read the same rule. Keyed on the STRUCTURED failure kind and
     the census's state, never on ``reason`` — that field is by contract the
     producer's verbatim failure text, so keying on it would be an ad-hoc
     parser over a meaningful string and one reworded fan-out message would
@@ -606,9 +835,11 @@ def classify(snapshot: TaskSnapshot) -> SnapshotHealth:
         return SnapshotHealth.OFFLINE
     if snapshot.failure is SnapshotFailure.BUDGET:
         return SnapshotHealth.DEGRADED
-    if snapshot.census.state is not DatumState.FRESH:
-        return SnapshotHealth.COUNT_UNKNOWN
-    return SnapshotHealth.OK
+    if snapshot.census.state is DatumState.FRESH:
+        return SnapshotHealth.OK
+    if snapshot.census.state is DatumState.STALE:
+        return SnapshotHealth.COUNT_STALE
+    return SnapshotHealth.COUNT_UNKNOWN
 
 
 def as_served(snapshot: TaskSnapshot, served_at: datetime) -> TaskSnapshot:
@@ -665,14 +896,45 @@ carried all of it: the default render shipped a capped slice, 2.2 MB on
 asks for terminal rows pays it, and only up to here.
 
 SELECTED BY DESCENDING TASK ID, which is the only ordering the substrate
-offers: ``SqliteTaskBackend._get_tasks_internal`` is ``ORDER BY id`` and
-``page_size``/``offset`` slice that ascending list, with no ``ORDER BY
-updated_at`` anywhere. Tasks are filed and completed in roughly id order, so
+offers: ``fused-memory/src/fused_memory/backends/task_rows_sql.py::task_rows_query``
+is ``ORDER BY id`` and applies ``page_size``/``offset`` to that ascending list
+in SQL, with no ``ORDER BY updated_at`` anywhere. Tasks are filed and completed in roughly id order, so
 the common case matches recency; the divergent case — a long-parked low-id
 task completing late — is real, which is why this is 8x the 50-row cap the
 retired default-render buckets used, why exceeding it WARNS, and why the
 answer crosses the wire as ``LOWER_BOUND`` rather than as a plain list.
 """
+
+
+def known_statuses(snapshot: TaskSnapshot) -> Mapping[int, str] | None:
+    """The statuses *snapshot* itself measured, or ``None`` if its rows were never measured.
+
+    Its active rows' own statuses overlaid on its referenced read (nothing
+    from that read when it was not measured): the freshest status the
+    dashboard holds for any task those rows hold or name.
+    """
+    rows = snapshot.rows.value
+    if rows is None:
+        return None
+    return MappingProxyType({
+        **(snapshot.referenced_statuses or {}),
+        **{
+            row['id']: row['status'] for row in rows
+            if isinstance(row.get('id'), int) and isinstance(row.get('status'), str)
+        },
+    })
+
+
+def known_statuses_if_referenced_read(snapshot: TaskSnapshot) -> Mapping[int, str] | None:
+    """:func:`known_statuses`, or ``None`` when the referenced read was not measured.
+
+    For a reader that takes an absent id as an absent task, as carrier
+    verdicts do: offered without the referenced read, every carrier outside
+    the rows would read as missing.
+    """
+    if snapshot.referenced_statuses is None:
+        return None
+    return known_statuses(snapshot)
 
 
 def measured_terminal_total(snapshot: TaskSnapshot) -> int | None:
@@ -697,12 +959,16 @@ async def acquire_terminal_window(
     *,
     now: datetime,
     terminal_total: int | None,
+    window: int = _TERMINAL_FETCH_WINDOW,
 ) -> Datum[list[dict]]:
-    """Read the newest :data:`_TERMINAL_FETCH_WINDOW` terminal rows, or say why not.
+    """Read the newest *window* terminal rows (default :data:`_TERMINAL_FETCH_WINDOW`), or say why not.
+
+    *window* is injectable so a caller (a test) can size it without touching
+    the module constant.
 
     Lives beside the unit because it is the same datum family read through the
-    same access implementation, under the third slot of
-    :data:`PER_PROJECT_MCP_CALLS` — the one the default render deliberately
+    same access implementation, under the last stage of
+    :data:`PER_PROJECT_MCP_STAGES` — the one the default render deliberately
     does not spend.
 
     Three outcomes, and the state is the whole disclosure:
@@ -731,6 +997,8 @@ async def acquire_terminal_window(
     Benign race: *terminal_total* was measured by a different read, so a task
     completing between the two shifts the window by a row.
     """
+    if window < 1:
+        raise ValueError(f'window must be at least 1, got {window!r}')
     if terminal_total is None:
         return unknown_datum(
             'the terminal window cannot be positioned without a measured '
@@ -739,7 +1007,6 @@ async def acquire_terminal_window(
             FRESHNESS_BOUND_SECONDS,
         )
 
-    window = _TERMINAL_FETCH_WINDOW
     if terminal_total > window:
         logger.warning(
             'project root %s: %d terminal (done+cancelled) tasks exceed the '
@@ -756,6 +1023,7 @@ async def acquire_terminal_window(
             # A COMPUTED offset, not a LIMIT: the slice is over ascending ids,
             # so reaching the high-id end is arithmetic rather than an option.
             offset=max(0, terminal_total - window),
+            fields=ROW_READ_FIELDS,
             timeout=PER_CALL_TIMEOUT,
         ),
         label='terminal window',

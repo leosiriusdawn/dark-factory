@@ -28,9 +28,7 @@ This test loads the *committed* ``dark-factory-orchestrator.yaml`` directly
 in ``test_orchestrator_restart_config_drift.py``.
 """
 
-import ast
 import pathlib
-import posixpath
 import re
 import shlex
 import sys
@@ -40,7 +38,12 @@ from typing import NamedTuple
 import pytest
 import verify_command_invariants as vci
 import yaml
+from fleet_chain_suites import fleet_pytest_suite_names
 from orchestrator.config import ModuleConfig, _discover_module_configs
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from verify_budget_census_records import ORCHESTRATOR_BUDGET_CENSUS
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 DF_CONFIG_PATH = REPO_ROOT / "dark-factory-orchestrator.yaml"
@@ -200,72 +203,6 @@ def _discover_per_module_configs() -> dict[str, ModuleConfig]:
 
 def _pytest_segments(cmd: str) -> list[str]:
     return [seg for seg in cmd.split("&&") if "pytest" in seg]
-
-
-#: Shell tokens that end one simple command. ``(`` and ``)`` also open and
-#: close a subshell, whose ``cd`` does not leak past it.
-_SHELL_CLAUSE_ENDS = frozenset({'&&', '||', ';', '|', '(', ')'})
-
-#: pytest options whose value is a SEPARATE token, so that value is not read as
-#: a suite. This guard's own policy, handed to ``vci.positional_targets``; the
-#: ``--flag=value`` spelling needs no entry. An unlisted one donates its value
-#: as a phantom suite, which the partition guard reports as UNACCOUNTED.
-_PYTEST_VALUE_FLAGS = frozenset({
-    '-c', '-k', '-m', '-n', '-o', '-p', '-r', '-W',
-    '--basetemp', '--deselect', '--dist', '--durations', '--ignore',
-    '--ignore-glob', '--import-mode', '--maxfail', '--rootdir', '--tb', '--timeout',
-})
-
-
-def _shell_clauses(cmd: str) -> list[tuple[list[str], str | None]]:
-    """*cmd* as ``(clause tokens, the operator that ended the clause)`` pairs, in order.
-
-    The last clause's operator is ``None``.
-    """
-    lexer = shlex.shlex(cmd, posix=True, punctuation_chars=True)
-    lexer.whitespace_split = True
-    clauses: list[tuple[list[str], str | None]] = []
-    clause: list[str] = []
-    for token in lexer:
-        if token in _SHELL_CLAUSE_ENDS:
-            clauses.append((clause, token))
-            clause = []
-        else:
-            clause.append(token)
-    clauses.append((clause, None))
-    return clauses
-
-
-def _fleet_pytest_suite_names(cmd: str) -> set[str]:
-    """Every test-suite directory the fleet TEST chain runs, keyed as MEASURED_FLEET_SEGMENT_SECS is.
-
-    A suite run from inside a member (``cd <member> && uv run pytest tests/``)
-    is keyed by that member's directory; one run from the repo root by its
-    normalised repo-relative target path (``tests/scripts``).
-
-    Walks the shell clauses, tracking cwd through ``cd`` clauses and keeping a
-    subshell's ``cd`` inside it (the cockpit clause is a presence-guarded
-    subshell). Each pytest clause's targets come from the shared
-    ``vci.positional_targets``, so flags before or between targets, value-taking
-    flags and a missing ``--timeout`` do not change the result.
-    :func:`test_fleet_pytest_suite_names_reads_each_chain_shape` pins the shapes.
-    """
-    cwds = ['.']
-    suites: set[str] = set()
-    for clause, ended_by in _shell_clauses(cmd):
-        if len(clause) == 2 and clause[0] == 'cd':
-            cwds[-1] = posixpath.normpath(posixpath.join(cwds[-1], clause[1]))
-        elif vci.PYTEST in clause:
-            targets = vci.positional_targets(
-                shlex.join(clause), vci.PYTEST, value_flags=_PYTEST_VALUE_FLAGS
-            )
-            cwd = cwds[-1]
-            suites.update(cwd if cwd != '.' else posixpath.normpath(t) for t in targets)
-        if ended_by == '(':
-            cwds.append(cwds[-1])
-        elif ended_by == ')':
-            cwds.pop()
-    return suites
 
 
 def test_fallback_verify_runs_tests_scripts() -> None:
@@ -676,51 +613,9 @@ POST_CAP_ORCHESTRATOR_GREEN_SECS = {
 # percentiles and the n that produced them cannot drift apart.
 POST_CAP_ORCHESTRATOR_GREEN_N = 28
 
-# Task 3353's census record is the single home of the orchestrator figure, and
-# the `orchestrator` row below is DERIVED from it. It is read from that file's
-# SOURCE rather than imported, because a guard must not import a sibling guard
-# (the convention module_budget_family.py states).
-CENSUS_HOME_PATH = REPO_ROOT / 'tests' / 'scripts' / 'test_module_verify_budgets.py'
-ORCHESTRATOR_CENSUS_NAME = 'ORCHESTRATOR_BUDGET_CENSUS'
-
-
-class _CensusFigures(NamedTuple):
-    """The ``BudgetCensus`` fields the fleet table consumes."""
-
-    n: int
-    p50: float
-    measured_at: str
-
-
-def _read_census_figures(path: pathlib.Path, name: str) -> _CensusFigures:
-    """The literal keyword arguments of the module-level ``<name> = BudgetCensus(...)`` in *path*."""
-    for node in ast.parse(path.read_text(encoding='utf-8')).body:
-        if (
-            isinstance(node, ast.Assign)
-            and isinstance(node.value, ast.Call)
-            and any(isinstance(t, ast.Name) and t.id == name for t in node.targets)
-        ):
-            keywords = {kw.arg: kw.value for kw in node.value.keywords}
-            missing = [f for f in _CensusFigures._fields if f not in keywords]
-            if missing:
-                raise LookupError(
-                    f'{path}::{name} passes no {missing} keyword(s) (task 3496); '
-                    'MEASURED_FLEET_SEGMENT_SECS derives its orchestrator row from them'
-                )
-            return _CensusFigures(
-                **{f: ast.literal_eval(keywords[f]) for f in _CensusFigures._fields}
-            )
-    raise LookupError(
-        f'{path} binds no module-level `{name} = BudgetCensus(...)` (task 3496); '
-        'MEASURED_FLEET_SEGMENT_SECS derives its orchestrator row from that record'
-    )
-
-
-ORCHESTRATOR_CENSUS = _read_census_figures(CENSUS_HOME_PATH, ORCHESTRATOR_CENSUS_NAME)
-
 # Measured per-segment wall-clock of the FALLBACK fleet chain, in seconds.
 #
-# PROVENANCE — this table now spans THREE measurement epochs. Do not read it as
+# PROVENANCE — this table spans several measurement epochs. Do not read it as
 # one run.
 #
 #   shared / escalation / fused-memory / tests/scripts — task 3062,
@@ -729,11 +624,14 @@ ORCHESTRATOR_CENSUS = _read_census_figures(CENSUS_HOME_PATH, ORCHESTRATOR_CENSUS
 #     escalation esc-3062-3. One logged run each, except `tests/scripts`, which
 #     uses the LOWEST of four independent measurements (105-127s).
 #
-#   orchestrator — DERIVED, not copied: ORCHESTRATOR_CENSUS.p50 to 2 dp, read
-#     from task 3353's census record (ORCHESTRATOR_CENSUS_NAME in
-#     CENSUS_HOME_PATH, above). That record is the single home of the figure's
-#     window, regime scoping, percentiles and census_command; re-measuring means
-#     replacing it, and this row and its provenance follow. Superseded
+#   orchestrator — DERIVED, not copied: ORCHESTRATOR_BUDGET_CENSUS.p50 to 2 dp,
+#     from task 3353's census record at
+#     tests/scripts/verify_budget_census_records.py::ORCHESTRATOR_BUDGET_CENSUS.
+#     It is IMPORTED because that is a non-test helper; a guard must not import
+#     a sibling guard (the convention module_budget_family.py states). That
+#     record is the single home of the figure's window, regime scoping,
+#     percentiles and census_command; re-measuring means replacing it, and
+#     this row and its provenance follow. Superseded
 #     predecessors: task 4902's 1765.95 (n=28, 2026-08-28;
 #     POST_CAP_ORCHESTRATOR_GREEN_SECS above) and task 3062's 1366.23 (one run,
 #     2026-07-31). Independent corroboration of the 2026-09-14 census: the M1a
@@ -748,12 +646,17 @@ ORCHESTRATOR_CENSUS = _read_census_figures(CENSUS_HOME_PATH, ORCHESTRATOR_CENSUS
 #     `scripts/tests/` together, and `tests/scripts` already has its own row, so
 #     a combined figure would double-count it.
 #
+#   tests/repo_guards — task 5654, 2026-11-13: two back-to-back runs of the
+#     verbatim segment once every moved guard was in (1033 tests), 106.32s and
+#     106.70s wall at loadavg 43.05 -> 49.63; the lower is kept, as for
+#     tests/scripts. Re-measure whenever guards move in or out.
+#
 # KNOWN-STALE ROWS, deliberately not re-measured here. Two 2026-07-31 rows are
 # stale in OPPOSITE directions: `shared` UNDER-states (task 5131 measured +48%
 # collection growth; re-measure ticket tkt_0RTA9W8FEYMNAC7RQ4Y0QR857R) and
 # `escalation` OVER-states (task 5408 moved it to xdist: 49.63s vs 123.29s
 # serial). 5131's own 296.88 is the WORST run of a different command under
-# contention (test_module_verify_budgets.py::MEASURED_MODULE_SUITE_WORST_SECS)
+# contention (then test_module_verify_budgets.py::MEASURED_MODULE_SUITE_WORST_SECS)
 # and does not belong in a table of representative green runs. The sum still
 # reads as a lower bound on the median chain, because the omitted suites'
 # 5408-measured cost (dashboard 95.07 + cockpit 16.78) exceeds escalation's
@@ -789,10 +692,12 @@ ORCHESTRATOR_CENSUS = _read_census_figures(CENSUS_HOME_PATH, ORCHESTRATOR_CENSUS
 MEASURED_FLEET_SEGMENT_SECS = {
     'shared': 120.21,
     'escalation': 123.29,
-    'orchestrator': round(ORCHESTRATOR_CENSUS.p50, 2),
+    'orchestrator': round(ORCHESTRATOR_BUDGET_CENSUS.p50, 2),
     'fused-memory': 123.87,
     'tests/scripts': 105.0,
     'scripts/tests': 113.0,
+    'client-feed': 2.67,
+    'tests/repo_guards': 106.32,
 }
 
 
@@ -825,8 +730,8 @@ MEASURED_FLEET_SEGMENT_PROVENANCE: dict[str, _SegmentProvenance] = {
     'escalation': _SegmentProvenance(
         '2026-07-31', 1, '3062', '.task/verify/attempt-2.__fallback__.summary.json'),
     'orchestrator': _SegmentProvenance(
-        ORCHESTRATOR_CENSUS.measured_at, ORCHESTRATOR_CENSUS.n, '3353',
-        f'verify-summary corpus read by {ORCHESTRATOR_CENSUS_NAME}.census_command'),
+        ORCHESTRATOR_BUDGET_CENSUS.measured_at, ORCHESTRATOR_BUDGET_CENSUS.n, '3353',
+        'verify-summary corpus read by ORCHESTRATOR_BUDGET_CENSUS.census_command'),
     'fused-memory': _SegmentProvenance(
         '2026-07-31', 1, '3062', '.task/verify/attempt-2.__fallback__.summary.json'),
     'tests/scripts': _SegmentProvenance(
@@ -834,6 +739,12 @@ MEASURED_FLEET_SEGMENT_PROVENANCE: dict[str, _SegmentProvenance] = {
     'scripts/tests': _SegmentProvenance(
         '2026-08-01', 1, '3384',
         'standalone local run recorded in commit 7249f40f14 (no persisted summary)'),
+    'client-feed': _SegmentProvenance(
+        '2026-10-15', 3, '6966',
+        'standalone local runs recorded in the task 6966 commit message'),
+    'tests/repo_guards': _SegmentProvenance(
+        '2026-11-13', 2, '5654',
+        'standalone local runs recorded beside MEASURED_FLEET_SEGMENT_SECS'),
 }
 
 # The suites the chain runs that have NO figure in MEASURED_FLEET_SEGMENT_SECS:
@@ -877,6 +788,34 @@ def test_every_measured_fleet_segment_carries_dated_provenance() -> None:
         f'orphaned provenance: {sorted(set(MEASURED_FLEET_SEGMENT_PROVENANCE) - set(MEASURED_FLEET_SEGMENT_SECS))}). '
         'Every segment figure must carry its date and sample, or the table goes '
         'back to being un-ageable — the defect task 4902 was filed to fix.'
+    )
+
+
+def test_orchestrator_fleet_row_derives_from_the_shared_census_record() -> None:
+    """The orchestrator row and its provenance follow task 3353's census record.
+
+    Task 6172. The record lives once, at
+    ``tests/scripts/verify_budget_census_records.py::ORCHESTRATOR_BUDGET_CENSUS``,
+    and ``verify_budget_census_records.py::RULED_BUDGET_CENSUS``, which the
+    budget gate reads, holds the same object. A re-literalised row here would
+    agree with it today and drift from it at the next re-measure.
+    """
+    home = 'tests/scripts/verify_budget_census_records.py::ORCHESTRATOR_BUDGET_CENSUS'
+    provenance = MEASURED_FLEET_SEGMENT_PROVENANCE['orchestrator']
+
+    assert MEASURED_FLEET_SEGMENT_SECS['orchestrator'] == round(ORCHESTRATOR_BUDGET_CENSUS.p50, 2), (
+        f"MEASURED_FLEET_SEGMENT_SECS['orchestrator'] is not {home}.p50 to 2 dp "
+        '(task 6172). The row is DERIVED from that record, never copied'
+    )
+    assert provenance.measured_at == ORCHESTRATOR_BUDGET_CENSUS.measured_at, (
+        f"MEASURED_FLEET_SEGMENT_PROVENANCE['orchestrator'].measured_at is not "
+        f'{home}.measured_at (task 6172). The provenance is DERIVED from that '
+        'record, never copied'
+    )
+    assert provenance.sample_size == ORCHESTRATOR_BUDGET_CENSUS.n, (
+        f"MEASURED_FLEET_SEGMENT_PROVENANCE['orchestrator'].sample_size is not "
+        f'{home}.n (task 6172). The provenance is DERIVED from that record, '
+        'never copied'
     )
 
 
@@ -950,7 +889,7 @@ def test_fallback_verify_budget_clears_the_measured_fleet_chain_floor() -> None:
         f'below the measured fleet-chain floor of {floor:.2f}s — short by '
         f'{floor - warm:.2f}s (task 3350). That floor sums only '
         f'{len(MEASURED_FLEET_SEGMENT_SECS)} of the '
-        f'{len(_fleet_pytest_suite_names(_fleet_test_command()))} suites the '
+        f'{len(fleet_pytest_suite_names(_fleet_test_command()))} suites the '
         f'chain runs ({", ".join(sorted(MEASURED_FLEET_SEGMENT_SECS))}); '
         f'{", ".join(sorted(UNMEASURED_FLEET_SEGMENTS))} are excluded entirely '
         'because task 3062 attempt-2 timed out at 1800.66s before dashboard even '
@@ -989,7 +928,7 @@ def test_measured_fleet_table_partitions_the_chain_it_measures() -> None:
     test's SCOPE paragraph disclaims; the TYPE-chain pair above coexists the
     same way.
     """
-    chain = _fleet_pytest_suite_names(_fleet_test_command())
+    chain = fleet_pytest_suite_names(_fleet_test_command())
     assert 'orchestrator' in chain, (
         'the fleet test_command parse resolved no orchestrator suite (task 3496) '
         f'— resolved {sorted(chain)}; the raw-command regexes no longer match the '
@@ -1016,7 +955,7 @@ def test_measured_fleet_table_partitions_the_chain_it_measures() -> None:
         'UNMEASURED_FLEET_SEGMENTS; drop an orphan from whichever bucket holds it. '
         'If an UNACCOUNTED name is not a directory, or every real suite shows as '
         'ORPHANED, suspect the parse rather than the tables: '
-        '_fleet_pytest_suite_names, whose shapes '
+        'fleet_chain_suites.fleet_pytest_suite_names, whose shapes '
         'test_fleet_pytest_suite_names_reads_each_chain_shape pins.'
     )
 
@@ -1049,9 +988,21 @@ def test_measured_fleet_table_partitions_the_chain_it_measures() -> None:
             id='value-taking-flags',
         ),
         pytest.param(
+            'uv run --project shared pytest tests/scripts/ --junitxml out.xml '
+            '--color yes --log-level INFO',
+            {'tests/scripts'},
+            id='root-clause-value-flags-from-the-shared-set',
+        ),
+        pytest.param(
             'cd shared && uv run ruff check . && uv run pytest tests/',
             {'shared'},
             id='non-pytest-clause-ignored',
+        ),
+        pytest.param(
+            "uv run --directory fused-memory pytest tests/ -m 'reads_git_history' && "
+            'uv run --directory=orchestrator pytest tests/',
+            {'fused-memory', 'orchestrator'},
+            id='uv-directory-runs-the-clause-inside-the-member',
         ),
     ],
 )
@@ -1062,7 +1013,7 @@ def test_fleet_pytest_suite_names_reads_each_chain_shape(cmd: str, expected: set
     HERE, naming the parser, instead of surfacing in the partition guard as
     suites "missing" from tables that are correct.
     """
-    assert _fleet_pytest_suite_names(cmd) == expected
+    assert fleet_pytest_suite_names(cmd) == expected
 
 
 def test_nested_module_configs_are_covered_by_the_per_test_timeout_guard() -> None:
@@ -1346,6 +1297,7 @@ MEASURED_FLEET_TYPE_SEGMENT_SECS = {
     "escalation": 42,
     "sampler": 11,
     "cockpit": 17,
+    "client-feed": 5,
 }
 
 

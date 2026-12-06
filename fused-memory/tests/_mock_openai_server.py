@@ -18,24 +18,42 @@ A plain importable module, not a conftest fixture, following the
 
 Binds 127.0.0.1 on port 0 (ephemeral) — never a fixed port, so ``-n auto``
 xdist workers cannot collide.
+
+Two opt-in failure modes, switchable on a live server: :meth:`MockOpenAIServer.stall`
+withholds any response, and :meth:`MockOpenAIServer.trickle` writes a valid
+response one small chunk at a time.  Both wait on
+:attr:`MockOpenAIServer.release_event` rather than sleeping, as
+``_stub_qdrant_server.py`` does, so no handler thread outlives the server.
 """
 
 from __future__ import annotations
 
 import json
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from typing import Any
+
+from _quiet_http_server import QuietHTTPServer
+
+CannedResponse = tuple[int, dict[str, Any]] | tuple[int, dict[str, Any], Mapping[str, str]]
+"""``(status, body)`` or ``(status, body, extra_headers)``."""
+
+_Canned = tuple[int, dict[str, Any], Mapping[str, str]]
+
+#: The bytes a trickled response writes per ``interval_s``.
+TRICKLE_CHUNK_BYTES = 64
 
 # Long enough to survive graphiti's OpenAIEmbedder, which TRUNCATES the vector
 # to embedding_dim — a short vector would surface as a length mismatch and be
 # misread as a plumbing bug.
 DEFAULT_EMBEDDING_LEN = 1536
 
+DEFAULT_SERVED_MODEL = 'mock-embedding-model'
 
-def _chat_completion_body(content: str) -> dict[str, Any]:
+
+def chat_completion_body(content: str) -> dict[str, Any]:
     """A minimal valid chat.completions payload.
 
     ``content`` is a JSON *string*: OpenAIGenericClient._generate_response does
@@ -57,6 +75,50 @@ def _chat_completion_body(content: str) -> dict[str, Any]:
     }
 
 
+def responses_body(text: str, *, input_tokens: int = 3, output_tokens: int = 4) -> dict[str, Any]:
+    """A minimal valid Responses-API payload, as ``responses.parse`` reads it.
+
+    ``text`` is the JSON *string* the SDK validates against ``text_format``;
+    graphiti's BaseOpenAIClient reads it back as ``response.output_text``.
+    """
+    return {
+        'id': 'resp-mock',
+        'object': 'response',
+        'created_at': 0,
+        'model': 'mock-model',
+        'status': 'completed',
+        'parallel_tool_calls': True,
+        'tool_choice': 'auto',
+        'tools': [],
+        'output': [
+            {
+                'type': 'message',
+                'id': 'msg_1',
+                'role': 'assistant',
+                'status': 'completed',
+                'content': [{'type': 'output_text', 'text': text, 'annotations': []}],
+            },
+        ],
+        'usage': {
+            'input_tokens': input_tokens,
+            'output_tokens': output_tokens,
+            'total_tokens': input_tokens + output_tokens,
+            'input_tokens_details': {'cached_tokens': 0},
+            'output_tokens_details': {'reasoning_tokens': 0},
+        },
+    }
+
+
+def _models_body(model_ids: Sequence[str]) -> dict[str, Any]:
+    return {
+        'object': 'list',
+        'data': [
+            {'id': m, 'object': 'model', 'created': 0, 'owned_by': 'mock'}
+            for m in model_ids
+        ],
+    }
+
+
 def _embeddings_body(count: int, length: int) -> dict[str, Any]:
     return {
         'object': 'list',
@@ -68,7 +130,7 @@ def _embeddings_body(count: int, length: int) -> dict[str, Any]:
             }
             for i in range(max(count, 1))
         ],
-        'model': 'mock-embedding-model',
+        'model': DEFAULT_SERVED_MODEL,
         'usage': {'prompt_tokens': 1, 'total_tokens': 1},
     }
 
@@ -82,9 +144,17 @@ class MockOpenAIServer:
         # ThreadingHTTPServer serves concurrently — guard the record list.
         self._lock = threading.Lock()
         self._requests: list[dict[str, Any]] = []
-        self._responses: dict[str, dict[str, Any]] = {}
+        self._responses: dict[str, list[_Canned]] = {}
         self.chat_content = '{"ok": true}'
+        self.chat_responder: Callable[[Any], str] | None = None
+        """When set, each chat reply's content is computed from that request's JSON body."""
         self.embedding_len = DEFAULT_EMBEDDING_LEN
+        self.served_models: list[str] = [DEFAULT_SERVED_MODEL]
+        """The ids GET /models lists."""
+        self.release_event = threading.Event()
+        """Set it to end every pending and future stall or trickle gap at once."""
+        self._stalls: dict[str, int | None] = {}
+        self._trickles: dict[str, float] = {}
 
     @property
     def base_url(self) -> str:
@@ -104,20 +174,66 @@ class MockOpenAIServer:
 
     def set_response(self, path_suffix: str, body: dict[str, Any]) -> None:
         """Override the canned response for paths ending in ``path_suffix``."""
+        self.set_response_sequence(path_suffix, [(200, body)])
+
+    def set_response_sequence(
+        self, path_suffix: str, bodies: Sequence[CannedResponse]
+    ) -> None:
+        """Serve canned responses in order for ``path_suffix``; the last one repeats.
+
+        Each is ``(status, body)``, or ``(status, body, extra_headers)``.
+        """
+        if not bodies:
+            raise ValueError('a response sequence needs at least one (status, body) pair')
+        canned = [
+            (entry[0], entry[1], entry[2] if len(entry) == 3 else {}) for entry in bodies
+        ]
         with self._lock:
-            self._responses[path_suffix] = body
+            self._responses[path_suffix] = canned
+
+    def stall(self, path_suffix: str, *, first: int | None = None) -> None:
+        """Send no response at all to the next ``first`` requests to ``path_suffix``.
+
+        ``first=None`` stalls every request.  A stalled request is still recorded.
+        """
+        with self._lock:
+            self._stalls[path_suffix] = first
+
+    def trickle(self, path_suffix: str, *, interval_s: float) -> None:
+        """Answer requests to ``path_suffix`` in full, one small chunk per ``interval_s``."""
+        with self._lock:
+            self._trickles[path_suffix] = interval_s
 
     # -- internals used by the handler --
+
+    def _take_stall(self, path: str) -> bool:
+        with self._lock:
+            for suffix, remaining in self._stalls.items():
+                if not path.endswith(suffix):
+                    continue
+                if remaining is None:
+                    return True
+                if remaining > 0:
+                    self._stalls[suffix] = remaining - 1
+                    return True
+        return False
+
+    def _trickle_interval(self, path: str) -> float | None:
+        with self._lock:
+            for suffix, interval_s in self._trickles.items():
+                if path.endswith(suffix):
+                    return interval_s
+        return None
 
     def _record(self, entry: dict[str, Any]) -> None:
         with self._lock:
             self._requests.append(entry)
 
-    def _canned(self, path: str) -> dict[str, Any] | None:
+    def _canned(self, path: str) -> _Canned | None:
         with self._lock:
-            for suffix, body in self._responses.items():
+            for suffix, sequence in self._responses.items():
                 if path.endswith(suffix):
-                    return body
+                    return sequence.pop(0) if len(sequence) > 1 else sequence[0]
         return None
 
 
@@ -125,18 +241,58 @@ def _make_handler(state: MockOpenAIServer) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
 
-        def log_message(self, *args: Any) -> None:  # noqa: A002 - stdlib signature
+        def log_message(self, *args: Any) -> None:  # stdlib signature
             """Silence the default stderr access log."""
 
-        def _send_json(self, status: int, body: dict[str, Any]) -> None:
+        def _send_json(
+            self, status: int, body: dict[str, Any], extra_headers: Mapping[str, str] | None = None,
+        ) -> None:
             payload = json.dumps(body).encode()
             self.send_response(status)
             self.send_header('Content-Type', 'application/json')
             self.send_header('Content-Length', str(len(payload)))
+            for name, value in (extra_headers or {}).items():
+                self.send_header(name, value)
             self.end_headers()
-            self.wfile.write(payload)
+            interval_s = state._trickle_interval(self.path)
+            if interval_s is None:
+                self.wfile.write(payload)
+                return
+            for start in range(0, len(payload), TRICKLE_CHUNK_BYTES):
+                if start:
+                    state.release_event.wait(interval_s)
+                self.wfile.write(payload[start:start + TRICKLE_CHUNK_BYTES])
 
-        def do_POST(self) -> None:  # noqa: N802 - stdlib naming
+        def _stalled(self) -> bool:
+            """Withhold any response until the server is released, then hang up."""
+            if not state._take_stall(self.path):
+                return False
+            state.release_event.wait()
+            self.close_connection = True
+            return True
+
+        def do_GET(self) -> None:  # stdlib naming
+            state._record({
+                'path': self.path,
+                'method': 'GET',
+                'headers': dict(self.headers),
+                'json_body': None,
+            })
+            if self._stalled():
+                return
+
+            canned = state._canned(self.path)
+            if canned is not None:
+                self._send_json(*canned)
+                return
+
+            if self.path.endswith('/models'):
+                self._send_json(200, _models_body(state.served_models))
+                return
+
+            self._send_json(404, {'error': {'message': f'unhandled path {self.path}'}})
+
+        def do_POST(self) -> None:  # stdlib naming
             length = int(self.headers.get('Content-Length') or 0)
             raw = self.rfile.read(length) if length else b''
             try:
@@ -150,14 +306,18 @@ def _make_handler(state: MockOpenAIServer) -> type[BaseHTTPRequestHandler]:
                 'headers': dict(self.headers),
                 'json_body': json_body,
             })
+            if self._stalled():
+                return
 
             canned = state._canned(self.path)
             if canned is not None:
-                self._send_json(200, canned)
+                self._send_json(*canned)
                 return
 
             if self.path.endswith('/chat/completions'):
-                self._send_json(200, _chat_completion_body(state.chat_content))
+                responder = state.chat_responder
+                content = responder(json_body) if responder else state.chat_content
+                self._send_json(200, chat_completion_body(content))
                 return
 
             if self.path.endswith('/embeddings'):
@@ -181,16 +341,15 @@ def mock_openai_server() -> Iterator[MockOpenAIServer]:
     # free port and then rebinding it would be a TOCTOU race against any other
     # process (or xdist worker) on the box.
     state = MockOpenAIServer('127.0.0.1', 0)
-    httpd = ThreadingHTTPServer(('127.0.0.1', 0), _make_handler(state))
+    httpd = QuietHTTPServer(('127.0.0.1', 0), _make_handler(state))
     state.host, state.port = str(httpd.server_address[0]), int(httpd.server_address[1])
-    # Don't let a still-open client connection block shutdown().
-    httpd.daemon_threads = True
 
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     try:
         yield state
     finally:
+        state.release_event.set()
         httpd.shutdown()
         httpd.server_close()
         thread.join(timeout=5)

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 import aiosqlite
 import pytest
+from _curator_ledger import CuratorInvocation, write_curator_invocations
+from shared.account_reserve import ReserveEvent
 
 # ---------------------------------------------------------------------------
 # Schema — all four tables that coexist in runs.db
@@ -1262,6 +1265,41 @@ class TestAccountEvents:
         assert len(result) == 1
         assert result[0]['account_name'] == 'max-a'
 
+    @pytest.mark.asyncio
+    async def test_reserve_served_rows_do_not_push_cap_rows_off(self, tmp_path):
+        db_path = tmp_path / 'served_events.db'
+        conn = sqlite3.connect(str(db_path))
+        conn.executescript(COSTS_SCHEMA)
+        now = datetime.now(UTC)
+        served = ReserveEvent.SERVED.value
+        conn.executemany(
+            'INSERT INTO account_events '
+            '(account_name, event_type, project_id, run_id, details, created_at) '
+            'VALUES (?, ?, ?, ?, ?, ?)',
+            [
+                ('max-a', 'cap_hit', 'proj', 'r1', None,
+                 (now - timedelta(minutes=30)).isoformat()),
+                ('max-b', 'failover', 'proj', 'r1', None,
+                 (now - timedelta(minutes=20)).isoformat()),
+                *[
+                    ('max-h', served, 'proj', 'r1', None,
+                     (now - timedelta(minutes=10 - i)).isoformat())
+                    for i in range(5)
+                ],
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        async with aiosqlite.connect(str(db_path)) as aconn:
+            aconn.row_factory = aiosqlite.Row
+            result = await get_account_events(aconn, limit=3)
+
+        event_types = [e['event_type'] for e in result]
+        assert 'cap_hit' in event_types
+        assert 'failover' in event_types
+        assert served not in event_types
+
 
 # ---------------------------------------------------------------------------
 # Tests: get_run_cost_breakdown
@@ -1553,8 +1591,8 @@ class TestSchema:
         critical index. This test creates a fresh DB using _SCHEMA (production)
         and asserts the index is present.
         """
-        import sys  # noqa: PLC0415
-        from pathlib import Path  # noqa: PLC0415
+        import sys
+        from pathlib import Path
 
         # shared is not a dashboard venv dependency; locate it via relative path
         # parents[2] = worktree root (e.g. .worktrees/317)
@@ -1564,7 +1602,7 @@ class TestSchema:
         sys.path.insert(0, shared_src)
         try:
             from shared.cost_store import (
-                _SCHEMA as PROD_SCHEMA,  # noqa: PLC0415
+                _SCHEMA as PROD_SCHEMA,
             )
         finally:
             sys.path.remove(shared_src)
@@ -2399,3 +2437,134 @@ class TestCostsAPIShapeRegression:
                 f"extra={actual_tokens - self._TOKEN_KEYS}, "
                 f"missing={self._TOKEN_KEYS - actual_tokens}"
             )
+
+
+# ---------------------------------------------------------------------------
+# The fused-memory curator's invocation ledger as an additional cost source
+# ---------------------------------------------------------------------------
+
+_LEDGER_NOW = datetime(2026, 10, 9, 12, 0, 0, tzinfo=UTC)
+
+
+async def _write_curator_ledger_row(db_path) -> None:
+    """One $0.02 curator invocation completed at ``_LEDGER_NOW``."""
+    await write_curator_invocations(db_path, [CuratorInvocation(0.02, _LEDGER_NOW)])
+
+
+class TestCuratorLedgerSource:
+    """The cost view reads every project's runs.db plus the curator ledger at
+    ``<RECONCILIATION_DATA_DIR>/curator_events.db``, keeping each curator
+    row's real ``project_id`` and labelling it by its role.
+    """
+
+    @pytest.fixture()
+    def ledger_config(self, tmp_path, monkeypatch):
+        from dashboard.config import DashboardConfig
+
+        project_root = tmp_path / 'proj'
+        runs_db = project_root / 'data' / 'orchestrator' / 'runs.db'
+        runs_db.parent.mkdir(parents=True)
+        conn = sqlite3.connect(str(runs_db))
+        conn.executescript(MINIMAL_SCHEMA)
+        conn.execute(
+            'INSERT INTO invocations '
+            '(run_id, task_id, project_id, account_name, model, role, '
+            ' cost_usd, capped, started_at, completed_at) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            ('run-a1', '10', 'dark_factory', 'a', 'opus', 'implementer', 2.0, 0,
+             (_LEDGER_NOW - timedelta(hours=1)).isoformat(), _LEDGER_NOW.isoformat()),
+        )
+        conn.commit()
+        conn.close()
+
+        recon_dir = tmp_path / 'recon'
+        recon_dir.mkdir()
+        monkeypatch.setenv('RECONCILIATION_DATA_DIR', str(recon_dir))
+        return DashboardConfig(project_root=project_root, known_project_roots=[])
+
+    @pytest.fixture()
+    async def pool(self):
+        from dashboard.data.db import DbPool
+
+        pool = DbPool()
+        try:
+            yield pool
+        finally:
+            await pool.close_all()
+
+    @pytest.mark.asyncio
+    async def test_sources_are_runs_dbs_then_curator_ledger(self, ledger_config, pool):
+        from dashboard.project_dbs import _cost_dbs, _cost_sources
+
+        await _write_curator_ledger_row(ledger_config.curator_events_db)
+
+        sources = await _cost_sources(ledger_config, pool)
+
+        runs_dbs = await _cost_dbs(ledger_config, pool)
+        curator_ledger = await pool.get(ledger_config.curator_events_db)
+        assert curator_ledger is not None
+        assert sources == [*runs_dbs, curator_ledger]
+
+    @pytest.mark.asyncio
+    async def test_curator_row_keeps_project_and_is_labelled_by_role(
+        self, ledger_config, pool,
+    ):
+        from dashboard.project_dbs import _cost_sources
+
+        await _write_curator_ledger_row(ledger_config.curator_events_db)
+
+        by_role = await aggregate_cost_by_role(
+            await _cost_sources(ledger_config, pool), days=7, now=_LEDGER_NOW,
+        )
+
+        assert by_role['dark_factory']['task_curator'] == {'opus': pytest.approx(0.02)}
+        assert by_role['dark_factory']['implementer'] == {'opus': pytest.approx(2.0)}
+
+    @pytest.mark.asyncio
+    async def test_model_role_rollup_includes_curator_ledger(
+        self, ledger_config, pool, caplog,
+    ):
+        from dashboard.data.model_role import aggregate_model_role_rollup
+        from dashboard.project_dbs import _cost_sources
+
+        await _write_curator_ledger_row(ledger_config.curator_events_db)
+
+        with caplog.at_level(logging.WARNING, logger='dashboard.data.db'):
+            rollup = await aggregate_model_role_rollup(
+                await _cost_sources(ledger_config, pool), days=7, now=_LEDGER_NOW,
+            )
+
+        by_key = {(row['model'], row['role']): row for row in rollup['rows']}
+        assert by_key[('opus', 'task_curator')]['invocation_count'] == 1
+        assert by_key[('opus', 'task_curator')]['total_cost_usd'] == pytest.approx(0.02)
+        assert by_key[('opus', 'implementer')]['invocation_count'] == 1
+        assert by_key[('opus', 'implementer')]['total_cost_usd'] == pytest.approx(2.0)
+        assert not [
+            r for r in caplog.records
+            if r.name == 'dashboard.data.db' and r.levelno >= logging.WARNING
+        ]
+
+    @pytest.mark.asyncio
+    async def test_missing_curator_ledger_is_a_strict_no_op(self, ledger_config, pool):
+        from dashboard.data.model_role import aggregate_model_role_rollup
+        from dashboard.project_dbs import _cost_dbs, _cost_sources
+
+        assert not ledger_config.curator_events_db.exists()
+
+        sources = await _cost_sources(ledger_config, pool)
+        runs_dbs = await _cost_dbs(ledger_config, pool)
+
+        assert sources == [*runs_dbs, None]
+        for aggregate in (
+            aggregate_cost_summary,
+            aggregate_cost_by_project,
+            aggregate_cost_by_account,
+            aggregate_cost_by_role,
+            aggregate_cost_trend,
+            aggregate_account_events,
+            aggregate_run_cost_breakdown,
+            aggregate_model_role_rollup,
+        ):
+            with_ledger_slot = await aggregate(sources, days=7, now=_LEDGER_NOW)
+            runs_only = await aggregate(runs_dbs, days=7, now=_LEDGER_NOW)
+            assert with_ledger_slot == runs_only, aggregate.__name__

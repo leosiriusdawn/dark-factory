@@ -21,6 +21,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 SCRIPT = Path(__file__).parent.parent / "deploy" / "enable_laptop_persistent_worktree.sh"
 KEY = "persistent_merge_worktree"
 SAFETY_VALVE_KEY = "persistent_merge_worktree_safety_valve_every_n"

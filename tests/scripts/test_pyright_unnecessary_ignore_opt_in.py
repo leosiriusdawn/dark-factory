@@ -25,7 +25,7 @@ right in both.
 WHY EACH OTHER TABLE STAYS OFF. The dated per-table counts are in task 5086's
 record, not here, because they go stale with the next edit to any member.
 
-* root — ``scripts/merge_lane_metrics.py::_import_complexipy`` and the radon
+* root — ``scripts/source_measures.py::_import_complexipy`` and the radon
   import beside it are lazy by design, so env-dependent; and the root table
   also governs every ad-hoc root-scoped pyright run over member files, which
   would then surface their sites.
@@ -61,6 +61,8 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from pyright_json import pyright_json_report
 from verify_command_invariants import PYRIGHT, anchor_split, required_segment
+
+pytestmark = [pytest.mark.whole_tree_guard]
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -123,6 +125,7 @@ def test_config_dir_follows_either_directory_spelling(
     assert _pyright_config_dir(command, label="probe") == expected
 
 
+@pytest.mark.large
 @pytest.mark.parametrize("prefix", OPTED_IN_MODULE_PREFIXES, ids=OPTED_IN_MODULE_PREFIXES)
 def test_opted_in_type_gate_reports_a_vestigial_suppression(
     prefix: str,

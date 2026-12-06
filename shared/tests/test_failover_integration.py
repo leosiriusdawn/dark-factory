@@ -20,10 +20,13 @@ import pytest
 from shared.cli_invoke import (
     CAP_HIT_RESUME_PROMPT,
     AgentResult,
+    AllAccountsCappedException,
     invoke_with_cap_retry,
 )
 from shared.config_dir import TaskConfigDir
 from shared.config_models import AccountConfig, UsageCapConfig
+from shared.cost_store import CostStore
+from shared.testing_resume_rejection import measured_resume_rejection
 from shared.usage_gate import (
     SessionBudgetExhausted,
     UsageGate,
@@ -55,6 +58,11 @@ def make_result(success=True, output='done', session_id='', stderr='', cost_usd=
     )
 
 
+def make_cap_result(**kw):
+    """A genuine cap: the CLI reports it as a failed turn, banner on stderr."""
+    return make_result(success=False, **kw)
+
+
 def _cap_stderr(account=''):
     """Return stderr text that triggers cap detection."""
     return f"You've hit your usage limit for account {account}. Your limit resets in 5h."
@@ -80,9 +88,9 @@ class TestFullFailoverLifecycle:
             tokens_used.append(token)
             call_count[0] += 1
             if token == 'fake-token-A':
-                return make_result(success=True, output='', stderr=_cap_stderr('A'))
+                return make_cap_result(output='', stderr=_cap_stderr('A'))
             elif token == 'fake-token-B':
-                return make_result(success=True, output='', stderr=_cap_stderr('B'))
+                return make_cap_result(output='', stderr=_cap_stderr('B'))
             else:
                 return make_result(success=True, output='task done', cost_usd=1.23)
 
@@ -118,7 +126,7 @@ class TestFullFailoverLifecycle:
             call_count[0] += 1
             kwargs.get('oauth_token')
             if call_count[0] <= 3:
-                return make_result(success=True, output='', stderr=_cap_stderr())
+                return make_cap_result(output='', stderr=_cap_stderr())
             return make_result(success=True, output='finally done', cost_usd=0.7)
 
         async def background_uncap():
@@ -158,7 +166,7 @@ class TestFullFailoverLifecycle:
             call_count[0] += 1
             kwargs.get('oauth_token')
             if call_count[0] <= 5:
-                return make_result(success=True, output='', stderr=_cap_stderr())
+                return make_cap_result(output='', stderr=_cap_stderr())
             return make_result(success=True, output='done', cost_usd=0.3)
 
         async def background_uncap():
@@ -204,7 +212,7 @@ class TestSessionResumeAcrossFailover:
         """A: session_id='sess-1', cap hit -> B: resume with sess-1 -> success."""
         gate = make_gate(['A', 'B'])
 
-        capped = make_result(session_id='sess-1', stderr=_cap_stderr('A'))
+        capped = make_cap_result(session_id='sess-1', stderr=_cap_stderr('A'))
         ok = make_result(success=True, output='resumed ok', cost_usd=0.8)
 
         with (
@@ -228,9 +236,9 @@ class TestSessionResumeAcrossFailover:
         """A caps (sess-1) -> B resume caps (sess-1) -> C resume with sess-1."""
         gate = make_gate(['A', 'B', 'C'])
 
-        capped_a = make_result(session_id='sess-1', stderr=_cap_stderr('A'))
+        capped_a = make_cap_result(session_id='sess-1', stderr=_cap_stderr('A'))
         # B also caps while resuming — returns the *same* session_id
-        capped_b = make_result(session_id='sess-1', stderr=_cap_stderr('B'))
+        capped_b = make_cap_result(session_id='sess-1', stderr=_cap_stderr('B'))
         ok = make_result(success=True, output='done on C')
 
         with (
@@ -250,11 +258,11 @@ class TestSessionResumeAcrossFailover:
         assert third.kwargs.get('prompt') == CAP_HIT_RESUME_PROMPT
 
     async def test_resume_fails_falls_back_to_fresh(self):
-        """A caps (sess-1) -> B resume fails (not cap) -> C fresh with original prompt."""
+        """A caps (sess-1) -> B's resume rejected by the CLI -> C fresh with original prompt."""
         gate = make_gate(['A', 'B', 'C'])
 
-        capped_a = make_result(session_id='sess-1', stderr=_cap_stderr('A'))
-        failed_resume = make_result(success=False, output='resume error')
+        capped_a = make_cap_result(session_id='sess-1', stderr=_cap_stderr('A'))
+        failed_resume = measured_resume_rejection('sess-1')
         ok = make_result(success=True, output='fresh success')
 
         with (
@@ -279,8 +287,8 @@ class TestSessionResumeAcrossFailover:
         gate = make_gate(['A', 'B', 'C'])
 
         results = [
-            make_result(session_id='sess-1', stderr=_cap_stderr('A')),  # A caps
-            make_result(success=False, output='resume error'),          # B resume fails
+            make_cap_result(session_id='sess-1', stderr=_cap_stderr('A')),  # A caps
+            measured_resume_rejection('sess-1'),                        # B resume rejected
             make_result(success=True, output='ok'),                     # C fresh
         ]
 
@@ -301,7 +309,7 @@ class TestSessionResumeAcrossFailover:
         # Call 2: resume from sess-1
         assert calls[1].kwargs.get('prompt') == CAP_HIT_RESUME_PROMPT
         assert calls[1].kwargs.get('resume_session_id') == 'sess-1'
-        # Call 3: fresh (resume failed)
+        # Call 3: fresh (resume rejected)
         assert calls[2].kwargs.get('prompt') == 'my prompt'
         assert 'resume_session_id' not in calls[2].kwargs
 
@@ -323,7 +331,7 @@ class TestAllCappedThenResume:
         async def mock_invoke(**kwargs):
             call_count[0] += 1
             if call_count[0] <= 2:
-                return make_result(stderr=_cap_stderr())
+                return make_cap_result(stderr=_cap_stderr())
             return make_result(success=True, output='unblocked')
 
         async def background_uncap():
@@ -360,7 +368,7 @@ class TestAllCappedThenResume:
         async def mock_invoke(**kwargs):
             call_count[0] += 1
             if call_count[0] == 1:
-                return make_result(stderr=_cap_stderr())
+                return make_cap_result(stderr=_cap_stderr())
             return make_result(success=True, output='ok')
 
         async def run_retry():
@@ -433,7 +441,7 @@ class TestSingleAccountFullLifecycle:
         async def mock_invoke(**kwargs):
             call_count[0] += 1
             if call_count[0] == 1:
-                return make_result(stderr=_cap_stderr())
+                return make_cap_result(stderr=_cap_stderr())
             return make_result(success=True, output='solo done')
 
         async def background_uncap():
@@ -474,7 +482,7 @@ class TestSingleAccountFullLifecycle:
         async def mock_invoke(**kwargs):
             call_count[0] += 1
             if call_count[0] <= 2:
-                return make_result(stderr=_cap_stderr())
+                return make_cap_result(stderr=_cap_stderr())
             return make_result(success=True, output='finally done')
 
         async def uncap_on_sleep(duration):
@@ -562,111 +570,6 @@ class TestBudgetExhaustionDuringFailover:
 
 
 # ---------------------------------------------------------------------------
-# TestCredentialIsolation
-# ---------------------------------------------------------------------------
-
-
-class TestCredentialIsolation:
-
-    def test_two_config_dirs_different_tokens(self, tmp_path):
-        """Two TaskConfigDirs for different task IDs have correct credentials."""
-        dir1 = TaskConfigDir('task-1', base_dir=tmp_path)
-        dir2 = TaskConfigDir('task-2', base_dir=tmp_path)
-
-        dir1.write_credentials('token-alpha')
-        dir2.write_credentials('token-beta')
-
-        creds1 = json.loads((dir1.path / '.credentials.json').read_text())
-        creds2 = json.loads((dir2.path / '.credentials.json').read_text())
-
-        assert creds1['claudeAiOauth']['accessToken'] == 'token-alpha'
-        assert creds2['claudeAiOauth']['accessToken'] == 'token-beta'
-
-        dir1.cleanup()
-        dir2.cleanup()
-
-    def test_overwrite_credentials(self, tmp_path):
-        """Write token-A then token-B -> file contains token-B."""
-        d = TaskConfigDir('overwrite-test', base_dir=tmp_path)
-        d.write_credentials('token-A')
-        d.write_credentials('token-B')
-
-        creds = json.loads((d.path / '.credentials.json').read_text())
-        assert creds['claudeAiOauth']['accessToken'] == 'token-B'
-        d.cleanup()
-
-    def test_cleanup_removes_directory(self, tmp_path):
-        """Cleanup removes the config directory."""
-        d = TaskConfigDir('cleanup-test', base_dir=tmp_path)
-        d.write_credentials('token')
-        assert d.path.exists()
-        d.cleanup()
-        assert not d.path.exists()
-
-
-# ---------------------------------------------------------------------------
-# TestConfigDirLifecycle
-# ---------------------------------------------------------------------------
-
-
-class TestConfigDirLifecycle:
-
-    def test_directory_exists_on_creation(self, tmp_path):
-        """TaskConfigDir creates the directory on init."""
-        d = TaskConfigDir('lifecycle-test', base_dir=tmp_path)
-        assert d.path.exists()
-        assert d.path.is_dir()
-        d.cleanup()
-
-    def test_credentials_json_structure(self, tmp_path):
-        """Credentials file has correct JSON structure."""
-        d = TaskConfigDir('json-test', base_dir=tmp_path)
-        d.write_credentials('my-token-123')
-
-        creds_path = d.path / '.credentials.json'
-        assert creds_path.exists()
-
-        data = json.loads(creds_path.read_text())
-        assert data == {'claudeAiOauth': {'accessToken': 'my-token-123'}}
-        d.cleanup()
-
-    def test_credentials_file_permissions(self, tmp_path):
-        """Credentials file has 0o600 permissions."""
-        d = TaskConfigDir('perm-test', base_dir=tmp_path)
-        d.write_credentials('token')
-
-        creds_path = d.path / '.credentials.json'
-        mode = creds_path.stat().st_mode & 0o777
-        assert mode == 0o600, f'Expected 0o600, got {oct(mode)}'
-        d.cleanup()
-
-    def test_cleanup_removes_everything(self, tmp_path):
-        """Cleanup removes the directory and all contents."""
-        d = TaskConfigDir('full-cleanup', base_dir=tmp_path)
-        d.write_credentials('token')
-        path = d.path
-        d.cleanup()
-        assert not path.exists()
-
-    def test_symlinks_created_for_settings(self, tmp_path):
-        """Symlinks created for settings.json if source exists."""
-        # Create a mock ~/.claude/settings.json
-        fake_home_claude = tmp_path / 'home_claude'
-        fake_home_claude.mkdir()
-        settings = fake_home_claude / 'settings.json'
-        settings.write_text('{}')
-
-        with patch('shared.config_dir._HOME_CLAUDE', fake_home_claude):
-            d = TaskConfigDir('symlink-test', base_dir=tmp_path)
-
-        link = d.path / 'settings.json'
-        assert link.exists()
-        assert link.is_symlink()
-        assert link.resolve() == settings.resolve()
-        d.cleanup()
-
-
-# ---------------------------------------------------------------------------
 # TestMixedBackends
 # ---------------------------------------------------------------------------
 
@@ -719,9 +622,7 @@ class TestMixedBackends:
         token = gate._accounts[0].token
         # 'RESOURCE_EXHAUSTED' is only checked for gemini backend
         hit = gate.detect_cap_hit('RESOURCE_EXHAUSTED', '', 'codex', token)
-        # 'resource exhausted' is NOT in CODEX_CAP_PATTERNS but 'rate limit' overlaps.
         # 'RESOURCE_EXHAUSTED' alone should not match codex patterns.
-        # Actually check: CODEX_CAP_PATTERNS has 'rate limit', 'quota exceeded'.
         # 'RESOURCE_EXHAUSTED' does not match any of them (case-insensitive).
         assert hit is False
         assert gate._accounts[0].capped is False
@@ -750,7 +651,7 @@ class TestConcurrentTasksWithFailover:
             await asyncio.sleep(0)
             # First invocation on A triggers cap
             if token == 'fake-token-A' and invoke_count[0] == 1:
-                return make_result(stderr=_cap_stderr('A'), cost_usd=0.0)
+                return make_cap_result(stderr=_cap_stderr('A'), cost_usd=0.0)
             return make_result(success=True, output='ok', cost_usd=0.1)
 
         with (
@@ -818,10 +719,10 @@ class TestConcurrentTasksWithFailover:
             await asyncio.sleep(0)
             # First call on A caps it
             if token == 'fake-token-A' and not gate._accounts[0].capped:
-                return make_result(stderr=_cap_stderr('A'), cost_usd=0.0)
+                return make_cap_result(stderr=_cap_stderr('A'), cost_usd=0.0)
             # First call on B caps it
             if token == 'fake-token-B' and not gate._accounts[1].capped:
-                return make_result(stderr=_cap_stderr('B'), cost_usd=0.0)
+                return make_cap_result(stderr=_cap_stderr('B'), cost_usd=0.0)
             return make_result(success=True, output='ok', cost_usd=0.05)
 
         with (
@@ -884,14 +785,14 @@ class TestConcurrentTasksWithFailover:
 @pytest.mark.asyncio
 class TestCostTrackingIntegration:
 
-    async def test_cap_hit_then_success_records_both_events(self):
-        """Cap hit -> save_account_event('cap_hit'); success -> save_invocation."""
+    async def test_cap_hit_then_success_records_invocation_only(self):
+        """The loop records invocations only; account events are the gate's."""
         gate = make_gate(['A', 'B'])
         cost_store = MagicMock()
         cost_store.save_invocation = AsyncMock()
         cost_store.save_account_event = AsyncMock()
 
-        capped = make_result(stderr=_cap_stderr('A'))
+        capped = make_cap_result(stderr=_cap_stderr('A'))
         ok = make_result(success=True, output='ok', cost_usd=0.5)
 
         with (
@@ -905,14 +806,12 @@ class TestCostTrackingIntegration:
                 prompt='work', system_prompt='sys', cwd=Path('/tmp'),
             )
 
-        cost_store.save_account_event.assert_awaited_once()
-        evt_kwargs = cost_store.save_account_event.call_args.kwargs
-        assert evt_kwargs['event_type'] == 'cap_hit'
+        cost_store.save_account_event.assert_not_awaited()
 
-        cost_store.save_invocation.assert_awaited_once()
-        inv_kwargs = cost_store.save_invocation.call_args.kwargs
-        assert inv_kwargs['cost_usd'] == 0.5
-        assert inv_kwargs['capped'] is False
+        rows = [c.kwargs for c in cost_store.save_invocation.await_args_list]
+        assert [r['account_name'] for r in rows] == ['A', 'B']
+        assert rows[-1]['cost_usd'] == 0.5
+        assert rows[-1]['capped'] is False
 
     async def test_no_cap_hit_only_save_invocation(self):
         """No cap hit -> save_invocation called, save_account_event not called."""
@@ -941,7 +840,7 @@ class TestCostTrackingIntegration:
         cost_store.save_invocation = AsyncMock(side_effect=RuntimeError('db locked'))
         cost_store.save_account_event = AsyncMock(side_effect=RuntimeError('db locked'))
 
-        capped = make_result(stderr=_cap_stderr('A'))
+        capped = make_cap_result(stderr=_cap_stderr('A'))
         ok = make_result(success=True, output='ok')
 
         with (
@@ -959,6 +858,74 @@ class TestCostTrackingIntegration:
 
 
 # ---------------------------------------------------------------------------
+# TestCapHitHasOneWriter
+# ---------------------------------------------------------------------------
+
+
+async def _await_account_events(store, start_iso, end_iso, event_type, *, deadline_s=5.0):
+    """Poll the store until an *event_type* row lands; the gate writes its events fire-and-forget."""
+    loop = asyncio.get_running_loop()
+    give_up_at = loop.time() + deadline_s
+    while True:
+        rows = await store.account_events_in_window(start_iso, end_iso, event_type=event_type)
+        if rows or loop.time() >= give_up_at:
+            return rows
+        await asyncio.sleep(0.01)
+
+
+async def _invoke_until_first_detection(gate, store, stderr, cwd):
+    async def _cli(**_kw):
+        return make_cap_result(stderr=stderr)
+
+    with pytest.raises(AllAccountsCappedException):
+        await invoke_with_cap_retry(
+            gate, 'lbl', invoke_fn=_cli,
+            cost_store=store, run_id='run-1', project_id='proj',
+            max_cap_retries=1,
+            prompt='work', system_prompt='sys', cwd=cwd,
+        )
+
+
+@pytest.mark.asyncio
+class TestCapHitHasOneWriter:
+    """Gate and loop share one store: a cap event yields one cap_hit row, the gate's."""
+
+    async def test_one_cap_detection_writes_exactly_one_cap_hit_row(self, tmp_path):
+        start = datetime.now(UTC).isoformat()
+        end = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+        async with CostStore(tmp_path / 'runs.db') as store:
+            gate = make_gate(['A', 'B'], cost_store=store)
+            try:
+                await _invoke_until_first_detection(gate, store, _cap_stderr('A'), tmp_path)
+
+                rows = await _await_account_events(store, start, end, 'cap_hit')
+
+                assert len(rows) == 1, [(r['account_name'], r['details']) for r in rows]
+                assert rows[0]['account_name'] == 'A'
+                details = json.loads(rows[0]['details'])
+                assert 'usage limit' in details['reason']
+                assert 'resets_at' in details
+            finally:
+                await gate.shutdown()
+
+    async def test_near_cap_detection_writes_no_cap_hit_row(self, tmp_path):
+        start = datetime.now(UTC).isoformat()
+        end = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+        near_cap_stderr = "You're close to your usage limit. resets in 2h"
+        async with CostStore(tmp_path / 'runs.db') as store:
+            gate = make_gate(['A', 'B'], cost_store=store)
+            try:
+                await _invoke_until_first_detection(gate, store, near_cap_stderr, tmp_path)
+
+                near_caps = await _await_account_events(store, start, end, 'near_cap')
+
+                assert [r['account_name'] for r in near_caps] == ['A']
+                assert await store.account_events_in_window(start, end, event_type='cap_hit') == []
+            finally:
+                await gate.shutdown()
+
+
+# ---------------------------------------------------------------------------
 # TestEdgeCases
 # ---------------------------------------------------------------------------
 
@@ -967,7 +934,7 @@ class TestCostTrackingIntegration:
 class TestEdgeCases:
 
     async def test_no_config_dir_no_crash(self):
-        """invoke_with_cap_retry with no config_dir -> write_credentials never called."""
+        """invoke_with_cap_retry with no config_dir -> no crash."""
         gate = make_gate(['A'])
 
         ok = make_result(success=True, output='ok')
@@ -1003,7 +970,7 @@ class TestEdgeCases:
         gate = make_gate(['A', 'B'])
 
         long_stderr = 'x' * 10_000 + "\nYou've hit your usage limit. Resets in 3h.\n"
-        capped = make_result(stderr=long_stderr)
+        capped = make_cap_result(stderr=long_stderr)
         ok = make_result(success=True, output='ok')
 
         with (
@@ -1103,28 +1070,28 @@ class TestEdgeCases:
 @pytest.mark.asyncio
 class TestConfigDirIntegrationWithFailover:
 
-    async def test_credentials_written_on_each_attempt(self, tmp_path):
-        """TaskConfigDir.write_credentials called with each account's token."""
+    async def test_each_attempt_dispatches_its_own_token_with_no_credentials_file(
+        self, tmp_path,
+    ):
+        """Each rotation hands the CLI its account token as the per-call token;
+        no ``.credentials.json`` is in the config dir when the CLI would start."""
         gate = make_gate(['A', 'B'])
         config_dir = TaskConfigDir('failover-cred-test', base_dir=tmp_path)
 
-        capped = make_result(stderr=_cap_stderr('A'))
-        ok = make_result(success=True, output='ok')
+        results = iter([
+            make_cap_result(stderr=_cap_stderr('A')),
+            make_result(success=True, output='ok'),
+        ])
+        seen_at_dispatch = []
 
-        tokens_written = []
-        original_write = config_dir.write_credentials
-
-        def tracking_write(token):
-            tokens_written.append(token)
-            original_write(token)
-
-        # Monkeypatch write_credentials to observe which token the retry loop
-        # persists; pyright flags the method-assign because it breaks LSP.
-        config_dir.write_credentials = tracking_write  # type: ignore[method-assign]
+        async def record_dispatch(**kwargs):
+            credentials_file = kwargs['config_dir'] / '.credentials.json'
+            seen_at_dispatch.append((kwargs['oauth_token'], credentials_file.exists()))
+            return next(results)
 
         with (
             patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
-                  side_effect=[capped, ok]),
+                  side_effect=record_dispatch),
             patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
         ):
             await invoke_with_cap_retry(
@@ -1133,14 +1100,58 @@ class TestConfigDirIntegrationWithFailover:
                 prompt='work', system_prompt='sys', cwd=Path('/tmp'),
             )
 
-        # Both tokens written (A then B)
-        assert tokens_written == ['fake-token-A', 'fake-token-B']
-
-        # Final credential file has B's token
-        creds = json.loads((config_dir.path / '.credentials.json').read_text())
-        assert creds['claudeAiOauth']['accessToken'] == 'fake-token-B'
+        assert seen_at_dispatch == [('fake-token-A', False), ('fake-token-B', False)]
 
         config_dir.cleanup()
+
+    async def test_a_config_dir_removed_between_attempts_is_back_before_the_next(
+        self, tmp_path,
+    ):
+        gate = make_gate(['A', 'B'])
+        config_dir = TaskConfigDir('reaped-mid-run', base_dir=tmp_path)
+
+        results = iter([
+            make_cap_result(stderr=_cap_stderr('A')),
+            make_result(success=True, output='ok'),
+        ])
+        dir_present_at_dispatch = []
+
+        async def reap_after_dispatch(**kwargs):
+            dir_present_at_dispatch.append(kwargs['config_dir'].is_dir())
+            config_dir.cleanup()
+            return next(results)
+
+        with (
+            patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
+                  side_effect=reap_after_dispatch),
+            patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
+        ):
+            await invoke_with_cap_retry(
+                gate, 'test-reaped-config-dir',
+                config_dir=config_dir,
+                prompt='work', system_prompt='sys', cwd=Path('/tmp'),
+            )
+
+        assert dir_present_at_dispatch == [True, True]
+
+    async def test_a_removed_config_dir_is_back_before_an_ungated_dispatch(self, tmp_path):
+        config_dir = TaskConfigDir('reaped-ungated', base_dir=tmp_path)
+        config_dir.cleanup()
+        dir_present_at_dispatch = []
+
+        async def record_dispatch(**kwargs):
+            dir_present_at_dispatch.append(kwargs['config_dir'].is_dir())
+            return make_result(success=True, output='ok')
+
+        with patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock,
+                   side_effect=record_dispatch):
+            await invoke_with_cap_retry(
+                None, 'test-reaped-ungated',
+                config_dir=config_dir,
+                prompt='work', system_prompt='sys', cwd=Path('/tmp'),
+            )
+
+        assert dir_present_at_dispatch == [True]
 
     async def test_config_dir_path_passed_to_invoke(self, tmp_path):
         """config_dir.path passed to invoke_claude_agent."""

@@ -18,6 +18,7 @@ Scaffolding stubs defined here are completed in step-2.
 from __future__ import annotations
 
 import asyncio
+import functools
 import os
 import shutil
 import subprocess
@@ -27,22 +28,24 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _git_fixtures import RepoSeed, seed_repo
 from _merge_lane_fakes import make_lane, merge_through_lane, running_lane, times_out
 from _orch_helpers import wire_scheduler_liveness_mock
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import AdvanceOutcome, GitOps, TrainMembership, _run
 from orchestrator.merge_lane import MergeLane
-from orchestrator.merge_queue import (
+from orchestrator.merge_lane.types import QueuedBranch
+from orchestrator.merge_lane.verify_failure_outcome import TRANSIENT_INFRA_REASON_PREFIX
+from orchestrator.merge_lane.worker import (
     ABANDONED_REASON_PREFIX,
     POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX,
     TRAIN_REBASE_CONFLICT_REASON_PREFIX,
-    TRANSIENT_INFRA_REASON_PREFIX,
     GroupMergeRequest,
     MergeOutcome,
     MergeRequest,
 )
-from orchestrator.merge_types import QueuedBranch
+from orchestrator.quarantine_provenance import QuarantineOutcome
 from orchestrator.verify import VerifyResult, run_scoped_verification
 
 # Real git + real cargo integration module (see module docstring): a workspace
@@ -54,7 +57,7 @@ from orchestrator.verify import VerifyResult, run_scoped_verification
 # so opt this whole integration module into the 300s ceiling via the
 # pyproject-sanctioned "slow tests opt out with @pytest.mark.timeout(N)"
 # mechanism — mirroring the merge-path per-test 300s timeout (task 2769).
-pytestmark = pytest.mark.timeout(300)
+pytestmark = [pytest.mark.timeout(300), pytest.mark.medium]
 
 # ---------------------------------------------------------------------------
 # Fixture constants
@@ -92,30 +95,14 @@ def shared_cargo_target(tmp_path_factory):
 
 
 # ---------------------------------------------------------------------------
-# Helper: git-init a workspace repo seeded with the cargo fixture
+# Helper: the cargo fixture tree seeded as a RepoSeed
 # ---------------------------------------------------------------------------
 
 
-async def seed_workspace_repo(tmp_path: Path) -> Path:
-    """Git-init a fresh repo, copy atomic_train fixture in, make initial commit.
-
-    Returns the repo Path (same as *tmp_path*).
-
-    Steps:
-      1. git init -b main
-      2. git config user.email/name
-      3. shutil.copytree(_FIXTURE_ROOT → tmp_path, dirs_exist_ok=True)
-      4. git add -A && git commit -m "initial workspace"
-    """
-    repo = tmp_path
-    await _run(["git", "init", "-b", "main"], cwd=repo)
-    await _run(["git", "config", "user.email", "test@test.com"], cwd=repo)
-    await _run(["git", "config", "user.name", "Test"], cwd=repo)
-    # Copy the cargo workspace fixture tree into the repo root.
-    shutil.copytree(str(_FIXTURE_ROOT), str(repo), dirs_exist_ok=True)
-    await _run(["git", "add", "-A"], cwd=repo)
-    await _run(["git", "commit", "-m", "initial workspace"], cwd=repo)
-    return repo
+@functools.cache
+def _workspace_seed() -> RepoSeed:
+    """The atomic_train fixture tree as one initial commit, read on first use, not at import."""
+    return RepoSeed.from_tree(_FIXTURE_ROOT, "initial workspace")
 
 
 # ---------------------------------------------------------------------------
@@ -203,8 +190,24 @@ def build_group_merge_request(
 
 
 # ---------------------------------------------------------------------------
-# Helper: build an OrchestratorConfig for cargo workspace train tests
+# Helpers: build this file's OrchestratorConfigs
 # ---------------------------------------------------------------------------
+
+
+def _probe_on_scene_config(project_root: Path, **overrides: Any) -> OrchestratorConfig:
+    """This file's scene config: the main-health probe stays on, as shipped."""
+    return OrchestratorConfig(
+        project_root=project_root,
+        escalate_preexisting_main_break=True,
+        git=GitConfig(
+            main_branch="main",
+            branch_prefix="task/",
+            remote="origin",
+            worktree_dir=".worktrees",
+            push_after_advance=False,
+        ),
+        **overrides,
+    )
 
 
 def make_train_config(repo: Path, target_dir: Path) -> OrchestratorConfig:
@@ -218,8 +221,8 @@ def make_train_config(repo: Path, target_dir: Path) -> OrchestratorConfig:
       use the shared incremental build cache
     - verify_command_timeout_secs=300  (generous for CI; trivial workspace is fast)
     """
-    return OrchestratorConfig(
-        project_root=repo,
+    return _probe_on_scene_config(
+        repo,
         test_command="cargo test --workspace --quiet",
         # Use no-op shell builtins so lint/type_check don't interfere with
         # the Rust workspace.  'true' always exits 0.
@@ -227,13 +230,6 @@ def make_train_config(repo: Path, target_dir: Path) -> OrchestratorConfig:
         type_check_command="true",
         verify_env={"CARGO_TARGET_DIR": str(target_dir)},
         verify_command_timeout_secs=300.0,
-        git=GitConfig(
-            main_branch="main",
-            branch_prefix="task/",
-            remote="origin",
-            worktree_dir=".worktrees",
-            push_after_advance=False,
-        ),
     )
 
 
@@ -251,9 +247,10 @@ class TestScenario1HappyPath:
     via the ``cargo_or_skip`` session fixture.
     """
 
+    @pytest.mark.large
     async def test_happy_path_3_train_single_merge(
         self,
-        cargo_or_skip,            # noqa: ARG002  (skip guard; value unused)
+        cargo_or_skip,  # (skip guard; value unused)
         shared_cargo_target: Path,
         tmp_path: Path,
     ) -> None:
@@ -268,7 +265,7 @@ class TestScenario1HappyPath:
                 tip AND at each member tip now reachable from main.
         """
         # --- seed repo ---------------------------------------------------------
-        repo = await seed_workspace_repo(tmp_path)
+        repo = seed_repo(tmp_path, _workspace_seed())
         config = make_train_config(repo, shared_cargo_target)
         git_ops = GitOps(config.git, repo)
 
@@ -448,7 +445,7 @@ class TestScenario2WorktreeBase:
 
         # Create α branch off main with one commit so it has a non-main tip.
         wt_a, alpha_sha = await make_stacked_member(
-            git_ops, "alpha", (await git_ops._freshen_main())[0],
+            git_ops, "alpha", await git_ops._freshen_main(),
             lambda wt: (wt / "alpha.txt").write_text("alpha\n"),
         )
 
@@ -500,16 +497,7 @@ class TestScenario3IntraTrainDispatch:
 
         from orchestrator.scheduler import Scheduler
 
-        config = OrchestratorConfig(
-            project_root=tmp_path,
-            git=GitConfig(
-                main_branch="main",
-                branch_prefix="task/",
-                remote="origin",
-                worktree_dir=".worktrees",
-                push_after_advance=False,
-            ),
-        )
+        config = _probe_on_scene_config(tmp_path)
         scheduler = Scheduler(config)
 
         alpha_task = {
@@ -554,16 +542,7 @@ class TestScenario4ExtraTrainDispatchBlocked:
         """_deps_satisfied returns False when dependent has no train metadata."""
         from orchestrator.scheduler import Scheduler
 
-        config = OrchestratorConfig(
-            project_root=tmp_path,
-            git=GitConfig(
-                main_branch="main",
-                branch_prefix="task/",
-                remote="origin",
-                worktree_dir=".worktrees",
-                push_after_advance=False,
-            ),
-        )
+        config = _probe_on_scene_config(tmp_path)
         scheduler = Scheduler(config)
 
         alpha_task = {
@@ -602,16 +581,7 @@ class TestScenario4ExtraTrainDispatchBlocked:
         """
         from orchestrator.scheduler import Scheduler
 
-        config = OrchestratorConfig(
-            project_root=tmp_path,
-            git=GitConfig(
-                main_branch="main",
-                branch_prefix="task/",
-                remote="origin",
-                worktree_dir=".worktrees",
-                push_after_advance=False,
-            ),
-        )
+        config = _probe_on_scene_config(tmp_path)
         scheduler = Scheduler(config)
 
         alpha_task = {
@@ -662,14 +632,15 @@ class TestScenario5GroupMergeVerify:
     Both variants use real cargo (cargo_or_skip).
     """
 
+    @pytest.mark.large
     async def test_group_merge_workspace_verify_green(
         self,
-        cargo_or_skip,  # noqa: ARG002
+        cargo_or_skip,
         shared_cargo_target: Path,
         tmp_path: Path,
     ) -> None:
         """GREEN: post-merge verify runs once with is_merge_verify=True/role='merge'."""
-        repo = await seed_workspace_repo(tmp_path)
+        repo = seed_repo(tmp_path, _workspace_seed())
         config = make_train_config(repo, shared_cargo_target)
         git_ops = GitOps(config.git, repo)
 
@@ -712,7 +683,7 @@ class TestScenario5GroupMergeVerify:
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         lane = MergeLane(git_ops, queue)
 
-        with patch("orchestrator.merge_queue.run_scoped_verification", side_effect=_spy_verify):
+        with patch("orchestrator.merge_lane.worker.run_scoped_verification", side_effect=_spy_verify):
             outcome = await merge_through_lane(lane, queue, req)
 
         # (i) Outcome is done.
@@ -745,15 +716,16 @@ class TestScenario5GroupMergeVerify:
             f"expected 3 mark_member_done calls, got {req.mark_member_done.call_count}"  # type: ignore[union-attr]
         )
 
+    @pytest.mark.large
     @pytest.mark.exercise_merge_verify
     async def test_group_merge_workspace_verify_red(
         self,
-        cargo_or_skip,  # noqa: ARG002
+        cargo_or_skip,
         shared_cargo_target: Path,
         tmp_path: Path,
     ) -> None:
         """RED: γ edit has broken code; post-merge cargo fails; main unmoved, no flips."""
-        repo = await seed_workspace_repo(tmp_path)
+        repo = seed_repo(tmp_path, _workspace_seed())
         config = make_train_config(repo, shared_cargo_target)
         git_ops = GitOps(config.git, repo)
 
@@ -981,6 +953,7 @@ class TestScenario6ParkPrefixDerail:
     (iii) _reap_orphan_worktrees: α/β worktrees survive (live ids, not reaped).
     """
 
+    @pytest.mark.large
     async def test_loop_guard_signature_blocks(
         self,
         tmp_path: Path,
@@ -1002,17 +975,10 @@ class TestScenario6ParkPrefixDerail:
         await _run(["git", "add", "-A"], cwd=repo6)
         await _run(["git", "commit", "-m", "initial"], cwd=repo6)
 
-        config6 = OrchestratorConfig(
-            project_root=repo6,
+        config6 = _probe_on_scene_config(
+            repo6,
             max_verify_attempts=5,
             max_failure_signature_repeat=3,
-            git=GitConfig(
-                main_branch="main",
-                branch_prefix="task/",
-                remote="origin",
-                worktree_dir=".worktrees",
-                push_after_advance=False,
-            ),
         )
         git_ops6 = GitOps(config6.git, repo6)
 
@@ -1070,16 +1036,7 @@ class TestScenario6ParkPrefixDerail:
         await _run(["git", "add", "-A"], cwd=repo6b)
         await _run(["git", "commit", "-m", "initial"], cwd=repo6b)
 
-        config6b = OrchestratorConfig(
-            project_root=repo6b,
-            git=GitConfig(
-                main_branch="main",
-                branch_prefix="task/",
-                remote="origin",
-                worktree_dir=".worktrees",
-                push_after_advance=False,
-            ),
-        )
+        config6b = _probe_on_scene_config(repo6b)
         git_ops6b = GitOps(config6b.git, repo6b)
 
         wt_info = await git_ops6b.create_worktree("gamma6")
@@ -1131,7 +1088,7 @@ class TestScenario6ParkPrefixDerail:
         # to this test's live-vs-orphan routing.
         harness.git_ops.mark_pool_storage_present()
         harness.git_ops.worktree_has_unsaved_work = AsyncMock(return_value=False)
-        harness.git_ops.quarantine_worktree = AsyncMock(return_value=tmp_path / "q-dest")
+        harness.git_ops.quarantine_worktree = AsyncMock(return_value=QuarantineOutcome(dest=tmp_path / "q-dest"))
         harness.git_ops.cleanup_worktree = AsyncMock()
         harness.git_ops.prune_worktrees = AsyncMock()
         harness.config.worktree_orphan_reaper_enabled = True
@@ -1213,18 +1170,11 @@ class TestScenario7TrainResume:
         await _run(["git", "add", "-A"], cwd=repo)
         await _run(["git", "commit", "-m", "initial"], cwd=repo)
 
-        config7 = OrchestratorConfig(
-            project_root=repo,
+        config7 = _probe_on_scene_config(
+            repo,
             test_command="true",   # no real cargo — verify is mocked
             lint_command="true",
             type_check_command="true",
-            git=GitConfig(
-                main_branch="main",
-                branch_prefix="task/",
-                remote="origin",
-                worktree_dir=".worktrees",
-                push_after_advance=False,
-            ),
         )
         git_ops7 = GitOps(config7.git, repo)
 
@@ -1346,14 +1296,15 @@ class TestScenario8MainAdvances:
     members not flipped.
     """
 
+    @pytest.mark.large
     async def test_main_advances_then_train_merges_clean(
         self,
-        cargo_or_skip,  # noqa: ARG002
+        cargo_or_skip,
         shared_cargo_target: Path,
         tmp_path: Path,
     ) -> None:
         """CLEAN: unrelated main commit rebased over, merge lands single clean commit."""
-        repo = await seed_workspace_repo(tmp_path)
+        repo = seed_repo(tmp_path, _workspace_seed())
         config = make_train_config(repo, shared_cargo_target)
         git_ops = GitOps(config.git, repo)
 
@@ -1490,18 +1441,11 @@ class TestScenario8MainAdvances:
         await _run(["git", "add", "-A"], cwd=repo)
         await _run(["git", "commit", "-m", "initial"], cwd=repo)
 
-        config8r = OrchestratorConfig(
-            project_root=repo,
+        config8r = _probe_on_scene_config(
+            repo,
             test_command="true",
             lint_command="true",
             type_check_command="true",
-            git=GitConfig(
-                main_branch="main",
-                branch_prefix="task/",
-                remote="origin",
-                worktree_dir=".worktrees",
-                push_after_advance=False,
-            ),
         )
         git_ops8r = GitOps(config8r.git, repo)
 
@@ -1602,6 +1546,7 @@ class TestScenario9LoopGuardNonTrain:
     train-specific and applies equally to all tasks.
     """
 
+    @pytest.mark.large
     async def test_loop_guard_non_train(
         self,
         tmp_path: Path,
@@ -1623,17 +1568,10 @@ class TestScenario9LoopGuardNonTrain:
         await _run(["git", "add", "-A"], cwd=repo9)
         await _run(["git", "commit", "-m", "initial"], cwd=repo9)
 
-        config9 = OrchestratorConfig(
-            project_root=repo9,
+        config9 = _probe_on_scene_config(
+            repo9,
             max_verify_attempts=5,
             max_failure_signature_repeat=3,
-            git=GitConfig(
-                main_branch="main",
-                branch_prefix="task/",
-                remote="origin",
-                worktree_dir=".worktrees",
-                push_after_advance=False,
-            ),
         )
         git_ops9 = GitOps(config9.git, repo9)
 
@@ -1699,16 +1637,7 @@ class TestScenario10DoneProvGateUnweakened:
 
         # Build a real Scheduler with a minimal OrchestratorConfig.
         # mcp_session=None → uses mcp_call HTTP path (monkeypatched below).
-        config10 = OrchestratorConfig(
-            project_root=tmp_path,
-            git=GitConfig(
-                main_branch="main",
-                branch_prefix="task/",
-                remote="origin",
-                worktree_dir=".worktrees",
-                push_after_advance=False,
-            ),
-        )
+        config10 = _probe_on_scene_config(tmp_path)
         sched10 = Scheduler(config10)
 
         # Stub the MCP transport to return a done_provenance_invalid rejection.
@@ -1786,14 +1715,15 @@ class TestScenario11NonTrainRegression:
     - no merge-deferred state ever entered
     """
 
+    @pytest.mark.large
     async def test_non_train_regression(
         self,
-        cargo_or_skip,  # noqa: ARG002
+        cargo_or_skip,
         shared_cargo_target: Path,
         tmp_path: Path,
     ) -> None:
         """Baseline non-train task merges cleanly via the single-task path."""
-        repo = await seed_workspace_repo(tmp_path)
+        repo = seed_repo(tmp_path, _workspace_seed())
         config11 = make_train_config(repo, shared_cargo_target)
         git_ops11 = GitOps(config11.git, repo)
 
@@ -1886,14 +1816,15 @@ class TestScenario12DegenerateTrainOfOne:
     observationally identical to the non-train single-task path (PRD §10 row 12).
     """
 
+    @pytest.mark.large
     async def test_degenerate_train_of_one(
         self,
-        cargo_or_skip,  # noqa: ARG002
+        cargo_or_skip,
         shared_cargo_target: Path,
         tmp_path: Path,
     ) -> None:
         """Single-member order=0 train: base==main, single merge commit, member done."""
-        repo = await seed_workspace_repo(tmp_path)
+        repo = seed_repo(tmp_path, _workspace_seed())
         config12 = make_train_config(repo, shared_cargo_target)
         git_ops12 = GitOps(config12.git, repo)
 
@@ -2017,6 +1948,9 @@ def _make_passing_verify_result() -> VerifyResult:
     )
 
 
+_GATE_REPO_SEED = RepoSeed(files=(("README.md", "# gate test repo\n"),), message="initial")
+
+
 async def _setup_gate_train(
     tmp_path: Path,
     *,
@@ -2028,26 +1962,10 @@ async def _setup_gate_train(
     Returns (git_ops, config, req) ready to submit to a lane.
     Each member adds one unique .txt file so diffs are always non-empty.
     """
-    from orchestrator.config import GitConfig, OrchestratorConfig
+    repo = seed_repo(tmp_path / "repo", _GATE_REPO_SEED)
 
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    await _run(["git", "init", "-b", "main"], cwd=repo)
-    await _run(["git", "config", "user.email", "test@test.com"], cwd=repo)
-    await _run(["git", "config", "user.name", "Test"], cwd=repo)
-    (repo / "README.md").write_text("# gate test repo\n")
-    await _run(["git", "add", "-A"], cwd=repo)
-    await _run(["git", "commit", "-m", "initial"], cwd=repo)
-
-    git_cfg = GitConfig(
-        main_branch="main",
-        branch_prefix="task/",
-        remote="origin",
-        worktree_dir=".worktrees",
-        push_after_advance=False,
-    )
-    config = OrchestratorConfig(project_root=repo, git=git_cfg)
-    git_ops = GitOps(git_cfg, repo)
+    config = _probe_on_scene_config(repo)
+    git_ops = GitOps(config.git, repo)
 
     a_name, b_name, c_name = member_names
 
@@ -2089,7 +2007,7 @@ async def _setup_gate_train(
 class TestGate01TrainDiskGuard:
     """step-01 RED: _do_train_merge has no disk guard; disk pressure is ignored.
 
-    After step-02 (GREEN): _do_train_merge uses _run_post_merge_verify which
+    After step-02 (GREEN): _do_train_merge uses run_post_merge_verify which
     runs the pre-verify disk guard; persistent low disk → blocked/verify_skipped.
     """
 
@@ -2110,11 +2028,11 @@ class TestGate01TrainDiskGuard:
 
         with (
             patch(
-                "orchestrator.merge_queue.run_scoped_verification",
+                "orchestrator.merge_lane.worker.run_scoped_verification",
                 AsyncMock(return_value=_make_passing_verify_result()),
             ),
             patch(
-                "orchestrator.merge_queue.shutil.disk_usage",
+                "orchestrator.merge_lane.worker.shutil.disk_usage",
                 return_value=MagicMock(free=1 * _GIB),  # 1 GiB << 10 GiB threshold
             ),
             patch.object(
@@ -2190,7 +2108,7 @@ class TestGate03TrainVerifyTimeoutLoopBreaker:
         lane = MergeLane(git_ops, queue)
         verify = AsyncMock(return_value=times_out().result)
 
-        with patch("orchestrator.merge_queue.run_scoped_verification", verify):
+        with patch("orchestrator.merge_lane.worker.run_scoped_verification", verify):
             async with running_lane(lane) as run:
                 # Submissions 1..MAX run merge + verify and surface the timeout.
                 requests = [first_req]
@@ -2264,7 +2182,7 @@ class TestGate05TrainPostMergeEquivalence:
 
         with (
             patch(
-                "orchestrator.merge_queue.run_scoped_verification",
+                "orchestrator.merge_lane.worker.run_scoped_verification",
                 AsyncMock(return_value=_make_passing_verify_result()),
             ),
             patch(

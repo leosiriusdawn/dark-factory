@@ -20,16 +20,20 @@ sibling ``<path>.lock`` file unlink-on-removal vs. retain-on-skip contract.
 TestCleanupMergeWorktreeRouting pins that cleanup_merge_worktree delegates
 to the guarded primitive, so a lease-held tree is skipped rather than
 force-removed, while uncontended removal is unchanged.
+TestRemoveLockedMergeWorktree pins that a tree carrying git's ``locked``
+marker is removed together with its admin entry (task 4828).
 """
 from __future__ import annotations
 
-import asyncio
 import errno
 import logging
 import os
+import shutil
 from pathlib import Path
 
 import pytest
+from _git_fixtures import seed_repo
+from _worktree_registrations import lane_admin_dir, registered_worktree_paths
 
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps, _run
@@ -41,18 +45,11 @@ from orchestrator.verify_cancel import (
     write_lock_holder_pgid,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Real-git fixtures (adapted from test_inflight_verify_merge_lease.py:39-76)
 # ---------------------------------------------------------------------------
-
-
-async def _setup_repo(repo: Path) -> None:
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
 
 
 async def _head_sha(repo: Path) -> str:
@@ -63,9 +60,7 @@ async def _head_sha(repo: Path) -> str:
 
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_repo(repo))
+    repo = seed_repo(tmp_path / 'repo')
     return repo
 
 
@@ -83,7 +78,7 @@ def git_ops(git_repo: Path) -> GitOps:
 
 async def _make_ephemeral_worktree(git_ops: GitOps) -> Path:
     """Build a real ephemeral ``_merge-<uuid>`` worktree at the repo's HEAD."""
-    return await git_ops.create_throwaway_verify_worktree(await _head_sha(git_ops.project_root))
+    return await git_ops.create_ephemeral_verify_worktree(await _head_sha(git_ops.project_root))
 
 
 def _raise_enospc(*_a, **_k):
@@ -543,3 +538,62 @@ class TestCleanupMergeWorktreeRouting:
         # Idempotency half: a re-call over the now-absent tree must not raise
         # either (the primitive short-circuits to 'not_present').
         await git_ops.cleanup_merge_worktree(wt)
+
+
+# ---------------------------------------------------------------------------
+# task 4828: a tree carrying git's `locked` marker
+# ---------------------------------------------------------------------------
+
+
+async def _make_locked_ephemeral_worktree(git_ops: GitOps) -> tuple[Path, Path]:
+    """A real ``_merge-*`` worktree whose admin entry carries git's own
+    interrupted-``worktree add`` lock. Returns ``(worktree, admin_dir)``."""
+    wt = await _make_ephemeral_worktree(git_ops)
+    admin = lane_admin_dir(wt)
+    (admin / 'locked').write_text('initializing')
+    return wt, admin
+
+
+@pytest.mark.asyncio
+class TestRemoveLockedMergeWorktree:
+    """Nothing in this repo sets git's ``locked`` marker, so on a ``_merge-*``
+    tree it can only be git's abandoned ``initializing`` one; the held lease,
+    not that marker, is the liveness gate."""
+
+    async def test_locked_merge_worktree_is_removed_with_its_admin_entry(
+        self, git_ops: GitOps, git_repo: Path,
+    ):
+        wt, admin = await _make_locked_ephemeral_worktree(git_ops)
+
+        outcome = await git_ops.remove_merge_worktree_guarded(wt, reason='test')
+
+        assert outcome == 'removed'
+        assert not wt.exists()
+        assert not admin.exists(), 'the locked admin entry must go with its tree'
+        assert str(wt.resolve()) not in registered_worktree_paths(git_repo)
+
+    async def test_cleanup_merge_worktree_on_a_locked_tree_leaves_no_registration(
+        self, git_ops: GitOps, git_repo: Path,
+    ):
+        """The tree-gone, entry-present state this rules out failed every
+        merge_request enqueue."""
+        wt, _ = await _make_locked_ephemeral_worktree(git_ops)
+
+        await git_ops.cleanup_merge_worktree(wt)
+
+        assert not wt.exists()
+        assert str(wt.resolve()) not in registered_worktree_paths(git_repo), (
+            'cleanup must not leave a registration for the removed tree'
+        )
+
+    async def test_missing_admin_dir_still_returns_failed(self, git_ops: GitOps):
+        """Positive control for the task-2924/2922 shape-1 contract: no number
+        of ``--force`` flags overrides 'not a working tree', so overriding
+        the lock must not widen what the primitive removes."""
+        wt = await _make_ephemeral_worktree(git_ops)
+        shutil.rmtree(lane_admin_dir(wt))
+
+        outcome = await git_ops.remove_merge_worktree_guarded(wt, reason='test')
+
+        assert outcome == 'failed'
+        assert wt.exists(), 'a failed removal must leave the directory intact'

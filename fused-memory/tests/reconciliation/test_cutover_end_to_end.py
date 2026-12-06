@@ -13,6 +13,8 @@ from fused_memory.reconciliation.cli_stage_runner import STAGE_REPORT_SCHEMA, St
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.server.recon_report import ReconReportState
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 
 def _scope(project_id: str, project_root: str) -> ProjectScope:
     """Build a ProjectScope from raw strings — DRYs the many test call sites."""

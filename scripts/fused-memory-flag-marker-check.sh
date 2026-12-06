@@ -14,17 +14,26 @@
 # maintenance action must run under the SERVICE env, not a bare shell, or the
 # census silently narrows), then passes caller args through -- e.g.
 # --project-id reify --max-backlog 0.
-# Exit code only: 0 = verdict holds; 1 = EITHER the residual source-tagged
-# backlog exceeds --max-backlog OR an OBSERVED enumeration blind spot vetoed
-# the verdict (see below). Both causes share rc=1 -- the emitted JSON's
-# cross_check block is what distinguishes them, so a consumer that needs to
-# tell them apart must read it rather than infer from the code alone. (A
-# distinct code for the veto was considered and declined: rc is
-# sweep_orphan_flag_markers.py's own, and the orchestrator's before_done
-# path renders any rc!=0 identically as a predicate violation, so a third
-# code would buy separability nowhere it is consumed.)
-# The VERDICT is the exit code; the orchestrator parses no
-# output to reach it. It does, however, READ the output: on rc=0 it extracts
+# Exit codes. 0/1/2 are sweep_orphan_flag_markers.py's own, relayed
+# verbatim: 0 = verdict holds; 1 = EITHER the residual source-tagged backlog
+# exceeds --max-backlog OR an OBSERVED enumeration blind spot vetoed the
+# verdict (see below); 2 = argparse rejected the arguments. The two rc=1
+# causes share one code -- the emitted JSON's cross_check block is what
+# distinguishes them, so a consumer that needs to tell them apart must read
+# it rather than infer from the code alone. (A distinct code for the VETO
+# specifically was considered and declined: rc is the sweep's own, and the
+# orchestrator's before_done path renders any rc!=0 identically as a
+# predicate violation, so splitting the verdict would buy separability
+# nowhere it is consumed.)
+# 3 = REFUSED (task 3498): an --apply spelling reached this read-only
+# wrapper. Unlike the codes above it is the WRAPPER's own, raised by the
+# guard below before the sweep is invoked at all -- so rc=3 is never a
+# verdict about the marker population and carries no census output. It sits
+# outside the sweep's 0/1/2 range deliberately, so a refusal cannot be
+# misread as a backlog verdict.
+#
+# The VERDICT is the exit code; the orchestrator parses no output to reach
+# it. It does, however, READ the output: on rc=0 it extracts
 # a bounded structured summary (a trailing JSON block, else one clean final
 # line, log lines dropped) into done_provenance.note, and on rc!=0 it carries
 # the output verbatim in the escalation detail. This header previously
@@ -59,11 +68,27 @@
 # emptiness fails forever -- the same footgun as --max-backlog 0 against
 # undated markers, below.
 #
-# Unlike the nightly sweep wrapper this performs NO deletions (--check
-# without --apply is a dry-run census + verdict), so resolve/resume re-runs
-# are harmless. It also means the verdict HERE compares before.total_source
-# -- the WHOLE enumerated residual, since nothing is deleted -- so a ceiling
-# tuned to the structural floor alone is not enough for this wrapper.
+# Unlike the nightly sweep wrapper this performs NO deletions, and since
+# task 3498 that is ENFORCED rather than merely documented: the guard below
+# REFUSES --apply, exiting 3 before the sweep is invoked at all. This
+# wrapper passes caller args straight through and the sweep accepts
+# --check --apply together, so the guard is what makes the no-deletions
+# claim true. Refusing the one literal is complete because
+# fused-memory/scripts/sweep_orphan_flag_markers.py::_build_parser sets
+# allow_abbrev=False, so a prefix such as --appl reaches the sweep only to
+# be rejected there with rc=2. Because no
+# argv this wrapper forwards can delete, resolve/resume re-runs of THIS
+# wrapper are harmless.
+#
+# Use scripts/fused-memory-flag-marker-sweep.sh for the deletion path. The
+# guard closes THIS entry point only: the nightly wrapper still execs the
+# same script with --apply --terminal-drain under the systemd timer, where
+# delete_orphan_markers' protected-record guards and tombstone write (task
+# 4435) are what bound it.
+#
+# Because nothing is deleted, the verdict HERE compares before.total_source
+# -- the WHOLE enumerated residual -- so a ceiling tuned to the structural
+# floor alone is not enough for this wrapper.
 # NOTE that floor: part of the enumerated population cannot be drained by
 # ANY invocation of the sweep, and since task 4436 the sweep CHECKS it
 # (structural_floor.gate_unsatisfiable in the JSON, plus an ERROR naming the
@@ -73,48 +98,17 @@
 # Historical narrative for the retired 2902 watch:
 # plans/reify-flag-marker-backlog-rca-2026-07-22.md §6a.
 #
-# Task 4591 -- `uv` is resolved to an ABSOLUTE path below rather than trusted
-# to be on PATH. The failure this prevents was OBSERVED on the sibling
-# nightly-drain wrapper (fused-memory-flag-marker-sweep.sh), which died
-# `exec: uv: not found` / status=127 on its systemd unit's Persistent=true
-# boot catch-up run -- that run fires before the login session pushes the
-# user PATH into the systemd user manager.
-#
-# CITATION STATE, so nobody chases a reference that looks stale: task 2917's
-# fix to that sweep wrapper is PENDING on branch task/2917 (commit
-# 2e74b9f51d) and is NOT an ancestor of main. On main's lineage
-# fused-memory-flag-marker-sweep.sh still carries the bare
-# `uv run --frozen --project "$FM" python` default. So if you follow the
-# citation to inspect the pattern being mirrored and find bare `uv` there,
-# the sweep wrapper has not regressed -- 2917 simply has not landed yet.
-#
-# This wrapper is not currently wired to any systemd unit or before_done
-# predicate (the watch gate is retired, see above), so the defect here is
-# LATENT -- but whoever re-wires it inherits the identical failure mode
-# unless it is fixed now. UV_BIN overrides the resolution outright (the test
-# seam); otherwise `command -v uv` wins, then the measured real location
-# ($HOME/.local/bin/uv), then /usr/local/bin. TWO distinct failures are
-# reported LOUDLY (an ERROR: line naming uv, the PATH searched, and the
-# boot-catch-up cause) rather than left as a bare shell 127 that says
-# nothing about why: an unresolvable `uv`, and a UV_BIN that is SET but not
-# executable. The latter deliberately does NOT fall through to the rest of
-# the ladder -- silently ignoring an explicit operator/test pin would run a
-# DIFFERENT uv than the one named, which is the exact silent degradation
-# this resolution exists to prevent.
-#
-# DUPLICATION, stated so the next copy-paste is at least deliberate:
-# resolve_uv_bin() below is the THIRD copy of this ladder (UV_BIN -> PATH ->
-# $HOME/.local/bin -> /usr/local/bin). Copy #1 lives on branch task/2917 in
-# fused-memory-flag-marker-sweep.sh; copy #2 is
-# fused-memory/scripts/cgl_eta_auto_apply.sh (added by this same task); and
-# scripts/sync-orchestrator-env.sh hardcodes a fourth, shorter spelling
-# (UV=/home/leo/.local/bin/uv). A host-layout change -- uv moving to /opt,
-# say -- must be found and applied in every one of them. Extracting a single
-# sourceable scripts/lib/resolve_uv.sh is the right fix and is DEFERRED, not
-# declined: it requires editing the sweep wrapper, which this task holds no
-# lock for and whose own copy is still on an unmerged branch. Filed as a
-# follow-up rather than done here.
+# `uv` is resolved to an absolute path by
+# scripts/lib/resolve_uv.sh::require_uv_bin rather than trusted to be on PATH
+# (task 4591; see that lib for the ladder and the boot-catch-up cause). The
+# call runs AFTER `source "$REPO/.env"` so a UV_BIN or PATH set in .env is
+# honored -- the remedy an operator reaches for after a boot-PATH 127.
 set -euo pipefail
+
+case "${BASH_SOURCE[0]}" in */*) _self_dir="${BASH_SOURCE[0]%/*}" ;; *) _self_dir=. ;; esac
+_uv_lib="$_self_dir/lib/resolve_uv.sh"
+# shellcheck source=lib/resolve_uv.sh
+source "$_uv_lib" || { echo "${0##*/}: ERROR: cannot load the shared uv resolver $_uv_lib -- refusing to guess which uv to run." >&2; exit 127; }
 
 REPO="${REPO:-/home/leo/src/dark-factory}"
 FM="$REPO/fused-memory"
@@ -126,35 +120,18 @@ export CONFIG_PATH="${CONFIG_PATH:-$FM/config/config.yaml}"
 export PROJECT_ROOT="${PROJECT_ROOT:-$REPO}"
 export FALKORDB_URI="${FALKORDB_URI:-redis://localhost:6379}"
 
-# rc=0 -> resolved (path on stdout); rc=2 -> UV_BIN set but not executable;
-# rc=1 -> nothing found anywhere. rc=2 is split out rather than folded into
-# the generic miss so the caller can name the bad pin in its diagnostic.
-resolve_uv_bin() {
-  # Order: explicit override, then PATH, then the two known install roots.
-  # A SET-but-not-executable UV_BIN (typo, stale path, lost exec bit) stops
-  # here with rc=2 -- it must never fall through to the ladder and quietly
-  # run some other uv behind the operator's back.
-  if [ -n "${UV_BIN:-}" ]; then
-    if [ -x "${UV_BIN}" ]; then
-      printf '%s' "${UV_BIN}"
-      return 0
+# Enforce the read-only contract this wrapper advertises (task 3498; see the
+# header for why the one literal suffices). Match WHOLE arguments, so a
+# value like `--project-id apply-test` passes through untouched.
+for arg in "$@"; do
+    if [ "$arg" = "--apply" ]; then
+        echo "ERROR: ${0##*/} refuses '--apply': this is the read-only" \
+             "census wrapper and performs no deletions." >&2
+        echo "       Use scripts/fused-memory-flag-marker-sweep.sh for the" \
+             "destructive drain path." >&2
+        exit 3
     fi
-    return 2
-  fi
-  local from_path
-  if from_path="$(command -v uv 2>/dev/null)" && [ -x "$from_path" ]; then
-    printf '%s' "$from_path"
-    return 0
-  fi
-  local candidate
-  for candidate in "$HOME/.local/bin/uv" /usr/local/bin/uv; do
-    if [ -x "$candidate" ]; then
-      printf '%s' "$candidate"
-      return 0
-    fi
-  done
-  return 1
-}
+done
 
 if [ -n "${FLAG_MARKER_SWEEP_CMD:-}" ]; then
   # The documented test seam: an unquoted expansion so a multi-word prefix
@@ -162,21 +139,12 @@ if [ -n "${FLAG_MARKER_SWEEP_CMD:-}" ]; then
   # shellcheck disable=SC2206
   CHECK_CMD=(${FLAG_MARKER_SWEEP_CMD})
 else
-  # `|| resolve_rc=$?` (not `if ! ...`) so the function's DISTINCT rc survives:
-  # inside an `if !` body $? is the negation's status, not the callee's.
-  resolve_rc=0
-  UV_RESOLVED="$(resolve_uv_bin)" || resolve_rc=$?
-  if [ "$resolve_rc" -eq 2 ]; then
-    echo "fused-memory-flag-marker-check.sh: ERROR: \$UV_BIN is set to '${UV_BIN}' but that path is not executable (bad path, or the exec bit is missing). Refusing to silently fall back to PATH / \$HOME/.local/bin/uv / /usr/local/bin/uv, because that would run a DIFFERENT \`uv\` than the one you pinned. Fix the path or unset UV_BIN." >&2
-    exit 127
-  elif [ "$resolve_rc" -ne 0 ]; then
-    echo "fused-memory-flag-marker-check.sh: ERROR: cannot resolve \`uv\` -- not at \$UV_BIN (${UV_BIN:-unset}), not on PATH (${PATH}), and not at \$HOME/.local/bin/uv or /usr/local/bin/uv. This is the \`exec: uv: not found\` / status=127 boot-catch-up failure task 2917 observed on the sibling sweep wrapper (fix pending on branch task/2917). Install uv, or set UV_BIN to its absolute path." >&2
-    exit 127
-  fi
+  UV_RESOLVED="$(require_uv_bin)" || exit $?
   # Built literally (not via a \${X:-...} default inside an unquoted array
   # expansion) so "$FM" survives verbatim even when the repo path contains
-  # spaces.
-  CHECK_CMD=("$UV_RESOLVED" run --frozen --project "$FM" python)
+  # spaces. It passes --no-sync, not --frozen, so a check run never re-syncs
+  # the shared root .venv (tests/scripts/test_uv_run_venv_isolation.py).
+  CHECK_CMD=("$UV_RESOLVED" run --no-sync --project "$FM" python)
 fi
 
 exec "${CHECK_CMD[@]}" "$FM/scripts/sweep_orphan_flag_markers.py" --check "$@"

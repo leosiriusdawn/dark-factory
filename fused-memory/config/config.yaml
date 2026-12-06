@@ -3,7 +3,8 @@
 
 server:
   transport: "http"
-  host: "0.0.0.0"
+  # Loopback only; also the bind host of the self-bound server.recon_report_port.
+  host: "127.0.0.1"
   port: 8002
   stateless_http: true
   json_response: true
@@ -36,12 +37,41 @@ llm:
   # response_format (llama.cpp#21228).
   # structured_output_mode: "json_object"
 
+  # Per add_memory category, the graphiti prompts that ride the ChatGPT plan:
+  # - decisions_and_rationale: its extraction prompts ride gpt-6.1-sol
+  #   (ruling esc-9522-1, task 9943).
+  # - every other category: extract_text, edge and extract_summaries_batch
+  #   ride gpt-6-luna at effort low (task 9945's PASS,
+  #   docs/luna-migration-eval-2026-11/report.md; task 11369).
+  # All of them go through the plan_route proxy. A cap parks the write
+  # (task 9944) and never falls back onto OPENAI_API_KEY. Every other prompt,
+  # resolve_edge included (it failed R2), and the embedders stay on
+  # providers.openai. Restart-tier.
+  extraction_routes:
+    decisions_and_rationale:
+      model: "gpt-6.1-sol"
+      reasoning_effort: "low"
+      prompt_names: ["extract_nodes.extract_message", "extract_nodes.extract_text", "extract_nodes.extract_json", "extract_edges.edge"]
+      api_url: ${OPENAI_PLAN_PROXY_URL}
+      api_key: ${OPENAI_PLAN_PROXY_KEY}
+    entities_and_relations: &luna_route
+      model: "gpt-6-luna"
+      reasoning_effort: "low"
+      prompt_names: ["extract_nodes.extract_text", "extract_edges.edge", "extract_nodes.extract_summaries_batch"]
+      api_url: ${OPENAI_PLAN_PROXY_URL}
+      api_key: ${OPENAI_PLAN_PROXY_KEY}
+    temporal_facts: *luna_route
+    preferences_and_norms: *luna_route
+    procedural_knowledge: *luna_route
+    observations_and_summaries: *luna_route
+
   # NOTE: api_url below is always passed explicitly to the LLM/embedder
   # clients, so this config WINS over the ambient OPENAI_BASE_URL /
   # OPENAI_API_BASE environment variables that the openai SDK and mem0 would
   # otherwise fall back to. If you route OpenAI traffic through a gateway by
   # exporting OPENAI_BASE_URL, set OPENAI_API_URL (or edit api_url) to the same
-  # value — otherwise traffic goes to whatever is written here. A disagreement
+  # value — otherwise traffic goes to whatever is written here. The routing LLM
+  # inherits it too, unless routing.openai_api_url is set. A disagreement
   # is logged as a warning at client construction.
   providers:
     openai:
@@ -72,12 +102,22 @@ embedder:
       api_key: ${OPENAI_API_KEY}
       api_url: ${OPENAI_API_URL:https://api.openai.com/v1}
 
+  # The stalled schedule must fit queue.backend_write_timeout_seconds (enforced
+  # at load); the defaults also fit the 30 s read budget. Restart-only.
+  request_attempts:
+    per_attempt_timeout_seconds: ${EMBEDDER_ATTEMPT_TIMEOUT:8}
+    max_attempts: ${EMBEDDER_MAX_ATTEMPTS:3}
+
 graphiti:
   provider: "falkordb"
   falkordb:
     uri: ${FALKORDB_URI:redis://localhost:6379}
     password: ${FALKORDB_PASSWORD:}
     # database is derived per-request from group_id (= project_id)
+    # The GRAPH.CONFIG TIMEOUT the server runs with, set in
+    # fused-memory/docker/docker-compose.yml FALKORDB_ARGS. Read-only: startup
+    # warns and get_status reports when the live value is lower; never SET here.
+    expected_graph_timeout_ms: 30000
 
 mem0:
   qdrant_url: ${QDRANT_URL:http://localhost:6333}
@@ -87,6 +127,21 @@ routing:
   confidence_threshold: 0.7
   use_heuristics: true
   llm_fallback: true
+  # The routing LLM's own endpoint and key (add_memory auto-classification and
+  # read routing); null inherits llm.providers.openai.api_url / api_key. See
+  # config/schema.py::RoutingConfig.
+  openai_api_url: null
+  openai_api_key: null
+  # The routing call's model and effort; null keeps llm.model at temperature 0.0. See RoutingConfig.
+  model: null
+  reasoning_effort: null
+
+# The ChatGPT-plan proxy (CLIProxyAPI) every plan-routed call goes through. A
+# cap parks the work and pages L2; it never falls back onto OPENAI_API_KEY
+# (task 9944). Restart-tier.
+plan_route:
+  proxy_url: ${OPENAI_PLAN_PROXY_URL}
+  probe_interval_seconds: 900
 
 queue:
   semaphore_limit: ${SEMAPHORE_LIMIT:3}
@@ -99,6 +154,7 @@ queue:
   backend_read_timeout_seconds: ${BACKEND_READ_TIMEOUT:30}
   backend_write_timeout_seconds: ${BACKEND_WRITE_TIMEOUT:120}
   search_timeout_seconds: ${SEARCH_TIMEOUT:30}
+  # A relative value is anchored at the checkout holding fused-memory/, not the process CWD (fused_memory/config/checkout_anchor.py).
   data_dir: "${QUEUE_DATA_DIR:./data/queue}"
   # Error-aware retry budget (task 1936, membership revised by task 3585).
   # Errors whose class name matches any entry below — walked over the raised
@@ -142,6 +198,7 @@ queue:
     - ConnectionResetError
     - ServerDisconnectedError
     - OperationalError
+    - APITimeoutError
 
 # ── Project isolation (task 1143) ────────────────────────────────────────────
 # The reconciliation harness hard-binds project_root per project_id via a
@@ -163,17 +220,24 @@ queue:
 # ─────────────────────────────────────────────────────────────────────────────
 taskmaster:
   project_root: "${PROJECT_ROOT:.}"
-  tool_mode: "all"
 
 # ─────────────────────────────────────────────────────────────────────────────
-# write_journal — RED-TIER / restart-only. The prune runs once at startup
-# (server/main.py), so nothing re-reads these values afterwards; a changed leaf
-# is correctly reported restart_required by mcp__escalation__reload_config.
+# write_journal — RED-TIER / restart-only. Every journal table with a horizon is
+# pruned once at startup (services/journal_retention.py) and write_ops again every
+# prune_interval_seconds (services/write_ops_retention.py); nothing re-reads
+# these values after startup, so a changed leaf is correctly reported
+# restart_required by mcp__escalation__reload_config.
+#
+# backend_ops (task 5551) is the Layer-2 half of each write, so it ages out at
+# write_retention_days. At startup it shares prune_max_rows_per_run and
+# prune_max_seconds with write_ops, taking what write_ops left, so one startup's
+# batched pruning stays inside one deadline. Measured 2026-10-31: 553,525 rows,
+# ~7.3k/day, the oldest from 2026-04-07, so nothing is deleted until ~2028-04.
 #
 # These are the DEPLOYED values, and they are meant to be edited. The fallback
 # for an omitted leaf is config/schema.py::WriteJournalConfig, which is the one
-# place the numbers are defined — prune_write_ops itself takes all six as
-# required arguments precisely so there is no third copy to drift.
+# place the numbers are defined — the prune methods these leaves feed take them
+# as required arguments precisely so there is no third copy to drift.
 #
 # MEASURED STARTING STATE (2026-09-11, before this section existed): write_ops
 # held 35,428,715 rows / 16 GB spanning 157 days, never pruned. The mix is
@@ -182,7 +246,7 @@ taskmaster:
 #   reads   35,170,444 (99.27%) — get_task 20.9M, get_tasks 7.5M,
 #                                 get_statuses 5.1M, get_external_statuses 1.2M
 #                                 = 34,669,782 task reads (97.9% of the whole
-#                                 table, ~220,800/day) with NO consumer
+#                                 table) with NO consumer
 #   search     481,447 (1.36%, ~3,066/day) — leaf eta's (task 3213) sole data
 #                                 source and leaf theta's (3214) retro corpus
 #   writes     258,271 (0.73%)  — the causation-joined durable audit trail
@@ -198,25 +262,128 @@ taskmaster:
 #
 # THIS BOUNDS GROWTH; IT DOES NOT SHRINK THE FILE. `PRAGMA auto_vacuum` is NONE
 # on this database, so deleted pages go to SQLite's freelist for reuse — `ls -lh`
-# still reports ~16 GB after a fully successful prune, and those freed pages are
-# what absorbs the per-result detail above. Reclaiming disk needs an offline
-# VACUUM (a full-file rewrite needing ~16 GB of scratch), never run at startup.
+# still reports the same size after a fully successful prune (17.3 GB on
+# 2026-10-11), and those freed pages are what absorbs the per-result detail
+# above. Reclaiming disk needs an offline VACUUM (a full-file rewrite needing
+# as much scratch again), never run at startup.
 #
-# A first run against a large backlog legitimately needs many restarts to drain;
-# each partial sweep logs a WARNING naming which horizon is still behind AND the
-# rows/sec it achieved. Reads accrue at ~220,800/day, so a sweep must sustain
-# ~2,500-7,400 rows/sec (at 1-3 fleet redeploys/day) to make net progress. If the
-# measured rate comes in under that, raise prune_max_seconds here for the drain
-# phase, or bulk-delete once against a STOPPED server where no startup grace
-# applies — otherwise the WARNING repeats forever while the backlog never clears.
+# SIZING BASIS (measured 2026-10-11, task 6655, read-only against the live
+# journal and fused-memory's user journal):
+#   inserts   trailing-7d mean 985,237 rows/day; highest 24 h window 1,128,719;
+#             a ~2x step around 2026-09-30 (09-25..09-30 ran 394k-639k/day)
+#   backlog   14,134,288 reads beyond the 30-day horizon, the oldest from
+#             2026-08-12
+#   restarts  6.55 startups/day over 16.8 days (8.29/day over the last 7)
+#   startup   every startup pass halted on the 30 s deadline, never the row
+#   passes    budget, at a median 90k rows and 2,941 rows/s (p25 2,556, min 908)
+#   net       pruned 576k-702k rows/day against 985k/day inserted: a
+#             startup-only prune lost ground, with its capacity set by how
+#             often the fleet happened to redeploy
+#
+# So the pass also runs every prune_interval_seconds: 1800 s x a 30 s deadline
+# = 48 passes/day, about 3.7M rows/day at the p25 rate with no credit taken for
+# restarts. That covers peak accrual (1.13M/day) plus a ~7-day drain of the
+# backlog (2.02M/day). The row budget and deadline are unchanged: no pass ever
+# reached the budget, and a longer deadline would lengthen every startup, which
+# prunes before READY. Once drained, each pass would have removed ~20k rows
+# (985k / 48) in ~7-8 s; task 5405, below, has since removed that accrual.
+#
+# SERVING COST, which sets prune_batch_size. The periodic pass runs while
+# serving, and every journalled tool call (~11.4/s at 985k rows/day) queues on
+# the journal's connection lock behind the batch in flight, so one batch is the
+# longest any of them waits: prune_batch_size / rows/s. At 5,000 rows that was
+# 1.7 s at the median rate, 2.0 s at p25 and 5.5 s at the minimum; at 500 it is
+# 0.17 s, 0.20 s and 0.55 s. The price is one more synchronous=FULL commit
+# (~1-5 ms) per 500 rows, 1-3% of a pass. Every rate above was measured while
+# each batch re-walked all kept search rows, which
+# WriteJournal.prune_write_ops no longer repeats, so these figures are
+# conservative.
+#
+# Each partial pass logs a WARNING naming the horizons still behind AND the
+# rows/sec it achieved. If periodic WARNINGs persist about a week after deploy,
+# re-measure from their rows/sec and lower prune_interval_seconds.
+#
+# SINCE TASK 5405 (re-checked against this block 2026-10-19) successful
+# non-search reads are COUNTED into read_op_counts, never stored, so
+# read_retention_days governs only failed reads and history not yet moved by
+# fused-memory/scripts/roll_up_journal_reads.py. Per-row inserts fall from
+# ~985k/day to the per-row figure in the write_journal_growth_alarm block's
+# MEASURED BASIS below, and nearly all of those are writes and searches
+# on the 730/365-day horizons, so the read horizon accrues almost nothing and
+# the capacity above is spent only on pre-5405 history. No value here changes:
+# - prune_batch_size: a counted read still takes the journal's connection lock
+#   for its read_op_counts upsert, so tool calls still queue at ~11.4/s behind
+#   the batch in flight and the serving-cost basis above stands.
+# - prune_interval_seconds: a pass with nothing expired seeks each horizon from
+#   its resume point, milliseconds, so frequent passes cost nothing once drained.
+#
+# referent_findings_retention_days (task 5551) ages out the referent diagnosis
+# log at startup. Measured 2026-10-31: 416 rows from 2026-09-17 to 2026-10-31,
+# ~12.6/day, so the 365-day horizon keeps ~4.6k rows.
+#
+# mem0_intents_retention_days ages out terminal mem0_intents at startup (which
+# statuses count: services/write_journal.py::WriteJournal.prune_mem0_intents).
+# idempotent_ops_retention_days ages out idempotent_ops client keys at startup.
 # ─────────────────────────────────────────────────────────────────────────────
 write_journal:
   read_retention_days: ${WRITE_JOURNAL_READ_RETENTION_DAYS:30}
   search_retention_days: ${WRITE_JOURNAL_SEARCH_RETENTION_DAYS:365}
   write_retention_days: ${WRITE_JOURNAL_WRITE_RETENTION_DAYS:730}
-  prune_batch_size: ${WRITE_JOURNAL_PRUNE_BATCH_SIZE:5000}
+  prune_batch_size: ${WRITE_JOURNAL_PRUNE_BATCH_SIZE:500}
   prune_max_rows_per_run: ${WRITE_JOURNAL_PRUNE_MAX_ROWS:500000}
   prune_max_seconds: ${WRITE_JOURNAL_PRUNE_MAX_SECONDS:30}
+  prune_interval_seconds: ${WRITE_JOURNAL_PRUNE_INTERVAL_SECONDS:1800}
+  referent_findings_retention_days: ${WRITE_JOURNAL_REFERENT_FINDINGS_RETENTION_DAYS:365}
+  mem0_intents_retention_days: ${WRITE_JOURNAL_MEM0_INTENTS_RETENTION_DAYS:30}
+  idempotent_ops_retention_days: ${WRITE_JOURNAL_IDEMPOTENT_OPS_RETENTION_DAYS:7}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# write_journal_growth_alarm — RED-TIER / restart-only (task 3311). Every
+# check_interval_seconds the checkpoint loop samples write_journal.db; a crossed
+# ceiling logs a WARNING naming the measured size and files an escalation. The
+# alarm DELETES NOTHING: rows are bounded by the write_journal prune above, and
+# the reclaim is fused-memory/scripts/roll_up_journal_reads.py's (runbook:
+# fused-memory/scripts/README_roll_up_journal_reads.md).
+#
+# MEASURED BASIS (2026-12-01, task 7027; live journal opened read-only, 12 days
+# after task 7026's reclaim):
+#   per-row   write_ops inserts (writes, searches, failed reads) 3.9k-10.1k/day
+#             over 2026-11-19..30, flat to falling; trailing-7d mean 6,392
+#             (11-24..30); highest day since 2026-10-18 is 12,033 (11-02). The
+#             2026-10-11..17 burst (search plus task-interceptor
+#             update_task/set_task_status churn) peaked at 55,791 on 10-16 and
+#             ended 10-18
+#   size      task 7026's reclaim (2026-11-19 ~14:05Z) left 2,318,295,040 B;
+#             2,593,753,856 B on disk (.db + -wal + -shm) at 2026-12-01 19:53Z,
+#             i.e. ~22 MB/day of file growth
+#   regress   per-read journalling would add ~1.01M rows/day, ~477 MB/day
+#             (2026-10-16 figure)
+# Both are below task 5405's 2026-10-16 projection (19,001/day mean, 38,759
+# peak and rising; ~35 MB/day), so neither ceiling moved.
+#
+# max_file_bytes = 6 GiB is ~3.85 GB above the 2026-12-01 size: normal growth
+# crosses it in ~5-6 months (~2027-05), a per-read-journalling regression in
+# ~8 days. `auto_vacuum` is NONE, so the file never shrinks without an offline
+# VACUUM. At a normal-growth crossing, though, the freelist is near zero (1,013
+# pages at 2026-12-01), so a VACUUM only repacks live pages: the 2026-11-19 one
+# took 2.65 GB of them to 2.32 GB (~12%), about a month of growth for ~20-30 min
+# of fused-memory downtime. Answer that crossing by re-measuring and
+# re-anchoring here (or revisiting the write_journal retention above), not by a
+# reclaim.
+#
+# max_rows_inserted_per_day = 75,000 is ~6.2x the highest day since the October
+# burst ended (12,033, 11-02) and ~12x the 7-day mean, and still clears the
+# 55,791 October burst.
+# A regression to per-read journalling crosses it within ~2 h of trailing
+# window. It clears by itself when the rate falls.
+#
+# Both task-5405-deploy transients (the size breach until the reclaim, the
+# ~24 h insert-rate breach after the new build) are over: a crossing now is real.
+# ─────────────────────────────────────────────────────────────────────────────
+write_journal_growth_alarm:
+  max_file_bytes: ${WRITE_JOURNAL_GROWTH_ALARM_MAX_FILE_BYTES:6442450944}
+  max_rows_inserted_per_day: ${WRITE_JOURNAL_GROWTH_ALARM_MAX_ROWS_PER_DAY:75000}
+  check_interval_seconds: ${WRITE_JOURNAL_GROWTH_ALARM_CHECK_INTERVAL_SECONDS:3600}
 
 
 # task_metadata.enforce — RED-TIER / restart-only (task 2162, W3-β). warn-mode
@@ -236,6 +403,11 @@ task_metadata:
 task_status:
   enforce_transitions: true
 
+# cancel_children.enforce — green-tier observe/enforce flag for the cancel-with-children gate;
+# see plans/cancel-with-children-prd.md §4.14 (task 8147 flips it, task 8148 removes it).
+cancel_children:
+  enforce: false
+
 reconciliation:
   enabled: true
   # Leo 2026-09-27 (esc-3135-8, A′): ζ's autoseed stays on; the three derived
@@ -248,6 +420,7 @@ reconciliation:
       - wip-requeue-plan-step-attribution
   # Phase 2 enforcement of done_provenance: require commit|note payload on done transitions
   require_done_provenance: true
+  # A relative value is anchored at the checkout holding fused-memory/, not the process CWD (fused_memory/config/checkout_anchor.py).
   data_dir: "${RECONCILIATION_DATA_DIR:./data/reconciliation}"
   buffer_size_threshold: 250
   max_staleness_seconds: 14400
@@ -280,6 +453,14 @@ reconciliation:
   # `python -m fused_memory.reconciliation.throughput --db ... --project ...`
   # rather than trusting it indefinitely.
   conditional_trigger_ratio: 0.6
+  # Task 4278 (recon lever 3). Folds repeat task_status_changed events (except
+  # a transition into done), and task_modified events with operation
+  # update_task, into one buffered row per task at push time. Live fold ratios for update_task on 2026-10-19: 2.28x
+  # dark_factory, 2.69x solar_challenge, 1.31x reify. RESTART-only: captured at
+  # EventBuffer construction and absent from config/reload.py::RELOADABLE_FIELDS.
+  # false restores pre-4278 behaviour. Rationale and the reading of the
+  # throughput report: plans/recon-throughput-capacity.md (Lever 3).
+  coalesce_task_events: true
   burst_window_seconds: 30
   burst_cooldown_seconds: 150
   stale_lock_seconds: 7200
@@ -302,6 +483,10 @@ reconciliation:
   # instead of resuming silently. Restart-tier (read each cycle; not hot-reloadable).
   auto_unhalt_after_cooldown: true
   explore_codebase_root: "${PROJECT_ROOT:.}"
+  # Recon CLI transcripts are archived into the orchestrator's archive root (relative to explore_codebase_root), which the legibility miner already walks.
+  # TaskCurator's per-process config-dir transcripts are archived there too, under the same kill switch (task 6008).
+  transcript_archive_enabled: true
+  transcript_archive_root: "data/orchestrator/agent-transcripts"
   # Escalation
   escalation_port: ${RECON_ESCALATION_PORT:8103}
   escalation_host: "127.0.0.1"
@@ -313,6 +498,7 @@ reconciliation:
   # benign hovering without masking a real runaway (which would blow well past 1500).
   backlog_hard_limit_overrides:
     reify: 1500
+    # solar_challenge deliberately has no override: task 7076, plans/recon-throughput-capacity.md
   # Aggregate storm alarm — dead_owner_shielded suppression burst (task 1755 / PRD β).
   # When >=threshold suppressions occur in a rolling window, one loud
   # recon_watchdog_kill_storm escalation fires. Per-event suppression (task 1731) is kept.
@@ -349,7 +535,8 @@ reconciliation:
   opus_episode_limit: 500
   opus_memory_limit: 1000
   # Token-budget context assembly
-  token_budget: 65000
+  # Sized with context_assembler's per-item caps: plans/recon-evidence-caps-measurement-2026-10.md
+  token_budget: 130000
   context_search_limit: 5
   context_fetch_batch_size: 10
   # Caller bar for `deterministic-*` done provenance (task 5237, PRD C5).
@@ -358,11 +545,12 @@ reconciliation:
   # DENY-ON-MISSING: a caller whose resolved identity matches no prefix here is
   # refused, and an EMPTY list denies EVERY caller — that empty value is the
   # incident knob, and it is green-tier so it lands on the next call rather than
-  # after a restart. Only 'orchestrator' by default: the orchestrator sends no
-  # agent_id, so the identity resolver falls back to the clientInfo.name its MCP
-  # session advertises, which is that literal. NOTE the identity this bar reads
-  # is SELF-REPORTED, so it deters a cooperating caller rather than enforcing a
-  # boundary. Shown at its shipped default; uncomment to change.
+  # after a restart. Only 'orchestrator' by default: Scheduler.set_task_status
+  # sends agent_id='orchestrator' explicitly, because stateless HTTP drops
+  # clientInfo so the identity resolver has nothing to fall back to. NOTE the
+  # identity this bar reads is SELF-REPORTED, so it deters a cooperating caller
+  # rather than enforcing a boundary. Shown at its shipped default; uncomment
+  # to change.
   # deterministic_provenance_allowed_agent_prefixes: ['orchestrator']
   usage_cap:
     enabled: true
@@ -372,10 +560,14 @@ reconciliation:
     accounts_file: "${DARK_FACTORY_ROOT:/home/leo/src/dark-factory}/config/usage-accounts.yaml"
 
 curator:
+  # Relative registry paths resolve against taskmaster.project_root (the
+  # TaskCurator cwd: the repo root in the deployed unit), not fused-memory/.
+  # Pinned by fused-memory/tests/test_curator_registries_deployed.py.
+
   # Cancelled-premise blocklist: YAML file listing premises proven wrong by
   # revert. Matching candidates are dropped before any LLM call. See
   # fused-memory/config/cancelled_premise_blocklist.yaml for the schema.
-  cancelled_premise_blocklist_path: "config/cancelled_premise_blocklist.yaml"
+  cancelled_premise_blocklist_path: "fused-memory/config/cancelled_premise_blocklist.yaml"
 
   # Recon code-fix premise-verification registry: YAML file listing
   # self-referential recon/fused-memory-internal code-fix premises an
@@ -384,7 +576,7 @@ curator:
   # premise (self-correcting — unlike cancelled_premise_blocklist_path's
   # unconditional forever-drop). See
   # fused-memory/config/recon_code_fix_premise_registry.yaml for the schema.
-  recon_code_fix_premise_registry_path: "config/recon_code_fix_premise_registry.yaml"
+  recon_code_fix_premise_registry_path: "fused-memory/config/recon_code_fix_premise_registry.yaml"
 
   # Recon claim-verification backstop (task 2438): when true, specific
   # code-level tokens a Stage 2 candidate attributes to a completed
@@ -403,7 +595,7 @@ curator:
   # stores, modifying ZERO repo files). Matching candidates are routed before
   # any LLM call to a deterministic PURE-GATE instead of the TDD architect.
   # See fused-memory/config/operational_ask_registry.yaml for the schema.
-  operational_ask_registry_path: "config/operational_ask_registry.yaml"
+  operational_ask_registry_path: "fused-memory/config/operational_ask_registry.yaml"
 
   # Background ticket janitor — see middleware/ticket_janitor.py.
   # Replaces per-call resolve_ticket waits with a server-side sweep that
@@ -414,6 +606,17 @@ curator:
     interval_seconds: 60
     cooldown_seconds: 3600
     batch_limit: 100
+
+  # Held-follow-up packing sweep — see middleware/pack_sweep.py and
+  # plans/followup-packing-sweep-prd.md §4.3. Every leaf is read per tick, so
+  # `mode: off` through reload_config is the hot kill switch. The two pack
+  # bounds stay at their code defaults, the generator's own limits.
+  pack_sweep:
+    mode: observe
+    interval_seconds: 86400
+    max_packs_per_run: 10
+    max_judge_calls_per_run: 25
+    write_failure_streak: 3
 
 # Periodic entity-summary rebuild — scheduled staleness backstop (fix (b),
 # task 1958; follow-up to task 1949's fix (a) best-effort post-ingestion
@@ -429,9 +632,10 @@ summary_rebuild:
 
 # In-place Mem0 amendment (task 3088) — the update_memory MCP tool, which
 # rewrites a record's content and/or metadata while PRESERVING its Qdrant point
-# id. All five leaves are green-tier hot-reloadable (see OPERATIONS.md §6);
-# every value below is the shipped default, shown so the knobs are discoverable
-# without reading the schema. Uncomment to change one.
+# id. Every leaf is green-tier hot-reloadable (see OPERATIONS.md §6). Every
+# value below, except the agent_prefix_sanctioned_use placeholder, is the
+# shipped default, shown so the knobs are discoverable without reading the
+# schema. Uncomment to change one.
 # mem0_update:
 #   # Kill switch. false denies every caller on the very next call, allowlisted
 #   # or not — this is the knob to flip during a runaway-rewrite incident.
@@ -445,31 +649,89 @@ summary_rebuild:
 #   #
 #   # curator- is part of the SCHEMA DEFAULT (ruling 2026-08-12, promoting the
 #   # 2026-08-11 esc-3524-1 ruling (b) from a per-machine override here to an
-#   # all-deployments default): it admits the interactive memory-consolidation
-#   # sitting defined by skills/curate-fused-memories, which cannot work
-#   # without the grant. Both arms deliberately — gate 3200's retain-and-tag
-#   # stamps retained peers via metadata-only patches, so content_amend alone
-#   # would be the destructive half without the preserving half. Full
-#   # rationale: the Mem0UpdateConfig field descriptions in config/schema.py.
+#   # all-deployments default). Both arms deliberately — gate 3200's
+#   # retain-and-tag stamps retained peers via metadata-only patches, so
+#   # content_amend alone would be the destructive half without the preserving
+#   # half. The role each prefix declares is agent_prefix_sanctioned_use below.
+#   # Full rationale: the Mem0UpdateConfig field descriptions in config/schema.py.
 #   content_amend_allowed_agent_prefixes: ['recon-stage-', 'curator-']
-#   metadata_patch_allowed_agent_prefixes: ['recon-stage-', 'curator-']
+#   #
+#   # link-heal- is owned by plans/write-triage-link-healing-prd.md H1, tasks
+#   # 6181 and 6431: the link-heal executor (fused-memory/scripts/link_heal.py)
+#   # writes metadata-only heals as agent_id link-heal-<run8>, and the window
+#   # backfill of the triage-contest marker
+#   # (fused-memory/scripts/mark_window_triage_contests.py, task 6840) writes that
+#   # marker under the same agent_id shape, so the prefix holds only this arm and
+#   # never the content-amend arm.
+#   metadata_patch_allowed_agent_prefixes: ['recon-stage-', 'curator-', 'link-heal-']
+#   # The role each prefix above declares, rendered into the
+#   # Mem0UpdateNotAuthorized refusal for the refusing arm's prefixes. The
+#   # shipped default (Mem0UpdateConfig.agent_prefix_sanctioned_use) documents
+#   # every prefix on either default allowlist. Setting it here REPLACES that map
+#   # wholesale, so restate every entry and add one for any prefix added to
+#   # either list. agent_id is self-reported: this makes the norm legible, not
+#   # the gate enforceable. Unlike the values above, the placeholder below is
+#   # NOT the default and cannot be uncommented as-is: a bare key is YAML null
+#   # and fails validation.
+#   agent_prefix_sanctioned_use: {...}  # restate every entry of Mem0UpdateConfig's default
 #   # Content-amend burst alarm: escalates, never blocks (a hard block would
 #   # risk a legitimate large consolidation cycle failing mid-run over its own
 #   # success count). Metadata-only calls do not count toward it.
 #   storm_threshold: 20
 #   storm_window_seconds: 3600.0
 
+# Link-heal executor caps, link adjudicator knobs and the scheduled sweep
+# (tasks 6181, 6184, 7159; plans/write-triage-link-healing-prd.md H1, H2). Read
+# by fused-memory/scripts/link_heal.py and scripts/eval_link_adjudicator.py at
+# each run start, so an edit takes effect on the next run with no restart. The
+# commented values are the shipped defaults, shown so the knobs are
+# discoverable. Uncomment to change one.
+link_heal:
+  # The projects with write-triage children in the 2026-10-19 soak.
+  projects: [dark_factory, reify, solar_challenge, solar_challenge_platform, scoping_intake]
+  # Writes stay off until gate θ (task 6191, the report-mode week) and task ξ (6192) turn them on;
+  # a writing sweep also needs a passing calibration (INV-12 owned hold; runbook: OPERATIONS.md).
+  writes: false
+#   # Heal actions a sweep may stage; the rest are recorded as not_enabled.
+#   sweep_actions: [detach, relabel]
+#   # How far back the first sweep looks; later sweeps resume from the last complete one.
+#   sweep_window_hours: 24
+#   # Most pairs one sweep run asks the adjudicator; the rest wait for the next run.
+#   max_adjudications_per_run: 200
+#   # Calibration passes at no less than the raters' own kappa minus this.
+#   calibration_kappa_margin: 0.10
+#   # Rated pairs a project needs before calibration gates on it.
+#   calibration_min_project_items: 60
+#   # Write attempts per unattended run, oldest-planned first; the rest stay
+#   # pending as skipped_cap. 0 applies nothing unattended.
+#   max_actions_per_run: 25
+#   # Escalate once (link-heal-backlog) when pending > max_actions_per_run x this.
+#   backlog_multiplier: 5
+#   # Consecutive failed actions that stop a run (link-heal-write-failure).
+#   write_failure_streak: 3
+#   # Claude CLI model alias the link adjudicator asks.
+#   adjudicator_model: opus
+#   # Pairs per adjudicator CLI call.
+#   shard_size: 40
+#   # Cap per text, with the rater brief's truncation marker.
+#   field_chars: 4000
+#   # Apply writes nothing past this adjudicated misfile share (link-heal-misfile-share).
+#   misfile_share_ceiling: 0.25
+#   # Apply writes nothing past this adjudicated CORRECTS share (link-heal-corrects-share).
+#   corrects_share_ceiling: 0.60
+#   # Consecutive failed adjudicator shards that stop adjudicating; a plan run records
+#   # link-heal-adjudicator as would_escape, a writing run files it.
+#   shard_failure_streak: 3
+
 # Entity-node minting (task 4932) — the ensure_entity_node MCP tool, which
 # CREATES a Graphiti Entity node so a dangling referent has something to point
 # at. All five leaves are green-tier hot-reloadable: they are registered in
 # `config/reload.py::RELOADABLE_FIELDS`, which is the authoritative list, and
-# `mcp__escalation__reload_config` applies a change to any of them to a RUNNING
-# server with no restart. During a runaway-mint incident the knob you want is
-# `entity_mint.enabled: false` immediately below — it denies every caller on the
-# very next call. (Deliberately not cross-referenced to OPERATIONS.md §6: that
-# section's fused-memory enumeration is explicitly non-exhaustive and does not
-# yet name these leaves, so pointing an operator at it during an incident would
-# send them somewhere that answers "no such knob".)
+# `mcp__fused-memory__reload_config` applies a change to any of them to a
+# RUNNING server with no restart. During a runaway-mint incident the knob you
+# want is `entity_mint.enabled: false` immediately below — it denies every
+# caller on the very next call. Operator runbook: OPERATIONS.md §6, the
+# fused-memory green-tier subsection.
 # Every value below is the shipped default, shown so the knobs are discoverable
 # without reading the schema. Uncomment to change one.
 # entity_mint:
@@ -487,14 +749,6 @@ summary_rebuild:
 #   # deters misuse by cooperating callers rather than enforcing a security
 #   # boundary — a determined caller can claim any prefix.
 #   allowed_agent_prefixes: ['recon-stage-', 'curator-']
-#   # Bound on the wait for the per-group_id write-time-identity lock, which the
-#   # mint holds across its exact-name pre-read and the mint itself. Bounded
-#   # because the other holder (the episode-ingest write path) keeps that lock
-#   # across a full LLM extraction, so an unbounded wait would block an MCP
-#   # request for tens of seconds. On expiry the tool returns an
-#   # EntityMintLockBusy refusal and mints nothing. Raise it if you see that
-#   # refusal under heavy ingest; lower it to fail faster.
-#   lock_timeout_seconds: 5.0
 #   # Mint burst alarm: escalates, never blocks — the node it is complaining
 #   # about has already landed. Resolves (the idempotent re-call this primitive
 #   # is designed to make cheap) and refusals do not count toward it, or a
@@ -502,39 +756,54 @@ summary_rebuild:
 #   storm_threshold: 10
 #   storm_window_seconds: 3600.0
 
+# identity_lock:
+#   # Bound on the wait for the per-group_id write-time-identity lock, taken by
+#   # merge_entities, rename_entity, delete_entity, reassign_edge,
+#   # ensure_entity_node and the cross-graph moves. Bounded because the
+#   # episode-ingest queue worker holds that lock across a full LLM extraction.
+#   # On expiry an MCP tool returns an IdentityLockBusy refusal naming the
+#   # group and changes nothing; the cross-graph moves, which scripts call
+#   # in-process, raise IdentityLockBusy before touching any graph. Raise it if
+#   # you see that refusal under heavy ingest; lower it to fail faster.
+#   # Green-tier: reload_config applies it to the next call.
+#   acquire_timeout_seconds: 5.0
+
 # Deterministic auto-consolidation of Mem0 near-duplicate clusters (task 5237,
 # plans/memory-auto-consolidation-prd.md). Recon Stage 1 proposes a cluster, a
 # pure predicate rules on it, and a passing cluster is consolidated WITH NO
-# HUMAN IN THE LOOP. All thirteen leaves are green-tier hot-reloadable: they
+# HUMAN IN THE LOOP. All twenty-one leaves are green-tier hot-reloadable: they
 # are registered in `config/reload.py::RELOADABLE_FIELDS`, which is the
 # authoritative list, and `mcp__escalation__reload_config` applies a change to
 # any of them to a RUNNING server with no restart.
 #
 # DURING AN INCIDENT the knob you want is `consolidation_auto.enabled: false`
-# immediately below: it stops every auto-execution on the next cycle. Ships
-# false already, unlike the mem0_update and entity_mint kill switches — those
+# immediately below: it stops every auto-execution on the next cycle. Its schema
+# default is false, unlike the mem0_update and entity_mint kill switches — those
 # gate a TOOL behind a self-reported-agent allowlist that is the real bar,
 # whereas this machinery writes on its own initiative, so the switch IS the bar.
+# This deployment sets it true below, for dark_factory.
 #
-# ROLLOUT (PRD §11): stage one project with `enabled_projects: ['dark_factory']`
-# while `enabled` stays false — the pipeline proposes, rules and records without
-# writing, and a human reads that supervised dry-run cycle — then set
-# `enabled: true` for the same project.
+# ROLLOUT (PRD §11): dark_factory is switched on (`enabled: true`,
+# `enabled_projects: ['dark_factory']`). No human-read dry-run cycle precedes
+# it: the service calibrates its own adjudicator on the first staged cycle and
+# writes only if that calibration passes.
 #
 # `enabled_projects` and `category_weights` reload ATOMICALLY: each is replaced
 # wholesale, never merged into the previous value, so a half-applied ranking map
 # can never gate a cycle.
 #
-# Every value below is the shipped default, shown so the knobs are discoverable
-# without reading the schema. Uncomment to change one.
-# consolidation_auto:
-#   # Kill switch. false stops every auto-execution regardless of
-#   # enabled_projects. Read together with enabled_projects: BOTH must admit a
-#   # project before anything is written.
-#   enabled: false
-#   # Per-project staging lever. Empty means no project is staged in. Replaced
-#   # wholesale on reload, never merged — removing a project here removes it.
-#   enabled_projects: []
+# `enabled` and `enabled_projects` are set live below. Every other value is the
+# shipped default, shown so the knobs are discoverable without reading the
+# schema. Uncomment to change one.
+consolidation_auto:
+  # Kill switch. false stops every auto-execution regardless of
+  # enabled_projects. Read together with enabled_projects: BOTH must admit a
+  # project before anything is written. Shipped default: false.
+  enabled: true
+  # Per-project staging lever. Empty (the shipped default) means no project is
+  # staged in. Replaced wholesale on reload, never merged — removing a project
+  # here removes it.
+  enabled_projects: ['dark_factory']
 #   # Opaque label stamped onto every verdict and onto auto-execution
 #   # provenance. Bump it when the predicate rungs change meaning, so a verdict
 #   # tagged with the old version is visibly not a claim about the current rules.
@@ -547,15 +816,17 @@ summary_rebuild:
 #   # Cap on the LLM-supplied claim, which becomes the canonical's FIRST
 #   # PARAGRAPH verbatim. Inclusive — a claim of exactly this length is accepted.
 #   claim_max_chars: 200
-#   # Blast-radius caps, per reconciliation cycle. 0 is legal on both and is the
-#   # narrow off switch: it stops execution (or gate filing) while leaving the
-#   # rest of the pipeline proposing and recording.
+#   # Blast-radius cap, per reconciliation cycle. 0 is legal and is the narrow
+#   # off switch: it stops execution while leaving the rest of the pipeline
+#   # proposing and recording.
 #   max_auto_per_cycle: 3
-#   max_gate_filings_per_cycle: 3
-#   # How many candidate clusters the ranking considers per cycle, as a multiple
-#   # of max_auto_per_cycle — so the cycle picks the best few of a wider field
-#   # rather than the first few it saw.
+#   # Proposals above max_adjudications_per_cycle x this trip the backlog
+#   # regime: the cycle adjudicates and executes nothing and emits ONE aggregate
+#   # escalation.
 #   backlog_multiplier: 5
+#   # Ranking multiplier for a cluster whose topic has no canonical yet. Orders
+#   # the slice only; it never raises how much a cycle executes. At least 1.0.
+#   canonical_absent_bonus: 2.0
 #   # Consecutive refusals of the SAME topic before it stops being re-proposed
 #   # and goes to a human. A refusal no LLM re-emission can fix would otherwise
 #   # repeat every cycle forever, which is cost with no information.
@@ -564,7 +835,7 @@ summary_rebuild:
 #   # colliding with an existing canonical slug, refusing rather than minting a
 #   # near-twin topic that splits one referent across two canonicals. A slug
 #   # equal to the proposed topic is skipped, not scored — a re-emission always
-#   # sees its own slug already present. Calibrate during the supervised cycle.
+#   # sees its own slug already present. Retune from live outcomes.
 #   slug_collision_jaccard: 0.6
 #   # How long a ledger proposal stays executable before it must be re-derived.
 #   # The corpus moves under an aged proposal, so executing a week-old row on its
@@ -580,11 +851,29 @@ summary_rebuild:
 #     procedural_knowledge: 1.0
 #     preferences_and_norms: 1.0
 #     observations_and_summaries: 0.7
+#   # The adjudicator (plans/consolidation-adjudicator-prd.md K7). The ranked
+#   # slice and the cap on adjudicator calls per cycle; 0 makes no call.
+#   max_adjudications_per_cycle: 6
+#   # Model and reasoning effort (null for a non-reasoning model). Both are part
+#   # of the adjudicator's identity, so changing either recalibrates it.
+#   adjudicator_model: gpt-6.1-sol
+#   adjudicator_reasoning_effort: low
+#   # Per-call timeout. Not part of the identity: retuning it never recalibrates.
+#   adjudicator_timeout_seconds: 60
+#   # Characters of each member's text shown to the adjudicator (identity).
+#   adjudicator_field_chars: 4000
+#   # Most members a proposal may carry to the adjudicator, the largest cluster
+#   # the eval set measures. At least member_min (identity).
+#   adjudicator_member_max: 8
+#   # Days a non-executed proposal outcome is kept.
+#   outcome_retention_days: 90
+#   # Days an original decision is reused for the same members.
+#   memo_days: 30
 
 write_triage:
   # OPERATOR KNOBS — hand-set, NOT calibration outputs. The keys above the
   # CALIBRATION OUTPUT fence are the ones a human is meant to edit — these two
-  # and the six judge knobs below them; everything below the fence is
+  # and the judge knobs below them; everything below the fence is
   # derived. All of them are green-tier hot-reloadable, and
   # scripts/calibrate_write_triage.py --write-config preserves them when it
   # rewrites the calibrated keys below.
@@ -595,41 +884,84 @@ write_triage:
   # Flipped by task 3169, after the judge (leaf gamma) lands — until then the
   # middle band is answered by a deliberate stub. Also the lever that stops an
   # in-flight triage incident.
-  enabled: false
+  enabled: true
   # candidate_k: retrieval WIDTH, not a threshold — it caps what any band can
   # achieve, since an unretrieved candidate cannot be scored at all. 20 is the
   # measured 69.4% same-category recall point (26.1% @5, 43.9% @10, 69.4% @20,
   # 88.5% @50); the retired guard's limit=5 is the number this deliberately is
   # not. Counted as a TOTAL across the three Mem0-primary categories.
   candidate_k: 20
+  # ATTACH-GUARD KNOBS (task 7158) — hand-set operator knobs, green-tier; null
+  # switches a rule off. Evidence: the 2026-10-11..19 soak,
+  # data/write-triage-soak-2026-10-19/correctness-analysis-2026-10-19.md §1
+  # F2/F5 and team/A/fix_replay_out.md (gitignored, main checkout only). Both
+  # are in-sample and in the text-embedding-3-small cosine scale — re-derive
+  # them at the embedder cutover (task 6807, η).
+  #
+  # min_parent_cosine: never attach, in any band, to a target (the parent,
+  # after a hoist) whose cosine to the write is below this; store standalone.
+  # On replay the 0.60 floor removed 28 contested misfiles for 2 correct
+  # contests.
+  min_parent_cosine: 0.60
+  # hoist_max_cosine_gap: on a judged write, refuse to hoist from the matched
+  # child to its parent when the parent's cosine is more than this below the
+  # child's; store standalone. On replay the 0.05 gap removed 32 contested
+  # misfiles for 1 correct contest; with F1 (task 6956) contested misfile fell
+  # 0.32 -> 0.24.
+  hoist_max_cosine_gap: 0.05
   # JUDGE KNOBS (leaf gamma, task 3128) — also hand-set operator knobs, and
   # deliberately ABOVE the calibration fence below so --write-config preserves
-  # them. All six are green-tier hot-reloadable and read live per middle-band
-  # write.
+  # them. Every judge knob is green-tier hot-reloadable and read live per
+  # judged write: every write from t_low up except a near-verbatim restatement
+  # (task 7155), so with the judge off the high band stores rather than files
+  # `restated`.
   #
   # judge_enabled: the kill switch for the LLM arm alone. Defaults TRUE,
   # unlike `enabled` above, because the judge is inert while triage is off —
   # and because a judge that had to be switched on SEPARATELY at the 3169 flip
   # is a footgun: the operator would flip `enabled`, get stub behaviour, and
   # read the all-`stored` ack stream as "the corpus is novel". Set false to
-  # stop an in-flight judge incident without disabling the deterministic bands.
+  # stop an in-flight judge incident without disabling the deterministic paths.
   judge_enabled: true
   # judge_provider / judge_model: null INHERITS llm.provider / llm.model, so
   # the judge follows the model this deployment already trusts for add_memory
   # auto-classification. "haiku-class" in the PRD is a cost/size class, not a
   # vendor pin.
-  judge_provider: null
-  judge_model: null
+  # Set at the task 3169 flip from calibration/write_triage_best_config.json
+  # `selection` (gate Γ3, task 5808). Leaving judge_model null would inherit
+  # llm.model, which scored worse than the status quo on the comparative.
+  judge_provider: openai
+  judge_model: gpt-6.1-sol
+  # judge_api_url / judge_api_key: the judge's OWN endpoint and key, each null
+  # inheriting llm.providers.<provider>.api_url / api_key. Both point at the
+  # ChatGPT-plan proxy (CLIProxyAPI) per ruling esc-9522-1, task 9946. An unset
+  # variable expands to null and so inherits the API-key route.
+  judge_api_url: ${OPENAI_PLAN_PROXY_URL}
+  judge_api_key: ${OPENAI_PLAN_PROXY_KEY}
   # judge_timeout_seconds: NOT optional. No LLM call elsewhere in fused-memory
   # sets a timeout and the openai SDK default is 600s; on the synchronous
   # add_memory write path that is a wedge, not a degradation. A timeout
   # propagates into triage_write's fail-open arm — stored, plus a counted
-  # fail-open (INV-4).
-  judge_timeout_seconds: 10.0
+  # fail-open (INV-4). Why this value: the field's description in
+  # fused-memory/src/fused_memory/config/schema.py::WriteTriageConfig.
+  judge_timeout_seconds: 15.0
+  # judge_reasoning_effort: null OMITS the reasoning parameter and sends
+  # temperature 0.0 (what a non-reasoning model such as gpt-4o-mini needs; a
+  # reasoning model rejects a temperature); none|low|medium|high is sent as
+  # reasoning.effort. Only a Responses-API endpoint (llm.client_class
+  # 'openai') can send it — elsewhere a set value is a counted fail-open. Set
+  # together with judge_model at the 3169 flip; see
+  # plans/write-triage-flip-readiness-prd.md §11.3 C1''.
+  judge_reasoning_effort: low
   # judge_candidate_count: how many of the `candidate_k` retrieved records
   # reach the prompt — PRD C1's "top 3-5". The band's own winner is always
   # included regardless of this cap.
   judge_candidate_count: 5
+  # judge_field_chars: the per-field character cap on the entry and on every
+  # candidate the judge reads, cut fields marked with how many characters
+  # were elided. Why 4000 and not the old 1200:
+  # calibration/write_triage_judge_field_chars_report.md.
+  judge_field_chars: 4000
   # judge_accuracy_report_path: traceability from the judge shipped here back
   # to the run that MEASURED it against leaf alpha's curator-labelled fixture,
   # exactly as calibration_report_path points at the run that produced
@@ -677,3 +1009,19 @@ write_triage:
   # withheld from `--apply` deletion (`ann_cutoff_not_evidenced_for_category`):
   # still reported, never irreversibly acted on with a cutoff measured
   # elsewhere.
+  # - Per-project cutoffs for these two categories (task 5547, measured on
+  #   the dark_factory corpus) live in write_triage_project_calibrations
+  #   below; a run whose --project-id matches reads them before this map.
+  #   The reify statements above are unchanged.
+
+write_triage_project_calibrations:
+  # CALIBRATION OUTPUT — machine-owned; do not hand-edit.
+  # Per-project per-category cutoffs, each measured on that project's own
+  # fixture by scripts/calibrate_write_triage.py --write-project-config.
+  # Read only by scripts/audit_duplicate_memories.py for a run whose
+  # --project-id equals the key; never pooled with write_triage's bands.
+  # Hand edits inside this section are not preserved.
+  dark_factory:
+    calibration_report_path: calibration/write_triage_calibration_report_dark_factory.json
+    t_high_by_category:
+      observations_and_summaries: 0.8578402160989046

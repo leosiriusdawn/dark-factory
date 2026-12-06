@@ -11,20 +11,28 @@ mirroring the pattern in tests/scripts/test_orchestrator_watchdog.py::_load_watc
 
 import ast
 import importlib.util
+import os
 import pathlib
 import subprocess
 import sys
 import types
 
 import pytest
+import systemd_unit_parity
+import yaml
 from setup_host_sections import (
     enabled_units,
+    install_recording_systemctl,
     run_section,
     slice_section,
+    stub_bin_dir,
     systemctl_calls,
     usage_error_checker,
     write_checker,
+    write_stub,
 )
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 CHECKER_PATH = REPO_ROOT / "scripts" / "check_fused_memory_unit_parity.py"
@@ -46,6 +54,22 @@ def _load_checker() -> types.ModuleType:
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)  # type: ignore[union-attr]
     return mod
+
+
+@pytest.fixture(autouse=True)
+def _systemctl_is_a_recording_stub(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Resolve every `systemctl` in this module to the recording stub.
+
+    main(--fix) shells out to `systemctl --user daemon-reload` through PATH;
+    this keeps every test in the module off the host's real user manager and
+    records each call for systemctl_calls(tmp_path).
+    """
+    monkeypatch.setenv(
+        "PATH",
+        f"{install_recording_systemctl(tmp_path)}{os.pathsep}{os.environ.get('PATH', '')}",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -114,13 +138,15 @@ Description=Clean Service
 [Service]
 Type=simple
 Environment=MEM0_TELEMETRY=false
+Environment=PATH=%h/.local/bin:%h/bin:%h/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 WatchdogSec=120
-ExecStartPre=/usr/bin/docker compose -f /repo/fused-memory/docker/docker-compose.yml up -d falkordb qdrant
+ExecStartPre=/usr/bin/python3 /repo/scripts/falkordb_aof_gate.py --compose-file /repo/fused-memory/docker/docker-compose.yml
 ExecStopPost=-/repo/scripts/stop-socket-unless-restarting.sh %n
 Restart=on-failure
 RestartSec=5
 RestartSteps=4
 TimeoutStartSec=300
+KillMode=mixed
 TimeoutStopSec=90
 
 [Install]
@@ -192,7 +218,7 @@ Description=Drifted Service Missing Restart Directives
 Type=notify
 Environment=MEM0_TELEMETRY=false
 WatchdogSec=120
-ExecStartPre=/usr/bin/docker compose -f /repo/fused-memory/docker/docker-compose.yml up -d falkordb qdrant
+ExecStartPre=/usr/bin/python3 /repo/scripts/falkordb_aof_gate.py --compose-file /repo/fused-memory/docker/docker-compose.yml
 ExecStopPost=-/repo/scripts/stop-socket-unless-restarting.sh %n
 
 [Install]
@@ -211,7 +237,7 @@ Description=Installed Fused Memory (cap declared, no steps)
 Type=notify
 Environment=MEM0_TELEMETRY=false
 WatchdogSec=120
-ExecStartPre=/usr/bin/docker compose -f /repo/fused-memory/docker/docker-compose.yml up -d falkordb qdrant
+ExecStartPre=/usr/bin/python3 /repo/scripts/falkordb_aof_gate.py --compose-file /repo/fused-memory/docker/docker-compose.yml
 ExecStopPost=-/repo/scripts/stop-socket-unless-restarting.sh %n
 Restart=on-failure
 RestartSec=5
@@ -235,7 +261,7 @@ Description=Installed Fused Memory (divergent TimeoutStopSec)
 Type=notify
 Environment=MEM0_TELEMETRY=false
 WatchdogSec=120
-ExecStartPre=/usr/bin/docker compose -f /repo/fused-memory/docker/docker-compose.yml up -d falkordb qdrant
+ExecStartPre=/usr/bin/python3 /repo/scripts/falkordb_aof_gate.py --compose-file /repo/fused-memory/docker/docker-compose.yml
 ExecStopPost=-/repo/scripts/stop-socket-unless-restarting.sh %n
 Restart=on-failure
 RestartSec=5
@@ -294,6 +320,20 @@ def test_find_drift_detects_injected_timeout_stop_sec_divergence():
     assert "TimeoutStopSec=90" in drift
 
 
+def test_find_drift_detects_missing_kill_mode():
+    """An installed unit still on the default KillMode=control-group is drift (task 9493)."""
+    mod = _load_checker()
+    unit = _CLEAN_UNIT.replace("KillMode=mixed\n", "")
+    assert mod.find_drift(unit) == ["KillMode=mixed"]
+
+
+def test_find_drift_flags_a_control_group_kill_mode():
+    """An explicit KillMode=control-group is drift too: membership is exact."""
+    mod = _load_checker()
+    unit = _CLEAN_UNIT.replace("KillMode=mixed", "KillMode=control-group")
+    assert "KillMode=mixed" in mod.find_drift(unit)
+
+
 def test_parity_checker_subprocess_exit_1_on_divergent_timeout_stop_sec(
     tmp_path: pathlib.Path,
 ):
@@ -345,7 +385,7 @@ Description=Installed Fused Memory
 [Service]
 Type=notify
 WatchdogSec=120
-ExecStartPre=/usr/bin/docker compose -f /repo/fused-memory/docker/docker-compose.yml up -d falkordb qdrant
+ExecStartPre=/usr/bin/python3 /repo/scripts/falkordb_aof_gate.py --compose-file /repo/fused-memory/docker/docker-compose.yml
 ExecStopPost=-/repo/scripts/stop-socket-unless-restarting.sh %n
 Environment=DASHBOARD_KNOWN_PROJECT_ROOTS=/home/leo/src/dark-factory,/home/leo/src/other
 
@@ -354,12 +394,14 @@ WantedBy=default.target
 """
 
 
-def test_fix_unit_text_adds_missing_directive():
-    """fix_unit_text inserts Environment=MEM0_TELEMETRY=false into [Service]."""
+def test_fix_unit_text_adds_every_missing_required_directive():
+    """fix_unit_text appends each REQUIRED_SERVICE_DIRECTIVES entry [Service] lacks,
+    so a newly required directive is covered without a test of its own."""
     mod = _load_checker()
     fixed = mod.fix_unit_text(_DRIFTED_WITH_HOST_SPECIFIC)
-    sections = mod.parse_unit_sections(fixed)
-    assert "Environment=MEM0_TELEMETRY=false" in sections["Service"]
+    service = mod.parse_unit_sections(fixed)["Service"]
+    still_missing = [d for d in mod.REQUIRED_SERVICE_DIRECTIVES if d not in service]
+    assert still_missing == []
 
 
 def test_fix_unit_text_preserves_host_specific_line():
@@ -396,6 +438,7 @@ Restart=on-failure
 RestartSec=5
 RestartSteps=4
 TimeoutStartSec=300
+KillMode=mixed
 TimeoutStopSec=90
 
 [Install]
@@ -442,6 +485,115 @@ def test_fix_unit_text_never_synthesizes_bare_execstartpre():
     assert not any(line.startswith("ExecStartPre=") for line in sections["Service"]), (
         "fix_unit_text must never synthesize an ExecStartPre= line (host-specific value)"
     )
+
+
+# ---------------------------------------------------------------------------
+# find_drift tests: the backing stores come up only through the AOF gate (task 6330)
+# ---------------------------------------------------------------------------
+
+_BARE_COMPOSE_UP_LINE = (
+    "ExecStartPre=/usr/bin/docker compose -f /repo/fused-memory/docker/docker-compose.yml "
+    "up -d falkordb qdrant"
+)
+_GATE_LINE = (
+    "ExecStartPre=/usr/bin/python3 /repo/scripts/falkordb_aof_gate.py "
+    "--compose-file /repo/fused-memory/docker/docker-compose.yml"
+)
+_BARE_COMPOSE_UP_UNIT = _CLEAN_UNIT.replace(_GATE_LINE, _BARE_COMPOSE_UP_LINE)
+_GATE_PLUS_BARE_COMPOSE_UP_UNIT = _CLEAN_UNIT.replace(_GATE_LINE, f"{_GATE_LINE}\n{_BARE_COMPOSE_UP_LINE}")
+_EMBEDDER_UP_ARGS = "up -d --pull=never --no-deps embedder"
+_EMBEDDER_UP_LINE = (
+    "ExecStartPre=-/usr/bin/timeout 10 /usr/bin/docker compose "
+    f"-f /repo/fused-memory/docker/docker-compose.yml {_EMBEDDER_UP_ARGS}"
+)
+_COMPOSE_FILE = REPO_ROOT / "fused-memory" / "docker" / "docker-compose.yml"
+# The compose keys that make `up <service>` start another service too.
+_COMPOSE_DEPENDENCY_KEYS = ("depends_on", "links", "volumes_from")
+
+
+def test_find_drift_flags_a_unit_that_brings_the_stores_up_without_the_aof_gate():
+    mod = _load_checker()
+    assert _GATE_LINE in _CLEAN_UNIT
+
+    drift = mod.find_drift(_BARE_COMPOSE_UP_UNIT)
+
+    assert drift == [mod.AOF_GATE_DRIFT, mod.BARE_COMPOSE_UP_DRIFT]
+
+
+def test_find_drift_flags_a_bare_compose_up_beside_the_gate():
+    mod = _load_checker()
+
+    assert mod.find_drift(_GATE_PLUS_BARE_COMPOSE_UP_UNIT) == [mod.BARE_COMPOSE_UP_DRIFT]
+
+
+def test_find_drift_accepts_an_embedder_only_compose_up_beside_the_gate():
+    mod = _load_checker()
+
+    unit = _CLEAN_UNIT.replace(_GATE_LINE, f"{_GATE_LINE}\n{_EMBEDDER_UP_LINE}")
+
+    assert mod.find_drift(unit) == []
+
+
+@pytest.mark.parametrize(
+    "compose_up_args",
+    ["up -d", "up -d embedder falkordb", "up -d qdrant", "up -d --pull never embedder"],
+)
+def test_find_drift_flags_any_compose_up_beyond_the_ungated_services(compose_up_args: str):
+    mod = _load_checker()
+    compose_up_line = _EMBEDDER_UP_LINE.replace(_EMBEDDER_UP_ARGS, compose_up_args)
+    assert compose_up_line != _EMBEDDER_UP_LINE
+
+    unit = _CLEAN_UNIT.replace(_GATE_LINE, f"{_GATE_LINE}\n{compose_up_line}")
+
+    assert mod.find_drift(unit) == [mod.BARE_COMPOSE_UP_DRIFT]
+
+
+def test_compose_up_bypasses_aof_gate_reads_only_ungated_services():
+    mod = _load_checker()
+
+    assert mod.compose_up_bypasses_aof_gate(_EMBEDDER_UP_LINE) is False
+    assert mod.compose_up_bypasses_aof_gate(_BARE_COMPOSE_UP_LINE) is True
+    assert mod.compose_up_bypasses_aof_gate(_GATE_LINE) is False
+
+
+def test_every_ungated_compose_service_starts_alone():
+    mod = _load_checker()
+    services = yaml.safe_load(_COMPOSE_FILE.read_text(encoding="utf-8"))["services"]
+
+    for name in mod.UNGATED_COMPOSE_SERVICES:
+        service = services[name]
+        assert not set(_COMPOSE_DEPENDENCY_KEYS) & service.keys(), (name, service)
+        assert not str(service.get("network_mode", "")).startswith("service:"), (name, service)
+
+
+def test_main_names_the_flagged_compose_up_line_and_the_services_read_from_it(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    mod = _load_checker()
+    compose_up_line = _EMBEDDER_UP_LINE.replace(_EMBEDDER_UP_ARGS, "up -d --wait-timeout 30 embedder")
+    installed = _write_unit(tmp_path, _CLEAN_UNIT.replace(_GATE_LINE, f"{_GATE_LINE}\n{compose_up_line}"))
+
+    rc = mod.main(["--installed", str(installed)])
+
+    assert rc == 1
+    out = _untagged(capsys.readouterr().out)
+    assert f"  - {mod.BARE_COMPOSE_UP_DRIFT}\n      {compose_up_line}\n" in out
+    assert "      read as services: ['30', 'embedder']" in out
+
+
+def test_fix_never_synthesizes_the_aof_gate_and_reports_it_as_residual_drift(
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture,
+):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _BARE_COMPOSE_UP_UNIT)
+
+    rc = mod.main(["--installed", str(installed), "--fix"])
+
+    assert rc == 1
+    assert installed.read_text(encoding="utf-8") == _BARE_COMPOSE_UP_UNIT
+    combined = "".join(capsys.readouterr())
+    assert mod.AOF_GATE_DRIFT in combined and mod.BARE_COMPOSE_UP_DRIFT in combined
 
 
 # ---------------------------------------------------------------------------
@@ -493,18 +645,64 @@ def test_main_fix_rewrites_file(tmp_path: pathlib.Path):
     assert rc == 0
 
 
-def test_main_fix_calls_daemon_reload(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
-    """main(--fix) on a drifted unit invokes daemon_reload()."""
+def test_main_fix_calls_daemon_reload(tmp_path: pathlib.Path):
+    """main(--fix) on a drifted unit issues exactly one `systemctl --user daemon-reload`.
+
+    Observed at the process boundary through this module's recording
+    `systemctl` stub, not by patching the checker.
+    """
     mod = _load_checker()
     installed = _write_unit(tmp_path, _DRIFTED_WITH_HOST_SPECIFIC)
-    reload_calls: list[None] = []
-
-    def _fake_reload() -> None:
-        reload_calls.append(None)
-
-    monkeypatch.setattr(mod, "daemon_reload", _fake_reload)
     mod.main(["--installed", str(installed), "--fix"])
-    assert len(reload_calls) == 1
+    assert systemctl_calls(tmp_path) == [["--user", "daemon-reload"]]
+
+
+def test_main_fix_survives_a_failing_daemon_reload_with_tagged_warning(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    """A failing reload is reported, tagged line by line, and does not change the verdict.
+
+    The stub's multi-line stderr is foreign text the checker interpolates into
+    its warning, so every physical line of it must still carry the log tag.
+    """
+    mod = _load_checker()
+    write_stub(
+        stub_bin_dir(tmp_path),
+        "systemctl",
+        "printf 'first failure line\\nsecond failure line\\n' >&2\nexit 5\n",
+    )
+    installed = _write_unit(tmp_path, _DRIFTED_WITH_HOST_SPECIFIC)
+
+    rc = mod.main(["--installed", str(installed), "--fix"])
+
+    err = capsys.readouterr().err
+    assert rc == 0, err
+    err_lines = [line for line in err.splitlines() if line.strip()]
+    assert all(line.startswith(f"[{mod.LOG_TAG}]") for line in err_lines), err
+    assert any(
+        "[warn] systemctl --user daemon-reload failed (exit 5)" in line
+        for line in err_lines
+    ), err
+    assert any(line.endswith("second failure line") for line in err_lines), err
+
+
+def test_main_fix_is_silent_when_systemctl_is_absent(
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """With no `systemctl` on PATH, --fix still succeeds and says nothing about the reload."""
+    mod = _load_checker()
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir()
+    monkeypatch.setenv("PATH", str(empty_bin))
+    installed = _write_unit(tmp_path, _DRIFTED_WITH_HOST_SPECIFIC)
+
+    rc = mod.main(["--installed", str(installed), "--fix"])
+
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+    assert "systemctl" not in captured.out + captured.err
 
 
 # ---------------------------------------------------------------------------
@@ -679,23 +877,6 @@ def test_fm_override_report_carries_the_log_tag_on_every_physical_line(
         if not line.strip():
             continue
         assert line.startswith(f"[{mod.LOG_TAG}]"), f"Untagged output line: {line!r}"
-
-
-def test_fm_checker_reuses_the_shared_find_dropins():
-    """The checker uses the SHARED find_dropins, not a fourth pasted copy.
-
-    Structural anti-fork guard, in the style the three existing lifts are
-    already pinned by (see tests/scripts/test_check_orchestrator_unit_parity.py,
-    which asserts the same identity for the checker and the dashboard). An
-    identity assertion, not an equality one: a pasted copy would satisfy every
-    behavioural test above while reproducing — inside the tooling built to
-    report silent duplication — exactly the duplication it exists to report.
-    """
-    import systemd_unit_parity
-
-    mod = _load_checker()
-
-    assert mod.find_dropins is systemd_unit_parity.find_dropins
 
 
 def test_a_non_conf_file_in_the_dropin_dir_is_not_an_override(
@@ -902,7 +1083,6 @@ def test_log_tags_every_physical_line_of_a_multi_line_message(
 def test_main_fix_returns_1_when_execstartpre_unsynthesizable(
     tmp_path: pathlib.Path,
     capsys: pytest.CaptureFixture,
-    monkeypatch: pytest.MonkeyPatch,
 ):
     """main(--fix) returns 1 (not a false 0) when a host-specific prefix directive remains.
 
@@ -913,7 +1093,6 @@ def test_main_fix_returns_1_when_execstartpre_unsynthesizable(
     return — instead of falsely signalling parity with exit 0.
     """
     mod = _load_checker()
-    monkeypatch.setattr(mod, "daemon_reload", lambda: None)
     installed = _write_unit(tmp_path, _MISSING_MEM0_UNIT)
     rc = mod.main(["--installed", str(installed), "--fix"])
     assert rc == 1
@@ -926,7 +1105,6 @@ def test_main_fix_returns_1_when_execstartpre_unsynthesizable(
 def test_main_fix_appended_count_excludes_unsynthesizable_prefix(
     tmp_path: pathlib.Path,
     capsys: pytest.CaptureFixture,
-    monkeypatch: pytest.MonkeyPatch,
 ):
     """The '[fixed] Appended N' count reflects only the EXACT directives appended.
 
@@ -936,7 +1114,6 @@ def test_main_fix_appended_count_excludes_unsynthesizable_prefix(
     therefore be the exact-directive count, never the inflated len(drift).
     """
     mod = _load_checker()
-    monkeypatch.setattr(mod, "daemon_reload", lambda: None)
     full_drift = mod.find_drift(_MISSING_MEM0_UNIT)
     exact_only = mod.find_drift(_MISSING_MEM0_UNIT, required_prefixes=())
     assert len(full_drift) == len(exact_only) + len(mod.REQUIRED_SERVICE_DIRECTIVE_PREFIXES)
@@ -1395,23 +1572,21 @@ def test_gate_still_names_fix_for_plain_directive_drift(tmp_path: pathlib.Path):
 # DASHBOARD_KNOWN_PROJECT_ROOTS entries survive a re-provision. The obvious
 # question is whether THIS checker then undoes it on the next run.
 #
-# It does not, and the reason is structural rather than incidental:
-# DASHBOARD_KNOWN_PROJECT_ROOTS is absent from REQUIRED_SERVICE_DIRECTIVES, and
-# fix_unit_text only APPENDS missing members of `required` — "Never removes or
-# reorders any existing line". So (i) and (ii) below are expected to pass the
-# moment they are written. They are REGRESSION GUARDS over a latent property,
-# not a red-to-green cycle, and (iii) is what makes them load-bearing rather
-# than decorative: it demonstrates that the hazard they forbid is real.
+# It does not, and the reason is structural rather than incidental: the
+# Environment= part of REQUIRED_SERVICE_DIRECTIVES is ENV_POLICY's required
+# projection, EnvPolicy rejects a row that is both host-local and required (B5,
+# plans/review-all-s25-scripts-instruments-prd.md D5), and fix_unit_text only
+# APPENDS missing members of `required` — "Never removes or reorders any
+# existing line". So (i) and (ii) below pass the moment they are written. They
+# are REGRESSION GUARDS over a latent property, and (iii) is what makes B5
+# load-bearing rather than decorative: it demonstrates that the hazard is real.
 #
-# THE HAZARD. REQUIRED_SERVICE_DIRECTIVES' own comment says "Extend this list to
-# guard additional safety flags". Add
-# `Environment=DASHBOARD_KNOWN_PROJECT_ROOTS=<repo_root>` there and, on a
-# correctly-preserved MULTI-root host, find_drift's exact WHOLE-LINE membership
-# reports it missing — so --fix appends the single-root line after the last
-# [Service] line, where systemd's LAST-WINS silently beats the preserved value.
-# On the unit that governs reconciliation, and invisibly: the checker then
-# exits 0. No code inside either module can prevent an edit to a constant in
-# the other, which is why the instrument is a cross-module invariant test.
+# THE HAZARD. Require `Environment=DASHBOARD_KNOWN_PROJECT_ROOTS=<repo_root>`
+# and, on a correctly-preserved MULTI-root host, find_drift's exact WHOLE-LINE
+# membership reports it missing — so --fix appends the single-root line after
+# the last [Service] line, where systemd's LAST-WINS silently beats the
+# preserved value. On the unit that governs reconciliation, and invisibly: the
+# checker then exits 0.
 
 _PRESERVED_NAME = "DASHBOARD_KNOWN_PROJECT_ROOTS"
 
@@ -1504,54 +1679,25 @@ def test_checker_and_fix_leave_a_multi_root_unit_untouched(
     assert mod.find_drift(after) == [], mod.find_drift(after)
 
 
-def test_preserved_names_are_disjoint_from_required_service_directives():
-    """(ii) THE INVARIANT, across BOTH modules and EVERY registered unit.
+def test_required_environment_directives_are_the_policy_projection():
+    """(ii) The required Environment= lines are ENV_POLICY's fused-memory projection.
 
-    No name any unit's spec preserves may appear as the VARIABLE of an exact
-    `Environment=<NAME>=...` entry on this checker's required list. The two
-    mechanisms are incompatible by construction: preservation says "this value
-    is the host's", exact whole-line membership says "this value is the
-    committed one", and when they disagree --fix wins by appending last.
-
-    Iterates render_systemd_unit.UNITS rather than naming one variable, so a
-    third unit — or a second preserved name on an existing one — is covered the
-    day it is registered.
-
-    Held HERE rather than by an import in either module: check_* and render_*
-    deliberately do not import each other (see render_systemd_unit's module
-    docstring — a cross-module import would ImportError under the section-8
-    tmp-repo tests that replace one of them with a stub).
+    So a host-local name cannot be among them: EnvPolicy rejects that row at
+    import (B5), and (iii) shows why it must.
     """
-    import render_systemd_unit
-
     mod = _load_checker()
+    required_env = [d for d in mod.REQUIRED_SERVICE_DIRECTIVES if d.startswith("Environment=")]
 
-    preserved = {
-        name
-        for spec in render_systemd_unit.UNITS.values()
-        for name in spec.host_local_environment
-    }
-    required_env_vars = {
-        directive[len("Environment=") :].split("=", 1)[0]
-        for directive in mod.REQUIRED_SERVICE_DIRECTIVES
-        if directive.startswith("Environment=") and "=" in directive[len("Environment=") :]
-    }
-
-    overlap = preserved & required_env_vars
-    assert not overlap, (
-        f"{sorted(overlap)} is BOTH preserved by scripts/render_systemd_unit.py "
-        "and exact-matched by REQUIRED_SERVICE_DIRECTIVES. On a host whose value "
-        "differs from the committed one, find_drift reports the required line as "
-        "missing and --fix APPENDS it after the last [Service] line, where "
-        "systemd's last-wins silently beats the preserved value — and the "
-        "checker then exits 0. See "
-        "test_a_required_known_project_roots_line_would_reclobber for the "
-        "demonstration."
+    assert required_env
+    assert required_env == list(
+        systemd_unit_parity.ENV_POLICY.required_directives(
+            systemd_unit_parity.UnitFamily.FUSED_MEMORY
+        )
     )
 
 
 def test_a_required_known_project_roots_line_would_reclobber():
-    """(iii) THE DEMONSTRATION that makes (ii) load-bearing rather than decorative.
+    """(iii) THE DEMONSTRATION that makes B5 load-bearing rather than decorative.
 
     An invariant nobody can see the point of gets deleted as pedantry. This runs
     the forbidden configuration and shows the damage.
@@ -1589,51 +1735,60 @@ def test_a_required_known_project_roots_line_would_reclobber():
 
 # The SECOND anchor for the invariant above, and the reason it exists.
 #
-# (ii) derives `preserved` solely from render_systemd_unit.UNITS[*].
-# host_local_environment. That is one END of the coupling. The other end —
-# the one that makes a clobber DAMAGING rather than merely untidy — is that
-# fused_memory/models/scope.py reads the variable as reconciliation's
-# project-root scope, and reconciliation/harness.py raises UnknownProjectError
-# for anything outside it.
+# B5 keeps every host-local ENV_POLICY row off the required list, and the
+# renderer preserves exactly those rows. That is one END of the coupling. The
+# other end — the one that makes a clobber DAMAGING rather than merely untidy,
+# and one the table cannot know — is that fused_memory/models/scope.py reads the
+# variable as reconciliation's project-root scope, and
+# reconciliation/harness.py raises UnknownProjectError for anything outside it.
 #
-# Drop the name from a UnitSpec while scope.py still reads it and (ii) goes
-# VACUOUSLY GREEN: `preserved` shrinks, the intersection is empty for the wrong
-# reason, and the hazard is wide open again with a passing test over it. So the
-# invariant is pinned from BOTH ends.
+# Make the variable's row not host-local while scope.py still reads it and B5
+# has nothing to reject: the table constructs, and the hazard is wide open again
+# under a passing suite. So the invariant is pinned from BOTH ends.
 #
-# READ BY `ast`, NOT BY IMPORT, and that is measured rather than stylistic:
-# `uv run --project shared python -c 'import fused_memory'` raises
-# ModuleNotFoundError. tests/scripts/ runs under `--project shared`
-# (scripts/orchestrator.yaml's test_command, whose own comment records that
-# neither target directory is a workspace member), and that environment
-# installs no fused_memory. An import-based guard would fail at COLLECTION with
-# an error bearing no resemblance to the invariant under test.
+# The VALUE lives in shared/src/shared/project_layout.py::KNOWN_PROJECT_ROOTS_ENV
+# (task 6715), which scope.py imports. shared IS installed in the
+# `uv run --project shared` environment tests/scripts/ runs under, so the value
+# is read by import. scope.py is still read by `ast`, NOT by import, and that is
+# measured rather than stylistic: `uv run --project shared python -c 'import
+# fused_memory'` raises ModuleNotFoundError (scripts/orchestrator.yaml's
+# test_command), so an import-based guard would fail at COLLECTION with an
+# error bearing no resemblance to the invariant under test.
 
 _SCOPE_PATH = (
     REPO_ROOT / "fused-memory" / "src" / "fused_memory" / "models" / "scope.py"
 )
 
 
-def _scope_known_project_roots_env() -> str | None:
-    """Return the literal of scope.py's ``KNOWN_PROJECT_ROOTS_ENV: str = ...``.
-
-    A SOURCE read, never an import — see the section comment above for the
-    measurement that forces it. Returns None if the annotated assignment is not
-    found or is not a plain string literal, which callers must treat as a
-    FAILURE rather than as "nothing to check": a rename or a refactor into a
-    computed value has to fail loudly here, not yield None and pass vacuously.
-    That vacuity is the exact failure mode this guard exists to close.
-    """
+def _scope_imports_known_project_roots_env_from_shared() -> bool:
+    """Whether scope.py binds ``KNOWN_PROJECT_ROOTS_ENV`` from ``shared.project_layout``."""
     tree = ast.parse(_SCOPE_PATH.read_text(encoding="utf-8"))
-    for node in tree.body:
-        if not isinstance(node, ast.AnnAssign):
-            continue
-        target = node.target
-        if not isinstance(target, ast.Name) or target.id != "KNOWN_PROJECT_ROOTS_ENV":
-            continue
-        if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
-            return node.value.value
+    return any(
+        isinstance(node, ast.ImportFrom)
+        and node.module == "shared.project_layout"
+        and any(
+            alias.name == "KNOWN_PROJECT_ROOTS_ENV" and alias.asname is None
+            for alias in node.names
+        )
+        for node in tree.body
+    )
+
+
+def _scope_known_project_roots_env() -> str | None:
+    """The env-var name scope.py reads as reconciliation's project-root scope.
+
+    Returns None unless scope.py still imports ``KNOWN_PROJECT_ROOTS_ENV`` from
+    ``shared.project_layout`` and that is a non-empty str. Callers must treat
+    None as a FAILURE rather than as "nothing to check": a rename or a move has
+    to fail loudly here, not pass vacuously. That vacuity is the exact failure
+    mode this guard exists to close.
+    """
+    if not _scope_imports_known_project_roots_env_from_shared():
         return None
+    from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV
+
+    if isinstance(KNOWN_PROJECT_ROOTS_ENV, str) and KNOWN_PROJECT_ROOTS_ENV:
+        return KNOWN_PROJECT_ROOTS_ENV
     return None
 
 
@@ -1647,20 +1802,20 @@ def test_scope_known_project_roots_env_is_readable_from_source():
     """
     name = _scope_known_project_roots_env()
     assert isinstance(name, str) and name, (
-        f"Could not read KNOWN_PROJECT_ROOTS_ENV as a string literal from "
-        f"{_SCOPE_PATH}. It was renamed, moved, or made computed. Without it "
-        "the two guards below silently stop checking anything — repair the "
-        "read rather than deleting them, and do NOT switch to importing "
-        "fused_memory: it is not installed in the `uv run --project shared` "
-        "environment this suite runs under."
+        f"{_SCOPE_PATH} no longer imports KNOWN_PROJECT_ROOTS_ENV from "
+        "shared.project_layout, or that constant is no longer a non-empty str. "
+        "Without it the two guards below silently stop checking anything — "
+        "repair the read rather than deleting them, and do NOT switch to "
+        "importing fused_memory: it is not installed in the "
+        "`uv run --project shared` environment this suite runs under."
     )
 
 
 def test_scope_known_project_roots_env_is_disjoint_from_required_service_directives():
     """The CONSUMER's variable name is not on this checker's required list.
 
-    Anchors the (ii) invariant on the module that actually reads the variable,
-    so it keeps meaning something even if the renderer's spec changes. Same
+    Anchors B5 on the module that actually reads the variable, so it keeps
+    meaning something even if the variable's ENV_POLICY row changes. Same
     hazard, stated from the other end: put this name on the required list and
 
       1. find_drift tests EXACT WHOLE-LINE membership, so on a host whose value
@@ -1703,11 +1858,10 @@ def test_scope_known_project_roots_env_is_disjoint_from_required_service_directi
 def test_scope_known_project_roots_env_is_actually_preserved_by_the_renderer():
     """The JOIN between the two anchors: the renderer still preserves what scope.py reads.
 
-    This is what makes the disjointness invariant non-vacuous. If the renderer
-    ever stopped preserving this name while scope.py went on reading it, the
-    (ii) guard's `preserved` set would no longer contain it, the intersection
-    would be empty for the wrong reason, and the hazard would be reopened under
-    a passing test. That state is precisely what goes red here.
+    This is what makes B5 non-vacuous for this variable. If its ENV_POLICY row
+    stopped being host-local while scope.py went on reading it, B5 would have
+    nothing to reject, and the hazard would be reopened under a passing suite.
+    That state is precisely what goes red here.
     """
     import render_systemd_unit
 
@@ -1724,9 +1878,8 @@ def test_scope_known_project_roots_env_is_actually_preserved_by_the_renderer():
         f"{name} is read by {_SCOPE_PATH}::KNOWN_PROJECT_ROOTS_ENV but no "
         f"render_systemd_unit.UNITS spec preserves it (preserved: "
         f"{sorted(preserved)}). Either a re-render now silently drops this "
-        "host's reconciliation scope, or the variable moved and this guard "
-        "plus ::test_preserved_names_are_disjoint_from_required_service_"
-        "directives are both now checking nothing."
+        "host's reconciliation scope, or the variable moved and ENV_POLICY's "
+        "host-local row now protects a name nothing reads."
     )
 
 

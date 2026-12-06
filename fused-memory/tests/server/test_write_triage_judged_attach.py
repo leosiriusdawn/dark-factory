@@ -21,6 +21,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _sdk_client_stubs import sdk_client_double
 
 from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.models.memory import MemoryResult
@@ -39,6 +40,7 @@ from fused_memory.server.write_triage import (
     OUTCOME_RESTATED,
     OUTCOME_STORED,
     ROUTED_KEY,
+    JudgeUsage,
     TriageFailOpenCounter,
     TriageJudgeVerdict,
     triage_write,
@@ -46,21 +48,25 @@ from fused_memory.server.write_triage import (
 from fused_memory.server.write_triage_judge import CANDIDATE_ID_KEY, VERDICT_KEY
 from fused_memory.services.memory_service import RRF_K, SearchResults
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 _T_HIGH = 0.90
 _T_LOW = 0.70
 _BAND_WINNER = 'm1'
+_WRITE = 'the new entry'
 
 
 def _result(
     id_: str,
     cosine: float,
     *,
+    content: str | None = None,
     extra_metadata: dict | None = None,
 ) -> MemoryResult:
     """A post-RRF record: the cosine lives in ``metadata['store_score']``."""
     return MemoryResult(
         id=id_,
-        content=f'content of {id_}',
+        content=content if content is not None else f'content of {id_}',
         category=MemoryCategory.procedural_knowledge,
         source_store=SourceStore.mem0,
         relevance_score=1.0 / (RRF_K + 1),
@@ -69,11 +75,14 @@ def _result(
 
 
 def _middle_band_slate(**m3_metadata) -> list[MemoryResult]:
-    """Four candidates, all inside [t_low, t_high); the band's winner is m1."""
+    """Four candidates, all inside [t_low, t_high); the band's winner is m1.
+
+    m3 repeats the write verbatim, so a judge's `restates` naming it stands.
+    """
     return [
         _result('m1', 0.85),
         _result('m2', 0.83),
-        _result('m3', 0.80, extra_metadata=m3_metadata or None),
+        _result('m3', 0.80, content=_WRITE, extra_metadata=m3_metadata or None),
         _result('m4', 0.78),
     ]
 
@@ -98,7 +107,7 @@ def _judge_answering(answer: object) -> AsyncMock:
 
 async def _triage(results: list[MemoryResult], judge, counter: TriageFailOpenCounter):
     return await triage_write(
-        _svc(results), content='the new entry', project_id='p',
+        _svc(results), content=_WRITE, project_id='p',
         counter=counter, judge=judge,
     )
 
@@ -160,6 +169,24 @@ class TestTheJudgedCandidateIsTheAttachTarget:
         assert counter.live_count() == 0
 
     @pytest.mark.asyncio
+    async def test_a_verdict_carrying_usage_attaches_to_its_candidate(self) -> None:
+        counter = _counter()
+        verdict = TriageJudgeVerdict(
+            OUTCOME_AMENDED, 'm3',
+            JudgeUsage(input_tokens=900, output_tokens=60, reasoning_tokens=40),
+        )
+
+        decision = await _triage(_middle_band_slate(), _judge_answering(verdict), counter)
+
+        assert decision.outcome == OUTCOME_AMENDED
+        assert decision.judged_candidate_id == 'm3'
+        assert counter.live_count() == 0
+
+    def test_a_verdict_defaults_to_no_usage(self) -> None:
+        assert TriageJudgeVerdict(OUTCOME_STORED).usage is None
+        assert JudgeUsage(1, 2).reasoning_tokens is None
+
+    @pytest.mark.asyncio
     async def test_a_bare_word_names_no_candidate_and_attaches_to_the_bands_winner(
         self,
     ) -> None:
@@ -177,7 +204,7 @@ class TestTheJudgedCandidateIsTheAttachTarget:
     @pytest.mark.asyncio
     async def test_the_deterministic_band_never_asks_the_judge(self) -> None:
         judge = _judge_answering(TriageJudgeVerdict(OUTCOME_AMENDED, 'm3'))
-        slate = [_result('m1', 0.95), *_middle_band_slate()[1:]]
+        slate = [_result('m1', 0.95, content=_WRITE), *_middle_band_slate()[1:]]
 
         decision = await _triage(slate, judge, _counter())
 
@@ -337,13 +364,20 @@ def _tool_service(results: list[MemoryResult]) -> AsyncMock:
 
 
 def _provider_answering(answer: dict) -> MagicMock:
-    """A fake ``AsyncOpenAI``, its own async context manager as the SDK's is."""
-    message = types.SimpleNamespace(content=json.dumps(answer))
-    client = MagicMock()
-    client.__aenter__ = AsyncMock(return_value=client)
-    client.__aexit__ = AsyncMock(return_value=False)
-    client.chat.completions.create = AsyncMock(return_value=types.SimpleNamespace(
-        choices=[types.SimpleNamespace(message=message)],
+    """A fake ``AsyncOpenAI`` that answers *answer* on the Responses API.
+
+    Its usage is real-shaped, reasoning tokens included, so the tool-level
+    path carries a verdict with usage end to end.
+    """
+    client = sdk_client_double()
+    client.responses.create = AsyncMock(return_value=types.SimpleNamespace(
+        output_text=json.dumps(answer),
+        status='completed',
+        incomplete_details=None,
+        usage=types.SimpleNamespace(
+            input_tokens=900, output_tokens=60,
+            output_tokens_details=types.SimpleNamespace(reasoning_tokens=40),
+        ),
     ))
     return client
 
@@ -356,7 +390,7 @@ async def _add_memory(
     monkeypatch.setattr(tools, 'TriageFailOpenCounter', lambda: counter)
     with patch('openai.AsyncOpenAI', return_value=_provider_answering(answer)):
         ack = await create_mcp_server(service)._tool_manager.call_tool('add_memory', {
-            'content': 'the new entry',
+            'content': _WRITE,
             'category': 'procedural_knowledge',
             'agent_id': 'claude-interactive',
             'project_id': 'dark_factory',

@@ -9,7 +9,7 @@ Scope:
   B1+B7 — a real 2-member, different-crate train lands via exactly ONE union verify;
            verifies-per-landed-task = 0.5 < the single-merge baseline 1.0
   B2     — a lower-member compile break is CAUGHT by the union verify → blocked
-  B3+B4  — real _select_train_members co-selects non-overlapping ranges, rejects overlapping
+  B3+B4  — real select_train_members co-selects non-overlapping ranges, rejects overlapping
   B8     — a lone merge-ready task merges solo without forming a train
 
 B5 (conflict-eject) and B6 (bounded attribution) are already locked by their owning
@@ -20,15 +20,12 @@ Pattern: real git + real cargo where observable (B1/B2/B8 via cargo_or_skip);
          real git + no cargo for B3/B4 (selection predicate only).
 Helper functions are folded into this file (used by this file only) to avoid any
 sys.modules['conftest'] collision (repo convention).
-
-Scaffolding helpers (seed_workspace_repo, make_stacked_member, build_group_merge_request,
-make_train_config, _SpyEventStore, cargo_or_skip, shared_cargo_target) are added in
-step-2.  Until then, calling these helpers raises NameError → step-1 is RED.
 """
 
 from __future__ import annotations
 
 import asyncio
+import functools
 import shutil
 from collections.abc import Callable
 from pathlib import Path
@@ -36,18 +33,19 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from _git_fixtures import RepoSeed, seed_repo
 from _merge_lane_fakes import make_lane, merge_through_lane
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane import MergeLane
-from orchestrator.merge_queue import (
+from orchestrator.merge_lane.types import QueuedBranch
+from orchestrator.merge_lane.worker import (
     GroupMergeRequest,
     MergeOutcome,
     MergeRequest,
 )
-from orchestrator.merge_types import QueuedBranch
 from orchestrator.verify import run_scoped_verification
 
 # Real git + real cargo integration module (see module docstring): a workspace
@@ -59,7 +57,7 @@ from orchestrator.verify import run_scoped_verification
 # so opt this whole integration module into the 300s ceiling via the
 # pyproject-sanctioned "slow tests opt out with @pytest.mark.timeout(N)"
 # mechanism — mirroring the merge-path per-test 300s timeout (task 2769).
-pytestmark = pytest.mark.timeout(300)
+pytestmark = [pytest.mark.timeout(300), pytest.mark.medium]
 
 # ---------------------------------------------------------------------------
 # Fixture constants
@@ -96,23 +94,14 @@ def shared_cargo_target(tmp_path_factory):
 
 
 # ---------------------------------------------------------------------------
-# Helper: git-init a workspace repo seeded with the cargo fixture
+# Helper: the cargo fixture tree seeded as a RepoSeed
 # ---------------------------------------------------------------------------
 
 
-async def seed_workspace_repo(tmp_path: Path) -> Path:
-    """Git-init a fresh repo, copy atomic_train fixture in, make initial commit.
-
-    Returns the repo Path (same as *tmp_path*).
-    """
-    repo = tmp_path
-    await _run(["git", "init", "-b", "main"], cwd=repo)
-    await _run(["git", "config", "user.email", "test@test.com"], cwd=repo)
-    await _run(["git", "config", "user.name", "Test"], cwd=repo)
-    shutil.copytree(str(_FIXTURE_ROOT), str(repo), dirs_exist_ok=True)
-    await _run(["git", "add", "-A"], cwd=repo)
-    await _run(["git", "commit", "-m", "initial workspace"], cwd=repo)
-    return repo
+@functools.cache
+def _workspace_seed() -> RepoSeed:
+    """The atomic_train fixture tree as one initial commit, read on first use, not at import."""
+    return RepoSeed.from_tree(_FIXTURE_ROOT, "initial workspace")
 
 
 # ---------------------------------------------------------------------------
@@ -209,6 +198,7 @@ def make_train_config(repo: Path, target_dir: Path) -> OrchestratorConfig:
     """
     return OrchestratorConfig(
         project_root=repo,
+        escalate_preexisting_main_break=True,
         test_command="cargo test --workspace --quiet",
         lint_command="true",
         type_check_command="true",
@@ -278,9 +268,10 @@ class TestTrainIntegrationB1B7:
     former; persistent RED = integration regression → escalate.
     """
 
+    @pytest.mark.large
     async def test_two_member_train_lands_via_one_union_verify(
         self,
-        cargo_or_skip,  # noqa: ARG002
+        cargo_or_skip,
         shared_cargo_target: Path,
         tmp_path: Path,
     ) -> None:
@@ -297,7 +288,7 @@ class TestTrainIntegrationB1B7:
         - verifies_per_landed_task (= 1/2 = 0.5) < single-merge baseline (1.0)
         - delta (0.5) is recorded in the assertion
         """
-        repo = await seed_workspace_repo(tmp_path)
+        repo = seed_repo(tmp_path, _workspace_seed())
         config = make_train_config(repo, shared_cargo_target)
         git_ops = GitOps(config.git, repo)
 
@@ -336,7 +327,7 @@ class TestTrainIntegrationB1B7:
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         lane = MergeLane(git_ops, queue, event_store=spy)
 
-        with patch("orchestrator.merge_queue.run_scoped_verification", side_effect=_spy_verify):
+        with patch("orchestrator.merge_lane.worker.run_scoped_verification", side_effect=_spy_verify):
             outcome = await merge_through_lane(lane, queue, req)
 
         # (1) Outcome is done.
@@ -423,10 +414,11 @@ class TestTrainIntegrationB2:
     a regression in the former's post-merge verify→block path.
     """
 
+    @pytest.mark.large
     @pytest.mark.exercise_merge_verify
     async def test_lower_member_break_blocks_train(
         self,
-        cargo_or_skip,  # noqa: ARG002
+        cargo_or_skip,
         shared_cargo_target: Path,
         tmp_path: Path,
     ) -> None:
@@ -435,7 +427,7 @@ class TestTrainIntegrationB2:
         The post-merge union verify must fail → outcome blocked, main unmoved,
         zero member flips, train_derailed captured.
         """
-        repo = await seed_workspace_repo(tmp_path)
+        repo = seed_repo(tmp_path, _workspace_seed())
         config = make_train_config(repo, shared_cargo_target)
         git_ops = GitOps(config.git, repo)
 
@@ -516,7 +508,7 @@ class TestTrainIntegrationB2:
 
 @pytest.mark.asyncio
 class TestTrainIntegrationB3B4:
-    """B3+B4 selection contract: real _select_train_members over real git line ranges.
+    """B3+B4 selection contract: real select_train_members over real git line ranges.
 
     B3: two candidates edit the SAME file in NON-overlapping line ranges →
         co-selected (returns 2-member list).
@@ -537,9 +529,9 @@ class TestTrainIntegrationB3B4:
         parse_diff_line_ranges maps pure insertions to point ranges at their
         old-side anchor: (3,3) vs (21,21) → non-overlapping → co-selected.
         """
-        from orchestrator.workflow import _select_train_members
+        from orchestrator.merge_lane.train_selection import select_train_members
 
-        repo = await seed_workspace_repo(tmp_path)
+        repo = seed_repo(tmp_path, _workspace_seed())
         config = make_train_config(repo, tmp_path / "target_b3")
         git_ops = GitOps(config.git, repo)
 
@@ -579,7 +571,7 @@ class TestTrainIntegrationB3B4:
             "b3_candidate": ranges_candidate,
         }
 
-        result = _select_train_members(
+        result = select_train_members(
             "b3_anchor",
             ["b3_candidate"],
             ranges_by_id,
@@ -600,11 +592,11 @@ class TestTrainIntegrationB3B4:
 
         Both anchor and candidate modify line 3 of crate_a/src/lib.rs
         (the ``value`` field) → both get range (3,3) on the old side →
-        overlapping → _select_train_members returns [].
+        overlapping → select_train_members returns [].
         """
-        from orchestrator.workflow import _select_train_members
+        from orchestrator.merge_lane.train_selection import select_train_members
 
-        repo = await seed_workspace_repo(tmp_path)
+        repo = seed_repo(tmp_path, _workspace_seed())
         config = make_train_config(repo, tmp_path / "target_b4")
         git_ops = GitOps(config.git, repo)
 
@@ -646,7 +638,7 @@ class TestTrainIntegrationB3B4:
             "b4_candidate": ranges_candidate,
         }
 
-        result = _select_train_members(
+        result = select_train_members(
             "b4_anchor",
             ["b4_candidate"],
             ranges_by_id,
@@ -681,12 +673,12 @@ class TestTrainIntegrationB8:
 
     async def test_solo_merge_no_train_events(
         self,
-        cargo_or_skip,  # noqa: ARG002
+        cargo_or_skip,
         shared_cargo_target: Path,
         tmp_path: Path,
     ) -> None:
         """A single MergeRequest lands solo without forming or awaiting a train."""
-        repo = await seed_workspace_repo(tmp_path)
+        repo = seed_repo(tmp_path, _workspace_seed())
         config = make_train_config(repo, shared_cargo_target)
         git_ops = GitOps(config.git, repo)
 

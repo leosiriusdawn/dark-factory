@@ -46,6 +46,8 @@ from fastmcp.client.transports import StreamableHttpTransport
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Harness: a real escalation MCP server served over HTTP in a daemon thread.
 #
@@ -156,6 +158,14 @@ async def _stamp_triage_over_http(base_url: str, **kwargs: Any) -> dict[str, Any
     return await escalation_http_call(base_url, 'stamp_triage', **kwargs)
 
 
+async def _amend_over_http(base_url: str, **kwargs: Any) -> dict[str, Any]:
+    """``amend_escalation`` over real HTTP — used to prove it is never gated by
+    X-Escalation-Levels (an append-only annotation, not a state transition)
+    while the amendment's ``agent_role`` is server-attributed from
+    X-Escalation-Identity when present."""
+    return await escalation_http_call(base_url, 'amend_escalation', **kwargs)
+
+
 # ---------------------------------------------------------------------------
 # TestHarnessSanity: fixture plumbing only — no capability-guard behaviour yet.
 # ---------------------------------------------------------------------------
@@ -249,6 +259,7 @@ class TestLevelForbidden:
         # (c) Contrast: a header-less client stays default-open on the same level.
         result_c = await _resolve_over_http(
             base_url, escalation_id=esc_open.id, resolution='ok', action='close_only',
+            resolution_class='actionable',
         )
         assert 'code' not in result_c and 'error' not in result_c, (
             f'Expected a clean success (no code/error), got: {result_c}'
@@ -391,6 +402,7 @@ class TestHumanUnrestrictedFullAuthority:
             base_url,
             escalation_id=esc_resume.id, resolution='fixed', action='resume',
             resolved_by='escalation-watcher',
+            resolution_class='actionable',
         )
         assert 'code' not in result_a and 'error' not in result_a, (
             f'Expected a clean success, got: {result_a}'
@@ -433,6 +445,7 @@ class TestHumanUnrestrictedFullAuthority:
             base_url,
             escalation_id=esc_close.id, resolution='no longer relevant',
             action='close_only', resolved_by='escalation-watcher',
+            resolution_class='benign',
         )
         assert 'code' not in result_c and 'error' not in result_c, (
             f'Expected a clean success, got: {result_c}'
@@ -474,6 +487,7 @@ class TestCascadeIntactHeaderless:
             base_url,
             escalation_id=l2.id, resolution='cluster resolved',
             action='close_only', resolved_by='escalation-watcher',
+            resolution_class='actionable',
         )
         assert 'code' not in result and 'error' not in result, (
             f'Expected a clean success, got: {result}'
@@ -690,6 +704,7 @@ class TestIdentityDerivedCeiling:
         result = await _resolve_over_http(
             base_url, identity='some-other-agent',
             escalation_id=esc.id, resolution='ok', action='close_only',
+            resolution_class='actionable',
         )
         assert 'code' not in result and 'error' not in result, (
             f'Expected a clean success (unmapped identity, no levels header), got: {result}'
@@ -876,6 +891,7 @@ class TestL2AutoCloseCarveout:
                 'is-ancestor of the current clean tip.'
             ),
             resolved_by='spoofed-by-agent',
+            resolution_class='benign',
         )
         assert 'code' not in result_a and 'error' not in result_a, (
             f'Expected a clean success (allowlisted class + evidence), got: {result_a}'
@@ -905,6 +921,7 @@ class TestL2AutoCloseCarveout:
             escalation_id=esc_b.id, action='close_only',
             resolution='live probe: curator paused=false — transient infra self-cleared',
             resolved_by='spoofed-by-agent',
+            resolution_class='benign',
         )
         assert 'code' not in result_b and 'error' not in result_b, (
             f'Expected a clean success (allowlisted class + evidence), got: {result_b}'
@@ -947,6 +964,7 @@ class TestL2AutoCloseCarveout:
             escalation_id=esc.id, action='close_only',
             resolution='Subject task status=done per get_task; escalation moot.',
             resolved_by='spoofed-by-agent',
+            resolution_class='benign',
         )
         assert 'code' not in result and 'error' not in result, (
             f'Expected a clean success (stale_task_scoped class + evidence), got: {result}'
@@ -1167,6 +1185,7 @@ class TestL2AutoCloseCarveout:
             escalation_id=esc.id, action='close_only',
             resolution='live probe: curator paused=false — transient infra self-cleared',
             resolved_by='escalation-watcher',
+            resolution_class='benign',
         )
         assert 'code' not in result and 'error' not in result, (
             f'Expected a clean success (header-less keeps full L2 authority), got: {result}'
@@ -1266,4 +1285,66 @@ class TestTriageAnnotationUngated:
         )
         assert reread_b.triaged_at == stamped_triaged_at, (
             'Expected the triage stamp from (a) unchanged by the denied resolve attempt'
+        )
+
+
+# ---------------------------------------------------------------------------
+# TestAmendAnnotationUngated (task 4886): amend_escalation is NOT gated by the
+# connection-capability level check — a {0,1}-level-capped connection can
+# write a ruling onto a pending L2 it is forbidden to resolve. The amendment's
+# agent_role is server-attributed from X-Escalation-Identity, non-spoofable,
+# mirroring triaged_by / resolved_by.
+# ---------------------------------------------------------------------------
+
+
+class TestAmendAnnotationUngated:
+    """A {0,1}-capped connection can amend a pending L2 it cannot resolve."""
+
+    @pytest.mark.asyncio
+    async def test_capped_connection_amends_what_it_cannot_resolve(
+        self, http_server: tuple[str, EscalationQueue],
+    ) -> None:
+        base_url, queue = http_server
+        esc = _seed(queue, level=2, task_id='task-amend-ungated')
+
+        denied = await _resolve_over_http(
+            base_url, levels='0,1',
+            escalation_id=esc.id, resolution='x', action='resume',
+        )
+        assert denied.get('code') == 'level_forbidden', (
+            f"Expected code='level_forbidden', got: {denied}"
+        )
+
+        result = await _amend_over_http(
+            base_url, levels='0,1',
+            escalation_id=esc.id, summary='ruled elsewhere: proceed',
+            agent_role='interactive',
+        )
+        assert 'error' not in result, f'Expected the amend to succeed (ungated), got: {result}'
+        assert result['amendment_recorded'] is True
+        assert result['status'] == 'pending'
+        reread = queue.get(esc.id)
+        assert reread is not None
+        assert [a['summary'] for a in reread.amendments] == ['ruled elsewhere: proceed']
+
+    @pytest.mark.asyncio
+    async def test_identity_header_attributes_the_amendment(
+        self, http_server: tuple[str, EscalationQueue],
+    ) -> None:
+        base_url, queue = http_server
+        esc = _seed(queue, level=2, task_id='task-amend-identity')
+
+        result = await _amend_over_http(
+            base_url, levels='0,1', identity='orchestrator-escalation-watcher-auto',
+            escalation_id=esc.id, summary='attributed ruling',
+            agent_role='spoofed-by-agent',
+        )
+
+        assert 'error' not in result, f'Unexpected error: {result}'
+        reread = queue.get(esc.id)
+        assert reread is not None
+        [entry] = reread.amendments
+        assert entry['agent_role'] == 'orchestrator-escalation-watcher-auto', (
+            f'Expected the identity header to win over the spoofed tool arg, '
+            f"got: {entry['agent_role']!r}"
         )

@@ -39,10 +39,14 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from _git_fixtures import seed_repo
+from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
 from shared.proc_group import scan_process_groups_under_path as _real_scan
 
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps, _run
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Helpers (mirroring test_merge_verify_lease_guard.py's GitOps fixtures and
@@ -108,15 +112,6 @@ def _kill_group(pgid: int) -> None:
         os.killpg(pgid, signal.SIGKILL)
 
 
-async def _setup_repo(repo: Path) -> None:
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
-
-
 async def _get_merge_commit(git_ops: GitOps, branch_name: str, filename: str) -> str:
     """Create a feature branch, commit a file, merge to main, return merge_commit."""
     wt_info = await git_ops.create_worktree(branch_name)
@@ -130,9 +125,7 @@ async def _get_merge_commit(git_ops: GitOps, branch_name: str, filename: str) ->
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
     """A real temporary git repository with an initial commit."""
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_repo(repo))
+    repo = seed_repo(tmp_path / 'repo')
     return repo
 
 
@@ -180,9 +173,8 @@ class TestReapMergeVerifySurvivors:
     # heavy and, under 32-worker xdist host oversubscription, balloons ~3x-8x
     # (measured ~8.5s at 40-hog load vs ~3s isolated).  A too-tight cap trips
     # pytest-timeout's `thread` method, which os._exit()s the whole worker
-    # ("node down: Not properly terminated"), not just fails the test.  Mirrors
-    # the task-2376 heavy-test widening (test_shutdown=120, test_crash_recovery=180).
-    @pytest.mark.timeout(90)
+    # ("node down: Not properly terminated"), not just fails the test.
+    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
     async def test_knob_on_reaps_real_survivor_and_excludes_own_group(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ):
@@ -296,7 +288,7 @@ class TestReapMergeVerifySurvivors:
     # oversubscription measured ~7.9s at 40-hog load (vs ~1s isolated) and can
     # exceed a tight cap — the `thread` timeout method then os._exit()s the
     # worker rather than failing the test.  See the sibling widening above.
-    @pytest.mark.timeout(90)
+    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
     async def test_residual_survivor_returns_false_and_logs_error(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
@@ -347,8 +339,8 @@ class TestReapMergeVerifySurvivors:
     # worktree setup + /proc scan + killpg reap + a second reset round-trip.
     # Measured ~10s at 40-hog oversubscription (vs ~3s isolated); under the full
     # verify's sustained load it exceeded 30s and the `thread` timeout method
-    # os._exit()'d the worker.  120s mirrors test_shutdown's real-reap widening.
-    @pytest.mark.timeout(120)
+    # os._exit()'d the worker.
+    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
     async def test_integration_reap_then_reset_succeeds_on_clear_tree(
         self, real_git_ops: GitOps,
     ):

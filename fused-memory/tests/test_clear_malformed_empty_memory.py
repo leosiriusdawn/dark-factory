@@ -20,6 +20,8 @@ from _store_mutation_preflight_contract import (
     neutralise_fixture,
 )
 
+from fused_memory.utils.store_mutation_preflight import StoreMutationUnavailable
+
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'clear_malformed_empty_memory.py'
 
 
@@ -56,61 +58,6 @@ _neutralise = neutralise_fixture(
     re-rigs this per test -- to refuse, to record, or to pass -- so the guard's
     own behaviour is still pinned explicitly rather than assumed away.""",
 )
-
-
-# ===========================================================================
-# Tests: extract_content
-# ===========================================================================
-
-class TestExtractContent:
-    """Tests for the pure function extract_content(payload) -> str."""
-
-    def test_returns_data_key_when_present(self):
-        """'data' is the first-tried key and wins when present."""
-        payload = {'data': 'hello from data', 'memory': 'hello from memory', 'content': 'hello from content'}
-
-        assert _mod.extract_content(payload) == 'hello from data'
-
-    def test_falls_back_to_memory_when_data_absent(self):
-        """'memory' is used when 'data' is absent."""
-        payload = {'memory': 'hello from memory', 'content': 'hello from content'}
-
-        assert _mod.extract_content(payload) == 'hello from memory'
-
-    def test_falls_back_to_content_when_data_and_memory_absent(self):
-        """'content' is used when both 'data' and 'memory' are absent."""
-        payload = {'content': 'hello from content'}
-
-        assert _mod.extract_content(payload) == 'hello from content'
-
-    def test_returns_empty_string_when_no_keys_present(self):
-        """No content key at all -> ''."""
-        payload = {'category': 'observations_and_summaries'}
-
-        assert _mod.extract_content(payload) == ''
-
-    def test_returns_empty_string_when_all_values_empty(self):
-        """Every content key present but empty -> ''."""
-        payload = {'data': '', 'memory': '', 'content': ''}
-
-        assert _mod.extract_content(payload) == ''
-
-    def test_returns_empty_string_for_empty_payload(self):
-        """An entirely empty payload dict -> ''."""
-        assert _mod.extract_content({}) == ''
-
-    def test_skips_empty_data_and_falls_back_to_memory(self):
-        """An empty 'data' value is treated as absent -- falls through to 'memory'."""
-        payload = {'data': '', 'memory': 'hello from memory'}
-
-        assert _mod.extract_content(payload) == 'hello from memory'
-
-    def test_skips_non_string_values(self):
-        """A non-string value (e.g. None) at a higher-priority key is
-        skipped, falling through to the next key."""
-        payload = {'data': None, 'memory': 'hello from memory'}
-
-        assert _mod.extract_content(payload) == 'hello from memory'
 
 
 # ===========================================================================
@@ -527,7 +474,7 @@ class TestRunApplyStoreMutationPreflight:
         args = types.SimpleNamespace(memory_id='id1', apply=True)
 
         with pytest.raises(
-            _mod.StoreMutationUnavailable, match=SENTINEL
+            StoreMutationUnavailable, match=SENTINEL
         ):
             await _mod.run(args, client, 'fused_dark_factory')
 
@@ -544,7 +491,7 @@ class TestRunApplyStoreMutationPreflight:
         client = _make_qdrant_mock([_make_record(payload)])
         args = types.SimpleNamespace(memory_id='id1', apply=True)
 
-        with pytest.raises(_mod.StoreMutationUnavailable):
+        with pytest.raises(StoreMutationUnavailable):
             await _mod.run(args, client, 'fused_dark_factory')
 
         client.retrieve.assert_not_awaited()
@@ -571,9 +518,8 @@ class TestRunApplyStoreMutationPreflight:
         assert _mod.resolve_exit_code(report) == 0
 
     @pytest.mark.asyncio
-    async def test_apply_is_unchanged_when_the_preflight_passes(self, monkeypatch):
+    async def test_apply_is_unchanged_when_the_preflight_passes(self):
         """Happy path: a writable environment deletes exactly as before."""
-        monkeypatch.setattr(_mod, 'assert_store_mutation_allowed', lambda **_kw: None)
         payload = {'data': '', 'category': None, 'agent_id': None}
         client = _make_qdrant_mock([_make_record(payload)])
         args = types.SimpleNamespace(memory_id='id1', apply=True)
@@ -641,7 +587,8 @@ class TestRunApplyStoreMutationPreflight:
         assert exit_code == 2
         # ``main``'s own generic "fatal error during cleanup" ERROR shares this
         # logger AND this level, so only the markers can tell the two apart.
-        assert fail_closed_records(caplog, 'clear_malformed_empty_memory'), (
+        (record,) = fail_closed_records(caplog, 'clear_malformed_empty_memory')
+        assert SENTINEL in record.getMessage(), (
             "main's blanket handler only says 'fatal error during cleanup', so "
             'the guard site must log the fail-closed diagnosis itself; got: '
             f'{[rec.getMessage() for rec in caplog.records]}'

@@ -14,7 +14,7 @@ Covers:
   (b) constructed-with-callbacks -- a freshly-built Harness's scheduler has
       all 9 hooks wired (non-None) with no half-wired window, and driving a
       representative trigger (park-stop trip) actually routes to the
-      harness's own ``pause_scheduler`` method.
+      harness's own trip filer, which escalates and never pauses.
   (c) liveness-read grep-guard -- harness.py must not reach into
       ``scheduler._dispatched`` / ``scheduler.lock_table._held`` /
       ``scheduler._requeue_history`` directly -- it must use the public
@@ -40,19 +40,23 @@ Step-12 migrates harness.py to close this gap.
 
 from __future__ import annotations
 
-import asyncio
 import dataclasses
 import re
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
+from escalation.queue import EscalationQueue
+from shared.project_layout import escalation_queue_dir
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness, TaskReport
 from orchestrator.run_store import RunStore
 from orchestrator.workflow import WorkflowOutcome
+
+pytestmark = pytest.mark.medium
 
 _HARNESS_SRC_PATH = Path(__file__).parent.parent / 'src' / 'orchestrator' / 'harness.py'
 
@@ -137,18 +141,16 @@ class TestConstructedWithCallbacks:
             )
 
     @pytest.mark.asyncio
-    async def test_park_stop_trip_routes_to_harness_pause_scheduler(
+    async def test_park_stop_trip_routes_to_harness_trip_escalation(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Driving the park-stop trip through the Scheduler must route to
-        the Harness's OWN ``pause_scheduler`` -- observed via its RunStore
-        persistence side effect, not merely ``scheduler.is_paused`` (which
-        the scheduler's synchronous latch sets on its own, regardless of
-        whether the trip callback is wired at all -- see
-        ``_maybe_fire_park_stop_trip``'s docstring)."""
+        """Driving the park-stop trip through the Scheduler must route to the
+        Harness's own trip filer: one park_stop_exceeded record on
+        ``__park_stop__`` and no pause persisted (task 4688)."""
         config = OrchestratorConfig(
             project_root=tmp_path,
             max_per_module=1,
+            park_stop_enabled=True,
             park_stop_parked_threshold=1,
             park_stop_parked_window_hours=1.0,
         )
@@ -158,16 +160,18 @@ class TestConstructedWithCallbacks:
         harness._run_store = mock_run_store
         harness._run_id = 'run-test-0001'
         harness.event_store = EventStore(tmp_path / 'events.db', 'run-test-0001')
+        queue = EscalationQueue(escalation_queue_dir(tmp_path))
+        harness._escalation_queue = queue
 
         monkeypatch.setattr(
             'orchestrator.scheduler.mcp_call', AsyncMock(return_value={}),
         )
 
         await harness.scheduler.set_task_status('T1', 'blocked')
-        # Yield to the event loop so the ensure_future'd trip callback runs.
-        await asyncio.sleep(0)
 
-        mock_run_store.save_scheduler_pause.assert_called_once()
+        [record] = queue.get_by_task('__park_stop__', status='pending')
+        assert record.category == 'park_stop_exceeded'
+        mock_run_store.save_scheduler_pause.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -330,6 +334,7 @@ class TestRetryCapUsesRequeueHistoryAccessor:
 # (e) Startup: finish_startup() precedes the first acquire_next() (step-11/12)
 # ---------------------------------------------------------------------------
 
+@pytest.mark.usefixtures('no_leftover_verify_scopes')
 class TestFinishStartupCalledBeforeFirstAcquireNext:
     """(e) ``scheduler.finish_startup()`` is invoked after the startup
     reconcile sweeps and strictly before the first ``acquire_next()`` call."""

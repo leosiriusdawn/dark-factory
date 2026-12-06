@@ -25,6 +25,7 @@ from fused_memory.reconciliation.consolidation_gate import (
     render_consolidation_gate_section,
     render_end_state_brief,
 )
+from fused_memory.reconciliation.flag_record_contract import STAGE1_FLAG_SUPPRESSION_KIND
 from fused_memory.reconciliation.graphiti_degradation_probe import (
     NEGATIVE_SET_VERDICT_TEMPLATE,
     PROBE_LIMIT_LADDER,
@@ -222,11 +223,12 @@ class TestMem0TombstoneDeleters:
         )
 
     def test_mem0_tombstone_deleters_match_live_delete_sites(self):
-        """Drift ratchet: MEM0_TOMBSTONE_DELETERS must equal the six live
-        deleter tags used by the three production call sites of
+        """Drift ratchet: MEM0_TOMBSTONE_DELETERS must equal the seven live
+        deleter tags used by the four production call sites of
         mem0_tombstone.record_mem0_deletion_tombstones (summary_pool.
         enforce_summary_pool_cap, task_knowledge_sync._sweep_stale_mem0_pool,
-        server.tools.consolidate_memories).
+        server.tools.consolidate_memories, and the MCP delete_memory tool via
+        server/delete_tombstone.py).
 
         KNOWN LIMIT of this ratchet: it catches a RENAMED or REMOVED deleter
         tag (the live import breaks or the set comparison fails), but a
@@ -243,6 +245,7 @@ class TestMem0TombstoneDeleters:
         """
         from fused_memory.reconciliation.stages import memory_consolidator as mc
         from fused_memory.reconciliation.stages import task_knowledge_sync as tks
+        from fused_memory.server import delete_tombstone
         from fused_memory.server import tools as srv_tools
 
         expected = {
@@ -252,8 +255,21 @@ class TestMem0TombstoneDeleters:
             tks._STAGE2_CYCLE_SUMMARY_TRIM_SOURCE,
             mc._STAGE1_CYCLE_SUMMARY_TRIM_SOURCE,
             srv_tools._CONSOLIDATE_SOURCE,
+            delete_tombstone.MCP_DELETE_MEMORY_DELETER,
         }
         assert set(m.MEM0_TOMBSTONE_DELETERS) == expected
+        assert m.MCP_DELETE_MEMORY_DELETER == delete_tombstone.MCP_DELETE_MEMORY_DELETER
+        assert m.MCP_DELETE_MEMORY_DELETER in m.MEM0_TOMBSTONE_DELETERS
+
+
+class TestFormatMem0TombstoneDeleters:
+    """format_mem0_tombstone_deleters() is the one prompt rendering of
+    MEM0_TOMBSTONE_DELETERS that every recon prompt site interpolates."""
+
+    def test_renders_each_deleter_backticked_in_declared_order(self):
+        assert m.format_mem0_tombstone_deleters().split(', ') == [
+            f'`{deleter}`' for deleter in m.MEM0_TOMBSTONE_DELETERS
+        ]
 
 
 class _OneTombstoneReader:
@@ -281,10 +297,12 @@ def _sole_swept_id_flag() -> dict:
 
 
 class TestSweepDeletionGuardBenignSetIsTheDeleterTuple:
-    """sweep_deletion_guard's benign-deleter set IS MEM0_TOMBSTONE_DELETERS
-    (task 5271): every documented deleter clears a flag, and a deleter outside
-    the tuple does not.  Imports the guard lazily, per this file's import-light
-    idiom."""
+    """sweep_deletion_guard's documented-deleter set IS MEM0_TOMBSTONE_DELETERS
+    (task 5271): every documented deleter clears a flag for an ORDINARY
+    victim, and a deleter outside the tuple does not.  The one exception, an
+    MCP delete of a protected mirror, is pinned in
+    tests/reconciliation/test_sweep_deletion_guard.py.  Imports the guard
+    lazily, per this file's import-light idiom."""
 
     @pytest.mark.parametrize('deleter', m.MEM0_TOMBSTONE_DELETERS)
     @pytest.mark.asyncio
@@ -403,18 +421,17 @@ class TestRenderMarkerLifecycleSection:
 
 
 class TestRenderSuppressionSchemaSection:
-    """render_suppression_schema_section() renders the canonical suppression
-    record schema faithful to stage1.py:498-560."""
+    """render_suppression_schema_section() describes suppression records as
+    operator-only recon_ledger rows (task 4863)."""
 
     def test_returns_non_empty_str(self):
         assert isinstance(m.render_suppression_schema_section(), str)
         assert m.render_suppression_schema_section()
 
-    def test_contains_canonical_schema_tokens(self):
+    def test_names_the_ledger_record_kind(self):
         text = m.render_suppression_schema_section()
-        assert 'stage1_flag_suppression' in text
-        assert 'metadata.task_id' in text
-        assert 'metadata.flag_types' in text
+        assert STAGE1_FLAG_SUPPRESSION_KIND in text
+        assert 'recon_ledger' in text
 
     def test_contains_scoped_vs_blanket_semantics(self):
         text = m.render_suppression_schema_section()
@@ -452,23 +469,11 @@ class TestRenderCycleSummarySection:
         assert m.STAGE2_CYCLE_SUMMARY_RECON_POOL == 'stage2_cycle_summary'
 
     def test_tombstone_claim_names_its_deleters(self):
-        """The scoped claim is single-sourced from MEM0_TOMBSTONE_DELETERS.
-
-        Deliberately stronger than a per-element `deleter in text` loop:
-        that form is satisfied by ANY ordering, duplication, or scattering
-        of the tags, so it can only fail if the f-string interpolation is
-        deleted outright — it carries almost no regression signal. Asserting
-        the exact backtick-wrapped, comma-joined, in-declared-order
-        substring instead also catches a reordering, a gap opened up by an
-        unrelated edit landing mid-list, or the render switching away from
-        MEM0_TOMBSTONE_DELETERS as its source, while still failing closed if
-        the interpolation is deleted entirely.
-        """
-        text = m.render_cycle_summary_section()
-        expected_deleters_str = ', '.join(f'`{deleter}`' for deleter in m.MEM0_TOMBSTONE_DELETERS)
-        assert expected_deleters_str in text, (
-            f'Expected the exact ordered, comma-joined deleter list '
-            f'{expected_deleters_str!r} in render_cycle_summary_section()'
+        """The rendered section contains the shared deleter list exactly, so a
+        reorder, a gap or a switch away from the shared source fails."""
+        deleters = m.format_mem0_tombstone_deleters()
+        assert deleters in m.render_cycle_summary_section(), (
+            f'Expected the shared deleter list {deleters!r} in render_cycle_summary_section()'
         )
 
 
@@ -660,6 +665,75 @@ class TestPremiseLint:
             # setattr, not a direct attribute assignment, so this stays pyright-clean
             # (a direct assignment on a frozen dataclass is reportAttributeAccessIssue).
             setattr(v, 'premise', 'mutated')  # noqa: B010
+
+
+class TestMarkerDeletionPremise:
+    """The rule flags "Stage 3 / remediation / the LLM deletes a marker"
+    within one clause. A clause ends at `.`, `;`, a newline or a negation cue
+    (not/never/n't); a line break inside the subject or marker name does not
+    end it."""
+
+    INVARIANT = 'markers_deleted_only_by_gc'
+
+    def _invariants(self, text: str) -> set[str]:
+        return {v.invariant for v in m.premise_lint(text)}
+
+    @pytest.mark.parametrize(
+        'claim',
+        [
+            'The LLM removes the stage1_flag_marker once resolved.',
+            'Remediation purges the flag_for_stage2 records.',
+            'stage3 clears the marker',
+            'Stage\n3 deletes the marker.',
+            'Stage 3 deletes the flag\nmarker.',
+            'Stage 3 deletes the stale entries and the marker.',
+        ],
+    )
+    def test_flags_the_claim(self, claim):
+        assert self.INVARIANT in self._invariants(claim)
+
+    @pytest.mark.parametrize(
+        'text',
+        [
+            'Stage 3 remediation does not delete the flag marker.',
+            "Stage 3 remediation doesn't remove the marker.",
+            'Stage 3 never clears the stage1_flag_marker.',
+            'Stage 3 deletes the stale task, not the marker.',
+            'Stage 3 remediation deletes the task; GC later deletes the marker.',
+            'GC deletes the marker after Stage 3 runs.',
+            'Stage 3 remediation runs\nGC deletes the marker on terminal task.',
+        ],
+    )
+    def test_does_not_flag(self, text):
+        assert self.INVARIANT not in self._invariants(text)
+
+    BUDGET_SECONDS = 1.0
+
+    @pytest.mark.parametrize(
+        ('near_miss', 'length'),
+        [
+            ('stage 3 deletes ', 4_800),
+            ('stage 3 ', 40_000),
+        ],
+        ids=['subject-verb-pairs', 'subjects'],
+    )
+    def test_lint_time_is_linear_in_clause_length(self, near_miss, length):
+        """`premise_lint` runs synchronously on the `submit_task` path; the
+        real claim in the clause after the near-misses pins correctness
+        alongside cost."""
+        text = (
+            near_miss * (length // len(near_miss))
+            + '. '
+            + 'Stage 3 remediation deletes the flag marker.'
+        )
+        started = time.perf_counter()
+        invariants = self._invariants(text)
+        elapsed = time.perf_counter() - started
+        assert self.INVARIANT in invariants
+        assert elapsed < self.BUDGET_SECONDS, (
+            f'premise_lint took {elapsed:.3f}s on {len(text)} characters '
+            f'(budget {self.BUDGET_SECONDS}s)'
+        )
 
 
 class TestNegativeProbeSetPremise:

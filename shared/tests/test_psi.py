@@ -15,6 +15,8 @@ from typing import Any
 
 import pytest
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 # ---------------------------------------------------------------------------
 # Helpers / fixtures (same shapes as sampler/tests/test_load_metrics.py)
 # ---------------------------------------------------------------------------
@@ -162,6 +164,65 @@ class TestParsePressureFileBothWindows:
         }
 
 
+class TestParsePressureTotals:
+    """The cumulative ``total=`` stall (µs) — a second projection of one scan.
+
+    PRD ``plans/per-consumer-resource-recording-prd.md`` D7 reads cgroup
+    pressure files for their totals; ``parse_pressure_file`` keeps its
+    four-key averages shape, pinned by the classes above.
+    """
+
+    def test_both_lines(self):
+        from shared.psi import parse_pressure_totals
+
+        assert parse_pressure_totals(PSI_CPU_TEXT) == {
+            'some_total': 123456,
+            'full_total': 9876,
+        }
+
+    def test_missing_full_line_defaults_to_zero(self):
+        from shared.psi import parse_pressure_totals
+
+        assert parse_pressure_totals(PSI_MEM_TEXT) == {
+            'some_total': 654321,
+            'full_total': 0,
+        }
+
+    @pytest.mark.parametrize(
+        'text',
+        ['', 'garbage line\n', 'some avg10=1.50 avg60=0.20 avg300=0.10\n', 'total=5\n'],
+    )
+    def test_no_total_returns_none(self, text):
+        from shared.psi import parse_pressure_totals
+
+        assert parse_pressure_totals(text) is None
+
+    def test_averages_are_never_mistaken_for_totals(self):
+        from shared.psi import parse_pressure_totals
+
+        assert parse_pressure_totals(
+            'some avg10=1.00 avg60=2.00 avg300=3.00 total=5\n'
+        ) == {'some_total': 5, 'full_total': 0}
+
+    def test_averages_shape_is_unchanged_by_the_totals_projection(self):
+        from shared.psi import parse_pressure_file
+
+        for text in (PSI_CPU_TEXT, PSI_MEM_TEXT, PSI_IO_TEXT):
+            result = parse_pressure_file(text)
+            assert result is not None
+            assert set(result) == {
+                'some_avg10',
+                'some_avg60',
+                'full_avg10',
+                'full_avg60',
+            }
+
+    def test_exported(self):
+        import shared.psi
+
+        assert 'parse_pressure_totals' in shared.psi.__all__
+
+
 class TestPsiSampleV2Fields:
     """PRD `plans/load-throttle-harmonisation-prd.md` §6.1 — the v2 field surface.
 
@@ -182,6 +243,8 @@ class TestPsiSampleV2Fields:
         'own_read_ok',
         # Ruling D17 (task 3353) appends the 60 s CPU window by the same rule.
         'cpu_some60',
+        # Task 11899 appends the io "full" avg10 by the same rule.
+        'io_full10',
     )
 
     def test_v1_construction_still_works_and_v2_fields_default(self):
@@ -200,6 +263,7 @@ class TestPsiSampleV2Fields:
         assert sample.own_cgroup == ''
         assert sample.own_read_ok is False
         assert sample.cpu_some60 == 0.0
+        assert sample.io_full10 == 0.0
 
     def test_v2_fields_settable_by_keyword(self):
         from shared.psi import PsiSample
@@ -248,16 +312,18 @@ def _saturation_cfg():
     """Duck-typed cfg stub in the v2 CODE-DEFAULT shape (PRD §6.2).
 
     ``cpu_some_avg10``, ``runqueue_ratio`` and ``own_cpu_some_avg10`` are
-    ``None`` — off by code default (D1, D2). A test that needs an arm switched
-    on says so explicitly via ``_configured_cfg``, which is why the 85.0 that
-    used to live here now appears only where an operator-set cpu arm is the
-    thing under test.
+    ``None`` — off by code default (D1, D2). ``io_some_avg10`` is ``None`` too:
+    the gate judges I/O by ``io_full_avg10`` (ruling 2026-11-26, task 11899).
+    A test that needs an arm switched on says so explicitly via
+    ``_configured_cfg``, which is why the 85.0 that used to live here now
+    appears only where an operator-set cpu arm is the thing under test.
     """
     return types.SimpleNamespace(
         cpu_some_avg10=None,
         mem_some_avg10=15.0,
         mem_full_avg10=3.0,
-        io_some_avg10=40.0,
+        io_full_avg10=8.0,
+        io_some_avg10=None,
         runqueue_ratio=None,
         own_cpu_some_avg10=None,
     )
@@ -363,17 +429,18 @@ class TestPsiSampleSaturated:
         )
         assert sample.saturated(_saturation_cfg()) is True
 
-    def test_io_some_only_trips_saturation(self):
-        from shared.psi import PsiSample
+    def test_io_full_only_trips_saturation(self):
+        assert _healthy_sample(io_full10=8.0).saturated(_saturation_cfg()) is True
 
-        sample = PsiSample(
-            cpu_some10=50.0,
-            mem_some10=10.0,
-            mem_full10=2.0,
-            io_some10=40.0,
-            read_ok=True,
-        )
-        assert sample.saturated(_saturation_cfg()) is True
+    def test_high_io_some_with_low_io_full_does_not_trip_by_default(self):
+        """Ruling 2026-11-26: on a busy host io "some" measures occupancy."""
+        sample = _healthy_sample(io_some10=99.0, io_full10=1.0)
+        assert sample.saturated(_saturation_cfg()) is False
+
+    def test_io_some_trips_when_an_operator_configures_it(self):
+        """The ruling turns the io_some arm off by default; it does not remove it."""
+        sample = _healthy_sample(io_some10=40.0)
+        assert sample.saturated(_configured_cfg(io_some_avg10=40.0)) is True
 
     def test_all_under_threshold_not_saturated(self):
         from shared.psi import PsiSample
@@ -403,11 +470,13 @@ class TestPsiSampleSaturated:
             mem_full10=99.0,
             io_some10=99.0,
             read_ok=False,
+            io_full10=99.0,
         )
         zero_threshold_cfg = types.SimpleNamespace(
             cpu_some_avg10=0.0,
             mem_some_avg10=0.0,
             mem_full_avg10=0.0,
+            io_full_avg10=0.0,
             io_some_avg10=0.0,
         )
         assert sample.saturated(zero_threshold_cfg) is False
@@ -504,6 +573,7 @@ class TestTrippingMetric:
         'runqueue_ratio',
         'own_cpu_some_avg10',
         'mem_some_avg10',
+        'io_full_avg10',
         'io_some_avg10',
         'cpu_some_avg10',
     )
@@ -511,6 +581,7 @@ class TestTrippingMetric:
     def _all_arms_cfg(self):
         return _configured_cfg(
             cpu_some_avg10=85.0,
+            io_some_avg10=40.0,
             runqueue_ratio=4.0,
             own_cpu_some_avg10=50.0,
         )
@@ -520,6 +591,7 @@ class TestTrippingMetric:
             cpu_some10=99.0,
             mem_some10=99.0,
             mem_full10=99.0,
+            io_full10=99.0,
             io_some10=99.0,
             runqueue_ratio=9.0,
             own_cpu_some10=99.0,
@@ -538,6 +610,16 @@ class TestTrippingMetric:
         cfg = _configured_cfg(runqueue_ratio=4.0)
         assert sample.tripping_metric(cfg) == 'mem_full_avg10'
 
+    def test_io_full_reports_io_full_avg10(self):
+        sample = _healthy_sample(io_full10=9.0)
+        assert sample.tripping_metric(_saturation_cfg()) == 'io_full_avg10'
+
+    def test_the_rank_names_every_arm(self):
+        """The walk below covers every arm only if the rank names them all."""
+        from shared.psi import ARM_FIELDS
+
+        assert set(self.D10_RANK) == ARM_FIELDS
+
     @pytest.mark.parametrize('dropped', range(len(D10_RANK)))
     def test_walks_the_whole_rank_from_the_top(self, dropped):
         """Every arm over its threshold, then removed one at a time from the
@@ -547,6 +629,7 @@ class TestTrippingMetric:
             'runqueue_ratio': {'runqueue_ratio': 0.0},
             'own_cpu_some_avg10': {'own_cpu_some10': 0.0},
             'mem_some_avg10': {'mem_some10': 0.0},
+            'io_full_avg10': {'io_full10': 0.0},
             'io_some_avg10': {'io_some10': 0.0},
         }
         overrides = {}
@@ -699,13 +782,17 @@ class TestReadRunqueueRatio:
 
 
 # PRD `plans/load-throttle-harmonisation-prd.md` §6.3 is the SINGLE HOME of
-# these two cgroup shapes; reify's rho2 builds the same strings on the bash
+# these cgroup shapes; reify's rho2 builds the same strings on the bash
 # side, so the two implementations are pinned against one table rather than
 # against each other (INV-5, accepted with executed parity as the mirror).
 # Constructed here exactly as that table spells them.
 CGROUP_UNDER_SLICE = (
     '0::/user.slice/user-1000.slice/user@1000.service/'
     'df.slice/df-x.slice/df-verify-x-0123456789ab.scope\n'
+)
+CGROUP_IN_GOVERNED_SUB_SLICE = (
+    '0::/user.slice/user-1000.slice/user@1000.service/'
+    'df.slice/df-x.slice/df-x-governed.slice/df-x-governed-agents.slice/run-u1.scope\n'
 )
 CGROUP_NO_SLICE = (
     '0::/user.slice/user-1000.slice/user@1000.service/app.slice/orchestrator-x.service\n'
@@ -714,6 +801,12 @@ CGROUP_NO_SLICE = (
 SLICE_PATH = '/user.slice/user-1000.slice/user@1000.service/df.slice/df-x.slice'
 SCOPE_PATH = f'{SLICE_PATH}/df-verify-x-0123456789ab.scope'
 UNIT_PATH = '/user.slice/user-1000.slice/user@1000.service/app.slice/orchestrator-x.service'
+# plans/per-consumer-resource-recording-prd.md D10 is the home of the daemon-subgroup shape.
+CGROUP_IN_DAEMON_SUBGROUP = (
+    '0::/user.slice/user-1000.slice/user@1000.service/'
+    'df.slice/df-x.slice/orchestrator-x.service/daemon\n'
+)
+DAEMON_PATH = f'{SLICE_PATH}/orchestrator-x.service/daemon'
 
 
 @pytest.fixture(autouse=True)
@@ -727,7 +820,7 @@ def _clear_own_cgroup_cache():
 
 
 class TestResolveOwnCgroup:
-    """PRD §6.3 rows 1-2: parse the 0:: path, walk leaf-upward for
+    """PRD §6.3 rows 1, 2 and 4: parse the 0:: path, walk leaf-upward for
     df-<project_id>.slice, else the leaf itself; derive the sysfs path."""
 
     def _cgroup_file(self, tmp_path, text, name='cgroup'):
@@ -749,6 +842,19 @@ class TestResolveOwnCgroup:
         assert own.path.endswith('df-x.slice')
         assert own.pressure_path == tmp_path / 'sys' / SLICE_PATH.lstrip('/') / 'cpu.pressure'
 
+    def test_row_4_governed_sub_slice_resolves_to_the_project_slice(self, tmp_path):
+        """§6.3 row 4 — the project slice, not the nearer governed sub-slice."""
+        from shared.psi import resolve_own_cgroup
+
+        own = resolve_own_cgroup(
+            'x',
+            proc_cgroup_path=self._cgroup_file(tmp_path, CGROUP_IN_GOVERNED_SUB_SLICE),
+            cgroup_root=tmp_path / 'sys',
+        )
+
+        assert own.path == SLICE_PATH
+        assert own.pressure_path == tmp_path / 'sys' / SLICE_PATH.lstrip('/') / 'cpu.pressure'
+
     def test_row_2_falls_back_to_the_leaf_unit(self, tmp_path):
         """§6.3 row 2 — no ancestor matches, so the leaf wins."""
         from shared.psi import resolve_own_cgroup
@@ -761,6 +867,30 @@ class TestResolveOwnCgroup:
 
         assert own.path == UNIT_PATH
         assert own.pressure_path == tmp_path / 'sys' / UNIT_PATH.lstrip('/') / 'cpu.pressure'
+
+    def test_daemon_subgroup_resolves_to_the_project_slice(self, tmp_path):
+        from shared.psi import resolve_own_cgroup
+
+        own = resolve_own_cgroup(
+            'x',
+            proc_cgroup_path=self._cgroup_file(tmp_path, CGROUP_IN_DAEMON_SUBGROUP),
+            cgroup_root=tmp_path / 'sys',
+        )
+
+        assert own.path == SLICE_PATH
+        assert own.pressure_path == tmp_path / 'sys' / SLICE_PATH.lstrip('/') / 'cpu.pressure'
+
+    def test_daemon_subgroup_without_project_id_resolves_to_the_raw_leaf(self, tmp_path):
+        """The raw leaf is what the harness hands the slice weight step."""
+        from shared.psi import resolve_own_cgroup
+
+        own = resolve_own_cgroup(
+            None,
+            proc_cgroup_path=self._cgroup_file(tmp_path, CGROUP_IN_DAEMON_SUBGROUP),
+            cgroup_root=tmp_path / 'sys',
+        )
+
+        assert own.path == DAEMON_PATH
 
     def test_none_project_id_resolves_to_the_leaf(self, tmp_path):
         from shared.psi import resolve_own_cgroup
@@ -797,6 +927,21 @@ class TestResolveOwnCgroup:
         )
 
         assert own.path == '/user.slice/df.slice/df-dark_factory.slice'
+
+    def test_dashed_project_id_resolves_to_the_shared_rule_slice(self, tmp_path):
+        from shared.psi import resolve_own_cgroup
+
+        text = (
+            '0::/user.slice/user-1000.slice/user@1000.service/'
+            'df.slice/df-my_proj.slice/df-verify-x-0123abcd-0123456789ab.scope\n'
+        )
+        own = resolve_own_cgroup(
+            'my-proj',
+            proc_cgroup_path=self._cgroup_file(tmp_path, text),
+            cgroup_root=tmp_path / 'sys',
+        )
+
+        assert own.path.endswith('/df-my_proj.slice')
 
     def test_prefers_the_v2_line_on_a_hybrid_host(self, tmp_path):
         """Tolerance for co-present cgroup-v1 lines. Explicitly NOT a §6.3
@@ -1106,6 +1251,7 @@ class TestReadPsiSampleHappyPath:
         assert sample.mem_some10 == pytest.approx(1.23)
         assert sample.mem_full10 == 0.0
         assert sample.io_some10 == pytest.approx(0.75)
+        assert sample.io_full10 == pytest.approx(0.45)
 
     def test_saturated_reflects_injected_values(self):
         from shared.psi import read_psi_sample
@@ -1136,6 +1282,7 @@ class TestReadPsiSampleFailOpen:
             cpu_some_avg10=0.0,
             mem_some_avg10=0.0,
             mem_full_avg10=0.0,
+            io_full_avg10=0.0,
             io_some_avg10=0.0,
         )
 
@@ -1146,6 +1293,7 @@ class TestReadPsiSampleFailOpen:
         assert sample.mem_some10 == 0.0
         assert sample.mem_full10 == 0.0
         assert sample.io_some10 == 0.0
+        assert sample.io_full10 == 0.0
         assert sample.saturated(self._zero_threshold_cfg()) is False
 
     def test_reader_raises_file_not_found_fails_open(self):
@@ -1244,6 +1392,7 @@ class TestReadPsiSampleV2Composition:
         assert sample.mem_some10 == pytest.approx(1.23)
         assert sample.mem_full10 == 0.0
         assert sample.io_some10 == pytest.approx(0.75)
+        assert sample.io_full10 == pytest.approx(0.45)
         assert sample.runqueue_read_ok is True
         assert sample.runqueue_ratio == pytest.approx(64 / len(os.sched_getaffinity(0)))
         assert sample.own_read_ok is True
@@ -1263,6 +1412,7 @@ class TestReadPsiSampleV2Composition:
         assert sample.mem_some10 == 0.0
         assert sample.mem_full10 == 0.0
         assert sample.io_some10 == 0.0
+        assert sample.io_full10 == 0.0
         assert sample.runqueue_read_ok is True
         assert sample.runqueue_ratio > 0
         assert sample.own_read_ok is True
@@ -1387,3 +1537,37 @@ class TestLiveSignal:
         )
         assert sample.own_cgroup
         assert live.startswith(sample.own_cgroup)
+
+
+class TestCpuSome10OrNone:
+    """The one mapping from a sample to host CPU pressure as a ledger records it."""
+
+    @staticmethod
+    def _sample(cpu_some10: float, *, read_ok: bool):
+        from shared.psi import PsiSample
+
+        return PsiSample(cpu_some10=cpu_some10, mem_some10=0.0, mem_full10=0.0, io_some10=0.0, read_ok=read_ok)
+
+    def test_a_healthy_read_maps_to_its_cpu_some10(self):
+        from shared.psi import cpu_some10_or_none
+
+        assert cpu_some10_or_none(self._sample(12.5, read_ok=True)) == 12.5
+
+    def test_a_real_idle_reading_is_kept_as_zero(self):
+        from shared.psi import cpu_some10_or_none
+
+        value = cpu_some10_or_none(self._sample(0.0, read_ok=True))
+
+        assert value == 0.0
+        assert value is not None
+
+    @pytest.mark.parametrize('cpu_some10', [0.0, 3.25, 99.0])
+    def test_a_failed_read_maps_to_none_never_zero(self, cpu_some10):
+        from shared.psi import cpu_some10_or_none
+
+        assert cpu_some10_or_none(self._sample(cpu_some10, read_ok=False)) is None
+
+    def test_it_is_public(self):
+        import shared.psi
+
+        assert 'cpu_some10_or_none' in shared.psi.__all__

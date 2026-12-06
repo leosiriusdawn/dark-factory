@@ -13,6 +13,10 @@ The fix: when ``config.verify_cold_preprovision_command`` is non-empty,
 ``_run_cmd`` BEFORE the concurrent test/lint/type gather, gated on ``is_cold``,
 so the venv is populated before the racing commands spawn.
 
+Each test gets a fresh ``verify._PREPROVISION_COALESCER``; the ``expired_ttl``
+fixture installs one whose done markers are always stale, so only a worktree
+held in use by a running verify can coalesce (task 12725).
+
 These tests reuse test_verify_sequential_lint_first.py's
 ``patch('orchestrator.verify._run_cmd', side_effect=fake_cmd)`` seam: fake_cmd
 records every ``(cmd, cwd)`` in invocation order and returns
@@ -26,12 +30,21 @@ from __future__ import annotations
 import asyncio
 import logging
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from orchestrator import verify
-from orchestrator.config import OrchestratorConfig
+from orchestrator.config import ModuleConfig, OrchestratorConfig
+from orchestrator.verify_preprovision_coalescer import PreprovisionCoalescer
+from orchestrator.verify_runner import (
+    MergeVerifySpec,
+    UnscopedTypecheckSpec,
+    VerifyCommand,
+    run_merge_verify_on_worktree,
+)
+
+pytestmark = pytest.mark.medium
 
 # Distinct tokens so the spy can attribute each _run_cmd invocation to a leg.
 # Mirror the ACTUAL deployed command (dark-factory-orchestrator.yaml) so the test
@@ -42,6 +55,7 @@ TEST_CMD = 'echo TESTLEG'
 LINT_CMD = 'echo LINTLEG'
 TYPE_CMD = 'echo TYPELEG'
 _CHECK_TOKENS = ('TESTLEG', 'LINTLEG', 'TYPELEG')
+DEFECT = 'followup:5656:esc-5656-5-preprovision-ttl'
 
 
 def _is_provision(cmd: str) -> bool:
@@ -80,6 +94,33 @@ def _spy(invoked: list[tuple[str, Path]], *, provision_rc: int = 0, provision_ou
     return fake_cmd
 
 
+def _scoped_merge_fanout(
+    worktree: Path, *, modules: int, cap: int,
+) -> tuple[OrchestratorConfig, list[ModuleConfig]]:
+    """A merge fan-out of *modules* cold modules, at most *cap* running at once."""
+    (worktree / 'conftest.py').write_text('# root\n')
+    config = OrchestratorConfig(
+        project_root=worktree,
+        concurrent_verify=False,
+        merge_verify_max_concurrent_modules=cap,
+        verify_cold_preprovision_command=PROVISION_CMD,
+    )
+    module_configs = [
+        ModuleConfig(prefix=f'mod{i}', test_command=f'echo TESTLEG mod{i}')
+        for i in range(modules)
+    ]
+    return config, module_configs
+
+
+async def _run_scoped_merge_fanout(
+    worktree: Path, config: OrchestratorConfig, module_configs: list[ModuleConfig],
+) -> verify.VerifyResult:
+    return await verify.run_scoped_verification(
+        worktree, config, module_configs,
+        task_files=['conftest.py'], role='merge', is_merge_verify=True,
+    )
+
+
 def _make_warm_worktree(tmp_path: Path) -> Path:
     """A worktree that ``_is_verify_cold`` classifies WARM (``.task/verify_warmed``)."""
     task_dir = tmp_path / '.task'
@@ -89,24 +130,13 @@ def _make_warm_worktree(tmp_path: Path) -> Path:
 
 
 @pytest.fixture(autouse=True)
-def _reset_preprovision_guard():
-    """Clear the module-level coalescing guard so each test is hermetic.
+def _fresh_preprovision_coalescer(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(verify, '_PREPROVISION_COALESCER', PreprovisionCoalescer())
 
-    The guard is keyed by resolved worktree path and pytest ``tmp_path`` is
-    unique per test, so keys never collide — but clearing keeps tests
-    independent regardless of ordering.  Tolerant of the guard not existing yet
-    (the RED steps before the impl lands) via ``getattr`` so those tests fail on
-    their own assertion, not a fixture AttributeError.
-    """
-    def _clear() -> None:
-        for name in ('_PREPROVISION_LOCKS', '_PREPROVISION_DONE'):
-            obj = getattr(verify, name, None)
-            if obj is not None:
-                obj.clear()
 
-    _clear()
-    yield
-    _clear()
+@pytest.fixture
+def expired_ttl(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(verify, '_PREPROVISION_COALESCER', PreprovisionCoalescer(ttl=0.0))
 
 
 class TestColdPreprovisionCore:
@@ -258,3 +288,164 @@ class TestColdPreprovisionCoalesce:
         # Each call still ran its own three checks (2 calls × 3 legs = 6).
         assert len([c for c in invoked if _is_check(c)]) == 6, invoked
         assert all(r.passed for r in results), results
+
+
+class TestColdResetStillReprovisions:
+    """Once nothing holds a worktree in use, an expired marker re-provisions, so
+    a warm-lane path reset in place to cold gets a fresh install."""
+
+    @pytest.mark.asyncio
+    async def test_sequential_verifies_after_ttl_each_provision(
+        self, tmp_path: Path, expired_ttl: None,
+    ):
+        config = _make_config(tmp_path, preprovision=PROVISION_CMD)
+        invoked: list[tuple[str, Path]] = []
+        with patch('orchestrator.verify._run_cmd', side_effect=_spy(invoked)):
+            await verify.run_verification(tmp_path, config, is_merge_verify=True)
+            await verify.run_verification(tmp_path, config, is_merge_verify=True)
+
+        provisions = [c for (c, _) in invoked if _is_provision(c)]
+        assert provisions == [PROVISION_CMD, PROVISION_CMD], invoked
+
+
+class TestInUseWorktreeNeverReprovisions:
+    """A verify that starts after the TTL while its worktree is still in use
+    must not re-run the provision under the running ones (esc-5656-5): a second
+    ``npm ci`` deletes ``node_modules`` under a sibling's JS suite."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.defect(DEFECT)
+    async def test_module_admitted_after_ttl_while_sibling_in_flight_reuses_provision(
+        self, tmp_path: Path, expired_ttl: None,
+    ):
+        config, module_configs = _scoped_merge_fanout(tmp_path, modules=3, cap=2)
+        provisions = 0
+        mod0_running = asyncio.Event()
+        mod2_ran = asyncio.Event()
+
+        async def fake_cmd(cmd, cwd, timeout, env=None, log_path=None, **kwargs):
+            nonlocal provisions
+            if _is_provision(cmd):
+                provisions += 1
+            elif 'TESTLEG mod0' in cmd:
+                mod0_running.set()
+                await mod2_ran.wait()
+            elif 'TESTLEG mod1' in cmd:
+                await mod0_running.wait()
+            elif 'TESTLEG mod2' in cmd:
+                mod2_ran.set()
+            return 0, '', False
+
+        with patch('orchestrator.verify._run_cmd', side_effect=fake_cmd):
+            result = await _run_scoped_merge_fanout(tmp_path, config, module_configs)
+
+        assert provisions == 1
+        assert result.passed
+
+    @pytest.mark.asyncio
+    async def test_overlapping_run_verification_reuses_provision(
+        self, tmp_path: Path, expired_ttl: None,
+    ):
+        config = _make_config(tmp_path, preprovision=PROVISION_CMD)
+        provisions = 0
+        test_legs = 0
+        first_leg_running = asyncio.Event()
+        second_done = asyncio.Event()
+
+        async def fake_cmd(cmd, cwd, timeout, env=None, log_path=None, **kwargs):
+            nonlocal provisions, test_legs
+            if _is_provision(cmd):
+                provisions += 1
+            elif 'TESTLEG' in cmd:
+                test_legs += 1
+                if test_legs == 1:
+                    first_leg_running.set()
+                    await second_done.wait()
+                else:
+                    second_done.set()
+            return 0, '', False
+
+        with patch('orchestrator.verify._run_cmd', side_effect=fake_cmd):
+            first = asyncio.create_task(
+                verify.run_verification(tmp_path, config, is_merge_verify=True)
+            )
+            await first_leg_running.wait()
+            second = asyncio.create_task(
+                verify.run_verification(tmp_path, config, is_merge_verify=True)
+            )
+            results = await asyncio.gather(first, second)
+
+        assert provisions == 1
+        assert all(r.passed for r in results), results
+
+    @pytest.mark.asyncio
+    async def test_module_admitted_after_every_sibling_finished_reuses_fanout_provision(
+        self, tmp_path: Path, expired_ttl: None,
+    ):
+        config, module_configs = _scoped_merge_fanout(tmp_path, modules=2, cap=1)
+        invoked: list[tuple[str, Path]] = []
+
+        with patch('orchestrator.verify._run_cmd', side_effect=_spy(invoked)):
+            result = await _run_scoped_merge_fanout(tmp_path, config, module_configs)
+
+        assert [c for (c, _) in invoked if _is_provision(c)] == [PROVISION_CMD], invoked
+        assert result.passed
+
+    def test_holding_rejects_an_entry_point_whose_first_parameter_is_not_worktree(self):
+        async def run_from_root(project_root: Path) -> None:
+            return None
+
+        with pytest.raises(TypeError, match=r"run_from_root starts with 'project_root'"):
+            verify._holding_worktree_in_use(run_from_root)
+
+
+class TestRemoteMergeVerifyLegUsesDispatcherPreprovision:
+    """Task 6127: the remote ``verify-merge`` leg ran the HOST's pre-provision
+    command, because the spec carried none.  On a host whose own value is ''
+    the provision was a no-op, and the root type leg raced the test legs'
+    ``uv run`` venv creation (task 6021).  The dispatcher's command now rides
+    the spec and is applied onto the host config before the real
+    ``run_scoped_verification`` reaches ``_preprovision_shared_venv``."""
+
+    @pytest.mark.asyncio
+    async def test_dispatcher_command_provisions_before_every_check(self, tmp_path: Path):
+        host_config = OrchestratorConfig(
+            project_root=tmp_path,
+            concurrent_verify=True,
+            verify_cold_preprovision_command='',
+            merge_verify_workspace=False,
+            merge_verify_breadth='scoped',
+        )
+        spec = MergeVerifySpec(
+            verify_commands=(),
+            unscoped_typecheck=UnscopedTypecheckSpec(commands=()),
+            task_files=None,
+            verify_env={},
+            cold_timeout_secs=60.0,
+            global_verify_command=VerifyCommand(
+                prefix='',
+                test_command=TEST_CMD,
+                lint_command=LINT_CMD,
+                type_check_command=TYPE_CMD,
+            ),
+            verify_cold_preprovision_command=PROVISION_CMD,
+        )
+        gate_clean = MagicMock(
+            broken=False, timed_out=False, failing_subprojects=[], timed_out_subprojects=[],
+        )
+        invoked: list[tuple[str, Path]] = []
+        with patch('orchestrator.verify._run_cmd', side_effect=_spy(invoked)):
+            result = await run_merge_verify_on_worktree(
+                tmp_path, host_config, spec,
+                run_unscoped=AsyncMock(return_value=gate_clean),
+            )
+
+        provisions = [(c, cwd) for (c, cwd) in invoked if _is_provision(c)]
+        assert provisions == [(PROVISION_CMD, tmp_path)], (
+            f"the dispatcher's provision must run exactly once in the worktree: {invoked!r}"
+        )
+        checks_idx = [i for i, (c, _) in enumerate(invoked) if _is_check(c)]
+        assert checks_idx, f'the check legs must run: {invoked!r}'
+        provision_idx = invoked.index((PROVISION_CMD, tmp_path))
+        assert provision_idx < min(checks_idx), f'provision must precede every check: {invoked!r}'
+        assert result.passed is True

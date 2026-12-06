@@ -26,8 +26,11 @@ import pytest
 from escalation.merge_lane_resolution import (
     InvalidMergeLane,
     LaneChoice,
-    MergeLane,
+    MergeLaneName,
+    QueueAssignedLane,
+    SubmitterLane,
     resolve_merge_lane,
+    validate_relane_target,
     validate_requested_lane,
 )
 
@@ -35,15 +38,16 @@ from escalation.merge_lane_resolution import (
 # Cross-package orchestrator imports — mirrors test_merge_state_wiring.py's guard.
 # ---------------------------------------------------------------------------
 try:
-    from orchestrator.merge_queue import MERGE_LANES  # type: ignore[reportMissingImports]
+    from orchestrator.merge_lane.intake import MERGE_LANES, SUBMITTER_LANES
     _ORCHESTRATOR_AVAILABLE = True
 except ImportError:
     _ORCHESTRATOR_AVAILABLE = False
     MERGE_LANES: Any = None  # type: ignore[assignment,misc]
+    SUBMITTER_LANES = MERGE_LANES
 
 
 # MODULE-level, not per-class.  Both public functions do their
-# ``from orchestrator.merge_queue import ...`` INSIDE the function body (see
+# ``from orchestrator.merge_lane.worker import ...`` INSIDE the function body (see
 # that module's docstring for why the imports are runtime-only), so without
 # orchestrator installed EVERY test here raises ImportError rather than
 # skipping — a class-level guard on the one class that names ``MERGE_LANES``
@@ -92,11 +96,39 @@ class TestValidateRequestedLane:
             validate_requested_lane('higgh')
         err = excinfo.value
         assert err.value == 'higgh'
-        assert tuple(err.valid_lanes) == tuple(MERGE_LANES)
+        assert tuple(err.valid_lanes) == tuple(SUBMITTER_LANES)
 
     def test_invalid_merge_lane_is_a_value_error(self):
         """So a caller that does not know this type still catches it."""
         assert issubclass(InvalidMergeLane, ValueError)
+
+    def test_a_queue_assigned_lane_is_refused_distinctly(self):
+        """'docs' is a real lane, but only the queue assigns it (task 10996)."""
+        with pytest.raises(QueueAssignedLane) as excinfo:
+            validate_requested_lane('docs')
+        err = excinfo.value
+        assert isinstance(err, InvalidMergeLane)
+        assert err.value == 'docs'
+        assert tuple(err.valid_lanes) == tuple(SUBMITTER_LANES)
+
+    def test_an_unknown_lane_is_not_reported_as_queue_assigned(self):
+        with pytest.raises(InvalidMergeLane) as excinfo:
+            validate_requested_lane('higgh')
+        assert not isinstance(excinfo.value, QueueAssignedLane)
+
+
+class TestValidateRelaneTarget:
+    """A relane may name every lane, the queue-assigned one included."""
+
+    def test_every_merge_lane_is_a_valid_relane_target(self):
+        for lane in MERGE_LANES:
+            assert validate_relane_target(lane) == lane
+
+    @pytest.mark.parametrize('bad', ['higgh', '', None, 0])
+    def test_an_unknown_relane_target_raises(self, bad):
+        with pytest.raises(InvalidMergeLane) as excinfo:
+            validate_relane_target(bad)
+        assert tuple(excinfo.value.valid_lanes) == tuple(MERGE_LANES)
 
 
 class TestResolveMergeLanePrecedence:
@@ -151,6 +183,26 @@ class TestResolveMergeLanePrecedence:
         assert choice == LaneChoice(lane='normal', source='task_metadata')
 
 
+class TestUnavailableMetadataIsNotTheDefault:
+    """"We could not find out" is a different fact from "nothing asked"."""
+
+    def test_failed_read_reports_unavailable_and_still_fails_open(self):
+        choice = resolve_merge_lane(
+            requested=None, task_metadata={}, metadata_unavailable=True
+        )
+        assert choice == LaneChoice(lane='normal', source='unavailable')
+
+    def test_explicit_argument_outranks_the_unavailable_flag(self):
+        choice = resolve_merge_lane(
+            requested='high', task_metadata=None, metadata_unavailable=True
+        )
+        assert choice == LaneChoice(lane='high', source='argument')
+
+    def test_healthy_read_is_unaffected_by_the_flag_defaulting_false(self):
+        choice = resolve_merge_lane(requested=None, task_metadata={})
+        assert choice == LaneChoice(lane='normal', source='default')
+
+
 class TestLaneChoiceShape:
     def test_lane_choice_is_frozen(self):
         choice = resolve_merge_lane(requested='high', task_metadata=None)
@@ -169,6 +221,7 @@ class TestVocabularyIsNotForked:
             (None, {'merge_lane': 'high'}),
             (None, {'merge_lane': 'normal'}),
             (None, {'merge_lane': 'higgh'}),
+            (None, {'merge_lane': 'docs'}),
             (None, {'merge_lane': 42}),
             ('high', {'merge_lane': 'normal'}),
             ('normal', {'merge_lane': 'high'}),
@@ -176,27 +229,34 @@ class TestVocabularyIsNotForked:
     )
     def test_every_resolvable_lane_is_a_merge_lanes_member(self, requested, metadata):
         choice = resolve_merge_lane(requested=requested, task_metadata=metadata)
-        assert choice.lane in MERGE_LANES
+        assert choice.lane in SUBMITTER_LANES
 
-    def test_validate_accepts_exactly_the_merge_lanes_vocabulary(self):
-        for lane in MERGE_LANES:
+    def test_validate_accepts_exactly_the_submitter_lanes_vocabulary(self):
+        for lane in SUBMITTER_LANES:
             assert validate_requested_lane(lane) == lane
 
     def test_the_literal_alias_matches_the_runtime_vocabulary(self):
-        """``MergeLane`` is a STATIC copy of a runtime tuple — pin the two.
+        """``SubmitterLane`` is a STATIC copy of a runtime tuple — pin the two.
 
-        ``MERGE_LANES`` stays the single runtime source of truth and every
-        check in the module keys on it, but it is ``tuple[str, ...]`` and
-        carries no static information, so the module spells the vocabulary a
-        second time as a ``Literal`` to type the resolved lane.  Nothing in
-        the type system ties the two together; this assertion is what does.
+        ``SUBMITTER_LANES`` stays the single runtime source of truth, but
+        escalation cannot import orchestrator at module level, so the module
+        spells the vocabulary a second time as a ``Literal`` to type the
+        resolved lane.  Nothing in the type system ties the two together; this
+        assertion is what does.
         """
-        assert set(get_args(MergeLane)) == set(MERGE_LANES)
+        assert set(get_args(SubmitterLane)) == set(SUBMITTER_LANES)
+
+    def test_the_every_lane_literal_matches_the_runtime_vocabulary(self):
+        """``MergeLaneName`` is the same kind of static copy, of ``MERGE_LANES``, the queue-assigned lanes included."""
+        assert set(get_args(MergeLaneName)) == set(MERGE_LANES)
 
     def test_lane_source_vocabulary_is_closed(self):
         sources = {
             resolve_merge_lane(requested='high', task_metadata=None).source,
             resolve_merge_lane(requested=None, task_metadata={'merge_lane': 'high'}).source,
             resolve_merge_lane(requested=None, task_metadata={}).source,
+            resolve_merge_lane(
+                requested=None, task_metadata={}, metadata_unavailable=True
+            ).source,
         }
-        assert sources == {'argument', 'task_metadata', 'default'}
+        assert sources == {'argument', 'task_metadata', 'default', 'unavailable'}

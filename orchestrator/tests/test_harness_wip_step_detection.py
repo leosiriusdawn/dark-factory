@@ -16,11 +16,11 @@ new detection + prompt-surfacing machinery that fixes that:
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _git_fixtures import LIB_VARIABLE_SEED, seed_repo
 
 from orchestrator.agents.briefing import BriefingAssembler
 from orchestrator.agents.invoke import AgentResult
@@ -29,6 +29,8 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import WIP_SAFETY_COMMIT_PREFIXES, GitOps, _run, is_wip_safety_commit
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # step-1 RED: is_wip_safety_commit predicate + WIP_SAFETY_COMMIT_PREFIXES
@@ -107,19 +109,7 @@ class TestProducingSiteSubjectsStayRecognized:
 
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_init_repo(repo))
-    return repo
-
-
-async def _init_repo(repo: Path) -> None:
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'lib.py').write_text('x = 1\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial'], cwd=repo)
+    return seed_repo(tmp_path / 'repo', LIB_VARIABLE_SEED)
 
 
 @pytest.fixture
@@ -252,7 +242,7 @@ class TestDetectTipWipCommits:
         wip_sha = await git_ops.commit(wt, 'chore: save WIP before requeue rebase')
         assert wip_sha, 'Setup: expected a real commit to be made'
 
-        result = await workflow._detect_tip_wip_commits()
+        result = await workflow._detect_tip_wip_commits(workflow.plan)
 
         assert result == [
             {'sha': wip_sha, 'subject': 'chore: save WIP before requeue rebase'},
@@ -268,7 +258,7 @@ class TestDetectTipWipCommits:
         (wt / 'real.txt').write_text('real work\n')
         await git_ops.commit(wt, 'feat: GREEN — real implementation')
 
-        result = await workflow._detect_tip_wip_commits()
+        result = await workflow._detect_tip_wip_commits(workflow.plan)
 
         assert result == []
 
@@ -285,13 +275,13 @@ class TestDetectTipWipCommits:
         wip_sha = await git_ops.commit(wt, 'chore: save WIP before requeue rebase')
         assert wip_sha
 
-        workflow.plan = {
+        plan = {
             'task_id': '42',
             'prerequisites': [],
             'steps': [{'id': 'step-1', 'status': 'done', 'commit': wip_sha}],
         }
 
-        result = await workflow._detect_tip_wip_commits()
+        result = await workflow._detect_tip_wip_commits(plan)
 
         assert result == []
 
@@ -316,13 +306,13 @@ class TestDetectTipWipCommits:
         wip_sha = await git_ops.commit(wt, 'chore: save WIP before requeue rebase')
         assert wip_sha
 
-        workflow.plan = {
+        plan = {
             'task_id': '42',
             'prerequisites': [],
             'steps': [{'id': 'step-1', 'status': 'done', 'commit': wip_sha[:12]}],
         }
 
-        result = await workflow._detect_tip_wip_commits()
+        result = await workflow._detect_tip_wip_commits(plan)
 
         assert result == []
 
@@ -338,7 +328,7 @@ class TestDetectTipWipCommits:
         (wt / 'real.txt').write_text('real work\n')
         await git_ops.commit(wt, 'feat: GREEN — real implementation')
 
-        result = await workflow._detect_tip_wip_commits()
+        result = await workflow._detect_tip_wip_commits(workflow.plan)
 
         assert result == []
 
@@ -367,7 +357,7 @@ class TestDetectTipWipCommits:
         )
         assert wip1_sha and wip2_sha
 
-        result = await workflow._detect_tip_wip_commits()
+        result = await workflow._detect_tip_wip_commits(workflow.plan)
 
         assert result == [
             {'sha': wip2_sha, 'subject': 'chore: save WIP before inter-iteration rebase'},
@@ -394,7 +384,7 @@ class TestDetectTipWipCommits:
             side_effect=RuntimeError('boom'),
         )
 
-        result = await workflow._detect_tip_wip_commits()
+        result = await workflow._detect_tip_wip_commits(workflow.plan)
 
         assert result == []
 
@@ -404,7 +394,7 @@ class TestDetectTipWipCommits:
         artifacts.update_base_commit(wt_info.base_commit)
         workflow.worktree = None
 
-        result = await workflow._detect_tip_wip_commits()
+        result = await workflow._detect_tip_wip_commits(workflow.plan)
 
         assert result == []
 
@@ -414,7 +404,7 @@ class TestDetectTipWipCommits:
         artifacts.update_base_commit(wt_info.base_commit)
         workflow.git_ops = None  # type: ignore[assignment]
 
-        result = await workflow._detect_tip_wip_commits()
+        result = await workflow._detect_tip_wip_commits(workflow.plan)
 
         assert result == []
 
@@ -436,7 +426,7 @@ class TestDetectTipWipCommits:
         workflow.artifacts = artifacts
         workflow.plan = {'task_id': '42', 'steps': [], 'prerequisites': []}
 
-        result = await workflow._detect_tip_wip_commits()
+        result = await workflow._detect_tip_wip_commits(workflow.plan)
 
         assert result == []
 
@@ -682,7 +672,8 @@ class TestExecuteIterationsForwardsWipNotice:
         artifacts.stamp_plan_provenance(workflow.session_id)
         workflow.plan = artifacts.read_plan()
 
-        def _mark_step_done_side_effect(*args, **kwargs):
+        async def _mark_step_done_side_effect(_role, build_prompt, *args, **kwargs):
+            await build_prompt()
             artifacts.update_step_status('step-1', 'done', 'impl-commit-sha')
             return AgentResult(success=True, output='')
 

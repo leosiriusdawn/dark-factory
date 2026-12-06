@@ -7,12 +7,22 @@ on plain dicts with no harness, no journal, no event buffer and no tmp_path.
 
 from __future__ import annotations
 
+import json
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+
 import pytest
 
 from fused_memory.reconciliation.finding_task_escalation import (
     FINDING_TASK_ESCALATION_CATEGORY,
+    LIVENESS_UNKNOWN_DETAIL_KEY,
     build_finding_task_escalation_kwargs,
+    is_routable_task_id,
+    liveness_unknown_detail,
+    recent_conversion_suppresses_refile,
     resolve_finding_task_target,
+    routed_record_carries_finding,
+    routed_record_covers_finding,
 )
 
 
@@ -212,6 +222,51 @@ class TestResolveFindingTaskTargetPrecedence:
         assert resolve_finding_task_target(finding, 'dark_factory') == '4458'
 
 
+class TestRoutableTaskIdShape:
+    """Only an id that is safe as a queue key is routed.
+
+    The target id becomes part of a filename (`EscalationQueue.make_id` and
+    `submit`), so a separator, a cross-project ref, whitespace or a control
+    character must never reach the filer.
+    """
+
+    @pytest.mark.parametrize('task_id', ['4458', '4458.2', '1-2', 'abc_12', 'A9'])
+    def test_conservative_id_shapes_are_routable(self, task_id):
+        assert is_routable_task_id(task_id) is True
+
+    @pytest.mark.parametrize(
+        'task_id',
+        [
+            '', '../x', '../../4458', 'a/b', 'proj/4458', '..\\x', 'a\\b',
+            '.', '..', '-4458',
+            'reify:4458',
+            '44 58', '4458\n', '44\x0058',
+        ],
+    )
+    def test_unsafe_id_shapes_are_not_routable(self, task_id):
+        assert is_routable_task_id(task_id) is False
+
+    @pytest.mark.parametrize('task_id', ['../x', '../../4458', 'a/b', 'proj/4458', 'reify:4458'])
+    def test_bare_task_id_with_an_unsafe_shape_is_not_routed(self, task_id):
+        assert resolve_finding_task_target({'task_id': task_id}, 'dark_factory') is None
+
+    def test_unsafe_bare_id_falls_through_to_citations(self):
+        finding = {
+            'task_id': '../x',
+            'cited_tasks': [_citation('dark_factory', '4458')],
+        }
+        assert resolve_finding_task_target(finding, 'dark_factory') == '4458'
+
+    def test_unsafe_citation_does_not_block_a_later_good_one(self):
+        finding = {
+            'cited_tasks': [
+                _citation('dark_factory', 'a/b'),
+                _citation('dark_factory', '4458'),
+            ],
+        }
+        assert resolve_finding_task_target(finding, 'dark_factory') == '4458'
+
+
 def _finding_with_task() -> dict:
     """A realistic actionable Stage-3 finding naming a task id."""
     return {
@@ -235,6 +290,7 @@ class TestBuildFindingTaskEscalationKwargs:
             'project_id': 'dark_factory',
             'run_id': 'abcdef0123456789',
             'persistence': 4,
+            'finding_fingerprint': 'fp-a',
         }
         kwargs.update(over)
         return build_finding_task_escalation_kwargs(finding or _finding_with_task(), **kwargs)
@@ -259,14 +315,12 @@ class TestBuildFindingTaskEscalationKwargs:
     def test_filed_at_level_zero_so_no_orchestrator_l1_guard_can_be_hijacked(self):
         """Level 0, and this is load-bearing rather than cosmetic.
 
-        ``EscalationQueue.has_open_l1`` is LEVEL-1-ONLY, and the orchestrator
-        reads it as a "a human is already on this task" signal at guards that
-        divert or suppress real work — the external-dep-block, cross-repo and
-        substrate-flip filers, the orphan-L0 reaper's dismiss branch, and the
-        steward-completion / requeue-diversion checks in ``workflow.py``.  A
-        recon-authored L1 sitting on the task would answer YES to every one of
-        them, so a passive observation would start gating dispatch.  A level-0
-        record is invisible to all of them by construction.
+        The orchestrator's guards that divert or suppress real work on a
+        "a human is already on this task" signal read pending LEVEL-1 records
+        only, enumerated in the ``FINDING_TASK_ESCALATION_LEVEL`` comment block.
+        A recon-authored L1 sitting on the task could answer YES to them, so a
+        passive observation would start gating dispatch.  A level-0 record is
+        invisible to all of them by construction.
         """
         assert self._build()['level'] == 0
 
@@ -292,6 +346,7 @@ class TestBuildFindingTaskEscalationKwargs:
         assert detail['project_id'] == 'dark_factory'
         assert detail['persistence'] == 4
         assert detail['cited_tasks'] == finding['cited_tasks']
+        assert detail['finding_fingerprint'] == 'fp-a'
 
     def test_detail_survives_non_json_serialisable_finding_values(self):
         import json
@@ -327,13 +382,12 @@ class TestBuildFindingTaskEscalationKwargs:
         assert 'id' not in self._build()
 
     def test_dedupe_fingerprint_is_not_set(self):
-        # Nothing on the orchestrator queue folds on a fingerprint for this
-        # category; cross-cycle dedupe is the filer's own (level, category)
-        # pending-scan in `harness.py::_file_finding_task_escalation` -- NOT
-        # `has_open_l1`, which is level-1-only and would see nothing at all
-        # for these deliberately level-0 records.  Setting a fingerprint here
-        # risks unintended folding if a future submit_or_dedupe config ever
-        # names the category.
+        # The finding's identity rides in `detail`, not here: promotion by
+        # `orchestrator/harness.py::Harness._reap_orphan_l0_escalations` builds
+        # a NEW record and does not copy `dedupe_fingerprint`, so this field
+        # cannot carry identity across L0 -> L1.  Setting it would also risk
+        # unintended folding if a future submit_or_dedupe config ever names
+        # the category.
         payload = self._build()
         assert 'dedupe_fingerprint' not in payload
 
@@ -355,6 +409,184 @@ class TestBuildFindingTaskEscalationKwargs:
 
         payload = build_finding_task_escalation_kwargs(
             {}, task_id='4458', project_id='dark_factory', run_id='r', persistence=4,
+            finding_fingerprint='fp-a',
         )
         assert payload['task_id'] == '4458'
         json.loads(payload['detail'])
+
+    def test_detail_lists_its_own_target_when_the_target_liveness_is_unknown(self):
+        detail = json.loads(self._build(target_liveness_unknown=True)['detail'])
+        assert detail[LIVENESS_UNKNOWN_DETAIL_KEY] == ['4458']
+        assert detail['finding_fingerprint'] == 'fp-a'
+        assert detail['run_id'] == 'abcdef0123456789'
+
+    @pytest.mark.parametrize('over', [{}, {'target_liveness_unknown': False}])
+    def test_detail_omits_the_liveness_unknown_key_by_default(self, over):
+        payload = self._build(**over)
+        assert LIVENESS_UNKNOWN_DETAIL_KEY not in json.loads(payload['detail'])
+
+
+class TestLivenessUnknownDetail:
+    """The one shape both the recon-queue and the routed record carry."""
+
+    def test_lists_the_ids_sorted(self):
+        assert liveness_unknown_detail({'902', '777'}) == {
+            LIVENESS_UNKNOWN_DETAIL_KEY: ['777', '902'],
+        }
+
+    def test_no_ids_leaves_the_key_absent_rather_than_empty(self):
+        assert liveness_unknown_detail(frozenset()) == {}
+
+    def test_the_key_spelling_is_a_persisted_contract(self):
+        # Recon-queue records already on disk carry this spelling.
+        assert LIVENESS_UNKNOWN_DETAIL_KEY == 'liveness_unknown_task_ids'
+
+
+_REAPER_DETAIL_SUFFIX = '\n\n[note] originating worktree may be reaped; branch=task/4458'
+
+
+@dataclass
+class _PendingRecord:
+    category: str
+    level: int
+    detail: str
+
+
+def _record(fp: str | None = 'fp-a', **over) -> _PendingRecord:
+    """A pending routed record as `get_by_task` hands it to the coverage check."""
+    payload = build_finding_task_escalation_kwargs(
+        _finding_with_task(),
+        task_id='4458',
+        project_id='dark_factory',
+        run_id='r',
+        persistence=4,
+        finding_fingerprint=fp or '',
+    )
+    fields = {k: payload[k] for k in ('category', 'level', 'detail')}
+    fields.update(over)
+    return _PendingRecord(**fields)
+
+
+class TestRoutedRecordCoversFinding:
+    """Which pending record on a task absorbs a new routed finding."""
+
+    def test_level_zero_record_covers_the_same_finding(self):
+        assert routed_record_covers_finding(_record('fp-a'), 'fp-a') is True
+
+    def test_level_zero_record_does_not_cover_a_distinct_finding(self):
+        assert routed_record_covers_finding(_record('fp-a'), 'fp-b') is False
+
+    @pytest.mark.parametrize('fingerprint', ['fp-a', 'fp-b', ''])
+    def test_legacy_record_without_a_fingerprint_never_folds(self, fingerprint):
+        legacy = _record(detail=json.dumps({'finding_id': 'f-1'}))
+        assert routed_record_covers_finding(legacy, fingerprint) is False
+
+    @pytest.mark.parametrize(
+        'detail', ['', 'not json', '[]', json.dumps({'finding_fingerprint': 5})],
+    )
+    def test_unreadable_fingerprint_never_folds(self, detail):
+        assert routed_record_covers_finding(_record(detail=detail), 'fp-a') is False
+
+    def test_empty_query_fingerprint_never_matches_an_empty_stored_one(self):
+        assert routed_record_covers_finding(_record(''), '') is False
+
+    @pytest.mark.parametrize('fingerprint', ['fp-a', 'fp-b'])
+    def test_promoted_record_covers_every_finding(self, fingerprint):
+        promoted = _record('fp-a', level=1)
+        promoted.detail += _REAPER_DETAIL_SUFFIX
+        assert routed_record_covers_finding(promoted, fingerprint) is True
+
+    def test_level_two_record_covers_every_finding(self):
+        assert routed_record_covers_finding(_record('fp-a', level=2), 'fp-b') is True
+
+    @pytest.mark.parametrize('level', [0, 1])
+    def test_other_category_never_folds(self, level):
+        other = _record('fp-a', category='risk_identified', level=level)
+        assert routed_record_covers_finding(other, 'fp-a') is False
+
+
+class TestRoutedRecordCarriesFinding:
+    """Fingerprint identity of a routed record, at any level and in any status."""
+
+    @pytest.mark.parametrize('level', [0, 1])
+    def test_same_fingerprint_is_carried_at_any_level(self, level):
+        assert routed_record_carries_finding(_record('fp-a', level=level), 'fp-a') is True
+
+    def test_distinct_fingerprint_is_not_carried(self):
+        assert routed_record_carries_finding(_record('fp-a'), 'fp-b') is False
+
+    def test_other_category_is_not_carried(self):
+        other = _record('fp-a', category='risk_identified')
+        assert routed_record_carries_finding(other, 'fp-a') is False
+
+    def test_empty_query_fingerprint_never_matches_an_empty_stored_one(self):
+        assert routed_record_carries_finding(_record(''), '') is False
+
+    @pytest.mark.parametrize(
+        'detail',
+        [
+            '',
+            'not json',
+            '[]',
+            json.dumps({'finding_fingerprint': 5}),
+            json.dumps({'finding_id': 'f-1'}),
+        ],
+    )
+    def test_unreadable_or_legacy_detail_is_not_carried(self, detail):
+        assert routed_record_carries_finding(_record(detail=detail), 'fp-a') is False
+
+    def test_promoted_record_with_a_suffixed_detail_is_not_carried(self):
+        promoted = _record('fp-a', level=1)
+        promoted.detail += _REAPER_DETAIL_SUFFIX
+        assert routed_record_carries_finding(promoted, 'fp-a') is False
+
+
+@dataclass
+class _TerminalRecord:
+    resolution_class: str | None
+    resolved_at: object
+
+
+_NOW = datetime(2026, 11, 15, 12, 0, tzinfo=UTC)
+_WINDOW = timedelta(hours=24)
+
+
+def _suppresses(record: _TerminalRecord | None) -> bool:
+    return recent_conversion_suppresses_refile(
+        record, converted_class='converted', now=_NOW, window=_WINDOW,
+    )
+
+
+class TestRecentConversionSuppressesRefile:
+    """Whether the newest terminal routed record of a finding holds back its refile."""
+
+    def test_no_record_does_not_suppress(self):
+        assert _suppresses(None) is False
+
+    def test_fresh_conversion_suppresses(self):
+        fresh = (_NOW - timedelta(hours=1)).isoformat()
+        assert _suppresses(_TerminalRecord('converted', fresh)) is True
+
+    @pytest.mark.parametrize('age', [_WINDOW, _WINDOW + timedelta(seconds=1)])
+    def test_conversion_at_or_past_the_window_edge_does_not_suppress(self, age):
+        stale = (_NOW - age).isoformat()
+        assert _suppresses(_TerminalRecord('converted', stale)) is False
+
+    @pytest.mark.parametrize(
+        'resolution_class',
+        [None, 'benign', 'actionable', 'addressed', 'observation-consumed'],
+    )
+    def test_any_other_class_does_not_suppress(self, resolution_class):
+        fresh = (_NOW - timedelta(hours=1)).isoformat()
+        assert _suppresses(_TerminalRecord(resolution_class, fresh)) is False
+
+    @pytest.mark.parametrize('resolved_at', [None, '', 'garbage', 1763208000])
+    def test_unreadable_stamp_does_not_suppress(self, resolved_at):
+        assert _suppresses(_TerminalRecord('converted', resolved_at)) is False
+
+    @pytest.mark.parametrize(
+        ('age', 'suppresses'), [(timedelta(hours=1), True), (_WINDOW, False)],
+    )
+    def test_naive_stamp_reads_as_utc(self, age, suppresses):
+        naive = (_NOW - age).replace(tzinfo=None).isoformat()
+        assert _suppresses(_TerminalRecord('converted', naive)) is suppresses

@@ -27,6 +27,7 @@ import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -45,12 +46,57 @@ CREATE TABLE IF NOT EXISTS overrides (
     ttl_until     TEXT,
     created_at    TEXT NOT NULL,
     updated_at    TEXT NOT NULL,
+    source        TEXT NOT NULL DEFAULT 'operator',
     PRIMARY KEY (project_root, task_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_overrides_pinned
     ON overrides(project_root, pinned, pin_order);
 """
+
+
+_ADD_SOURCE_COLUMN = (
+    "ALTER TABLE overrides ADD COLUMN source TEXT NOT NULL DEFAULT 'operator'"
+)
+
+
+class OverrideSource(StrEnum):
+    """Who owns an overrides row.
+
+    An operator write always takes ownership.  The starvation watchdog only
+    ever creates a row where none exists and only ever deletes rows it still
+    owns, so it can never clobber or clear an operator's override.  The
+    main-health fix owner pins at the head and moves every other pin back one
+    place in order; it never takes over an operator row, and it does take
+    over a watchdog row.
+    """
+
+    OPERATOR = 'operator'
+    STARVATION_WATCHDOG = 'starvation_watchdog'
+    MAIN_HEALTH_FIX = 'main_health_fix'
+
+
+def _migrate_add_source_column(conn: sqlite3.Connection) -> None:
+    """Add ``source`` to a pre-ownership overrides table, idempotently.
+
+    fused-memory's override tools migrate the same file, so losing the race
+    to a concurrent ALTER ('duplicate column name') is success, not failure.
+    """
+    columns = {row[1] for row in conn.execute('PRAGMA table_info(overrides)')}
+    if 'source' in columns:
+        return
+    try:
+        conn.execute(_ADD_SOURCE_COLUMN)
+    except sqlite3.OperationalError as exc:
+        if 'duplicate column name' not in str(exc):
+            raise
+
+
+def _require_aware_ttl(ttl_until: datetime | None) -> None:
+    if ttl_until is not None and ttl_until.tzinfo is None:
+        raise ValueError(
+            'ttl_until must be timezone-aware; got a naive datetime'
+        )
 
 
 class PinOrderCollision(Exception):
@@ -75,20 +121,103 @@ class OverrideRow:
     pin_order: int | None
     reserve_now: bool
     ttl_until: datetime | None
+    source: OverrideSource
+
+
+_ROW_COLUMNS = 'boost_tier, pinned, pin_order, reserve_now, ttl_until, source'
 
 
 def _row_to_override(row: Any) -> OverrideRow:
-    """Convert a sqlite3 Row to an OverrideRow."""
-    boost_tier, pinned, pin_order, reserve_now, ttl_until = (
-        row[0], row[1], row[2], row[3], row[4]
-    )
+    """Convert a sqlite3 row selected as ``_ROW_COLUMNS`` to an OverrideRow."""
+    boost_tier, pinned, pin_order, reserve_now, ttl_until, source = row
     return OverrideRow(
         boost_tier=boost_tier,
         pinned=bool(pinned),
         pin_order=pin_order,
         reserve_now=bool(reserve_now),
         ttl_until=datetime.fromisoformat(ttl_until) if ttl_until else None,
+        source=OverrideSource(source),
     )
+
+
+# Stored TTLs are UTC-normalised (set_override guarantees it), so comparing
+# the ISO strings of a UTC ``now`` orders instants correctly.
+_EXPIRED_WHERE = 'project_root=? AND ttl_until IS NOT NULL AND ttl_until < ?'
+
+
+def _expired_params(project_root: str, now: datetime | None) -> tuple[str, str]:
+    """Bind ``_EXPIRED_WHERE`` for *now* (default: the current UTC time)."""
+    if now is not None and now.tzinfo is None:
+        raise ValueError(
+            'now must be timezone-aware; got a naive datetime'
+        )
+    if now is None:
+        now = datetime.now(UTC)
+    return project_root, now.astimezone(UTC).isoformat()
+
+
+def _write_main_health_fix_pin(
+    conn: sqlite3.Connection, project_root: str, task_id: str, now_iso: str,
+) -> int | None:
+    """The writes of :meth:`OverrideStore.pin_main_health_fix`, inside its transaction."""
+    existing = conn.execute(
+        'SELECT pinned, pin_order, source FROM overrides '
+        'WHERE project_root=? AND task_id=?',
+        (project_root, task_id),
+    ).fetchone()
+    if existing is not None:
+        pinned, pin_order, source = existing
+        match source:
+            case OverrideSource.OPERATOR:
+                return None
+            case OverrideSource.MAIN_HEALTH_FIX:
+                if not pinned:
+                    return None
+                conn.execute(
+                    'UPDATE overrides SET reserve_now=1, updated_at=? '
+                    'WHERE project_root=? AND task_id=?',
+                    (now_iso, project_root, task_id),
+                )
+                return pin_order
+            case OverrideSource.STARVATION_WATCHDOG:
+                pass
+            case _:
+                raise ValueError(
+                    f'pin_main_health_fix has no ownership rule for a row of '
+                    f'source {source!r} (task {task_id})'
+                )
+    (head,) = conn.execute(
+        'SELECT MIN(1, COALESCE(MIN(pin_order), 1)) FROM overrides '
+        'WHERE project_root=? AND pinned=1 AND pin_order IS NOT NULL '
+        'AND task_id != ?',
+        (project_root, task_id),
+    ).fetchone()
+    conn.execute(
+        'UPDATE overrides SET pin_order = pin_order + 1, updated_at=? '
+        'WHERE project_root=? AND pinned=1 AND pin_order IS NOT NULL '
+        'AND pin_order >= ? AND task_id != ?',
+        (now_iso, project_root, head, task_id),
+    )
+    conn.execute(
+        """
+        INSERT INTO overrides
+            (project_root, task_id, pinned, pin_order, reserve_now,
+             ttl_until, created_at, updated_at, source)
+        VALUES (?, ?, 1, ?, 1, NULL, ?, ?, ?)
+        ON CONFLICT(project_root, task_id) DO UPDATE SET
+            pinned      = 1,
+            pin_order   = excluded.pin_order,
+            reserve_now = 1,
+            ttl_until   = NULL,
+            updated_at  = excluded.updated_at,
+            source      = excluded.source
+        """,
+        (
+            project_root, task_id, head,
+            now_iso, now_iso, OverrideSource.MAIN_HEALTH_FIX,
+        ),
+    )
+    return head
 
 
 class OverrideStore:
@@ -123,14 +252,14 @@ class OverrideStore:
 
         Used by all read-path methods and write-path methods that rely on
         sqlite3's default isolation_level.  For the autocommit pattern used
-        by ``set_override`` see :meth:`_connect_autocommit`.
+        by the read-then-write writers see :meth:`_connect_autocommit`.
         """
         conn = sqlite3.connect(str(self.db_path))
         apply_full_durability_pragmas_sync(conn, busy_timeout_ms=5000)
         return conn
 
     def _connect_autocommit(self, *, timeout: float) -> sqlite3.Connection:
-        """Open an autocommit connection (isolation_level=None) for ``set_override``.
+        """Open an autocommit connection (isolation_level=None) for read-then-write writers.
 
         Pragmas are applied before returning; they are not transactional and
         are safe to set before ``BEGIN IMMEDIATE``.  The caller owns the
@@ -146,6 +275,7 @@ class OverrideStore:
         conn = self._connect()
         try:
             conn.executescript(_SCHEMA)
+            _migrate_add_source_column(conn)
         finally:
             conn.close()
 
@@ -193,12 +323,17 @@ class OverrideStore:
         Use :meth:`clear_override` as the canonical way to clear any field to
         avoid this asymmetry.
 
-        **Concurrency note:** ``set_override`` is the only writer in this
-        class that opens its connection with ``isolation_level=None`` and an
-        explicit ``BEGIN IMMEDIATE``, because it performs a ``MAX(pin_order)``
-        read followed by an UPSERT and must serialize that pair against
-        concurrent callers.  All other writers (``clear_override``,
-        ``reorder_pin_queue``, ``clear_terminal``, ``clear_expired``) are
+        **Ownership:** every call stamps ``source='operator'``, on insert and
+        on update alike, so an operator touching a watchdog pin takes it over
+        and :meth:`release_watchdog_pin` will no longer delete it.
+
+        **Concurrency note:** ``set_override``, ``create_watchdog_pin`` and
+        ``pin_main_health_fix`` are the only writers in this class that open
+        their connection with ``isolation_level=None`` and an explicit
+        ``BEGIN IMMEDIATE``, because each performs a pin-order read followed
+        by a write and must serialize that pair against concurrent callers.  All other writers
+        (``clear_override``, ``reorder_pin_queue``, ``release_watchdog_pin``,
+        ``clear_terminal``, ``clear_expired``) are
         single-statement or single-transaction batch operations with no
         read-then-write race, so they use sqlite3's default isolation_level.
         """
@@ -219,10 +354,7 @@ class OverrideStore:
                 f'got pin_order={pin_order!r} with pinned={pinned!r}'
             )
 
-        if ttl_until is not None and ttl_until.tzinfo is None:
-            raise ValueError(
-                'ttl_until must be timezone-aware; got a naive datetime'
-            )
+        _require_aware_ttl(ttl_until)
 
         now_iso = datetime.now(UTC).isoformat()
         # timeout=30: when BEGIN IMMEDIATE blocks (another writer holds the lock)
@@ -294,8 +426,8 @@ class OverrideStore:
                     """
                     INSERT INTO overrides
                         (project_root, task_id, boost_tier, pinned, pin_order,
-                         reserve_now, ttl_until, created_at, updated_at)
-                    VALUES (?, ?, ?, COALESCE(?, 0), ?, COALESCE(?, 0), ?, ?, ?)
+                         reserve_now, ttl_until, created_at, updated_at, source)
+                    VALUES (?, ?, ?, COALESCE(?, 0), ?, COALESCE(?, 0), ?, ?, ?, ?)
                     ON CONFLICT(project_root, task_id) DO UPDATE SET
                         boost_tier  = COALESCE(?, boost_tier),
                         pinned      = COALESCE(?, pinned),
@@ -303,19 +435,20 @@ class OverrideStore:
                                            ELSE COALESCE(?, pin_order) END,
                         reserve_now = COALESCE(?, reserve_now),
                         ttl_until   = COALESCE(?, ttl_until),
-                        updated_at  = ?
+                        updated_at  = ?,
+                        source      = ?
                     """,
                     (
                         # INSERT values
                         project_root, task_id,
                         boost_tier, pinned_int, pin_order,
                         reserve_now_int, ttl_iso,
-                        now_iso, now_iso,
+                        now_iso, now_iso, OverrideSource.OPERATOR,
                         # UPDATE SET values
                         boost_tier, pinned_int,
                         pinned_int, pin_order,   # CASE WHEN new_pinned=0 THEN NULL ELSE COALESCE(new_pin_order, existing_pin_order) END
                         reserve_now_int, ttl_iso,
-                        now_iso,
+                        now_iso, OverrideSource.OPERATOR,
                     ),
                 )
                 conn.execute('COMMIT')
@@ -433,6 +566,131 @@ class OverrideStore:
             conn.close()
 
     # ------------------------------------------------------------------
+    # Starvation-watchdog pins
+    # ------------------------------------------------------------------
+
+    def create_watchdog_pin(
+        self,
+        project_root: str,
+        task_id: str,
+        *,
+        ttl_until: datetime,
+    ) -> int | None:
+        """Pin *task_id* at the tail of the queue on the watchdog's behalf.
+
+        Inserts only when the task has no overrides row at all, under the same
+        ``BEGIN IMMEDIATE`` serialisation as :meth:`set_override`, and returns
+        the assigned ``pin_order``.  Returns None, writing nothing, when any
+        row exists: an operator's override is never modified, and a TTL on an
+        operator row would later let :meth:`clear_expired` delete it.
+        """
+        _require_aware_ttl(ttl_until)
+        now_iso = datetime.now(UTC).isoformat()
+        conn = self._connect_autocommit(timeout=30)
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                existing = conn.execute(
+                    'SELECT 1 FROM overrides WHERE project_root=? AND task_id=?',
+                    (project_root, task_id),
+                ).fetchone()
+                if existing is not None:
+                    conn.execute('ROLLBACK')
+                    return None
+                (pin_order,) = conn.execute(
+                    'SELECT COALESCE(MAX(pin_order), 0) + 1 '
+                    'FROM overrides WHERE project_root=? AND pinned=1',
+                    (project_root,),
+                ).fetchone()
+                conn.execute(
+                    'INSERT INTO overrides (project_root, task_id, pinned, '
+                    'pin_order, ttl_until, created_at, updated_at, source) '
+                    'VALUES (?, ?, 1, ?, ?, ?, ?, ?)',
+                    (
+                        project_root, task_id, pin_order,
+                        ttl_until.astimezone(UTC).isoformat(),
+                        now_iso, now_iso, OverrideSource.STARVATION_WATCHDOG,
+                    ),
+                )
+                conn.execute('COMMIT')
+                return pin_order
+            except Exception:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute('ROLLBACK')
+                raise
+        finally:
+            conn.close()
+
+    def release_watchdog_pin(self, project_root: str, task_id: str) -> bool:
+        """Delete *task_id*'s row only while the watchdog still owns it.
+
+        The ``source`` predicate inside the single DELETE is the ownership
+        check, so a concurrent operator write can never be lost to a
+        read-then-delete race.  Returns True iff a row was deleted.
+        """
+        conn = self._connect()
+        try:
+            cur = conn.execute(
+                'DELETE FROM overrides '
+                'WHERE project_root=? AND task_id=? AND source=?',
+                (project_root, task_id, OverrideSource.STARVATION_WATCHDOG),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------
+    # Main-health fix pins
+    # ------------------------------------------------------------------
+
+    def pin_main_health_fix(self, project_root: str, task_id: str) -> int | None:
+        """Pin *task_id* at the head of the queue with ``reserve_now`` armed.
+
+        Returns the fix's ``pin_order``, or None when nothing was written.  An
+        operator row is never written, and a row this owner holds that is no
+        longer pinned means an operator unpinned it, so that unpin stands.
+        Only a ``field='pinned'`` clear leaves such a row: a whole-row clear
+        leaves none, so the next grant pins the fix again.  A fix this owner
+        already pins keeps its place and re-arms ``reserve_now``, even one an
+        operator cleared.  Otherwise the fix takes order ``min(1, lowest other
+        order)``, every other pin at or after it moves back one place, and a
+        watchdog row is taken over with its TTL dropped.  A row of any other
+        source raises ``ValueError`` and writes nothing, so a new owner must
+        be given its rule here.  Rationale:
+        docs/main-health-fix-run-slot-reserve.md (task 10399).
+        """
+        now_iso = datetime.now(UTC).isoformat()
+        conn = self._connect_autocommit(timeout=30)
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                pin_order = _write_main_health_fix_pin(
+                    conn, project_root, task_id, now_iso,
+                )
+                conn.execute('COMMIT')
+                return pin_order
+            except Exception:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute('ROLLBACK')
+                raise
+        finally:
+            conn.close()
+
+    def count_pins(self, project_root: str, source: OverrideSource) -> int:
+        """Count pinned rows owned by *source*."""
+        conn = self._connect()
+        try:
+            (count,) = conn.execute(
+                'SELECT COUNT(*) FROM overrides '
+                'WHERE project_root=? AND pinned=1 AND source=?',
+                (project_root, source),
+            ).fetchone()
+            return count
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------
     # GC sweeps
     # ------------------------------------------------------------------
 
@@ -472,27 +730,31 @@ class OverrideStore:
         ``now`` defaults to the current UTC time.  Returns the sorted list of
         deleted task IDs.
         """
-        if now is not None and now.tzinfo is None:
-            raise ValueError(
-                'now must be timezone-aware; got a naive datetime'
-            )
-
-        if now is None:
-            now = datetime.now(UTC)
-
+        params = _expired_params(project_root, now)
         conn = self._connect()
         try:
             rows = conn.execute(
-                'DELETE FROM overrides '
-                'WHERE project_root=? AND ttl_until IS NOT NULL AND ttl_until < ? '
-                'RETURNING task_id',
-                # Normalise to UTC so the ISO-string comparison is invariant
-                # under caller-supplied tzinfo.  Stored TTLs are also UTC-
-                # normalised (set_override guarantees this since step-6), so
-                # the lexicographic comparison produces correct results.
-                (project_root, now.astimezone(UTC).isoformat()),
+                f'DELETE FROM overrides WHERE {_EXPIRED_WHERE} RETURNING task_id',
+                params,
             ).fetchall()
             conn.commit()
+            return sorted(r[0] for r in rows)
+        finally:
+            conn.close()
+
+    def expired_ids(
+        self,
+        project_root: str,
+        now: datetime | None = None,
+    ) -> list[str]:
+        """The sorted ids :meth:`clear_expired` would delete at *now*, deleting nothing."""
+        params = _expired_params(project_root, now)
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                f'SELECT task_id FROM overrides WHERE {_EXPIRED_WHERE}',
+                params,
+            ).fetchall()
             return sorted(r[0] for r in rows)
         finally:
             conn.close()
@@ -506,7 +768,7 @@ class OverrideStore:
         conn = self._connect()
         try:
             rows = conn.execute(
-                'SELECT task_id, boost_tier, pinned, pin_order, reserve_now, ttl_until '
+                f'SELECT task_id, {_ROW_COLUMNS} '
                 'FROM overrides WHERE project_root=?',
                 (project_root,),
             ).fetchall()
@@ -529,7 +791,7 @@ class OverrideStore:
         conn = self._connect()
         try:
             rows = conn.execute(
-                'SELECT task_id, boost_tier, pinned, pin_order, reserve_now, ttl_until '
+                f'SELECT task_id, {_ROW_COLUMNS} '
                 'FROM overrides '
                 'WHERE project_root=? AND pinned=1 '
                 'ORDER BY pin_order ASC',

@@ -2,7 +2,7 @@
 ``test_merge_queue_dispatch_fill_redispatch.py`` by task 5030 (PRD
 ``plans/merge-lane-quality-prd.md`` task γ7).
 
-It installs fake ``_dispatch_item``/``_finalize_inflight`` methods on a worker
+It installs fake ``VerifyDispatcher.dispatch``/``_finalize_inflight`` methods on a worker
 so a test can start ``_verifier_loop()`` itself and observe the loop's control
 flow with no real git merge or verify underneath. That is exactly the coupling
 γ7 removed from its own tests, which now drive a real lane through its public
@@ -28,14 +28,10 @@ import dataclasses
 from typing import Any
 from unittest.mock import MagicMock
 
-from test_merge_queue_concurrent_verify import _make_request
-
-from orchestrator.config import OrchestratorConfig
-from orchestrator.git_ops import GitOps, MergeResult
-from orchestrator.merge_queue import (
+from orchestrator.merge_lane.types import NoHost
+from orchestrator.merge_lane.worker import (
     InflightEntry,
     MergeOutcome,
-    RealMergeItem,
     SpeculativeMergeWorker,
 )
 from orchestrator.verify_runner import HostAllocator
@@ -45,7 +41,7 @@ from orchestrator.verify_runner import HostAllocator
 class _FillDrive:
     """Recording state installed onto a worker by :func:`_drive_fill`.
 
-    ``dispatched``       : items passed to the stubbed ``_dispatch_item``, in
+    ``dispatched``       : items passed to the stubbed ``VerifyDispatcher.dispatch``, in
                             call order.
     ``first_dispatched``: set inside the stub once the FIRST call's lease is
                             held (i.e. after ``allocator.acquire()`` returns
@@ -67,7 +63,7 @@ class _FillDrive:
 
 
 def _drive_fill(worker: SpeculativeMergeWorker, allocator: HostAllocator) -> _FillDrive:
-    """Install recording ``_dispatch_item``/``_finalize_inflight`` stubs on *worker*.
+    """Install recording ``VerifyDispatcher.dispatch``/``_finalize_inflight`` stubs on *worker*.
 
     Keeps the fill loop's REAL control flow (item acquisition order,
     ``_note_transition``, ``_inflight_append``, the DISPATCH-FILL guard,
@@ -79,11 +75,11 @@ def _drive_fill(worker: SpeculativeMergeWorker, allocator: HostAllocator) -> _Fi
     """
     drive = _FillDrive()
 
-    async def _fake_dispatch_item(item: Any) -> InflightEntry | None:
+    async def _fake_dispatch_item(item: Any) -> InflightEntry | NoHost:
         drive.dispatched.append(item)
         lease = await allocator.acquire(lambda: MagicMock(), policy='prefer_local')
         if lease is None:
-            return None
+            return NoHost(item)
         # Signal only after the lease is confirmed held, not merely
         # requested: a waiter on first_dispatched/second_dispatched must
         # observe free_host_count() already reflecting this dispatch. This
@@ -121,7 +117,7 @@ def _drive_fill(worker: SpeculativeMergeWorker, allocator: HostAllocator) -> _Fi
             result.set_result(MergeOutcome('done'))
         return False
 
-    worker._dispatch_item = _fake_dispatch_item  # type: ignore[method-assign]
+    worker.verify_dispatch.dispatch = _fake_dispatch_item
     worker._finalize_inflight = _fake_finalize_inflight  # type: ignore[method-assign]
     return drive
 
@@ -183,26 +179,3 @@ async def _teardown_fill_drive(
         pending = worker._pending_verifier_get
         pending.cancel()
         await asyncio.gather(pending, return_exceptions=True)
-
-
-def _make_real_item(
-    git_ops: GitOps,
-    config: OrchestratorConfig,
-    task_id: str,
-    base_sha: str,
-) -> RealMergeItem:
-    """Build a dispatch-ready RealMergeItem over a fresh MergeRequest.
-
-    Field shape copied from TestStopDrainsInflight
-    (test_merge_queue_concurrent_verify.py:3131-3144) -- the established
-    direct-construction pattern for loop-driving tests.
-    """
-    req = _make_request(task_id, f'task/{task_id}', git_ops.project_root, config)
-    wt = git_ops.project_root / '.worktrees' / task_id
-    return RealMergeItem(
-        request=req,
-        merge_result=MergeResult(success=True, merge_commit='deadbeef', merge_worktree=wt),
-        merge_wt=wt,
-        base_sha=base_sha,
-        speculative=False,
-    )

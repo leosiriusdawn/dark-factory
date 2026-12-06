@@ -78,6 +78,8 @@ from systemd_unit_invariants import (
     parse_sections,
 )
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 
 

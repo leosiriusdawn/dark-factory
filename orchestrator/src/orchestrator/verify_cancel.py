@@ -1,8 +1,8 @@
-"""Host-side cancellation contract for ``orchestrator verify-merge``.
+"""Host-side cancellation contract for ``orchestrator verify-merge`` and ``verify-task``.
 
 Overview
 --------
-When ``orchestrator verify-merge --request-id X`` starts, it:
+When ``orchestrator verify-merge --request-id X`` (or ``verify-task``) starts, it:
 
 1. Calls :func:`start_own_process_group` to join a new session/process group
    (``os.setsid``), isolating itself from the SSH session that launched it.
@@ -18,14 +18,30 @@ The verify bundle spawns every build/test command with
 ``start_new_session=True`` (``verify.py`` ``_run_cmd``), making each command
 the leader of its own session and process group — it **escapes** the
 ``verify-merge`` process group.  A plain ``killpg(recorded_group)`` therefore
-strands those zombie builds.  :func:`cancel_request` fixes this by:
+strands those zombie builds.  :func:`kill_process_tree` is the algorithm that
+fixes this:
 
 * Snapshotting the full ``/proc`` PPID map *before* sending any signals
   (killing the root reparents survivors to init, losing tree linkage).
-* Walking the descendant tree of the recorded pgid to collect every
+* Walking the descendant tree of the root to collect every
   ``start_new_session`` escape.
-* ``SIGKILL``-ing every collected descendant **and** firing a
-  ``killpg(pgid, SIGKILL)`` backstop for any same-group stragglers.
+* ``SIGKILL``-ing every collected descendant and the root, then firing an
+  optional ``killpg(..., SIGKILL)`` backstop for any same-group stragglers.
+
+:func:`cancel_request` is its pgid-file caller: it roots the walk, and aims
+the backstop, at the recorded pgid.
+
+The subcommand also records its verify worktree beside the pgid file
+(:func:`write_worktree_path`).  A cancel SIGKILLs the tree and so skips the
+subcommand's own ``finally``; the record is what lets :func:`cancel_request`
+reap that worktree instead (PRD plans/remote-task-leg-verify-prd.md §4.2).
+The reap first waits, within :data:`KILLED_RUN_LOCK_RELEASE_SECS`, for the
+killed root to drop the worktree's lane flock.
+Only a cancel that swept a real pgid reaps it.  A corrupt pgid file, or a
+watchdog ``os._exit`` that beats that ``finally``, leaves the record and its
+worktree to the age-keyed sweep
+(``merge_lane/worker.py::SpeculativeMergeWorker.reap_orphaned_merge_worktrees``)
+on a host that runs a merge worker.
 
 pgid-file directory
 -------------------
@@ -79,6 +95,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from shared.proc_group import read_stat_fields
+from shared.safe_io import atomic_write_text
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -125,25 +142,39 @@ def pgid_file(worktree_base: Path, request_id: str) -> Path:
 
 
 def write_pgid_file(path: Path, pgid: int) -> None:
-    """Atomically write *pgid* to *path*, creating parent directories first.
-
-    Uses a sibling tmp file + ``os.replace`` for atomicity so a concurrent
-    reader never sees a partial write.  The temp name is derived additively
-    (``path.name + '.tmp'``) rather than with ``path.with_suffix('.tmp')``:
-    ``with_suffix`` replaces from the *last* dot, so request-ids containing
-    dots (e.g. ``'1.2.3'``) would produce colliding tmp names (``'1.tmp'``)
-    and defeat the atomicity guarantee for concurrent runs.
-    """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.parent / (path.name + '.tmp')
-    tmp.write_text(str(pgid))
-    os.replace(tmp, path)
+    """Atomically write *pgid* to *path*, creating parent directories first."""
+    atomic_write_text(path, str(pgid), mkdir=True)
 
 
 def remove_pgid_file(path: Path) -> None:
     """Remove *path* if it exists; silently a no-op when absent (idempotent)."""
     with contextlib.suppress(FileNotFoundError):
         path.unlink()
+
+
+def worktree_path_file(pgid_path: Path) -> Path:
+    """Return the worktree record kept beside the pgid file at *pgid_path*."""
+    return pgid_path.parent / (pgid_path.name + '.worktree')
+
+
+def write_worktree_path(pgid_path: Path, worktree: Path) -> None:
+    """Atomically record *worktree* as the verify worktree of *pgid_path*'s run."""
+    atomic_write_text(worktree_path_file(pgid_path), str(worktree), mkdir=True)
+
+
+def read_worktree_path(pgid_path: Path) -> Path | None:
+    """Return the recorded worktree, or None when the record is absent or empty."""
+    try:
+        raw = worktree_path_file(pgid_path).read_text().strip()
+    except FileNotFoundError:
+        return None
+    return Path(raw) if raw else None
+
+
+def remove_worktree_path(pgid_path: Path) -> None:
+    """Remove the worktree record; a no-op when absent (idempotent)."""
+    with contextlib.suppress(FileNotFoundError):
+        worktree_path_file(pgid_path).unlink()
 
 
 # ---------------------------------------------------------------------------
@@ -194,7 +225,7 @@ def read_ppid_map() -> dict[int, int]:
     for entry in Path('/proc').iterdir():
         if not entry.name.isdigit():
             continue
-        fields = read_stat_fields(entry)
+        fields = read_stat_fields(entry, skip_malformed=True)
         if fields is None:
             continue
         ppid_map[int(entry.name)] = fields.ppid
@@ -230,7 +261,64 @@ def collect_descendants(root: int, ppid_map: dict[int, int]) -> set[int]:
 
 # ---------------------------------------------------------------------------
 # Cancellation
+#
+# The reap's lane-flock wait reads lane_lock_path / lane_lock_holder_pids from
+# the "Flock guard" section below.
 # ---------------------------------------------------------------------------
+
+#: How long a cancel waits for the run it SIGKILLed to drop its worktree's
+#: lane flock before reaping.
+KILLED_RUN_LOCK_RELEASE_SECS: float = 10.0
+
+_LOCK_RELEASE_POLL_SECS: float = 0.05
+
+
+def kill_process_tree(
+    root_pid: int,
+    *,
+    backstop_pgid: int | None,
+    ppid_map_provider: Callable[[], dict[int, int]] = read_ppid_map,
+    kill: Callable[[int, int], None] = os.kill,
+    killpg: Callable[[int, int], None] = os.killpg,
+) -> frozenset[int]:
+    """SIGKILL *root_pid* and every transitive descendant; return the pids that refused.
+
+    The full ``/proc`` PPID map is snapshotted BEFORE any signal: killing the
+    root reparents its survivors to init and severs the parent chain the walk
+    follows.  The walk (:func:`collect_descendants`) is what reaches
+    ``start_new_session`` escapes, which lead their own groups and so are
+    invisible to any ``killpg``.  Every descendant is SIGKILLed, then the
+    root, then -- only when *backstop_pgid* is not None -- one
+    ``killpg(backstop_pgid, SIGKILL)`` catches same-group stragglers the
+    snapshot missed.
+
+    ``ProcessLookupError`` is success (already dead).  ``PermissionError``
+    means live and unkillable: the sweep carries on and those pids are
+    returned.  Every ``killpg`` error is suppressed (the group may be gone).
+
+    Caller contract:
+
+    * *root_pid* is TRUSTED to still name the tree and is never validated
+      here, so a caller that may hold a reaped -- free, recyclable -- pid
+      must not call this.
+    * *backstop_pgid* is the caller's group-safety policy and is required so
+      every call site states it; never pass a group the caller belongs to.
+    * This never reaps.  A caller that reaps the root does so after this
+      returns, so the backstop fired while the root's pid was still pinned.
+    """
+    ppid_map = ppid_map_provider()
+    refused: set[int] = set()
+    for pid in [*collect_descendants(root_pid, ppid_map), root_pid]:
+        try:
+            kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            refused.add(pid)
+    if backstop_pgid is not None:
+        with contextlib.suppress(OSError):
+            killpg(backstop_pgid, signal.SIGKILL)
+    return frozenset(refused)
 
 
 def cancel_request(
@@ -241,8 +329,11 @@ def cancel_request(
     killpg=os.killpg,
     failed_pids_out: list | None = None,
     killed_pgid_out: list[int] | None = None,
+    remove_worktree: Callable[[Path], None] | None = None,
+    monotonic: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> int:
-    """Cancel the verify-merge identified by the pgid file at *path*.
+    """Cancel the verify-merge or verify-task identified by the pgid file at *path*.
 
     Algorithm
     ---------
@@ -253,29 +344,18 @@ def cancel_request(
        * Parsed value ≤ 0 → nonsensical pgid (0 kills the caller's group;
          negatives are invalid); treat as corrupt, remove, return 0.
 
-    2. **Snapshot first**: call *ppid_map_provider* to get the full ``/proc``
-       PPID map *before* sending any signal.  Killing the root reparents
-       survivors to init and severs the tree linkage — the snapshot must
-       precede all kills.
+    2. :func:`kill_process_tree` the tree rooted at *pgid*, with *pgid* as
+       its ``killpg`` backstop (``setsid`` made the root its own group
+       leader).  Pids that refused with ``PermissionError`` are appended to
+       *failed_pids_out* (if provided) so the caller can emit an actionable
+       diagnostic.
 
-    3. ``collect_descendants(pgid, ppid_map)`` to find every
-       ``start_new_session`` escape (they remain descendants even after
-       escaping the process group).
-
-    4. ``SIGKILL`` every target (descendants ∪ {pgid}):
-
-       * ``ProcessLookupError`` → already dead, counts as success.
-       * ``PermissionError`` → live process we cannot kill; record failure
-         and append the pid to *failed_pids_out* (if provided) so the
-         caller can emit an actionable diagnostic.
-
-    5. ``killpg(pgid, SIGKILL)`` backstop — suppresses ``OSError`` /
-       ``ProcessLookupError`` (group may already be gone).
-
-    6. If any live process could not be killed → return 1 and **retain** the
+    3. If any live process could not be killed → return 1 and **retain** the
        pgid file (lets a retry or β's quarantine probe act on it).
-       Otherwise remove the file, report *pgid* on *killed_pgid_out*, and
-       return 0.
+       Otherwise remove the file, reap the recorded worktree (below), report
+       *pgid* on *killed_pgid_out*, and return 0.  The reap first waits,
+       within :data:`KILLED_RUN_LOCK_RELEASE_SECS`, for the killed root to
+       drop the worktree's lane flock.
 
     Parameters
     ----------
@@ -291,11 +371,20 @@ def cancel_request(
         return-0 paths (step 1) nor on the ``PermissionError`` return-1 path.
         Same out-param idiom as *failed_pids_out*: pass ``[]`` and inspect it
         after the call.
+    remove_worktree:
+        Called with the worktree the killed run recorded
+        (:func:`write_worktree_path`), then the record is removed — ONLY on
+        the swept-and-returned-0 path, after the pgid file is gone.  ``None``
+        retains the record.  Injected because this module cannot import
+        ``git_ops`` (which imports it).
+    monotonic / sleep:
+        The clock of that lane-flock wait (default ``time.monotonic`` /
+        ``time.sleep``), injectable so tests run it on a virtual clock.
 
     Return value
     ------------
-    * ``0`` — nothing to cancel, OR all processes killed (or already gone) and
-      the file removed.
+    * ``0`` — nothing to cancel, OR all processes killed (or already gone),
+      the file removed and any recorded worktree handed to *remove_worktree*.
     * ``1`` — at least one live process raised ``PermissionError``; file kept.
 
     **``0`` does NOT mean something was killed.**  Three of the four return-0
@@ -386,45 +475,76 @@ def cancel_request(
     # the pgid (e.g. /proc/sys/kernel/random/boot_id) and validate it before
     # trusting the value, plus a GC for the leaked per-request files.
 
-    # Step 2: snapshot PPID map BEFORE any kills (invariant: snapshot precedes kill).
-    # Killing the root reparents its survivors to init, severing the /proc parent
-    # chain — the snapshot MUST capture the full tree first.
-    ppid_map = ppid_map_provider()
-
-    # Step 3: collect every descendant (start_new_session escapes included).
-    # collect_descendants excludes root, so we union in {pgid} to kill it explicitly —
-    # without this, the root would only be hit by the killpg backstop (step 5).
-    descendants = collect_descendants(pgid, ppid_map)
-    targets = descendants | {pgid}  # root always explicit in the kill set
-
-    # Step 4: SIGKILL every target
-    failed = False
-    for pid in targets:
-        try:
-            kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass  # already dead — success
-        except PermissionError:
-            failed = True  # live but unkillable
-            if failed_pids_out is not None:
-                failed_pids_out.append(pid)
-
-    # Step 5: killpg backstop (suppresses errors — group may already be gone)
-    with contextlib.suppress(ProcessLookupError, OSError):
-        killpg(pgid, signal.SIGKILL)
-
-    # Step 6: decide outcome
-    if failed:
+    refused = kill_process_tree(
+        pgid,
+        backstop_pgid=pgid,
+        ppid_map_provider=ppid_map_provider,
+        kill=kill,
+        killpg=killpg,
+    )
+    if refused:
+        if failed_pids_out is not None:
+            failed_pids_out.extend(sorted(refused))
         # Retain the file so a retry can act on it.  Report NOTHING: a live
         # process refused SIGKILL, so it plausibly still holds whatever the
         # caller was about to declare free.
         return 1
     remove_pgid_file(path)
+    _reap_recorded_worktree(
+        path, remove_worktree, killed_pid=pgid, monotonic=monotonic, sleep=sleep,
+    )
     # The ONLY path that both swept a real pgid and returned 0 — see the
     # docstring's "0 does NOT mean something was killed" note.
     if killed_pgid_out is not None:
         killed_pgid_out.append(pgid)
     return 0
+
+
+def _wait_for_lock_release(
+    lock_path: Path,
+    holder_pid: int,
+    *,
+    monotonic: Callable[[], float],
+    sleep: Callable[[float], None],
+) -> bool:
+    """Wait, within the bound, until *holder_pid* no longer holds *lock_path*; True if it let go.
+
+    Reads the lock table, not process liveness: a SIGKILLed multithreaded
+    leader can read as a zombie while a sibling thread still holds the fd table.
+    """
+    deadline = monotonic() + KILLED_RUN_LOCK_RELEASE_SECS
+    while holder_pid in lane_lock_holder_pids(lock_path):
+        if monotonic() >= deadline:
+            return False
+        sleep(_LOCK_RELEASE_POLL_SECS)
+    return True
+
+
+def _reap_recorded_worktree(
+    pgid_path: Path,
+    remove_worktree: Callable[[Path], None] | None,
+    *,
+    killed_pid: int,
+    monotonic: Callable[[], float],
+    sleep: Callable[[float], None],
+) -> None:
+    """Hand the killed run's recorded worktree to *remove_worktree*, then drop the record."""
+    if remove_worktree is None:
+        return
+    worktree = read_worktree_path(pgid_path)
+    if worktree is not None:
+        lock_path = lane_lock_path(worktree)
+        if not _wait_for_lock_release(
+            lock_path, killed_pid, monotonic=monotonic, sleep=sleep,
+        ):
+            print(
+                f'cancel-verify: killed pid {killed_pid} still holds {lock_path} '
+                f'after {KILLED_RUN_LOCK_RELEASE_SECS}s; '
+                'the worktree may be left for the merge reaper',
+                file=sys.stderr,
+            )
+        remove_worktree(worktree)
+    remove_worktree_path(pgid_path)
 
 
 # ---------------------------------------------------------------------------
@@ -904,7 +1024,7 @@ HEARTBEAT_INTERVAL_SECS: float = 5.0
 #: ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS="${ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS:-600}"
 #: (ssh read-only 2026-09-18, still live 09-20), and ``cli.py::_env_float`` lets that env
 #: var displace this constant outright — proof, not re-argued here:
-#: ``orchestrator/tests/test_laptop_warm_verify_boundary.py::test_watchdog_timeout_env_override_fires_fast_without_heartbeat``
+#: ``orchestrator/tests/test_verify_merge_env_overrides.py::test_watchdog_timeout_env_override_fires_fast_without_heartbeat``
 #: Unclamped by choice: a ``max(env, derived)`` clamp reddens that file's 60s wedge
 #: detector, and the override is an operator's only mid-incident lever.  Nothing here
 #: observes that host's value.  It is HELD on purpose (task 5577, ruled 2026-09-21): 90.0s
@@ -1174,21 +1294,22 @@ def fire_watchdog_kill(
 
     Invoked by the stdin watchdog (:func:`run_stdin_watchdog` via
     :func:`start_stdin_watchdog`) when the dispatch connection is judged dead.
-    Mirrors :func:`cancel_request`'s snapshot -> /proc descendant walk ->
-    signal approach (the same ``start_new_session`` escape problem applies:
-    ``verify.py`` ``_run_cmd`` spawns every build command with
-    ``start_new_session=True``, so cargo/rustc leave the verify-merge process
-    group and a bare ``killpg(pgid)`` would strand them), with two
-    differences required because *this* code runs **inside** the target
-    process group rather than as a separate process:
+    Shares :func:`kill_process_tree`'s snapshot -> /proc descendant walk
+    (the same ``start_new_session`` escape problem applies: ``verify.py``
+    ``_run_cmd`` spawns every build command with ``start_new_session=True``,
+    so cargo/rustc leave the verify-merge process group and a bare
+    ``killpg(pgid)`` would strand them) but does NOT delegate to it, because
+    *this* code runs **inside** the target process group rather than as a
+    separate process:
 
-    * It signals only **descendants** of *pgid* (``collect_descendants``
-      already excludes the root) -- never *pgid* itself / the calling
-      process.  A ``killpg(pgid, ...)`` here would signal the watchdog's own
-      process before it could finish the SIGTERM -> grace -> SIGKILL
-      escalation or reach a controlled exit, so unlike
-      :func:`cancel_request` there is no ``killpg`` backstop -- not even as
-      a fallback when the descendant walk fails.
+    * It needs a SIGTERM -> grace -> SIGKILL escalation;
+      :func:`kill_process_tree` is SIGKILL-only.
+    * It must never signal its own group or the calling process: it signals
+      only **descendants** of *pgid* (``collect_descendants`` already
+      excludes the root), with no ``killpg`` -- not even as a fallback when
+      the descendant walk fails -- whereas :func:`kill_process_tree` always
+      SIGKILLs its root.  Either would kill the watchdog before it could
+      finish the escalation or reach a controlled exit.
     * It ends by unconditionally calling ``exit_fn(exit_code)`` -- a
       controlled non-zero self-exit -- rather than returning, so the
       abandoned verify-merge leader always terminates (freeing its flock and

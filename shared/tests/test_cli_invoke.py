@@ -10,6 +10,7 @@ import itertools
 import json
 import logging
 import os
+import re
 import sys
 import tempfile
 import uuid
@@ -19,35 +20,50 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import startup_completion_fixtures as scf
+from _transcript_fixtures import assistant_record, bash_launch, bg_launch_result
 
+from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
 from shared.cli_invoke import (
     _CAP_HIT_COOLDOWN_SECS,
     _MAX_CAP_COOLDOWN_SECS,
+    BUDGET_EXHAUSTED_SUBTYPE,
     CAP_HIT_RESUME_PROMPT,
     AgentFailureKind,
     AgentResult,
+    SubprocessResult,
+    TranscriptWatch,
     _cpu_priority_prefix,
     _materialize_stdin,
-    _parse_claude_output,
-    _run_subprocess,
-    _SubprocessResult,
     _to_token_count,
     build_failure_message,
     classify_agent_failure,
+    classify_cap_kill,
     count_transcript_turns,
+    detect_transcript_model_id,
     invoke_claude_agent,
     invoke_with_cap_retry,
     is_timed_out_with_progress,
     is_zero_output_timeout,
+    parse_claude_output,
     read_transcript_records,
+    run_cli_subprocess,
+    transcript_model_id_for_session,
 )
+from shared.cost_store import CapReason
 from shared.invocation_outcome import classify_invocation
 from shared.testing import make_gate_mock
+from shared.testing_cli_runner import RecordingRunner, canned_claude_result, pin_claude_binary
+from shared.testing_resume_rejection import measured_resume_rejection
 from shared.testing_stdin import (
     STDIN_DIGEST_STUB,
     STDIN_STARVATION_STUB,
     make_starving_exec,
 )
+from shared.vllm_bridge_route import VLLM_BRIDGE_ENV, BridgeSettings, bridge_off_env
+from shared.watchdog_bounds import KillRegime
+
+pytestmark = pytest.mark.medium
 
 
 class TestToTokenCount:
@@ -76,6 +92,15 @@ def _make_result(**overrides: Any) -> AgentResult:
     return AgentResult(**defaults)
 
 
+def _make_cap_result(**overrides: Any) -> AgentResult:
+    """A genuine cap: the CLI reports it as a failed turn carrying the banner."""
+    defaults: dict[str, Any] = {
+        'success': False, 'output': REAL_CLI_CAP_HIT_MESSAGES[0],
+    }
+    defaults.update(overrides)
+    return _make_result(**defaults)
+
+
 class TestAgentResultAccountNameField:
 
     def test_account_name_field_defaults_empty(self):
@@ -95,8 +120,8 @@ class TestAgentResultTimedOutField:
 class TestSubprocessResultTimedOutField:
 
     def test_subprocess_result_has_timed_out_field_defaults_false(self):
-        """_SubprocessResult has timed_out field that defaults to False."""
-        result = _SubprocessResult(stdout='', stderr='', returncode=0, duration_ms=0)
+        """SubprocessResult has timed_out field that defaults to False."""
+        result = SubprocessResult(stdout='', stderr='', returncode=0, duration_ms=0)
         assert result.timed_out is False
 
 
@@ -162,7 +187,7 @@ class TestAccountNameThreading:
             patch(
                 'shared.cli_invoke.invoke_claude_agent',
                 new_callable=AsyncMock,
-                return_value=result,
+                side_effect=[_make_cap_result(), result],
             ),
             patch('shared.cli_invoke.asyncio') as mock_asyncio,
         ):
@@ -207,7 +232,7 @@ class TestCapHitBackoff:
             patch(
                 'shared.cli_invoke.invoke_claude_agent',
                 new_callable=AsyncMock,
-                return_value=result,
+                side_effect=[_make_cap_result(), result],
             ) as mock_invoke,
             patch('shared.cli_invoke.asyncio') as mock_asyncio,
         ):
@@ -258,7 +283,7 @@ class TestCapHitBackoff:
             patch(
                 'shared.cli_invoke.invoke_claude_agent',
                 new_callable=AsyncMock,
-                return_value=result,
+                side_effect=[_make_cap_result()] * 2 + [result],
             ),
             patch('shared.cli_invoke.asyncio') as mock_asyncio,
         ):
@@ -287,7 +312,7 @@ class TestCapHitBackoff:
             patch(
                 'shared.cli_invoke.invoke_claude_agent',
                 new_callable=AsyncMock,
-                return_value=result,
+                side_effect=[_make_cap_result()] * 3 + [result],
             ),
             patch('shared.cli_invoke.asyncio') as mock_asyncio,
         ):
@@ -320,7 +345,7 @@ class TestCapHitBackoff:
             patch(
                 'shared.cli_invoke.invoke_claude_agent',
                 new_callable=AsyncMock,
-                return_value=result,
+                side_effect=[_make_cap_result()] * num_hits + [result],
             ),
             patch('shared.cli_invoke.asyncio') as mock_asyncio,
         ):
@@ -383,42 +408,6 @@ class TestInvokeWithCapRetryCostStore:
         assert 'started_at' in call_kwargs
         assert 'completed_at' in call_kwargs
 
-    async def test_save_account_event_on_cap_hit(self):
-        """save_account_event is awaited with cap_hit on cap detection."""
-        gate = make_gate_mock(
-            account_count=2,
-            before_invoke=AsyncMock(side_effect=['token-a', 'token-b']),
-            detect_cap_hit=MagicMock(side_effect=[True, False]),
-            active_account_name='acct-b',
-        )
-
-        cost_store = MagicMock()
-        cost_store.save_invocation = AsyncMock()
-        cost_store.save_account_event = AsyncMock()
-
-        result = _make_result()
-
-        with (
-            patch(
-                'shared.cli_invoke.invoke_claude_agent',
-                new_callable=AsyncMock,
-                return_value=result,
-            ),
-            patch('shared.cli_invoke.asyncio') as mock_asyncio,
-        ):
-            mock_asyncio.sleep = AsyncMock()
-            await invoke_with_cap_retry(
-                gate, 'test-label',
-                cost_store=cost_store, run_id='run-1', project_id='proj-1',
-                prompt='hi',
-            )
-
-        cost_store.save_account_event.assert_awaited_once()
-        call_kwargs = cost_store.save_account_event.call_args.kwargs
-        assert call_kwargs['event_type'] == 'cap_hit'
-        assert call_kwargs['details'] == 'test-label'
-        assert 'created_at' in call_kwargs
-
     async def test_no_error_when_cost_store_none(self):
         """No CostStore-related errors when cost_store=None (default)."""
         gate = make_gate_mock(
@@ -464,41 +453,6 @@ class TestInvokeWithCapRetryCostStore:
         assert got.success is True
         assert 'Failed to save invocation cost' in caplog.text
 
-    async def test_save_account_event_error_swallowed(self, caplog):
-        """save_account_event failure is logged but retry still happens."""
-        gate = make_gate_mock(
-            account_count=2,
-            before_invoke=AsyncMock(side_effect=['token-a', 'token-b']),
-            detect_cap_hit=MagicMock(side_effect=[True, False]),
-            active_account_name='acct-b',
-        )
-
-        cost_store = MagicMock()
-        cost_store.save_invocation = AsyncMock()
-        cost_store.save_account_event = AsyncMock(side_effect=RuntimeError('db error'))
-
-        result = _make_result()
-
-        with (
-            patch(
-                'shared.cli_invoke.invoke_claude_agent',
-                new_callable=AsyncMock,
-                return_value=result,
-            ),
-            patch('shared.cli_invoke.asyncio') as mock_asyncio,
-        ):
-            mock_asyncio.sleep = AsyncMock()
-            with caplog.at_level(logging.WARNING):
-                got = await invoke_with_cap_retry(
-                    gate, 'test-label',
-                    cost_store=cost_store, prompt='hi',
-                )
-
-        assert got.success is True
-        assert 'Failed to save cap_hit event' in caplog.text
-        # save_invocation still called on the successful retry
-        cost_store.save_invocation.assert_awaited_once()
-
     async def test_capped_false_on_successful_invocation(self):
         """capped=False on save_invocation even after prior cap hits."""
         gate = make_gate_mock(
@@ -543,7 +497,7 @@ class TestCapHitResume:
             active_account_name='acct-b',
         )
 
-        capped_result = _make_result(session_id='sess-123')
+        capped_result = _make_cap_result(session_id='sess-123')
         ok_result = _make_result()
 
         with (
@@ -571,7 +525,7 @@ class TestCapHitResume:
             active_account_name='acct-b',
         )
 
-        capped_result = _make_result(session_id='')
+        capped_result = _make_cap_result(session_id='')
         ok_result = _make_result()
 
         with (
@@ -590,7 +544,7 @@ class TestCapHitResume:
             assert second_call.kwargs.get('prompt') == 'do stuff'
 
     async def test_resume_failure_falls_back_to_fresh(self):
-        """Resume returns success=False (not cap hit) → retry with original prompt."""
+        """The CLI rejects the re-armed resume → retry with original prompt."""
         gate = make_gate_mock(
             account_count=2,
             before_invoke=AsyncMock(side_effect=['token-a', 'token-b', 'token-a']),
@@ -598,8 +552,8 @@ class TestCapHitResume:
             active_account_name='acct-b',
         )
 
-        capped_result = _make_result(session_id='sess-123')
-        failed_resume = _make_result(success=False, output='resume error')
+        capped_result = _make_cap_result(session_id='sess-123')
+        failed_resume = measured_resume_rejection('sess-123')
         ok_result = _make_result()
 
         with (
@@ -632,8 +586,8 @@ class TestCapHitResume:
             active_account_name='next',
         )
 
-        r1 = _make_result(session_id='sess-1')
-        r2 = _make_result(session_id='sess-2')
+        r1 = _make_cap_result(session_id='sess-1')
+        r2 = _make_cap_result(session_id='sess-2')
         r3 = _make_result()
 
         with (
@@ -659,7 +613,7 @@ class TestCapHitResume:
             assert mock_invoke.call_args_list[2].kwargs.get('prompt') == CAP_HIT_RESUME_PROMPT
 
     async def test_fresh_fallback_regenerates_session_id(self):
-        """Failed resume → fresh fallback hands the CLI a NEW pre-allocated UUID.
+        """Rejected resume → fresh fallback hands the CLI a NEW pre-allocated UUID.
 
         Regression for reify-3604: the resume attempt may already have committed
         the caller's pre-allocated UUID to disk, so reusing it on the fresh
@@ -674,9 +628,7 @@ class TestCapHitResume:
             active_account_name='acct',
         )
 
-        # cost_usd defaults to 0.5 in _make_result, so the failure does not trip
-        # the zero-cost heuristic — it routes through the resume-fallback branch.
-        failed_resume = _make_result(success=False, output='resume error')
+        failed_resume = measured_resume_rejection('sess-orig')
         ok_result = _make_result()
 
         with (
@@ -708,19 +660,18 @@ class TestCapHitResume:
 
 @pytest.mark.asyncio
 class TestResumeFallbackCounter:
-    """``AgentResult.resume_fallbacks`` counts armed-then-lost resumes.
+    """``AgentResult.resume_fallbacks`` counts armed-then-rejected resumes.
 
     The population this makes visible: ``invoke_with_cap_retry`` armed
-    ``--resume``, the CLI rejected the session, the loop silently retried fresh
-    and returned a SUCCESS.  Today nothing anywhere records that a resume — and
-    with it the whole prior transcript — was lost; the 28 measured occurrences
-    left no runs.db event at all.  ``shared`` has no event store, so the count
+    ``--resume``, the CLI rejected the session before any model turn, and the
+    loop retried fresh.  Without the count nothing records that a resume — and
+    with it the whole prior transcript — was lost.  ``shared`` has no event store, so the count
     rides out on the result as the carrier the orchestrator reads (step-22)
     without ``shared`` acquiring an event-store dependency.
 
-    THE PREDICATE, EXACTLY: every resumed attempt this loop made that then
-    failed non-cap — the caller's ``resume_session_id`` AND any resume the loop
-    re-armed itself off a capped attempt.  It is therefore not the answer to
+    THE PREDICATE, EXACTLY: every resumed attempt this loop made that the CLI
+    then rejected (``is_resume_rejected``) — the caller's ``resume_session_id``
+    AND any resume the loop re-armed itself off a capped attempt.  It is therefore not the answer to
     "did the resume the ORCHESTRATOR adopted survive?"; the orchestrator gates
     its ``session_resume_failed(stage='cli')`` emit on its own armed session id
     for that.  ``resume_fallback_session_ids`` names which sessions were lost,
@@ -734,11 +685,11 @@ class TestResumeFallbackCounter:
     """
 
     async def test_single_resume_fallback_counted(self):
-        """One armed-then-failed resume → the RETURNED result carries 1.
+        """One armed-then-rejected resume → the RETURNED result carries 1.
 
-        Caller-initiated resume (the pooled-warm-lane shape this task fixes):
-        the first invocation carries the caller's ``resume_session_id``, fails
-        non-cap, and the loop retries fresh and succeeds.
+        Caller-initiated resume (the pooled-warm-lane shape): the first
+        invocation carries the caller's ``resume_session_id``, the CLI rejects
+        it, and the loop retries fresh and succeeds.
         """
         gate = make_gate_mock(
             account_count=1,
@@ -746,9 +697,7 @@ class TestResumeFallbackCounter:
             detect_cap_hit=MagicMock(return_value=False),
             active_account_name='acct',
         )
-        # cost_usd defaults to 0.5, so the failure does not trip the zero-cost
-        # heuristic — it routes through the resume-fallback branch under test.
-        failed_resume = _make_result(success=False, output='resume error')
+        failed_resume = measured_resume_rejection('sess-lost')
         ok_result = _make_result()
 
         with (
@@ -774,12 +723,12 @@ class TestResumeFallbackCounter:
         assert got.resume_fallback_session_ids == ('sess-lost',)
 
     async def test_two_resume_fallbacks_counted(self):
-        """Two armed-then-failed resumes across a cap re-arm → the count reaches 2.
+        """Two armed-then-rejected resumes across a cap re-arm → the count reaches 2.
 
-        Realistic FOUR-call shape: caller resume fails (fallback 1) → fresh
+        Realistic FOUR-call shape: caller resume rejected (fallback 1) → fresh
         retry hits a cap that carries a session id → the loop re-arms
-        ``--resume`` itself → that resume fails too (fallback 2) → fresh retry
-        succeeds.  Proves the counter accumulates rather than latching at one.
+        ``--resume`` itself → that resume is rejected too (fallback 2) → fresh
+        retry succeeds.  Proves the counter accumulates rather than latching at one.
 
         Also the row that pins the counter's REAL predicate: increment 2 comes
         from a resume the LOOP re-armed, not one the caller asked for — which
@@ -792,9 +741,9 @@ class TestResumeFallbackCounter:
             detect_cap_hit=MagicMock(side_effect=[False, True, False, False]),
             active_account_name='acct-b',
         )
-        failed_resume_1 = _make_result(success=False, output='resume error')
-        capped = _make_result(session_id='sess-capped')
-        failed_resume_2 = _make_result(success=False, output='resume error')
+        failed_resume_1 = measured_resume_rejection('sess-lost')
+        capped = _make_cap_result(session_id='sess-capped')
+        failed_resume_2 = measured_resume_rejection('sess-capped')
         ok_result = _make_result()
 
         with (
@@ -985,12 +934,12 @@ class TestCallerInitiatedResume:
     When the orchestrator resumes a crashed agent, it now passes the real task
     prompt + resume_session_id to invoke_with_cap_retry.  cli_invoke must
     substitute CRASH_RECOVERY_RESUME_PROMPT for the first subprocess call and
-    restore the real task prompt on any non-cap resume failure fallback.
+    restore the real task prompt on the fresh fallback after a rejected resume.
     """
 
     async def test_caller_resume_substitutes_continuation_prompt_and_restores_real_prompt_on_fresh_fallback(self):
         """cli_invoke swaps in CRASH_RECOVERY_RESUME_PROMPT then restores real prompt on fallback."""
-        from shared.cli_invoke import CRASH_RECOVERY_RESUME_PROMPT  # noqa: PLC0415
+        from shared.cli_invoke import CRASH_RECOVERY_RESUME_PROMPT
 
         gate = make_gate_mock(
             account_count=1,
@@ -999,7 +948,7 @@ class TestCallerInitiatedResume:
             active_account_name='acct',
         )
 
-        failed_resume = _make_result(success=False, output='resume error')
+        failed_resume = measured_resume_rejection('sess-xyz')
         ok_result = _make_result()
 
         with patch(
@@ -1031,7 +980,7 @@ class TestCallerInitiatedResume:
 
 
 def _make_subprocess_result(stdout='', stderr='', returncode=0, duration_ms=100):
-    return _SubprocessResult(
+    return SubprocessResult(
         stdout=stdout, stderr=stderr,
         returncode=returncode, duration_ms=duration_ms,
     )
@@ -1092,7 +1041,7 @@ class TestLargePayloadHandling:
         """User prompt is delivered on stdin, not passed as a CLI argument."""
         captured_cmd = []
         captured_kwargs = {}
-        # Read the payload INSIDE the fake: _run_subprocess closes the parent's
+        # Read the payload INSIDE the fake: run_cli_subprocess closes the parent's
         # handle the moment create_subprocess_exec returns (that close is what
         # gives the child its EOF), so it is unreadable by the time the
         # assertions below run.
@@ -1184,7 +1133,7 @@ class TestLargePayloadHandling:
         MAX_ARG_STRLEN = 131072  # 128KB, Linux per-argument limit
 
         captured_cmd = []
-        # Read the pre-materialized stdin INSIDE the fake — _run_subprocess
+        # Read the pre-materialized stdin INSIDE the fake — run_cli_subprocess
         # closes the parent's handle as soon as create_subprocess_exec returns.
         captured_stdin_payload = []
 
@@ -1943,18 +1892,86 @@ class TestVllmBridgeActivation:
         mock_instance.start.assert_awaited_once()
         # stop() was called by the finally clause despite the start failure
         mock_instance.stop.assert_awaited_once()
-        # subprocess was never reached (start raised before _run_subprocess)
+        # subprocess was never reached (start raised before run_cli_subprocess)
         assert not captured_kwargs
 
 
-# ── _run_subprocess timed_out flag ─────────────────────────────────────────
+@pytest.mark.asyncio
+class TestVllmBridgeRouting:
+    """Whether the child reaches its ANTHROPIC_BASE_URL through the bridge, and what AgentResult records."""
+
+    async def test_an_endpoint_marked_bridge_off_is_reached_directly(self, tmp_path, monkeypatch):
+        pin_claude_binary(monkeypatch, tmp_path)
+        runner = RecordingRunner(canned_claude_result())
+
+        result = await invoke_claude_agent(
+            prompt='hello',
+            system_prompt='sys',
+            cwd=tmp_path,
+            env_overrides={
+                'ANTHROPIC_BASE_URL': 'https://vendor.invalid/anthropic',
+                'ANTHROPIC_AUTH_TOKEN': 'k',
+                **bridge_off_env(),
+            },
+            runner=runner,
+        )
+
+        [spawn] = runner.calls
+        assert spawn.env['ANTHROPIC_BASE_URL'] == 'https://vendor.invalid/anthropic'
+        assert result.bridge_settings is None
+
+    async def test_a_bridged_endpoint_records_the_bridge_settings(self, tmp_path, monkeypatch):
+        pytest.importorskip('aiohttp')
+        pin_claude_binary(monkeypatch, tmp_path)
+        runner = RecordingRunner(canned_claude_result())
+
+        result = await invoke_claude_agent(
+            prompt='hello',
+            system_prompt='sys',
+            cwd=tmp_path,
+            env_overrides={'ANTHROPIC_BASE_URL': 'http://127.0.0.1:1'},
+            runner=runner,
+        )
+
+        [spawn] = runner.calls
+        assert spawn.env['ANTHROPIC_BASE_URL'].startswith('http://127.0.0.1:')
+        assert spawn.env['ANTHROPIC_BASE_URL'] != 'http://127.0.0.1:1'
+        assert result.bridge_settings == BridgeSettings(stream_forced_off=True, output_cap=8192)
+
+    async def test_no_endpoint_records_no_bridge(self, tmp_path, monkeypatch):
+        pin_claude_binary(monkeypatch, tmp_path)
+        runner = RecordingRunner(canned_claude_result())
+
+        result = await invoke_claude_agent(
+            prompt='hello', system_prompt='sys', cwd=tmp_path, env_overrides=None, runner=runner,
+        )
+
+        assert result.bridge_settings is None
+
+    async def test_a_malformed_marker_is_refused_before_spawning(self, tmp_path, monkeypatch):
+        pin_claude_binary(monkeypatch, tmp_path)
+        runner = RecordingRunner(canned_claude_result())
+
+        with pytest.raises(ValueError, match='DF_VLLM_BRIDGE'):
+            await invoke_claude_agent(
+                prompt='hello',
+                system_prompt='sys',
+                cwd=tmp_path,
+                env_overrides={'ANTHROPIC_BASE_URL': 'https://x', VLLM_BRIDGE_ENV: 'yes'},
+                runner=runner,
+            )
+
+        assert runner.calls == []
+
+
+# ── run_cli_subprocess timed_out flag ─────────────────────────────────────────
 
 
 @pytest.mark.asyncio
 class TestRunSubprocessTimedOut:
 
     async def test_run_subprocess_sets_timed_out_on_sigkill_branch(self, tmp_path):
-        """_run_subprocess sets timed_out=True on the SIGTERM+SIGKILL branch."""
+        """run_cli_subprocess sets timed_out=True on the SIGTERM+SIGKILL branch."""
         proc = MagicMock()
         # Both communicate() calls raise TimeoutError → SIGTERM+SIGKILL path
         proc.communicate = AsyncMock(side_effect=TimeoutError)
@@ -1971,8 +1988,10 @@ class TestRunSubprocessTimedOut:
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
             patch('shared.cli_invoke.terminate_process_group', new_callable=AsyncMock),
         ):
-            result = await _run_subprocess(
-                ['fake'], cwd=tmp_path, env={}, model='opus', timeout_seconds=0.1,
+            result = await run_cli_subprocess(
+                ['fake'], cwd=tmp_path, env={},
+                backend='claude', model='opus', timeout_seconds=0.1,
+                transcript=TranscriptWatch(),
             )
 
         assert result.timed_out is True
@@ -1980,7 +1999,7 @@ class TestRunSubprocessTimedOut:
         assert 'SIGTERM+SIGKILL' in result.stderr
 
     async def test_run_subprocess_sets_timed_out_on_sigterm_grace_branch(self, tmp_path):
-        """_run_subprocess sets timed_out=True on the SIGTERM-grace branch."""
+        """run_cli_subprocess sets timed_out=True on the SIGTERM-grace branch."""
         valid_json = json.dumps({
             'result': 'ok',
             'subtype': 'success',
@@ -1992,7 +2011,7 @@ class TestRunSubprocessTimedOut:
 
         call_count = 0
 
-        async def communicate_side_effect(input=None):  # noqa: A002
+        async def communicate_side_effect(input=None):
             nonlocal call_count
             call_count += 1
             if call_count == 1:
@@ -2011,8 +2030,10 @@ class TestRunSubprocessTimedOut:
             return proc
 
         with patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec):
-            result = await _run_subprocess(
-                ['fake'], cwd=tmp_path, env={}, model='opus', timeout_seconds=0.1,
+            result = await run_cli_subprocess(
+                ['fake'], cwd=tmp_path, env={},
+                backend='claude', model='opus', timeout_seconds=0.1,
+                transcript=TranscriptWatch(),
             )
 
         assert result.timed_out is True
@@ -2053,9 +2074,10 @@ class TestRunSubprocessTimedOut:
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
             patch('shared.cli_invoke.terminate_process_group', new_callable=AsyncMock),
         ):
-            result = await _run_subprocess(
-                ['fake'], cwd=tmp_path, env={}, model='opus', timeout_seconds=0.1,
-                session_id=sid, config_dir=cfg_dir,
+            result = await run_cli_subprocess(
+                ['fake'], cwd=tmp_path, env={},
+                backend='claude', model='opus', timeout_seconds=0.1,
+                transcript=TranscriptWatch(session_id=sid, config_dir=cfg_dir),
             )
 
         assert result.timed_out is True
@@ -2078,16 +2100,17 @@ class TestRunSubprocessTimedOut:
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
             patch('shared.cli_invoke.terminate_process_group', new_callable=AsyncMock),
         ):
-            result = await _run_subprocess(
-                ['fake'], cwd=tmp_path, env={}, model='opus', timeout_seconds=0.1,
-                session_id=None, config_dir=tmp_path,
+            result = await run_cli_subprocess(
+                ['fake'], cwd=tmp_path, env={},
+                backend='claude', model='opus', timeout_seconds=0.1,
+                transcript=TranscriptWatch(session_id=None, config_dir=tmp_path),
             )
 
         assert result.timed_out is True
         assert result.transcript_turns is None
 
 
-# ── _parse_claude_output timed_out propagation ───────────────────────────────
+# ── parse_claude_output timed_out propagation ───────────────────────────────
 
 _CLAUDE_VALID_JSON_STDOUT = json.dumps({
     'result': 'ok',
@@ -2113,10 +2136,10 @@ class TestParseClaudeOutputPropagatesTimedOut:
         ids=['empty_stdout', 'json_decode_error', 'normal_parse'],
     )
     def test_propagates_timed_out(self, stdout, stderr, returncode, input_timed_out):
-        """_parse_claude_output propagates timed_out from the subprocess result."""
-        sub = _SubprocessResult(stdout=stdout, stderr=stderr, returncode=returncode,
+        """parse_claude_output propagates timed_out from the subprocess result."""
+        sub = SubprocessResult(stdout=stdout, stderr=stderr, returncode=returncode,
                                 duration_ms=100, timed_out=input_timed_out)
-        agent = _parse_claude_output(sub)
+        agent = parse_claude_output(sub)
         assert agent.timed_out is input_timed_out
 
     def test_empty_output_preserves_duration_ms(self):
@@ -2124,11 +2147,11 @@ class TestParseClaudeOutputPropagatesTimedOut:
         must forward its real duration to AgentResult so downstream heuristics
         can distinguish a true zero-cost instant exit from a long timeout.
         """
-        sub = _SubprocessResult(
+        sub = SubprocessResult(
             stdout='', stderr='terminated', returncode=-15,
             duration_ms=240_003, timed_out=True,
         )
-        agent = _parse_claude_output(sub)
+        agent = parse_claude_output(sub)
         assert agent.subtype == 'error_empty_output'
         assert agent.timed_out is True
         assert agent.duration_ms == 240_003
@@ -2145,11 +2168,11 @@ class TestParseClaudeOutputDistinctTimeoutSubtype:
 
     def test_timed_out_with_progress_gets_distinct_subtype(self):
         """timed_out=True + transcript_turns>0 → error_timeout_killed_with_progress."""
-        sub = _SubprocessResult(
+        sub = SubprocessResult(
             stdout='', stderr='terminated', returncode=-15,
             duration_ms=1_200_000, timed_out=True, transcript_turns=13,
         )
-        agent = _parse_claude_output(sub)
+        agent = parse_claude_output(sub)
         assert agent.subtype == 'error_timeout_killed_with_progress'
         assert agent.success is False
         assert agent.timed_out is True
@@ -2157,11 +2180,11 @@ class TestParseClaudeOutputDistinctTimeoutSubtype:
 
     def test_timed_out_zero_turns_keeps_empty_output_subtype(self):
         """timed_out=True + transcript_turns==0 → stays error_empty_output (wedge)."""
-        sub = _SubprocessResult(
+        sub = SubprocessResult(
             stdout='', stderr='terminated', returncode=-15,
             duration_ms=300_000, timed_out=True, transcript_turns=0,
         )
-        agent = _parse_claude_output(sub)
+        agent = parse_claude_output(sub)
         assert agent.subtype == 'error_empty_output'
         assert agent.success is False
         assert agent.timed_out is True
@@ -2169,11 +2192,11 @@ class TestParseClaudeOutputDistinctTimeoutSubtype:
 
     def test_timed_out_none_turns_keeps_empty_output_subtype(self):
         """timed_out=True + transcript_turns=None (unreadable) → stays error_empty_output."""
-        sub = _SubprocessResult(
+        sub = SubprocessResult(
             stdout='', stderr='terminated', returncode=-15,
             duration_ms=300_000, timed_out=True, transcript_turns=None,
         )
-        agent = _parse_claude_output(sub)
+        agent = parse_claude_output(sub)
         assert agent.subtype == 'error_empty_output'
         assert agent.success is False
         assert agent.timed_out is True
@@ -2185,11 +2208,11 @@ class TestParseClaudeOutputDistinctTimeoutSubtype:
         reserved for an actual wall-clock TIMEOUT kill, not any progress
         reading in isolation.
         """
-        sub = _SubprocessResult(
+        sub = SubprocessResult(
             stdout='', stderr='', returncode=1,
             duration_ms=100, timed_out=False, transcript_turns=5,
         )
-        agent = _parse_claude_output(sub)
+        agent = parse_claude_output(sub)
         assert agent.subtype == 'error_empty_output'
         assert agent.success is False
 
@@ -2198,16 +2221,16 @@ class TestParseClaudeOutputDistinctTimeoutSubtype:
 
 
 class TestTranscriptTurnsFieldAndPropagation:
-    """Tests for transcript_turns field on _SubprocessResult + AgentResult,
-    and propagation through _parse_claude_output on all three return paths.
+    """Tests for transcript_turns field on SubprocessResult + AgentResult,
+    and propagation through parse_claude_output on all three return paths.
 
     transcript_turns defaults to None and is propagated from the subprocess
-    result to the AgentResult on every code path in _parse_claude_output.
+    result to the AgentResult on every code path in parse_claude_output.
     """
 
     def test_subprocess_result_defaults_transcript_turns_none(self):
-        """_SubprocessResult.transcript_turns defaults to None."""
-        r = _SubprocessResult(stdout='', stderr='', returncode=0, duration_ms=10)
+        """SubprocessResult.transcript_turns defaults to None."""
+        r = SubprocessResult(stdout='', stderr='', returncode=0, duration_ms=10)
         assert r.transcript_turns is None
 
     def test_agent_result_defaults_transcript_turns_none(self):
@@ -2216,7 +2239,7 @@ class TestTranscriptTurnsFieldAndPropagation:
         assert r.transcript_turns is None
 
     def test_propagation_empty_stdout_path(self):
-        """Empty stdout path: _SubprocessResult(transcript_turns=7) → AgentResult.transcript_turns==7.
+        """Empty stdout path: SubprocessResult(transcript_turns=7) → AgentResult.transcript_turns==7.
 
         subtype is 'error_timeout_killed_with_progress' (not
         'error_empty_output') because timed_out=True with transcript_turns=7
@@ -2224,39 +2247,39 @@ class TestTranscriptTurnsFieldAndPropagation:
         #3) — see TestParseClaudeOutputDistinctTimeoutSubtype for the
         dedicated coverage of this branch.
         """
-        sub = _SubprocessResult(
+        sub = SubprocessResult(
             stdout='', stderr='', returncode=1,
             duration_ms=100, timed_out=True, transcript_turns=7,
         )
-        agent = _parse_claude_output(sub)
+        agent = parse_claude_output(sub)
         assert agent.subtype == 'error_timeout_killed_with_progress'
         assert agent.transcript_turns == 7
 
     def test_propagation_json_decode_error_path(self):
         """JSON decode error path: transcript_turns=4 → AgentResult.transcript_turns==4."""
-        sub = _SubprocessResult(
+        sub = SubprocessResult(
             stdout='not json at all', stderr='', returncode=1,
             duration_ms=100, timed_out=True, transcript_turns=4,
         )
-        agent = _parse_claude_output(sub)
+        agent = parse_claude_output(sub)
         assert agent.subtype == 'text_output'
         assert agent.transcript_turns == 4
 
     def test_propagation_valid_json_path(self):
         """Valid JSON parsed path: transcript_turns=2 → AgentResult.transcript_turns==2."""
-        sub = _SubprocessResult(
+        sub = SubprocessResult(
             stdout=_CLAUDE_VALID_JSON_STDOUT, stderr='', returncode=0,
             duration_ms=100, transcript_turns=2,
         )
-        agent = _parse_claude_output(sub)
+        agent = parse_claude_output(sub)
         assert agent.transcript_turns == 2
 
     def test_propagation_default_none(self):
         """Default (transcript_turns not set) → AgentResult.transcript_turns is None."""
-        sub = _SubprocessResult(
+        sub = SubprocessResult(
             stdout='', stderr='', returncode=1, duration_ms=100,
         )
-        agent = _parse_claude_output(sub)
+        agent = parse_claude_output(sub)
         assert agent.transcript_turns is None
 
 
@@ -2283,9 +2306,9 @@ class TestParseClaudeOutputSchemaSalvage:
             'structured_output': {'action': 'drop', 'justification': 'dup'},
             'result': 'boom',
         })
-        sub = _SubprocessResult(stdout=stdout, stderr='', returncode=1,
+        sub = SubprocessResult(stdout=stdout, stderr='', returncode=1,
                                 duration_ms=500, timed_out=False)
-        agent = _parse_claude_output(sub)
+        agent = parse_claude_output(sub)
         assert agent.success is True
         assert agent.schema_salvaged is True
         assert agent.structured_output == {
@@ -2303,17 +2326,17 @@ class TestParseClaudeOutputSchemaSalvage:
             'num_turns': 1,
             'result': 'just an error',
         })
-        sub = _SubprocessResult(stdout=stdout, stderr='', returncode=1,
+        sub = SubprocessResult(stdout=stdout, stderr='', returncode=1,
                                 duration_ms=100, timed_out=False)
-        agent = _parse_claude_output(sub)
+        agent = parse_claude_output(sub)
         assert agent.success is False
         assert agent.schema_salvaged is False
 
     def test_clean_success_sets_schema_salvaged_false(self):
         stdout = _CLAUDE_VALID_JSON_STDOUT
-        sub = _SubprocessResult(stdout=stdout, stderr='', returncode=0,
+        sub = SubprocessResult(stdout=stdout, stderr='', returncode=0,
                                 duration_ms=100, timed_out=False)
-        agent = _parse_claude_output(sub)
+        agent = parse_claude_output(sub)
         assert agent.success is True
         assert agent.schema_salvaged is False
 
@@ -2328,9 +2351,9 @@ class TestParseClaudeOutputSchemaSalvage:
             'structured_output': 'not-a-dict',
             'result': 'err',
         })
-        sub = _SubprocessResult(stdout=stdout, stderr='', returncode=1,
+        sub = SubprocessResult(stdout=stdout, stderr='', returncode=1,
                                 duration_ms=100, timed_out=False)
-        agent = _parse_claude_output(sub)
+        agent = parse_claude_output(sub)
         assert agent.success is False
         assert agent.schema_salvaged is False
 
@@ -2353,7 +2376,7 @@ class TestAgentResultApiErrorStatusField:
 
 
 class TestParseClaudeOutputApiErrorStatus:
-    """_parse_claude_output populates api_error_status when present in CLI JSON."""
+    """parse_claude_output populates api_error_status when present in CLI JSON."""
 
     def test_populated_when_present(self):
         """api_error_status passes through from CLI JSON."""
@@ -2366,31 +2389,31 @@ class TestParseClaudeOutputApiErrorStatus:
             'api_error_status': 403,
             'result': 'Your organization does not have access to Claude',
         })
-        sub = _SubprocessResult(stdout=stdout, stderr='', returncode=1,
+        sub = SubprocessResult(stdout=stdout, stderr='', returncode=1,
                                 duration_ms=100, timed_out=False)
-        agent = _parse_claude_output(sub)
+        agent = parse_claude_output(sub)
         assert agent.api_error_status == 403
         assert agent.success is False
 
     def test_none_when_absent(self):
         """api_error_status is None when CLI JSON omits the field."""
-        sub = _SubprocessResult(stdout=_CLAUDE_VALID_JSON_STDOUT, stderr='',
+        sub = SubprocessResult(stdout=_CLAUDE_VALID_JSON_STDOUT, stderr='',
                                 returncode=0, duration_ms=100, timed_out=False)
-        agent = _parse_claude_output(sub)
+        agent = parse_claude_output(sub)
         assert agent.api_error_status is None
 
     def test_none_on_empty_output(self):
         """api_error_status is None for the empty-output early return."""
-        sub = _SubprocessResult(stdout='', stderr='', returncode=1,
+        sub = SubprocessResult(stdout='', stderr='', returncode=1,
                                 duration_ms=10, timed_out=False)
-        agent = _parse_claude_output(sub)
+        agent = parse_claude_output(sub)
         assert agent.api_error_status is None
 
     def test_none_on_json_decode_error(self):
         """api_error_status is None for the text-output fallback path."""
-        sub = _SubprocessResult(stdout='not json', stderr='', returncode=0,
+        sub = SubprocessResult(stdout='not json', stderr='', returncode=0,
                                 duration_ms=10, timed_out=False)
-        agent = _parse_claude_output(sub)
+        agent = parse_claude_output(sub)
         assert agent.api_error_status is None
 
 
@@ -2403,80 +2426,78 @@ class TestClaudeCallerPropagatesTimedOut:
 
     async def test_claude_caller_propagates_timed_out(self, tmp_path):
         """invoke_claude_agent returns AgentResult with timed_out=True when subprocess timed out."""
-        timed_result = _SubprocessResult(stdout='', stderr='timeout', returncode=1,
+        timed_result = SubprocessResult(stdout='', stderr='timeout', returncode=1,
                                          duration_ms=100, timed_out=True)
-        with patch('shared.cli_invoke._run_subprocess',
-                   new_callable=AsyncMock, return_value=timed_result):
-            agent = await invoke_claude_agent(
-                prompt='hello', system_prompt='sys', cwd=tmp_path,
-                model='claude-sonnet-4-5', timeout_seconds=30.0,
-            )
+        agent = await invoke_claude_agent(
+            prompt='hello', system_prompt='sys', cwd=tmp_path,
+            model='claude-sonnet-4-5', timeout_seconds=30.0,
+            runner=AsyncMock(return_value=timed_result),
+        )
         assert agent.timed_out is True
 
 
 class TestInvokeClaudeAgentForwardsStartupGraceSecs:
-    """invoke_claude_agent must forward startup_grace_secs down to _run_subprocess."""
+    """invoke_claude_agent must forward startup_grace_secs down to run_cli_subprocess."""
 
     async def test_invoke_claude_agent_forwards_startup_grace_secs(self, tmp_path):
-        """startup_grace_secs passed to invoke_claude_agent reaches _run_subprocess.
+        """startup_grace_secs passed to invoke_claude_agent reaches run_cli_subprocess.
 
         Fails today: invoke_claude_agent has no startup_grace_secs param → TypeError.
-        After step-10 it is forwarded via _invoke_claude to _run_subprocess.
+        After step-10 it is forwarded via _invoke_claude to run_cli_subprocess.
         """
         captured: dict = {}
-        minimal_result = _SubprocessResult(
+        minimal_result = SubprocessResult(
             stdout='', stderr='', returncode=0, duration_ms=0,
         )
 
-        async def capturing_run_subprocess(*args, **kwargs):
+        async def capturing_run_subprocess(cmd, cwd, env, **kwargs):
             captured.update(kwargs)
-            # positional args: cmd, cwd, env, model, timeout_seconds
             return minimal_result
 
-        with patch('shared.cli_invoke._run_subprocess', side_effect=capturing_run_subprocess):
-            await invoke_claude_agent(
-                prompt='x', system_prompt='s', cwd=tmp_path,
-                startup_grace_secs=33.0,
-            )
+        await invoke_claude_agent(
+            prompt='x', system_prompt='s', cwd=tmp_path,
+            startup_grace_secs=33.0,
+            runner=capturing_run_subprocess,
+        )
 
-        assert captured.get('startup_grace_secs') == 33.0, (
-            f'startup_grace_secs not forwarded to _run_subprocess; captured={captured!r}'
+        assert captured['transcript'].startup_grace_secs == 33.0, (
+            f'startup_grace_secs not forwarded to run_cli_subprocess; captured={captured!r}'
         )
 
 
 class TestInvokeClaudeAgentForwardsProgressExtensionParams:
-    """invoke_claude_agent must forward working_idle_secs/absolute_cap_secs to _run_subprocess.
+    """invoke_claude_agent must forward working_idle_secs/absolute_cap_secs to run_cli_subprocess.
 
     Task 2360 step-3 RED: fails until invoke_claude_agent (and _invoke_claude)
-    grow these params and thread them through to _run_subprocess (step-4 GREEN).
+    grow these params and thread them through to run_cli_subprocess (step-4 GREEN).
     """
 
     async def test_invoke_claude_agent_forwards_working_idle_secs_and_absolute_cap_secs(self, tmp_path):
-        """working_idle_secs/absolute_cap_secs passed to invoke_claude_agent reach _run_subprocess.
+        """working_idle_secs/absolute_cap_secs passed to invoke_claude_agent reach run_cli_subprocess.
 
         Fails today: invoke_claude_agent has no such params → TypeError.
         """
         captured: dict = {}
-        minimal_result = _SubprocessResult(
+        minimal_result = SubprocessResult(
             stdout='', stderr='', returncode=0, duration_ms=0,
         )
 
-        async def capturing_run_subprocess(*args, **kwargs):
+        async def capturing_run_subprocess(cmd, cwd, env, **kwargs):
             captured.update(kwargs)
             return minimal_result
 
-        with patch('shared.cli_invoke._run_subprocess', side_effect=capturing_run_subprocess):
-            await invoke_claude_agent(
-                prompt='x', system_prompt='s', cwd=tmp_path,
-                working_idle_secs=1800.0,
-                absolute_cap_secs=7200.0,
-            )
-
-        assert captured.get('working_idle_secs') == 1800.0, (
-            f'working_idle_secs not forwarded to _run_subprocess; captured={captured!r}'
+        await invoke_claude_agent(
+            prompt='x', system_prompt='s', cwd=tmp_path,
+            working_idle_secs=1800.0,
+            absolute_cap_secs=7200.0,
+            runner=capturing_run_subprocess,
         )
-        assert captured.get('absolute_cap_secs') == 7200.0, (
-            f'absolute_cap_secs not forwarded to _run_subprocess; captured={captured!r}'
+
+        assert captured['transcript'].working_idle_secs == 1800.0, (
+            f'working_idle_secs not forwarded to run_cli_subprocess; captured={captured!r}'
+        )
+        assert captured['transcript'].absolute_cap_secs == 7200.0, (
+            f'absolute_cap_secs not forwarded to run_cli_subprocess; captured={captured!r}'
         )
 
 
@@ -2624,40 +2645,36 @@ class TestHeuristicCapGating:
         mock_asyncio.sleep.assert_not_called()
         assert got.success is False
 
-    async def test_heuristic_cap_false_falls_through_to_resume_fallback(self):
-        """cap_marked=False + resume_session_id → resume-fallback retries fresh, no sleep.
+    async def test_unattributed_heuristic_cap_on_a_resume_is_returned(self):
+        """cap_marked=False + resume_session_id → the attempt is returned, no retry, no sleep.
 
-        This exercises the secondary path: heuristic fires but _handle_cap_detected
-        returns False (token unresolvable), so the code falls through to the
-        resume-session fallback (line ~372) which pops resume_session_id and
-        retries from scratch — exactly one fresh retry, zero sleeps.
+        The heuristic fires but _handle_cap_detected returns False (token
+        unresolvable), so the attempt is treated as a normal failure.  It took
+        a turn and carries no rejection marker, so it is not a resume rejection
+        (task 5579): it is the terminal attempt, exactly as for a fresh call.
         """
         gate = _make_gate(before_invoke_tokens=['token-a', 'token-b'])
 
-        # First call: heuristic-triggering failure with a prior resume_session_id
         heuristic_result = _make_result(success=False, cost_usd=0, turns=1, duration_ms=100)
-        ok_result = _make_result(success=True, cost_usd=0.5)
 
         with (
             patch(
                 'shared.cli_invoke.invoke_claude_agent',
                 new_callable=AsyncMock,
-                side_effect=[heuristic_result, ok_result],
+                return_value=heuristic_result,
             ) as mock_invoke,
             patch('shared.cli_invoke.asyncio') as mock_asyncio,
         ):
             mock_asyncio.sleep = AsyncMock()
-            # Simulate a prior pattern-match cap hit that left resume_session_id set
             got = await invoke_with_cap_retry(
                 gate, 'test-label',
                 prompt='hi', resume_session_id='sess-123',
             )
 
-        assert got.success is True
-        # Two calls: first (heuristic+resume-fallback triggers retry), second succeeds
-        assert mock_invoke.call_count == 2
-        # No cap-hit cooldown sleep — resume-fallback retries immediately
+        mock_invoke.assert_called_once()
         mock_asyncio.sleep.assert_not_called()
+        assert got.success is False
+        assert got.resume_fallbacks == 0
 
     async def test_heuristic_cap_exponential_backoff_on_consecutive_hits(self):
         """Two consecutive heuristic-True hits produce exponentially increasing cooldowns.
@@ -2754,10 +2771,10 @@ class TestInvokeWithCapRetryOutcomeRouting:
         churning the account pool through compounding cooldowns for an error the
         API never saw.
 
-        LATENT-FRAGILITY hardening with ZERO live occurrences — real resume
-        failures currently exceed the net's 5000 ms floor — not an active
-        incident.  The stderr string and its placement were measured against
-        Claude Code CLI 2.1.236 on 2026-08-19.
+        A genuine rejection exits in about 1s, inside the net's 5000 ms window
+        (re-measured on CLI 2.1.314, task 5579).  The stderr string and its
+        placement were first measured against Claude Code CLI 2.1.236 on
+        2026-08-19.
         """
         gate = make_gate_mock(detect_cap_hit=MagicMock(return_value=False))
         gate._handle_cap_detected = MagicMock(return_value=True)
@@ -2846,17 +2863,17 @@ class TestInvokeWithCapRetryOutcomeRouting:
         )
 
 
-# ── _run_subprocess process-group fix ────────────────────────────────────────
+# ── run_cli_subprocess process-group fix ────────────────────────────────────────
 
 
 @pytest.mark.asyncio
 class TestRunSubprocessProcessGroup:
-    """_run_subprocess must spawn subprocesses in their own process group."""
+    """run_cli_subprocess must spawn subprocesses in their own process group."""
 
     async def test_run_subprocess_passes_start_new_session_true(self, tmp_path):
         """create_subprocess_exec is called with start_new_session=True.
 
-        Failing test — _run_subprocess does not pass that kwarg yet.
+        Failing test — run_cli_subprocess does not pass that kwarg yet.
         """
         captured_kwargs: dict = {}
 
@@ -2871,7 +2888,11 @@ class TestRunSubprocessProcessGroup:
             return proc
 
         with patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec):
-            await _run_subprocess(['echo', 'hi'], tmp_path, env={}, model='test')
+            await run_cli_subprocess(
+                ['echo', 'hi'], tmp_path, env={},
+                backend='claude', model='test',
+                transcript=TranscriptWatch(),
+            )
 
         assert captured_kwargs.get('start_new_session') is True
 
@@ -2981,6 +3002,50 @@ class TestClassifyAgentFailure:
         assert 'wedge' in cls.summary.lower()
         assert 'productive' not in cls.summary.lower()
 
+    def test_timed_out_zero_turns_summary_does_not_claim_the_count_is_unknown(self):
+        result = AgentResult(
+            success=False, output='', duration_ms=300_000, timed_out=True, transcript_turns=0,
+        )
+        summary = classify_agent_failure(result).summary
+        assert 'no transcript turns' in summary
+        assert 'unknown' not in summary
+
+    def test_timed_out_unreadable_transcript_summary_says_the_count_is_unknown(self):
+        result = AgentResult(
+            success=False, output='', duration_ms=300_000, timed_out=True, transcript_turns=None,
+        )
+        summary = classify_agent_failure(result).summary
+        assert 'unreadable' in summary
+        assert 'unknown' in summary
+        assert 'wedge' in summary
+        assert 'productive' not in summary
+
+    def test_killed_run_proc_tree_reaches_the_diagnostic_detail_verbatim(self):
+        proc_tree = 'PID PPID S WCHAN COMM CMDLINE\n123 1 S ep_poll claude claude --print'
+        result = AgentResult(
+            success=False, output='', duration_ms=120_000, timed_out=True,
+            transcript_turns=0, proc_tree=proc_tree,
+        )
+        detail = classify_agent_failure(result).diagnostic_detail
+        assert f'proc_tree:\n{proc_tree}' in detail
+
+    def test_no_proc_tree_line_without_a_snapshot(self):
+        result = AgentResult(success=False, output='', subtype='error_empty_output', proc_tree='')
+        assert 'proc_tree' not in classify_agent_failure(result).diagnostic_detail
+
+    def test_oversized_proc_tree_is_head_capped_with_a_truncation_marker(self):
+        cap = 4000
+        dropped = 1234
+        proc_tree = 'PID PPID S WCHAN COMM CMDLINE\n' + 'x' * (cap + dropped - 30)
+        assert len(proc_tree) == cap + dropped
+        result = AgentResult(
+            success=False, output='', timed_out=True, transcript_turns=0, proc_tree=proc_tree,
+        )
+        detail = classify_agent_failure(result).diagnostic_detail
+        assert f'proc_tree:\n{proc_tree[:cap]}\n' in detail
+        assert proc_tree[: cap + 1] not in detail
+        assert f'[proc_tree truncated: {dropped} more chars]' in detail
+
 
 class TestClassifyAgentFailureOutcomeProjection:
     """Pin the DD-3 projection: classify_agent_failure derives its verdict
@@ -3075,6 +3140,71 @@ class TestClassifyAgentFailureOutcomeProjection:
         assert cls.kind is AgentFailureKind.TIMED_OUT
 
 
+class TestBudgetExhaustedSubtype:
+    """The CLI wire value every package compares a budget abort against."""
+
+    def test_is_the_claude_cli_wire_value(self):
+        assert BUDGET_EXHAUSTED_SUBTYPE == 'error_max_budget_usd'
+
+
+class TestClassifyAgentFailureBudget:
+    """A run ended by the CLI's own ``--max-budget-usd`` ceiling classifies
+    BUDGET, ranked like MAX_TURNS: below the wall-clock rule, above every
+    status heuristic, because a budget abort proves the API accepted the
+    request and billed real tokens."""
+
+    def test_kind_value_is_the_census_token(self):
+        assert AgentFailureKind.BUDGET == 'budget'
+
+    def test_budget_abort_classifies_budget(self):
+        result = AgentResult(
+            success=False, output='', subtype=BUDGET_EXHAUSTED_SUBTYPE,
+            turns=40, cost_usd=5.01,
+        )
+        cls = classify_agent_failure(result)
+        assert cls.kind is AgentFailureKind.BUDGET
+        assert '5.01' in cls.summary
+        assert '40' in cls.summary
+        assert not cls.summary.startswith('agent API error: HTTP')
+        assert 'no specific failure signal' not in cls.summary
+
+    def test_success_still_short_circuits(self):
+        result = AgentResult(
+            success=True, output='done', subtype=BUDGET_EXHAUSTED_SUBTYPE,
+            turns=40, cost_usd=5.01,
+        )
+        assert classify_agent_failure(result).kind is AgentFailureKind.SUCCESS
+
+    def test_timed_out_outranks_budget(self):
+        result = AgentResult(
+            success=False, output='', subtype=BUDGET_EXHAUSTED_SUBTYPE,
+            timed_out=True, duration_ms=600_000, transcript_turns=0,
+        )
+        assert classify_agent_failure(result).kind is AgentFailureKind.TIMED_OUT
+
+    def test_budget_outranks_404_model_not_found(self):
+        result = AgentResult(
+            success=False, output='', subtype=BUDGET_EXHAUSTED_SUBTYPE,
+            cost_usd=1.0, api_error_status=404,
+        )
+        assert classify_agent_failure(result).kind is AgentFailureKind.BUDGET
+
+    @pytest.mark.parametrize('status', [401, 429])
+    def test_budget_outranks_non_5xx_api_error_status(self, status):
+        result = AgentResult(
+            success=False, output='', subtype=BUDGET_EXHAUSTED_SUBTYPE,
+            cost_usd=1.0, api_error_status=status,
+        )
+        assert classify_agent_failure(result).kind is AgentFailureKind.BUDGET
+
+    def test_agrees_with_classify_cap_kill(self):
+        result = AgentResult(
+            success=False, output='', subtype=BUDGET_EXHAUSTED_SUBTYPE, cost_usd=1.0,
+        )
+        assert classify_cap_kill(result, budget_usd=None, max_turns=None) is CapReason.BUDGET
+        assert classify_agent_failure(result).kind is AgentFailureKind.BUDGET
+
+
 class TestBuildFailureMessage:
     """Tests for the build_failure_message formatting helper."""
 
@@ -3128,7 +3258,7 @@ class TestCapWaitPeriodicLog:
         gate = self._exact_hit_gate(hits=1)
 
         with (
-            patch(_PERIODIC_INVOKE_PATCH, new_callable=AsyncMock, return_value=_make_result()),
+            patch(_PERIODIC_INVOKE_PATCH, new_callable=AsyncMock, side_effect=[_make_cap_result()] + [_make_result()]),
             patch(_PERIODIC_SLEEP_PATCH, new_callable=AsyncMock),
             patch('shared.cli_invoke.time.monotonic', return_value=0.0),
             caplog.at_level(logging.WARNING, logger='shared.cli_invoke'),
@@ -3150,7 +3280,7 @@ class TestCapWaitPeriodicLog:
         label = 'task-99-architect'
 
         with (
-            patch(_PERIODIC_INVOKE_PATCH, new_callable=AsyncMock, return_value=_make_result()),
+            patch(_PERIODIC_INVOKE_PATCH, new_callable=AsyncMock, side_effect=[_make_cap_result()] + [_make_result()]),
             patch(_PERIODIC_SLEEP_PATCH, new_callable=AsyncMock),
             patch('shared.cli_invoke.time.monotonic', return_value=0.0),
             caplog.at_level(logging.WARNING, logger='shared.cli_invoke'),
@@ -3167,7 +3297,7 @@ class TestCapWaitPeriodicLog:
         gate = self._exact_hit_gate(hits=1, soonest_resets_at=reset_dt)
 
         with (
-            patch(_PERIODIC_INVOKE_PATCH, new_callable=AsyncMock, return_value=_make_result()),
+            patch(_PERIODIC_INVOKE_PATCH, new_callable=AsyncMock, side_effect=[_make_cap_result()] + [_make_result()]),
             patch(_PERIODIC_SLEEP_PATCH, new_callable=AsyncMock),
             patch('shared.cli_invoke.time.monotonic', return_value=0.0),
             caplog.at_level(logging.WARNING, logger='shared.cli_invoke'),
@@ -3183,7 +3313,7 @@ class TestCapWaitPeriodicLog:
         gate = self._exact_hit_gate(hits=1, soonest_resets_at=None)
 
         with (
-            patch(_PERIODIC_INVOKE_PATCH, new_callable=AsyncMock, return_value=_make_result()),
+            patch(_PERIODIC_INVOKE_PATCH, new_callable=AsyncMock, side_effect=[_make_cap_result()] + [_make_result()]),
             patch(_PERIODIC_SLEEP_PATCH, new_callable=AsyncMock),
             patch('shared.cli_invoke.time.monotonic', return_value=0.0),
             caplog.at_level(logging.WARNING, logger='shared.cli_invoke'),
@@ -3199,7 +3329,7 @@ class TestCapWaitPeriodicLog:
         gate = self._exact_hit_gate(hits=3)
 
         with (
-            patch(_PERIODIC_INVOKE_PATCH, new_callable=AsyncMock, return_value=_make_result()),
+            patch(_PERIODIC_INVOKE_PATCH, new_callable=AsyncMock, side_effect=[_make_cap_result()] * 3 + [_make_result()]),
             patch(_PERIODIC_SLEEP_PATCH, new_callable=AsyncMock),
             # All monotonic calls return 0.0 — time never advances, throttle stays active
             patch('shared.cli_invoke.time.monotonic', return_value=0.0),
@@ -3227,7 +3357,7 @@ class TestCapWaitPeriodicLog:
         )
 
         with (
-            patch(_PERIODIC_INVOKE_PATCH, new_callable=AsyncMock, return_value=_make_result()),
+            patch(_PERIODIC_INVOKE_PATCH, new_callable=AsyncMock, side_effect=[_make_cap_result()] * 3 + [_make_result()]),
             patch(_PERIODIC_SLEEP_PATCH, new_callable=AsyncMock),
             patch('shared.cli_invoke.time.monotonic', side_effect=monotonic_vals),
             caplog.at_level(logging.WARNING, logger='shared.cli_invoke'),
@@ -3310,6 +3440,27 @@ class TestSchemaToolNotDisallowed:
         assert 'StructuredOutput' not in captured_cmd
         assert '--json-schema' in captured_cmd
 
+    async def test_available_tools_is_forwarded_as_the_registry_filter(self, tmp_path):
+        captured_cmd = []
+        with patch('shared.cli_invoke.asyncio.create_subprocess_exec',
+                   side_effect=_capture_cmd_exec(captured_cmd)):
+            await invoke_claude_agent(
+                prompt='hi', system_prompt='sys', cwd=tmp_path,
+                available_tools=['Read', 'Grep', 'Glob'], output_schema=self._SCHEMA,
+            )
+        assert captured_cmd[captured_cmd.index('--tools') + 1] == 'Read,Grep,Glob'
+        assert '--json-schema' in captured_cmd
+
+    async def test_setting_sources_is_forwarded(self, tmp_path):
+        captured_cmd = []
+        with patch('shared.cli_invoke.asyncio.create_subprocess_exec',
+                   side_effect=_capture_cmd_exec(captured_cmd)):
+            await invoke_claude_agent(
+                prompt='hi', system_prompt='sys', cwd=tmp_path,
+                available_tools=['Read'], output_schema=self._SCHEMA, setting_sources=[],
+            )
+        assert captured_cmd[captured_cmd.index('--setting-sources') + 1] == ''
+
     async def test_wildcard_without_schema_is_preserved(self, tmp_path):
         """judge.py case: ['*'] with no output_schema must keep blocking all tools."""
         captured_cmd = []
@@ -3360,7 +3511,7 @@ class TestSchemaToolDenied:
             {'tool_name': 'StructuredOutput',
              'tool_input': {'action': 'drop', 'justification': 'x'}},
         ])
-        parsed = _parse_claude_output(result)
+        parsed = parse_claude_output(result)
         assert parsed.success is False  # explicitly NOT salvaged to success
         assert parsed.schema_tool_denied is True
 
@@ -3368,19 +3519,19 @@ class TestSchemaToolDenied:
         result = self._denied_result([
             {'tool_name': 'Bash', 'tool_input': {'command': 'ls'}},
         ])
-        parsed = _parse_claude_output(result)
+        parsed = parse_claude_output(result)
         assert parsed.success is False
         assert parsed.schema_tool_denied is False
 
 
-# ── _run_subprocess proc_tree capture on timeout ──────────────────────────────
+# ── run_cli_subprocess proc_tree capture on timeout ──────────────────────────────
 
 
 @pytest.mark.asyncio
 class TestRunSubprocessProcTree:
-    """_run_subprocess captures a process-group snapshot in proc_tree on timeout.
+    """run_cli_subprocess captures a process-group snapshot in proc_tree on timeout.
 
-    Fails RED because _SubprocessResult has no proc_tree field and
+    Fails RED because SubprocessResult has no proc_tree field and
     snapshot_process_group is not yet called in the timeout handler.
     """
 
@@ -3388,21 +3539,19 @@ class TestRunSubprocessProcTree:
     async def test_proc_tree_populated_on_real_timeout(self, tmp_path):
         """A real hanging child's process group is snapshotted in proc_tree on timeout.
 
-        Drives _run_subprocess with 'sleep 30' and a short timeout_seconds.
+        Drives run_cli_subprocess with 'sleep 30' and a short timeout_seconds.
         Asserts result.timed_out=True AND result.proc_tree is non-empty and
         references the sleep child (by comm name 'sleep' appearing in the snapshot).
         """
-        result = await _run_subprocess(
-            ['sleep', '30'],
-            cwd=tmp_path,
-            env=dict(os.environ),
-            model='opus',
-            timeout_seconds=0.3,
+        result = await run_cli_subprocess(
+            ['sleep', '30'], cwd=tmp_path, env=dict(os.environ),
+            backend='claude', model='opus', timeout_seconds=0.3,
+            transcript=TranscriptWatch(),
         )
         assert result.timed_out is True
         # proc_tree must exist as a field and be non-empty
         assert result.proc_tree, (
-            f'Expected non-empty proc_tree in _SubprocessResult, got: {result.proc_tree!r}'
+            f'Expected non-empty proc_tree in SubprocessResult, got: {result.proc_tree!r}'
         )
         # The snapshot should reference the sleep child
         assert 'sleep' in result.proc_tree, (
@@ -3410,13 +3559,13 @@ class TestRunSubprocessProcTree:
         )
 
 
-# ── _parse_claude_output proc_tree propagation ────────────────────────────────
+# ── parse_claude_output proc_tree propagation ────────────────────────────────
 
 
 class TestParseClaudeOutputProcTree:
-    """_parse_claude_output propagates proc_tree from _SubprocessResult onto AgentResult.
+    """parse_claude_output propagates proc_tree from SubprocessResult onto AgentResult.
 
-    Fails RED because neither _SubprocessResult nor AgentResult has a proc_tree
+    Fails RED because neither SubprocessResult nor AgentResult has a proc_tree
     field yet.
     """
 
@@ -3426,22 +3575,22 @@ class TestParseClaudeOutputProcTree:
         (_CLAUDE_VALID_JSON_STDOUT, 0),
     ], ids=['empty_stdout', 'json_decode_error', 'normal_parse'])
     def test_proc_tree_propagated_on_all_parse_paths(self, stdout, returncode):
-        """proc_tree is copied to AgentResult on every _parse_claude_output return path."""
+        """proc_tree is copied to AgentResult on every parse_claude_output return path."""
         tree = 'snapshot_process_group(55555): 1 process(es) in group:\n  pid=55555 ppid=1 state=S wchan=hrtimer_nanosleep comm=sleep\n'
-        sub = _SubprocessResult(
+        sub = SubprocessResult(
             stdout=stdout, stderr='', returncode=returncode,
             duration_ms=100, timed_out=True, proc_tree=tree,
         )
-        agent = _parse_claude_output(sub)
+        agent = parse_claude_output(sub)
         assert agent.proc_tree == tree, (
             f'Expected proc_tree to be propagated, got: {agent.proc_tree!r}'
         )
 
     def test_proc_tree_defaults_empty_when_not_set(self):
-        """proc_tree is empty string by default (no proc_tree on _SubprocessResult)."""
-        sub = _SubprocessResult(stdout='', stderr='', returncode=1,
+        """proc_tree is empty string by default (no proc_tree on SubprocessResult)."""
+        sub = SubprocessResult(stdout='', stderr='', returncode=1,
                                 duration_ms=10, timed_out=False)
-        agent = _parse_claude_output(sub)
+        agent = parse_claude_output(sub)
         assert agent.proc_tree == ''
 
 
@@ -3682,10 +3831,10 @@ class TestCpuPriorityPrefix:
 
 @pytest.mark.asyncio
 class TestRunSubprocessCpuPriorityPrefix:
-    """Integration: _run_subprocess prepends nice prefix when DF_AGENT_CPU_NICE is set."""
+    """Integration: run_cli_subprocess prepends nice prefix when DF_AGENT_CPU_NICE is set."""
 
     async def test_nice_prefix_prepended_to_argv(self, tmp_path):
-        """_run_subprocess spawns ['nice', '-n', '10', 'claude', '--x'] when DF_AGENT_CPU_NICE='10'."""
+        """run_cli_subprocess spawns ['nice', '-n', '10', 'claude', '--x'] when DF_AGENT_CPU_NICE='10'."""
         captured_args = []
         captured_kwargs: dict = {}
 
@@ -3701,8 +3850,10 @@ class TestRunSubprocessCpuPriorityPrefix:
             return proc
 
         with patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec):
-            await _run_subprocess(
-                ['claude', '--x'], tmp_path, env={'DF_AGENT_CPU_NICE': '10'}, model='test',
+            await run_cli_subprocess(
+                ['claude', '--x'], tmp_path, env={'DF_AGENT_CPU_NICE': '10'},
+                backend='claude', model='test',
+                transcript=TranscriptWatch(),
             )
 
         assert captured_args[:3] == ['nice', '-n', '10'], f'Expected nice prefix; got {captured_args[:3]}'
@@ -3714,7 +3865,7 @@ class TestRunSubprocessCpuPriorityPrefix:
         )
 
     async def test_no_prefix_without_df_agent_cpu_nice(self, tmp_path):
-        """_run_subprocess spawns ['claude', '--x'] exactly when env has no DF_AGENT_CPU_NICE."""
+        """run_cli_subprocess spawns ['claude', '--x'] exactly when env has no DF_AGENT_CPU_NICE."""
         captured_args = []
 
         async def fake_exec(*args, **kwargs):
@@ -3728,8 +3879,10 @@ class TestRunSubprocessCpuPriorityPrefix:
             return proc
 
         with patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec):
-            await _run_subprocess(
-                ['claude', '--x'], tmp_path, env={}, model='test',
+            await run_cli_subprocess(
+                ['claude', '--x'], tmp_path, env={},
+                backend='claude', model='test',
+                transcript=TranscriptWatch(),
             )
 
         assert captured_args == ['claude', '--x'], f'Expected bare argv; got {captured_args}'
@@ -3737,10 +3890,10 @@ class TestRunSubprocessCpuPriorityPrefix:
 
 @pytest.mark.asyncio
 class TestRunSubprocessCpuGovernPrefix:
-    """Integration: _run_subprocess prepends govern prefix when DF_AGENT_CPU_GOVERN is set."""
+    """Integration: run_cli_subprocess prepends govern prefix when DF_AGENT_CPU_GOVERN is set."""
 
     async def test_govern_prefix_prepended_to_argv(self, tmp_path):
-        """_run_subprocess spawns [<exec>, '--role', 'task', '--', 'claude', '--x'] with govern env."""
+        """run_cli_subprocess spawns [<exec>, '--role', 'task', '--', 'claude', '--x'] with govern env."""
         exec_file = tmp_path / 'cpu-governed-exec.sh'
         exec_file.write_text('#!/bin/sh\nexec "$@"\n')
         exec_file.chmod(0o755)
@@ -3760,11 +3913,10 @@ class TestRunSubprocessCpuGovernPrefix:
             return proc
 
         with patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec):
-            await _run_subprocess(
-                ['claude', '--x'],
-                tmp_path,
-                env={'DF_AGENT_CPU_GOVERN': str(exec_file)},
-                model='test',
+            await run_cli_subprocess(
+                ['claude', '--x'], tmp_path, env={'DF_AGENT_CPU_GOVERN': str(exec_file)},
+                backend='claude', model='test',
+                transcript=TranscriptWatch(),
             )
 
         assert captured_args[:4] == [str(exec_file), '--role', 'task', '--'], (
@@ -3796,11 +3948,10 @@ class TestRunSubprocessCpuGovernPrefix:
             return proc
 
         with patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec):
-            await _run_subprocess(
-                ['claude', '--x'],
-                tmp_path,
-                env={'DF_AGENT_CPU_GOVERN': str(exec_file), 'DF_AGENT_CPU_NICE': '10'},
-                model='test',
+            await run_cli_subprocess(
+                ['claude', '--x'], tmp_path, env={'DF_AGENT_CPU_GOVERN': str(exec_file), 'DF_AGENT_CPU_NICE': '10'},
+                backend='claude', model='test',
+                transcript=TranscriptWatch(),
             )
 
         expected_prefix = [str(exec_file), '--role', 'task', '--', 'nice', '-n', '10']
@@ -3814,7 +3965,7 @@ class TestRunSubprocessCpuGovernPrefix:
         assert 'DF_AGENT_CPU_NICE' not in child_env
 
     async def test_no_prefix_without_govern_or_nice(self, tmp_path):
-        """_run_subprocess spawns ['claude', '--x'] exactly when no DF_* keys set (regression guard)."""
+        """run_cli_subprocess spawns ['claude', '--x'] exactly when no DF_* keys set (regression guard)."""
         captured_args = []
 
         async def fake_exec(*args, **kwargs):
@@ -3828,8 +3979,10 @@ class TestRunSubprocessCpuGovernPrefix:
             return proc
 
         with patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec):
-            await _run_subprocess(
-                ['claude', '--x'], tmp_path, env={}, model='test',
+            await run_cli_subprocess(
+                ['claude', '--x'], tmp_path, env={},
+                backend='claude', model='test',
+                transcript=TranscriptWatch(),
             )
 
         assert captured_args == ['claude', '--x'], f'Expected bare argv; got {captured_args}'
@@ -3891,6 +4044,55 @@ class TestCpuGovernPrefix:
         env = {'DF_AGENT_CPU_GOVERN': '/tmp/nonexistent-govern.sh'}
         _cpu_govern_prefix(env)
         assert 'DF_AGENT_CPU_GOVERN' not in env
+
+
+class TestClaudeBinaryResolution:
+    """Unit tests for claude_binary_spec() / resolve_claude_binary() in cli_invoke.
+
+    These exist because of the 2026-08-13→08-18 outage: ``build_claude_argv``
+    emitted the bare PATH name ``claude`` as argv[0], the fused-memory systemd
+    unit pinned no ``Environment=PATH=``, and the inherited user-manager PATH
+    lacked ``~/.local/bin`` — so every curator LLM call raised
+    ``FileNotFoundError`` for 80+ hours with no diagnostic naming the binary.
+    """
+
+    def test_spec_defaults_to_bare_claude_when_env_unset(self, monkeypatch):
+        """CLAUDE_BINARY unset → the historical bare name 'claude'."""
+        from shared.cli_invoke import claude_binary_spec
+        monkeypatch.delenv('CLAUDE_BINARY', raising=False)
+        assert claude_binary_spec() == 'claude'
+
+    def test_spec_returns_env_override(self, monkeypatch):
+        """CLAUDE_BINARY set → that value verbatim (the operator escape hatch)."""
+        from shared.cli_invoke import claude_binary_spec
+        monkeypatch.setenv('CLAUDE_BINARY', '/opt/claude/bin/claude')
+        assert claude_binary_spec() == '/opt/claude/bin/claude'
+
+    def test_spec_ignores_empty_env_value(self, monkeypatch):
+        """CLAUDE_BINARY='' is treated as unset, not as an empty argv[0]."""
+        from shared.cli_invoke import claude_binary_spec
+        monkeypatch.setenv('CLAUDE_BINARY', '')
+        assert claude_binary_spec() == 'claude'
+
+    def test_resolve_returns_absolute_path_for_real_executable(self, monkeypatch, tmp_path):
+        """CLAUDE_BINARY pointing at an executable file → its absolute path."""
+        from shared.cli_invoke import resolve_claude_binary
+        exec_file = tmp_path / 'claude'
+        exec_file.write_text('#!/bin/sh\nexit 0\n')
+        exec_file.chmod(0o755)
+        monkeypatch.setenv('CLAUDE_BINARY', str(exec_file))
+        assert resolve_claude_binary() == str(exec_file)
+
+    def test_resolve_returns_none_for_missing_path_without_raising(self, monkeypatch, tmp_path):
+        """An unresolvable spec yields None — never an exception.
+
+        Every spawn path (and several test suites that never run the CLI)
+        reaches this helper, so raising here would break callers that only
+        wanted to assemble an argv.
+        """
+        from shared.cli_invoke import resolve_claude_binary
+        monkeypatch.setenv('CLAUDE_BINARY', str(tmp_path / 'no-such-claude'))
+        assert resolve_claude_binary() is None
 
 
 # ── Transcript readers ────────────────────────────────────────────────────────
@@ -4020,49 +4222,70 @@ class TestReadTranscriptRecords:
 
 # ── Two-regime liveness watchdog tests ──────────────────────────────────────
 
+def _kill_decision_clock():
+    """snapshot_process_group side_effect recording time.monotonic() per call.
+
+    run_cli_subprocess calls snapshot_process_group as the first statement of
+    its TimeoutError handler, right after the watchdog decides to kill, so
+    each recorded time is a kill decision and excludes post-kill teardown.
+    """
+    import time as _time
+
+    decided_at: list[float] = []
+
+    def _side_effect(pgid):
+        decided_at.append(_time.monotonic())
+        return f'snapshot_process_group({pgid}): stubbed'
+
+    return _side_effect, decided_at
+
+
 @pytest.mark.asyncio
+def _make_watchdog_proc(*, flush: tuple[bytes, bytes] | None = None) -> MagicMock:
+    """A fake CLI proc that drives ``run_cli_subprocess``'s watchdog kill path.
+
+    communicate() hangs on its first call until the watchdog cancels it. Its
+    second call, inside the SIGTERM grace, raises TimeoutError when *flush* is
+    None (the SIGKILL branch, so ``terminate_process_group`` is called) and
+    returns *flush* otherwise (the SIGTERM-flush branch).
+    """
+    calls = 0
+
+    async def communicate(input=None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await asyncio.Event().wait()
+        if flush is None:
+            raise TimeoutError
+        return flush
+
+    proc = MagicMock()
+    proc.communicate = communicate
+    proc.terminate = MagicMock()
+    proc.kill = MagicMock()
+    proc.wait = AsyncMock()
+    proc.returncode = None
+    proc.pid = 12345
+    return proc
+
+
 class TestRunSubprocessWatchdog:
-    """Two-regime liveness watchdog tests for _run_subprocess.
+    """Two-regime liveness watchdog tests for run_cli_subprocess.
 
     These tests verify that the new watchdog param ``startup_grace_secs``
     enables a fast pre-turn-1 kill when a zero-turn startup wedge is detected,
-    distinct from the per-role post-turn-1 ceiling.
-
-    The key fake communicate pattern used throughout:
-      - First call: hangs via ``asyncio.Event().wait()`` until cancelled by the
-        watchdog kill path (raises CancelledError on cancellation).
-      - Second call (post-SIGTERM): raises TimeoutError immediately to trigger
-        the SIGKILL branch so ``terminate_process_group`` is called.
+    distinct from the per-role post-turn-1 ceiling. They drive the kill path
+    with ``_make_watchdog_proc``'s SIGKILL-branch fake.
     """
-
-    @staticmethod
-    def _make_hanging_proc():
-        """Return (proc, call_count_ref) where communicate hangs on call 1, raises TimeoutError on call 2."""
-        call_count = [0]
-
-        async def communicate_side_effect(input=None):  # noqa: A002
-            call_count[0] += 1
-            if call_count[0] == 1:
-                # Hang until the watchdog cancels comm_task — CancelledError is raised here.
-                await asyncio.Event().wait()
-            # Second call (inside SIGTERM grace window): raise immediately → SIGKILL path.
-            raise TimeoutError
-
-        proc = MagicMock()
-        proc.communicate = communicate_side_effect
-        proc.terminate = MagicMock()
-        proc.kill = MagicMock()
-        proc.wait = AsyncMock()
-        proc.returncode = None
-        proc.pid = 12345
-        return proc, call_count
 
     async def test_startup_wedge_killed_at_grace_not_ceiling(self, tmp_path):
         """Startup wedge (0 turns) is killed at startup_grace_secs, not the 12s ceiling.
 
         With startup_grace_secs=0.05 and timeout_seconds=12.0, the watchdog
-        should detect 0 turns after ~0.05s and kill fast.  Wall-clock must be
-        well under the 12s ceiling, proving the kill happened at the grace bound.
+        should detect 0 turns after ~0.05s and kill fast.  The kill decision
+        time must be well under the 12s ceiling, proving the kill happened at
+        the grace bound.
         """
         import time as _time
 
@@ -4070,8 +4293,9 @@ class TestRunSubprocessWatchdog:
         cfg_dir = tmp_path / 'cfg'
         cfg_dir.mkdir()
 
-        proc, _ = self._make_hanging_proc()
+        proc = _make_watchdog_proc()
         terminate_pg_mock = AsyncMock()
+        snapshot_side_effect, decided_at = _kill_decision_clock()
 
         async def fake_exec(*args, **kwargs):
             return proc
@@ -4079,30 +4303,24 @@ class TestRunSubprocessWatchdog:
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
             patch('shared.cli_invoke.terminate_process_group', terminate_pg_mock),
+            patch('shared.cli_invoke.snapshot_process_group', side_effect=snapshot_side_effect),
             patch('shared.cli_invoke.count_transcript_turns', return_value=0),
         ):
             t0 = _time.monotonic()
-            result = await _run_subprocess(
-                ['fake'], cwd=tmp_path, env={}, model='opus',
-                timeout_seconds=12.0, startup_grace_secs=0.05,
-                session_id=sid, config_dir=cfg_dir,
+            result = await run_cli_subprocess(
+                ['fake'], cwd=tmp_path, env={},
+                backend='claude', model='opus', timeout_seconds=12.0,
+                transcript=TranscriptWatch(session_id=sid, config_dir=cfg_dir, startup_grace_secs=0.05),
             )
-            wall = _time.monotonic() - t0
 
         assert result.timed_out is True, 'Expected timed_out=True for startup wedge kill'
         terminate_pg_mock.assert_called_once()
-        # Discriminates the correct ~0.05s-grace kill from the WRONG 12.0s ceiling
-        # (widened from 5.0s — task 2723). The wedge kill itself fires near the grace
-        # bound (see the "Startup wedge detected" log); wall additionally captures
-        # real post-kill teardown — an UNMOCKED snapshot_process_group /proc walk,
-        # comm_task cancellation/await, the second (SIGTERM-window) communicate()
-        # call, and event-loop scheduling — which under parallel verify/host load has
-        # been observed to drift to ~3.3s. 7.0s keeps full discriminating power
-        # against the 12.0s wrong ceiling while comfortably tolerating that teardown
-        # latency — same load-drift de-flake shape as the sibling absolute-cap-vs-
-        # idle-bound and UNREADABLE-DEGRADE tests in this class (commits
-        # f1aae9678e, fda97df621af).
-        assert wall < 7.0, f'Expected fast kill (<7s), got {wall:.3f}s — wedge not killed at grace bound'
+        assert len(decided_at) == 1, f'Expected exactly one kill decision, got {len(decided_at)}'
+        # The bounds time the kill decision, not the teardown after it, so 6.0s
+        # separates the ~0.05s grace kill from the wrong 12.0s ceiling under any load.
+        decision = decided_at[0] - t0
+        assert decision >= 0.05, f'Expected wedge kill at the 0.05s grace bound, killed too early at {decision:.3f}s'
+        assert decision < 6.0, f'Expected wedge kill at the ~0.05s grace bound, not the 12.0s ceiling ({decision:.3f}s)'
 
     async def test_none_transcript_degrades_to_ceiling_not_grace(self, tmp_path):
         """B7 conservative degrade: unreadable/absent transcript (None) must NOT trigger
@@ -4122,7 +4340,7 @@ class TestRunSubprocessWatchdog:
         cfg_dir = tmp_path / 'cfg'
         cfg_dir.mkdir()
 
-        proc, _ = self._make_hanging_proc()
+        proc = _make_watchdog_proc()
         terminate_pg_mock = AsyncMock()
 
         async def fake_exec(*args, **kwargs):
@@ -4134,10 +4352,10 @@ class TestRunSubprocessWatchdog:
             patch('shared.cli_invoke.count_transcript_turns', return_value=None),
         ):
             t0 = _time.monotonic()
-            result = await _run_subprocess(
-                ['fake'], cwd=tmp_path, env={}, model='opus',
-                timeout_seconds=0.3, startup_grace_secs=0.05,
-                session_id=sid, config_dir=cfg_dir,
+            result = await run_cli_subprocess(
+                ['fake'], cwd=tmp_path, env={},
+                backend='claude', model='opus', timeout_seconds=0.3,
+                transcript=TranscriptWatch(session_id=sid, config_dir=cfg_dir, startup_grace_secs=0.05),
             )
             wall = _time.monotonic() - t0
 
@@ -4152,7 +4370,7 @@ class TestRunSubprocessWatchdog:
     async def test_working_regime_survives_grace_killed_at_ceiling(self, tmp_path):
         """B6 long-synchronous-tool survival: ≥1 turn seen → no fast kill at grace, only ceiling.
 
-        A proc that has made progress (count_transcript_turns=5) must NOT be killed
+        A proc that has made progress (5 assistant turns on disk) must NOT be killed
         at the startup_grace_secs bound.  Liveness is proven (seen_turn=True); the
         working regime applies and only the absolute ceiling triggers the kill.
         Wall-clock must be >= ~0.25s (past the 0.05s grace) and result.transcript_turns==5.
@@ -4161,9 +4379,9 @@ class TestRunSubprocessWatchdog:
 
         sid = str(uuid.uuid4())
         cfg_dir = tmp_path / 'cfg'
-        cfg_dir.mkdir()
+        _write_model_transcript(cfg_dir, sid, [{'type': 'assistant'}] * 5)
 
-        proc, _ = self._make_hanging_proc()
+        proc = _make_watchdog_proc()
         terminate_pg_mock = AsyncMock()
 
         async def fake_exec(*args, **kwargs):
@@ -4172,13 +4390,12 @@ class TestRunSubprocessWatchdog:
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
             patch('shared.cli_invoke.terminate_process_group', terminate_pg_mock),
-            patch('shared.cli_invoke.count_transcript_turns', return_value=5),
         ):
             t0 = _time.monotonic()
-            result = await _run_subprocess(
-                ['fake'], cwd=tmp_path, env={}, model='opus',
-                timeout_seconds=0.3, startup_grace_secs=0.05,
-                session_id=sid, config_dir=cfg_dir,
+            result = await run_cli_subprocess(
+                ['fake'], cwd=tmp_path, env={},
+                backend='claude', model='opus', timeout_seconds=0.3,
+                transcript=TranscriptWatch(session_id=sid, config_dir=cfg_dir, startup_grace_secs=0.05),
             )
             wall = _time.monotonic() - t0
 
@@ -4210,7 +4427,7 @@ class TestRunSubprocessWatchdog:
         cfg_dir = tmp_path / 'cfg'
         cfg_dir.mkdir()
 
-        proc, _ = self._make_hanging_proc()
+        proc = _make_watchdog_proc()
         terminate_pg_mock = AsyncMock()
 
         async def fake_exec(*args, **kwargs):
@@ -4228,10 +4445,10 @@ class TestRunSubprocessWatchdog:
             patch('shared.cli_invoke.count_transcript_turns', side_effect=counting_count_turns),
             patch('shared.cli_invoke._WATCHDOG_POLL_SECS', 0.05),
         ):
-            result = await _run_subprocess(
-                ['fake'], cwd=tmp_path, env={}, model='opus',
-                timeout_seconds=0.4, startup_grace_secs=0.05,
-                session_id=sid, config_dir=cfg_dir,
+            result = await run_cli_subprocess(
+                ['fake'], cwd=tmp_path, env={},
+                backend='claude', model='opus', timeout_seconds=0.4,
+                transcript=TranscriptWatch(session_id=sid, config_dir=cfg_dir, startup_grace_secs=0.05),
             )
 
         assert result.timed_out is True, 'Expected timed_out=True (killed at ceiling)'
@@ -4253,7 +4470,7 @@ class TestRunSubprocessWatchdog:
         cfg_dir = tmp_path / 'cfg'
         cfg_dir.mkdir()
 
-        proc, _ = self._make_hanging_proc()
+        proc = _make_watchdog_proc()
         terminate_pg_mock = AsyncMock()
 
         async def fake_exec(*args, **kwargs):
@@ -4265,13 +4482,13 @@ class TestRunSubprocessWatchdog:
             patch('shared.cli_invoke.count_transcript_turns', return_value=None),
             patch('shared.cli_invoke._WATCHDOG_POLL_SECS', 0.05),
         ):
-            task = asyncio.ensure_future(_run_subprocess(
-                ['fake'], cwd=tmp_path, env={}, model='opus',
+            task = asyncio.ensure_future(run_cli_subprocess(
+                ['fake'], cwd=tmp_path, env={},
                 # Large ceiling so the watchdog doesn't fire before the cancel
-                timeout_seconds=5.0, startup_grace_secs=2.0,
-                session_id=sid, config_dir=cfg_dir,
+                backend='claude', model='opus', timeout_seconds=5.0,
+                transcript=TranscriptWatch(session_id=sid, config_dir=cfg_dir, startup_grace_secs=2.0),
             ))
-            # Yield to let _run_subprocess start and enter asyncio.wait in the
+            # Yield to let run_cli_subprocess start and enter asyncio.wait in the
             # watchdog poll loop.  A single sleep(0) is sufficient because
             # fake_exec is an awaitable that returns without yielding, so the
             # task runs straight through to the first asyncio.wait suspension.
@@ -4284,8 +4501,226 @@ class TestRunSubprocessWatchdog:
         terminate_pg_mock.assert_called_once()
 
 
+_KILL_STDERR_RE = re.compile(
+    r'after (\d+\.\d)s: (\w+) timeout \(bound=([^),]+)(?:, idle=(\d+\.\d)s)?\)'
+)
+_ELAPSED_ROUNDING_SECS = 0.05
+_SLOW_SPAWN_SECS = 0.5
+
+
+def _parse_kill_stderr(stderr: str) -> tuple[float, str, str, float | None]:
+    match = _KILL_STDERR_RE.search(stderr)
+    assert match is not None, f'stderr names no attributed watchdog kill: {stderr!r}'
+    idle = None if match.group(4) is None else float(match.group(4))
+    return float(match.group(1)), match.group(2), match.group(3), idle
+
+
+@pytest.mark.asyncio
+@pytest.mark.timing(
+    reason='each watchdog kill tier fires at its own bound; the bound is the behaviour under test'
+)
+class TestWatchdogKillAttribution:
+    """Each watchdog kill tier names its own regime, bound and real elapsed time in stderr.
+
+    Drives ``run_cli_subprocess`` with ``_make_watchdog_proc``, through both
+    its SIGKILL and its SIGTERM-flush branch. No poll cadence is patched: in
+    both regimes each poll already wakes at the nearest kill deadline.
+    """
+
+    @staticmethod
+    async def _run(tmp_path, proc, *, timeout_seconds, transcript, turns_patch, spawn_secs=0.0):
+        async def fake_exec(*args, **kwargs):
+            await asyncio.sleep(spawn_secs)
+            return proc
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(
+                patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec)
+            )
+            stack.enter_context(patch('shared.cli_invoke.terminate_process_group', AsyncMock()))
+            stack.enter_context(
+                patch('shared.cli_invoke.snapshot_process_group', return_value='stubbed tree')
+            )
+            if turns_patch is not None:
+                stack.enter_context(turns_patch)
+            return await run_cli_subprocess(
+                ['fake'], cwd=tmp_path, env={},
+                backend='claude', model='opus', timeout_seconds=timeout_seconds,
+                transcript=transcript,
+            )
+
+    @staticmethod
+    def _assert_attributed(result, *, regime, bound, timeout_seconds):
+        assert result.timed_out is True
+        elapsed, named_regime, named_bound, idle = _parse_kill_stderr(result.stderr)
+        assert named_regime == regime.value
+        assert named_bound == bound
+        if regime is not KillRegime.ROLE_CEILING:
+            assert f'bound={timeout_seconds}s' not in result.stderr
+        bound_secs = float(bound.removesuffix('s'))
+        governed = idle if regime is KillRegime.WORKING_IDLE else elapsed
+        assert governed is not None, f'a {regime.value} kill names no idle time: {result.stderr!r}'
+        assert governed + _ELAPSED_ROUNDING_SECS >= bound_secs, (
+            f'kill reported at {governed}s, before its own {bound} bound'
+        )
+        if idle is not None:
+            assert regime is KillRegime.WORKING_IDLE, result.stderr
+            assert idle - _ELAPSED_ROUNDING_SECS <= elapsed, (
+                f'idle {idle}s exceeds the total elapsed {elapsed}s'
+            )
+        assert elapsed - _ELAPSED_ROUNDING_SECS <= result.duration_ms / 1000, (
+            f'kill reported at {elapsed}s, after the run ended ({result.duration_ms}ms)'
+        )
+
+    @staticmethod
+    def _watch(tmp_path, **bounds):
+        cfg_dir = tmp_path / 'cfg'
+        cfg_dir.mkdir()
+        return TranscriptWatch(session_id=str(uuid.uuid4()), config_dir=cfg_dir, **bounds)
+
+    async def test_startup_grace_sigkill_names_the_grace_not_the_ceiling(self, tmp_path):
+        proc = _make_watchdog_proc()
+
+        result = await self._run(
+            tmp_path, proc, timeout_seconds=12.0,
+            transcript=self._watch(tmp_path, startup_grace_secs=0.05),
+            turns_patch=patch('shared.cli_invoke.count_transcript_turns', return_value=0),
+        )
+
+        self._assert_attributed(
+            result, regime=KillRegime.STARTUP_GRACE, bound='0.05s', timeout_seconds=12.0
+        )
+        assert 'SIGTERM+SIGKILL' in result.stderr
+
+    async def test_startup_grace_sigterm_flush_keeps_the_cli_tail(self, tmp_path):
+        result = await self._run(
+            tmp_path, _make_watchdog_proc(flush=(b'', b'cli tail')), timeout_seconds=12.0,
+            transcript=self._watch(tmp_path, startup_grace_secs=0.05),
+            turns_patch=patch('shared.cli_invoke.count_transcript_turns', return_value=0),
+        )
+
+        self._assert_attributed(
+            result, regime=KillRegime.STARTUP_GRACE, bound='0.05s', timeout_seconds=12.0
+        )
+        assert result.stderr.startswith('Process terminated after')
+        assert result.stderr.endswith('cli tail')
+
+    async def test_working_idle_names_the_idle_bound(self, tmp_path):
+        proc = _make_watchdog_proc()
+
+        result = await self._run(
+            tmp_path, proc, timeout_seconds=0.05,
+            transcript=self._watch(
+                tmp_path, startup_grace_secs=0.02, working_idle_secs=0.1, absolute_cap_secs=30.0
+            ),
+            turns_patch=patch('shared.cli_invoke.count_transcript_turns', return_value=1),
+        )
+
+        # idle_bound = max(working_idle_secs, timeout_seconds)
+        self._assert_attributed(
+            result, regime=KillRegime.WORKING_IDLE, bound='0.1s', timeout_seconds=0.05
+        )
+
+    async def test_absolute_cap_names_the_cap(self, tmp_path):
+        proc = _make_watchdog_proc()
+
+        result = await self._run(
+            tmp_path, proc, timeout_seconds=0.05,
+            transcript=self._watch(
+                tmp_path, startup_grace_secs=0.02, working_idle_secs=30.0, absolute_cap_secs=0.2
+            ),
+            turns_patch=patch('shared.cli_invoke.count_transcript_turns', return_value=1),
+        )
+
+        self._assert_attributed(
+            result, regime=KillRegime.ABSOLUTE_CAP, bound='0.2s', timeout_seconds=0.05
+        )
+
+    async def test_unreadable_transcript_kill_names_the_role_ceiling(self, tmp_path):
+        proc = _make_watchdog_proc()
+
+        result = await self._run(
+            tmp_path, proc, timeout_seconds=0.3,
+            transcript=self._watch(tmp_path, startup_grace_secs=0.05),
+            turns_patch=patch('shared.cli_invoke.count_transcript_turns', return_value=None),
+        )
+
+        self._assert_attributed(
+            result, regime=KillRegime.ROLE_CEILING, bound='0.3s', timeout_seconds=0.3
+        )
+
+    async def test_flat_path_without_transcript_names_the_role_ceiling(self, tmp_path):
+        proc = _make_watchdog_proc()
+
+        result = await self._run(
+            tmp_path, proc, timeout_seconds=0.2, transcript=None, turns_patch=None,
+        )
+
+        self._assert_attributed(
+            result, regime=KillRegime.ROLE_CEILING, bound='0.2s', timeout_seconds=0.2
+        )
+        assert 'SIGTERM+SIGKILL' in result.stderr
+
+    async def test_a_bare_timeout_is_timed_from_the_watchdog_start_not_the_spawn(self, tmp_path):
+        """Only a mocked communicate() raises a bare TimeoutError, and its kill keeps the
+        ``WatchdogKill.elapsed_secs`` contract: a slow spawn is not part of the elapsed time.
+        """
+        proc = MagicMock()
+        proc.communicate = AsyncMock(side_effect=TimeoutError)
+        proc.returncode = None
+        proc.pid = 12345
+
+        result = await self._run(
+            tmp_path, proc, timeout_seconds=30.0, transcript=None, turns_patch=None,
+            spawn_secs=_SLOW_SPAWN_SECS,
+        )
+
+        elapsed, regime, _, _ = _parse_kill_stderr(result.stderr)
+        assert regime == KillRegime.ROLE_CEILING.value
+        assert elapsed + _SLOW_SPAWN_SECS <= result.duration_ms / 1000 + _ELAPSED_ROUNDING_SECS, (
+            f'kill elapsed {elapsed}s counts the {_SLOW_SPAWN_SECS}s spawn '
+            f'(duration {result.duration_ms}ms)'
+        )
+
+    @pytest.mark.parametrize(
+        'row', scf.load_startup_completion_corpus(), ids=lambda row: row['id']
+    )
+    async def test_real_watchdog_over_the_corpus_pins_ruling_a(self, tmp_path, row):
+        """Ruling (a) on #3808, as behaviour of the REAL watchdog over every corpus row.
+
+        Only a row whose transcript reads 0 turns is killed at the startup
+        grace. The ``wedge_from_source_build_t5/t60`` and
+        ``wedge_uv_resolving_t5/t60`` rows write no transcript, so their kill is
+        attributed to ``role_ceiling``, never ``startup_grace``
+        (``docs/startup-completion-artifact-matrix.md`` F2).
+        """
+        config_dir, sid = scf.materialize_config_dir(row, tmp_path / row['id'])
+        proc = _make_watchdog_proc()
+        startup_killable = row['substrate_returns']['count_transcript_turns'] == 0
+
+        result = await self._run(
+            tmp_path, proc, timeout_seconds=0.3,
+            transcript=TranscriptWatch(
+                session_id=sid, config_dir=config_dir, startup_grace_secs=0.05
+            ),
+            turns_patch=None,
+        )
+
+        if startup_killable:
+            self._assert_attributed(
+                result, regime=KillRegime.STARTUP_GRACE, bound='0.05s', timeout_seconds=0.3
+            )
+        else:
+            self._assert_attributed(
+                result, regime=KillRegime.ROLE_CEILING, bound='0.3s', timeout_seconds=0.3
+            )
+
+
+_EXTENSION_READS_VALVE_SECS = 2.0
+
+
 class TestRunSubprocessWorkingRegimeProgressExtension:
-    """Working-regime progress-extension tests for _run_subprocess (task 2360).
+    """Working-regime progress-extension tests for run_cli_subprocess (task 2360).
 
     When BOTH ``working_idle_secs`` and ``absolute_cap_secs`` are set, the
     WORKING regime (post-turn-1) extends past the flat ``timeout_seconds``
@@ -4303,16 +4738,41 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
 
     Fails today: the WORKING regime currently runs to a flat ``timeout_seconds``
     wall regardless of ``working_idle_secs``/``absolute_cap_secs`` (accepted
-    since step-4 but not yet consulted by ``_run_subprocess``), and
+    since step-4 but not yet consulted by ``run_cli_subprocess``), and
     ``_WATCHDOG_WORKING_POLL_SECS`` does not exist yet.
     """
 
-    @staticmethod
-    def _make_delayed_success_proc(delay_secs, stdout_bytes):
-        """proc whose communicate() sleeps *delay_secs* then returns *stdout_bytes* once."""
+    _HELD_READ = 1
+    _WITNESS_READS = _HELD_READ + 2
 
-        async def communicate_side_effect(input=None):  # noqa: A002
+    @staticmethod
+    def _make_delayed_success_proc(
+        delay_secs, stdout_bytes, *, reads_observed, min_reads,
+        working_idle_secs, absolute_cap_secs,
+    ):
+        """proc whose communicate() returns *stdout_bytes* once, after at least
+        *delay_secs* AND once *min_reads* transcript reads have started (bounded
+        by _EXTENSION_READS_VALVE_SECS).  The fixed lifetime alone let a starved
+        loop break at ``comm_task in done`` before any read — see the READS GATE
+        note at
+        shared/tests/test_cli_invoke_transcript_offloop.py::_make_delayed_success_proc.
+
+        Refuses extension bounds the valve could reach, so a valve trip ends as a
+        normal exit reported by the reads witness, never as an idle- or cap-kill.
+        """
+        import time as _time
+
+        assert delay_secs + _EXTENSION_READS_VALVE_SECS < min(working_idle_secs, absolute_cap_secs), (
+            f'delay_secs={delay_secs} + valve={_EXTENSION_READS_VALVE_SECS} must stay under '
+            f'working_idle_secs={working_idle_secs} and absolute_cap_secs={absolute_cap_secs}, '
+            f'or a valve trip is reported as a kill instead of by the reads witness'
+        )
+
+        async def communicate_side_effect(input=None):
             await asyncio.sleep(delay_secs)
+            deadline = _time.monotonic() + _EXTENSION_READS_VALVE_SECS
+            while len(reads_observed) < min_reads and _time.monotonic() < deadline:
+                await asyncio.sleep(0.005)
             return (stdout_bytes, b'')
 
         proc = MagicMock()
@@ -4323,28 +4783,6 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
         proc.returncode = 0
         proc.pid = 12345
         return proc
-
-    @staticmethod
-    def _make_hanging_proc():
-        """proc whose communicate() hangs until cancelled, then raises TimeoutError
-        on the post-SIGTERM retry.  Mirrors TestRunSubprocessWatchdog._make_hanging_proc.
-        """
-        call_count = [0]
-
-        async def communicate_side_effect(input=None):  # noqa: A002
-            call_count[0] += 1
-            if call_count[0] == 1:
-                await asyncio.Event().wait()
-            raise TimeoutError
-
-        proc = MagicMock()
-        proc.communicate = communicate_side_effect
-        proc.terminate = MagicMock()
-        proc.kill = MagicMock()
-        proc.wait = AsyncMock()
-        proc.returncode = None
-        proc.pid = 12345
-        return proc, call_count
 
     @staticmethod
     def _always_growing_turns():
@@ -4377,6 +4815,38 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
 
         return _side_effect
 
+    @classmethod
+    def _recorded_with_held_read(cls, turns_side_effect, reads, *, held_secs):
+        """count_transcript_turns side_effect appending each read's index to *reads*
+        as it STARTS, holding read ``_HELD_READ`` for *held_secs*, then delegating.
+
+        The read runs on the asyncio.to_thread worker, so the hold blocks no loop
+        yet guarantees the kill checks after the held read run at least
+        *held_secs* after it started.  *reads* is appended on the worker thread
+        and read on the loop thread; at most one read is in flight, so this is safe.
+        """
+        import time as _time
+
+        def _side_effect(config_dir, session_id):
+            index = len(reads)
+            reads.append(index)
+            if index == cls._HELD_READ:
+                _time.sleep(held_secs)
+            return turns_side_effect(config_dir, session_id)
+
+        return _side_effect
+
+    @classmethod
+    def _assert_extension_exercised_past_ceiling(cls, reads):
+        """Witness for a run recorded with ``_recorded_with_held_read``."""
+        assert len(reads) >= cls._WITNESS_READS, (
+            f'Expected >= {cls._WITNESS_READS} transcript reads, got {len(reads)}: '
+            f'read 0 latches seen_turn, read {cls._HELD_READ} is the extension poll held '
+            f'past the old ceiling, and read {cls._HELD_READ + 1} starts only after the '
+            f'kill checks that followed it let the run live. Fewer reads means the run '
+            f'exited without the working-regime extension being exercised past the ceiling.'
+        )
+
     async def test_productive_run_survives_ceiling_and_completes_normally(self, tmp_path):
         """(a) PRODUCTIVE-SURVIVES-CEILING: transcript turns keep growing across the
         old timeout_seconds ceiling; the process eventually completes normally with
@@ -4393,23 +4863,31 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
             'result': 'ok', 'subtype': 'success', 'cost_usd': 0.02,
             'duration_ms': 300, 'num_turns': 8, 'session_id': sid,
         }).encode()
-        proc = self._make_delayed_success_proc(0.3, valid_json)
+        old_ceiling = 0.1
+        working_idle_secs, absolute_cap_secs = 3.0, 5.0
+        reads: list[int] = []
+        proc = self._make_delayed_success_proc(
+            0.3, valid_json, reads_observed=reads, min_reads=self._WITNESS_READS,
+            working_idle_secs=working_idle_secs, absolute_cap_secs=absolute_cap_secs,
+        )
+        turns = self._recorded_with_held_read(
+            self._always_growing_turns(), reads, held_secs=old_ceiling,
+        )
 
         async def fake_exec(*args, **kwargs):
             return proc
 
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
-            patch('shared.cli_invoke.count_transcript_turns', side_effect=self._always_growing_turns()),
+            patch('shared.cli_invoke.count_transcript_turns', side_effect=turns),
             patch('shared.cli_invoke._WATCHDOG_POLL_SECS', 0.02),
             patch('shared.cli_invoke._WATCHDOG_WORKING_POLL_SECS', 0.02),
         ):
             t0 = _time.monotonic()
-            result = await _run_subprocess(
-                ['fake'], cwd=tmp_path, env={}, model='opus',
-                timeout_seconds=0.1, startup_grace_secs=0.02,
-                session_id=sid, config_dir=cfg_dir,
-                working_idle_secs=1.0, absolute_cap_secs=5.0,
+            result = await run_cli_subprocess(
+                ['fake'], cwd=tmp_path, env={},
+                backend='claude', model='opus', timeout_seconds=old_ceiling,
+                transcript=TranscriptWatch(session_id=sid, config_dir=cfg_dir, startup_grace_secs=0.02, working_idle_secs=working_idle_secs, absolute_cap_secs=absolute_cap_secs),
             )
             wall = _time.monotonic() - t0
 
@@ -4417,10 +4895,13 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
             'Expected the productive run to survive the old 0.1s ceiling and complete '
             'normally — continuous transcript growth must extend the working regime.'
         )
+        self._assert_extension_exercised_past_ceiling(reads)
         assert result.duration_ms >= 100, (
             f'Expected duration_ms >= old ceiling (100ms), got {result.duration_ms}'
         )
-        assert wall < 2.0, f'Expected normal completion well under the 5s cap, got {wall:.3f}s'
+        assert wall < 2.0, (
+            f'Expected normal completion well under the {absolute_cap_secs}s cap, got {wall:.3f}s'
+        )
 
     async def test_idle_kill_fires_after_progress_stops_not_at_old_ceiling(self, tmp_path):
         """(b) IDLE-KILL: transcript turns grow then go static.  Kill fires after
@@ -4434,8 +4915,9 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
         cfg_dir = tmp_path / 'cfg'
         cfg_dir.mkdir()
 
-        proc, _ = self._make_hanging_proc()
+        proc = _make_watchdog_proc()
         terminate_pg_mock = AsyncMock()
+        snapshot_side_effect, decided_at = _kill_decision_clock()
 
         async def fake_exec(*args, **kwargs):
             return proc
@@ -4443,44 +4925,32 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
             patch('shared.cli_invoke.terminate_process_group', terminate_pg_mock),
+            patch('shared.cli_invoke.snapshot_process_group', side_effect=snapshot_side_effect),
             patch('shared.cli_invoke.count_transcript_turns', side_effect=self._grow_then_plateau_turns(3)),
             patch('shared.cli_invoke._WATCHDOG_POLL_SECS', 0.02),
             patch('shared.cli_invoke._WATCHDOG_WORKING_POLL_SECS', 0.02),
         ):
             t0 = _time.monotonic()
-            result = await _run_subprocess(
-                ['fake'], cwd=tmp_path, env={}, model='opus',
-                timeout_seconds=0.05, startup_grace_secs=0.02,
-                session_id=sid, config_dir=cfg_dir,
-                working_idle_secs=0.3, absolute_cap_secs=20.0,
+            result = await run_cli_subprocess(
+                ['fake'], cwd=tmp_path, env={},
+                backend='claude', model='opus', timeout_seconds=0.05,
+                transcript=TranscriptWatch(session_id=sid, config_dir=cfg_dir, startup_grace_secs=0.02, working_idle_secs=0.3, absolute_cap_secs=20.0),
             )
-            wall = _time.monotonic() - t0
 
         assert result.timed_out is True
         terminate_pg_mock.assert_called_once()
-        # idle_bound = max(0.3, 0.05) = 0.3s of no-progress, on top of the ~0.06s
-        # growth phase → kill at ~0.36s.  Well past the old 0.05s ceiling (proves
-        # it wasn't killed there) and well under the 20s absolute cap (proves it
-        # wasn't killed there either; widened 5.0s → 10.0s in task 2723, then
-        # 10.0s → 20.0s in task 4234 — see the teardown-drift note below).
-        assert wall >= 0.2, (
+        assert len(decided_at) == 1, f'Expected exactly one kill decision, got {len(decided_at)}'
+        # idle_bound = max(0.3, 0.05) = 0.3s of no progress after the ~0.06s growth
+        # phase → kill at ~0.36s.  The bounds time the kill decision, not the
+        # teardown after it, so they separate it from the old 0.05s ceiling and
+        # from the wrong 20.0s absolute cap under any load.
+        decision = decided_at[0] - t0
+        assert decision >= 0.2, (
             f'Expected idle-kill at ~0.36s (after progress stalls), '
-            f'killed too early at {wall:.3f}s — looks like the old ceiling fired'
+            f'killed too early at {decision:.3f}s — looks like the old ceiling fired'
         )
-        # Discriminates the correct ~0.36s idle-kill from the WRONG 20.0s absolute
-        # cap. wall additionally captures real post-kill teardown (unmocked
-        # snapshot_process_group /proc walk, comm_task cancellation/await, the
-        # second communicate() call, event-loop scheduling), which under a full
-        # parallel verify run drifts far past the kill itself: ~2.5s when this
-        # bound was last widened (519331f59f), then 6.215s observed during task
-        # 4234's verify attempt-1 — with the captured log confirming the watchdog
-        # fired correctly at 0.4s, so every excess second was teardown, not a
-        # missed kill. 10.0s keeps full discriminating power against the 20.0s
-        # wrong ceiling while tolerating that teardown latency — same load-drift
-        # de-flake shape as the sibling tests in this class (commits fda97df621af,
-        # 2b2916a663, 519331f59f).
-        assert wall < 10.0, (
-            f'Expected idle-kill well under the 20s absolute cap, got {wall:.3f}s'
+        assert decision < 10.0, (
+            f'Expected idle-kill at ~0.36s, not at the 20.0s absolute cap ({decision:.3f}s)'
         )
 
     async def test_b6_long_synchronous_tool_call_survives_between_ceiling_and_idle_bound(self, tmp_path):
@@ -4500,31 +4970,40 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
             'result': 'ok', 'subtype': 'success', 'cost_usd': 0.01,
             'duration_ms': 200, 'num_turns': 1, 'session_id': sid,
         }).encode()
-        proc = self._make_delayed_success_proc(0.2, valid_json)
+        old_ceiling = 0.05
+        working_idle_secs, absolute_cap_secs = 3.0, 5.0
+        reads: list[int] = []
+        proc = self._make_delayed_success_proc(
+            0.2, valid_json, reads_observed=reads, min_reads=self._WITNESS_READS,
+            working_idle_secs=working_idle_secs, absolute_cap_secs=absolute_cap_secs,
+        )
+        turns = self._recorded_with_held_read(
+            self._flat_turns(1), reads, held_secs=old_ceiling,
+        )
 
         async def fake_exec(*args, **kwargs):
             return proc
 
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
-            patch('shared.cli_invoke.count_transcript_turns', side_effect=self._flat_turns(1)),
+            patch('shared.cli_invoke.count_transcript_turns', side_effect=turns),
             patch('shared.cli_invoke._WATCHDOG_POLL_SECS', 0.02),
             patch('shared.cli_invoke._WATCHDOG_WORKING_POLL_SECS', 0.02),
         ):
             t0 = _time.monotonic()
-            result = await _run_subprocess(
-                ['fake'], cwd=tmp_path, env={}, model='opus',
-                timeout_seconds=0.05, startup_grace_secs=0.02,
-                session_id=sid, config_dir=cfg_dir,
-                working_idle_secs=0.5, absolute_cap_secs=5.0,
+            result = await run_cli_subprocess(
+                ['fake'], cwd=tmp_path, env={},
+                backend='claude', model='opus', timeout_seconds=old_ceiling,
+                transcript=TranscriptWatch(session_id=sid, config_dir=cfg_dir, startup_grace_secs=0.02, working_idle_secs=working_idle_secs, absolute_cap_secs=absolute_cap_secs),
             )
             wall = _time.monotonic() - t0
 
         assert result.timed_out is False, (
-            'A single long synchronous tool call (flat turn count) between the old '
-            '0.05s ceiling and the 0.5s idle bound must survive, not be false-killed '
-            'at the old ceiling (B6 safety).'
+            f'A single long synchronous tool call (flat turn count) between the old '
+            f'{old_ceiling}s ceiling and the {working_idle_secs}s idle bound must survive, '
+            f'not be false-killed at the old ceiling (B6 safety).'
         )
+        self._assert_extension_exercised_past_ceiling(reads)
         assert result.duration_ms >= 50, (
             f'Expected duration_ms >= old ceiling (50ms), got {result.duration_ms}'
         )
@@ -4542,8 +5021,9 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
         cfg_dir = tmp_path / 'cfg'
         cfg_dir.mkdir()
 
-        proc, _ = self._make_hanging_proc()
+        proc = _make_watchdog_proc()
         terminate_pg_mock = AsyncMock()
+        snapshot_side_effect, decided_at = _kill_decision_clock()
 
         async def fake_exec(*args, **kwargs):
             return proc
@@ -4551,34 +5031,29 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
             patch('shared.cli_invoke.terminate_process_group', terminate_pg_mock),
+            patch('shared.cli_invoke.snapshot_process_group', side_effect=snapshot_side_effect),
             patch('shared.cli_invoke.count_transcript_turns', side_effect=self._always_growing_turns()),
             patch('shared.cli_invoke._WATCHDOG_POLL_SECS', 0.02),
             patch('shared.cli_invoke._WATCHDOG_WORKING_POLL_SECS', 0.02),
         ):
             t0 = _time.monotonic()
-            result = await _run_subprocess(
-                ['fake'], cwd=tmp_path, env={}, model='opus',
-                timeout_seconds=0.05, startup_grace_secs=0.02,
-                session_id=sid, config_dir=cfg_dir,
-                working_idle_secs=10.0, absolute_cap_secs=0.3,
+            result = await run_cli_subprocess(
+                ['fake'], cwd=tmp_path, env={},
+                backend='claude', model='opus', timeout_seconds=0.05,
+                transcript=TranscriptWatch(session_id=sid, config_dir=cfg_dir, startup_grace_secs=0.02, working_idle_secs=10.0, absolute_cap_secs=0.3),
             )
-            wall = _time.monotonic() - t0
 
         assert result.timed_out is True
         terminate_pg_mock.assert_called_once()
+        assert len(decided_at) == 1, f'Expected exactly one kill decision, got {len(decided_at)}'
         # absolute_cap_secs=0.3 « idle_bound=max(10.0, 0.05)=10.0 — only the cap can fire.
-        assert wall >= 0.2, f'Expected cap-kill at ~0.3s, killed too early at {wall:.3f}s'
-        # Discriminates the correct ~0.3s cap-kill from the WRONG 10.0s idle bound. The
-        # cap-kill itself fires at ~0.3s (see the "Working-regime absolute cap reached"
-        # log); wall additionally captures the post-kill teardown (an UNMOCKED
-        # snapshot_process_group /proc walk + comm_task cancellation + event-loop
-        # scheduling), which under parallel verify/host load has been observed to drift
-        # to ~2.0s (task 2723). 4.0s keeps full discriminating power against the 10.0s
-        # wrong ceiling while tolerating that teardown latency — mirrors the same
-        # load-drift de-flake applied to the sibling UNREADABLE-DEGRADE test (e) below
-        # (commit fda97df621af), widened further here since 2.0s of observed drift
-        # already ate the old idle_bound=2.0s/wall<1.5s margin outright.
-        assert wall < 4.0, f'Expected cap-kill at ~0.3s, not at the 10.0s idle bound ({wall:.3f}s)'
+        # The bounds time the kill decision, not the teardown after it, so 4.0s
+        # separates the ~0.3s cap from the wrong 10.0s idle bound under any load.
+        decision = decided_at[0] - t0
+        assert decision >= 0.2, f'Expected cap-kill at ~0.3s, killed too early at {decision:.3f}s'
+        assert decision < 4.0, (
+            f'Expected cap-kill at ~0.3s, not at the 10.0s idle bound ({decision:.3f}s)'
+        )
 
     async def test_unreadable_transcript_degrades_to_old_ceiling_even_with_extension_params_set(self, tmp_path):
         """(e) UNREADABLE-DEGRADE: count_transcript_turns always returns None (B7
@@ -4594,8 +5069,9 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
         cfg_dir = tmp_path / 'cfg'
         cfg_dir.mkdir()
 
-        proc, _ = self._make_hanging_proc()
+        proc = _make_watchdog_proc()
         terminate_pg_mock = AsyncMock()
+        snapshot_side_effect, decided_at = _kill_decision_clock()
 
         async def fake_exec(*args, **kwargs):
             return proc
@@ -4603,31 +5079,31 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
             patch('shared.cli_invoke.terminate_process_group', terminate_pg_mock),
+            patch('shared.cli_invoke.snapshot_process_group', side_effect=snapshot_side_effect),
             patch('shared.cli_invoke.count_transcript_turns', return_value=None),
             patch('shared.cli_invoke._WATCHDOG_POLL_SECS', 0.02),
         ):
             t0 = _time.monotonic()
-            result = await _run_subprocess(
-                ['fake'], cwd=tmp_path, env={}, model='opus',
-                timeout_seconds=0.2, startup_grace_secs=0.02,
-                session_id=sid, config_dir=cfg_dir,
-                working_idle_secs=5.0, absolute_cap_secs=10.0,
+            result = await run_cli_subprocess(
+                ['fake'], cwd=tmp_path, env={},
+                backend='claude', model='opus', timeout_seconds=0.2,
+                transcript=TranscriptWatch(session_id=sid, config_dir=cfg_dir, startup_grace_secs=0.02, working_idle_secs=5.0, absolute_cap_secs=10.0),
             )
-            wall = _time.monotonic() - t0
 
         assert result.timed_out is True
         assert result.transcript_turns is None
         terminate_pg_mock.assert_called_once()
-        # Discriminates the correct ~0.2s ceiling from the WRONG extended ceilings
-        # (working_idle_secs=5.0 / absolute_cap_secs=10.0). The kill itself fires at
-        # 0.2s (see the "Absolute ceiling reached after 0.2s — killing" log); the only
-        # thing wall measures beyond that is real-ish subprocess teardown + event-loop
-        # scheduling, which under parallel verify load can drift to ~1.3s. The bound
-        # only needs to sit comfortably below the nearest wrong ceiling (5.0s), so 3.0s
-        # keeps full discriminating power while tolerating teardown latency under load.
-        assert wall < 3.0, (
+        assert len(decided_at) == 1, f'Expected exactly one kill decision, got {len(decided_at)}'
+        # The bounds time the kill decision, not the teardown after it, so 3.0s
+        # separates the 0.2s ceiling from the wrong extended ceilings (5.0s idle /
+        # 10.0s cap) under any load.
+        decision = decided_at[0] - t0
+        assert decision >= 0.2, (
+            f'Expected kill at the old 0.2s ceiling, killed too early at {decision:.3f}s'
+        )
+        assert decision < 3.0, (
             f'Expected kill at the old ~0.2s ceiling (extension never engages on an '
-            f'unreadable transcript), got {wall:.3f}s — looks like the huge idle/cap '
+            f'unreadable transcript), got {decision:.3f}s — looks like the huge idle/cap '
             f'params (5.0s idle / 10.0s cap) leaked into the degrade path'
         )
 
@@ -4914,7 +5390,7 @@ class TestUnreadableTranscriptEscapeWiring:
 
         The wait is bounded, and the TimeoutError SUPPRESSED rather than raised:
         a barrier that never opens must leave the child exiting NORMALLY, so
-        `_run_subprocess` takes its normal-exit path and the surviving failure is
+        `run_cli_subprocess` takes its normal-exit path and the surviving failure is
         the caller's poll-count assertion rather than a spurious `timed_out=True`
         routed through the kill block.
         """
@@ -4927,7 +5403,7 @@ class TestUnreadableTranscriptEscapeWiring:
             'session_id': 'sess-escape',
         }).encode()
 
-        async def _communicate(input=None):  # noqa: A002
+        async def _communicate(input=None):
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(release.wait(), timeout=release_timeout_secs)
             return (payload, b'')
@@ -4992,17 +5468,10 @@ class TestUnreadableTranscriptEscapeWiring:
                 side_effect=counted_read,
             ) as mock_turns,
         ):
-            result = await _run_subprocess(
-                ['fake'],
-                cwd=tmp_path,
-                env={},
-                model='opus',
-                timeout_seconds=30.0,
-                session_id=session_id,
-                config_dir=config_dir,
-                startup_grace_secs=startup_grace_secs,
-                working_idle_secs=working_idle_secs,
-                absolute_cap_secs=absolute_cap_secs,
+            result = await run_cli_subprocess(
+                ['fake'], cwd=tmp_path, env={},
+                backend='claude', model='opus', timeout_seconds=30.0,
+                transcript=TranscriptWatch(session_id=session_id, config_dir=config_dir, startup_grace_secs=startup_grace_secs, working_idle_secs=working_idle_secs, absolute_cap_secs=absolute_cap_secs),
             )
 
         # The process exited normally — no kill decision was taken, which is the
@@ -5275,9 +5744,8 @@ class TestUnreadableTranscriptEscapeWiring:
 # parent's stdin write", so the tests inject exactly that gap.
 
 # The stubs and the loop-starving exec fake live in shared.testing_stdin —
-# ONE definition, imported by this suite and by orchestrator's sibling suite
-# for _run_subprocess_local.  Their stderr is coupled to
-# CLI_INPUT_REQUIRED_MARKERS by an import-time check in that module.
+# ONE definition, importable from either package's suite.  Their stderr is
+# coupled to CLI_INPUT_REQUIRED_MARKERS by an import-time check in that module.
 
 
 @pytest.mark.asyncio
@@ -5301,13 +5769,10 @@ class TestStdinStarvationRace:
             'shared.cli_invoke.asyncio.create_subprocess_exec',
             side_effect=make_starving_exec(1.0),
         ):
-            result = await _run_subprocess(
-                [sys.executable, str(stub)],
-                tmp_path,
-                env={},
-                model='stub',
-                timeout_seconds=20.0,
-                stdin_data=payload,
+            result = await run_cli_subprocess(
+                [sys.executable, str(stub)], tmp_path, env={},
+                backend='claude', model='stub', timeout_seconds=20.0, stdin_data=payload,
+                transcript=TranscriptWatch(),
             )
 
         assert result.returncode == 0, (
@@ -5347,13 +5812,10 @@ class TestStdinStarvationRace:
             side_effect=make_starving_exec(0.5),
         ):
             results = await asyncio.gather(*[
-                _run_subprocess(
-                    [sys.executable, str(stub)],
-                    tmp_path,
-                    env={},
-                    model=f'stub-{i}',
-                    timeout_seconds=40.0,
-                    stdin_data=payload,
+                run_cli_subprocess(
+                    [sys.executable, str(stub)], tmp_path, env={},
+                    backend='claude', model=f'stub-{i}', timeout_seconds=40.0, stdin_data=payload,
+                    transcript=TranscriptWatch(),
                 )
                 for i, payload in enumerate(payloads)
             ])
@@ -5410,13 +5872,10 @@ class TestStdinStarvationRace:
             'shared.cli_invoke.asyncio.create_subprocess_exec',
             side_effect=capturing_starving_exec,
         ):
-            result = await _run_subprocess(
-                [sys.executable, str(stub)],
-                tmp_path,
-                env=env,
-                model='stub',
-                timeout_seconds=20.0,
-                stdin_data=payload,
+            result = await run_cli_subprocess(
+                [sys.executable, str(stub)], tmp_path, env=env,
+                backend='claude', model='stub', timeout_seconds=20.0, stdin_data=payload,
+                transcript=TranscriptWatch(),
             )
 
         # The wrapper chain really was in play (govern outermost, nice inner).
@@ -5439,9 +5898,8 @@ class TestStdinStarvationRace:
     async def test_none_stdin_data_still_inherits_stdin(self, tmp_path):
         """stdin_data=None must still spawn with stdin=None (inherited).
 
-        Pins the contract _run_subprocess's own docstring states — "``None``
-        leaves stdin inherited from the parent" — and mirrors the sibling
-        assertion on orchestrator's _run_subprocess_local.  Without it, a
+        Pins the contract run_cli_subprocess's own docstring states — "``None``
+        leaves stdin inherited from the parent".  Without it, a
         refactor that unconditionally materialized (handing the child an EMPTY
         temp file) would hand every stdin_data=None caller instant EOF on fd 0
         instead of the parent's own stdin, and nothing here would notice:
@@ -5461,13 +5919,10 @@ class TestStdinStarvationRace:
             return proc
 
         with patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec):
-            await _run_subprocess(
-                ['true'],
-                tmp_path,
-                env={},
-                model='stub',
-                timeout_seconds=20.0,
-                stdin_data=None,
+            await run_cli_subprocess(
+                ['true'], tmp_path, env={},
+                backend='claude', model='stub', timeout_seconds=20.0, stdin_data=None,
+                transcript=TranscriptWatch(),
             )
 
         assert 'stdin' in captured_kwargs
@@ -5498,7 +5953,7 @@ class TestMaterializeStdin:
         stated directly, and immune to an unrelated fd opened by pytest between
         the two counts.
         """
-        # noqa SIM115: the whole point is a handle that outlives the `with` —
+  # SIM115: the whole point is a handle that outlives the `with` —
         # it must still be inspectable (`.closed`) after the call under test.
         real = tempfile.TemporaryFile()  # noqa: SIM115
         try:
@@ -5574,3 +6029,556 @@ class TestMaterializeStdin:
         assert any(
             'read-only fd' in r.message for r in caplog.records
         ), f'narrowing was skipped silently; records={[r.message for r in caplog.records]}'
+
+
+# ── Exact model id from the transcript (task 4826) ──────────────────────────
+
+class TestDetectTranscriptModelId:
+    """``detect_transcript_model_id(records)`` — the pure model-id detector.
+
+    Answers "which model actually served this run?" from already-parsed
+    transcript records, so it is unit-testable with no filesystem and can be
+    called from the normal-exit seam that has already read them.
+    """
+
+    def test_reads_the_nested_message_model(self):
+        """The real CLI shape nests it under ``record['message']['model']``."""
+        records = [
+            {'type': 'user', 'message': {'role': 'user'}},
+            {'type': 'assistant', 'message': {'model': 'claude-opus-5'}},
+        ]
+        assert detect_transcript_model_id(records) == 'claude-opus-5'
+
+    def test_reads_the_flat_model(self):
+        """A flat ``record['model']`` is accepted too, mirroring _content_blocks."""
+        records = [{'type': 'assistant', 'model': 'claude-sonnet-5'}]
+        assert detect_transcript_model_id(records) == 'claude-sonnet-5'
+
+    def test_nested_wins_over_flat(self):
+        records = [
+            {
+                'type': 'assistant',
+                'model': 'claude-sonnet-5',
+                'message': {'model': 'claude-opus-5'},
+            },
+        ]
+        assert detect_transcript_model_id(records) == 'claude-opus-5'
+
+    def test_returns_the_last_of_several_differing_ids(self):
+        """A run that fails over or is downgraded mid-flight ends on the model
+        that actually produced the final output — that is the one to attribute."""
+        records = [
+            {'type': 'assistant', 'message': {'model': 'claude-opus-5'}},
+            {'type': 'user', 'message': {'role': 'user'}},
+            {'type': 'assistant', 'message': {'model': 'claude-sonnet-5'}},
+        ]
+        assert detect_transcript_model_id(records) == 'claude-sonnet-5'
+
+    def test_skips_the_synthetic_sentinel(self):
+        """``<synthetic>`` is not a model — the nearest real id is returned."""
+        records = [
+            {'type': 'assistant', 'message': {'model': 'claude-opus-5'}},
+            {'type': 'assistant', 'message': {'model': '<synthetic>'}},
+        ]
+        assert detect_transcript_model_id(records) == 'claude-opus-5'
+
+    def test_synthetic_only_returns_none(self):
+        """The observed stub-transcript shape: no real id was ever served."""
+        records = [
+            {'type': 'assistant', 'message': {'model': '<synthetic>'}},
+            {'type': 'assistant', 'message': {'model': '<synthetic>'}},
+        ]
+        assert detect_transcript_model_id(records) is None
+
+    def test_empty_records_return_none(self):
+        assert detect_transcript_model_id([]) is None
+
+    def test_no_assistant_records_return_none(self):
+        records = [
+            {'type': 'user', 'message': {'model': 'claude-opus-5'}},
+            {'type': 'system', 'model': 'claude-opus-5'},
+        ]
+        assert detect_transcript_model_id(records) is None
+
+    def test_non_dict_record_is_skipped_not_raised(self):
+        records = [
+            'not a dict',
+            None,
+            42,
+            {'type': 'assistant', 'message': {'model': 'claude-opus-5'}},
+        ]
+        assert detect_transcript_model_id(records) == 'claude-opus-5'
+
+    def test_non_string_and_empty_values_are_skipped(self):
+        records = [
+            {'type': 'assistant', 'message': {'model': 'claude-opus-5'}},
+            {'type': 'assistant', 'message': {'model': ''}},
+            {'type': 'assistant', 'message': {'model': 123}},
+            {'type': 'assistant', 'message': {'model': None}},
+        ]
+        assert detect_transcript_model_id(records) == 'claude-opus-5'
+
+    def test_assistant_record_without_a_model_is_skipped(self):
+        records = [
+            {'type': 'assistant', 'message': {'model': 'claude-opus-5'}},
+            {'type': 'assistant', 'message': {'role': 'assistant'}},
+            {'type': 'assistant'},
+        ]
+        assert detect_transcript_model_id(records) == 'claude-opus-5'
+
+
+class TestTranscriptModelIdForSession:
+    """``transcript_model_id_for_session(config_dir, session_id)`` — the wrapper.
+
+    Mirrors ``ended_awaiting_background_for_session``: delegate to
+    ``read_transcript_records``, fail safe to None, never raise.
+    """
+
+    def _write_transcript(self, base: Path, session_id: str, lines: list[str]) -> Path:
+        slug_dir = base / 'projects' / 'myproject'
+        slug_dir.mkdir(parents=True, exist_ok=True)
+        transcript = slug_dir / f'{session_id}.jsonl'
+        transcript.write_text('\n'.join(lines) + '\n')
+        return transcript
+
+    def test_finds_the_id_on_disk(self, tmp_path):
+        sid = 'sess-model-001'
+        self._write_transcript(
+            tmp_path,
+            sid,
+            [
+                json.dumps({'type': 'system', 'content': 'init'}),
+                json.dumps({'type': 'assistant', 'message': {'model': 'claude-opus-5'}}),
+            ],
+        )
+        assert transcript_model_id_for_session(tmp_path, sid) == 'claude-opus-5'
+
+    def test_absent_transcript_returns_none(self, tmp_path):
+        (tmp_path / 'projects' / 'myproject').mkdir(parents=True, exist_ok=True)
+        assert transcript_model_id_for_session(tmp_path, 'sess-absent') is None
+
+    def test_truncated_trailing_line_is_tolerated(self, tmp_path):
+        """A SIGKILL-truncated final line must not lose the id already recorded."""
+        sid = 'sess-model-002'
+        self._write_transcript(
+            tmp_path,
+            sid,
+            [
+                json.dumps({'type': 'assistant', 'message': {'model': 'claude-sonnet-5'}}),
+                '{"type": "assistant", "message": {"model": "claude-op',  # truncated
+            ],
+        )
+        assert transcript_model_id_for_session(tmp_path, sid) == 'claude-sonnet-5'
+
+    def test_transcript_with_no_model_returns_none(self, tmp_path):
+        sid = 'sess-model-003'
+        self._write_transcript(
+            tmp_path,
+            sid,
+            [json.dumps({'type': 'user', 'content': 'hi'})],
+        )
+        assert transcript_model_id_for_session(tmp_path, sid) is None
+
+
+# ── model_id threaded from transcript onto AgentResult (task 4826) ──────────
+
+
+def _write_model_transcript(config_dir: Path, session_id: str, records: list[dict]) -> None:
+    slug_dir = config_dir / 'projects' / 'slug-model'
+    slug_dir.mkdir(parents=True, exist_ok=True)
+    (slug_dir / f'{session_id}.jsonl').write_text(
+        '\n'.join(json.dumps(r) for r in records) + '\n'
+    )
+
+
+def _normal_exit_proc(stdout: bytes = _CLAUDE_VALID_JSON_STDOUT.encode()) -> MagicMock:
+    proc = MagicMock()
+    proc.communicate = AsyncMock(return_value=(stdout, b''))
+    proc.terminate = MagicMock()
+    proc.kill = MagicMock()
+    proc.wait = AsyncMock()
+    proc.returncode = 0
+    proc.pid = 12345
+    return proc
+
+
+def _sigkill_proc() -> MagicMock:
+    proc = MagicMock()
+    proc.communicate = AsyncMock(side_effect=TimeoutError)
+    proc.terminate = MagicMock()
+    proc.kill = MagicMock()
+    proc.wait = AsyncMock()
+    proc.returncode = None
+    proc.pid = 12345
+    return proc
+
+
+# Two assistant turns served by a real model, the second of which launches a
+# background Bash command the CLI confirms and nothing reaps — so ONE transcript
+# yields all three normal-exit signals at once: transcript_turns == 2,
+# ended_awaiting_background is True, model_id == 'claude-opus-5'.
+_MODEL_AND_ABANDONED_LAUNCH_RECORDS = [
+    {'type': 'user', 'message': {'role': 'user', 'content': 'go'}},
+    assistant_record(
+        [{'type': 'text', 'text': 'kick off the long build'}], model='claude-opus-5'
+    ),
+    assistant_record([bash_launch(command='./long-build.sh')], model='claude-opus-5'),
+    bg_launch_result(),
+]
+
+
+class TestModelIdFieldDefaults:
+    def test_subprocess_result_defaults_model_id_none(self):
+        r = SubprocessResult(stdout='', stderr='', returncode=0, duration_ms=10)
+        assert r.model_id is None
+
+    def test_agent_result_defaults_model_id_none(self):
+        r = AgentResult(success=True, output='ok')
+        assert r.model_id is None
+
+
+class TestParseClaudeOutputPropagatesModelId:
+    """``model_id`` reaches AgentResult on EVERY ``parse_claude_output`` branch.
+
+    The empty-output branch matters most: a cap-killed or timed-out run
+    frequently lands there, and that is exactly the run whose served model a
+    saturation analysis needs to attribute.
+    """
+
+    @pytest.mark.parametrize(
+        'stdout,returncode,timed_out',
+        [
+            ('', -15, True),
+            ('not valid json', 1, False),
+            (_CLAUDE_VALID_JSON_STDOUT, 0, False),
+        ],
+        ids=['empty_stdout', 'json_decode_error', 'normal_parse'],
+    )
+    def test_model_id_propagates(self, stdout, returncode, timed_out):
+        sub = SubprocessResult(
+            stdout=stdout, stderr='', returncode=returncode, duration_ms=100,
+            timed_out=timed_out, model_id='claude-sonnet-5',
+        )
+        assert parse_claude_output(sub).model_id == 'claude-sonnet-5'
+
+    @pytest.mark.parametrize(
+        'stdout,returncode',
+        [('', 1), ('not valid json', 1), (_CLAUDE_VALID_JSON_STDOUT, 0)],
+        ids=['empty_stdout', 'json_decode_error', 'normal_parse'],
+    )
+    def test_model_id_defaults_to_none(self, stdout, returncode):
+        sub = SubprocessResult(stdout=stdout, stderr='', returncode=returncode, duration_ms=100)
+        assert parse_claude_output(sub).model_id is None
+
+    def test_model_id_is_not_the_caller_alias(self):
+        """The exact served id is carried verbatim; it is never back-filled
+        from the caller-supplied lineage alias the envelope knows nothing of."""
+        sub = SubprocessResult(
+            stdout=_CLAUDE_VALID_JSON_STDOUT, stderr='', returncode=0, duration_ms=100,
+            model_id='claude-opus-5',
+        )
+        agent = parse_claude_output(sub)
+        assert agent.model_id == 'claude-opus-5'
+        assert agent.model_id != 'opus'
+
+
+@pytest.mark.asyncio
+class TestRunSubprocessStampsModelId:
+    """``run_cli_subprocess`` derives ``model_id`` from the on-disk transcript.
+
+    The normal-exit read count is NOT asserted here: the single-read property
+    for this seam is owned by
+    ``test_cli_invoke_transcript_offloop.py::TestNormalExitReadOffLoop``.
+    """
+
+    async def test_normal_exit_stamps_model_id_alongside_existing_signals(self, tmp_path):
+        sid = str(uuid.uuid4())
+        cfg_dir = tmp_path / 'cfg'
+        _write_model_transcript(cfg_dir, sid, _MODEL_AND_ABANDONED_LAUNCH_RECORDS)
+
+        with patch(
+            'shared.cli_invoke.asyncio.create_subprocess_exec',
+            AsyncMock(return_value=_normal_exit_proc()),
+        ):
+            result = await run_cli_subprocess(
+                ['fake'], cwd=tmp_path, env={},
+                backend='claude', model='opus', timeout_seconds=5.0,
+                transcript=TranscriptWatch(session_id=sid, config_dir=cfg_dir),
+            )
+
+        assert result.timed_out is False
+        assert result.model_id == 'claude-opus-5'
+        assert result.transcript_turns == 2
+        assert result.ended_awaiting_background is True
+
+    async def test_normal_exit_model_id_none_without_config_dir(self, tmp_path):
+        with patch(
+            'shared.cli_invoke.asyncio.create_subprocess_exec',
+            AsyncMock(return_value=_normal_exit_proc()),
+        ):
+            result = await run_cli_subprocess(
+                ['fake'], cwd=tmp_path, env={},
+                backend='claude', model='opus', timeout_seconds=5.0,
+                transcript=TranscriptWatch(session_id=str(uuid.uuid4()), config_dir=None),
+            )
+
+        assert result.model_id is None
+        assert result.transcript_turns is None
+        assert result.ended_awaiting_background is False
+
+    async def test_normal_exit_model_id_none_without_session_id(self, tmp_path):
+        cfg_dir = tmp_path / 'cfg'
+        cfg_dir.mkdir()
+        with patch(
+            'shared.cli_invoke.asyncio.create_subprocess_exec',
+            AsyncMock(return_value=_normal_exit_proc()),
+        ):
+            result = await run_cli_subprocess(
+                ['fake'], cwd=tmp_path, env={},
+                backend='claude', model='opus', timeout_seconds=5.0,
+                transcript=TranscriptWatch(session_id=None, config_dir=cfg_dir),
+            )
+
+        assert result.model_id is None
+        assert result.transcript_turns is None
+        assert result.ended_awaiting_background is False
+
+    async def test_normal_exit_model_id_none_when_transcript_missing(self, tmp_path):
+        cfg_dir = tmp_path / 'cfg'
+        (cfg_dir / 'projects' / 'slug-model').mkdir(parents=True)
+        with patch(
+            'shared.cli_invoke.asyncio.create_subprocess_exec',
+            AsyncMock(return_value=_normal_exit_proc()),
+        ):
+            result = await run_cli_subprocess(
+                ['fake'], cwd=tmp_path, env={},
+                backend='claude', model='opus', timeout_seconds=5.0,
+                transcript=TranscriptWatch(session_id=str(uuid.uuid4()), config_dir=cfg_dir),
+            )
+
+        assert result.model_id is None
+        assert result.transcript_turns is None
+        assert result.ended_awaiting_background is False
+
+    async def test_normal_exit_model_id_none_when_transcript_has_no_model(self, tmp_path):
+        """A transcript with turns but no model field leaves model_id None
+        while transcript_turns is still counted."""
+        sid = str(uuid.uuid4())
+        cfg_dir = tmp_path / 'cfg'
+        _write_model_transcript(
+            cfg_dir, sid,
+            [{'type': 'assistant', 'content': 'turn 1'}, {'type': 'assistant', 'content': 'turn 2'}],
+        )
+        with patch(
+            'shared.cli_invoke.asyncio.create_subprocess_exec',
+            AsyncMock(return_value=_normal_exit_proc()),
+        ):
+            result = await run_cli_subprocess(
+                ['fake'], cwd=tmp_path, env={},
+                backend='claude', model='opus', timeout_seconds=5.0,
+                transcript=TranscriptWatch(session_id=sid, config_dir=cfg_dir),
+            )
+
+        assert result.model_id is None
+        assert result.transcript_turns == 2
+        assert result.ended_awaiting_background is False
+
+    async def test_timeout_path_stamps_model_id_without_disturbing_turns(self, tmp_path):
+        sid = str(uuid.uuid4())
+        cfg_dir = tmp_path / 'cfg'
+        _write_model_transcript(
+            cfg_dir, sid,
+            [
+                {'type': 'system', 'content': 'init'},
+                {'type': 'assistant', 'message': {'model': 'claude-sonnet-5'}},
+                {'type': 'user', 'content': 'reply'},
+                {'type': 'assistant', 'message': {'model': 'claude-sonnet-5'}},
+                {'type': 'assistant', 'message': {'model': '<synthetic>'}},
+            ],
+        )
+
+        with (
+            patch(
+                'shared.cli_invoke.asyncio.create_subprocess_exec',
+                AsyncMock(return_value=_sigkill_proc()),
+            ),
+            patch('shared.cli_invoke.terminate_process_group', new_callable=AsyncMock),
+        ):
+            result = await run_cli_subprocess(
+                ['fake'], cwd=tmp_path, env={},
+                backend='claude', model='opus', timeout_seconds=0.1,
+                transcript=TranscriptWatch(session_id=sid, config_dir=cfg_dir),
+            )
+
+        assert result.timed_out is True
+        assert result.model_id == 'claude-sonnet-5'
+        assert result.transcript_turns == 3
+
+    async def test_timeout_path_model_id_none_without_session_id(self, tmp_path):
+        with (
+            patch(
+                'shared.cli_invoke.asyncio.create_subprocess_exec',
+                AsyncMock(return_value=_sigkill_proc()),
+            ),
+            patch('shared.cli_invoke.terminate_process_group', new_callable=AsyncMock),
+        ):
+            result = await run_cli_subprocess(
+                ['fake'], cwd=tmp_path, env={},
+                backend='claude', model='opus', timeout_seconds=0.1,
+                transcript=TranscriptWatch(session_id=None, config_dir=tmp_path),
+            )
+
+        assert result.timed_out is True
+        assert result.model_id is None
+        assert result.transcript_turns is None
+
+    async def test_model_id_survives_parse_on_timeout_path(self, tmp_path):
+        """End-to-end: a SIGKILLed run lands on the empty-output parse branch
+        and still carries the served model id to AgentResult."""
+        sid = str(uuid.uuid4())
+        cfg_dir = tmp_path / 'cfg'
+        _write_model_transcript(
+            cfg_dir, sid, [{'type': 'assistant', 'message': {'model': 'claude-opus-5'}}],
+        )
+
+        with (
+            patch(
+                'shared.cli_invoke.asyncio.create_subprocess_exec',
+                AsyncMock(return_value=_sigkill_proc()),
+            ),
+            patch('shared.cli_invoke.terminate_process_group', new_callable=AsyncMock),
+        ):
+            sub = await run_cli_subprocess(
+                ['fake'], cwd=tmp_path, env={},
+                backend='claude', model='opus', timeout_seconds=0.1,
+                transcript=TranscriptWatch(session_id=sid, config_dir=cfg_dir),
+            )
+
+        agent = parse_claude_output(sub)
+        assert agent.subtype == 'error_timeout_killed_with_progress'
+        assert agent.model_id == 'claude-opus-5'
+
+
+# ── classify_cap_kill: was this run ended by a configured ceiling? (task 4826) ─
+
+
+def _cap_result(**overrides: Any) -> AgentResult:
+    fields: dict[str, Any] = {'success': False, 'output': ''}
+    fields.update(overrides)
+    return AgentResult(**fields)
+
+
+class TestClassifyCapKill:
+    """``classify_cap_kill(result, *, budget_usd, max_turns, backend)`` names
+    which configured ceiling ended a run — ``'budget'`` | ``'turns'`` — or None.
+
+    The CLI subtype is authoritative; the numeric comparison is only a
+    fallback for a FAILED claude run whose subtype is inconclusive.
+    """
+
+    @pytest.mark.parametrize(
+        'subtype,expected',
+        [('error_max_budget_usd', CapReason.BUDGET), ('error_max_turns', CapReason.TURNS)],
+    )
+    def test_returns_the_cap_reason_vocabulary(self, subtype, expected):
+        reason = classify_cap_kill(_cap_result(subtype=subtype), budget_usd=5.0, max_turns=50)
+        assert reason is expected
+
+    @pytest.mark.parametrize('backend', ['codex', 'gemini', 'pi'])
+    def test_non_claude_failed_run_past_both_ceilings_is_not_a_cap_kill(self, backend):
+        """codex/gemini/pi enforce neither ceiling, so no ceiling ended a run of
+        theirs however far its (estimated) cost or turn count went past one."""
+        result = _cap_result(subtype='', cost_usd=9.0, turns=80)
+        assert classify_cap_kill(result, budget_usd=5.0, max_turns=50, backend=backend) is None
+
+    def test_claude_is_the_default_backend(self):
+        result = _cap_result(subtype='', cost_usd=9.0, turns=3)
+        assert classify_cap_kill(result, budget_usd=5.0, max_turns=50) == CapReason.BUDGET
+
+    def test_budget_subtype_is_budget(self):
+        result = _cap_result(subtype='error_max_budget_usd', cost_usd=5.01)
+        assert classify_cap_kill(result, budget_usd=5.0, max_turns=100) == 'budget'
+
+    def test_turns_subtype_is_turns(self):
+        result = _cap_result(subtype='error_max_turns', turns=100)
+        assert classify_cap_kill(result, budget_usd=5.0, max_turns=100) == 'turns'
+
+    def test_budget_subtype_holds_with_no_ceilings_known(self):
+        result = _cap_result(subtype='error_max_budget_usd')
+        assert classify_cap_kill(result, budget_usd=None, max_turns=None) == 'budget'
+
+    def test_turns_subtype_holds_with_no_ceilings_known(self):
+        result = _cap_result(subtype='error_max_turns')
+        assert classify_cap_kill(result, budget_usd=None, max_turns=None) == 'turns'
+
+    def test_budget_subtype_outranks_contradicting_arithmetic(self):
+        """Cost far under the budget and turns AT the turn ceiling: the
+        subtype still says budget, and the subtype wins."""
+        result = _cap_result(subtype='error_max_budget_usd', cost_usd=0.10, turns=50)
+        assert classify_cap_kill(result, budget_usd=5.0, max_turns=50) == 'budget'
+
+    def test_turns_subtype_outranks_contradicting_arithmetic(self):
+        """Cost OVER the budget, which the fallback would call 'budget': the
+        subtype says turns, and the subtype wins."""
+        result = _cap_result(subtype='error_max_turns', cost_usd=9.0, turns=3)
+        assert classify_cap_kill(result, budget_usd=5.0, max_turns=50) == 'turns'
+
+    def test_turns_subtype_counts_even_when_schema_salvaged(self):
+        """A schema-salvaged run is reported success=True, but the CLI still
+        ended it at the turn ceiling — the subtype is not gated on success."""
+        result = _cap_result(
+            success=True, subtype='error_max_turns', schema_salvaged=True, turns=50,
+        )
+        assert classify_cap_kill(result, budget_usd=5.0, max_turns=50) == 'turns'
+
+    def test_successful_run_at_both_ceilings_is_not_a_cap_kill(self):
+        """The false-positive guard: a healthy run that spends its full budget
+        and uses every turn finished on its own terms."""
+        result = _cap_result(success=True, subtype='success', cost_usd=5.0, turns=50)
+        assert classify_cap_kill(result, budget_usd=5.0, max_turns=50) is None
+
+    def test_successful_run_over_both_ceilings_is_not_a_cap_kill(self):
+        result = _cap_result(success=True, subtype='success', cost_usd=7.5, turns=80)
+        assert classify_cap_kill(result, budget_usd=5.0, max_turns=50) is None
+
+    def test_plain_failure_under_ceilings_is_not_a_cap_kill(self):
+        result = _cap_result(subtype='error_during_execution', cost_usd=0.4, turns=3)
+        assert classify_cap_kill(result, budget_usd=5.0, max_turns=50) is None
+
+    def test_failed_run_over_budget_with_inconclusive_subtype_is_budget(self):
+        result = _cap_result(subtype='error_during_execution', cost_usd=5.2, turns=3)
+        assert classify_cap_kill(result, budget_usd=5.0, max_turns=50) == 'budget'
+
+    def test_failed_run_over_turns_with_inconclusive_subtype_is_turns(self):
+        result = _cap_result(subtype='', cost_usd=0.4, turns=51)
+        assert classify_cap_kill(result, budget_usd=5.0, max_turns=50) == 'turns'
+
+    def test_budget_wins_when_both_fallbacks_fire(self):
+        """Documented precedence: when a failed run is over BOTH ceilings with
+        an inconclusive subtype, the budget ceiling is reported."""
+        result = _cap_result(subtype='error_during_execution', cost_usd=6.0, turns=60)
+        assert classify_cap_kill(result, budget_usd=5.0, max_turns=50) == 'budget'
+
+    def test_exact_budget_equality_is_a_hit(self):
+        result = _cap_result(subtype='error_during_execution', cost_usd=5.0, turns=3)
+        assert classify_cap_kill(result, budget_usd=5.0, max_turns=50) == 'budget'
+
+    def test_exact_turns_equality_is_a_hit(self):
+        result = _cap_result(subtype='error_during_execution', cost_usd=0.4, turns=50)
+        assert classify_cap_kill(result, budget_usd=5.0, max_turns=50) == 'turns'
+
+    def test_none_budget_disables_the_budget_fallback(self):
+        result = _cap_result(subtype='error_during_execution', cost_usd=1_000.0, turns=3)
+        assert classify_cap_kill(result, budget_usd=None, max_turns=50) is None
+
+    def test_none_budget_falls_through_to_the_turns_fallback(self):
+        result = _cap_result(subtype='error_during_execution', cost_usd=1_000.0, turns=50)
+        assert classify_cap_kill(result, budget_usd=None, max_turns=50) == 'turns'
+
+    def test_none_max_turns_disables_the_turns_fallback(self):
+        result = _cap_result(subtype='error_during_execution', cost_usd=0.4, turns=10_000)
+        assert classify_cap_kill(result, budget_usd=5.0, max_turns=None) is None
+
+    def test_both_ceilings_none_never_raises(self):
+        result = _cap_result(subtype='error_during_execution', cost_usd=1_000.0, turns=10_000)
+        assert classify_cap_kill(result, budget_usd=None, max_turns=None) is None

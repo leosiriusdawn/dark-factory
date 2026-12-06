@@ -33,6 +33,8 @@ from pathlib import Path
 import pytest
 from _fm_helpers import load_script_module
 
+pytestmark = pytest.mark.medium
+
 SCRIPTS_DIR = Path(__file__).parent.parent / 'scripts'
 SCRIPT_PATH = SCRIPTS_DIR / 'cleanup_test_collections.py'
 BAKE_OFF_PATH = SCRIPTS_DIR / 'bake_off_storage_shape.py'
@@ -58,12 +60,9 @@ def _bake_off() -> types.ModuleType:
     return _load(BAKE_OFF_PATH, 'bake_off_storage_shape')
 
 
-# --- lease-dir isolation (task 4775, prerequisite pre-1) -------------------
-#
-# Defined once in the sibling module so five importers cannot drift apart;
-# its docstring says why redirecting the directory is a hard boundary rather
-# than a convenience.  Autouse applies to every test in THIS module.
-from _fm_lease_dir_fixture import lease_dir_fixture  # noqa: E402,F401
+# Lease-dir isolation (task 4775), autouse for every test in this module:
+# see _fm_helpers.py::lease_dir_fixture.
+from _fm_helpers import lease_dir_fixture  # noqa: E402,F401
 
 # --- the fake Qdrant -------------------------------------------------------
 
@@ -775,7 +774,7 @@ class TestReportingIsQuietWhenThereIsNothingToSay:
         Suffixes are letters only and the sizes are 3 and 7 so no digit can
         arrive incidentally from a name.
         """
-        import re  # noqa: PLC0415
+        import re
 
         mod = _mod()
         letters = 'abcdefghijk'

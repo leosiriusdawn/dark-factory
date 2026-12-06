@@ -20,7 +20,7 @@ phase encodings that predate it:
   step-6  GREEN — ``InflightEntry.phase`` field deleted; existing tests
                   reconciled to drive registry state instead
 
-This module imports orchestrator.merge_queue LOCALLY inside each test method
+This module imports orchestrator.merge_lane.worker LOCALLY inside each test method
 (not at module scope) so a not-yet-implemented symbol never breaks collection
 of the rest of the file during the RED steps — mirrors
 test_merge_queue_lifecycle_registry.py's / test_merge_queue_request_liveness.py's
@@ -35,10 +35,13 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
-from _merge_lane_fakes import FakeClock, FakeVerifier
+from _git_fixtures import seed_repo
+from _merge_lane_fakes import FakeClock, FakeVerifier, lane_scene_config
 
 from orchestrator.config import GitConfig, OrchestratorConfig
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
+
+pytestmark = pytest.mark.medium
 
 # The worker reports every age against its own clock, so pinning that clock is
 # what makes ``snapshot()``'s ages assertable: a request enqueued ENTRY_AGE_SECS
@@ -52,23 +55,10 @@ ENTRY_AGE_SECS = 42.0
 # ---------------------------------------------------------------------------
 
 
-async def _setup_repo(repo: Path) -> None:
-    """Initialise a bare git repository with a single commit on main."""
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
-
-
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
     """Create a temporary git repository with an initial commit."""
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_repo(repo))
-    return repo
+    return seed_repo(tmp_path / 'repo')
 
 
 @pytest.fixture
@@ -89,7 +79,7 @@ def git_ops(git_config: GitConfig, git_repo: Path) -> GitOps:
 
 @pytest.fixture
 def config(git_repo: Path, git_config: GitConfig) -> OrchestratorConfig:
-    return OrchestratorConfig(project_root=git_repo, git=git_config)
+    return lane_scene_config(git_repo, git_config)
 
 
 def _make_worker(git_ops: GitOps):
@@ -118,7 +108,7 @@ def _make_request(
     request_liveness.py (per-file duplication convention — see this file's
     module docstring).
     """
-    from orchestrator.merge_types import MergeRequest, QueuedBranch
+    from orchestrator.merge_lane.types import MergeRequest, QueuedBranch
 
     return MergeRequest(
         task_id=task_id,
@@ -190,7 +180,7 @@ class TestPhaseDerivesFromRegistry:
     async def test_registry_transition_moves_reported_phase(
         self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
     ) -> None:
-        from orchestrator.merge_queue import InflightEntry, ItemLifecycleState, RealMergeItem
+        from orchestrator.merge_lane.worker import InflightEntry, ItemLifecycleState, RealMergeItem
 
         worker = _make_worker(git_ops)
 
@@ -241,7 +231,7 @@ class TestPhaseDerivesFromRegistry:
     async def test_finalizing_head_excluded_when_registry_is_non_qualifying(
         self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
     ) -> None:
-        from orchestrator.merge_queue import InflightEntry, ItemLifecycleState, RealMergeItem
+        from orchestrator.merge_lane.worker import InflightEntry, ItemLifecycleState, RealMergeItem
 
         worker = _make_worker(git_ops)
 
@@ -283,7 +273,7 @@ class TestInflightEntryHasNoPhaseField:
     """
 
     def test_phase_field_absent_from_dataclass(self, git_ops: GitOps) -> None:
-        from orchestrator.merge_queue import InflightEntry
+        from orchestrator.merge_lane.worker import InflightEntry
 
         field_names = {f.name for f in dataclasses.fields(InflightEntry)}
         assert 'phase' not in field_names, (
@@ -295,7 +285,7 @@ class TestInflightEntryHasNoPhaseField:
     async def test_derivation_works_with_no_phase_field(
         self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
     ) -> None:
-        from orchestrator.merge_queue import InflightEntry, ItemLifecycleState, RealMergeItem
+        from orchestrator.merge_lane.worker import InflightEntry, ItemLifecycleState, RealMergeItem
 
         worker = _make_worker(git_ops)
 

@@ -32,15 +32,18 @@ caller in production; both the git subprocess runner and the resolved
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from enum import Enum
+from enum import Enum, StrEnum
 from pathlib import Path
 from typing import Any, Literal, cast
 
 from pydantic import ValidationError
 from shared.capability_manifest import CHECK_SUBJECT_FIELD, DeliveredCheckMeta
+from shared.declared_checks import declared_checks
 from shared.delivered_check_polarity import (
     GATE_REF,
     CheckOutcome,
@@ -63,9 +66,12 @@ git_ops_module = git_ops
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    'ChecksAtCommit',
     'DeliveredCheckResult',
     'DeliveredChecksBlock',
     'DeliveredChecksVerdict',
+    'descriptor_digest',
+    'evaluate_delivered_checks_at',
     'gate_mark_done_on_delivered_checks',
     'run_delivered_check',
     'verify_delivered_checks_on_main',
@@ -255,10 +261,13 @@ async def _run_script_check(
     propagates to :func:`run_delivered_check`'s catch-all, which maps it to
     :attr:`DeliveredCheckResult.ERRORED`.
 
-    On timeout, ``asyncio.wait_for`` cancels the ``runner`` coroutine;
-    ``orchestrator.git_ops._run`` kills and reaps its spawned subprocess in
-    that case (task 2608), so a script that hangs past ``timeout_secs`` no
-    longer leaks an orphaned child process.
+    On timeout, ``asyncio.wait_for`` cancels the ``runner`` coroutine, and
+    ``orchestrator.git_ops._run`` then kills the script's whole process group
+    (any helpers it forked included) and reaps the script (tasks 2608/4155).
+    A script that already exited still has the helpers it left behind killed,
+    through a pidfd held from spawn (task 6251), unless it was reaped within
+    the spawn handshake, as a bare ``helper & exit 0`` often is; that residual
+    is stated in the ``shared/src/shared/git_async.py`` module docstring.
     """
     assert meta.script is not None  # enforced by the script cross-field validator
     assert meta.timeout_secs is not None  # enforced by the script cross-field validator
@@ -268,6 +277,31 @@ async def _run_script_check(
         runner(argv, cwd=Path(project_root)), timeout=meta.timeout_secs
     )
     return DeliveredCheckResult.DELIVERED if rc == 0 else DeliveredCheckResult.FAILED
+
+
+async def _run_bounded(
+    check: dict[str, Any],
+    *,
+    project_root: str | Path,
+    ref: str,
+    timeout_secs: float,
+    runner: _Runner,
+) -> DeliveredCheckResult:
+    """:func:`run_delivered_check` bounded by *timeout_secs*; a hung check is ERRORED. Never raises."""
+    try:
+        return await asyncio.wait_for(
+            run_delivered_check(check, project_root=project_root, ref=ref, runner=runner),
+            timeout=timeout_secs,
+        )
+    except TimeoutError:
+        logger.warning(
+            'delivered check %r exceeded check_timeout_secs=%s at %s — treating as ERRORED '
+            '(fail-safe)',
+            check.get('name') if isinstance(check, dict) else check,
+            timeout_secs,
+            ref,
+        )
+        return DeliveredCheckResult.ERRORED
 
 
 async def verify_delivered_checks_on_main(
@@ -344,9 +378,12 @@ async def verify_delivered_checks_on_main(
     - ``TaskWorkflow``'s inline ``_mark_member_done`` closure and the
       solo-passer arm of ``TaskWorkflow._attribute_train_failure``;
     - ``merge_queue.reconcile_landed_row`` — the RC-2 crash-window journal
-      recovery.
+      recovery;
+    - ``orchestrator/src/orchestrator/auto_eval_pair.py::AutoEvalPairGate.dispatch_hold``
+      — the auto-eval partner-landed ``found_on_main`` stamp, reached through
+      ``Harness._delivered_checks_block``.
 
-    Those seams span three modules and both free functions and methods, which
+    Those seams span four modules and both free functions and methods, which
     is why the guard is a module-level function rather than a Harness method.
     Deliberately NOT routed: ``TaskWorkflow``'s own post-merge success stamp,
     where the workflow performed the merge itself and holds its own merge SHA —
@@ -360,25 +397,10 @@ async def verify_delivered_checks_on_main(
     async def _run_one(
         check: dict[str, Any],
     ) -> tuple[dict[str, Any], DeliveredCheckResult]:
-        try:
-            result = await asyncio.wait_for(
-                run_delivered_check(
-                    check, project_root=project_root, ref=main_sha, runner=runner
-                ),
-                timeout=check_timeout_secs,
-            )
-        except TimeoutError:
-            # Fail-safe (mirror scheduler.py 3116-3129): a hung check maps to
-            # ERRORED — same downstream handling as a runner error.
-            logger.warning(
-                'verify_delivered_checks_on_main: check %r exceeded '
-                'check_timeout_secs=%s at main@%s — treating as ERRORED '
-                '(fail-safe)',
-                check.get('name') if isinstance(check, dict) else check,
-                check_timeout_secs,
-                main_sha,
-            )
-            result = DeliveredCheckResult.ERRORED
+        result = await _run_bounded(
+            check, project_root=project_root, ref=main_sha,
+            timeout_secs=check_timeout_secs, runner=runner,
+        )
         return (check, result)
 
     # Evaluate the checks CONCURRENTLY: they are independent and this reconcile
@@ -407,6 +429,85 @@ async def verify_delivered_checks_on_main(
 
     # Some ERRORED and none FAILED (or no checks ran at all) — fail-safe wait.
     return DeliveredChecksVerdict(outcome='errored', main_sha=main_sha)
+
+
+def descriptor_digest(checks: list | None) -> str:
+    """Canonical-JSON sha256 hex digest of a dep's whole ``delivered_checks``
+    list (task 2975).
+
+    ``scheduler.py::Scheduler._read_delivered_checks`` folds this digest into
+    its persistent cache key alongside ``(dep_task_id, main_sha)`` so that
+    an operator correcting a check descriptor (pattern/paths/script/args)
+    at a FIXED main SHA is a cache MISS — forcing a re-evaluation on the
+    very next sweep — rather than continuing to serve a stale cached
+    verdict until an unrelated commit advances main and prunes it
+    (esc-2911-1/2 recurrence). ``tip_checks.py::TipChecks`` keys its kept
+    verdicts at a dependency's branch tip by it for the same reason.
+
+    ``sort_keys=True`` canonicalizes dict-key order within each check so a
+    cosmetic key reordering does not needlessly bust the cache; list order
+    is deliberately preserved (order determines which check is reported
+    first on failure). ``checks or []`` normalizes both ``None`` and ``[]``
+    to the same digest — mirroring the falsy-checks short-circuit already
+    used at the collection site. Pure function: no scheduler state, no
+    side effects. Mirrors the repo's pure-hashlib sha256 hexdigest
+    convention (``agents/write_set.py``, ``shared/task_metadata.py``).
+    """
+    return hashlib.sha256(
+        json.dumps(checks or [], sort_keys=True, separators=(',', ':'), default=str).encode(
+            'utf-8'
+        )
+    ).hexdigest()
+
+
+class ChecksAtCommit(StrEnum):
+    """A predecessor's delivered checks at its branch tip (early-start PRD §5.1, choice 1).
+
+    FAILED is definitive for that commit and descriptor: a check ran cleanly and did not find
+    its capability, or an entry is unreadable. ERRORED means no check FAILED but one could not
+    be evaluated (a git error, an unresolvable commit, a timeout); it may read otherwise on a
+    later try, so it is never kept. Neither reads as passed. SCRIPT_KIND means a script check
+    is declared, which runs against the working checkout and so cannot be evaluated at a
+    commit; nothing was run.
+    """
+
+    PASSED = 'passed'
+    SCRIPT_KIND = 'script_kind'
+    FAILED = 'failed'
+    ERRORED = 'errored'
+
+
+async def evaluate_delivered_checks_at(
+    metadata: Mapping[str, Any] | None,
+    *,
+    commit: str,
+    project_root: str | Path,
+    check_timeout_secs: float,
+    runner: _Runner = git_ops._run,
+) -> ChecksAtCommit:
+    """The declared checks of *metadata* read against *commit*'s tree. Never raises.
+
+    Reads the commit's tree only, and caches and counts nothing (early-start invariant 12).
+    """
+    declared = declared_checks(metadata)
+    if declared.is_empty:
+        return ChecksAtCommit.PASSED
+    if any(check.get('kind') == 'script' for check in declared.checks):
+        return ChecksAtCommit.SCRIPT_KIND
+    if declared.unreadable:
+        return ChecksAtCommit.FAILED
+    results = await asyncio.gather(*(
+        _run_bounded(
+            check, project_root=project_root, ref=commit,
+            timeout_secs=check_timeout_secs, runner=runner,
+        )
+        for check in declared.checks
+    ))
+    if all(result is DeliveredCheckResult.DELIVERED for result in results):
+        return ChecksAtCommit.PASSED
+    if any(result is DeliveredCheckResult.FAILED for result in results):
+        return ChecksAtCommit.FAILED
+    return ChecksAtCommit.ERRORED
 
 
 @dataclass(frozen=True)
@@ -500,8 +601,8 @@ async def gate_mark_done_on_delivered_checks(
       function documents "Never raises", but a guard must never be ABLE to crash
       a mark-done path, so a broken contract degrades to an ``errored`` block.
     """
-    checks = (metadata or {}).get('delivered_checks')
-    if not checks or not enabled:
+    declared = declared_checks(metadata)
+    if declared.is_empty or not enabled:
         # Inert, with ZERO I/O: check-less tasks keep their exact pre-guard
         # behavior, and the `enabled` kill switch is single-sourced on ONE
         # config leaf (delivered_checks.enabled) so a single hot reload
@@ -552,7 +653,7 @@ async def gate_mark_done_on_delivered_checks(
 
     try:
         verdict = await verify_delivered_checks_on_main(
-            checks,
+            list(declared.checks),
             project_root=project_root,
             main_sha=sha,
             check_timeout_secs=check_timeout_secs,
@@ -585,13 +686,17 @@ async def gate_mark_done_on_delivered_checks(
         )
         return DeliveredChecksBlock('failed', sha, verdict.failed_check)
 
-    if verdict.outcome == 'errored':
+    if verdict.outcome == 'errored' or declared.unreadable:
         # Some check could not be evaluated and none FAILED — make no claim
         # either way.
+        unreadable_note = (
+            f'; entries that are not check descriptors: {declared.unreadable!r}'
+            if declared.unreadable else ''
+        )
         log.warning(
             'Delivered-checks guard [%s]: task %s delivered-checks could not be '
-            'evaluated at main@%s (errored) — NOT marking done (fail-safe)',
-            site, task_id, sha,
+            'evaluated at main@%s (errored%s) — NOT marking done (fail-safe)',
+            site, task_id, sha, unreadable_note,
         )
         return DeliveredChecksBlock('errored', sha)
 

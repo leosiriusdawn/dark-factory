@@ -3,18 +3,27 @@
 import json
 import logging
 import re
-from datetime import UTC, datetime
+import threading
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import pytest_asyncio
+from _census_helpers import census_lines
+from _code_writer_links import assert_writes_c5, subject_task
 from _flag_for_stage2_pool_fake import LiveFlagPool
-from _fm_helpers import make_8df8_scenario, pydantic_spec
+from _fm_helpers import complete_paged_read, make_8df8_scenario, pydantic_spec
 from _git_root_helper import make_git_root
+from shared.cli_invoke import AgentResult
+from shared.project_layout import escalation_queue_dir
+from shared.testing import make_gate_mock
 
 from fused_memory.config.schema import FusedMemoryConfig, ReconciliationConfig
+from fused_memory.memory_metadata import is_completion_record
+from fused_memory.middleware.recall_annotation import Binding, bind_tasks
 from fused_memory.models.enums import SourceStore
+from fused_memory.models.invocation_ledger import InvocationLedger, LedgerRole
 from fused_memory.models.memory import MemoryResult
 from fused_memory.models.reconciliation import VerificationResult, VerificationVerdict
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
@@ -22,6 +31,8 @@ from fused_memory.reconciliation.backlog_policy import BacklogVerdict
 from fused_memory.reconciliation.journal import ReconciliationJournal
 from fused_memory.reconciliation.targeted import TargetedReconciler
 from fused_memory.reconciliation.verify import CodebaseVerifier
+
+pytestmark = [pytest.mark.whole_tree_guard]
 
 
 @pytest_asyncio.fixture
@@ -77,19 +88,31 @@ def mock_event_buffer():
 
 
 @pytest.fixture
-def reconciler(mock_memory_service, mock_taskmaster, journal, config, mock_event_buffer):
-    r = TargetedReconciler(
-        mock_memory_service, mock_taskmaster, journal, config, mock_event_buffer,
-    )
-    # Mock the verifier to avoid actual LLM calls
-    r.verifier = AsyncMock()
-    r.verifier.verify = AsyncMock(return_value=VerificationResult(
-        verdict=VerificationVerdict.confirmed,
-        confidence=0.9,
-        evidence=[{'file_path': 'test.py', 'snippet': 'def test()'}],
-        summary='Confirmed via test.py',
-    ))
-    return r
+def make_reconciler(mock_memory_service, mock_taskmaster, journal, config, mock_event_buffer):
+    """Build a TargetedReconciler over the shared mocks; *kwargs* reach its
+    keyword-only constructor parameters (e.g. ``escalation_queue_factory``)."""
+    def _make(**kwargs) -> TargetedReconciler:
+        kwargs.setdefault('usage_gate', None)
+        r = TargetedReconciler(
+            mock_memory_service, mock_taskmaster, journal, config, mock_event_buffer,
+            **kwargs,
+        )
+        # Mock the verifier to avoid actual LLM calls
+        r.verifier = AsyncMock()
+        r.verifier.verify = AsyncMock(return_value=VerificationResult(
+            verdict=VerificationVerdict.confirmed,
+            confidence=0.9,
+            evidence=[{'file_path': 'test.py', 'snippet': 'def test()'}],
+            summary='Confirmed via test.py',
+        ))
+        return r
+
+    return _make
+
+
+@pytest.fixture
+def reconciler(make_reconciler):
+    return make_reconciler()
 
 
 @pytest.mark.asyncio
@@ -144,6 +167,24 @@ async def test_on_task_done_fast_path_write_stamps_stage2_suppress(reconciler, m
     # Additive, not a replacement -- the existing fields must still be present.
     assert metadata.get('source') == 'targeted_reconciliation'
     assert metadata.get('transition') == 'done'
+
+
+@pytest.mark.asyncio
+async def test_on_task_done_fast_path_echo_is_a_registered_completion_record(
+    reconciler, mock_memory_service,
+):
+    """The registry's completion-record predicate agrees with the real echo writer."""
+    task_before = {
+        'id': '5192', 'title': 'Fix the thing', 'status': 'in-progress',
+        'description': 'Some description',
+    }
+    await reconciler.reconcile_task(
+        task_id='5192', transition='done', project_id='test-project', project_root='/tmp/test',
+        task_before=task_before,
+    )
+
+    first_call = mock_memory_service.add_memory.call_args_list[0]
+    assert is_completion_record(first_call.kwargs.get('metadata') or {}) is True
 
 
 @pytest.mark.asyncio
@@ -440,6 +481,7 @@ async def test_done_defers_write_during_active_cycle(
     mock_event_buffer.is_full_recon_active = AsyncMock(return_value=True)
     r = TargetedReconciler(
         mock_memory_service, mock_taskmaster, journal, config, mock_event_buffer,
+        usage_gate=None,
     )
     r.verifier = AsyncMock()
 
@@ -482,6 +524,7 @@ async def test_reads_proceed_during_active_cycle(
     mock_event_buffer.is_full_recon_active = AsyncMock(return_value=True)
     r = TargetedReconciler(
         mock_memory_service, mock_taskmaster, journal, config, mock_event_buffer,
+        usage_gate=None,
     )
     r.verifier = AsyncMock()
 
@@ -506,6 +549,7 @@ async def test_blocked_proceeds_during_active_cycle(
     ])
     r = TargetedReconciler(
         mock_memory_service, mock_taskmaster, journal, config, mock_event_buffer,
+        usage_gate=None,
     )
     r.verifier = AsyncMock()
 
@@ -524,7 +568,7 @@ async def test_blocked_proceeds_during_active_cycle(
 @pytest.mark.asyncio
 async def test_no_buffer_writes_normally(mock_memory_service, mock_taskmaster, journal, config):
     """When event_buffer is None, writes proceed without fence check."""
-    r = TargetedReconciler(mock_memory_service, mock_taskmaster, journal, config)
+    r = TargetedReconciler(mock_memory_service, mock_taskmaster, journal, config, usage_gate=None)
     r.verifier = AsyncMock()
 
     task_before = {'id': '1', 'title': 'Test', 'status': 'in-progress'}
@@ -604,6 +648,7 @@ async def test_handler_valueerror_caught_as_exception_not_reraised(
     """
     r = TargetedReconciler(
         mock_memory_service, mock_taskmaster, journal, config, mock_event_buffer,
+        usage_gate=None,
     )
     r.verifier = AsyncMock()
 
@@ -635,6 +680,7 @@ async def test_journal_failure_does_not_mask_validation_error(
     """
     r = TargetedReconciler(
         mock_memory_service, mock_taskmaster, journal, config, mock_event_buffer,
+        usage_gate=None,
     )
     r.verifier = AsyncMock()
 
@@ -708,6 +754,29 @@ class TestPlannedEpisodePromotion:
         )
 
         reconciler_with_registry.planned_episode_registry.promote.assert_called_with(ep_uuid)
+
+    @pytest.mark.asyncio
+    async def test_planned_search_opts_out_of_topic_anchoring(
+        self, reconciler_with_registry, mock_memory_service
+    ):
+        """REGRESSION GUARD (task 4656): the include_planned window is a
+        post-filtered candidate set and a topic pin promotes rather than adds, so
+        it could only evict genuine planned hits. The opt-out must be explicit;
+        the service-side default is True."""
+        mock_memory_service.search = AsyncMock(return_value=[])
+
+        await reconciler_with_registry.reconcile_task(
+            task_id='1', transition='done', project_id='test-project',
+            project_root='/tmp/test',
+            task_before={'id': '1', 'title': 'CostStore', 'status': 'in-progress'},
+        )
+
+        planned_calls = [
+            c for c in mock_memory_service.search.call_args_list
+            if c.kwargs.get('include_planned') is True
+        ]
+        assert len(planned_calls) == 1
+        assert planned_calls[0].kwargs.get('anchor_topics') is False
 
     @pytest.mark.asyncio
     async def test_promotion_not_called_when_no_planned_edges(
@@ -1149,21 +1218,20 @@ def _dep_tasks(*dependents: dict) -> dict:
     return {'tasks': [{'id': '1', 'status': 'done', 'dependencies': []}, *dependents]}
 
 
-@pytest.fixture
-def wired_reconciler(reconciler):
-    """The ``reconciler`` fixture with a mocked ``TaskInterceptor`` attached.
+def _wire_mock_interceptor(reconciler: TargetedReconciler) -> AsyncMock:
+    """Attach a mocked ``TaskInterceptor`` to *reconciler* and return the mock.
 
     ``set_task_status`` returns a realistic happy-path ``SetTaskStatusResult``
     -- note the deliberate absence of a ``success`` key (task_interceptor.py
     :1453-1455); ``interceptor_write_succeeded`` defaults a missing
     ``success`` to True. ``update_task`` returns a plain success dict.
+    ``set_task_claimant`` returns the shape
+    ``sqlite_task_backend.py::SqliteTaskBackend.set_task_claimant`` returns
+    on success (task 5273); left unconfigured it would await to a MagicMock,
+    which ``interceptor_write_succeeded`` classifies as a rejection.
     Mirrors the inline idiom at
     ``test_blocked_routes_update_through_task_interceptor_when_wired``
     below (:1150-1152).
-
-    Does NOT touch the ``reconciler`` fixture itself, which deliberately
-    leaves ``task_interceptor = None`` -- the unwired-safety case depends
-    on that default.
     """
     interceptor = AsyncMock()
     interceptor.set_task_status = AsyncMock(return_value={
@@ -1171,7 +1239,22 @@ def wired_reconciler(reconciler):
         'tasks': [{'taskId': '2', 'newStatus': 'pending'}],
     })
     interceptor.update_task = AsyncMock(return_value={'success': True})
+    interceptor.set_task_claimant = AsyncMock(return_value={
+        'id': '2', 'message': 'Updated claimant fields for task 2',
+    })
     reconciler.task_interceptor = interceptor
+    return interceptor
+
+
+@pytest.fixture
+def wired_reconciler(reconciler):
+    """The ``reconciler`` fixture wired through :func:`_wire_mock_interceptor`.
+
+    Does NOT touch the ``reconciler`` fixture itself, which deliberately
+    leaves ``task_interceptor = None`` -- the unwired-safety case depends
+    on that default.
+    """
+    _wire_mock_interceptor(reconciler)
     return reconciler
 
 
@@ -1632,7 +1715,7 @@ class TestServerWiringContract:
         mock_journal = MagicMock()
         mock_config = MagicMock(spec_set=pydantic_spec(FusedMemoryConfig))
         targeted = TargetedReconciler(
-            mock_memory_service, mock_taskmaster, mock_journal, mock_config
+            mock_memory_service, mock_taskmaster, mock_journal, mock_config, usage_gate=None,
         )
 
         # Before wiring: registry must be None (the reconciler doesn't auto-wire)
@@ -1726,6 +1809,87 @@ def _backlog_rejection() -> dict:
         'error': 'ReconciliationBacklogExceeded: backlog depth 512 exceeds limit',
         'error_type': 'ReconciliationBacklogExceeded',
     }
+
+
+async def _run_rows(journal) -> list[dict]:
+    """Every real journal row of the single ``test-project`` run.
+
+    ``limit`` is deliberately above 1 so the cardinality assertion below
+    can actually fail: under ``limit=1`` it could only ever catch zero
+    runs, silently narrowing every per-row count to whichever run came
+    back.  One reconcile_task call is one run.
+    """
+    runs = await journal.get_recent_runs('test-project', limit=5)
+    assert len(runs) == 1, f'Expected exactly one run, got: {runs}'
+    return await journal.get_run_actions(runs[0].id)
+
+
+async def _journal_rows(journal, action_type: str, target: str, operation: str) -> list[dict]:
+    """Real journal rows for one (action_type, target, operation) triple."""
+    return [
+        r for r in await _run_rows(journal)
+        if r['action_type'] == action_type and r['target'] == target
+        and r['operation'] == operation
+    ]
+
+
+async def _taskmaster_rows(journal, action_type: str, operation: str) -> list[dict]:
+    return await _journal_rows(journal, action_type, 'taskmaster', operation)
+
+
+def _raising_escalation_queue_factory(stage: str):
+    """An ``escalation_queue_factory`` whose filing raises at *stage*:
+    ``'init'`` (construction raises ``OSError('read-only fs')``) or
+    ``'submit'`` (a real queue whose ``submit`` raises
+    ``RuntimeError('disk full')``)."""
+    from escalation.queue import EscalationQueue
+
+    if stage == 'init':
+        def _unconstructible(_queue_dir: Path) -> EscalationQueue:
+            raise OSError('read-only fs')
+
+        return _unconstructible
+
+    class _DiskFullQueue(EscalationQueue):
+        def submit(self, escalation):
+            raise RuntimeError('disk full')
+
+    return _DiskFullQueue
+
+
+def _thread_recording_factory(threads: list[int]):
+    """An ``escalation_queue_factory`` over the real queue that appends the
+    calling thread's id to *threads* on every store touch: construction,
+    ``make_id``, ``submit`` and ``get_pending``."""
+    from escalation.queue import EscalationQueue
+
+    class _ThreadRecordingQueue(EscalationQueue):
+        def __init__(self, queue_dir: Path):
+            threads.append(threading.get_ident())
+            super().__init__(queue_dir)
+
+        def make_id(self, key: str) -> str:
+            threads.append(threading.get_ident())
+            return super().make_id(key)
+
+        def submit(self, escalation):
+            threads.append(threading.get_ident())
+            return super().submit(escalation)
+
+        def get_pending(self):
+            threads.append(threading.get_ident())
+            return super().get_pending()
+
+    return _ThreadRecordingQueue
+
+
+def _assert_store_io_off_the_loop(threads: list[int], loop_thread: int) -> None:
+    """INV-8: the escalation store was touched, and never on the event-loop thread."""
+    assert threads, 'Expected the injected escalation queue to be used'
+    assert loop_thread not in threads, (
+        f'Escalation-store I/O ran on the event-loop thread {loop_thread}; '
+        f'threads recorded: {threads}'
+    )
 
 
 class TestSweepCancelledDescendants:
@@ -1869,6 +2033,8 @@ class TestSweepCancelledDescendants:
         assert payload['level'] == 1
         assert payload['severity'] == 'blocking'
         assert payload['category'] == 'scope_violation'
+        assert payload['agent_role'] == 'reconciler'
+        assert payload['suggested_action'] == 'expand_scope|abort_task'
 
         # And the action surfaces in the result
         escs = [a for a in result.get('actions', []) if a.get('type') == 'descendant_escalated']
@@ -2376,24 +2542,6 @@ class TestSweepCancelledDescendants:
             if a.get('type') == action_type and a.get('task_id') == 'B'
         ]
 
-    @staticmethod
-    async def _taskmaster_rows(journal, action_type: str, operation: str) -> list[dict]:
-        """Real journal rows for one (action_type, operation) pair.
-
-        ``limit`` is deliberately above 1 so the cardinality assertion below
-        can actually fail: under ``limit=1`` it could only ever catch zero
-        runs, silently narrowing every per-row count to whichever run came
-        back.  One reconcile_task call is one run.
-        """
-        runs = await journal.get_recent_runs('test-project', limit=5)
-        assert len(runs) == 1, f'Expected exactly one run, got: {runs}'
-        rows = await journal.get_run_actions(runs[0].id)
-        return [
-            r for r in rows
-            if r['action_type'] == action_type and r['target'] == 'taskmaster'
-            and r['operation'] == operation
-        ]
-
     @pytest.mark.asyncio
     @pytest.mark.parametrize('make_response,expected_error', [
         pytest.param(_backlog_rejection, 'ReconciliationBacklogExceeded', id='backlog-verdict'),
@@ -2435,7 +2583,7 @@ class TestSweepCancelledDescendants:
         ]
         assert warns, 'Expected a WARNING logged for the rejected metadata stamp'
 
-        skips = await self._taskmaster_rows(journal, 'skip', 'update_task')
+        skips = await _taskmaster_rows(journal, 'skip', 'update_task')
         assert len(skips) == 1, f'Expected exactly one skip/update_task row, got: {skips}'
         detail = skips[0]['detail']
         assert detail.get('task_id') == 'B', f'Expected task_id="B", got: {detail!r}'
@@ -2482,7 +2630,7 @@ class TestSweepCancelledDescendants:
         ]
         assert warns, 'Expected a WARNING logged for the raising metadata stamp'
 
-        skips = await self._taskmaster_rows(journal, 'skip', 'update_task')
+        skips = await _taskmaster_rows(journal, 'skip', 'update_task')
         assert len(skips) == 1, f'Expected exactly one skip/update_task row, got: {skips}'
         detail = skips[0]['detail']
         assert detail.get('task_id') == 'B', f'Expected task_id="B", got: {detail!r}'
@@ -2525,7 +2673,7 @@ class TestSweepCancelledDescendants:
         ]
         assert warns, 'Expected a WARNING logged for the rejected block'
 
-        status_skips = await self._taskmaster_rows(journal, 'skip', 'set_task_status')
+        status_skips = await _taskmaster_rows(journal, 'skip', 'set_task_status')
         assert len(status_skips) == 1, (
             f'Expected exactly one skip/set_task_status row, got: {status_skips}'
         )
@@ -2537,7 +2685,7 @@ class TestSweepCancelledDescendants:
             f'Expected the stable error_type code, got: {detail!r}'
         )
 
-        stamp_skips = await self._taskmaster_rows(journal, 'skip', 'update_task')
+        stamp_skips = await _taskmaster_rows(journal, 'skip', 'update_task')
         assert not stamp_skips, (
             f'The metadata write was never attempted, so it must leave no row; '
             f'got: {stamp_skips}'
@@ -2564,7 +2712,7 @@ class TestSweepCancelledDescendants:
             f'metadata_stamp must be absent when the stamp landed, got: {blocks[0]!r}'
         )
 
-        status_writes = await self._taskmaster_rows(journal, 'write', 'set_task_status')
+        status_writes = await _taskmaster_rows(journal, 'write', 'set_task_status')
         assert len(status_writes) == 1, (
             f'Expected exactly one write/set_task_status row, got: {status_writes}'
         )
@@ -2575,7 +2723,7 @@ class TestSweepCancelledDescendants:
             f'got: {status_writes[0]["detail"]!r}'
         )
 
-        stamp_writes = await self._taskmaster_rows(journal, 'write', 'update_task')
+        stamp_writes = await _taskmaster_rows(journal, 'write', 'update_task')
         assert len(stamp_writes) == 1, (
             f'Expected exactly one write/update_task row, got: {stamp_writes}'
         )
@@ -2584,7 +2732,7 @@ class TestSweepCancelledDescendants:
         )
 
         for operation in ('set_task_status', 'update_task'):
-            skips = await self._taskmaster_rows(journal, 'skip', operation)
+            skips = await _taskmaster_rows(journal, 'skip', operation)
             assert not skips, f'Expected no skip/{operation} rows, got: {skips}'
 
     @pytest.mark.asyncio
@@ -2616,7 +2764,7 @@ class TestSweepCancelledDescendants:
         ]
         assert warns, 'Expected a WARNING logged for the rejected cancel'
 
-        skips = await self._taskmaster_rows(journal, 'skip', 'set_task_status')
+        skips = await _taskmaster_rows(journal, 'skip', 'set_task_status')
         assert len(skips) == 1, (
             f'Expected exactly one skip/set_task_status row, got: {skips}'
         )
@@ -2641,7 +2789,7 @@ class TestSweepCancelledDescendants:
         cancels = self._descendant_actions(result, 'descendant_cancelled')
         assert len(cancels) == 1, f'Expected exactly one descendant_cancelled, got: {cancels}'
 
-        writes = await self._taskmaster_rows(journal, 'write', 'set_task_status')
+        writes = await _taskmaster_rows(journal, 'write', 'set_task_status')
         assert len(writes) == 1, (
             f'Expected exactly one write/set_task_status row, got: {writes}'
         )
@@ -2649,7 +2797,7 @@ class TestSweepCancelledDescendants:
         assert detail.get('type') == 'descendant_cancelled', f'got: {detail!r}'
         assert detail.get('task_id') == 'B', f'got: {detail!r}'
 
-        skips = await self._taskmaster_rows(journal, 'skip', 'set_task_status')
+        skips = await _taskmaster_rows(journal, 'skip', 'set_task_status')
         assert not skips, f'Expected no skip/set_task_status rows, got: {skips}'
 
     @pytest.mark.asyncio
@@ -2688,7 +2836,7 @@ class TestSweepCancelledDescendants:
         ]
         assert warns, 'Expected a WARNING logged for the raising status write'
 
-        skips = await self._taskmaster_rows(journal, 'skip', 'set_task_status')
+        skips = await _taskmaster_rows(journal, 'skip', 'set_task_status')
         assert len(skips) == 1, (
             f'Expected exactly one skip/set_task_status row, got: {skips}'
         )
@@ -2701,7 +2849,7 @@ class TestSweepCancelledDescendants:
             f'Expected the raised message recorded, got: {detail!r}'
         )
 
-        writes = await self._taskmaster_rows(journal, 'write', 'set_task_status')
+        writes = await _taskmaster_rows(journal, 'write', 'set_task_status')
         assert not writes, f'Nothing landed, so expected no write row; got: {writes}'
 
     @pytest.mark.asyncio
@@ -2730,14 +2878,197 @@ class TestSweepCancelledDescendants:
             f'A no-op re-cancel must still report the cancel, got: {result.get("actions")}'
         )
 
-        writes = await self._taskmaster_rows(journal, 'write', 'set_task_status')
+        writes = await _taskmaster_rows(journal, 'write', 'set_task_status')
         assert len(writes) == 1, (
             f'Expected exactly one write/set_task_status row, got: {writes}'
         )
         assert writes[0]['detail'].get('task_id') == 'B', f'got: {writes[0]!r}'
 
-        skips = await self._taskmaster_rows(journal, 'skip', 'set_task_status')
+        skips = await _taskmaster_rows(journal, 'skip', 'set_task_status')
         assert not skips, f'A no-op is a landed write, not a skip; got: {skips}'
+
+    # ── Task 5273: the escalate branch journals its L1 filing ─────────────
+    # The cancel and block branches leave write/skip rows; the escalate
+    # branch filed its L1 journal-silently, so ``get_run_actions`` could not
+    # show it.  Its rows name the store written and the call made:
+    # ``escalation``/``submit``.
+
+    @staticmethod
+    def _orchestrator_live(monkeypatch, live: bool = True) -> None:
+        """Override the class autouse fixture's orchestrator-dead default."""
+        from fused_memory.reconciliation import targeted
+        monkeypatch.setattr(targeted, 'is_orchestrator_live_for', lambda _pr: live)
+
+    @pytest.mark.asyncio
+    async def test_escalate_success_writes_journal_row(
+        self, wired_reconciler, mock_taskmaster, mock_interceptor, journal,
+        monkeypatch, tmp_path,
+    ):
+        """A filed L1 leaves one 'write' row naming the escalation it filed."""
+        self._orchestrator_live(monkeypatch)
+        mock_taskmaster.get_tasks = AsyncMock(return_value=self._block_branch_tasks())
+
+        result = await self._sweep_cancelled_parent(wired_reconciler, tmp_path)
+
+        escalated = self._descendant_actions(result, 'descendant_escalated')
+        assert len(escalated) == 1, f'Expected exactly one descendant_escalated, got: {escalated}'
+        files = list((tmp_path / 'data' / 'escalations').glob('esc-*.json'))
+        assert len(files) == 1, f'Expected one escalation file, got: {files}'
+        filed_id = files[0].stem
+        assert escalated[0].get('escalation_id') == filed_id, (
+            f'Expected the action to name the filed escalation {filed_id!r}, '
+            f'got: {escalated[0]!r}'
+        )
+
+        writes = await _journal_rows(journal, 'write', 'escalation', 'submit')
+        assert len(writes) == 1, f'Expected exactly one write/escalation/submit row, got: {writes}'
+        assert writes[0]['detail'] == {
+            'task_id': 'B', 'parent_id': 'A', 'type': 'descendant_escalated',
+            'escalation_id': filed_id,
+        }, f'Unexpected escalate detail: {writes[0]["detail"]!r}'
+        skips = await _journal_rows(journal, 'skip', 'escalation', 'submit')
+        assert not skips, f'A filed escalation is not a skip; got: {skips}'
+
+        mock_interceptor.set_task_status.assert_not_awaited()
+        mock_interceptor.update_task.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_escalate_files_into_the_layout_escalation_queue_when_relocated(
+        self, wired_reconciler, mock_taskmaster, monkeypatch, tmp_path,
+        escalation_queue_relocation,
+    ):
+        self._orchestrator_live(monkeypatch)
+        mock_taskmaster.get_tasks = AsyncMock(return_value=self._block_branch_tasks())
+
+        result = await self._sweep_cancelled_parent(wired_reconciler, tmp_path)
+
+        escalated = self._descendant_actions(result, 'descendant_escalated')
+        filed = sorted(escalation_queue_dir(tmp_path).glob('esc-*.json'))
+        assert [p.stem for p in filed] == [a.get('escalation_id') for a in escalated]
+        assert len(filed) == 1
+        assert not (tmp_path / escalation_queue_relocation.legacy_relpath).exists()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('stage,raised', [
+        pytest.param('init', 'read-only fs', id='init'),
+        pytest.param('submit', 'disk full', id='submit'),
+    ])
+    async def test_escalate_failure_writes_skip_row(
+        self, make_reconciler, mock_taskmaster, mock_interceptor, journal,
+        monkeypatch, tmp_path, caplog, stage, raised,
+    ):
+        """A filing that raised leaves the symmetric 'skip' row, so
+        ``WHERE action_type='skip'`` counts failed escalations too."""
+        self._orchestrator_live(monkeypatch)
+        mock_taskmaster.get_tasks = AsyncMock(return_value=self._block_branch_tasks())
+        reconciler = make_reconciler(
+            escalation_queue_factory=_raising_escalation_queue_factory(stage),
+        )
+        reconciler.task_interceptor = mock_interceptor
+
+        with caplog.at_level(logging.WARNING, logger=self._TARGETED_LOGGER):
+            result = await self._sweep_cancelled_parent(reconciler, tmp_path)
+
+        assert 'error' not in result, f'Expected reconcile_task to fail open, got: {result}'
+        escalated = self._descendant_actions(result, 'descendant_escalated')
+        assert not escalated, f'Nothing was filed, so no escalated action; got: {escalated}'
+
+        skips = await _journal_rows(journal, 'skip', 'escalation', 'submit')
+        assert len(skips) == 1, f'Expected exactly one skip/escalation/submit row, got: {skips}'
+        assert skips[0]['detail'] == {
+            'task_id': 'B', 'parent_id': 'A', 'type': 'descendant_escalated',
+            'error': raised,
+        }, f'Unexpected escalate skip detail: {skips[0]["detail"]!r}'
+        writes = await _journal_rows(journal, 'write', 'escalation', 'submit')
+        assert not writes, f'Nothing was filed, so expected no write row; got: {writes}'
+
+        warns = [
+            r for r in caplog.records
+            if r.name == self._TARGETED_LOGGER and r.levelno >= logging.WARNING
+        ]
+        assert warns, 'Expected a WARNING logged for the failed escalation'
+
+    @pytest.mark.asyncio
+    async def test_escalate_without_escalation_package_is_journal_silent(
+        self, make_reconciler, mock_taskmaster, mock_interceptor, journal,
+        monkeypatch, tmp_path, caplog,
+    ):
+        """An absent optional package (no escalation-queue factory) is a
+        degraded environment, not a failed filing: no skip row per routed
+        descendant, and no WARNING -- the stance
+        TestContradictedEscalationWithoutTheEscalationPackage pins for the
+        contradicted-verdict escalation."""
+        self._orchestrator_live(monkeypatch)
+        mock_taskmaster.get_tasks = AsyncMock(return_value=self._block_branch_tasks())
+        reconciler = make_reconciler(escalation_queue_factory=None)
+        reconciler.task_interceptor = mock_interceptor
+
+        with caplog.at_level(logging.WARNING):
+            result = await self._sweep_cancelled_parent(reconciler, tmp_path)
+
+        assert 'error' not in result, f'Expected reconcile_task to fail open, got: {result}'
+        escalated = self._descendant_actions(result, 'descendant_escalated')
+        assert not escalated, f'Nothing was filed, so no escalated action; got: {escalated}'
+        for action_type in ('write', 'skip'):
+            rows = [
+                r for r in await _run_rows(journal)
+                if r['action_type'] == action_type and r['target'] == 'escalation'
+            ]
+            assert not rows, f'Expected no {action_type}/escalation rows, got: {rows}'
+        msgs = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+        assert not any('escalat' in m.lower() for m in msgs), (
+            f'An absent optional package must not log a WARNING, got {msgs}'
+        )
+        assert not (tmp_path / 'data' / 'escalations').exists(), (
+            'Without the escalation package the queue dir must not be created'
+        )
+
+    @pytest.mark.asyncio
+    async def test_escalate_queue_io_runs_off_the_event_loop(
+        self, make_reconciler, mock_taskmaster, mock_interceptor, monkeypatch, tmp_path,
+    ):
+        """INV-8: the sweep's L1 filing must not block the shared event loop on
+        the queue's mkdir, flock and fsync."""
+        self._orchestrator_live(monkeypatch)
+        mock_taskmaster.get_tasks = AsyncMock(return_value=self._block_branch_tasks())
+        threads: list[int] = []
+        reconciler = make_reconciler(
+            escalation_queue_factory=_thread_recording_factory(threads),
+        )
+        reconciler.task_interceptor = mock_interceptor
+        loop_thread = threading.get_ident()
+
+        result = await self._sweep_cancelled_parent(reconciler, tmp_path)
+
+        assert len(self._descendant_actions(result, 'descendant_escalated')) == 1, result
+        _assert_store_io_off_the_loop(threads, loop_thread)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('tasks_key,orchestrator_live,action_type', [
+        pytest.param('_cancel_branch_tasks', False, 'descendant_cancelled', id='cancel'),
+        pytest.param('_block_branch_tasks', False, 'descendant_blocked', id='block'),
+        pytest.param('_block_branch_tasks', True, 'descendant_escalated', id='escalate'),
+    ])
+    async def test_dispatch_triad_is_symmetric_under_get_run_actions(
+        self, wired_reconciler, mock_taskmaster, journal, monkeypatch, tmp_path,
+        tasks_key, orchestrator_live, action_type,
+    ):
+        """Each branch's landed outcome is one 'write' row whose detail.type is
+        the action it returned. Deliberately agnostic of target/operation,
+        which legitimately differ per branch."""
+        self._orchestrator_live(monkeypatch, orchestrator_live)
+        mock_taskmaster.get_tasks = AsyncMock(return_value=getattr(self, tasks_key)())
+
+        await self._sweep_cancelled_parent(wired_reconciler, tmp_path)
+
+        rows = [
+            r for r in await _run_rows(journal)
+            if (r.get('detail') or {}).get('type') == action_type
+        ]
+        assert len(rows) == 1, f'Expected exactly one {action_type} row, got: {rows}'
+        assert rows[0]['action_type'] == 'write', f'got: {rows[0]!r}'
+        assert rows[0]['detail'].get('task_id') == 'B', f'got: {rows[0]!r}'
+        assert rows[0]['detail'].get('parent_id') == 'A', f'got: {rows[0]!r}'
 
 
 # ── Regression: cycle 8df8bdcd title↔task_id contract (task 1379) ──────────
@@ -3087,7 +3418,7 @@ def test_is_authoritative_resolution_truth_table(metadata, expected):
     task's own earlier echoes never trigger suppression or oscillation.
 
     `stage2_suppress` is authoritative only when the memory is NOT this
-    reconciler's own echo (source != _ECHO_SOURCE):
+    reconciler's own echo (source != TARGETED_RECONCILIATION_SOURCE):
     `targeted_echo_with_suppress_not_authoritative` below locks in that even
     once TargetedReconciliation's own completion echo also stamps
     `stage2_suppress` (to seed Stage 2's suppression count gate), that
@@ -3147,116 +3478,6 @@ def test_targeted_uses_the_shared_supersedes_parser(monkeypatch):
     assert seen == [[]], 'the raw metadata value must reach the shared parser'
 
     assert 'normalize_supersedes' in memory_metadata.__all__
-
-
-# ---------------------------------------------------------------------------
-# _truncate_clean unit tests (task 2080)
-#
-# _format_outcome_echo's `note[:max_note_chars]` slice (and _on_task_done's
-# identical `details[:500]` append) cut on a raw character count with no
-# regard for word/token boundaries, so a long note is silently garbled mid
-# word/number (e.g. task 2054: "8679,8680" chopped to "8679,868") and, in the
-# note+commit branch, the " (commit <sha>)" suffix is glued directly onto
-# that broken fragment. _truncate_clean is the shared pure helper that
-# replaces both raw slices with a clean, word-boundary-aware truncation.
-
-
-def test_truncate_clean_returns_short_text_unchanged():
-    """Text at or under the limit is returned verbatim -- no ellipsis
-    appended -- so every existing short-note/short-details case is
-    unaffected."""
-    from fused_memory.reconciliation.targeted import _truncate_clean
-
-    short = 'x' * 20
-    assert _truncate_clean(short, 500) == short
-    assert '…' not in _truncate_clean(short, 500)
-    # Boundary case: exactly at the limit is still "unchanged", not truncated.
-    exact = 'y' * 500
-    assert _truncate_clean(exact, 500) == exact
-
-
-def test_truncate_clean_cuts_on_word_boundary():
-    """A long text with whitespace near the cutoff backs up to that boundary
-    instead of slicing through the trailing word -- the dropped word must
-    not appear as a broken fragment glued to the ellipsis."""
-    from fused_memory.reconciliation.targeted import _truncate_clean
-
-    # Index 495 is the last whitespace char within text[:499] (the budget
-    # for limit=500); the word 'ZZZZZZZZZZ' starts right after it and would
-    # be chopped to 'ZZZ' by a naive text[:500] slice.
-    text = ('A' * 495) + ' ' + ('Z' * 10)
-    result = _truncate_clean(text, 500)
-
-    assert result.endswith('…')
-    assert len(result) <= 500
-    # The boundary word must be dropped whole, not split mid-token.
-    assert 'Z' not in result
-    assert 'ZZZ…' not in result
-    assert result == ('A' * 495) + '…'
-
-
-def test_truncate_clean_hard_cuts_when_no_whitespace_in_window():
-    """No whitespace anywhere in the truncation window -- falls back to a
-    hard cut at (limit - 1) chars plus the ellipsis, still honoring the
-    cap."""
-    from fused_memory.reconciliation.targeted import _truncate_clean
-
-    long_text = 'N' * 600
-    result = _truncate_clean(long_text, 500)
-
-    assert result == ('N' * 499) + '…'
-    assert len(result) == 500
-
-
-def test_truncate_clean_ignores_early_whitespace_min_retention_guard():
-    """Whitespace that sits very early in the window is NOT used as the cut
-    point when backing up to it would discard more than half the budget --
-    that would collapse a 500-char budget down to a couple of characters."""
-    from fused_memory.reconciliation.targeted import _truncate_clean
-
-    text = 'ab ' + ('N' * 600)
-    result = _truncate_clean(text, 500)
-
-    # Must NOT back up to the space at index 2 (would keep only 'ab').
-    assert not result.startswith('ab…')
-    assert result == text[:499] + '…'
-    assert len(result) == 500
-
-
-def test_truncate_clean_word_boundary_well_past_half_budget_retains_chunk():
-    """A last-whitespace index that is comfortably past budget // 2 -- but
-    nowhere near the edge of the window, unlike the near-boundary word-cut
-    test above -- still takes the word-boundary branch (backs up to that
-    whitespace) rather than falling through to a hard cut at the budget."""
-    from fused_memory.reconciliation.targeted import _truncate_clean
-
-    # budget = limit - 1 = 499, so budget // 2 == 249; the space at index 300
-    # is well past that threshold without hugging the window's edge.
-    text = ('A' * 300) + ' ' + ('B' * 300)
-    result = _truncate_clean(text, 500)
-
-    assert result == ('A' * 300) + '…'
-    assert 'B' not in result
-    assert len(result) < 500
-
-
-def test_truncate_clean_rstrips_trailing_whitespace_before_ellipsis():
-    """Multiple consecutive whitespace chars ending at the word-boundary cut
-    point leave the head (`text[:last_ws]`) still ending in whitespace --
-    rstrip() must trim that before the ellipsis is appended, so the result
-    never reads as "...word    …" and its length can land strictly under
-    the limit rather than exactly at it."""
-    from fused_memory.reconciliation.targeted import _truncate_clean
-
-    # Three consecutive spaces at indices 300-302; index 302 is the last
-    # whitespace in the text[:499] window for limit=500, so head = text[:302]
-    # still carries two of those spaces for rstrip() to remove.
-    text = ('A' * 300) + '   ' + ('B' * 300)
-    result = _truncate_clean(text, 500)
-
-    assert result == ('A' * 300) + '…'
-    assert not result.endswith(' …')
-    assert len(result) < 500
 
 
 # ---------------------------------------------------------------------------
@@ -3321,7 +3542,7 @@ def test_format_outcome_echo_truth_table(provenance, expected_contains):
 
 
 def test_format_outcome_echo_truncates_long_note():
-    """``_truncate_clean(note, max_note_chars)`` caps the echoed note at 500
+    """``utils/clip_disclosure.py::fit_at_word`` caps the echoed note at 500
     chars, and in the note+commit branch the cap is applied to the note
     BEFORE the ``" (commit <sha>)"`` suffix is appended -- so the suffix must
     still appear, intact, after a note longer than the cap.
@@ -3770,7 +3991,7 @@ async def test_on_task_done_first_transition_echoes_provenance_not_description(
 # `details` was previously hard-cut with a raw `details[:500]` slice -- the
 # same naive-character-count bug fixed in _format_outcome_echo's note
 # branches. This pins the legacy fallback to the same clean, word-boundary
-# truncation contract (_truncate_clean).
+# truncation contract (utils/clip_disclosure.py::fit_at_word).
 
 
 @pytest.mark.asyncio
@@ -3829,7 +4050,8 @@ async def test_on_task_done_legacy_details_fallback_skips_non_str_details(
     reconciler, mock_memory_service, mock_taskmaster,
 ):
     """A non-str `details` (e.g. a list slipping through task metadata) must
-    not crash _truncate_clean's len()/slicing/.isspace() chain. Mirroring
+    not crash fit_at_word's len()/slicing/.isspace() chain (see
+    utils/clip_disclosure.py::fit_at_word). Mirroring
     _format_outcome_echo's isinstance guard on `note`, the fallback simply
     omits the Details section instead of propagating a TypeError."""
     mock_memory_service.get_memories_by_metadata = AsyncMock(return_value=[])
@@ -3977,7 +4199,7 @@ async def test_on_task_done_completion_journal_has_echo_used_provenance(
             {'id': '361', 'metadata': {}},
             {
                 'content_startswith': (
-                    "Task 'Autopilot task' transitioned to done; "
+                    "Task 'Autopilot task' was marked finished; "
                     "completion not yet verified."
                 ),
                 'content_contains': [
@@ -4032,7 +4254,7 @@ async def test_on_task_done_unverified_completion_reframe(
     (targeted.py:409-500) after the task 2622 reframe: (1) no usable
     done_provenance and no authoritative memory -- the branch-3 fallback must
     no longer assert "completed" from the unverified description, instead
-    reframing to "transitioned to done; completion not yet verified" plus an
+    reframing to "was marked finished; completion not yet verified" plus an
     `echo_unverified_completion` flag; (2) verified done_provenance (branch 2,
     task 2049) is UNCHANGED -- still asserts "completed" with the landed
     outcome; (3) an authoritative resolution memory (branch 1, task 1984) is
@@ -4363,7 +4585,7 @@ async def test_on_task_done_refetches_when_snapshot_provenance_unusable(
 # redispatched, but the stale echo was never deleted, so it kept lingering in
 # Mem0 search alongside (and even after) a second, correctly-cited echo.
 # _on_task_blocked must delete this reconciler's own completion echoes
-# (metadata source==_ECHO_SOURCE AND transition=='done') for task_id when the
+# (metadata source==TARGETED_RECONCILIATION_SOURCE AND transition=='done') for task_id when the
 # PRE-transition status (task_before) was 'done' -- i.e. a genuine
 # reopen-from-done, not an ordinary pending/in-progress->blocked transition.
 
@@ -4526,7 +4748,7 @@ async def test_on_task_blocked_reopen_preserves_non_echo_memories(
     echoes. A non-echo, task_id-tagged memory (e.g. flag_dedup.py's
     stage1_flag_marker) picked up by the same {'task_id'} scroll must never
     be deleted -- _is_authoritative_resolution's over-suppression concern
-    (task 1984) applies equally here: only source==_ECHO_SOURCE AND
+    (task 1984) applies equally here: only source==TARGETED_RECONCILIATION_SOURCE AND
     transition=='done' identifies a completion echo. Hint attachment must
     still proceed normally alongside the (no-op) sweep."""
     mock_memory_service.get_memories_by_metadata = AsyncMock(return_value=[
@@ -4707,6 +4929,21 @@ async def test_on_task_done_passes_scope_project_root_as_codebase_root(reconcile
     assert call_kwargs['codebase_root'] == Path(project_root), (
         f'Expected codebase_root={project_root!r}, got '
         f'{call_kwargs.get("codebase_root")!r}'
+    )
+
+
+@pytest.mark.asyncio
+async def test_on_task_done_verifies_under_the_run_ledger(make_reconciler, journal):
+    """The verify call's invocations row is keyed by the targeted run (task 10414)."""
+    store = MagicMock(name='cost_store')
+    reconciler = make_reconciler(cost_store=store)
+
+    await _run_done_transition(reconciler)
+
+    runs = await journal.get_recent_runs('test-project', limit=5)
+    assert len(runs) == 1
+    assert reconciler.verifier.verify.call_args.kwargs['ledger'] == InvocationLedger(
+        store, LedgerRole.RECON_VERIFY, runs[0].id, 'test-project',
     )
 
 
@@ -4971,10 +5208,9 @@ class TestVerificationFailureAudit:
 
         with patch('fused_memory.reconciliation.verify.AgentLoop') as MockAgentLoop:
             agent = AsyncMock()
-            agent.run = AsyncMock(return_value=(
-                {'warning': 'no_tool_calls', 'warning_origin': 'cli_output_unparseable', 'text': ''},
-                [],
-            ))
+            agent.run = AsyncMock(return_value={
+                'warning': 'no_tool_calls', 'warning_origin': 'cli_output_unparseable', 'text': '',
+            })
             MockAgentLoop.return_value = agent
 
             await _run_done_transition(reconciler, project_root=str(real_root))
@@ -4994,6 +5230,44 @@ class TestVerificationFailureAudit:
             f'Expected the specific CLI origin to survive into the journal, got '
             f'{rows[0]["detail"]!r}'
         )
+
+    @pytest.mark.asyncio
+    async def test_targeted_verify_draws_its_account_from_the_injected_usage_gate(
+        self, mock_memory_service, mock_taskmaster, journal, mock_event_buffer, tmp_path
+    ):
+        """The verifier dispatches on the gate's pooled account (task 11783).
+
+        Without a gate the CLI authenticated with the ambient ~/.claude login,
+        and every verify row since 2026-11-12 was an 'error' carrying the
+        expired-OAuth text.  A REAL verifier runs; only the process spawn is
+        patched, so invoke_with_cap_retry's gated branch is what is exercised.
+        """
+        cli_config = FusedMemoryConfig(reconciliation=ReconciliationConfig(
+            enabled=True, explore_codebase_root='/tmp/test', agent_llm_provider='claude_cli',
+        ))
+        gate = make_gate_mock(before_invoke=AsyncMock(return_value='pooled-token'))
+        reconciler = TargetedReconciler(
+            mock_memory_service, mock_taskmaster, journal, cli_config, mock_event_buffer,
+            usage_gate=gate,
+        )
+        served = AgentResult(
+            success=True,
+            output='',
+            structured_output={
+                'verdict': 'confirmed', 'confidence': 0.9, 'evidence': [], 'summary': 'x.py defines x',
+            },
+        )
+
+        with patch('shared.cli_invoke.invoke_claude_agent', autospec=True, return_value=served) as mock_agent:
+            await _run_done_transition(
+                reconciler, project_root=str(make_git_root(tmp_path, 'checkout')),
+            )
+
+        mock_agent.assert_called_once()
+        assert mock_agent.call_args.kwargs['oauth_token'] == 'pooled-token'
+        runs = await journal.get_recent_runs('test-project', limit=1)
+        rows = _verify_rows(await journal.get_run_actions(runs[0].id))
+        assert [row['operation'] for row in rows] == ['confirmed']
 
     @pytest.mark.asyncio
     async def test_unresolvable_root_is_audited_and_writes_no_memory(
@@ -5361,6 +5635,9 @@ async def test_unblock_dependent_guards(
             'tasks': [{'taskId': '2', 'newStatus': 'pending'}],
         })
         interceptor.update_task = AsyncMock(return_value={'success': True})
+        interceptor.set_task_claimant = AsyncMock(return_value={
+            'id': '2', 'message': 'Updated claimant fields for task 2',
+        })
         reconciler.task_interceptor = interceptor
 
     dependent = {'id': '2', 'title': 'Downstream', 'status': 'blocked', 'dependencies': ['1']}
@@ -5400,6 +5677,46 @@ async def test_unblock_dependent_guards(
             reconciler.task_interceptor.set_task_status.assert_not_awaited()
     else:
         mock_taskmaster.set_task_status.assert_not_awaited()
+
+
+_VETO_READER_SOURCE = 'targeted._unblock_veto_reason'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'metadata, expected_type, expected_census_count',
+    [
+        pytest.param('{not json', 'dependent_unblock_applied', 1, id='unparseable_string'),
+        pytest.param(42, 'dependent_unblock_applied', 1, id='non_str_value'),
+        pytest.param(
+            json.dumps({'parent_cancelled': '7'}), 'dependent_unblock_vetoed', 0,
+            id='readable_json_string_control',
+        ),
+    ],
+)
+async def test_unblock_veto_reader_logs_unreadable_dependent_metadata_once(
+    wired_reconciler, mock_taskmaster, tmp_path, caplog,
+    metadata, expected_type, expected_census_count,
+):
+    """Unreadable dependent metadata still reads as empty, so it raises no
+    veto (the ``blocked_unparseable_metadata_treated_as_empty`` pin above),
+    but the veto reader now logs the discard once under the shared census
+    line. Readable metadata is not logged."""
+    dependent = {
+        'id': '2', 'title': 'Downstream', 'status': 'blocked',
+        'dependencies': ['1'], 'metadata': metadata,
+    }
+    mock_taskmaster.get_tasks = AsyncMock(return_value=_dep_tasks(dependent))
+
+    with caplog.at_level(logging.WARNING):
+        result = await wired_reconciler.reconcile_task(
+            task_id='1', transition='done', project_id='test-project',
+            project_root=str(tmp_path),
+            task_before={'id': '1', 'title': 'Dep task', 'status': 'in-progress'},
+        )
+
+    assert [a['type'] for a in _dep_actions_for(result, '2')] == [expected_type]
+    assert len(census_lines(caplog, _VETO_READER_SOURCE)) == expected_census_count
 
 
 # ── task-4903: durability of the write + per-dependent isolation ───────────
@@ -5567,6 +5884,41 @@ async def test_unblock_dependent_failure_does_not_strand_siblings(
 # ── task-4903: escalation-pin veto ──────────────────────────────────────────
 
 
+def _seed_open_escalation_on_task_2(
+    project_root: str, *, severity: str = 'blocking', level: int = 1,
+) -> str:
+    """Submit a real pending escalation on task '2' into the layout queue."""
+    from escalation.models import Escalation
+    from escalation.queue import EscalationQueue
+
+    queue = EscalationQueue(escalation_queue_dir(project_root))
+    return queue.submit(Escalation(
+        id=queue.make_id('2'),
+        task_id='2',
+        agent_role='harness',
+        severity=severity,
+        category='dependency_discovered',
+        summary='Task 2 blocked pending external dependency',
+        detail='blocked pending review',
+        suggested_action='wait',
+        level=level,
+    ))
+
+
+async def _unblock_sweep_over_blocked_task_2(
+    wired_reconciler, mock_taskmaster, project_root: str,
+) -> dict:
+    """Complete task '1' with task '2' blocked on it, driving the dependent-unblock sweep."""
+    mock_taskmaster.get_tasks = AsyncMock(return_value=_dep_tasks(
+        {'id': '2', 'title': 'Downstream', 'status': 'blocked', 'dependencies': ['1']},
+    ))
+    return await wired_reconciler.reconcile_task(
+        task_id='1', transition='done', project_id='test-project',
+        project_root=project_root,
+        task_before={'id': '1', 'title': 'Dep task', 'status': 'in-progress'},
+    )
+
+
 @pytest.mark.asyncio
 async def test_unblock_dependent_vetoed_by_open_escalation(
     wired_reconciler, mock_taskmaster, tmp_path,
@@ -5586,32 +5938,11 @@ async def test_unblock_dependent_vetoed_by_open_escalation(
     targeted.py:1441-1454), so the on-disk shape is production-real rather
     than a hand-rolled JSON blob.
     """
-    from escalation.models import Escalation
-    from escalation.queue import EscalationQueue
-
     project_root = str(tmp_path)
-    queue = EscalationQueue(Path(project_root) / 'data/escalations')
-    esc = Escalation(
-        id=queue.make_id('2'),
-        task_id='2',
-        agent_role='harness',
-        severity='blocking',
-        category='dependency_discovered',
-        summary='Task 2 blocked pending external dependency',
-        detail='blocked pending review',
-        suggested_action='wait',
-        level=1,
-    )
-    esc_id = queue.submit(esc)
+    esc_id = _seed_open_escalation_on_task_2(project_root)
 
-    mock_taskmaster.get_tasks = AsyncMock(return_value=_dep_tasks(
-        {'id': '2', 'title': 'Downstream', 'status': 'blocked', 'dependencies': ['1']},
-    ))
-
-    result = await wired_reconciler.reconcile_task(
-        task_id='1', transition='done', project_id='test-project',
-        project_root=project_root,
-        task_before={'id': '1', 'title': 'Dep task', 'status': 'in-progress'},
+    result = await _unblock_sweep_over_blocked_task_2(
+        wired_reconciler, mock_taskmaster, project_root,
     )
 
     actions = _dep_actions_for(result, '2')
@@ -5629,27 +5960,85 @@ async def test_unblock_dependent_vetoed_by_open_escalation(
 
 
 @pytest.mark.asyncio
+async def test_unblock_dependent_vetoed_by_open_escalation_in_relocated_layout_queue(
+    wired_reconciler, mock_taskmaster, tmp_path, escalation_queue_relocation,
+):
+    esc_id = _seed_open_escalation_on_task_2(str(tmp_path))
+
+    result = await _unblock_sweep_over_blocked_task_2(
+        wired_reconciler, mock_taskmaster, str(tmp_path),
+    )
+
+    [action] = _dep_actions_for(result, '2')
+    assert action.get('reason') == 'escalation_pinned', action
+    assert action.get('escalation_ids') == [esc_id], action
+    assert not (tmp_path / escalation_queue_relocation.legacy_relpath).exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('level', [0, 1, 2])
+async def test_unblock_dependent_not_vetoed_by_info_only_escalation(
+    wired_reconciler, mock_taskmaster, tmp_path, level,
+):
+    """An info record is an annotation, not a handoff: it pins nothing at any
+    level (escalation/src/escalation/pins.py::classify_pins, link 1)."""
+    _seed_open_escalation_on_task_2(str(tmp_path), severity='info', level=level)
+
+    result = await _unblock_sweep_over_blocked_task_2(
+        wired_reconciler, mock_taskmaster, str(tmp_path),
+    )
+
+    [action] = _dep_actions_for(result, '2')
+    assert action['type'] == 'dependent_unblock_applied', action
+    set_task_status = wired_reconciler.task_interceptor.set_task_status
+    set_task_status.assert_awaited_once()
+    assert set_task_status.await_args.kwargs.get('task_id') == '2'
+    assert set_task_status.await_args.kwargs.get('status') == 'pending'
+
+
+@pytest.mark.asyncio
+async def test_unblock_dependent_veto_names_only_the_pinning_escalation(
+    wired_reconciler, mock_taskmaster, tmp_path,
+):
+    _seed_open_escalation_on_task_2(str(tmp_path), severity='info', level=2)
+    blocking_id = _seed_open_escalation_on_task_2(str(tmp_path))
+
+    result = await _unblock_sweep_over_blocked_task_2(
+        wired_reconciler, mock_taskmaster, str(tmp_path),
+    )
+
+    [action] = _dep_actions_for(result, '2')
+    assert action['type'] == 'dependent_unblock_vetoed', action
+    assert action.get('reason') == 'escalation_pinned', action
+    assert action.get('escalation_ids') == [blocking_id], action
+    wired_reconciler.task_interceptor.set_task_status.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('escalation_queue_factory', [
+    pytest.param(_raising_escalation_queue_factory('init'), id='construction-raises'),
+    pytest.param(None, id='no-escalation-package'),
+])
 async def test_unblock_dependent_vetoed_when_escalation_store_unreadable(
-    wired_reconciler, mock_taskmaster, tmp_path, monkeypatch,
+    make_reconciler, mock_taskmaster, tmp_path, escalation_queue_factory,
 ):
     """An unreadable escalation store cannot prove "no open escalation", so
     it must veto rather than flip -- fail-safe direction is deliberate, not
     assumed. Same rule stated verbatim for the orchestrator's sibling sweep
     at scheduler.py:6499-6524 (the esc-3163 lesson): a false "no open
     escalation" would redispatch (here: unblock) a deliberately parked task.
+
+    An env without the escalation package (no factory) is the same unreadable
+    store: absence vetoes too, it does not wave the unblock through.
     """
-    from fused_memory.reconciliation import targeted
-
-    def _raise(*_args, **_kwargs):
-        raise OSError('escalation store unavailable')
-
-    monkeypatch.setattr(targeted, 'EscalationQueue', _raise)
+    reconciler = make_reconciler(escalation_queue_factory=escalation_queue_factory)
+    interceptor = _wire_mock_interceptor(reconciler)
 
     mock_taskmaster.get_tasks = AsyncMock(return_value=_dep_tasks(
         {'id': '2', 'title': 'Downstream', 'status': 'blocked', 'dependencies': ['1']},
     ))
 
-    result = await wired_reconciler.reconcile_task(
+    result = await reconciler.reconcile_task(
         task_id='1', transition='done', project_id='test-project',
         project_root=str(tmp_path),
         task_before={'id': '1', 'title': 'Dep task', 'status': 'in-progress'},
@@ -5663,12 +6052,12 @@ async def test_unblock_dependent_vetoed_when_escalation_store_unreadable(
     assert actions[0].get('reason') == 'escalation_store_unavailable', (
         f'Expected reason=escalation_store_unavailable, got: {actions[0]!r}'
     )
-    wired_reconciler.task_interceptor.set_task_status.assert_not_awaited()
+    interceptor.set_task_status.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 async def test_unblock_proceeds_when_no_open_escalation(
-    wired_reconciler, mock_taskmaster, tmp_path, monkeypatch,
+    make_reconciler, mock_taskmaster, tmp_path,
 ):
     """The escalation-pin veto must not become an unconditional block: with
     no open escalation, the unblock still applies.
@@ -5681,8 +6070,6 @@ async def test_unblock_proceeds_when_no_open_escalation(
     """
     from escalation.queue import EscalationQueue
 
-    from fused_memory.reconciliation import targeted
-
     construct_calls: list[tuple] = []
 
     class _SpyQueue(EscalationQueue):
@@ -5690,14 +6077,15 @@ async def test_unblock_proceeds_when_no_open_escalation(
             construct_calls.append((args, kwargs))
             super().__init__(*args, **kwargs)
 
-    monkeypatch.setattr(targeted, 'EscalationQueue', _SpyQueue)
+    reconciler = make_reconciler(escalation_queue_factory=_SpyQueue)
+    interceptor = _wire_mock_interceptor(reconciler)
 
     mock_taskmaster.get_tasks = AsyncMock(return_value=_dep_tasks(
         {'id': '2', 'title': 'Downstream Two', 'status': 'blocked', 'dependencies': ['1']},
         {'id': '3', 'title': 'Downstream Three', 'status': 'blocked', 'dependencies': ['1']},
     ))
 
-    result = await wired_reconciler.reconcile_task(
+    result = await reconciler.reconcile_task(
         task_id='1', transition='done', project_id='test-project',
         project_root=str(tmp_path),
         task_before={'id': '1', 'title': 'Dep task', 'status': 'in-progress'},
@@ -5714,15 +6102,15 @@ async def test_unblock_proceeds_when_no_open_escalation(
         f'Expected the escalation queue constructed at most once per sweep '
         f'(lazy per-sweep memo), got {len(construct_calls)} constructions: {construct_calls}'
     )
-    assert wired_reconciler.task_interceptor.set_task_status.await_count == 2, (
+    assert interceptor.set_task_status.await_count == 2, (
         f'Expected both dependents to be attempted, got '
-        f'{wired_reconciler.task_interceptor.set_task_status.await_count} awaits'
+        f'{interceptor.set_task_status.await_count} awaits'
     )
 
 
 @pytest.mark.asyncio
 async def test_unblock_dependent_vetoed_when_pending_scan_raises(
-    wired_reconciler, mock_taskmaster, tmp_path, monkeypatch,
+    make_reconciler, mock_taskmaster, tmp_path,
 ):
     """A constructible queue whose SCAN raises is still an unreadable store.
 
@@ -5734,19 +6122,18 @@ async def test_unblock_dependent_vetoed_when_pending_scan_raises(
     """
     from escalation.queue import EscalationQueue
 
-    from fused_memory.reconciliation import targeted
-
     class _ExplodingQueue(EscalationQueue):
         def get_pending(self):
             raise OSError('escalation store read failed')
 
-    monkeypatch.setattr(targeted, 'EscalationQueue', _ExplodingQueue)
+    reconciler = make_reconciler(escalation_queue_factory=_ExplodingQueue)
+    interceptor = _wire_mock_interceptor(reconciler)
 
     mock_taskmaster.get_tasks = AsyncMock(return_value=_dep_tasks(
         {'id': '2', 'title': 'Downstream', 'status': 'blocked', 'dependencies': ['1']},
     ))
 
-    result = await wired_reconciler.reconcile_task(
+    result = await reconciler.reconcile_task(
         task_id='1', transition='done', project_id='test-project',
         project_root=str(tmp_path),
         task_before={'id': '1', 'title': 'Dep task', 'status': 'in-progress'},
@@ -5760,12 +6147,12 @@ async def test_unblock_dependent_vetoed_when_pending_scan_raises(
     assert actions[0].get('reason') == 'escalation_store_unavailable', (
         f'Expected reason=escalation_store_unavailable, got: {actions[0]!r}'
     )
-    wired_reconciler.task_interceptor.set_task_status.assert_not_awaited()
+    interceptor.set_task_status.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 async def test_unblock_sweep_scans_escalation_store_once_for_many_dependents(
-    wired_reconciler, mock_taskmaster, tmp_path, monkeypatch,
+    make_reconciler, mock_taskmaster, tmp_path,
 ):
     """The escalation SCAN, not just the queue object, is memoized per sweep.
 
@@ -5782,8 +6169,6 @@ async def test_unblock_sweep_scans_escalation_store_once_for_many_dependents(
     """
     from escalation.queue import EscalationQueue
 
-    from fused_memory.reconciliation import targeted
-
     scans: list[int] = []
 
     class _CountingQueue(EscalationQueue):
@@ -5791,7 +6176,8 @@ async def test_unblock_sweep_scans_escalation_store_once_for_many_dependents(
             scans.append(1)
             return super().get_pending()
 
-    monkeypatch.setattr(targeted, 'EscalationQueue', _CountingQueue)
+    reconciler = make_reconciler(escalation_queue_factory=_CountingQueue)
+    _wire_mock_interceptor(reconciler)
 
     mock_taskmaster.get_tasks = AsyncMock(return_value=_dep_tasks(
         {'id': '2', 'title': 'Downstream Two', 'status': 'blocked', 'dependencies': ['1']},
@@ -5799,7 +6185,7 @@ async def test_unblock_sweep_scans_escalation_store_once_for_many_dependents(
         {'id': '4', 'title': 'Downstream Four', 'status': 'blocked', 'dependencies': ['1']},
     ))
 
-    result = await wired_reconciler.reconcile_task(
+    result = await reconciler.reconcile_task(
         task_id='1', transition='done', project_id='test-project',
         project_root=str(tmp_path),
         task_before={'id': '1', 'title': 'Dep task', 'status': 'in-progress'},
@@ -5819,6 +6205,24 @@ async def test_unblock_sweep_scans_escalation_store_once_for_many_dependents(
         f'Expected 2 get_tasks calls (caller snapshot + one memoized live '
         f're-read), got {mock_taskmaster.get_tasks.await_count}'
     )
+
+
+@pytest.mark.asyncio
+async def test_unblock_veto_reads_the_escalation_store_off_the_event_loop(
+    make_reconciler, mock_taskmaster, tmp_path,
+):
+    """INV-8: the pin-veto index builds its queue (a mkdir) and scans it off
+    the shared event loop, not just the scan."""
+    threads: list[int] = []
+    reconciler = make_reconciler(escalation_queue_factory=_thread_recording_factory(threads))
+    _wire_mock_interceptor(reconciler)
+    loop_thread = threading.get_ident()
+
+    result = await _unblock_sweep_over_blocked_task_2(reconciler, mock_taskmaster, str(tmp_path))
+
+    [action] = _dep_actions_for(result, '2')
+    assert action['type'] == 'dependent_unblock_applied', action
+    _assert_store_io_off_the_loop(threads, loop_thread)
 
 
 @pytest.mark.asyncio
@@ -6314,6 +6718,332 @@ async def test_unblock_metadata_stamp_non_dict_response_is_rejected(
     )
 
 
+# ── task-5273: clear the stale claimant before the blocked->pending flip ────
+#
+# A re-pended dependent must not keep a stale claimant that no longer owns
+# it. The clear rides the flip and nothing else: after the live re-read,
+# before the status write, never a veto on the flip, and never against a
+# claimant that is still live.
+
+
+def _blocked_dependent(**overrides) -> dict:
+    """Task '2', blocked on the just-done task '1'; *overrides* replace keys."""
+    return {
+        'id': '2', 'title': 'Downstream', 'status': 'blocked', 'dependencies': ['1'],
+        **overrides,
+    }
+
+
+def _claimant(*, heartbeat_age: timedelta) -> dict:
+    """Claimant columns whose heartbeat is *heartbeat_age* old."""
+    return {
+        'claimant_run_id': 'run-abc/sess-1/pid=4242',
+        'heartbeat_at': (datetime.now(UTC) - heartbeat_age).isoformat(),
+    }
+
+
+def _stale_claimant() -> dict:
+    return _claimant(heartbeat_age=timedelta(hours=2))
+
+
+async def _complete_dependency(reconciler, tmp_path) -> dict:
+    """Drive task '1''s ``done`` transition through the public entry point."""
+    return await reconciler.reconcile_task(
+        task_id='1', transition='done', project_id='test-project',
+        project_root=str(tmp_path),
+        task_before={'id': '1', 'title': 'Dep task', 'status': 'in-progress'},
+    )
+
+
+@pytest.mark.asyncio
+async def test_unblock_dependent_clears_claimant_before_pending_flip(
+    wired_reconciler, mock_taskmaster, journal, tmp_path,
+):
+    """Both claimant columns are cleared -- explicitly None, not omitted --
+    strictly BEFORE the status flip: once the task is pending a dispatch may
+    stamp a fresh claimant, which a late-landing clear would clobber. Same
+    ordering as scheduler.py::Scheduler._phase_redispatch_stranded_blocked.
+    """
+    interceptor = wired_reconciler.task_interceptor
+    calls: list[tuple[str, dict]] = []
+
+    async def _clear_claimant(**kwargs):
+        calls.append(('claimant', kwargs))
+        return {'id': '2', 'message': 'Updated claimant fields for task 2'}
+
+    async def _set_status(**kwargs):
+        calls.append(('status', kwargs))
+        return {'message': 'status updated', 'tasks': [{'taskId': '2', 'newStatus': 'pending'}]}
+
+    interceptor.set_task_claimant = AsyncMock(side_effect=_clear_claimant)
+    interceptor.set_task_status = AsyncMock(side_effect=_set_status)
+    mock_taskmaster.get_tasks = AsyncMock(
+        return_value=_dep_tasks(_blocked_dependent(**_stale_claimant())),
+    )
+
+    result = await _complete_dependency(wired_reconciler, tmp_path)
+
+    interceptor.set_task_claimant.assert_awaited_once_with(
+        task_id='2', project_root=str(tmp_path), claimant_run_id=None, heartbeat_at=None,
+    )
+    assert [name for name, _ in calls] == ['claimant', 'status'], (
+        f'Expected the claimant clear strictly before the status flip, got: {calls!r}'
+    )
+
+    actions = _dep_actions_for(result, '2')
+    assert len(actions) == 1, f'Expected exactly one action for task 2, got: {actions}'
+    assert actions[0]['type'] == 'dependent_unblock_applied', (
+        f'Expected dependent_unblock_applied, got: {actions[0]!r}'
+    )
+    assert actions[0].get('claimant_clear') == 'cleared', (
+        f'Expected claimant_clear="cleared", got: {actions[0]!r}'
+    )
+
+    clear_writes = await _taskmaster_rows(journal, 'write', 'set_task_claimant')
+    assert len(clear_writes) == 1, (
+        f'Expected exactly one write/set_task_claimant row, got: {clear_writes}'
+    )
+    assert clear_writes[0]['detail'] == {
+        'task_id': '2', 'satisfied_by': '1', 'type': 'unblock_claimant_clear',
+    }, f'Unexpected claimant-clear detail: {clear_writes[0]["detail"]!r}'
+
+    status_writes = await _taskmaster_rows(journal, 'write', 'set_task_status')
+    assert len(status_writes) == 1, (
+        f'The claimant clear must not change the set_task_status row count, '
+        f'got: {status_writes}'
+    )
+
+
+@pytest.mark.asyncio
+async def test_unblock_dependent_leaves_live_claimant_in_place(
+    wired_reconciler, mock_taskmaster, journal, tmp_path,
+):
+    """A claimant whose heartbeat is still fresh belongs to a live workflow.
+    Clearing it would switch off the scheduler's live-claimant dispatch gate
+    and let a second workflow start beside the first, so it stays: the flip
+    still lands, and the skipped clear is recorded, not silent.
+    """
+    interceptor = wired_reconciler.task_interceptor
+    mock_taskmaster.get_tasks = AsyncMock(return_value=_dep_tasks(
+        _blocked_dependent(**_claimant(heartbeat_age=timedelta(seconds=30))),
+    ))
+
+    result = await _complete_dependency(wired_reconciler, tmp_path)
+
+    interceptor.set_task_claimant.assert_not_awaited()
+    interceptor.set_task_status.assert_awaited_once()
+
+    actions = _dep_actions_for(result, '2')
+    assert len(actions) == 1, f'Expected exactly one action for task 2, got: {actions}'
+    assert actions[0]['type'] == 'dependent_unblock_applied', (
+        f'A live claimant must not veto the flip, got: {actions[0]!r}'
+    )
+    assert actions[0].get('claimant_clear') == 'claimant_live', (
+        f'Expected claimant_clear="claimant_live", got: {actions[0]!r}'
+    )
+
+    clear_skips = await _taskmaster_rows(journal, 'skip', 'set_task_claimant')
+    assert [r['detail'] for r in clear_skips] == [{
+        'task_id': '2', 'satisfied_by': '1', 'type': 'unblock_claimant_clear',
+        'reason': 'claimant_live',
+    }], f'Expected one claimant_live skip row, got: {clear_skips}'
+    clear_writes = await _taskmaster_rows(journal, 'write', 'set_task_claimant')
+    assert clear_writes == [], f'No clear was made, so no write row; got: {clear_writes}'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('claimant_columns', [
+    pytest.param({}, id='columns-absent'),
+    pytest.param({'claimant_run_id': None, 'heartbeat_at': None}, id='columns-null'),
+])
+async def test_unblock_dependent_without_claimant_writes_nothing(
+    wired_reconciler, mock_taskmaster, journal, tmp_path, claimant_columns,
+):
+    """Slot release usually NULLs the claimant already, so the common case
+    has nothing to clear: no backend write and no journal row."""
+    interceptor = wired_reconciler.task_interceptor
+    mock_taskmaster.get_tasks = AsyncMock(
+        return_value=_dep_tasks(_blocked_dependent(**claimant_columns)),
+    )
+
+    result = await _complete_dependency(wired_reconciler, tmp_path)
+
+    interceptor.set_task_claimant.assert_not_awaited()
+    interceptor.set_task_status.assert_awaited_once()
+    actions = _dep_actions_for(result, '2')
+    assert len(actions) == 1, f'Expected exactly one action for task 2, got: {actions}'
+    assert (actions[0]['type'], actions[0].get('claimant_clear')) == (
+        'dependent_unblock_applied', 'not_needed',
+    ), f'Expected an applied unblock with nothing to clear, got: {actions[0]!r}'
+    for action_type in ('write', 'skip'):
+        rows = await _taskmaster_rows(journal, action_type, 'set_task_claimant')
+        assert rows == [], f'Expected no {action_type}/set_task_claimant row, got: {rows}'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('make_claimant_mock, expected_marker, expected_error', [
+    pytest.param(
+        lambda: AsyncMock(side_effect=RuntimeError('db locked')), 'failed', 'db locked',
+        id='raises',
+    ),
+    pytest.param(
+        lambda: AsyncMock(return_value=_backlog_rejection()),
+        'rejected', 'ReconciliationBacklogExceeded',
+        id='gate-rejection',
+    ),
+    pytest.param(
+        lambda: AsyncMock(return_value=None), 'rejected', 'unknown',
+        id='non-dict',
+    ),
+])
+async def test_unblock_claimant_clear_failure_does_not_veto_flip(
+    wired_reconciler, mock_taskmaster, journal, tmp_path, caplog,
+    make_claimant_mock, expected_marker, expected_error,
+):
+    """A clear that raises or is refused is recorded, never a veto: the flip
+    still lands and stays ``dependent_unblock_applied``, carrying
+    ``claimant_clear`` ('failed' for a raise, 'rejected' for a classified
+    refusal) and a durable skip row. A failed clear degrades to the
+    pre-task-5273 behaviour -- pending, dispatchable once the stale
+    heartbeat ages out.
+    """
+    interceptor = wired_reconciler.task_interceptor
+    interceptor.set_task_claimant = make_claimant_mock()
+    mock_taskmaster.get_tasks = AsyncMock(
+        return_value=_dep_tasks(_blocked_dependent(**_stale_claimant())),
+    )
+
+    with caplog.at_level(logging.WARNING, logger='fused_memory.reconciliation.targeted'):
+        result = await _complete_dependency(wired_reconciler, tmp_path)
+
+    interceptor.set_task_status.assert_awaited_once()
+    assert interceptor.set_task_status.await_args.kwargs.get('status') == 'pending', (
+        f'Expected the flip to pending regardless of the clear, '
+        f'got: {interceptor.set_task_status.await_args!r}'
+    )
+
+    actions = _dep_actions_for(result, '2')
+    assert len(actions) == 1, f'Expected exactly one action for task 2, got: {actions}'
+    assert actions[0]['type'] == 'dependent_unblock_applied', (
+        f'A claimant-clear failure must not downgrade a landed flip, got: {actions[0]!r}'
+    )
+    assert actions[0].get('claimant_clear') == expected_marker, (
+        f'Expected claimant_clear={expected_marker!r}, got: {actions[0]!r}'
+    )
+
+    clear_skips = await _taskmaster_rows(journal, 'skip', 'set_task_claimant')
+    assert len(clear_skips) == 1, (
+        f'Expected exactly one skip/set_task_claimant row, got: {clear_skips}'
+    )
+    assert clear_skips[0]['detail'] == {
+        'task_id': '2', 'satisfied_by': '1', 'type': 'unblock_claimant_clear',
+        'error': expected_error,
+    }, f'Unexpected claimant-clear skip detail: {clear_skips[0]["detail"]!r}'
+    clear_writes = await _taskmaster_rows(journal, 'write', 'set_task_claimant')
+    assert clear_writes == [], (
+        f'A clear that did not land must not leave a write row, got: {clear_writes}'
+    )
+    status_writes = await _taskmaster_rows(journal, 'write', 'set_task_status')
+    assert len(status_writes) == 1, (
+        f'Expected exactly one write/set_task_status row, got: {status_writes}'
+    )
+
+    warns = [
+        r for r in caplog.records
+        if r.name == 'fused_memory.reconciliation.targeted' and r.levelno >= logging.WARNING
+    ]
+    assert warns, 'Expected a warning logged for the claimant clear that did not land'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('make_status_mock', [
+    pytest.param(lambda: AsyncMock(return_value=_backlog_rejection()), id='flip-rejected'),
+    pytest.param(lambda: AsyncMock(side_effect=RuntimeError('db locked')), id='flip-raises'),
+])
+async def test_unblock_failed_flip_reports_the_landed_claimant_clear(
+    wired_reconciler, mock_taskmaster, journal, tmp_path, make_status_mock,
+):
+    """The clear lands before the flip, so a flip that then fails leaves the
+    task blocked with no claimant. The failed action says so, rather than
+    leaving that change visible only in a separate journal row."""
+    interceptor = wired_reconciler.task_interceptor
+    interceptor.set_task_status = make_status_mock()
+    mock_taskmaster.get_tasks = AsyncMock(
+        return_value=_dep_tasks(_blocked_dependent(**_stale_claimant())),
+    )
+
+    result = await _complete_dependency(wired_reconciler, tmp_path)
+
+    interceptor.set_task_claimant.assert_awaited_once()
+    actions = _dep_actions_for(result, '2')
+    assert len(actions) == 1, f'Expected exactly one action for task 2, got: {actions}'
+    assert (actions[0]['type'], actions[0].get('claimant_clear')) == (
+        'dependent_unblock_failed', 'cleared',
+    ), f'Expected a failed unblock reporting the landed clear, got: {actions[0]!r}'
+
+    clear_writes = await _taskmaster_rows(journal, 'write', 'set_task_claimant')
+    assert len(clear_writes) == 1, (
+        f'Expected exactly one write/set_task_claimant row, got: {clear_writes}'
+    )
+    status_writes = await _taskmaster_rows(journal, 'write', 'set_task_status')
+    assert status_writes == [], f'The flip did not land; got: {status_writes}'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('make_get_tasks, expected_type, expected_reason', [
+    pytest.param(
+        lambda: AsyncMock(side_effect=[
+            _dep_tasks(_blocked_dependent(**_stale_claimant())),
+            _dep_tasks(_blocked_dependent(status='in-progress', **_stale_claimant())),
+        ]),
+        'dependent_unblock_skipped', 'status_changed',
+        id='live-status-in-progress',
+    ),
+    pytest.param(
+        lambda: AsyncMock(side_effect=[
+            _dep_tasks(_blocked_dependent(**_stale_claimant())),
+            RuntimeError('taskmaster unavailable'),
+        ]),
+        'dependent_unblock_skipped', 'live_status_unavailable',
+        id='live-reread-unavailable',
+    ),
+    pytest.param(
+        lambda: AsyncMock(return_value=_dep_tasks(
+            _blocked_dependent(metadata={'parent_cancelled': '7'}, **_stale_claimant()),
+        )),
+        'dependent_unblock_vetoed', 'parent_cancelled',
+        id='parent-cancelled-veto',
+    ),
+])
+async def test_unblock_dependent_no_claimant_clear_when_not_flipping(
+    wired_reconciler, mock_taskmaster, journal, tmp_path,
+    make_get_tasks, expected_type, expected_reason,
+):
+    """The clear can never touch a task the sweep decided not to move -- above
+    all one that went in-progress after the snapshot, whose claimant is live:
+    clearing it would be the incident-2588 un-claim class. Every case carries
+    a stale claimant, so only the no-flip decision can keep the clear away.
+    """
+    mock_taskmaster.get_tasks = make_get_tasks()
+
+    result = await _complete_dependency(wired_reconciler, tmp_path)
+
+    actions = _dep_actions_for(result, '2')
+    assert len(actions) == 1, f'Expected exactly one action for task 2, got: {actions}'
+    assert (actions[0]['type'], actions[0].get('reason')) == (expected_type, expected_reason), (
+        f'Expected the {expected_reason!r} no-flip arm, got: {actions[0]!r}'
+    )
+    assert 'claimant_clear' not in actions[0], (
+        f'The clear was never reached, so no claimant_clear; got: {actions[0]!r}'
+    )
+    wired_reconciler.task_interceptor.set_task_claimant.assert_not_awaited()
+    for action_type in ('write', 'skip'):
+        rows = await _taskmaster_rows(journal, action_type, 'set_task_claimant')
+        assert rows == [], (
+            f'Expected no {action_type}/set_task_claimant row on a no-flip arm, got: {rows}'
+        )
+
+
 # ── Task 4723 / PRD D7: verdict-specific verification memory templates ──
 #
 # The defect: `confirmed` and `contradicted` shared ONE completion-framed
@@ -6531,6 +7261,19 @@ class TestContradictedEscalation:
     """A contradicted verdict files an L1 escalation; no other verdict does."""
 
     @pytest.mark.asyncio
+    async def test_contradicted_files_into_the_layout_escalation_queue_when_relocated(
+        self, reconciler, tmp_path, escalation_queue_relocation,
+    ):
+        from escalation.queue import EscalationQueue
+
+        reconciler.verifier.verify = AsyncMock(return_value=_contradicted_result())
+
+        await _run_done_transition(reconciler, project_root=str(tmp_path))
+
+        assert not (tmp_path / escalation_queue_relocation.legacy_relpath).exists()
+        assert len(EscalationQueue(escalation_queue_dir(tmp_path)).get_pending()) == 1
+
+    @pytest.mark.asyncio
     async def test_contradicted_files_an_l1_escalation_with_pointers(
         self, reconciler, journal, mock_memory_service, mock_taskmaster, tmp_path
     ):
@@ -6617,6 +7360,51 @@ class TestContradictedEscalation:
             f'Got {writes[0].kwargs["content"]!r}'
         )
 
+    @pytest.mark.asyncio
+    async def test_contradicted_escalation_queue_io_runs_off_the_event_loop(
+        self, make_reconciler, tmp_path,
+    ):
+        """INV-8: the contradicted-verdict filing stays off the shared event loop."""
+        threads: list[int] = []
+        reconciler = make_reconciler(
+            escalation_queue_factory=_thread_recording_factory(threads),
+        )
+        reconciler.verifier.verify = AsyncMock(return_value=_contradicted_result())
+        loop_thread = threading.get_ident()
+
+        result = await _run_done_transition(reconciler, project_root=str(tmp_path))
+
+        escalated = [
+            a for a in result.get('actions', [])
+            if a['type'] == 'verification_contradicted_escalated'
+        ]
+        assert len(escalated) == 1, result.get('actions')
+        _assert_store_io_off_the_loop(threads, loop_thread)
+
+    @pytest.mark.asyncio
+    async def test_contradicted_escalation_writes_an_escalation_journal_row(
+        self, reconciler, journal, tmp_path,
+    ):
+        """Journaled as write/escalation/submit like the sweep's filings, and
+        never as a second verify row, which would double-count task 4343's
+        one-outcome-row census."""
+        from escalation.queue import EscalationQueue
+
+        reconciler.verifier.verify = AsyncMock(return_value=_contradicted_result())
+
+        await _run_done_transition(reconciler, project_root=str(tmp_path))
+
+        [filed] = EscalationQueue(escalation_queue_dir(tmp_path)).get_pending()
+        writes = await _journal_rows(journal, 'write', 'escalation', 'submit')
+        assert [w['detail'] for w in writes] == [{
+            'task_id': '1', 'type': 'verification_contradicted_escalated',
+            'escalation_id': filed.id,
+        }], f'Expected one write/escalation/submit row naming {filed.id!r}, got: {writes}'
+        skips = await _journal_rows(journal, 'skip', 'escalation', 'submit')
+        assert not skips, f'A filed escalation is not a skip; got: {skips}'
+        ops = [r['operation'] for r in _verify_rows(await _run_rows(journal))]
+        assert ops == ['contradicted'], f'Expected only the outcome verify row, got {ops}'
+
     @pytest.mark.parametrize('result_kwargs, label', [
         ({'verdict': VerificationVerdict.confirmed}, 'confirmed'),
         ({'verdict': VerificationVerdict.inconclusive}, 'inconclusive'),
@@ -6625,7 +7413,7 @@ class TestContradictedEscalation:
     ])
     @pytest.mark.asyncio
     async def test_non_contradicted_verdicts_file_nothing(
-        self, reconciler, tmp_path, result_kwargs, label
+        self, reconciler, journal, tmp_path, result_kwargs, label
     ):
         """Only `contradicted AND not agent_failed` alerts a human.
 
@@ -6649,6 +7437,10 @@ class TestContradictedEscalation:
             a for a in result.get('actions', [])
             if a['type'] == 'verification_contradicted_escalated'
         ], f'A {label} verdict must not escalate, got {result.get("actions")}'
+        escalation_rows = [r for r in await _run_rows(journal) if r['target'] == 'escalation']
+        assert not escalation_rows, (
+            f'A {label} verdict must not journal an escalation, got {escalation_rows}'
+        )
 
 
 class TestContradictedEscalationFailureContainment:
@@ -6663,33 +7455,21 @@ class TestContradictedEscalationFailureContainment:
     escalation method so none of that can happen.
     """
 
-    @staticmethod
-    def _raising_queue_class(stage: str):
-        class _BrokenQueue:
-            def __init__(self, queue_dir):
-                if stage == 'init':
-                    raise OSError('read-only fs')
-                self.queue_dir = queue_dir
-
-            def make_id(self, task_id):
-                return f'esc-{task_id}-1'
-
-            def submit(self, escalation):
-                raise RuntimeError('disk full')
-
-        return _BrokenQueue
-
-    @pytest.mark.parametrize('stage', ['init', 'submit'])
+    @pytest.mark.parametrize('stage,raised', [
+        pytest.param('init', 'read-only fs', id='init'),
+        pytest.param('submit', 'disk full', id='submit'),
+    ])
     @pytest.mark.asyncio
     async def test_broken_escalation_store_does_not_damage_the_run(
-        self, reconciler, journal, mock_memory_service, caplog, tmp_path, stage
+        self, make_reconciler, journal, mock_memory_service, caplog, tmp_path,
+        stage, raised,
     ):
+        reconciler = make_reconciler(
+            escalation_queue_factory=_raising_escalation_queue_factory(stage),
+        )
         reconciler.verifier.verify = AsyncMock(return_value=_contradicted_result())
 
-        with caplog.at_level(logging.WARNING), patch(
-            'fused_memory.reconciliation.targeted.EscalationQueue',
-            self._raising_queue_class(stage),
-        ):
+        with caplog.at_level(logging.WARNING):
             result = await _run_done_transition(reconciler, project_root=str(tmp_path))
 
         # No exception escaped _on_task_done.
@@ -6720,6 +7500,16 @@ class TestContradictedEscalationFailureContainment:
         assert not [
             a for a in rows if a['operation'] in ('post_verify_error', 'error')
         ], f'No failure row may be emitted, got {[a["operation"] for a in rows]}'
+
+        # The failed filing is journaled as the symmetric skip row, the way
+        # the sweep's test_escalate_failure_writes_skip_row pins its own.
+        skips = await _journal_rows(journal, 'skip', 'escalation', 'submit')
+        assert [s['detail'] for s in skips] == [{
+            'task_id': '1', 'type': 'verification_contradicted_escalated',
+            'error': raised,
+        }], f'Expected one skip/escalation/submit row, got: {skips}'
+        writes = await _journal_rows(journal, 'write', 'escalation', 'submit')
+        assert not writes, f'Nothing was filed, so expected no write row; got: {writes}'
 
         # The WARNING names the task and identifies the escalation as the
         # failed stage — the generic verify failure message would misdiagnose it.
@@ -6811,30 +7601,24 @@ class TestContradictedEscalationSurvivesAMemoryOutage:
 class TestContradictedEscalationWithoutTheEscalationPackage:
     """A minimal install with no escalation package must still reconcile.
 
-    `escalation` is an optional workspace package, defensively imported at the
-    top of targeted.py; when it is absent both names are left as None and
-    `_HAS_ESCALATION` is False.  The guard reading those is what keeps a
-    contradicted verdict from crashing such an install — and it is the arm
-    with the least other signal, since the environment that exercises it is
-    precisely the one with no escalation watcher to notice.  A future edit
-    that raised there, or returned a truthy action for an escalation that was
-    never filed, would otherwise reach production uncaught.
+    `escalation` is an optional workspace package, defensively imported in
+    reconciliation/reconciler_escalation.py; when it is absent the reconciler's default
+    escalation-queue factory is None.  The `factory is None` arm is what
+    keeps a contradicted verdict from crashing such an install — and it is
+    the arm with the least other signal, since the environment that exercises
+    it is precisely the one with no escalation watcher to notice.  A future
+    edit that raised there, or returned a truthy action for an escalation
+    that was never filed, would otherwise reach production uncaught.
     """
 
-    @pytest.mark.parametrize('absent', ['queue_class', 'model_class', 'flag'])
     @pytest.mark.asyncio
     async def test_absent_escalation_package_degrades_gracefully(
-        self, reconciler, journal, mock_memory_service, caplog, tmp_path, absent
+        self, make_reconciler, journal, mock_memory_service, caplog, tmp_path
     ):
+        reconciler = make_reconciler(escalation_queue_factory=None)
         reconciler.verifier.verify = AsyncMock(return_value=_contradicted_result())
-        target = {
-            'queue_class': 'fused_memory.reconciliation.targeted.EscalationQueue',
-            'model_class': 'fused_memory.reconciliation.targeted.Escalation',
-            'flag': 'fused_memory.reconciliation.targeted._HAS_ESCALATION',
-        }[absent]
-        replacement = False if absent == 'flag' else None
 
-        with caplog.at_level(logging.WARNING), patch(target, replacement):
+        with caplog.at_level(logging.WARNING):
             result = await _run_done_transition(reconciler, project_root=str(tmp_path))
 
         assert 'task_id' in result, (
@@ -6867,6 +7651,11 @@ class TestContradictedEscalationWithoutTheEscalationPackage:
         ops = [a['operation'] for a in _verify_rows(await journal.get_run_actions(runs[0].id))]
         assert ops == ['contradicted'], (
             f'Expected only the outcome row, got {ops}'
+        )
+        escalation_rows = [r for r in await _run_rows(journal) if r['target'] == 'escalation']
+        assert not escalation_rows, (
+            f'An absent optional package is not a failed filing: expected no '
+            f'escalation rows, got {escalation_rows}'
         )
         msgs = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
         assert not any('escalat' in m.lower() for m in msgs), (
@@ -7069,3 +7858,297 @@ class TestOnTaskDoneFlagRetirementIsIdempotent:
         for call in pool.add_memory.await_args_list:
             assert _VICTIM_ID not in repr(call)
             assert _VICTIM_CONTENT not in repr(call)
+
+
+class TestStaleStatusSnapshotTransitionTrigger:
+    """A done/cancelled/deferred transition retires the task's stale snapshots now.
+
+    A latency complement to Stage 1's periodic sweep (task 4851): the same
+    rules over a read narrowed to the facts naming the task, judged against
+    the LIVE status rather than the transition payload.
+    """
+
+    _SWEPT = 'stale_status_snapshot_edges_swept'
+
+    @staticmethod
+    def _wire(mock_memory_service, mock_taskmaster, fact, status):
+        mock_memory_service.graphiti.enumerate_valid_edges_mentioning = AsyncMock(
+            return_value=(
+                {'ent': [{'uuid': 'edge-1', 'fact': fact, 'name': ''}]},
+                complete_paged_read(rows_seen=1),
+            ),
+        )
+        mock_memory_service.update_edge = AsyncMock()
+        mock_taskmaster.get_statuses = AsyncMock(return_value={'1': status})
+
+    @staticmethod
+    async def _reconcile(reconciler, transition, task_id='1'):
+        return await reconciler.reconcile_task(
+            task_id=task_id, transition=transition, project_id='test-project',
+            project_root='/tmp/test',
+            task_before={'id': task_id, 'title': 'Test', 'status': 'in-progress'},
+        )
+
+    @staticmethod
+    def _actions_of(result, action_type):
+        return [a for a in result.get('actions', []) if a['type'] == action_type]
+
+    @staticmethod
+    def _invalidated_uuids(mock_memory_service):
+        return [c.args[0] for c in mock_memory_service.update_edge.await_args_list if c.args]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('transition', ['done', 'cancelled'])
+    async def test_terminal_transition_retires_the_task_snapshot(
+        self, reconciler, mock_memory_service, mock_taskmaster, transition,
+    ):
+        self._wire(
+            mock_memory_service, mock_taskmaster,
+            'Task 1 is an active pending task', transition,
+        )
+
+        result = await self._reconcile(reconciler, transition)
+
+        mock_memory_service.graphiti.enumerate_valid_edges_mentioning.assert_awaited_once_with(
+            '1', group_id='test-project',
+        )
+        assert self._invalidated_uuids(mock_memory_service) == ['edge-1']
+        swept = self._actions_of(result, self._SWEPT)
+        assert len(swept) == 1, f'got actions {result.get("actions")!r}'
+        assert swept[0]['invalidated'] == 1
+        assert swept[0]['candidate_edges'] == 1
+        assert swept[0]['errors'] == 0
+
+    @pytest.mark.asyncio
+    async def test_deferred_transition_retires_a_blocked_assertion(
+        self, reconciler, mock_memory_service, mock_taskmaster,
+    ):
+        self._wire(mock_memory_service, mock_taskmaster, 'Task 1 is blocked.', 'deferred')
+
+        result = await self._reconcile(reconciler, 'deferred')
+
+        assert self._invalidated_uuids(mock_memory_service) == ['edge-1']
+        swept = self._actions_of(result, self._SWEPT)
+        assert len(swept) == 1
+        assert swept[0]['invalidated'] == 1
+
+    @pytest.mark.asyncio
+    async def test_blocked_transition_does_not_sweep(
+        self, reconciler, mock_memory_service, mock_taskmaster,
+    ):
+        """'blocked' contradicts no snapshot about the task, so nothing is read."""
+        self._wire(mock_memory_service, mock_taskmaster, 'Task 1 is blocked.', 'blocked')
+
+        result = await self._reconcile(reconciler, 'blocked')
+
+        mock_memory_service.graphiti.enumerate_valid_edges_mentioning.assert_not_awaited()
+        assert self._actions_of(result, self._SWEPT) == []
+
+    @pytest.mark.asyncio
+    async def test_non_integer_task_id_is_skipped_and_says_so(
+        self, reconciler, mock_memory_service, mock_taskmaster,
+    ):
+        """Snapshot ids are ints by construction, so a subtask id cannot match."""
+        self._wire(
+            mock_memory_service, mock_taskmaster,
+            'Task 1 is an active pending task', 'done',
+        )
+
+        result = await self._reconcile(reconciler, 'done', task_id='15.2')
+
+        mock_memory_service.graphiti.enumerate_valid_edges_mentioning.assert_not_awaited()
+        assert self._actions_of(result, self._SWEPT) == []
+        assert self._actions_of(result, 'stale_status_snapshot_sweep_skipped') == [
+            {'type': 'stale_status_snapshot_sweep_skipped', 'reason': 'non_integer_task_id'},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_an_active_full_cycle_owns_the_sweep(
+        self, reconciler, mock_memory_service, mock_taskmaster, mock_event_buffer,
+    ):
+        """Racing Stage 1's own sweep could double-write a superseding fact."""
+        self._wire(
+            mock_memory_service, mock_taskmaster,
+            'Task 1 is an active pending task', 'done',
+        )
+        mock_event_buffer.is_full_recon_active = AsyncMock(return_value=True)
+
+        result = await self._reconcile(reconciler, 'done')
+
+        mock_memory_service.graphiti.enumerate_valid_edges_mentioning.assert_not_awaited()
+        assert self._actions_of(result, 'stale_status_snapshot_sweep_deferred_to_cycle') == [
+            {'type': 'stale_status_snapshot_sweep_deferred_to_cycle'},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_failing_read_never_fails_the_transition(
+        self, reconciler, mock_memory_service, mock_taskmaster,
+    ):
+        self._wire(
+            mock_memory_service, mock_taskmaster,
+            'Task 1 is an active pending task', 'done',
+        )
+        mock_memory_service.graphiti.enumerate_valid_edges_mentioning = AsyncMock(
+            side_effect=RuntimeError('falkordb down'),
+        )
+
+        result = await self._reconcile(reconciler, 'done')
+
+        assert 'error' not in result, f'got {result!r}'
+        assert self._actions_of(result, 'knowledge_captured_fast')
+        swept = self._actions_of(result, self._SWEPT)
+        assert len(swept) == 1
+        assert swept[0]['errors'] == 1
+
+    @pytest.mark.asyncio
+    async def test_the_sweep_is_journaled(
+        self, reconciler, mock_memory_service, mock_taskmaster, journal,
+    ):
+        self._wire(
+            mock_memory_service, mock_taskmaster,
+            'Task 1 is an active pending task', 'done',
+        )
+
+        await self._reconcile(reconciler, 'done')
+
+        rows = await _journal_rows(
+            journal, 'write', 'graphiti', 'invalidate_stale_status_snapshots',
+        )
+        assert len(rows) == 1, f'got {rows!r}'
+        assert rows[0]['detail']['task_id'] == '1'
+        assert rows[0]['detail']['invalidated'] == 1
+        assert rows[0]['detail']['candidate_edges'] == 1
+
+
+# ---------------------------------------------------------------------------
+# C5 (plans/live-task-facts-at-recall-prd.md): the two notes _on_task_done
+# writes link their task structurally and name no task status. Fixture text is
+# status-neutral, so any status word found came from a template.
+# ---------------------------------------------------------------------------
+
+
+class TestDoneNotesLinkTheirTask:
+    PROJECT = 'test-project'
+    TASK_ID = '4102'
+    TASK_BEFORE = {
+        'id': '4102', 'title': 'Wire the census',
+        'description': 'Adds a census of memory writers', 'details': 'One row per write site',
+    }
+    SUBJECT = subject_task(PROJECT, TASK_ID)
+
+    async def _reconcile_done(self, reconciler) -> dict:
+        return await reconciler.reconcile_task(
+            task_id=self.TASK_ID, transition='done', project_id=self.PROJECT,
+            project_root='/tmp/test', task_before=self.TASK_BEFORE,
+        )
+
+    @staticmethod
+    def _writes(mock_memory_service, marker_key: str) -> list[dict]:
+        return [
+            call.kwargs for call in mock_memory_service.add_memory.call_args_list
+            if marker_key in (call.kwargs.get('metadata') or {})
+        ]
+
+    @staticmethod
+    def _verifier_says(reconciler, verdict: VerificationVerdict) -> None:
+        reconciler.verifier.verify = AsyncMock(return_value=VerificationResult(
+            verdict=verdict, confidence=0.9,
+            evidence=[{'file_path': 'census.py', 'snippet': 'CENSUS = {}'}],
+            summary='The census table lives in census.py',
+        ))
+
+    @pytest.mark.asyncio
+    async def test_the_echo_with_provenance_links_its_task(
+        self, reconciler, mock_memory_service, mock_taskmaster,
+    ):
+        mock_taskmaster.get_task = AsyncMock(return_value={
+            'id': self.TASK_ID,
+            'metadata': {'done_provenance': {'note': 'Added the census module', 'commit': 'abc1234'}},
+        })
+
+        await self._reconcile_done(reconciler)
+
+        (echo,) = self._writes(mock_memory_service, 'transition')
+        assert echo['metadata']['echo_used_provenance'] is True
+        assert_writes_c5(echo, project_id=self.PROJECT, subject=self.SUBJECT)
+
+    @pytest.mark.asyncio
+    async def test_the_unverified_fallback_echo_links_its_task(self, reconciler, mock_memory_service):
+        await self._reconcile_done(reconciler)
+
+        (echo,) = self._writes(mock_memory_service, 'transition')
+        assert echo['metadata']['echo_unverified_completion'] is True
+        assert 'not yet verified' in echo['content']
+        assert_writes_c5(echo, project_id=self.PROJECT, subject=self.SUBJECT)
+
+    @pytest.mark.asyncio
+    async def test_the_echo_beside_authoritative_memory_links_its_task(
+        self, reconciler, mock_memory_service,
+    ):
+        mock_memory_service.get_memories_by_metadata = AsyncMock(return_value=[
+            {'id': '959b8497', 'metadata': {'task_id': self.TASK_ID, 'supersedes': ['cd09e261']}},
+        ])
+
+        await self._reconcile_done(reconciler)
+
+        (echo,) = self._writes(mock_memory_service, 'transition')
+        assert echo['metadata']['echo_suppressed_stale_description'] is True
+        assert_writes_c5(echo, project_id=self.PROJECT, subject=self.SUBJECT)
+
+    @pytest.mark.asyncio
+    async def test_a_deferred_echo_keeps_its_link(
+        self, reconciler, mock_memory_service, mock_taskmaster, mock_event_buffer,
+    ):
+        mock_event_buffer.is_full_recon_active = AsyncMock(return_value=True)
+        mock_taskmaster.get_task = AsyncMock(return_value={
+            'id': self.TASK_ID, 'metadata': {'done_provenance': {'note': 'Added the census module'}},
+        })
+
+        await self._reconcile_done(reconciler)
+
+        mock_memory_service.add_memory.assert_not_called()
+        deferred = [
+            call.kwargs for call in mock_event_buffer.defer_write.call_args_list
+            if 'transition' in (call.kwargs.get('metadata') or {})
+        ]
+        (echo,) = deferred
+        assert echo['metadata']['_deferred'] is True
+        assert_writes_c5(echo, project_id=self.PROJECT, subject=self.SUBJECT)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'verdict', [VerificationVerdict.confirmed, VerificationVerdict.contradicted],
+    )
+    async def test_the_verdict_note_links_its_task(
+        self, reconciler, mock_memory_service, mock_taskmaster, verdict, tmp_path,
+    ):
+        self._verifier_says(reconciler, verdict)
+        mock_taskmaster.get_task = AsyncMock(return_value={
+            'id': self.TASK_ID, 'metadata': {'done_provenance': {'note': 'Added the census module'}},
+        })
+
+        await reconciler.reconcile_task(
+            task_id=self.TASK_ID, transition='done', project_id=self.PROJECT,
+            project_root=str(tmp_path), task_before=self.TASK_BEFORE,
+        )
+
+        (note,) = self._writes(mock_memory_service, 'verification_verdict')
+        assert note['metadata']['verification_verdict'] == verdict
+        assert_writes_c5(note, project_id=self.PROJECT, subject=self.SUBJECT)
+
+    @pytest.mark.asyncio
+    async def test_a_real_done_transition_echo_binds_its_task_structurally(
+        self, reconciler, mock_memory_service,
+    ):
+        """B3: what reconcile_task(..., 'done') writes, recalled, binds the task STRUCTURAL."""
+        await self._reconcile_done(reconciler)
+
+        (echo,) = self._writes(mock_memory_service, 'transition')
+        recalled = MemoryResult(
+            id='echo-1', content=echo['content'], source_store=SourceStore.mem0,
+            metadata=echo['metadata'],
+        )
+        bindings = bind_tasks([recalled], project_id=self.PROJECT, known_projects={})
+        assert [(bound.ref, bound.binding) for bound in bindings.tasks] == [
+            (self.SUBJECT, Binding.STRUCTURAL),
+        ]

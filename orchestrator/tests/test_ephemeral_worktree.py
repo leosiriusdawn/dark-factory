@@ -28,6 +28,8 @@ Test coverage:
            LOCK_NB-denied acquire raises EphemeralWorktreeError BEFORE any
            `git worktree add`, the CM body never runs, and a pre-existing
            foreign-held lock file is never unlinked)
+  task 6794: TestEphemeralWorktreeCancellationSafeCleanup, TestEphemeralWorktreeRemoveFailureIsReported, TestEphemeralWorktreeResidueKeepsLock
+  task 11479: TestWarmEphemeralWorktree (the strict, never-cold warm_ephemeral_worktree)
 """
 from __future__ import annotations
 
@@ -35,22 +37,40 @@ import asyncio
 import fcntl
 import logging
 import os
+import subprocess
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import AsyncMock, call, patch
 
 import pytest
+from _drift_lanes import registered_drift_lanes
+from _git_fixtures import seed_repo
+from _seed_script_stubs import (
+    CURRENT_LOCKING_SEED_SCRIPT,
+    commit_seed_script,
+    make_seed_test_repo,
+    warm_pool_git_config,
+)
 from _worktree_add_fakes import make_fake_run
+from _worktree_registrations import registered_worktree_paths
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import (
+    PROTECT_GLOB_OWNED_POOL_BANDS,
     PROTECTED_PREFIXES,
+    EphemeralWorktreeError,
     GitOps,
     SeedLaneLock,
     WarmBaseHealth,
+    WarmSeedUnavailable,
     WorktreeKind,
+    render_protect_glob,
 )
 from orchestrator.verify import VerifyResult
+from orchestrator.verify_cancel import lane_lock_path
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # step-1: WorktreeKind enum + E2 registration
@@ -714,6 +734,7 @@ class TestBothProbesRouteThroughEphemeralWorktree:
             asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], failing_result, git_ops,
+                    role='task',
                 )
             )
 
@@ -814,6 +835,7 @@ class TestBothProbesFailSafeOnEphemeralWorktreeError:
             result = asyncio.run(
                 verify_module.verify_failure_is_preexisting_on_main(
                     worktree, config, [], ['src/foo.tsx'], failing_result, git_ops,
+                    role='task',
                 )
             )
 
@@ -1387,3 +1409,437 @@ class TestEphemeralWorktreeSharedRetryDriver:
         assert not [c for c in calls if 'worktree' in c and 'prune' in c], (
             'git worktree prune is categorically forbidden (DD5)'
         )
+
+
+# ---------------------------------------------------------------------------
+# task 6794: teardown survives cancellation, and a failed remove is reported
+# ---------------------------------------------------------------------------
+
+
+def _head_sha(repo: Path) -> str:
+    return subprocess.run(
+        ['git', 'rev-parse', 'HEAD'], cwd=repo, capture_output=True, text=True, check=True,
+    ).stdout.strip()
+
+
+def _assert_no_residue(repo: Path, path: Path) -> None:
+    lock_path = lane_lock_path(path)
+    assert not path.exists(), f'expected the minted tree {path} to be removed'
+    assert not lock_path.exists(), f'expected the sibling lock {lock_path} to be unlinked'
+    assert str(path) not in registered_worktree_paths(repo), (
+        f'expected {path} to be deregistered from git'
+    )
+
+
+def _cancel_current_task() -> None:
+    current = asyncio.current_task()
+    assert current is not None
+    current.cancel()
+
+
+class TestEphemeralWorktreeCancellationSafeCleanup:
+    """task 6794: a cancellation at body exit, during the warm seed, or
+    repeatedly through the teardown itself still removes the tree, its git
+    registration and its lock. Real git, no ``_run`` patch."""
+
+    @pytest.mark.parametrize('kind', [WorktreeKind.MAIN_PROBE, WorktreeKind.MAIN_SWEEP])
+    def test_pending_cancellation_at_body_exit_still_removes_tree_and_lock(
+        self, tmp_path: Path, kind: WorktreeKind,
+    ) -> None:
+        repo = seed_repo(tmp_path / 'repo')
+        git_ops = GitOps(GitConfig(), repo)
+        minted: list[Path] = []
+
+        async def consumer() -> None:
+            async with git_ops.ephemeral_worktree(kind, _head_sha(repo)) as p:
+                minted.append(p)
+                (p / 'target').mkdir(parents=True)
+                (p / 'target' / 'artifact').write_text('built')
+                _cancel_current_task()
+
+        async def scenario() -> None:
+            task = asyncio.create_task(consumer())
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert task.cancelled()
+
+        asyncio.run(scenario())
+
+        assert len(minted) == 1
+        _assert_no_residue(repo, minted[0])
+
+    def test_repeated_cancellation_through_body_and_teardown_still_removes_everything(
+        self, tmp_path: Path,
+    ) -> None:
+        repo = seed_repo(tmp_path / 'repo')
+        git_ops = GitOps(GitConfig(), repo)
+        minted: list[Path] = []
+
+        async def scenario() -> None:
+            entered = asyncio.Event()
+
+            async def consumer() -> None:
+                async with git_ops.ephemeral_worktree(
+                    WorktreeKind.MAIN_SWEEP, _head_sha(repo),
+                ) as p:
+                    minted.append(p)
+                    entered.set()
+                    await asyncio.sleep(3600)
+
+            consumer_task = asyncio.create_task(consumer())
+
+            async def canceller() -> None:
+                await entered.wait()
+                while not consumer_task.done():
+                    consumer_task.cancel()
+                    await asyncio.sleep(0.005)
+
+            canceller_task = asyncio.create_task(canceller())
+            with pytest.raises(asyncio.CancelledError):
+                await consumer_task
+            await canceller_task
+            assert consumer_task.cancelled()
+
+        asyncio.run(scenario())
+
+        assert len(minted) == 1
+        _assert_no_residue(repo, minted[0])
+
+    def test_cancellation_during_warm_seed_still_tears_down(self, tmp_path: Path) -> None:
+        repo = seed_repo(tmp_path / 'repo')
+        git_ops = GitOps(GitConfig(), repo)
+        minted: list[Path] = []
+        entered = False
+
+        async def _cancel_self(path: Path, *args: object, **kwargs: object) -> int:
+            minted.append(path)
+            _cancel_current_task()
+            await asyncio.sleep(0)
+            return 0
+
+        async def consumer() -> None:
+            nonlocal entered
+            async with git_ops.ephemeral_worktree(
+                WorktreeKind.MAIN_PROBE, _head_sha(repo), warm_seed=True,
+            ):
+                entered = True  # must never run
+
+        async def scenario() -> None:
+            task = asyncio.create_task(consumer())
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert task.cancelled()
+
+        with (
+            patch.object(git_ops, '_warm_lane_base_resolvable', return_value=WarmBaseHealth.OK),
+            patch.object(git_ops, '_seed_warm_lane', new=_cancel_self),
+        ):
+            asyncio.run(scenario())
+
+        assert not entered, 'expected the CM body to never run after a cancelled seed'
+        assert len(minted) == 1
+        _assert_no_residue(repo, minted[0])
+
+
+def _fake_run_with_remove(
+    calls: list[list[str]], remove_outcome: Callable[[], tuple[int, str, str]],
+):
+    """Fake ``_run``: a ``worktree add`` succeeds and mkdirs its target; a
+    ``worktree remove`` answers *remove_outcome* (which may raise)."""
+
+    async def _fake_run(cmd, **kwargs) -> tuple[int, str, str]:
+        calls.append(list(cmd))
+        if 'worktree' in cmd and 'add' in cmd:
+            Path(cmd[-2]).mkdir(parents=True, exist_ok=True)
+            return (0, '', '')
+        if 'worktree' in cmd and 'remove' in cmd:
+            return remove_outcome()
+        return (0, '', '')
+
+    return _fake_run
+
+
+def _git_ops_warnings_naming(caplog: pytest.LogCaptureFixture, path: Path) -> list[logging.LogRecord]:
+    return [
+        r for r in caplog.records
+        if r.name == 'orchestrator.git_ops'
+        and r.levelno >= logging.WARNING
+        and str(path) in r.getMessage()
+    ]
+
+
+class TestEphemeralWorktreeRemoveFailureIsReported:
+    """task 6794: a ``git worktree remove`` that fails or cannot run is a
+    WARNING naming the path, never a silent DEBUG. The ``rm`` half is pinned
+    in test_tree_removal.py."""
+
+    def test_nonzero_worktree_remove_is_a_warning(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        git_ops = GitOps(GitConfig(), tmp_path)
+        calls: list[list[str]] = []
+        minted: list[Path] = []
+
+        async def _body() -> None:
+            async with git_ops.ephemeral_worktree(WorktreeKind.MAIN_SWEEP, MAIN_SHA) as p:
+                minted.append(p)
+
+        fake = _fake_run_with_remove(calls, lambda: (128, '', 'fatal: simulated remove failure'))
+        with (
+            patch('orchestrator.git_ops._run', side_effect=fake),
+            caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'),
+        ):
+            asyncio.run(_body())
+
+        (p,) = minted
+        records = _git_ops_warnings_naming(caplog, p)
+        assert len(records) == 1, f'expected one WARNING naming {p}; got {records}'
+        message = records[0].getMessage()
+        assert 'rc=128' in message, message
+        assert 'simulated remove failure' in message, message
+        assert not p.exists(), 'expected remove_tree to still delete the tree'
+
+    def test_worktree_remove_that_raises_is_a_warning_and_does_not_escape(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        git_ops = GitOps(GitConfig(), tmp_path)
+        calls: list[list[str]] = []
+        minted: list[Path] = []
+
+        def _raise() -> tuple[int, str, str]:
+            raise OSError('simulated spawn failure')
+
+        async def _body() -> None:
+            async with git_ops.ephemeral_worktree(WorktreeKind.MAIN_PROBE, MAIN_SHA) as p:
+                minted.append(p)
+
+        with (
+            patch('orchestrator.git_ops._run', side_effect=_fake_run_with_remove(calls, _raise)),
+            caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'),
+        ):
+            asyncio.run(_body())  # must not raise
+
+        (p,) = minted
+        records = _git_ops_warnings_naming(caplog, p)
+        assert records, f'expected a WARNING naming {p}'
+        assert all(r.exc_info for r in records), 'expected the WARNING to carry exc_info'
+        assert not p.exists(), 'expected remove_tree to still delete the tree'
+
+
+def _assert_lock_unheld(lock_path: Path) -> None:
+    """A second open-file-description takes LOCK_NB, as gc.sh's ``flock -n`` would."""
+    fd = os.open(lock_path, os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _make_undeletable(tree: Path) -> Path:
+    """Give *tree* a subdirectory whose file an unprivileged rm cannot delete."""
+    ro = tree / 'ro'
+    ro.mkdir(parents=True)
+    (ro / 'f').write_text('pinned')
+    ro.chmod(0o500)
+    return ro
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason='root bypasses permission bits')
+class TestEphemeralWorktreeResidueKeepsLock:
+    """task 6794: a tree that survives teardown keeps its ``<name>.lock``,
+    unheld, so the residue stays visible to gc.sh's ``flock -n`` reclaim and
+    the #5584 sweep instead of becoming an unregistered, lock-less orphan."""
+
+    def test_residue_surviving_teardown_keeps_an_unheld_lock_and_warns(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        repo = seed_repo(tmp_path / 'repo')
+        git_ops = GitOps(GitConfig(), repo)
+        minted: list[Path] = []
+        pinned: list[Path] = []
+
+        async def _body() -> None:
+            async with git_ops.ephemeral_worktree(WorktreeKind.MAIN_SWEEP, _head_sha(repo)) as p:
+                minted.append(p)
+                pinned.append(_make_undeletable(p / 'target'))
+
+        try:
+            with caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'):
+                asyncio.run(_body())  # must not raise
+
+            (p,) = minted
+            lock_path = lane_lock_path(p)
+            assert p.exists(), 'expected the undeletable tree to survive as residue'
+            assert str(p) not in registered_worktree_paths(repo)
+            assert lock_path.exists(), f'expected {lock_path} to outlive the residue'
+            _assert_lock_unheld(lock_path)
+            assert [
+                r for r in _git_ops_warnings_naming(caplog, p)
+                if str(lock_path) in r.getMessage()
+            ], 'expected a WARNING naming the residue and its retained lock'
+        finally:
+            for ro in pinned:
+                ro.chmod(0o700)
+
+    def test_failed_add_with_unremovable_residue_keeps_lock_and_warns(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        git_ops = GitOps(GitConfig(), tmp_path)
+        calls: list[list[str]] = []
+        targets: list[Path] = []
+        pinned: list[Path] = []
+
+        async def _fake_run(cmd, **kwargs) -> tuple[int, str, str]:
+            calls.append(list(cmd))
+            if 'worktree' in cmd and 'add' in cmd:
+                target = Path(cmd[-2])
+                targets.append(target)
+                pinned.append(_make_undeletable(target))
+                return (1, '', 'No space left on device')
+            return (0, '', '')
+
+        async def _body() -> None:
+            async with git_ops.ephemeral_worktree(WorktreeKind.MAIN_PROBE, MAIN_SHA):
+                pass  # must never run
+
+        try:
+            with (
+                patch('orchestrator.git_ops._run', side_effect=_fake_run),
+                caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'),
+                pytest.raises(EphemeralWorktreeError),
+            ):
+                asyncio.run(_body())
+
+            (target,) = targets
+            lock_path = lane_lock_path(target)
+            assert target.exists(), 'expected the undeletable add residue to survive'
+            assert lock_path.exists(), f'expected {lock_path} to outlive the residue'
+            _assert_lock_unheld(lock_path)
+            assert [
+                r for r in _git_ops_warnings_naming(caplog, target)
+                if str(lock_path) in r.getMessage()
+            ], 'expected a WARNING naming the residue and its retained lock'
+            assert not [c for c in calls if 'worktree' in c and 'remove' in c]
+        finally:
+            for ro in pinned:
+                ro.chmod(0o700)
+
+
+# ---------------------------------------------------------------------------
+# task 11479: GitOps.warm_ephemeral_worktree, the strict never-cold sibling
+# ---------------------------------------------------------------------------
+
+# The real script's disk guard refuses below 50 GiB free with rc 75.
+_REFUSING_SEED_SCRIPT = '#!/usr/bin/env bash\nexit 75\n'
+
+
+def _drift_check_residue(git_ops: GitOps, repo: Path) -> list[str]:
+    """Every ``_driftcheck-*`` entry on disk, and every drift lane in git's worktree list."""
+    on_disk = [p.name for p in git_ops.worktree_base.glob(f'{WorktreeKind.DRIFT_CHECK.value}*')]
+    return on_disk + registered_drift_lanes(repo)
+
+
+async def _warm_scene(tmp_path: Path, script: str, *, warm_base: bool = True) -> tuple[GitOps, Path, str]:
+    repo = make_seed_test_repo(tmp_path, warm_base=warm_base)
+    await commit_seed_script(repo, script)
+    return GitOps(warm_pool_git_config(), repo), repo, _head_sha(repo)
+
+
+class TestWarmEphemeralWorktree:
+    """task 11479: a warm-required throwaway is CoW-seeded under its held lock,
+    or it raises WarmSeedUnavailable before its body runs and leaves nothing
+    behind. Real git and the reify seed-script stubs; the one patch forces the
+    never-raising seed call to raise."""
+
+    def test_seeds_target_under_the_held_lock_and_tears_down(self, tmp_path: Path) -> None:
+        observed: list[tuple[Path, bool]] = []
+
+        async def scenario() -> GitOps:
+            git_ops, _repo, head = await _warm_scene(tmp_path, CURRENT_LOCKING_SEED_SCRIPT)
+            async with git_ops.warm_ephemeral_worktree(WorktreeKind.DRIFT_CHECK, head) as wt:
+                observed.append((wt, (wt / 'target' / 'seeded.bin').exists()))
+            return git_ops
+
+        git_ops = asyncio.run(scenario())
+
+        ((wt, seeded),) = observed
+        assert wt.parent == git_ops.worktree_base
+        assert wt.name.startswith(WorktreeKind.DRIFT_CHECK.value)
+        assert seeded, 'expected target/seeded.bin from the locking seed stub inside the body'
+        assert not wt.exists()
+        assert not lane_lock_path(wt).exists()
+
+    @pytest.mark.parametrize(
+        ('script', 'warm_base', 'reason_fragment'),
+        [
+            pytest.param(CURRENT_LOCKING_SEED_SCRIPT, False, 'not resolvable', id='no-warm-base'),
+            pytest.param(_REFUSING_SEED_SCRIPT, True, 'rc=75', id='seed-refused'),
+        ],
+    )
+    def test_unseedable_raises_before_the_body_and_leaves_nothing(
+        self, tmp_path: Path, script: str, warm_base: bool, reason_fragment: str,
+    ) -> None:
+        entered = False
+
+        async def scenario() -> tuple[GitOps, Path]:
+            nonlocal entered
+            git_ops, repo, head = await _warm_scene(tmp_path, script, warm_base=warm_base)
+            with pytest.raises(WarmSeedUnavailable) as raised:
+                async with git_ops.warm_ephemeral_worktree(WorktreeKind.DRIFT_CHECK, head):
+                    entered = True
+            assert isinstance(raised.value, EphemeralWorktreeError)
+            assert reason_fragment in str(raised.value)
+            return git_ops, repo
+
+        git_ops, repo = asyncio.run(scenario())
+
+        assert not entered, 'the body must never run when the seed did not happen'
+        assert _drift_check_residue(git_ops, repo) == []
+
+    def test_an_unresolvable_warm_base_is_refused_before_anything_is_minted(
+        self, tmp_path: Path,
+    ) -> None:
+        async def scenario() -> GitOps:
+            git_ops, _repo, head = await _warm_scene(
+                tmp_path, CURRENT_LOCKING_SEED_SCRIPT, warm_base=False,
+            )
+            assert not git_ops.worktree_base.exists()
+            with pytest.raises(WarmSeedUnavailable):
+                async with git_ops.warm_ephemeral_worktree(WorktreeKind.DRIFT_CHECK, head):
+                    pass
+            return git_ops
+
+        git_ops = asyncio.run(scenario())
+
+        assert not git_ops.worktree_base.exists(), (
+            'a refused warm base must not reach ephemeral_worktree, which creates the base dir'
+        )
+
+    def test_a_raising_seed_gate_raises_unavailable_not_the_fault(self, tmp_path: Path) -> None:
+        """``_seed_warm_lane`` never raises by contract, so only a patch reaches this branch."""
+        entered = False
+
+        async def scenario() -> tuple[GitOps, Path]:
+            nonlocal entered
+            git_ops, repo, head = await _warm_scene(tmp_path, CURRENT_LOCKING_SEED_SCRIPT)
+            fault = AsyncMock(side_effect=RuntimeError('boom'))
+            with (
+                patch.object(git_ops, '_seed_warm_lane', new=fault),
+                pytest.raises(WarmSeedUnavailable, match='warm-seed gate raised RuntimeError: boom'),
+            ):
+                async with git_ops.warm_ephemeral_worktree(WorktreeKind.DRIFT_CHECK, head):
+                    entered = True
+            return git_ops, repo
+
+        git_ops, repo = asyncio.run(scenario())
+
+        assert not entered
+        assert _drift_check_residue(git_ops, repo) == []
+
+    def test_drift_check_band_is_registered_and_rendered(self, tmp_path: Path) -> None:
+        git_ops = GitOps(GitConfig(), tmp_path)
+
+        assert WorktreeKind.DRIFT_CHECK.value in git_ops.protected_prefixes()
+        rendered = render_protect_glob(owned=PROTECT_GLOB_OWNED_POOL_BANDS).split(',')
+        assert f'{WorktreeKind.DRIFT_CHECK.value}*' in rendered
