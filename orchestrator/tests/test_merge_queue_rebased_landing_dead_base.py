@@ -51,6 +51,7 @@ import dataclasses
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _git_fixtures import RepoSeed, seed_repo
@@ -156,19 +157,42 @@ class _LocalSlotTakenOnceFreed(HostAllocator):
 
 
 class _MainMovesInsideEveryVerifyOf(_BaseRecordingVerifier):
-    """Lands a foreign commit inside every verify of *task_id*, so each of its CAS attempts rebases.
+    """Moves main inside every verify of *task_id*, and steps the successor's remote verifies around each move.
 
-    The k-th such verify lands its commit only once *remote* has been entered
-    k times, so the successor stacked on the previous head is verifying when
-    main moves.
+    Each round runs "successor verifying -> main moves -> successor answers",
+    so every CAS of *task_id* rebases, and the successor's verdict on each
+    rebased head reads a main outside its tree and adopts nothing
+    (``merge_lane/worker.py::SpeculativeMergeWorker._adopt_contained_entries``,
+    task 10995). The successor's first verify holds until *first_release*.
     """
 
-    def __init__(self, repo: Path, task_id: str, remote: Any) -> None:
+    def __init__(
+        self, repo: Path, task_id: str, *, first_release: asyncio.Event, remote_name: str,
+    ) -> None:
         super().__init__()
         self._repo = repo
         self._task_id = task_id
-        self._remote = remote
+        self._first_release = first_release
+        self._moved: collections.defaultdict[int, asyncio.Event] = collections.defaultdict(
+            asyncio.Event,
+        )
+        self.remote_entered = 0
         self.moves = 0
+        self.remote = MagicMock()
+        self.remote.name = remote_name
+        self.remote.is_local = False
+        self.remote.run_merge_verify = AsyncMock(side_effect=self._successor_verify)
+        self.remote.cancel_verify = AsyncMock(return_value=0)
+        self.remote.probe_clean = AsyncMock(return_value=True)
+
+    async def _successor_verify(self, *args: Any, **kwargs: Any):
+        self.remote_entered += 1
+        entry = self.remote_entered
+        if entry == 1:
+            await self._first_release.wait()
+        else:
+            await self._moved[entry].wait()
+        return real_verify_result(True)
 
     async def run_scoped(
         self, worktree: Path, config: Any, module_configs: list[Any],
@@ -178,10 +202,11 @@ class _MainMovesInsideEveryVerifyOf(_BaseRecordingVerifier):
             self.moves += 1
             moves = self.moves
             await _until(
-                lambda: self._remote.run_merge_verify.await_count >= moves,
+                lambda: self.remote_entered >= moves,
                 what=f'the successor to be verifying under {self._task_id} verify {moves}',
             )
             await _land_foreign_commit(self._repo, f'move {moves}')
+            self._moved[moves].set()
         return await super().run_scoped(
             worktree, config, module_configs, task_files, **options,
         )
@@ -723,9 +748,10 @@ class TestDispatchedRebasedHeadGateAttempts:
         self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
     ) -> None:
         b_release = asyncio.Event()
-        b_entered = asyncio.Event()
-        remote = _gated_runner(b_release, b_entered, passed=True, name='remote-cap')
-        verifier = _MainMovesInsideEveryVerifyOf(git_repo, 'cap-a', remote)
+        verifier = _MainMovesInsideEveryVerifyOf(
+            git_repo, 'cap-a', first_release=b_release, remote_name='remote-cap',
+        )
+        remote = verifier.remote
         store = _LateArrivalFakeEventStore()
 
         async with _running_lane(git_ops, verifier=verifier, event_store=store) as (lane, queue):
