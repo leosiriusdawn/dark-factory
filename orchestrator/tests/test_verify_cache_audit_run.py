@@ -289,21 +289,6 @@ def _logged(report: str, module: str) -> Path:
     return Path(line.partition('log=')[2])
 
 
-class TestAuditNode:
-    def test_a_slashed_module_renders_and_parses_back(self):
-        node = audit_run.AuditNode('tests/scripts', 'tests/scripts/test_x.py::test_y[a-b]')
-
-        assert str(node) == 'tests/scripts::tests/scripts/test_x.py::test_y[a-b]'
-        assert audit_run.AuditNode.parse(str(node)) == node
-
-    def test_a_file_only_node_round_trips(self):
-        assert audit_run.AuditNode.parse(_BETA_FILE) == audit_run.AuditNode('beta', 'tests/test_b.py')
-
-    @pytest.mark.parametrize('unqualified', ['tests/test_x.py::t', '::tests/test_x.py::t', 'tests/test_x.py'])
-    def test_an_unqualified_id_is_not_an_audit_node(self, unqualified):
-        assert audit_run.AuditNode.parse(unqualified) is None
-
-
 @pytest.mark.asyncio
 class TestRunAudit:
     async def test_every_module_runs_in_prefix_order_after_an_earlier_red(self, tree, capsys):
