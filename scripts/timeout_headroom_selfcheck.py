@@ -8,7 +8,9 @@ Two checks, each judged from the durable verify archive alone:
   tree, admits it) must not exceed the ceiling divided by
   ``UNDER_LOAD_HEADROOM_FACTOR``.  Censored rows (xdist worker crashes) and
   timed-out rows (pytest-timeout kills) carry no duration of their own: they
-  are listed, never judged.  The archive's per-test rows include the
+  are listed, never judged.  So are the rows a registered retirement
+  (``shared.testing_ceiling_anchors.registered_retirements``) covers, which
+  measured code since replaced.  The archive's per-test rows include the
   timings tables remote runners ship back for their legs: those rows are
   judged with the local ones, and each anchor's worst is also reported per
   runner.
@@ -53,10 +55,12 @@ from shared.project_layout import default_project_root
 from shared.safe_io import atomic_write_text
 from shared.testing_ceiling_anchors import (
     CeilingAnchor,
+    RetiredMeasurement,
     evidence_floor_secs,
     longest_spelled_ceiling,
     min_leg_budget_for_ceiling,
     registered_anchors,
+    registered_retirements,
     required_ceiling_secs,
 )
 from shared.testing_timeout_headroom import UNDER_LOAD_HEADROOM_FACTOR
@@ -116,11 +120,15 @@ class LegStatus(StrEnum):
 
 @dataclass(frozen=True)
 class Observation:
-    """One kept junit row and the closest timeout mark it ran under at its run's tree."""
+    """One kept junit row, the closest timeout mark it ran under at its run's tree, and its run's verify leg prefix."""
 
     run: JunitRun
     case: JunitCase
     closest: TimeoutSite | None
+    leg: str
+
+    def is_retired_by(self, retirements: Iterable[RetiredMeasurement]) -> bool:
+        return any(r.covers(self.leg, self.case.classname, self.run.stamp) for r in retirements)
 
 
 @dataclass(frozen=True)
@@ -308,6 +316,7 @@ class AnchorReport:
     worst_by_runner: tuple[WorstRow, ...]
     censored: tuple[WorstRow, ...]
     timed_out: tuple[WorstRow, ...]
+    retired: tuple[WorstRow, ...]
     finding: Finding | None
 
     def record(self) -> dict[str, Any]:
@@ -321,6 +330,7 @@ class AnchorReport:
             'worst_by_runner': [asdict(row, dict_factory=_plain) for row in self.worst_by_runner],
             'censored': [asdict(row, dict_factory=_plain) for row in self.censored],
             'timed_out': [asdict(row, dict_factory=_plain) for row in self.timed_out],
+            'retired': [asdict(row, dict_factory=_plain) for row in self.retired],
             'slot': None if self.finding is None else self.finding.slot(),
         }
 
@@ -353,17 +363,24 @@ class LegReport:
 
 
 def judge_anchors(
-    anchors: Iterable[CeilingAnchor], observations: Iterable[Observation]
+    anchors: Iterable[CeilingAnchor],
+    observations: Iterable[Observation],
+    retirements: Iterable[RetiredMeasurement],
 ) -> tuple[AnchorReport, ...]:
-    """Judge every anchor against the observations its population admits."""
+    """Judge every anchor against the observations its population admits, listing the ones *retirements* cover."""
     observed = tuple(observations)
-    return tuple(_judge_anchor(anchor, observed) for anchor in anchors)
+    retired_by = tuple(retirements)
+    return tuple(_judge_anchor(anchor, observed, retired_by) for anchor in anchors)
 
 
-def _judge_anchor(anchor: CeilingAnchor, observations: tuple[Observation, ...]) -> AnchorReport:
+def _judge_anchor(
+    anchor: CeilingAnchor, observations: tuple[Observation, ...], retirements: tuple[RetiredMeasurement, ...]
+) -> AnchorReport:
     members = [o for o in observations if anchor.population.admits(o.closest)]
     timed = [o for o in members if o.case.outcome.has_duration]
-    worst = WorstRow.of(_longest(timed)) if timed else None
+    retired = [o for o in timed if o.is_retired_by(retirements)]
+    judged = [o for o in timed if not o.is_retired_by(retirements)]
+    worst = WorstRow.of(_longest(judged)) if judged else None
     finding = None
     if worst is not None and worst.seconds > anchor.admissible_worst_secs:
         finding = Finding(
@@ -382,11 +399,12 @@ def _judge_anchor(anchor: CeilingAnchor, observations: tuple[Observation, ...]) 
         anchor_id=anchor.anchor_id,
         ceiling_secs=anchor.ceiling_secs,
         admissible_worst_secs=anchor.admissible_worst_secs,
-        members=len(timed),
+        members=len(judged),
         worst=worst,
-        worst_by_runner=_worst_by_runner(timed),
+        worst_by_runner=_worst_by_runner(judged),
         censored=_rows_of(members, CaseOutcome.CENSORED),
         timed_out=_rows_of(members, CaseOutcome.TIMED_OUT),
+        retired=tuple(WorstRow.of(o) for o in retired),
         finding=finding,
     )
 
@@ -675,7 +693,7 @@ def _anchor_line(report: AnchorReport) -> str:
     return (
         f'anchor {report.anchor_id}: ceiling {report.ceiling_secs}s admits {report.admissible_worst_secs}s; '
         f'{report.members} members, {worst} (per runner: {per_runner or "none"}), {len(report.censored)} censored, '
-        f'{len(report.timed_out)} timed out: {verdict}'
+        f'{len(report.timed_out)} timed out, {len(report.retired)} retired: {verdict}'
     )
 
 
@@ -738,7 +756,7 @@ def measure(config: RunConfig, legs: LegFacts) -> Report:
         raise SelfcheckFailure(FailureStage.ARCHIVE, f'{type(exc).__name__}: {exc}') from exc
     worst_green = worst_green_legs(load_records([config.project_root]), prefixes)
     return Report(
-        anchors=judge_anchors(anchors, observations),
+        anchors=judge_anchors(anchors, observations, registered_retirements()),
         legs=judge_legs(legs.budgets, legs.ceilings, worst_green),
         corpus=_tally(corpus, floor, unresolved),
     )
@@ -756,7 +774,7 @@ def _observe(
             if isinstance(closest, Unresolved):
                 unresolved.append((f'{case.classname}::{case.name}', closest.reason))
             else:
-                observations.append(Observation(junit_run, case, closest))
+                observations.append(Observation(junit_run, case, closest, leg_prefix))
     return tuple(observations), tuple(unresolved)
 
 
