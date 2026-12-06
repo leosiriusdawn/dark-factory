@@ -968,3 +968,7 @@ Consequence for readers: `updated_at == created_at` used to mean "content never 
 means "never amended in any way". A reader that treats a differing `updated_at` as an amendment
 (e.g. the task-7117 census) now counts metadata-only patches too. mem0's history table still
 records content changes alone, so it remains the record of content amendments.
+
+The new reading holds only for writes made after task 4898 deployed. The stamp is not backfilled,
+so a metadata-only patch made before then (`12cb03b2`'s included) is still invisible in
+`updated_at`.
