@@ -413,8 +413,9 @@ def storm_escape_l1(task_id: str, streak: int) -> SentinelL1:
         summary=f'Task {task_id} went back to pending without a count {streak} times in a row',
         detail=(
             f'Task {task_id} is offered only ordinary starts, never a start on queued work, '
-            'until it next starts; that start resolves this escalation '
-            '(plans/start-on-queued-work-prd.md 5.4).'
+            'until it next starts.  This escalation is resolved when that escape ends: at '
+            'that start, when its requeue history is cleared, when it is done or cancelled, '
+            'or at a restart (plans/start-on-queued-work-prd.md 5.4).'
         ),
         suggested_action='find_why_its_starts_on_queued_work_keep_going_back_to_pending',
     )
