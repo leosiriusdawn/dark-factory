@@ -90,6 +90,7 @@ from orchestrator.already_landed_tick_view import (
 )
 from orchestrator.anchor_coverage_gate import AnchorCoverageGate
 from orchestrator.attempt_register import AttemptId, AttemptOrigin, AttemptRegister, AttemptState
+from orchestrator.auto_eval_pair import AutoEvalPair
 from orchestrator.blocker_liveness import LockWorld
 from orchestrator.config import (
     DEFAULT_TIER,
@@ -5136,6 +5137,13 @@ class Scheduler:
                 task.get('claimant_run_id'),
             )
             return False, None
+        held_by = self._auto_eval_partner_blocks(task, status_map)
+        if held_by is not None:
+            logger.debug(
+                'Task %s dispatch held: auto-eval partner %s is %s',
+                tid, held_by.partner_id, status_map.get(held_by.partner_id),
+            )
+            return False, None
         if self._deferred_watch_gated(task):
             return False, None
         if self._milestone_time_gated(task, self._wall_now()):
@@ -5170,6 +5178,16 @@ class Scheduler:
             )
             return False, None
         return True, signal_label
+
+    @staticmethod
+    def _auto_eval_partner_blocks(
+        task: Mapping[str, Any], status_map: Mapping[str, str],
+    ) -> AutoEvalPair | None:
+        """*task*'s auto-eval pair when its partner holds it under *status_map*, else None."""
+        pair = AutoEvalPair.of(task)
+        if pair is None or not pair.partner_blocks(status_map.get(pair.partner_id)):
+            return None
+        return pair
 
     def _dependencies_admit_start(
         self, task: dict, tid: str, verdict: DepsVerdict, tip_checks: Mapping[str, ChecksAtCommit],
@@ -6707,6 +6725,10 @@ class Scheduler:
         ``/unblock`` park, whose null claimant is otherwise indistinguishable
         from a crash-strand).
 
+        An auto-eval original or redo whose pair partner holds it
+        (``orchestrator/src/orchestrator/auto_eval_pair.py::AutoEvalPair.partner_blocks``)
+        is skipped too, and is re-pended once the partner leaves flight.
+
         "Pins" is ``recovery_pins.records_pin_blocked_recovery``, shared
         verbatim with the harness blocked arm (task 3541, INV-5).  It
         discriminates three pin classes and one category relaxation: a
@@ -6801,6 +6823,13 @@ class Scheduler:
                 # cheap metadata check runs before any of the pricier checks
                 # below, including the escalation-queue I/O.
                 if (task.get('metadata') or {}).get('task_kind') == 'deterministic':
+                    continue
+                held_by = self._auto_eval_partner_blocks(task, ctx.status_map)
+                if held_by is not None:
+                    logger.debug(
+                        'Task %s: stranded-blocked-redispatch skipped: auto-eval partner %s is %s',
+                        tid, held_by.partner_id, ctx.status_map.get(held_by.partner_id),
+                    )
                     continue
                 # A workflow just cancelled/parked this task; its finally-block
                 # teardown may still be writing state (mirrors Fix #1b gate 4).
