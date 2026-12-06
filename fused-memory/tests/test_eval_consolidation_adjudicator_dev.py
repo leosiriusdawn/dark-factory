@@ -5,7 +5,9 @@ core with the scripted model double: no network, no live model.
 """
 from __future__ import annotations
 
+import asyncio
 import functools
+import json
 from pathlib import Path
 
 import pytest
@@ -14,6 +16,8 @@ from _adjudicator_doubles import (
     ScriptedResponses,
     keep_all_reply,
     reply_text,
+    server_error,
+    verdict_reply,
 )
 from _fm_helpers import load_script_module
 
@@ -25,10 +29,14 @@ from fused_memory.reconciliation.consolidation_adjudicator import (
 )
 from fused_memory.reconciliation.consolidation_adjudicator_calibration import (
     BOUNDS,
+    MAX_UNANSWERED,
+    TRANSPORT_ATTEMPTS,
+    WALL_TIME_LIMIT_S,
     BoundName,
     CaseKind,
     CaseSplit,
     EvalCase,
+    EvalSetInvalid,
     OutcomeKind,
     case_exclusion,
     load_eval_set,
@@ -71,8 +79,12 @@ def _no_claim_problems(claim: str, topic: str | None) -> tuple[str, ...]:
 async def _evaluate(key: EvalAnswerKey):
     return await dev_eval.evaluate_dev_split(
         _cases(), settings=SETTINGS, model_call=ScriptedResponses(key),
-        claim_check=_no_claim_problems,
+        claim_check=_no_claim_problems, retry_delay_s=0,
     )
+
+
+def _unreachable() -> tuple[BaseException, ...]:
+    return tuple(server_error() for _ in range(TRANSPORT_ATTEMPTS))
 
 
 def _rows_by_id(report) -> dict:
@@ -119,7 +131,7 @@ class TestEvaluateDevSplit:
         scored = await score_cases(
             _dev_adjudicated(), settings=SETTINGS,
             model_call=ScriptedResponses(EvalAnswerKey(_cases())),
-            claim_check=_no_claim_problems, wall_time_limit_s=60, retry_delay_s=0,
+            claim_check=_no_claim_problems, wall_time_limit_s=WALL_TIME_LIMIT_S, retry_delay_s=0,
         )
 
         calibration = score_run(scored.outcomes, member_min=SETTINGS.member_min)
@@ -168,3 +180,125 @@ class TestEvaluateDevSplit:
         assert report.identity == adjudicator_identity(SETTINGS)
         assert report.model == SETTINGS.model
         assert report.endpoint_host == SETTINGS.endpoint_host
+
+    @pytest.mark.asyncio
+    async def test_a_foreign_member_kept_under_a_failing_keep_rule_stays_visible(self) -> None:
+        case = next(
+            c for c in _dev_adjudicated()
+            if c.kind is CaseKind.contaminated and len(c.members) >= 4
+        )
+        foreign = case.expected.foreign_id
+        assert foreign is not None
+        peer = next(m.id for m in case.members if m.id != foreign)
+        key = EvalAnswerKey(
+            _cases(), deviations={case.case_id: (verdict_reply(Decision.proceed, [foreign, peer]),)},
+        )
+
+        report = await _evaluate(key)
+
+        row = _rows_by_id(report)[case.case_id]
+        assert row.decision is Decision.proceed
+        assert set(row.kept_ids) == {foreign, peer}
+        assert row.foreign_kept is True
+        assert row.keep_rule_holds is False
+        counts = next(k for k in report.kinds if k.kind is CaseKind.contaminated)
+        assert counts.foreign_kept == 1
+
+    @pytest.mark.asyncio
+    async def test_a_case_unanswered_after_every_retry_is_an_unanswered_row(self) -> None:
+        lost = next(c for c in _dev_adjudicated() if c.kind is CaseKind.fold)
+        key = EvalAnswerKey(_cases(), deviations={lost.case_id: _unreachable()})
+
+        report = await _evaluate(key)
+
+        row = _rows_by_id(report)[lost.case_id]
+        assert row.outcome is OutcomeKind.unanswered
+        assert (row.decision, row.kept_ids, row.reason_code) == (None, (), None)
+        assert key.calls[lost.case_id] == TRANSPORT_ATTEMPTS
+        assert report.unanswered == 1
+        assert not report.timed_out
+        assert not report.inconclusive
+
+    @pytest.mark.asyncio
+    async def test_more_unanswered_cases_than_the_calibration_tolerates_is_inconclusive(
+        self,
+    ) -> None:
+        lost = _dev_adjudicated()[:MAX_UNANSWERED + 1]
+        key = EvalAnswerKey(_cases(), deviations={c.case_id: _unreachable() for c in lost})
+
+        report = await _evaluate(key)
+
+        assert report.unanswered == MAX_UNANSWERED + 1
+        assert report.inconclusive
+
+    @pytest.mark.asyncio
+    async def test_a_run_past_its_wall_time_is_timed_out_and_inconclusive(self) -> None:
+        never = asyncio.Event()
+
+        report = await dev_eval.evaluate_dev_split(
+            _cases(), settings=SETTINGS,
+            model_call=ScriptedResponses(EvalAnswerKey(_cases()), gate=never),
+            claim_check=_no_claim_problems, wall_time_limit_s=0, retry_delay_s=0,
+        )
+
+        assert report.timed_out
+        assert report.inconclusive
+        assert report.rows == ()
+        assert report.cost_usd is None
+
+
+class TestReportJson:
+    @pytest.mark.asyncio
+    async def test_the_report_round_trips_through_json(self) -> None:
+        report = await _evaluate(EvalAnswerKey(_cases()))
+
+        payload = json.loads(report.to_json())
+
+        assert payload['identity'] == report.identity
+        assert payload['model'] == report.model
+        assert payload['endpoint_host'] == report.endpoint_host
+        assert (payload['unanswered'], payload['timed_out'], payload['inconclusive']) == (
+            0, False, False,
+        )
+        assert payload['cost_usd'] == report.cost_usd
+        assert [f['name'] for f in payload['figures']] == [name.value for name in DEV_BOUNDS]
+        assert all(set(f) == {'name', 'numerator', 'denominator', 'holds'} for f in payload['figures'])
+        assert {k['kind'] for k in payload['kinds']} == {r.kind.value for r in report.rows}
+        assert [r['case_id'] for r in payload['rows']] == [r.case_id for r in report.rows]
+        first, row = payload['rows'][0], report.rows[0]
+        assert first == {
+            'case_id': row.case_id,
+            'kind': row.kind.value,
+            'expected_decisions': sorted(d.value for d in row.expected_decisions),
+            'outcome': OutcomeKind.verdict.value,
+            'decision': row.decision.value if row.decision else None,
+            'kept_ids': list(row.kept_ids),
+            'keep_rule_holds': row.keep_rule_holds,
+            'foreign_kept': row.foreign_kept,
+            'reason_code': row.reason_code.value if row.reason_code else None,
+            'reason': 'scripted',
+        }
+
+
+class TestMain:
+    def test_a_missing_out_directory_is_refused_before_anything_is_sent(
+        self, tmp_path: Path, monkeypatch, capsys,
+    ) -> None:
+        def no_eval_set():
+            raise AssertionError('the eval set was read')
+
+        monkeypatch.setattr(dev_eval, 'load_eval_set', no_eval_set)
+
+        assert dev_eval.main(['--out', str(tmp_path / 'absent' / 'report.json')]) == 2
+        assert 'no directory for --out' in capsys.readouterr().err
+
+    def test_a_refused_eval_set_exits_2(self, tmp_path: Path, monkeypatch, capsys) -> None:
+        def refused():
+            raise EvalSetInvalid('eval set missing at nowhere')
+
+        monkeypatch.setattr(dev_eval, 'load_eval_set', refused)
+        out = tmp_path / 'report.json'
+
+        assert dev_eval.main(['--out', str(out)]) == 2
+        assert 'eval set refused: eval set missing at nowhere' in capsys.readouterr().err
+        assert not out.exists()

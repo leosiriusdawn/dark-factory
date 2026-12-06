@@ -785,6 +785,20 @@ class ScoredCases:
     def unanswered(self) -> int:
         return sum(o.kind is OutcomeKind.unanswered for o in self.outcomes)
 
+    @property
+    def inconclusive(self) -> bool:
+        """K5 scores nothing from a run that timed out or left too many cases unanswered.
+
+        Too many is more than :data:`MAX_UNANSWERED`.
+        """
+        return self.timed_out or self.unanswered > MAX_UNANSWERED
+
+    @property
+    def cost_usd(self) -> float | None:
+        """The sum over the priced calls; None when no call was priced."""
+        costs = [meta.cost_usd for meta in self.metas if meta.cost_usd is not None]
+        return sum(costs) if costs else None
+
 
 async def run_calibration(
     *,
@@ -1000,15 +1014,14 @@ def _ended(
 
     An inconclusive run counts toward a stall; a scored one clears the count.
     """
-    costs = [meta.cost_usd for meta in tally.metas if meta.cost_usd is not None]
     measured = dataclasses.replace(
         running,
         unanswered=tally.unanswered,
         resolved_models=tuple(sorted({m.resolved_model for m in tally.metas if m.resolved_model})),
-        cost_usd=sum(costs) if costs else None,
+        cost_usd=tally.cost_usd,
         wall_time_s=tally.wall_time_s,
     )
-    if tally.timed_out or tally.unanswered > MAX_UNANSWERED:
+    if tally.inconclusive:
         return _counted_toward_stall(
             dataclasses.replace(measured, state=CalibrationState.INCONCLUSIVE), now,
         )

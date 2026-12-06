@@ -15,8 +15,14 @@ from ``fused-memory/``::
 
     uv run python scripts/eval_consolidation_adjudicator_dev.py --out /tmp/adjudicator-dev.json
 
-The report goes to ``--out`` and to stdout. Exit 0 when it is written; 2 when
-the eval set is refused.
+The report goes to stdout and to ``--out``. Exit codes:
+
+- 0: the run is conclusive and its report written;
+- 2: nothing was sent, because the eval set is refused or ``--out``'s directory
+  is missing;
+- 3: the report is written, but the run is inconclusive by the calibration's
+  own rule (it timed out, or left too many cases unanswered, as a missing or
+  invalid key does), so its figures say nothing about the prompt.
 """
 
 from __future__ import annotations
@@ -119,6 +125,8 @@ class DevReport:
     kinds: tuple[KindCounts, ...]
     unanswered: int
     timed_out: bool
+    #: Whether the calibration would score nothing from a run that ended like this one.
+    inconclusive: bool
     #: The sum over the priced calls; None when no call was priced.
     cost_usd: float | None
     wall_time_s: float
@@ -142,6 +150,7 @@ class DevReport:
                 ],
                 'unanswered': self.unanswered,
                 'timed_out': self.timed_out,
+                'inconclusive': self.inconclusive,
                 'cost_usd': self.cost_usd,
                 'wall_time_s': self.wall_time_s,
                 'rows': [row.to_payload() for row in self.rows],
@@ -196,6 +205,8 @@ async def evaluate_dev_split(
     settings: AdjudicatorSettings,
     model_call: ResponsesCall,
     claim_check: ClaimCheck,
+    wall_time_limit_s: float = WALL_TIME_LIMIT_S,
+    retry_delay_s: float = RETRY_DELAY_S,
 ) -> DevReport:
     """Score the dev cases of *cases* that *settings* would adjudicate; no other case is sent."""
     dev = [
@@ -204,14 +215,13 @@ async def evaluate_dev_split(
     ]
     scored = await score_cases(
         dev, settings=settings, model_call=model_call, claim_check=claim_check,
-        wall_time_limit_s=WALL_TIME_LIMIT_S, retry_delay_s=RETRY_DELAY_S,
+        wall_time_limit_s=wall_time_limit_s, retry_delay_s=retry_delay_s,
     )
     member_min = settings.member_min
     rows = tuple(
         _row(outcome, member_min=member_min) for outcome in _in_eval_order(scored.outcomes, dev)
     )
     figures = score_run(scored.outcomes, member_min=member_min).figures
-    costs = [meta.cost_usd for meta in scored.metas if meta.cost_usd is not None]
     return DevReport(
         identity=adjudicator_identity(settings),
         model=settings.model,
@@ -221,7 +231,8 @@ async def evaluate_dev_split(
         kinds=_kind_counts(rows),
         unanswered=scored.unanswered,
         timed_out=scored.timed_out,
-        cost_usd=sum(costs) if costs else None,
+        inconclusive=scored.inconclusive,
+        cost_usd=scored.cost_usd,
         wall_time_s=scored.wall_time_s,
     )
 
@@ -233,7 +244,10 @@ def load_config(config_path: str | None) -> FusedMemoryConfig:
 
 
 def production_claim_check(config: FusedMemoryConfig) -> ClaimCheck:
-    """The claim rules the executor hands the adjudicator."""
+    """The claim rules the executor hands the adjudicator.
+
+    A copy of ``consolidation_auto_executor.py::_claim_check`` until that builder has a public home.
+    """
     return functools.partial(
         claim_problems, limits=ProposalLimits.from_config(config.consolidation_auto),
     )
@@ -253,6 +267,9 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    if not args.out.parent.is_dir():
+        print(f'no directory for --out: {args.out.parent}', file=sys.stderr)
+        return 2
     try:
         cases = load_eval_set()
     except EvalSetInvalid as exc:
@@ -266,8 +283,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         claim_check=production_claim_check(config),
     ))
     text = report.to_json()
-    args.out.write_text(text + '\n')
     print(text)
+    args.out.write_text(text + '\n')
+    if report.inconclusive:
+        print(
+            f'inconclusive: timed_out={report.timed_out}, unanswered={report.unanswered}; '
+            'no figure is a measure of the prompt',
+            file=sys.stderr,
+        )
+        return 3
     return 0
 
 
