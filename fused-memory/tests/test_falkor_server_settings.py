@@ -6,11 +6,10 @@ raise rather than pass unnoticed.
 """
 
 import logging
-from unittest.mock import MagicMock
 
 import pytest
+from _offline_graphiti import connect_offline
 
-import fused_memory.backends.graphiti_client as graphiti_client_module
 from fused_memory.backends.falkor_server_settings import (
     FalkorServerSettings,
     read_falkor_server_settings,
@@ -131,15 +130,10 @@ async def test_status_exposes_effective_and_expected_values():
 
 @pytest.fixture
 def backend_over(mock_config, monkeypatch):
-    """A GraphitiBackend whose driver class is stubbed so ``.client`` is the given fake."""
+    """A GraphitiBackend whose FalkorDB connection is the given fake."""
 
     def _build(fake: _FakeFalkorClient) -> GraphitiBackend:
-        real_driver_cls = graphiti_client_module._MultiTenantFalkorDriver
-        driver = MagicMock(spec=real_driver_cls)
-        driver.client = fake
-        monkeypatch.setattr(
-            graphiti_client_module, '_MultiTenantFalkorDriver', MagicMock(return_value=driver),
-        )
+        connect_offline(monkeypatch, fake)
         return GraphitiBackend(mock_config, registered_graph_ids=())
 
     return _build

@@ -31,6 +31,7 @@ from _fm_helpers import (
     extract_params,
 )
 from _graph_access_fake import FakeGraphAccess
+from _offline_graphiti import connect_offline
 from falkordb.asyncio import FalkorDB
 from redis.exceptions import ResponseError
 
@@ -332,9 +333,10 @@ class TestInitializeRunsIdentityScan:
     """initialize() must run the startup identity-integrity scan (task 2210).
 
     Mirrors the preflight-wiring pattern in
-    test_openai_responses_preflight.py:132-158: monkeypatch
-    _MultiTenantFalkorDriver / Graphiti to mocks and disable the openai
-    api_key so initialize() never attempts a real FalkorDB/LLM connection.
+    test_openai_responses_preflight.py::TestGraphitiBackendInitializePreflightWiring:
+    patch the FalkorDB connection with connect_offline, mock Graphiti, and
+    disable the openai api_key so initialize() never attempts a real
+    FalkorDB/LLM connection.
     """
 
     @pytest.mark.asyncio
@@ -345,9 +347,7 @@ class TestInitializeRunsIdentityScan:
         import fused_memory.backends.graphiti_client as graphiti_client_module
 
         mock_config.llm.providers.openai.api_key = ''  # skip the OpenAI preflight/client
-        monkeypatch.setattr(
-            graphiti_client_module, '_MultiTenantFalkorDriver', MagicMock(),
-        )
+        connect_offline(monkeypatch)
         monkeypatch.setattr(
             graphiti_client_module, 'Graphiti', MagicMock(return_value=AsyncMock()),
         )
@@ -368,9 +368,7 @@ class TestInitializeRunsIdentityScan:
         import fused_memory.backends.graphiti_client as graphiti_client_module
 
         mock_config.llm.providers.openai.api_key = ''
-        monkeypatch.setattr(
-            graphiti_client_module, '_MultiTenantFalkorDriver', MagicMock(),
-        )
+        connect_offline(monkeypatch)
         monkeypatch.setattr(
             graphiti_client_module, 'Graphiti', MagicMock(return_value=AsyncMock()),
         )
@@ -406,9 +404,7 @@ class TestInitializeSkipMaintenance:
         import fused_memory.backends.graphiti_client as graphiti_client_module
 
         mock_config.llm.providers.openai.api_key = ''  # skip the OpenAI preflight/client
-        monkeypatch.setattr(
-            graphiti_client_module, '_MultiTenantFalkorDriver', MagicMock(),
-        )
+        connect_offline(monkeypatch)
         monkeypatch.setattr(
             graphiti_client_module, 'Graphiti', MagicMock(return_value=AsyncMock()),
         )
@@ -435,9 +431,7 @@ class TestInitializeSkipMaintenance:
         import fused_memory.backends.graphiti_client as graphiti_client_module
 
         mock_config.llm.providers.openai.api_key = ''
-        monkeypatch.setattr(
-            graphiti_client_module, '_MultiTenantFalkorDriver', MagicMock(),
-        )
+        connect_offline(monkeypatch)
         monkeypatch.setattr(
             graphiti_client_module, 'Graphiti', MagicMock(return_value=AsyncMock()),
         )
@@ -460,9 +454,7 @@ class TestInitializeSkipMaintenance:
         import fused_memory.backends.graphiti_client as graphiti_client_module
 
         mock_config.llm.providers.openai.api_key = ''
-        monkeypatch.setattr(
-            graphiti_client_module, '_MultiTenantFalkorDriver', MagicMock(),
-        )
+        connect_offline(monkeypatch)
         monkeypatch.setattr(
             graphiti_client_module, 'Graphiti', MagicMock(return_value=AsyncMock()),
         )
