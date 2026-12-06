@@ -11,12 +11,13 @@ import json
 from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import pytest_asyncio
 from shared.cli_invoke import AgentResult
 
+from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.models.reconciliation import (
     StageAgentOutcome,
@@ -230,6 +231,13 @@ class TestCycleSummaryRecordsAgentOutcome:
         assert 'Agent outcome: unrecorded' in mirror['content']
 
 
+def _offline_mem0() -> MagicMock:
+    """A Mem0 backend that never reaches Qdrant; the summary-pool trim's residue count reads a clean pool."""
+    mem0 = MagicMock(spec=Mem0Backend)
+    mem0.count_by_metadata = AsyncMock(return_value=0)
+    return mem0
+
+
 class TestPresenceReportsAgentOutcome:
     _PROJECT_ID = 'dark_factory'
     _STAGE = 'task_knowledge_sync'
@@ -238,7 +246,7 @@ class TestPresenceReportsAgentOutcome:
     async def service(self, mock_config, tmp_path, build_memory_service):
         store = ReconLedgerStore(tmp_path / 'reconciliation.db')
         await store.initialize()
-        service = build_memory_service(mock_config, recon_ledger=store)
+        service = build_memory_service(mock_config, mem0=_offline_mem0(), recon_ledger=store)
         service.add_system_record = AsyncMock(return_value=SimpleNamespace(memory_ids=['m1']))
         service.get_memories_by_metadata = AsyncMock(return_value=[])
         yield service

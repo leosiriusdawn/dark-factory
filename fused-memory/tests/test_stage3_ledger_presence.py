@@ -14,10 +14,11 @@ import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.models.reconciliation import (
     ReconciliationRun,
     RunStatus,
@@ -44,6 +45,13 @@ _STAGE = 'task_knowledge_sync'
 #: adopted variant is covered by
 #: `test_adopted_resumed_run_is_inconclusive_not_stage_not_run`.
 _SETTLED_STATUSES = ['completed', 'failed', 'rolled_back', 'circuit_breaker', 'interrupted']
+
+
+def _offline_mem0() -> MagicMock:
+    """A Mem0 backend that never reaches Qdrant; the summary-pool trim's residue count reads a clean pool."""
+    mem0 = MagicMock(spec=Mem0Backend)
+    mem0.count_by_metadata = AsyncMock(return_value=0)
+    return mem0
 
 
 class TestWriteThenReadLedgerSeam:
@@ -73,7 +81,7 @@ class TestWriteThenReadLedgerSeam:
     async def test_written_summary_is_present_unwritten_run_id_is_absent(self, mock_config, build_memory_service, tmp_path):
         store = ReconLedgerStore(tmp_path / 'reconciliation.db')
         await store.initialize()
-        service = build_memory_service(mock_config, recon_ledger=store)
+        service = build_memory_service(mock_config, mem0=_offline_mem0(), recon_ledger=store)
         # Stub only the best-effort Mem0 paths — the ledger write+read runs fully real.
         service.add_system_record = AsyncMock(return_value=SimpleNamespace(memory_ids=['m1']))
         service.get_memories_by_metadata = AsyncMock(return_value=[])
@@ -569,7 +577,7 @@ class TestRetentionCliff:
         await store.initialize()
         journal = ReconciliationJournal(tmp_path)
         await journal.initialize()
-        service = build_memory_service(mock_config, recon_ledger=store, recon_journal=journal)
+        service = build_memory_service(mock_config, mem0=_offline_mem0(), recon_ledger=store, recon_journal=journal)
         # Stub only the best-effort Mem0 paths — the ledger write runs fully real.
         service.add_system_record = AsyncMock(
             return_value=SimpleNamespace(memory_ids=['m1'])
