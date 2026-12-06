@@ -20,7 +20,6 @@ from __future__ import annotations
 import contextlib
 import itertools
 import math
-import os
 import re
 import shlex
 import signal
@@ -118,9 +117,16 @@ _SLEEPS_FOR_AN_HOUR = "import time\ntime.sleep(3600)\n"
 _WALL_LIMIT_S = 1.0
 _BUDGET_FAR_PAST_THE_WALL_LIMIT_S = 600.0
 
-_STARTS_A_SLEEPING_CHILD_THEN_PRINTS_READY_AND_ITS_PID = (
-    "import subprocess, sys, time\n"
-    f"child = subprocess.Popen([sys.executable, '-I', '-c', {_SLEEPS_FOR_AN_HOUR!r}])\n"
+_STARTS_A_SLEEPING_CHILD_THAT_DIES_WITH_IT_THEN_PRINTS_READY_AND_ITS_PID = (
+    "import ctypes, signal, subprocess, sys, time\n"
+    "PR_SET_PDEATHSIG = 1\n"
+    "prctl = ctypes.CDLL(None).prctl\n"
+    "def die_with_parent():\n"
+    "    if prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0) != 0:\n"
+    "        raise SystemExit('prctl(PR_SET_PDEATHSIG) failed')\n"
+    "child = subprocess.Popen(\n"
+    f"    [sys.executable, '-I', '-c', {_SLEEPS_FOR_AN_HOUR!r}], preexec_fn=die_with_parent\n"
+    ")\n"
     "print('ready', flush=True)\n"
     "print(child.pid, flush=True)\n"
     "time.sleep(3600)\n"
@@ -788,16 +794,14 @@ def test_the_host_reads_the_state_of_a_child_named_with_a_space_and_a_parenthesi
 @_on_the_host
 def test_the_host_lists_the_children_of_a_process() -> None:
     """The child starts one sleeping child of its own before it prints its
-    ready line. That grandchild stays the child's, exited or not, until the
-    child is killed, so killing it by pid can never hit another process."""
-    with _started(_STARTS_A_SLEEPING_CHILD_THEN_PRINTS_READY_AND_ITS_PID) as proc:
+    ready line. That grandchild dies with the child, so however this test
+    ends, it outlives the test by no more than the child does."""
+    with _started(_STARTS_A_SLEEPING_CHILD_THAT_DIES_WITH_IT_THEN_PRINTS_READY_AND_ITS_PID) as proc:
         assert proc.stdout is not None
         grandchild_pid = int(proc.stdout.readline())
-        try:
-            assert LINUX_HOST.children(proc.pid) == [grandchild_pid]
-            assert LINUX_HOST.children(grandchild_pid) == []
-        finally:
-            os.kill(grandchild_pid, signal.SIGKILL)
+
+        assert LINUX_HOST.children(proc.pid) == [grandchild_pid]
+        assert LINUX_HOST.children(grandchild_pid) == []
 
 
 def test_the_host_fails_loudly_where_the_kernel_does_not_list_a_threads_children(
