@@ -3,18 +3,18 @@
 The sibling of ``escalation/tests/test_merge_status_boundary.py`` (rows B1-B9).
 On a store of at least 300k events and 2,500 merge_finalized rows, B10 replays
 the cross-run reads the real merge_status issues for each poll, recorded off
-the store.  It asserts two bounds.  Each read's query plan SEARCHes one of task
-6927's partial ``idx_mf_*`` indexes.  The median of 200 wall-clock replays is
-under 50 ms: INV-8 (``docs/legibility/design-invariants.md``) bounds event-loop
-wall time, and merge_status's cross-run reads run synchronously inside its
-async resolver.  The PRD's B10 row records why these bounds replaced a p99
-bound.  Git is deliberately not touched: B10 is scoped to the cross-run read.
-The seed writes the store once, without fsync, and hands it back in WAL mode
-itself, so EventStore's reopen switches no journal mode; every replayed read
-then runs on it with production pragmas, while a connection held open for the
-module, as the running orchestrator holds runs.db, keeps each read's close from
-unlinking the -wal and -shm files, so the median times the indexed read and not
-file creation.
+the store.  The gate pins INV-8 (``docs/legibility/design-invariants.md``) with
+two load-independent checks: each read's query plan SEARCHes one of task 6927's
+partial ``idx_mf_*`` indexes, and each read's SELECT takes at most
+``_STEP_BUDGET`` SQLite VM steps on the seeded store.  The median of 200
+wall-clock replays runs only off the gate (marked large).  The PRD's B10 row
+records why, and the measured basis.  Git is deliberately not touched: B10 is
+scoped to the cross-run read.  The seed writes the store once, without fsync,
+and hands it back in WAL mode itself, so EventStore's reopen switches no journal
+mode; every replayed read then runs on it with production pragmas.  A
+connection held open for the module, as the running orchestrator holds runs.db,
+keeps each read's close from unlinking the -wal and -shm files, so the off-gate
+median times the read and not file creation.
 """
 from __future__ import annotations
 
@@ -446,6 +446,7 @@ def _copy_of(db: Path, destination: Path) -> Path:
     return destination
 
 
+@pytest.mark.large
 @pytest.mark.asyncio
 @pytest.mark.parametrize('shape', sorted(_SHAPES))
 async def test_b10_cross_run_lookup_median_is_under_50_ms(
