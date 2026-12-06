@@ -11,9 +11,11 @@ from __future__ import annotations
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
+from shared.task_deferral import parse_utc_timestamp
 from shared.task_metadata import DoneProvenance
 from shared.task_statuses import TERMINAL, TaskStatus
 
@@ -41,6 +43,15 @@ def _metadata_of(row: Mapping[str, Any]) -> Mapping[str, Any] | None:
 def _status_of(row: Mapping[str, Any] | None) -> str | None:
     status = row.get('status') if row is not None else None
     return status if isinstance(status, str) else None
+
+
+def _utc_or_none(raw: object) -> datetime | None:
+    if not isinstance(raw, str):
+        return None
+    try:
+        return parse_utc_timestamp(raw)
+    except ValueError:
+        return None
 
 
 @dataclass(frozen=True)
@@ -79,11 +90,16 @@ class AutoEvalPair:
 
 @dataclass(frozen=True)
 class PartnerLanding:
-    """The partner's landing on main, read from its ``done_provenance``."""
+    """The partner's landing on main, read from its ``done_provenance``.
+
+    ``stamped_at`` is when that provenance was written, ``None`` when it is
+    absent or unreadable.
+    """
 
     partner_id: str
     commit: str
     kind: str
+    stamped_at: datetime | None = None
 
     @classmethod
     def of(cls, partner_id: str, row: Mapping[str, Any] | None) -> PartnerLanding | None:
@@ -97,7 +113,24 @@ class PartnerLanding:
             return None
         if provenance.kind not in DoneProvenance.COMMIT_REQUIRED_KINDS or not provenance.commit:
             return None
-        return cls(partner_id=partner_id, commit=provenance.commit, kind=provenance.kind)
+        return cls(
+            partner_id=partner_id,
+            commit=provenance.commit,
+            kind=provenance.kind,
+            stamped_at=_utc_or_none(provenance.stamped_at),
+        )
+
+    def predates_reopen_of(self, task: Mapping[str, Any]) -> bool:
+        """Whether *task* may have been reopened since this landing.
+
+        A reopen that is not provably older than the landing counts, so a
+        reopened task is never closed on evidence its reopen superseded.
+        """
+        metadata = _metadata_of(task)
+        if metadata is None or metadata.get('reopen_at') is None:
+            return False
+        reopen_at = _utc_or_none(metadata.get('reopen_at'))
+        return reopen_at is None or self.stamped_at is None or reopen_at >= self.stamped_at
 
     def note(self, task_id: str) -> str:
         return (
@@ -200,6 +233,13 @@ class AutoEvalPairGate:
     async def _close_on_partner_landing(
         self, pair: AutoEvalPair, task: Mapping[str, Any], landing: PartnerLanding
     ) -> bool:
+        if landing.predates_reopen_of(task):
+            logger.info(
+                'auto-eval pair: task %s not closed on partner %s landing %s: '
+                'the task was reopened since that landing; dispatching normally',
+                pair.task_id, landing.partner_id, landing.commit,
+            )
+            return False
         block = await self._delivered_checks_block(pair.task_id, _metadata_of(task))
         if block is not None:
             logger.info(
