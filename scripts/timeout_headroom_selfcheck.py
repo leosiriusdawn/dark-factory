@@ -301,11 +301,12 @@ class Finding:
 
 @dataclass(frozen=True)
 class AnchorReport:
-    """One anchor's night: ``members`` counts its timed rows at or above the read floor.
+    """One anchor's night: ``members`` counts its judged rows, the timed rows at or above the read floor that no registered retirement covers.
 
-    ``worst_by_runner`` holds each runner's worst timed member, the local
+    ``worst_by_runner`` holds each runner's worst judged member, the local
     host (runner None) first, then by runner name; ``worst`` is the worst of
-    them all, the one the finding judges.
+    them all, the one the finding judges.  ``retired`` lists the timed rows a
+    retirement covers, which count towards none of these.
     """
 
     anchor_id: str
@@ -367,19 +368,24 @@ def judge_anchors(
     observations: Iterable[Observation],
     retirements: Iterable[RetiredMeasurement],
 ) -> tuple[AnchorReport, ...]:
-    """Judge every anchor against the observations its population admits, listing the ones *retirements* cover."""
-    observed = tuple(observations)
+    """Judge every anchor against the observations its population admits, listing the timed ones *retirements* cover."""
     retired_by = tuple(retirements)
-    return tuple(_judge_anchor(anchor, observed, retired_by) for anchor in anchors)
+    current: list[Observation] = []
+    retired: list[Observation] = []
+    for observation in observations:
+        if observation.case.outcome.has_duration and observation.is_retired_by(retired_by):
+            retired.append(observation)
+        else:
+            current.append(observation)
+    return tuple(_judge_anchor(anchor, tuple(current), tuple(retired)) for anchor in anchors)
 
 
 def _judge_anchor(
-    anchor: CeilingAnchor, observations: tuple[Observation, ...], retirements: tuple[RetiredMeasurement, ...]
+    anchor: CeilingAnchor, current: tuple[Observation, ...], retired: tuple[Observation, ...]
 ) -> AnchorReport:
-    members = [o for o in observations if anchor.population.admits(o.closest)]
-    timed = [o for o in members if o.case.outcome.has_duration]
-    retired = [o for o in timed if o.is_retired_by(retirements)]
-    judged = [o for o in timed if not o.is_retired_by(retirements)]
+    members = [o for o in current if anchor.population.admits(o.closest)]
+    judged = [o for o in members if o.case.outcome.has_duration]
+    retired_members = [o for o in retired if anchor.population.admits(o.closest)]
     worst = WorstRow.of(_longest(judged)) if judged else None
     finding = None
     if worst is not None and worst.seconds > anchor.admissible_worst_secs:
@@ -404,7 +410,7 @@ def _judge_anchor(
         worst_by_runner=_worst_by_runner(judged),
         censored=_rows_of(members, CaseOutcome.CENSORED),
         timed_out=_rows_of(members, CaseOutcome.TIMED_OUT),
-        retired=tuple(WorstRow.of(o) for o in retired),
+        retired=tuple(WorstRow.of(o) for o in retired_members),
         finding=finding,
     )
 

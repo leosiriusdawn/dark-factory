@@ -26,6 +26,7 @@ from shared.testing_ceiling_anchors import (
     evidence_floor_secs,
     min_leg_budget_for_ceiling,
     registered_anchors,
+    registered_retirements,
 )
 from shared.testing_timeout_headroom import UNDER_LOAD_HEADROOM_FACTOR
 from shared.testing_timeout_markers import SiteKind, TimeoutSite
@@ -890,6 +891,16 @@ def test_the_legs_adapters_read_this_checkouts_registered_legs(monkeypatch: pyte
     shared = ceilings['shared']
     assert shared is not None
     assert shared.anchor_id == 'whole_tree_scan'
+
+
+@pytest.mark.host
+def test_every_registered_retirement_names_a_registered_verify_leg(monkeypatch: pytest.MonkeyPatch) -> None:
+    repo_root = _this_checkout()
+    _restore_orch_config_path_after_the_test(monkeypatch, repo_root)
+
+    legs = set(selfcheck.registered_leg_budgets(repo_root))
+
+    assert {r.leg for r in registered_retirements()} - legs == set()
 
 
 def _admitted_site(population: Population) -> TimeoutSite | None:
