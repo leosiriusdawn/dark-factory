@@ -929,6 +929,35 @@ class TestStopOutlastedByAFinishingHead:
             finally:
                 advance_gate.set()
 
+    async def test_a_head_redispatched_after_stop_is_resolved_with_the_shutdown_outcome(
+        self, git_ops: GitOps, config: OrchestratorConfig,
+    ) -> None:
+        advance_gate = asyncio.Event()
+        gated = GatedAdvanceGitOps(git_ops, advance_gate)
+        async with _running_lane(gated, config) as lane:  # type: ignore[arg-type]
+            try:
+                head = await _hold_head_finalizing(lane, 'redispatch-late-head')
+                # Main moves under the held head, so its released CAS rebases and
+                # the re-verify gate re-dispatches it onto the park after stop().
+                await _land_foreign_commit(git_ops.project_root)
+
+                await lane.worker.stop()
+                advance_gate.set()
+
+                outcome = await wait_responsive(
+                    head.result,
+                    label=(
+                        'the head re-dispatched after stop() -- still parked '
+                        'awaiting_host with its merge() Future pending'
+                    ),
+                )
+                assert (outcome.status, outcome.reason) == (
+                    'blocked', MERGE_WORKER_SHUTDOWN_REASON,
+                ), f'{outcome!r}; {lane.observed()}'
+                await _assert_lane_finishes(lane)
+            finally:
+                advance_gate.set()
+
 
 # ---------------------------------------------------------------------------
 # task 6155: the head's gate re-verify must not park the verifier loop
