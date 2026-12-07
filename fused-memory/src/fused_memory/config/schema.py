@@ -14,6 +14,7 @@ from pydantic_settings import (
     SettingsConfigDict,
 )
 from shared.config_models import UsageCapConfig
+from shared.project_layout import USAGE_ACCOUNTS_FILE_ENV, USAGE_ACCOUNTS_RELPATH
 
 from fused_memory.config.checkout_anchor import anchor_at_checkout
 from fused_memory.config.overlay import (
@@ -3041,19 +3042,9 @@ class PathScopeAdjudicatorConfig(BaseModel):
 
 
 def _default_curator_usage_cap() -> UsageCapConfig:
-    """Construct the curator's default :class:`UsageCapConfig`.
-
-    Reads ``USAGE_ACCOUNTS_FILE`` if set (aligns with the orchestrator / eval
-    runner), otherwise falls back to the canonical shared accounts file. The
-    fused-memory server inherits the unset shell env, so it gets the shared
-    G→F→E→C→D pool used by the orchestrator — see memory note
-    ``project_eval_account_isolation.md``.
-    """
+    """USAGE_ACCOUNTS_FILE if set, else the checkout's tracked roster, which UsageCapConfig anchors at the checkout."""
     return UsageCapConfig(
-        accounts_file=os.environ.get(
-            'USAGE_ACCOUNTS_FILE',
-            '/home/leo/src/dark-factory/config/usage-accounts.yaml',
-        ),
+        accounts_file=os.environ.get(USAGE_ACCOUNTS_FILE_ENV, USAGE_ACCOUNTS_RELPATH),
     )
 
 

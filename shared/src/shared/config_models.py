@@ -9,6 +9,7 @@ import yaml
 from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
 from shared.account_reserve import InvalidReserve, Reserve, parse_reserve
+from shared.project_layout import source_checkout
 
 __all__ = [
     'AccountConfig',
@@ -106,7 +107,12 @@ class UsageCapConfig(BaseModel):
     )
     accounts_file: str | None = Field(
         default=None,
-        description='Path to shared YAML file with accounts list (overrides inline accounts)',
+        description=(
+            'Path to shared YAML file with accounts list (overrides inline accounts). '
+            'A relative path resolves against the dark-factory checkout this package '
+            'was imported from (shared.project_layout.source_checkout), never the '
+            'process CWD; the field then holds that absolute path.'
+        ),
     )
     scoped_cap_models: list[str] = Field(
         default_factory=lambda: ['claude-fable-5'],
@@ -144,7 +150,8 @@ class UsageCapConfig(BaseModel):
             return self
         path = Path(self.accounts_file)
         if not path.is_absolute():
-            path = path.resolve()
+            path = source_checkout() / path
+        self.accounts_file = str(path)
         if not path.exists():
             logger.warning(f'accounts_file not found: {path} — using inline accounts')
             return self

@@ -16,7 +16,14 @@ import os
 from pathlib import Path
 
 import pytest
+import yaml
 from legibility import account_pool as mod
+from shared.project_layout import (
+    USAGE_ACCOUNTS_FILE_ENV,
+    USAGE_ACCOUNTS_RELPATH,
+    source_checkout,
+    usage_accounts_file,
+)
 
 from shared import usage_gate as usage_gate_mod
 
@@ -159,13 +166,40 @@ def test_build_pool_honours_the_USAGE_ACCOUNTS_FILE_override(
     assert gate.account_names == ("max-b", "max-c", "max-d")
 
 
+def test_build_pool_reads_a_relative_USAGE_ACCOUNTS_FILE_from_the_checkout_not_the_cwd(
+    tmp_path, monkeypatch, empty_env_file,
+):
+    """USAGE_ACCOUNTS_FILE means one thing to every consumer: a relative value
+    names a file in the checkout ``shared`` was imported from, as
+    UsageCapConfig reads it, never one under the CWD. The CWD holds a decoy
+    roster at the same relative path, so a CWD-resolved pool names it."""
+    decoy = tmp_path / USAGE_ACCOUNTS_RELPATH
+    decoy.parent.mkdir()
+    decoy.write_text(
+        "accounts:\n"
+        "  - name: cwd-decoy\n"
+        "    oauth_token_env: CLAUDE_OAUTH_TOKEN_CWD_DECOY\n"
+    )
+    monkeypatch.setenv("CLAUDE_OAUTH_TOKEN_CWD_DECOY", "tok-decoy")
+    roster = yaml.safe_load(usage_accounts_file(source_checkout()).read_text())["accounts"]
+    for account in roster:
+        monkeypatch.setenv(account["oauth_token_env"], f"tok-{account['name']}")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(USAGE_ACCOUNTS_FILE_ENV, USAGE_ACCOUNTS_RELPATH)
+
+    gate = mod.build_pool(env_file=str(empty_env_file))
+
+    assert gate.account_names == tuple(account["name"] for account in roster)
+
+
 def test_build_pool_hands_the_validator_an_ABSOLUTE_path(
     roster_file, monkeypatch, empty_env_file,
 ):
-    """A relative accounts_file is `.resolve()`d against the CWD by
-    UsageCapConfig's validator, and a path that misses degrades to an empty
-    pool with only a warning. The trickle's CWD is the systemd unit's, not
-    the repo's, so a relative path would resolve somewhere arbitrary."""
+    """A relative accounts_file is resolved by UsageCapConfig against the
+    checkout `shared` was imported from, which the module's bootstrap makes
+    this one unless `shared` was imported first, and a path that misses
+    degrades to an empty pool with only a warning. An absolute path reads
+    this checkout's roster whichever `shared` is imported."""
     _set_pool_tokens(monkeypatch, "B", "C", "D")
 
     assert mod.default_accounts_file().is_absolute()

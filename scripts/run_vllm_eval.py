@@ -45,6 +45,7 @@ from orchestrator.evals.configs import (
 from orchestrator.evals.results import ResultStore
 from orchestrator.evals.runner import WORKFLOW_CELL_TIMEOUT_MINUTES, cell_timeout_minutes
 from orchestrator.evals.snapshots import eval_worktree_root
+from shared.project_layout import USAGE_ACCOUNTS_FILE_ENV, usage_accounts_file
 
 try:
     from runpod_toolkit.compute import PodStatus, RunPodClient  # type: ignore[import]
@@ -288,8 +289,8 @@ def build_eval_env() -> dict[str, str]:
 
     WHY THE VAR IS SET RATHER THAN LEFT UNSET. Unsetting it would also
     resolve to the shared pool, since ``dark-factory-orchestrator.yaml``
-    declares ``accounts_file:
-    "${USAGE_ACCOUNTS_FILE:/home/leo/src/dark-factory/config/usage-accounts.yaml}"``.
+    declares ``accounts_file: "${USAGE_ACCOUNTS_FILE:config/usage-accounts.yaml}"``,
+    a relative path ``UsageCapConfig`` anchors at the checkout ``shared`` is imported from.
     ``PROJECT_ROOT`` is the checkout this launcher ships in, so a run
     launched from a worktree (which needs ``RUNPOD_TOOLKIT_PATH`` set)
     rosters that checkout's tracked file and
@@ -323,8 +324,8 @@ def build_eval_env() -> dict[str, str]:
                     env[k.strip()] = v.strip()
 
     # Roster the shared fleet pool verbatim — no injection, no tempfile.
-    accounts_file = PROJECT_ROOT / "config" / "usage-accounts.yaml"
-    env["USAGE_ACCOUNTS_FILE"] = str(accounts_file)
+    accounts_file = usage_accounts_file(PROJECT_ROOT)
+    env[USAGE_ACCOUNTS_FILE_ENV] = str(accounts_file)
     log(f"Eval accounts file: {accounts_file} (shared fleet pool)")
 
     # THE BOOTSTRAP SEED IS DRAWN FROM THAT ROSTER, not hardcoded to one
