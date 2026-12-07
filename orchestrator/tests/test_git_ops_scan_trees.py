@@ -134,3 +134,73 @@ class TestReclaimLeaked:
         git_ops = GitOps(GitConfig(), repo)
 
         assert asyncio.run(git_ops.reclaim_leaked(WorktreeKind.CULPRIT_SCAN)) == ()
+
+
+def _branch_commit(repo: Path, name: str, base: str, path: str, text: str) -> str:
+    """Commit *path* = *text* on a new branch *name* off *base*; return its tip, leaving main checked out."""
+    _git(repo, 'checkout', '-q', '-B', name, base)
+    (repo / path).write_text(text, encoding='utf-8')
+    _git(repo, 'add', '-A')
+    _git(repo, 'commit', '-q', '-m', f'member {name}')
+    tip = _git(repo, 'rev-parse', 'HEAD')
+    _git(repo, 'checkout', '-q', 'main')
+    return tip
+
+
+class TestMergeCommitIntoWorktree:
+    def _merge(self, repo: Path, root: str, commit: str) -> tuple[bool, str, str, str, Path]:
+        git_ops = GitOps(GitConfig(), repo)
+
+        async def _inside() -> tuple[bool, str, str, str, Path]:
+            async with git_ops.ephemeral_worktree(WorktreeKind.CULPRIT_SCAN, root) as tree:
+                merged = await git_ops.merge_commit_into_worktree(tree, commit)
+                return (
+                    merged,
+                    _git(tree, 'rev-parse', 'HEAD'),
+                    _git(tree, 'log', '-1', '--format=%P'),
+                    _git(tree, 'status', '--porcelain'),
+                    tree,
+                )
+
+        return asyncio.run(_inside())
+
+    def test_a_clean_member_merges_onto_the_root(self, tmp_path: Path) -> None:
+        repo = seed_repo(tmp_path / 'repo')
+        root = _git(repo, 'rev-parse', 'HEAD')
+        tip = _branch_commit(repo, 'member', root, 'member.txt', 'member\n')
+
+        merged, head, parents, status, _tree = self._merge(repo, root, tip)
+
+        assert merged is True
+        assert head != root
+        assert parents.split() == [root, tip]
+        assert status == ''
+        assert _git(repo, 'show', f'{head}:member.txt') == 'member'
+
+    def test_a_conflicting_member_is_refused_and_the_merge_aborted(self, tmp_path: Path) -> None:
+        repo = seed_repo(tmp_path / 'repo')
+        start = _git(repo, 'rev-parse', 'HEAD')
+        tip = _branch_commit(repo, 'member', start, 'README.md', 'member side\n')
+        (repo / 'README.md').write_text('root side\n', encoding='utf-8')
+        _git(repo, 'commit', '-q', '-am', 'root changes the same line')
+        root = _git(repo, 'rev-parse', 'HEAD')
+
+        merged, head, _parents, status, _tree = self._merge(repo, root, tip)
+
+        assert merged is False
+        assert head == root
+        assert status == ''
+
+    def test_a_commit_the_root_contains_leaves_the_root(self, tmp_path: Path) -> None:
+        repo = seed_repo(tmp_path / 'repo')
+        contained = _git(repo, 'rev-parse', 'HEAD')
+        (repo / 'later.txt').write_text('later\n', encoding='utf-8')
+        _git(repo, 'add', '-A')
+        _git(repo, 'commit', '-q', '-m', 'later')
+        root = _git(repo, 'rev-parse', 'HEAD')
+
+        merged, head, _parents, status, _tree = self._merge(repo, root, contained)
+
+        assert merged is True
+        assert head == root
+        assert status == ''
