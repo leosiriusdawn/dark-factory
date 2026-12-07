@@ -105,7 +105,6 @@ import contextlib
 import json
 import logging
 import sys
-import types
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -489,7 +488,7 @@ def missing_required_node_keys(node: dict) -> list[str]:
     return [key for key in _REQUIRED_NODE_KEYS if key not in node]
 
 
-async def run(args: Any, memory_service: Any) -> dict:
+async def run(args: Any, graphiti: Any) -> dict:
     """Census -> classify -> manifest (dry-run), or apply a reviewed manifest.
 
     Dry-run (default, ``args.apply`` False): enumerates every populated
@@ -503,9 +502,9 @@ async def run(args: Any, memory_service: Any) -> dict:
     manifest file (``args.manifest``) -- it refuses (non-zero ``exit_code``,
     zero mutations, no census recompute) if none is given, rather than
     silently falling back to a freshly recomputed census.
-    """
-    graphiti = memory_service.graphiti
 
+    *graphiti* is the GraphitiBackend :func:`open_graphiti` yields.
+    """
     if not args.apply:
         populated = set(await graphiti.list_graphs())
         census_counts: dict[str, int] = {}
@@ -953,8 +952,8 @@ async def run(args: Any, memory_service: Any) -> dict:
 # ---------------------------------------------------------------------------
 
 @contextlib.asynccontextmanager
-async def open_memory_service(args: Any, config: Any) -> AsyncIterator[Any]:
-    """Open the backend/service run() drives, branching on args.apply, and close it on exit.
+async def open_graphiti(args: Any, config: Any) -> AsyncIterator[Any]:
+    """Open the GraphitiBackend run() drives, branching on args.apply, and close it on exit.
 
     Dry-run (``args.apply`` False): the census/classify path only ever
     READS (``list_graphs``, ``ro_query``) -- it never needs a full
@@ -964,29 +963,27 @@ async def open_memory_service(args: Any, config: Any) -> AsyncIterator[Any]:
     ``skip_maintenance=True`` so the default
     ``python migrate_cross_graph_leak.py > manifest.json`` invocation no
     longer mutates on startup or contends with a running service's own
-    maintenance sweep. Yielded as a tiny namespace exposing ``.graphiti``
-    (the backend itself), the one attribute ``run()`` reads from a full
-    ``MemoryService``; the backend is closed when the block exits, and after
-    a failed ``initialize`` too.
+    maintenance sweep. The backend is yielded, and closed when the block
+    exits, and after a failed ``initialize`` too.
 
     Apply (``args.apply`` True): ``--apply`` legitimately mutates, so the
-    full ``MemoryService`` is opened, unskipped, by ``maintenance_service``,
-    which also closes it.
+    full ``MemoryService`` is opened, unskipped, by ``maintenance_stores``,
+    which also closes it; the graph backend it was built over is yielded.
     """
     from fused_memory.backends.graphiti_client import GraphitiBackend
-    from fused_memory.maintenance._utils import maintenance_service
+    from fused_memory.maintenance._utils import maintenance_stores
 
     if not args.apply:
         backend = GraphitiBackend(config)
         try:
             await backend.initialize(skip_maintenance=True)
-            yield types.SimpleNamespace(graphiti=backend)
+            yield backend
         finally:
             await backend.close()
         return
 
-    async with maintenance_service(config=config) as (_, memory):
-        yield memory
+    async with maintenance_stores(config=config) as stores:
+        yield stores.graphiti
 
 
 # ---------------------------------------------------------------------------
@@ -1024,7 +1021,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
-    """Parse CLI args, build a live MemoryService, and run the census/apply."""
+    """Parse CLI args, open the live graph backend, and run the census/apply."""
     logging.basicConfig(
         level=logging.INFO,
         format='%(asctime)s %(name)s %(levelname)s %(message)s',
@@ -1039,8 +1036,8 @@ def main() -> int:
         from fused_memory.config.schema import FusedMemoryConfig
 
         config = FusedMemoryConfig()
-        async with open_memory_service(args, config) as built:
-            return await run(args, built)
+        async with open_graphiti(args, config) as graphiti:
+            return await run(args, graphiti)
 
     report = asyncio.run(_run_live())
     print(json.dumps(report, indent=2, default=str))
