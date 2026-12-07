@@ -9770,12 +9770,12 @@ class TaskWorkflow:
             self._apply_note_dispositions(reviews)
             if reviews.errored_reviews:
                 triage = triage_reviewer_errors(reviews.errored_reviews)
-                if triage.requeue:
+                if triage.requeue_cause is not None:
                     logger.warning('Task %s: %s', self.task_id, triage.reason)
                     return await self._exit_requeued(
                         triage.reason, detail=triage.detail,
                         api_error_status=triage.api_error_status,
-                        requeue_cause=RequeueCause.REVIEWER_TRANSIENT,
+                        requeue_cause=triage.requeue_cause,
                     )
                 return await self._mark_blocked(triage.reason, detail=triage.detail)
             self.metrics.review_rounds += (ReviewRoundCounts.of(reviews),)
