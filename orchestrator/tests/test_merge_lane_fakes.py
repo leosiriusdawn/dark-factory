@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _held_loop_clock import held_loop_clock, step_held_loop_clock
 from _merge_lane_fakes import (
     FakeClock,
     FakeVerifier,
@@ -508,6 +509,9 @@ def _leaves_no_task_pending() -> Iterator[None]:
     assert asyncio.all_tasks() <= before
 
 
+_PAST_ANY_DEADLINE_SECS = 1_000_000
+
+
 class TestLaneRunReachesABarrier:
     """``LaneRun.reaches``: wait, with no clock, for a barrier the lane must reach.
 
@@ -601,3 +605,40 @@ class TestLaneRunOutcome:
         async with _lane_run(_raises_boom) as run:
             with pytest.raises(RuntimeError, match='boom'):
                 await run.outcome(_request('H'))
+
+    @pytest.mark.asyncio
+    async def test_with_no_timeout_no_clock_reading_ends_the_wait(self):
+        request = _request('H')
+        async with _lane_run() as run:
+            with _leaves_no_task_pending(), held_loop_clock():
+                resolved = asyncio.create_task(run.outcome(request, timeout=None))
+                await asyncio.sleep(0)
+                await step_held_loop_clock(_PAST_ANY_DEADLINE_SECS)
+                assert not resolved.done()
+
+                request.result.set_result('merged')
+                assert await resolved == 'merged'
+
+    @pytest.mark.asyncio
+    async def test_with_no_timeout_a_lane_whose_run_returns_first_fails_naming_the_request(self):
+        async with _lane_run(_returns) as run:
+            with pytest.raises(LaneStoppedBeforeResolving) as raised:
+                await run.outcome(_request('H'), timeout=None)
+
+        assert raised.value.task_id == 'H'
+        assert isinstance(raised.value, AssertionError)
+
+    @pytest.mark.asyncio
+    async def test_with_no_timeout_a_lane_whose_run_raises_first_propagates_that_exception(self):
+        async with _lane_run(_raises_boom) as run:
+            with pytest.raises(RuntimeError, match='boom'):
+                await run.outcome(_request('H'), timeout=None)
+
+    @pytest.mark.asyncio
+    async def test_a_resolved_request_wins_over_a_lane_that_has_returned(self):
+        request = _request('H')
+        request.result.set_result('merged')
+        async with _lane_run(_returns) as run:
+            await asyncio.sleep(0)
+            assert run.task.done()
+            assert await run.outcome(request, timeout=None) == 'merged'
