@@ -11,6 +11,7 @@ import logging
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -940,8 +941,9 @@ class TestApplyCleanup:
         assert result['failed_invalidations'] == []
 
 
-def _stores_over(graphiti) -> MaintenanceStores:
-    """One run's stores: *graphiti* beside a service double with no backend attribute."""
+def _stores_over(graphiti) -> Any:
+    """One run's MaintenanceStores: *graphiti* beside a service double with no
+    backend attribute. Typed Any so the doubles' assert_* API type-checks."""
     service = MagicMock(spec=MemoryService)
     service.update_edge = AsyncMock(return_value=None)
     service.add_memory = AsyncMock(return_value=None)
