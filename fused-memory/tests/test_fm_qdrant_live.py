@@ -18,6 +18,14 @@ pytestmark = pytest.mark.medium
 class TestQdrantHelpers:
     """Unit tests for QDRANT_URL, _qdrant_available(), and qdrant_skipif()."""
 
+    @pytest.fixture
+    def refused_qdrant(self, monkeypatch):
+        """The probe's client refuses, so a test building the marker never dials the live Qdrant."""
+        def _refused(*args, **kwargs):
+            raise ConnectionRefusedError('no live Qdrant in this suite')
+
+        monkeypatch.setattr('qdrant_client.QdrantClient', _refused)
+
     def test_qdrant_url_constant(self):
         """QDRANT_URL matches the local-Qdrant default both integration files used."""
         from _fm_qdrant_live import QDRANT_URL
@@ -58,6 +66,7 @@ class TestQdrantHelpers:
 
         assert _qdrant_available() is False
 
+    @pytest.mark.usefixtures('refused_qdrant')
     def test_qdrant_skipif_default_reason(self):
         """qdrant_skipif() returns a pytest.mark.skipif marker with a non-empty default reason."""
         from _fm_qdrant_live import qdrant_skipif
@@ -67,6 +76,7 @@ class TestQdrantHelpers:
         assert m.name == 'skipif'
         assert isinstance(m.kwargs['reason'], str) and m.kwargs['reason']
 
+    @pytest.mark.usefixtures('refused_qdrant')
     def test_qdrant_skipif_custom_reason(self):
         """qdrant_skipif(reason=...) propagates a caller-supplied reason string."""
         from _fm_qdrant_live import qdrant_skipif
