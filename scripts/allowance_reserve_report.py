@@ -1114,8 +1114,8 @@ def render_header(report: Report) -> list[str]:
     ]
 
 
-def run_report(stores: Sequence[Store], weeks: int) -> int:
-    report = build_report(stores, weeks, datetime.now(UTC))
+def run_report(stores: Sequence[Store], weeks: int, now: datetime) -> int:
+    report = build_report(stores, weeks, now)
     lines = render_header(report)
     for week in report.weeks:
         lines += render_week(report, week)
@@ -1168,7 +1168,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return USAGE_ERROR
     if args.state:
         return run_state(stores, args.since)
-    return run_report(stores, args.weeks or DEFAULT_WEEKS)
+    return run_report(stores, args.weeks or DEFAULT_WEEKS, datetime.now(UTC))
 
 
 if __name__ == '__main__':
