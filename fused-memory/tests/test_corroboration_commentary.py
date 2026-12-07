@@ -10,6 +10,12 @@ import logging
 from unittest.mock import AsyncMock
 
 import pytest
+from _corroboration_specimens import (
+    DUPLICATE_NODE_COMMENTARY,
+    HOLDING_FACT,
+    MIGRATION_PREMISE_COMMENTARY,
+    TASK_ID_FINDING_COMMENTARY,
+)
 from _fm_helpers import MockEdge
 
 from fused_memory.services.corroboration_commentary import (
@@ -18,10 +24,7 @@ from fused_memory.services.corroboration_commentary import (
 )
 
 AUTOPILOT_COMMENTARY = [
-    pytest.param(
-        "Task 652's open migration premise is corroborated by Task 655's fragmentation premise.",
-        id='0611fb33',
-    ),
+    pytest.param(MIGRATION_PREMISE_COMMENTARY, id='0611fb33'),
     pytest.param(
         "Task 651's dangling edge premise is corroborated by the absence of entity 0ae4e6ec "
         'referenced from Task 452.',
@@ -32,11 +35,7 @@ AUTOPILOT_COMMENTARY = [
         'autopilot_video task 452 node.',
         id='8e4ea1c0',
     ),
-    pytest.param(
-        "Task 655's fragmentation premise is corroborated by the duplicate node "
-        "'autopilot_video task 452'.",
-        id='8aafae39',
-    ),
+    pytest.param(DUPLICATE_NODE_COMMENTARY, id='8aafae39'),
     pytest.param(
         "Task 652's migration premise is corroborated by the unscoped suppression records "
         'b9572e24 and 8c0a64b8.',
@@ -45,10 +44,7 @@ AUTOPILOT_COMMENTARY = [
 ]
 
 DARK_FACTORY_COMMENTARY = [
-    pytest.param(
-        "The task_id '3105' corroborates the finding related to task_id '5080'.",
-        id='7eee653d',
-    ),
+    pytest.param(TASK_ID_FINDING_COMMENTARY, id='7eee653d'),
     pytest.param(
         'The findings from the Stage 1 memory_consolidator provide corroborating evidence '
         'for open task 2092 regarding the invocation of reconciliation Stage 1.',
@@ -115,31 +111,23 @@ class TestIsCorroborationCommentary:
         assert is_corroboration_commentary(fact) is False
 
 
-COMMENTARY_FACT = (
-    "Task 652's open migration premise is corroborated by Task 655's fragmentation premise."
-)
-DUPLICATE_COMMENTARY_FACT = (
-    "Task 655's fragmentation premise is corroborated by the duplicate node "
-    "'autopilot_video task 452'."
-)
-HOLDING_FACT = 'Task 655 merges the task 452 duplicate into the canonical node.'
+def _match_every_requested_edge(uuids: list[str], *, group_id: str) -> int:
+    return len(uuids)
 
 
 class RecordingEdgeRemover:
-    def __init__(self, **bulk_remove_edges_kwargs) -> None:
-        self.bulk_remove_edges = AsyncMock(return_value=1, **bulk_remove_edges_kwargs)
+    """An EdgeRemover whose backend matches every requested edge unless `side_effect` says otherwise."""
 
-
-def edge_remover(**bulk_remove_edges_kwargs) -> RecordingEdgeRemover:
-    return RecordingEdgeRemover(**bulk_remove_edges_kwargs)
+    def __init__(self, side_effect=_match_every_requested_edge) -> None:
+        self.bulk_remove_edges = AsyncMock(side_effect=side_effect)
 
 
 class TestRemoveCorroborationCommentaryEdges:
     @pytest.mark.asyncio
     async def test_only_the_commentary_edge_is_removed(self) -> None:
-        graphiti = edge_remover()
+        graphiti = RecordingEdgeRemover()
         minted = [
-            MockEdge(fact=COMMENTARY_FACT, uuid='e-corr'),
+            MockEdge(fact=MIGRATION_PREMISE_COMMENTARY, uuid='e-corr'),
             MockEdge(fact=HOLDING_FACT, uuid='e-hold'),
         ]
 
@@ -152,10 +140,10 @@ class TestRemoveCorroborationCommentaryEdges:
 
     @pytest.mark.asyncio
     async def test_an_exact_duplicate_commentary_pair_goes_in_one_call(self) -> None:
-        graphiti = edge_remover()
+        graphiti = RecordingEdgeRemover()
         minted = [
-            MockEdge(fact=DUPLICATE_COMMENTARY_FACT, uuid='8aafae39'),
-            MockEdge(fact=DUPLICATE_COMMENTARY_FACT, uuid='28b95c1a'),
+            MockEdge(fact=DUPLICATE_NODE_COMMENTARY, uuid='8aafae39'),
+            MockEdge(fact=DUPLICATE_NODE_COMMENTARY, uuid='28b95c1a'),
         ]
 
         removed = await remove_corroboration_commentary_edges(
@@ -169,7 +157,7 @@ class TestRemoveCorroborationCommentaryEdges:
 
     @pytest.mark.asyncio
     async def test_a_write_without_commentary_makes_no_backend_call(self) -> None:
-        graphiti = edge_remover()
+        graphiti = RecordingEdgeRemover()
 
         removed = await remove_corroboration_commentary_edges(
             graphiti, [MockEdge(fact=HOLDING_FACT, uuid='e-hold')], group_id='g', episode_uuid='ep-1'
@@ -180,10 +168,13 @@ class TestRemoveCorroborationCommentaryEdges:
 
     @pytest.mark.asyncio
     async def test_a_commentary_edge_without_a_uuid_is_skipped(self) -> None:
-        graphiti = edge_remover()
+        graphiti = RecordingEdgeRemover()
 
         removed = await remove_corroboration_commentary_edges(
-            graphiti, [MockEdge(fact=COMMENTARY_FACT, uuid='')], group_id='g', episode_uuid='ep-1'
+            graphiti,
+            [MockEdge(fact=MIGRATION_PREMISE_COMMENTARY, uuid='')],
+            group_id='g',
+            episode_uuid='ep-1',
         )
 
         graphiti.bulk_remove_edges.assert_not_awaited()
@@ -191,10 +182,10 @@ class TestRemoveCorroborationCommentaryEdges:
 
     @pytest.mark.asyncio
     async def test_each_removal_is_logged_with_its_fact(self, caplog) -> None:
-        graphiti = edge_remover()
+        graphiti = RecordingEdgeRemover()
         minted = [
-            MockEdge(fact=COMMENTARY_FACT, uuid='e-corr'),
-            MockEdge(fact=DUPLICATE_COMMENTARY_FACT, uuid='e-dup'),
+            MockEdge(fact=MIGRATION_PREMISE_COMMENTARY, uuid='e-corr'),
+            MockEdge(fact=DUPLICATE_NODE_COMMENTARY, uuid='e-dup'),
             MockEdge(fact=HOLDING_FACT, uuid='e-hold'),
         ]
 
@@ -213,7 +204,7 @@ class TestRemoveCorroborationCommentaryEdges:
         assert len(messages) == 2, messages
         for message, (uuid, fact) in zip(
             messages,
-            [('e-corr', COMMENTARY_FACT), ('e-dup', DUPLICATE_COMMENTARY_FACT)],
+            [('e-corr', MIGRATION_PREMISE_COMMENTARY), ('e-dup', DUPLICATE_NODE_COMMENTARY)],
             strict=True,
         ):
             for expected in (uuid, 'ep-audit', 'g-audit', fact):
@@ -221,12 +212,12 @@ class TestRemoveCorroborationCommentaryEdges:
 
     @pytest.mark.asyncio
     async def test_a_backend_failure_propagates(self) -> None:
-        graphiti = edge_remover(side_effect=RuntimeError('falkor down'))
+        graphiti = RecordingEdgeRemover(side_effect=RuntimeError('falkor down'))
 
         with pytest.raises(RuntimeError, match='falkor down'):
             await remove_corroboration_commentary_edges(
                 graphiti,
-                [MockEdge(fact=COMMENTARY_FACT, uuid='e-corr')],
+                [MockEdge(fact=MIGRATION_PREMISE_COMMENTARY, uuid='e-corr')],
                 group_id='g',
                 episode_uuid='ep-1',
             )

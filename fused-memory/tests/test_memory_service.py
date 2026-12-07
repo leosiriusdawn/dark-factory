@@ -9,6 +9,7 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from _corroboration_specimens import MIGRATION_PREMISE_COMMENTARY, TASK_ID_FINDING_COMMENTARY
 from _episode_identity_fixtures import BACKEND_METHODS, quiet_graphiti
 from _fm_helpers import (
     MockAddEpisodeResult,
@@ -1074,7 +1075,7 @@ class TestCorroborationCommentaryWritePath:
     """A Graphiti write's minted corroboration commentary is removed inside the queued write."""
 
     @pytest.mark.asyncio
-    async def test_a_decisions_and_rationale_memory_loses_its_commentary_edge(self, service):
+    async def test_a_decisions_and_rationale_memory_write_runs_the_commentary_pass(self, service):
         await service.add_memory(
             content=(
                 "Decompose of the referent PRD: the task_id '3105' corroborates the finding "
@@ -1088,8 +1089,7 @@ class TestCorroborationCommentaryWritePath:
         _quiet_identity_backend(service.graphiti)
         service.graphiti.add_episode = AsyncMock(return_value=MockAddEpisodeResult(
             edges=[
-                MockEdge(fact="The task_id '3105' corroborates the finding related to task_id '5080'.",
-                         uuid='e-corr', episodes=['ep-df'],
+                MockEdge(fact=TASK_ID_FINDING_COMMENTARY, uuid='e-corr', episodes=['ep-df'],
                          source_node_uuid='n-3105', target_node_uuid='n-5080'),
                 MockEdge(fact='Task 5081 verifies referents at write time.',
                          uuid='e-hold', episodes=['ep-df'],
@@ -1103,21 +1103,16 @@ class TestCorroborationCommentaryWritePath:
         service.graphiti.bulk_remove_edges.assert_awaited_once_with(['e-corr'], group_id='test')
 
     @pytest.mark.asyncio
-    async def test_an_episode_loses_its_commentary_edge(self, service):
+    async def test_an_episode_write_runs_the_commentary_pass(self, service):
         await service.add_episode(
-            content=(
-                "Consolidation of the autopilot_video graph: Task 652's open migration premise "
-                "is corroborated by Task 655's fragmentation premise."
-            ),
+            content=f'Consolidation of the autopilot_video graph: {MIGRATION_PREMISE_COMMENTARY}',
             project_id='test',
         )
         [(value, _)] = enqueued(service.durable_queue.enqueue)
         _quiet_identity_backend(service.graphiti)
         service.graphiti.add_episode = AsyncMock(return_value=MockAddEpisodeResult(
             edges=[
-                MockEdge(fact="Task 652's open migration premise is corroborated by Task 655's "
-                              'fragmentation premise.',
-                         uuid='e-corr', episodes=['ep-av'],
+                MockEdge(fact=MIGRATION_PREMISE_COMMENTARY, uuid='e-corr', episodes=['ep-av'],
                          source_node_uuid='n-652', target_node_uuid='n-655'),
             ],
             episode=types.SimpleNamespace(uuid='ep-av'),
@@ -1221,8 +1216,7 @@ class TestDualWriteCallback:
     @pytest.mark.asyncio
     async def test_corroboration_commentary_is_not_copied_into_mem0(self, service):
         result = MockAddEpisodeResult(entity_edges=[
-            MockEdge(fact="Task 652's open migration premise is corroborated by Task 655's "
-                          'fragmentation premise.'),
+            MockEdge(fact=MIGRATION_PREMISE_COMMENTARY),
             MockEdge(fact='Redis uses port 6379'),
         ])
 
@@ -1238,8 +1232,7 @@ class TestDualWriteCallback:
     ):
         service.graphiti.refresh_entity_summary = AsyncMock(return_value={})
         result = MockAddEpisodeResult(entity_edges=[
-            MockEdge(fact="Task 652's open migration premise is corroborated by Task 655's "
-                          'fragmentation premise.',
+            MockEdge(fact=MIGRATION_PREMISE_COMMENTARY,
                      uuid='e-corr', source_node_uuid='n-652', target_node_uuid='n-655'),
         ])
 

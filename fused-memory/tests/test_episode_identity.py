@@ -11,6 +11,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
+from _corroboration_specimens import (
+    DUPLICATE_NODE_COMMENTARY,
+    HOLDING_FACT,
+    MIGRATION_PREMISE_COMMENTARY,
+)
 from _episode_identity_fixtures import (
     awaited_backend_methods,
     build_reconciler,
@@ -338,7 +343,7 @@ class TestTheWritePathDrivesTheReconciler:
 
 
 def _episode_touching_every_pass() -> MockAddEpisodeResult:
-    """One write whose shape triggers each pass but the corroboration-commentary removal once."""
+    """One write whose shape triggers every pass except the corroboration-commentary removal, each once."""
     stamp = datetime(2026, 1, 1, tzinfo=UTC)
     return MockAddEpisodeResult(
         edges=[
@@ -364,6 +369,8 @@ def _episode_touching_every_pass() -> MockAddEpisodeResult:
 
 
 #: The first backend call each pass makes on _episode_touching_every_pass, in pass order.
+#: The corroboration-commentary removal runs before all of these; its position is pinned by
+#: TestCorroborationCommentaryPass::test_later_passes_read_the_write_without_the_removed_edges.
 _PASS_ORDER = [
     'bulk_remove_edges',                    # edge dedup
     'update_edge',                          # dependency restore, then sibling restore
@@ -508,16 +515,6 @@ def reconciler(graphiti):
     return build_reconciler(graphiti)
 
 
-_COMMENTARY_FACT = (
-    "Task 652's open migration premise is corroborated by Task 655's fragmentation premise."
-)
-_DUPLICATE_COMMENTARY_FACT = (
-    "Task 655's fragmentation premise is corroborated by the duplicate node "
-    "'autopilot_video task 452'."
-)
-_HOLDING_FACT = 'Task 655 merges the task 452 duplicate into the canonical node.'
-
-
 def _commentary_write(*edges: MockEdge) -> MockAddEpisodeResult:
     return MockAddEpisodeResult(edges=list(edges), episode=SimpleNamespace(uuid='ep-c'))
 
@@ -530,9 +527,9 @@ class TestCorroborationCommentaryPass:
         self, graphiti, reconciler,
     ):
         result = _commentary_write(
-            MockEdge(fact=_COMMENTARY_FACT, uuid='e-corr', episodes=['ep-c'],
+            MockEdge(fact=MIGRATION_PREMISE_COMMENTARY, uuid='e-corr', episodes=['ep-c'],
                      source_node_uuid='n-652', target_node_uuid='n-655'),
-            MockEdge(fact=_HOLDING_FACT, uuid='e-hold', episodes=['ep-c'],
+            MockEdge(fact=HOLDING_FACT, uuid='e-hold', episodes=['ep-c'],
                      source_node_uuid='n-655', target_node_uuid='n-452'),
         )
 
@@ -547,9 +544,10 @@ class TestCorroborationCommentaryPass:
         self, graphiti, reconciler,
     ):
         result = _commentary_write(
-            MockEdge(fact=_COMMENTARY_FACT, uuid='e-dedupe-hit', episodes=['ep-old', 'ep-c'],
+            MockEdge(fact=MIGRATION_PREMISE_COMMENTARY, uuid='e-dedupe-hit',
+                     episodes=['ep-old', 'ep-c'],
                      source_node_uuid='n-652', target_node_uuid='n-655'),
-            MockEdge(fact=_DUPLICATE_COMMENTARY_FACT, uuid='e-invalidated', episodes=['ep-old'],
+            MockEdge(fact=DUPLICATE_NODE_COMMENTARY, uuid='e-invalidated', episodes=['ep-old'],
                      source_node_uuid='n-655', target_node_uuid='n-452',
                      invalid_at=datetime(2026, 1, 1, tzinfo=UTC)),
         )
@@ -565,9 +563,9 @@ class TestCorroborationCommentaryPass:
     ):
         graphiti.bulk_remove_edges = AsyncMock(return_value=2)
         result = _commentary_write(
-            MockEdge(fact=_DUPLICATE_COMMENTARY_FACT, uuid='8aafae39', episodes=['ep-c'],
+            MockEdge(fact=DUPLICATE_NODE_COMMENTARY, uuid='8aafae39', episodes=['ep-c'],
                      source_node_uuid='n-655', target_node_uuid='n-452'),
-            MockEdge(fact=_DUPLICATE_COMMENTARY_FACT, uuid='28b95c1a', episodes=['ep-c'],
+            MockEdge(fact=DUPLICATE_NODE_COMMENTARY, uuid='28b95c1a', episodes=['ep-c'],
                      source_node_uuid='n-655', target_node_uuid='n-452'),
         )
 
@@ -585,7 +583,7 @@ class TestCorroborationCommentaryPass:
     ):
         graphiti.bulk_remove_edges = AsyncMock(side_effect=RuntimeError('falkor down'))
         result = _commentary_write(
-            MockEdge(fact=_COMMENTARY_FACT, uuid='e-corr', episodes=['ep-c'],
+            MockEdge(fact=MIGRATION_PREMISE_COMMENTARY, uuid='e-corr', episodes=['ep-c'],
                      source_node_uuid='n-652', target_node_uuid='n-655'),
             MockEdge(fact='priority override TTL is 2h', uuid='e-ttl', episodes=['ep-c'],
                      source_node_uuid='n-ttl', target_node_uuid='n-v'),
