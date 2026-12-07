@@ -5929,32 +5929,39 @@ class VerifyScopeReapReport:
 
     reaped: tuple[str, ...] = ()
     survivors: tuple[str, ...] = ()
+    unconfirmed: tuple[str, ...] = ()
     enumeration_failure: SystemctlOutcome | None = None
 
 
-async def _scope_is_gone(unit: str) -> bool:
-    """Best-effort liveness probe: ``True`` iff ``systemctl --user is-active``
-    reports *unit* is no longer active (``inactive`` / ``failed`` / unknown),
-    ``False`` if it is still ``active`` (or mid-transition).
+class ScopeLiveness(StrEnum):
+    GONE = 'gone'
+    ACTIVE = 'active'
+    UNKNOWN = 'unknown'
 
-    Used by :func:`reap_leftover_verify_scopes` to CONFIRM a reap rather than
-    assume it: :func:`_kill_cgroup_scope` is best-effort and can leave a
-    genuinely un-killable scope alive, so a startup crash-recovery sweep must
-    verify before it reports a scope reaped.  Fully fail-soft — if the probe
-    itself cannot be run (systemctl absent, timeout, manager fault) it returns
-    ``True`` (assume gone) so the sweep degrades no worse than the previous
-    unconditional behaviour and a systemd fault never blocks startup.
+
+_SCOPE_GONE_STATES = frozenset({'inactive', 'failed'})
+_SCOPE_ACTIVE_STATES = frozenset({
+    'active', 'activating', 'deactivating', 'reloading', 'refreshing', 'maintenance',
+})
+
+
+def _scope_liveness(probe: SystemctlOutcome) -> ScopeLiveness:
+    """Classify a ``systemctl --user is-active`` *probe* by the state it printed.
+
+    The token decides, not the rc: is-active exits 3 for an inactive unit and
+    4 for a GC'd or unknown one, printing ``inactive`` either way.  A probe
+    that printed no known state (it failed, or systemd grew a new state)
+    cannot confirm anything and is UNKNOWN.
     """
-    with contextlib.suppress(Exception):
-        p = await asyncio.create_subprocess_exec(
-            'systemctl', '--user', 'is-active', unit,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        out, _ = await asyncio.wait_for(p.communicate(), 10)
-        state = out.decode('utf-8', 'replace').strip() if out else ''
-        return state not in ('active', 'activating', 'deactivating')
-    return True
+    if probe.error is not None:
+        return ScopeLiveness.UNKNOWN
+    lines = probe.stdout.splitlines()
+    state = lines[0].strip() if lines else ''
+    if state in _SCOPE_GONE_STATES:
+        return ScopeLiveness.GONE
+    if state in _SCOPE_ACTIVE_STATES:
+        return ScopeLiveness.ACTIVE
+    return ScopeLiveness.UNKNOWN
 
 
 def _tagged_scope_units(listing: str, tag: str) -> tuple[str, ...]:
@@ -5981,8 +5988,10 @@ async def reap_leftover_verify_scopes(project_root: Path) -> VerifyScopeReapRepo
     controller died but the scope's cgroup subtree — bash → cargo → rustc —
     lives on).  Run once before the first dispatch, this sweep enumerates and
     reaps ONLY this project's leftovers and returns a report.  ``reaped``
-    holds the scopes CONFIRMED gone after the reap; a scope that survives the
-    attempt goes to ``survivors`` and is logged at WARNING.
+    holds only the scopes an ``is-active`` probe CONFIRMED gone after the
+    reap.  A scope the probe shows still active goes to ``survivors``, and one
+    the probe cannot classify (it failed, or printed no known state) goes to
+    ``unconfirmed``; both are logged at WARNING.
 
     Cross-project safety: every ``orchestrator-*.service`` unit shares ONE
     per-user ``systemctl --user`` session, so ``df-verify-*.scope`` is a single
@@ -6016,12 +6025,21 @@ async def reap_leftover_verify_scopes(project_root: Path) -> VerifyScopeReapRepo
         return VerifyScopeReapReport(enumeration_failure=listing)
     reaped: list[str] = []
     survivors: list[str] = []
+    unconfirmed: list[str] = []
+    unconfirmed_probes: list[SystemctlOutcome] = []
     for unit in _tagged_scope_units(listing.stdout, tag):
         await _kill_cgroup_scope(unit)
-        if await _scope_is_gone(unit):
-            reaped.append(unit)
-        else:
-            survivors.append(unit)
+        probe = await run_systemctl_user(
+            'is-active', unit, timeout_secs=_SCOPE_PROBE_TIMEOUT_SECS,
+        )
+        match _scope_liveness(probe):
+            case ScopeLiveness.GONE:
+                reaped.append(unit)
+            case ScopeLiveness.ACTIVE:
+                survivors.append(unit)
+            case ScopeLiveness.UNKNOWN:
+                unconfirmed.append(unit)
+                unconfirmed_probes.append(probe)
     if survivors:
         logger.warning(
             'Verify-scope reaper: %d leftover scope(s) survived the reap '
@@ -6029,7 +6047,18 @@ async def reap_leftover_verify_scopes(project_root: Path) -> VerifyScopeReapRepo
             len(survivors),
             ', '.join(survivors),
         )
-    return VerifyScopeReapReport(reaped=tuple(reaped), survivors=tuple(survivors))
+    if unconfirmed:
+        logger.warning(
+            'Verify-scope reaper: %d leftover scope(s) could not be confirmed '
+            'gone after the reap attempt and were not counted as reaped: %s',
+            len(unconfirmed),
+            '; '.join(probe.describe() for probe in unconfirmed_probes),
+        )
+    return VerifyScopeReapReport(
+        reaped=tuple(reaped),
+        survivors=tuple(survivors),
+        unconfirmed=tuple(unconfirmed),
+    )
 
 
 # The orchestrator's own control-plane env namespace.  ``OrchestratorConfig`` is
