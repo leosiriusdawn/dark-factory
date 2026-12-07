@@ -6342,8 +6342,8 @@ class MemoryService:
         Delegates to GraphitiBackend.reassign_edge(), which moves ONE end
         (``which_end='source'`` or ``'target'``) of the edge onto
         ``new_endpoint_uuid`` via an atomic uuid-preserving CREATE-new +
-        DELETE-old, preserving the fact, fact_embedding, valid_at/invalid_at/
-        expired_at, created_at, group_id, episodes, and the edge uuid, then
+        DELETE-old, carrying every stored property by the relocation rule
+        (``backends/relates_to_schema.py::relocation_set_clause``), then
         refreshes the two affected endpoint summaries. Journals the operation
         and emits a memory_updated event (mirroring update_edge).
 
