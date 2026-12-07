@@ -358,17 +358,18 @@ with that owner and the owner still reads cancelled or gone
 the class-2 age backstop skips the row (`orchestrator/src/orchestrator/flake_health.py::non_convergence_candidates`),
 and `orchestrator flake-ledger` shows the row ACCEPTED with its ruling and counts it as `accepted=`, not
 as `over_age=` or `owner_closed=`. A recurrence still replaces the owner through `open_debt`, so the
-acceptance stops covering the row and the row is a backstop candidate again. That alone files nothing.
-The row keeps its cycle and its `opened_at`, and the backstop files one record per cycle
-(`orchestrator/src/orchestrator/flake_health.py::non_convergence_sentinel`, keyed on `test_id` and
-`open_count`). A record already filed for that cycle, pending, resolved or dismissed, still covers it.
-So a recurrence past T is reported at the next pass, naming the fresh owner, only when no record has
-covered that cycle yet. A cycle that alarmed before it was accepted stays silent in the sweep however
-long the replacement owner stalls. That includes the ten rows accepted after their 2026-12-07
-dismissals (task 13133). The report still shows such a row `OVER-AGE`. Making a stalled replacement
-owner re-alarm would mean keying the record on the owner as well; that is a separate decision. A
-cancelled owner with no acceptance, an acceptance of another cycle or owner, and an owner set back to
-live still alarm, under the same one-record-per-cycle rule. A failed owner read honours no
+acceptance stops covering the row and the row is a backstop candidate again. (Amended 2026-12-07,
+task 13174, Leo's ruling on esc-13142-2, option B.) The backstop files one record per cycle and owner
+(`orchestrator/src/orchestrator/flake_health.py::non_convergence_sentinel`, keyed on `test_id`,
+`open_count` and `owner_task_id`). A record filed for that cycle and owner, whether pending, resolved
+or dismissed, still covers it. The row keeps its cycle's age (`opened_at`), so a replacement owner in an
+over-age cycle is reported at the next pass, naming it, even when the cycle alarmed before. That
+includes the ten rows accepted after their 2026-12-07 dismissals (task 13133). A record filed before
+the owner keying covers only the owner its evidence names
+(`orchestrator/src/orchestrator/flake_health.py::_pre_owner_cover`). That cover can be deleted once
+no open `flake_debt` row still has the test, cycle and owner of a record filed before task 13174. A cancelled owner with no
+acceptance, an acceptance of another cycle or owner, and an owner set back to live still alarm, under
+the same one-record-per-cycle-and-owner rule. A failed owner read honours no
 acceptance: the report renders the row as it would without one, and the sweep files no class-2 record
 in that pass. The coupling rule is unchanged: the verb writes the ledger only, never task state.
 
@@ -578,7 +579,7 @@ Task λ's observable signal is this table passing end-to-end.
 | B7 | Invariant holds at first suppression | test T suppressed, no prior debt | `flake_debt` row for T with `opened_at` set and `owner_task_id` naming a **non-terminal** task that `get_task` returns |
 | B8 | Invariant re-corroborates rather than trusting the row | debt row's `owner_task_id` names a now-**terminal** task | A fresh de-flake task is filed and the row re-pointed; no duplicate filed while one is genuinely open |
 | B9 | Recurrence fires at L2 | T resolved, then re-enters debt | `open_count == 2`; L2 escalation flagged `regressed_after_resolution` **citing `prior_resolving_commit`** |
-| B10 | Age backstop fires | debt open longer than `T = 3d` | Exactly one L2 per debt row per window (sentinel dedup); hot-reloading T re-evaluates without a restart |
+| B10 | Age backstop fires | debt open longer than `T = 3d` | Exactly one L2 per debt row per cycle and owner (sentinel dedup); hot-reloading T re-evaluates without a restart |
 | B11 | Systemic beats per-test | N distinct tests suppressed inside the window, PSI saturated | **One** class-3 escalation, not N class-2 ones |
 | B12 | Ledger failure never fails a merge | ledger DB unwritable | Verify/merge outcome byte-identical to a ledger-less run; the failure is logged loudly |
 | B13 | Wire skew is safe | dispatcher new, remote old (field absent) | `flake_suppression is None`; no suppression, no row, no crash |

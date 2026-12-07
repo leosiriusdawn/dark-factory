@@ -95,10 +95,24 @@ def _token(text: str) -> str:
 
 
 @dataclass(frozen=True)
+class RecordCover:
+    """Which existing records answer an alarm: those filed under *sentinel* and, when
+    *evidence_ref* is set, carrying an evidence entry whose ``ref`` equals it."""
+
+    sentinel: str
+    evidence_ref: str | None = None
+
+    def admits(self, esc: Escalation) -> bool:
+        return self.evidence_ref is None or any(
+            entry.get('ref') == self.evidence_ref for entry in esc.evidence
+        )
+
+
+@dataclass(frozen=True)
 class HealthAlarm:
     """One ledger-health condition, ready to file.  *sentinel* is the record's task_id
-    and the dedup key: one record per subject per window.  A record of any
-    *also_covered_by* sentinel answers the alarm too."""
+    and the dedup key: one record per subject per window.  A record that any
+    *also_covered_by* cover admits answers the alarm too."""
 
     category: EscalationCategory
     sentinel: str
@@ -106,7 +120,18 @@ class HealthAlarm:
     detail: str
     suggested_action: str
     evidence: tuple[EvidenceEntry, ...]
-    also_covered_by: tuple[str, ...] = ()
+    also_covered_by: tuple[RecordCover, ...] = ()
+
+    @property
+    def covers(self) -> tuple[RecordCover, ...]:
+        return _alarm_covers(self.sentinel, self.also_covered_by)
+
+
+def _alarm_covers(
+    sentinel: str, also_covered_by: tuple[RecordCover, ...],
+) -> tuple[RecordCover, ...]:
+    """Every cover that answers an alarm filed under *sentinel*."""
+    return (RecordCover(sentinel), *also_covered_by)
 
 
 @dataclass(frozen=True)
@@ -218,7 +243,7 @@ def _systemic_alarm(call_site: str, sy: SystemicCounter, peak_start: datetime) -
                 'ref': 'orchestrator flake-ledger',
             },
         ),
-        also_covered_by=(f'{stem}{bucket - 1}',),
+        also_covered_by=(RecordCover(f'{stem}{bucket - 1}'),),
     )
 
 
@@ -265,9 +290,38 @@ def non_convergence_candidates(report: FlakeLedgerReport) -> list[DebtReportRow]
     ]
 
 
-def non_convergence_sentinel(debt: DebtRow) -> str:
-    """The class-2 record's task_id: one record per debt row per cycle."""
+def _cycle_sentinel(debt: DebtRow) -> str:
+    """The class-2 task_id before task 13174 keyed it on the owner: one per debt cycle."""
     return f'flake-ledger-non-convergence-{_token(debt.test_id)}-cycle-{debt.open_count}'
+
+
+def non_convergence_sentinel(debt: DebtRow) -> str:
+    """The class-2 record's task_id: one record per debt row per cycle and owner."""
+    cycle = _cycle_sentinel(debt)
+    if debt.owner_task_id is None:
+        return f'{cycle}-unowned'
+    return f'{cycle}-owner-{_token(debt.owner_task_id)}'
+
+
+def _owner_ref(owner_task_id: str | None) -> str:
+    """The class-2 record's evidence ``ref`` naming the owner it was filed for."""
+    return f'owner_task_id={owner_task_id or "none"}'
+
+
+def _pre_owner_cover(debt: DebtRow) -> RecordCover:
+    """Covers records filed before task 13174 keyed the identity on the owner, which name
+    their owner only in that evidence ref."""
+    return RecordCover(_cycle_sentinel(debt), evidence_ref=_owner_ref(debt.owner_task_id))
+
+
+def _non_convergence_also_covered_by(debt: DebtRow) -> tuple[RecordCover, ...]:
+    return (_pre_owner_cover(debt),)
+
+
+def _non_convergence_covers(debt: DebtRow) -> tuple[RecordCover, ...]:
+    """Every cover that answers *debt*'s class-2 alarm: the pre-filter's set, and the
+    alarm's ``covers`` at filing, from the same two parts."""
+    return _alarm_covers(non_convergence_sentinel(debt), _non_convergence_also_covered_by(debt))
 
 
 async def _same_open_cycle(db_path: Path, debt: DebtRow) -> DebtRow | None:
@@ -327,9 +381,10 @@ def _non_convergence_alarm(
                     f'owner {owner_text}'
                 ),
                 'measured_at': f'opened_at={debt.opened_at}; read at {now.isoformat()}',
-                'ref': f'owner_task_id={debt.owner_task_id or "none"}',
+                'ref': _owner_ref(debt.owner_task_id),
             },
         ),
+        also_covered_by=_non_convergence_also_covered_by(debt),
     )
 
 
@@ -392,15 +447,24 @@ class _PassFiler:
         self._deduped = 0
 
     def _covered(
-        self, queue: EscalationQueue, sentinels: tuple[str, ...], category: EscalationCategory,
+        self, queue: EscalationQueue, covers: tuple[RecordCover, ...],
+        category: EscalationCategory,
     ) -> bool:
-        """A pending L2 or an own terminal record of any of *sentinels* already answers the
-        alarm: a resolved record still covers its window, or the next pass would re-file it."""
-        return any(
-            any(esc.level == 2 for esc in self._pending.get(sentinel, ()))
-            or queue.newest_terminal_by_task(sentinel, category, _is_own_record) is not None
-            for sentinel in sentinels
+        """A pending L2 or an own terminal record that any of *covers* admits already
+        answers the alarm: a resolved record still covers its window, or the next pass
+        would re-file it."""
+        return any(self._covered_by(queue, cover, category) for cover in covers)
+
+    def _covered_by(
+        self, queue: EscalationQueue, cover: RecordCover, category: EscalationCategory,
+    ) -> bool:
+        pending = self._pending.get(cover.sentinel, ())
+        if any(esc.level == 2 and cover.admits(esc) for esc in pending):
+            return True
+        terminal = queue.newest_terminal_by_task(
+            cover.sentinel, category, lambda esc: _is_own_record(esc) and cover.admits(esc),
         )
+        return terminal is not None
 
     def uncovered(self, rows: list[DebtReportRow]) -> list[DebtReportRow]:
         """The class-2 *rows* no record covers yet; the covered ones count as deduped."""
@@ -411,7 +475,7 @@ class _PassFiler:
             row for row in rows
             if not self._covered(
                 queue,
-                (non_convergence_sentinel(row.debt),),
+                _non_convergence_covers(row.debt),
                 EscalationCategory.FLAKE_LEDGER_NON_CONVERGENCE,
             )
         ]
@@ -432,7 +496,7 @@ class _PassFiler:
                 alarm.summary,
             )
             return
-        if self._covered(self._queue, (alarm.sentinel, *alarm.also_covered_by), alarm.category):
+        if self._covered(self._queue, alarm.covers, alarm.category):
             self._deduped += 1
             return
         self._queue.submit(
