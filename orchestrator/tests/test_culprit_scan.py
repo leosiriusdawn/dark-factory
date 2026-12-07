@@ -7,6 +7,9 @@ The repos come from ``_culprit_scan_repo.py``; every test also checks that no
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import re
+import sqlite3
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -23,12 +26,22 @@ from _culprit_scan_repo import (
     probe_id,
     scan_worktrees,
     sessions,
+    write_project_config,
 )
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT, wait_responsive
-from shared.merge_evidence import Check, CheckKind
+from shared.merge_evidence import (
+    Check,
+    CheckKind,
+    Evidence,
+    FailingChecks,
+    ScanBlocker,
+    VerdictFacts,
+)
+from shared.project_layout import runs_db
 
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
-from orchestrator.merge_lane import culprit_scan
+from orchestrator.merge_lane import culprit_scan, tested_tree
 from orchestrator.merge_lane.culprit_scan import (
     CheckStatus,
     MemberVerdict,
@@ -38,6 +51,9 @@ from orchestrator.merge_lane.culprit_scan import (
     TreeProblem,
     TreeRun,
 )
+from orchestrator.merge_lane.observation import write_merge_observation
+from orchestrator.merge_lane.tested_tree import TreeMember
+from orchestrator.verify_evidence import UnitOutcome, UnitTier, VerifyUnit
 
 pytestmark = [
     pytest.mark.xdist_group('culprit_scan_real_pytest'),
@@ -513,3 +529,165 @@ class TestSideBySide:
         for position, first in enumerate(firsts, start=1):
             assert sum(1 for o in firsts if o.end_ns < first.start_ns) >= position - 4
         assert scan_worktrees(git_ops) == ()
+
+
+T_EITHER_MODULE = _check(probe_id('t', module=None))
+
+
+def _tested_tree(root: str, batch: Batch) -> tested_tree.TestedTree:
+    """A batch built on main, its members ``r1``..``rN`` of tasks ``t1``..``tN``."""
+    return tested_tree.TestedTree(
+        base_commit=root,
+        root_commit=root,
+        members=tuple(
+            TreeMember(request_id=f'r{i}', task_id=f't{i}', merge_commit=merge, tip=tip, own=True)
+            for i, (tip, merge) in enumerate(zip(batch.member_tips, batch.merge_commits, strict=True), start=1)
+        ),
+    )
+
+
+def _red(*checks: Check, blocker: ScanBlocker | None = None) -> VerdictFacts:
+    return VerdictFacts(Evidence.RED, None, FailingChecks(checks, True, blocker), 600.0, 'workstation')
+
+
+def _observe(root: Path, tree: tested_tree.TestedTree, facts: VerdictFacts) -> str:
+    store = EventStore(runs_db(root), run_id='culprit-scan-test')
+    observation_id = write_merge_observation(
+        store, task_id=tree.owner.task_id, request_id=tree.owner.request_id,
+        merge_commit=tree.verified_commit, tree=tree, facts=facts,
+    )
+    assert observation_id is not None
+    return observation_id
+
+
+def _record_red_verify(root: Path, tree: tested_tree.TestedTree, red_module: str) -> None:
+    unit = VerifyUnit(unit=f'module:{red_module}:test', tier=UnitTier.MODULE, key=None, outcome=UnitOutcome.RAN_RED)
+    EventStore(runs_db(root), run_id='culprit-scan-test').emit(
+        EventType.merge_verify,
+        task_id=tree.owner.task_id,
+        data={'merge_sha': tree.verified_commit, 'passed': False, 'units': [unit.to_dict()]},
+    )
+
+
+def _event_count(root: Path) -> int:
+    with contextlib.closing(sqlite3.connect(runs_db(root))) as conn:
+        return conn.execute('SELECT COUNT(*) FROM events').fetchone()[0]
+
+
+def _tree_blocks(out: str) -> dict[str, list[str]]:
+    """Each ``tree <name>: ...`` header of the report with the indented lines under it."""
+    blocks: dict[str, list[str]] = {}
+    current: list[str] | None = None
+    for line in out.splitlines():
+        if line.startswith('tree '):
+            current = blocks.setdefault(line.removeprefix('tree ').partition(':')[0], [line])
+        elif line.startswith('  ') and current is not None:
+            current.append(line.strip())
+        else:
+            current = None
+    return blocks
+
+
+def _main(root: Path, config: Path, observation_id: str) -> int:
+    return culprit_scan.main([observation_id, '--project-root', str(root), '--config', str(config)])
+
+
+@pytest.mark.large
+class TestCommand:
+    """``python -m orchestrator.merge_lane.culprit_scan <observation id>``: it scans and reports, and changes nothing."""
+
+    def test_it_reports_each_tree_and_the_verdict(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        repo = init_scan_repo(tmp_path / 'repo', lib=True)
+        root = repo.git('rev-parse', 'HEAD')
+        tips = [
+            repo.member_branch('m1', root, {'m1.txt': '1\n'}),
+            repo.member_branch('m2', root, {'bad_t.txt': 'breaks test_t\n'}),
+            repo.member_branch('m3', root, {'m3.txt': '3\n'}),
+        ]
+        tree = _tested_tree(root, repo.build_batch(root, tips))
+        config = write_project_config(repo.path, lib=True)
+        monkeypatch.setenv('ORCH_CONFIG_PATH', str(config))
+        observation_id = _observe(repo.path, tree, _red(T_EITHER_MODULE))
+        _record_red_verify(repo.path, tree, 'pkg')
+        rows_before = _event_count(repo.path)
+
+        assert _main(repo.path, config, observation_id) == 0
+
+        out = capsys.readouterr().out
+        blocks = _tree_blocks(out)
+        assert list(blocks) == ['root', 'tip', 'r1', 'r2', 'r3']
+        for name, block in blocks.items():
+            assert re.fullmatch(rf'tree {name}: ok, \d+\.\d+s', block[0]), block[0]
+        test_id = T_EITHER_MODULE.test_id
+        assert blocks['root'][1:] == [f'{test_id}: pass']
+        assert blocks['r2'][1] == f'{test_id}: fail, confirm fail'
+        assert blocks['r1'][1:] == [f'{test_id}: pass']
+        assert 'outcome: attributed' in out.splitlines()
+        assert {'r1: cleared', f'r2: culprit for {test_id}', 'r3: cleared'} <= {line.strip() for line in out.splitlines()}
+        assert _event_count(repo.path) == rows_before
+        assert scan_worktrees(GitOps(make_config(repo.path).git, repo.path)) == ()
+
+
+@pytest.mark.medium
+class TestCommandRefusals:
+    """What the command will not scan: exit 1 and a message naming the cause; nothing is run."""
+
+    @staticmethod
+    def _project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+        root = tmp_path / 'project'
+        root.mkdir()
+        config = write_project_config(root)
+        monkeypatch.setenv('ORCH_CONFIG_PATH', str(config))
+        EventStore(runs_db(root), run_id='culprit-scan-test')
+        return root, config
+
+    @staticmethod
+    def _tree(root_commit: str | None = 'a' * 40) -> tested_tree.TestedTree:
+        return tested_tree.TestedTree(
+            base_commit='b' * 40 if root_commit is None else root_commit,
+            root_commit=root_commit,
+            members=(TreeMember(request_id='r1', task_id='t1', merge_commit='c' * 40, tip='d' * 40, own=True),),
+        )
+
+    def test_an_unknown_observation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        root, config = self._project(tmp_path, monkeypatch)
+
+        assert _main(root, config, 'no-such-observation') == 1
+
+        err = capsys.readouterr().err
+        assert 'no-such-observation' in err
+        assert 'a failed read' in err
+
+    def test_a_passing_observation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        root, config = self._project(tmp_path, monkeypatch)
+        observation_id = _observe(root, self._tree(), VerdictFacts(Evidence.PASS, None, None, 600.0, 'workstation'))
+
+        assert _main(root, config, observation_id) == 1
+
+        assert 'its evidence is pass' in capsys.readouterr().err
+
+    def test_a_red_with_a_blocker(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        root, config = self._project(tmp_path, monkeypatch)
+        observation_id = _observe(root, self._tree(), _red(T, blocker=ScanBlocker.UNSCOPED_GATE))
+
+        assert _main(root, config, observation_id) == 1
+
+        assert 'unscoped_gate' in capsys.readouterr().err
+
+    def test_a_tree_with_no_root(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        root, config = self._project(tmp_path, monkeypatch)
+        observation_id = _observe(root, self._tree(root_commit=None), _red(T))
+
+        assert _main(root, config, observation_id) == 1
+
+        assert 'no root' in capsys.readouterr().err

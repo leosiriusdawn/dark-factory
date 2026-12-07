@@ -27,6 +27,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+import yaml
 from _git_fixtures import RepoSeed, build_repo
 from _orch_helpers import env_resolving_running_interpreter, git_env_with_ceiling
 from df_pytest_isolation import git_redirect_env
@@ -45,6 +46,7 @@ __all__ = [
     'probe_id',
     'scan_worktrees',
     'sessions',
+    'write_project_config',
 ]
 
 SCAN_BAND = '_culpritscan-'
@@ -251,6 +253,28 @@ def make_config(repo: Path, *, preprovision_command: str = '') -> OrchestratorCo
         verify_cold_preprovision_command=preprovision_command,
         verify_env={'PATH': env_resolving_running_interpreter(os.environ)['PATH']},
     )
+
+
+def write_project_config(root: Path, *, lib: bool = False) -> Path:
+    """``<root>/dark-factory-orchestrator.yaml`` and each module's ``orchestrator.yaml``, as :func:`make_config` builds it.
+
+    Written into the checkout, untracked, so ``load_config`` discovers the
+    modules; write it after the last commit, since a commit adds every file.
+    """
+    for prefix in ('pkg', 'lib') if lib else ('pkg',):
+        (root / prefix).mkdir(parents=True, exist_ok=True)
+        (root / prefix / 'orchestrator.yaml').write_text(yaml.safe_dump({'test_command': 'pytest'}), encoding='utf-8')
+    path = root / 'dark-factory-orchestrator.yaml'
+    path.write_text(yaml.safe_dump({
+        'project_root': str(root),
+        'git': {'main_branch': 'main', 'branch_prefix': 'task/', 'remote': 'origin', 'worktree_dir': '.worktrees'},
+        'merge_verify_breadth': 'full',
+        'verify_admission_enabled': False,
+        'verify_cold_preprovision_command': '',
+        'verify_env': {'PATH': env_resolving_running_interpreter(os.environ)['PATH']},
+        'escalate_preexisting_main_break': False,
+    }), encoding='utf-8')
+    return path
 
 
 def scan_worktrees(git_ops: GitOps) -> tuple[str, ...]:
