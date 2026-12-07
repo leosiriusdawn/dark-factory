@@ -13,13 +13,14 @@ import logging
 import os
 import time
 from collections import Counter, deque
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import Enum, StrEnum
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, ClassVar, cast
 
+from escalation.abandon_children import AbandonDispositions, PreflightVerdict, TaskCancelArgs
 from escalation.actionable_l1 import actionable_l1s
 from escalation.categories import EscalationCategory
 from escalation.disposition import ExitKind
@@ -80,6 +81,7 @@ from shared.transcript_archive import (
 from shared.usage_gate import UsageGate
 
 from orchestrator import (
+    abandon_cascade,
     cross_repo_gate,
     delivered_check_owner,
     pure_gate_resolution,
@@ -278,6 +280,7 @@ from orchestrator.run_slots import DispatchScope, RunSlots
 from orchestrator.run_store import RunExitReason, RunStore
 from orchestrator.scheduled_deploy_settle import ScheduledDeploySettler
 from orchestrator.scheduler import (
+    CancelChildrenRejection,
     Scheduler,
     SchedulerCallbacks,
     SetTaskStatusRejected,
@@ -17386,6 +17389,13 @@ class Harness:
         if event:
             event.set()
 
+    def _spawn_background(self, coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
+        """Start *coro* on the running loop, held in ``_background_tasks`` until it ends."""
+        task = asyncio.get_running_loop().create_task(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
+
     def _schedule_coro_threadsafe(self, coro, *, label: str) -> None:
         """Schedule *coro* on the orchestrator event loop from any thread.
 
@@ -17417,9 +17427,7 @@ class Harness:
             running = None
 
         if running is not None:
-            t = running.create_task(coro)
-            self._background_tasks.add(t)
-            t.add_done_callback(self._background_tasks.discard)
+            self._spawn_background(coro)
             return
 
         loop = self._loop
@@ -17700,6 +17708,21 @@ class Harness:
                 escalation.id, action, escalation.task_id,
             )
             return
+        cascade_head = (
+            self._abandon_cascade_head(escalation, parent) if action == 'abandon' else None
+        )
+        if cascade_head is escalation:
+            self._schedule_coro_threadsafe(
+                self._abandon_cascade(escalation, effect.target_status),
+                label=f'abandon-cascade {escalation.id} target={effect.target_status}',
+            )
+            return
+        if cascade_head is not None:
+            logger.info(
+                'escalation %s: task %s is cancelled by the cascade arm of %s',
+                escalation.id, escalation.task_id, cascade_head.id,
+            )
+            return
         self._schedule_coro_threadsafe(
             self._action_teardown_and_set_status(
                 escalation.task_id, effect.target_status, action,
@@ -17708,11 +17731,44 @@ class Harness:
                     self._restart_recut_ruling(escalation, parent)
                     if action == 'restart' else None
                 ),
+                cancel=(
+                    TaskCancelArgs.from_record(escalation) if action == 'abandon' else None
+                ),
             ),
             label=(
                 f'action-teardown task {escalation.task_id} '
                 f'action={action} target={effect.target_status}'
             ),
+        )
+
+    @staticmethod
+    def _abandon_cascade_head(escalation, parent: Escalation | None) -> Escalation | None:
+        """The L2 whose cascade arm writes this abandon's statuses, or None for a lone record.
+
+        A cascade member's is its parent; an L2 with members is its own. The head's arm
+        cancels every cascade task children before parents (``_abandon_cascade``), so a
+        member's own callback writes nothing.
+        """
+        if parent is not None:
+            return parent
+        return escalation if escalation.members else None
+
+    async def _abandon_cascade(self, head: Escalation, target_status: str) -> None:
+        """Cancel every task *head*'s abandon covers, children before parents (PRD §4.12)."""
+        layers = await abandon_cascade.cascade_steps(
+            self.scheduler,
+            abandon_cascade.read_cascade_task_ids(self._escalation_queue, head),
+            children_json=head.children,
+            superseded_by=head.superseded_by,
+        )
+        await abandon_cascade.run_cascade(
+            layers,
+            cancel_one=lambda step: self._action_teardown_and_set_status(
+                step.task_id, target_status, 'abandon',
+                escalation_id=head.id, cancel=step.args,
+            ),
+            bound=self.scheduler.cancel_call_timeout,
+            spawn=self._spawn_background,
         )
 
     async def _action_teardown_and_set_status(
@@ -17723,6 +17779,7 @@ class Harness:
         *,
         escalation_id: str,
         recut: recut_ruling.RecutRuling | None = None,
+        cancel: TaskCancelArgs | None = None,
     ) -> None:
         """Async helper: execute a non-resume resolution action on a task.
 
@@ -17755,9 +17812,12 @@ class Harness:
             if the task transitions terminally between the recheck and the write.
           - park:    task must be non-terminal; target='blocked'.  Same TOCTOU note.
             Quiescence from the open L2 escalation (Fix #1b skip gate), not from status.
-          - abandon: task must be non-terminal; target='cancelled'.  SetTaskStatusRejected
-            is redundant here (cancelled is terminal and the scheduler's terminal-exit
-            gate would also catch it), but the recheck still avoids a no-op write.
+          - abandon: task must be non-terminal; target='cancelled'.  The write carries
+            ``cancel``'s cancel-with-children arguments.  A CancelChildrenRejection
+            leaves the status unchanged and skips the kill: the refusal is re-filed as
+            a born-at-L2 (``abandon_cascade.py::file_abandon_refusal``) so the
+            still-blocked task has an owner.  Any other SetTaskStatusRejected is
+            logged, and the recheck still avoids a no-op write.
 
         Suppression scope — why suppressing only 'blocked' writes is correct (C3.2):
           A workflow paused at an escalation-event wait has already written 'in-progress'
@@ -17847,7 +17907,24 @@ class Harness:
             self._action_teardown_tasks[task_id] += 1
         try:
             try:
-                await self.scheduler.set_task_status(task_id, target_status)
+                await self.scheduler.set_task_status(
+                    task_id, target_status, **(cancel.kwargs() if cancel else {}),
+                )
+            except CancelChildrenRejection as refusal:
+                logger.warning(
+                    'action-teardown %s: set_task_status(%s, %s) refused by the '
+                    'cancel-with-children gate (%s): re-filing for a human',
+                    action, task_id, target_status, refusal.code.value,
+                )
+                abandon_cascade.file_abandon_refusal(
+                    self._escalation_queue,
+                    refusal,
+                    task_id=task_id,
+                    escalation_id=escalation_id,
+                    event_store=self.event_store,
+                    filing_claimant_run_id=self._filing_claimant_run_id,
+                )
+                return
             except SetTaskStatusRejected as e:
                 logger.warning(
                     'action-teardown %s: set_task_status(%s, %s) rejected: %s',
@@ -18503,6 +18580,21 @@ class Harness:
         if self._locate_plan_artifacts(task_id) is None:
             return GrantDelivery.NO_PLAN_TO_WIDEN
         return None
+
+    def cancel_children_blocker(
+        self, task_ids: Sequence[str], dispositions: AbandonDispositions,
+    ) -> PreflightVerdict:
+        """Whether the gate would refuse an abandon's cancels of *task_ids*, the head first.
+
+        Called from ``escalation/server.py::resolve_issue`` on a FastMCP worker thread
+        before anything is written; it waits on this harness's loop for the cascade's
+        get_cancel_children views and fails closed
+        (``orchestrator/src/orchestrator/abandon_cascade.py::preflight_from_worker_thread``).
+        """
+        return abandon_cascade.preflight_from_worker_thread(
+            self._loop, self.scheduler, task_ids, dispositions,
+            timeout=abandon_cascade.PREFLIGHT_TIMEOUT_SECS,
+        )
 
     def _modules_locked_by(self, task_id: str) -> set[str]:
         """The module locks *task_id* holds in this process's lock table."""
