@@ -623,21 +623,59 @@ async def run_tree(
 # ---------------------------------------------------------------------------
 
 
-class _SharedLimit:
-    """A gate that admits up to *concurrency* trees at once, for their first runs and their confirms alike."""
+class _TreeGate:
+    """Up to *concurrency* trees share the scan; a tree's second run runs alone.
+
+    ``shared()`` admits a tree for its merge, provisioning and first run while
+    fewer than *concurrency* hold it and no second run is running or waiting,
+    so a waiting second run is never starved. ``alone()`` waits until no tree
+    holds ``shared()`` and no other second run is running. Each state change
+    is made before the notify that announces it.
+    """
 
     def __init__(self, concurrency: int) -> None:
-        self._slots = asyncio.Semaphore(concurrency)
+        self._concurrency = concurrency
+        self._changed = asyncio.Condition()
+        self._sharing = 0
+        self._waiting_alone = 0
+        self._alone = False
+
+    def _admits_shared(self) -> bool:
+        return self._sharing < self._concurrency and not self._alone and not self._waiting_alone
+
+    def _admits_alone(self) -> bool:
+        return not self._sharing and not self._alone
+
+    async def _announce(self) -> None:
+        async with self._changed:
+            self._changed.notify_all()
 
     @contextlib.asynccontextmanager
     async def shared(self) -> AsyncIterator[None]:
-        async with self._slots:
+        async with self._changed:
+            await self._changed.wait_for(self._admits_shared)
+            self._sharing += 1
+        try:
             yield
+        finally:
+            self._sharing -= 1
+            await self._announce()
 
     @contextlib.asynccontextmanager
     async def alone(self) -> AsyncIterator[None]:
-        async with self._slots:
+        async with self._changed:
+            self._waiting_alone += 1
+            try:
+                await self._changed.wait_for(self._admits_alone)
+            finally:
+                self._waiting_alone -= 1
+                self._changed.notify_all()
+            self._alone = True
+        try:
             yield
+        finally:
+            self._alone = False
+            await self._announce()
 
 
 def _fixed(mapping: Mapping[Check, _Target]) -> _Mapper:
@@ -700,6 +738,8 @@ async def run_scan(
     The checks are mapped to modules once, on the tip. The controls run one
     after the other; the members run only on the live checks, ``concurrency``
     at a time, starting in land order, and only when no control has a problem.
+    A member's second run starts when no other tree of the scan is running,
+    and a tree's budget does not count the wait for it.
     Returns the controls' runs, then the members' in land order; with no
     checkout of the tip to map on, one ``tip`` run with ``PROVISION_FAILED``.
     Every worktree is removed on every exit, a cancellation included.
@@ -719,7 +759,7 @@ async def run_scan(
     live = _live_checks(scan, controls)
     if not live:
         return tuple(controls)
-    gate = _SharedLimit(concurrency)
+    gate = _TreeGate(concurrency)
 
     async def run_member(member: ScanMember) -> TreeRun:
         spec = _member_spec(scan, member)
