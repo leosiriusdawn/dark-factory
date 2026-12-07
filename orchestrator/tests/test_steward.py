@@ -4101,26 +4101,28 @@ class TestEscalationInHand:
     async def _gated_loop(self, steward, pending):
         """Run the real loop with a gated agent invocation and an idle watcher.
 
-        Yields ``(started, release, relooked, channel)``: ``started`` is set
-        once the stubbed agent invocation is entered, ``release`` lets it
-        return a successful result, and ``relooked`` is set when the loop asks
+        Yields ``(started, release, relooked, channel, polled)``: ``started``
+        is set once the stubbed agent invocation is entered, ``release`` lets
+        it return a successful result, ``relooked`` is set when the loop asks
         for its next level-0 record after an outcome was published on
-        ``channel``.  ``get_by_task`` reports *pending* only until then, so the
-        loop does not re-handle it.
+        ``channel``, and ``polled`` is set on the loop's first level-0 lookup.
+        ``get_by_task`` reports *pending* only until an outcome is published,
+        so the loop does not re-handle it.
         """
         channel: asyncio.Queue = asyncio.Queue()
         steward.set_outcome_channel(channel)
         relooked = asyncio.Event()
+        polled = asyncio.Event()
         concluded = False
 
         def _pending(*args, **kwargs):
             nonlocal concluded
             concluded = concluded or not channel.empty()
-            if not concluded:
-                return list(pending)
             if kwargs.get('level') == 0:
-                relooked.set()
-            return []
+                polled.set()
+                if concluded:
+                    relooked.set()
+            return [] if concluded else list(pending)
 
         steward.escalation_queue.get_by_task.side_effect = _pending
         if pending:
@@ -4150,7 +4152,7 @@ class TestEscalationInHand:
         ):
             await steward.start()
             try:
-                yield started, release, relooked, channel
+                yield started, release, relooked, channel, polled
             finally:
                 await steward.stop()
 
@@ -4163,7 +4165,7 @@ class TestEscalationInHand:
 
     async def test_is_none_once_the_outcome_is_published(self, steward):
         esc = _make_escalation(id='esc-42-1')
-        async with self._gated_loop(steward, [esc]) as (started, release, relooked, channel):
+        async with self._gated_loop(steward, [esc]) as (started, release, relooked, channel, _):
             await wait_responsive(started.wait(), label='the gated steward invocation to start')
             release.set()
             await wait_responsive(relooked.wait(), label='the steward loop to look for its next record')
@@ -4173,8 +4175,8 @@ class TestEscalationInHand:
             assert steward.escalation_in_hand is None
 
     async def test_is_none_for_a_steward_with_nothing_pending(self, steward):
-        async with self._gated_loop(steward, []) as (started, *_):
-            await asyncio.sleep(0)
+        async with self._gated_loop(steward, []) as (started, *_, polled):
+            await wait_responsive(polled.wait(), label='the steward loop to look for a record')
             assert not started.is_set()
             assert steward.escalation_in_hand is None
 
