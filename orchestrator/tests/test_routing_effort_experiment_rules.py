@@ -2,8 +2,8 @@
 
 Leo's ruling of 2026-11-16/17: implementer and debugger run at effort xhigh in
 the control arm and high in the treated arm of salt routing-exp-effort-impl-1;
-the architect is not in the experiment. Everything else a decision carries
-(model, max_turns) must be what the table without the experiment rows gives.
+the architect is not in the experiment. A decision differs from what the table
+without the experiment rows gives in its effort and rule id alone.
 
 Two consumers read these rows outside the resolver, and their contracts are
 pinned here too: the weekly look (scripts/effort_experiment_look.py
@@ -14,6 +14,7 @@ greps the raw file for end-of-line ``id:`` and ``salt:`` lines.
 
 from __future__ import annotations
 
+import dataclasses
 import re
 from pathlib import Path
 
@@ -29,8 +30,8 @@ DARK_FACTORY_CONFIG = Path(__file__).resolve().parents[2] / 'dark-factory-orches
 SALT = 'routing-exp-effort-impl-1'
 TREATED_RULE_PREFIX = 'effort-impl-high'
 TREATED_BUCKET = 1
-CONTROL_EFFORT = 'xhigh'
-TREATED_EFFORT = 'high'
+CONTROL_EFFORT = Effort.XHIGH
+TREATED_EFFORT = Effort.HIGH
 
 EXPERIMENT_ROLES = ('implementer', 'debugger')
 TASK_IDS = tuple(str(i) for i in range(1, 41)) + ('42',)
@@ -119,7 +120,7 @@ def test_treated_arm_runs_at_high_effort_and_control_at_xhigh(
 
 
 @experiment_cases
-def test_experiment_rows_leave_model_and_turns_as_the_stock_table_gives(
+def test_experiment_rows_change_nothing_but_effort_and_rule_id(
     dark_factory_config, role_name, plan_shape, routing_tier,
 ):
     stock_config = _without_experiment_rows(dark_factory_config)
@@ -127,7 +128,9 @@ def test_experiment_rows_leave_model_and_turns_as_the_stock_table_gives(
         decision = _resolve(dark_factory_config, role_name, tid, plan_shape, routing_tier)
         stock = _resolve(stock_config, role_name, tid, plan_shape, routing_tier)
 
-        assert (decision.model, decision.max_turns) == (stock.model, stock.max_turns), _case(tid)
+        unchanged = dataclasses.replace(decision, effort=stock.effort, rule_id=stock.rule_id)
+
+        assert unchanged == stock, _case(tid)
 
 
 @experiment_cases
