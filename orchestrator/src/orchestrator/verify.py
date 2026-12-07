@@ -9889,6 +9889,58 @@ def _keep_only_modules(
     return executed if kept is None else [mc for mc in executed if mc.prefix in kept]
 
 
+def _check_only_units(
+    only_units: frozenset[str] | None, *, role: str, only_modules: frozenset[str] | None,
+) -> None:
+    """Refuse an *only_units* that ``run_scoped_verification`` cannot run strictly."""
+    if only_units is None:
+        return
+    if not only_units:
+        raise ValueError(f'only_units names the module legs to run, so it is None or non-empty: got only_units={only_units!r}')
+    if role == 'merge':
+        raise ValueError(
+            f'only_units is task-role only, since a merge verify runs its gate breadth: got role={role!r} '
+            f'with only_units={sorted(only_units)!r}',
+        )
+    if only_modules is not None:
+        raise ValueError(
+            f'only_units and only_modules are exclusive: got only_units={sorted(only_units)!r} '
+            f'with only_modules={sorted(only_modules)!r}',
+        )
+    malformed = sorted(name for name in only_units if verify_evidence.module_leg_of(name) is None)
+    if malformed:
+        raise ValueError(f'only_units names module legs (module:<prefix>:<leg>): got {malformed!r}')
+
+
+def _named_legs_by_module(units: Iterable[str]) -> dict[str, frozenset[verify_evidence.Leg]]:
+    """The legs *units* names, grouped by module."""
+    legs: dict[str, set[verify_evidence.Leg]] = {}
+    for name in units:
+        parsed = verify_evidence.module_leg_of(name)
+        if parsed is not None:
+            legs.setdefault(parsed[0], set()).add(parsed[1])
+    return {prefix: frozenset(named) for prefix, named in legs.items()}
+
+
+def _keep_only_units(
+    executed: list[ModuleConfig], only_units: frozenset[str] | None,
+) -> list[ModuleConfig]:
+    """Each of *executed* that *only_units* names, minus its unnamed legs; *executed* when it is None."""
+    if only_units is None:
+        return executed
+    named = _named_legs_by_module(only_units)
+    stripped = (
+        verify_evidence.without_legs(mc, frozenset(verify_evidence.Leg) - named[mc.prefix])
+        for mc in executed if mc.prefix in named
+    )
+    return [mc for mc in stripped if mc is not None]
+
+
+def _only_units_ran_nothing(only_units: frozenset[str]) -> 'VerifyResult':
+    logger.info('Verification scope: only_units %s names no executed module leg; running nothing', sorted(only_units))
+    return _trivial_pass(f'only_units {sorted(only_units)} names no executed module leg')
+
+
 # Maps a fallback PlannedRun's ModuleConfig attribute (as resolved by
 # _mc_attr_for_run, reused here) to the ToolKind its raw-wrapped executed
 # VerifyCmd should carry in _executed_fallback_plan. Fixed rather than
@@ -10402,6 +10454,7 @@ async def run_scoped_verification(
     verify_cache: CacheAccess | None = None,
     narrow_gate: NarrowGateDecision | None = None,
     only_modules: frozenset[str] | None = None,
+    only_units: frozenset[str] | None = None,
 ) -> VerifyResult:
     """Run verification scoped to specific subprojects and optionally to task files.
 
@@ -10411,6 +10464,12 @@ async def run_scoped_verification(
     executed modules it names, each exactly as the full plan scopes it, and run them
     all when it names none of them. Narrowing below a module is never offered: each
     module is its own pytest invocation (task 4585).
+
+    *only_units* (role ``'task'`` only, exclusive with *only_modules*) is strict: it
+    runs exactly the named module legs (``verify_evidence.module_leg_name``) the full
+    plan executes, each scoped as that plan scopes it. A named leg the plan does not
+    execute does not run, and when none does, nothing runs and the verify passes
+    with no unit (task 12046).
 
     *verify_cache* joins the verify-result cache: dispatcher-side callers pass
     the harness's one ``CacheAccess.on_dispatcher``, keyed on its deployed sha;
@@ -10461,6 +10520,7 @@ async def run_scoped_verification(
             f'only_modules is task-role only, since a merge verify runs its gate breadth: got role={role!r} '
             f'with only_modules={sorted(only_modules)!r}',
         )
+    _check_only_units(only_units, role=role, only_modules=only_modules)
     if admission_plan is None:
         admission_plan = begin_plan(role, task_id=task_id)
     elif (admission_plan.role, admission_plan.task_id) != (role, task_id):
@@ -10483,6 +10543,7 @@ async def run_scoped_verification(
         verify_cache=verify_cache,
         narrow_gate=narrow_gate,
         only_modules=only_modules,
+        only_units=only_units,
     )
     return await _recorded_admission_plan(config, event_store, admission_plan, scoped_verify)
 
@@ -10505,6 +10566,7 @@ async def _run_scoped_verification_body(
     verify_cache: CacheAccess | None,
     narrow_gate: NarrowGateDecision | None = None,
     only_modules: frozenset[str] | None = None,
+    only_units: frozenset[str] | None = None,
 ) -> VerifyResult:
     """``run_scoped_verification``'s scoping and execution; every leg joins *admission_plan*,
     and every execution goes through the verify-result cache's funnel."""
@@ -10555,6 +10617,8 @@ async def _run_scoped_verification_body(
         # Cargo --workspace→-p rewrites only fire when task_files are passed,
         # so this path runs `cargo test --workspace` (or the configured command)
         # unchanged against the worktree branch tip.
+        if force_workspace and only_units is not None:
+            return _only_units_ran_nothing(only_units)
         if force_workspace:
             # λ (task 2589, T1): merge_verify_breadth forks WHAT this
             # bypassed-scoping path executes, not WHETHER it executes.
@@ -10838,7 +10902,9 @@ async def _run_scoped_verification_body(
                                 return _trivial_pass(
                                     'No source files changed — verify trivially passes',
                                 )
-                    fanned_out = _keep_only_modules(module_configs, only_modules)
+                    fanned_out = _keep_only_units(_keep_only_modules(module_configs, only_modules), only_units)
+                    if only_units is not None and not fanned_out:
+                        return _only_units_ran_nothing(only_units)
                     logger.info(
                         'Verification mode: per-subproject fan-out (%d subprojects)',
                         len(fanned_out),
@@ -10847,6 +10913,9 @@ async def _run_scoped_verification_body(
                 kept = _only_modules_kept(scoped, only_modules)
                 if kept is not None:
                     plan = plan.restricted_to(kept)
+                    scoped = _executed_module_configs_from_plan(module_configs, plan)
+                if only_units is not None:
+                    plan = plan.restricted_to_units(only_units)
                     scoped = _executed_module_configs_from_plan(module_configs, plan)
                 # Rewrite cargo --workspace → cargo -p <crate> when all task files
                 # are .rs and map to known workspace crates.
@@ -10935,16 +11004,20 @@ async def _run_scoped_verification_body(
                     )
                     scoped = scoped + widened
             else:
-                scoped = _keep_only_modules(module_configs, only_modules)
+                scoped = _keep_only_units(_keep_only_modules(module_configs, only_modules), only_units)
                 plan = None
                 plan_dict = None
                 logger.info('Verification mode: subproject-scoped (%d subprojects)', len(scoped))
+            if only_units is not None and not scoped:
+                return _only_units_ran_nothing(only_units)
             aggregated = await _execute(plan, scoped, _verify_planned(plan))
             if plan_dict is not None:
                 aggregated.plan = plan_dict
             return aggregated
 
         # No module_configs — try fallback or global
+        if only_units is not None:
+            return _only_units_ran_nothing(only_units)
         if task_files:
             # Mirror the same docs-only short-circuit as the module_configs
             # branch: with no .py/.rs files _build_fallback_config would
