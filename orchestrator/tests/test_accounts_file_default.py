@@ -9,13 +9,20 @@ CWD and HOME, and both honour USAGE_ACCOUNTS_FILE.
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 
 import pytest
-import yaml
-from shared.project_layout import USAGE_ACCOUNTS_FILE_ENV, source_checkout, usage_accounts_file
+from shared.project_layout import (
+    USAGE_ACCOUNTS_FILE_ENV,
+    USAGE_ACCOUNTS_RELPATH,
+    source_checkout,
+    usage_accounts_file,
+)
+from shared.testing_reserve import write_reserve_accounts_file
+from shared.testing_roster import away_from_the_checkout
 
-from orchestrator.config import OrchestratorConfig
+from orchestrator.config import OrchestratorConfig, YamlSettingsSource
 
 _NOT_FOUND = 'accounts_file not found'
 
@@ -29,11 +36,14 @@ def config_layer(request: pytest.FixtureRequest) -> str:
 
 @pytest.fixture
 def elsewhere(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    monkeypatch.delenv(USAGE_ACCOUNTS_FILE_ENV, raising=False)
-    monkeypatch.delenv('DARK_FACTORY_ROOT', raising=False)
-    monkeypatch.setenv('HOME', str(tmp_path))
-    monkeypatch.chdir(tmp_path)
-    return tmp_path
+    return away_from_the_checkout(monkeypatch, tmp_path)
+
+
+def test_tracked_default_is_the_relative_roster_path(config_layer: str, elsewhere: Path) -> None:
+    """Before UsageCapConfig anchors it, so this holds wherever the suite runs, the main checkout included."""
+    raw = YamlSettingsSource(OrchestratorConfig, Path(os.environ['ORCH_CONFIG_PATH']))()
+
+    assert raw['usage_cap']['accounts_file'] == USAGE_ACCOUNTS_RELPATH
 
 
 def test_default_reads_the_checkout_roster(
@@ -50,10 +60,7 @@ def test_default_reads_the_checkout_roster(
 def test_default_honours_usage_accounts_file(
     config_layer: str, elsewhere: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    roster = elsewhere / 'override-roster.yaml'
-    roster.write_text(
-        yaml.safe_dump({'accounts': [{'name': 'override-account', 'oauth_token_env': 'CLAUDE_OAUTH_TOKEN_OVERRIDE'}]})
-    )
+    roster = write_reserve_accounts_file(elsewhere, ['override-account'], block=None)
     monkeypatch.setenv(USAGE_ACCOUNTS_FILE_ENV, str(roster))
 
     usage_cap = OrchestratorConfig().usage_cap

@@ -10,29 +10,39 @@ both honour USAGE_ACCOUNTS_FILE.
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 
 import pytest
-import yaml
-from shared.project_layout import USAGE_ACCOUNTS_FILE_ENV, source_checkout, usage_accounts_file
+from shared.project_layout import (
+    USAGE_ACCOUNTS_FILE_ENV,
+    USAGE_ACCOUNTS_RELPATH,
+    source_checkout,
+    usage_accounts_file,
+)
+from shared.testing_reserve import write_reserve_accounts_file
+from shared.testing_roster import away_from_the_checkout
 
-from fused_memory.config.schema import FusedMemoryConfig
+from fused_memory.config.schema import FusedMemoryConfig, YamlSettingsSource
 
 _NOT_FOUND = 'accounts_file not found'
 
 
 @pytest.fixture
 def elsewhere(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    monkeypatch.delenv(USAGE_ACCOUNTS_FILE_ENV, raising=False)
-    monkeypatch.delenv('DARK_FACTORY_ROOT', raising=False)
-    monkeypatch.setenv('HOME', str(tmp_path))
-    monkeypatch.chdir(tmp_path)
-    return tmp_path
+    return away_from_the_checkout(monkeypatch, tmp_path)
 
 
 def _usage_caps(config: FusedMemoryConfig):
     assert config.usage_cap is not None
     return {'curator': config.usage_cap, 'reconciliation': config.reconciliation.usage_cap}
+
+
+def test_tracked_reconciliation_default_is_the_relative_roster_path(elsewhere: Path) -> None:
+    """Before UsageCapConfig anchors it, so this holds wherever the suite runs, the main checkout included."""
+    raw = YamlSettingsSource(FusedMemoryConfig, Path(os.environ['CONFIG_PATH']))()
+
+    assert raw['reconciliation']['usage_cap']['accounts_file'] == USAGE_ACCOUNTS_RELPATH
 
 
 def test_both_defaults_read_the_checkout_roster(elsewhere: Path, caplog: pytest.LogCaptureFixture) -> None:
@@ -47,10 +57,7 @@ def test_both_defaults_read_the_checkout_roster(elsewhere: Path, caplog: pytest.
 
 
 def test_both_defaults_honour_usage_accounts_file(elsewhere: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    roster = elsewhere / 'override-roster.yaml'
-    roster.write_text(
-        yaml.safe_dump({'accounts': [{'name': 'override-account', 'oauth_token_env': 'CLAUDE_OAUTH_TOKEN_OVERRIDE'}]})
-    )
+    roster = write_reserve_accounts_file(elsewhere, ['override-account'], block=None)
     monkeypatch.setenv(USAGE_ACCOUNTS_FILE_ENV, str(roster))
 
     config = FusedMemoryConfig()
