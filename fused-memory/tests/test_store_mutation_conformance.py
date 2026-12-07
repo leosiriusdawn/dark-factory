@@ -119,11 +119,11 @@ import re
 
 import pytest
 from _ast_guard import calls_named, imported_names_from, parse_python_module
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.utils.store_mutation_preflight import PREFLIGHT_EXEMPT_SCRIPTS
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 # ---------------------------------------------------------------------------
 # The classifier (task 4280 / 4848)
@@ -769,6 +769,7 @@ EXPECTED_GUARDED_SCRIPTS: frozenset[str] = frozenset({
     'clear_false_dependency_invalidations.py',
     'clear_malformed_empty_memory.py',
     'consolidate_namespace_families.py',
+    'delete_task_count_snapshots.py',
     'invalidate_fabricated_shipping_edges.py',
     'lane_dependency_probe.py',
     'migrate_cross_graph_leak.py',
@@ -777,6 +778,7 @@ EXPECTED_GUARDED_SCRIPTS: frozenset[str] = frozenset({
     'purge_knowlive_namespace.py',
     'replay_failed_mem0_intents.py',
     'retro_stamp_topics.py',
+    'sweep_episode_toolcall_xml_leak.py',
     'sweep_orphan_flag_markers.py',
     'sweep_toolcall_xml_leak.py',
     'tag_cgl_eta_rehome_scope.py',
@@ -945,6 +947,7 @@ _MIN_SUBSTANTIVE_REASON_LENGTH = 40
 EXPECTED_EXEMPT_SCRIPTS = frozenset({
     'bake_off_storage_shape.py',
     'cleanup_test_collections.py',
+    'falkordb_soak_shapes.py',
     'seed_scratch_reference_graph.py',
 })
 

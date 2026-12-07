@@ -41,6 +41,7 @@ from _fm_helpers import LoopFreedomProbe
 import fused_memory.reconciliation.harness as harness_module
 from fused_memory.reconciliation import escalation_archive
 from fused_memory.reconciliation.harness import _derive_affected_ids
+from fused_memory.services import live_workflow_detector
 from reconciliation.harness_fixtures import (
     make_memory_service,
     open_event_buffer,
@@ -60,9 +61,8 @@ from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.project_layout import escalation_queue_dir
 from shared.scheduler_state import SchedulerStateSnapshot
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 TICK_SECONDS = 0.005
 
@@ -802,9 +802,11 @@ class TestCorroborationReadsLeaveTheLoop:
             probe.block()
             return None
 
-        monkeypatch.setattr(harness_module, 'read_scheduler_state', probed_scheduler_state)
         monkeypatch.setattr(
-            harness_module, 'orchestrator_started_at', probed_orchestrator_started_at,
+            live_workflow_detector, 'read_scheduler_state_strict', probed_scheduler_state,
+        )
+        monkeypatch.setattr(
+            live_workflow_detector, 'orchestrator_started_at', probed_orchestrator_started_at,
         )
 
         with caplog_silent():

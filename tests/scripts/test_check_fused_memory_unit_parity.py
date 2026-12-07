@@ -11,6 +11,7 @@ mirroring the pattern in tests/scripts/test_orchestrator_watchdog.py::_load_watc
 
 import ast
 import importlib.util
+import os
 import pathlib
 import subprocess
 import sys
@@ -21,15 +22,17 @@ import systemd_unit_parity
 import yaml
 from setup_host_sections import (
     enabled_units,
+    install_recording_systemctl,
     run_section,
     slice_section,
+    stub_bin_dir,
     systemctl_calls,
     usage_error_checker,
     write_checker,
+    write_stub,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 CHECKER_PATH = REPO_ROOT / "scripts" / "check_fused_memory_unit_parity.py"
@@ -51,6 +54,22 @@ def _load_checker() -> types.ModuleType:
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)  # type: ignore[union-attr]
     return mod
+
+
+@pytest.fixture(autouse=True)
+def _systemctl_is_a_recording_stub(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Resolve every `systemctl` in this module to the recording stub.
+
+    main(--fix) shells out to `systemctl --user daemon-reload` through PATH;
+    this keeps every test in the module off the host's real user manager and
+    records each call for systemctl_calls(tmp_path).
+    """
+    monkeypatch.setenv(
+        "PATH",
+        f"{install_recording_systemctl(tmp_path)}{os.pathsep}{os.environ.get('PATH', '')}",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -355,6 +374,24 @@ def test_template_satisfies_required_directives():
     )
 
 
+def test_rendered_template_sets_no_predone_hook_variable():
+    mod = _load_checker()
+    directives = systemd_unit_parity.parse_unit_directives(_render_fused_unit())
+    assigned = [
+        name
+        for name, _ in systemd_unit_parity.environment_assignments(
+            directives, systemd_unit_parity.SERVICE_SECTION
+        )
+    ]
+
+    assert "MEM0_TELEMETRY" in assigned, "the rendered template's environment was not read"
+    hook_variables = [name for name in assigned if name.startswith(mod.PREDONE_HOOK_VARIABLE_PREFIX)]
+    assert hook_variables == [], (
+        "A project's pre-done hook belongs in its own "
+        "fused-memory.service.d/predone-hook-<project_id>.conf drop-in, not the template."
+    )
+
+
 # ---------------------------------------------------------------------------
 # fix_unit_text tests  (step-7 / step-8)
 # ---------------------------------------------------------------------------
@@ -565,10 +602,8 @@ def test_main_names_the_flagged_compose_up_line_and_the_services_read_from_it(
 def test_fix_never_synthesizes_the_aof_gate_and_reports_it_as_residual_drift(
     tmp_path: pathlib.Path,
     capsys: pytest.CaptureFixture,
-    monkeypatch: pytest.MonkeyPatch,
 ):
     mod = _load_checker()
-    monkeypatch.setattr(mod, "daemon_reload", lambda: None)
     installed = _write_unit(tmp_path, _BARE_COMPOSE_UP_UNIT)
 
     rc = mod.main(["--installed", str(installed), "--fix"])
@@ -628,18 +663,64 @@ def test_main_fix_rewrites_file(tmp_path: pathlib.Path):
     assert rc == 0
 
 
-def test_main_fix_calls_daemon_reload(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
-    """main(--fix) on a drifted unit invokes daemon_reload()."""
+def test_main_fix_calls_daemon_reload(tmp_path: pathlib.Path):
+    """main(--fix) on a drifted unit issues exactly one `systemctl --user daemon-reload`.
+
+    Observed at the process boundary through this module's recording
+    `systemctl` stub, not by patching the checker.
+    """
     mod = _load_checker()
     installed = _write_unit(tmp_path, _DRIFTED_WITH_HOST_SPECIFIC)
-    reload_calls: list[None] = []
-
-    def _fake_reload() -> None:
-        reload_calls.append(None)
-
-    monkeypatch.setattr(mod, "daemon_reload", _fake_reload)
     mod.main(["--installed", str(installed), "--fix"])
-    assert len(reload_calls) == 1
+    assert systemctl_calls(tmp_path) == [["--user", "daemon-reload"]]
+
+
+def test_main_fix_survives_a_failing_daemon_reload_with_tagged_warning(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    """A failing reload is reported, tagged line by line, and does not change the verdict.
+
+    The stub's multi-line stderr is foreign text the checker interpolates into
+    its warning, so every physical line of it must still carry the log tag.
+    """
+    mod = _load_checker()
+    write_stub(
+        stub_bin_dir(tmp_path),
+        "systemctl",
+        "printf 'first failure line\\nsecond failure line\\n' >&2\nexit 5\n",
+    )
+    installed = _write_unit(tmp_path, _DRIFTED_WITH_HOST_SPECIFIC)
+
+    rc = mod.main(["--installed", str(installed), "--fix"])
+
+    err = capsys.readouterr().err
+    assert rc == 0, err
+    err_lines = [line for line in err.splitlines() if line.strip()]
+    assert all(line.startswith(f"[{mod.LOG_TAG}]") for line in err_lines), err
+    assert any(
+        "[warn] systemctl --user daemon-reload failed (exit 5)" in line
+        for line in err_lines
+    ), err
+    assert any(line.endswith("second failure line") for line in err_lines), err
+
+
+def test_main_fix_is_silent_when_systemctl_is_absent(
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """With no `systemctl` on PATH, --fix still succeeds and says nothing about the reload."""
+    mod = _load_checker()
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir()
+    monkeypatch.setenv("PATH", str(empty_bin))
+    installed = _write_unit(tmp_path, _DRIFTED_WITH_HOST_SPECIFIC)
+
+    rc = mod.main(["--installed", str(installed), "--fix"])
+
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+    assert "systemctl" not in captured.out + captured.err
 
 
 # ---------------------------------------------------------------------------
@@ -943,6 +1024,239 @@ def test_fix_never_removes_a_dropin(
 
 
 # ---------------------------------------------------------------------------
+# Known drop-ins  (task 13021)
+# ---------------------------------------------------------------------------
+#
+# A project's pre-done hook is a host-local setting the PROJECT owns, so its
+# installer writes it into fused-memory.service.d/predone-hook-<project_id>.conf
+# rather than the committed template. The contract is spelled here as the
+# literals an installer writes, not through the checker's constants.
+
+_HOOK_DROPIN = "predone-hook-reify.conf"
+_HOOK_LINE = 'Environment="FUSED_MEMORY_PREDONE_HOOK_REIFY=/opt/reify/hook --task {id} --pre-done"'
+_HOOK_TEXT = f"[Service]\n{_HOOK_LINE}\n"
+
+
+def _classify(tmp_path: pathlib.Path, *dropins: tuple[str, str]):
+    """Plant *dropins* beside a clean unit and classify what find_dropins lists."""
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _CLEAN_UNIT)
+    for name, text in dropins:
+        _plant_fm_dropin(installed, name, text)
+    listed = systemd_unit_parity.find_dropins(installed.parent, installed.name)
+    return listed, mod.classify_dropins(listed)
+
+
+@pytest.mark.parametrize(
+    ("name", "text", "variable"),
+    [
+        (_HOOK_DROPIN, _HOOK_TEXT, "FUSED_MEMORY_PREDONE_HOOK_REIFY"),
+        (
+            _HOOK_DROPIN,
+            "[Service]\nEnvironment=FUSED_MEMORY_PREDONE_HOOK_REIFY=/opt/reify/hook\n",
+            "FUSED_MEMORY_PREDONE_HOOK_REIFY",
+        ),
+        (
+            _HOOK_DROPIN,
+            f"# Installed by reify's deploy script.\n\n[Service]\n; the hook\n{_HOOK_LINE}\n\n",
+            "FUSED_MEMORY_PREDONE_HOOK_REIFY",
+        ),
+        (
+            "predone-hook-dark_factory.conf",
+            '[Service]\nEnvironment="FUSED_MEMORY_PREDONE_HOOK_DARK_FACTORY=/opt/df/hook --task {id}"\n',
+            "FUSED_MEMORY_PREDONE_HOOK_DARK_FACTORY",
+        ),
+    ],
+    ids=["quoted", "unquoted", "comments-and-blanks", "multi-word-project-id"],
+)
+def test_a_project_hook_dropin_is_known(tmp_path: pathlib.Path, name, text, variable):
+    listed, classification = _classify(tmp_path, (name, text))
+
+    assert classification.unrecognised == ()
+    [known] = classification.known
+    assert known.path == listed[0]
+    assert variable in known.description
+
+
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [
+        (_HOOK_DROPIN, f"[Service]\n{_HOOK_LINE}\nWatchdogSec=600\n"),
+        (_HOOK_DROPIN, '[Service]\nEnvironment="FUSED_MEMORY_PREDONE_HOOK_REIFY=a" "OTHER=b"\n'),
+        (
+            _HOOK_DROPIN,
+            '[Service]\nEnvironment="FUSED_MEMORY_PREDONE_HOOK_REIFY=a" "FUSED_MEMORY_PREDONE_HOOK_REIFY=b"\n',
+        ),
+        (_HOOK_DROPIN, f"[Service]\n{_HOOK_LINE}\nEnvironment=OTHER=b\n"),
+        (_HOOK_DROPIN, f"[Service]\nEnvironment=\n{_HOOK_LINE}\n"),
+        (_HOOK_DROPIN, '[Service]\nEnvironment="FUSED_MEMORY_PREDONE_HOOK_OTHER=/opt/hook"\n'),
+        (_HOOK_DROPIN, "[Service]\nEnvironment=MEM0_TELEMETRY=true\n"),
+        (_HOOK_DROPIN, f"[Unit]\nDescription=x\n\n[Service]\n{_HOOK_LINE}\n"),
+        (_HOOK_DROPIN, ""),
+        ("override.conf", _HOOK_TEXT),
+        ("predone-hook-.conf", _HOOK_TEXT),
+        (
+            "predone-hook-my-project.conf",
+            '[Service]\nEnvironment="FUSED_MEMORY_PREDONE_HOOK_MY-PROJECT=/opt/hook --task {id}"\n',
+        ),
+        (
+            "predone-hook-Reify.conf",
+            '[Service]\nEnvironment="FUSED_MEMORY_PREDONE_HOOK_REIFY=/opt/hook --task {id}"\n',
+        ),
+        (
+            _HOOK_DROPIN,
+            "[Service]\nEnvironment=FUSED_MEMORY_PREDONE_HOOK_REIFY=/opt/reify/hook --task {id}\n",
+        ),
+    ],
+    ids=[
+        "extra-service-directive",
+        "second-assignment-on-the-line",
+        "same-variable-twice-on-the-line",
+        "second-environment-line",
+        "empty-environment-reset-line",
+        "variable-not-matching-the-file-name",
+        "non-hook-variable",
+        "extra-unit-section",
+        "empty-file",
+        "hook-line-in-override-conf",
+        "empty-project-id",
+        "hyphenated-project-id",
+        "upper-case-project-id",
+        "unquoted-multi-word-hook",
+    ],
+)
+def test_anything_beyond_one_matching_hook_assignment_is_unrecognised(
+    tmp_path: pathlib.Path, name, text
+):
+    listed, classification = _classify(tmp_path, (name, text))
+
+    assert classification.known == ()
+    assert classification.unrecognised == tuple(listed)
+
+
+def test_a_hook_named_dropin_that_is_not_utf8_is_unrecognised(tmp_path: pathlib.Path):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _CLEAN_UNIT)
+    dropin = _plant_fm_dropin(installed, _HOOK_DROPIN, "")
+    dropin.write_bytes(b"[Service]\nEnvironment=FUSED_MEMORY_PREDONE_HOOK_REIFY=\xff\xfe\n")
+
+    classification = mod.classify_dropins([dropin])
+
+    assert classification.known == ()
+    assert classification.unrecognised == (dropin,)
+
+
+def test_a_mixed_list_splits_in_find_dropins_order(tmp_path: pathlib.Path):
+    listed, classification = _classify(
+        tmp_path,
+        (_HOOK_DROPIN, _HOOK_TEXT),
+        ("10-override.conf", _FM_DROPIN),
+    )
+    override, hook = listed
+
+    assert [known.path for known in classification.known] == [hook]
+    assert classification.unrecognised == (override,)
+
+
+def _main_output(capsys: pytest.CaptureFixture) -> str:
+    captured = capsys.readouterr()
+    return _untagged(captured.out + captured.err)
+
+
+def test_a_project_hook_dropin_alone_is_parity(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _CLEAN_UNIT)
+    hook = _plant_fm_dropin(installed, _HOOK_DROPIN, _HOOK_TEXT)
+
+    rc = mod.main(["--installed", str(installed)])
+
+    out = _main_output(capsys)
+    assert rc == 0, out
+    [known_line] = [line for line in out.splitlines() if line.startswith("[known-dropin]")]
+    assert str(hook) in known_line
+    assert "FUSED_MEMORY_PREDONE_HOOK_REIFY" in known_line
+    assert "[ok]" in out
+    assert "[override]" not in out
+
+
+def test_a_hook_named_dropin_setting_more_is_an_override(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _CLEAN_UNIT)
+    hook = _plant_fm_dropin(installed, _HOOK_DROPIN, f"{_HOOK_TEXT}WatchdogSec=600\n")
+
+    rc = mod.main(["--installed", str(installed)])
+
+    out = _main_output(capsys)
+    assert rc == 1, out
+    assert f"  {hook}" in out.splitlines()
+    assert "[override]" in out
+    assert "[known-dropin]" not in out
+
+
+_HOOK_CONTRACT_HEADING = "A project's pre-done hook (fused-memory drop-in)"
+
+
+def test_a_hook_named_override_points_at_the_hook_contract(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _CLEAN_UNIT)
+    override = _plant_fm_dropin(installed, "10-override.conf", _FM_DROPIN)
+    hook = _plant_fm_dropin(installed, _HOOK_DROPIN, f"{_HOOK_TEXT}WatchdogSec=600\n")
+
+    rc = mod.main(["--installed", str(installed)])
+
+    out = _main_output(capsys)
+    assert rc == 1, out
+    lines = out.splitlines()
+    assert lines[lines.index(f"  {override}") + 1] == f"  {hook}"
+    hint = lines[lines.index(f"  {hook}") + 1]
+    assert _HOOK_CONTRACT_HEADING in hint
+    assert "template" in hint
+    operations = (REPO_ROOT / "OPERATIONS.md").read_text(encoding="utf-8").splitlines()
+    assert f"### {_HOOK_CONTRACT_HEADING}" in operations
+
+
+def test_a_project_hook_beside_an_override_lists_only_the_override_as_a_finding(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _CLEAN_UNIT)
+    hook = _plant_fm_dropin(installed, _HOOK_DROPIN, _HOOK_TEXT)
+    override = _plant_fm_dropin(installed, "10-override.conf", _FM_DROPIN)
+
+    rc = mod.main(["--installed", str(installed)])
+
+    out = _main_output(capsys)
+    assert rc == 1, out
+    lines = out.splitlines()
+    [known_line] = [line for line in lines if line.startswith("[known-dropin]")]
+    assert [line for line in lines if str(hook) in line] == [known_line]
+    assert any(line.startswith("[override] 1 drop-in(s) apply to") for line in lines), out
+    assert f"  {override}" in lines
+
+
+def test_fix_succeeds_when_the_only_dropin_is_a_project_hook(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture
+):
+    mod = _load_checker()
+    installed = _write_unit(tmp_path, _DRIFTED_WITH_HOST_SPECIFIC)
+    _plant_fm_dropin(installed, _HOOK_DROPIN, _HOOK_TEXT)
+
+    rc = mod.main(["--installed", str(installed), "--fix"])
+
+    out = _main_output(capsys)
+    assert rc == 0, out
+    assert "[known-dropin]" in out
+    service = mod.parse_unit_sections(installed.read_text(encoding="utf-8"))["Service"]
+    assert [d for d in mod.REQUIRED_SERVICE_DIRECTIVES if d not in service] == []
+
+
+# ---------------------------------------------------------------------------
 # LOG_TAG contract  (task 3909)
 # ---------------------------------------------------------------------------
 #
@@ -1020,7 +1334,6 @@ def test_log_tags_every_physical_line_of_a_multi_line_message(
 def test_main_fix_returns_1_when_execstartpre_unsynthesizable(
     tmp_path: pathlib.Path,
     capsys: pytest.CaptureFixture,
-    monkeypatch: pytest.MonkeyPatch,
 ):
     """main(--fix) returns 1 (not a false 0) when a host-specific prefix directive remains.
 
@@ -1031,7 +1344,6 @@ def test_main_fix_returns_1_when_execstartpre_unsynthesizable(
     return — instead of falsely signalling parity with exit 0.
     """
     mod = _load_checker()
-    monkeypatch.setattr(mod, "daemon_reload", lambda: None)
     installed = _write_unit(tmp_path, _MISSING_MEM0_UNIT)
     rc = mod.main(["--installed", str(installed), "--fix"])
     assert rc == 1
@@ -1044,7 +1356,6 @@ def test_main_fix_returns_1_when_execstartpre_unsynthesizable(
 def test_main_fix_appended_count_excludes_unsynthesizable_prefix(
     tmp_path: pathlib.Path,
     capsys: pytest.CaptureFixture,
-    monkeypatch: pytest.MonkeyPatch,
 ):
     """The '[fixed] Appended N' count reflects only the EXACT directives appended.
 
@@ -1054,7 +1365,6 @@ def test_main_fix_appended_count_excludes_unsynthesizable_prefix(
     therefore be the exact-directive count, never the inflated len(drift).
     """
     mod = _load_checker()
-    monkeypatch.setattr(mod, "daemon_reload", lambda: None)
     full_drift = mod.find_drift(_MISSING_MEM0_UNIT)
     exact_only = mod.find_drift(_MISSING_MEM0_UNIT, required_prefixes=())
     assert len(full_drift) == len(exact_only) + len(mod.REQUIRED_SERVICE_DIRECTIVE_PREFIXES)

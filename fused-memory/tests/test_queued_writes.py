@@ -18,7 +18,6 @@ import pytest
 from _ast_guard import parse_python_module
 from _leaf_import_guard import imported_modules, stdlib_or_allowed
 from _queued_write_fixtures import EPISODE_WIRE_KEYS
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.services.queued_writes import (
     NO_REFERENTS,
@@ -39,7 +38,7 @@ from fused_memory.services.queued_writes import (
 from fused_memory.utils.canonical_labels import Referent
 from fused_memory.utils.referent_resolution import ReferentResolution
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 QUEUED_WRITES = (
     pathlib.Path(__file__).parents[1] / 'src' / 'fused_memory' / 'services' / 'queued_writes.py'
@@ -204,6 +203,32 @@ class TestFrozenRoundTrip:
         source['category'] = 'changed'
         assert value.metadata['category'] == 'procedural_knowledge'
         assert not isinstance(value.metadata, MutableMapping)
+
+
+class TestExtractedFact:
+    @staticmethod
+    def _extracted() -> QueuedMem0Fact:
+        return QueuedMem0Fact.extracted(
+            FACT_ENVELOPE,
+            fact_text='Task 3127 RELATES_TO reify:2500',
+            temporal_context='planning',
+            unverified_claim=True,
+        )
+
+    def test_it_mints_a_write_op_id_and_keeps_everything_else(self):
+        fact = self._extracted()
+        assert isinstance(fact.envelope.write_op_id, str)
+        assert fact.envelope.write_op_id
+        assert dataclasses.replace(fact.envelope, write_op_id=None) == FACT_ENVELOPE
+        assert fact == _mem0_fact(envelope=fact.envelope)
+
+    def test_each_extracted_fact_gets_its_own_id(self):
+        assert self._extracted().envelope.write_op_id != self._extracted().envelope.write_op_id
+
+    def test_the_minted_id_survives_the_wire(self):
+        fact = self._extracted()
+        decoded = QueuedMem0Fact.from_json(fact.to_json(), group_id=fact.envelope.group_id)
+        assert decoded.envelope.write_op_id == fact.envelope.write_op_id
 
 
 class TestWireKeys:

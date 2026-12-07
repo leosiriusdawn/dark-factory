@@ -53,13 +53,15 @@ from typing import Literal
 from unittest.mock import AsyncMock
 
 import pytest
+from _git_fixtures import RepoSeed, seed_repo
 from _merge_lane_fakes import FakeVerifier, hangs_until, lane_scene_config, lane_state
 from _orch_helpers import wait_responsive
 from shared.task_metadata import RetryLedger
 
 from orchestrator.config import GitConfig, OrchestratorConfig
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import MergeLane
+from orchestrator.merge_lane.intake import MERGE_LANES
 from orchestrator.merge_lane.outcome_facts import ConflictEvidence, MergeBlockCategory
 from orchestrator.merge_lane.types import MergeBounceRegistry, QueuedBranch
 from orchestrator.merge_lane.worker import (
@@ -72,6 +74,8 @@ from orchestrator.merge_lane.worker import (
 from orchestrator.suffix_graph import SuffixConflictGraph, SuffixConflictTracker
 from orchestrator.workflow import evaluate_merge_thrash
 
+pytestmark = pytest.mark.medium
+
 _STOP_TIMEOUT = 30.0
 
 #: How long to wait for the first request to reach the frozen prefix. Generous
@@ -82,23 +86,15 @@ _FROZEN_PREFIX_TIMEOUT = 30.0
 # ── Fixtures ──────────────────────────────────────────────────────────────────
 
 
-async def _setup_repo(repo: Path) -> None:
-    """Initialise a git repo with shared.txt and README.md on main."""
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    (repo / 'shared.txt').write_text('line1\nline2\nline3\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
+_REPO_SEED = RepoSeed(
+    files=(('README.md', '# Test\n'), ('shared.txt', 'line1\nline2\nline3\n')),
+    message='Initial commit',
+)
 
 
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_repo(repo))
-    return repo
+    return seed_repo(tmp_path / 'repo', _REPO_SEED)
 
 
 @pytest.fixture
@@ -265,6 +261,13 @@ def _make_req(
         lane=lane,
         merge_first_enqueued_at=merge_first_enqueued_at,
     )
+
+
+def _lane_buffers(*normal: MergeRequest) -> dict[str, collections.deque]:
+    """One buffer per ``MERGE_LANES`` lane, as the intake keeps them, with *normal* in the normal lane."""
+    buffers: dict[str, collections.deque] = {lane: collections.deque() for lane in MERGE_LANES}
+    buffers['normal'].extend(normal)
+    return buffers
 
 
 def _make_tracker(
@@ -657,7 +660,7 @@ class TestBounceBookkeeping:
         time too -- otherwise repeated bounces would hide a starving branch.
         """
         req = _make_req('591', '591', config, git_repo, merge_first_enqueued_at=9999.0)
-        buffers = {'high': collections.deque(), 'normal': collections.deque([req])}
+        buffers = _lane_buffers(req)
         tracker = _make_tracker(
             git_ops, lane_buffers=buffers, frozen_tip='deadbeefcafe0000',
         )
@@ -691,7 +694,7 @@ class TestBounceBookkeeping:
         held = _make_req('591', '591', config, git_repo)
         held.worktree = git_repo / 'held-wt'
         peer = _make_req('592', '592', config, git_repo)
-        buffers = {'high': collections.deque(), 'normal': collections.deque([held, peer])}
+        buffers = _lane_buffers(held, peer)
         retired: list[tuple[str, bool]] = []
         tracker = _make_tracker(
             git_ops, lane_buffers=buffers, frozen_tip='deadbeefcafe3333',
@@ -725,7 +728,7 @@ class TestBounceBookkeeping:
         is not born at the cap when the steward resubmits it.
         """
         req = _make_req('591', '591', config, git_repo)
-        buffers = {'high': collections.deque(), 'normal': collections.deque([req])}
+        buffers = _lane_buffers(req)
         tracker = _make_tracker(
             git_ops, lane_buffers=buffers, frozen_tip='deadbeefcafe1111',
         )
@@ -757,7 +760,7 @@ class TestBounceBookkeeping:
         onto, so nothing may be rebased, escalated or counted.
         """
         req = _make_req('591', '591', config, git_repo)
-        buffers = {'high': collections.deque(), 'normal': collections.deque([req])}
+        buffers = _lane_buffers(req)
         tracker = _make_tracker(
             git_ops, lane_buffers=buffers, frozen_tip='deadbeefcafe2222',
         )
@@ -797,7 +800,7 @@ class TestBounceBookkeeping:
         holds it: never pickable, and listed as queued until a restart.
         """
         req = _make_req('591', '591', config, git_repo)
-        buffers = {'high': collections.deque(), 'normal': collections.deque()}
+        buffers = _lane_buffers()
         retired: list[tuple[str, bool]] = []
         tracker = _make_tracker(
             git_ops, lane_buffers=buffers, frozen_tip='deadbeefcafe3333', retired=retired,
@@ -821,7 +824,7 @@ class TestBounceBookkeeping:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         req = _make_req('591', '591', config, git_repo)
-        buffers = {'high': collections.deque(), 'normal': collections.deque()}
+        buffers = _lane_buffers()
         retired: list[tuple[str, bool]] = []
         tracker = _make_tracker(
             git_ops, lane_buffers=buffers, frozen_tip='deadbeefcafe4444', retired=retired,
@@ -846,7 +849,7 @@ class TestBounceBookkeeping:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         req = _make_req('591', '591', config, git_repo)
-        buffers = {'high': collections.deque(), 'normal': collections.deque([req])}
+        buffers = _lane_buffers(req)
         retired: list[tuple[str, bool]] = []
         tracker = _make_tracker(
             git_ops, lane_buffers=buffers, frozen_tip='deadbeefcafe5555', retired=retired,
@@ -874,7 +877,7 @@ class TestBounceBookkeeping:
         files a request under its normalized lane, not under the field.
         """
         req = _make_req('591', '591', config, git_repo, lane='high')
-        buffers = {'high': collections.deque(), 'normal': collections.deque([req])}
+        buffers = _lane_buffers(req)
         retired: list[tuple[str, bool]] = []
         tracker = _make_tracker(
             git_ops, lane_buffers=buffers, frozen_tip='deadbeefcafe6666', retired=retired,
@@ -936,7 +939,7 @@ class TestBounceEscalationsNeverFeedTheThrashLadder:
     ) -> None:
         """Two real-conflict escalations of one branch, one tip: distinct keys."""
         frozen_tip = 'deadbeefcafe3910'
-        buffers = {'high': collections.deque(), 'normal': collections.deque()}
+        buffers = _lane_buffers()
         tracker = _make_tracker(git_ops, lane_buffers=buffers, frozen_tip=frozen_tip)
         git_ops.rebase_onto_main = AsyncMock(return_value=False)  # type: ignore[method-assign]
 
@@ -975,7 +978,7 @@ class TestBounceEscalationsNeverFeedTheThrashLadder:
         It fires at the first count past the cap and then clears the registry,
         so the ``count=`` it renders is always ``MERGE_BOUNCE_CAP + 1``.
         """
-        buffers = {'high': collections.deque(), 'normal': collections.deque()}
+        buffers = _lane_buffers()
         tracker = _make_tracker(
             git_ops, lane_buffers=buffers, frozen_tip='deadbeefcafe3910',
         )
@@ -1020,7 +1023,7 @@ class TestBounceEscalationsNeverFeedTheThrashLadder:
 
         outcomes: list[MergeOutcome] = []
         for _process in range(2):
-            buffers = {'high': collections.deque(), 'normal': collections.deque()}
+            buffers = _lane_buffers()
             tracker = _make_tracker(
                 git_ops, lane_buffers=buffers, frozen_tip='deadbeefcafe3910',
             )

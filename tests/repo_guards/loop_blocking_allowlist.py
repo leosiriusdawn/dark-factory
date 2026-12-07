@@ -33,27 +33,36 @@ row whose reason is "existing" is a silent waiver that defeats the point.
 
 Entry schema
 ------------
-Each entry is a 5-tuple::
+Each entry is a 6-tuple::
 
-    (relpath, qualname, content_hash, disposition, justification)
+    (relpath, qualname, content_hash, disposition, owner, justification)
 
 ``relpath``       repo-relative posix path of the CALLING module
 ``qualname``      dotted qualname of the enclosing coroutine
 ``content_hash``  ``sha256(ast.unparse(call_node))[:12]`` -- recompute with the
                   scanner when the call changes
 ``disposition``   one of :data:`DISPOSITIONS`
-``justification`` non-empty prose.  ``accepted`` must say what makes the cost
-                  acceptable (cached / startup-only / measured cheap), not
-                  merely that the call exists.  ``filed`` must name the task id.
-                  ``to_file`` names the follow-up TICKET filed for it.
-                  ``submit_task`` returns a ticket, not a task id: the curator
-                  decides create / combine / drop asynchronously, so no task id
-                  exists at filing time.  These rows therefore stay ``to_file``
-                  rather than ``filed``, which must name a real task id --
-                  ``test_filed_entries_name_their_task`` enforces that, and a
-                  ``filed`` row naming a ticket would point at a decision that
-                  has not been made yet.  Flip a row to ``filed`` and swap in
-                  the task id once its ticket resolves.
+``owner``         who will remove the row, of the type
+                  :data:`OWNER_TYPE_BY_DISPOSITION` fixes for its disposition:
+                  ``None`` for ``accepted``, ``TaskRef(<task>)`` for ``filed``,
+                  ``TicketRef('tkt_...')`` for ``to_file``.
+                  ``test_every_entry_owner_matches_its_disposition`` enforces
+                  the type.  A ``to_file`` row's ticket is the follow-up
+                  ticket filed for it: ``submit_task`` returns a ticket, not a
+                  task id, because the curator decides create / combine / drop
+                  asynchronously, so no task id exists at filing time.  A
+                  ticket-owned row therefore stays ``to_file`` with its
+                  ``TicketRef`` until the ticket resolves, then flips to
+                  ``filed`` with the resolved task's ``TaskRef`` -- a ``filed``
+                  row naming a ticket would point at a decision that has not
+                  been made yet.
+``justification`` non-empty prose saying WHY.  It may narrate how the row
+                  came to its owner (the ticket a task grew from), but never
+                  says who owns it now: the ``owner`` column is the only home
+                  of that, and the only one the gates check.
+                  ``accepted`` must say what makes the cost acceptable (cached
+                  / startup-only / measured cheap), not merely that the call
+                  exists.
 
 Keys are ``(relpath, qualname, content_hash)`` -- deliberately NOT line
 numbers, which drift on every unrelated edit above the site and would make
@@ -70,6 +79,18 @@ A ``filed`` row's owning task need not otherwise be editing ``tests/repo_guards`
 that coupling is written out in
 ``plans/inv8-caller-side-census-2026-09-03.md`` section 7.  The fix is always a
 deletion, never a re-bless.
+
+EVERY OWNED ROW HAS AN INV-12 OVERRIDE ELSEWHERE.  Each ``filed`` or
+``to_file`` row has a literal override in
+``tests/repo_guards/test_repo_guards_governed_lists.py::LOOP_BLOCKING_LEDGER``,
+keyed ``relpath::qualname::content_hash`` (``#<n>`` on the n-th repeat of an
+identical row) and equal to ``Debt(<owner>)``.  An ``accepted`` row has no
+override: it borrows that list's ``default``, counted by ``default_covers``.
+The list declares neither while this ledger holds no ``accepted`` row (task
+5270 deleted the last one), so adding one means declaring both again.
+Re-hashing or deleting an owned row means re-keying or deleting its override
+IN THE SAME CHANGE; otherwise collecting ``tests/repo_guards`` fails inside
+``governed_exceptions`` (a ``MalformedDeclaration`` for a stray override key).
 
 MULTISET, not set.  ``reconcile_against_allowlist`` compares with
 ``Counter`` subtraction, so a function with two byte-identical blocking calls
@@ -97,9 +118,9 @@ Regenerating
 ------------
 There is no generation timestamp here, deliberately: re-running the scan and
 diffing this file is then a meaningful reproducibility check rather than a
-guaranteed diff.  To re-derive the rows::
+guaranteed diff.  To re-derive the rows, run from the repo root::
 
-    cd shared && uv run pytest tests/test_loop_blocking_gate.py -q
+    uv run --project shared pytest tests/repo_guards/test_loop_blocking_gate.py -q
 
 A failure names every site whose disposition is missing or stale.
 
@@ -117,24 +138,35 @@ scanned, 90 findings (80 before; census section 4d).
 
 from __future__ import annotations
 
-#: The fixed disposition vocabulary.  No inline ``# inv8-ok:`` source-comment
-#: marker exists as an alternative: this ledger has to exist anyway for the
-#: ratchet, so a marker at the site would be a second home for the same fact
-#: with nothing reconciling them (INV-9) -- and writing one would mean editing
-#: the very runtime files tasks 4201 and 3778 were holding in the merge lane.
-#: A reader at a site follows test_loop_blocking_gate.py to the row that says why.
-DISPOSITIONS = frozenset({
-    'accepted',  # measured cheap, cached, or startup-only -- say WHICH
-    'filed',     # an existing task owns it -- justification carries the id
-    'to_file',   # confirmed defect; its follow-up ticket is named
-})
+from collections.abc import Mapping
+from types import MappingProxyType, NoneType
 
-#: Task 6089: who owns the measured-cheap ``resolve`` rows its widening added.
+from shared.governed_exceptions import TaskRef, TicketRef
+
+#: The fixed disposition vocabulary, each with the type its rows' owner must
+#: have; an accepted row has no owner and borrows the INV-12 default.  No
+#: inline ``# inv8-ok:`` source-comment marker exists as an alternative: this
+#: ledger has to exist anyway for the ratchet, so a marker at the site would be
+#: a second home for the same fact with nothing reconciling them (INV-9) -- and
+#: writing one would mean editing the very runtime files tasks 4201 and 3778
+#: were holding in the merge lane.  A reader at a site follows
+#: test_loop_blocking_gate.py to the row that says why.
+OWNER_TYPE_BY_DISPOSITION: Mapping[str, type[TaskRef] | type[TicketRef] | type[None]] = (
+    MappingProxyType({
+        'accepted': NoneType,  # cheap, cached or startup-only (say WHICH); no owner
+        'filed': TaskRef,      # the task that owns it
+        'to_file': TicketRef,  # the confirmed defect's follow-up ticket
+    })
+)
+DISPOSITIONS = frozenset(OWNER_TYPE_BY_DISPOSITION)
+
+#: Task 6089: what the owner of the measured-cheap ``resolve`` rows its
+#: widening added must do with them.
 _CHEAP_RESOLVE_OWNER_WHY = (
-    ' OWNED BY TASK 7572, created from task 6089\'s follow-up ticket '
-    'tkt_0RW94QBGG9RSRP47XQXGGV1KFK. Under the INV-12 day-one ruling '
+    ' Task 6089\'s follow-up ticket tkt_0RW94QBGG9RSRP47XQXGGV1KFK became '
+    'task 7572. Under the INV-12 day-one ruling '
     '(esc-5603-1) a measured-cheap site is no longer a resting state in this '
-    'ledger, so 7572 offloads it (asyncio.to_thread, or anyio.Path.resolve '
+    'ledger, so the owner offloads it (asyncio.to_thread, or anyio.Path.resolve '
     'for a Path) and deletes the row, or obtains a per-row Policy ruling.'
 )
 
@@ -150,6 +182,23 @@ _PATH_RESOLVE_GUARD_WHY = (
     + _CHEAP_RESOLVE_OWNER_WHY
 )
 
+#: The shared justification of every server/tools.py ``resolve_main_checkout`` row.
+_MAIN_CHECKOUT_COLD_MISS_WHY = (
+    'ROOT CAUSE (one defect): an MCP handler taking a project_root calls '
+    'the nested sync create_mcp_server._normalize_project_root, which '
+    'reaches models/scope.py::resolve_main_checkout -> '
+    'subprocess.run(git). The result is memoised in '
+    '_MAIN_CHECKOUT_CACHE, so this is a COLD-MISS-ONLY fork+exec on the '
+    'loop thread -- exactly the caveat task 3778\'s own census recorded '
+    '("cached but a cold miss runs on the loop thread") and then did '
+    'not act on. One fix closes every row, so no handler is offloaded '
+    'alone. The owner (S15 α0) offloads every inline '
+    '_normalize_project_root call with asyncio.to_thread and deletes these '
+    'rows as fixed. Provenance only: task 4484 step-9\'s ticket '
+    'tkt_0RT7QWVY61QYCHFCBE6KDTX7TQ created task 5071, which was '
+    'coalesced into 5270; 5270 handed this cluster to 9822 on 2026-11-14.'
+)
+
 #: Task 6089: run_server canonicalising configured paths before it serves.
 _STARTUP_PATH_RESOLVE_WHY = (
     'ROOT CAUSE (one debt, startup only): run_server canonicalises a '
@@ -163,8 +212,8 @@ _STARTUP_PATH_RESOLVE_WHY = (
     + _CHEAP_RESOLVE_OWNER_WHY
 )
 
-#: ``(relpath, qualname, content_hash, disposition, justification)``.
-AUDITED_SITES: list[tuple[str, str, str, str, str]] = [
+#: ``(relpath, qualname, content_hash, disposition, owner, justification)``.
+AUDITED_SITES: list[tuple[str, str, str, str, TaskRef | TicketRef | None, str]] = [
 
     # ---- mcp_tools/scheduler_state.py ----
     (
@@ -172,6 +221,7 @@ AUDITED_SITES: list[tuple[str, str, str, str, str]] = [
         'read_scheduler_events',
         '14947dd93734',
         'filed',
+        TaskRef(7572),
         _PATH_RESOLVE_GUARD_WHY,
     ),
 
@@ -181,6 +231,7 @@ AUDITED_SITES: list[tuple[str, str, str, str, str]] = [
         'TaskCurator._invoke_curator',
         '2be781b317a0',
         'filed',
+        TaskRef(7572),
         'ROOT CAUSE (one debt, bounded by an LLM call): _invoke_curator reaches '
         '_resolve_curator_prompt -> self._prompt_store.resolve(...). The '
         'scanner matches the method name resolve, but the receiver is '
@@ -203,6 +254,7 @@ AUDITED_SITES: list[tuple[str, str, str, str, str]] = [
         'OverreachShadowStore.open_read_only',
         'fa698adde643',
         'filed',
+        TaskRef(7572),
         _PATH_RESOLVE_GUARD_WHY,
     ),
 
@@ -212,6 +264,7 @@ AUDITED_SITES: list[tuple[str, str, str, str, str]] = [
         'run_server',
         '91313b9744f3',
         'filed',
+        TaskRef(10518),
         'run_server reaches build_topic_cluster_store -> '
         'TopicClusterStore.open(), which runs mkdir, connect, schema and '
         'hydrate on the loop thread at startup. It cannot hop threads: '
@@ -229,6 +282,7 @@ AUDITED_SITES: list[tuple[str, str, str, str, str]] = [
         'run_server',
         '8a884f86a26c',
         'filed',
+        TaskRef(7572),
         _STARTUP_PATH_RESOLVE_WHY,
     ),
     (
@@ -236,6 +290,7 @@ AUDITED_SITES: list[tuple[str, str, str, str, str]] = [
         'run_server',
         'f6a7ff40db1f',
         'filed',
+        TaskRef(7572),
         _STARTUP_PATH_RESOLVE_WHY,
     ),
     (
@@ -243,6 +298,7 @@ AUDITED_SITES: list[tuple[str, str, str, str, str]] = [
         'run_server',
         '43c97372205c',
         'filed',
+        TaskRef(7572),
         _STARTUP_PATH_RESOLVE_WHY,
     ),
 
@@ -251,422 +307,198 @@ AUDITED_SITES: list[tuple[str, str, str, str, str]] = [
         'fused-memory/src/fused_memory/server/tools.py',
         'create_mcp_server.get_tasks',
         '81d0d2709341',
-        'to_file',
-        'ROOT CAUSE (one defect, 22 rows): every MCP handler taking a '
-        'project_root calls the nested sync _normalize_project_root, which '
-        'reaches models/scope.py::resolve_main_checkout -> '
-        'subprocess.run(git). The result is memoised in '
-        '_MAIN_CHECKOUT_CACHE, so this is a COLD-MISS-ONLY fork+exec on the '
-        'loop thread -- exactly the caveat task 3778\'s own census recorded '
-        '("cached but a cold miss runs on the loop thread") and then did '
-        'not act on. 22 rows, one fix: offload or pre-warm '
-        'resolve_main_checkout once. Rows are kept per-site so a 23rd '
-        'handler cannot be added silently under a blessed 22. Follow-up '
-        'filed by task 4484 step-9.'
-        ' Ticket: tkt_0RT7QWVY61QYCHFCBE6KDTX7TQ.',
+        'filed',
+        TaskRef(9822),
+        _MAIN_CHECKOUT_COLD_MISS_WHY,
     ),
     (
         'fused-memory/src/fused_memory/server/tools.py',
         'create_mcp_server.get_statuses',
         '81d0d2709341',
-        'to_file',
-        'ROOT CAUSE (one defect, 22 rows): every MCP handler taking a '
-        'project_root calls the nested sync _normalize_project_root, which '
-        'reaches models/scope.py::resolve_main_checkout -> '
-        'subprocess.run(git). The result is memoised in '
-        '_MAIN_CHECKOUT_CACHE, so this is a COLD-MISS-ONLY fork+exec on the '
-        'loop thread -- exactly the caveat task 3778\'s own census recorded '
-        '("cached but a cold miss runs on the loop thread") and then did '
-        'not act on. 22 rows, one fix: offload or pre-warm '
-        'resolve_main_checkout once. Rows are kept per-site so a 23rd '
-        'handler cannot be added silently under a blessed 22. Follow-up '
-        'filed by task 4484 step-9.'
-        ' Ticket: tkt_0RT7QWVY61QYCHFCBE6KDTX7TQ.',
+        'filed',
+        TaskRef(9822),
+        _MAIN_CHECKOUT_COLD_MISS_WHY,
     ),
     (
         'fused-memory/src/fused_memory/server/tools.py',
         'create_mcp_server.get_external_statuses',
         '81d0d2709341',
-        'to_file',
-        'ROOT CAUSE (one defect, 22 rows): every MCP handler taking a '
-        'project_root calls the nested sync _normalize_project_root, which '
-        'reaches models/scope.py::resolve_main_checkout -> '
-        'subprocess.run(git). The result is memoised in '
-        '_MAIN_CHECKOUT_CACHE, so this is a COLD-MISS-ONLY fork+exec on the '
-        'loop thread -- exactly the caveat task 3778\'s own census recorded '
-        '("cached but a cold miss runs on the loop thread") and then did '
-        'not act on. 22 rows, one fix: offload or pre-warm '
-        'resolve_main_checkout once. Rows are kept per-site so a 23rd '
-        'handler cannot be added silently under a blessed 22. Follow-up '
-        'filed by task 4484 step-9.'
-        ' Ticket: tkt_0RT7QWVY61QYCHFCBE6KDTX7TQ.',
+        'filed',
+        TaskRef(9822),
+        _MAIN_CHECKOUT_COLD_MISS_WHY,
     ),
     (
         'fused-memory/src/fused_memory/server/tools.py',
         'create_mcp_server.get_task',
         '81d0d2709341',
-        'to_file',
-        'ROOT CAUSE (one defect, 22 rows): every MCP handler taking a '
-        'project_root calls the nested sync _normalize_project_root, which '
-        'reaches models/scope.py::resolve_main_checkout -> '
-        'subprocess.run(git). The result is memoised in '
-        '_MAIN_CHECKOUT_CACHE, so this is a COLD-MISS-ONLY fork+exec on the '
-        'loop thread -- exactly the caveat task 3778\'s own census recorded '
-        '("cached but a cold miss runs on the loop thread") and then did '
-        'not act on. 22 rows, one fix: offload or pre-warm '
-        'resolve_main_checkout once. Rows are kept per-site so a 23rd '
-        'handler cannot be added silently under a blessed 22. Follow-up '
-        'filed by task 4484 step-9.'
-        ' Ticket: tkt_0RT7QWVY61QYCHFCBE6KDTX7TQ.',
+        'filed',
+        TaskRef(9822),
+        _MAIN_CHECKOUT_COLD_MISS_WHY,
     ),
     (
         'fused-memory/src/fused_memory/server/tools.py',
         'create_mcp_server.set_task_status',
         '81d0d2709341',
-        'to_file',
-        'ROOT CAUSE (one defect, 22 rows): every MCP handler taking a '
-        'project_root calls the nested sync _normalize_project_root, which '
-        'reaches models/scope.py::resolve_main_checkout -> '
-        'subprocess.run(git). The result is memoised in '
-        '_MAIN_CHECKOUT_CACHE, so this is a COLD-MISS-ONLY fork+exec on the '
-        'loop thread -- exactly the caveat task 3778\'s own census recorded '
-        '("cached but a cold miss runs on the loop thread") and then did '
-        'not act on. 22 rows, one fix: offload or pre-warm '
-        'resolve_main_checkout once. Rows are kept per-site so a 23rd '
-        'handler cannot be added silently under a blessed 22. Follow-up '
-        'filed by task 4484 step-9.'
-        ' Ticket: tkt_0RT7QWVY61QYCHFCBE6KDTX7TQ.',
+        'filed',
+        TaskRef(9822),
+        _MAIN_CHECKOUT_COLD_MISS_WHY,
     ),
     (
         'fused-memory/src/fused_memory/server/tools.py',
         'create_mcp_server.set_task_claimant',
         '81d0d2709341',
-        'to_file',
-        'ROOT CAUSE (one defect, 22 rows): every MCP handler taking a '
-        'project_root calls the nested sync _normalize_project_root, which '
-        'reaches models/scope.py::resolve_main_checkout -> '
-        'subprocess.run(git). The result is memoised in '
-        '_MAIN_CHECKOUT_CACHE, so this is a COLD-MISS-ONLY fork+exec on the '
-        'loop thread -- exactly the caveat task 3778\'s own census recorded '
-        '("cached but a cold miss runs on the loop thread") and then did '
-        'not act on. 22 rows, one fix: offload or pre-warm '
-        'resolve_main_checkout once. Rows are kept per-site so a 23rd '
-        'handler cannot be added silently under a blessed 22. Follow-up '
-        'filed by task 4484 step-9.'
-        ' Ticket: tkt_0RT7QWVY61QYCHFCBE6KDTX7TQ.',
+        'filed',
+        TaskRef(9822),
+        _MAIN_CHECKOUT_COLD_MISS_WHY,
     ),
     (
         'fused-memory/src/fused_memory/server/tools.py',
         'create_mcp_server.submit_task',
         '81d0d2709341',
-        'to_file',
-        'ROOT CAUSE (one defect, 22 rows): every MCP handler taking a '
-        'project_root calls the nested sync _normalize_project_root, which '
-        'reaches models/scope.py::resolve_main_checkout -> '
-        'subprocess.run(git). The result is memoised in '
-        '_MAIN_CHECKOUT_CACHE, so this is a COLD-MISS-ONLY fork+exec on the '
-        'loop thread -- exactly the caveat task 3778\'s own census recorded '
-        '("cached but a cold miss runs on the loop thread") and then did '
-        'not act on. 22 rows, one fix: offload or pre-warm '
-        'resolve_main_checkout once. Rows are kept per-site so a 23rd '
-        'handler cannot be added silently under a blessed 22. Follow-up '
-        'filed by task 4484 step-9.'
-        ' Ticket: tkt_0RT7QWVY61QYCHFCBE6KDTX7TQ.',
+        'filed',
+        TaskRef(9822),
+        _MAIN_CHECKOUT_COLD_MISS_WHY,
     ),
     (
         'fused-memory/src/fused_memory/server/tools.py',
         'create_mcp_server.resolve_ticket',
         '81d0d2709341',
-        'to_file',
-        'ROOT CAUSE (one defect, 22 rows): every MCP handler taking a '
-        'project_root calls the nested sync _normalize_project_root, which '
-        'reaches models/scope.py::resolve_main_checkout -> '
-        'subprocess.run(git). The result is memoised in '
-        '_MAIN_CHECKOUT_CACHE, so this is a COLD-MISS-ONLY fork+exec on the '
-        'loop thread -- exactly the caveat task 3778\'s own census recorded '
-        '("cached but a cold miss runs on the loop thread") and then did '
-        'not act on. 22 rows, one fix: offload or pre-warm '
-        'resolve_main_checkout once. Rows are kept per-site so a 23rd '
-        'handler cannot be added silently under a blessed 22. Follow-up '
-        'filed by task 4484 step-9.'
-        ' Ticket: tkt_0RT7QWVY61QYCHFCBE6KDTX7TQ.',
+        'filed',
+        TaskRef(9822),
+        _MAIN_CHECKOUT_COLD_MISS_WHY,
     ),
     (
         'fused-memory/src/fused_memory/server/tools.py',
         'create_mcp_server.list_tickets',
         '81d0d2709341',
-        'to_file',
-        'ROOT CAUSE (one defect, 22 rows): every MCP handler taking a '
-        'project_root calls the nested sync _normalize_project_root, which '
-        'reaches models/scope.py::resolve_main_checkout -> '
-        'subprocess.run(git). The result is memoised in '
-        '_MAIN_CHECKOUT_CACHE, so this is a COLD-MISS-ONLY fork+exec on the '
-        'loop thread -- exactly the caveat task 3778\'s own census recorded '
-        '("cached but a cold miss runs on the loop thread") and then did '
-        'not act on. 22 rows, one fix: offload or pre-warm '
-        'resolve_main_checkout once. Rows are kept per-site so a 23rd '
-        'handler cannot be added silently under a blessed 22. Follow-up '
-        'filed by task 4484 step-9.'
-        ' Ticket: tkt_0RT7QWVY61QYCHFCBE6KDTX7TQ.',
+        'filed',
+        TaskRef(9822),
+        _MAIN_CHECKOUT_COLD_MISS_WHY,
     ),
     (
         'fused-memory/src/fused_memory/server/tools.py',
         'create_mcp_server.search_tasks',
         '81d0d2709341',
-        'to_file',
-        'ROOT CAUSE (one defect, 22 rows): every MCP handler taking a '
-        'project_root calls the nested sync _normalize_project_root, which '
-        'reaches models/scope.py::resolve_main_checkout -> '
-        'subprocess.run(git). The result is memoised in '
-        '_MAIN_CHECKOUT_CACHE, so this is a COLD-MISS-ONLY fork+exec on the '
-        'loop thread -- exactly the caveat task 3778\'s own census recorded '
-        '("cached but a cold miss runs on the loop thread") and then did '
-        'not act on. 22 rows, one fix: offload or pre-warm '
-        'resolve_main_checkout once. Rows are kept per-site so a 23rd '
-        'handler cannot be added silently under a blessed 22. Follow-up '
-        'filed by task 4484 step-9.'
-        ' Ticket: tkt_0RT7QWVY61QYCHFCBE6KDTX7TQ.',
+        'filed',
+        TaskRef(9822),
+        _MAIN_CHECKOUT_COLD_MISS_WHY,
     ),
     (
         'fused-memory/src/fused_memory/server/tools.py',
         'create_mcp_server.commit_planning',
         '81d0d2709341',
-        'to_file',
-        'ROOT CAUSE (one defect, 22 rows): every MCP handler taking a '
-        'project_root calls the nested sync _normalize_project_root, which '
-        'reaches models/scope.py::resolve_main_checkout -> '
-        'subprocess.run(git). The result is memoised in '
-        '_MAIN_CHECKOUT_CACHE, so this is a COLD-MISS-ONLY fork+exec on the '
-        'loop thread -- exactly the caveat task 3778\'s own census recorded '
-        '("cached but a cold miss runs on the loop thread") and then did '
-        'not act on. 22 rows, one fix: offload or pre-warm '
-        'resolve_main_checkout once. Rows are kept per-site so a 23rd '
-        'handler cannot be added silently under a blessed 22. Follow-up '
-        'filed by task 4484 step-9.'
-        ' Ticket: tkt_0RT7QWVY61QYCHFCBE6KDTX7TQ.',
+        'filed',
+        TaskRef(9822),
+        _MAIN_CHECKOUT_COLD_MISS_WHY,
     ),
     (
         'fused-memory/src/fused_memory/server/tools.py',
         'create_mcp_server.update_task',
         '81d0d2709341',
-        'to_file',
-        'ROOT CAUSE (one defect, 22 rows): every MCP handler taking a '
-        'project_root calls the nested sync _normalize_project_root, which '
-        'reaches models/scope.py::resolve_main_checkout -> '
-        'subprocess.run(git). The result is memoised in '
-        '_MAIN_CHECKOUT_CACHE, so this is a COLD-MISS-ONLY fork+exec on the '
-        'loop thread -- exactly the caveat task 3778\'s own census recorded '
-        '("cached but a cold miss runs on the loop thread") and then did '
-        'not act on. 22 rows, one fix: offload or pre-warm '
-        'resolve_main_checkout once. Rows are kept per-site so a 23rd '
-        'handler cannot be added silently under a blessed 22. Follow-up '
-        'filed by task 4484 step-9.'
-        ' Ticket: tkt_0RT7QWVY61QYCHFCBE6KDTX7TQ.',
+        'filed',
+        TaskRef(9822),
+        _MAIN_CHECKOUT_COLD_MISS_WHY,
     ),
     (
         'fused-memory/src/fused_memory/server/tools.py',
         'create_mcp_server.remove_task',
         '81d0d2709341',
-        'to_file',
-        'ROOT CAUSE (one defect, 22 rows): every MCP handler taking a '
-        'project_root calls the nested sync _normalize_project_root, which '
-        'reaches models/scope.py::resolve_main_checkout -> '
-        'subprocess.run(git). The result is memoised in '
-        '_MAIN_CHECKOUT_CACHE, so this is a COLD-MISS-ONLY fork+exec on the '
-        'loop thread -- exactly the caveat task 3778\'s own census recorded '
-        '("cached but a cold miss runs on the loop thread") and then did '
-        'not act on. 22 rows, one fix: offload or pre-warm '
-        'resolve_main_checkout once. Rows are kept per-site so a 23rd '
-        'handler cannot be added silently under a blessed 22. Follow-up '
-        'filed by task 4484 step-9.'
-        ' Ticket: tkt_0RT7QWVY61QYCHFCBE6KDTX7TQ.',
+        'filed',
+        TaskRef(9822),
+        _MAIN_CHECKOUT_COLD_MISS_WHY,
     ),
     (
         'fused-memory/src/fused_memory/server/tools.py',
         'create_mcp_server.add_dependency',
         '81d0d2709341',
-        'to_file',
-        'ROOT CAUSE (one defect, 22 rows): every MCP handler taking a '
-        'project_root calls the nested sync _normalize_project_root, which '
-        'reaches models/scope.py::resolve_main_checkout -> '
-        'subprocess.run(git). The result is memoised in '
-        '_MAIN_CHECKOUT_CACHE, so this is a COLD-MISS-ONLY fork+exec on the '
-        'loop thread -- exactly the caveat task 3778\'s own census recorded '
-        '("cached but a cold miss runs on the loop thread") and then did '
-        'not act on. 22 rows, one fix: offload or pre-warm '
-        'resolve_main_checkout once. Rows are kept per-site so a 23rd '
-        'handler cannot be added silently under a blessed 22. Follow-up '
-        'filed by task 4484 step-9.'
-        ' Ticket: tkt_0RT7QWVY61QYCHFCBE6KDTX7TQ.',
+        'filed',
+        TaskRef(9822),
+        _MAIN_CHECKOUT_COLD_MISS_WHY,
     ),
     (
         'fused-memory/src/fused_memory/server/tools.py',
         'create_mcp_server.remove_dependency',
         '81d0d2709341',
-        'to_file',
-        'ROOT CAUSE (one defect, 22 rows): every MCP handler taking a '
-        'project_root calls the nested sync _normalize_project_root, which '
-        'reaches models/scope.py::resolve_main_checkout -> '
-        'subprocess.run(git). The result is memoised in '
-        '_MAIN_CHECKOUT_CACHE, so this is a COLD-MISS-ONLY fork+exec on the '
-        'loop thread -- exactly the caveat task 3778\'s own census recorded '
-        '("cached but a cold miss runs on the loop thread") and then did '
-        'not act on. 22 rows, one fix: offload or pre-warm '
-        'resolve_main_checkout once. Rows are kept per-site so a 23rd '
-        'handler cannot be added silently under a blessed 22. Follow-up '
-        'filed by task 4484 step-9.'
-        ' Ticket: tkt_0RT7QWVY61QYCHFCBE6KDTX7TQ.',
+        'filed',
+        TaskRef(9822),
+        _MAIN_CHECKOUT_COLD_MISS_WHY,
     ),
     (
         'fused-memory/src/fused_memory/server/tools.py',
         'create_mcp_server.set_task_priority_override',
         '81d0d2709341',
-        'to_file',
-        'ROOT CAUSE (one defect, 22 rows): every MCP handler taking a '
-        'project_root calls the nested sync _normalize_project_root, which '
-        'reaches models/scope.py::resolve_main_checkout -> '
-        'subprocess.run(git). The result is memoised in '
-        '_MAIN_CHECKOUT_CACHE, so this is a COLD-MISS-ONLY fork+exec on the '
-        'loop thread -- exactly the caveat task 3778\'s own census recorded '
-        '("cached but a cold miss runs on the loop thread") and then did '
-        'not act on. 22 rows, one fix: offload or pre-warm '
-        'resolve_main_checkout once. Rows are kept per-site so a 23rd '
-        'handler cannot be added silently under a blessed 22. Follow-up '
-        'filed by task 4484 step-9.'
-        ' Ticket: tkt_0RT7QWVY61QYCHFCBE6KDTX7TQ.',
+        'filed',
+        TaskRef(9822),
+        _MAIN_CHECKOUT_COLD_MISS_WHY,
     ),
     (
         'fused-memory/src/fused_memory/server/tools.py',
         'create_mcp_server.clear_task_priority_override',
         '81d0d2709341',
-        'to_file',
-        'ROOT CAUSE (one defect, 22 rows): every MCP handler taking a '
-        'project_root calls the nested sync _normalize_project_root, which '
-        'reaches models/scope.py::resolve_main_checkout -> '
-        'subprocess.run(git). The result is memoised in '
-        '_MAIN_CHECKOUT_CACHE, so this is a COLD-MISS-ONLY fork+exec on the '
-        'loop thread -- exactly the caveat task 3778\'s own census recorded '
-        '("cached but a cold miss runs on the loop thread") and then did '
-        'not act on. 22 rows, one fix: offload or pre-warm '
-        'resolve_main_checkout once. Rows are kept per-site so a 23rd '
-        'handler cannot be added silently under a blessed 22. Follow-up '
-        'filed by task 4484 step-9.'
-        ' Ticket: tkt_0RT7QWVY61QYCHFCBE6KDTX7TQ.',
+        'filed',
+        TaskRef(9822),
+        _MAIN_CHECKOUT_COLD_MISS_WHY,
     ),
     (
         'fused-memory/src/fused_memory/server/tools.py',
         'create_mcp_server.reorder_pin_queue',
         '81d0d2709341',
-        'to_file',
-        'ROOT CAUSE (one defect, 22 rows): every MCP handler taking a '
-        'project_root calls the nested sync _normalize_project_root, which '
-        'reaches models/scope.py::resolve_main_checkout -> '
-        'subprocess.run(git). The result is memoised in '
-        '_MAIN_CHECKOUT_CACHE, so this is a COLD-MISS-ONLY fork+exec on the '
-        'loop thread -- exactly the caveat task 3778\'s own census recorded '
-        '("cached but a cold miss runs on the loop thread") and then did '
-        'not act on. 22 rows, one fix: offload or pre-warm '
-        'resolve_main_checkout once. Rows are kept per-site so a 23rd '
-        'handler cannot be added silently under a blessed 22. Follow-up '
-        'filed by task 4484 step-9.'
-        ' Ticket: tkt_0RT7QWVY61QYCHFCBE6KDTX7TQ.',
+        'filed',
+        TaskRef(9822),
+        _MAIN_CHECKOUT_COLD_MISS_WHY,
     ),
     (
         'fused-memory/src/fused_memory/server/tools.py',
         'create_mcp_server.get_pin_queue',
         '81d0d2709341',
-        'to_file',
-        'ROOT CAUSE (one defect, 22 rows): every MCP handler taking a '
-        'project_root calls the nested sync _normalize_project_root, which '
-        'reaches models/scope.py::resolve_main_checkout -> '
-        'subprocess.run(git). The result is memoised in '
-        '_MAIN_CHECKOUT_CACHE, so this is a COLD-MISS-ONLY fork+exec on the '
-        'loop thread -- exactly the caveat task 3778\'s own census recorded '
-        '("cached but a cold miss runs on the loop thread") and then did '
-        'not act on. 22 rows, one fix: offload or pre-warm '
-        'resolve_main_checkout once. Rows are kept per-site so a 23rd '
-        'handler cannot be added silently under a blessed 22. Follow-up '
-        'filed by task 4484 step-9.'
-        ' Ticket: tkt_0RT7QWVY61QYCHFCBE6KDTX7TQ.',
+        'filed',
+        TaskRef(9822),
+        _MAIN_CHECKOUT_COLD_MISS_WHY,
     ),
     (
         'fused-memory/src/fused_memory/server/tools.py',
         'create_mcp_server.get_scheduler_state',
         '81d0d2709341',
-        'to_file',
-        'ROOT CAUSE (one defect, 22 rows): every MCP handler taking a '
-        'project_root calls the nested sync _normalize_project_root, which '
-        'reaches models/scope.py::resolve_main_checkout -> '
-        'subprocess.run(git). The result is memoised in '
-        '_MAIN_CHECKOUT_CACHE, so this is a COLD-MISS-ONLY fork+exec on the '
-        'loop thread -- exactly the caveat task 3778\'s own census recorded '
-        '("cached but a cold miss runs on the loop thread") and then did '
-        'not act on. 22 rows, one fix: offload or pre-warm '
-        'resolve_main_checkout once. Rows are kept per-site so a 23rd '
-        'handler cannot be added silently under a blessed 22. Follow-up '
-        'filed by task 4484 step-9.'
-        ' Ticket: tkt_0RT7QWVY61QYCHFCBE6KDTX7TQ.',
+        'filed',
+        TaskRef(9822),
+        _MAIN_CHECKOUT_COLD_MISS_WHY,
     ),
     (
         'fused-memory/src/fused_memory/server/tools.py',
         'create_mcp_server.get_scheduler_events',
         '81d0d2709341',
-        'to_file',
-        'ROOT CAUSE (one defect, 22 rows): every MCP handler taking a '
-        'project_root calls the nested sync _normalize_project_root, which '
-        'reaches models/scope.py::resolve_main_checkout -> '
-        'subprocess.run(git). The result is memoised in '
-        '_MAIN_CHECKOUT_CACHE, so this is a COLD-MISS-ONLY fork+exec on the '
-        'loop thread -- exactly the caveat task 3778\'s own census recorded '
-        '("cached but a cold miss runs on the loop thread") and then did '
-        'not act on. 22 rows, one fix: offload or pre-warm '
-        'resolve_main_checkout once. Rows are kept per-site so a 23rd '
-        'handler cannot be added silently under a blessed 22. Follow-up '
-        'filed by task 4484 step-9.'
-        ' Ticket: tkt_0RT7QWVY61QYCHFCBE6KDTX7TQ.',
+        'filed',
+        TaskRef(9822),
+        _MAIN_CHECKOUT_COLD_MISS_WHY,
     ),
     (
         'fused-memory/src/fused_memory/server/tools.py',
         'create_mcp_server.request_park_eviction',
         '81d0d2709341',
-        'to_file',
-        'ROOT CAUSE (one defect, 22 rows): every MCP handler taking a '
-        'project_root calls the nested sync _normalize_project_root, which '
-        'reaches models/scope.py::resolve_main_checkout -> '
-        'subprocess.run(git). The result is memoised in '
-        '_MAIN_CHECKOUT_CACHE, so this is a COLD-MISS-ONLY fork+exec on the '
-        'loop thread -- exactly the caveat task 3778\'s own census recorded '
-        '("cached but a cold miss runs on the loop thread") and then did '
-        'not act on. 22 rows, one fix: offload or pre-warm '
-        'resolve_main_checkout once. Rows are kept per-site so a 23rd '
-        'handler cannot be added silently under a blessed 22. Follow-up '
-        'filed by task 4484 step-9.'
-        ' Ticket: tkt_0RT7QWVY61QYCHFCBE6KDTX7TQ.',
+        'filed',
+        TaskRef(9822),
+        _MAIN_CHECKOUT_COLD_MISS_WHY,
     ),
     (
         'fused-memory/src/fused_memory/server/tools.py',
         'create_mcp_server.request_park_eviction',
         'a0b1b5c60eed',
         'filed',
+        TaskRef(7572),
         _PATH_RESOLVE_GUARD_WHY,
     ),
     (
         'fused-memory/src/fused_memory/server/tools.py',
         'create_mcp_server.find_tasks_by_metadata',
         '81d0d2709341',
-        'to_file',
-        'SAME ROOT CAUSE as the server/tools.py::_normalize_project_root '
-        'cluster above, added deliberately as its 23rd handler by task '
-        '6385: the cold-miss-only subprocess.run(git) in '
-        'models/scope.py::resolve_main_checkout, memoised by '
-        '_MAIN_CHECKOUT_CACHE. Offloading it here alone would diverge from '
-        'the 22 siblings that one shared fix closes together.'
-        ' Ticket: tkt_0RT7QWVY61QYCHFCBE6KDTX7TQ.',
+        'filed',
+        TaskRef(9822),
+        _MAIN_CHECKOUT_COLD_MISS_WHY,
     ),
 ]
 
 #: Derived, never hand-maintained beside the rows -- a second list would drift.
 ALLOWLIST_KEYS: list[tuple[str, str, str]] = [
     (relpath, qualname, content_hash)
-    for relpath, qualname, content_hash, _disposition, _justification in AUDITED_SITES
+    for relpath, qualname, content_hash, _disposition, _owner, _justification in AUDITED_SITES
 ]

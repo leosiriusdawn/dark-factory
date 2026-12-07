@@ -86,6 +86,7 @@ __all__ = [
     'ProposalLimits',
     'ProposalShapeCode',
     'build_consolidation_result',
+    'claim_problems',
     'proposal_shape_codes',
     'validate_consolidate_args',
     'validate_proposal_args',
@@ -296,7 +297,7 @@ _OP_LABELS = _ArmLabels(tool='consolidate_memories', member_arm='retain')
 _PROPOSAL_LABELS = _ArmLabels(tool='propose_consolidation', member_arm='member_ids')
 
 
-def _claim_problems(claim: str, topic: str, *, max_chars: int) -> list[str]:
+def _claim_problems(claim: str, topic: str | None, *, max_chars: int) -> list[str]:
     """The ONE home of the five claim-shape rules. Collects, never short-circuits.
 
     A claim becomes the auto-consolidated canonical's first paragraph verbatim
@@ -350,6 +351,15 @@ def _claim_problems(claim: str, topic: str, *, max_chars: int) -> list[str]:
         )
 
     return problems
+
+
+def claim_problems(claim: str, topic: str | None, limits: ProposalLimits) -> list[str]:
+    """The claim arm under *limits*: every problem with *claim*, empty when it passes.
+
+    Bound with ``functools.partial(limits=...)`` it is the adjudicator's
+    ``ClaimCheck`` (``reconciliation/consolidation_adjudicator.py::ClaimCheck``).
+    """
+    return _claim_problems(claim, topic, max_chars=limits.claim_max_chars)
 
 
 def _member_count_problems(
@@ -818,6 +828,7 @@ def build_consolidation_result(
     topic_members_truncated: bool = False,
     topic_members_available: bool = True,
     citation_repoint: dict[str, Any] | None = None,
+    motivating_finding_citations: dict[str, list[dict[str, Any]]] | None = None,
     tombstones_written: int = 0,
     tombstones_expected: int = 0,
     topic_cluster_seed: dict[str, Any] | None = None,
@@ -884,10 +895,12 @@ def build_consolidation_result(
 
     Every disposition key is ALWAYS present, empty lists included, so a
     caller can read ``result['survivors']`` without a membership test and a
-    later arm cannot quietly stop reporting by omitting its key.  Four keys
+    later arm cannot quietly stop reporting by omitting its key.  Five keys
     are deliberate exceptions, each present only when the thing it describes
     actually happened: ``citation_repoint`` (an empty map would read as "the
     gate ran and found nothing" on a call where the gate never ran at all),
+    ``motivating_finding_citations`` (a deleted id whose named motivating
+    finding was exempted from the shared-citation guard, task 5151),
     ``supersedes_correction`` (absent means the canonical's claim was right
     as written, not that a correction ran and changed nothing),
     ``topic_cluster_seed`` (absent means no topic-cluster store is wired, so
@@ -952,6 +965,8 @@ def build_consolidation_result(
     }
     if citation_repoint:
         result['citation_repoint'] = citation_repoint
+    if motivating_finding_citations:
+        result['motivating_finding_citations'] = motivating_finding_citations
     if supersedes_correction:
         result['supersedes_correction'] = supersedes_correction
     if topic_cluster_seed is not None:

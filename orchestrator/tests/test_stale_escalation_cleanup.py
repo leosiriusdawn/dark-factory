@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _curator_fake import FakeCurator
+from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
 from _recording_event_store import _RecordingEventStore
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
@@ -21,6 +22,8 @@ from orchestrator.stale_l0_strand_identity import (
     STALE_L0_STRAND_ROOT_CAUSE,
     STALE_L0_STRAND_SENTINEL,
 )
+
+pytestmark = pytest.mark.medium
 
 # The origin incident (task 3172): esc-5189-7 had been pending 20h58m with a
 # workflow parked on it; esc-5685-1 had been pending ~90s.  The restart sweep
@@ -213,6 +216,7 @@ class TestDismissStaleEscalations:
 
     # Pin to a single xdist worker: this test hard-codes localhost:9999 on
     # harness.mcp.url; concurrent siblings sharing the same port would race.
+    @pytest.mark.usefixtures('no_leftover_verify_scopes')
     @pytest.mark.xdist_group('fixed_mcp_port')
     async def test_called_after_start_escalation_server_before_task_loop(
         self, harness: Harness, tmp_path: Path
@@ -290,6 +294,7 @@ class TestDismissStaleEscalations:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures('no_leftover_verify_scopes')
 class TestDismissStaleEscalationsFatal:
     """_dismiss_stale_escalations() failure must not prevent harness cleanup."""
 
@@ -791,3 +796,73 @@ class TestStaleL0StrandEscalationSurvivesRestart:
         assert any(
             r.levelno >= logging.WARNING for r in caplog.records
         ), 'the filing failure must be logged'
+
+
+@pytest.mark.asyncio
+class TestStrandRecordNeedsAWaitingWorkflow:
+    """The level-1 record is filed only when a strand had a workflow waiting (task 5200).
+
+    The router is disabled here so an aged info note is a strand rather than
+    routed: that is the regime whose info-only records were ruled noise on
+    esc-__stale_l0_strand_sweep__-4.  Classification and telemetry are unchanged;
+    only the filing is gated.
+    """
+
+    @staticmethod
+    async def _sweep_one_aged_info_note(harness: Harness) -> EscalationQueue:
+        harness.config.info_l0_router_enabled = False
+        queue = _queue_of(harness)
+        _seed_escalation(
+            queue, 'esc-4242-1', '4242', age_secs=STRAND_AGE_SECS, severity='info'
+        )
+        await harness._dismiss_stale_escalations()
+        return queue
+
+    async def test_a_sweep_stranding_only_info_notes_files_no_record(
+        self, strand_harness: Harness
+    ):
+        """No workflow was waiting, so there is nobody the record could have saved."""
+        queue = await self._sweep_one_aged_info_note(strand_harness)
+
+        assert _get(queue, 'esc-4242-1').resolution_class == 'stale-strand'
+        assert _aggregate_escalations(strand_harness) == []
+        assert [e for e in queue.get_pending() if e.level == 1] == []
+
+    async def test_an_info_only_sweep_keeps_its_strand_telemetry(
+        self, strand_harness: Harness, caplog
+    ):
+        """The noise was the filing, not the telemetry: stamp, event and WARNING stay."""
+        with caplog.at_level(logging.WARNING):
+            queue = await self._sweep_one_aged_info_note(strand_harness)
+
+        record = _get(queue, 'esc-4242-1')
+        assert record.status == 'dismissed'
+        assert record.resolution_class == 'stale-strand'
+        (event,) = _strand_events(strand_harness)
+        assert event['data']['workflow_blocked'] is False
+        assert event['data']['severity'] == 'info'
+        (sweep_line,) = [
+            r.getMessage() for r in caplog.records
+            if r.levelno >= logging.WARNING and 'STALE-STRAND' in r.getMessage()
+        ]
+        assert '0 with a workflow waiting' in sweep_line
+        assert 'no level-1 record filed' in sweep_line
+
+    async def test_a_mixed_sweep_files_one_record_naming_every_strand(
+        self, strand_harness: Harness
+    ):
+        """One waiting workflow files the record, and it still lists the info strand."""
+        strand_harness.config.info_l0_router_enabled = False
+        queue = _queue_of(strand_harness)
+        _seed_escalation(queue, 'esc-5189-7', '5189', age_secs=STRAND_AGE_SECS)
+        _seed_escalation(
+            queue, 'esc-4242-1', '4242', age_secs=STRAND_AGE_SECS, severity='info'
+        )
+
+        await strand_harness._dismiss_stale_escalations()
+
+        (record,) = _aggregate_escalations(strand_harness)
+        assert record.level == 1
+        assert 'esc-5189-7' in record.detail
+        assert 'esc-4242-1' in record.detail
+        assert '1 with a workflow waiting' in record.summary

@@ -1,9 +1,11 @@
 """A verify host is released at the verdict, not at landing (task 8526, policy δ).
 
 ``plans/merge-lane-policy-prd.md`` §7 boundary row 5, at K = hosts + 1: a
-follower whose laptop verify has passed frees the laptop at its verdict, so the
-next follower verifies there while the head still verifies, and all three land
-in submission order with no gate re-verify.  Row 6 at K = hosts + 1 is a case
+follower whose laptop verify has passed frees the laptop at its verdict, and
+because its tree contains the head it lands the head on that verdict and
+cancels the head's verify, freeing the head's host too (task 10995); the next
+follower verifies stacked on the host the policy prefers, and all three land in
+submission order with no gate re-verify.  Row 6 at K = hosts + 1 is a case
 of test_merge_queue_rebased_landing_dead_base.py::TestRebasedHeadWaitsFirstForAHost.
 
 Each scene runs a real lane over a real tmp repo and observes only the lane's
@@ -29,7 +31,10 @@ from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane import MergeLane
+from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
 from orchestrator.verify import VerifyResult
+
+pytestmark = pytest.mark.medium
 
 _SETTLE_TIMEOUT = 30.0
 _RELEASED = 'verified_pending_landing'
@@ -132,21 +137,26 @@ async def _first_parent_chain(repo: Path, count: int) -> list[str]:
 @pytest.mark.timeout(HEAVY_BARRIER_TEST_TIMEOUT)
 class TestLaptopReleasedAtVerdict:
 
-    async def test_a_verified_follower_frees_the_laptop_for_the_next_while_the_head_verifies(
+    async def test_a_verified_follower_adopts_the_head_it_contains_and_frees_the_laptop(
         self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
     ) -> None:
+        """B's laptop green contains A, so it cancels A's local verify and A lands
+        on B's verdict (task 10995); C then verifies on the freed local host,
+        which this scene's prefer_local policy picks, and lands third on its
+        own. C's commit is built on B's whether or not B has landed by C's
+        dispatch, so its verify row's base relation is not pinned."""
         a_release = asyncio.Event()
         verifier = FakeVerifier(scripts={
             'lv-a': VerifyScript(result=passes().result, release=a_release),
         })
-        laptop = _PerCallGatedRemote('laptop', calls=2)
+        laptop = _PerCallGatedRemote('laptop', calls=1)
         store = _LateArrivalFakeEventStore()
 
         async with _running_lane(
             git_ops, verifier=verifier, event_store=store,
             speculation_depth=3, remote_runners=[laptop.runner],
         ) as (lane, queue):
-            lane.VERIFY_ABANDON_POLL_SECS = 0.02
+            lane.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
             try:
                 reqs = [await _submitted(git_ops, config, tid) for tid in ('lv-a', 'lv-b', 'lv-c')]
                 for req in reqs:
@@ -155,31 +165,6 @@ class TestLaptopReleasedAtVerdict:
                 await wait_responsive(laptop.entered[0].wait(), label='B to enter the laptop')
 
                 laptop.release[0].set()
-                await _until(
-                    lambda: _row(lane, 'lv-b') == ('laptop', _RELEASED),
-                    what="B's laptop lease to be released at its verdict",
-                )
-                await wait_responsive(
-                    laptop.entered[1].wait(), label='C to enter the laptop while A verifies',
-                )
-                occ = _occupancy(lane)
-                assert not reqs[0].result.done(), 'precondition: A still verifies'
-                assert (occ['inflight_total'], occ['hosts_busy']) == (3, 2), occ
-                assert all(len(tids) == 1 for tids in occ['inflight_by_host'].values()), occ
-                assert occ['inflight_by_host'] == {'local': ['lv-a'], 'laptop': ['lv-c']}, occ
-
-                laptop.release[1].set()
-                await _until(
-                    lambda: bool(_rows(store, EventType.merge_verify, 'lv-c')),
-                    what="C's merge_verify row",
-                )
-                assert not reqs[0].result.done(), 'precondition: A still verifies'
-                assert [
-                    (row['runner'], row['base_relation'])
-                    for row in _rows(store, EventType.merge_verify, 'lv-c')
-                ] == [('laptop', 'stacked')]
-
-                a_release.set()
                 outcomes = [
                     await wait_responsive(req.result, label=f'{req.task_id} outcome')
                     for req in reqs
@@ -192,11 +177,24 @@ class TestLaptopReleasedAtVerdict:
 
         assert [o.status for o in outcomes] == ['done', 'done', 'done'], outcomes
         assert _landings(store) == ['lv-a', 'lv-b', 'lv-c']
+        assert [row['cause'] for row in _rows(store, EventType.merge_verify_cancelled, 'lv-a')] == [
+            'tip_adopted',
+        ]
+        b_merge = outcomes[1].merge_sha
+        assert b_merge is not None
+        assert outcomes[0].vouched_by == VouchingVerdict(
+            request_id=reqs[1].request_id, merge_sha=b_merge, host='laptop',
+        )
+        assert [o.vouched_by for o in outcomes[1:]] == [None, None]
         assert await _first_parent_chain(git_repo, 3) == [o.merge_sha for o in reversed(outcomes)]
+        assert [row['runner'] for row in _rows(store, EventType.merge_verify, 'lv-c')] == ['local']
+        assert [c.task_id for c in verifier.verify_calls] == ['lv-a', 'lv-c']
+        assert laptop.runner.run_merge_verify.await_count == 1
         for tid, outcome in zip(('lv-b', 'lv-c'), outcomes[1:], strict=True):
             assert [row['merge_sha'] for row in _rows(store, EventType.merge_verify, tid)] == [
                 outcome.merge_sha,
             ], f'{tid} landed the commit it verified, stacked on its predecessor'
+        for tid in ('lv-a', 'lv-b', 'lv-c'):
             assert [
                 row for row in _rows(store, EventType.merge_attempt, tid)
                 if row.get('outcome') == 'gate_retry'
@@ -212,6 +210,10 @@ class TestPersistentMergeLaneKeepsItsLease:
     That lane is a singleton the entry's landing still runs in, and its held
     local lease is what stops a second local dispatch from resetting it
     (merge_lane/liveness.py::_acquire_warm_verify_worktree).
+
+    The scene's merge breadth is scoped, so A's green adopts nothing (task
+    10995 adopts only on full-breadth evidence) and H is still verifying on the
+    laptop when A's verdict arrives, however fast the host.
     """
 
     async def test_a_local_verdict_in_the_persistent_lane_holds_local_until_it_lands(
@@ -223,7 +225,7 @@ class TestPersistentMergeLaneKeepsItsLease:
                 'persistent_merge_worktree': True, 'merge_spec_warm_lane_pool': False,
             }),
             verify_host_policy='prefer_remote',
-        ).model_copy(update={'merge_deep': MergeDeepConfig(chain_cap=0)})
+        ).model_copy(update={'merge_deep': MergeDeepConfig(chain_cap=0), 'merge_verify_breadth': 'scoped'})
         assert config.git.persistent_merge_worktree is True
         assert config.git.merge_spec_warm_lane_pool is False
         assert config.merge_deep.chain_cap == 0
@@ -236,7 +238,7 @@ class TestPersistentMergeLaneKeepsItsLease:
             git_ops, verifier=verifier, event_store=store,
             speculation_depth=3, remote_runners=[laptop.runner],
         ) as (lane, queue):
-            lane.VERIFY_ABANDON_POLL_SECS = 0.02
+            lane.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
             try:
                 req_h = await _submitted(git_ops, config, 'pl-h')
                 req_a = await _submitted(git_ops, config, 'pl-a')

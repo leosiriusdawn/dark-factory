@@ -136,7 +136,6 @@ import pathlib
 import shutil
 
 import pytest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from systemd_unit_invariants import (
     INSTALLED_UNIT_DIR,
     SYSTEMCTL_SKIP_REASON,
@@ -146,7 +145,7 @@ from systemd_unit_invariants import (
     systemctl_user_show,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 UNIT_BASENAME = "orchestrator-pump-web-ui.service"
 INSTALLED_UNIT_PATH = INSTALLED_UNIT_DIR / UNIT_BASENAME
@@ -201,8 +200,7 @@ def test_installed_unit_file_restart_backoff_effective() -> None:
     correct here because a <unit>.d/ drop-in merges by appending.
 
     The shared helper's own failure message is written for the COMMITTED
-    fleet and points at scripts/jcodemunch-watcher.service.template as the
-    worked example — accurate, but it never mentions re-installing THIS unit
+    fleet — accurate, but it never mentions re-installing THIS unit
     or running daemon-reload, which is the only thing that fixes a drifted
     HOST copy. Since this is the layer an operator hits first, the assertion
     is re-raised with _REMEDIATION appended rather than delegating the

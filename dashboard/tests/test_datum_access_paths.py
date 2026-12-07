@@ -2,7 +2,8 @@
 
 ``plans/dashboard-one-datum-one-path-prd.md`` decision 17(b) replaces token
 greps with one executed check: ``fetch_tasks``, ``fetch_task_page``,
-``fetch_statuses``, ``fetch_task`` and ``fetch_metadata_projection`` are used
+``fetch_statuses``, ``fetch_status_counts``, ``fetch_task`` and
+``fetch_metadata_projection`` are used
 only where an :class:`AccessGrant` below says so, and the one named exemption
 is ``app.py::_fanout_probe_completion``. The apparatus — a finder, fixture tests
 of its matcher, then acceptance tests over a scan set that fails loudly — is
@@ -30,16 +31,19 @@ from typing import Any, TypeVar
 from unittest.mock import AsyncMock, patch
 from urllib.parse import urlsplit
 
+import pytest
 from _dashboard_helpers import node_path
 from _jsx_source_helpers import ScriptTagCollector
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # The finder
 # ---------------------------------------------------------------------------
 
 GUARDED = frozenset({
-    'fetch_tasks', 'fetch_task_page', 'fetch_statuses', 'fetch_task',
-    'fetch_metadata_projection',
+    'fetch_tasks', 'fetch_task_page', 'fetch_statuses', 'fetch_status_counts',
+    'fetch_task', 'fetch_metadata_projection',
 })
 
 
@@ -287,9 +291,14 @@ _MIN_SCANNED_MODULES = 40
 _GRANTS: tuple[AccessGrant, ...] = (
     AccessGrant(
         'data/task_snapshot.py', None,
-        frozenset({'fetch_tasks', 'fetch_statuses', 'fetch_task_page'}),
+        frozenset({'fetch_tasks', 'fetch_status_counts', 'fetch_statuses', 'fetch_task_page'}),
         'the snapshot unit and its on-demand terminal window ARE the census '
         'and row access implementation',
+    ),
+    AccessGrant(
+        'data/prd_population.py', None, frozenset({'fetch_statuses'}),
+        "the PRD population's one confirmation read, of the open ids lineage "
+        'recorded that the snapshot unit does not carry (task 9310 ruling esc-9310-2)',
     ),
     AccessGrant(
         'data/task_lineage.py', None, frozenset({'fetch_metadata_projection'}),
@@ -402,7 +411,9 @@ GUARDED_QUALITY_SOURCES = frozenset({
     'merge_finalized', 'train_merged', 'merge_blocked', 'review_completed', 'merge_verify',
     'workflow_verify', 'flake_occurrence', 'flake_debt', 'flake_debt_due',
 })
-GUARDED_QUALITY_READS = frozenset({'landings', 'rows_for', 'recorded_landing_keys'})
+GUARDED_QUALITY_READS = frozenset({
+    'landings', 'rows_for', 'recorded_landing_keys', 'recorded_landing_instants',
+})
 
 
 _QUALITY_SOURCE_WORD = re.compile(r'\b(' + '|'.join(sorted(GUARDED_QUALITY_SOURCES)) + r')\b')
@@ -542,6 +553,11 @@ _QUALITY_GRANTS: tuple[AccessGrant, ...] = (
                 frozenset({'train_merged'}), _MERGE_QUEUE_TRAINS),
     AccessGrant('data/merge_queue.py', 'train_throughput_stats',
                 frozenset({'train_merged'}), _MERGE_QUEUE_TRAINS),
+    AccessGrant(
+        'data/merge_queue.py', '_landing_instants', frozenset({'recorded_landing_instants'}),
+        "the Merge tab's landing-throughput rate counts the landings recorded in its window "
+        'through the shared landing read, the one landing definition (task 10620)',
+    ),
 )
 
 
@@ -759,6 +775,7 @@ def client_bindings(sources: Mapping[str, str]) -> dict[str, list[str]]:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.large
 def test_client_bindings_reports_only_top_level_names():
     source = (
         'function TopFn() {\n'
@@ -832,6 +849,7 @@ def test_no_retired_asset_is_served_or_loaded(client):
     assert not found, 'a retired asset is still served or loaded:\n' + '\n'.join(found)
 
 
+@pytest.mark.large
 def test_no_served_script_binds_a_retired_client_name(client):
     served = {}
     for path in local_script_paths(client.get('/static/redux/index.html').text):

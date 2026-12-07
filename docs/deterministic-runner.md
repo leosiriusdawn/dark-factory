@@ -9,6 +9,16 @@ name is a member of `deterministic_runner.py`, except `ScriptTimeout`
 (`orchestrator/src/orchestrator/before_done_script.py`) and
 `summarize_predicate_output` (`orchestrator/src/orchestrator/predicate_output.py`).
 
+`run()` acts on the task row as the store holds it at entry, not the row the
+dispatch handed over (task 11430). `_store_row` re-reads it through the
+scheduler's `get_task`; when that read fails, `run()` falls back to the
+dispatched row. A row the store already holds done or cancelled returns DONE
+with no write and no escalation. The scheduler likewise re-reads and re-checks
+its dispatch winner after claiming it
+(`orchestrator/src/orchestrator/scheduler.py::Scheduler._confirm_claim`). So a
+write that lands mid-tick, such as a new dependency or a gate stamp, is seen
+before a gate is re-filed or its preconditions stamped.
+
 Phase β delivers the **pure-gate** pattern
 (`before_done=None`, `always_escalates=True`).
 
@@ -166,10 +176,12 @@ Phase ε **self-restart** sub-path (`before_done.target_unit` == own unit):
   re-fetch fails or is deferred past the per-tick fetch budget
   (`orchestrator/src/orchestrator/scheduler.py::Scheduler._phase_backfill_terminal_dep_records`).
   A dep never yet cached that the budget defers makes its dependents wait
-  (verdict `unknown`) until a later tick fetches it: after a restart the
-  cold cache takes ceil(terminal deps / `delivered_checks.max_checks_per_tick`)
-  ticks to warm.  Only a never-cached dep whose fetch fails outright fails
-  open, for that tick.  Accepted residual: an RP-4 submit that itself failed
+  (verdict `unknown`) until a later tick fetches it.  A held re-validation
+  never takes the last slot from a never-cached dep, so after a restart the
+  cold cache takes ceil(terminal deps / max(1, budget − held re-validations))
+  ticks to warm while fetches succeed, the budget being
+  `delivered_checks.max_record_fetches_per_tick`.  Only a never-cached dep
+  whose fetch fails outright fails open, for that tick.  Accepted residual: an RP-4 submit that itself failed
   reads as `verified`.
 - If scheduling succeeds (`rc == 0`) and `always_escalates=True`
   (act-then-ask): fall through directly to section 3 (the gate) WITHOUT
@@ -202,10 +214,14 @@ Phase γ **cross-unit** sub-path (`target_unit` ≠ own unit or `ORCH_UNIT` unse
   blocked — reporting the three facts the runner MEASURED and no others
   (task 4252): the budget it overran, the script's own exit code when the
   teardown found it already exited (else that none was produced), and
-  WHICH signal that teardown dispatched — which for the common
-  already-exited shape is none at all, leaving the script's children
-  running and the operator told to go find them.  Never a synthetic rc,
-  and never an assumed kill.
+  WHICH signal that teardown dispatched.  The common already-exited shape
+  gets a whole-group SIGKILL through the leader pidfd held from spawn
+  (task 10370).  When no signal is sent, the script's children are left
+  running and the operator is told to go find them: for example when the
+  script was reaped before that pidfd was taken, when the host lacks
+  pidfds or predates Linux 6.9, or when the group was already empty
+  because whatever still holds the output pipe had left it.  Never a
+  synthetic rc, and never an assumed kill.
 - Re-inspect and verify freshness (B7b), delegated to
   `proc_supervision.RestartPlan.execute()`'s `FreshPidVerify` check
   (task 2238/δ): when the pre-deploy baseline had a persistent MainPID
@@ -249,7 +265,10 @@ deploy is driven on the script's exit code alone:
 - `rc == 0`: hand off to `_writeback_deploy_success` (empty
   `new_state`, `pid=0` — the same helper the named-target path uses)
   unless `always_escalates=True`, in which case fall through to the
-  gate (act-then-ask) instead, since the script already ran.
+  gate (act-then-ask) instead, since the script already ran. The done
+  write records `done_provenance.kind='deterministic-deploy-unverified'`,
+  with no unit or timestamp evidence; the crash, human-resolution and
+  gate resumes keep that kind (`_deploy_done_kind`).
 - `rc != 0`, the default runner's own per-script timeout
   (`ScriptTimeout` — reported as which signal the teardown actually
   dispatched, carrying an exit code only when the script really produced
@@ -498,11 +517,55 @@ one shared rule in `_cite_gate_escalation_id`. The two notes still differ — th
 discriminator is deliberate and load-bearing — but neither close is
 uncitable any more, and fused-memory now REFUSES a
 `kind='deterministic-gate'` blob that names no record. Ordering note for
-a fleet redeploy: a unit still carrying pre-5241 code has its pure-gate
-closes refused until it restarts. The failure is self-healing — the gate
-task simply stays blocked and re-resolves on the next dispatch — and no
-state is lost, which is why the PRD ratifies landing the two halves
+a fleet redeploy: a unit still carrying pre-5241 code sends pure-gate
+closes that name no record, so fused-memory refuses them. That code also
+lacks decision B below, so the refused gate stays `pending` and is
+re-dispatched every tick until the unit restarts. The restart ends it and
+no state is lost, which is why the PRD ratifies landing the two halves
 together.
+
+### A resolved gate's close and the phantom-done gate (task 11685)
+
+fused-memory's phantom-done gate refuses a `done` write while
+`metadata.files` names paths missing from the project root, unless the
+provenance vouches for the work another way. An operator gate's work often
+deletes or moves exactly the files it declares. A refused close that left
+the task `pending` would be re-dispatched every tick, starving every
+candidate ranked below it.
+
+**Decision A.** The phantom-done gate does not check `metadata.files` for a
+`deterministic-gate` close. The evidence for that close is the resolved
+gate escalation it cites through `escalation_id`, not landed files, and an
+operator gate's declared files are often exactly what its work deletes or
+moves. Only orchestrator-allowlisted callers may record the kind, so the
+exemption opens nothing to an arbitrary caller. The rejected alternative
+was to clear the stale paths on resume: it needs an extra write that erases
+the record of what the task declared, and gains nothing. The whole skip
+rule, commit-vouched kinds and exempt kinds alike, has one home,
+`shared/src/shared/task_metadata.py::DoneProvenance.vouches_for_declared_files`,
+which the interceptor calls.
+
+**Decision B.** Any refused `done` write, on any runner path, leaves the
+task `blocked` behind one born-at-L2 escalation, rendered by
+`orchestrator/src/orchestrator/done_refusal.py`. Its category is
+`infra_issue`, except that a recurrence carrier's predicate close files
+`milestone_check_failed`, as every failure leg of a carrier does
+(`docs/prds/recurring-deterministic-tasks.md` C-5). The escalation names
+the refusal's error code and, for `done_gate_missing_files`, the missing files. The task
+never returns to `pending`. This holds on a dispatch slot and on the
+inline resume alike; the inline path still falls back to the re-pend only
+when the runner raises, as on connection loss. A refusal reporting the row
+already terminal lost a race, so it closes DONE with nothing filed. A
+deploy write-back does not retry a refusal as if it were a severed
+connection.
+
+**Backstop C.** This one covers every task's workflow slot, normal and
+deterministic alike. Three consecutive unhandled exceptions from one
+task's workflow slot set the task `blocked` behind one born-at-L2
+`slot_exception_repeated` escalation
+(`orchestrator/src/orchestrator/slot_exception_backstop.py`), instead of
+re-arming the flat requeue cooldown without end. Any other slot exit
+clears the count.
 
 ## Human-curator gate contract (task 3341)
 
@@ -552,3 +615,19 @@ owned by a different subsystem — `curator_action` / `curator_justification` /
 curator would invite a reader of the Tier-A list, or a census consumer
 grouping by prefix, to conflate two unrelated actors.  The `human_curator_`
 prefix pairs the stamp unambiguously with its marker.
+
+UPSTREAM HALF (task 3346): rung (ii) acts only at dispatch, after a close.
+To stop the close itself, every curator-gate record is filed with the
+declared pin `task-<id>-human-curator-gate`
+(`shared/src/shared/human_curator_gate.py::curator_gate_declarer`) that
+`deterministic_runner.py::curator_gate_pin` builds. That covers the gate that
+`build_gate_escalation_fields` builds, for both the runner's filing and the
+harness strand re-file, and the `curator_adjudication_missing` re-ask.
+`resolve_issue` therefore refuses any non-park close from any caller,
+header-less connections included, unless `acknowledge_declared_pins` names
+the record. Acknowledge it only once the review is done and stamped, or when
+cancelling the gate, and only when no other declarer shares the record:
+acknowledgement is per record, so it would spend that declarer's pin too.
+Rung (ii) remains the dispatch-time backstop, including
+for closes that bypass `resolve_issue`. Records filed before task 3346 are
+unpinned.

@@ -35,6 +35,7 @@ rounding or numeric tolerance is involved.
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import dataclasses
 import json
@@ -63,23 +64,42 @@ from typing import (
 from shared.git_async import run_git
 
 from orchestrator import flake_ledger, verify
-from orchestrator.config import EnvProbeConfig, ModuleConfig, VerifyHostPolicy
+from orchestrator.config import EnvProbeConfig, ModuleConfig, VerifyCacheConfig, VerifyHostPolicy
 from orchestrator.deployed_sha import DeployedSha, resolve_code_checkout
+from orchestrator.drift_conclusion import (
+    DRIFT_ESCALATION_TASK_ID,
+    DivergenceProbe,
+    DriftFinding,
+    DriftLeg,
+    DriftLegRun,
+    DriftOutcome,
+    NoResultReason,
+    conclude,
+    divergence_escalation,
+)
 from orchestrator.event_store import EventType
+from orchestrator.leg_timings import LegCaseTimings, case_timings_from_wire, case_timings_of
 from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts, RunnerReason
+from orchestrator.narrow_gate_plan import NarrowGateDecision
 from orchestrator.remote_gate import (
     ENSURE_CLIENT_TIMEOUT_SECS,
+    REAP_STAMP,
     SHIM_REMEDY,
     EnsureReport,
     GateIdentityPair,
     GateReplyError,
+    ReapReading,
+    ReapStampUnreadable,
     RunnerUnavailableKind,
     classify_remote_exit,
     ensure_script_text,
     local_gate_identity,
     parse_ensure_report,
+    parse_reap_stamp,
     reap_script_text,
+    reap_stamp_script_text,
     shim_suspected,
+    wire_fields,
 )
 from orchestrator.task_verify_spec import (
     TaskVerifySpec,
@@ -91,13 +111,35 @@ from orchestrator.verify import (
     _target_subprocess_env,
     archive_verify_logs,
 )
+from orchestrator.verify_cache.modes import VerifyRole
+from orchestrator.verify_cache.recorder import (
+    CacheRecord,
+    ConsumeOutcome,
+    VerifyEvidenceRef,
+    cache_report_from_wire,
+    consume_replayed,
+    record_greens,
+)
+from orchestrator.verify_cache.registry import Registry
+from orchestrator.verify_cache.remote_view import (
+    RemoteCache,
+    ShippedView,
+    never_cache_unit_ids,
+    planned_unit_ids,
+)
+from orchestrator.verify_cache.replay import CacheAccess
+from orchestrator.verify_cache.runner_report import with_cache_report
 from orchestrator.verify_cancel import (
     HEARTBEAT_INTERVAL_SECS,
     SSH_SERVER_ALIVE_COUNT_MAX,
     SSH_SERVER_ALIVE_INTERVAL,
     start_stdin_heartbeat,
 )
-from orchestrator.verify_categories import FailureCategory, _assert_sentinels_disjoint
+from orchestrator.verify_categories import (
+    FailureCategory,
+    IncompleteRunCause,
+    _assert_sentinels_disjoint,
+)
 from orchestrator.verify_evidence import verify_event_fields
 from orchestrator.verify_spec_shared import (
     VerifyCommand,
@@ -184,7 +226,7 @@ __all__ = [
 ]
 
 # Sentinel category constants — encode an unscoped-gate failure inside a
-# VerifyResult so _run_post_merge_verify can branch byte-identically.
+# VerifyResult so merge_lane/post_merge_verify.py::run_post_merge_verify can branch byte-identically.
 UNSCOPED_TYPECHECK_FAILED_CATEGORY = 'unscoped_typecheck_failed'
 UNSCOPED_TYPECHECK_TIMEOUT_CATEGORY = 'unscoped_typecheck_timeout'
 
@@ -327,12 +369,12 @@ class MergeVerifySpec:
                           home (INV-9), and the file to read before assuming what a
                           key here means.
                           The failed-only retry env from
-                          orchestrator/src/orchestrator/merge_lane/worker.py::_build_retry_verify_env
+                          orchestrator/src/orchestrator/merge_lane/retry_verify_env.py::_build_retry_verify_env
                           has path-valued keys that cannot resolve remotely:
                           its nextest filter files are UNTRACKED files in the
                           dispatching host's merge_wt, which the git-pushed merge
                           SHA does not carry. That env is therefore never shipped:
-                          merge_lane/worker.py::_run_post_merge_verify builds it
+                          merge_lane/post_merge_verify.py::run_post_merge_verify builds it
                           only for a LOCAL dispatch (runner is None), so a REMOTE
                           retry runs FULL and is charged to the legacy (full)
                           retry budget, not the narrowed one. Pinned by
@@ -371,6 +413,9 @@ class MergeVerifySpec:
                           read by verify.py::_merge_config_only_diff_forces_full_gate
                           (task 7465). None (a pre-7465 spec) keeps the host's
                           own globs; a carried value, () included, replaces them.
+    verify_cache        : the dispatcher's registry view (A5), merge-deciding like
+                          the task-2822 profile; set only by
+                          RemoteRunner.run_merge_verify. None runs every unit.
 
     Note
     ----
@@ -389,8 +434,10 @@ class MergeVerifySpec:
     is_merge_verify: bool = True
     # Fix (a), task 2822 — the merge-gate PROFILE rides the spec so the remote
     # host runs the identical scope/profile as the dispatching merge gate.
-    # Narrow defaults match the pre-fix behaviour and the OrchestratorConfig
-    # field defaults (merge_verify_workspace=False, merge_verify_breadth='scoped').
+    # The narrow defaults are the wire back-compat value for a spec that does
+    # not carry the profile (a pre-task-2822 dispatcher), not the project
+    # policy: every live dispatcher sets both fields from config in
+    # build_merge_verify_spec.
     merge_verify_workspace: bool = False
     merge_verify_breadth: str = "scoped"
     # INV-1, task 2883 — the global full-gate commands for a zero-module-config
@@ -403,6 +450,7 @@ class MergeVerifySpec:
     scope_cargo: bool | None = None
     # Task 7465 — None: not carried (a pre-7465 spec); the host keeps its own.
     merge_config_only_full_gate_globs: tuple[str, ...] | None = None
+    verify_cache: ShippedView | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -426,6 +474,7 @@ class MergeVerifySpec:
                 if self.merge_config_only_full_gate_globs is not None
                 else None
             ),
+            "verify_cache": self.verify_cache.to_wire() if self.verify_cache is not None else None,
         }
 
     @classmethod
@@ -435,6 +484,7 @@ class MergeVerifySpec:
         # default to None — same d.get idiom as merge_verify_workspace/breadth.
         _gvc = d.get("global_verify_command")
         _globs = d.get("merge_config_only_full_gate_globs")
+        _view = d.get("verify_cache")
         return cls(
             verify_commands=tuple(VerifyCommand.from_dict(vc) for vc in d["verify_commands"]),
             unscoped_typecheck=UnscopedTypecheckSpec.from_dict(d["unscoped_typecheck"]),
@@ -452,6 +502,7 @@ class MergeVerifySpec:
             verify_cold_preprovision_command=d.get("verify_cold_preprovision_command", ""),
             scope_cargo=d.get("scope_cargo"),
             merge_config_only_full_gate_globs=tuple(_globs) if _globs is not None else None,
+            verify_cache=ShippedView.from_wire(_view) if _view is not None else None,
         )
 
 
@@ -469,14 +520,25 @@ def result_to_dict(vr: VerifyResult) -> dict:
     dict here, and ``json.dumps`` flattens its ``StrEnum`` members to their values and
     its tuple to an array — so this direction still needs no special handling.  The
     asymmetry is entirely on the READ side; see :func:`result_from_dict`.
+
+    Off-wire fields (``remote_gate.wire_fields``) are left out, never walked: a
+    runner's ``cache_record`` stays on its host, and what it reports to the
+    dispatcher's recorder is the wire field ``cache_report`` (task 9123).
     """
-    return dataclasses.asdict(vr)
+    shipped = {f.name for f in wire_fields(VerifyResult)}
+    off_wire = [f.name for f in dataclasses.fields(vr) if f.name not in shipped]
+    wire = dataclasses.asdict(dataclasses.replace(vr, **dict.fromkeys(off_wire)))
+    for name in off_wire:
+        del wire[name]
+    return wire
 
 
 def result_from_dict(d: dict) -> VerifyResult:
     """Reconstruct a VerifyResult from a dict (as produced by result_to_dict).
 
-    Generic ``VerifyResult(**d)`` for every field but one.  ``flake_suppression`` (task
+    Generic ``VerifyResult(**d)`` for every field but the nested wire fields
+    ``flake_suppression``, ``cache_report`` and ``case_timings``, each rebuilt typed by
+    its own ``*_from_wire``.  ``flake_suppression`` (task
     3789 ε) is a nested dataclass, so ``asdict``/JSON hands it back as a plain dict with
     ``verdict``/``call_site`` as strings and ``test_ids`` as a list — passing that
     straight through would leave the field's TYPED annotation a lie on exactly the
@@ -486,7 +548,7 @@ def result_from_dict(d: dict) -> VerifyResult:
     its optional nested ``global_verify_command`` — this file's established idiom for a
     newly-added optional field.
 
-    ``flake_suppression_from_wire`` NEVER raises: a malformed sub-payload degrades to
+    None of the three rebuilds raises: a malformed sub-payload degrades to
     ``None`` with a loud warning, because anything raising out of here becomes a
     ``RunnerUnavailable`` in
     ``orchestrator/src/orchestrator/verify_runner.py::RemoteRunner.run_merge_verify`` and
@@ -507,6 +569,12 @@ def result_from_dict(d: dict) -> VerifyResult:
         if raw is not None:
             # Shallow COPY — never mutate the caller's dict, which it may still inspect.
             d = {**d, 'flake_suppression': flake_ledger.flake_suppression_from_wire(raw)}
+        raw_report = d.get('cache_report')
+        if raw_report is not None:
+            d = {**d, 'cache_report': cache_report_from_wire(raw_report)}
+        raw_timings = d.get('case_timings')
+        if raw_timings is not None:
+            d = {**d, 'case_timings': case_timings_from_wire(raw_timings)}
     return VerifyResult(**d)
 
 
@@ -583,7 +651,8 @@ def _module_config_from_command(vc: VerifyCommand, spec: MergeVerifySpec) -> Mod
     """Reconstruct a ModuleConfig from a VerifyCommand + shared MergeVerifySpec fields.
 
     This is the exact inverse of build_merge_verify_spec's projection:
-    - prefix + three command fields come from the VerifyCommand
+    - prefix + three command fields come from the VerifyCommand, and so does the
+      module's verify_cache, so a never-cache module stays never-cache here
     - verify_env and cold_timeout_secs are shared spec-level fields threaded into
       each ModuleConfig's verify_env and verify_cold_command_timeout_secs
 
@@ -678,7 +747,7 @@ async def run_merge_verify_on_worktree(
         verify_env=spec.verify_env,
         global_verify_command=spec.global_verify_command,
         module_configs=module_configs,
-        field_overrides=_spec_field_overrides(spec),
+        field_overrides=_spec_field_overrides(spec, config),
         git_field_overrides=_spec_git_field_overrides(spec),
         verify_cold_preprovision_command=spec.verify_cold_preprovision_command,
     )
@@ -691,18 +760,26 @@ async def run_merge_verify_on_worktree(
         run_scoped=run_scoped,
         run_unscoped=run_unscoped,
         task_id=task_id,
+        # A runner reaches no registry: it decides against the view its
+        # dispatcher shipped, and reports its units for the dispatcher to record (A5).
+        verify_cache=await CacheAccess.on_runner(spec.verify_cache),
     )
-    return await runner.run_merge_verify(merge_sha, spec)
+    result = with_cache_report(await runner.run_merge_verify(merge_sha, spec))
+    # The reports live in merge_wt, which the CLI reaps after this returns.
+    return dataclasses.replace(result, case_timings=await asyncio.to_thread(case_timings_of, result.junit_reports))
 
 
-def _spec_field_overrides(spec: MergeVerifySpec) -> dict[str, Any]:
-    """The top-level OrchestratorConfig fields the spec decides; a None scope_cargo is not carried."""
+def _spec_field_overrides(spec: MergeVerifySpec, config: OrchestratorConfig) -> dict[str, Any]:
+    """The top-level OrchestratorConfig fields the spec decides; a None scope_cargo is not
+    carried, and a shipped view pins the merge role's cache mode in place of the host's."""
     overrides: dict[str, Any] = {
         'merge_verify_workspace': spec.merge_verify_workspace,
         'merge_verify_breadth': spec.merge_verify_breadth,
     }
     if spec.scope_cargo is not None:
         overrides['scope_cargo'] = spec.scope_cargo
+    if spec.verify_cache is not None:
+        overrides['verify_cache'] = config.verify_cache.with_mode('merge', spec.verify_cache.mode)
     return overrides
 
 
@@ -812,6 +889,7 @@ class LocalRunner:
     ``run_merge_verify`` runs the combined scoped + unscoped bundle: scoped first,
     unscoped only if scoped passed (short-circuit), unscoped-gate-broken outcomes
     encoded as a sentinel-category VerifyResult so callers can branch byte-identically.
+    A narrow verdict skips the unscoped gate: its command set already type-checked what changed.
     """
 
     name: str = 'local'
@@ -829,6 +907,8 @@ class LocalRunner:
         task_id: str | None = None,
         archive_root: Path | None = None,
         event_store: EventStore | None = None,
+        verify_cache: CacheAccess | None = None,
+        narrow_gate: NarrowGateDecision | None = None,
     ) -> None:
         """Initialise LocalRunner.
 
@@ -853,6 +933,11 @@ class LocalRunner:
         runs where the WORKTREE is and cannot reach the dispatching host's queue,
         so accepting one here only ever invited re-wiring a side-effect onto the
         host that cannot perform it.
+
+        *verify_cache* joins the scoped verify to the verify-result cache
+        (``run_scoped_verification``'s parameter); None leaves it outside.
+
+        *narrow_gate* is this verify's merge gate decision, handed to ``run_scoped`` (docs/narrow-merge-gate.md).
         """
         self._merge_wt = merge_wt
         self._config = config
@@ -863,6 +948,8 @@ class LocalRunner:
         self._task_id = task_id
         self._archive_root = archive_root
         self._event_store = event_store
+        self._verify_cache = verify_cache
+        self._narrow_gate = narrow_gate
 
     async def health(self) -> bool:
         return True
@@ -877,7 +964,8 @@ class LocalRunner:
         Scoped phase runs first; unscoped gate only runs if scoped passed
         (preserving today's short-circuit). An unscoped-gate-broken outcome is
         encoded into a VerifyResult via a sentinel category so callers can branch
-        byte-identically.
+        byte-identically. A passed gate's checked tree rides the result as
+        ``typecheck_gate_passed_tree`` (task 10998).
 
         NOTE: ``spec`` is accepted for VerifyRunner protocol conformance.
         LocalRunner drives execution from its injected callables + live config,
@@ -886,6 +974,7 @@ class LocalRunner:
         the spec via ``spec_to_json(spec)`` and ships it as the ``--spec``
         argument to ``orchestrator verify-merge`` over ssh.
         """
+        narrowing = {} if self._narrow_gate is None else {'narrow_gate': self._narrow_gate}
         scoped = await self._run_scoped(
             self._merge_wt,
             self._config,
@@ -904,6 +993,8 @@ class LocalRunner:
             # event_store), which cannot reach the dispatching host's store —
             # None-safe by construction, mirroring merge-flake suppression.
             event_store=self._event_store,
+            verify_cache=self._verify_cache,
+            **narrowing,
         )
         if not scoped.passed:
             # PRD task α: single flake-retry gate. Re-run the named failing tests
@@ -929,6 +1020,8 @@ class LocalRunner:
             )
             if not scoped.passed:
                 return scoped
+        if scoped.ran_narrow_gate:
+            return scoped
 
         gate = await self._run_unscoped(
             self._merge_wt,
@@ -936,6 +1029,7 @@ class LocalRunner:
             self._module_configs,
             block_on_timeout=True,
             task_id=self._task_id,
+            executed=scoped,
         )
         if gate.broken:
             failing = gate.failing_subprojects
@@ -954,6 +1048,7 @@ class LocalRunner:
                 summary=summary,
                 timed_out=timed_out,
                 category=category,
+                incomplete_causes=[IncompleteRunCause.TIMED_OUT] if timed_out else [],
                 # Task ε: carry the merge-flake observation through this FRESH
                 # result.  The scoped red WAS observed (and possibly suppressed),
                 # so the observation must still reach the dispatcher's recorder
@@ -966,8 +1061,13 @@ class LocalRunner:
                 # The scoped plan did run; the unscoped gate is not one of its units.
                 plan=scoped.plan,
                 units=scoped.units,
+                cache_record=scoped.cache_record,
+                cache_mode=scoped.cache_mode,
+                junit_reports=scoped.junit_reports,
             )
-
+        checked_tree = getattr(gate, 'checked_tree', None)
+        if isinstance(checked_tree, str):
+            return dataclasses.replace(scoped, typecheck_gate_passed_tree=checked_tree)
         return scoped
 
 
@@ -998,6 +1098,10 @@ _SSH_BASE_OPTS = [
     '-o', f'ServerAliveCountMax={SSH_SERVER_ALIVE_COUNT_MAX}',
 ]
 
+# Linux MAX_ARG_STRLEN less its NUL: the remote shell is handed the whole verify
+# command as one -c argument, so a shipped cache view is trimmed to fit it (task 9123).
+_MAX_REMOTE_COMMAND_BYTES = 131_072 - 1
+
 # Env probes only: the dispatch sites keep _SSH_BASE_OPTS, because the
 # verify-merge ssh child must own its connection for the heartbeat protocol.
 # The socket lives in the dispatching user's home, which always exists and is
@@ -1015,6 +1119,10 @@ _SSH_PROBE_OPTS = (
 # a RemoteRunner push to a sleeping host fails as fast and as batch-safely as
 # its ssh commands do instead of riding ~/.ssh/config (task 6565).
 GIT_PUSH_SSH_CONFIG = ('-c', f'core.sshCommand=ssh {" ".join(_SSH_BASE_OPTS)}')
+
+# Every tag of the project checkout, to the same name on the runner's git_remote
+# (task 11840, RemoteRunner._mirror_tags).
+_TAG_MIRROR_REFSPEC = 'refs/tags/*:refs/tags/*'
 
 # Exit status ssh reserves for its OWN errors rather than the remote command's:
 # "ssh exits with the exit status of the remote command or with 255 if an error
@@ -1039,16 +1147,30 @@ REMOTE_TOOL_PATH_PRELUDE = 'PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"'
 _ENSURE_STDERR_TAIL_CHARS = 1500
 
 
-def _sanitize_runner_name(name: str) -> str:
-    """Sanitize a runner name for filesystem use in archive filenames.
+def _undotted(value: str, what: str) -> str:
+    """*value*, refused with a ValueError naming it as *what* when it holds a ``.``.
+
+    ``.`` separates the components of an archive file name
+    (``scripts/verify_log_junits.py::ArchiveName``), so a dotted runner name,
+    module prefix or segment label would be read as two components and its
+    rows attributed to the wrong module.
+    """
+    if '.' in value:
+        raise ValueError(f'{what} {value!r} holds a ".", which separates the components of an archive file name')
+    return value
+
+
+def _safe_name_component(name: str) -> str:
+    """*name*, a runner name, made safe as one component of an archive filename.
 
     Applies the same ``/`` and `` `` → ``_`` replacement as ``_make_infix``
-    in verify.py (without the leading dot, which is local-log-specific).
-    Runner names originate from trusted operator config, so other path-hostile
-    characters are not expected; this single policy ensures remote and local
-    archive filename conventions stay aligned.
+    in verify.py (without the leading dot, which is local-log-specific), and
+    refuses a ``.`` (:func:`_undotted`).  Runner names originate from trusted
+    operator config, so other path-hostile characters are not expected; this
+    single policy ensures remote and local archive filename conventions stay
+    aligned.
     """
-    return name.replace('/', '_').replace(' ', '_')
+    return _undotted(name, 'runner name').replace('/', '_').replace(' ', '_')
 
 
 async def _default_subprocess_run(
@@ -1176,8 +1298,9 @@ async def env_probe_local_run(
 #: reused descriptor.
 HEARTBEAT_STOP_JOIN_SECS: float = 5.0
 
-#: Pause before ``RemoteRunner.publish_sha``'s one retry of a refused publish.
-_PUBLISH_RETRY_DELAY_SECS: float = 1.0
+#: Pause before the one plain retry of a refused push that may have lost a ref
+#: lock race to another role (``RemoteRunner.publish_sha``, ``RemoteRunner._mirror_tags``).
+_REFUSED_PUSH_RETRY_DELAY_SECS: float = 1.0
 
 
 async def _default_ssh_heartbeat_run(
@@ -1441,6 +1564,10 @@ def _task_pass_summary_payload(
     }
 
 
+# What a runner_synced event says was brought current (event_store.py::EventType.runner_synced).
+_SyncedKind = Literal['gate_checkout', 'project_main_mirror', 'project_tag_mirror']
+
+
 class RemoteRunner:
     """Runs a verify on a remote host via git push + ssh, in a gate built from this process's sha.
 
@@ -1457,8 +1584,10 @@ class RemoteRunner:
     other parseable VerifyResult is returned unchanged, even passed=False or
     timed_out=True (PRD §A Invariant 5).
 
-    The pushed ref ``refs/merge-verify/<request_id>`` is pruned best-effort on
-    return (step-10).
+    Every dispatch mirrors the project's tags to its git remote
+    (:meth:`_mirror_tags`) before pushing the verified sha as
+    ``refs/merge-verify/<request_id>``, which is pruned best-effort on return
+    (step-10).
     """
 
     is_local: ClassVar[bool] = False
@@ -1486,7 +1615,7 @@ class RemoteRunner:
                 f'RemoteRunner {name!r}: gate_checkouts_path must be absolute, '
                 f'got {gate_checkouts_path!r}'
             )
-        self.name = name
+        self.name = _undotted(name, 'runner name')
         self._ssh_host = ssh_host
         self._git_remote = git_remote
         self._cwd = cwd
@@ -1616,30 +1745,49 @@ class RemoteRunner:
                 'RemoteRunner %r: publish of gate sha %s refused, retrying once: %s',
                 self.name, sha, exc,
             )
-            await asyncio.sleep(_PUBLISH_RETRY_DELAY_SECS)
+            await asyncio.sleep(_REFUSED_PUSH_RETRY_DELAY_SECS)
             await self._push(target, refspec, cwd=self._code_checkout)
 
-    async def reap_idle_gates(self) -> None:
-        """Launch ``remote_gate/reap-gates.sh`` detached on the remote; never raises.
+    async def reap_idle_gates(self) -> ReapReading | None:
+        """Read the remote's reap stamp, then launch ``remote_gate/reap-gates.sh`` detached; never raises.
 
-        Only the launch is awaited: the script runs on after ssh returns, so no
-        lease or verify ever waits on it.  A failed launch is logged and the
-        caller's next periodic call retries.
+        Both happen in one ssh round trip, the stamp probe first, so the
+        reading is of the run the PREVIOUS launch started.  Only the launch is
+        awaited: the script runs on after ssh returns, so no lease or verify
+        ever waits on it.  None means the round trip itself failed, so the host
+        gave no reply.  ssh's exit status is the launch's, not the probe's, so
+        a probe that failed shows only as a reply that does not parse: that is
+        a :class:`ReapStampUnreadable` carrying ssh's stderr.  Both are logged.
         """
-        script = ' '.join(shlex.quote(a) for a in (
-            'env', f'GATE_ROOT={self._gate_root}', 'bash', '-c', reap_script_text(), 'reap-gates',
-        ))
-        remote_cmd = f'{REMOTE_TOOL_PATH_PRELUDE} nohup {script} </dev/null >/dev/null 2>&1 &'
+        probe = self._gate_root_command(reap_stamp_script_text(), 'reap-stamp')
+        script = self._gate_root_command(reap_script_text(), 'reap-gates')
+        # `;`, never `&&`: `a && b &` backgrounds the whole list in a subshell
+        # that keeps ssh's stdout open, so ssh would wait for the reaper.
+        remote_cmd = f'{probe}; {REMOTE_TOOL_PATH_PRELUDE} nohup {script} </dev/null >/dev/null 2>&1 &'
         try:
             async with asyncio.timeout(_SSH_PROBE_TIMEOUT_SECS):
-                rc, _, stderr = await self._run(['ssh', *_SSH_BASE_OPTS, self._ssh_host, remote_cmd])
+                rc, stdout, stderr = await self._run(['ssh', *_SSH_BASE_OPTS, self._ssh_host, remote_cmd])
         except OSError as exc:
             logger.warning('RemoteRunner %r: gate reaper launch failed: %r', self.name, exc)
-            return
+            return None
         if rc != 0:
             logger.warning(
                 'RemoteRunner %r: gate reaper launch exited %d: %s', self.name, rc, stderr,
             )
+            return None
+        path = posixpath.join(self._gate_root, REAP_STAMP)
+        try:
+            return parse_reap_stamp(stdout, path=path)
+        except GateReplyError as exc:
+            logger.warning(
+                'RemoteRunner %r: gate reap stamp unreadable: %s; ssh stderr: %s',
+                self.name, exc, stderr.strip() or '(empty)',
+            )
+            return ReapStampUnreadable(path=path, error=str(exc), stderr=stderr)
+
+    def _gate_root_command(self, script_text: str, name: str) -> str:
+        """The remote words running *script_text* as ``$0`` *name* against this runner's gate root."""
+        return shlex.join(['env', f'GATE_ROOT={self._gate_root}', 'bash', '-c', script_text, name])
 
     async def _push(self, target: str, *push_args: str, cwd: str | Path) -> None:
         """``git push <target> <push_args...>`` over the bounded ssh transport, or raise RunnerUnavailable.
@@ -1727,9 +1875,21 @@ class RemoteRunner:
         event_store.emit(EventType.runner_stale, task_id=task_id, data={
             'runner': self.name, 'local_head': sha, 'remote_head': self._ensured_sha,
         })
+        self._announce_synced(
+            event_store, task_id,
+            kind='gate_checkout', from_head=self._ensured_sha, to_head=sha, forced=False,
+        )
+
+    def _announce_synced(
+        self, event_store: Any, task_id: str | None, *,
+        kind: _SyncedKind, from_head: str | None, to_head: str | None, forced: bool,
+    ) -> None:
+        """Emit runner_synced to the None-safe *event_store*: the remote was brought current with this dispatcher."""
+        if event_store is None:
+            return
         event_store.emit(EventType.runner_synced, task_id=task_id, data={
-            'runner': self.name, 'kind': 'gate_checkout',
-            'from_head': self._ensured_sha, 'to_head': sha, 'forced': False,
+            'runner': self.name, 'kind': kind,
+            'from_head': from_head, 'to_head': to_head, 'forced': forced,
         })
 
     def _gate_command(self, args: Sequence[str]) -> str:
@@ -1745,6 +1905,72 @@ class RemoteRunner:
     def _config_args(self) -> list[str]:
         return ['--config', self._config_path] if self._config_path else []
 
+    def _verify_command(
+        self, subcommand: RemoteVerifySubcommand, sha: str, request_id: str, spec_json: str,
+    ) -> str:
+        """The remote command running verify *subcommand* of *sha* under *request_id* with *spec_json*."""
+        return self._gate_command([
+            subcommand, '--sha', sha, '--request-id', request_id, '--spec', spec_json, *self._config_args(),
+        ])
+
+    async def _shipped_view(
+        self,
+        cache: RemoteCache | None,
+        role: VerifyRole,
+        commands: Sequence[VerifyCommand | None],
+        command_carrying: Callable[[ShippedView], str],
+    ) -> ShippedView | None:
+        """The view of *cache* a *role* verify of *commands* ships, as deep as the remote
+        command *command_carrying* it builds still fits one argument; None outside the cache."""
+        if cache is None:
+            return None
+        return await cache.ship(
+            role, planned_unit_ids(command for command in commands if command is not None),
+            fits=lambda view: len(command_carrying(view).encode()) <= _MAX_REMOTE_COMMAND_BYTES,
+        )
+
+    async def _settled(
+        self,
+        cache: RemoteCache | None,
+        view: ShippedView | None,
+        role: VerifyRole,
+        commands: Sequence[VerifyCommand | None],
+        result: VerifyResult,
+        *,
+        landing_sha: str | None,
+    ) -> VerifyResult:
+        """*result* once *cache* has backed each replay it claims against the live registry,
+        consuming them for *landing_sha* before the verdict returns (I6), carrying the record
+        the dispatcher records its greens from (I8), with the never-cache modules of the
+        dispatcher's own *commands* refused again. Unchanged outside the cache."""
+        if cache is None:
+            return result
+        settlement = await cache.settle(
+            view, role, result.units, result.cache_report,
+            never_cache=never_cache_unit_ids(command for command in commands if command is not None),
+            landing_sha=landing_sha,
+        )
+        if not settlement.outcome.backs_every_hit:
+            result = self._unbacked(result, role, settlement.outcome)
+        return dataclasses.replace(result, cache_record=settlement.record)
+
+    def _unbacked(self, result: VerifyResult, role: VerifyRole, outcome: ConsumeOutcome) -> VerifyResult:
+        """*result*, whose replays *outcome* could not back. Only a green rests on its replays:
+        a red keeps its verdict. A registry error is the dispatcher's own fault, so the green
+        becomes the local no-verdict; a replay of a green no live entry backs is no verdict
+        from this host."""
+        if not result.passed:
+            logger.warning(
+                'RemoteRunner %r: red %s verify keeps its verdict; its replays were not backed: %s',
+                self.name, role, outcome.reason,
+            )
+            return result
+        if outcome.error is not None:
+            return verify.unconsumed_replay_result(result, outcome.reason)
+        raise RunnerUnavailable(
+            f'{self.name!r} replayed greens its dispatcher cannot back: {outcome.reason}', kind='no_verdict',
+        )
+
     async def run_merge_verify(
         self,
         merge_sha: str,
@@ -1753,6 +1979,7 @@ class RemoteRunner:
         task_id: str | None = None,
         archive_root: Path | None = None,
         event_store: Any = None,
+        verify_cache: RemoteCache | None = None,
     ) -> VerifyResult:
         """Run the combined merge-verify bundle on the remote host.
 
@@ -1770,21 +1997,34 @@ class RemoteRunner:
         (task 1920).  Symmetrically, when the result has passed=True and both are
         provided, a JSON pass-summary (scope+result+timing) is archived best-effort
         to ``<archive_root>/<task_id>/attempt-1.remote-<name>.pass-summary-<utc_ts>.json``
-        (task 2822 fix c) so a remote GREEN is auditable.  Any archival error is
-        swallowed so the VerifyResult is always returned unchanged (PRD §A Invariant 5).
+        (task 2822 fix c) so a remote GREEN is auditable.  Every parsed verdict,
+        either colour, also archives its test legs' timings tables as
+        ``attempt-1.remote-<name><infix>[.<segment>].timings-<utc_ts>.json``.
+        Any archival error is swallowed so the VerifyResult is always returned
+        unchanged (PRD §A Invariant 5).
 
         Raises RunnerUnavailable when the host produced no usable verdict.  A
         ``no_verdict`` first archives, given both *task_id* and *archive_root*,
         its stderr, streams and summary exactly as a red does, plus an
         ``attempt-1.remote-<name>.no-verdict-<utc_ts>.json`` record.
         Returns any other VerifyResult unchanged — even passed=False or
-        timed_out=True (PRD §A Invariant 5).
+        timed_out=True (PRD §A Invariant 5) — but for the verify-result cache:
+        with *verify_cache* the spec ships a view of the dispatcher's registry,
+        and the verdict is settled against it (:meth:`_settled`).
         """
         request_id = self._id_factory()
         archive = (
             _RemoteArchiveTarget(archive_root, task_id, _MERGE_ARCHIVE_ATTEMPT_ID, 'merge')
             if archive_root is not None and task_id is not None else None
         )
+        commands = (*spec.verify_commands, spec.global_verify_command)
+        view = await self._shipped_view(
+            verify_cache, 'merge', commands,
+            lambda shipped: self._verify_command(
+                'verify-merge', merge_sha, request_id, spec_to_json(dataclasses.replace(spec, verify_cache=shipped)),
+            ),
+        )
+        spec = dataclasses.replace(spec, verify_cache=view)
         await self._push_main_mirror(task_id=task_id, event_store=event_store)
         outcome = await self._dispatch(
             merge_sha, 'verify-merge', spec_to_json(spec), request_id=request_id,
@@ -1802,7 +2042,7 @@ class RemoteRunner:
                         self.name, spec, result, merge_sha, outcome.duration_ms,
                     ),
                 )
-        return result
+        return await self._settled(verify_cache, view, 'merge', commands, result, landing_sha=merge_sha)
 
     async def run_task_verify(
         self,
@@ -1811,20 +2051,26 @@ class RemoteRunner:
         task_id: str,
         archive_root: Path | None,
         event_store: Any = None,
+        verify_cache: RemoteCache | None = None,
     ) -> VerifyResult:
         """Run a task-role verify of ``spec.tip_sha`` on the remote host (PRD §5.2).
 
-        ``_dispatch('verify-task')``, with no main-mirror push.  With
+        ``_dispatch('verify-task')``, whose tag mirror runs as for a merge;
+        there is no main-mirror push.  With
         *archive_root*, a red archives the remote stderr, the
         ``attempt-<spec.attempt_id>.remote-<name>.{test,lint,type}-<stamp>.log``
         streams and their ``.summary-<stamp>.json`` (role 'task'); a green archives
-        one ``.pass-summary-<stamp>.json``.  The result's archive_log_paths name
-        exactly those workstation files and worktree_log_paths is emptied, since
+        one ``.pass-summary-<stamp>.json``; either also archives each test leg's
+        ``<infix>[.<segment>].timings-<stamp>.json`` table, which is a cost
+        record, not a log.  The result's archive_log_paths name exactly those
+        log and summary workstation files and worktree_log_paths is emptied, since
         laptop paths mean nothing here.  *task_id* must equal ``spec.task_id``.
 
         Raises RunnerUnavailable when the host produced no usable verdict.  A
         ``no_verdict`` first archives, with *archive_root*, what a red would
-        plus a ``.no-verdict-<stamp>.json`` record.
+        plus a ``.no-verdict-<stamp>.json`` record.  With *verify_cache* the
+        spec ships a view of the dispatcher's registry and the verdict is
+        settled against it, consuming nothing (:meth:`_settled`).
         """
         if task_id != spec.task_id:
             raise ValueError(
@@ -1835,9 +2081,19 @@ class RemoteRunner:
             _RemoteArchiveTarget(archive_root, task_id, spec.attempt_id, 'task')
             if archive_root is not None else None
         )
+        request_id = self._id_factory()
+        commands = (*spec.verify_commands, spec.global_verify_command)
+        view = await self._shipped_view(
+            verify_cache, 'task', commands,
+            lambda shipped: self._verify_command(
+                'verify-task', spec.tip_sha, request_id,
+                task_spec_to_json(dataclasses.replace(spec, verify_cache=shipped)),
+            ),
+        )
+        spec = dataclasses.replace(spec, verify_cache=view)
         outcome = await self._dispatch(
             spec.tip_sha, 'verify-task', task_spec_to_json(spec),
-            request_id=self._id_factory(), archive=archive,
+            request_id=request_id, archive=archive,
             event_store=event_store, task_id=task_id,
         )
         archived: list[Path] = []
@@ -1852,11 +2108,12 @@ class RemoteRunner:
                     ),
                 )
                 archived = [pass_summary] if pass_summary is not None else []
-        return dataclasses.replace(
+        result = dataclasses.replace(
             outcome.result,
             worktree_log_paths=[],
             archive_log_paths=[str(path) for path in archived],
         )
+        return await self._settled(verify_cache, view, 'task', commands, result, landing_sha=None)
 
     async def _push_main_mirror(self, *, task_id: str | None, event_store: Any) -> None:
         """Step 0 (best-effort): push main FIRST so the remote has a fresh view of it.
@@ -1899,14 +2156,11 @@ class RemoteRunner:
         prior_main_sha = self._last_pushed_main_sha
         if resolved_main_sha is not None:
             self._last_pushed_main_sha = resolved_main_sha
-        if forced and event_store is not None:
-            event_store.emit(EventType.runner_synced, task_id=task_id, data={
-                'runner': self.name,
-                'kind': 'project_main_mirror',
-                'from_head': prior_main_sha,
-                'to_head': resolved_main_sha,
-                'forced': True,
-            })
+        if forced:
+            self._announce_synced(
+                event_store, task_id, kind='project_main_mirror',
+                from_head=prior_main_sha, to_head=resolved_main_sha, forced=True,
+            )
 
     async def _local_branch_sha(self, branch: str) -> str | None:
         """*branch*'s local tip by a network-free ``git rev-parse``, or None when unreadable."""
@@ -1915,6 +2169,74 @@ class RemoteRunner:
         except OSError:
             return None
         return (stdout.strip() or None) if rc == 0 else None
+
+    async def _local_tag_refs(self) -> tuple[str, ...] | None:
+        """The local ``<object> <refname>`` tag lines by a network-free ``git for-each-ref``, or None when unreadable."""
+        try:
+            rc, stdout, _ = await self._run(
+                ['git', 'for-each-ref', '--format=%(objectname) %(refname)', 'refs/tags'],
+                cwd=self._cwd,
+            )
+        except OSError:
+            return None
+        if rc != 0:
+            return None
+        return tuple(line for line in stdout.splitlines() if line.strip())
+
+    async def _mirror_tags(self, *, task_id: str | None, event_store: Any) -> None:
+        """Push every local tag of the project checkout to the remote before a verify.
+
+        Unlike main's freshness, the tag set is an INPUT to the verdict (a test
+        may gate on a release tag), so it is pushed before EVERY verify, with no
+        dedup against an earlier mirror the remote may since have lost, and a
+        failed push raises RunnerUnavailable so the verify does not run.  An
+        unreadable listing is this dispatcher's fault, not the host's, so it is
+        logged and skipped; an empty one is skipped because a glob refspec
+        matching nothing makes git push exit 1.
+
+        INV-2 mirror semantics (task 2884, PRD §3.1), as for main: a refused
+        push (typically a remote tag pointing elsewhere) is forced once, and a
+        forced success emits runner_synced(kind='project_tag_mirror').  Before
+        forcing, the plain push is retried once after a pause, as publish_sha
+        does: two roles creating one new tag collide on its ref lock, and a
+        force there would announce a divergence that never was.  A transport
+        failure is re-raised unforced: the host was not reached.
+        """
+        tags = await self._local_tag_refs()
+        if tags is None:
+            logger.warning(
+                'RemoteRunner %r: local tags of %s unreadable, so its tag set was not mirrored',
+                self.name, self._cwd,
+            )
+            return
+        if not tags:
+            return
+        refused = await self._refused_tag_push()
+        if refused is None:
+            return
+        logger.info('RemoteRunner %r: tag mirror push refused, retrying once: %s', self.name, refused)
+        await asyncio.sleep(_REFUSED_PUSH_RETRY_DELAY_SECS)
+        refused = await self._refused_tag_push()
+        if refused is None:
+            return
+        logger.warning(
+            'RemoteRunner %r: tag mirror push refused twice (%s), force-mirroring tags',
+            self.name, refused,
+        )
+        await self._push(self._git_remote, f'+{_TAG_MIRROR_REFSPEC}', cwd=self._cwd)
+        self._announce_synced(
+            event_store, task_id, kind='project_tag_mirror', from_head=None, to_head=None, forced=True,
+        )
+
+    async def _refused_tag_push(self) -> RunnerUnavailable | None:
+        """The plain tag push's refusal by a reached host, or None once pushed; a transport failure raises."""
+        try:
+            await self._push(self._git_remote, _TAG_MIRROR_REFSPEC, cwd=self._cwd)
+        except RunnerUnavailable as refused:
+            if refused.kind == 'transport':
+                raise
+            return refused
+        return None
 
     async def _dispatch(
         self,
@@ -1927,17 +2249,22 @@ class RemoteRunner:
         event_store: Any = None,
         task_id: str | None = None,
     ) -> _DispatchOutcome:
-        """Ensure the gate, push *sha* to ``refs/merge-verify/<request_id>``, run *subcommand* over ssh, parse the verdict.
+        """Ensure the gate, mirror the project's tags, push *sha* to ``refs/merge-verify/<request_id>``, run *subcommand* over ssh, parse the verdict.
 
         The one transport every remote verify shares (PRD §4.3).  It claims the
         runner's single in-flight slot synchronously, before its first await,
         and clears it on unwind; a claim while another is live breaks the
         exclusive-use invariant and raises ConcurrentDispatchError, leaving
         the live claim untouched.  :meth:`ensure_gate` runs on every call, so
-        every verify runs the deployed sha's gate.  After a successful push the
+        every verify runs the deployed sha's gate, and :meth:`_mirror_tags`
+        then gives the remote the project's tag set.  After a successful push the
         ref is deleted best-effort on every exit.  A :meth:`cancel_verify`
         before the verify ssh starts makes it raise RunnerUnavailable
         ('transport') instead of starting the verify.
+
+        Every parsed verdict, of any colour, first archives its test legs'
+        timings tables to *archive* (when given), before the callers stamp
+        their pass-summary or no-verdict record.
 
         Raises RunnerUnavailable, whose ``kind`` says why, whenever the host
         produced no usable verdict — a parseable no-verdict result included,
@@ -1952,9 +2279,12 @@ class RemoteRunner:
         ref = f'refs/merge-verify/{request_id}'
         try:
             await self.ensure_gate(event_store=event_store, task_id=task_id)
+            await self._mirror_tags(task_id=task_id, event_store=event_store)
             await self._push(self._git_remote, f'{sha}:{ref}', cwd=self._cwd)
             try:
                 outcome = await self._run_gate_verify(sha, subcommand, spec_json, request_id)
+                if archive is not None:
+                    self._archive_case_timings(archive, outcome.result)
                 if verify.is_no_verdict_summary(outcome.result.summary):
                     raise self._no_verdict_unavailable(outcome, sha, archive)
                 return outcome
@@ -1969,10 +2299,7 @@ class RemoteRunner:
     async def _run_gate_verify(
         self, sha: str, subcommand: RemoteVerifySubcommand, spec_json: str, request_id: str,
     ) -> _DispatchOutcome:
-        remote_cmd = self._gate_command([
-            subcommand, '--sha', sha, '--request-id', request_id,
-            '--spec', spec_json, *self._config_args(),
-        ])
+        remote_cmd = self._verify_command(subcommand, sha, request_id, spec_json)
         if request_id == self._cancelled_request_id:
             raise RunnerUnavailable(
                 f'request {request_id!r} was cancelled before its verify ssh to '
@@ -2089,7 +2416,7 @@ class RemoteRunner:
 
         The one home of the remote archive file naming that this runner owns:
         the directory, the ``attempt-<attempt_id>.remote-<safe_name>`` stem
-        (_sanitize_runner_name) and the microsecond UTC stamp
+        (_safe_name_component) and the microsecond UTC stamp
         (_STDERR_ARCHIVE_TS_FMT), co-located with local verify archives for
         side-by-side triage.  The I/O is synchronous, matching the local-archive
         convention; payloads are bounded by the ssh output buffer.
@@ -2102,7 +2429,7 @@ class RemoteRunner:
             target_dir = archive.root / archive.task_id
             target_dir.mkdir(parents=True, exist_ok=True)
             stamp = datetime.now(UTC).strftime(_STDERR_ARCHIVE_TS_FMT)
-            stem = f'attempt-{archive.attempt_id}.remote-{_sanitize_runner_name(self.name)}'
+            stem = f'attempt-{archive.attempt_id}.remote-{_safe_name_component(self.name)}'
             path = target_dir / f'{stem}{name_tail(stamp)}'
             path.write_text(render(), encoding='utf-8')
             return path
@@ -2111,6 +2438,32 @@ class RemoteRunner:
                 'RemoteRunner %r: best-effort %s archival failed: %s', self.name, what, exc,
             )
             return None
+
+    def _archive_case_timings(self, archive: _RemoteArchiveTarget, result: VerifyResult) -> None:
+        """Archive each of *result*'s test legs' timings tables, one file per leg.
+
+        Named ``attempt-<attempt_id>.remote-<safe_name><infix>[.<segment>].timings-<stamp>.json``,
+        the infix (``verify._make_infix``) and raw segment label spelled as
+        ``verify._archive_junit_report`` spells a local junit's, so
+        ``scripts/verify_log_junits.py`` reads the two side by side.  A module
+        prefix or segment label holding a ``.`` would be misread there, so its
+        table is not archived and the refusal warns (:func:`_undotted`).  A cost
+        record, as a local junit is, never a log path.
+        """
+        for timings in result.case_timings or ():
+            self._archive_leg_timings(archive, timings)
+
+    def _archive_leg_timings(self, archive: _RemoteArchiveTarget, timings: LegCaseTimings) -> None:
+        module, segment = timings.module_prefix, timings.segment_label
+
+        def name_tail(stamp: str) -> str:
+            infix = verify._make_infix(None if module is None else _undotted(module, 'module prefix'))
+            qualifier = '' if segment is None else f'.{_undotted(segment, "segment label")}'
+            return f'{infix}{qualifier}.timings-{stamp}.json'
+
+        self._archive_file(
+            archive, 'timings', name_tail, lambda: json.dumps(timings.table.to_wire(), sort_keys=True),
+        )
 
     def _archive_failure_stderr(
         self, archive: _RemoteArchiveTarget, stderr_text: str,
@@ -2501,6 +2854,14 @@ class VerifyRunnerPool:
     *on_unavailable* is where a remote this pool could not use is reported —
     the merge worker's bench, which classes it by kind (design D6) — so a
     fallback never swallows one.  None reports nowhere.
+
+    *verify_cache_registry* is the dispatcher's verify-result cache, and the
+    pool its only writer (I8): any verdict's admitted greens are recorded
+    citing its ``merge_verify`` row.  A verdict that replayed greens has them
+    consumed for its merge sha before that row is written (I6): here for a
+    local verdict, inside RemoteRunner for a remote one, which ships a view of
+    the registry under *verify_cache_modes* (A5).  A None registry keeps the
+    pool outside the cache; None modes keep a remote outside it.
     """
 
     def __init__(
@@ -2511,6 +2872,8 @@ class VerifyRunnerPool:
         task_id: str | None = None,
         archive_root: Path | None = None,
         on_unavailable: RunnerUnavailableSink | None = None,
+        verify_cache_registry: Registry | None = None,
+        verify_cache_modes: VerifyCacheConfig | None = None,
     ) -> None:
         if not runners:
             raise ValueError('VerifyRunnerPool requires at least one runner')
@@ -2527,26 +2890,11 @@ class VerifyRunnerPool:
         # task-1920: thread archive_root into RemoteRunner.run_merge_verify so failed
         # remote-verify stderr is archived beside local merge-verify logs for triage.
         self._archive_root = archive_root
-        # ι: quarantine set — names of runners dropped from eligible dispatch.
-        # Local (is_local) is the trust anchor and is never quarantined.
-        self._quarantined: set[str] = set()
         self._on_unavailable = on_unavailable
-
-    # ------------------------------------------------------------------
-    # ι: quarantine API
-    # ------------------------------------------------------------------
-
-    def quarantine(self, name: str) -> None:
-        """Mark runner *name* as quarantined; idempotent."""
-        self._quarantined.add(name)
-
-    def clear_quarantine(self, name: str) -> None:
-        """Remove runner *name* from quarantine; idempotent."""
-        self._quarantined.discard(name)
-
-    def is_quarantined(self, name: str) -> bool:
-        """Return True if runner *name* is currently quarantined."""
-        return name in self._quarantined
+        self._verify_cache_registry = verify_cache_registry
+        self._remote_cache = (
+            None if verify_cache_modes is None else RemoteCache.of(verify_cache_registry, verify_cache_modes)
+        )
 
     def report_unavailable(self, name: str, exc: RunnerUnavailable) -> None:
         """Hand runner *name*'s RunnerUnavailable to this pool's *on_unavailable* sink."""
@@ -2559,21 +2907,16 @@ class VerifyRunnerPool:
         return self._local
 
     def eligible_remote(self) -> VerifyRunner | None:
-        """First non-local runner that is not quarantined, or None."""
-        for runner in self._runners:
-            if not runner.is_local and runner.name not in self._quarantined:
-                return runner
-        return None
+        """The first non-local runner, or None."""
+        return next((runner for runner in self._runners if not runner.is_local), None)
 
     def _select_runner(self) -> VerifyRunner:
-        """Prefer-remote: return the first non-quarantined non-local runner; fall back to local or runners[0].
+        """Prefer-remote: the first non-local runner; else local, else runners[0].
 
         The K-permit free/busy refinement (load-based selection) is ζ.
         RemoteRunner.is_local is False, so it is selected over LocalRunner.
-        Quarantined non-local runners are skipped; local is the trust anchor.
-        Delegates to eligible_remote() to avoid duplicating the quarantine predicate,
-        then falls back to self._local rather than self._runners[0] so the quarantine
-        invariant holds regardless of pool construction order.
+        Falls back to self._local rather than self._runners[0] so the choice
+        holds regardless of pool construction order.
         """
         eligible = self.eligible_remote()
         if eligible is not None:
@@ -2632,9 +2975,9 @@ class VerifyRunnerPool:
         "absent" state to represent and 0 would be a lie.  It is emitted
         always-present-but-nullable for the same reason ``depth`` is — a
         reader does a plain ``data.get('chain_build_ms')`` with no
-        per-event schema branching.  It exists because the build is awaited
-        INLINE on the merge worker's dispatch path, so it is a per-round
-        DISPATCH STALL (no head can be finalized or landed while it runs) that
+        per-event schema branching.  It exists because the build runs inside
+        the dispatched item's verify task (task 7824), holding that verify's
+        host lease before the tip verify starts, so it is build time that
         must never be mistaken for verify time; η1 reads it alongside
         drain-time.  Non-``None`` implies ``chain_items >= 2``.
 
@@ -2679,6 +3022,7 @@ class VerifyRunnerPool:
                     task_id=self._task_id,
                     archive_root=self._archive_root,
                     event_store=self._event_store,
+                    verify_cache=self._remote_cache,
                 )
             else:
                 result = await selected.run_merge_verify(merge_sha, spec)
@@ -2742,14 +3086,16 @@ class VerifyRunnerPool:
                 ),
             )
 
-        if self._event_store is not None:
-            self._event_store.emit(
+        def _emit(verdict: VerifyResult) -> int | None:
+            if self._event_store is None:
+                return None
+            return self._event_store.emit(
                 EventType.merge_verify,
                 task_id=self._task_id,
                 data={
                     'runner': actual_runner.name,
                     'merge_sha': merge_sha,
-                    'passed': result.passed,
+                    'passed': verdict.passed,
                     'duration_ms': duration_ms,
                     'attempt': attempt,
                     'depth': depth,
@@ -2766,11 +3112,54 @@ class VerifyRunnerPool:
                     # spec.verify_env, so a narrowed retry is never miscounted as
                     # a full green gate.
                     **retry_scope_event_fields(spec.verify_env),
-                    **verify_event_fields(result),
+                    **verify_event_fields(verdict),
                 },
             )
 
+        return await self._emit_through_cache(result, actual_runner, merge_sha, _emit)
+
+    async def _emit_through_cache(
+        self,
+        result: VerifyResult,
+        runner: VerifyRunner,
+        merge_sha: str,
+        emit: Callable[[VerifyResult], int | None],
+    ) -> VerifyResult:
+        """Emit *result*'s row through *emit*: for a verdict in the cache, after its
+        replays are consumed (I6), and before recording its greens citing that row (I8).
+        A remote verdict's replays were consumed before RemoteRunner returned it."""
+        registry = self._verify_cache_registry
+        record = getattr(result, 'cache_record', None)
+        if registry is None or not isinstance(record, CacheRecord):
+            emit(result)
+            return result
+        if runner.is_local:
+            result = await _consumed_locally(registry, record, result, merge_sha)
+        event_id = emit(result)
+        if isinstance(event_id, int):
+            await record_greens(
+                registry, record, flake_suppressed=result.flake_suppression is not None,
+                evidence=VerifyEvidenceRef(event_id, self._event_store.run_id, merge_sha, result.passed),
+            )
         return result
+
+
+async def _consumed_locally(
+    registry: Registry, record: CacheRecord, result: VerifyResult, merge_sha: str,
+) -> VerifyResult:
+    """*result* once the greens its local verify replayed are consumed for *merge_sha*.
+
+    Only a green rests on its replays, so only a green whose replays could not be
+    consumed becomes a no-verdict; a red keeps its own verdict."""
+    consumed = await consume_replayed(registry, record, landing_sha=merge_sha)
+    if consumed.backs_every_hit:
+        return result
+    if result.passed:
+        return verify.unconsumed_replay_result(result, consumed.reason)
+    logger.warning(
+        'red merge verify of %s keeps its verdict; its replays were not consumed: %s', merge_sha, consumed.reason,
+    )
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -3304,7 +3693,7 @@ async def run_verdict_parity(
 # ---------------------------------------------------------------------------
 
 # Sentinel task_id used for dedup'd drift escalation (mirrors harness '__scheduler__').
-_DRIFT_SENTINEL = '__drift__'
+_DRIFT_SENTINEL = DRIFT_ESCALATION_TASK_ID
 
 # Sentinel task_id for the dedup'd ENV-drift escalation (task 4537).
 # DELIBERATELY DISTINCT from _DRIFT_SENTINEL above, and not a category
@@ -3342,7 +3731,9 @@ class DriftCheckResult:
     Fields
     ------
     merge_sha:     The SHA that was checked.
-    verdict:       AGREE / DIVERGE / INCONCLUSIVE.
+    verdict:       The first runs' comparison: AGREE, DIVERGE (whatever the
+                   re-run concluded), or INCONCLUSIVE when there was none.
+    outcome:       What the check concluded (drift_conclusion.DriftOutcome).
     local_passed:  bool verdict from the local runner (None when INCONCLUSIVE).
     remote_passed: bool verdict from the remote runner (None when INCONCLUSIVE).
     local_category:  VerifyResult.category from the local runner, defaulting to ''.
@@ -3357,10 +3748,11 @@ class DriftCheckResult:
                    as 'merge_flake_suppressed' marks an arm whose verdict came
                    from a sentinel path rather than a clean first-pass run.
     escalated:     True when a new divergence escalation was submitted.
-    quarantined:   True when the remote runner was quarantined.
+    reason:        Why a NO_RESULT outcome concluded nothing; None otherwise.
     """
     merge_sha: str
     verdict: DriftVerdict
+    outcome: DriftOutcome
     local_passed: bool | None = None
     remote_passed: bool | None = None
     # Field order mirrors ParityRow (local_passed, remote_passed, local_category,
@@ -3368,7 +3760,7 @@ class DriftCheckResult:
     local_category: str = ''
     remote_category: str = ''
     escalated: bool = False
-    quarantined: bool = False
+    reason: NoResultReason | None = None
 
 
 @dataclass(frozen=True)
@@ -3377,9 +3769,8 @@ class EnvDriftCheckResult:
 
     Sibling of DriftCheckResult, and deliberately a SEPARATE type: the two
     checks answer different questions (do the hosts AGREE? vs are the hosts
-    the SAME?) and, crucially, have different remedies.  DriftCheckResult
-    carries a `quarantined` flag; this one does not, because env divergence
-    never benches a host — see check_env's fail-safe note.
+    the SAME?) and, crucially, have different remedies.  Neither benches a
+    host — see check_env's fail-safe note.
 
     Fields
     ------
@@ -3425,20 +3816,83 @@ class EnvDriftCheckResult:
             )
 
 
+_OUTCOME_EVENTS: dict[DriftOutcome, EventType] = {
+    DriftOutcome.AGREED: EventType.verdict_parity_ok,
+    DriftOutcome.DIVERGED: EventType.drift_check_diverged,
+    DriftOutcome.FLAKED: EventType.drift_check_flaked,
+    DriftOutcome.FIXED_SINCE: EventType.drift_check_fixed_since,
+    DriftOutcome.NO_RESULT: EventType.drift_check_no_result,
+}
+
+_FIRST_RUN_VERDICTS: dict[DriftOutcome, DriftVerdict] = {
+    DriftOutcome.AGREED: DriftVerdict.AGREE,
+    DriftOutcome.DIVERGED: DriftVerdict.DIVERGE,
+    DriftOutcome.FLAKED: DriftVerdict.DIVERGE,
+    DriftOutcome.FIXED_SINCE: DriftVerdict.DIVERGE,
+    DriftOutcome.NO_RESULT: DriftVerdict.INCONCLUSIVE,
+}
+
+
+def _no_result(merge_sha: str, reason: NoResultReason) -> DriftFinding:
+    return DriftFinding(DriftOutcome.NO_RESULT, merge_sha, local=None, remote=None, reason=reason)
+
+
+def _outcome_event_data(finding: DriftFinding, escalated: bool) -> dict[str, Any]:
+    if finding.outcome is not DriftOutcome.AGREED:
+        data = finding.event_data()
+        if finding.outcome is DriftOutcome.DIVERGED:
+            data['escalated'] = escalated
+        return data
+    local, remote = finding.local, finding.remote
+    assert local is not None and remote is not None
+    # verdict_parity_ok's drift-detective payload, unchanged.  Both *_category
+    # keys are emitted UNCONDITIONALLY ('' for a clean arm) so a consumer never
+    # has to tell an absent key apart from a clean result.
+    return {
+        'merge_sha': finding.merge_sha,
+        'local_runner': local.host,
+        'remote_runner': remote.host,
+        'passed': local.passed,
+        'local_category': local.category,
+        'remote_category': remote.category,
+    }
+
+
+def _check_result(finding: DriftFinding, escalated: bool) -> DriftCheckResult:
+    verdict = _FIRST_RUN_VERDICTS[finding.outcome]
+    local, remote = finding.local, finding.remote
+    if verdict is DriftVerdict.INCONCLUSIVE or local is None or remote is None:
+        return DriftCheckResult(
+            merge_sha=finding.merge_sha, verdict=DriftVerdict.INCONCLUSIVE,
+            outcome=finding.outcome, reason=finding.reason,
+        )
+    return DriftCheckResult(
+        merge_sha=finding.merge_sha,
+        verdict=verdict,
+        outcome=finding.outcome,
+        local_passed=local.passed,
+        remote_passed=remote.passed,
+        local_category=local.category,
+        remote_category=remote.category,
+        escalated=escalated,
+    )
+
+
 class DriftDetector:
     """Periodically checks that local + remote return the same verdict for a merge SHA.
 
-    PRD §8 / §B B4/B5 (task ι).
-
-    On agree  → emit EventType.verdict_parity_ok (no escalation).
-    On diverge → dedup'd L1 blocking escalation + quarantine the remote runner.
-    On inconclusive (no eligible remote, or a runner raised RunnerUnavailable)
-    → no verdict; a remote's RunnerUnavailable is reported to the pool's
-    ``on_unavailable`` sink so the merge worker benches it by kind.
+    PRD §8 / §B B4/B5 (task ι); outcomes per task 11000.
 
     The detector runs the two legs itself, concurrently (not via
     run_verdict_parity), so it can distinguish RunnerUnavailable (transport ≠
-    divergence, Invariant 5) from a genuine two-verdict disagreement.
+    divergence, Invariant 5) from a genuine two-verdict disagreement.  It hands
+    the legs to drift_conclusion.conclude, which re-runs a failing leg on its
+    own host before a disagreement counts, and records one event per outcome:
+    agreement → verdict_parity_ok; flaked / fixed since / diverged / no result
+    → drift_check_*.  Only a confirmed divergence files the dedup'd L1
+    blocking escalation, and no outcome benches a host.  A remote's
+    RunnerUnavailable is reported to the pool's ``on_unavailable`` sink so the
+    merge worker benches it by kind.
     """
 
     def __init__(
@@ -3472,133 +3926,65 @@ class DriftDetector:
         merge_sha: str,
         spec: MergeVerifySpec,
         *,
+        probe: DivergenceProbe,
         on_leg_done: Callable[[VerifyRunner], Awaitable[None]] | None = None,
     ) -> DriftCheckResult:
-        """Run *merge_sha* on both runners at once and compare verdicts.
+        """Run *merge_sha* on both runners at once, conclude, and record the outcome.
 
-        *on_leg_done* is awaited once per leg, with that leg's runner, as soon
-        as the leg ends (pass, fail or raise), so a caller can free that host
-        while the other leg still runs.  A remote RunnerUnavailable is reported
-        before its leg's *on_leg_done*.  A leg is never cancelled because its
-        sibling failed; an unexpected leg exception is raised once both legs
-        have ended.
+        *probe* re-runs a failing leg on its own host (drift_conclusion.conclude).
+        *on_leg_done* is awaited once per first leg, with that leg's runner, as
+        soon as the leg ends (pass, fail or raise), so a caller can free that
+        host while the other leg still runs.  A remote RunnerUnavailable is
+        reported before its leg's *on_leg_done*.  A leg is never cancelled
+        because its sibling failed; an unexpected leg exception is raised once
+        both legs have ended.
 
-        Returns DriftCheckResult.  Side-effects:
-        - AGREE   → emit verdict_parity_ok event (None-safe), whose data carries
-          merge_sha, local_runner, remote_runner, passed, and both arms'
-          local_category / remote_category ('' for a clean, sentinel-free arm).
-        - DIVERGE → dedup'd L1 escalation (None-safe) + quarantine remote.
-        - INCONCLUSIVE → no verdict side-effects; a remote RunnerUnavailable is
-          reported through ``pool.report_unavailable``.
+        Side-effects, None-safe: one outcome event (verdict_parity_ok keeps its
+        {merge_sha, local_runner, remote_runner, passed, local_category,
+        remote_category} payload; drift_check_* carry
+        DriftFinding.event_data), and on DIVERGED alone the dedup'd L1
+        escalation.  No eligible remote or a RunnerUnavailable leg is
+        NO_RESULT; a remote RunnerUnavailable is also reported through
+        ``pool.report_unavailable``.
         """
         local = self._pool.local_runner
         remote = self._pool.eligible_remote()
         if local is None or remote is None:
-            return DriftCheckResult(merge_sha=merge_sha, verdict=DriftVerdict.INCONCLUSIVE)
+            return self._report(_no_result(merge_sha, NoResultReason.NO_ELIGIBLE_REMOTE))
 
         results = await self._run_legs(local, remote, merge_sha, spec, on_leg_done)
         if results is None:
             # No verdict ≠ divergence (Invariant 5): a closed/flaky host must
             # never raise a false drift alarm.
-            return DriftCheckResult(merge_sha=merge_sha, verdict=DriftVerdict.INCONCLUSIVE)
+            return self._report(_no_result(merge_sha, NoResultReason.RUNNER_UNAVAILABLE))
         local_result, remote_result = results
-
-        local_passed = local_result.passed
-        remote_passed = remote_result.passed
-        # Same defensive getattr form run_verdict_parity uses: merge_drift wraps
-        # this whole check in a broad `except Exception`, so a bare .category
-        # AttributeError against an odd result object would silently kill the
-        # detective control rather than degrade one telemetry field.
-        local_category = getattr(local_result, 'category', '')
-        remote_category = getattr(remote_result, 'category', '')
-
-        if local_passed == remote_passed:
-            # Agree — emit verdict_parity_ok event.
-            if self._event_store is not None:
-                from orchestrator.event_store import EventType
-                self._event_store.emit(
-                    EventType.verdict_parity_ok,
-                    task_id=self._task_id,
-                    data={
-                        'merge_sha': merge_sha,
-                        'local_runner': local.name,
-                        'remote_runner': remote.name,
-                        'passed': local_passed,
-                        # Emitted UNCONDITIONALLY ('' for a clean arm) so the
-                        # payload shape is uniform across every drift parity
-                        # event -- a consumer never has to tell an absent key
-                        # apart from a clean result.
-                        'local_category': local_category,
-                        'remote_category': remote_category,
-                    },
-                )
-            return DriftCheckResult(
-                merge_sha=merge_sha,
-                verdict=DriftVerdict.AGREE,
-                local_passed=local_passed,
-                remote_passed=remote_passed,
-                local_category=local_category,
-                remote_category=remote_category,
-            )
-
-        # Diverge — dedup'd escalation + quarantine.
-        escalated = False
-        if self._escalation_queue is not None and not self._escalation_queue.has_open_l1(_DRIFT_SENTINEL):
-            from escalation.models import Escalation
-            # Explain the suppression sentinel ONLY when an arm actually carries it.
-            # The structured local_category=/remote_category= echo below stays
-            # unconditional (that is the task's always-populated contract); it is
-            # just this ~40-word operator footnote that would otherwise dilute
-            # every divergence escalation with hypothetical guidance.
-            # The literal is matched, not imported: the only cycle-safe home for a
-            # shared constant is verify.py, which this task does not own.  A rename
-            # there degrades to "footnote not shown" -- never to a lost signal, since
-            # the raw category is still echoed verbatim in the structured fields.
-            suppression_note = ''
-            if 'merge_flake_suppressed' in (local_category, remote_category):
-                suppression_note = (
-                    ' A category of "merge_flake_suppressed" on either arm means that '
-                    "arm's green came from an isolated flake-suppression rerun "
-                    '(verify.apply_merge_flake_suppression), not a clean first-pass '
-                    'run -- weigh that when deciding which host is wrong.'
-                )
-            esc = Escalation(
-                id=self._escalation_queue.make_id(_DRIFT_SENTINEL),
-                task_id=_DRIFT_SENTINEL,
-                agent_role='orchestrator-drift-detector',
-                severity='blocking',
-                level=1,
-                category='verify_drift_divergence',
-                summary=(
-                    f'Drift detected for {merge_sha}: '
-                    f'local={local_passed} remote={remote_passed}'
-                ),
-                detail=(
-                    f'merge_sha={merge_sha!r} local_runner={local.name!r} '
-                    f'({local_passed}, local_category={local_category!r}) '
-                    f'remote_runner={remote.name!r} '
-                    f'({remote_passed}, remote_category={remote_category!r}). '
-                    f'A remote PASS / local FAIL split can land unverified code on main.'
-                    f'{suppression_note}'
-                ),
-                suggested_action='Re-prove laptop env via run_verdict_parity; call pool.clear_quarantine after parity is restored.',
-            )
-            self._escalation_queue.submit(esc)
-            escalated = True
-
-        # Quarantine unconditionally (even if the escalation was deduped).
-        self._pool.quarantine(remote.name)
-
-        return DriftCheckResult(
-            merge_sha=merge_sha,
-            verdict=DriftVerdict.DIVERGE,
-            local_passed=local_passed,
-            remote_passed=remote_passed,
-            local_category=local_category,
-            remote_category=remote_category,
-            escalated=escalated,
-            quarantined=True,
+        finding = await conclude(
+            merge_sha,
+            DriftLegRun.of(DriftLeg.LOCAL, local.name, merge_sha, local_result),
+            DriftLegRun.of(DriftLeg.REMOTE, remote.name, merge_sha, remote_result),
+            probe=probe,
         )
+        return self._report(finding)
+
+    def _report(self, finding: DriftFinding) -> DriftCheckResult:
+        """Record *finding*: escalate a confirmed divergence, then emit its outcome event."""
+        escalated = finding.outcome is DriftOutcome.DIVERGED and self._escalate(finding)
+        if self._event_store is not None:
+            self._event_store.emit(
+                _OUTCOME_EVENTS[finding.outcome],
+                task_id=self._task_id,
+                data=_outcome_event_data(finding, escalated),
+            )
+        return _check_result(finding, escalated)
+
+    def _escalate(self, finding: DriftFinding) -> bool:
+        """File the divergence escalation unless one is already open; True when filed."""
+        if self._escalation_queue is None or self._escalation_queue.has_open_l1(_DRIFT_SENTINEL):
+            return False
+        self._escalation_queue.submit(divergence_escalation(
+            finding, escalation_id=self._escalation_queue.make_id(_DRIFT_SENTINEL),
+        ))
+        return True
 
     async def _run_legs(
         self,
@@ -3689,9 +4075,8 @@ class DriftDetector:
         :meth:`check_env_safely` logs once at INFO; every other INCONCLUSIVE
         carries None.
         INCONCLUSIVE covers every reason the check could not be TAKEN — no
-        probes declared, no local runner, no eligible remote (including one
-        the verdict path just quarantined), a remote that is not a
-        RemoteRunner, or a transport failure (an UNREACHABLE host, which ssh
+        probes declared, no local runner, no eligible remote, a remote that
+        is not a RemoteRunner, or a transport failure (an UNREACHABLE host, which ssh
         reports as rc=255 and ``RemoteRunner.env_probe_run`` converts into
         RunnerUnavailable) — never a finding about the hosts.  Alarming on any
         of those would train operators to ignore the alarm, and here it would
@@ -3712,13 +4097,11 @@ class DriftDetector:
 
         FAIL-SAFE, NOT FAIL-CLOSED
         --------------------------
-        This method NEVER calls ``self._pool.quarantine``, unlike ``check()``.
-        A verdict split can land unverified code on main, so benching the
-        remote is proportionate there.  A probe-version skew is a loud
-        operator signal, and auto-benching a verify host over a cosmetic
-        difference would cost more than the divergence it reports.  Whether
-        env drift should ever quarantine is an operator policy decision, not
-        one for this detector to make silently.
+        This method benches no host.  A probe-version skew is a loud operator
+        signal, and auto-benching a verify host over a cosmetic difference
+        would cost more than the divergence it reports.  Whether env drift
+        should ever quarantine is an operator policy decision, not one for
+        this detector to make silently.
         """
         # Validate the SELECTION before anything else, including before the
         # no-probes guard.  An unknown or empty `dimensions` is a caller error,
@@ -3743,8 +4126,7 @@ class DriftDetector:
         local = self._pool.local_runner
         remote = self._pool.eligible_remote()
         if local is None or remote is None:
-            # Lever C not configured, or the verdict path already quarantined
-            # the remote.  Mirrors check()'s same-shaped guard.
+            # Lever C not configured.  Mirrors check()'s same-shaped guard.
             return inconclusive
 
         # Duck-typed rather than a Protocol method: env_probe_run is a
@@ -3901,10 +4283,7 @@ class DriftDetector:
             self._escalation_queue.submit(esc)
             escalated = True
 
-        # NO self._pool.quarantine call here — see this method's docstring.
-        # check() quarantines because a verdict split can land unverified code
-        # on main; a probe-version skew does not, and benching a verify host
-        # over a cosmetic difference would cost more than the finding.
+        # No host is benched here — see this method's docstring.
         return EnvDriftCheckResult(
             verdict=DriftVerdict.DIVERGE,
             is_faithful=False,
@@ -3916,10 +4295,6 @@ class DriftDetector:
 
     async def check_env_safely(self, probes: Sequence[EnvProbeConfig]) -> None:
         """:meth:`check_env` over ``config.verify_env_probes``, for the land-hook drift path.
-
-        Call it BEFORE :meth:`check`: ``check`` quarantines the remote on
-        verdict divergence, after which there is no eligible remote and the
-        env check could only ever report INCONCLUSIVE.
 
         Never raises.  The verdict check that follows is the load-bearing
         alarm, and this is a newer detective in front of it, so any failure
@@ -4246,6 +4621,14 @@ def _with_reason(lease: HostLease | None, reason: RunnerReason) -> HostLease | N
     return None if lease is None else dataclasses.replace(lease, reason=reason)
 
 
+@dataclass(eq=False)
+class _SlotClaim:
+    """A claimant parked in :meth:`HostAllocator.acquire_local_when_free`."""
+
+    local_factory: Any
+    lease: asyncio.Future[HostLease]
+
+
 class HostAllocator:
     """Worker-lifetime host allocator: one slot per host, config-selected order.
 
@@ -4292,9 +4675,10 @@ class HostAllocator:
 
     Shared quarantine
     -----------------
-    The quarantine set is passed by reference so HostAllocator-driven
-    (RunnerUnavailable) and DriftDetector-driven quarantines share one
-    source of truth with the worker's _runner_quarantine set.
+    The quarantine set is passed by reference so RunnerUnavailable benches and
+    the land-time cross-check's divergence quarantine share one source of
+    truth with the lane's quarantine set
+    (``merge_lane/host_quarantine.py::HostQuarantine``).
     ``clear_quarantine(name)`` discards from this same set; because it is
     shared by reference the host immediately becomes acquire_remote()-eligible
     again without an orchestrator restart.  This is the re-engagement
@@ -4318,6 +4702,8 @@ class HostAllocator:
         # Shared quarantine — by-reference so mutations are visible to the caller
         self._quarantine: set[str] = quarantine if quarantine is not None else set()
         self._park_epoch: dict[str, int] = {}
+        self._claimants: collections.deque[_SlotClaim] = collections.deque()
+        self._handed_over: dict[str, HostLease] = {}
 
     @property
     def host_names(self) -> list[str]:
@@ -4346,12 +4732,16 @@ class HostAllocator:
             return HostLease(name=self._local_name, runner=runner, is_local=True)
         return None
 
-    def acquire_remote(self) -> HostLease | None:
-        """Acquire the first FREE, non-quarantined, non-PARKED remote slot."""
-        for name, runner in self._remote_runners.items():
-            if self._is_acquirable(name):
-                self._slots[name] = _SLOT_BUSY
-                return HostLease(name=name, runner=runner, is_local=False)
+    def acquire_remote(self, *, name: str | None = None) -> HostLease | None:
+        """Acquire the first FREE, non-quarantined, non-PARKED remote slot.
+
+        *name* restricts the scan to that one remote, so a drift re-run runs
+        on the host that failed or not at all.
+        """
+        for remote_name, runner in self._remote_runners.items():
+            if name in (None, remote_name) and self._is_acquirable(remote_name):
+                self._slots[remote_name] = _SLOT_BUSY
+                return HostLease(name=remote_name, runner=runner, is_local=False)
         return None
 
     async def acquire(
@@ -4385,6 +4775,76 @@ class HostAllocator:
             case _:
                 assert_never(policy)
 
+    async def acquire_local_when_free(self, local_factory: Any) -> HostLease:
+        """Acquire the local slot, waiting for it to be released when it is held.
+
+        For a local-only caller, whose work runs on this host whatever slot it
+        held: leasing a remote would idle that remote and still run beside the
+        local slot's holder.  A released local slot is handed to the
+        longest-waiting claimant directly, so it never reads free in between and
+        no :meth:`acquire` can take it first.  Cancelling the wait withdraws the
+        claim, giving back a slot already handed over.
+        """
+        lease = _with_reason(self.acquire_local(local_factory), RunnerReason.LOCAL_ONLY_RULE)
+        if lease is not None:
+            return lease
+        claim = _SlotClaim(local_factory, asyncio.get_running_loop().create_future())
+        self._claimants.append(claim)
+        try:
+            return await claim.lease
+        except asyncio.CancelledError:
+            self._withdraw(claim)
+            raise
+
+    def _withdraw(self, claim: _SlotClaim) -> None:
+        if claim in self._claimants:
+            self._claimants.remove(claim)
+        elif claim.lease.done() and not claim.lease.cancelled() and claim.lease.exception() is None:
+            lease = claim.lease.result()
+            if self._admits(lease):
+                self._free(lease.name)
+
+    def _offer(self, name: str) -> None:
+        """Hand slot *name*, when it is the free local slot, to the longest-waiting live claimant."""
+        while name == self._local_name and self._claimants and self._is_acquirable(name):
+            claim = self._claimants.popleft()
+            if claim.lease.done():
+                continue
+            try:
+                lease = HostLease(
+                    name=name, runner=claim.local_factory(), is_local=True, reason=RunnerReason.LOCAL_ONLY_RULE,
+                )
+            except Exception as exc:
+                claim.lease.set_exception(exc)
+                continue
+            self._slots[name] = _SLOT_BUSY
+            self._handed_over[name] = lease
+            claim.lease.set_result(lease)
+
+    def _admits(self, lease: HostLease) -> bool:
+        """False for a superseded lease on a slot since handed to a claimant.
+
+        A hand-over follows its release with no await, so a repeated release
+        of the previous holder's lease would otherwise free the claimant's
+        slot.  The claimant's own lease is admitted, by identity.
+        """
+        holder = self._handed_over.get(lease.name)
+        if holder is None:
+            return True
+        if holder is lease:
+            del self._handed_over[lease.name]
+            return True
+        logger.warning(
+            'HostAllocator: ignoring a superseded lease on host %r, handed to a waiting claimant',
+            lease.name,
+        )
+        return False
+
+    def _free(self, name: str) -> None:
+        """Set slot *name* FREE, unless a waiting claimant takes it first."""
+        self._slots[name] = _SLOT_FREE
+        self._offer(name)
+
     def _local_fallback_reason(self) -> RunnerReason:
         """Why no remote was taken; read before local is, so slot state is current."""
         if not self._remote_runners:
@@ -4394,9 +4854,11 @@ class HostAllocator:
         return RunnerReason.REMOTE_QUARANTINED
 
     async def release(self, lease: HostLease) -> None:
-        """Release a held slot back to FREE.  Idempotent."""
+        """Release a held slot: to a waiting claimant, else back to FREE.  Idempotent."""
+        if not self._admits(lease):
+            return
         if self._slots.get(lease.name) == _SLOT_BUSY:
-            self._slots[lease.name] = _SLOT_FREE
+            self._free(lease.name)
         else:
             self._unpark(lease.name, expect_epoch=None, source='release')
 
@@ -4418,9 +4880,8 @@ class HostAllocator:
     def clear_quarantine(self, name: str) -> None:
         """Remove a host from the shared quarantine set (idempotent).
 
-        Mirrors :meth:`VerifyRunnerPool.clear_quarantine`.  Because the
-        quarantine set is shared by reference with the worker's
-        ``_runner_quarantine``, discarding *name* here immediately makes the
+        Because the quarantine set is shared by reference with
+        ``merge_lane/host_quarantine.py::HostQuarantine``, discarding *name* here immediately makes the
         host eligible for :meth:`acquire_remote` again — no restart required.
 
         Clearing a name that is not in the quarantine (including names that
@@ -4471,26 +4932,24 @@ class HostAllocator:
             )
             return False
         self._unpark(name, expect_epoch=expect_epoch, source='readmit')
-        self._quarantine.discard(name)
+        self.clear_quarantine(name)
         return True
 
     def is_quarantined(self, name: str) -> bool:
         """Return True if host *name* is currently quarantined.
 
-        Mirrors :meth:`VerifyRunnerPool.is_quarantined`.  Because the
-        quarantine set is shared **by reference** with the worker's
-        ``_runner_quarantine``, this reflects every writer of that set — not
-        just :meth:`quarantine_and_release`, but also the DriftDetector-driven
-        verdict-divergence quarantines and the land-time per-land cross-check,
-        which add names to the worker's set directly without going through the
-        allocator.
+        Because the quarantine set is shared **by reference** with
+        ``merge_lane/host_quarantine.py::HostQuarantine``, this reflects every writer of that set — not
+        just :meth:`quarantine_and_release`, but also the land-time per-land
+        cross-check, which adds names to the worker's set directly without
+        going through the allocator.
 
         A name this allocator does not manage returns its membership in the
         shared set rather than raising — the read is pure set membership, not
         a slot lookup, so it answers for unmanaged names too (False for one
         that was never quarantined).  That is precisely why it exists
         alongside :meth:`host_states`: its production caller is
-        ``SpeculativeMergeWorker._host_states_block``'s **orphan** arm (task
+        ``merge_lane/host_quarantine.py::HostQuarantine.host_states``'s **orphan** arm (task
         3275), which classifies RU-tracked hosts that have no slot in this
         allocator.  :meth:`host_states` structurally cannot answer for those —
         it enumerates ``_slots`` — so the two are complementary, not redundant.
@@ -4618,8 +5077,8 @@ class HostAllocator:
                 name, expect_epoch, epoch,
             )
             return False
-        self._slots[name] = _SLOT_FREE
         logger.info('HostAllocator: host %r slot un-PARKED (source=%s)', name, source)
+        self._free(name)
         return True
 
     def remote_runner(self, name: str) -> Any | None:
@@ -4648,8 +5107,8 @@ class HostAllocator:
         is quarantined.
 
         Used by the auto-reprobe path (task 1795) to identify candidates for
-        health probing: only RU-quarantined hosts (those also in the worker's
-        ``_runner_unavailable`` tracker) are ultimately probed and cleared.
+        health probing: only RU-quarantined hosts (those also in
+        ``merge_lane/host_quarantine.py::HostQuarantine``'s RunnerUnavailable tracker) are ultimately probed and cleared.
         """
         return [
             (name, runner)
@@ -4718,7 +5177,7 @@ class HostAllocator:
         :class:`TestHostAllocatorCancelFail`, and
         :class:`TestHostAllocatorCancelReleaseIdempotent` unit tests.
         """
-        if lease is None:
+        if lease is None or not self._admits(lease):
             return True
 
         if sleep is None:

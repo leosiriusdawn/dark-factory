@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _defect_records_fake import FakeDefectRecords
 from _git_fixtures import RepoSeed, seed_repo
 from _orch_helpers import pydantic_spec, wire_scheduler_liveness_mock
 from escalation.models import Escalation
@@ -31,7 +32,10 @@ from shared.cli_invoke import PromptBuilder
 from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir
 from shared.locking import normalize_lock
 from shared.task_submit import SubmitFailed, SubmitOutcome
+from shared.testing import make_gate_mock
+from shared.testing_parking_gate import make_parking_gate_mock
 
+from orchestrator.agents.amendment_findings import AmendmentFindings
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.review_briefing import ReviewBriefing, ReviewSubject
 from orchestrator.artifacts import TaskArtifacts
@@ -59,6 +63,9 @@ from orchestrator.scheduler import (
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow
 from orchestrator.workflow_types import PublishedStewardOutcome, StewardResolved
+
+if TYPE_CHECKING:
+    from orchestrator.branch_stack import StackTarget
 
 
 class FakeMcp:
@@ -111,6 +118,8 @@ class FakeScheduler:
         # writes are absorbed, every other write lands.
         self.blocked_write_suppressed_ids: set[str] = set()
         self.submit_task_calls: list[tuple[dict, float]] = []
+        # declare_defect / record_defect_outcome, folded into task_data.
+        self.defect_records = FakeDefectRecords(self.task_data)
 
     async def set_task_status(
         self,
@@ -226,6 +235,8 @@ class FakeScheduler:
     async def dispatch_tool(
         self, name: str, arguments: dict, *, timeout: float = 15
     ) -> dict:
+        if self.defect_records.handles(name):
+            return await self.defect_records.dispatch(name, arguments)
         return {}
 
     async def submit_task(self, arguments: dict, *, timeout: float = 30) -> SubmitOutcome:
@@ -477,6 +488,38 @@ def fixed_prompt(text: str) -> PromptBuilder:
     return build_prompt
 
 
+def start_session(iwcr_kwargs: dict[str, Any]) -> str:
+    """Start an attempt the way ``invoke_with_cap_retry`` does, and return its session.
+
+    The one way a test double of ``invoke_with_cap_retry`` models "an attempt
+    started": it fires the caller's ``on_session_start`` with the session the
+    attempt runs, ``--resume`` over ``--session-id``. A double that is not
+    handed the callback fails loud with ``KeyError``.
+    """
+    session_id = iwcr_kwargs.get('resume_session_id') or iwcr_kwargs['session_id']
+    iwcr_kwargs['on_session_start'](session_id)
+    return session_id
+
+
+def _invoke_gate_attrs() -> dict[str, Any]:
+    """What ``TaskWorkflow._invoke`` reads off its usage gate beyond ``make_gate_mock``'s defaults."""
+    return {'scope_capacity_snapshot': MagicMock(return_value={})}
+
+
+def open_usage_gate() -> MagicMock:
+    """A usage gate that grants ``TaskWorkflow._invoke`` a slot at once."""
+    return make_gate_mock(**_invoke_gate_attrs())
+
+
+def parking_usage_gate() -> tuple[MagicMock, asyncio.Event]:
+    """A usage gate whose slot entry parks forever, as the cap wait does.
+
+    The returned event is set once a call has parked, so a test can cancel a
+    ``TaskWorkflow._invoke`` that never got a slot.
+    """
+    return make_parking_gate_mock(**_invoke_gate_attrs())
+
+
 def invoke_stub_awaiting_builder(result: AgentResult) -> AsyncMock:
     """An ``_invoke`` double that awaits its prompt builder, then returns *result*.
 
@@ -583,6 +626,7 @@ class FakeBriefing:
         context: str | None = None, task_id: str | None = None,
         *, rulings: Sequence[Ruling] = (),
         scope_drift=None,
+        findings: AmendmentFindings = AmendmentFindings.SUGGESTIONS,
     ) -> str:
         return 'Amend the plan'
 
@@ -774,6 +818,7 @@ def _make(
     git_ops.get_main_sha = get_main_sha
     git_ops.resolve_branch_sha = AsyncMock(return_value=None)
     git_ops.has_uncommitted_work = AsyncMock(return_value=False)
+    git_ops.own_delta_cut = AsyncMock(return_value=None)
     git_ops.find_task_citation_commit = AsyncMock(return_value=landing_citation)
     git_ops.commit_effect_present_in_main = AsyncMock(
         return_value=landing_effect_present,
@@ -1102,6 +1147,7 @@ class AgentStub:
                     so.get('reviewer'), so.get('verdict'),
                     so.get('issues'), so.get('summary'),
                     note_dispositions=so.get('note_dispositions'),
+                    defect_rulings=so.get('defect_rulings'),
                 )
             return result
         elif role == 'merger':
@@ -1307,6 +1353,7 @@ def _build_workflow_with_escalation(
     spawn_merge_worker: bool = True,
     steward_factory: type | None = None,
     queue: EscalationQueue | None = None,
+    stack_target: StackTarget | None = None,
 ) -> tuple[TaskWorkflow, FakeScheduler, EscalationQueue]:
     """Wire up a TaskWorkflow with an EscalationQueue attached.
 
@@ -1315,7 +1362,8 @@ def _build_workflow_with_escalation(
     merge work; omitting create_task avoids the 'Task was destroyed but it is
     pending!' warning in pytest teardown.  ``queue`` lets a caller submit
     records, and build a steward that closes over the queue, before the
-    workflow exists; ``steward_factory`` goes to the public constructor argument.
+    workflow exists; ``steward_factory`` and ``stack_target`` go to the public
+    constructor arguments of the same names.
     """
     scheduler = FakeScheduler()
     queue = queue if queue is not None else EscalationQueue(tmp_path / 'escalation_queue')
@@ -1336,6 +1384,7 @@ def _build_workflow_with_escalation(
         merge_queue=merge_queue,
         merge_worker=worker,
         steward_factory=steward_factory,
+        stack_target=stack_target,
     )
     return workflow, scheduler, queue
 

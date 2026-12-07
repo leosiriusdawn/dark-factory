@@ -15,7 +15,6 @@ from _import_closure import SRC, modules_loaded_by_importing
 from _provenance_stamp_clock import FIXED_STAMP, fixed_stamp_clock
 from shared.git_async import run_git
 from shared.task_metadata import DoneProvenance
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.config.schema import FusedMemoryConfig, ReconciliationConfig
 from fused_memory.middleware.done_provenance import (
@@ -23,7 +22,7 @@ from fused_memory.middleware.done_provenance import (
     validate_done_provenance,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 # ── Layering of middleware/done_provenance.py (task 6236) ──
 
@@ -158,6 +157,7 @@ async def test_validate_done_provenance_accepts_every_declared_kind(tmp_path):
         },
         'deterministic-deploy': {'kind': 'deterministic-deploy'},
         'deterministic-deploy-scheduled': {'kind': 'deterministic-deploy-scheduled'},
+        'deterministic-deploy-unverified': {'kind': 'deterministic-deploy-unverified'},
         # escalation_id is REQUIRED for this kind (task 5241) — it cites the
         # resolving gate escalation. This table's lockstep assertion is the
         # repo's own guard that it tracks the contract, so it is corrected

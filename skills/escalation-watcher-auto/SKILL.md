@@ -17,7 +17,7 @@ You are running an autonomous, fully non-interactive level-1 escalation handler.
 - **NO interactive `/unblock` sessions.** Do not spawn Claude Code sessions or any interactive tool.
 - **Tier-1 admin actions ONLY.** You may call `mcp__fused-memory__update_task`, `mcp__fused-memory__add_dependency`, `mcp__escalation__resolve_issue`, `mcp__escalation__promote_to_l2`, `mcp__escalation__stamp_triage` (an ungated triage-ack **annotation**, not a state transition — see [Triage-ack freshness contract](#triage-ack-freshness-contract)), and the filing pair `mcp__fused-memory__submit_task` / `mcp__fused-memory__resolve_ticket` (file a finding as a task and wait for its task id — see [Convert to tracked work](#convert-to-tracked-work-file-and-resolve)). Nothing else mutates state.
 - **No code edits.** Do not use `Edit`, `Write`, or any tool that modifies source files.
-- **No merge-queue interaction.** Do not call merge-queue or git-merge tools. This skill never submits to the merge queue — no `merge_request` call exists anywhere in this flow and none may be added; if merge interaction is ever introduced, it must use the bounded submit→poll protocol (explicit `wait_secs`, `merge_status` polling — see `skills/escalation-watcher/SKILL.md` §"Merge Submissions — Bounded Submit, Then Poll").
+- **No merge-queue mutation.** Never call `merge_request`, `merge_cancel`, `merge_relane`, `halt_merge_queue`, `unhalt_merge_queue` or any git-merge tool. The read-only `mcp__escalation__merge_status` and `mcp__escalation__get_merge_queue` are granted for RCA ([Read-only investigation toolset](#read-only-investigation-toolset)). This skill never submits to the merge queue — no `merge_request` call exists anywhere in this flow and none may be added; if merge interaction is ever introduced, it must use the bounded submit→poll protocol (explicit `wait_secs`, `merge_status` polling — see `skills/escalation-watcher/SKILL.md` §"Merge Submissions — Bounded Submit, Then Poll").
 - **No infra commands.** Do not issue infrastructure commands (docker, systemctl, kill, etc.).
 - **No recovery ref-moves.** NEVER perform red-on-main recovery ref-moves — no `git reset`, `git update-ref refs/heads/main`, or any other direct ref mutation. When main is RED and a recovery ref-move is required, PROMOTE to L2 so the human-driven escalation-watcher can execute the enforce-safe recovery procedure (`skills/escalation-watcher/SKILL.md §"Red-on-main recovery"`). This invariant applies even if a recovery SHA is known — the auto-watcher is read-only and has no sanctioned path to move the main ref.
 - **`resolve_issue` on level ≥ 2 is forbidden, with one narrow, evidence-gated exception.** This was always the contract, and the escalation server **enforces** it structurally (`plans/escalation-connection-capability-guard-prd.md`, narrowed by task 2630's carve-out — `escalation.authority.l2_auto_close_class`): this watcher's supervised MCP connection carries `X-Escalation-Levels: 0,1`, so `resume` / `restart` / `park` / `abandon` against a level-2 escalation are **always** rejected server-side with `{'error': ..., 'code': 'level_forbidden'}` and make **no** state change — that part of the contract is unchanged and cannot succeed. The one exception: `resolve_issue(action='close_only')` on an L2 record now **succeeds** when (a) the record matches one of three allowlisted classes AND (b) your `resolution` text quotes that class's required evidence verbatim — see [Auto-closing a rubber-stamp L2](#auto-closing-a-rubber-stamp-l2-narrow-close_only-carve-out) below for the classes, evidence, and the NEVER-allowed set (every born-at-L2 human-judgment category in `escalation/src/escalation/authority.py::L2_AUTO_CLOSE_DENY_CATEGORIES`, and any record whose `agent_role` is in `escalation/src/escalation/authority.py::L2_AUTO_CLOSE_DENY_ROLES` — e.g. `orchestrator-deterministic`, the born-at-L2 human-gate sentinel role covering deterministic `always_escalates` / operator / acceptance / milestone-predicate gates — are **never** auto-closable, checked before the allowlist). Every other action at L2, and any L2 record outside the three classes or missing its evidence, still returns `level_forbidden` exactly as before. Resolve L0/L1 admin-class items directly; promote judgement-class and L2-bound items via `promote_to_l2` (which is exempt from the level gate); leave every other L2 pending for the human. The same connection carries `X-Escalation-Identity: orchestrator-escalation-watcher-auto`, which the server stamps onto the archived record's `resolved_by` for every permitted `resolve`/`park`/auto-close — server-attributed and non-spoofable, regardless of the `resolved_by="escalation-watcher-auto"` tool argument used in the call-shape examples throughout this skill.
@@ -52,7 +52,7 @@ Understanding the system helps you form accurate root-cause hypotheses without p
 
 ### Root-cause classes and where they surface
 
-**Infra** — fused-memory/Neo4j/Qdrant/jobserver down, disk full:
+**Infra** — fused-memory, FalkorDB, Qdrant or the jobserver down, or disk full:
 - Signature: burst of `infra_issue` and/or MCP-error escalations across **unrelated tasks** in short succession
 - You are read-only: you can *hypothesize* infra from these symptoms but cannot probe host health (no `df`, `systemctl`, `docker` — all blocked). The case where infra kills the auto-watcher itself is covered by the supervisor failsafe.
 
@@ -62,7 +62,7 @@ Understanding the system helps you form accurate root-cause hypotheses without p
 
 **Design** — PRD mis-decomposition / wrong architecture → sibling tasks of the same PRD all stalling:
 - Signature: `design_concern` / `scope_violation` / `risk_identified` escalations clustered around **one subsystem or one set of sibling tasks**
-- RCA tool: fused-memory `get_tasks` to identify parent task, `search` for related design decisions
+- RCA tool: fused-memory `get_task` on each escalated task to compare its `metadata.prd_path` and its `dependencies` (a task record has no parent field), `search_tasks` on the PRD title for siblings that have not escalated, `search` for related design decisions
 
 **Monitor signal** — a synthetic sentinel `task_id` that reports ON a task rather than recording work done on one:
 - Signature: the `task_id` is not a task number but a sentinel — `__recovery_veto_streak__<real_task_id>` (the same recovery veto held a task for N consecutive sweeps) and, by the same shape, `__zero_progress_requeue__<real_task_id>`. The record pins nothing real: the sentinel exists precisely so that observing a hold cannot deepen it, which is why an open L2 in this class never blocks the task it names.
@@ -79,7 +79,7 @@ Deepen RCA when you observe **any** of the following signals:
 
 - **Repeated failures on the same module or merge** — two or more `task_failure` escalations referencing the same file path or recent commit
 - **Burst of infra symptoms** — three or more `infra_issue` or MCP-error escalations in one drain cycle, especially from unrelated tasks
-- **Sibling tasks of one PRD all stalling** — multiple escalations whose task IDs share the same parent task (check via `mcp__fused-memory__get_tasks`)
+- **Sibling tasks of one PRD all stalling** — multiple escalations whose tasks share one `metadata.prd_path` or depend on the same task (check via `mcp__fused-memory__get_task` on each escalated task, reading `metadata.prd_path` and `dependencies`, since a task record has no parent field; then `mcp__fused-memory__search_tasks` on the PRD title for siblings that have not escalated)
 - **Same category + overlapping summaries** from distinct tasks with no obvious individual root cause
 
 Without these signals, log the escalation category and summary, apply the routing table (step 5), and move on.
@@ -94,19 +94,25 @@ The auto-watcher's allowed tools strictly limit what you can access. Use these f
 | `Bash(git log ...)` | Inspect recent commits on a module or branch |
 | `Bash(git diff ...)` | Diff between commits or branches to identify breaking changes |
 | `Bash(git show ...)` | Read a specific commit's diff |
+| `Bash(git cat-file ...)` | Probe the existence (`-e`) or type (`-t`) of an object or a `<ref>:<path>` — the orphan-reaper investigation step and close conditions 2 and 3 |
 | `Bash(git status ...)` | Working-tree state at the project root |
 | `python3 $DARK_FACTORY_ROOT/scripts/task_event_timeline.py` | List and count one task's `runs.db` events before a `root_cause`/`evidence` narrative joins them (read-only). Advisory entry: not in `orchestrator/src/orchestrator/harness.py::_WATCHER_ALLOWED_TOOLS`; it runs because the rotation's `bypassPermissions` mode admits Bash, as `scripts/watcher-rearm.sh` does |
 | `mcp__fused-memory__get_task` | Full task record including metadata and recent history |
-| `mcp__fused-memory__get_tasks` | Task tree — useful for finding sibling tasks of the same parent |
+| `mcp__fused-memory__get_tasks` | Filtered task list — pass `statuses`, `fields` and `page_size`, and page with `offset` until `pagination.has_more` is false before treating a miss as absence; never call it bare (it returns every task in the store). Use it only on a filter narrow enough to page through: whether a task for X already exists is a `search_tasks` question |
+| `mcp__fused-memory__search_tasks` | Semantic search over filed tasks, each hit carrying its current `status`: the existence check for "is there already a task for X". Its corpus excludes deferred and uncommitted tasks |
 | `mcp__fused-memory__search` | Semantic search for prior decisions, related tasks, conventions |
+| `mcp__escalation__get_escalation` | One full escalation record by id, archive included |
+| `mcp__escalation__get_task_escalation_history` | Every escalation ever filed for one task, archive included, as a `{task_id, count, level_filter, escalations}` envelope. It has no `compact`, so the drain's cross-check keeps `get_task_escalations(compact=True)` ([Draining pending escalations](#draining-pending-escalations)) |
+| `mcp__escalation__merge_status` | One merge request's state, including its `failure_diagnostic` |
+| `mcp__escalation__get_merge_queue` | Live merge-queue snapshot. Its occupancy is lease bookkeeping, never recovery evidence: see `skills/escalation-watcher/SKILL.md` §"`verify_host_unreachable` / `verify_host_skew`" |
 
 The filing pair `mcp__fused-memory__submit_task` / `mcp__fused-memory__resolve_ticket` is not an investigation read: it is a mutating Tier-1 action ([Hard Constraints](#hard-constraints--never-violate)).
 
 **MCP tool names are per-server.** The `mcp__<server>__` prefix names the server that owns a tool.
 
-- **Task records** are read ONLY through `mcp__fused-memory__get_task` / `mcp__fused-memory__get_tasks` — the escalation server has no `get_task`. This rotation's escalation reads, `mcp__escalation__get_pending_escalations` (pending records; full rows unless `compact=True`) and `mcp__escalation__get_task_escalations` (every escalation filed for one task, archive included), return escalation records, not task records.
-- **Reading one full escalation record.** Call a non-compact `mcp__escalation__get_pending_escalations(task_id=<its task_id>)` — or `mcp__escalation__get_task_escalations(task_id=<its task_id>)` to include the archive — and pick the row by `id`. Full rows are `Escalation.to_dict()` (`escalation/src/escalation/models.py`) and carry every field, including `detail` and `pin_declared_reason`.
-- **Tools the server lists but this rotation is not granted.** The escalation server's MCP instructions (`escalation/src/escalation/server_instructions.py`) describe what the SERVER offers, including `get_escalation`, `get_task_escalation_history` and `get_task_runtime_state`. None of those three is granted here: this rotation may call only what `orchestrator/src/orchestrator/harness.py::_WATCHER_ALLOWED_TOOLS` lists, and an MCP tool outside it is denied (see [Headless-mode permission gotchas](#headless-mode-permission-gotchas-credit-external-pr-4)).
+- **Task records** are read ONLY through `mcp__fused-memory__get_task` / `mcp__fused-memory__get_tasks` / `mcp__fused-memory__search_tasks` — the escalation server has no `get_task`. This rotation's escalation reads return escalation records, not task records: `mcp__escalation__get_pending_escalations` (pending records; full rows unless `compact=True`), `mcp__escalation__get_task_escalations` (every escalation filed for one task, archive included), `mcp__escalation__get_task_escalation_history` (the same set as a self-describing envelope) and `mcp__escalation__get_escalation` (one record by id, archive included).
+- **Reading one full escalation record.** Call `mcp__escalation__get_escalation(escalation_id=<id>)`. It is archive-inclusive and returns the full `Escalation.to_dict()` (`escalation/src/escalation/models.py`), which carries every field, including `detail` and `pin_declared_reason`. If `get_escalation` is missing from your toolset or the call is refused (an orchestrator not yet restarted onto the task-3176 grant can still list the tool but deny it), fall back to a non-compact `mcp__escalation__get_pending_escalations(task_id=<its task_id>)` — or `mcp__escalation__get_task_escalations(task_id=<its task_id>)` to include the archive — and pick the row by `id`; those full rows are the same shape. Trying `get_escalation` first is safe: [Graceful Degradation](#graceful-degradation)'s never-a-trial-call rule guards the tools whose call mutates state, and this one is a read.
+- **Tools the server lists but this rotation is not granted.** The escalation server's MCP instructions (`escalation/src/escalation/server_instructions.py`) describe what the SERVER offers. Of the reads it lists, this rotation is not granted `get_task_runtime_state`; it is also not granted `declare_pin` (see [Declared pins](#declared-pins-a-close-can-be-refused-declared_pin_refused)) or any merge-queue mutator ([Hard Constraints](#hard-constraints--never-violate)). The rotation's contract is to call only what `orchestrator/src/orchestrator/harness.py::_WATCHER_ALLOWED_TOOLS` lists (see [Headless-mode permission gotchas](#headless-mode-permission-gotchas-credit-external-pr-4)).
 
 **You do NOT have** `df`, `systemctl`, `docker`, `kill`, or any host-health tool — you form infra hypotheses from symptom patterns only.
 
@@ -114,14 +120,14 @@ The filing pair `mcp__fused-memory__submit_task` / `mcp__fused-memory__resolve_t
 
 The top-level rotation runs on sonnet (task 2629) to keep the common case — mechanical triage on a quiet queue — cheap. When a [deepen-on-signal](#when-to-deepen) trigger fires, or an escalation is otherwise hard or investigation-class, spawn an **opus** subagent via the `Task` tool to do the deep RCA rather than deepening in your own (sonnet) context. This keeps the top-level rotation cheap and orchestration-only while still getting opus-quality reasoning exactly where it's needed.
 
-- **Scope the subagent to read-only investigation only.** Its job is RCA and hypothesis formation feeding `promote_to_l2` — gathering evidence with the same [read-only investigation toolset](#read-only-investigation-toolset) above (`Read`/`Glob`/`Grep`, `git log`/`diff`/`show`/`status`, the fused-memory task/search reads) and returning a root-cause hypothesis, supporting evidence, and candidate options as its final message.
+- **Scope the subagent to read-only investigation only.** Its job is RCA and hypothesis formation feeding `promote_to_l2` — gathering evidence with the same [read-only investigation toolset](#read-only-investigation-toolset) above (`Read`/`Glob`/`Grep`, `git log`/`diff`/`show`/`status`, the fused-memory task/search reads, the escalation-record and merge-state reads) and returning a root-cause hypothesis, supporting evidence, and candidate options as its final message.
 - **The subagent inherits every Hard Constraint verbatim.** It must NOT make code edits (no `Edit`/`Write`), NOT touch the merge queue or infra, and NOT perform any main-ref recovery move — those stay forbidden and are promoted to L2 exactly as if you had investigated it yourself. State these constraints explicitly in the subagent's prompt; do not assume a subagent infers them.
 - **You still make the `promote_to_l2` call.** The subagent's findings come back as data, not as an action — you (the top-level rotation) fold them into `root_cause`/`evidence`/`options` and call `promote_to_l2` yourself. The subagent never calls escalation-mutating tools.
 
 ### Hypothesis formation
 
 A hypothesis is a **stable, human-readable string** you will pass as `root_cause` to `promote_to_l2`. It should be specific enough to deduplicate (the server uses it as a dedup key) but not so specific that it prevents the L2 from evolving as more members are added:
-- Good: `"bad-merge-to-main-breaks-scheduler-imports"`, `"neo4j-connectivity-outage"`, `"prd-decomposition-scope-overlap-in-reconciler"`
+- Good: `"bad-merge-to-main-breaks-scheduler-imports"`, `"falkordb-connectivity-outage"`, `"prd-decomposition-scope-overlap-in-reconciler"`
 - Too vague: `"infra"`, `"failure"`
 - Too specific: `"task-42-import-error-line-17-of-reconciler.py"` (won't match task-43's variant)
 
@@ -269,6 +275,8 @@ result = mcp__escalation__promote_to_l2(
 
 Clusters are **causal, not superficial** — members need not share category or error signature; the common factor is the hypothesized underlying cause.
 
+**A cancel-children residue record (`scope_violation` with a non-empty `cancel_children`) never joins a cluster**, however alike it looks to its siblings: a batch cancel files one per parent in a single drain, all with near-identical summaries. Each goes alone through the [residue branch](#cancel-children-residue-records-cancelled-parent--promote-never-close-or-resume), because the L2's resolution cascades `close_only` to every member and would close the other parents' records with their children undecided.
+
 If `result['status'] == 'refused'` (`info_only_cluster`), nothing was filed: follow the [info-only cluster rung](#info-only-cluster-info_only_cluster) instead. Otherwise add to digest: `PROMOTED cluster (L2 <result['id']>): <root_cause> — <N> members: [<ids>]`
 
 ### One-evolving-L2-per-root-cause (dedup)
@@ -295,10 +303,10 @@ Such a record now carries `pin_declared_by` (task 4377). `resolve_issue` refuses
 
 Nothing is mutated on a refusal: the head and every member stay pending and un-archived. Read the structured `declared_pins` payload — don't parse the message.
 
-- **A compact drain surfaces `pin_declared_by` on every row.** Check it *before* designating a cluster for a bulk close. `pin_declared_reason` is not projected — a non-empty `pin_declared_by` is your signal to re-read the record without `compact`, as **Reading one full escalation record** under [Read-only investigation toolset](#read-only-investigation-toolset) describes. The pending read is sufficient because a declared-pin refusal mutates nothing — the head and every member stay pending.
+- **A compact drain surfaces `pin_declared_by` on every row.** Check it *before* designating a cluster for a bulk close. `pin_declared_reason` is not projected — a non-empty `pin_declared_by` is your signal to re-read the record without `compact`, as **Reading one full escalation record** under [Read-only investigation toolset](#read-only-investigation-toolset) describes. A declared-pin refusal mutates nothing — the head and every member stay pending — so even that bullet's pending-only fallback read finds the record.
 - **`acknowledge_declared_pins` is NOT a way to make the error go away.** It requires naming *every* blocked id (a partial acknowledgement still refuses, reporting only the remainder), and there is no un-declare verb. The correct response to this refusal is to go **read what `pin_declared_by` names and consult it** — a deviation notice, an operator gate — not to silence it. Acknowledge only when that thing has told you the pin may be spent.
 - **An UNMARKED record is not proof that nothing relies on it.** The marker is opt-in; its absence means "not declared", not "safe".
-- **You cannot declare a pin yourself — PROMOTE a candidate.** `mcp__escalation__declare_pin` is not in this rotation's allowed tools (`orchestrator/src/orchestrator/harness.py::_WATCHER_ALLOWED_TOOLS` grants `stamp_triage`, not this); declaring is operator/steward-only for now. When a record looks load-bearing but carries no `pin_declared_by`, do NOT close it and do NOT invent a marker: promote it as a 1-member *candidate pin*. A human runs `declare_pin` to make it machine-readable, and this promotion is how the human learns of it.
+- **You cannot declare a pin yourself — PROMOTE a candidate.** This bullet is the one statement of who may declare. `mcp__escalation__declare_pin` is held by the steward role (`orchestrator/src/orchestrator/agents/roles.py::STEWARD`, whose prompt limits it to a dependent the steward itself is filing or recording) and by interactive sessions, and deliberately not by this rotation (`orchestrator/src/orchestrator/harness.py::_WATCHER_ALLOWED_TOOLS`): a declaration has no un-declare verb, so declaring a pin inferred from prose is a human ratification. When a record looks load-bearing but carries no `pin_declared_by`, do NOT close it and do NOT invent a marker: promote it as a 1-member *candidate pin*. A human runs `declare_pin` to make it machine-readable, and this promotion is how the human learns of it.
   ```python
   mcp__escalation__promote_to_l2(
       task_id=esc["task_id"],
@@ -331,6 +339,8 @@ The three classes, and the evidence each requires you to **quote verbatim in `re
 | **`stale_task_scoped`** | any category/role (subject to the denylist above) | A live `get_task` status citation showing the subject task went terminal or moved on — `status=done`, `status=cancelled`, `re-scoped to task 3821` (also `into` / `as`, with or without the word `task`), or `re-dispatched as run-abc123/3821` (note: `as`, **not** `to`) |
 
 For the two "moved on" shapes, the citation must name the task or run it moved to, as a token carrying a digit. Bare `re-scoped` / `re-dispatched` prose with no identifier — "was re-scoped per get_task", "re-dispatched it this morning" — no longer satisfies the gate (task 4192): the server checks this evidence structurally against your own free-form close prose, so an unanchored word would let an incidental turn of phrase carry the close. Punctuation around the identifier is free: `re-scoped to task #3821`, `re-scoped to #3821`, and a backtick- or quote-wrapped `` re-scoped to `3821` `` all pass, so write the `#3821` spelling if it reads more naturally.
+
+**NEVER a `stale_task_scoped` close of an L2 that holds a cancel-children residue record.** That L2's `task_id` is the cancelled parent, so `status=cancelled` is always quotable, and so is `re-scoped to task <id>` when the parent was cancelled `superseded by <ids>`. The server does not refuse this close today (task 12940 tracks the server-side refusal). The close would cascade `close_only` to the residue member and leave its children undecided. So before ANY `stale_task_scoped` close of an L2, whichever citation it quotes, read each id in its compact row's `member_ids` with `mcp__escalation__get_escalation(escalation_id=<id>)` and apply the [residue discriminator](#cancel-children-residue-records-cancelled-parent--promote-never-close-or-resume). If any member matches, leave the L2 for the human.
 
 **Stamp `resolution_class="benign"` on every one of these three closes.** They are allowlisted precisely *because* they are predictably benign — a superseded sweep, a self-cleared infra probe, or a stale/terminal task-scoped record is a confirmed **no-action** close (the escalation's stated condition already resolved itself; nothing was fixed or decided). Passing the class explicitly keeps the archived record's provenance **stamped, not inferred** by the origin analytics panel — see [Classify the resolution](#classify-the-resolution-resolution_class).
 
@@ -368,13 +378,14 @@ Every auto-closed L2 **MUST** be enumerated in the rotation digest — see [Dige
    b. get_pending_escalations(level=2, compact=True) → pending_l2s
    c. already_promoted = ⋃ member_ids over pending_l2s ∪ stranded, where stranded =
       candidates listed only by a resolved/dismissed L2, found by the ARCHIVE-INCLUSIVE
-      cross-check get_task_escalations(task_id=tid, level=2, status=None, compact=True),
+      cross-check get_task_escalations(task_id=tid, level=2, compact=True),
       one call per DISTINCT candidate task_id
    d. work_batch = [e for e in candidate_l1s if e["id"] not in already_promoted]
    e. Close each stranded member (its L2's cascade missed it) — see Draining pending escalations
    (Member L1s stay pending at L1 after promotion; without this filter every cycle re-scans
     and re-promotes the same items, inflating the counter and re-spending RCA budget)
-4. Apply shallow RCA across work_batch — detect causal clusters (see Shallow-by-default RCA)
+4. Apply shallow RCA across work_batch — detect causal clusters (see Shallow-by-default RCA);
+   a cancel-children residue record never joins one (see Case B — causal cluster)
 5. For each escalation in work_batch, apply exactly one terminal disposition (see Terminal dispositions):
    resolve it (autonomous dispatch: path-guard scope_violation closes / dependency / stranded),
    file-and-resolve it (Convert to tracked work, including cleanup_needed and review_suggestions), or
@@ -408,9 +419,9 @@ On startup and after each watcher fire:
 
 1. Fetch L1 candidates: `mcp__escalation__get_pending_escalations(level=1)` → `candidate_l1s`, in FULL shape
 2. Fetch pending L2s: `mcp__escalation__get_pending_escalations(level=2, compact=True)` → `pending_l2s`
-3. Build the **already-promoted set**: the union of `member_ids` over every pending L2, plus every **stranded** candidate — one listed in the `member_ids` of a resolved or dismissed L2 that the **archive-inclusive cross-check** returns (one `mcp__escalation__get_task_escalations(task_id=tid, level=2, status=None, compact=True)` call per DISTINCT candidate `task_id`), and in no pending L2's
+3. Build the **already-promoted set**: the union of `member_ids` over every pending L2, plus every **stranded** candidate — one listed in the `member_ids` of a resolved or dismissed L2 that the **archive-inclusive cross-check** returns (one `mcp__escalation__get_task_escalations(task_id=tid, level=2, compact=True)` call per DISTINCT candidate `task_id`), and in no pending L2's
 4. Set `work_batch` = L1 candidates whose `id` is **not** in the already-promoted set
-5. Filter `work_batch` again — drop any item whose existing triage stamp is still fresh and covering (`triaged_at` set, < ~6h old, `updated_at` not newer than `triaged_at` — treating `updated_at is None` as "not newer", never comparing `None` directly against a timestamp string — note still plausibly covers the record); see [Triage-ack freshness contract](#triage-ack-freshness-contract) below for the exact skip rule. **Carve-out — never skip a path-guard synthetic-anchor record on triage freshness:** if the item matches the path-guard discriminator (`category == "scope_violation"` AND (`agent_role == "fused-memory/path-guard"` OR id starts with `esc-task-path-guard`)), keep it in `work_batch` **however fresh its `triaged_at` is**. Rationale in the contract below — a stamp cannot end the respawn loop these records cause, so skipping one merely defers the only action that can.
+5. Filter `work_batch` again — drop any item whose existing triage stamp is still fresh and covering (`triaged_at` set, under 6 h old, `updated_at` not newer than `triaged_at` — treating `updated_at is None` as "not newer", never comparing `None` directly against a timestamp string — note still plausibly covers the record); see [Triage-ack freshness contract](#triage-ack-freshness-contract) below for the exact skip rule. **Carve-out — never skip a path-guard synthetic-anchor record on triage freshness:** if the item matches the path-guard discriminator (`category == "scope_violation"` AND (`agent_role == "fused-memory/path-guard"` OR id starts with `esc-task-path-guard`)), keep it in `work_batch` **however fresh its `triaged_at` is**. Rationale in the contract below — a stamp cannot end the respawn loop these records cause, so skipping one merely defers the only action that can.
 
 Steps 1–4 as calls, one call per line:
 
@@ -420,11 +431,11 @@ pending_l2s   = mcp__escalation__get_pending_escalations(level=2, compact=True) 
 
 pending_member_ids = {mid for l2 in pending_l2s for mid in l2.get("member_ids", [])}
 
-# ARCHIVE-INCLUSIVE cross-check: status=None scans queue root + archive/<date>/.
+# ARCHIVE-INCLUSIVE cross-check: status is omitted, so the read scans queue root + archive/<date>/.
 # Issue these calls in parallel, in one turn.
 dispositioned_l2_of = {}   # member L1 id -> a resolved/dismissed L2 row that lists it
 for tid in {e["task_id"] for e in candidate_l1s if e.get("task_id")}:
-    for l2 in mcp__escalation__get_task_escalations(task_id=tid, level=2, status=None, compact=True):
+    for l2 in mcp__escalation__get_task_escalations(task_id=tid, level=2, compact=True):
         if l2["status"] != "pending":
             dispositioned_l2_of |= dict.fromkeys(l2.get("member_ids", []), l2)
 
@@ -441,14 +452,15 @@ work_batch = [e for e in candidate_l1s if e["id"] not in already_promoted]
 - **Why the archive read.** `get_pending_escalations` is pending-only BY DESIGN: a resolved or dismissed L2 is archived and invisible to it. Member L1s stay `status == "pending"` at L1 after promotion, and the L2→member resolve cascade is best-effort (a member that fails to resolve is logged and skipped). Without this read, a member a human already dispositioned re-enters `work_batch` and is re-triaged. `get_task_escalations` is the archive-inclusive counterpart.
 - **Call shape.**
   - The lookup is keyed on `task_id` with NO time dimension, so the current tool needs one call per DISTINCT candidate `task_id`; issue them in parallel, in one turn. Each call scans the whole archive; a bulk read that serves the drain from one scan is task 6004. A date-windowed archive scan bounds the wrong axis and is not used.
-  - `level=2` narrows to promotion targets. `status=None` is what makes the read archive-inclusive; `status='pending'` would reproduce the blindness.
+  - `level=2` narrows to promotion targets. `status` is omitted because the tool is archive-inclusive by default (`escalation/src/escalation/server.py::get_task_escalations`); `status='pending'` would reproduce the blindness.
+  - An optional filter you do not want is left out of the call entirely. Never write it as a key with an empty value, such as `"status": ,`: the harness rejects that as unparseable JSON, and the turn is lost.
   - Every L2 read is `compact=True`, so both unions read one key, `member_ids`.
   - The L1 candidate read stays FULL: the compact projection drops `agent_role` and `detail`, which step 5's carve-out and the category handlers read.
   - `get_task_escalation_history` is the wrong tool here: it has no `compact`, and it returns the full `detail` on every row.
 - **`root_cause` is a FOLD HINT over pending L2s only.** When a `work_batch` item's hypothesis matches a pending L2's `root_cause`, pass that identical string to `promote_to_l2`; the server folds on the canonical form. It is NOT a `work_batch` filter, and it is NOT taken from archived L2s: a resolved L2 cannot be folded into.
 - **Residual.** An L2's stored `task_id` is its FIRST member's `task_id`, so a cluster is reached through that member and then contributes ALL its `member_ids`. The one shape this misses is a cluster whose representative L1 is no longer pending while a sibling member filed under a different `task_id` still is, which arises only from a partially-failed cascade.
 
-**Close every `stranded` member; do not just skip it.** A human already resolved or dismissed its L2, but that L2's cascade missed it. Skipped, it would stay pending forever, and `_watcher_has_actionable_l1` (`orchestrator/src/orchestrator/harness.py::_watcher_has_actionable_l1`) counts it as actionable, so every poll would launch a rotation that drains to nothing. Complete the cascade before handling `work_batch`:
+**Close every `stranded` member; do not just skip it.** A human already resolved or dismissed its L2, but that L2's cascade missed it. Skipped, it would stay pending forever, and `_watcher_has_actionable_l1` (`orchestrator/src/orchestrator/harness.py::_watcher_has_actionable_l1`) counts it as actionable, so every poll would launch a rotation that drains to nothing. It fires the `--level 1` wait too, so skipping it would wake every arm, not just every poll. Complete the cascade before handling `work_batch`:
 
 ```python
 for e in stranded:
@@ -482,7 +494,7 @@ mcp__escalation__stamp_triage(
 )
 ```
 
-**Exception — path-guard synthetic-anchor records are never skip-eligible.** Stamping one is worse than useless: `stamp_triage` changes neither `status` nor `level` (nor `updated_at`), and `_watcher_has_actionable_l1` (`orchestrator/src/orchestrator/harness.py::_watcher_has_actionable_l1`) reads **only** `status`/`level` — so a stamped record still reports as actionable and still respawns the rotation, while its fresh `triaged_at` makes that rotation drop it at drain step 5 before the auto-close branch is ever consulted. The result is a rotation that boots, drains to an empty `work_batch`, exits, and is immediately respawned, for as long as the stamp stays fresh (~6h). Only a terminal state (`close_only`) ends it. Never stamp these; always handle them.
+**Exception — path-guard synthetic-anchor records are never skip-eligible.** Stamping one is worse than useless: `stamp_triage` changes neither `status` nor `level` (nor `updated_at`), so the record stays pending. Its fresh `triaged_at` hides it from both the launch check, `orchestrator/src/orchestrator/harness.py::Harness._watcher_has_actionable_l1`, and the `--level 1` wait, which share `escalation/src/escalation/actionable_l1.py::actionable_l1s`, until the stamp goes stale. So it neither launches a rotation of its own nor wakes a running one. A rotation running this copy still closes it, through the drain step 5 carve-out, if one runs for another record; only a rotation running an older copy without that carve-out drops it at drain step 5 before the auto-close branch is ever consulted. So the record can sit uncleared for the stamp's whole lifetime. Only a terminal state (`close_only`) removes it. Never stamp these; always handle them.
 
 `triaged_by` is server-attributed from your connection's `X-Escalation-Identity` header (non-spoofable, same contract as `resolved_by` — see [Hard Constraints](#hard-constraints--never-violate)); you do not need to pass it explicitly. Stamping is an **ungated annotation** — unlike `resolve_issue`, it is exempt from the `{0,1}` level cap, so you can stamp a pending L2 you are still forbidden to resolve. It changes neither `status` nor `level` nor `updated_at`.
 
@@ -506,8 +518,10 @@ sits parked.
 **A PROBE offered AGAINST an escalation's premise counts only if it ran in the premise's execution context.** This rotation's own session is not a systemd unit or timer, not the verify subprocess, and not another agent's worktree. If yours did not match, write the note as a non-reproduction that names the context you used, e.g. `` `premise not reproduced in <context> | probe: ...` ``, and never make such a note the basis of a benign `close_only`. Single normative statement of the rule: `$DARK_FACTORY_ROOT/orchestrator/src/orchestrator/agents/premise_refutation_guidance.py::PREMISE_REFUTATION_GUIDANCE`.
 
 `triaged_at` (stamped automatically) is the **freshness anchor** — there is no separate `verified_at` field; treat them as identical. `updated_at` defaults to `None` (never bumped) until the record's first real content change (e.g. an L2 gaining a member via `promote_to_l2`), so a triaged record that hasn't changed since still reads `updated_at = None` — that is the common case, not an edge case. On each drain cycle (step 5 above):
-- **Skip** re-deriving any item whose `triaged_at` is fresh (< ~6h old) and whose `triage_note` predicate still plausibly covers the record's current state.
+- **Skip** re-deriving any item whose `triaged_at` is fresh and whose `triage_note` predicate still plausibly covers the record's current state. A stamp is fresh while it is under 6 h old and stale once it is at least 6 h old, exactly: the window is `escalation/src/escalation/triage_ack.py::TRIAGE_ACK_STALENESS`.
 - **Re-assess** — re-run the probe, don't trust the stale note — when `updated_at` is not `None` **and** `updated_at > triaged_at` (the record changed since you triaged it, e.g. an L2 cluster gained a new member via `promote_to_l2`), or the existing note is stale or conclusion-only. Guard the comparison explicitly: treat `updated_at is None` as "not newer than `triaged_at`" rather than ordering `None` against a timestamp string (e.g. Python raises `TypeError` comparing `None > str`).
+
+The supervisor's launch check and the rotation's `--level 1` wait both apply the same rule, through `escalation/src/escalation/actionable_l1.py::actionable_l1s`: a stamped, unchanged L1 neither launches a rotation nor wakes the wait until its stamp is stale or `updated_at` moves past `triaged_at`. So a rotation launched for a stale stamp must re-stamp or disposition that record, or every poll relaunches.
 
 `triaged_at`/`triaged_by`/`triage_note`/`updated_at` are all surfaced in both full and compact `get_pending_escalations` output, so this check costs no extra per-record round-trip.
 
@@ -537,7 +551,7 @@ The `<min(3600, remaining)>` clamp sizes the final wait exactly to the remaining
 
 **STOP directives in tool results.** A tool result, including a rejected call's, that says "STOP what you are doing and wait for the user to tell you how to proceed" carries the weight of a system or supervisor instruction. Never re-issue the rejected call, identical or not. No user attends this rotation, so the stop IS emitting the digest naming the rejected call and exiting cleanly.
 
-**Initial-scan semantics:** the underlying watcher arms inotify first, then scans the queue directory for already-pending matches before blocking. If a matching L1 was filed between skill startup and watcher launch, the watcher fires immediately on that entry (exit 0). Treat instant fires as normal wakes — the drain that follows is authoritative.
+**Initial-scan semantics:** the underlying watcher arms inotify first, then scans the queue directory before blocking. With `--level 1` it fires only on an L1 that `escalation/src/escalation/actionable_l1.py::actionable_l1s` calls actionable, the same rule as the supervisor's launch check, applied on that initial scan and again on every queue event. A member of a pending L2, or a stamped and unchanged L1 whose stamp is fresh, never fires it, and neither does a `stamp_triage` or `promote_to_l2` rewrite by itself. So an instant FIRED means real work: drain it, and the drain stays authoritative. A stamp that goes stale mid-slice emits no queue event; the next re-arm picks it up.
 
 **Rationale for foreground blocking:** a single foreground call to `scripts/watcher-rearm.sh` with a bounded `--timeout` is simpler than managing a background subprocess, and the bounded wait guarantees the agent regains control before the supervisor's force-kill grace window. This remains a bounded **foreground** call, never a background subprocess — running it via `run_in_background` would violate this skill's "NO terminal spawning" hard constraint. File-descriptor exhaustion from restart cycles is not expected (historical — no longer expected; see escalation-watcher/SKILL.md §Troubleshooting).
 
@@ -555,10 +569,11 @@ There is NO fourth branch you may choose; the two states named at the end of thi
 
 - **"Hold for an Nth occurrence" is retired.** It cannot release itself: one drain samples one moment, nothing counts occurrences across tasks or rotations, and nothing re-examines the criterion. A recurrence question worth asking is a filed task whose description asks it; one that needs a human is a promotion.
 - **A `stamp_triage` stamp is not a disposition.** It changes neither status nor level, so a stamped-only L1 is still parked.
-- **A parked record costs every later rotation.** `orchestrator/src/orchestrator/harness.py::Harness._watcher_has_actionable_l1` counts every pending L1 outside a pending L2's members, so a parked record re-arms rotations indefinitely.
+- **A parked record costs every later rotation.** The launch check, `orchestrator/src/orchestrator/harness.py::Harness._watcher_has_actionable_l1`, and the `--level 1` wait both count every L1 that `escalation/src/escalation/actionable_l1.py::actionable_l1s` calls actionable, so the records that launch rotations also wake the wait. An unstamped parked record re-arms rotations on every poll and fires every wait; a stamped one does both each time its stamp goes stale.
 - **Pending L2s are the human's queue**, not records you parked; the L2 guards above stand.
+- **A cancel-children residue record is never "stale or benign".** Its subject task is cancelled because that is what it reports. It always ends promoted: see [Cancel-children residue records](#cancel-children-residue-records-cancelled-parent--promote-never-close-or-resume).
 - The `promote_to_l2`-absent defect in [Graceful Degradation](#graceful-degradation) is a non-terminal state. It is not a disposition.
-- The [Q6 veto-streak hold](#recovery-veto-streak-sentinel-l1s-__recovery_veto_streak__) is the one DELIBERATE non-terminal state, ruled by Leo: a veto-streak L1 that a pending L2 already covers, or whose release edge is due, is stamped and left for its detector's release edge. Its cost: `Harness._watcher_has_actionable_l1` still counts it, so rotations keep re-arming while it waits; the stamp keeps those rotations from re-deriving it.
+- The [Q6 veto-streak hold](#recovery-veto-streak-sentinel-l1s-__recovery_veto_streak__) is the one DELIBERATE non-terminal state, ruled by Leo: a veto-streak L1 that a pending L2 already covers, or whose release edge is due, is stamped and left for its detector's release edge. The stamp keeps both `Harness._watcher_has_actionable_l1` and the `--level 1` wait from counting it until the stamp goes stale; the rotation that stale stamp launches re-runs the Q6 predicates.
 
 ### Convert to tracked work (file-and-resolve)
 
@@ -574,6 +589,7 @@ Typical sources: `harness-orphan-reaper` L0→L1 promotions of completion-time n
 - **Judgement-shaped content.** `design_concern` / `risk_identified` / `missing_premise` content you cannot resolve at L1 needs a human ruling. Never file a task that amounts to "have an agent resolve this design concern" (operator ruling 2026-08-12). Unsure whether it is work or judgement → promote.
 - **Curator-origin records** — `agent_role` is `fused-memory/task-curator` or `fused-memory/ticket-janitor`. The curator is the failing component, so a re-file feeds a watcher→curator→watcher loop. Handle them under [Curator-origin records](#curator-origin-records--promote-never-re-file); never call `submit_task` for them.
 - **A record that already reports a curator `refused` outcome.** A refusal is a deterministic guard; a re-file re-hits it.
+- **A cancel-children residue record** (`scope_violation` with a non-empty `cancel_children`). Condition (a)'s "the task is terminal" is true of every one, because its subject is the cancelled parent. Handle it under [Cancel-children residue records](#cancel-children-residue-records-cancelled-parent--promote-never-close-or-resume).
 
 **Clusters.** Several L1s carrying ONE finding become ONE filing, with every member id in the description; resolve each member citing the same task id. A re-drain of the cluster must reproduce both R4 keys exactly, so pick them by rule, not by whichever member you read first: `escalation_id` is the earliest-filed member's id (smallest `timestamp`, ties broken by the smallest id), which a member joining later cannot displace; `suggestion_hash` is derived from the finding itself, never from a member id.
 
@@ -680,7 +696,7 @@ mcp__escalation__resolve_issue(
 )
 ```
 
-Close it; do not `stamp_triage` it. A stamp leaves the record pending, and a pending L1 keeps `_watcher_has_actionable_l1` (`orchestrator/src/orchestrator/harness.py::_watcher_has_actionable_l1`) respawning rotations.
+Close it; do not `stamp_triage` it. A stamp leaves the record pending: it only hides it from `_watcher_has_actionable_l1` (`orchestrator/src/orchestrator/harness.py::_watcher_has_actionable_l1`) and the `--level 1` wait until the stamp goes stale, and then rotations re-arm on it.
 
 **Report, don't just close.** The live queue held no eval-lane records on 2026-10-01, when containment was built, so a pending eval-lane record with a later `timestamp` most likely reached the queue without passing `escalation/src/escalation/server.py::_chokepoint_or_submit`. File the suspected bypass with steps 1–2 of [Convert to tracked work](#convert-to-tracked-work-file-and-resolve): one filing per rotation however many such records it meets, `files=["escalation/src/escalation/server.py"]`, and a description naming each record's id, `timestamp` and `agent_role`. Its R4 keys follow the Convert section's **Clusters** rule: `escalation_id` is the earliest-filed such record's id, and `suggestion_hash` is derived from the bypass finding. Then close each record `benign` as above, ending its `resolution` with the filed task id — or, if the filing yielded none, its `status` and `reason`. The close stays `benign`, not `converted`: the filed task carries the bypass, and the record itself carries no work. Never promote it instead: `promote_to_l2` refuses eval-lane members. Appending `— BYPASS? filed <timestamp>` to the record's digest line remains a convenience, not the report.
 
@@ -725,11 +741,45 @@ These categories require only admin-level MCP operations. Dispatch them directly
 
 Agent discovered it needs to touch files beyond its assigned scope.
 
-**This category is split, and only one half is autonomous.** Path-guard synthetic-anchor records (no real task) are closed autonomously by the branch immediately below. Every **real-task** `scope_violation` is a **judgement-class** item that you `promote_to_l2` — no mechanism exists for you to deliver a scope widening, so resolving one autonomously would re-pend it into an escalate/resume loop. The steps further below trace that; do not treat this heading's "handle and resolve" framing as licence to resume one.
+**This category is split three ways.** A cancel-children residue record (a non-empty `cancel_children`) is promoted to L2 by the first branch below, and never closed or resumed. Path-guard synthetic-anchor records (no real task) are closed autonomously by the second. A real-task `scope_violation` is resumed with a file-level `granted_files` grant only when the request is a clean widening of what the task already does, and promoted to L2 otherwise; "Any other `scope_violation`" below gives both tests. Do not read this heading's "handle and resolve" framing as licence to resume anything that is not a clean file-level widening.
+
+##### Cancel-children residue records (cancelled parent — promote, never close or resume)
+
+**Class discriminator.** `category == "scope_violation"` AND a non-empty `cancel_children` on the FULL-shape L1 row the drain reads (the compact projection drops that field). Match these structured fields, never `suggested_action` or `summary`: the same rule, for the same reason, as the path-guard branch below.
+
+**What it is.** One record per cancelled parent whose children were never dispositioned, filed by the cancelled-descendant backstop (`plans/cancel-with-children-prd.md` §4.11). Its `task_id` is the cancelled parent, so a cancelled subject is what the record REPORTS, not evidence that it is stale. Resolving it takes `/cancel-with-children <parent> --late` through the Skill tool, which this rotation cannot run: `orchestrator/src/orchestrator/harness.py::_WATCHER_DISALLOWED_TOOLS` removes Skill, and you hold no task-status write. So promote it, alone:
+
+```python
+is_residue = esc["category"] == "scope_violation" and bool(esc.get("cancel_children"))
+result = mcp__escalation__promote_to_l2(
+    task_id=esc["task_id"],
+    agent_role="escalation-watcher-auto",
+    member_ids=[esc["id"]],
+    root_cause="cancel-children-residue:" + esc["task_id"],
+    evidence=esc["detail"]
+    + "\n\nUndispositioned children of cancelled task " + esc["task_id"] + ": ["
+    + ", ".join(str(child["id"]) for child in esc["cancel_children"]) + "]. "
+    + "Run /cancel-with-children " + esc["task_id"] + " --late through the Skill tool, "
+    + "then close this L2 with action='close_only'; its cascade closes the residue record.",
+    options=[
+        "A: run /cancel-with-children " + esc["task_id"] + " --late through the Skill tool, "
+        + "then close this L2 with close_only (its cascade closes the residue record)",
+        "B: something else",
+    ],
+    summary="cancel-children residue: parent " + esc["task_id"] + " cancelled with "
+    + str(len(esc["cancel_children"])) + " undispositioned children",
+    category="scope_violation",
+    severity="blocking",
+)
+```
+
+- **Why `severity` is explicit here.** An L1 record is only `info` or `blocking`: `critical` and `urgent` are born at L2 (`escalation/src/escalation/models.py::BORN_AT_L2_SEVERITIES`). So `blocking` never demotes, and it keeps an `info` residue record away from the [info-only cluster rung](#info-only-cluster-info_only_cluster), whose default path closes the member.
+- **Never** `close_only`, `resume`, `abandon`, [Convert to tracked work](#convert-to-tracked-work-file-and-resolve), a stale close, or a cluster with any other record: an L2's resolution cascades `close_only` to every member, which would close this one with its children undecided. One 1-member L2 per parent.
+- **Outcomes.** `created` or `updated` → digest line `PROMOTED (L2 <result['id']>): scope_violation — <parent> — cancel-children residue; children [<ids>] await /cancel-with-children --late`. A `refused` result with `code == "members_already_clustered"` → a pending L2 already holds it (`claimed` names that L2); nothing to do. Any other refusal or error → leave the record pending and UNSTAMPED, and name it in the digest, so the next rotation retries. Never close it.
 
 ##### Path-guard synthetic-anchor audit records (no real task — close, do not resume)
 
-**Handle these even if `triaged_at` is fresh** — they are carved out of the drain-step-5 triage-freshness skip (see [Triage-ack freshness contract](#triage-ack-freshness-contract)). A stamp cannot clear `_watcher_has_actionable_l1`; only the `close_only` below can.
+**Handle these even if `triaged_at` is fresh** — they are carved out of the drain-step-5 triage-freshness skip (see [Triage-ack freshness contract](#triage-ack-freshness-contract)). A stamp only defers it from `_watcher_has_actionable_l1` and the `--level 1` wait until the stamp goes stale; only the terminal `close_only` below removes it.
 
 **Class discriminator.** Match a pending L1 escalation where **both** hold:
 - `category == "scope_violation"`
@@ -737,7 +787,7 @@ Agent discovered it needs to touch files beyond its assigned scope.
 
 Match on those structural fields plus the summary signature, **never** on `suggested_action` — the advisory mode's `no_action_advisory_only` (`fused-memory/src/fused_memory/middleware/scope_violation_escalator.py::_ADVISORY_SUGGESTED_ACTION`) and the rejection mode's `resubmit_to_<project>` / `manual_route` (`scope_violation_escalator.py::ScopeViolationEscalator.report_rejection`) are prose carried for a human reader, shared with unrelated escalation classes, and cannot discriminate this one by itself. Same rule, same reason, as the amend-fold section below.
 
-**Why these must not take the resume path.** They carry a **synthetic anchor** as `task_id` — `task-path-guard` names no task in fused-memory. `mcp__fused-memory__update_task(id=<task_id>)` therefore targets nothing, and a follow-up `resolve_issue(action='resume')` is a no-op that leaves the record `pending`. A pending un-promoted L1 keeps `_watcher_has_actionable_l1` (`orchestrator/src/orchestrator/harness.py::_watcher_has_actionable_l1`) returning True, which is what respawns rotations forever. A `stamp_triage` does not clear it either: that precheck reads `status`/`level` only, never `triaged_at`. Only a terminal state stops the spin.
+**Why these must not take the resume path.** They carry a **synthetic anchor** as `task_id` — `task-path-guard` names no task in fused-memory. `mcp__fused-memory__update_task(id=<task_id>)` therefore targets nothing, and a follow-up `resolve_issue(action='resume')` is a no-op that leaves the record `pending`. A pending un-promoted L1 keeps `_watcher_has_actionable_l1` (`orchestrator/src/orchestrator/harness.py::_watcher_has_actionable_l1`) returning True, which is what respawns rotations forever. A `stamp_triage` does not clear it either: a stamp only defers it until the stamp goes stale. Only a terminal `close_only` removes it.
 
 **Two modes**, told apart by the summary signature (both share the one anchor `task-path-guard`). Both are handled identically by this branch:
 
@@ -767,6 +817,8 @@ mcp__escalation__resolve_issue(
 Then continue to the next escalation — the steps below apply only to records whose `task_id` is a real task.
 
 ##### Any other `scope_violation`: probe the task before acting
+
+A cancel-children residue record never reaches this branch: the [residue branch](#cancel-children-residue-records-cancelled-parent--promote-never-close-or-resume) above promotes it first.
 
 Before the steps below, probe the subject task once — the same get-task-then-branch idiom [`stranded_blocked`](#stranded_blocked) uses to re-verify its predicate:
 
@@ -833,8 +885,24 @@ Agent found it depends on work that isn't done yet.
 
 1. Check if the prerequisite is an **existing incomplete task** in fused-memory:
    ```
-   mcp__fused-memory__get_tasks(project_root=<project_root>)
+   mcp__fused-memory__search_tasks(project_root=<project_root>, query="<the prerequisite, in the agent's words>")
    ```
+   Then `mcp__fused-memory__get_task` on each candidate whose `status` is not `done` or `cancelled`, to confirm it is the prerequisite. A `deferred` prerequisite is invisible here: the `search_tasks` corpus excludes deferred tasks.
+
+   If the existence check cannot run — `search_tasks` is missing from your toolset, the call is refused (an orchestrator not yet restarted onto the task-10426 grant can still list the tool but deny it), or it returns an `error` payload — that is not "no match", and step 3 does not apply. Do not fall back to paging `get_tasks`: each page is bounded, but the incomplete set is thousands of rows, and reading them all would spend the rotation's context on one record. Promote instead, saying the existence check could not run, never that no task exists:
+   ```python
+   mcp__escalation__promote_to_l2(
+     task_id=<task_id>,
+     agent_role="escalation-watcher-auto",
+     member_ids=[<escalation_id>],
+     root_cause="dependency-check-unavailable:" + <dep_description_slug>,
+     evidence=<the refusal or error text, verbatim>,
+     options=["A: re-run the existence check after the orchestrator restarts onto the search_tasks grant", "B: link the prerequisite by hand (add_dependency), creating it first if it does not exist", "C: something else"],
+     summary="dependency_discovered — existence check unavailable for: " + <dep_description>,
+     category="dependency_discovered",
+   )
+   ```
+   Add to digest: `PROMOTED (L2): dependency_discovered — <task_id> — existence check unavailable: <error>`
 2. **If a matching incomplete task exists:**
    ```
    mcp__fused-memory__add_dependency(id=<task_id>, depends_on=<dep_id>, project_root=<project_root>)
@@ -953,7 +1021,7 @@ A done task's step-commit was flagged as an **orphan** by the harness orphan-L0 
 - `agent_role == "harness-orphan-reaper"`
 - `summary` contains the substring `"is orphaned and could not be auto-reconciled against WIP tip"`
 
-Match on the **summary signature**, never on `suggested_action` — the promoted record's `suggested_action == "manual_intervention"` is shared by many unrelated escalation classes across the harness and cannot discriminate this one by itself. The reaper wraps the original summary as `"Orphan L0 (<age>s old, no active workflow): <original summary>"`, so use a substring match, not an exact match — the signature survives the wrap.
+Match on the **summary signature**, never on `suggested_action`. The promoted record carries the L0's own `suggested_action`, falling back to `"manual_intervention"` when the L0 has none, but every record promoted before task 7385 carries `"manual_intervention"`, a value shared by many unrelated escalation classes across the harness, so the field cannot discriminate this class across the archive. The reaper wraps the original summary as `"Orphan L0 (<age>s old, no active workflow): <original summary>"`, so use a substring match, not an exact match — the signature survives the wrap.
 
 **Extraction.** Recover from `esc["detail"]`:
 - `stale_commit` (the full 40-hex SHA) and `step_id`, from the line `"Step <step_id> recorded commit <stale_commit>, which is no longer reachable from HEAD..."`. Always read the SHA from `detail`, never from `summary` — `summary` truncates it to 10 characters.
@@ -978,11 +1046,18 @@ git diff-tree --no-commit-id --name-only -r <stale_commit>
 | 4 | Branch tip is an ancestor of main | `git merge-base --is-ancestor <branch> main` exits `0` (YES) | never-merged hollow-done (task 2729's class) |
 | 5 | Amend/rebase-fold signature | orphan is a commit (investigation step), **not** itself an ancestor of main (`git merge-base --is-ancestor <stale_commit> main` exits non-zero), and its deliverable path(s) are present on main (condition 2) | confirms this is genuinely the amend-fold shape, not a coincidence |
 
-Condition 3 detail: read `task["metadata"].get("delivered_checks")` — a list of `{name, kind: "grep"|"script", ...}` descriptors (CLAUDE.md "Delivered-check dependency gate"; `orchestrator/src/orchestrator/delivered_checks.py`). The scheduler's real check runs `git grep`/the script directly — both outside your granted toolset — so approximate read-only, per kind:
-- `grep`-kind with declared `paths`: for each path, `git show main:<path>` (allowed) and read whether `pattern` is present in the dumped content; the check DELIVERS when that presence/absence matches `expect` (`"present"` wants a match, `"absent"` wants none).
+Condition 3 detail: read `task["metadata"].get("delivered_checks")` — a list of `{name, kind: "grep"|"path"|"script", ...}` descriptors (CLAUDE.md "Delivered-check dependency gate"; `orchestrator/src/orchestrator/delivered_checks.py`). The scheduler's real check runs `git grep`/`git ls-tree`/the script directly — all outside your granted toolset — so approximate read-only, per kind:
+- `grep`-kind with declared `paths`: the scheduler's real check runs `pattern` as an EXTENDED REGEX — `git grep -E -e <pattern> main [-- <paths>]`, built by `shared/src/shared/delivered_check_polarity.py::build_grep_argv` (that module's PARITY CONTRACT is the one home for these semantics), then `shared/src/shared/delivered_check_polarity.py::interpret_grep_rc` turns the exit code into the verdict: PASS on a match when `expect="present"`, PASS on no match otherwise. Your read-only stand-in — `git show main:<path>` (allowed) plus reading whether `pattern` occurs in the dumped content — is a LITERAL SUBSTRING read, and the two agree only when `pattern` is **provably literal**: it contains none of the ERE metacharacters `.` `*` `+` `?` `[` `]` `^` `$` `(` `)` `{` `}` `|` and no backslash — if in any doubt, it is not provably literal. Otherwise they disagree in both directions: a pattern `git grep -E` would match can be literally absent (an alternation such as `d3|plotly|recharts|cytoscape`, or a regex-escaped literal such as `or await self\.git_ops\.get_main_sha\(\)`), and conversely a raw escaped pattern can appear literally in a file (manifests quote patterns verbatim) while the ERE it denotes does not match there. Both disagreements read as DELIVERED when the truth is FAILED — a false-safe that auto-closes the escalation and masks the hollow-done capability loss condition 3 exists to catch:
+  - `expect="absent"` (any pattern, whether or not it looks literal): not feasibly verifiable read-only — treat as **failed**. Absence cannot be established by a literal read, and a wrong "absent" is the false-safe direction.
+  - `expect="present"`: DELIVERS only when the pattern is provably literal, `git cat-file -t main:<path>` prints `blob` for EVERY declared path, and the literal read finds the pattern in the `git show main:<path>` output. Require `blob` because a directory dumps a listing of child entry names, not file contents, so a literal pattern can "hit" a filename there. Any declared path that is not a `blob` — a `tree`, a glob pathspec, an unresolvable path — makes the check **failed**, even when the other declared paths are files. A non-literal pattern or a literal miss is **failed** too.
+- `path`-kind: the scheduler's real check, built by `shared/src/shared/delivered_check_polarity.py::build_path_argv` and read by `shared/src/shared/delivered_check_polarity.py::interpret_path_listing`, asks whether each listed path exists on main, a file or a directory alike, and every listed path must agree with `expect`:
+  - `expect="present"`: DELIVERS when `git cat-file -e main:<path>` exits `0` for EVERY listed path; any non-zero exit is **failed**.
+  - `expect="absent"`: treat as **failed**. `git cat-file -e` exits non-zero both for an absent path and for one it could not evaluate, and a wrong "absent" is the false-safe direction.
 - `grep`-kind with no declared `paths` (repo-wide), or any `script`-kind check: not feasibly verifiable read-only — treat as **failed**.
 
 No declared checks trivially satisfies condition 3.
+
+These rules make condition 3 a narrow auto-close path: most `grep`-kind checks will promote. That is the intended, non-masking degradation, not a malfunction, mirroring condition 4's ref-pruning skew below: it can only produce MORE promotions, never fewer, and follows this section's own "When unsure, promote." posture.
 
 Condition 4 detail: this check depends on the branch ref named in the reaper's `[note]` line (see Extraction above) still resolving at the project root. Branch refs are not guaranteed to survive indefinitely post-merge — e.g. `task/1625`, an older merged task branch, no longer resolves as of this writing, confirming refs do get pruned over time and this is not merely a hypothetical risk. When the named branch does not resolve, `git merge-base --is-ancestor <branch> main` fails fatally (`fatal: Not a valid object name '<branch>'`, exit `128`) rather than cleanly reporting "not an ancestor" (exit `1`) — treat a fatal/unresolvable-ref result exactly like a missing branch note: condition 4 cannot be verified → PROMOTE, and note in the promotion that the ref did not resolve (as distinct from "resolved but not an ancestor") so a human can tell branch-pruning inertness apart from a genuine never-merged case. Expect this handler's close rate to skew toward more-recently-merged subjects and to fail-safe to promote once a subject's branch is eventually pruned — that is the intended, non-masking degradation, not a malfunction.
 
@@ -1006,10 +1081,10 @@ mcp__escalation__resolve_issue(
 ```
 Add to digest: `AUTO-CLOSED (L1 <esc_id>): orphan-reaper-amend-folded-step-recurring-df — <task_id> — <one-line summary of the 5 conditions> [benign]`
 
-**Default: promote.** Any failed condition — a GC'd/unresolvable `stale_commit` object, an absent, repo-wide, or `script`-kind `delivered_checks` entry, an absent deliverable path, a missing or unresolvable (pruned) branch ref, or a tip that is not an ancestor of main — routes to `promote_to_l2` exactly like any other [promote-to-L2](#promote-to-l2) category, with `root_cause="orphan-reaper-amend-fold:<task_id>"` and `category=esc["category"]`. **When unsure, promote.** `harness-escalation-revalidation-sweep` remains the regression backstop that re-validates closed records.
+**Default: promote.** Any failed condition — a GC'd/unresolvable `stale_commit` object, an absent deliverable path, a `delivered_checks` entry that does not DELIVER under Condition 3 detail above, a missing or unresolvable (pruned) branch ref, or a tip that is not an ancestor of main — routes to `promote_to_l2` exactly like any other [promote-to-L2](#promote-to-l2) category, with `root_cause="orphan-reaper-amend-fold:<task_id>"` and `category=esc["category"]`. **When unsure, promote.** `harness-escalation-revalidation-sweep` remains the regression backstop that re-validates closed records.
 
 **Non-regression.**
-- **HOLLOW-DONE** (`found_on_main`-done, capability absent from main — task 2729's class): conditions 2/3/4 must **fail** here → promote. Never close on `status == "done"` alone — that is exactly the trap the `stale_task_scoped` carve-out (see [Auto-closing a rubber-stamp L2](#auto-closing-a-rubber-stamp-l2-narrow-close_only-carve-out)) would fall into if applied to this class.
+- **HOLLOW-DONE** (`found_on_main`-done, capability absent from main — task 2729's class): conditions 2/3/4 must **fail** here → promote. Never close on `status == "done"` alone — that is exactly the trap the `stale_task_scoped` carve-out (see [Auto-closing a rubber-stamp L2](#auto-closing-a-rubber-stamp-l2-narrow-close_only-carve-out)) would fall into if applied to this class. Condition 3's `expect="absent"` rule above is what makes it capable of failing here for a regex-bearing check — before it, a regex-only `expect="absent"` check read as DELIVERED and let condition 3 pass, precisely the hollow-done mask this bullet forbids.
 - **PARTIAL LOSS** (a whole file/step dropped): condition 2 fails → promote.
 - **Task 2725 is unchanged.** The orphan-L0 reaper's merged-family dismiss path (`_is_done_step_commit_orphan` + `_is_terminal_merged`) is untouched by this section — this only adds an L1 handler for the promoted L1s that already slip past that dismiss.
 
@@ -1192,6 +1267,16 @@ Add to digest: `PROMOTED (L2 <id>): workflow_exit_contract — <task_id> — <ch
 
 Add to digest: `PROMOTED (L2 <id>): workflow_slot_wedged — <task_id> — <Culprit line>`
 
+#### `cold_build_fallback`
+
+**Class.** `category` is `cold_build_fallback`, `agent_role` is `orchestrator-cold-fallback`, and `task_id` is the sentinel `__cold_build_fallback__<site>__<reason>`. A record missing any of the three did not come from the orchestrator's reporter: promote it and say so in the evidence.
+
+**Producer.** A verify wanted a warm lane, did not get one, and built cold. Leo's ruling (2026-11-23) has every such fallback escalate so its cause is root-caused; the cold build itself already ran. One record per (project, site, reason) stays pending, and each repeat raises its `dedupe_count` and adds an occurrence line.
+
+**Investigate; do not promote on sight.** Unlike [`infra_issue`](#infra_issue), this class is yours to root-cause with the read-only toolset. The procedure and the four terminal dispositions are in [`skills/_shared/cold-build-fallback-investigation.md`](../_shared/cold-build-fallback-investigation.md): link an owning open task, file a fix task through [Convert to tracked work](#convert-to-tracked-work-file-and-resolve), file a design-discussion gate, or promote with `root_cause="cold-build-fallback:<site>:<reason>"`. A recurrence after a close re-files by design; that file says how to handle it.
+
+Add to digest: `COLD-FALLBACK: <site>/<reason> — <linked task N | filed task N | gate task N | PROMOTED (L2 <id>)> — dedupe_count <n>`
+
 #### `infra_issue`
 
 Infrastructure problem. Do NOT attempt automated fixes.
@@ -1203,7 +1288,7 @@ mcp__escalation__promote_to_l2(
   task_id=<task_id or "infra">,
   agent_role="escalation-watcher-auto",
   member_ids=[<esc_id>, ...],
-  root_cause="infra-outage:<symptom-slug>",  # e.g. "infra-outage:neo4j-connection-refused"
+  root_cause="infra-outage:<symptom-slug>",  # e.g. "infra-outage:falkordb-connection-refused"
   evidence=<summary + any burst pattern observed>,
   options=["A: restart the affected service", "B: investigate logs/connectivity", "C: pause orchestration until resolved", "D: something else"],
   summary="Infrastructure issue: " + <summary>,
@@ -1266,7 +1351,7 @@ yields `esc-1000-2`, `esc-5000-3`, `esc-9999-1`. The emitter already renders the
 - **Held predicate.** `held = {l2["id"] for l2 in pending_l2s} | {m for l2 in pending_l2s for m in l2.get("member_ids", [])}`. It fires when ANY id read off the `Pinning escalations:` line is in `held` ("include", per the ruling). All it establishes is that a pending L2 already holds at least one listed id. Per the caveat below, the line cannot say whether that id is the live hold: when it is an incidental info record, no human-facing record may cover the real pin, and the alarm waits until that unrelated L2 resolves. The ruled "include" scope accepts that cost.
 - **Release-due predicate**, checked only when `held` does not fire. Read `mcp__escalation__get_task_escalations(task_id=<real task id from the detail's Task: line>, status="pending", compact=True)`. It fires when the line names ids and NONE of them is in that result: every listed record is already resolved, for instance by an L2 resolved minutes ago that cascaded to its members. The next recovery sweep should then find the task released and run the release edge, so a promote now would mint an L2 that the release edge discharges moments later.
 - **When either fires, neither `promote_to_l2` nor `resolve_issue`.** The release edge (`orchestrator/src/orchestrator/recovery_emission.py::resolve_recovery_veto_streak_escalation`) resolves the record once a sweep finds the task no longer held; it closed 28 such records unaided in Q6's window. Since task 7716 the detector files no new alarm while every pin is human-parked (`escalation/src/escalation/pins.py::pinned_only_by_human_parked`). `stamp_triage` it with the predicate that fired, naming a fact about OTHER records: `pin esc-X-2 held by pending L2 esc-X-5 | probe: get_pending_escalations(level=2, compact=True) -> esc-X-5 member_ids contains esc-X-2`, or `release due: no listed id pending on task X | probe: get_task_escalations(task_id=X, status=pending) -> none of esc-X-2, esc-X-3`. Each is a world fact that changes when the human or the sweep acts, not the banned [self-referential predicate](#triage-ack-freshness-contract).
-- **When the stamp goes stale (~6h), re-run both predicates.** Held → re-stamp. Release-due, and the stale stamp is not already a `release due:` one → stamp it once. Release-due a second time → do not re-stamp: many recovery sweeps ran in the stamp's lifetime without the release edge, so something the line does not name holds the task; fall through to the promote below. Neither fires → fall through to the promote below.
+- **When the stamp goes stale (at 6 h), re-run both predicates.** Held → re-stamp. Release-due, and the stale stamp is not already a `release due:` one → stamp it once. Release-due a second time → do not re-stamp: many recovery sweeps ran in the stamp's lifetime without the release edge, so something the line does not name holds the task; fall through to the promote below. Neither fires → fall through to the promote below.
 - **Digest:** `LEFT FOR RELEASE EDGE (L1 <esc_id>): q6-veto-streak — <sentinel_task_id> — pin <listed_id> held by pending L2 <l2_id>`, or `... — release due: no listed id pending`.
 - When neither fires (no listed id held and one still pending, or the line names nothing), continue below unchanged.
 
@@ -1319,7 +1404,7 @@ Add to digest: `PROMOTED (L2 <id>): risk_identified — <sentinel_task_id> — <
 
 #### Stale-L0 strand sweep L1s (`__stale_l0_strand_sweep__`)
 
-`orchestrator/src/orchestrator/harness.py::Harness._file_stale_l0_strand_escalation` files ONE blocking L1 per startup sweep that dismissed L0s already older than `orphan_l0_timeout_secs`. Notes the info-L0 router owns are never strands (`Harness._snapshot_stale_l0_strands` skips them), so every listed note is one nothing else routed.
+`orchestrator/src/orchestrator/harness.py::Harness._file_stale_l0_strand_escalation` files ONE blocking L1 per startup sweep that dismissed L0s already older than `orphan_l0_timeout_secs`, and only when at least one of them had a workflow waiting (`workflow_blocked=True`, task 5200); the record still lists every strand that sweep dismissed. Notes the info-L0 router owns are never strands (`Harness._snapshot_stale_l0_strands` skips them), so every listed note is one nothing else routed. An info-only record (every strand `workflow_blocked=False`) comes only from builds before task 5200 and is still handled by the branch below.
 
 **Class discriminator.** `task_id == "__stale_l0_strand_sweep__"` AND `agent_role == "harness-stale-l0-strand-sweep"`.
 
@@ -1330,7 +1415,7 @@ Add to digest: `PROMOTED (L2 <id>): risk_identified — <sentinel_task_id> — <
 ```
 
 **Recover and route each `workflow_blocked=False` strand** (Leo's tier-10 grant of 2026-10-22, moved to L1 by §3.12):
-1. Recover the dismissed note: `mcp__escalation__get_task_escalations(task_id=<strand task_id>, status=None)` (archive-inclusive, full rows), and pick the row by id. Not found → routing failure.
+1. Recover the dismissed note: `mcp__escalation__get_task_escalations(task_id=<strand task_id>)` (archive-inclusive by default, full rows), and pick the row by id. Not found → routing failure.
 2. `mcp__fused-memory__get_task(<strand task_id>)`. Owner `status == "pending"` → append the note, opening with its natural key `strand <esc_id>, recovered from stale-L0 sweep <record id>:`. First look for that key in the `details` of the `get_task` result you already hold. Present → an earlier rotation appended it before it was killed: record the note as appended and skip the call. Absent → `mcp__fused-memory__update_task(id=<strand task_id>, details="strand <esc_id>, recovered from stale-L0 sweep <record id>: <summary + detail verbatim>", append=True, project_root=<project_root>)`. Pending only: task text is never re-read after dispatch.
 3. Otherwise (owner dispatched, terminal, or absent, such as a synthetic anchor) → [Convert to tracked work](#convert-to-tracked-work-file-and-resolve) steps 1–2 for that note, with `spawned_from` = the strand task id or `'N/A'` and R4 `escalation_id` = the strand's own esc id. Convert's exclusions still bind: the tier-10 grant decides where a note is routed and lifts neither of them. Without a pending owner, both of these are routing failures:
    - a curator-origin note (`fused-memory/task-curator` / `fused-memory/ticket-janitor`), which is never filed ([Curator-origin records](#curator-origin-records--promote-never-re-file));
@@ -1458,7 +1543,7 @@ Feature-detect **once at startup** (step 2 in the Main Loop) by checking whether
 |-----------|-----------|
 | All present | Full mode: every L1 ends resolved, filed-and-resolved or promoted ([Terminal dispositions](#terminal-dispositions--never-park)). |
 | Filing pair **absent** | Promote every item you would have filed, with its content verbatim in `evidence`. The tree stays total. |
-| `promote_to_l2` **absent** | A misconfiguration: a defect state, not a mode to run in. Autonomous dispatch and file-and-resolve continue. Items whose only disposition is promotion — real-task `scope_violation` included, since a resume delivers nothing and re-escalates — cannot be dispositioned: leave them pending and UNSTAMPED, so the first rotation with `promote_to_l2` back reassesses them at once. |
+| `promote_to_l2` **absent** | A misconfiguration: a defect state, not a mode to run in. Autonomous dispatch and file-and-resolve continue. Items whose only disposition is promotion — a real-task `scope_violation` that is not a clean file-level widening and a cancel-children residue record included — cannot be dispositioned: leave them pending and UNSTAMPED, so the first rotation with `promote_to_l2` back reassesses them at once. |
 
 Nothing durable records the items the `promote_to_l2`-absent state leaves pending. The digest is this rotation's final chat message and no component reads it, so it is not a fallback. What an operator sees is the symptom: `orchestrator/src/orchestrator/harness.py::Harness._watcher_has_actionable_l1` keeps re-arming rotations on them.
 
@@ -1506,6 +1591,7 @@ Mode: <"full (promote_to_l2 + filing pair available)" | "DEGRADED (missing: <too
 - PROMOTED (L2 esc-42-7): task_failure — task-12 — verify exhausted after 3 attempts
     Proposal: fix import in tests/test_foo.py line 42 [risk: low]
 - PROMOTED (L2 esc-42-11): scope_violation — task-42 — widening needs a re-plan; requested files [orchestrator/src/orchestrator/harness.py]
+- PROMOTED (L2 esc-91001-2): scope_violation — 91001 — cancel-children residue; children [910011, 910012] await /cancel-with-children --late
 - PROMOTED cluster (L2 esc-42-8): bad-merge-to-main-breaks-scheduler — 3 members: [esc-42-1, esc-42-3, esc-42-5]
 - PROMOTED (L2 esc-42-9): design_concern — task-88 — architectural question about X
 - PROMOTED (L2 esc-42-10): dependency_discovered — task-33 — no matching task for: "GraphitiV2 migration complete"
@@ -1540,7 +1626,7 @@ Mode: <"full (promote_to_l2 + filing pair available)" | "DEGRADED (missing: <too
 - PENDING: task_failure — task-12 — verify exhausted after 3 attempts
     Proposal: Blocked because import error in test. To unblock: fix import in tests/test_foo.py line 42. Confidence: high. [risk: low]
 - PENDING: design_concern — task-88 — architectural question about X
-- PENDING (urgent): infra_issue — N/A — Neo4j connection refused
+- PENDING (urgent): infra_issue — N/A — FalkorDB connection refused
 - PENDING: dependency_discovered — task-33 — no matching task for: "GraphitiV2 migration complete"
 ```
 

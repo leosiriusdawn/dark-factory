@@ -27,7 +27,6 @@ from fused_memory.reconciliation.journal import (
     REPAIRABLE_RUN_STATUSES,
     ReconciliationJournal,
 )
-from fused_memory.services.memory_service import MemoryService
 
 _LEGACY_JOURNAL_ENTRIES_DDL = """
 CREATE TABLE journal_entries (
@@ -446,78 +445,6 @@ async def test_runs_table_has_session_columns(journal):
 
 
 @pytest.mark.asyncio
-async def test_record_run_session_persists_and_increments_attempt(journal):
-    """record_run_session persists (session_id, stage_cursor) and auto-increments
-    attempt; a second call bumps attempt and overwrites the snapshot. Both the
-    get_run and get_running_runs (_row_to_run) read paths carry the fields."""
-    run_id = str(uuid.uuid4())
-    run = ReconciliationRun(
-        id=run_id,
-        project_id='test-project',
-        run_type=RunType.full,
-        trigger_reason='session-capture',
-        started_at=datetime.now(UTC),
-        status=RunStatus.running,
-    )
-    await journal.start_run(run)
-
-    # First stage launch.
-    await journal.record_run_session(
-        run_id, session_id='S1', stage_cursor='memory_consolidator'
-    )
-    loaded = await journal.get_run(run_id)
-    assert loaded is not None
-    assert loaded.session_id == 'S1'
-    assert loaded.stage_cursor == 'memory_consolidator'
-    assert loaded.attempt == 1
-
-    # Same snapshot is visible via the _row_to_run recovery read path.
-    running = {r.id: r for r in await journal.get_running_runs()}
-    assert running[run_id].session_id == 'S1'
-    assert running[run_id].stage_cursor == 'memory_consolidator'
-    assert running[run_id].attempt == 1
-
-    # Second stage launch bumps attempt and overwrites the snapshot.
-    await journal.record_run_session(
-        run_id, session_id='S2', stage_cursor='task_knowledge_sync'
-    )
-    loaded = await journal.get_run(run_id)
-    assert loaded is not None
-    assert loaded.session_id == 'S2'
-    assert loaded.stage_cursor == 'task_knowledge_sync'
-    assert loaded.attempt == 2
-
-
-@pytest.mark.asyncio
-async def test_clear_run_session_nulls_snapshot_but_retains_attempt(journal):
-    """clear_run_session nulls session_id/stage_cursor but leaves attempt intact."""
-    run_id = str(uuid.uuid4())
-    run = ReconciliationRun(
-        id=run_id,
-        project_id='test-project',
-        run_type=RunType.full,
-        trigger_reason='session-capture',
-        started_at=datetime.now(UTC),
-        status=RunStatus.running,
-    )
-    await journal.start_run(run)
-    await journal.record_run_session(
-        run_id, session_id='S1', stage_cursor='memory_consolidator'
-    )
-    await journal.record_run_session(
-        run_id, session_id='S2', stage_cursor='task_knowledge_sync'
-    )
-
-    await journal.clear_run_session(run_id)
-
-    loaded = await journal.get_run(run_id)
-    assert loaded is not None
-    assert loaded.session_id is None
-    assert loaded.stage_cursor is None
-    assert loaded.attempt == 2
-
-
-@pytest.mark.asyncio
 async def test_run_without_session_roundtrips_defaults(journal):
     """A run that never recorded a session round-trips None/None/0 through get_run."""
     run_id = str(uuid.uuid4())
@@ -889,6 +816,62 @@ async def test_stage_reports_roundtrip(journal):
     loaded = await journal.get_run(run_id)
     assert 'memory_consolidator' in loaded.stage_reports
     assert loaded.stage_reports['memory_consolidator'].llm_calls == 3
+
+
+async def _start_test_run(journal) -> str:
+    run_id = str(uuid.uuid4())
+    await journal.start_run(
+        ReconciliationRun(
+            id=run_id,
+            project_id='test-project',
+            run_type=RunType.full,
+            trigger_reason='test',
+            started_at=datetime.now(UTC),
+            status=RunStatus.running,
+        )
+    )
+    return run_id
+
+
+@pytest.mark.asyncio
+async def test_stage_report_cache_tokens_roundtrip(journal):
+    run_id = await _start_test_run(journal)
+    now = datetime.now(UTC)
+    report = StageReport(
+        stage=StageId.task_knowledge_sync,
+        started_at=now,
+        completed_at=now,
+        tokens_used=1500,
+        cache_read_tokens=50000,
+        cache_create_tokens=4000,
+    )
+    await journal.update_run_stage_reports(run_id, {'task_knowledge_sync': report})
+
+    loaded = (await journal.get_run(run_id)).stage_reports['task_knowledge_sync']
+
+    assert loaded.tokens_used == 1500
+    assert loaded.cache_read_tokens == 50000
+    assert loaded.cache_create_tokens == 4000
+
+
+@pytest.mark.asyncio
+async def test_legacy_stage_report_without_cache_tokens_reads_zero(journal):
+    run_id = await _start_test_run(journal)
+    now = datetime.now(UTC).isoformat()
+    legacy = {
+        'stage': 'task_knowledge_sync',
+        'started_at': now,
+        'completed_at': now,
+        'llm_calls': 4,
+        'tokens_used': 0,
+    }
+    await journal.update_run_stage_reports(run_id, {'task_knowledge_sync': legacy})
+
+    loaded = (await journal.get_run(run_id)).stage_reports['task_knowledge_sync']
+
+    assert loaded.llm_calls == 4
+    assert loaded.cache_read_tokens == 0
+    assert loaded.cache_create_tokens == 0
 
 
 @pytest.mark.asyncio
@@ -1867,23 +1850,148 @@ class TestGetRunStageExecution:
 class TestMemoryServiceReconJournalWiring:
     """The service-side seam for the runs lookup (task 3731).
 
-    Mirrors the ``set_recon_ledger`` precedent in
-    ``tests/test_recon_ledger.py`` verbatim. The journal is a SEPARATE
+    Mirrors the ``recon_ledger`` precedent in
+    ``tests/test_recon_ledger.py``. The journal is a SEPARATE
     availability signal from the ledger: ``server/main.py`` constructs it
     unconditionally inside the reconciliation-init block while the ledger sits
     behind ``recon_ledger_enabled``, so the presence payload has to report the
     two independently.
     """
 
-    def test_recon_journal_defaults_to_none(self, mock_config):
-        svc = MemoryService(mock_config)
+    def test_recon_journal_defaults_to_none(self, mock_config, build_memory_service):
+        svc = build_memory_service(mock_config)
 
         assert svc.recon_journal is None
 
-    def test_set_recon_journal_wires_the_journal(self, mock_config, tmp_path):
-        svc = MemoryService(mock_config)
-        journal = ReconciliationJournal(tmp_path / 'test_recon')
 
-        svc.set_recon_journal(journal)
+class TestFindRunsCitingMemory:
+    """The shared-citation guard's corpus read (task 5151, esc-3796-1 (e)).
 
-        assert svc.recon_journal is journal
+    A deliberate SUPERSET — narrowed by ``shared_citation_guard`` — that is
+    cross-project and unbounded, because any narrowing here fails open.
+    """
+
+    MEMORY_ID = '0537dbec-f74a-4430-bd39-9e719a361ac8'
+
+    @staticmethod
+    async def _seed(journal, text: str, project_id: str = 'test-project') -> str:
+        run_id = str(uuid.uuid4())
+        await journal.start_run(
+            ReconciliationRun(
+                id=run_id,
+                project_id=project_id,
+                run_type=RunType.full,
+                trigger_reason='test',
+                started_at=datetime.now(UTC),
+                status=RunStatus.running,
+            )
+        )
+        await journal.update_run_stage_reports(
+            run_id,
+            {
+                'memory_consolidator': {
+                    'stage': 'memory_consolidator',
+                    'items_flagged': [{'finding_id': 'f-1', 'description': text}],
+                }
+            },
+        )
+        return run_id
+
+    @pytest.mark.asyncio
+    async def test_returns_only_matching_rows_as_raw_projections(self, journal):
+        hit = await self._seed(journal, f'cites {self.MEMORY_ID}')
+        await self._seed(journal, 'cites nothing at all')
+
+        rows = await journal.find_runs_citing_memory(self.MEMORY_ID)
+
+        assert [row['id'] for row in rows] == [hit]
+        assert set(rows[0]) == {'id', 'project_id', 'status', 'stage_reports'}
+        assert rows[0]['project_id'] == 'test-project'
+        assert rows[0]['status'] == 'running'
+        blob = json.loads(rows[0]['stage_reports'])
+        assert self.MEMORY_ID in json.dumps(blob)
+
+    @pytest.mark.asyncio
+    async def test_returns_empty_list_when_nothing_matches(self, journal):
+        await self._seed(journal, 'cites nothing at all')
+
+        assert await journal.find_runs_citing_memory(self.MEMORY_ID) == []
+
+    @pytest.mark.asyncio
+    async def test_is_not_project_scoped(self, journal):
+        first = await self._seed(journal, self.MEMORY_ID, project_id='dark_factory')
+        second = await self._seed(journal, self.MEMORY_ID, project_id='reify')
+
+        rows = await journal.find_runs_citing_memory(self.MEMORY_ID)
+
+        assert {(row['id'], row['project_id']) for row in rows} == {
+            (first, 'dark_factory'),
+            (second, 'reify'),
+        }
+
+    @pytest.mark.asyncio
+    async def test_is_never_truncated(self, journal):
+        seeded = {await self._seed(journal, self.MEMORY_ID) for _ in range(60)}
+
+        rows = await journal.find_runs_citing_memory(self.MEMORY_ID)
+
+        assert {row['id'] for row in rows} == seeded
+
+    @pytest.mark.asyncio
+    async def test_like_wildcards_are_escaped(self, journal):
+        await self._seed(journal, 'abc')
+
+        assert await journal.find_runs_citing_memory('a_c') == []
+        assert await journal.find_runs_citing_memory('%') == []
+
+    @pytest.mark.asyncio
+    async def test_matching_is_case_insensitive(self, journal):
+        upper = await self._seed(journal, self.MEMORY_ID.upper())
+
+        rows = await journal.find_runs_citing_memory(self.MEMORY_ID)
+
+        assert [row['id'] for row in rows] == [upper]
+
+
+class TestFindRunsCitingAny:
+    """The batched corpus read: one scan for a set, each run once (task 5151)."""
+
+    FIRST = '0537dbec-f74a-4430-bd39-9e719a361ac8'
+    SECOND = '11111111-2222-4333-8444-555555555555'
+    _seed = staticmethod(TestFindRunsCitingMemory._seed)
+
+    @pytest.mark.asyncio
+    async def test_returns_every_run_matching_any_id_once(self, journal):
+        first = await self._seed(journal, f'cites {self.FIRST}')
+        second = await self._seed(journal, f'cites {self.SECOND}')
+        both = await self._seed(journal, f'cites {self.FIRST} and {self.SECOND}')
+        await self._seed(journal, 'cites nothing at all')
+
+        rows = await journal.find_runs_citing_any([self.FIRST, self.SECOND])
+
+        assert sorted(row['id'] for row in rows) == sorted([first, second, both])
+        assert all(set(row) == {'id', 'project_id', 'status', 'stage_reports'} for row in rows)
+
+    @pytest.mark.asyncio
+    async def test_empty_set_reads_nothing(self, journal):
+        await self._seed(journal, self.FIRST)
+
+        assert await journal.find_runs_citing_any([]) == []
+
+    @pytest.mark.asyncio
+    async def test_a_set_larger_than_one_statement_is_read_whole(self, journal, monkeypatch):
+        monkeypatch.setattr('fused_memory.reconciliation.journal._CITATION_SCAN_TERMS', 2)
+        ids = [str(uuid.uuid4()) for _ in range(5)]
+        seeded = {await self._seed(journal, memory_id) for memory_id in ids}
+        shared = await self._seed(journal, ' '.join(ids))
+
+        rows = await journal.find_runs_citing_any(ids)
+
+        assert sorted(row['id'] for row in rows) == sorted(seeded | {shared})
+
+    @pytest.mark.asyncio
+    async def test_like_wildcards_are_escaped_per_id(self, journal):
+        await self._seed(journal, 'abc')
+
+        assert await journal.find_runs_citing_any(['a_c', '%']) == []
+

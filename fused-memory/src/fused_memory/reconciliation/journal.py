@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import uuid as uuid_mod
+from collections.abc import Collection
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -78,6 +79,10 @@ REPAIRABLE_RUN_STATUS_VALUES = frozenset(status.value for status in REPAIRABLE_R
 # Each refusal of the owner's compare-and-set is a distinct concurrent commit to
 # the same row, so exhausting this takes a sustained stream of repairs.
 _OWNER_WRITE_MAX_ATTEMPTS = 5
+
+# OR'd LIKE terms per ``find_runs_citing_any`` statement, far below SQLite's
+# bound-parameter limit, so a large cascade costs a few scans, never an error.
+_CITATION_SCAN_TERMS = 500
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS watermarks (
@@ -295,10 +300,10 @@ class ReconciliationJournal:
             # by a fresh instance — see _recover_stale_runs.
             await add_column_if_missing(db, 'runs', 'instance_id', 'TEXT')
 
-            # Safe migration: add session-capture columns to existing DBs (task 2744).
-            # session_id / stage_cursor snapshot the in-flight stage subprocess's CLI
-            # session (cleared between stages); attempt is a monotonic count of
-            # stage-subprocess launches, kept as durable launch history.
+            # Legacy columns (task 2744): BaseStage.run's session snapshot wrote
+            # them until task 8745 retired it. Nothing writes them now; they stay
+            # to avoid a column-drop migration, and _row_to_run still reads them
+            # by name, so a DB that predates them must gain them here.
             await add_column_if_missing(db, 'runs', 'session_id', 'TEXT')
             await add_column_if_missing(db, 'runs', 'stage_cursor', 'TEXT')
             await add_column_if_missing(db, 'runs', 'attempt', 'INTEGER DEFAULT 0')
@@ -535,47 +540,6 @@ class ReconciliationJournal:
             applied = cursor.rowcount == 1
         return applied
 
-    async def record_run_session(
-        self, run_id: str, *, session_id: str, stage_cursor: str
-    ) -> None:
-        """Snapshot the in-flight stage's minted CLI session onto the run row.
-
-        Called by ``BaseStage.run`` right before it launches a stage subprocess
-        (mint-before-spawn). ``attempt`` auto-increments atomically in SQL so the
-        run row carries a monotonic count of stage invocations with no
-        read-modify-write race.
-
-        Best-effort snapshot — may be STALE after an internal cap retry: the
-        persisted ``session_id`` is the value ``BaseStage.run`` *minted* before
-        the launch, but ``invoke_with_cap_retry`` regenerates its own session id
-        internally on a cap retry (shared/src/shared/cli_invoke.py), so after
-        such a retry the CLI's live session differs from the value stored here.
-        Note too that ``attempt`` counts ``BaseStage.run`` stage invocations, not
-        the underlying subprocess spawns — a cap retry spawns again without
-        bumping ``attempt``. Any reader must therefore treat this snapshot as
-        best-effort rather than as the CLI's live session id.
-        """
-        async with self._require_access().write() as db:
-            await db.execute(
-                """UPDATE runs
-                   SET session_id = ?, stage_cursor = ?, attempt = COALESCE(attempt, 0) + 1
-                   WHERE id = ?""",
-                (session_id, stage_cursor, run_id),
-            )
-
-    async def clear_run_session(self, run_id: str) -> None:
-        """Clear the in-flight session snapshot after a stage subprocess exits.
-
-        Nulls ``session_id``/``stage_cursor`` (so the row shows a session only
-        while a stage is actually in flight) but retains ``attempt`` as durable
-        launch history.
-        """
-        async with self._require_access().write() as db:
-            await db.execute(
-                'UPDATE runs SET session_id = NULL, stage_cursor = NULL WHERE id = ?',
-                (run_id,),
-            )
-
     async def get_run(self, run_id: str) -> ReconciliationRun | None:
         row = await self._require_access().read_one(
             'SELECT * FROM runs WHERE id = ?', (run_id,)
@@ -762,6 +726,43 @@ class ReconciliationJournal:
             (project_id, limit),
         )
         return [_row_to_run(row) for row in rows]
+
+    async def find_runs_citing_memory(self, memory_id: str) -> list[dict[str, Any]]:
+        """Every run whose ``stage_reports`` text contains ``memory_id``.
+
+        ``find_runs_citing_any`` for a single id; see there for the contract.
+        """
+        return await self.find_runs_citing_any([memory_id])
+
+    async def find_runs_citing_any(
+        self, memory_ids: Collection[str]
+    ) -> list[dict[str, Any]]:
+        """Every run whose ``stage_reports`` text contains any of ``memory_ids``.
+
+        A deliberate SUPERSET, matched case-insensitively and never
+        project-scoped or truncated: prose quoting an id matches too, so the
+        caller MUST narrow it with ``shared_citation_guard``. Each run appears
+        once. One full scan per ``_CITATION_SCAN_TERMS`` ids, holding the
+        connection lock throughout; the measured cost is in
+        ``docs/shared-citation-guard.md``.
+        """
+        ids = list(dict.fromkeys(memory_ids))
+        rows_by_run: dict[str, dict[str, Any]] = {}
+        for start in range(0, len(ids), _CITATION_SCAN_TERMS):
+            chunk = ids[start:start + _CITATION_SCAN_TERMS]
+            rows = await self._require_access().read_all(
+                "SELECT id, project_id, status, stage_reports FROM runs WHERE "
+                + ' OR '.join(["stage_reports LIKE ? ESCAPE '\\'"] * len(chunk)),
+                tuple(_like_contains(memory_id) for memory_id in chunk),
+            )
+            for row in rows:
+                rows_by_run.setdefault(row['id'], {
+                    'id': row['id'],
+                    'project_id': row['project_id'],
+                    'status': row['status'],
+                    'stage_reports': row['stage_reports'],
+                })
+        return list(rows_by_run.values())
 
     async def is_run_active(self, project_id: str) -> bool:
         row = await self._require_access().read_one(
@@ -1245,6 +1246,12 @@ class ReconciliationJournal:
             'verdicts': verdicts,
             'phantom_verdicts': phantom_counts,
         }
+
+
+def _like_contains(needle: str) -> str:
+    """A ``LIKE ? ESCAPE '\\'`` pattern matching any text containing *needle*."""
+    escaped = needle.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+    return f'%{escaped}%'
 
 
 def _parse_dt(val: str | None) -> datetime | None:

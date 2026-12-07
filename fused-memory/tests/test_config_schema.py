@@ -11,19 +11,25 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
-from _fm_helpers import MERGE_BASE_NEGATIVE_CONTROL_NOTE, STRADDLING_WRITE_FIXTURE
+from _fm_helpers import (
+    HANDLER_NAME_SUFFICIENT_NOTE,
+    MERGE_BASE_NEGATIVE_CONTROL_NOTE,
+    STRADDLING_WRITE_FIXTURE,
+    TOOL_ENUMERATION_NEGATIVE_CONTROL_NOTE,
+)
 from pydantic import ValidationError
 from pydantic.fields import FieldInfo
 from pydantic_settings import BaseSettings
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.config.schema import (
     ConsolidationAutoConfig,
     CuratorConfig,
     EmbedderConfig,
     EntityMintConfig,
+    ExtractionRouteConfig,
     FusedMemoryConfig,
     GraphitiBackendConfig,
+    IdentityLockConfig,
     LLMConfig,
     Mem0UpdateConfig,
     PathScopeAdjudicatorConfig,
@@ -36,6 +42,7 @@ from fused_memory.config.schema import (
     TaskStatusConfig,
     YamlSettingsSource,
 )
+from fused_memory.models.enums import MemoryCategory
 from fused_memory.server.mem0_update_authz import (
     resolve_mem0_update_allowed_prefixes,
     resolve_mem0_update_sanctioned_uses,
@@ -57,7 +64,7 @@ from fused_memory.topic_slug import (
     is_valid_topic_slug,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 
 class _DummySettings(BaseSettings):
@@ -287,15 +294,14 @@ class TestLLMConfigClientClass:
         )
 
     @pytest.mark.parametrize('yaml_name', ['config.yaml', 'config-docker.yaml'])
-    def test_shipped_config_yaml_shares_one_openai_api_url_default(
+    def test_shipped_config_yaml_llm_api_url_follows_openai_api_url(
         self, monkeypatch, yaml_name,
     ):
-        """llm and embedder provider blocks must resolve to the SAME api_url.
+        """The llm api_url defaults to OpenAI and follows OPENAI_API_URL.
 
-        Both are ``${OPENAI_API_URL:https://api.openai.com/v1}`` today. Independent
-        LLM/embedder endpoints come from setting the two blocks to different
-        literals — but the shipped DEFAULT must stay shared, so a deployment that
-        sets only OPENAI_API_URL keeps pointing both at one endpoint.
+        The embedder endpoint is deliberately independent of the llm's
+        (plans/local-embedder-cutover-prd.md §6 C3), so its block is only
+        required to exist with a non-empty api_url.
         """
         yaml_path = Path(__file__).resolve().parent.parent / 'config' / yaml_name
         assert yaml_path.is_file(), f'expected {yaml_name} at {yaml_path}'
@@ -306,19 +312,136 @@ class TestLLMConfigClientClass:
         monkeypatch.delenv('OPENAI_API_URL', raising=False)
         cfg = FusedMemoryConfig()
         assert cfg.llm.providers.openai is not None
-        assert cfg.embedder.providers.openai is not None
         assert cfg.llm.providers.openai.api_url == 'https://api.openai.com/v1'
-        assert (
-            cfg.llm.providers.openai.api_url == cfg.embedder.providers.openai.api_url
-        ), f'llm and embedder api_url defaults must stay identical in {yaml_name}'
+        assert cfg.embedder.providers.openai is not None
+        assert isinstance(cfg.embedder.providers.openai.api_url, str)
+        assert cfg.embedder.providers.openai.api_url, (
+            f'embedder.providers.openai.api_url must be non-empty in {yaml_name}'
+        )
 
-        # And when it IS set, both blocks follow it together.
         monkeypatch.setenv('OPENAI_API_URL', 'http://127.0.0.1:1234/v1')
         cfg2 = FusedMemoryConfig()
         assert cfg2.llm.providers.openai is not None
-        assert cfg2.embedder.providers.openai is not None
         assert cfg2.llm.providers.openai.api_url == 'http://127.0.0.1:1234/v1'
-        assert cfg2.embedder.providers.openai.api_url == 'http://127.0.0.1:1234/v1'
+
+
+class TestLLMConfigExtractionRoutes:
+    """llm.extraction_routes: one route leaf per graphiti-routed category (task 9943)."""
+
+    FM_CONFIG_YAML = Path(__file__).resolve().parent.parent / 'config' / 'config.yaml'
+
+    ROUTE = {
+        'model': 'gpt-6.1-sol', 'reasoning_effort': 'low',
+        'prompt_names': ['extract_nodes.extract_text', 'extract_edges.edge'],
+        'api_url': 'http://127.0.0.1:8317/v1', 'api_key': 'k',
+    }
+
+    def test_no_route_by_default(self):
+        assert LLMConfig().extraction_routes == {}
+
+    def test_a_route_parses_into_its_leaf(self):
+        cfg = LLMConfig.model_validate({'extraction_routes': {'decisions_and_rationale': self.ROUTE}})
+        route = cfg.extraction_routes['decisions_and_rationale']
+        assert isinstance(route, ExtractionRouteConfig)
+        assert (route.model, route.reasoning_effort, route.api_url, route.api_key) == (
+            'gpt-6.1-sol', 'low', 'http://127.0.0.1:8317/v1', 'k',
+        )
+        assert route.prompt_names == frozenset({'extract_nodes.extract_text', 'extract_edges.edge'})
+
+    @pytest.mark.parametrize('missing', ['model', 'reasoning_effort', 'prompt_names'])
+    def test_a_route_missing_a_required_leaf_is_refused(self, missing):
+        route = {k: v for k, v in self.ROUTE.items() if k != missing}
+        with pytest.raises(ValidationError):
+            LLMConfig.model_validate({'extraction_routes': {'decisions_and_rationale': route}})
+
+    def test_a_route_naming_no_prompt_is_refused(self):
+        with pytest.raises(ValidationError):
+            LLMConfig.model_validate({'extraction_routes': {
+                'decisions_and_rationale': self.ROUTE | {'prompt_names': []},
+            }})
+
+    @pytest.mark.parametrize('unknown', ['dedupe_edges.resolve_edge', 'extract_nodes.extract_texts'])
+    def test_an_unknown_prompt_name_is_refused_by_name(self, unknown):
+        with pytest.raises(ValidationError, match=re.escape(unknown)):
+            LLMConfig.model_validate({'extraction_routes': {
+                'decisions_and_rationale': self.ROUTE | {'prompt_names': [unknown]},
+            }})
+
+    def test_the_summaries_prompt_may_be_routed(self):
+        cfg = LLMConfig.model_validate({'extraction_routes': {
+            'entities_and_relations': self.ROUTE | {
+                'prompt_names': ['extract_nodes.extract_summaries_batch'],
+            },
+        }})
+
+        assert cfg.extraction_routes['entities_and_relations'].prompt_names == frozenset(
+            {'extract_nodes.extract_summaries_batch'},
+        )
+
+    def test_an_unknown_effort_is_refused(self):
+        with pytest.raises(ValidationError):
+            LLMConfig.model_validate({'extraction_routes': {
+                'decisions_and_rationale': self.ROUTE | {'reasoning_effort': 'extreme'},
+            }})
+
+    @pytest.mark.parametrize('misspelt', ['base_url', 'key'])
+    def test_an_unknown_route_leaf_is_refused_by_name(self, misspelt):
+        with pytest.raises(ValidationError, match=misspelt):
+            LLMConfig.model_validate({'extraction_routes': {
+                'decisions_and_rationale': self.ROUTE | {misspelt: 'x'},
+            }})
+
+    @pytest.mark.parametrize('blank', ['', '   '])
+    def test_a_blank_url_or_key_reads_as_unset(self, blank):
+        route = ExtractionRouteConfig(
+            model='gpt-6.1-sol', reasoning_effort='low',
+            prompt_names=frozenset({'extract_nodes.extract_text', 'extract_edges.edge'}),
+            api_url=blank, api_key=blank,
+        )
+        assert (route.api_url, route.api_key) == (None, None)
+
+    def test_the_deployed_config_routes_every_add_memory_category_onto_the_plan_proxy(
+        self, monkeypatch,
+    ):
+        monkeypatch.setenv('CONFIG_PATH', str(self.FM_CONFIG_YAML))
+        monkeypatch.setenv('OPENAI_PLAN_PROXY_URL', 'http://127.0.0.1:9999/v1')
+        monkeypatch.setenv('OPENAI_PLAN_PROXY_KEY', 'plan-key')
+
+        routes = FusedMemoryConfig().llm.extraction_routes
+
+        assert set(routes) == {category.value for category in MemoryCategory}
+        leaves = {
+            key: (route.model, route.reasoning_effort, route.prompt_names, route.api_url, route.api_key)
+            for key, route in routes.items()
+        }
+        assert leaves.pop('decisions_and_rationale') == (
+            'gpt-6.1-sol', 'low',
+            frozenset({
+                'extract_nodes.extract_message', 'extract_nodes.extract_text',
+                'extract_nodes.extract_json', 'extract_edges.edge',
+            }),
+            'http://127.0.0.1:9999/v1', 'plan-key',
+        )
+        luna = (
+            'gpt-6-luna', 'low',
+            frozenset({
+                'extract_nodes.extract_text', 'extract_edges.edge',
+                'extract_nodes.extract_summaries_batch',
+            }),
+            'http://127.0.0.1:9999/v1', 'plan-key',
+        )
+        assert leaves == dict.fromkeys(leaves, luna)
+        assert len(leaves) == 5
+
+    def test_the_deployed_route_loads_unset_without_the_plan_env(self, monkeypatch):
+        monkeypatch.setenv('CONFIG_PATH', str(self.FM_CONFIG_YAML))
+        monkeypatch.delenv('OPENAI_PLAN_PROXY_URL', raising=False)
+        monkeypatch.delenv('OPENAI_PLAN_PROXY_KEY', raising=False)
+
+        routes = FusedMemoryConfig().llm.extraction_routes
+
+        assert routes
+        assert {(route.api_url, route.api_key) for route in routes.values()} == {(None, None)}
 
 
 class TestEmbedderConfigProvider:
@@ -931,12 +1054,13 @@ class TestMem0UpdateConfig:
             'recon-stage-', 'curator-',
         ]
 
-    def test_default_metadata_patch_allowlist_is_recon_stage_and_curator(self):
+    def test_default_metadata_patch_allowlist_is_recon_stage_curator_and_link_heal(self):
         """curator- deliberately holds BOTH arms: gate 3200's retain-and-tag
         stamps retained peers via metadata-only patches, so content_amend alone
-        would be the destructive half without the preserving half."""
+        would be the destructive half without the preserving half. link-heal-
+        holds the metadata arm only (plans/write-triage-link-healing-prd.md H1)."""
         assert Mem0UpdateConfig().metadata_patch_allowed_agent_prefixes == [
-            'recon-stage-', 'curator-',
+            'recon-stage-', 'curator-', 'link-heal-',
         ]
 
     def test_default_storm_threshold_is_20(self):
@@ -1041,8 +1165,8 @@ class TestMem0UpdateConfig:
         )
 
     def test_default_sanctioned_use_documents_link_heal(self):
-        """config.yaml grants link-heal- on the metadata arm without overriding
-        the map, so its role text has to ship in the schema default."""
+        """The schema default grants link-heal- on the metadata arm, so its
+        role text ships in the same default."""
         uses = Mem0UpdateConfig().agent_prefix_sanctioned_use
         assert isinstance(uses.get('link-heal-'), str)
         assert uses['link-heal-'].strip()
@@ -1144,7 +1268,7 @@ class TestEntityMintConfig:
         Mirrors ``Mem0UpdateConfig.enabled = True`` exactly: the narrow prefix
         allowlist is the real bar, and this tool is strictly more careful than
         merge_entities / delete_entity(force=True) / rename_entity, all already
-        on the MCP surface with no locking at all.
+        on the MCP surface.
         """
         assert EntityMintConfig().enabled is True
 
@@ -1156,8 +1280,9 @@ class TestEntityMintConfig:
             'recon-stage-', 'curator-',
         ]
 
-    def test_default_lock_timeout_is_5s(self):
-        assert EntityMintConfig().lock_timeout_seconds == 5.0
+    def test_the_lock_timeout_is_folded_into_identity_lock(self):
+        """Task 9194 (OQ-3): the mint's bound is identity_lock.acquire_timeout_seconds."""
+        assert 'lock_timeout_seconds' not in EntityMintConfig.model_fields
 
     def test_default_storm_threshold_is_10(self):
         assert EntityMintConfig().storm_threshold == 10
@@ -1178,21 +1303,17 @@ class TestEntityMintConfig:
         cfg = EntityMintConfig(
             enabled=False,
             allowed_agent_prefixes=['recon-stage-', 'auditor-'],
-            lock_timeout_seconds=0.25,
             storm_threshold=3,
             storm_window_seconds=600.0,
         )
         assert cfg.enabled is False
         assert cfg.allowed_agent_prefixes == ['recon-stage-', 'auditor-']
-        assert cfg.lock_timeout_seconds == 0.25
         assert cfg.storm_threshold == 3
         assert cfg.storm_window_seconds == 600.0
 
-    # --- validation bounds: all three numeric leaves reject <= 0 ---
+    # --- validation bounds: both numeric leaves reject <= 0 ---
 
-    @pytest.mark.parametrize('field', [
-        'lock_timeout_seconds', 'storm_threshold', 'storm_window_seconds',
-    ])
+    @pytest.mark.parametrize('field', ['storm_threshold', 'storm_window_seconds'])
     @pytest.mark.parametrize('bad', [0, -1])
     def test_numeric_leaves_reject_non_positive(self, field, bad):
         with pytest.raises(ValidationError):
@@ -1215,7 +1336,6 @@ class TestEntityMintConfig:
         assert cfg.entity_mint.allowed_agent_prefixes == [
             'recon-stage-', 'curator-',
         ]
-        assert cfg.entity_mint.lock_timeout_seconds == 5.0
         assert cfg.entity_mint.storm_threshold == 10
         assert cfg.entity_mint.storm_window_seconds == 3600.0
 
@@ -1232,6 +1352,38 @@ class TestEntityMintConfig:
     def test_two_configs_do_not_share_the_submodel(self):
         a, b = FusedMemoryConfig(), FusedMemoryConfig()
         assert a.entity_mint is not b.entity_mint
+
+
+class TestIdentityLockConfig:
+    """The bound every MCP and reconciliation identity mutator waits for
+    GraphitiBackend.identity_lock (task 9194, OQ-3 folds entity_mint's leaf)."""
+
+    def test_default_acquire_timeout_is_5s(self):
+        assert IdentityLockConfig().acquire_timeout_seconds == 5.0
+
+    @pytest.mark.parametrize('bad', [0, -1])
+    def test_a_non_positive_acquire_timeout_is_rejected(self, bad):
+        with pytest.raises(ValidationError):
+            IdentityLockConfig(acquire_timeout_seconds=bad)
+
+    def test_an_override_is_accepted(self):
+        assert IdentityLockConfig(acquire_timeout_seconds=0.25).acquire_timeout_seconds == 0.25
+
+    def test_top_level_field_with_default_factory(self, tmp_path, monkeypatch):
+        """CONFIG_PATH is pinned at a missing file so this asserts on the
+        schema default, not on the shipped YAML (see TestEntityMintConfig)."""
+        monkeypatch.setenv('CONFIG_PATH', str(tmp_path / 'missing.yaml'))
+        cfg = FusedMemoryConfig()
+        assert isinstance(cfg.identity_lock, IdentityLockConfig)
+        assert cfg.identity_lock.acquire_timeout_seconds == 5.0
+
+    def test_field_is_bare_submodel_not_optional(self):
+        """Bare, so config/reload.py's _iter_leaves reaches the leaf and it
+        stays green tier (esc-2718-1)."""
+        annotation = FusedMemoryConfig.model_fields['identity_lock'].annotation
+        assert annotation is IdentityLockConfig, (
+            f'expected a bare IdentityLockConfig annotation, got {annotation!r}'
+        )
 
 
 class TestReconciliationConfigStormKnobs:
@@ -1325,10 +1477,8 @@ class TestConsolidationAutoConfig:
     def test_default_claim_max_chars_is_200(self):
         assert ConsolidationAutoConfig().claim_max_chars == 200
 
-    def test_default_per_cycle_caps_are_3(self):
-        cfg = ConsolidationAutoConfig()
-        assert cfg.max_auto_per_cycle == 3
-        assert cfg.max_gate_filings_per_cycle == 3
+    def test_default_execution_cap_is_3(self):
+        assert ConsolidationAutoConfig().max_auto_per_cycle == 3
 
     def test_default_backlog_multiplier_is_5(self):
         assert ConsolidationAutoConfig().backlog_multiplier == 5
@@ -1388,7 +1538,6 @@ class TestConsolidationAutoConfig:
             member_max=8,
             claim_max_chars=120,
             max_auto_per_cycle=1,
-            max_gate_filings_per_cycle=0,
             backlog_multiplier=2,
             refusal_streak_threshold=3,
             slug_collision_jaccard=0.8,
@@ -1400,7 +1549,7 @@ class TestConsolidationAutoConfig:
         assert cfg.predicate_version == '2'
         assert (cfg.member_min, cfg.member_max) == (3, 8)
         assert cfg.claim_max_chars == 120
-        assert (cfg.max_auto_per_cycle, cfg.max_gate_filings_per_cycle) == (1, 0)
+        assert cfg.max_auto_per_cycle == 1
         assert cfg.backlog_multiplier == 2
         assert cfg.refusal_streak_threshold == 3
         assert cfg.slug_collision_jaccard == 0.8
@@ -1471,19 +1620,66 @@ class TestConsolidationAutoConfig:
         with pytest.raises(ValidationError):
             ConsolidationAutoConfig(refusal_streak_threshold=0)
 
-    def test_negative_per_cycle_caps_rejected(self):
+    def test_a_negative_execution_cap_is_rejected(self):
         with pytest.raises(ValidationError):
             ConsolidationAutoConfig(max_auto_per_cycle=-1)
-        with pytest.raises(ValidationError):
-            ConsolidationAutoConfig(max_gate_filings_per_cycle=-1)
 
-    def test_zero_per_cycle_caps_accepted_as_off_switches(self):
-        """0 is a LEGAL value on both caps, not a bounds violation: it is the
-        narrow off switch that stops auto-execution (or gate filing) while
-        leaving the rest of the pipeline observing."""
-        cfg = ConsolidationAutoConfig(max_auto_per_cycle=0, max_gate_filings_per_cycle=0)
-        assert cfg.max_auto_per_cycle == 0
-        assert cfg.max_gate_filings_per_cycle == 0
+    def test_a_zero_execution_cap_is_accepted_as_an_off_switch(self):
+        """0 is a LEGAL value, not a bounds violation: it is the narrow off
+        switch that stops auto-execution while leaving the rest of the
+        pipeline observing."""
+        assert ConsolidationAutoConfig(max_auto_per_cycle=0).max_auto_per_cycle == 0
+
+    # --- the adjudicator's leaves (plans/consolidation-adjudicator-prd.md K7) ---
+
+    def test_adjudicator_leaf_defaults(self):
+        cfg = ConsolidationAutoConfig()
+        assert cfg.max_adjudications_per_cycle == 6
+        assert cfg.adjudicator_model == 'gpt-6.1-sol'
+        assert cfg.adjudicator_reasoning_effort == 'low'
+        assert cfg.adjudicator_timeout_seconds == 60
+        assert cfg.adjudicator_field_chars == 4000
+        assert cfg.adjudicator_member_max == 8
+        assert cfg.outcome_retention_days == 90
+        assert cfg.memo_days == 30
+
+    def test_the_gate_filing_cap_is_retired(self):
+        """K7: the executor files no curator gate, so nothing caps its filings."""
+        assert 'max_gate_filings_per_cycle' not in ConsolidationAutoConfig.model_fields
+
+    @pytest.mark.parametrize(
+        ('leaf', 'value'),
+        [
+            ('max_adjudications_per_cycle', -1),
+            ('adjudicator_timeout_seconds', 0),
+            ('adjudicator_field_chars', 0),
+            ('outcome_retention_days', 0),
+            ('memo_days', 0),
+            ('adjudicator_model', ''),
+            ('adjudicator_reasoning_effort', 'extreme'),
+        ],
+    )
+    def test_adjudicator_leaf_out_of_bounds_rejected(self, leaf, value):
+        with pytest.raises(ValidationError):
+            ConsolidationAutoConfig(**{leaf: value})
+
+    def test_adjudicator_reasoning_effort_none_accepted_for_a_non_reasoning_model(self):
+        cfg = ConsolidationAutoConfig(adjudicator_reasoning_effort=None)
+        assert cfg.adjudicator_reasoning_effort is None
+
+    def test_zero_adjudications_per_cycle_accepted_as_an_off_switch(self):
+        assert ConsolidationAutoConfig(max_adjudications_per_cycle=0).max_adjudications_per_cycle == 0
+
+    def test_adjudicator_member_max_below_member_min_rejected_naming_both(self):
+        with pytest.raises(ValidationError) as excinfo:
+            ConsolidationAutoConfig(member_min=4, adjudicator_member_max=3)
+        message = str(excinfo.value)
+        assert 'member_min (4)' in message
+        assert 'adjudicator_member_max (3)' in message
+
+    def test_adjudicator_member_max_equal_to_member_min_accepted(self):
+        cfg = ConsolidationAutoConfig(member_min=3, adjudicator_member_max=3)
+        assert (cfg.member_min, cfg.adjudicator_member_max) == (3, 3)
 
     # --- wired onto FusedMemoryConfig as a top-level section ---
 
@@ -2849,6 +3045,28 @@ class TestReportTaskAlreadyDoneMainReachabilityCluster:
         # must NOT reach min_phrase_hits and mis-route to gate 3011.
         assert find_matching_topic_cluster(MERGE_BASE_NEGATIVE_CONTROL_NOTE, [cluster]) is None
 
+    def test_handler_name_alone_qualifies_the_cluster(self):
+        """The private handler name is the cluster's one sufficient phrase."""
+        clusters = ReconciliationConfig().procedural_knowledge_topic_guard_clusters
+        result = find_matching_topic_cluster(HANDLER_NAME_SUFFICIENT_NOTE, clusters)
+        assert result is not None
+        assert result[0].topic_id == self.TOPIC_ID
+        assert result[1] == ['_handle_already_done_report']
+
+    def test_a_tool_name_enumeration_matches_no_seeded_cluster(self):
+        """Task 4815: a note merely listing the plan-tools report_* tools is off-topic."""
+        clusters = ReconciliationConfig().procedural_knowledge_topic_guard_clusters
+        assert find_matching_topic_cluster(TOOL_ENUMERATION_NEGATIVE_CONTROL_NOTE, clusters) is None
+
+    def test_report_task_already_done_with_a_second_phrase_still_matches(self):
+        """Over-correction guard: the tool name still counts toward min_phrase_hits."""
+        clusters = ReconciliationConfig().procedural_knowledge_topic_guard_clusters
+        result = find_matching_topic_cluster(
+            'report_task_already_done needs a main-reachable commit', clusters,
+        )
+        assert result is not None
+        assert result[0].topic_id == self.TOPIC_ID
+
 
 class TestArchitectPlanRevalidationRequeueLockCluster:
     """Topic-guard cluster for the architect plan-revalidation after
@@ -2984,8 +3202,12 @@ class TestStraddlingThreeClustersRegression:
     phrases are tuned to a DIFFERENT sub-case's vocabulary, so a note
     scoring exactly one distinct phrase in each of three registered
     clusters reached no cluster's ``min_phrase_hits`` and was blocked by
-    none -- even though ``report_task_already_done`` is an identifier that
-    unambiguously names cluster 3's topic on its own.
+    none. Task 3054 first fixed that by declaring ``report_task_already_done``
+    sufficient, on the premise that it unambiguously names its topic; task
+    4815 falsified that premise (an unrelated note enumerating the plan-tools
+    report_* tools was blocked on it alone). The write is still blocked, by
+    the plan-revalidation cluster whose third sub-case (warm-lane reseed) it
+    actually describes.
 
     THE REPORTED SIGNATURE, for the record: against the phrase lists as they
     stood before this task, :data:`STRADDLING_WRITE_FIXTURE` scored exactly
@@ -3007,17 +3229,13 @@ class TestStraddlingThreeClustersRegression:
 
     FIXTURE = STRADDLING_WRITE_FIXTURE
 
-    def test_fixture_is_now_blocked_and_routes_to_the_report_task_already_done_gate(self):
-        """OUTCOME: the identifier-shaped phrase now qualifies its cluster alone.
-
-        Routing is unambiguous precisely because sufficiency is per-phrase:
-        ``report_task_already_done`` belongs to exactly one cluster, so the
-        block names one gate task rather than guessing among three.
-        """
+    def test_fixture_is_blocked_and_routes_to_the_plan_revalidation_cluster(self):
+        """OUTCOME: blocked by the warm-lane reseed sub-case, not by the tool name."""
         clusters = ReconciliationConfig().procedural_knowledge_topic_guard_clusters
         result = find_matching_topic_cluster(self.FIXTURE, clusters)
         assert result is not None, 'the straddling write must no longer slip through'
-        assert result[0].topic_id == 'architect-report-task-already-done-main-reachability'
+        assert result[0].topic_id == 'architect-plan-revalidation-requeue-lock'
+        assert result[1] == ['.task/plan.json', 'lane reseed']
 
     def test_merge_base_note_alone_still_does_not_match(self):
         """NEGATIVE CONTROL: widening cluster 3 must not promote a generic git command.
@@ -4023,7 +4241,7 @@ class TestMemoryMetadataConfig:
 
     A direct sibling of ``TaskMetadataConfig``: same top-level placement, same
     warn-by-default posture, same RED-TIER/restart-only wording on the enforce
-    flags. PRD D3 names that precedent explicitly ("census first, tiers later"),
+    flag. PRD D3 names that precedent explicitly ("census first, tiers later"),
     so this section follows it rather than inventing a second shape.
     """
 
@@ -4053,23 +4271,17 @@ class TestMemoryMetadataConfig:
         assert 'memory_metadata' not in ReconciliationConfig.model_fields
 
     def test_defaults_are_warn_mode(self):
-        """Both enforce flags default OFF.
-
-        This is the census-refuted-premise safety default, not timidity: leaf
-        α measured 242 of 329 live `kind` values as singletons, so a day-one
-        strict reject would turn every newly invented kind into a hard
-        memory-write failure on the live fleet.
-        """
+        """The ``enforce`` flag defaults OFF: a fatal shape violation censuses
+        and the write proceeds until the corpus is normalized (PRD §9 ε)."""
         cfg = FusedMemoryConfig().memory_metadata
         assert cfg.enforce is False
-        assert cfg.enforce_kind_registry is False
         assert cfg.unknown_key_storm_threshold == 50
         assert cfg.unknown_key_storm_window_seconds == 300
 
     def test_extra_keys_are_forbidden(self):
         """A mistyped leaf must fail LOUD at config load/reload.
 
-        With ``extra='ignore'`` an operator who typed ``enforce_kind_regsitry``
+        With ``extra='ignore'`` an operator who typed ``enfroce``
         would get a silently-ignored key and believe enforcement was on — the
         no-silent-fail-soft invariant applied to the config surface.
         """
@@ -4096,14 +4308,10 @@ class TestMemoryMetadataConfig:
         # loaded config.yaml actually reaches the model, and a splat makes
         # pyright widen every sibling field's type to the dict's value type,
         # producing a type error per section of FusedMemoryConfig.
-        cfg = FusedMemoryConfig.model_validate(
-            {'memory_metadata': {'enforce': True, 'enforce_kind_registry': True}}
-        )
+        cfg = FusedMemoryConfig.model_validate({'memory_metadata': {'enforce': True}})
         assert cfg.memory_metadata.enforce is True
-        assert cfg.memory_metadata.enforce_kind_registry is True
 
-    @pytest.mark.parametrize('field', ['enforce', 'enforce_kind_registry'])
-    def test_enforce_flags_are_restart_only(self, field):
+    def test_enforce_flag_is_restart_only(self):
         """RED TIER, asserted behaviourally rather than as a doc blurb.
 
         The operator-facing promise is not that some `description=` string
@@ -4133,16 +4341,16 @@ class TestMemoryMetadataConfig:
         #    test_non_allowlisted_leaf_lands_in_restart_required`.
         live = FusedMemoryConfig()
         fresh = FusedMemoryConfig()
-        old = getattr(live.memory_metadata, field)
+        old = live.memory_metadata.enforce
         # `object.__setattr__` is the established idiom in test_config_reload:
         # it bypasses the validation/assignment wrapper so the diff sees a raw
         # differing leaf.
-        object.__setattr__(fresh.memory_metadata, field, not old)
+        object.__setattr__(fresh.memory_metadata, 'enforce', not old)
 
         d = diff_config(live, fresh)
 
-        assert d.restart_required[f'memory_metadata.{field}'] == {'old': old, 'new': not old}
-        assert f'memory_metadata.{field}' not in d.applied_candidates
+        assert d.restart_required['memory_metadata.enforce'] == {'old': old, 'new': not old}
+        assert 'memory_metadata.enforce' not in d.applied_candidates
 
 
 # ── max_backlog_remediation_deferrals (task 3049) ────────────────────
@@ -4525,7 +4733,8 @@ class TestWriteJournalGrowthAlarmConfig:
 
 class TestDedupOutageDetectorConfig:
     """Task 4718: the TicketJanitor's dedup-outage detector is configured under
-    ``curator.janitor.dedup_outage``. The defaults are back-tested in
+    ``curator.janitor.dedup_outage``. Task 11620 recalibrated it onto the
+    fail-open share; its back-test is §10 of
     ``plans/curator-dedup-outage-2026-08-15-rca.md``.
     """
 
@@ -4542,11 +4751,18 @@ class TestDedupOutageDetectorConfig:
         assert cfg.enabled is True
         assert cfg.window_seconds == 21600.0
         assert cfg.min_samples == 10
-        assert cfg.max_median_resolve_seconds == 15.0
+        assert cfg.min_fail_open_share == 0.5
+
+    def test_a_deployed_retired_latency_bound_still_validates(self):
+        from fused_memory.config.schema import DedupOutageDetectorConfig
+
+        cfg = DedupOutageDetectorConfig.model_validate({'max_median_resolve_seconds': 15.0})
+
+        assert cfg == DedupOutageDetectorConfig()
 
     @pytest.mark.parametrize(
         'field',
-        ['window_seconds', 'max_median_resolve_seconds', 'min_samples'],
+        ['window_seconds', 'min_samples', 'min_fail_open_share'],
     )
     def test_non_positive_bounds_are_rejected(self, field):
         from fused_memory.config.schema import DedupOutageDetectorConfig
@@ -4554,6 +4770,13 @@ class TestDedupOutageDetectorConfig:
         with pytest.raises(ValidationError) as excinfo:
             DedupOutageDetectorConfig.model_validate({field: 0})
         assert field in str(excinfo.value)
+
+    def test_a_fail_open_share_above_one_is_rejected(self):
+        from fused_memory.config.schema import DedupOutageDetectorConfig
+
+        with pytest.raises(ValidationError) as excinfo:
+            DedupOutageDetectorConfig.model_validate({'min_fail_open_share': 1.5})
+        assert 'min_fail_open_share' in str(excinfo.value)
 
     def test_reachable_from_the_top_level_config(self):
         from fused_memory.config.schema import DedupOutageDetectorConfig

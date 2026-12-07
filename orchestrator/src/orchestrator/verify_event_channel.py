@@ -14,6 +14,7 @@ import contextlib
 import json
 import logging
 import os
+import stat
 import tempfile
 import time
 import uuid
@@ -21,11 +22,18 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from orchestrator.verify_categories import IncompleteRunCause
+
 logger = logging.getLogger(__name__)
 
 VERIFY_EVENT_LOG_ENV = 'REIFY_VERIFY_EVENT_LOG'
 SCHEMA_VERSION = 1
 CHANNEL_OPEN_EVENT = 'channel_open'
+
+# A run_all member whose last attempt exited with one of these did not finish:
+# timeout's TERM (124) or KILL (137), per reify
+# tests/infra/run-all-member-budget-lib.sh::member_budget_run.
+MEMBER_KILLED_RCS = frozenset({124, 137})
 
 
 def encode_channel_open(*, role: str, verify_id: str) -> bytes:
@@ -44,6 +52,14 @@ def encode_channel_open(*, role: str, verify_id: str) -> bytes:
 class RunFinish:
     failed: tuple[str, ...]
     complete: bool
+    interrupted: bool
+
+
+@dataclass(frozen=True)
+class MemberFinish:
+    member: str
+    attempt: int
+    rc: int
 
 
 @dataclass(frozen=True)
@@ -53,19 +69,43 @@ class VerifyEventChannel:
     present: bool = False
     run_starts: int = 0
     run_finishes: tuple[RunFinish, ...] = ()
+    member_finishes: tuple[MemberFinish, ...] = ()
     fatal_slot_timeouts: int = 0
     soft_slot_timeouts: int = 0
     skipped_lines: int = 0
 
+    def _ran_run_all(self) -> bool:
+        return self.present and bool(self.run_starts or self.run_finishes)
+
     def failed_run_all_members(self) -> list[str] | None:
         """C3 rule 3: None = no run_all reported here (the text parse governs); [] = full suite."""
-        if not self.present or not (self.run_starts or self.run_finishes):
+        if not self._ran_run_all():
             return None
         if len(self.run_finishes) != self.run_starts:
             return []
         if not all(finish.complete for finish in self.run_finishes):
             return []
         return list(dict.fromkeys(name for finish in self.run_finishes for name in finish.failed))
+
+    def incomplete_run_cause(self) -> IncompleteRunCause | None:
+        """Why this channel's run_all reached no verdict.
+
+        None when it did, none ran, or its records cannot prove otherwise.
+        """
+        if not self._ran_run_all():
+            return None
+        if self.run_starts > len(self.run_finishes) or any(
+            finish.interrupted for finish in self.run_finishes
+        ):
+            return IncompleteRunCause.RUN_INTERRUPTED
+        failed = self.failed_run_all_members() or []
+        if failed and all(self._last_rc(name) in MEMBER_KILLED_RCS for name in failed):
+            return IncompleteRunCause.MEMBER_KILLED
+        return None
+
+    def _last_rc(self, member: str) -> int | None:
+        attempts = [finish for finish in self.member_finishes if finish.member == member]
+        return max(attempts, key=lambda finish: finish.attempt).rc if attempts else None
 
 
 def _parse_record(raw: bytes) -> dict[str, object] | None:
@@ -82,16 +122,24 @@ def _parse_record(raw: bytes) -> dict[str, object] | None:
 
 
 def _run_finish_from(record: dict[str, object]) -> RunFinish:
+    interrupted = record.get('interrupted') is True
     failed = record.get('failed')
     if not isinstance(failed, list) or not all(isinstance(name, str) for name in failed):
-        return RunFinish(failed=(), complete=False)
+        return RunFinish(failed=(), complete=False, interrupted=interrupted)
     names_omitted = record.get('names_omitted', 0)
     complete = (
         record.get('interrupted') is False
         and type(names_omitted) is int
         and names_omitted == 0
     )
-    return RunFinish(failed=tuple(failed), complete=complete)
+    return RunFinish(failed=tuple(failed), complete=complete, interrupted=interrupted)
+
+
+def _member_finish_from(record: dict[str, object]) -> MemberFinish | None:
+    member, attempt, rc = record.get('member'), record.get('attempt'), record.get('rc')
+    if not isinstance(member, str) or type(attempt) is not int or type(rc) is not int:
+        return None
+    return MemberFinish(member=member, attempt=attempt, rc=rc)
 
 
 def _channel_from(
@@ -105,6 +153,10 @@ def _channel_from(
         present=any(r.get('verify_id') == verify_id for r in of_event(CHANNEL_OPEN_EVENT)),
         run_starts=len(of_event('run_start')),
         run_finishes=tuple(_run_finish_from(r) for r in of_event('run_finish')),
+        member_finishes=tuple(
+            finish for r in of_event('member_finish')
+            if (finish := _member_finish_from(r)) is not None
+        ),
         fatal_slot_timeouts=dispositions.count('fatal'),
         soft_slot_timeouts=dispositions.count('soft'),
         skipped_lines=skipped_lines,
@@ -161,8 +213,44 @@ class VerifyEventLog:
         return channel
 
 
+_CHANNEL_FILE_PREFIX = 'df-verify-events-'
+
+
+def _default_channel_directory() -> Path:
+    return Path(tempfile.gettempdir()) / f'df-verify-channels-{os.getuid()}'
+
+
+def _require_private(directory: Path, found: os.stat_result) -> None:
+    uid = os.getuid()
+    if (
+        not stat.S_ISDIR(found.st_mode)
+        or found.st_uid != uid
+        or stat.S_IMODE(found.st_mode) & 0o077
+    ):
+        raise PermissionError(
+            f'verify event channel directory {directory} is not private to uid {uid}: '
+            f'owner uid {found.st_uid}, mode {stat.filemode(found.st_mode)}'
+        )
+
+
+def _private_channel_directory() -> Path:
+    directory = _default_channel_directory()
+    try:
+        found = directory.lstat()
+    except FileNotFoundError:
+        directory.mkdir(mode=0o700, exist_ok=True)
+        found = directory.lstat()
+    _require_private(directory, found)
+    return directory
+
+
+def _open_channel_file(directory: Path | None) -> tuple[int, str]:
+    target = _private_channel_directory() if directory is None else directory
+    return tempfile.mkstemp(prefix=_CHANNEL_FILE_PREFIX, suffix='.jsonl', dir=target)
+
+
 def _create_with_header(*, role: str, verify_id: str, directory: Path | None) -> Path:
-    fd, name = tempfile.mkstemp(prefix='df-verify-events-', suffix='.jsonl', dir=directory)
+    fd, name = _open_channel_file(directory)
     try:
         os.write(fd, encode_channel_open(role=role, verify_id=verify_id))
     except OSError:
@@ -186,6 +274,9 @@ def allocate_verify_event_log(
 ) -> Iterator[VerifyEventLog]:
     """A fresh channel file headed by DF's ``channel_open``, removed on exit.
 
+    With no ``directory`` the channel is created in this user's private channel
+    directory under the system temp dir, never in the temp dir itself; a directory
+    at that name that is not private to this user fails the allocation.
     Allocation failure is logged and yields a log with no path, so the verify runs
     with no channel (C3 rule 2) rather than failing.
     """

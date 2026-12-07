@@ -8,12 +8,13 @@ import asyncio
 import logging
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from types import MappingProxyType
 from unittest.mock import patch
 
 import pytest
 from _canned_mcp import CannedMCP, _raw_row
 
-from dashboard.data import task_lineage
+from dashboard.data import served_read, task_lineage
 from dashboard.data.datum import DatumState, validate_datum
 from dashboard.data.prd_attribution import (
     LINEAGE_METADATA_KEYS,
@@ -23,6 +24,8 @@ from dashboard.data.prd_attribution import (
 )
 from dashboard.data.task_lineage import acquire_lineage, clear_lineage_state
 from dashboard.data.tasks import ProjectedTask, TaskReadOffline, fetch_metadata_projection
+
+pytestmark = pytest.mark.medium
 
 ROOT = '/proj/lineage'
 
@@ -89,7 +92,7 @@ class TestFetchMetadataProjection:
         [call] = canned.calls_to('get_tasks')
         assert call['args'] == {
             'project_root': ROOT,
-            'fields': ['id', 'metadata.prd_path', 'metadata.spawned_from'],
+            'fields': ['id', 'status', 'metadata.prd_path', 'metadata.spawned_from'],
         }
         assert call['kwargs']['timeout'] == 1.5
         assert len(canned.calls) == 1
@@ -102,10 +105,10 @@ class TestFetchMetadataProjection:
                 metadata_keys=('prd_path', 'spawned_from'), timeout=1.5,
             )
         assert isinstance(result, tuple)
-        assert [(row.id, dict(row.metadata)) for row in result] == [
-            (1, {'spawned_from': 3}),
-            (2, {}),
-            (3, {'prd_path': 'plans/a-prd.md'}),
+        assert [(row.id, row.status, dict(row.metadata)) for row in result] == [
+            (1, 'pending', {'spawned_from': 3}),
+            (2, 'done', {}),
+            (3, 'done', {'prd_path': 'plans/a-prd.md'}),
         ]
         assert all(isinstance(row, ProjectedTask) for row in result)
 
@@ -125,9 +128,20 @@ class TestFetchMetadataProjection:
                 dummy_client, dummy_config, ROOT, metadata_keys=('prd_path',),
             )
         assert isinstance(result, tuple)
-        assert [(row.id, dict(row.metadata)) for row in result] == [
-            (4, {}), (5, {}), (6, {'prd_path': 'plans/c-prd.md'}),
+        assert [(row.id, row.status, dict(row.metadata)) for row in result] == [
+            (4, None, {}), (5, None, {}), (6, None, {'prd_path': 'plans/c-prd.md'}),
         ]
+
+    async def test_a_status_that_is_not_a_string_reads_none(self, dummy_client, dummy_config):
+        async def _answer(client, url, tool, args, **kwargs):
+            return {'tasks': [{'id': '4', 'status': 7}, {'id': '5', 'status': 'review'}]}
+
+        with patch('dashboard.data.tasks.mcp_tool_call', new=_answer):
+            result = await fetch_metadata_projection(
+                dummy_client, dummy_config, ROOT, metadata_keys=('prd_path',),
+            )
+        assert isinstance(result, tuple)
+        assert [(row.id, row.status) for row in result] == [(4, None), (5, 'review')]
 
     async def test_every_url_failing_is_offline_naming_the_failure(
         self, dummy_client, dummy_config,
@@ -205,17 +219,50 @@ class TestAcquireLineage:
         assert datum.as_of == T0
         assert datum.freshness_bound_seconds == task_lineage.LINEAGE_FRESHNESS_BOUND_SECONDS
         assert datum.value is not None
-        assert dict(datum.value) == {
+        assert dict(datum.value.entries) == {
             1: lineage_entry({'spawned_from': 3, 'prd': 'plans/b-prd.md'}, ROOT),
             2: lineage_entry({}, ROOT),
             3: lineage_entry({'prd_path': 'plans/a-prd.md'}, ROOT),
         }
-        assert attribute(datum.value)[0][3].prd == 'plans/a-prd.md'
-        assert datum.value[1].own_prd == PrdKey('plans/b-prd.md')
+        assert attribute(datum.value.entries)[0][3].prd == 'plans/a-prd.md'
+        assert datum.value.entries[1].own_prd == PrdKey('plans/b-prd.md')
         [call] = _projected_calls(canned)
         assert call['args']['fields'] == [
-            'id', *(f'metadata.{key}' for key in LINEAGE_METADATA_KEYS),
+            'id', 'status', *(f'metadata.{key}' for key in LINEAGE_METADATA_KEYS),
         ]
+
+    async def test_the_index_carries_each_tasks_status_as_of_the_read(
+        self, dummy_client, dummy_config,
+    ):
+        async def _answer(client, url, tool, args, **kwargs):
+            return {'tasks': [
+                {'id': '1', 'status': 'pending', 'metadata': {}},
+                {'id': '2', 'status': 'done', 'metadata': {'prd_path': 'plans/a-prd.md'}},
+                {'id': '3', 'metadata': {}},
+            ]}
+
+        with patch('dashboard.data.tasks.mcp_tool_call', new=_answer):
+            datum = await acquire_lineage(dummy_client, dummy_config, ROOT, now=T0)
+
+        assert datum.value is not None
+        assert dict(datum.value.statuses) == {1: 'pending', 2: 'done'}
+        assert set(datum.value.entries) == {1, 2, 3}
+        assert isinstance(datum.value.statuses, MappingProxyType)
+        assert isinstance(datum.value.entries, MappingProxyType)
+
+    async def test_a_served_value_keeps_its_identity_within_the_ttl(
+        self, dummy_client, dummy_config,
+    ):
+        """prd_view._attributed_for memoises on the entries object's identity."""
+        canned = CannedMCP(_rows())
+        with patch('dashboard.data.tasks.mcp_tool_call', new=canned):
+            first = await acquire_lineage(dummy_client, dummy_config, ROOT, now=T0)
+            again = await acquire_lineage(
+                dummy_client, dummy_config, ROOT, now=T0 + timedelta(seconds=1),
+            )
+        assert first.value is not None and again.value is not None
+        assert again.value is first.value
+        assert again.value.entries is first.value.entries
 
     async def test_a_value_within_its_ttl_is_served_without_a_read(
         self, dummy_client, dummy_config,
@@ -282,6 +329,28 @@ class TestAcquireLineage:
             )
         assert landed.state is DatumState.FRESH
         assert landed.as_of == T0
+        assert len(_projected_calls(canned)) == 1
+
+    async def test_a_read_that_outlives_its_request_wait_is_counted_and_joined(
+        self, dummy_client, dummy_config, monkeypatch,
+    ):
+        monkeypatch.setattr(task_lineage, 'LINEAGE_REQUEST_WAIT_SECONDS', 0.05)
+        canned = CannedMCP(_rows())
+        release = asyncio.Event()
+
+        async def held(client, url, tool, args, **kwargs):
+            await release.wait()
+            return await canned(client, url, tool, args, **kwargs)
+
+        with patch('dashboard.data.tasks.mcp_tool_call', new=held):
+            before = served_read.unanswered_wait_count()
+            pending = await acquire_lineage(dummy_client, dummy_config, ROOT, now=T0)
+            assert pending.state is DatumState.UNKNOWN
+            assert served_read.unanswered_wait_count() == before + 1
+            release.set()
+            assert await served_read.join_outlived_waits() == (f'the lineage read for {ROOT}',)
+            landed = await acquire_lineage(dummy_client, dummy_config, ROOT, now=T0)
+        assert landed.state is DatumState.FRESH
         assert len(_projected_calls(canned)) == 1
 
     async def test_a_hung_read_ends_on_its_budget_and_frees_the_slot(

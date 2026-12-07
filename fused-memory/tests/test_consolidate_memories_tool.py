@@ -28,7 +28,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pydantic_core
 import pytest
 from _fm_helpers import MCP_SAFE_RESPONSE_CHARS
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 import fused_memory.server.tools as tools_module
 from fused_memory.config.schema import Mem0UpdateConfig
@@ -38,7 +37,7 @@ from fused_memory.server.tools import create_mcp_server
 from fused_memory.server.topic_cluster_store import TopicClusterStore
 from fused_memory.services.memory_service import DescendantScan
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 PROJECT_ID = 'dark_factory'
 # On the default allowlist for both mem0_update arms, so no case here can
@@ -1674,6 +1673,8 @@ class TestTheDeleteArmStampsATombstone:
         assert kwargs['deleting_run_id'] == RUN_ID
         # The REVERSE pointer: where the content went.
         assert kwargs['absorbed_by'] == CANONICAL
+        # WHO issued the delete (task 4861), beside the closed `deleter` tag.
+        assert kwargs['deleting_agent_id'] == AGENT
         assert [v['id'] for v in args[2]] == SUPERSEDES
         for victim in args[2]:
             # Pinned end-to-end against the REAL read shape: `metadata` is the

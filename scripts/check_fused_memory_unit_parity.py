@@ -38,8 +38,8 @@ Design notes
   runs under a plain python3 with no environment set up.
 - Required directives are an explicit curated allow-list of host-INVARIANT safety
   switches. They are NOT auto-derived from the template, because some template lines
-  are host-specific (e.g. Environment=...PREDONE_HOOK...) and would produce false
-  drift alarms on other machines. Their Environment= part is
+  are host-specific (e.g. ExecStartPre= lines carrying host paths) and would produce
+  false drift alarms on other machines. Their Environment= part is
   ``systemd_unit_parity.py::ENV_POLICY``'s required projection.
 - --fix only APPENDS missing directives; it never removes or reorders existing lines.
   This preserves intentionally host-specific lines (e.g. extra
@@ -61,14 +61,19 @@ Design notes
   3750), so removal has owners with preconditions
   (scripts/remove-lms-arm-worktree-dropin.sh is the precedent) that a
   general-purpose parity checker has no business re-implementing.
+- A drop-in that a ``KNOWN_DROPIN_RECOGNISERS`` entry recognises (a project's
+  own pre-done hook, task 13021) is reported on a ``[known-dropin]`` line and
+  is not a finding; every other drop-in is an ``[override]``.
 """
 
 import argparse
+import dataclasses
 import pathlib
 import re
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from typing import Final
 
 # A bare module-name import, the same mechanism the three sibling checkers use
 # — do not add a path shim. It resolves in BOTH contexts this script runs in:
@@ -84,7 +89,10 @@ from systemd_unit_parity import (
     UnitFamily,
     emit,
     emit_block,
+    environment_assignments,
+    environment_words,
     find_dropins,
+    parse_unit_directives,
 )
 
 # ---------------------------------------------------------------------------
@@ -397,6 +405,124 @@ _OVERRIDE_TAIL: tuple[str, ...] = (
 )
 
 
+# A project's pre-done hook is a host-local setting the PROJECT owns, so its
+# installer writes it into its own drop-in instead of the committed template.
+# fused-memory/src/fused_memory/middleware/pre_done_hook.py::resolve_hook_command
+# reads the same name: this prefix plus the project id upper-cased.
+PREDONE_HOOK_VARIABLE_PREFIX: Final = "FUSED_MEMORY_PREDONE_HOOK_"
+_PREDONE_HOOK_DROPIN_PREFIX = "predone-hook-"
+_DROPIN_SUFFIX = ".conf"
+# The shape shared/src/shared/project_id.py::normalize_project_id gives an id
+# that can end an environment variable name. A file name spelling the id any
+# other way names a variable fused-memory never reads.
+_NORMALISED_PROJECT_ID = re.compile(r"[a-z0-9_]+")
+
+
+@dataclasses.dataclass(frozen=True)
+class KnownDropin:
+    """A drop-in whose whole content is a contract this checker recognises."""
+
+    path: pathlib.Path
+    description: str
+
+
+@dataclasses.dataclass(frozen=True)
+class DropinClassification:
+    """The applying drop-ins, split into recognised ones and overrides, in listing order."""
+
+    known: tuple[KnownDropin, ...]
+    unrecognised: tuple[pathlib.Path, ...]
+
+
+def recognise_predone_hook_dropin(path: pathlib.Path, text: str) -> KnownDropin | None:
+    """Recognise ``predone-hook-<project_id>.conf`` setting only that project's hook.
+
+    The file name must spell the id already normalised, so the variable it
+    names is the one fused-memory reads. The whole content must be one
+    ``[Service]`` section holding exactly one ``Environment=`` line that is a
+    single word assigning that variable. A second line is refused even when
+    it assigns nothing, because an empty ``Environment=`` resets the unit's
+    whole environment. An unquoted command with spaces is refused too, because
+    systemd would keep only its first word as the hook.
+    """
+    variable = _predone_hook_variable(path)
+    if variable is None or not _assigns_only(text, variable):
+        return None
+    return KnownDropin(path, f"project-owned pre-done hook, sets only {variable}")
+
+
+def _names_a_predone_hook(path: pathlib.Path) -> bool:
+    return path.name.startswith(_PREDONE_HOOK_DROPIN_PREFIX) and path.name.endswith(_DROPIN_SUFFIX)
+
+
+def _predone_hook_variable(path: pathlib.Path) -> str | None:
+    """The hook variable a ``predone-hook-<project_id>.conf`` name names, or None."""
+    if not _names_a_predone_hook(path):
+        return None
+    project_id = path.name[len(_PREDONE_HOOK_DROPIN_PREFIX):-len(_DROPIN_SUFFIX)]
+    if not _NORMALISED_PROJECT_ID.fullmatch(project_id):
+        return None
+    return PREDONE_HOOK_VARIABLE_PREFIX + project_id.upper()
+
+
+def _assigns_only(text: str, variable: str) -> bool:
+    """True when *text* is one ``[Service]`` section whose one ``Environment=`` word assigns *variable*."""
+    directives = parse_unit_directives(text)
+    if list(directives) != [SERVICE_SECTION]:
+        return False
+    service = directives[SERVICE_SECTION]
+    if list(service) != ["Environment"] or len(service["Environment"]) != 1:
+        return False
+    [line] = service["Environment"]
+    if len(environment_words(line)) != 1:
+        return False
+    assigned = [var for var, _ in environment_assignments(directives, SERVICE_SECTION)]
+    return assigned == [variable]
+
+
+# The one list of drop-in contracts this checker recognises; each recogniser
+# returns None for a drop-in that is not its kind.
+KNOWN_DROPIN_RECOGNISERS: tuple[Callable[[pathlib.Path, str], KnownDropin | None], ...] = (
+    recognise_predone_hook_dropin,
+)
+
+
+def classify_dropins(dropins: Sequence[pathlib.Path]) -> DropinClassification:
+    """Split *dropins* into those a KNOWN_DROPIN_RECOGNISERS entry recognises and the rest.
+
+    A drop-in that cannot be read as UTF-8 is unrecognised, so it is still
+    reported as an override.
+    """
+    known: list[KnownDropin] = []
+    unrecognised: list[pathlib.Path] = []
+    for dropin in dropins:
+        recognised = _recognise_dropin(dropin)
+        if recognised is None:
+            unrecognised.append(dropin)
+        else:
+            known.append(recognised)
+    return DropinClassification(tuple(known), tuple(unrecognised))
+
+
+def _recognise_dropin(dropin: pathlib.Path) -> KnownDropin | None:
+    try:
+        text = dropin.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    for recogniser in KNOWN_DROPIN_RECOGNISERS:
+        recognised = recogniser(dropin, text)
+        if recognised is not None:
+            return recognised
+    return None
+
+
+_PREDONE_HOOK_CONTRACT_MISS = (
+    "    named as a project's pre-done hook, but not that contract: fix the file "
+    "as OPERATIONS.md §\"A project's pre-done hook (fused-memory drop-in)\" "
+    "describes, and do not move the hook into the committed template."
+)
+
+
 def _report_override(
     installed_path: pathlib.Path, dropins: list[pathlib.Path]
 ) -> None:
@@ -409,10 +535,20 @@ def _report_override(
             "was compared, but the EFFECTIVE configuration was NOT verified by "
             "that comparison:"
         ),
-        entries=[f"  {dropin}" for dropin in dropins],
+        entries=_override_entries(dropins),
         tail=_OVERRIDE_TAIL,
         out=sys.stdout,
     )
+
+
+def _override_entries(dropins: list[pathlib.Path]) -> list[str]:
+    """One line per drop-in, each hook-named one followed by where its contract is stated."""
+    entries = []
+    for dropin in dropins:
+        entries.append(f"  {dropin}")
+        if _names_a_predone_hook(dropin):
+            entries.append(_PREDONE_HOOK_CONTRACT_MISS)
+    return entries
 
 
 # ---------------------------------------------------------------------------
@@ -448,7 +584,7 @@ def main(argv: Sequence[str]) -> int:
     """Parse args and run parity check (and optional fix); return a ParityExit.
 
     systemd_unit_parity.py::ParityExit is the one statement of what each code
-    means — a drop-in alone is FINDING, never PARITY.
+    means — an unrecognised drop-in alone is FINDING, never PARITY.
     """
     parser = argparse.ArgumentParser(
         description="Verify/fix parity of installed fused-memory systemd unit."
@@ -492,9 +628,11 @@ def main(argv: Sequence[str]) -> int:
     # membership comparison above. `--installed` names a FILE here (the three
     # sibling checkers take an installed-DIR), so the drop-in directory is
     # derived from it rather than passed in.
-    dropins = find_dropins(installed_path.parent, installed_path.name)
-    if dropins:
-        _report_override(installed_path, dropins)
+    classification = classify_dropins(find_dropins(installed_path.parent, installed_path.name))
+    for known in classification.known:
+        _log(f"[known-dropin] {known.path}: {known.description}")
+    if classification.unrecognised:
+        _report_override(installed_path, list(classification.unrecognised))
 
     # Also verify that the template itself is not drifted (self-sanity check).
     if template_path.exists():
@@ -506,7 +644,7 @@ def main(argv: Sequence[str]) -> int:
             )
 
     if not drift:
-        if dropins:
+        if classification.unrecognised:
             # NOT parity, and deliberately not exit 0: the required directives
             # all matched, but what this run could not establish is that the
             # EFFECTIVE configuration matches. Reporting `[ok] ... parity` here
@@ -547,9 +685,9 @@ def main(argv: Sequence[str]) -> int:
             )
             return ParityExit.FINDING
 
-        # An override is neither synthesizable nor removable HERE, so a --fix
-        # run that repaired everything it could must still decline to report
-        # success. The repair was real and is kept; what it cannot establish is
+        # An unrecognised drop-in is neither synthesizable nor removable HERE,
+        # so a --fix run that repaired everything it could must still decline
+        # to report success. The repair was real and is kept; what it cannot establish is
         # that the values it just wrote are the ones that would take effect,
         # because the drop-in lives in a DIFFERENT FILE and systemd merges it
         # over them at load time. Reporting 0 would be the checker
@@ -563,7 +701,7 @@ def main(argv: Sequence[str]) -> int:
         # from the residual-drift report just above: they share exit 1 but send
         # the operator to different places (hand-add a host-specific directive
         # vs. inspect and remove a drop-in).
-        if dropins:
+        if classification.unrecognised:
             return ParityExit.FINDING
         return ParityExit.PARITY
 

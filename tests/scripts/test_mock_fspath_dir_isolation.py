@@ -10,29 +10,18 @@ from __future__ import annotations
 
 import os
 import subprocess
-import sys
 from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, NonCallableMagicMock
 
 import pytest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
-
-REPO_ROOT = Path(__file__).resolve().parents[2]
-# APPEND, never insert(0, ...): the repo root must stay LAST on sys.path or the
-# subproject directories (orchestrator/, shared/, ...) resolve as namespace
-# packages shadowing their own src/<pkg>/ — the failure the root conftest.py
-# docstring exists to prevent.
-if str(REPO_ROOT) not in sys.path:
-    sys.path.append(str(REPO_ROOT))
-
-from nested_pytest_session import (  # noqa: E402  # debt: task 6997
-    binding_conftest,
+from nested_pytest_session import (
+    arming_conftest,
     run_nested_pytest,
 )
 
-import df_pytest_isolation  # noqa: E402  # debt: task 6997
-from df_pytest_isolation import (  # noqa: E402  # debt: task 6997
+import df_pytest_isolation
+from df_pytest_isolation import (
     MOCK_FSPATH_ROOT_NAMES,
     STDLIB_MOCK_CLASSES,
     fixture_marker,
@@ -41,7 +30,8 @@ from df_pytest_isolation import (  # noqa: E402  # debt: task 6997
     mock_fspath_root_names,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+REPO_ROOT = Path(__file__).resolve().parents[2]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 # Reached through the module, never imported: importing a fixture into a test
 # module registers it there and would shadow the wiring under test.
@@ -154,7 +144,13 @@ class TestMockDerivedStrayDirReason:
 
 
 class TestTheGuardFixtureIsArmed:
-    """Shape pinned structurally; ``tests/scripts`` itself does not bind the guard."""
+    """Shape pinned structurally; ``tests/scripts`` inherits the binding from the repo-root conftest.py."""
+
+    def test_it_is_live_in_this_run(self, request: pytest.FixtureRequest) -> None:
+        assert _GUARD_NAME in request.fixturenames, (
+            f'{_GUARD_NAME} is not active for tests/scripts. Bind it in the '
+            'repo-root conftest.py, which tests/scripts inherits.'
+        )
 
     def test_the_fixture_exists(self) -> None:
         assert hasattr(df_pytest_isolation, _GUARD_NAME), (
@@ -236,7 +232,7 @@ def _nested_run(
 ):
     source = f'import os\nfrom pathlib import Path\n{imports}\n\ndef test_leaks():\n{body}\n'
     return run_nested_pytest(root, {
-        'conftest.py': binding_conftest(_GUARD_NAME),
+        'conftest.py': arming_conftest(_GUARD_NAME),
         'test_x.py': source,
         **(extra_files or {}),
     })
@@ -254,6 +250,7 @@ def _guard_message_for(tree: Path) -> str:
 class TestTheGuardFailsTheRun:
     """What the guard does to a real nested session whose test leaks a tree."""
 
+    @pytest.mark.large
     @pytest.mark.parametrize('mock_class', ['AsyncMock', 'MagicMock'])
     def test_a_leaked_tree_fails_the_run_and_is_removed(
         self, tmp_path: Path, mock_class: str,
@@ -281,6 +278,7 @@ class TestTheGuardFailsTheRun:
             f'stdout={result.stdout!r} stderr={result.stderr!r}'
         )
 
+    @pytest.mark.large
     def test_a_clean_test_exits_zero(self, tmp_path: Path) -> None:
         """Non-vacuity control: the identical harness, minus the leak."""
         result = _nested_run(tmp_path / 'clean', '    pass')
@@ -290,6 +288,7 @@ class TestTheGuardFailsTheRun:
             f'stdout={result.stdout!r} stderr={result.stderr!r}'
         )
 
+    @pytest.mark.large
     def test_unrelated_dirs_survive_and_pass(self, tmp_path: Path) -> None:
         """The guard is narrow: it destroys nothing it does not own."""
         root = tmp_path / 'unrelated'
@@ -310,6 +309,7 @@ class TestTheGuardFailsTheRun:
             f'the guard deleted data/. stdout={result.stdout!r} stderr={result.stderr!r}'
         )
 
+    @pytest.mark.large
     def test_a_tree_present_before_the_test_is_not_blamed(self, tmp_path: Path) -> None:
         """A stale tree is not this test's leak, and is not the guard's to delete."""
         root = tmp_path / 'stale'
@@ -324,6 +324,7 @@ class TestTheGuardFailsTheRun:
             f'stdout={result.stdout!r} stderr={result.stderr!r}'
         )
 
+    @pytest.mark.large
     def test_only_the_tree_that_appeared_is_blamed(self, tmp_path: Path) -> None:
         root = tmp_path / 'stale-and-new'
         result = _nested_run(

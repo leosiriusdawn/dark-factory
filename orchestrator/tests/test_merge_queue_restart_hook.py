@@ -19,9 +19,11 @@ import asyncio
 import contextlib
 import dataclasses
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from _git_fixtures import seed_repo
 from _live_merge_worker import REAL_GIT_MERGE_RESULT_TIMEOUT, running_merge_worker
 from _merge_lane_fakes import (
     FakeVerifier,
@@ -45,26 +47,16 @@ from orchestrator.merge_lane.worker import (
     SpeculativeMergeWorker,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Fixtures — mirror test_merge_queue.py
 # ---------------------------------------------------------------------------
 
 
-async def _setup_repo(repo: Path) -> None:
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
-
-
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_repo(repo))
-    return repo
+    return seed_repo(tmp_path / 'repo')
 
 
 @pytest.fixture
@@ -240,6 +232,12 @@ async def _wait_for_finalizing_head_mid_advance(
         f'{req.request_id} never reached the finalize-head FINALIZING '
         f'(mid-advance) state'
     )
+
+
+def _pending_tasks() -> set[asyncio.Task[Any]]:
+    """Every not-done task on the running loop other than the caller's own."""
+    current = asyncio.current_task()
+    return {t for t in asyncio.all_tasks() if t is not current and not t.done()}
 
 
 # ---------------------------------------------------------------------------
@@ -610,7 +608,8 @@ async def test_cancelled_owned_request_is_kept_in_the_journal(
 
     A cancellation carries no MergeOutcome at all, so it is the one case with
     no outcome-carrying end-to-end driver; it is reached here by cancelling a
-    real enqueued request while its verify hangs.
+    real enqueued request while its verify hangs. The worker is then stopped
+    gracefully, so nothing it started outlives the test.
     """
     store = MergeQueueStore(tmp_path / 'data' / 'orchestrator' / 'merge_queue.json')
     wt = await _make_branch_with_file(
@@ -620,14 +619,18 @@ async def test_cancelled_owned_request_is_kept_in_the_journal(
 
     block_event = asyncio.Event()  # never set: the verify hangs so the worker keeps ownership
     queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
+    verifier = FakeVerifier(default=hangs_until(block_event))
     worker = SpeculativeMergeWorker(
-        git_ops, queue, merge_store=store,
-        verifier=FakeVerifier(default=hangs_until(block_event)),
+        git_ops, queue, merge_store=store, verifier=verifier,
     )
-    worker_task = asyncio.create_task(worker.run())
-    try:
+    async with running_merge_worker(worker):
         await queue.put(req)
         await _wait_for_finalizing_head(worker, store, req)
+        await wait_responsive(
+            verifier.await_entry(),
+            timeout=REAL_GIT_MERGE_RESULT_TIMEOUT,
+            label='cancelled-kept verify to hang inside the fake verifier',
+        )
 
         req.result.cancel()
         await asyncio.sleep(0)
@@ -637,10 +640,11 @@ async def test_cancelled_owned_request_is_kept_in_the_journal(
             f'a cancelled request must be KEPT so the next boot can re-enqueue '
             f'it; ids={ids}'
         )
-    finally:
-        worker_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await worker_task
+
+    leftover = _pending_tasks()
+    assert not leftover, (
+        f'tasks outlived the stopped worker: {sorted(map(repr, leftover))}'
+    )
 
 
 # ---------------------------------------------------------------------------

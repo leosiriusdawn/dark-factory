@@ -15,6 +15,8 @@ provenance of the studies they cite, not live counts.
 
 > **Amended 2026-11-10** (A5, Leo): a remote runner replays through a view the dispatcher ships; 'a remote runner without a registry always misses' no longer describes the design. See § Amendment — 2026-11-10.
 
+> **Amended 2026-12-06** (task 9027, Leo ruling 2026-12-06): module keys do not cover every path a member module's tests read, and the audit cannot charge per-test replays; see § Pre-conditions for activating.
+
 ## Goal
 
 A verify replays a recorded green verdict for every **unit** whose inputs are
@@ -365,6 +367,52 @@ result at verdict time, not at landing, so nothing in 5036's Appendix A is touch
   the lane's `_file_blocker_escalation` pattern naming the two leaks. Re-enable is an
   operator action (config or `resolve_issue`), recorded.
 - Non-attributable audit reds (main was red anyway) take the existing path, untouched.
+- *Amendment — 2026-12-04 (Leo ruling 2 on gate 10458, task 12491).* The audit's
+  confirm reruns only the detect's failing tests, as `audit-run <module>::<node id> ...`
+  (`LaneCommand.confirm_appends_ids`), each module in the merge gate's serial
+  isolated-rerun form (`verify.py::_node_id_test_config`). The detect still audits
+  every landed head in full. For a failure in a fully measured session, leak coverage
+  is unchanged: a test that fails in the full audit but passes in isolation is cleared
+  and becomes flake debt, which is what the merge gate's own isolated-rerun suppression
+  does with such a failure uncached. So a `cache_hit` on that unit did not change the
+  merge outcome, and no attributable leak is hidden. A session that an xdist worker
+  death truncated is the exception. The gate reruns nothing there and holds the merge
+  red (`verify.py::_unmeasured_session_reason`, `session_truncated`). The audit's
+  detect names the crashed test as failed, and the narrowed confirm can clear it
+  serially, so such a hit goes unattributed. The whole-audit confirm this replaces
+  cleared it the same way whenever its rerun's workers survived. Ticket
+  tkt_0RXTHJB01XSP3W54C2VN0QC9VR decides whether the audit should print it as
+  inconclusive. BEFORE, from `scripts/offline_lane_soak_report.py`'s `sub_run_hours`
+  figure over 2026-11-24T00:00Z..2026-12-04T23:03Z (263 h): 98 detects, 140.3 h
+  (mean 1.43 h); 43 intersected confirms, 68.6 h (mean 1.60 h); duty 79.4%, of which
+  the confirms are 26.1%. A narrowed confirm of four real failing ids across three
+  modules took 139 s at load average ~150, 99 s of it the tree's provision; at that
+  cost the duty projects to about 54%. The AFTER figure is appended here by the
+  follow-up of ticket tkt_0RXP05XRWPKTDJCBES7F47S4YD, from the same figure, starting
+  at the first pass whose `outcome.mode` is `narrowed`.
+- *Amendment — 2026-12-06 (task 9094).* The audit command also runs each module's
+  lint and type leg verbatim, serially after every test leg, with the test leg's env
+  and timeout. A red leg names no test, so it prints as one node,
+  `<module>::__leg__.py::<leg>` (`verify_cache/audit_nodes.py::LegNode`). The node
+  carries `.py::` because the lane reads a detect's failures through
+  `verify.py::parse_pytest_failures`, whose FAILED surface needs it; a bare
+  `<module>::<leg>` would read as a red naming no test. `audit.py` attributes that
+  node to `module:<prefix>:<leg>`, so a leak evicts only that leg's entries. The
+  narrowed confirm reruns the whole named leg, which has no per-test narrowing; a
+  module declaring no command for that leg is unrunnable (`no_such_leg`). A leg that
+  times out or is killed names no failure and withholds the summary, as a test module
+  does. So does a leg exiting anything but 0 or 1
+  (`verify_cache/audit_run.py::LEG_VIOLATIONS_FOUND`), although the merge gate reads
+  every non-zero exit as red: ruff, pyright and the lint helper scripts exit 1 for
+  violations found and 2 or more when they checked nothing, as does uv's failed spawn.
+  A leak is an accusation that can trip the kill switch, and a lane-tree toolchain
+  fault reproduces deterministically in the confirm, so without this one fault hitting
+  two replayed legs would disable the cache. Residual: an uncaught exception in a
+  Python helper script also exits 1, and still reads as a red leg. Why the legs are
+  audited at all: `merge_lane/gates.py::_type_covered_modules` counts a replayed type unit
+  as coverage, and 117 of 183 replayable units in merge verifies from 2026-12-03 to
+  2026-12-06 were lint or type units (measured while planning task 9094), so an
+  unaudited leg leak would go unseen.
 
 ### Modes and rollout
 
@@ -376,6 +424,9 @@ would have landed). Spurious reds (infra kill, worker crash, deploy clock, known
 flake) do not block the flip; they are the classes the 09-14 study measured at ~4% of
 runs. After the merge role is `on`, the audit is the net; for the task role the net is
 the full-breadth gate itself.
+
+*Amendment — 2026-12-06 (task 9027).* The merge role's flip also weighs the member-module
+key-input gap recorded in § Pre-conditions for activating.
 
 ## Resolved design decisions
 
@@ -452,6 +503,81 @@ the full-breadth gate itself.
   hole on the un-cached path.
 - Coverage tooling present in the workspace venv (verified: coverage 7.13.5,
   pytest-cov 7.1.0, xdist 3.8.0, CPython 3.13.9). No novel substrate otherwise.
+- *Amendment — 2026-12-06 (task 9027; Leo ruling 2026-12-06 on the verify-cache per-test
+  investigation).* Open at activation; recorded before `merge_mode` goes `on`.
+  - **Key-input gap: member-module keys miss paths their tests read (task 5652).**
+    - *What the key holds.* A module inside a uv workspace member is keyed on its subtree and
+      the dirs its clauses run in, its workspace dependency closure, every root-level blob, the
+      paths its command names, the spec and the toolchain (`verify_cache/keys.py::unit_input_paths`,
+      `verify_cache/keys.py::module_unit_keys`). These are derived from the plan, the tree and
+      the workspace graph, not traced from what the run reads, so a test that reads a tracked
+      path outside them (`docs/`, `skills/`, `hooks/`, `plans/`) can replay stale. A module in
+      no workspace member keys the whole tree, so `scripts`, `tests/scripts` and
+      `tests/repo_guards` cannot have the gap.
+    - *(a) Size* at HEAD `5d003056b2` (2026-12-06), in test files reading outside their key. By
+      static scan: orchestrator ≥24 of 1,370, fused-memory ≥34 of 906, dashboard ≥4 of 166,
+      shared 1–2 of 245. Observed by the record-mode observer on a scratch copy: escalation 10
+      of 95, client-feed 2 of 43, cockpit 0 of 30. From its recordings: sampler 1 test of 385.
+      Static counts are floors: where calibrated against the observer, the scan found about half.
+    - *(b) Impact so far:* 0 stale replays in 404 log-mode module test would-replays,
+      2026-11-24 to 12-06, a 95% upper bound of about 0.7% per replayed unit; the 4
+      `ran_red`-with-evidence units were flake-suppressed reds. Compare 18 such escapes in 684
+      gates on 09-16 (§ Background), before δ (task 5654) moved the whole-tree guards into
+      `tests/repo_guards`.
+    - *(c) What closes it.* δ narrowed the gap but did not close it. The per-test recordings
+      (ζ1/ζ2) do not close it: per-test keys are consulted only when the module test unit
+      decides MISS or WOULD_HIT (`verify_cache/replay.py::_tests_decided_one_by_one`), and the
+      stale case is a module HIT, which replays the whole leg. Nothing checks a hit before
+      landing beyond integrity (`verify_cache/recorder.py::consume_replayed`: a live entry
+      backs the replay and cites the same evidence event).
+    - *(d) Detection after landing*, one of two ways. A later landing that touches the module's
+      keyed inputs runs the test red, and the main-health probe files a blocking
+      `preexisting_main_break` (`merge_lane/main_health_probe.py::file_main_health_escalation`).
+      Or the verify-cache-audit lane catches it: since the record leg joined the offline-lane
+      pass on 2026-12-05, audit passes start every 7–10 h, detect takes about 2–2.7 h and
+      confirm about 2.2–2.8 h. A stale replay is therefore confirmed from about 4 h after
+      landing (a landing just before a pass starts) to about 15.5 h (one just after), about
+      9 h on average; the ruling's 9–15 h is the average-to-worst span.
+    - *Role scope.* The gap reaches main only through the merge role; while `merge_mode` is not
+      `on`, a task-role replay still meets the full-breadth gate (A3). Whether the merge role
+      may go `on` with this residual open is decided at the flip, against (a) and (b); no leaf
+      of this PRD closes it before landing.
+  - **Orchestrator code identity in every key (task 5652; chosen by γ, task 5653).**
+    - *Why it is keyed.* `verify_cache/toolchain.py::ToolchainFingerprint` requires
+      `orchestrator_code`, the identity of the code that rewrites, runs and judges the legs.
+      That code is not in a non-DF target's tree, and for DF the running copy is not the tree
+      under verify.
+    - *What γ passes.* The dispatcher: its deployed sha (`verify_cache/replay.py::_deployed_code`
+      over `deployed_sha.py::DeployedSha`); no captured sha, an indeterminate sha, or dirty
+      wire-path edits at import makes the decision Unavailable, so the unit runs. A runner: the
+      HEAD of its gate checkout (`verify_cache/replay.py::_gate_checkout_code`), the code the
+      dispatcher's handshake pins.
+    - *What the record lane passes* (ζ1, A3, task 5656): the recorded head's sha
+      (`verify_cache/record_run.py::_recorded_tree`). Of the toolchain, a recording's liveness
+      compares only the interpreter and the `uv.lock` blob, besides its 30-day age limit
+      (`verify_cache/recording.py::_dead_reason`), so it survives a redeploy, but every
+      per-test key carries the current toolchain (`verify_cache/keys.py::test_unit_key`), so
+      per-test entries start over with each new identity, as module entries do.
+    - *Rejected alternative:* a hash of the verify-layer modules. It would invalidate keys less
+      often, but it is unsound if a relevant module is left out.
+    - *Hit-rate cost*, measured on the registry at 2026-12-06T21:16Z: 6 code identities in 12.7
+      days; of the 8,835 module entries, 24 (0.3%) re-earned a green whose every other key
+      input equalled a green under an earlier identity.
+    - *Why the cost is small.* Every module key also carries every root-level blob
+      (`verify_cache/tree_objects.py::root_blobs`: `CLAUDE.md`, `OPERATIONS.md`, `CHANGELOG.md`
+      and the rest), which changes keys far more often than a redeploy does. The redeploy
+      cadence is 72 h by design (`OPERATIONS.md` §8), not the ~8 h assumed when task 5652
+      raised this.
+  - **Audit attribution holes (Leo ruling 2026-12-06).**
+    - An audit head that is a direct-to-main commit (19 of 104 heads, 2026-11-24 to 12-06) has
+      no consumed rows, so nothing is charged or evicted.
+    - `verify_cache/audit.py::attribute` maps every failure to a module unit
+      (`verify_cache/audit.py::_unit_of`), so per-test replays consumed as `test:<nodeid>` are
+      never charged, evicted or counted toward the kill switch. That contradicts decision 3's
+      tier-agnostic audit.
+    - Owner: follow-up ticket `tkt_0RXV3HPME3662GT17167Z4CPTY` (filed by task 9027). It also
+      owns § Per-test tier's claim that keys "self-heal on every miss", which the 2026-12-06
+      per-test investigation reported false.
 
 ## Cross-PRD relationship (G4)
 
@@ -460,7 +586,7 @@ the full-breadth gate itself.
 | `plans/merge-lane-quality-prd.md` (5036 ζ2 relocation) | consumes | `_run_unscoped_typechecks` consult (γ); cite by symbol, land on the package if 5036 has landed | this PRD (γ) | queued |
 | `plans/integration-test-lane-prd.md` (offline lane) | consumes | `LaneCommand` entry + red-handler hook into `audit.py` | this PRD (ε); lane engine untouched | queued |
 | Task 4226 | consumes | confirmed-red set parse | 4226 | pending (blocks ε) |
-| Task 5410 (task-leg disjoint-rebase skip) | parallel | both read `rebase_verify_cost`; per-test tier subsumes 5410's predicate | 5410 stays; retirement note in θ | wired |
+| Task 5410 (task-leg disjoint-rebase skip) | parallel | both read `rebase_verify_cost`; per-test tier subsumes 5410's predicate | 5410 cancelled as superseded (task 6580 removed its site; predicate never fired); ζ2 owns green reuse | cancelled 2026-10-09 |
 | Task 5294 (duplicate pyright leg) | absorbed | executed-or-replayed plan consult | this PRD (γ) | close as superseded at γ landing |
 | Task 5409 (NULL tip_sha) / 2752 checkpoint | parallel | tip checkpoint remains for task-leg redispatch; registry is a superset | 5409 stays | wired |
 | `plans/flake-ledger-prd.md` / 5492 | consumes | `flake_suppression` on `VerifyResult` read by admission | flake ledger owns; this PRD reads | wired |
@@ -670,6 +796,7 @@ points with an injected registry path.
 | 22 | a green serves across hosts (A6) | entry for `alpha` recorded on the dispatcher host only; first R's keyed inputs are equal, then R's interpreter version differs | equal inputs: R's result lists `alpha` legs `cache_hit` with that entry's evidence id and the dispatcher wrote `consumed`; differing toolchain: R misses `alpha` and its green becomes a second entry |
 | 23 | the dispatcher's mode wins (A5.2) | role mode `log`, remote mode `on`, R's own config says `on` | R runs every unit; units read `would_hit`; nothing is consumed |
 | 24 | an unbacked hit is no verdict (I9) | entry shipped to R, then evicted before R answers | R's result is refused as a no-verdict naming the unit and key; the re-dispatch ships a view without the entry and the unit runs |
+| 25 | audit leak on a lint or type leg → evict + fix task | landing consumed alpha's lint (or type) entry E, its leg reading an input E's key misses; audit red on that leg | E evicted, alpha's test entry kept; fix task names `alpha::__leg__.py::<leg>` and carries the leak record; streak 1 |
 
 ## Decomposition plan
 

@@ -103,6 +103,16 @@ class GetTasksResult(TypedDict):
     tasks: list[dict]
 
 
+class TaskPageResult(TypedDict):
+    """DTO for ``get_task_page`` — one id-ordered window of ``get_tasks`` rows.
+
+    ``total`` counts every task the statuses filter admits, not just this page.
+    """
+
+    tasks: list[dict]
+    total: int
+
+
 class MetadataLookupRow(TypedDict):
     """One task carrying the looked-up metadata key; ``task_id`` is an int."""
 
@@ -112,6 +122,8 @@ class MetadataLookupRow(TypedDict):
     priority: str
     updated_at: str
     matched_value: NotRequired[Any]
+    metadata: NotRequired[dict[str, Any]]
+    dependencies: NotRequired[list[int]]
 
 
 class MetadataLookupResult(TypedDict):
@@ -157,6 +169,7 @@ __all__ = [
     'SetTaskStatusResult',
     'StatusWriteNotPersistedResult',
     'TaskFactsRow',
+    'TaskPageResult',
     'UpdateTaskResult',
     'ValidateDependenciesResult',
 ]

@@ -22,6 +22,7 @@ import pytest
 from _child_processes import spawned_children
 from test_pure_stdlib_leaves import run_python_child
 
+from shared.proc_group import MalformedStatLine
 from shared.process_identity import (
     Liveness,
     ProcessIdentity,
@@ -30,9 +31,9 @@ from shared.process_identity import (
     command_name,
     liveness,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 _LIVE_BOOT_ID = Path('/proc/sys/kernel/random/boot_id')
 _FORGED_BOOT_ID = '00000000-0000-0000-0000-000000000000'
@@ -68,6 +69,16 @@ def _captured(pid: int) -> ProcessIdentity:
 def _kill_and_reap(child: subprocess.Popen) -> None:
     child.kill()
     child.wait()
+
+
+def _cat_that_has_echoed(spawn: Callable[..., subprocess.Popen]) -> subprocess.Popen:
+    """A ``cat`` that has echoed a line back, so it has returned from execve and its comm is final."""
+    child = spawn(['cat'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    assert child.stdin is not None and child.stdout is not None
+    child.stdin.write('ready\n')
+    child.stdin.flush()
+    assert child.stdout.readline() == 'ready\n'
+    return child
 
 
 def _fake_proc_root(root: Path, *, boot_id: str | None) -> Path:
@@ -166,12 +177,14 @@ def test_start_ticks_are_read_after_the_last_paren_of_comm(spawn):
     assert _captured(child.pid) == before_rename
 
 
-def test_command_name_of_a_running_and_an_exited_process(live_child):
-    assert command_name(live_child.pid) == 'sleep'
+def test_command_name_of_a_running_and_an_exited_process(spawn):
+    child = _cat_that_has_echoed(spawn)
 
-    _kill_and_reap(live_child)
+    assert command_name(child.pid) == 'cat'
 
-    assert command_name(live_child.pid) is None
+    _kill_and_reap(child)
+
+    assert command_name(child.pid) is None
 
 
 def test_absent_pid_with_visible_pid_1_is_positive_evidence_of_death(live_child, tmp_path):
@@ -249,6 +262,28 @@ def _boot_id_missing(root: Path, identity: ProcessIdentity) -> Path:
 
 _ALL_READS = ('capture', 'liveness', 'command_name')
 _STAT_READS = ('capture', 'liveness')
+_MALFORMED_STAT_ROOTS = [
+    pytest.param(
+        _malformed_stat(lambda pid: _live_stat_line(pid).replace(')', ' ')),
+        id='stat-without-paren',
+    ),
+    pytest.param(
+        _malformed_stat(lambda pid: f'{pid} (sleep) S 1 2 3\n'),
+        id='stat-too-few-fields',
+    ),
+    pytest.param(
+        _malformed_stat(lambda pid: _with_start_ticks(_live_stat_line(pid), 'soon')),
+        id='stat-start-ticks-not-a-number',
+    ),
+    pytest.param(
+        _malformed_stat(lambda pid: _with_start_ticks(_live_stat_line(pid), '-1')),
+        id='stat-start-ticks-negative',
+    ),
+    pytest.param(
+        _malformed_stat(lambda pid: _with_start_ticks(_live_stat_line(pid), '1_0')),
+        id='stat-start-ticks-underscored',
+    ),
+]
 _UNREADABLE_PROC_ROOTS = [
     pytest.param(_proc_not_mounted, _ALL_READS, id='proc-not-mounted'),
     pytest.param(_every_pid_invisible, _ALL_READS, id='hidepid-invisible'),
@@ -258,20 +293,9 @@ _UNREADABLE_PROC_ROOTS = [
         id='eacces',
         marks=pytest.mark.skipif(os.geteuid() == 0, reason='root ignores file modes'),
     ),
-    pytest.param(
-        _malformed_stat(lambda pid: _live_stat_line(pid).replace(')', ' ')),
-        _STAT_READS,
-        id='stat-without-paren',
-    ),
-    pytest.param(
-        _malformed_stat(lambda pid: f'{pid} (sleep) S 1 2 3\n'),
-        _STAT_READS,
-        id='stat-too-few-fields',
-    ),
-    pytest.param(
-        _malformed_stat(lambda pid: _with_start_ticks(_live_stat_line(pid), 'soon')),
-        _STAT_READS,
-        id='stat-start-ticks-not-a-number',
+    *(
+        pytest.param(*row.values, _STAT_READS, id=row.id, marks=row.marks)
+        for row in _MALFORMED_STAT_ROOTS
     ),
     pytest.param(_boot_id_missing, _STAT_READS, id='boot-id-missing'),
 ]
@@ -306,6 +330,22 @@ def test_unreadable_proc_raises_and_never_reads_as_dead(
             pytest.fail(f'{name} answered {answer!r} from an unreadable proc root')
         assert str(raised.value.path) in str(raised.value), name
         assert raised.value.path.is_relative_to(proc_root), name
+
+
+@pytest.mark.parametrize('build_proc_root', _MALFORMED_STAT_ROOTS)
+def test_a_malformed_stat_is_unreadable_and_chained_from_the_shared_stat_parse(
+    build_proc_root, live_child, tmp_path
+):
+    identity = _captured(live_child.pid)
+    proc_root = build_proc_root(tmp_path / 'proc', identity)
+
+    for name in _STAT_READS:
+        with pytest.raises(ProcessIdentityUnreadable) as raised:
+            _read(name, identity, proc_root)
+        cause = raised.value.__cause__
+        assert isinstance(cause, MalformedStatLine), name
+        assert cause.path == raised.value.path, name
+        assert cause.reason in raised.value.cause, name
 
 
 def test_unreadable_is_not_an_os_error():

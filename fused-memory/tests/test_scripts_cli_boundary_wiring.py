@@ -31,6 +31,8 @@ from _fm_helpers import load_script_module
 
 from fused_memory.services.write_journal import WriteJournal
 
+pytestmark = pytest.mark.medium
+
 _SCRIPTS_DIR = Path(__file__).parent.parent / 'scripts'
 _CORPUS_FIXTURE_ARCHIVE = Path(__file__).parent / 'fixtures' / 'transcript_corpus'
 _STAMP = '20260101T000000Z'
@@ -46,6 +48,7 @@ _MIGRATED_SCRIPTS = [
     ('repair_recon_citation.py', '--target-run-id'),
     ('run_write_triage_config_matrix.py', '--data-root'),
     ('duplicate_cluster_report.py', '--plan'),
+    ('sweep_episode_toolcall_xml_leak.py', '--project-id'),
 ]
 """``(script, a flag its help must show)`` for every migrated script."""
 

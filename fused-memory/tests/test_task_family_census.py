@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from _fm_helpers import pydantic_spec
+from _graph_access_fake import FakeGraphAccess
 
 from fused_memory.backends.graphiti_client import PagedRead
 from fused_memory.config.schema import FusedMemoryConfig
@@ -387,13 +388,12 @@ class TestTaskFamilyCensusIsReadOnly:
         reaches the census.
         """
         in_uuid_order = sorted(FIXTURE_ROWS, key=lambda row: row['uuid'])
-        backend = make_backend(mock_config)
         graph = make_graph_mock([
             [row['uuid'], row['name'], row['created_at'], row['edge_count'],
              row['mentions_count'], row['provenance_rank']]
             for row in in_uuid_order
         ])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'home': graph}))
 
         result = await TaskFamilyCensus(backend=backend).run(group_id='home')
 

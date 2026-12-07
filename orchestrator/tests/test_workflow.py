@@ -28,6 +28,8 @@ from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _git_fixtures import RepoSeed, seed_repo
+from _open_l1_fixtures import submit_l1
 from _orch_helpers import (
     MERGE_GATE_BARRIER_TIMEOUT,
     MOCK_WORKFLOW_PROJECT_ROOT,
@@ -46,9 +48,11 @@ from orchestrator.git_ops import WorktreeConflictError
 from orchestrator.merge_lane.gates import PlanFilesTouchedResult
 from orchestrator.merge_lane.worker import MergeOutcome, MergeRequest
 from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
+from orchestrator.rebase_drops import DroppedCommit
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import (
     StewardInterrupted,
+    StewardOutcome,
     StewardReescalatedL1,
     StewardResolved,
     StewardTerminalDecision,
@@ -59,6 +63,8 @@ from orchestrator.workflow import (
     _meta_root_for_worktree,
 )
 from orchestrator.workflow_types import PublishedStewardOutcome
+
+pytestmark = pytest.mark.medium
 
 
 def _make_workflow(*, tmp_path: Path, task_id: str = '2656') -> TaskWorkflow:
@@ -92,6 +98,7 @@ def _make_workflow(*, tmp_path: Path, task_id: str = '2656') -> TaskWorkflow:
 
     scheduler = MagicMock()
     git_ops = MagicMock()
+    git_ops.own_delta_cut = AsyncMock(return_value=None)
 
     wf = TaskWorkflow(
         assignment=assignment,
@@ -199,10 +206,12 @@ class _CheckSequence:
     def __init__(self, results: list[PlanFilesTouchedResult]) -> None:
         self.results = list(results)
         self.calls = 0
+        self.call_kwargs: list[dict] = []
 
     async def __call__(self, *args, **kwargs) -> PlanFilesTouchedResult:
         idx = min(self.calls, len(self.results) - 1)
         self.calls += 1
+        self.call_kwargs.append(kwargs)
         return self.results[idx]
 
 
@@ -393,7 +402,7 @@ class TestSubmitToMergeQueuePlanTightening:
 
         _stub_architect(wf, narrowed)
 
-        result = await wf._try_narrow_plan(['a/b/c/d/f.py'])
+        result = await wf._try_narrow_plan(PlanFilesTouchedResult(not_touched=['a/b/c/d/f.py']))
 
         assert result is True
         assert backend.blast_radius_calls == []
@@ -431,7 +440,7 @@ class TestSubmitToMergeQueuePlanTightening:
 
         _stub_architect(wf, rewrite, success=success)
 
-        result = await wf._try_narrow_plan(['pkg_b/mod/y.py'])
+        result = await wf._try_narrow_plan(PlanFilesTouchedResult(not_touched=['pkg_b/mod/y.py']))
 
         assert result is False
         await _assert_declined_pass_left_scope_untouched(wf, backend, pre)
@@ -454,7 +463,7 @@ class TestSubmitToMergeQueuePlanTightening:
         )
 
         with pytest.raises(asyncio.CancelledError):
-            await wf._try_narrow_plan(['pkg_b/mod/y.py'])
+            await wf._try_narrow_plan(PlanFilesTouchedResult(not_touched=['pkg_b/mod/y.py']))
 
         await _assert_declined_pass_left_scope_untouched(wf, backend, pre)
 
@@ -482,7 +491,7 @@ class TestSubmitToMergeQueuePlanTightening:
 
         _stub_architect(wf, candidate)
 
-        result = await wf._try_narrow_plan(['pkg_b/mod/y.py'])
+        result = await wf._try_narrow_plan(PlanFilesTouchedResult(not_touched=['pkg_b/mod/y.py']))
 
         assert result is False
         await _assert_declined_pass_left_scope_untouched(wf, backend, pre)
@@ -582,8 +591,8 @@ class TestSubmitToMergeQueuePlanTightening:
 
         invocations = _stub_architect(wf, ['b.py', 'c.py'])
 
-        first = await wf._try_narrow_plan(['a.py'])
-        second = await wf._try_narrow_plan(['a.py'])
+        first = await wf._try_narrow_plan(PlanFilesTouchedResult(not_touched=['a.py']))
+        second = await wf._try_narrow_plan(PlanFilesTouchedResult(not_touched=['a.py']))
 
         assert first is True
         assert second is False
@@ -684,6 +693,27 @@ class TestSubmitToMergeQueueCrossRepo:
         self._assert_cross_repo(outcome, events, narrow, mark_blocked)
 
 
+def _wire_plan_files_gate(wf, monkeypatch, results, *, narrowed=False):
+    """Stub the plan-files gate with *results* and the architect narrowing pass with *narrowed*; return the gate's call recorder, the event store and the _mark_blocked mock."""
+    check_seq = _CheckSequence(results)
+    monkeypatch.setattr(
+        'orchestrator.merge_lane.gates._check_plan_files_touched_in_branch',
+        check_seq,
+    )
+
+    async def fake_run(cmd, **kwargs):
+        return 0, 'fake_head_sha\n', ''
+    monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+
+    events = _RecordingEventStore()
+    wf.event_store = events
+
+    monkeypatch.setattr(wf, '_try_narrow_plan', AsyncMock(return_value=narrowed))
+    mark_blocked = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
+    wf._mark_blocked = mark_blocked  # type: ignore[method-assign]
+    return check_seq, events, mark_blocked
+
+
 @pytest.mark.asyncio
 class TestSubmitToMergeQueueStalePathMessage:
     """The failure message must not claim about the branch what it never
@@ -701,26 +731,6 @@ class TestSubmitToMergeQueueStalePathMessage:
     """
 
     _NEVER_TOUCHED_SENTENCE = 'no commit on the branch touched them'
-
-    def _wire(self, wf, monkeypatch, results):
-        """Stub the gate with *results*, record events and the block reason."""
-        check_seq = _CheckSequence(results)
-        monkeypatch.setattr(
-            'orchestrator.merge_lane.gates._check_plan_files_touched_in_branch',
-            check_seq,
-        )
-
-        async def fake_run(cmd, **kwargs):
-            return 0, 'fake_head_sha\n', ''
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
-
-        events = _RecordingEventStore()
-        wf.event_store = events
-
-        wf._try_narrow_plan = AsyncMock(return_value=False)  # type: ignore[method-assign]
-        mark_blocked = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
-        wf._mark_blocked = mark_blocked  # type: ignore[method-assign]
-        return events, mark_blocked
 
     @staticmethod
     def _reason_of(mark_blocked) -> str:
@@ -744,7 +754,7 @@ class TestSubmitToMergeQueueStalePathMessage:
             missing_from_tree=[stale],
             resolved_renames={stale: resolved},
         )
-        events, mark_blocked = self._wire(wf, monkeypatch, [result, result])
+        _, events, mark_blocked = _wire_plan_files_gate(wf, monkeypatch, [result, result])
 
         outcome = await wf._submit_to_merge_queue('task/2656', pre_rebased=False)
 
@@ -780,7 +790,7 @@ class TestSubmitToMergeQueueStalePathMessage:
             not_touched=[real, stale],
             missing_from_tree=[stale],
         )
-        _, mark_blocked = self._wire(wf, monkeypatch, [result, result])
+        _, _, mark_blocked = _wire_plan_files_gate(wf, monkeypatch, [result, result])
 
         await wf._submit_to_merge_queue('task/2656', pre_rebased=False)
 
@@ -806,21 +816,166 @@ class TestSubmitToMergeQueueStalePathMessage:
             f'got: {stale_clause!r}'
         )
 
-    async def test_back_compat_wording_when_nothing_is_stale(
+    async def test_an_untouched_live_entry_states_the_measurement_not_a_verdict(
         self, tmp_path: Path, monkeypatch,
     ):
-        """(c) The pre-existing class's wording is untouched."""
+        """(c) A live entry no commit touched is reported as the measurement
+        it is (task 4806): no claim that the work was not delivered, the two
+        common causes named without asserting either, and the checks that tell
+        them apart.  The prefix head and the routing stay as they were.
+        """
+        from orchestrator.merge_lane.gates import PLAN_FILES_NOT_TOUCHED_REASON_PREFIX
+        from orchestrator.unblock_types import BlockClass, classify_block_reason
+
         wf = _make_workflow(tmp_path=tmp_path)
         wf.plan = {'files': ['a.py']}
         result = PlanFilesTouchedResult(not_touched=['a.py'], missing_from_tree=[])
-        _, mark_blocked = self._wire(wf, monkeypatch, [result, result])
+        _, events, mark_blocked = _wire_plan_files_gate(wf, monkeypatch, [result, result])
 
-        await wf._submit_to_merge_queue('task/2656', pre_rebased=False)
+        outcome = await wf._submit_to_merge_queue('task/2656', pre_rebased=False)
 
         reason = self._reason_of(mark_blocked)
+        assert reason.startswith(f'{PLAN_FILES_NOT_TOUCHED_REASON_PREFIX}: a.py. ')
         assert self._NEVER_TOUCHED_SENTENCE in reason
-        assert 'has not delivered against the plan' in reason
+        assert 'not delivered' not in reason.lower()
+        for cause in ('missing', 'no change'):
+            assert cause in reason, f'cause {cause!r} not named: {reason!r}'
+        for check in ('subject', 'sibling', 'branch HEAD', 'ancestor'):
+            assert check in reason, f'check {check!r} not named: {reason!r}'
         assert 'does not exist in the tree' not in reason.lower()
+        assert classify_block_reason(reason) is BlockClass.MERGE_VERIFY_RED
+        assert outcome == WorkflowOutcome.BLOCKED
+        assert 'plan_files_not_touched' in _merge_attempt_outcomes(events)
+        _, kwargs = mark_blocked.call_args
+        assert kwargs.get('escalate_to_human') is True
+
+
+@pytest.mark.asyncio
+class TestSubmitToMergeQueueRebaseDroppedMessage:
+    """A plan file a rebase dropped is not an implementation gap (task 4669).
+
+    ``git rebase`` drops a branch commit whose change main already carries
+    (the 3490 cache-buster bump), so the gate's ``base..HEAD`` read sees the
+    file untouched.  The gate is handed the branch, attributes the entry to
+    the dropped commit, and the block reason says so instead of listing it
+    among the files no commit touched.  Routing is unchanged.  Since task
+    10102 a rebase-dropped entry skips the architect narrowing pass, so it
+    can never be narrowed away.  When a check with no dropped entry runs the
+    pass and it reports a narrowed plan, the gate runs a second time, and
+    that re-check is handed the branch too, so a drop it finds is attributed.
+    """
+
+    _SHA = 'c2e8f8c14d' + '0' * 30
+    _SUBJECT = 'chore(3490): bump the redux cache-buster uniformly, 43 -> 44'
+
+    def _dropped_check(self, not_touched: list[str]) -> PlanFilesTouchedResult:
+        """The gate's answer when a rebase dropped the commit touching index.html."""
+        return PlanFilesTouchedResult(
+            not_touched=not_touched,
+            dropped_by_rebase={'index.html': (
+                DroppedCommit(sha=self._SHA, subject=self._SUBJECT, paths=('index.html',)),
+            )},
+        )
+
+    @pytest.mark.parametrize(
+        ('plan', 'not_touched'),
+        [
+            pytest.param(['index.html', 'b.py'], ['index.html'], id='3490-shape'),
+            pytest.param(
+                ['a.py', 'index.html', 'b.py'], ['a.py', 'index.html'],
+                id='mixed-with-unwritten',
+            ),
+        ],
+    )
+    async def test_a_rebase_dropped_entry_skips_the_narrowing_pass(
+        self, tmp_path: Path, monkeypatch, plan: list[str], not_touched: list[str],
+    ):
+        """An architect that would narrow every flagged entry away is never
+        run, so the re-check that would then pass is never reached and the
+        merge blocks with the rebase-dropped attribution."""
+        wf = _make_workflow(tmp_path=tmp_path)
+        _wire_scope_backend(wf, plan)
+        invocations = _stub_architect(wf, ['b.py'])
+
+        submission = await _drive_merge_submission(wf, monkeypatch, [
+            self._dropped_check(not_touched),
+            PlanFilesTouchedResult(not_touched=[]),
+        ])
+
+        assert invocations == []
+        assert submission.requests == []
+        assert submission.gate_calls == 1
+        submission.mark_blocked.assert_awaited_once()
+        args, kwargs = submission.mark_blocked.call_args
+        assert kwargs.get('escalate_to_human') is True
+        reason = args[0] if args else kwargs['reason']
+        assert 'c2e8f8c14d00' in reason
+        assert self._SUBJECT in reason
+        assert 'dropped by a rebase' in reason
+        assert 'plan_files_narrowed' not in submission.merge_attempt_outcomes
+        assert 'plan_files_not_touched' in submission.merge_attempt_outcomes
+        assert wf.artifacts is not None
+        assert wf.plan['files'] == plan == wf.artifacts.read_plan()['files']
+
+    async def test_a_skipped_pass_leaves_the_one_shot_unspent(
+        self, tmp_path: Path, monkeypatch,
+    ):
+        """Once the dropped change is back on the branch, a re-entered
+        submission still gets its one narrowing pass."""
+        wf = _make_workflow(tmp_path=tmp_path)
+        _wire_scope_backend(wf, ['a.py', 'index.html', 'b.py'])
+        invocations = _stub_architect(wf, ['index.html', 'b.py'])
+
+        skipped = await _drive_merge_submission(wf, monkeypatch, [
+            self._dropped_check(['a.py', 'index.html']),
+        ])
+
+        assert invocations == []
+        assert skipped.requests == []
+
+        narrowed = await _drive_merge_submission(wf, monkeypatch, [
+            PlanFilesTouchedResult(not_touched=['a.py']),
+            PlanFilesTouchedResult(not_touched=[]),
+        ])
+
+        assert narrowed.outcome == WorkflowOutcome.DONE
+        assert len(invocations) == 1
+        assert 'plan_files_narrowed' in narrowed.merge_attempt_outcomes
+        assert wf.plan['files'] == ['index.html', 'b.py']
+
+    @pytest.mark.parametrize(
+        ('narrowed', 'gate_calls'), [(False, 1), (True, 2)],
+        ids=['no-narrowing', 'post-narrowing-recheck'],
+    )
+    async def test_dropped_entry_is_attributed_with_routing_unchanged(
+        self, tmp_path: Path, monkeypatch, narrowed: bool, gate_calls: int,
+    ):
+        from orchestrator.merge_lane.gates import PLAN_FILES_NOT_TOUCHED_REASON_PREFIX
+
+        wf = _make_workflow(tmp_path=tmp_path)
+        wf.plan = {'files': ['index.html']}
+        dropped = self._dropped_check(['index.html'])
+        first = PlanFilesTouchedResult(not_touched=['index.html']) if narrowed else dropped
+        check_seq, events, mark_blocked = _wire_plan_files_gate(
+            wf, monkeypatch, [first, dropped], narrowed=narrowed,
+        )
+
+        outcome = await wf._submit_to_merge_queue('task/2656', pre_rebased=False)
+
+        mark_blocked.assert_awaited_once()
+        args, kwargs = mark_blocked.call_args
+        reason = args[0] if args else kwargs['reason']
+        assert reason.startswith(PLAN_FILES_NOT_TOUCHED_REASON_PREFIX)
+        assert 'c2e8f8c14d00' in reason
+        assert self._SUBJECT in reason
+        assert 'dropped by a rebase' in reason
+        assert 'no commit on the branch touched them' not in reason
+        assert outcome == WorkflowOutcome.BLOCKED
+        assert 'plan_files_not_touched' in _merge_attempt_outcomes(events)
+        assert kwargs.get('escalate_to_human') is True
+        assert [kw.get('branch') for kw in check_seq.call_kwargs] == [
+            f'{wf.config.git.branch_prefix}2656',
+        ] * gate_calls
 
 
 _PASSING_VERIFY_RESULT = VerifyResult(
@@ -949,6 +1104,8 @@ def _make_run_wf(
     wf._recover_if_already_merged = AsyncMock(return_value=None)  # type: ignore[method-assign]
     wf.config.simple_task_enabled = False
     # wf.plan is already set by _make_workflow → skips the planner entirely.
+    assert wf.artifacts is not None
+    wf.artifacts.write_plan(dict(wf.plan))
     wf._check_branch_on_main = AsyncMock(return_value=None)  # type: ignore[method-assign]
     wf._execute_verify_review_loop = AsyncMock(  # type: ignore[method-assign]
         return_value=WorkflowOutcome.DONE,
@@ -1301,6 +1458,7 @@ class TestSubmitToMergeQueueAttachesAsPeer:
         config.lock_depth = 2
         config.steward_completion_timeout = 300.0
         config.project_root = tmp_path
+        config.narrow_merge_gate.enabled = False  # intake classifies no lane: these tests count enqueues
 
         wt = tmp_path / 'wt'
         wt.mkdir(parents=True, exist_ok=True)
@@ -1928,6 +2086,7 @@ class TestSubmitToMergeQueueEnqueuePathEdgeCases:
         config.lock_depth = 2
         config.steward_completion_timeout = 300.0
         config.project_root = tmp_path
+        config.narrow_merge_gate.enabled = False  # intake classifies no lane: these tests count enqueues
 
         wt = tmp_path / 'wt'
         wt.mkdir(parents=True, exist_ok=True)
@@ -2474,6 +2633,7 @@ def _make_wip_conflict_workflow(*, task_id: str = '2282') -> TaskWorkflow:
     wf.worktree = Path('/tmp/fake-worktree-2282')
     wf.artifacts = MagicMock()
     wf.artifacts.read_iteration_log = MagicMock(return_value=([], []))
+    wf.artifacts.lane_plan_fault = MagicMock(return_value=None)
     wf.plan = {'task_id': task_id, 'steps': []}
     wf.initial_plan = {'task_id': task_id, 'steps': []}
 
@@ -2722,9 +2882,9 @@ class TestAwaitStewardCompletionReturnsOutcome:
 
 
 # ---------------------------------------------------------------------------
-# _await_steward_completion drains multi-outcome bursts and re-asserts
-# has_open_l1 before returning a requeue-producing outcome (review fix,
-# task 2248 / W9-delta, step-13/14)
+# _await_steward_completion drains multi-outcome bursts and re-asserts the
+# open-L1 hand-off override before returning a requeue-producing outcome
+# (review fix, task 2248 / W9-delta, step-13/14)
 # ---------------------------------------------------------------------------
 
 
@@ -2737,12 +2897,28 @@ class TestAwaitStewardCompletionDrainsAndGatesOnOpenL1:
     on the channel). A single ``channel.get()`` only ever saw the leading
     outcome. ``_await_steward_completion`` now (1) drains every outcome
     already queued and reduces to the most-severe disposition, and (2)
-    re-asserts ``escalation_queue.has_open_l1`` as a source-of-truth
-    backstop before returning any requeue-producing outcome — catching the
+    re-checks the escalation queue through the open-L1 hand-off override
+    before returning any requeue-producing outcome — catching the
     publish-timing race where a follow-on L1 is filed but its outcome has
     not yet landed on the channel. ``_mark_blocked`` itself is untouched —
     it still branches once on whatever this method returns.
     """
+
+    @staticmethod
+    def _workflow(
+        tmp_path: Path, *outcomes: StewardOutcome, status: str = 'blocked',
+    ) -> tuple[TaskWorkflow, EscalationQueue]:
+        wf = _make_workflow(tmp_path=tmp_path)
+        wf.config.steward_completion_timeout = 5.0
+        wf._steward_outcome_channel = asyncio.Queue()
+        for n, outcome in enumerate(outcomes, start=1):
+            wf._steward_outcome_channel.put_nowait(
+                PublishedStewardOutcome(f'esc-{n}', outcome),
+            )
+        wf.scheduler.get_status = AsyncMock(return_value=status)
+        queue = EscalationQueue(tmp_path / 'queue')
+        wf.escalation_queue = queue
+        return wf, queue
 
     async def test_drains_multiple_outcomes_and_returns_most_severe(
         self, tmp_path: Path,
@@ -2750,23 +2926,18 @@ class TestAwaitStewardCompletionDrainsAndGatesOnOpenL1:
         """[StewardResolved, StewardReescalatedL1] queued together reduces
         to the more-severe StewardReescalatedL1 — draining both, not just
         the first ``get()``."""
-        wf = _make_workflow(tmp_path=tmp_path)
-        wf.config.steward_completion_timeout = 5.0
-        wf._steward_outcome_channel = asyncio.Queue()
-        wf._steward_outcome_channel.put_nowait(PublishedStewardOutcome(
-            'esc-1', StewardResolved(resolution_text='fixed it'),
-        ))
-        wf._steward_outcome_channel.put_nowait(PublishedStewardOutcome(
-            'esc-2', StewardReescalatedL1(esc_id='L1'),
-        ))
-        wf.scheduler.get_status = AsyncMock(return_value='blocked')
-        wf.escalation_queue = MagicMock()
-        wf.escalation_queue.has_open_l1 = MagicMock(return_value=False)
+        wf, _queue = self._workflow(
+            tmp_path,
+            StewardResolved(resolution_text='fixed it'),
+            StewardReescalatedL1(esc_id='L1'),
+        )
 
         outcome = await wf._await_steward_completion(escalation_id=None)
 
         assert outcome == StewardReescalatedL1(esc_id='L1')
-        assert wf._steward_outcome_channel.empty(), (
+        channel = wf._steward_outcome_channel
+        assert channel is not None
+        assert channel.empty(), (
             'both queued outcomes must be drained, not just the first'
         )
 
@@ -2775,40 +2946,19 @@ class TestAwaitStewardCompletionDrainsAndGatesOnOpenL1:
     ):
         """A lone StewardResolved is overridden by an open L1 — the
         source-of-truth backstop for the publish-timing race."""
-        wf = _make_workflow(tmp_path=tmp_path)
-        wf.config.steward_completion_timeout = 5.0
-        wf._steward_outcome_channel = asyncio.Queue()
-        wf._steward_outcome_channel.put_nowait(PublishedStewardOutcome(
-            'esc-1', StewardResolved(resolution_text='fixed it'),
-        ))
-        wf.scheduler.get_status = AsyncMock(return_value='blocked')
-        wf.escalation_queue = MagicMock()
-        wf.escalation_queue.has_open_l1 = MagicMock(return_value=True)
-        wf.escalation_queue.get_by_task = MagicMock(
-            return_value=[MagicMock(id='L1')],
-        )
+        wf, queue = self._workflow(tmp_path, StewardResolved(resolution_text='fixed it'))
+        l1 = submit_l1(queue, wf.task_id, 'blocking', agent_role='steward')
 
         outcome = await wf._await_steward_completion(escalation_id=None)
 
-        assert outcome == StewardReescalatedL1(esc_id='L1')
-        wf.escalation_queue.get_by_task.assert_called_once_with(
-            wf.task_id, status='pending', level=1,
-        )
+        assert outcome == StewardReescalatedL1(esc_id=l1.id)
 
     async def test_no_open_l1_returns_resolved_unchanged(
         self, tmp_path: Path,
     ):
         """Without an open L1, a clean StewardResolved requeue is preserved
         unchanged — the override is conditional, not unconditional."""
-        wf = _make_workflow(tmp_path=tmp_path)
-        wf.config.steward_completion_timeout = 5.0
-        wf._steward_outcome_channel = asyncio.Queue()
-        wf._steward_outcome_channel.put_nowait(PublishedStewardOutcome(
-            'esc-1', StewardResolved(resolution_text='fixed it'),
-        ))
-        wf.scheduler.get_status = AsyncMock(return_value='blocked')
-        wf.escalation_queue = MagicMock()
-        wf.escalation_queue.has_open_l1 = MagicMock(return_value=False)
+        wf, _queue = self._workflow(tmp_path, StewardResolved(resolution_text='fixed it'))
 
         outcome = await wf._await_steward_completion(escalation_id=None)
 
@@ -2820,61 +2970,31 @@ class TestAwaitStewardCompletionDrainsAndGatesOnOpenL1:
         """StewardInterrupted(wip=True) is also requeue-producing (task-2060
         resume-plan branch) and is likewise gated by an open L1 — not just
         StewardResolved."""
-        wf = _make_workflow(tmp_path=tmp_path)
-        wf.config.steward_completion_timeout = 5.0
-        wf._steward_outcome_channel = asyncio.Queue()
-        wf._steward_outcome_channel.put_nowait(PublishedStewardOutcome(
-            'esc-1', StewardInterrupted('attempt_cap', wip_commits_present=True),
-        ))
-        wf.scheduler.get_status = AsyncMock(return_value='blocked')
-        wf.escalation_queue = MagicMock()
-        wf.escalation_queue.has_open_l1 = MagicMock(return_value=True)
-        wf.escalation_queue.get_by_task = MagicMock(
-            return_value=[MagicMock(id='L1')],
+        wf, queue = self._workflow(
+            tmp_path, StewardInterrupted('attempt_cap', wip_commits_present=True),
         )
+        l1 = submit_l1(queue, wf.task_id, 'blocking', agent_role='steward')
 
         outcome = await wf._await_steward_completion(escalation_id=None)
 
-        assert outcome == StewardReescalatedL1(esc_id='L1')
+        assert outcome == StewardReescalatedL1(esc_id=l1.id)
 
     async def test_terminal_status_still_wins_over_open_l1(
         self, tmp_path: Path,
     ):
         """Terminal precedence is unconditional: a steward-driven 'done'
         status overrides even when an L1 happens to be open."""
-        wf = _make_workflow(tmp_path=tmp_path)
-        wf.config.steward_completion_timeout = 5.0
-        wf._steward_outcome_channel = asyncio.Queue()
-        wf._steward_outcome_channel.put_nowait(PublishedStewardOutcome(
-            'esc-1', StewardResolved(resolution_text='fixed it'),
-        ))
-        wf.scheduler.get_status = AsyncMock(return_value='done')
-        wf.escalation_queue = MagicMock()
-        wf.escalation_queue.has_open_l1 = MagicMock(return_value=True)
+        wf, queue = self._workflow(
+            tmp_path, StewardResolved(resolution_text='fixed it'), status='done',
+        )
+        submit_l1(queue, wf.task_id, 'blocking', agent_role='steward')
 
         outcome = await wf._await_steward_completion(escalation_id=None)
 
         assert outcome == StewardTerminalDecision(new_status=TaskStatus.DONE)
 
 
-def _init_git_repo(path: Path) -> None:
-    """Create a real git repo with one commit so `git rev-parse HEAD` succeeds
-    in the external-worktree branch of `_setup_worktree_and_artifacts`.
-    """
-    path.mkdir(parents=True, exist_ok=True)
-    env = {
-        **os.environ,
-        'GIT_AUTHOR_NAME': 'T', 'GIT_AUTHOR_EMAIL': 't@e',
-        'GIT_COMMITTER_NAME': 'T', 'GIT_COMMITTER_EMAIL': 't@e',
-    }
-    subprocess.run(['git', 'init', '-q'], cwd=path, check=True)
-    subprocess.run(['git', 'config', 'user.email', 't@e'], cwd=path, check=True)
-    subprocess.run(['git', 'config', 'user.name', 'T'], cwd=path, check=True)
-    (path / 'seed.txt').write_text('x')
-    subprocess.run(['git', 'add', '.'], cwd=path, check=True)
-    subprocess.run(
-        ['git', 'commit', '-q', '-m', 'seed'], cwd=path, env=env, check=True,
-    )
+_ONE_COMMIT_SEED = RepoSeed(files=(('seed.txt', 'x'),), message='seed')
 
 
 def _make_rebased_divergent_pair(path: Path) -> tuple[str, str]:
@@ -2886,7 +3006,7 @@ def _make_rebased_divergent_pair(path: Path) -> tuple[str, str]:
     SUBSET.  Building it for real is what lets the DIVERGENT test drop its
     ``merge_queue._run`` patch: ``git cherry`` genuinely reports no '+' lines.
     """
-    _init_git_repo(path)
+    seed_repo(path, _ONE_COMMIT_SEED)
     env = {
         **os.environ,
         'GIT_AUTHOR_NAME': 'T', 'GIT_AUTHOR_EMAIL': 't@e',
@@ -2923,7 +3043,7 @@ class TestSetupWiresLanePlanSymlink:
         self, tmp_path: Path,
     ):
         worktree = tmp_path / 'wt'
-        _init_git_repo(worktree)
+        seed_repo(worktree, _ONE_COMMIT_SEED)
 
         wf = _make_workflow(tmp_path=tmp_path)
         # External-worktree branch: pre-set worktree so create_worktree is

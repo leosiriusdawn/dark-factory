@@ -46,9 +46,12 @@ from quality_snapshot_fixtures import (
     write_files,
 )
 from quality_snapshot_identity import below_run_id_and_cost
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+from df_pytest_child_env import workspace_child_env
+
+# Sweeps the merge-lane cluster through merge_lane_cluster.build_report; carries the sweep ceiling by need (task 9396).
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 REPO_ROOT = Path(__file__).parents[2]
 
@@ -1467,6 +1470,7 @@ def test_importing_the_snapshot_never_loads_the_ratchet() -> None:
         capture_output=True,
         text=True,
         check=False,
+        env=workspace_child_env(),
     )
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == '[]', proc.stdout
@@ -1481,7 +1485,7 @@ def test_the_cluster_numbers_agree_with_the_ratchet() -> None:
     cluster = set(report['files'])
     domain = tuple(
         dataclasses.replace(member, files=tuple(f for f in member.files if f.path in cluster))
-        for member in source_measures.workspace_domain(REPO_ROOT)
+        for member in source_measures.measurement_domain(REPO_ROOT)
     )
     measured = snapshot.measure_domain(REPO_ROOT, domain)
     assert measured.unreadable == ()

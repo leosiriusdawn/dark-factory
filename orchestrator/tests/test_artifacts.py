@@ -2,6 +2,8 @@
 
 import copy
 import errno
+import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -15,11 +17,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from _defect_ruling_fixtures import RULED_REF, SECOND_RULED_REF, contract_ruling
 from _plan_model_helpers import read_model
 from _review_fixtures import review_aggregation, review_issue
 from _review_payloads import blocking_review, pass_review
 from escalation.disposition import ReviewerDisposition
 from shared import safe_io
+from shared.defects import IssueKind, IssueKindFlag, RulingSubject
 
 from orchestrator.artifacts import (
     LANE_SYMLINKED_ARTIFACTS,
@@ -27,18 +31,23 @@ from orchestrator.artifacts import (
     PLAN_SCHEMA_VERSION,
     PLAN_TASK_TEXT_FP_KEY,
     ArtifactWriteError,
+    LanePlanFault,
+    LanePlanFaultKind,
+    LanePlanOccupant,
     PlanConfirmation,
     PlanMutexNotHeld,
     PlanState,
     ReviewAggregation,
     ReviewsRootMissing,
     TaskArtifacts,
+    ZeroOutputEvidencePhase,
     _normalize_plan,
+    format_issue_section,
     iteration_entry_written_by_orchestrator,
     plan_task_text_fp,
 )
 from orchestrator.mcp.verdict_tools import _submit_review_verdict
-from orchestrator.review_payload import NoteDisposition, ReviewPayloadError
+from orchestrator.review_payload import DefectRuling, NoteDisposition, ReviewPayloadError
 
 
 @pytest.fixture
@@ -1461,6 +1470,35 @@ class TestReviews:
         agg = self._aggregation([])
         assert agg.format_for_escalation() == agg.format_for_replan()
 
+    @staticmethod
+    def _kind_line(text: str) -> str:
+        [line] = [line for line in text.splitlines() if line.startswith('**Kind:**')]
+        return line
+
+    def test_an_issue_kind_is_rendered_as_written(self):
+        issue = {**review_issue('alpha', 'blocking'), 'kind': IssueKind.DOCS.value}
+
+        text = format_issue_section('# Feedback\n', [issue])
+
+        assert self._kind_line(text) == f'**Kind:** {IssueKind.DOCS.value}'
+
+    @pytest.mark.parametrize(
+        ('kind', 'flag'),
+        [
+            pytest.param(None, IssueKindFlag.MISSING, id='missing'),
+            pytest.param('bug', IssueKindFlag.UNRECOGNISED, id='unrecognised'),
+        ],
+    )
+    def test_a_kind_read_fail_closed_is_rendered_with_its_flag(self, kind, flag):
+        issue = review_issue('alpha', 'blocking')
+        if kind is not None:
+            issue['kind'] = kind
+
+        line = self._kind_line(review_aggregation([issue], []).format_for_replan())
+
+        assert line.startswith(f'**Kind:** {IssueKind.DEFECT.value}')
+        assert flag.value in line
+
     def test_format_for_replan_stays_blocking_only(self):
         agg = self._aggregation(['alpha', 'beta'])
         text = agg.format_for_replan()
@@ -1593,6 +1631,74 @@ class TestReviewNoteDispositions:
         )
 
         assert aggregation.note_dispositions == ()
+
+
+_RETIREMENT_RULING = contract_ruling(
+    ref=SECOND_RULED_REF, subject=RulingSubject.RETIREMENT.value, accepted=False,
+)
+_TYPED_RULINGS = (
+    DefectRuling(RULED_REF, RulingSubject.CLOSURE, True),
+    DefectRuling(SECOND_RULED_REF, RulingSubject.RETIREMENT, False),
+)
+
+
+class TestReviewDefectRulings:
+    def test_mirrored_review_rulings_reach_the_aggregation_in_order(
+        self, artifacts: TaskArtifacts,
+    ):
+        artifacts.write_review('reviewer_comprehensive', {
+            'reviewer': 'reviewer_comprehensive',
+            'verdict': 'PASS',
+            'issues': [],
+            'summary': 'OK',
+            'defect_rulings': [contract_ruling(), dict(_RETIREMENT_RULING)],
+        })
+
+        assert artifacts.aggregate_reviews().defect_rulings == _TYPED_RULINGS
+
+    def test_an_error_review_contributes_no_rulings(self, artifacts: TaskArtifacts):
+        artifacts.write_review('reviewer_comprehensive', {
+            'reviewer': 'reviewer_comprehensive',
+            'verdict': 'ERROR',
+            'issues': [],
+            'summary': 'Reviewer error',
+            'defect_rulings': [contract_ruling()],
+        })
+
+        assert artifacts.aggregate_reviews().defect_rulings == ()
+
+    def test_a_review_without_the_key_gives_none(self, artifacts: TaskArtifacts):
+        artifacts.write_review('reviewer_comprehensive', {
+            'reviewer': 'reviewer_comprehensive',
+            'verdict': 'PASS',
+            'issues': [],
+            'summary': 'OK',
+        })
+
+        assert artifacts.aggregate_reviews().defect_rulings == ()
+
+    def test_rulings_survive_the_verdict_tool_to_mirror_round_trip(
+        self, artifacts: TaskArtifacts,
+    ):
+        role = 'reviewer_comprehensive'
+        result = _submit_review_verdict(
+            artifacts, role, 'sid', role, 'PASS', [], 'OK',
+            defect_rulings=[contract_ruling(), dict(_RETIREMENT_RULING)],
+        )
+        assert result['status'] == 'ok'
+        envelope = artifacts.read_verdict(role)
+        assert envelope is not None
+
+        artifacts.write_review(role, envelope['verdict'])
+
+        assert artifacts.aggregate_reviews().defect_rulings == _TYPED_RULINGS
+
+    def test_a_directly_built_aggregation_carries_no_rulings(self):
+        aggregation = ReviewAggregation(
+            has_blocking_issues=False, blocking_issues=[], suggestions=[], reviews={},
+        )
+
+        assert aggregation.defect_rulings == ()
 
 
 class TestBlockingDependency:
@@ -2310,6 +2416,50 @@ class TestTaskRootFor:
         )
 
 
+class TestTaskRoots:
+    """`task_roots` enumerates exactly the directories `task_root_for` derives,
+    keyed by the task id parsed back off the `task-<id>` name.
+    """
+
+    def test_round_trips_task_root_for(self, tmp_path: Path):
+        ids = ['3155', 'a.b-c_9']
+        for task_id in ids:
+            TaskArtifacts.task_root_for(tmp_path, task_id).mkdir(parents=True)
+
+        assert TaskArtifacts.task_roots(tmp_path) == {
+            task_id: TaskArtifacts.task_root_for(tmp_path, task_id) for task_id in ids
+        }
+
+    def test_excludes_lane_roots_files_symlinks_and_invalid_ids(self, tmp_path: Path):
+        meta = tmp_path / '.task-meta'
+        for lane in ('_lane-0', '3159', '_iact-x'):
+            (meta / lane).mkdir(parents=True)
+        (meta / 'task-7').write_text('not a dir')
+        real_dir = tmp_path / 'elsewhere'
+        real_dir.mkdir()
+        (meta / 'task-8').symlink_to(real_dir, target_is_directory=True)
+        (meta / 'task-').mkdir()
+        (meta / 'task-a b').mkdir()
+        valid = TaskArtifacts.task_root_for(tmp_path, '42')
+        valid.mkdir()
+
+        assert TaskArtifacts.task_roots(tmp_path) == {'42': valid}
+
+    def test_missing_task_meta_dir_is_empty(self, tmp_path: Path):
+        assert TaskArtifacts.task_roots(tmp_path) == {}
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason='root ignores directory modes')
+    def test_unlistable_task_meta_raises_oserror(self, tmp_path: Path):
+        meta = tmp_path / '.task-meta'
+        TaskArtifacts.task_root_for(tmp_path, '1').mkdir(parents=True)
+        meta.chmod(0o000)
+        try:
+            with pytest.raises(OSError):
+                TaskArtifacts.task_roots(tmp_path)
+        finally:
+            meta.chmod(0o755)
+
+
 class TestReadLaneTaskId:
     """`read_lane_task_id` resolves lane -> task off `metadata.json` ONLY, and
     a missing, undecodable, corrupt or malformed file is a miss, never a raise.
@@ -2909,6 +3059,23 @@ class TestDualRootRouting(_DualRootLayout):
         assert arts.review_archives_root == task
         assert arts.zero_output_evidence_path(3) == task / 'zero_output_evidence-iter3.json'
 
+    def test_plan_phase_evidence_routes_to_task(self, arts, task):
+        assert (
+            arts.zero_output_evidence_path(2, phase=ZeroOutputEvidencePhase.PLAN)
+            == task / 'zero_output_evidence-plan2.json'
+        )
+
+    def test_execute_is_the_default_evidence_phase(self, arts):
+        assert arts.zero_output_evidence_path(
+            3, phase=ZeroOutputEvidencePhase.EXECUTE
+        ) == arts.zero_output_evidence_path(3)
+
+    def test_evidence_glob_matches_every_phase_under_the_task_root(self, arts):
+        glob = arts.zero_output_evidence_glob()
+        assert Path(glob).parent == arts.task_root
+        for phase in ZeroOutputEvidencePhase:
+            assert fnmatch.fnmatch(str(arts.zero_output_evidence_path(1, phase=phase)), glob)
+
     def test_root_properties(self, arts, lane, task):
         assert arts.lane_root == lane
         assert arts.task_root == task
@@ -2930,6 +3097,10 @@ class TestDualRootRouting(_DualRootLayout):
         assert arts.review_archive_dir('amend-1') == root / 'reviews-amend-1'
         assert arts.review_archives_root == root
         assert arts.zero_output_evidence_path(1) == root / 'zero_output_evidence-iter1.json'
+        assert (
+            arts.zero_output_evidence_path(1, phase=ZeroOutputEvidencePhase.PLAN)
+            == root / 'zero_output_evidence-plan1.json'
+        )
 
     def test_lane_plan_symlink_targets_the_task_plan(self, arts, wt, task):
         arts.ensure_lane_symlinks()
@@ -2998,6 +3169,140 @@ class TestDualRootRouting(_DualRootLayout):
     def test_unheld_mutex_claim_names_the_task_plan(self, arts, task):
         with pytest.raises(PlanMutexNotHeld, match=re.escape(str(task / 'plan.json'))):
             arts.write_plan(copy.deepcopy(_PLAN), mutex_held=True)
+
+
+def _other_task_plan(wt: Path) -> Path:
+    other = TaskArtifacts.task_root_for(wt.parent, '43') / 'plan.json'
+    other.parent.mkdir(parents=True, exist_ok=True)
+    other.write_text(json.dumps(_PLAN))
+    return other
+
+
+def _lane_entry_absent(lane_plan: Path, wt: Path) -> Path:
+    lane_plan.unlink(missing_ok=True)
+    return lane_plan
+
+
+def _lane_entry_regular_file(lane_plan: Path, wt: Path) -> Path:
+    content = lane_plan.read_bytes()
+    lane_plan.unlink()
+    lane_plan.write_bytes(content)
+    return lane_plan
+
+
+def _lane_entry_stray_dir(lane_plan: Path, wt: Path) -> Path:
+    lane_plan.unlink()
+    lane_plan.mkdir()
+    (lane_plan / 'junk.txt').write_text('stray')
+    return lane_plan
+
+
+def _lane_entry_other_task(lane_plan: Path, wt: Path) -> Path:
+    other = _other_task_plan(wt)
+    lane_plan.unlink(missing_ok=True)
+    os.symlink(other, lane_plan)
+    return other
+
+
+_LANE_SABOTAGE = {
+    'absent': (_lane_entry_absent, LanePlanFaultKind.NOT_A_LINK, False),
+    'regular_file': (_lane_entry_regular_file, LanePlanFaultKind.NOT_A_LINK, True),
+    'stray_dir': (_lane_entry_stray_dir, LanePlanFaultKind.NOT_A_LINK, False),
+    'other_task': (_lane_entry_other_task, LanePlanFaultKind.WRONG_TARGET, False),
+}
+"""Each way a linked, planned lane's ``.task/plan.json`` is broken: the breakage, which
+returns where the lane then resolves; the kind it reads as; whether it holds a regular file."""
+
+
+class TestLanePlanFault(_DualRootLayout):
+    """``lane_plan_fault()`` reports whether the agent-facing ``.task/plan.json``
+    reads this task's durable plan, without changing anything (task 3608)."""
+
+    @pytest.fixture
+    def lane_plan(self, wt: Path) -> Path:
+        return wt / '.task' / 'plan.json'
+
+    @pytest.fixture
+    def planned(self, arts: TaskArtifacts) -> TaskArtifacts:
+        arts.ensure_lane_symlinks()
+        arts.write_plan(copy.deepcopy(_PLAN))
+        return arts
+
+    def test_linked_planned_lane_has_no_fault(self, planned):
+        assert planned.lane_plan_fault() is None
+
+    @pytest.mark.parametrize('sabotage', sorted(_LANE_SABOTAGE))
+    def test_each_broken_lane_entry_reads_as_its_kind(self, planned, lane_plan, wt, sabotage):
+        breaks, kind, holds_a_file = _LANE_SABOTAGE[sabotage]
+        resolves_to = breaks(lane_plan, wt)
+
+        fault = planned.lane_plan_fault()
+
+        assert isinstance(fault, LanePlanFault)
+        assert fault.kind is kind
+        assert fault.resolved_path == Path(os.path.realpath(resolves_to))
+        assert (fault.occupant is not None) is holds_a_file
+
+    @pytest.mark.parametrize(
+        ('edit', 'matches_plan'), [(None, True), (b'{"steps": "edited in the lane"}', False)],
+        ids=['plan_bytes', 'edited_bytes'],
+    )
+    def test_a_regular_file_in_the_lane_is_fingerprinted(self, planned, lane_plan, wt, edit, matches_plan):
+        _lane_entry_regular_file(lane_plan, wt)
+        if edit is not None:
+            lane_plan.write_bytes(edit)
+        held = lane_plan.read_bytes()
+
+        fault = planned.lane_plan_fault()
+
+        assert fault.kind is LanePlanFaultKind.NOT_A_LINK
+        assert fault.occupant == LanePlanOccupant(len(held), hashlib.sha256(held).hexdigest(), matches_plan)
+        assert fault.occupant.sha256 in fault.describe()
+
+    def test_link_to_an_unwritten_plan_is_empty(self, arts):
+        arts.ensure_lane_symlinks()
+        assert arts.lane_plan_fault().kind is LanePlanFaultKind.EMPTY
+
+    def test_link_to_a_truncated_plan_is_empty(self, planned, task):
+        (task / 'plan.json').write_bytes(b'')
+        assert planned.lane_plan_fault().kind is LanePlanFaultKind.EMPTY
+
+    def test_legacy_single_root_reads_its_own_plan(self, wt):
+        legacy = TaskArtifacts(wt)
+        legacy.init('42', 'Legacy', 'desc')
+        fault = legacy.lane_plan_fault()
+        assert fault is not None
+        assert fault.kind is LanePlanFaultKind.EMPTY
+
+        legacy.write_plan(copy.deepcopy(_PLAN))
+
+        assert legacy.lane_plan_fault() is None
+
+    @pytest.mark.parametrize('kind', list(LanePlanFaultKind))
+    def test_fault_names_the_lane_and_plan_paths(self, arts, lane_plan, wt, kind):
+        if kind is not LanePlanFaultKind.EMPTY:
+            arts.write_plan(copy.deepcopy(_PLAN))
+        if kind is not LanePlanFaultKind.NOT_A_LINK:
+            arts.ensure_lane_symlinks()
+        if kind is LanePlanFaultKind.WRONG_TARGET:
+            _lane_entry_other_task(lane_plan, wt)
+
+        fault = arts.lane_plan_fault()
+
+        assert fault.kind is kind
+        assert fault.lane_path == lane_plan
+        assert fault.plan_path == arts.artifact_path('plan.json')
+        assert str(fault.lane_path) in fault.describe()
+        assert str(fault.plan_path) in fault.describe()
+
+    @pytest.mark.parametrize('sabotage', sorted(_LANE_SABOTAGE))
+    def test_relinking_heals_every_link_fault(self, planned, lane_plan, wt, sabotage):
+        breaks, _kind, _holds_a_file = _LANE_SABOTAGE[sabotage]
+        breaks(lane_plan, wt)
+
+        planned.ensure_lane_symlinks()
+
+        assert planned.lane_plan_fault() is None
 
 
 class TestClearReviews(_DualRootLayout):
@@ -3073,6 +3378,56 @@ class TestClearReviews(_DualRootLayout):
 
         assert (task / 'reviews').is_dir()
         assert list((task / 'reviews').iterdir()) == []
+
+
+class TestDeferredSuggestions(_DualRootLayout):
+    """The review-suggestion queue held until the task merges (task 8031): a
+    task-root artifact, so it survives re-dispatch into another lane."""
+
+    _R1 = {'suggestion': {'location': 'src/a.py:1'}, 'raised_at': 'h1'}
+    _R2 = {'suggestion': {'location': 'src/b.py:2'}, 'raised_at': 'h2'}
+    _R3 = {'suggestion': {'location': 'src/c.py:3'}, 'raised_at': 'h2'}
+
+    def test_a_fresh_queue_is_empty(self, arts):
+        assert arts.read_deferred_suggestions() == []
+
+    def test_appends_accumulate_in_order(self, arts):
+        arts.append_deferred_suggestions([self._R1])
+        arts.append_deferred_suggestions([self._R2, self._R3])
+
+        assert arts.read_deferred_suggestions() == [self._R1, self._R2, self._R3]
+
+    def test_the_queue_lives_in_the_task_root_and_another_lane_reads_it(
+        self, arts, wt, task, tmp_path,
+    ):
+        arts.append_deferred_suggestions([self._R1])
+
+        assert arts.artifact_path('deferred_suggestions.json').parent == task
+        other_lane = TaskArtifacts(wt, tmp_path / 'another-lane', task)
+        assert other_lane.read_deferred_suggestions() == [self._R1]
+
+    def test_clear_empties_the_queue(self, arts):
+        arts.append_deferred_suggestions([self._R1])
+
+        arts.clear_deferred_suggestions()
+
+        assert arts.read_deferred_suggestions() == []
+
+    @pytest.mark.parametrize(
+        'content',
+        ['{not valid json', json.dumps({'entries': {'not': 'a list'}}), json.dumps([1, 2])],
+    )
+    def test_a_corrupt_or_malformed_queue_reads_as_empty(self, arts, content):
+        arts.artifact_path('deferred_suggestions.json').write_text(content)
+
+        assert arts.read_deferred_suggestions() == []
+
+    def test_only_object_entries_are_read(self, arts):
+        arts.artifact_path('deferred_suggestions.json').write_text(
+            json.dumps({'entries': [self._R1, 'text', 3, None]}),
+        )
+
+        assert arts.read_deferred_suggestions() == [self._R1]
 
 
 class TestWriteReviewRefusesVanishedRoot:

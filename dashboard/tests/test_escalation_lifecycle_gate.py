@@ -14,9 +14,9 @@ THAT archive. It lives in dashboard/tests/ (not escalation/tests/) because the
 imports escalation.server/queue follows the natural dependency direction, and
 both packages are collected by the single root ``pytest`` invocation.
 
-Row coverage: rows 1–6, 9, 10, 11 end-to-end here; row 7 (synthetic-scale
-perf) is asserted by γ's own TestBuildEscalationAnalyticsPerf in the same
-root-pytest invocation and is deliberately NOT duplicated here.
+Row coverage: rows 1–6, 9, 10, 11 end-to-end here; row 7 (linear scaling) is
+asserted by γ's own TestEscalationAnalyticsScaling in the same root-pytest
+invocation and is deliberately NOT duplicated here.
 
 Since plans/dashboard-one-datum-one-path-prd.md leaf η (task 5596) the
 aggregator reads the escalation CORPUS — one walk of every queue's root and
@@ -491,7 +491,7 @@ class TestAggregateOverLiveArchive:
 
     The α↔γ seam — γ reads the records α wrote through its production
     chokepoints (not hand-written golden dicts) via the SAME
-    ``effective_benign``/``classify_resolver_tier`` predicates, so a
+    ``effective_benign``/``resolver_tier`` predicates, so a
     disagreement in record shape or classification surfaces here.
     """
 

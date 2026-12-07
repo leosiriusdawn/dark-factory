@@ -8,6 +8,7 @@ import fcntl
 import json
 import logging
 import os
+from collections.abc import MutableMapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
@@ -1314,6 +1315,26 @@ class TestOnJudgeUnhalt:
         assert persisted['status'] == 'resolved'
 
     @pytest.mark.asyncio
+    async def test_a_parked_halt_escalation_closes_with_a_resolution_class(
+        self, event_buffer, tmp_path,
+    ):
+        """A watcher's park promotes the record to level 2, whose close must be classified."""
+        from escalation.queue import EscalationQueue
+
+        policy, esc_dir, halt_id, _backlog_id, _other = await self._setup(
+            event_buffer, tmp_path,
+        )
+        queue = EscalationQueue(esc_dir)
+        queue.park(halt_id, 'parked for a human')
+
+        assert await policy.on_judge_unhalt('proj') == [halt_id]
+
+        closed = queue.get(halt_id)
+        assert closed is not None
+        assert closed.status != 'pending'
+        assert closed.resolution_class is not None
+
+    @pytest.mark.asyncio
     async def test_second_unhalt_is_idempotent(self, event_buffer, tmp_path):
         policy, _esc_dir, halt_id, _backlog_id, _other = await self._setup(
             event_buffer, tmp_path,
@@ -1872,3 +1893,40 @@ class TestDegradedFilingPaths:
         assert pending[second_id]['dedupe_count'] == 0
         assert pending[second_id]['project_id'] == 'proj'
         assert _persisted_record(esc_dir, first_id)['status'] == 'resolved'
+
+
+# ── known_project_roots (cancel-with-children external-dependent enumeration) ──
+
+
+def test_known_project_roots_is_empty_for_a_fresh_policy(event_buffer):
+    policy = BacklogPolicy(event_buffer, _StubQueue())
+
+    assert dict(policy.known_project_roots()) == {}
+
+
+def test_known_project_roots_lists_seeded_and_observed_roots_alike(event_buffer):
+    policy = BacklogPolicy(event_buffer, _StubQueue())
+    policy.register_known_project_roots({'a': '/r/a', 'b': '/r/b'})
+    policy.register_project_root('c', '/r/c')
+
+    assert dict(policy.known_project_roots()) == {'a': '/r/a', 'b': '/r/b', 'c': '/r/c'}
+
+
+@pytest.mark.asyncio
+async def test_known_project_roots_omits_projects_with_no_root(event_buffer):
+    policy = BacklogPolicy(event_buffer, _StubQueue(), hard_limit=5)
+    policy.register_known_project_roots({'blank': ''})
+    await policy.check('unregistered')
+
+    assert dict(policy.known_project_roots()) == {}
+
+
+def test_known_project_roots_is_a_read_only_snapshot(event_buffer):
+    policy = BacklogPolicy(event_buffer, _StubQueue())
+    policy.register_project_root('a', '/r/a')
+
+    earlier = policy.known_project_roots()
+    policy.register_project_root('b', '/r/b')
+
+    assert dict(earlier) == {'a': '/r/a'}
+    assert not isinstance(earlier, MutableMapping)

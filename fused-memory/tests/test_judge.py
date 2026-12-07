@@ -6,7 +6,11 @@ from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _invocation_ledger import invocation_rows
+from _invocation_tokens import LEDGER_TOKENS, agent_result_with_tokens
 from _sdk_client_stubs import sdk_client_double
+from shared.cli_invoke import AgentResult
+from shared.cost_store import CostStore
 from shared.phantom_verdict import (
     UNPARSEABLE_ISSUE_PREFIX,
     UNPARSEABLE_VERDICT_CODE,
@@ -17,6 +21,9 @@ from shared.testing import make_gate_mock
 from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.models.reconciliation import (
     JudgeVerdict,
+    ReconciliationRun,
+    RunStatus,
+    RunType,
     VerdictAction,
     VerdictSeverity,
 )
@@ -2036,11 +2043,13 @@ async def test_call_judge_cli_delegates_to_invoke_with_cap_retry(mock_journal):
 async def test_call_judge_cli_passes_judge_verdict_schema(mock_journal):
     """The judge's verdict contract rides ``output_schema``, not the system prompt.
 
-    This is the whole point of the migration: ``build_claude_argv`` emits
-    ``--json-schema`` UNCONDITIONALLY (cli_invoke.py:1552-1553) while it drops
-    ``--system-prompt-file`` on the resume path (:1501-1503).  A prose-only
-    contract is therefore droppable across a cap-retry resume; a schema-carried
-    one is not.  Pinned here at the invocation boundary:
+    This is the whole point of the migration:
+    ``shared/src/shared/cli_invoke.py::build_claude_argv`` emits
+    ``--json-schema`` UNCONDITIONALLY, while until task 3983 it dropped
+    ``--system-prompt-file`` on the resume path, so a prose-only contract was
+    droppable across a cap-retry resume and a schema-carried one was not.  Both
+    now survive every resume, and the schema stays the delivery mechanism.
+    Pinned here at the invocation boundary:
 
     - ``output_schema is JUDGE_VERDICT_SCHEMA`` — the contract is attached.
     - ``disallowed_tools == ['*']`` — the judge keeps passing the wildcard
@@ -2488,24 +2497,24 @@ async def test_call_judge_cli_failure_surfaces_stderr_and_summary_in_judge_infra
 
 
 # ─────────────────────────────────────────────────────────────────────
-# _RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS forwarded by judge to
+# RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS forwarded by judge to
 # invoke_with_cap_retry (task 1401)
 # ─────────────────────────────────────────────────────────────────────
 
 
 class TestJudgeCapWaitSanityBound:
-    """_RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS is forwarded to
+    """RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS is forwarded to
     invoke_with_cap_retry by judge; prevents stalling the reconciliation
     queue under cap."""
 
     @pytest.mark.asyncio
     async def test_call_judge_cli_forwards_cap_wait_sanity_secs(self):
-        """(b) _call_judge_cli forwards cap_wait_sanity_secs=_RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS."""
+        """(b) _call_judge_cli forwards cap_wait_sanity_secs=RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS."""
         from unittest.mock import AsyncMock
 
         from shared.cli_invoke import AgentResult
 
-        from fused_memory.reconciliation import _RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS
+        from fused_memory.reconciliation import RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS
 
         config = _make_judge_config(
             judge_llm_provider='claude_cli',
@@ -2523,7 +2532,7 @@ class TestJudgeCapWaitSanityBound:
             new=mock,
         ):
             await judge._call_judge_cli('p', run_id='run-test')
-        assert mock.call_args.kwargs['cap_wait_sanity_secs'] == _RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS
+        assert mock.call_args.kwargs['cap_wait_sanity_secs'] == RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -3733,14 +3742,15 @@ class TestJudgeCapRetryResumeKeepsVerdictContract:
 
     Nothing inside judge.py is patched — the REAL _call_judge_cli drives the REAL
     invoke_with_cap_retry, with only shared.cli_invoke.invoke_claude_agent (and the
-    cap cooldown sleep) mocked. That is the point: the resume branch at
-    cli_invoke.py:1270-1272 must be exercised for real.
+    cap cooldown sleep) mocked. That is the point: the cap-hit resume branch of
+    ``shared/src/shared/cli_invoke.py::invoke_with_cap_retry`` must be exercised
+    for real.
 
     The load-bearing assertion is that the RESUMED invocation still carries
-    output_schema. build_claude_argv drops --system-prompt-file on the resume path
-    (cli_invoke.py:1501-1503) but emits --json-schema unconditionally (:1552-1553),
-    so a prose-only verdict contract evaporates on resume while a schema-carried
-    one survives. On 2026-07-25 the resumed judge answered in prose and
+    output_schema. Until task 3983, build_claude_argv dropped --system-prompt-file
+    on the resume path but emitted --json-schema unconditionally, so a prose-only
+    verdict contract evaporated on resume while a schema-carried one survived.
+    On 2026-07-25 the resumed judge answered in prose and
     _parse_verdict fabricated it into a severity=serious halt of a project nobody
     had reviewed.
 
@@ -3820,8 +3830,7 @@ class TestJudgeCapRetryResumeKeepsVerdictContract:
         assert second['resume_session_id'] == 'jsess-cap'
         assert second['prompt'] == CAP_HIT_RESUME_PROMPT
         assert second['output_schema'] is JUDGE_VERDICT_SCHEMA, (
-            'the resumed invocation must still carry the verdict schema — the '
-            'system prompt is dropped on resume, the schema is not'
+            'the resumed invocation must still carry the verdict schema'
         )
 
         # 2. A real, parseable verdict came back.
@@ -3842,3 +3851,79 @@ class TestJudgeCapRetryResumeKeepsVerdictContract:
         assert all(
             f.get('code') != 'unparseable_judge_response' for f in stamped.findings
         )
+
+
+class TestJudgeInvocationLedger:
+    """The judge's CLI call lands one invocations row under its run's keys (task 10414)."""
+
+    @staticmethod
+    def _config(tmp_path) -> ReconciliationConfig:
+        return _make_judge_config(
+            judge_llm_provider='claude_cli',
+            judge_llm_model='claude-sonnet-4-5',
+            explore_codebase_root=str(tmp_path),
+        )
+
+    @staticmethod
+    def _seed_run(mock_journal) -> None:
+        mock_journal.get_run = AsyncMock(return_value=ReconciliationRun(
+            id='run-j',
+            project_id='proj-j',
+            run_type=RunType.full,
+            trigger_reason='buffer_size:3',
+            started_at=datetime.now(UTC),
+            events_processed=3,
+            status=RunStatus.completed,
+            stage_reports={},
+        ))
+        mock_journal.get_run_actions_combined = AsyncMock(return_value=[])
+
+    async def _review_with_store(self, tmp_path, mock_journal, served: AgentResult):
+        self._seed_run(mock_journal)
+        db_path = tmp_path / 'curator_events.db'
+        async with CostStore(db_path) as store:
+            judge = Judge(config=self._config(tmp_path), journal=mock_journal, cost_store=store)
+            with patch('shared.cli_invoke.invoke_claude_agent', new=AsyncMock(return_value=served)):
+                outcome = await judge.review_run('run-j')
+        return outcome, await invocation_rows(db_path)
+
+    @pytest.mark.asyncio
+    async def test_review_lands_one_row_under_the_run_keys(self, tmp_path, mock_journal):
+        served = agent_result_with_tokens(
+            success=True, structured_output={'severity': 'ok', 'findings': []}, cost_usd=0.07,
+        )
+
+        outcome, rows = await self._review_with_store(tmp_path, mock_journal, served)
+
+        assert isinstance(outcome, JudgeVerdict)
+        assert len(rows) == 1
+        row = rows[0]
+        assert row['role'] == 'recon_judge'
+        assert row['run_id'] == 'run-j'
+        assert row['project_id'] == 'proj-j'
+        assert row['model'] == self._config(tmp_path).judge_llm_model
+        assert {key: row[key] for key in LEDGER_TOKENS} == LEDGER_TOKENS
+
+    @pytest.mark.asyncio
+    async def test_returned_failure_still_lands_a_row(self, tmp_path, mock_journal):
+        hung = agent_result_with_tokens(success=False, timed_out=True)
+
+        outcome, rows = await self._review_with_store(tmp_path, mock_journal, hung)
+
+        assert len(rows) == 1
+        assert isinstance(outcome, NoVerdict)
+        assert outcome.reason is NoVerdictReason.JUDGE_INFRA_FAILURE
+
+    @pytest.mark.asyncio
+    async def test_judge_without_store_writes_no_row(self, tmp_path, mock_journal):
+        self._seed_run(mock_journal)
+        judge = Judge(config=self._config(tmp_path), journal=mock_journal)
+        invoke = AsyncMock(return_value=AgentResult(
+            success=True, output='', structured_output={'severity': 'ok', 'findings': []},
+        ))
+
+        with patch('fused_memory.reconciliation.judge.invoke_with_cap_retry', new=invoke):
+            await judge.review_run('run-j')
+
+        assert 'cost_store' not in invoke.call_args.kwargs
+        assert 'role' not in invoke.call_args.kwargs

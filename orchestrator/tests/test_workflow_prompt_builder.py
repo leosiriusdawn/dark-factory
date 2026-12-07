@@ -30,8 +30,11 @@ from orchestrator.agents.roles import IMPLEMENTER
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventType
+from orchestrator.merge_lane.gates import PlanFilesTouchedResult
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
+
+pytestmark = pytest.mark.medium
 
 _TASK_ID = '5730'
 _WIP_SHA = 'abc123def4567890abc123def4567890abc12345'
@@ -68,6 +71,7 @@ def _make_workflow(tmp_path: Path, *, event_store: _RecordingEventStore | None =
     git_ops = MagicMock()
     git_ops.has_uncommitted_work = AsyncMock(return_value=False)
     git_ops.get_commit_subjects = AsyncMock(return_value=[])
+    git_ops.own_delta_cut = AsyncMock(return_value=None)
 
     briefing = MagicMock()
 
@@ -320,7 +324,6 @@ def _fail_verification_once(wf: TaskWorkflow) -> None:
             summary='1 test failed', category='test_failure', cause_hint='boom',
         ),
     )
-    wf._maybe_file_chronic_flakes = AsyncMock()  # type: ignore[method-assign]
     wf._get_head_commit = AsyncMock(return_value='head0000')  # type: ignore[method-assign]
 
 
@@ -373,7 +376,7 @@ _PLAN_RENDERING_SITES = {
     ),
     'tightening': _PlanRenderingSite(
         'build_plan_tightening_prompt', _positional_plan, lambda wf: None,
-        lambda wf: wf._try_narrow_plan(['unused.py']),
+        lambda wf: wf._try_narrow_plan(PlanFilesTouchedResult(not_touched=['unused.py'])),
     ),
     'amender': _PlanRenderingSite(
         'build_amender_prompt', _keyword_plan, _amendable,

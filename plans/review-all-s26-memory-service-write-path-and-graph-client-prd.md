@@ -775,7 +775,8 @@ class MemoryMutations:
 # fm/services/memory_metadata_policy.py (ρ) — public functions, today's bodies and sync/async shapes (collaborators passed in):
 #   apply_memory_metadata_validation, normalize_task_id_metadata, infer_recon_pool, apply_cycle_summary_metadata_tagging,
 #   check_canonical_uniqueness, strip_recon_pool_from_non_cycle_summary, stamp_unverified_claim, … (the 883-line block plus infer_recon_pool)
-# fm/services/store_records.py (ρ; υ adds the three Mem0 reads) — MEM0_CONTENT_KEYS, mem0_content, metadata_row_text,
+# fm/services/store_records.py (ρ; υ adds the three Mem0 reads) — metadata_row_text (over
+#   fm/utils/mem0_content_keys.py::mem0_payload_text, the content keys' one home since task 4857),
 #   the record decoders (node_to_dict, edge_to_dict, serialize_temporal, …), the store-error helpers
 #   (degrade_or_reraise, store_failure_diagnostics, …); υ: get_memory_by_id, count_memories_by_metadata, get_memories_by_metadata
 ```
@@ -783,8 +784,9 @@ Invariants: `graph_mutations.py`, `memory_mutations.py`, `memory_metadata_policy
 `journaled_ops.py` import nothing from `memory_service`; `MemoryService` builds `GraphMutations` and
 `MemoryMutations` in `__init__` from its constructor collaborators and keeps one-line public delegates with
 today's signatures; every mutation that wrote a `write_ops` row before the move writes the same row after
-it; `server/grouped_read.py` and `reconciliation/preservation_specimen_guard.py` import public names from
-`store_records`, not privates from `memory_service`.
+it; `server/tools.py` and `reconciliation/preservation_specimen_guard.py` import `metadata_row_text` from
+`store_records`, not from `memory_service`; the Mem0 content keys have one home,
+`utils/mem0_content_keys.py` (task 4857), which `store_records.py` imports and does not restate.
 
 ## Boundary-test sketch
 
@@ -815,7 +817,7 @@ it; `server/grouped_read.py` and `reconciliation/preservation_specimen_guard.py`
 | 18 | schema (ξ) | an edge with `expired_at` set, `invalid_at` NULL | — | `edge_is_active` is True and the Cypher predicate returns it (ruling A preserved) |
 | 19 | grammar (ο) | the existing parametrised precision fixtures | — | unchanged verdicts; `parse_node_name('reify:\n132')` is None; `is_task_vocabulary_qualifier('Task')` is False; `_QUALIFIED_REF_PATTERN` and `_QUALIFIED_NODE_NAME_PATTERN` share one qualifier fragment (identity assert on the fragment, not substring) |
 | 20 | gate (π) | `add_memory` → real SQLite queue → `start()` → typed executor → reconciler under `identity_lock` → journal → response | real `WriteJournal`, `FakeGraphAccess`, fake Mem0 | response per row 4; `write_ops` rows for the enqueue and the terminal outcome under one `write_op_id`; `ReconcileStats` recorded; no private name in the test |
-| 21 | policy (ρ) | the existing metadata-policy and codec tests, importing the public names from `memory_metadata_policy`/`store_records` | — | identical verdicts; `memory_service.py` defines none of the moved names; `grouped_read.py` and `preservation_specimen_guard.py` import no private from `memory_service` |
+| 21 | policy (ρ) | the existing metadata-policy and codec tests, importing the public names from `memory_metadata_policy`/`store_records` | — | identical verdicts; `memory_service.py` defines none of the moved names; `tools.py` and `preservation_specimen_guard.py` import `metadata_row_text` from `store_records`; `store_records.py` restates no content-key tuple |
 | 22 | mutators (τ) | each public graph mutator through `MemoryService` and through a directly built `GraphMutations`, same fakes; `set_event_buffer` before `start()` | fake backend, real `WriteJournal` over `tmp_path` | identical results and `write_ops` rows on both paths; events reach the buffer through the one `EventSink`; `graph_mutations.py` names no `MemoryService` |
 | 23 | mutators (υ) | `delete_memory` with children (refusal, then `cascade=True`) and an `update_memory` content amend, through `MemoryService` and through a directly built `MemoryMutations` | fake Mem0, real `WriteJournal` | identical refusal, rows and storm-escalator calls on both paths; `memory_mutations.py` imports nothing from `memory_service` |
 
@@ -1362,15 +1364,17 @@ upstream stream). Each leaf's `metadata.files` is its Files list.
     precedent); no behaviour changes.
   - Work: C9, D15. `_infer_recon_pool` and the block `_missing_cycle_summary_keys` …
     `_apply_cycle_summary_metadata_tagging` (883 lines at `e634cfe658`) move to `memory_metadata_policy.py` as
-    public functions; `_MEM0_CONTENT_KEYS`, `_mem0_content`, `metadata_row_text` and what remains of
+    public functions; `metadata_row_text` and what remains of
     `_serialize_temporal` … `_store_failure_diagnostics` after α, ε and ξ (552 lines at `e634cfe658`) move to
-    `store_records.py` as public functions; `grouped_read.py`'s private import and `tools.py`'s and
+    `store_records.py` as public functions; `tools.py`'s and
     `preservation_specimen_guard.py`'s `metadata_row_text` imports repoint; tests import the public names.
+    Task 4857 already moved `_MEM0_CONTENT_KEYS` and `_mem0_content` to `utils/mem0_content_keys.py`
+    (`MEM0_CONTENT_KEYS`, `mem0_payload_text`) and repointed `grouped_read.py`; `store_records.py` imports
+    them and restates neither (INV-5).
     Prose moves verbatim (D13); tracked citations of moved symbols are retargeted.
-  - Deletes: the moved definitions from `memory_service.py`; `grouped_read.py`'s
-    `from fused_memory.services.memory_service import _MEM0_CONTENT_KEYS`; ≈150 private test references.
+  - Deletes: the moved definitions from `memory_service.py`; ≈150 private test references.
   - Signal: boundary row 21; `memory_service.py` loses ≈1,400 lines; `_apply_memory_metadata_validation`
-    and `_MEM0_CONTENT_KEYS` absent from `memory_service.py`.
+    and `metadata_row_text` absent from `memory_service.py`.
   - Consumer: υ (imports the policy and codec instead of reaching back into `memory_service.py`); the
     importers named; the next metadata-rule change (one module).
   - Deps: ν (the last in-batch editor before the split, after μ; ν also edits `test_audit_duplicate_memories.py`
@@ -1494,6 +1498,25 @@ leaves a pointer `plans/review-all-s26-memory-service-write-path-and-graph-clien
 - Pass order (ε/ζ): referent verification runs after node dedup and name normalisation because it indexes
   the nodes those passes produce; repair runs after verification because it consumes its findings;
   dependency-direction check runs last because it reads repaired edges (task 3671 "leaf zeta", task 5262).
+- Pass order, first six (ε): the passes run in one reconcile under the identity lock because, run
+  unlocked, they raced a concurrent same-group write (task 2202). The sibling restore skips dependency
+  facts, which the dependency restore owns, so the two never write one edge twice (task 2111). Node dedup
+  precedes task-name normalisation because normalisation's merge-then-rename assumes exact-name
+  duplicates are already collapsed (task 2110). The stale TTL pass is the under-invalidation counterpart of
+  the sibling restore and sits beside it (tasks 2319, 2351).
+- Task-name normalisation's probe (ε): a `CONTAINS` prefilter on the task number, with precision from
+  `task_naming`'s acceptance rule in Python, so no second copy of the task-label vocabulary lives in a
+  Cypher string (task 5264).
+- What repair does not automate (ε): a stale sentence carried by a VALID edge. `refresh_entity_summary`
+  regenerates a summary from the edges that remain, so it cannot remove it; `set_entity_summary` stays the
+  manual escape hatch (task 2057).
+- Repair-storm streak (ε): `REFERENT_REPAIR_STREAK_THRESHOLD` is ten consecutive episodes that moved an
+  endpoint, against a measured ~0.22% of live task-mentioning edges carrying a conflated endpoint at random:
+  lower pages on an ordinary burst of writes about one task family, higher buys nothing because a producer
+  regression does not self-heal (task 3672, `plans/memory-referent-fidelity-prd.md` open question 1). Only a
+  pass that checked an endpoint and moved none resets the streak, the asymmetry of
+  `orchestrator/src/orchestrator/merge_lane/host_quarantine.py::HostQuarantine._record_runner_recovered`:
+  most episodes check nothing, and resetting on them would make ten unreachable.
 - Verification resolved decisions 7 and 8 (ζ): two nodes minted microseconds apart for the same label are
   a mint race, not two referents — the later one is the duplicate; a degraded target lookup defers the
   repair rather than minting off it (task 5191).
@@ -1517,8 +1540,16 @@ leaves a pointer `plans/review-all-s26-memory-service-write-path-and-graph-clien
   original on a second redirect (5612 widening); `reassign_edge` keeps the uuid (task 3009).
 - Topic pin placement (η): after RRF sort and the category filter so the pin displaces the lowest-ranked
   survivor and never a filtered row; the window stays exactly `limit` long (task 3111, esc-3111-2).
-- The label grammar's precision rules (ο): `[ \t]` not `\s` around separators because `\s` matches a
-  newline (tasks 4123, 4850); ASCII task word, no `IGNORECASE`, because Unicode case folding accepts
+- The label grammar's precision rules (ο): `[ \t]` not `\s` around the separators that take a pad, because
+  `\s` matches a newline (tasks 4123, 4850); a prose qualified ref's colon takes no pad at all (task 6826):
+  over 26,863 distinct live texts from the `fused-memory/calibration` corpora the spaced form matched 1,098
+  times with 0 task refs, the 9 naming a registered project all per-project counts ('dark_factory: 4
+  live'), while the tight form matched 63 registered refs, all genuine; the accepted loss, a spaced genuine
+  ref ('reify: 132'), is pinned as a deliberate miss in `test_canonical_labels.py`; a grammar-refused
+  candidate, unlike a registry-dropped one, contests nothing, so a spaced genuine ref beside a bare
+  mention of its number releases that mention into the refs ('reify: 2500 blocks task 2500' scans as
+  `Task 2500`, pinned as a deliberate trade), accepted on the same 0-of-1,098 measurement; the node-name
+  colon stays padded because a whole node name carries no prose lead-in; ASCII task word, no `IGNORECASE`, because Unicode case folding accepts
   U+017F/U+212A (task 4850); `[0-9]` not `\d` (task 4174); the task-vocabulary qualifier fullmatches a
   caller-lowercased string; per-clause measured false-positive cases live as parametrised test ids in
   `test_canonical_labels.py`. Direction of safety: a narrowing that removes a foreign ref is safe, but one

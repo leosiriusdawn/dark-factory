@@ -17,6 +17,7 @@ from _fm_helpers import (
     extract_cypher,
     extract_params,
 )
+from _graph_access_fake import FakeGraphAccess
 from _relates_to_doubles import EdgeFixture, answer_edge_read, written_edge_properties
 from falkordb.asyncio import FalkorDB
 
@@ -83,10 +84,6 @@ def fixed_fact_embedding(monkeypatch):
     )
 
 
-def _route(graphs: dict) -> MagicMock:
-    return MagicMock(side_effect=lambda name: graphs[name])
-
-
 def _spec(uuid: str, disposition: str) -> dict:
     return {
         'uuid': uuid, 'disposition': disposition,
@@ -129,8 +126,9 @@ async def test_move_entity_across_graphs_carries_restored_signature_and_audit_st
 
     source.ro_query = AsyncMock(side_effect=_source_reads)
     target = make_graph_mock()
-    backend = make_backend(mock_config)
-    backend._driver._get_graph = _route({SOURCE_GRAPH: source, TARGET_GRAPH: target})
+    backend = make_backend(
+        mock_config, graph_access=FakeGraphAccess({SOURCE_GRAPH: source, TARGET_GRAPH: target}),
+    )
 
     await move_entity_across_graphs(backend, NODE_UUID, SOURCE_GRAPH, TARGET_GRAPH)
 
@@ -157,8 +155,9 @@ async def test_phase_b_move_pass_carries_restored_signature_and_audit_stamps(
     target = make_graph_mock()
     target.ro_query = AsyncMock(return_value=MagicMock(result_set=[]))
     target.query = AsyncMock(return_value=MagicMock(relationships_created=1))
-    backend = make_backend(mock_config)
-    backend._driver._get_graph = _route({SOURCE_GRAPH: source, TARGET_GRAPH: target})
+    backend = make_backend(
+        mock_config, graph_access=FakeGraphAccess({SOURCE_GRAPH: source, TARGET_GRAPH: target}),
+    )
 
     result = await recreate_subgraph_relationships(
         backend, [_spec(NODE_UUID, 'MOVE'), _spec(OTHER_NODE_UUID, 'MOVE')],
@@ -183,8 +182,9 @@ async def test_phase_b_merge_fold_carries_restored_signature_and_audit_stamps(
     home = make_graph_mock()
     home.ro_query = AsyncMock(return_value=MagicMock(result_set=[]))
     home.query = AsyncMock(return_value=MagicMock(relationships_created=1))
-    backend = make_backend(mock_config)
-    backend._driver._get_graph = _route({SOURCE_GRAPH: wrong, TARGET_GRAPH: home})
+    backend = make_backend(
+        mock_config, graph_access=FakeGraphAccess({SOURCE_GRAPH: wrong, TARGET_GRAPH: home}),
+    )
 
     await recreate_subgraph_relationships(backend, [_spec(NODE_UUID, 'MERGE')])
 
@@ -206,8 +206,9 @@ async def test_merge_foreign_duplicate_carries_restored_signature_and_audit_stam
         MagicMock(result_set=[]),
         MagicMock(result_set=[[RESTORED_EDGE_UUID]]),
     ])
-    backend = make_backend(mock_config)
-    backend._driver._get_graph = _route({SOURCE_GRAPH: wrong, TARGET_GRAPH: home})
+    backend = make_backend(
+        mock_config, graph_access=FakeGraphAccess({SOURCE_GRAPH: wrong, TARGET_GRAPH: home}),
+    )
 
     await merge_foreign_duplicate(backend, NODE_UUID, SOURCE_GRAPH, TARGET_GRAPH)
 
@@ -221,8 +222,9 @@ async def test_edge_read_row_width_mismatch_fails_loudly_before_any_mutation(
     wrong = make_graph_mock()
     wrong.ro_query = AsyncMock(return_value=MagicMock(result_set=[['edge-x', 'name', 'fact']]))
     home = make_graph_mock()
-    backend = make_backend(mock_config)
-    backend._driver._get_graph = _route({SOURCE_GRAPH: wrong, TARGET_GRAPH: home})
+    backend = make_backend(
+        mock_config, graph_access=FakeGraphAccess({SOURCE_GRAPH: wrong, TARGET_GRAPH: home}),
+    )
 
     with pytest.raises(ValueError) as excinfo:
         await merge_foreign_duplicate(backend, NODE_UUID, SOURCE_GRAPH, TARGET_GRAPH)
@@ -292,8 +294,11 @@ async def test_live_move_round_trips_every_stored_edge_property_and_invents_none
     for edge in (RESTORED_EDGE, PLAIN_EDGE):
         await _seed_edge(source, edge)
 
-    backend = GraphitiBackend(mock_config)
-    backend._driver = _MultiTenantFalkorDriver(host=FALKOR_HOST, port=FALKOR_PORT)
+    backend = GraphitiBackend.with_driver(
+        mock_config,
+        _MultiTenantFalkorDriver(host=FALKOR_HOST, port=FALKOR_PORT),
+        registered_graph_ids=(),
+    )
     try:
         result = await move_entity_across_graphs(backend, NODE_UUID, source_name, target_name)
     finally:

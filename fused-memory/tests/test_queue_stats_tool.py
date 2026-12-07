@@ -20,6 +20,8 @@ from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.durable_queue import DurableWriteQueue
 
+pytestmark = pytest.mark.medium
+
 # ── helpers ────────────────────────────────────────────────────────────────
 
 
@@ -101,6 +103,7 @@ class TestGetQueueStatsConsistencyWithDeadLetters:
             write_timeout_seconds=2.0,
         )
         await q.initialize()
+        await q.start()
         try:
             for i in range(2):
                 await q.enqueue(queued('add_episode', {'content': f'a{i}', 'group_id': 'proj_a', 'name': f'a{i}'}, group_id='proj_a'))
@@ -225,6 +228,7 @@ class TestGetQueueStatsDeadByOperation:
             write_timeout_seconds=2.0,
         )
         await q.initialize()
+        await q.start()
         try:
             for i in range(2):
                 await q.enqueue(queued('add_episode', {'content': f'a{i}', 'group_id': 'proj_a', 'name': f'a{i}'}, group_id='proj_a'))
@@ -273,6 +277,7 @@ class TestGetQueueStatsDeadByOperation:
             write_timeout_seconds=2.0,
         )
         await q.initialize()
+        await q.start()
         try:
             svc = AsyncMock()
             svc.durable_queue = q

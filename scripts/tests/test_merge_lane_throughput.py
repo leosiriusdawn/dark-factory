@@ -595,8 +595,8 @@ def test_landings_corpus_b_known_answer():
 
 
 # ---------------------------------------------------------------------------
-# compute_lead_time — the four-segment split
-#   merge_queued -> merge_dequeued -> sum(merge_verify.data.duration_ms)
+# compute_lead_time — the lead-time split
+#   merge_queued -> merge_dequeued+ -> sum(merge_verify.data.duration_ms)
 #                -> merge_finalized
 #
 # The join is on the LAST merge_queued STRICTLY BEFORE the landing, per task_id
@@ -614,8 +614,10 @@ def test_landings_corpus_b_known_answer():
 #   T6      -     -       -         -    finalized 'blocked' -> not a landing
 # lead     sorted [20,40,60,80] -> p50 50.0, p90 74.0
 # wait     sorted [5,10,15,20]  -> p50 12.5, p90 18.5
+# requeued [0,0,0,0]            -> every T-task has exactly one dispatch
 # verify   sorted [10,15,30]    -> p50 15.0, p90 27.0  (n=3: T2 has no rows)
 # residual sorted [5,20,35,35]  -> p50 27.5, p90 35.0
+# last_verify_to_land sorted [14,35,60] -> p50 35.0   (n=3: T2 has no rows)
 # ---------------------------------------------------------------------------
 
 
@@ -706,7 +708,7 @@ def test_lead_time_verify_sums_the_payload_duration_not_the_column():
     assert result['verify']['n'] == 3
 
 
-def test_lead_time_residual_is_lead_minus_wait_minus_verify():
+def test_lead_time_residual_is_lead_minus_the_other_segments():
     result = _lead_result()
     assert result['residual']['p50'] == 27.5
     assert result['residual']['p90'] == pytest.approx(35.0)
@@ -744,7 +746,8 @@ def test_lead_time_ignores_non_done_finalize_rows():
 
 def test_lead_time_is_empty_but_not_zero_on_an_empty_window():
     result = mlt.compute_lead_time([], [], [], [], CORPUS_LO_DT, CORPUS_HI_DT)
-    for series in ('lead', 'wait', 'verify', 'residual'):
+    for series in ('lead', 'wait', 'requeued', 'verify', 'residual',
+                   'last_verify_to_land'):
         assert result[series]['n'] == 0
         assert result[series]['p50'] is None
         assert result[series]['p90'] is None
@@ -844,6 +847,132 @@ def test_lead_time_counts_a_negative_residual_rather_than_hiding_it():
 
 def test_lead_time_reports_no_negative_residuals_on_the_main_fixture():
     assert _lead_result()['n_negative_residual'] == 0
+
+
+# ---------------------------------------------------------------------------
+# AN INTERNAL RE-QUEUE IS ITS OWN SEGMENT.
+#
+# The lane re-queues a request internally (merge_lane/worker.py::
+# SpeculativeMergeWorker._requeue_request) without emitting merge_queued, so
+# the re-queue shows only as a further merge_dequeued under the same joined
+# queue row. The landing splits at its in-span dispatches D:
+#   lead = wait (D[0]-queued) + requeued (D[-1]-D[0]) + verify + residual
+# and verify counts only the landing attempt, [D[-1], landing).
+#
+# RE-QUEUE FIXTURE, hand-computed (day 11, one task per case, so n=1):
+#   case  rows (hh:mm)                                lead wait  req verify resid v->land
+#   A1    q 00:00, d 00:05, d 01:30, v 02:10 30m,      135    5   85     30    15      5
+#         f 02:15 (the aborted attempt has NO verify row)
+#   A2    q 03:00, d 03:02, v 03:30 25m FAIL, d 03:40,  85    2   38     35    10      5
+#         v 04:20 35m, f 04:25
+#   A3    q 05:00, v 05:30 20m, f 05:35, d 05:35,       35    -    -     20     -      5
+#         d 05:36 (every dequeue is AT or AFTER the landing)
+#   A4    q 06:00, d 06:05, v 06:30 20m FAIL, d 06:40,  60    5   35      -    20      -
+#         f 07:00 (the landing attempt has NO verify row)
+# old first-dequeue-only split: A1 residual 100.0; A3 wait 35.0, residual -20.0
+# ---------------------------------------------------------------------------
+
+_REQUEUE_CASES = {
+    'A1': (
+        [_q('A1', 0, 0)],
+        [_q('A1', 0, 5), _q('A1', 1, 30)],
+        [_v('A1', 2, 10, 1_800_000)],
+        [_f('A1', 2, 15)],
+    ),
+    'A2': (
+        [_q('A2', 3, 0)],
+        [_q('A2', 3, 2), _q('A2', 3, 40)],
+        [_v('A2', 3, 30, 1_500_000, passed=False), _v('A2', 4, 20, 2_100_000)],
+        [_f('A2', 4, 25)],
+    ),
+    'A3': (
+        [_q('A3', 5, 0)],
+        [_q('A3', 5, 35), _q('A3', 5, 36)],
+        [_v('A3', 5, 30, 1_200_000)],
+        [_f('A3', 5, 35)],
+    ),
+    'A4': (
+        [_q('A4', 6, 0)],
+        [_q('A4', 6, 5), _q('A4', 6, 40)],
+        [_v('A4', 6, 30, 1_200_000, passed=False)],
+        [_f('A4', 7, 0)],
+    ),
+}
+
+
+def _requeue_result(case: str) -> dict[str, Any]:
+    q, d, v, f = _REQUEUE_CASES[case]
+    return mlt.compute_lead_time(q, d, v, f, CORPUS_LO_DT, CORPUS_HI_DT)
+
+
+def _only(result: dict[str, Any], series: str) -> float:
+    assert result[series]['n'] == 1
+    return result[series]['p50']
+
+
+def test_lead_time_reports_an_internal_requeue_as_its_own_segment():
+    result = _requeue_result('A1')
+    split = {key: _only(result, key) for key in (
+        'lead', 'wait', 'requeued', 'verify', 'residual', 'last_verify_to_land'
+    )}
+    # REGRESSION PIN: the first-dequeue-only split charged the aborted
+    # attempt's re-queue wait to finalize+CAS and gave residual 100.0 here.
+    assert split == {'lead': 135.0, 'wait': 5.0, 'requeued': 85.0,
+                     'verify': 30.0, 'residual': 15.0,
+                     'last_verify_to_land': 5.0}
+    assert split['lead'] == (
+        split['wait'] + split['requeued'] + split['verify'] + split['residual']
+    )
+
+
+def test_lead_time_verify_counts_only_the_landing_attempt_after_a_requeue():
+    result = _requeue_result('A2')
+    assert _only(result, 'lead') == 85.0
+    assert _only(result, 'wait') == 2.0
+    assert _only(result, 'requeued') == 38.0
+    # 35.0, not 60.0: the 03:30 row is the aborted attempt's, before the last
+    # dispatch. Counting it beside the re-queued interval gives residual -15.0.
+    assert _only(result, 'verify') == 35.0
+    assert _only(result, 'residual') == 10.0
+    assert _only(result, 'last_verify_to_land') == 5.0
+    assert result['n_negative_residual'] == 0
+
+
+def test_lead_time_ignores_a_dequeue_stamped_at_or_after_the_landing():
+    result = _requeue_result('A3')
+    assert _only(result, 'lead') == 35.0
+    # REGRESSION PIN: the unbounded first-at-or-after dequeue took 05:35 as the
+    # wait (35.0 = lead) and gave residual -20.0. The landing bound is
+    # half-open, so the dequeue stamped exactly at it is out of span too.
+    for series in ('wait', 'requeued', 'residual'):
+        assert result[series]['n'] == 0
+    # With no in-span dispatch the verify scope falls back to the joined row.
+    assert _only(result, 'verify') == 20.0
+    assert _only(result, 'last_verify_to_land') == 5.0
+    assert result['n_negative_residual'] == 0
+
+
+def test_lead_time_leaves_an_earlier_attempts_verify_in_requeued():
+    result = _requeue_result('A4')
+    # The 06:30 row is the aborted attempt's: it is before the last dispatch,
+    # so it stays inside re-queued rather than standing in for the landing
+    # attempt's missing verify.
+    for series in ('verify', 'last_verify_to_land'):
+        assert result[series]['n'] == 0
+    assert _only(result, 'lead') == 60.0
+    assert _only(result, 'wait') == 5.0
+    assert _only(result, 'requeued') == 35.0
+    assert _only(result, 'residual') == 20.0
+    assert result['n_negative_residual'] == 0
+
+
+def test_lead_time_main_fixture_has_no_requeue_and_times_verify_to_land():
+    result = _lead_result()
+    assert result['requeued']['p50'] == 0.0
+    assert result['requeued']['max'] == 0.0
+    assert result['requeued']['n'] == 4
+    assert result['last_verify_to_land']['n'] == 3
+    assert result['last_verify_to_land']['p50'] == 35.0
 
 
 # ---------------------------------------------------------------------------
@@ -2162,9 +2291,30 @@ def test_the_renderers_still_format_a_real_value():
 def test_lead_time_renders_an_empty_series_as_n_a_never_zero():
     section = mlt.compute_lead_time([], [], [], [], CORPUS_LO_DT, CORPUS_HI_DT)
     body = '\n'.join(mlt._format_lead_time(section, _NA_WINDOW))
-    # Four segments x p50/p90/min/max, every one unmeasured.
-    assert body.count('n/a') == 16
+    # Six series rows x p50/p90/min/max, every one unmeasured.
+    assert body.count('n/a') == 24
     assert '0.0' not in body
+
+
+def test_lead_time_renders_the_requeue_and_verify_to_land_rows_in_order():
+    bundle = {
+        'project_root': '/nowhere',
+        'runs_db': '/nowhere/data/orchestrator/runs.db',
+        'window': _NA_WINDOW,
+        'error': None,
+        'sections': {'lead_time': _requeue_result('A1')},
+    }
+    lines = mlt.format_report([bundle]).splitlines()
+    labels = ['lead', 'queue wait', 're-queued', 'verify', 'finalize+CAS',
+              'verify->land']
+    positions = [
+        next(i for i, line in enumerate(lines) if line.startswith(f'    {label} '))
+        for label in labels
+    ]
+    assert positions == sorted(positions)
+    p50 = {label: lines[i].split()[-5] for label, i in zip(labels, positions, strict=True)}
+    assert p50['re-queued'] == '85.0'
+    assert p50['verify->land'] == '5.0'
 
 
 def test_queue_depth_renders_an_empty_series_as_n_a_never_zero():
@@ -2570,6 +2720,7 @@ def test_main_defaults_to_the_main_checkout_when_no_project_root_is_given(capsys
 # KNOWN ANSWERS for _policy_fixture():
 #   runner_reason  prefer_remote_free 2, remote_busy 1, (unknown) 1 (pre-α row)
 #   base_relation  main 1, stacked 1, (unknown) 2 (a null and a pre-α row)
+#   anchor_reason  no_tip 1, live_tip 1, (unknown) 2 (a null and a pre-11002 row)
 #   cancelled      n 4; cascade 2, shutdown 1, operator_halt 1;
 #                  elapsed (1.8M + 3.6M + 5.4M) ms = 3.0 h (one row has none);
 #                  fraction p50 over [0.5, 1.5] = 1.0 (two rows are null)
@@ -2606,9 +2757,11 @@ def _fq(task_id, minute, state='done', **queue_to_land) -> dict[str, Any]:
 
 def _policy_fixture():
     verify = [
-        _vp('T1', 0, runner_reason='prefer_remote_free', base_relation='main'),
-        _vp('T2', 1, runner_reason='prefer_remote_free', base_relation='stacked'),
-        _vp('T3', 2, runner_reason='remote_busy', base_relation=None),
+        _vp('T1', 0, runner_reason='prefer_remote_free', base_relation='main',
+            anchor_reason='no_tip'),
+        _vp('T2', 1, runner_reason='prefer_remote_free', base_relation='stacked',
+            anchor_reason='live_tip'),
+        _vp('T3', 2, runner_reason='remote_busy', base_relation=None, anchor_reason=None),
         _vp('T4', 3),
     ]
     cancelled = [
@@ -2648,6 +2801,12 @@ def test_policy_tallies_runner_reason_with_pre_alpha_rows_as_unknown():
 def test_policy_tallies_base_relation_with_null_and_missing_as_unknown():
     assert _policy_result()['base_relation']['counts'] == {
         'main': 1, 'stacked': 1, mlt.UNKNOWN: 2,
+    }
+
+
+def test_policy_tallies_anchor_reason_with_null_and_missing_as_unknown():
+    assert _policy_result()['anchor_reason']['counts'] == {
+        'no_tip': 1, 'live_tip': 1, mlt.UNKNOWN: 2,
     }
 
 
@@ -2726,7 +2885,9 @@ def test_format_report_renders_the_policy_section_under_its_window(policy_root):
     assert CORPUS_WINDOW_LABEL in header
     for rendered in (
         'prefer_remote_free 2', 'stacked 1', 'cascade 2', 'head_failed 2',
-        'p50 20.0', 'p90 28.0',
+        'p50 20.0', 'p90 28.0', 'merge_verify anchor_reason (n=4):', 'live_tip 1',
+        'overlap-hour(s)', '% of overlap)',
+        "unstacked share of classified overlap: ", "(the share task 11002's signal reads)",
     ):
         assert rendered in report, rendered
 
@@ -2747,3 +2908,122 @@ def test_main_policy_section_is_off_by_default(capsys, policy_root):
         capsys, '--project-root', str(policy_root), '--window', CORPUS_WINDOW,
     )
     assert 'lane policy signals' not in out
+
+
+# ---------------------------------------------------------------------------
+# Unstacked overlap (task 11002): of the time two verifies ran at once on
+# different hosts, how much had the later one built on main or a stale base.
+# ---------------------------------------------------------------------------
+
+
+def _ov(task_id, runner, start, minutes, **facts) -> dict[str, Any]:
+    """A merge_verify row on *runner* that started *start* minutes after 09:00."""
+    end = start + minutes
+    return {'timestamp': _ts(11, 9 + end // 60, end % 60), 'task_id': task_id,
+            'data': {'runner': runner, 'passed': True,
+                     'duration_ms': minutes * 60_000, **facts}}
+
+
+def _oc(task_id, host, start, minutes) -> dict[str, Any]:
+    """A merge_verify_cancelled row for a verify on *host* that ran from *start*."""
+    end = start + minutes
+    return {'timestamp': _ts(11, 9 + end // 60, end % 60), 'task_id': task_id,
+            'data': {'cause': 'cascade', 'elapsed_ms': minutes * 60_000,
+                     'fraction': None, 'host': host}}
+
+
+def test_a_stacked_later_verify_is_not_unstacked():
+    overlap = mlt.compute_unstacked_overlap([
+        _ov('A', 'laptop', 0, 60, base_relation='main', anchor_reason='no_tip'),
+        _ov('B', 'local', 30, 60, base_relation='stacked', anchor_reason='live_tip'),
+    ], [])
+    assert overlap['overlap_hours'] == pytest.approx(0.5)
+    assert overlap['unstacked_hours'] == pytest.approx(0.0)
+    assert overlap['unstacked_share'] == pytest.approx(0.0)
+    assert overlap['unstacked_hours_by_anchor_reason'] == {}
+
+
+def test_an_unstacked_later_verify_lands_under_its_anchor_reason():
+    overlap = mlt.compute_unstacked_overlap([
+        _ov('A', 'laptop', 0, 60, base_relation='main', anchor_reason='no_tip'),
+        _ov('B', 'local', 30, 60, base_relation='main', anchor_reason='no_permit'),
+    ], [])
+    assert overlap['unstacked_hours'] == pytest.approx(0.5)
+    assert overlap['unstacked_share'] == pytest.approx(1.0)
+    assert overlap['unstacked_hours_by_anchor_reason'] == {'no_permit': pytest.approx(0.5)}
+
+
+def test_a_stale_later_verify_is_unstacked_and_a_missing_reason_is_unknown():
+    overlap = mlt.compute_unstacked_overlap([
+        _ov('A', 'laptop', 0, 60, base_relation='stacked'),
+        _ov('B', 'local', 30, 60, base_relation='stale'),
+    ], [])
+    assert overlap['unstacked_hours_by_anchor_reason'] == {mlt.UNKNOWN: pytest.approx(0.5)}
+
+
+def test_verifies_that_do_not_overlap_have_no_overlap():
+    overlap = mlt.compute_unstacked_overlap([
+        _ov('A', 'laptop', 0, 30, base_relation='main'),
+        _ov('B', 'local', 30, 30, base_relation='main'),
+    ], [])
+    assert overlap['overlap_hours'] == pytest.approx(0.0)
+    assert overlap['unstacked_share'] is None
+
+
+def test_verifies_on_the_same_runner_are_never_paired():
+    overlap = mlt.compute_unstacked_overlap([
+        _ov('A', 'local', 0, 60, base_relation='main'),
+        _ov('B', 'local', 30, 60, base_relation='main', anchor_reason='no_permit'),
+    ], [])
+    assert overlap['overlap_hours'] == pytest.approx(0.0)
+    assert overlap['unstacked_hours'] == pytest.approx(0.0)
+
+
+def test_a_three_way_overlap_counts_each_pair():
+    """(A, B) overlap 50 min with B on main; (A, C) 40 min and (B, C) 50 min
+    with C stacked, so 50 of 140 overlap-minutes are unstacked."""
+    overlap = mlt.compute_unstacked_overlap([
+        _ov('A', 'local', 0, 60, base_relation='main', anchor_reason='no_tip'),
+        _ov('B', 'laptop', 10, 60, base_relation='main', anchor_reason='no_permit'),
+        _ov('C', 'laptop2', 20, 60, base_relation='stacked', anchor_reason='live_tip'),
+    ], [])
+    assert overlap['overlap_hours'] == pytest.approx(140 / 60)
+    assert overlap['unstacked_hours'] == pytest.approx(50 / 60)
+    assert overlap['unstacked_share'] == pytest.approx(50 / 140)
+    assert overlap['unstacked_hours_by_anchor_reason'] == {'no_permit': pytest.approx(50 / 60)}
+
+
+def test_a_cancelled_or_unrelated_later_verify_counts_as_unknown():
+    """(A, C) overlap 30 min with C cancelled; (A, B) and (C, B) 15 min each
+    with B carrying no base_relation."""
+    overlap = mlt.compute_unstacked_overlap([
+        _ov('A', 'local', 0, 60, base_relation='main'),
+        _ov('B', 'laptop2', 45, 30),
+    ], [_oc('C', 'laptop', 30, 30)])
+    assert overlap['overlap_hours'] == pytest.approx(1.0)
+    assert overlap['unknown_hours'] == pytest.approx(1.0)
+    assert overlap['unstacked_hours'] == pytest.approx(0.0)
+    assert overlap['classified_hours'] == pytest.approx(0.0)
+    assert overlap['unstacked_share'] is None
+
+
+def test_the_unstacked_share_leaves_unknown_overlap_out_of_its_denominator():
+    """(A, B) overlap 30 min with B on main; (A, C) and (B, C) 15 min each
+    with C cancelled. A cancelled verify records no base, so its 30 minutes
+    are unknown, not stacked: B's 30 minutes are all of the classified 30."""
+    overlap = mlt.compute_unstacked_overlap([
+        _ov('A', 'laptop', 0, 60, base_relation='main', anchor_reason='no_tip'),
+        _ov('B', 'local', 30, 30, base_relation='main', anchor_reason='no_permit'),
+    ], [_oc('C', 'laptop2', 45, 15)])
+    assert overlap['overlap_hours'] == pytest.approx(1.0)
+    assert overlap['unknown_hours'] == pytest.approx(0.5)
+    assert overlap['unknown_share'] == pytest.approx(0.5)
+    assert overlap['classified_hours'] == pytest.approx(0.5)
+    assert overlap['unstacked_share'] == pytest.approx(1.0)
+
+
+def test_policy_carries_the_unstacked_overlap_of_its_rows():
+    verify, cancelled, _, _ = _policy_fixture()
+    assert _policy_result()['unstacked_overlap'] == mlt.compute_unstacked_overlap(
+        verify, cancelled,
+    )

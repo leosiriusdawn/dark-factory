@@ -72,11 +72,11 @@ from shared.async_sqlite_base import apply_full_durability_pragmas, connect_daem
 
 from fused_memory.backends.graphiti_client import apply_incompleteness_policy
 from fused_memory.models.scope import resolve_main_checkout
+from fused_memory.reconciliation.recon_prose_grammar import TASK_REF_RE
 from fused_memory.reconciliation.stale_status_snapshot_edge_sweep import (
     _SWEEP_AGENT_ID,
     flatten_dedup_edges,
 )
-from fused_memory.reconciliation.task_filter import TASK_REF_RE
 
 logger = logging.getLogger(__name__)
 
@@ -89,7 +89,7 @@ logger = logging.getLogger(__name__)
 # words, so LLM-generated free text with double spaces/newlines still
 # matches). A fact without this phrase is not a priority-override edge this
 # sweep concerns itself with at all. Source of truth for the phrase grammar:
-# services/memory_service.py::_PRIORITY_OVERRIDE_TTL_FACT_RE (the write-time
+# services/episode_identity.py::_PRIORITY_OVERRIDE_TTL_FACT_RE (the write-time
 # guard anchors on the identical "priority[-\s]+override" phrase).
 _PRIORITY_OVERRIDE_GATE_RE: re.Pattern[str] = re.compile(
     r'\bpriority[-\s]+override\b',
@@ -112,7 +112,7 @@ def extract_priority_override_task_id(fact: str) -> int | None:
       1. Gate on ``_PRIORITY_OVERRIDE_GATE_RE`` against the raw fact text;
          short-circuit to None when absent.
       2. Collect ``TASK_REF_RE`` subject ids ('task N' / 'df N' / '#N' /
-         'task/N' — the shared task-reference grammar 2613 and task_filter
+         'task/N' — the shared task-reference grammar 2613 and recon_prose_grammar
          already use, so this stays in sync if that grammar changes; the
          slash form was admitted by task 3403). Return the id iff
          exactly one distinct id is present, else None. Bare digits without a
@@ -138,7 +138,7 @@ def extract_priority_override_task_id(fact: str) -> int | None:
 # Requires BOTH a "priority[-\s]+override" phrase AND a "TTL" token, in either
 # order (re.I | re.S so the two tokens may be separated by newlines and the
 # phrase's own separator tolerates double spaces / newlines). Parallel matcher
-# to — source of truth — services/memory_service.py::_PRIORITY_OVERRIDE_TTL_FACT_RE
+# to — source of truth — services/episode_identity.py::_PRIORITY_OVERRIDE_TTL_FACT_RE
 # (the write-time under-invalidation guard). Kept as a module-local mirror
 # rather than cross-importing the private service helper into reconciliation,
 # so the TTL-fact grammar stays consistent with the write-time guard without a

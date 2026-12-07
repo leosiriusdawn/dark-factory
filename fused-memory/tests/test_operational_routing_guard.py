@@ -19,7 +19,11 @@ import subprocess
 import sys
 
 import pytest
+from _census_helpers import census_lines
+from df_pytest_child_env import workspace_child_env
 from shared.pure_gate_provenance import PURE_GATE_FROM_KEY
+
+pytestmark = pytest.mark.medium
 
 
 def _consolidation_gate_metadata() -> dict:
@@ -374,6 +378,37 @@ class TestPureGateRoutingNotice:
         assert 'error' not in notice['routing_notice']
         assert 'error_type' not in notice['routing_notice']
 
+    def test_gitignored_deliverable_hint_asks_for_a_committable_path(self):
+        from shared.pure_gate_provenance import PureGateTrigger, pure_gate_stamped
+
+        from fused_memory.middleware.operational_routing_guard import (
+            pure_gate_routing_notice,
+        )
+
+        body = pure_gate_routing_notice(
+            pure_gate_stamped({}, PureGateTrigger.GITIGNORED_DELIVERABLE),
+        )['routing_notice']
+
+        assert body['pure_gate_from'] == 'gitignored_deliverable'
+        assert 'committable' in body['hint']
+        assert "complexity='simple'" not in body['hint'], (
+            'a refile as a normal simple task would be converted again'
+        )
+
+    def test_human_curator_gate_hint_names_the_marker(self):
+        from shared.pure_gate_provenance import PureGateTrigger, pure_gate_stamped
+
+        from fused_memory.middleware.operational_routing_guard import (
+            pure_gate_routing_notice,
+        )
+
+        body = pure_gate_routing_notice(
+            pure_gate_stamped({}, PureGateTrigger.HUMAN_CURATOR_GATE),
+        )['routing_notice']
+
+        assert body['pure_gate_from'] == 'human_curator_gate'
+        assert 'human_curator_gate' in body['hint']
+
     @pytest.mark.parametrize(
         'metadata',
         [
@@ -401,13 +436,7 @@ class TestPureGateRoutingNotice:
         assert pure_gate_routing_notice(metadata) == {}
 
 
-_SCHEMA_WARNING = 'task_metadata.schema_warning'
-_SOURCE = 'source=operational_routing_guard'
-
-
-def _discard_lines(caplog) -> list[str]:
-    messages = (r.getMessage() for r in caplog.records)
-    return [m for m in messages if _SCHEMA_WARNING in m and _SOURCE in m]
+_SOURCE = 'operational_routing_guard'
 
 
 class TestUnreadableMetadataIsDiscardedLoudly:
@@ -421,7 +450,7 @@ class TestUnreadableMetadataIsDiscardedLoudly:
         original = '{not json'
         with caplog.at_level(logging.WARNING):
             assert inject_operational_routing(original) is original
-        assert len(_discard_lines(caplog)) == 1
+        assert len(census_lines(caplog, _SOURCE)) == 1
 
     @pytest.mark.parametrize('metadata', [None, ''])
     def test_absent_metadata_logs_no_census_line(self, metadata, caplog):
@@ -431,7 +460,7 @@ class TestUnreadableMetadataIsDiscardedLoudly:
 
         with caplog.at_level(logging.WARNING):
             assert inject_operational_routing(metadata) is metadata
-        assert _discard_lines(caplog) == []
+        assert census_lines(caplog, _SOURCE) == []
 
 
 def test_coercion_runs_without_loading_the_interceptor():
@@ -450,6 +479,7 @@ def test_coercion_runs_without_loading_the_interceptor():
         "assert 'fused_memory.middleware.task_interceptor' not in sys.modules"
     )
     result = subprocess.run(
-        [sys.executable, '-c', probe], capture_output=True, text=True, timeout=120
+        [sys.executable, '-c', probe],
+        capture_output=True, text=True, timeout=120, env=workspace_child_env(),
     )
     assert result.returncode == 0, result.stderr

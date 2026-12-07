@@ -13,6 +13,7 @@ import pytest
 from _fm_helpers import pydantic_spec
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.cost_store import CostStore
+from shared.testing_reserve import RESERVE_ACCOUNT, fake_tokens, write_reserve_accounts_file
 from shared.usage_gate import UsageGate
 
 from fused_memory.config.checkout_anchor import CHECKOUT_ROOT
@@ -93,19 +94,18 @@ class TestCuratorCapEventPersisted:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ('reconciliation_cfg', 'expected'),
-    [
-        (None, CHECKOUT_ROOT / 'data' / 'curator_events.db'),
-        (MagicMock(data_dir='/tmp/recon'), Path('/tmp/recon/curator_events.db')),
-    ],
-    ids=['fallback', 'with_data_dir'],
-)
-def test_resolve_curator_cost_store_path(reconciliation_cfg, expected):
-    """Path helper returns correct db path based on reconciliation config."""
+def test_resolve_curator_cost_store_path():
+    """Path helper returns the db path under the configured reconciliation data_dir."""
     config = MagicMock(spec_set=pydantic_spec(FusedMemoryConfig))
-    config.reconciliation = reconciliation_cfg
-    assert _resolve_curator_cost_store_path(config) == expected
+    config.reconciliation = MagicMock(data_dir='/tmp/recon')
+    assert _resolve_curator_cost_store_path(config) == Path('/tmp/recon/curator_events.db')
+
+
+@pytest.mark.usefixtures('code_default_config')
+def test_resolve_curator_cost_store_path_schema_default():
+    assert _resolve_curator_cost_store_path(FusedMemoryConfig()) == (
+        CHECKOUT_ROOT / 'data' / 'reconciliation' / 'curator_events.db'
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -113,23 +113,26 @@ def test_resolve_curator_cost_store_path(reconciliation_cfg, expected):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ('reconciliation_cfg', 'expected'),
-    [
-        (None, CHECKOUT_ROOT / 'data' / 'curator_escalator_state.json'),
-        (MagicMock(data_dir='/tmp/recon'), Path('/tmp/recon/curator_escalator_state.json')),
-    ],
-    ids=['fallback', 'with_data_dir'],
-)
-def test_resolve_curator_escalator_state_path(reconciliation_cfg, expected):
-    """Path helper returns correct state-file path based on reconciliation config."""
+def test_resolve_curator_escalator_state_path():
+    """Path helper returns the state-file path under the configured reconciliation data_dir."""
     # Lazy import so a missing helper produces a test failure, not a module
     # import error that would break ALL tests in this file.
     from fused_memory.server.main import _resolve_curator_escalator_state_path
 
     config = MagicMock(spec_set=pydantic_spec(FusedMemoryConfig))
-    config.reconciliation = reconciliation_cfg
-    assert _resolve_curator_escalator_state_path(config) == expected
+    config.reconciliation = MagicMock(data_dir='/tmp/recon')
+    assert _resolve_curator_escalator_state_path(config) == Path(
+        '/tmp/recon/curator_escalator_state.json'
+    )
+
+
+@pytest.mark.usefixtures('code_default_config')
+def test_resolve_curator_escalator_state_path_schema_default():
+    from fused_memory.server.main import _resolve_curator_escalator_state_path
+
+    assert _resolve_curator_escalator_state_path(FusedMemoryConfig()) == (
+        CHECKOUT_ROOT / 'data' / 'reconciliation' / 'curator_escalator_state.json'
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -475,3 +478,45 @@ class TestCuratorRunId:
         config.usage_cap = UsageCapConfig(enabled=False)
 
         assert await _setup_curator_usage_gate(config, run_id='run-x') == (None, None)
+
+
+async def _landed_account_events(db_path: Path) -> list[tuple[str, dict, str]]:
+    """Every ``account_events`` row as (event_type, details, run_id), once a write has landed.
+
+    The per-test timeout is the only hang backstop, so a slow loop cannot fail a write that landed.
+    """
+    while True:
+        async with aiosqlite.connect(db_path) as conn:
+            cursor = await conn.execute('SELECT event_type, details, run_id FROM account_events')
+            rows = [(row[0], json.loads(row[1]), row[2]) for row in await cursor.fetchall()]
+        if rows:
+            return rows
+        await asyncio.sleep(0)
+
+
+class TestCuratorReserveConfig:
+    """The curator's store records the accounts file's reserve (allowance reserve PRD §6.6)."""
+
+    @pytest.mark.asyncio
+    async def test_the_reserve_config_row_carries_the_curator_run_id(self, tmp_path):
+        from fused_memory.server.main import _setup_curator_usage_gate
+
+        config = MagicMock(spec_set=pydantic_spec(FusedMemoryConfig))
+        config.usage_cap = UsageCapConfig(
+            accounts_file=str(write_reserve_accounts_file(tmp_path)), wait_for_reset=False,
+        )
+        config.reconciliation = MagicMock(data_dir=str(tmp_path))
+        with patch.dict(os.environ, fake_tokens()):
+            store, gate = await _setup_curator_usage_gate(config)
+        assert store is not None and gate is not None
+        try:
+            rows = await _landed_account_events(tmp_path / 'curator_events.db')
+        finally:
+            await gate.shutdown()
+            await store.close()
+
+        assert [(event_type, run_id) for event_type, _, run_id in rows] == [
+            ('reserve_config', gate.run_id),
+        ]
+        [(_, details, _)] = rows
+        assert (details['state'], details['account']) == ('active', RESERVE_ACCOUNT)

@@ -22,11 +22,10 @@ from typing import Any
 
 import pytest
 from _fm_helpers import load_script_module
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.config.schema import ConsolidationAutoConfig
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 _ROOT = Path(__file__).resolve().parents[2]
 _SCRIPTS = _ROOT / 'scripts'
@@ -64,10 +63,12 @@ def project_root(tmp_path, monkeypatch) -> Path:
 class _LiveService:
     """What the patched classes saw: every config built, every service built, every lifecycle call."""
 
-    def __init__(self, monkeypatch, *, auto_enabled: bool) -> None:
+    def __init__(self, monkeypatch, tmp_path, *, auto_enabled: bool) -> None:
         self.configs: list[Any] = []
         self.calls: list[str] = []
         config = types.SimpleNamespace(
+            reconciliation=types.SimpleNamespace(data_dir=str(tmp_path / 'recon')),
+            taskmaster=None,
             consolidation_auto=ConsolidationAutoConfig(
                 enabled=auto_enabled, enabled_projects=[_PROJECT_ID],
             ),
@@ -75,7 +76,7 @@ class _LiveService:
         live = self
 
         class RecordingMemory:
-            def __init__(self, given: Any) -> None:
+            def __init__(self, given: Any, **_collaborators: Any) -> None:
                 live.configs.append(given)
                 self.config = given
 
@@ -109,9 +110,9 @@ class TestTheSelfBuiltServiceOpensAsTheModeNeeds:
         [('--dry-run', ['close']), ('--execute', ['initialize', 'close'])],
     )
     def test_the_service_opens_for_its_mode_and_is_closed_once(
-        self, project_root, monkeypatch, capsys, mode, lifecycle,
+        self, project_root, monkeypatch, tmp_path, capsys, mode, lifecycle,
     ):
-        live = _LiveService(monkeypatch, auto_enabled=True)
+        live = _LiveService(monkeypatch, tmp_path, auto_enabled=True)
 
         rc = _run(project_root, mode)
 
@@ -120,9 +121,9 @@ class TestTheSelfBuiltServiceOpensAsTheModeNeeds:
         assert live.calls == lifecycle
 
     def test_the_kill_switch_refuses_before_any_service_exists(
-        self, project_root, monkeypatch,
+        self, project_root, monkeypatch, tmp_path,
     ):
-        live = _LiveService(monkeypatch, auto_enabled=False)
+        live = _LiveService(monkeypatch, tmp_path, auto_enabled=False)
 
         rc = _run(project_root, '--execute')
 

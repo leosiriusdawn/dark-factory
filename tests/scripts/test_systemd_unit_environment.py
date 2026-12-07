@@ -11,7 +11,6 @@ from __future__ import annotations
 import errno
 import json
 import os
-import re
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
@@ -21,9 +20,8 @@ import fake_busctl
 import pytest
 import systemd_unit_environment as sue
 import verify_command_invariants as vci
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 REPO_ROOT = Path(__file__).parents[2]
 RECIPE_MARKER = 'unit-environment-recipe'
@@ -471,16 +469,13 @@ def test_a_malformed_reply_is_systemd_unanswered(
 
 
 def _recipe_command() -> str:
-    return vci.marked_span(
+    return vci.marked_bullet_command(
         (REPO_ROOT / 'OPERATIONS.md').read_text(),
-        begin=f'{RECIPE_MARKER}:begin',
-        end=f'{RECIPE_MARKER}:end',
-        pattern=re.compile(r'- \*\*' + re.escape(RECIPE_LABEL) + r'\*\*: `([^`]+)`'),
-        what=f'`- **{RECIPE_LABEL}**: <command>` bullet',
+        slug=RECIPE_MARKER,
+        bullet_label=RECIPE_LABEL,
         source='OPERATIONS.md',
-        label=f'the {RECIPE_LABEL!r} command',
         task='5978',
-    ).strip()
+    )
 
 
 def test_the_operations_recipe_runs_verbatim_and_reports_the_unit(

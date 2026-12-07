@@ -54,16 +54,18 @@ from pathlib import Path
 from typing import Any, Literal
 
 import pytest
+from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
     FakeClock,
     FakeVerifier,
     RecordingEscalations,
     lane_scene_config,
     make_lane,
+    pending_verify_task,
 )
 
 from orchestrator.config import GitConfig, OrchestratorConfig
-from orchestrator.git_ops import GitOps, MergeResult, _run
+from orchestrator.git_ops import GitOps, MergeResult
 from orchestrator.merge_lane.remerge_base import RemergeClaim
 from orchestrator.merge_lane.types import (
     InflightStatus,
@@ -85,33 +87,14 @@ from orchestrator.merge_lane.worker import (
     SpeculativeMergeWorker,
 )
 
-# ── Module-level sentinel for verify_task in pure unit tests ─────────────────
-#
-# _frozen_inflight_entries() only checks `e.verify_task is not None`, so any
-# non-None object doubles as a verifying-entry sentinel in tests that do not
-# need a real asyncio.Task (no event-loop required for the accessor methods
-# themselves).  The type annotation is unenforced at runtime.
-_SENTINEL_VERIFY_TASK = object()  # (not a dataframe)
-
+pytestmark = pytest.mark.medium
 
 # ── Fixtures (mirrored from test_merge_queue_conflict_graph.py) ───────────────
 
 
-async def _setup_repo(repo: Path) -> None:
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
-
-
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_repo(repo))
-    return repo
+    return seed_repo(tmp_path / 'repo')
 
 
 @pytest.fixture
@@ -173,6 +156,19 @@ def _make_worker(git_ops: GitOps) -> SpeculativeMergeWorker:
     return make_lane(git_ops, verifier=FakeVerifier(), clock=FakeClock())
 
 
+def _no_permit_lane(git_ops: GitOps, escalation_queue: Any = None) -> SpeculativeMergeWorker:
+    """:func:`_make_worker` with no speculation slot.
+
+    A divergent item dispatched beside an in-flight verify then launches as
+    built, which is where the detector still sees it: with a free slot, task
+    11002's dispatch rule first restacks it onto the live tip.
+    """
+    return make_lane(
+        git_ops, verifier=FakeVerifier(), clock=FakeClock(),
+        escalation_queue=escalation_queue, speculation_depth=0,
+    )
+
+
 def _make_fake_item(
     task_id: str,
     *,
@@ -215,15 +211,15 @@ def _make_inflight_entry(
 ) -> InflightEntry:
     """Build an InflightEntry for unit tests.
 
-    verifying=True  → verify_task set to _SENTINEL_VERIFY_TASK (any non-None
-                       object; frozen_prefix() only checks `is not None`).
+    verifying=True  → a verify that never completes, so the entry is frozen
+                       and its verify is alive.
     verifying=False → verify_task=None (passthrough entry; excluded from the
                        frozen prefix by §5.3 definition).
     """
     return InflightEntry(
         item=item,
         lease=None,
-        verify_task=_SENTINEL_VERIFY_TASK if verifying else None,  # type: ignore[arg-type]
+        verify_task=pending_verify_task() if verifying else None,
         merge_wt=None,
         was_speculative=False,
     )
@@ -299,9 +295,9 @@ async def _dispatch(
 
     with (
         mock.patch.object(git_ops, 'get_main_sha', side_effect=get_main_sha),
-        mock.patch.object(worker, '_run_inflight_verify', _noop_verify),
+        mock.patch.object(worker.verify_dispatch, 'run_inflight_verify', _noop_verify),
     ):
-        return await worker._dispatch_item(item)
+        return await worker.verify_dispatch.dispatch(item)
 
 
 def _assert_divergence(
@@ -1372,15 +1368,15 @@ class TestFinalizingHeadInFrozenPrefix:
         assert worker.frozen_prefix_tip('main0') == 'sha-Hc'
 
 
-# ── Amendment: _dispatch_item guard wiring tests (review suggestion) ──────────
+# ── Amendment: VerifyDispatcher.dispatch guard wiring tests (review suggestion) ──────────
 
 
 @pytest.mark.asyncio
 class TestDispatchItemGuardWiring:
-    """The §5.3 guard in _dispatch_item is fail-open and fires on the real dispatch path.
+    """The §5.3 guard in VerifyDispatcher.dispatch is fail-open and fires on the real dispatch path.
 
     These tests anchor the integration seam: the guard is wired into
-    _dispatch_item (not just directly callable), and a get_main_sha() error
+    VerifyDispatcher.dispatch (not just directly callable), and a get_main_sha() error
     in the guard is swallowed without blocking verify dispatch.
 
     Setup: items use speculative=True so Mechanism 2 does NOT call get_main_sha
@@ -1393,14 +1389,14 @@ class TestDispatchItemGuardWiring:
     ) -> None:
         """get_main_sha() raising in the guard does not block verify dispatch (fail-open).
 
-        The try/except around the guard in _dispatch_item must swallow any
+        The try/except around the guard in VerifyDispatcher.dispatch must swallow any
         Exception so a transient git error never prevents a verify from launching.
-        Confirms the integration wiring: _dispatch_item returns a verifying
+        Confirms the integration wiring: VerifyDispatcher.dispatch returns a verifying
         InflightEntry even when the guard's git call fails.
         """
         worker = _make_worker(git_ops)
 
-        # Build an item that passes all _dispatch_item early-bailout checks:
+        # Build an item that passes all VerifyDispatcher.dispatch early-bailout checks:
         #   - not abandoned (future not cancelled)
         #   - not operator-halted (_operator_halt not set by default)
         #   - no immediate_outcome
@@ -1419,7 +1415,7 @@ class TestDispatchItemGuardWiring:
 
         # Fail-open: dispatch must return a verifying InflightEntry.
         assert isinstance(result, InflightEntry), (
-            f'_dispatch_item returned {result!r}; expected a verifying InflightEntry '
+            f'VerifyDispatcher.dispatch returned {result!r}; expected a verifying InflightEntry '
             'even when get_main_sha() raises inside the §5.3 guard (fail-open)'
         )
         assert result.verify_task is not None, (
@@ -1440,16 +1436,17 @@ class TestDispatchItemGuardWiring:
         git_repo: Path,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """Guard fires a WARNING on the real _dispatch_item path when base_sha ≠ frozen tip.
+        """Guard fires a WARNING on the real VerifyDispatcher.dispatch path when base_sha ≠ frozen tip.
 
-        Proves the guard is wired into _dispatch_item, not just directly callable.
+        Proves the guard is wired into VerifyDispatcher.dispatch, not just directly callable.
         Setup: frozen predecessor with merge_commit='sha-Dc'; dispatch item
         with base_sha='wrong-base' → the wired guard must log a WARNING naming
-        the rid, confirming the integration seam is active.
+        the rid, confirming the integration seam is active.  The lane has no
+        speculation slot, so the item is not restacked first.
         """
         import logging
 
-        worker = _make_worker(git_ops)
+        worker = _no_permit_lane(git_ops)
 
         # Frozen predecessor in _inflight: its merge_commit becomes the frozen tip.
         _, item_d = _make_fake_item(
@@ -1477,7 +1474,7 @@ class TestDispatchItemGuardWiring:
         # Guard must have fired at least one WARNING naming the dispatched rid.
         warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
         assert len(warnings) >= 1, (
-            f'expected ≥1 WARNING from the _dispatch_item guard (integration seam), '
+            f'expected ≥1 WARNING from the VerifyDispatcher.dispatch guard (integration seam), '
             f'got {len(warnings)}: {[r.message for r in warnings]}'
         )
         warning_text = ' '.join(r.getMessage() for r in warnings)
@@ -1554,7 +1551,8 @@ class TestVerifyBaseDetectorKey:
     The record computed at dispatch is the one ``snapshot()`` reports under
     ``verify_base_divergences``, and its first hit files one L1.  Items are
     speculative, as in :class:`TestDispatchItemGuardWiring`, so Mechanism 2
-    reads no main of its own.
+    reads no main of its own.  The lane has no speculation slot, so a
+    divergent item is not restacked before the detector sees it.
     """
 
     def _lane(
@@ -1563,9 +1561,7 @@ class TestVerifyBaseDetectorKey:
     ) -> tuple[SpeculativeMergeWorker, RecordingEscalations]:
         """A lane whose frozen prefix is one verifying head with merge commit 'sha-Dc'."""
         escalations = RecordingEscalations() if escalations is None else escalations
-        worker = make_lane(
-            git_ops, verifier=FakeVerifier(), clock=FakeClock(), escalation_queue=escalations,
-        )
+        worker = _no_permit_lane(git_ops, escalations)
         _, item_d = _make_fake_item('t-d-frozen', base_sha='fake-main', merge_commit='sha-Dc',
                                     config=config, git_repo=git_repo)
         _seed_frozen(worker, _make_inflight_entry(item_d))
@@ -1668,7 +1664,7 @@ class TestRemergeReturnPathParity:
 
     `_remerge` is the SINGLE PRODUCER of recovery items for all five consumer
     paths (`_verifier_loop` head-failure cascade, `_void_and_remerge` INV-3
-    void, `_finalize_inflight` RUNNER_UNAVAILABLE, and `_dispatch_item`'s
+    void, `_finalize_inflight` RUNNER_UNAVAILABLE, and `VerifyDispatcher.dispatch`'s
     dead-base-straggler and Mechanism-2 sites).  Its single exit stamps the
     claim's anchor as `remerge_base` and the claim's permit on whatever
     `_remerge_inner` returned, so the speculative <=> permit invariant

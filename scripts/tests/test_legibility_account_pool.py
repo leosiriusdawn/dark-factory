@@ -15,13 +15,12 @@ import json
 import os
 from pathlib import Path
 
-import account_pool as mod
 import pytest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from legibility import account_pool as mod
 
 from shared import usage_gate as usage_gate_mod
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 
 @pytest.fixture(autouse=True)

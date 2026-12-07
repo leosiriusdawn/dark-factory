@@ -70,6 +70,8 @@ from orchestrator.verify_runner import (
     run_merge_verify_on_worktree,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # step-7: role x merge_verify_breadth end-to-end execution goldens (RED)
 # ---------------------------------------------------------------------------
@@ -220,7 +222,7 @@ class TestForceWorkspaceBreadthExecutionGoldens:
     replaces the single OPAQUE global ``&&``-chain with a per-module
     full-suite fan-out across every REGISTERED module (mirroring the
     module_configs-branch merge+full expansion ``TestRoleBreadthExecutionGoldens``
-    pins above); breadth='scoped' (the shipped default) stays byte-identical
+    pins above); breadth='scoped' (the per-project opt-down) stays byte-identical
     to the pre-λ legacy single global call (R4).
 
     This is the ``merge_verify_workspace=True`` routing
@@ -300,8 +302,8 @@ class TestForceWorkspaceBreadthExecutionGoldens:
     async def test_force_workspace_merge_scoped_stays_single_opaque_global_call(
         self, tmp_path: Path,
     ):
-        """(b) force_workspace=True + breadth='scoped' (the shipped
-        default): byte-identical legacy — exactly ONE global
+        """(b) force_workspace=True + breadth='scoped' (the per-project
+        opt-down): byte-identical legacy — exactly ONE global
         run_verification call carrying NO ModuleConfig (the opaque
         workspace command), never a per-module fan-out (R4 rollback
         golden)."""
@@ -452,12 +454,11 @@ def _write_3033_diff(tmp_path: Path) -> None:
 _TOUCHED_TEST_PATH = 'orchestrator/tests/test_new_thing.py'
 _TREE_GUARD_PATH = 'orchestrator/tests/test_tree_guard.py'
 
-# A whole-tree guard module as the census guard demands it be spelled, so
+# A whole-tree guard module enrolled through the module-level marker, so
 # is_whole_tree_guard_module admits it into the owning module's guard family.
 _TREE_GUARD_CONTENT: str = (
     'import pytest\n'
-    'from _orch_helpers import WHOLE_TREE_SCAN_TEST_TIMEOUT\n'
-    'pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)\n\n\n'
+    'pytestmark = pytest.mark.whole_tree_guard\n\n\n'
     'def test_tree():\n'
     '    pass\n'
 )
@@ -467,7 +468,7 @@ def _write_guard_module(tmp_path: Path) -> None:
     """Materialise one guard-family member and one unmarked bystander test.
 
     Files are only written here, never globbed: the census guard would read a
-    glob in this module as a whole-tree scan and demand the 1200s mark.
+    glob in this module as a whole-tree scan and demand the WHOLE_TREE_SCAN_TEST_TIMEOUT mark.
     """
     tests = tmp_path / 'orchestrator' / 'tests'
     tests.mkdir(parents=True, exist_ok=True)

@@ -1,29 +1,38 @@
 """Shared landing-evidence helper for already-landed re-derivation sites (task 2678).
 
-SEVEN always-on call sites re-derive "has this task's work already landed on
-main?" from live git state before stamping a task ``done`` (re-measured
-2026-08-25 and re-verified 2026-08-29; this list said "five" until task 4647
-recounted it, and the two it omitted were the pair that never had a
-``Harness`` or worker method to be named after).  Each is cited by ENCLOSING
-SYMBOL rather than by line, because a line pin into these two files rots
-within days:
+These always-on call sites re-derive "has this task's work already landed on
+main?" from live git state before stamping a task ``done``.  The list was
+re-measured 2026-08-25, re-verified 2026-08-29 and updated by task 4648, which
+repointed sites 1 and 3 and added site 8.  It said "five" until task
+4647 recounted it: the two it omitted were the pair that never had a
+``Harness`` or worker method to be named after.  Each site is cited by
+ENCLOSING SYMBOL rather than by line, because a line pin into these files
+rots within days:
 
   1. ``orchestrator/src/orchestrator/harness.py::Harness._already_landed_dispatch_gate``'s
-     ancestry path
-  2. the same function's branch-deleted merge-marker path
-  3. the same function's content-equivalence fallback — the third and last of
-     its three ``validate_landing_evidence`` calls, the one gated by
-     ``branch_content_in_main``
+     ancestry arm, which calls :func:`branch_work_landed`
+  2. the same function's branch-deleted merge-marker arm, which calls
+     :func:`validate_attributed_landing` (task 12742)
+  3. the same function's off-main-tip arm, which calls
+     :func:`branch_work_landed`.  It was the content-equivalence fallback
+     gated by ``branch_content_in_main`` until task 4648.
   4. the stranded-in-progress sweep
-     (``orchestrator/src/orchestrator/harness.py::Harness._reconcile_one_stranded``)
+     (``orchestrator/src/orchestrator/harness.py::Harness._reconcile_one_stranded``),
+     which calls :func:`validate_attributed_landing` (task 12742)
   5. ``orchestrator/src/orchestrator/merge_lane/member_redrive.py::MemberRedriver.redrive``
      (the parked-member re-drive)
-  6. and 7. the escalation server's
-     ``escalation/src/escalation/server.py::merge_status`` query, both
-     git-authority arms — a read-only report rather than a recovery action,
-     which is why it is easy to miss when counting "sites that stamp a task
-     done", and why it is nonetheless a site: it shows a human the same
-     verdict the other five act on.
+  6. and 7. the escalation server's ``merge_status`` git-authority tier,
+     ``escalation/src/escalation/git_authority.py::_marker_arm`` and
+     ``::_ancestor_arm`` (task 4887).  It is a read-only report rather than a
+     recovery action, which is why it is easy to miss when counting "sites
+     that stamp a task done".  It is nonetheless a site: it shows a human
+     the same verdict the other sites act on.
+  8. ``orchestrator/src/orchestrator/workflow.py::TaskWorkflow._discovered_landing_sha``,
+     the workflow recovery guard (task 4704)
+
+Which policy each site keeps, and why, is recorded in
+``docs/prds/landed-not-done-recovery.effect-present-caller-enumeration.md``
+§7 rather than restated here.
 
 Prior to task 2678 each site inlined its own subset of two primitives landed
 by task 2675 (dep δ): ``git_ops.find_task_citation_commit`` (FIX 2,
@@ -32,7 +41,8 @@ subject-anchored citation discovery) and ``git_ops.commit_effect_present_in_main
 since task 3116 a threshold LINE-SURVIVAL test, not byte-identity) — an
 inline-per-site shape that let two of the five sites (the merge-marker path
 and the coalesce re-drive) ship WITHOUT the effect-present guard at all (the
-task-1175 clobber: a reverted merge still read as a genuine landing) and let
+task-1175 clobber: a merge marker whose branch netted no change still read as
+a genuine landing) and let
 two more lean on a silent ``x or <fallback-sha>`` expression that fabricated
 provenance when discovery came up empty.
 
@@ -108,55 +118,52 @@ citation + effect-present policy) — and they share every observable:
 - :attr:`LandingVerdict.method` as the EXPLICIT mode/policy discriminator —
   the shape the PRD's epsilon bullet mandates in place of two functions a
   consumer must tell apart by which one it happened to call.  It is what lets
-  epsilon distinguish a verdict from the non-decaying patch-id contract from
-  one produced by the effect-present policy it is retiring.
+  a consumer distinguish a verdict from the non-decaying patch-id contract
+  from one produced by the legacy effect-present policy.
 
 ``validate_landing_evidence`` is therefore best read as a MODE over that
-family rather than as a separate helper: its two arms set
-:attr:`LandingMethod.merge_marker` and :attr:`LandingMethod.citation` (or
-:attr:`LandingMethod.content_equivalence` when DISCOVERY's citation-miss
-fallback accepts), and everything else about its public surface is unchanged.
+family rather than as a separate helper: it sets
+:attr:`LandingMethod.citation` (or :attr:`LandingMethod.content_equivalence`
+when DISCOVERY's citation-miss fallback accepts).
 :func:`validate_reported_landing` (task 4704) is a third mode,
 :attr:`LandingMethod.reported_claim`, for a commit an agent REPORTS as the
 task's work: it corroborates the report against the task's declared files or
-checks, then shares CANDIDATE mode's effect-present step rather than copying
-it.
+checks, then judges the attributed commit by the patch-id contract
+(:func:`_patch_id_commit_verdict`, task 11477), reusing
+:func:`branch_work_landed`'s no-op guard and containment arms.
+:func:`validate_attributed_landing` (task 12742) is a fourth,
+:attr:`LandingMethod.merge_marker`, for a commit the CALLER already
+attributed (a merge marker's subject match, or the stranded sweep's
+ground-truth sha): the same patch-id commit check, with no attribution step.
 
-**Two modes**, selected by whether ``candidate_sha`` is given:
-
-- **DISCOVERY** (``candidate_sha=None``) — the branch ref is live: discover
-  a citation via ``find_task_citation_commit``, classify the effect anchor
-  with ``is_ancestor(citation, branch)`` (True → an in-branch work commit,
-  anchor on ``branch_tip_sha``; False → this branch's own no-ff merge commit
-  OR a divergent/realigned branch ref, anchor on the citation itself), then
-  apply the FIX 1' effect-present guard to that anchor. **Task 2870 removed
-  the former FIX 2 bidirectional lineage HARD-REJECT** (a citation an
-  ancestor of the branch in NEITHER direction used to reject as
-  ``lineage_mismatch``): every DISCOVERY caller already establishes the
-  branch's content is on main before delegating here, and
-  ``find_task_citation_commit`` greps ``git log main`` so its citation is by
-  construction reachable from main — branch-ref ancestry is NOT the landing
-  authority, so a stale/divergent/realigned branch tip that fails both
-  directions is still a genuine landing (reify esc-5252-9); hard-rejecting
-  it caused a close↔refile ping-pong that never self-resolved. The FIX 1'
-  effect-present guard stays the real gate. The ``branch_tip_sha`` anchor
-  for an in-branch work-commit citation handles a stale intermediate commit
-  (the branch's actual final state is its tip); the citation anchor for a
-  no-ff merge commit is NOT a no-op — task 2675 made
-  ``commit_effect_present_in_main`` merge-aware, so it diffs each of the
-  merge commit's non-first parents' content against current main HEAD,
-  correctly catching a reverted no-ff merge (the task-1175 shape). Used by
-  the ancestry path, the content-equivalence fallback, and the coalesce
-  re-drive. A citation miss first tries one upgrade-only fallback
-  (:func:`_content_equivalence_anchor`, task 4862); it is inert for an
-  ancestor-of-main tip, so only the non-ancestor content-equivalence arm can
-  reach its accept.
-- **CANDIDATE** (``candidate_sha`` given) — attribution was already
-  established by the caller (a merge-marker subject match, or a stranded-
-  sweep ground-truth report): skip citation discovery and the lineage guard
-  entirely, and apply ONLY the FIX 1' effect-present guard to
-  ``candidate_sha``. Used by the merge-marker path and the stranded-
-  in-progress sweep.
+**DISCOVERY**, :func:`validate_landing_evidence`'s policy — the branch ref
+is live: discover a citation via ``find_task_citation_commit``, classify
+the effect anchor with ``is_ancestor(citation, branch)`` (True → an in-branch work commit,
+anchor on ``branch_tip_sha``; False → this branch's own no-ff merge commit
+OR a divergent/realigned branch ref, anchor on the citation itself), then
+apply the FIX 1' effect-present guard to that anchor. **Task 2870 removed
+the former FIX 2 bidirectional lineage HARD-REJECT** (a citation an
+ancestor of the branch in NEITHER direction used to reject as
+``lineage_mismatch``): every DISCOVERY caller already establishes the
+branch's content is on main before delegating here, and
+``find_task_citation_commit`` greps ``git log main`` so its citation is by
+construction reachable from main — branch-ref ancestry is NOT the landing
+authority, so a stale/divergent/realigned branch tip that fails both
+directions is still a genuine landing (reify esc-5252-9); hard-rejecting
+it caused a close↔refile ping-pong that never self-resolved. The FIX 1'
+effect-present guard stays the real gate. The ``branch_tip_sha`` anchor
+for an in-branch work-commit citation handles a stale intermediate commit
+(the branch's actual final state is its tip); the citation anchor for a
+no-ff merge commit is NOT a no-op — task 2675 made
+``commit_effect_present_in_main`` merge-aware, so it diffs each of the
+merge commit's non-first parents' content against current main HEAD,
+correctly catching a reverted no-ff merge, and an empty-net-diff one (the
+task-1175 shape) through its empty-touched-set fail-safe. Used by
+the coalesce re-drive and the workflow recovery guard. A citation miss
+first tries one upgrade-only fallback
+(:func:`_content_equivalence_anchor`, task 4862); it is inert for an
+ancestor-of-main tip, so only a caller holding a non-ancestor tip can
+reach its accept.
 
 A second shared predicate lives here for the same INV-5 reason (task 3103):
 :func:`branch_is_degenerate` (with its :func:`is_valid_sha_40` helper) answers
@@ -167,10 +174,11 @@ every already-landed re-derivation. Both were previously private to
 and ``merge_request`` fast-path unguarded against a branch parked at an OLD
 main commit: such a branch IS an ancestor of main and is NOT at main's tip,
 so an ancestry-only check answers a confident ``done`` against a commit
-containing none of the task's work. Consumers: ``harness.py`` (×3 sites, via
-the ``Harness._branch_is_degenerate`` delegation), ``escalation/server.py``
-``merge_status`` (both git-authority arms) and ``merge_request``'s
-``already_merged`` fast-path.
+containing none of the task's work. Consumers: ``harness.py`` (×2 sites, via
+the ``Harness._branch_is_degenerate`` delegation),
+``escalation/git_authority.py::_ancestor_arm``, ``merge_request``'s
+``already_merged`` fast-path, and :func:`branch_work_landed` itself, which
+judges degeneracy for every site it decides.
 
 Also shared here (INV-5): :func:`format_unattributed_landing_detail` renders
 a rejected verdict into a human-facing ``(summary, detail)`` pair, and
@@ -203,6 +211,7 @@ from __future__ import annotations
 import collections
 import enum
 import logging
+import re
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeGuard
@@ -211,7 +220,8 @@ from escalation.models import Escalation
 from shared.storm_counter import StormCounter
 
 from orchestrator.config import RecoveryEmissionConfig
-from orchestrator.git_ops import _run
+from orchestrator.git_ops import CitationPatternInvalid, GitQueryFailed, _run, task_citation_pattern
+from orchestrator.merge_lane.branch_landing import branch_landing_membership
 from orchestrator.merge_lane.git_read import git_read
 
 if TYPE_CHECKING:
@@ -382,7 +392,9 @@ __all__ = [
     'LANDING_GIT_ERROR_STORM_SENTINEL',
     'LANDING_TALLY',
     'Containment',
+    'DifferentialBaseline',
     'DifferentialOutcome',
+    'EvidenceSource',
     'LandingEvidenceVerdict',
     'LandingMethod',
     'LandingReason',
@@ -391,6 +403,7 @@ __all__ = [
     'PatchContainment',
     'RangePatchIds',
     'branch_is_degenerate',
+    'branch_tip_landed',
     'branch_work_landed',
     'classify_containment',
     'file_landing_git_error_storm_escalation',
@@ -399,6 +412,7 @@ __all__ = [
     'found_on_main_note',
     'is_valid_sha_40',
     'range_patch_ids',
+    'validate_attributed_landing',
     'validate_landing_evidence',
     'validate_reported_landing',
 ]
@@ -420,15 +434,23 @@ class LandingReason(enum.StrEnum):
     would build an identical runtime vocabulary and silently fail the gate.
 
     ONE vocabulary, not two.  The first six members are the PRD Contract's
-    closed set, emitted by :func:`branch_work_landed` (and ``no_attribution``
-    / ``git_error`` also by :func:`validate_reported_landing`).  The last three
+    closed set, emitted by :func:`branch_work_landed`;
+    :func:`validate_reported_landing` emits ``landed`` / ``no_op_landing`` /
+    ``not_landed`` / ``no_attribution`` / ``git_error``, and
+    :func:`validate_attributed_landing` the same less ``no_attribution``.  The last three
     are the PRE-CONTRACT spelling :func:`validate_landing_evidence` still
     emits, kept
     here rather than in a separate legacy enum because a second vocabulary
     would be two authorities that must be kept in step forever, and because a
     legacy code reaching a formatter that cannot explain it renders
     ``'Unrecognized reason code: ...'`` into an L1 body a human reads.  Leaf
-    epsilon retires the legacy three when it repoints the consumers.
+    epsilon (task 4648) repointed the sites in its scope to
+    :func:`branch_work_landed`.  Its one producer edit narrowed that
+    producer's evidence tier to patch-id only (esc-4648-5; the reason is
+    :func:`_resolve_main_reachable_evidence`'s docstring) and left
+    :func:`validate_landing_evidence` as it was, so the legacy three now mark
+    exactly the sites that keep the legacy policy
+    (``docs/prds/landed-not-done-recovery.effect-present-caller-enumeration.md`` §7).
     """
 
     #: Accepted — the branch's work is attributably present on main.
@@ -452,10 +474,11 @@ class LandingReason(enum.StrEnum):
     #: being unlanded.  No consumer may collapse it into ``not_landed``.
     git_error = 'git_error'
 
-    #: Legacy (``validate_landing_evidence`` accept).  Epsilon retires it.
+    #: Legacy (``validate_landing_evidence`` accept).
     ok = 'ok'
     #: Legacy (``validate_landing_evidence`` DISCOVERY miss).  The Contract's
-    #: spelling is :attr:`no_attribution`; epsilon flips the emitted value.
+    #: spelling is :attr:`no_attribution`, which :func:`branch_work_landed`
+    #: emits.
     no_citation = 'no_citation'
     #: Legacy (``validate_landing_evidence`` survival reject, FIX 1').
     effect_absent = 'effect_absent'
@@ -470,15 +493,18 @@ class LandingMethod(enum.StrEnum):
     demands in place of two separate functions: it maps one-to-one onto the
     production attribution paths, so any consumer can read which policy
     decided a verdict — in particular whether it came from the NON-DECAYING
-    patch-id contract or from the legacy effect-present policy epsilon is
-    retiring at the landing-detection sites.
+    patch-id contract or from the legacy effect-present policy.  Which
+    landing-detection site carries which method is recorded in
+    ``docs/prds/landed-not-done-recovery.effect-present-caller-enumeration.md`` §7.
     """
 
     #: :func:`branch_work_landed` — ``git cherry`` patch-id equivalence.  The
     #: non-decaying path.
     patch_id = 'patch_id'
-    #: :func:`validate_landing_evidence` CANDIDATE mode — attribution was
-    #: already established by the caller's merge-marker subject match.
+    #: :func:`validate_attributed_landing` — the caller attributed the commit
+    #: (a merge-marker subject match, or the stranded sweep's ground-truth
+    #: sha); the no-op guard and containment on main judged it, which do not
+    #: decay.
     merge_marker = 'merge_marker'
     #: :func:`validate_landing_evidence` DISCOVERY mode — attribution by
     #: ``find_task_citation_commit`` subject-anchored citation discovery.
@@ -488,7 +514,9 @@ class LandingMethod(enum.StrEnum):
     #: anchor is the tip's patch-id twin there (task 4862).
     content_equivalence = 'content_equivalence'
     #: :func:`validate_reported_landing` — an agent-REPORTED commit
-    #: corroborated against the task's own declared files or checks.
+    #: corroborated against the task's own declared files or checks, then
+    #: given a no-op guard on its own change and containment on main, which
+    #: do not decay.
     reported_claim = 'reported_claim'
     #: No attribution path ran: the verdict was hand-constructed rather than
     #: produced by this module (the shape several gate-wiring test files
@@ -504,13 +532,63 @@ class DifferentialOutcome(enum.StrEnum):
     Absent from the probe when the differential never ran.
     """
 
-    #: A declared check was made true by the evidence commit: the reject is
-    #: rescued (:attr:`LandingVerdict.rescued_by_delivered_checks`).
+    #: A declared check was made true by the evidence commit.  In
+    #: :func:`validate_landing_evidence` that rescues a survival reject
+    #: (:attr:`LandingVerdict.rescued_by_delivered_checks`); in
+    #: :func:`validate_reported_landing` it attributes the reported commit.
     confirmed = 'confirmed'
     #: No check confirmed, or the differential failed: the reject stands.
     no_signal = 'no_signal'
     #: ``delivered_checks.enabled`` is false, so no check ran.
     disabled = 'disabled'
+
+
+class DifferentialBaseline(enum.StrEnum):
+    """``probe['delivered_checks_baseline']``: which rung named the differential's parent leg.
+
+    See :func:`_differential_parent_ref` for the ladder.
+    """
+
+    #: The branch tip's merge base with main, while the tip is still off main.
+    fork_point = 'fork_point'
+    #: The task's recorded ``branch_base_sha``, a strict ancestor of a tip
+    #: already on main whose every own commit since it cites the task.
+    recorded_branch_base = 'recorded_branch_base'
+    #: ``<sha>^1``: every non-branch-tip anchor, and a branch tip's fallback
+    #: when its fork point is unresolved or no usable record exists.
+    first_parent = 'first_parent'
+    #: No ref stands for "before this branch": a MERGE-COMMIT tip already on
+    #: main with no trusted record.  Its ``^1`` predates only one side of the
+    #: merge, so the differential runs no check and reports no signal.
+    unavailable = 'unavailable'
+
+
+class EvidenceSource(enum.StrEnum):
+    """``probe['evidence_source']``: which attribution tier answered, or why none could search."""
+
+    #: A commit on main cites the task.
+    citation = 'citation'
+    #: The tip has no merge base with main, so the patch-id tier had no range to search.
+    merge_base_unresolved = 'merge_base_unresolved'
+    #: A commit on main is the tip's patch-id twin.
+    patch_id_equivalent = 'patch_id_equivalent'
+    #: The patch-id tier searched from the fork point and found no twin.
+    no_equivalent_on_main = 'no_equivalent_on_main'
+
+
+@dataclass(frozen=True)
+class BranchTipAnchor:
+    """A differential anchored on the task's BRANCH TIP, with what shows which commits the branch owns.
+
+    Only :func:`validate_landing_evidence` builds one, when it anchors on the
+    branch tip; every other anchor passes none.  *branch_base_sha* is the
+    task's raw ``metadata.branch_base_sha``, still unvalidated.  See
+    :func:`_differential_parent_ref` for how each field is consulted.
+    """
+
+    task_id: str
+    branch_base_sha: str | None
+    pattern_template: str | None
 
 
 #: Category used for BOTH the storm filing and its ``has_open_l1`` dedup
@@ -766,6 +844,35 @@ async def branch_is_degenerate(
     return branch_tip_sha is not None and branch_tip_sha == branch_base_sha
 
 
+async def _landing_introduces_tip(
+    git_ops: GitOps, landing_sha: str | None, branch_tip_sha: str | None,
+) -> bool:
+    if landing_sha is None or branch_tip_sha is None:
+        return False
+    if await git_ops.is_ancestor_checked(branch_tip_sha, landing_sha) is not True:
+        return False
+    return await git_ops.is_ancestor_checked(branch_tip_sha, f'{landing_sha}^1') is False
+
+
+async def branch_tip_landed(
+    git_ops: GitOps, branch: str, branch_tip_sha: str | None,
+    *, landing_sha: str | None,
+) -> bool:
+    """Return True iff *branch_tip_sha* is among the commits a landing brought onto main.
+
+    The landing is *landing_sha*, else *branch*'s own ``Merge <branch> into
+    main`` marker; the tip lies in ``landing^1..landing`` of one of them, so
+    the branch carries landed work whatever its tip subject says.  Any git
+    error answers False.
+    """
+    if await _landing_introduces_tip(git_ops, landing_sha, branch_tip_sha):
+        return True
+    marker = await git_ops.find_merge_marker(branch, gate_on_existing_ref=False)
+    if marker is None or marker == landing_sha:
+        return False
+    return await _landing_introduces_tip(git_ops, marker, branch_tip_sha)
+
+
 @dataclass(frozen=True)
 class LandingVerdict:
     """The verdict of this module's landing-evidence producers.
@@ -778,12 +885,17 @@ class LandingVerdict:
     (below) and remains valid.
 
     Attributes:
-        accepted: Whether the evidence is attributable AND effect-present.
+        accepted: Whether the evidence is attributable AND landed by the
+            producing policy (see :class:`LandingMethod`): effect-present
+            for :func:`validate_landing_evidence`, patch-id for
+            :func:`branch_work_landed` and :func:`validate_reported_landing`.
         evidence_sha: The commit sha to anchor provenance on when
             ``accepted`` is True (the discovered citation, the citation-miss
-            fallback's patch-id twin, or ``candidate_sha`` in CANDIDATE mode);
-            ``None`` when rejected.
-        reason: Machine-readable code — ``'ok'`` when accepted, else one of
+            fallback's patch-id twin, or the caller-attributed or reported
+            commit); ``None`` when rejected.
+        reason: Machine-readable code; which :class:`LandingReason` members
+            each producer emits is listed there.  For
+            :func:`validate_landing_evidence`: ``'ok'`` when accepted, else
             ``'no_citation'`` (DISCOVERY only — no commit on main cites the
             task and the content-equivalence fallback declined, see
             ``probe['content_fallback']``) or ``'effect_absent'`` (FIX 1': the evidence sha's effect
@@ -792,14 +904,17 @@ class LandingVerdict:
             unreachable from the branch in both directions is now accepted;
             see :func:`validate_landing_evidence`.)
         probe: Structured facts about the check — ``task_id``, ``branch``,
-            ``branch_tip_sha``, ``citation`` (the discovered citation or the
-            candidate), ``effect_check_sha`` (the sha the effect-present
-            guard actually ran against), and ``reason`` — so a caller can
+            ``branch_tip_sha``, ``citation`` (the discovered citation, the
+            caller-attributed or the reported commit), ``effect_check_sha`` (the sha
+            the final landing check judged), and ``reason`` — so a caller can
             build a structured-facts escalation without prose-parsing.
 
-            On an ``'effect_absent'`` REJECT ONLY, four further keys carry
-            the divergence diagnostics (task 3116; absent on every accept and
-            on a ``'no_citation'`` reject):
+            Wherever line survival rejected the evidence — an
+            ``'effect_absent'`` reject, or an accept the delivered-checks
+            differential rescued — ``survival_rejected`` is True and these
+            keys carry the divergence diagnostics beside the survival
+            measurements :func:`_record_effect_divergence` lists (task 3116;
+            absent wherever survival was not measured or held):
 
             - ``diverged_paths`` — the touched paths that no longer match
               main HEAD, as a list.  ``None`` means "could not be
@@ -846,20 +961,31 @@ class LandingVerdict:
     def rescued_by_delivered_checks(self) -> bool:
         """Accepted by the delivered-checks differential, NOT by effect survival.
 
-        The rescue discriminant for every reader in this package.  A rescued
-        accept's ``evidence_sha`` IS on main but its effect is ABSENT at main
-        HEAD — the task-1175 shape FIX 1' guards — so ``accepted``/
-        ``evidence_sha`` alone cannot tell it from a fully-guarded accept (see
-        :func:`_delivered_checks_differential`).  Equality, not truthiness:
-        ``no_signal`` and ``disabled`` are truthy yet only reach a reject.
-        ``escalation/src/escalation/git_authority.py::_evidence_verdict`` still
-        repeats the comparison inline; task 4500's call-site audit owns
-        repointing it here.
+        The rescue discriminant for every reader in this package.  A rescue
+        needs a survival rejection (``probe['survival_rejected']``) that the
+        differential then overturned: its ``evidence_sha`` IS on main but its
+        effect is ABSENT at main HEAD — the shape FIX 1' guards — so
+        ``accepted``/``evidence_sha`` alone cannot tell it from a
+        fully-guarded accept (see :func:`_delivered_checks_differential`).
+        A confirmed differential that ATTRIBUTED a reported commit
+        (:func:`validate_reported_landing`, attribution basis
+        ``delivered_checks``) rescued nothing, because the patch-id step never
+        measures survival.  Equality, not truthiness: ``no_signal`` and
+        ``disabled`` are truthy yet only reach a reject.
         """
         return (
             self.accepted
+            and self.probe.get('survival_rejected') is True
             and self.probe.get('delivered_checks_outcome') == DifferentialOutcome.confirmed
         )
+
+    @property
+    def fork_point_unresolved(self) -> bool:
+        """The patch-id tier had no fork point to search from.
+
+        A reject carrying it describes the detector, not the task.
+        """
+        return self.probe.get('evidence_source') == EvidenceSource.merge_base_unresolved
 
 
 #: Backward-compatible alias for the pre-rename spelling.  ``harness.py`` and
@@ -910,7 +1036,12 @@ async def _record_effect_divergence(
     On failure ``diverged_paths`` is set to None — "could not be determined",
     deliberately distinct from ``[]`` — so a formatter can never render an
     unprobeable stand-in as a clean no-divergence result.
+
+    It records the rejection itself (``survival_rejected``) as well as its
+    diagnostics, before the probe that can fail, so a rescue reads as one
+    even when the diagnostics are missing.
     """
+    probe['survival_rejected'] = True
     try:
         result = await git_ops.describe_commit_effect_in_main(effect_check_sha)
         probe['diverged_paths'] = list(result.diverged_paths)
@@ -963,47 +1094,178 @@ def _main_ref(git_ops: GitOps) -> str:
     return ref if isinstance(ref, str) and ref else 'main'
 
 
-async def _differential_parent_ref(
-    git_ops: GitOps, effect_check_sha: str, *, anchor_is_branch_tip: bool,
-) -> str:
-    """The ref that stands for "before this landing" in the differential.
-
-    ``<sha>^1`` for a MERGE-COMMIT or citation anchor: the first parent is
-    main-before-the-merge, exactly the pre-merge baseline the three-leg
-    sequence needs.
-
-    NOT ``^1`` for a BRANCH-TIP anchor, which DISCOVERY mode selects whenever
-    the citation is an in-branch work commit.  There ``tip^1`` is the branch's
-    own previous work commit, so the differential would ask "did the branch's
-    LAST commit make this true?" instead of "did this BRANCH make it true?".
-    For any multi-commit branch whose deliverable landed in an earlier commit
-    the parent leg then reads DELIVERED, the sequence fails, and the second
-    accept path silently never fires — for precisely the multi-commit shape
-    most likely to have tripped the survival heuristic in the first place
-    (amendment pass, review finding).  The branch's FORK POINT from main is
-    the honest baseline there.
-
-    Falls back to ``^1`` when the fork point cannot be resolved — a stand-in
-    git_ops without :meth:`~orchestrator.git_ops.GitOps.merge_base_with_main`,
-    a deleted branch, any git failure.  That is the pre-amendment behaviour:
-    a weaker baseline that can only cost an upgrade, never manufacture one.
+async def _usable_branch_base(
+    git_ops: GitOps, recorded: object, head: str,
+) -> str | None:
+    """*recorded* (a task's raw ``metadata.branch_base_sha``) when it can be
+    trusted as a baseline for *head*, else None: it must be a 40-hex sha and
+    an ancestor of *head*, so a malformed, foreign or rebase-stale value falls
+    through to the caller's next rung instead of naming a wrong baseline.
     """
-    parent_ref = f'{effect_check_sha}^1'
-    if not anchor_is_branch_tip:
-        return parent_ref
+    if is_valid_sha_40(recorded) and await git_ops.is_ancestor(recorded, head):
+        return recorded
+    return None
+
+
+async def _fork_point(git_ops: GitOps, sha: str) -> str | None:
+    """*sha*'s merge base with main, or None when it cannot be resolved.
+
+    None covers a stand-in git_ops without
+    :meth:`~orchestrator.git_ops.GitOps.merge_base_with_main`, a deleted
+    branch, and any git failure (logged).
+    """
     resolver = getattr(git_ops, 'merge_base_with_main', None)
     if resolver is None:
-        return parent_ref
+        return None
     try:
-        fork_point = await resolver(effect_check_sha)
+        fork_point = await resolver(sha)
     except Exception:
         logger.warning(
             'fork-point resolution failed for %s — the delivered-checks '
             'differential falls back to its first parent',
-            effect_check_sha, exc_info=True,
+            sha, exc_info=True,
         )
-        return parent_ref
-    return fork_point if isinstance(fork_point, str) and fork_point else parent_ref
+        return None
+    return fork_point if isinstance(fork_point, str) and fork_point else None
+
+
+async def _range_cites_only(
+    git_ops: GitOps, base: str, tip: str, *, task_id: str, pattern_template: str | None,
+) -> bool:
+    """True when ``base..tip`` holds at least one non-merge commit and every
+    non-merge commit's SUBJECT cites *task_id*.
+
+    False for an opted-out (``''``) or invalid citation pattern, and for a
+    stand-in *git_ops* without a git config: ownership cannot be shown.
+    """
+    try:
+        pattern = task_citation_pattern(
+            task_id, pattern_template,
+            branch_prefix=git_ops.config.branch_prefix, main_branch=git_ops.config.main_branch,
+        )
+    except (AttributeError, CitationPatternInvalid):
+        return False
+    if pattern is None:
+        return False
+    out = await git_read(git_ops, [
+        'git', 'log', '--no-merges', '-z', '--format=%s', f'{base}..{tip}',
+    ])
+    subjects = [subject for subject in out.split('\0') if subject.strip()]
+    cites = re.compile(pattern)
+    return bool(subjects) and all(cites.search(subject) for subject in subjects)
+
+
+async def _is_merge_commit(git_ops: GitOps, sha: str) -> bool:
+    out = await git_read(git_ops, ['git', 'log', '-1', '--format=%P', sha])
+    return len(out.split()) > 1
+
+
+async def _differential_parent_ref(
+    git_ops: GitOps, effect_check_sha: str, branch_tip: BranchTipAnchor | None,
+) -> tuple[str | None, DifferentialBaseline]:
+    """The ref that stands for "before this landing" in the differential, and
+    the rung that named it; None when no ref can.
+
+    ``<sha>^1`` for a MERGE-COMMIT or citation anchor (no *branch_tip*): the
+    first parent is main-before-the-merge, exactly the pre-merge baseline the
+    sequence needs.
+
+    A BRANCH-TIP anchor's ``^1`` is the branch's own previous commit, which
+    already carries any capability an earlier branch commit delivered.  Its
+    ladder:
+
+    1. fork point from main unresolved: ``tip^1``, the pre-amendment
+       behaviour, a weaker baseline that can only cost an upgrade, never
+       manufacture one;
+    2. fork point differs from the tip, so the tip is still off main: the
+       fork point;
+    3. fork point IS the tip, so the tip is already on main (task 7836): the
+       recorded ``branch_base_sha``, when :func:`_usable_branch_base` trusts
+       it, it differs from the tip, and every non-merge commit in
+       ``record..tip`` cites the task;
+    4. otherwise ``tip^1`` for a single-parent tip, and no baseline at all
+       for a merge-commit tip.
+
+    The parent leg never names the anchor itself: a parent equal to the
+    citation leg makes FAILED -> DELIVERED -> DELIVERED impossible.  The
+    record is the oldest, most permissive baseline.  The workflow keeps it at
+    the dispatch-time main after an in-place rebase or a merge of main, and
+    then ``record..tip`` carries other tasks' commits, whose capabilities this
+    task must never be credited with: rung 3's citation test is what refuses
+    such a record.  It cannot tell a foreign commit from the factory's own
+    uncited ones (``wip: amendment round N``, ``chore: save WIP before …``),
+    so those refuse the record too, by decision: the landing falls to rung 4,
+    which can cost an upgrade but never manufacture one.  Pinned by
+    ``orchestrator/tests/test_landing_evidence.py::TestDeliveredChecksDifferentialRealGitDiscovery``.
+    """
+    first_parent = (f'{effect_check_sha}^1', DifferentialBaseline.first_parent)
+    if branch_tip is None:
+        return first_parent
+    fork = await _fork_point(git_ops, effect_check_sha)
+    if fork is None:
+        return first_parent
+    if fork != effect_check_sha:
+        return fork, DifferentialBaseline.fork_point
+    recorded = await _usable_branch_base(git_ops, branch_tip.branch_base_sha, effect_check_sha)
+    if (
+        recorded is not None and recorded != effect_check_sha
+        and await _range_cites_only(
+            git_ops, recorded, effect_check_sha,
+            task_id=branch_tip.task_id, pattern_template=branch_tip.pattern_template,
+        )
+    ):
+        return recorded, DifferentialBaseline.recorded_branch_base
+    if await _is_merge_commit(git_ops, effect_check_sha):
+        return None, DifferentialBaseline.unavailable
+    return first_parent
+
+
+async def _differential_leg(
+    git_ops: GitOps, check: dict[str, Any], *, parent_ref: str, citation_ref: str, main_ref: str,
+) -> tuple[dict[str, Any], bool]:
+    """*check*'s three-leg record for ``probe['delivered_checks_legs']``, and
+    whether it was FAILED at the parent and DELIVERED at the citation and main.
+
+    A non-grep check is an explicit no-signal carve-out, run at no ref: a
+    script check execs against the LIVE CHECKOUT, so running it three times
+    would answer identically each time.
+
+    LAZY import (``# noqa: PLC0415``), mirroring
+    :func:`file_unattributed_landing_escalation`'s ``escalation.models``
+    import: this module deliberately imports nothing from ``orchestrator`` at
+    module level (see the module docstring) because
+    ``orchestrator.delivered_checks`` imports ``orchestrator.git_ops``, and a
+    module-level edge here would re-create the harness<->merge_queue cycle
+    this module was extracted to avoid.
+    """
+    from orchestrator.delivered_checks import (
+        DeliveredCheckResult,
+        run_delivered_check,
+    )
+
+    kind = check.get('kind')
+    if kind != 'grep':
+        verdict = 'script_kind_no_signal' if kind == 'script' else 'unsupported_kind_no_signal'
+        return {'name': check.get('name'), 'kind': kind, 'verdict': verdict}, False
+    results = {}
+    for label, ref in (('parent', parent_ref), ('citation', citation_ref), ('main', main_ref)):
+        results[label] = await run_delivered_check(
+            check, project_root=git_ops.project_root, ref=ref,
+        )
+    made_true = (
+        results['parent'] is DeliveredCheckResult.FAILED
+        and results['citation'] is DeliveredCheckResult.DELIVERED
+        and results['main'] is DeliveredCheckResult.DELIVERED
+    )
+    return {
+        'name': check.get('name'),
+        'kind': kind,
+        'expect': check.get('expect'),
+        'parent': results['parent'].value,
+        'citation': results['citation'].value,
+        'main': results['main'].value,
+        'verdict': _DIFFERENTIAL_CONFIRMED if made_true else 'no_signal',
+    }, made_true
 
 
 async def _delivered_checks_differential(
@@ -1012,7 +1274,7 @@ async def _delivered_checks_differential(
     delivered_checks: list[dict[str, Any]],
     probe: dict[str, Any],
     *,
-    anchor_is_branch_tip: bool = False,
+    branch_tip: BranchTipAnchor | None = None,
     enabled: bool,
 ) -> bool:
     """The SECOND accept path: did *effect_check_sha* MAKE a declared
@@ -1024,8 +1286,11 @@ async def _delivered_checks_differential(
     ground truth: run each ``metadata.delivered_checks`` entry at three refs —
 
         PARENT        the pre-branch baseline: ``<sha>^1`` for a merge-commit
-                      or citation anchor, the branch's FORK POINT for a
-                      branch-tip anchor (see :func:`_differential_parent_ref`)
+                      or citation anchor; for a *branch_tip* anchor, its fork
+                      point while off main, the recorded ``branch_base_sha``
+                      once on main when every own commit since it cites the
+                      task, else ``^1`` or none (see
+                      :func:`_differential_parent_ref`)
         ``<sha>``     the citation itself
         MAIN          current HEAD, named by ``config.main_branch``
 
@@ -1068,14 +1333,6 @@ async def _delivered_checks_differential(
     pass, review finding).  Nothing is read off *git_ops*: a real
     ``GitOps.config`` is the ``git`` sub-config, which carries no such field.
 
-    LAZY import (``# noqa: PLC0415``), mirroring
-    :func:`file_unattributed_landing_escalation`'s ``escalation.models``
-    import: this module deliberately imports nothing from ``orchestrator`` at
-    module level (see the module docstring) because
-    ``orchestrator.delivered_checks`` imports ``orchestrator.git_ops``, and a
-    module-level edge here would re-create the harness<->merge_queue cycle
-    this module was extracted to avoid.
-
     Writes ``delivered_checks_legs`` (every check's three-leg outcome) and
     ``delivered_checks_outcome`` (a :class:`DifferentialOutcome`) into
     *probe*, so the escalation can say "capability X was made true by this
@@ -1092,59 +1349,23 @@ async def _delivered_checks_differential(
         probe['delivered_checks_outcome'] = DifferentialOutcome.disabled
         return False
 
-    from orchestrator.delivered_checks import (
-        DeliveredCheckResult,
-        run_delivered_check,
-    )
-
     main_ref = _main_ref(git_ops)
     legs: list[dict[str, Any]] = []
     confirmed = False
     try:
-        parent_ref = await _differential_parent_ref(
-            git_ops, effect_check_sha, anchor_is_branch_tip=anchor_is_branch_tip,
+        parent_ref, baseline = await _differential_parent_ref(
+            git_ops, effect_check_sha, branch_tip,
         )
         probe['delivered_checks_parent_ref'] = parent_ref
-        for check in delivered_checks:
-            kind = check.get('kind')
-            if kind != 'grep':
-                # A script check execs against the LIVE CHECKOUT and takes no
-                # ref, so it cannot express a differential at all: running it
-                # three times would answer identically each time.  Recorded as
-                # an explicit carve-out rather than silently dropped.
-                legs.append({
-                    'name': check.get('name'),
-                    'kind': kind,
-                    'verdict': (
-                        'script_kind_no_signal' if kind == 'script'
-                        else 'unsupported_kind_no_signal'
-                    ),
-                })
-                continue
-            results = {}
-            for label, ref in (
-                ('parent', parent_ref),
-                ('citation', effect_check_sha),
-                ('main', main_ref),
-            ):
-                results[label] = await run_delivered_check(
-                    check, project_root=git_ops.project_root, ref=ref,
+        probe['delivered_checks_baseline'] = baseline
+        if parent_ref is not None:
+            for check in delivered_checks:
+                leg, made_true = await _differential_leg(
+                    git_ops, check,
+                    parent_ref=parent_ref, citation_ref=effect_check_sha, main_ref=main_ref,
                 )
-            made_true = (
-                results['parent'] is DeliveredCheckResult.FAILED
-                and results['citation'] is DeliveredCheckResult.DELIVERED
-                and results['main'] is DeliveredCheckResult.DELIVERED
-            )
-            confirmed = confirmed or made_true
-            legs.append({
-                'name': check.get('name'),
-                'kind': kind,
-                'expect': check.get('expect'),
-                'parent': results['parent'].value,
-                'citation': results['citation'].value,
-                'main': results['main'].value,
-                'verdict': _DIFFERENTIAL_CONFIRMED if made_true else 'no_signal',
-            })
+                legs.append(leg)
+                confirmed = confirmed or made_true
     except Exception as exc:
         # Contained but NOT swallowed (structured-facts-at-failure): the whole
         # differential declines rather than upgrading on partial evidence.
@@ -1178,7 +1399,13 @@ async def _resolve_main_reachable_evidence(
        main-reachable by construction; no extra reachability check is needed
        (and none is done, which is what keeps this leg off the decaying
        path-set predicates — see :func:`branch_work_landed`).
-    2. **Patch-id equivalent** — :func:`_patch_id_equivalent_on_main`.
+    2. **Patch-id equivalent** — :func:`_patch_id_equivalent_on_main`, by
+       patch-id ONLY.  ``find_equivalent_commit``'s unique-subject tier is
+       excluded because its hit need not carry *head*'s diff: on a reseeded
+       ancestor tip (containment is vacuous there) one later main commit
+       repeating the tip's subject would otherwise be stamped as this task's
+       landing (esc-4648-5, the narrowing task 4862 applied to the content
+       fallback).
 
     Returns ``None`` when NEITHER tier resolves.  The caller turns that into
     :attr:`LandingReason.no_attribution` rather than accepting: anchoring on
@@ -1203,13 +1430,13 @@ async def _resolve_main_reachable_evidence(
     )
     if citation:
         probe['citation'] = citation
-        probe['evidence_source'] = 'citation'
+        probe['evidence_source'] = EvidenceSource.citation
         return citation
-    return await _patch_id_equivalent_on_main(git_ops, head, probe, patch_id_only=False)
+    return await _patch_id_equivalent_on_main(git_ops, head, probe)
 
 
 async def _patch_id_equivalent_on_main(
-    git_ops: GitOps, head: str, probe: dict[str, Any], *, patch_id_only: bool,
+    git_ops: GitOps, head: str, probe: dict[str, Any],
 ) -> str | None:
     """The commit on main whose diff is patch-id equivalent to *head*'s, or None.
 
@@ -1217,27 +1444,24 @@ async def _patch_id_equivalent_on_main(
     ``project_root``, whose HEAD is main.  The map it builds is keyed on
     ``git patch-id --stable``, so the sha it returns is the commit on main
     whose diff is equivalent to *head*'s — the replayed twin a rebase landing
-    produces.  It carries its own refuse-to-guess posture (an ambiguous
-    patch-id, or an ambiguous subject in its tier-2 fallback, yields ``None``
-    rather than an arbitrary pick), which is inherited here deliberately.
-    *patch_id_only* drops that subject tier, whose hit need not carry
-    *head*'s diff: :func:`_content_equivalence_anchor` sets it, and
-    :func:`_resolve_main_reachable_evidence` keeps both tiers.
+    produces.  An ambiguous patch-id yields ``None`` rather than an arbitrary
+    pick, a refuse-to-guess posture inherited here deliberately.  The search
+    is patch-id ONLY: ``find_equivalent_commit``'s subject tier is never
+    used, because its hit need not carry *head*'s diff, and every caller
+    anchors provenance on the answer.
     """
     base = await git_ops.merge_base_with_main(head)
     probe['merge_base'] = base
     if base is None:
-        # No fork point means no range to search for a replayed twin. Not an
-        # answer about the task — recorded as its own source so it is not read
-        # as "searched and found nothing".
-        probe['evidence_source'] = 'merge_base_unresolved'
+        probe['evidence_source'] = EvidenceSource.merge_base_unresolved
         return None
 
     equivalent = await git_ops.find_equivalent_commit(
-        git_ops.project_root, base, head, patch_id_only=patch_id_only,
+        git_ops.project_root, base, head, patch_id_only=True,
     )
     probe['evidence_source'] = (
-        'patch_id_equivalent' if equivalent else 'no_equivalent_on_main'
+        EvidenceSource.patch_id_equivalent if equivalent
+        else EvidenceSource.no_equivalent_on_main
     )
     return equivalent
 
@@ -1307,9 +1531,9 @@ async def _no_op_question(
        correct for a COALESCED landing: a merge train brings several tasks in
        at once, so the train merge's own diff is non-empty even when this
        branch contributed nothing to it.  Rungs 2 and 3 would both read that
-       as "not a no-op".  Validated with :func:`is_valid_sha_40` and required
-       to be an ancestor of *head*, so a malformed, foreign or
-       rebase-stale value falls through instead of making ``git diff`` fail.
+       as "not a no-op".  Validated by :func:`_usable_branch_base`, so a
+       malformed, foreign or rebase-stale value falls through instead of
+       making ``git diff`` fail.
     2. **``merge-base(upstream, head)``** — the honest fork point while the
        branch is still OUTSIDE ``upstream``'s history (the unlanded and
        rebase-landing shapes).
@@ -1328,8 +1552,10 @@ async def _no_op_question(
     be caught by attribution instead.  Supplying ``branch_base_sha`` (rung 1)
     removes it, which is why every orchestrator-dispatched caller has one.
     """
-    recorded = (metadata or {}).get('branch_base_sha')
-    if is_valid_sha_40(recorded) and await git_ops.is_ancestor(recorded, head):
+    recorded = await _usable_branch_base(
+        git_ops, (metadata or {}).get('branch_base_sha'), head,
+    )
+    if recorded is not None:
         probe['no_op_baseline'] = 'recorded_branch_base'
         return _NoOpQuestion(recorded, head, False)
 
@@ -1373,7 +1599,8 @@ def _new_probe(
     *extra* carries each producer's own seeds — ``upstream_ref`` for
     :func:`branch_work_landed`, ``effect_check_sha`` and
     ``delivered_checks_state`` for :func:`validate_landing_evidence` (plus
-    ``declared_files`` for :func:`validate_reported_landing`).  They
+    ``declared_files`` and ``review_parent_branch`` for
+    :func:`validate_reported_landing`).  They
     stay per-producer rather than being unioned here: a key seeded for a
     producer that never writes it would read as "measured, and absent" when
     the truth is "never asked".
@@ -1441,8 +1668,10 @@ def _accept_verdict(
 
     ``reason`` is explicit and not defaulted because the two producers accept
     under DIFFERENT codes — :attr:`LandingReason.landed` for the Contract's
-    patch-id producer, the legacy :attr:`LandingReason.ok` for
-    :func:`validate_landing_evidence` until epsilon repoints its consumers.
+    patch-id producers, the legacy :attr:`LandingReason.ok` for
+    :func:`validate_landing_evidence`, whose callers are exactly the sites
+    that keep the legacy policy
+    (``docs/prds/landed-not-done-recovery.effect-present-caller-enumeration.md`` §7).
     Defaulting it would let a caller silently emit the other one's spelling.
     """
     return _stamped_verdict(
@@ -1482,7 +1711,7 @@ async def _containment_rejection(
     if containment is PatchContainment.contained:
         return None
     if containment is PatchContainment.vacuous:
-        return await _vacuous_containment_rejection(git_ops, head, upstream, probe)
+        return await _ancestry_containment_rejection(git_ops, head, upstream, probe)
     if containment is PatchContainment.unreadable:
         probe['git_error_stage'] = 'patch_id_containment'
         return LandingReason.git_error
@@ -1499,10 +1728,33 @@ async def _containment_rejection(
     return LandingReason.not_landed
 
 
-async def _vacuous_containment_rejection(
+async def _no_op_rejection(
+    git_ops: GitOps, left: str, right: str, probe: dict[str, Any],
+) -> LandingReason | None:
+    """The no-op arm: ``no_op_landing`` when *left* to *right* changes nothing, None when it changes something.
+
+    TRI-STATE, and the third state is NOT "not a no-op": collapsing it would
+    launder a broken merge-base or an unreadable commit into a statement about
+    the task, so an unanswered diff is ``git_error``.  The probe out-parameter
+    carries the measured commit's parent shas and merge-base into the verdict,
+    so an escalation body can show whether it is a merge without re-running git.
+    """
+    net_empty = await git_ops.net_diff_is_empty(left, right, probe=probe)
+    probe['net_diff_is_empty'] = net_empty
+    if net_empty is None:
+        probe['git_error_stage'] = 'net_diff_is_empty'
+        return LandingReason.git_error
+    return LandingReason.no_op_landing if net_empty else None
+
+
+async def _ancestry_containment_rejection(
     git_ops: GitOps, head: str, upstream: str, probe: dict[str, Any],
 ) -> LandingReason | None:
-    """The vacuous arm of :func:`_containment_rejection`, decided by :func:`_containment_by_ancestry`."""
+    """Containment decided by :func:`_containment_by_ancestry`: None when *head* is on *upstream*.
+
+    The vacuous arm of :func:`_containment_rejection`, and the whole
+    containment arm of :func:`_patch_id_commit_verdict`.
+    """
     reading = await _containment_by_ancestry(git_ops, head, upstream)
     probe['containment_by_ancestry'] = reading.on_target
     if reading.containment is Containment.UNKNOWN:
@@ -1670,8 +1922,8 @@ async def branch_work_landed(
     failure there reads as "not degenerate" and the later arms decide), and
     the evidence-resolution tiers degrade to ``no_attribution`` rather than
     ``git_error`` — a refusal that escalates for a human rather than one that
-    re-dispatches, with ``probe['evidence_source']`` naming which tier
-    declined.
+    re-dispatches, with ``probe['evidence_source']`` (an :class:`EvidenceSource`)
+    naming which tier declined.
 
     It NEVER RAISES.  Whatever happens, a verdict comes back — it never
     accepts on doubt and never propagates.
@@ -1773,22 +2025,9 @@ async def branch_work_landed(
             probe['git_error_stage'] = 'no_op_baseline'
             return _reject(LandingReason.git_error)
         if question.left is not None and question.right is not None:
-            # The probe out-parameter carries the measured commit's parent shas
-            # and merge-base into the verdict, so an escalation body can show
-            # whether it is a merge without re-running git.
-            net_empty = await git_ops.net_diff_is_empty(
-                question.left, question.right, probe=probe,
-            )
-            probe['net_diff_is_empty'] = net_empty
-            if net_empty is None:
-                # TRI-STATE, and the third state is NOT "not a no-op": collapsing
-                # it would launder a broken merge-base or an unreadable commit
-                # into a statement about the task.  Fully classified in a later
-                # step.
-                probe['git_error_stage'] = 'net_diff_is_empty'
-                return _reject(LandingReason.git_error)
-            if net_empty:
-                return _reject(LandingReason.no_op_landing)
+            no_op = await _no_op_rejection(git_ops, question.left, question.right, probe)
+            if no_op is not None:
+                return _reject(no_op)
 
         rejection = await _containment_rejection(git_ops, head, upstream, probe)
         if rejection is not None:
@@ -1855,39 +2094,47 @@ def _checks_enabled_leaf(
     return bool(checks_enabled)
 
 
-async def _candidate_effect_verdict(
+async def _patch_id_commit_verdict(
     git_ops: GitOps,
-    candidate_sha: str,
-    delivered_checks: list[dict[str, Any]] | None,
+    sha: str,
     probe: dict[str, Any],
     *,
     method: LandingMethod,
-    checks_enabled: bool,
+    empty_ordinary_commit_is_a_no_op: bool,
 ) -> LandingVerdict:
-    """The FIX 1' effect-present guard on an ALREADY-ATTRIBUTED sha.
+    """The patch-id contract's landing check on ONE attributed commit claimed to be on main.
 
-    The one copy of the step every attributed-candidate mode ends in —
-    :func:`validate_landing_evidence` CANDIDATE mode and
-    :func:`validate_reported_landing` — so the two cannot drift.  Accepts
-    under the legacy ``ok`` spelling on survival; on a survival reject it
-    records the divergence diagnostics and tries the delivered-checks
-    differential, which lives INSIDE the reject branch on purpose: it can only
-    ever rescue a rejection, never produce one (task 3116).
+    :func:`branch_work_landed`'s arms in their normative order, applied to
+    *sha* itself rather than to a branch: the no-op guard asks rung 3 of
+    :func:`_no_op_question` of the commit (its own change relative to its
+    first parent), then containment asks whether it is in main's
+    history.  Neither question decays, and neither touches line survival or
+    the delivered-checks differential.  Its two callers,
+    :func:`validate_reported_landing` and :func:`validate_attributed_landing`,
+    differ only in how the commit came to be attributed.
+
+    With *empty_ordinary_commit_is_a_no_op* False, an empty single-parent
+    commit is judged by containment alone: a caller-attributed landing can be
+    the tip of a worker-rebased fast-forward, and that tip may be an
+    ``--allow-empty`` rationale commit carrying nothing of its own while the
+    branch's work sits in the commits below it.  A merge commit's empty
+    change is still a no-op landing either way.
     """
-    probe['citation'] = candidate_sha
-    probe['effect_check_sha'] = candidate_sha
-    if await git_ops.commit_effect_present_in_main(candidate_sha):
-        return _accept_verdict(
-            candidate_sha, reason=LandingReason.ok, probe=probe, method=method,
-        )
-    await _record_effect_divergence(git_ops, candidate_sha, probe)
-    if delivered_checks and await _delivered_checks_differential(
-        git_ops, candidate_sha, delivered_checks, probe, enabled=checks_enabled,
+    upstream = _main_ref(git_ops)
+    probe['effect_check_sha'] = sha
+    probe['upstream_ref'] = upstream
+    no_op = await _no_op_rejection(git_ops, f'{sha}^1', sha, probe)
+    if (
+        no_op is LandingReason.no_op_landing
+        and not empty_ordinary_commit_is_a_no_op
+        and len(probe.get('net_diff_head_parents') or ()) == 1
     ):
-        return _accept_verdict(
-            candidate_sha, reason=LandingReason.ok, probe=probe, method=method,
-        )
-    return _reject_verdict(LandingReason.effect_absent, probe=probe, method=method)
+        probe['no_op_question'] = 'inapplicable_empty_ordinary_commit'
+        no_op = None
+    rejection = no_op or await _ancestry_containment_rejection(git_ops, sha, upstream, probe)
+    if rejection is not None:
+        return _reject_verdict(rejection, probe=probe, method=method)
+    return _accept_verdict(sha, reason=LandingReason.landed, probe=probe, method=method)
 
 
 async def _content_equivalence_anchor(
@@ -1912,9 +2159,7 @@ async def _content_equivalence_anchor(
         if not await git_ops.branch_content_in_main(branch_tip_sha):
             probe['content_fallback'] = 'not_content_equivalent'
             return None
-        anchor = await _patch_id_equivalent_on_main(
-            git_ops, branch_tip_sha, probe, patch_id_only=True,
-        )
+        anchor = await _patch_id_equivalent_on_main(git_ops, branch_tip_sha, probe)
     except Exception as exc:
         probe['content_fallback'] = 'error'
         probe['content_fallback_error'] = repr(exc)
@@ -1961,37 +2206,36 @@ async def validate_landing_evidence(
     branch: str,
     *,
     branch_tip_sha: str | None,
-    candidate_sha: str | None = None,
     pattern_template: str | None = None,
     delivered_checks: list[dict[str, Any]] | None = None,
     checks_enabled: bool | None = None,
+    branch_base_sha: str | None = None,
 ) -> LandingVerdict:
     """Validate already-landed evidence for *task_id* on *branch*.
 
-    See the module docstring for the DISCOVERY (``candidate_sha=None``) vs
-    CANDIDATE (``candidate_sha`` given) mode split, and for the
-    ONE-PRODUCER-FAMILY shape this function is a MODE of: it sets
-    :attr:`LandingMethod.merge_marker` in CANDIDATE mode and, in DISCOVERY
-    mode, :attr:`LandingMethod.citation` or, when the citation-miss fallback
+    See the module docstring for DISCOVERY, the policy this function applies,
+    and for the ONE-PRODUCER-FAMILY shape it is a MODE of: it sets
+    :attr:`LandingMethod.citation` or, when the citation-miss fallback
     accepts, :attr:`LandingMethod.content_equivalence`, so a consumer can read
-    which policy decided without inferring it from the reason code.
+    which policy decided without inferring it from the reason code.  A commit
+    the caller already attributed goes to :func:`validate_attributed_landing`.
 
     **The reason codes it EMITS are the legacy spellings, deliberately**
     (task 4647).  ``'ok'`` on accept, ``'no_citation'`` on a DISCOVERY miss and
     ``'effect_absent'`` on a survival reject — now as :class:`LandingReason`
     members, which are genuine ``str`` subclasses, so every incumbent
-    comparison against a plain string holds and none of the seven production
-    call sites needs an edit.
+    comparison against a plain string holds and no production call site
+    needed an edit.
 
-    ``no_attribution`` is the Contract's RENAME of ``no_citation``, and it is
-    REGISTERED in :class:`LandingReason` today while this function keeps
-    emitting the old spelling.  Registration is the load-bearing half: it is
-    what guarantees that when leaf epsilon flips the emitted value, no
-    escalation can render the literal ``'Unrecognized reason code'`` into an
-    L1 body — the vocabulary and its operator-facing prose already cover both
-    spellings.  Flipping the EMITTED value is epsilon's edit, made together
-    with repointing the consumers, and doing it here would break the pins in
-    five test files for no gain.
+    ``no_attribution`` is the Contract's RENAME of ``no_citation``.  Both are
+    REGISTERED in :class:`LandingReason`, so the vocabulary and its
+    operator-facing prose cover both spellings, and no escalation can render
+    the literal ``'Unrecognized reason code'`` into an L1 body.  Leaf epsilon
+    (task 4648) did not flip this function's emitted value.  It repointed
+    the sites in its scope to :func:`branch_work_landed`, which emits the
+    Contract's spellings, so the legacy spellings now mark exactly the sites
+    that keep the legacy policy
+    (``docs/prds/landed-not-done-recovery.effect-present-caller-enumeration.md`` §7).
 
     Args:
         git_ops: A ``GitOps`` instance (or a duck-typed stand-in exposing
@@ -2007,17 +2251,12 @@ async def validate_landing_evidence(
             recorded in ``probe['content_fallback_error']``.
         task_id: Bare task id (no ``task/`` prefix).
         branch: The task's branch name (e.g. ``f'task/{task_id}'``), used
-            for the FIX 2 lineage guard in DISCOVERY mode. Not consulted in
-            CANDIDATE mode (attribution is already established).
+            to classify the citation's effect anchor.
         branch_tip_sha: The branch's current tip sha, used as the
-            effect-present anchor in DISCOVERY mode when the citation is an
-            in-branch work commit. May be ``None`` in CANDIDATE mode (the
-            branch may no longer exist).
-        candidate_sha: When given, switches to CANDIDATE mode: skip
-            discovery/lineage and apply the effect-present guard to this
-            sha only.
+            effect-present anchor when the citation is an in-branch work
+            commit; ``None`` anchors on the citation.
         pattern_template: Optional override forwarded to
-            ``find_task_citation_commit`` (DISCOVERY mode only).
+            ``find_task_citation_commit``.
         delivered_checks: The task's ``metadata.delivered_checks`` list,
             enabling the SECOND accept path (task 3116; see
             :func:`_delivered_checks_differential`). THREE-STATE, and the
@@ -2038,18 +2277,22 @@ async def validate_landing_evidence(
             unwired site's only live effect is the escalation text "this call
             site is unwired"). The call sites are owned by other tasks:
 
-              task 4496  harness.py x4 (three ``_already_landed_dispatch_gate``
-                         arms + ``_reconcile_one_stranded``) — WIRED
-              task 4497  merge_queue.py x1 (the coalesce re-drive)
-              task 4498  escalation/server.py x2 (``merge_status``'s
-                         git-authority arms)
+              task 4497  merge_lane/member_redrive.py x1 (the coalesce
+                         re-drive)
+              task 4704  workflow.py x1
+                         (``TaskWorkflow._discovered_landing_sha``) — WIRED
               task 4500  CAPSTONE — flips this parameter to REQUIRED and
-                         keyword-only once all seven are wired, so no future
+                         keyword-only once both are wired, so no future
                          caller can inherit the default silently
 
+            Task 4648 took the count from seven to five by moving the
+            dispatch gate's two live-branch arms to :func:`branch_work_landed`.
+            Task 12742 took it to two: the harness's two sites (task 4496's)
+            and git_authority's marker arm (task 4498's) now call
+            :func:`validate_attributed_landing`, which runs no differential.
             If ``delivered_checks_state == 'unwired'`` is still appearing in
             escalations after 4500 has landed, that is the bug: one of the
-            seven sites regressed to the default.
+            two sites regressed to the default.
         checks_enabled: The project's ``delivered_checks.enabled`` leaf,
             the kill switch's only source (a real ``GitOps.config`` carries no
             ``delivered_checks``). False disarms the second accept path,
@@ -2057,19 +2300,16 @@ async def validate_landing_evidence(
             REQUIRED whenever *delivered_checks* is supplied, ``[]``
             included: omitting it then raises TypeError. The capstone (task
             4500/5297) makes it required together with *delivered_checks*.
+        branch_base_sha: The task's raw ``metadata.branch_base_sha``,
+            validated here and consulted only for a branch-tip anchor
+            already on main, as the differential parent leg (see
+            :func:`_differential_parent_ref`).
 
     Returns:
         A :class:`LandingVerdict`.
     """
     enabled = _checks_enabled_leaf(delivered_checks, checks_enabled)
-    # THE MODE, made explicit.  The two arms below have always been two
-    # policies; until now the only way to tell which one produced a verdict was
-    # to know which branch the caller's arguments had taken.  Naming it here
-    # makes it readable off the verdict itself.
-    method = (
-        LandingMethod.merge_marker if candidate_sha is not None
-        else LandingMethod.citation
-    )
+    method = LandingMethod.citation
     probe = _new_probe(
         task_id=task_id, branch=branch, branch_tip_sha=branch_tip_sha,
         method=method,
@@ -2081,21 +2321,10 @@ async def validate_landing_evidence(
         return _reject_verdict(reason, probe=probe, method=method)
 
     def _accept(evidence_sha: str) -> LandingVerdict:
-        # LEGACY spelling, deliberately.  See this function's docstring: the
-        # Contract's codes are REGISTERED in LandingReason today and epsilon
-        # flips the EMITTED value when it repoints the consumers.
+        # LEGACY spelling, deliberately: it marks a legacy-policy site.  See
+        # this function's docstring.
         return _accept_verdict(
             evidence_sha, reason=LandingReason.ok, probe=probe, method=method,
-        )
-
-    if candidate_sha is not None:
-        # CANDIDATE mode: attribution is already established by the caller
-        # (a merge-marker subject match, or a stranded-sweep ground-truth
-        # report) — skip discovery and the FIX 2 lineage guard entirely and
-        # apply ONLY the FIX 1' effect-present guard to candidate_sha.
-        return await _candidate_effect_verdict(
-            git_ops, candidate_sha, delivered_checks, probe, method=method,
-            checks_enabled=enabled,
         )
 
     citation = await git_ops.find_task_citation_commit(
@@ -2122,8 +2351,8 @@ async def validate_landing_evidence(
     # both is_ancestor directions is still a genuine landing; hard-rejecting
     # it caused a close<->refile ping-pong (the auto-watcher closes the
     # benign L1, the gate re-opens it) that never self-resolved. The FIX 1'
-    # effect-present guard below stays the real gate against a reverted
-    # (task-1175) landing.
+    # effect-present guard below stays the real gate against a reverted or
+    # empty-net-diff (task-1175) landing.
     citation_on_branch = await git_ops.is_ancestor(citation, branch)
 
     # FIX 1' effect-present guard (task 2500/2675): ancestry alone doesn't
@@ -2141,27 +2370,36 @@ async def validate_landing_evidence(
     # authoritative), or in the defensive case a DISCOVERY caller omitted
     # branch_tip_sha despite citation_on_branch.
     effect_check_sha = citation
-    anchor_is_branch_tip = False
+    branch_tip: BranchTipAnchor | None = None
     if citation_on_branch and branch_tip_sha is not None:
         effect_check_sha = branch_tip_sha
-        anchor_is_branch_tip = True
+        branch_tip = BranchTipAnchor(
+            task_id=task_id, branch_base_sha=branch_base_sha,
+            pattern_template=pattern_template,
+        )
     probe['effect_check_sha'] = effect_check_sha
     if not await git_ops.commit_effect_present_in_main(effect_check_sha):
         await _record_effect_divergence(git_ops, effect_check_sha, probe)
         # SECOND ACCEPT PATH — anchored on the sha the survival check actually
         # ran against, so both modes ask the same question.  Inside the reject
         # branch, so it is structurally upgrade-only (task 3116).  The
-        # branch-tip flag travels with it because it decides what "before this
-        # landing" means: a tip's ^1 is the branch's own previous commit, not
-        # a pre-branch baseline (see _differential_parent_ref).
+        # branch-tip anchor travels with it because it decides what "before
+        # this landing" means: a tip's ^1 is the branch's own previous commit,
+        # not a pre-branch baseline (see _differential_parent_ref).
         if delivered_checks and await _delivered_checks_differential(
             git_ops, effect_check_sha, delivered_checks, probe,
-            anchor_is_branch_tip=anchor_is_branch_tip, enabled=enabled,
+            branch_tip=branch_tip, enabled=enabled,
         ):
             return _accept(citation)
         return _reject(LandingReason.effect_absent)
 
     return _accept(citation)
+
+
+#: ``probe['attribution_basis']`` of a reported commit its review parent's landing merge brought into main.
+_REVIEW_PARENT_BASIS = 'review_parent_landing'
+#: ``probe['attribution_basis']`` of a reported commit a declared check was made true by.
+_DELIVERED_CHECKS_BASIS = 'delivered_checks'
 
 
 async def _attribute_reported_commit(
@@ -2172,6 +2410,7 @@ async def _attribute_reported_commit(
     probe: dict[str, Any],
     *,
     checks_enabled: bool,
+    review_parent_branch: str | None,
 ) -> LandingReason | None:
     """Corroborate *reported_sha* against the task's OWN declarations.
 
@@ -2190,34 +2429,72 @@ async def _attribute_reported_commit(
       Unconfirmed covers both no signal and a disarmed ``checks_enabled``;
       ``probe['delivered_checks_outcome']`` says which.
     - ``nothing_declared`` — nothing to verify the claim against.
-    - ``undetermined`` — git could not produce the diff (``git_error``,
-      never a negative).
+    - ``review_parent_landing`` — a review-suggestion follow-up whose
+      declarations attribute nothing WITHOUT counter-evidence, and whose
+      parent's landing merge brought the commit into main
+      (:func:`_attribute_to_review_parent`).
+    - ``undetermined`` — git could not answer (``git_error``, never a
+      negative).
     """
     if declared_files:
-        commit_files, err = await git_ops.get_merge_commit_diff_files(reported_sha)
-        if err is not None:
-            probe['attribution_basis'] = 'undetermined'
-            probe['git_error_stage'] = 'reported_commit_diff'
-            probe['exception'] = repr(err)
-            return LandingReason.git_error
-        touched = sorted(set(declared_files) & set(commit_files))
-        probe['reported_commit_files'] = list(commit_files)
-        probe['declared_files_touched'] = touched
-        if not touched:
-            probe['attribution_basis'] = 'declared_files_untouched'
-            return LandingReason.no_attribution
-        probe['attribution_basis'] = 'declared_files'
+        return await _attribute_by_declared_files(git_ops, reported_sha, declared_files, probe)
+    if delivered_checks and await _delivered_checks_differential(
+        git_ops, reported_sha, delivered_checks, probe, enabled=checks_enabled,
+    ):
+        probe['attribution_basis'] = _DELIVERED_CHECKS_BASIS
         return None
-    if delivered_checks:
-        if await _delivered_checks_differential(
-            git_ops, reported_sha, delivered_checks, probe, enabled=checks_enabled,
-        ):
-            probe['attribution_basis'] = 'delivered_checks'
-            return None
-        probe['attribution_basis'] = 'delivered_checks_unconfirmed'
+    probe['attribution_basis'] = 'delivered_checks_unconfirmed' if delivered_checks else 'nothing_declared'
+    if review_parent_branch is None:
         return LandingReason.no_attribution
-    probe['attribution_basis'] = 'nothing_declared'
-    return LandingReason.no_attribution
+    return await _attribute_to_review_parent(git_ops, reported_sha, review_parent_branch, probe)
+
+
+async def _attribute_by_declared_files(
+    git_ops: GitOps,
+    reported_sha: str,
+    declared_files: Sequence[str],
+    probe: dict[str, Any],
+) -> LandingReason | None:
+    """The ``declared_files`` rule of :func:`_attribute_reported_commit`."""
+    commit_files, err = await git_ops.get_merge_commit_diff_files(reported_sha)
+    if err is not None:
+        probe['attribution_basis'] = 'undetermined'
+        probe['git_error_stage'] = 'reported_commit_diff'
+        probe['exception'] = repr(err)
+        return LandingReason.git_error
+    touched = sorted(set(declared_files) & set(commit_files))
+    probe['reported_commit_files'] = list(commit_files)
+    probe['declared_files_touched'] = touched
+    if not touched:
+        probe['attribution_basis'] = 'declared_files_untouched'
+        return LandingReason.no_attribution
+    probe['attribution_basis'] = 'declared_files'
+    return None
+
+
+async def _attribute_to_review_parent(
+    git_ops: GitOps,
+    reported_sha: str,
+    review_parent_branch: str,
+    probe: dict[str, Any],
+) -> LandingReason | None:
+    """Attribute *reported_sha* when *review_parent_branch*'s landing merge brought it into main.
+
+    A non-member keeps the declarations' basis and refuses ``no_attribution``
+    exactly as before; only "could not ask" changes it, to ``undetermined``.
+    """
+    try:
+        membership = await branch_landing_membership(git_ops, reported_sha, review_parent_branch)
+    except GitQueryFailed as err:
+        probe['attribution_basis'] = 'undetermined'
+        probe['git_error_stage'] = 'review_parent_landing'
+        probe['exception'] = repr(err)
+        return LandingReason.git_error
+    probe['review_parent_landing_merge'] = membership.landing_merge
+    if not membership.introduced:
+        return LandingReason.no_attribution
+    probe['attribution_basis'] = _REVIEW_PARENT_BASIS
+    return None
 
 
 async def validate_reported_landing(
@@ -2229,27 +2506,39 @@ async def validate_reported_landing(
     declared_files: Sequence[str],
     delivered_checks: list[dict[str, Any]],
     delivered_checks_enabled: bool,
+    review_parent_branch: str | None,
 ) -> LandingVerdict:
     """Validate an agent-REPORTED landing of *task_id* at *reported_sha*.
 
     The third mode of the producer family (:attr:`LandingMethod.reported_claim`),
     for a commit an agent names as the task's work — the architect's
-    ``already_done`` report.  Neither existing mode fits: DISCOVERY searches
-    for a citation rather than judging a named sha, and CANDIDATE assumes the
+    ``already_done`` report.  Neither DISCOVERY nor
+    :func:`validate_attributed_landing` fits: the first searches for a
+    citation rather than judging a named sha, and the second assumes the
     caller already attributed it.  Here the report's prose is never
     attribution; the task's own declarations are (see
-    :func:`_attribute_reported_commit`).  Once attributed, the commit gets
-    exactly the CANDIDATE effect-present guard, through the one shared copy.
+    :func:`_attribute_reported_commit`).  Once attributed, the commit is
+    judged by the patch-id contract (task 11477,
+    :func:`_patch_id_commit_verdict`): a non-empty change of its own, still in
+    main's history.  That does not decay, so a later rewrite or revert of its
+    lines on main never refuses it.
 
-    The caller must already have established that *reported_sha* exists and
-    is reachable from main.  ``probe['citation']`` is the reported sha on
-    every verdict, so a filed L1 carries it as ``citation_sha`` and an
-    identical refile is recognisable (task 4499).
+    The caller establishes that *reported_sha* is reachable from main before
+    calling, and this producer re-checks that premise itself, by ancestry,
+    rather than relying on it.  No added-line survival fallback exists: every
+    attribution rule needs ``<sha>^1``, so an attributed commit always has the
+    first parent the no-op guard measures from
+    (``docs/prds/landed-not-done-recovery.effect-present-caller-enumeration.md`` §7).
+    ``probe['citation']`` is the reported sha on every verdict, so a filed L1
+    carries it as ``citation_sha`` and an identical refile is recognisable
+    (task 4499).
 
     Both declaration lists are REQUIRED: a caller that silently passed
     nothing would turn every report into a ``nothing_declared`` refusal.  So
     is *delivered_checks_enabled*, the project's ``delivered_checks.enabled``
-    leaf: disarmed, the declared checks neither attribute nor rescue.
+    leaf: disarmed, the declared checks do not attribute.  And so
+    is *review_parent_branch*: the branch of the task whose review spawned
+    this one, None for every other task.
     """
     method = LandingMethod.reported_claim
     probe = _new_probe(
@@ -2257,17 +2546,45 @@ async def validate_reported_landing(
         effect_check_sha=None,
         delivered_checks_state=_delivered_checks_state(delivered_checks),
         declared_files=sorted(declared_files),
+        review_parent_branch=review_parent_branch,
     )
     probe['citation'] = reported_sha
     reject_reason = await _attribute_reported_commit(
         git_ops, reported_sha, declared_files, delivered_checks, probe,
         checks_enabled=delivered_checks_enabled,
+        review_parent_branch=review_parent_branch,
     )
     if reject_reason is not None:
         return _reject_verdict(reject_reason, probe=probe, method=method)
-    return await _candidate_effect_verdict(
-        git_ops, reported_sha, delivered_checks, probe, method=method,
-        checks_enabled=delivered_checks_enabled,
+    return await _patch_id_commit_verdict(
+        git_ops, reported_sha, probe, method=method, empty_ordinary_commit_is_a_no_op=True,
+    )
+
+
+async def validate_attributed_landing(
+    git_ops: GitOps,
+    task_id: str,
+    branch: str,
+    *,
+    landing_sha: str,
+    branch_tip_sha: str | None,
+) -> LandingVerdict:
+    """Judge *landing_sha*, a commit the CALLER already attributed to *task_id*.
+
+    The caller's attribution is a merge marker's subject match or the stranded
+    sweep's ground-truth sha; the commit is judged by the patch-id contract
+    (:func:`_patch_id_commit_verdict`, :attr:`LandingMethod.merge_marker`).
+    That does not decay, so it is revert-blind.  Which sites call it:
+    ``docs/prds/landed-not-done-recovery.effect-present-caller-enumeration.md`` §7.
+    """
+    method = LandingMethod.merge_marker
+    probe = _new_probe(
+        task_id=task_id, branch=branch, branch_tip_sha=branch_tip_sha, method=method,
+        effect_check_sha=None,
+    )
+    probe['citation'] = landing_sha
+    return await _patch_id_commit_verdict(
+        git_ops, landing_sha, probe, method=method, empty_ordinary_commit_is_a_no_op=False,
     )
 
 
@@ -2289,12 +2606,18 @@ _REASON_EXPLANATIONS: dict[str, str] = {
         'branch). The merge is genuine; the deliverable is not. Stamping '
         'this done would record a task as delivered when nothing shipped '
         '(the task-1175 shape), so it is rejected on purpose. Check whether '
-        'the work was backed out mid-branch or landed on a different branch.'
+        'the work was backed out mid-branch or landed on a different branch. '
+        'For an agent-reported commit (method reported_claim) the reported '
+        "commit's own change relative to its first parent is empty: it "
+        "carries none of the task's work, so check whether another commit "
+        'did.'
     ),
     'not_landed': (
         "The branch's commits are genuinely absent from main: no commit on "
         'main carries an equivalent patch. This is the ordinary negative — '
-        'the task has not landed and should be dispatched normally.'
+        'the task has not landed and should be dispatched normally. For an '
+        'agent-reported commit (method reported_claim) the reported commit '
+        "is not in main's history, and the task is held, not dispatched."
     ),
     'no_attribution': (
         'No main-reachable commit could be attributed to THIS task. For a '
@@ -2304,7 +2627,10 @@ _REASON_EXPLANATIONS: dict[str, str] = {
         'declares corroborates the report — it declares neither '
         'metadata.files nor delivered_checks, the commit touches none of its '
         'declared files, or the commit made none of its declared checks '
-        'true; see probe.attribution_basis. Either way there '
+        'true; see probe.attribution_basis. A review-suggestion follow-up '
+        'that declares no files is also attributed a commit its parent '
+        "task's own landing merge brought into main; any other commit, "
+        "including another task's, is still refused. Either way there "
         'is no sha to anchor provenance on, and this module refuses to '
         'guess: anchoring on the branch tip, on main\'s current tip or on an '
         'uncorroborated report would fabricate provenance, which is the '
@@ -2376,9 +2702,11 @@ _METHOD_EXPLANATIONS: dict[str, str] = {
     ),
     'merge_marker': (
         'Attribution was established by the CALLER (a merge-marker subject '
-        'match or a stranded-sweep ground-truth report) and this module only '
-        'applied the effect-present guard to the supplied candidate — '
-        'validate_landing_evidence CANDIDATE mode.'
+        'match or a stranded-sweep ground-truth report) — '
+        'validate_attributed_landing. The commit was then given a no-op guard '
+        'on its own change (relative to its first parent) and a containment '
+        "check on main's history. Both are NON-DECAYING: later commits "
+        'rewriting or reverting its lines do not refuse it.'
     ),
     'citation': (
         "Attributed by subject-anchored citation discovery over main's "
@@ -2402,8 +2730,12 @@ _METHOD_EXPLANATIONS: dict[str, str] = {
         "report's prose is never attribution: the commit was corroborated "
         "against the task's own declarations (its diff must touch a declared "
         'metadata.files entry; with no files declared, the commit must '
-        'have made a declared delivered_check true), then given the same '
-        'effect-present guard as CANDIDATE mode.'
+        'have made a declared delivered_check true; a review-suggestion '
+        'follow-up declaring no files may instead name a commit its parent '
+        "task's own landing merge brought into main), then given a no-op "
+        'guard on its own change (relative to its first parent) and a '
+        "containment check on main's history. Both are NON-DECAYING: later "
+        'commits rewriting or reverting its lines do not refuse it.'
     ),
     'unspecified': (
         'No attribution path ran: this verdict was hand-constructed rather '
@@ -2456,6 +2788,9 @@ _BRANCH_LANDING_DISPOSITION = _Disposition(
 #: Keyed on the structured :attr:`LandingVerdict.method`; every method not
 #: listed renders :data:`_BRANCH_LANDING_DISPOSITION`.
 _DISPOSITION_BY_METHOD: dict[LandingMethod, _Disposition] = {
+    LandingMethod.merge_marker: _Disposition(
+        'validate_attributed_landing', _REDISPATCH_DISPOSITION,
+    ),
     LandingMethod.reported_claim: _Disposition(
         'validate_reported_landing', _HELD_BLOCKED_DISPOSITION,
     ),
@@ -2515,23 +2850,55 @@ def format_unattributed_landing_detail(
 
 
 def found_on_main_note(note: str, verdict: LandingVerdict) -> str:
-    """*note* for a ``found_on_main`` provenance stamp, disclosing a rescue.
+    """*note* for a ``found_on_main`` provenance stamp, disclosing a rescue or an attribution.
 
     Unchanged unless *verdict* was rescued by the delivered-checks
-    differential; a rescued accept must never reach provenance reading as if
-    its effect were verified at main HEAD (advisory esc-4887-6).
+    differential, attributed to the landing of the task whose review spawned
+    this one, or attributed by the delivered-checks differential.  The three
+    are mutually exclusive by construction: ``attribution_basis`` is
+    single-valued, and a reported claim never records ``survival_rejected``.
+    A rescued accept must never reach provenance reading as if its effect
+    were verified at main HEAD (advisory esc-4887-6).
     """
+    note += _review_parent_disclosure(verdict) + _checks_attribution_disclosure(verdict)
     if not verdict.rescued_by_delivered_checks:
         return note
-    confirmed = ', '.join(
-        str(leg.get('name'))
-        for leg in verdict.probe.get('delivered_checks_legs') or []
-        if leg.get('verdict') == _DIFFERENTIAL_CONFIRMED
-    ) or '<unnamed>'
     return (
         f'{note} [accepted by the delivered-checks differential, not by effect '
         f"survival: the evidence commit's added lines do not survive at main "
-        f'HEAD; confirmed check(s): {confirmed}]'
+        f'HEAD; confirmed check(s): {_confirmed_check_names(verdict.probe)}]'
+    )
+
+
+def _confirmed_check_names(probe: dict[str, Any]) -> str:
+    return ', '.join(
+        str(leg.get('name'))
+        for leg in probe.get('delivered_checks_legs') or []
+        if leg.get('verdict') == _DIFFERENTIAL_CONFIRMED
+    ) or '<unnamed>'
+
+
+def _review_parent_disclosure(verdict: LandingVerdict) -> str:
+    probe = verdict.probe
+    if not verdict.accepted or probe.get('attribution_basis') != _REVIEW_PARENT_BASIS:
+        return ''
+    return (
+        f' [attributed to the review that spawned this task: '
+        f"{probe['review_parent_branch']}'s landing merge "
+        f"{str(probe['review_parent_landing_merge'])[:12]} brought "
+        f'{str(verdict.evidence_sha)[:12]} into main]'
+    )
+
+
+def _checks_attribution_disclosure(verdict: LandingVerdict) -> str:
+    probe = verdict.probe
+    if not verdict.accepted or probe.get('attribution_basis') != _DELIVERED_CHECKS_BASIS:
+        return ''
+    return (
+        f' [attributed by the delivered-checks differential: '
+        f'{str(verdict.evidence_sha)[:12]} made check(s) '
+        f'{_confirmed_check_names(probe)} true; the landing was judged by the '
+        f"patch-id check, a non-empty change in main's history]"
     )
 
 
@@ -2682,6 +3049,47 @@ def _render_effect_divergence(
     return block, fragment
 
 
+def _differential_baseline_lines(probe: dict[str, Any]) -> list[str]:
+    """The differential block's parent-leg line, naming the
+    :class:`DifferentialBaseline` rung that chose it; none for a probe that
+    recorded no parent leg.
+
+    An ``unavailable`` baseline gets its own sentence because it ran no
+    check: without one, its block would read like a run whose every check
+    found no signal.
+    """
+    baseline = probe.get('delivered_checks_baseline')
+    if baseline == DifferentialBaseline.unavailable:
+        return [
+            '  no pre-landing baseline (unavailable): the branch tip is a merge '
+            'commit already on main with no trusted branch_base_sha, so no '
+            'check was run'
+        ]
+    parent_ref = probe.get('delivered_checks_parent_ref')
+    if not parent_ref:
+        return []
+    return [f'  pre-landing baseline (the parent leg): {parent_ref} ({baseline})']
+
+
+def _what_declaring_a_check_would_change(verdict: LandingVerdict) -> str:
+    """The ``none_declared`` block's closing sentence, true for *verdict*'s producer and reason.
+
+    A declared check rescues a survival reject and attributes a reported
+    commit.  It cannot overturn a reported commit's empty change or its
+    absence from main, which the patch-id check judges after attribution.
+    """
+    if (
+        verdict.method == LandingMethod.reported_claim
+        and verdict.reason != LandingReason.no_attribution
+    ):
+        return (
+            'Declaring one would not change this verdict: a declared check '
+            'only attributes a reported commit, and this one was refused '
+            'after attribution, by the patch-id check.'
+        )
+    return 'Declaring one would give this landing a second, independent way to be accepted.'
+
+
 def _render_delivered_checks_differential(
     verdict: LandingVerdict,
 ) -> str:
@@ -2712,17 +3120,16 @@ def _render_delivered_checks_differential(
         return (
             'delivered-checks differential: NOT RUN — this task declares '
             'no delivered_checks, so there is no capability to confirm it '
-            'delivered. Declaring one would give this landing a second, '
-            'independent way to be accepted.\n\n'
+            f'delivered. {_what_declaring_a_check_would_change(verdict)}\n\n'
         )
 
     outcome = verdict.probe.get('delivered_checks_outcome')
     if outcome is None:
-        # Checks were supplied but the differential never ran — the survival
-        # check accepted, so there was nothing to rescue.
+        # Checks were supplied but the differential never ran: no survival
+        # rejection existed for it to rescue.
         return (
-            'delivered-checks differential: not consulted (the effect check '
-            'did not reject).\n\n'
+            'delivered-checks differential: not consulted (no survival '
+            'rejection for it to rescue).\n\n'
         )
     if outcome == DifferentialOutcome.disabled:
         return (
@@ -2732,9 +3139,7 @@ def _render_delivered_checks_differential(
             'switch the mark-done delivered-check gate honours).\n\n'
         )
     lines = [f'delivered-checks differential: {outcome}']
-    parent_ref = verdict.probe.get('delivered_checks_parent_ref')
-    if parent_ref:
-        lines.append(f'  pre-landing baseline (the parent leg): {parent_ref}')
+    lines.extend(_differential_baseline_lines(verdict.probe))
     for leg in verdict.probe.get('delivered_checks_legs') or []:
         name = leg.get('name')
         if 'parent' not in leg:
@@ -2771,11 +3176,14 @@ def file_unattributed_landing_escalation(
     near-verbatim copy of this filing boilerplate, differing only in
     ``agent_role``).
 
-    Called by every site that found a positive landing signal (a merge
-    marker, branch content equivalent to main, or an on-main coalesce
-    member) but whose :func:`validate_landing_evidence` verdict came back
-    rejected — an unattributed or effect-absent landing that must not be
-    silently stamped done (the task-1175 clobber this task closes).
+    Called by every site that found a positive landing signal but no
+    attributable one: a merge marker or an on-main coalesce member whose
+    :func:`validate_landing_evidence` verdict came back rejected (an
+    unattributed or effect-absent landing), or the dispatch gate's
+    off-main-tip arm, whose :func:`branch_work_landed` verdict is
+    ``no_attribution`` (the branch's commits are patch-id present on main,
+    but nothing attributes them).  Neither may be silently stamped done (the
+    task-1175 clobber this task closes).
     Escalate-instead-of-stamp is deliberately non-status-blocking: the
     caller leaves the task/member row pending (or flips it to pending) and
     it is re-evaluated next tick. The caller's open-L1 veto stops it re-filing,
@@ -2808,16 +3216,19 @@ def file_unattributed_landing_escalation(
     an identical refile recognisable. ``.get`` rather than ``[...]``: this is
     a best-effort helper and a caller passing a hand-built probe without the
     key must degrade to ``None`` (no identity, never suppressed) rather than
-    raise. ``probe['citation']`` is populated in BOTH validation modes
-    (CANDIDATE = the candidate sha; DISCOVERY = the discovered citation) and
+    raise. ``probe['citation']`` is populated by both validation producers
+    (:func:`validate_attributed_landing` = the attributed sha; DISCOVERY = the
+    discovered citation) and
     stays ``None`` for a ``no_citation`` reject, which returns before the
     citation is ever assigned — so that arm carries no identity by
-    construction.
+    construction.  Neither does :func:`branch_work_landed`'s
+    ``no_attribution``, so after its L1 is resolved the gate's next tick
+    refiles it (follow-up ticket tkt_0RX5SZAFHBEV57JWSVYJR86F95).
 
     **The CITATION is the identity, deliberately NOT the effect-check anchor**
     (task 4499, amendment pass — recorded here so the next reader does not have
-    to re-derive it). The two are the same sha in CANDIDATE mode, but they
-    diverge in DISCOVERY mode: when the citation is an in-branch work commit
+    to re-derive it). The two are the same sha for an attributed landing, but
+    they diverge in DISCOVERY mode: when the citation is an in-branch work commit
     ``validate_landing_evidence`` anchors the survival check on
     ``branch_tip_sha`` instead, and it is that ``probe['effect_check_sha']``,
     not the citation, whose survival was actually measured. Stamping the anchor

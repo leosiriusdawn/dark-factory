@@ -17,12 +17,11 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _fm_helpers import load_script_module
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.eval import topic_registry
 from fused_memory.models.enums import GRAPHITI_PRIMARY, MEM0_PRIMARY, MemoryCategory
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'census_memory_metadata.py'
 
@@ -1666,7 +1665,7 @@ class TestRegistryCoverageGauge:
         ])
         md = _mod.render_markdown(self._report(cells, registry))
         section = _md_section(
-            md, '### Registry coverage — the accountable target', stop='### ',
+            md, '### Registry coverage — the accountable target', stop='## ',
         )
         table_rows = {
             row[1]: row
@@ -2979,7 +2978,7 @@ class TestRenderMarkdownTopicCoverage:
     def test_registry_gauge_renders_with_its_actionable_worklist(self):
         md = _mod.render_markdown(_coverage_md_report())
         registry = _md_section(
-            md, '### Registry coverage — the accountable target', stop='### ',
+            md, '### Registry coverage — the accountable target', stop='## ',
         )
         # registry_topics_total, inside the registry section. Unanchored,
         # '**4**' matched any bolded 4 anywhere in the document.

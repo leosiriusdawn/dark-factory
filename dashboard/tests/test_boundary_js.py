@@ -65,9 +65,13 @@ from _lock_chip_matrix import (
 )
 from shared.task_statuses import TaskStatus
 
+from dashboard.asset_build import ASSET_BUILD_ON_DISK_HEADER, ASSET_BUILD_STARTED_HEADER
 from dashboard.data.burndown import aggregate_forecast_confidence
 from dashboard.data.census import SERIES_KEYS
+from dashboard.data.label_spans import labels_from_spans
 from dashboard.data.prd_view import LANE_DISPLAY_ORDER, Lane
+
+pytestmark = pytest.mark.medium
 
 _JS_DIR = Path(__file__).parent / 'js'
 
@@ -94,6 +98,7 @@ def served_bodies(substrates: Path) -> dict[str, Any]:
     return _boundary_payloads.build_all(substrates)
 
 
+@pytest.mark.large
 def test_the_boundary_suite_covers_every_sketch_row(served_bodies, tmp_path):
     for scenario, body in served_bodies.items():
         (tmp_path / f'{scenario}.json').write_text(json.dumps(body))
@@ -220,8 +225,11 @@ def test_sketch_6_the_sampler_persists_the_census_the_route_serves(served_bodies
     burndown = served_bodies['burndown_at_t']
     assert census['state'] == 'fresh', census
 
-    for block in (burndown['BURNDOWN'], burndown['BURNDOWN_BY_PROJECT']['dark-factory']):
-        assert datetime.fromisoformat(block['labels'][-1]) == datetime.fromisoformat(census['as_of'])
+    aggregate = burndown['BURNDOWN']
+    project = burndown['BURNDOWN_BY_PROJECT']['dark-factory']
+    project_labels = labels_from_spans(project['label_spans'], aggregate['labels'])
+    for block, labels in ((aggregate, aggregate['labels']), (project, project_labels)):
+        assert datetime.fromisoformat(labels[-1]) == datetime.fromisoformat(census['as_of'])
         for member, column in SERIES_KEYS.items():
             assert block[column][-1] == census['value']['counts'][member.value], (
                 f'{column}: one datum, two homes, at one instant'
@@ -309,16 +317,34 @@ def test_sketch_9_the_two_windows_hold_different_merges(served_bodies):
 
 
 @pytest.mark.parametrize('window, bucket_minutes', [('24h', 15), ('7d', 60)])
-def test_the_served_depth_names_the_width_its_labels_are_spaced_at(served_bodies, window, bucket_minutes):
+def test_the_served_depth_labels_are_spaced_at_the_windows_width(served_bodies, window, bucket_minutes):
     depth = served_bodies[f'merge_{window}']['MERGE_QUEUE']['dark-factory']['depth']['value']
     starts = [datetime.fromisoformat(label) for label in depth['labels']]
 
-    assert depth['bucket_minutes'] == bucket_minutes
     assert len(starts) >= 2, (
         "the fixture's merges at 20h and 70h before T0 leave at least two buckets after the leading-zero trim"
     )
     gaps = {later - earlier for earlier, later in zip(starts, starts[1:], strict=False)}
     assert gaps == {timedelta(minutes=bucket_minutes)}
+
+
+@pytest.mark.parametrize('window, bucket_minutes', [('24h', 15), ('7d', 60)])
+def test_the_served_landing_rate_is_a_trailing_rate_ending_at_the_request_instant(
+    served_bodies, window, bucket_minutes,
+):
+    rate = served_bodies[f'merge_{window}']['MERGE_QUEUE']['dark-factory']['landing_rate']
+    assert rate['state'] == 'fresh', 'a readable runs.db landing rate is measured'
+    series = rate['value']
+    instants = [datetime.fromisoformat(label) for label in series['labels']]
+
+    assert series['trailing_minutes'] == 1440
+    assert series['labels'][-1] == T0.isoformat()
+    assert len(instants) >= 2
+    assert {later - earlier for earlier, later in zip(instants, instants[1:], strict=False)} == {
+        timedelta(minutes=bucket_minutes),
+    }
+    assert series['values'][-1] == 2.0, 'the done merges at 2h and 20h land within the day before T0'
+    assert series['window_mean_per_day'] == pytest.approx({'24h': 2.0, '7d': 4 / 7}[window])
 
 
 @pytest.mark.parametrize('generation', sorted(CORPUS_TTL_GENERATIONS))
@@ -372,6 +398,7 @@ def test_sketch_12_an_offline_scheduler_is_named_while_its_tasks_are_still_serve
     assert sum(row['status'] == 'in-progress' for row in rows['value']) >= 2
 
 
+@pytest.mark.large
 def test_sketch_12_a_served_parked_and_held_lock_is_one_class_in_the_cell_and_the_chip(served_bodies):
     scheduler = served_bodies['scheduler_offline']['SCHEDULER']
     (module,) = (m for m in scheduler['modules'] if (m['project'], m['path']) == (HELD, LOCKED_MODULE))
@@ -403,7 +430,7 @@ def test_prd_lanes_20_the_served_view_fills_every_lane_in_display_order(served_b
     assert contention['state'] == 'fresh', contention['reason']
     assert contention['value']['top'], 'an empty top renders every served entry vacuously'
 
-    for scenario, key in (('prd_view_map_failed', 'PRD_VIEW'), ('prd_lanes_scheduler_offline', 'PRD_CONTENTION')):
+    for scenario, key in (('prd_lanes_lineage_failed', 'PRD_VIEW'), ('prd_lanes_scheduler_offline', 'PRD_CONTENTION')):
         degraded = served_bodies[scenario][key][LANES_ROOT]
         assert degraded['state'] == 'unknown', degraded
         assert (degraded['reason'] or '').strip(), f'{scenario}: an unknown {key} must say why'
@@ -590,3 +617,13 @@ def test_quality_a_root_holding_neither_snapshot_home_serves_no_snapshot_yet(ser
 
     assert (snapshots['state'], snapshots['value']) == ('unknown', None), snapshots
     assert snapshots['reason'].startswith('no snapshot yet'), snapshots['reason']
+
+
+def test_asset_build_the_served_headers_are_the_identities_the_app_holds(served_bodies):
+    served = served_bodies['asset_build_served']
+    headers = {name.lower(): value for name, value in served['headers'].items()}
+    expected = served['expected']
+
+    assert expected['started'] and expected['onDisk'], expected
+    assert headers[ASSET_BUILD_STARTED_HEADER.lower()] == expected['started']
+    assert headers[ASSET_BUILD_ON_DISK_HEADER.lower()] == expected['onDisk']

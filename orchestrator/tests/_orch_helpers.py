@@ -14,10 +14,11 @@ import inspect
 import json
 import logging
 import os
+import sys
 import threading
 import time
 import types
-from collections.abc import Awaitable, Callable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
@@ -27,9 +28,11 @@ import pytest
 from pydantic import BaseModel
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.psi import PsiSample
+from shared.python_env import without_python_env_selection
 from shared.usage_gate import AccountState, UsageGate
 
 from orchestrator.config import ModuleConfig
+from orchestrator.dispatch_row import FreshRow
 
 if TYPE_CHECKING:
     from shared.prompt_artifact import PromptArtifactStore
@@ -193,14 +196,6 @@ def wire_live_status_from_get_task(scheduler_mock: MagicMock) -> None:
 # pyproject with `tomllib` at runtime and fails if the two disagree.  Do NOT
 # add a second copy -- import this one.
 PYPROJECT_DEFAULT_TIMEOUT = 420
-
-# Headroom a per-test ceiling must keep over its family's measured-under-load
-# worst case.  8x rather than 2x: the breaches these ceilings exist to prevent
-# (xdist worker deaths, in the thread era before task 6354) were observed at
-# loadavg 250-423, one inflation step past the load at which any measurement
-# has been taken.  Rationale and corpus:
-# plans/pytest-per-test-timeout-measurement-2026-09-17.md.
-UNDER_LOAD_HEADROOM_FACTOR = 8
 
 # task 5147: the per-test budget VERIFY passes -- the `--timeout` token in
 # orchestrator/orchestrator.yaml's `test_command`.  A slow test loosens safely
@@ -526,7 +521,7 @@ DEEP_GATE_SCENE_BUDGET = SpawnBudget(
 # different module and its own comment says outright "do not read 1260 as a
 # claim about what this class costs", so borrowing it would let a Row 7
 # re-measurement silently move this module's ceiling -- the identical hazard
-# shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_SCAN_TEST_TIMEOUT
+# shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT
 # cites when it declines to borrow HEAVY_BARRIER_TEST_TIMEOUT.  The two
 # scenes are sized by different arithmetic anyway: Row 7 is 234 spawns with
 # zero bounded waits, this is 169 spawns plus a 180s bounded-wait path.
@@ -536,7 +531,7 @@ DEEP_GATE_SCENE_BUDGET = SpawnBudget(
 #   * `>= VERIFY_CLI_PER_TEST_TIMEOUT` (300) -- 1080 is far above it, so the
 #     marker loosens under the budget verify's CLI passes and cannot invert;
 #   * `>= PYPROJECT_DEFAULT_TIMEOUT` (420) -- the never-narrow rule
-#     shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_SCAN_TEST_TIMEOUT
+#     shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT
 #     states: a mark
 #     meant as a FLOOR must never fall below the ambient ini default, or it
 #     starts narrowing its own module.  Until 2026-09-17 these first two were
@@ -779,15 +774,18 @@ RESPONSIVE_WAIT_WALL_CAP = int(RESPONSIVE_WAIT_STRETCH * MERGE_RESULT_TIMEOUT)  
 # THIS process is scheduled normally but its child `git`/verify subprocesses
 # are starved, the stretch buys a gate barrier nothing at all (see the helper's
 # "Limitation" section), so is 15 still right?  Yes, on two grounds:
-#   1. No gate-barrier failure has ever been MEASURED.  All three archived
-#      failures were result-future waits (45s, 45s, 25s).  Raising a nominal
-#      that has not been observed to fail is a plain widening, which this repo
-#      forbids as a flake fix (plans/flake-ledger-prd.md:216-223).
+#   1. A bigger number fixes no measured failure.  The three archived failures
+#      were result-future waits (45s, 45s, 25s), not gate barriers.  The one
+#      measured gate-barrier failure (task 12518) was a wait on child-process
+#      work that the wall cap ended while the lane was healthy; a bigger cap
+#      only makes that rarer, a plain widening, which this repo forbids as a
+#      flake fix (plans/flake-ledger-prd.md §5.5).
 #   2. It is not tight.  Every barrier in the LateArrival suite resolves inside
 #      a test that completes in ~5s end to end, against a 15s nominal and a 30s
 #      ceiling.
-# If a gate-barrier flake is ever measured, the fix is to make child-process
-# progress observable to the accounting, not to grow this number.  Never-narrow.
+# When a gate barrier's progress is child-process work, the fix is to wait on
+# lane state with no clock (`_merge_lane_fakes.py::LaneRun.reaches`), not to
+# grow this number.  Never-narrow.
 MERGE_GATE_BARRIER_TIMEOUT = MERGE_RESULT_TIMEOUT // 3  # 15s
 
 # Default worker-task join of _merge_worker_drive.py::stop_merge_worker,
@@ -921,7 +919,9 @@ async def wait_responsive(
     and children alike, so the proxy does fire there.  Load-independence is
     therefore real for whole-host oversubscription and absent for starvation
     confined to child processes.  Closing the latter needs child-progress
-    observability, not a bigger number.
+    observability, not a bigger number.  Where the awaited progress is a
+    lane's own state, a wait that reads no clock closes it instead
+    (``_merge_lane_fakes.py::LaneRun.reaches``, task 12518).
 
     COUPLED OBLIGATION
     ------------------
@@ -1054,6 +1054,15 @@ def idle_psi_sample(*, project_id: str | None = None) -> PsiSample:
         io_some10=0.0,
         read_ok=True,
     )
+
+
+async def unchanged_dispatch_row(source: object, row: dict) -> FreshRow:
+    """The hermetic store re-read of a dispatch winner: no concurrent writer, so the row is unchanged.
+
+    Installed suite-wide by conftest's autouse ``_hermetic_dispatch_row`` in
+    place of ``orchestrator.dispatch_row.refresh_dispatch_row`` (task 11430).
+    """
+    return FreshRow(task=row, dep_statuses={})
 
 
 class HostDiskUsage(NamedTuple):
@@ -1319,7 +1328,7 @@ async def reap_leaked_claimant_heartbeats() -> int:
     un-retrieved ``TypeError`` from ``asyncio.sleep(<MagicMock>)`` onto the
     shared loop. Either way pytest attributes the fallout to a later, innocent
     test (observed victim: ``TestB7SingleHostNewPath``'s serial-order
-    assertion, which sees a spurious extra ``_dispatch_item`` call).
+    assertion, which sees a spurious extra ``VerifyDispatcher.dispatch`` call).
 
     Like ``reap_leaked_ticket_workers`` (task 2737) — and unlike
     ``MergeWorker.run`` (task 1907) — the loop just blocks on ``asyncio.sleep``
@@ -1838,13 +1847,12 @@ THE THREE MEASUREMENTS (task 4389, on this branch):
    task 3551 hit does not reach these modules.
 2. NOTHING HAS EVER WRITTEN THROUGH THEM.  ``/tmp/non-existent-for-test``,
    ``/tmp/non-existent`` and ``/tmp/pr`` were all ABSENT from the machine's
-   ``/tmp`` despite a long history of suite runs.  Four ``config.project_root``
+   ``/tmp`` despite a long history of suite runs.  Three ``config.project_root``
    reads can ``mkdir(parents=True)``:
    ``workflow.py::TaskWorkflow._archive_then_cleanup_config_dir`` and
-   ``workflow.py::TaskWorkflow._invoke`` (transcript archive),
+   ``workflow.py::TaskWorkflow._invoke`` (transcript archive), and
    ``workflow.py::TaskWorkflow._run_scoped_verification_with_infra_retry``
-   (verify archive), and ``workflow.py::TaskWorkflow._maybe_file_chronic_flakes``
-   (chronic-flake ledger).  Their absence on disk is direct evidence those paths
+   (verify archive).  Their absence on disk is direct evidence those paths
    are never reached under these mocks.  There is no file leak to fix — and that
    claim is not left to age, it is TRIPWIRED by
    ``TestMockWorkflowProjectRootContract`` in test_steward_scaffolding_guards.py,
@@ -2116,6 +2124,24 @@ def git_env_with_ceiling(cwd: Path) -> dict[str, str]:
     """
     env = os.environ.copy()
     env['GIT_CEILING_DIRECTORIES'] = str(Path(cwd).resolve().parent)
+    return env
+
+
+def env_resolving_running_interpreter(environ: Mapping[str, str]) -> dict[str, str]:
+    """*environ* with a bare ``python3`` / ``pytest`` bound to THIS test's interpreter.
+
+    A child that names a tool by bare name (a copied hook's ``python3``, a
+    ``LaneCommand``'s ``pytest``) resolves it through PATH. ``uv run`` and the
+    orchestrator daemon both put their venv's ``bin`` on PATH, so the merge gate
+    finds the workspace's interpreter there; ``.venv/bin/python -m pytest`` from a
+    plain shell does not, and the child silently gets the system interpreter,
+    which cannot import ``shared`` and has no ``pytest``. Scrubbed of the caller's
+    own selection first (``shared/src/shared/python_env.py::
+    without_python_env_selection``) so the result does not depend on which venv
+    the launching shell had active.
+    """
+    env = without_python_env_selection(environ)
+    env['PATH'] = os.pathsep.join(filter(None, (str(Path(sys.executable).parent), env.get('PATH'))))
     return env
 
 

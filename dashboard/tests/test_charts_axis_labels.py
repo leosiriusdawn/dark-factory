@@ -437,6 +437,7 @@ def test_stacked_area_chart_does_not_pre_round_the_tick_before_format_y(charts_j
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.large
 def test_workflow_panel_percent_axis_reads_0_25_50_75_100(charts_jsx_body: str, tab_analytics_jsx_body: str) -> None:
     """The 100%-normalized Workflow axis renders every intermediate tick correctly.
 
@@ -470,6 +471,7 @@ def test_workflow_panel_percent_axis_reads_0_25_50_75_100(charts_jsx_body: str, 
     )
 
 
+@pytest.mark.large
 def test_default_format_y_callers_keep_integer_count_axes(charts_jsx_body: str) -> None:
     """The three no-formatY callers still render whole-number axes.
 
@@ -504,6 +506,7 @@ def test_default_format_y_callers_keep_integer_count_axes(charts_jsx_body: str) 
     )
 
 
+@pytest.mark.large
 def test_line_chart_hands_format_y_the_raw_tick(charts_jsx_body: str) -> None:
     """LineChart already handed formatY the raw tick — pin that, change nothing else.
 
@@ -645,6 +648,7 @@ function StackedAreaChart({ stacks, labels, height = 220, formatY = v => String(
 """
 
 
+@pytest.mark.large
 def test_probes_and_extractors_actually_fire_on_pre_fix_source(tab_analytics_jsx_body: str) -> None:
     """Every probe and extractor above still detects the real pre-fix code.
 
@@ -721,6 +725,7 @@ def test_probes_and_extractors_actually_fire_on_pre_fix_source(tab_analytics_jsx
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.large
 def test_esc_per_done_ratio_axis_keeps_its_exact_fractions(
     charts_jsx_body: str, tab_analytics_jsx_body: str
 ) -> None:
@@ -799,6 +804,7 @@ _PRE_6370_COUNT_CALL_SITE = (
 )
 
 
+@pytest.mark.large
 def test_rounding_default_control_shows_the_ratio_guard_actually_fires() -> None:
     """The rejected option (a) really does wreck the ratio axis, measured.
 
@@ -856,7 +862,6 @@ def test_rounding_default_control_shows_the_ratio_guard_actually_fires() -> None
 
 _COUNT_AXIS_SITES = [
     pytest.param('tabs_jsx_body', 'MemoryTab', _LINE_CHART_TAG_RE, 'MEMORY_OPS.reads', id='MemoryTab-reads-writes'),
-    pytest.param('tabs_jsx_body', 'MergeTab', _LINE_CHART_TAG_RE, 'depthSeries.values', id='MergeTab-attempt-depth'),
     pytest.param('tab_analytics_jsx_body', 'WorkflowPanel', _LINE_CHART_TAG_RE, 'churnDaily', id='WorkflowPanel-churn'),
     pytest.param('tab_overview_jsx_body', 'OverviewTab', _LINE_CHART_TAG_RE, 'D.MEMORY_OPS.reads', id='OverviewTab-memory-ops'),
     pytest.param('tab_analytics_jsx_body', 'OriginPanel', _STACKED_AREA_TAG_RE, 'stacks={stacks}', id='OriginPanel-filings-by-source'),
@@ -868,6 +873,8 @@ _FRACTION_AXIS_SITES = [
     pytest.param('tab_analytics_jsx_body', 'WorkflowPanel', _LINE_CHART_TAG_RE, 'row.ratio', id='WorkflowPanel-esc-per-done-ratio'),
     pytest.param('tab_analytics_jsx_body', 'WorkflowPanel', _STACKED_AREA_TAG_RE, 'labels={weeks}', id='WorkflowPanel-100pct-stack'),
     pytest.param('tab_analytics_jsx_body', 'LifespanPanel', _LINE_CHART_TAG_RE, 'gridLabels', id='LifespanPanel-ECDF-percent'),
+    # Landings/day over a 7-day trailing window move in sevenths, often below 1 (task 10620).
+    pytest.param('tabs_jsx_body', 'MergeTab', _LINE_CHART_TAG_RE, 'rates.values', id='MergeTab-landings-per-day'),
 ]
 
 

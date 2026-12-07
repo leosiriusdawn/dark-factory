@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from orchestrator.session_registry import SessionRecord, parse_result_outcome
+from orchestrator.session_records import SessionRecord, parse_result_outcome
 from review_all_program_fixture import (
     FIXTURE_DIR,
     PROGRAM_DIR,
@@ -28,11 +28,10 @@ from review_all_program_fixture import (
     load_state,
     running_fake_store,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from shared import task_statuses
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 state = load_state()
 

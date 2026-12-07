@@ -3,6 +3,11 @@
 
 # Concurrency
 max_concurrent_tasks: 24
+# Run slots beyond max_concurrent_tasks that only a main-health fix may take;
+# rationale in docs/main-health-fix-run-slot-reserve.md. The dashboard restates
+# this value (dashboard/src/dashboard/data/orchestrator.py, FORMAT COUPLING
+# item 2), so change both together.
+main_health_fix_reserved_slots: 1
 max_per_module: 1
 lock_depth: 4
 module_overrides: {}
@@ -52,9 +57,12 @@ max_consecutive_infra_resumes: 3
 # max_attempts: total in-process retries before blocking as infra_issue.
 # backoff_secs: base delay (s) for first retry; subsequent: min(b*2^n, max_b).
 # max_backoff_secs: ceiling (s) on a single retry delay.
+# max_signature_repeat: identical consecutive classified signatures that falsify "transient",
+#   unless the label is verdict-indeterminate or the hint is the host's own report of it.
 verify_infra_retry_max_attempts: 5
 verify_infra_retry_backoff_secs: 2.0
 verify_infra_retry_max_backoff_secs: 60.0
+verify_infra_retry_max_signature_repeat: 2
 
 # Fix 3 — merge-phase thrash threshold. Counter increments when the merge
 # queue returns the same blocked outcome (signature-keyed) on consecutive
@@ -73,8 +81,10 @@ max_failure_signature_repeat: 3
 # escalation.  Backstop against tight steward→REQUEUED loops (e.g. architect
 # returns empty output every time, steward classes it as transient).
 # Process-local; orchestrator restart resets it.
-requeue_cap: 3
-# Higher ceiling for transient external-API (HTTP 529/5xx) REQUEUEDs that are
+# 10 since task 12412 (Leo's ruling on reify esc-10648-7): 3 caught nothing
+# useful and blocked tasks on self-resolving contention such as plan lock conflicts.
+requeue_cap: 10
+# Separate ceiling for transient external-API (HTTP 529/5xx) REQUEUEDs that are
 # exempt from requeue_cap.  Guards against unbounded retry on a persistent
 # provider outage.  Process-local; orchestrator restart resets it.
 transient_requeue_cap: 10
@@ -164,10 +174,11 @@ prices:
     input_per_1m: 10.00
     output_per_1m: 50.00
     cached_input_per_1m: 1.00
-  gpt-6.1-sol:
+  gpt-6.2-sol:
     input_per_1m: 2.00
     output_per_1m: 10.00
     cached_input_per_1m: 0.10
+    cache_write_per_1m: 2.50
   gpt-6.1-terra:
     input_per_1m: 1.00
     output_per_1m: 5.00
@@ -195,14 +206,22 @@ suggestion_triage_threshold: 10
 # uses: (1) per-role timeout fallback for a role whose FULL name (routing
 # alpha, task 2531 retired the old split('_')[0] derivation) has no
 # matching field below — every role _invoke currently routes has one, so
-# today this is a defensive catch-all rather than a live fallback;
+# today this is a defensive catch-all rather than a live fallback, and
+# _invoke logs a WARNING whenever it engages;
 # module_tagger/deep_reviewer never reach this path at all, since both are
 # dispatched out-of-band via their own full-name config lookups, not
 # through _invoke; (2) the working-regime absolute cap on the post-turn-1
 # progress extension (see timeouts.working_idle_secs).
 invocation_timeout: 7200.0
 
-# Per-role wall-clock timeout (seconds)
+# Per-role watchdog ceilings (seconds). For a role dispatched through
+# workflow.py::TaskWorkflow._invoke on the claude backend, a value is a
+# wall-clock kill only until the first assistant turn; after that it is the
+# floor of the no-new-turn idle window (see working_idle_secs below), capped by
+# invocation_timeout above. An _invoke role routed to a non-claude backend,
+# and steward and triage (steward.py::TaskSteward), keep it as a flat
+# wall-clock limit. module_tagger's value is unread: harness.py dispatches it
+# out-of-band with no timeout.
 timeouts:
   architect: 2400
   implementer: 1200
@@ -212,8 +231,8 @@ timeouts:
   steward: 1800
   triage: 300
   module_tagger: 300
-  deep_reviewer: 2400
   judge: 300
+  resettled_adjudicator: 1200
   # Dedicated per-role knob, deliberately decoupled from invocation_timeout
   # above (see that field's comment) — byte-equivalent at stock config.
   simple_task: 7200.0
@@ -283,10 +302,32 @@ routing:
       set:
         model: opus
         max_turns: 120
+    # Experiment 1 of plans/routing-experiment-substrate-prd.md moves the
+    # large-plan-modules threshold from 3 to 4 on arm 1 of split salt
+    # routing-exp-1 (2 buckets); arm 0 keeps today's >=3 rule. An arm-1 plan
+    # with exactly 3 modules and <12 steps falls through to the role's
+    # configured model and max_turns. Revert: delete `split` from both rules
+    # and reload. dark-factory-orchestrator.yaml deliberately keeps the
+    # pre-experiment table (dark-factory is out of experiment 1).
+    - id: large-plan-modules-4
+      match:
+        role: [implementer, debugger]
+        plan_min_modules: 4
+        split:
+          salt: routing-exp-1
+          buckets: 2
+          bucket: 1
+      set:
+        model: opus
+        max_turns: 120
     - id: large-plan-modules
       match:
         role: [implementer, debugger]
         plan_min_modules: 3
+        split:
+          salt: routing-exp-1
+          buckets: 2
+          bucket: 0
       set:
         model: opus
         max_turns: 120
@@ -330,7 +371,9 @@ routing:
     # Listed LAST, deliberately: first-match-wins means a large-plan retry
     # matches large-plan-steps/large-plan-modules FIRST and keeps their opus +
     # max_turns=120 headroom (retry-tier-up sets no max_turns). Placing it
-    # before them would strip that headroom from large-plan retries.
+    # before them would strip that headroom from large-plan retries. On
+    # experiment 1's arm 1 a 3-module, <12-step plan is not a large plan, so
+    # its retry lands here: opus at the role's configured max_turns.
     #
     # Inert at tier 0 (min_routing_tier>=1), so the default-tier resolution is
     # byte-equivalent to pre-mu (invariant 3) -- a fresh dispatch never matches
@@ -429,15 +472,16 @@ effort:
   # Leo 2026-11-03: xhigh, as max is no longer a good choice since Opus 5.5
   # (reviewer moved to xhigh 2026-10-31, task 7972).
   architect: "xhigh"
-  implementer: "max"
-  debugger: "max"
+  # Leo 2026-11-16: xhigh, as max is no longer a good choice since Opus 5.5.
+  implementer: "xhigh"
+  debugger: "xhigh"
   # Leo 2026-10-31 (task 7972); evidence and revert: gate task 7973.
   reviewer: "xhigh"
-  merger: "max"
+  merger: "xhigh"
   steward: "high"
   triage: "medium"
   module_tagger: "medium"
-  deep_reviewer: "max"
+  deep_reviewer: "xhigh"
   judge: "medium"
   simple_task: "high"
 
@@ -550,7 +594,9 @@ config_key_census:
 # Consequence: dual / lock_refused auto-pin the task when it has no overrides
 # row (source starvation_watchdog, ttl auto_pin_ttl_secs), at most
 # auto_pin_max_concurrent at once; firings beyond the cap share ONE level-1
-# escalation instead of one each.  park_blocked files a level-1 escalation
+# escalation instead of one each.  A task still pending when its pin lapses
+# may be pinned again, behind every waiting task not pinned since it became
+# ready (task 12331).  park_blocked files a level-1 escalation
 # naming the blocking holder.  Every firing emits a starvation_detected event.
 # Watchdog escalations no longer feed the digest's EWA numerator.
 #
@@ -634,6 +680,15 @@ git:
   # Safety valve: when >0, every Nth verifying serial attempt runs a
   # from-scratch cold verify in a throwaway ephemeral worktree.  0 = disabled.
   persistent_merge_worktree_safety_valve_every_n: 0
+  # Promote the warm base only when it trails main by more than N first-parent commits (0 = every landing).
+  warm_base_promote_max_landings_behind: 50
+  # Build inputs that promote the warm base at once when changed since its stamp.
+  warm_base_promote_on_change_paths:
+    - "Cargo.lock"
+    - "rust-toolchain.toml"
+    - "rust-toolchain"
+    - ".cargo/config.toml"
+    - ".cargo/config"
   # PRD §10 invariant 6(b) warm-vs-cold SHADOW compare (detective, off serial lane).
   # When true, periodically re-verifies the same just-landed commit COLD and
   # compares TEST-LEVEL against the warm result.  Divergence fires a born-at-L2
@@ -675,28 +730,44 @@ git:
   # _lane- (warm-lane pool) or _spec- (merge-speculation pool).
   iact_prefix: "_iact-"
 
-# Deep merge-ahead chains (task 3183).  chain_cap is the single gate for the
-# whole feature: the maximum number of queued items one verify may cover as a
-# chain.  0 (shipped default) is the KILL SWITCH — byte-identical to pre-PRD
-# merge behaviour.  Green-tier hot-reloadable, so enable/retune/kill never needs
-# a restart; set it with scripts/merge-deep-set-cap.sh.  Dispatch contract and
-# cap-staging plan: plans/deep-merge-ahead-prd.md.
+# Deep merge-ahead chains (task 3183).  chain_cap is the KILL SWITCH only:
+# 0 (shipped default) is byte-identical to pre-PRD merge behaviour, and any
+# positive value turns chains on without bounding them.  depth_table sets the
+# depth: the first [min_pass_estimate, depth] row the rolling per-item pass
+# estimate meets, else 1 (task 8528).  Green-tier hot-reloadable, so
+# enable/retune/kill never needs a restart; set the switch with
+# scripts/merge-deep-set-cap.sh.  Policy: plans/merge-lane-policy-prd.md D6/D7.
 merge_deep:
   chain_cap: 0
+  depth_table: [[0.992, 12], [0.990, 11], [0.988, 10], [0.984, 9], [0.979, 8],
+                [0.972, 7], [0.959, 6], [0.934, 5], [0.876, 4], [0.75, 3]]
   # Chain-build deadline (s); above reify's measured whole-process build p99 (~1230 s).
   chain_build_timeout_secs: 1800
   # How long a built chain's links stay reserved for its tip verify (s).
   chain_reservation_timeout_secs: 7200
 
-# Chronic pool-infra flake auto-file detector (task 2358). Gated OFF until
-# reify task 5142's flaky-ledger.jsonl + CHRONIC-FLAKY marker substrate is
-# confirmed on the target project's main (mirrors git.offline_lane_infra_enabled).
+# reify chronic-flaky marker feed (tasks 2358, 3794): each reify WARNING line in
+# merge-verify output becomes a flake-ledger occurrence (call_site chronic_marker).
+# enabled is the hot-reloadable kill switch. The other four keys are deprecated and
+# read nowhere; they stay so existing configs still validate (flake-ledger PRD §11 Q4).
 chronic_flake:
-  enabled: false
+  enabled: true
   threshold: 3
   window: 20
   rate_limit_days: 7
   ledger_relpath: "data/verify-logs/flaky-ledger.jsonl"
+
+# Flake-ledger health sweep (task 3792): the three born-at-L2 ledger-health
+# escalations.  See orchestrator/src/orchestrator/flake_health.py.
+flake_ledger:
+  enabled: true
+  debt_age_escalate_days: 3
+  gate_blind_rate_threshold: 0.25
+  gate_blind_min_observations: 8
+  gate_blind_window_hours: 168
+  systemic_distinct_tests: 4
+  systemic_window_minutes: 60
+  health_sweep_interval_secs: 900.0
 
 # Zero-progress requeue backstop (task 3068, origin incident reify
 # esc-5556-1).  Files a blocking L1 when one task requeues `threshold` times
@@ -704,8 +775,8 @@ chronic_flake:
 # `min_span_seconds` — a class the per-task requeue cap cannot see by design.
 # See orchestrator/src/orchestrator/zero_progress_requeue.py (module docstring)
 # for the full causal chain and why both halves of the predicate are needed.
-# Shipped ENABLED (unlike chronic_flake): it reads only TaskReport fields that
-# already exist, so no substrate gating is needed.
+# Shipped ENABLED: it reads only TaskReport fields that already exist, so no
+# substrate gating is needed.
 zero_progress_requeue:
   enabled: true
   threshold: 5
@@ -764,9 +835,14 @@ unblock_auto:
 # api.z.ai/api/anthropic, Kimi kimi-for-coding, MiniMax, DeepSeek
 # api.deepseek.com/anthropic). A role NOT listed here receives NO endpoint
 # env from this map — forwarding is opt-in per role, not a global broadcast.
-# In particular the judge is safe by omission: naming it here re-exposes the
-# vLLM ServerDisconnectedError burn (commit 3cd380a079) unless the target
-# endpoint is confirmed to handle the judge's tool-use pattern.
+# In particular, giving the judge ENDPOINT env here (ANTHROPIC_BASE_URL /
+# ANTHROPIC_AUTH_TOKEN) re-exposes the vLLM ServerDisconnectedError burn
+# (commit 3cd380a079) unless the target endpoint is confirmed to handle the
+# judge's tool-use pattern. A judge entry holding only non-routing keys (e.g.
+# CARGO_HOME, npm_config_cache) is safe: the global env_overrides is merged
+# only for implementer/debugger, so a judge entry contributes only its own
+# literal keys (see
+# orchestrator/src/orchestrator/workflow.py::TaskWorkflow._build_agent_env).
 #
 # Restart-only: like the global env_overrides above, this field is NOT in
 # RELOADABLE_FIELDS -- a change here takes effect only on orchestrator
@@ -791,7 +867,30 @@ unblock_auto:
 #   judge:
 #     ANTHROPIC_BASE_URL: "https://api.z.ai/api/anthropic"
 #     ANTHROPIC_AUTH_TOKEN: "${Z_AI_API_KEY}"
+#     # Sends the CLI to the vendor directly instead of through the vLLM bridge.
+#     DF_VLLM_BRIDGE: "off"
 role_env_overrides: {}
+
+# Which Anthropic billing claude invocations run under: "pool" (the OAuth
+# account pool, the default) or "api" (a direct ANTHROPIC_API_KEY, billed as
+# cash). Each invocation's row in the invocations ledger records the DECLARED
+# mode, narrowed to pool when the claude child env carries no direct key:
+# under "api" a role whose env carries no key still leases a pool account and
+# records pool (with a WARNING naming the role). Under "pool" a role whose env
+# DOES carry a key bills the key (the CLI prefers it) yet records pool; that
+# route is warned at config load.
+# An api invocation skips the OAuth lease entirely, so a key failure is
+# returned to the workflow rather than failing over to the pool.
+#
+# Restart-only (NOT in RELOADABLE_FIELDS): it must flip together with the
+# credential env it describes, which is restart-only too.
+#
+# Route the key through role_env_overrides as "${VAR}" read from .env, never
+# a literal:
+# role_env_overrides:
+#   implementer:
+#     ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY}"
+billing_mode: pool
 
 # Usage cap handling — multi-account failover
 usage_cap:
@@ -801,36 +900,42 @@ usage_cap:
   max_probe_interval_secs: 1800
   accounts_file: "${DARK_FACTORY_ROOT:/home/leo/src/dark-factory}/config/usage-accounts.yaml"
 
-# Scheduler park-and-stop (AFK hardening, task 1322)
+# Scheduler park-and-stop trip (AFK hardening, task 1322; escalate-only since task 4688)
 #
-# When N tasks transition to 'blocked' within a rolling M-hour window, the
-# scheduler is automatically paused so no new tasks are dispatched.  In-flight
-# workflows finish naturally; the merge queue keeps draining.  Resume is
-# human-driven via Harness.resume_scheduler().
-#
-# Pause state persists across orchestrator restart via runs.db (scheduler_state
-# table, PK=project_id) — Harness.run() reloads and re-applies it on startup.
-# The persisted row is written by Harness.pause_scheduler() and cleared by
-# Harness.resume_scheduler().
+# When N distinct tasks transition to 'blocked' within a rolling M-hour window,
+# the trip files one level-1 `park_stop_exceeded` escalation on `__park_stop__`
+# (its facts on Escalation.park_stop_trip).  It NEVER pauses dispatch, persists
+# nothing and has nothing to resume
+# (plans/scheduler-pause-halt-retirement-prd.md decision 3).  The trip fires
+# once per crossing of the threshold; while its record stays open further trips
+# are deduped, and a burst of those files one streak record on
+# `__park_stop_streak__`, capped by park_stop_streak_threshold /
+# park_stop_streak_window_secs.
 #
 # Sibling tasks:
 #   task 1323 — cost-ceiling watcher (calls Harness.pause_scheduler directly)
-#   task 1327 — EWA escalation/done digest (calls Harness.pause_scheduler directly)
+#   task 1327 — EWA escalation/done digest (files an ewa_rate_exceeded escalation; never pauses — task 4687)
 #
 # park_stop_enabled: set to false to disable trip detection entirely.  Blocked
 #   transitions are still recorded in the in-process deque so flipping back to
 #   true at runtime reflects accurate state immediately (no warm-up delay).
 #
 # park_stop_parked_threshold: number of DISTINCT tasks transitioning to blocked
-#   within the window required to trip the pause (ge=1; default 15).  Counts
+#   within the window required to trip the escalation (ge=1; default 15).  Counts
 #   distinct task_ids — a single flaky task re-blocked N times within the
 #   window counts as one, not N.  Tune for "how many concurrent failures
 #   warrant a human look", not "how many retries are too many".
 #
 # park_stop_parked_window_hours: rolling-window length in hours (gt=0; default 1.0).
+#
+# park_stop_streak_threshold / park_stop_streak_window_secs: how many deduped
+#   trips inside the window file one streak record (ge=1; default 3 per 86400s).
+#   They bound alarm volume and gate no halt.
 park_stop_enabled: true
 park_stop_parked_threshold: 15
 park_stop_parked_window_hours: 1.0
+park_stop_streak_threshold: 3
+park_stop_streak_window_secs: 86400.0
 
 # EASY-backfill admission through parks (task 3823, PRD task η / C7)
 #
@@ -939,15 +1044,17 @@ watcher_backend: claude
 # watcher_daily_cost_ceiling_usd: ceiling for escalation-watcher invocations
 #   only (role LIKE '%watcher%').  This is the early-warning trip — runaway
 #   watcher dispatch is the most likely cost source during AFK windows.
-#   Trip reason: cost_ceiling_watcher_exceeded (default 50.0).
+#   Trip reason: cost_ceiling_watcher_exceeded (default 150.0).
 #
 # orch_daily_cost_ceiling_usd: ceiling for ALL orchestrator invocations
 #   (entire invocations table, trailing 24h).  Final safety net.
-#   Trip reason: cost_ceiling_orch_exceeded (default 200.0).
+#   Trip reason: cost_ceiling_orch_exceeded (default 10000.0).
 #
-# Disable a ceiling by setting it to a very high value.
-watcher_daily_cost_ceiling_usd: 50.0
-orch_daily_cost_ceiling_usd: 200.0
+# Disable a ceiling by setting it to a very high value.  The orch-wide
+# default is effectively off: it stays as an opt-in tripwire (task 8262;
+# ruling in plans/cross-project-weights-study-2026-11-12/rulings.md).
+watcher_daily_cost_ceiling_usd: 150.0
+orch_daily_cost_ceiling_usd: 10000.0
 
 # Merge-queue train coalescing (tasks 1717-1722)
 #
@@ -978,13 +1085,27 @@ merge_train_former_enabled: false
 merge_train_max_members: 3
 merge_train_coalesce_enabled: false
 
-# merge_verify_breadth: staged-rollout gate for the broad merge gate (λ, task
-#   2589).  'scoped' (shipped default) is the legacy per-touched-module verify
-#   plan.  'full' makes merge-role verify run every REGISTERED module's full
-#   suite, not just the touched ones.  Restart-only (NOT hot-reloadable — see
-#   config.py's merge_verify_breadth field).  Flipped 'scoped' -> 'full' by
-#   the σ capstone and activated by the τ deterministic-deploy fleet restart.
-merge_verify_breadth: scoped
+# merge_verify_breadth: the breadth of the MERGE-role verify gate.
+#   'full' (shipped default; task 7008, Leo's 2026-10-15 ruling): every
+#   REGISTERED module's full suite runs on the merged tree, whatever the diff
+#   touched.  'full' is also the only breadth under which merge-run junit is
+#   archived (verify.py::_JunitReportPlan).
+#   'scoped' is the explicit per-project opt-down: the legacy per-touched-
+#   module plan of verify_plan.py::_derive_module_runs at role='merge'.  It
+#   runs only the touched test files (a touched conftest or test-data module
+#   still widens to that module's full suite), and no pytest at all for a
+#   source-only diff (arm 5).
+#   Restart-only (NOT hot-reloadable — see config.py's merge_verify_breadth
+#   field).
+#
+#   PAIRED POLICY.  TASK-role verify is scoped by policy and has no knob.
+#   verify_plan.py::_derive_module_runs arm 3: a touched source/structural
+#   file runs the touched tests plus the module's whole-tree guard family,
+#   falling back to the module's full suite when no guard family applies
+#   (docs/task-role-pytest-floor.md).  Arm 4b: a test-only diff stays
+#   file-scoped.  Read the two defaults together: narrow task verify, broad
+#   merge gate.
+merge_verify_breadth: full
 
 # Lever C: remote-verify host availability monitoring (task 1795).
 #

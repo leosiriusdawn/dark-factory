@@ -11,6 +11,7 @@ import collections
 import dataclasses
 import logging
 from collections.abc import Callable, Collection, Iterable
+from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
 from escalation.models import Escalation
@@ -23,6 +24,7 @@ from orchestrator.merge_lane.types import (
     GroupMergeRequest,
     ItemLifecycleState,
     MergeBounceRegistry,
+    MergeLaneName,
     MergeOutcome,
     MergeRequest,
     SpeculativeItem,
@@ -34,10 +36,45 @@ from orchestrator.task_priority import TaskPriorityLookup
 logger = logging.getLogger('orchestrator.merge_lane')
 
 MERGE_WORKER_SHUTDOWN_REASON = 'Merge worker shutting down'
-"""Reason string set on MergeOutcome('blocked') by stop() and the _merger_loop
-finally block.  Used by MergeIntake.buffer_owned_request._on_terminal to
-distinguish a graceful-stop / crash path (keep in journal for recovery) from a
-deterministic terminal failure (remove — not retried on restart)."""
+"""The reason :func:`is_merge_worker_shutdown` matches."""
+
+
+def is_merge_worker_shutdown(outcome: MergeOutcome) -> bool:
+    """Whether *outcome* is the merge worker's graceful-stop / crash outcome.
+
+    stop() and the _merger_loop finally block resolve a still-live request with
+    it. Such a request comes back on the next start; see :func:`survives_restart`.
+    """
+    return outcome.status == 'blocked' and outcome.reason == MERGE_WORKER_SHUTDOWN_REASON
+
+
+def resolved_with_shutdown(result: asyncio.Future[MergeOutcome]) -> bool:
+    """Whether *result* was resolved with :func:`is_merge_worker_shutdown`'s outcome.
+
+    A pending, cancelled or exception-set Future was not.
+    """
+    if not result.done() or result.cancelled() or result.exception() is not None:
+        return False
+    return is_merge_worker_shutdown(result.result())
+
+
+def survives_restart(result: asyncio.Future[MergeOutcome]) -> bool:
+    """Whether the request settled through *result* comes back on the next start.
+
+    It does when *result* was cancelled or :func:`resolved_with_shutdown`: its
+    branch is still live, so the durable journal keeps it and the next start
+    restores it.
+
+    Every other terminal does not: a ``done``, ``superseded`` or other
+    ``blocked`` outcome (drop-guard, ENOSPC, merge conflict, merger error,
+    verification error, chain-generation bound), or an exception. Those
+    failures are deterministic, so keeping them would retry them on every
+    restart and grow ``merge_queue.json`` without bound. A Future still
+    pending has settled nothing and does not count. A true process crash
+    never asks: the journal entry recorded at intake simply stays.
+    """
+    return result.cancelled() or resolved_with_shutdown(result)
+
 
 _COALESCE_LIVE_ORIGINAL_SENTINEL_PREFIX = '__merge_coalesce_live_original__'
 
@@ -201,6 +238,38 @@ def answers_to(req: MergeRequest, request_id: str | None, task_id: str | None) -
     )
 
 
+def _insert_by_age(buf: collections.deque[MergeRequest], req: MergeRequest) -> None:
+    """Insert *req* into *buf* ahead of the first request younger than it by :func:`_aging_key`."""
+    key = _aging_key(req)
+    idx = next((i for i, queued in enumerate(buf) if _aging_key(queued) > key), len(buf))
+    buf.insert(idx, req)
+
+
+def _buffer_in_lane(buf: collections.deque[MergeRequest], req: MergeRequest) -> None:
+    """Append *req* to *buf*; one the docs lane returned keeps the age it first queued with."""
+    if req.lane_assignment is not None and req.lane_assignment.returned_from_docs is not None:
+        _insert_by_age(buf, req)
+    else:
+        buf.append(req)
+
+
+def _may_enter_lane(req: MergeRequest, lane: MergeLaneName) -> bool:
+    """Whether *req* may move into *lane*: the docs lane takes only a docs-lane-eligible request."""
+    return lane != 'docs' or (req.lane_assignment is not None and req.lane_assignment.docs_lane_eligible)
+
+
+@dataclass(frozen=True)
+class RelaneRefused:
+    """Why :meth:`MergeIntake.relane_waiting` left *request* in its lane.
+
+    ``'not_docs_only'``: only a docs-only request the docs lane has not returned
+    may move into the queue-assigned docs lane.
+    """
+
+    request: MergeRequest
+    refusal: Literal['not_docs_only']
+
+
 class MergeIntake:
     """The merger's per-lane buffers, the front-priority redispatch park and the
     two-layer suffix-conflict tracker over the buffered suffix.
@@ -327,6 +396,9 @@ class MergeIntake:
     def buffer_owned_request(self, item: MergeRequest) -> None:
         """Append *item* to its lane buffer and record it in the durable journal.
 
+        A request the docs lane returned to the normal lane is placed at its
+        aging position instead, so it keeps the age it first queued with.
+
         Registers a once-only done-callback on ``item.result`` so the journal
         entry is removed on ANY terminal outcome (done/error/abandoned/
         superseded).  The ``_journaled_request_ids`` set prevents duplicate
@@ -386,7 +458,7 @@ class MergeIntake:
         self._lifecycle.advance_if_at(
             rid, ItemLifecycleState.QUEUED, ItemLifecycleState.LANE_BUFFERED, live_obj=item,
         )
-        self._lane_buffers[lane].append(item)
+        _buffer_in_lane(self._lane_buffers[lane], item)
 
         if self._merge_store is not None:
             try:
@@ -402,41 +474,13 @@ class MergeIntake:
                 self._journaled_request_ids.add(item.request_id)
 
                 def _on_terminal(fut: asyncio.Future, *, _rid: str = item.request_id) -> None:  # type: ignore[type-arg]
-                    # Decide whether to remove from the durable journal.
-                    #
-                    # KEEP in journal (return early) when the outcome is from the
-                    # graceful-stop / crash path — branch is still live, recovery
-                    # should retry:
-                    #   • fut.cancelled() — explicitly cancelled future; keep.
-                    #   • result.status == 'blocked' AND reason == SHUTDOWN_REASON
-                    #     — stop() and the _merger_loop finally block both set this
-                    #     exact reason; a true process crash leaves the future
-                    #     unresolved so the callback never fires regardless.
-                    #
-                    # REMOVE from journal for ALL other terminals, including other
-                    # 'blocked' outcomes (drop-guard, ENOSPC, merge conflict, merger
-                    # error, verification error, chain-generation bound) — those
-                    # branches are still live but the failure is deterministic, so
-                    # keep-for-recovery would cause indefinite cross-restart retries
-                    # and unbounded merge_queue.json growth.
-                    #
-                    # Prune _journaled_request_ids on removal so the set does not
-                    # grow without bound and a later re-dispatch with a fresh Future
-                    # can register a new cleanup callback.
+                    # Remove from the durable journal unless the request
+                    # survives_restart. Prune _journaled_request_ids on removal so
+                    # the set does not grow without bound and a later re-dispatch
+                    # with a fresh Future can register a new cleanup callback.
                     try:
-                        if self._merge_store is None:
+                        if self._merge_store is None or survives_restart(fut):
                             return
-                        if fut.cancelled():
-                            return  # explicitly cancelled: keep in journal
-                        try:
-                            result = fut.result()
-                            if (
-                                result.status == 'blocked'
-                                and result.reason == MERGE_WORKER_SHUTDOWN_REASON
-                            ):
-                                return  # crash / graceful-stop path: keep for recovery
-                        except Exception:
-                            pass  # exception-set future: fall through to remove
                         self._merge_store.remove(_rid)
                     except Exception:
                         logger.warning(
@@ -576,8 +620,8 @@ class MergeIntake:
     def pop_next_pickable(self) -> MergeRequest | None:
         """Return the next pickable request using clique-scoped aging (ζ=1891).
 
-        Lane priority is unchanged: high beats normal; halted lanes are skipped.
-        Within the first non-empty non-halted lane, pick and remove the
+        Lanes are tried in ``MERGE_LANES`` order (high, docs, normal); halted
+        lanes are skipped.  Within the first non-empty non-halted lane, pick and remove the
         **clique-minimal** item: the FIFO-earliest buffered item *x* such that
         no footprint-neighbor of *x* (per :attr:`suffix_conflict_graph`) in
         the same lane has a strictly smaller :func:`_aging_key`.
@@ -618,7 +662,7 @@ class MergeIntake:
         if self._admission_halted():
             return None
         self._rebucket_relaned_requests()
-        for lane in self._lanes:  # high → normal
+        for lane in self._lanes:  # high → docs → normal
             if self._halt.is_lane_halted(lane):
                 continue
             picked = self._clique_minimal_visible(lane)
@@ -679,21 +723,18 @@ class MergeIntake:
             self._assert_merger_owns('_lane_buffers')
             for req in strays:
                 buf.remove(req)
-                target = self._lane_buffers[normalize_lane(req.lane)]
-                key = _aging_key(req)
-                idx = next(
-                    (i for i, queued in enumerate(target) if _aging_key(queued) > key),
-                    len(target),
-                )
-                target.insert(idx, req)
+                _insert_by_age(self._lane_buffers[normalize_lane(req.lane)], req)
 
     # ── lane-buffer requests from the other concerns ───────────────────────
 
     def relane_waiting(
-        self, lane: Literal['normal', 'high'], request_id: str | None, task_id: str | None,
-    ) -> tuple[MergeRequest, Literal['normal', 'high']] | None:
+        self, lane: MergeLaneName, request_id: str | None, task_id: str | None,
+    ) -> tuple[MergeRequest, MergeLaneName] | RelaneRefused | None:
         """Set *lane* on the undecided request still waiting for the merger that
         :func:`answers_to` (*request_id*, *task_id*); return it with its former lane.
+
+        The docs lane takes only a request whose ``lane_assignment`` is still
+        docs-lane eligible; any other is refused with :class:`RelaneRefused`.
 
         Searches the lane buffers, then the not-yet-drained arrivals.  Only
         ``req.lane`` changes here, plus a solo request's journal record so a
@@ -713,6 +754,8 @@ class MergeIntake:
         )
         if target is None:
             return None
+        if not _may_enter_lane(target, lane):
+            return RelaneRefused(target, 'not_docs_only')
         from_lane = target.lane
         target.lane = lane
         if self._merge_store is not None and target.request_id in self._journaled_request_ids:

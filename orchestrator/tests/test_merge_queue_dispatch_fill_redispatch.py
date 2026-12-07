@@ -66,23 +66,27 @@ from _fill_drive_harness import (  # noqa: F401,E402
 from _merge_lane_fakes import FakeVerifier, VerifyScript, fails, hangs_until, passes
 from _merge_worker_drive import make_merge_request
 from _orch_helpers import MERGE_RESULT_TIMEOUT, wait_responsive
+from _stacked_repo import rev_parse
 from test_merge_queue_concurrent_verify import (
     _inject_host_allocator,
     _make_branch_with_file,
-    config,  # noqa: F401 — pytest fixture re-exported from γ harness
-    git_config,  # noqa: F401 — pytest fixture re-exported from γ harness
-    git_ops,  # noqa: F401 — pytest fixture re-exported from γ harness
-    git_repo,  # noqa: F401 — pytest fixture re-exported from γ harness
 )
+from test_merge_queue_concurrent_verify import config as config
+from test_merge_queue_concurrent_verify import git_config as git_config
+from test_merge_queue_concurrent_verify import git_ops as git_ops
+from test_merge_queue_concurrent_verify import git_repo as git_repo
 from test_merge_queue_rebased_landing_dead_base import _git_until_it_takes, _land_foreign_commit
 
 from orchestrator.config import MergeDeepConfig, OrchestratorConfig
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import MERGE_WORKER_SHUTDOWN_REASON, MergeLane, MergeRequest
 from orchestrator.merge_lane.types import RecoveryEvidence
 from orchestrator.remote_gate import RunnerUnavailableKind
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_runner import HostAllocator, HostLease, RunnerUnavailable
+
+pytestmark = pytest.mark.medium
 
 #: The item whose verify fails, triggering the head-failure cascade.
 HEAD = 'rd-head'
@@ -204,13 +208,15 @@ async def _running_lane(
     remote: Callable[[asyncio.Event], Any] = _hanging_remote,
     verifier: FakeVerifier | None = None,
     extra_remote_names: tuple[str, ...] = (),
+    event_store: EventStore | None = None,
 ) -> AsyncIterator[_Lane]:
     """Start a two-host lane with scripted verifies; stop it on the way out.
 
     *remote* builds the second host's runner from the lane's ``remote_gate``.
     *verifier* replaces the default scripted ``FakeVerifier``, and each of
     *extra_remote_names* adds one more :func:`_hanging_remote` host behind
-    ``remote_gate``; ``_Lane.remote`` stays the first remote.
+    ``remote_gate``; ``_Lane.remote`` stays the first remote. The lane writes
+    its events to *event_store* when one is given.
 
     Teardown releases every gate before stopping, so a failing test leaves no
     verify hanging and no dangling task behind, and goes through
@@ -232,7 +238,9 @@ async def _running_lane(
             },
         )
     queue: asyncio.Queue = asyncio.Queue()
-    worker = MergeLane(git_ops, queue, speculation_depth=2, verifier=verifier)
+    worker = MergeLane(
+        git_ops, queue, speculation_depth=2, verifier=verifier, event_store=event_store,
+    )
     remote_runner = remote(remote_gate)
     extras = [_hanging_remote(remote_gate, name) for name in extra_remote_names]
     allocator = _inject_host_allocator(worker, remote_runner, *extras)
@@ -543,7 +551,7 @@ class TestHostFreedWhileHeadVerifies:
         self, git_ops: GitOps, config: OrchestratorConfig,
     ) -> None:
         async with _running_lane(git_ops, config) as lane:
-            lane.worker.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
+            lane.worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
             await lane.allocator.quarantine_and_release(_remote_lease(lane))
 
             await lane.enqueue(LONG_HEAD)
@@ -587,7 +595,7 @@ class TestHostFreedWhileHeadVerifies:
         async with _running_lane(
             git_ops, prefer_remote, remote=_unavailable_once_remote,
         ) as lane:
-            lane.worker.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
+            lane.worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
             await lane.enqueue(LONG_HEAD)
             await lane.enqueue(WAITER)
             await lane.settle(
@@ -628,7 +636,7 @@ class TestHostFreedWhileHeadVerifies:
         must dispatch it with no further submission to wake the loop.
         """
         async with _running_lane(git_ops, config) as lane:
-            lane.worker.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
+            lane.worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
             await lane.allocator.quarantine_and_release(_remote_lease(lane))
             drift_check_lease = lane.allocator.acquire_local(lambda: lane.remote)
             assert drift_check_lease is not None
@@ -738,7 +746,7 @@ class TestHostFreedWhileHeadVerifies:
         """
         prefer_local = config.model_copy(update={'verify_host_policy': 'prefer_local'})
         async with _running_lane(git_ops, prefer_local, remote=_unavailable_once_remote) as lane:
-            lane.worker.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
+            lane.worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
             resolved: list[str] = []
 
             async def _enqueue_tracked(task_id: str) -> None:
@@ -776,7 +784,7 @@ class TestHostFreedWhileHeadVerifies:
             assert not lane.requests[WAITER].result.done(), lane.observed()
             assert lane.states()[LONG_HEAD] == 'verifying', lane.observed()
 
-            assert lane.worker.readmit_host(
+            assert lane.worker._host_quarantine.readmit_host(
                 lane.remote.name, now=time.time(), evidence=RecoveryEvidence.SSH_HEALTH_PROBE,
             ) is True, (
                 f'a passing reprobe could not readmit the benched laptop; {_remote_row(lane)!r}'
@@ -817,7 +825,7 @@ class TestHostFreedWhileHeadVerifies:
         prefer_local = config.model_copy(update={'verify_host_policy': 'prefer_local'})
         wire_shape_remote = functools.partial(_unavailable_once_remote, kind='wire_shape')
         async with _running_lane(git_ops, prefer_local, remote=wire_shape_remote) as lane:
-            lane.worker.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
+            lane.worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
             await lane.enqueue(HEAD)
             await lane.settle(
                 lambda: _hosts_of(lane) == {'local': [HEAD]},
@@ -979,7 +987,7 @@ class TestGateReverifyDoesNotParkTheLoop:
     ) -> None:
         verifier = _GateVerifier()
         async with _running_lane(git_ops, config, verifier=verifier) as lane:
-            lane.worker.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
+            lane.worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
             head, _drift = await _gate_head(lane, verifier)
             assert _hosts_of(lane) == {'local': [GATED_HEAD]}, lane.observed()
             progress = lane.worker.snapshot()['verify_in_progress']
@@ -1002,13 +1010,16 @@ class TestGateReverifyDoesNotParkTheLoop:
             assert not head.result.done(), lane.observed()
             assert lane.worker.frozen_prefix() == (head.request_id, waiter.request_id)
 
-    async def test_finished_follower_waits_for_gated_head_and_lands_after_it(
+    async def test_finished_follower_adopts_the_gated_head_and_lands_after_it(
         self, git_ops: GitOps, config: OrchestratorConfig,
     ) -> None:
+        """The follower's tree holds the head's rebased commit on an unmoved
+        main, so its green lands the head on its verdict, cancelling the
+        head's gate re-verify (task 10995), and then lands itself."""
         verifier = _GateVerifier()
         async with _running_lane(git_ops, config, verifier=verifier) as lane:
-            lane.worker.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
-            head, drift = await _gate_head(lane, verifier)
+            lane.worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
+            head, _drift = await _gate_head(lane, verifier)
             waiter = await lane.enqueue(GATE_WAITER)
             await lane.settle(
                 lambda: _hosts_of(lane).get(lane.remote.name) == [GATE_WAITER],
@@ -1017,18 +1028,17 @@ class TestGateReverifyDoesNotParkTheLoop:
             )
 
             lane.remote_gate.set()
-            for _ in range(10):
-                await asyncio.sleep(_FAST_POLL_SECS)
-                assert not waiter.result.done(), lane.observed()
-                assert await lane.git_ops.get_main_sha() == drift, lane.observed()
-
-            verifier.gate_release.set()
             head_outcome = await wait_responsive(head.result, label=f'{GATED_HEAD} outcome')
             waiter_outcome = await wait_responsive(
                 waiter.result, label=f'{GATE_WAITER} outcome',
             )
+            assert not verifier.gate_release.is_set()
+            verifier.gate_release.set()
 
             assert head_outcome.status == 'done', head_outcome
+            assert head_outcome.vouched_by is not None, head_outcome
+            assert head_outcome.vouched_by.request_id == waiter.request_id, head_outcome
+            assert waiter_outcome.vouched_by is None, waiter_outcome
             assert waiter_outcome.status == 'done', waiter_outcome
             assert head_outcome.merge_sha is not None and waiter_outcome.merge_sha is not None, (
                 head_outcome, waiter_outcome,
@@ -1044,7 +1054,7 @@ class TestGateReverifyDoesNotParkTheLoop:
             gate_result=fails(category='test_failure', summary='gate re-verify red').result,
         )
         async with _running_lane(git_ops, config, verifier=verifier) as lane:
-            lane.worker.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
+            lane.worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
             head, _drift = await _gate_head(lane, verifier)
             waiter = await lane.enqueue(GATE_WAITER)
             await lane.settle(
@@ -1072,7 +1082,7 @@ class TestGateReverifyDoesNotParkTheLoop:
         async with _running_lane(
             git_ops, config, verifier=verifier, extra_remote_names=('laptop2',),
         ) as lane:
-            lane.worker.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
+            lane.worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
             head, _drift = await _gate_head(lane, verifier)
             waiter = await lane.enqueue(GATE_WAITER)
             await lane.settle(
@@ -1101,7 +1111,7 @@ class TestGateReverifyDoesNotParkTheLoop:
     ) -> None:
         verifier = _GateVerifier()
         async with _running_lane(git_ops, config, verifier=verifier) as lane:
-            lane.worker.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
+            lane.worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
             head, _drift = await _gate_head(lane, verifier)
             await _land_another_foreign_commit(lane.git_ops.project_root)
             second_drift = await lane.git_ops.get_main_sha()
@@ -1141,12 +1151,72 @@ class TestGateReverifyDoesNotParkTheLoop:
                 head_outcome.merge_sha, waiter_outcome.merge_sha,
             ) is True, (head_outcome, waiter_outcome)
 
+    async def test_a_successor_beside_the_gated_head_reanchors_on_its_rebased_commit(
+        self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
+    ) -> None:
+        """Task test 3, the lane-level pin for re-anchoring at dispatch
+        (plans/merge-lane-policy-prd.md D1 as amended by task 11002).
+
+        GATE_WAITER is stacked on the head's first rebased commit and verifies
+        on the laptop beside it. Main moves again, so the gate dispatches the
+        head a second time and records that first rebased commit dead. The gate
+        parks the waiter with its permit instead of re-merging it; at the
+        waiter's own dispatch the newly rebased head is in flight, and the
+        waiter is re-merged onto it before its verify starts. The waiter is
+        merged twice in all, never onto main.
+        """
+        verifier = _GateVerifier()
+        events = EventStore(tmp_path / 'events.db', 'gate-successor-reanchor')
+        async with _running_lane(git_ops, config, verifier=verifier, event_store=events) as lane:
+            lane.worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
+            await _gate_head(lane, verifier)
+            first_rebased_sha = await rev_parse(verifier.worktree_of(GATED_HEAD), 'HEAD')
+            await lane.enqueue(GATE_WAITER)
+            await lane.settle(
+                lambda: _hosts_of(lane).get(lane.remote.name) == [GATE_WAITER],
+                expected=f'{GATE_WAITER} dispatched to the free laptop',
+                why="the verifier loop is blocked on the head's dispatched rebased-commit verify.",
+            )
+            await _land_another_foreign_commit(lane.git_ops.project_root)
+
+            verifier.gate_release.set()
+            await wait_responsive(
+                verifier.regate_entered.wait(),
+                label=f'{GATED_HEAD} gate re-verify after main moved again',
+            )
+            rebased_sha = await rev_parse(verifier.worktree_of(GATED_HEAD), 'HEAD')
+            await lane.settle(
+                lambda: lane.remote.run_merge_verify.await_count >= 2,
+                expected=f"{GATE_WAITER}'s next verify on the laptop",
+                why='the gate parks the waiter, which then re-dispatches behind the head.',
+            )
+
+            waiter_sha = lane.remote.run_merge_verify.await_args_list[-1].args[0]
+            assert await lane.git_ops.is_ancestor_checked(rebased_sha, waiter_sha) is True, (
+                f"{GATE_WAITER}'s next verify {waiter_sha[:8]} lacks the rebased head "
+                f'{rebased_sha[:8]}; {lane.observed()}'
+            )
+            merge_bases = [
+                row['data']['base_sha']
+                for row in events.fetch_events_by_type(EventType.speculative_merge)
+                if row['task_id'] == GATE_WAITER
+            ]
+            assert merge_bases == [first_rebased_sha, rebased_sha], merge_bases
+            discards = [
+                row['data'] for row in events.fetch_events_by_type(EventType.speculative_discard)
+                if row['task_id'] == GATE_WAITER
+            ]
+            assert [
+                (d['point'], d['dead_link'], d['killer']['site'], d['anchor_reason'], d['anchor_base'])
+                for d in discards
+            ] == [('dispatch', first_rebased_sha, 'gate_rebased', 'live_tip', rebased_sha)], discards
+
     async def test_stop_preempts_a_parked_gate_reverify(
         self, git_ops: GitOps, config: OrchestratorConfig,
     ) -> None:
         verifier = _GateVerifier()
         async with _running_lane(git_ops, config, verifier=verifier) as lane:
-            lane.worker.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
+            lane.worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
             head, drift = await _gate_head(lane, verifier)
             assert lane.run_task is not None
 

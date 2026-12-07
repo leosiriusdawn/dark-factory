@@ -216,7 +216,8 @@ LEDGER_OPS: Mapping[LedgerOp, FieldSpec] = types.MappingProxyType({
     LedgerOp.AMEND_PROGRAM: _field_spec(('section', 'value'), ('ruling',), section=ProgramSection),
     LedgerOp.XREF: _field_spec(('from', 'to', 'text', 'return')),
     LedgerOp.ACTION: _field_spec(
-        ('id', 'lead_op', 'task', 'target', 'text', 'needs_human', 'return'), lead_op=LeadActionOp,
+        ('id', 'lead_op', 'task', 'target', 'text', 'needs_human', 'return'), ('children',),
+        lead_op=LeadActionOp,
     ),
     LedgerOp.ACTION_RESULT: _field_spec(
         ('id', 'state', 'batch', 'detail'), state=ActionResultState,
@@ -780,6 +781,44 @@ class BatchFiles(NamedTuple):
 
 
 @dataclass(frozen=True)
+class SittingFiles:
+    """One sitting round's files: its writer seats' briefs and sections, the carried-over points,
+    the rendered document and its answer key."""
+
+    root: Path
+
+    @property
+    def carried(self) -> Path:
+        return self.root / 'carried.json'
+
+    @property
+    def document(self) -> Path:
+        return self.root / 'sitting.md'
+
+    @property
+    def answer_key(self) -> Path:
+        return self.root / 'answer-key.json'
+
+    def section(self, stream: str) -> Path:
+        return self.root / 'sections' / f'{_segment(stream, "stream")}.json'
+
+    def sections_present(self) -> Mapping[str, Path]:
+        """Each section file the round holds, by the stream its name gives, in name order."""
+        return types.MappingProxyType({
+            path.stem: path for path in sorted((self.root / 'sections').glob('*.json'))
+        })
+
+    def brief(self, stream: str) -> Path:
+        return self.root / 'briefs' / f'{_segment(stream, "stream")}.md'
+
+
+def _positive(number: int, what: str) -> int:
+    if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+        raise StateError(f'{what} {number!r} is not a positive integer')
+    return number
+
+
+@dataclass(frozen=True)
 class Home:
     """The run's working state home and every file and directory of its layout."""
 
@@ -830,6 +869,15 @@ class Home:
     ) -> Path:
         suffix = '' if checkpoint is None else f'.checkpoint-{checkpoint}'
         return self.root / 'handbacks' / f'{_pass_stem(stream, pass_, item)}{suffix}.md'
+
+    @property
+    def triage(self) -> Path:
+        return self.root / 'triage.json'
+
+    def sitting(self, wave: int, round_: int = 1) -> SittingFiles:
+        return SittingFiles(
+            self.root / 'sittings' / f'wave-{_positive(wave, "wave")}' / f'round-{_positive(round_, "round")}'
+        )
 
     def batch_files(self, number: int) -> BatchFiles:
         actions = self.root / 'actions'
@@ -1465,6 +1513,7 @@ class LeadAction:
     text: str
     needs_human: bool
     target: Any = None
+    children: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -1626,10 +1675,25 @@ _TARGET_CHECKS: Mapping[TargetKind, _FieldCheck] = types.MappingProxyType({
     TargetKind.NONE: _no_target,
 })
 
+def _children_map(value: Any, field: str, rejections: list[Rejection]) -> Any:
+    """A cancel's disposition map, by shape only: an object of objects.
+
+    The dispositions themselves are validated by shared/src/shared/cancel_dispositions.py when
+    the clerk's ``set_task_status(children=...)`` reaches the store; these scripts run without
+    site-packages, so they cannot import it.
+    """
+    if not isinstance(value, Mapping):
+        return _reject(rejections, field, f'expected an object, got {value!r}')
+    not_objects = sorted(key for key, entry in value.items() if not isinstance(entry, Mapping))
+    if not_objects:
+        return _reject(rejections, field, f'the dispositions of {not_objects} are not objects')
+    return _frozen(value)
+
+
 _LEAD_ACTION_FIELDS = _record(
     lambda f: LeadAction(**f),
     {'op': _vocabulary(LeadActionOp), 'task': _INT, 'text': _TEXT, 'needs_human': _BOOL},
-    {'target': _unchecked},
+    {'target': _unchecked, 'children': _children_map},
 )
 
 
@@ -1637,6 +1701,8 @@ def _lead_action(value: Any, field: str, rejections: list[Rejection]) -> Any:
     action = _LEAD_ACTION_FIELDS(value, field, rejections)
     if action is _INVALID:
         return _INVALID
+    if action.children is not None and action.op is not LeadActionOp.CANCEL:
+        return _reject(rejections, f'{field}.children', 'only a cancel carries children')
     target = _TARGET_CHECKS[LEAD_ACTION_TARGETS[action.op]](
         action.target, f'{field}.target', rejections,
     )

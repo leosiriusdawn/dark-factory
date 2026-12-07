@@ -10,12 +10,15 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 import yaml
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from reconciliation.harness_fixtures import open_harness
+from shared.filing_origin import FILED_FROM_PROJECT_KEY
 
+from fused_memory.middleware.cross_project_provenance import cross_project_line
 from fused_memory.middleware.task_text_write_guard import text_fp_of
+from fused_memory.reconciliation.active_runs import ActiveRunRegistry
 from fused_memory.server.tools import create_mcp_server
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 _TOOLS_LOGGER = 'fused_memory.server.tools'
 
@@ -954,6 +957,7 @@ async def test_set_task_status_accepts_merge_deferred(
         deferral=None,
         expected_stamped_at=None,
         restamp_only=False,
+        release_holder=False,
     )
 
 
@@ -2318,57 +2322,54 @@ _FIVE_TASKS = [
 ]
 
 
-@pytest.mark.asyncio
-async def test_get_tasks_pagination_slices_and_reports_metadata(
-    mcp_server_with_tasks, task_interceptor
-):
-    """get_tasks with page_size slices the task list and attaches a pagination envelope.
+def _page_seam(tasks: list[dict], total: int) -> AsyncMock:
+    return AsyncMock(return_value={'tasks': tasks, 'total': total})
 
-    Provenance stamps (project_id, project_root) must survive pagination.
-    Three sub-scenarios in one fixture setup:
-      (a) first page  → tasks 1-2, has_more=True
-      (b) last page   → task 5 only, has_more=False
-      (c) beyond end  → empty list, returned=0, has_more=False
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('offset', 'page', 'has_more'),
+    [(0, _FIVE_TASKS[:2], True), (4, _FIVE_TASKS[4:], False), (10, [], False)],
+)
+async def test_get_tasks_pagination_reads_its_window_from_the_page_seam(
+    mcp_server_with_tasks, task_interceptor, offset, page, has_more,
+):
+    """get_tasks with page_size asks get_task_page for the window and wraps it unchanged.
+
+    The store applies the window, so the unpaged get_tasks read is never
+    made. Provenance stamps (project_id, project_root) and the pagination
+    envelope survive; the page seam's total is not copied to the top level.
     """
     task_interceptor.get_tasks = AsyncMock(return_value={'tasks': list(_FIVE_TASKS)})
+    task_interceptor.get_task_page = _page_seam(list(page), 5)
 
-    # (a) First page: offset=0, page_size=2
     result = await mcp_server_with_tasks._tool_manager.call_tool(
         'get_tasks',
-        {'project_root': '/home/leo/src/dark-factory', 'page_size': 2, 'offset': 0},
+        {
+            'project_root': '/home/leo/src/dark-factory', 'page_size': 2, 'offset': offset,
+            'statuses': ['pending'], 'fields': ['id', 'title'],
+        },
     )
-    assert result.get('tasks') == _FIVE_TASKS[:2], f'Expected first 2 tasks, got: {result.get("tasks")}'
-    assert result.get('pagination') == {
-        'total': 5,
-        'offset': 0,
-        'page_size': 2,
-        'returned': 2,
-        'has_more': True,
-    }, f'Unexpected pagination dict: {result.get("pagination")}'
-    # Provenance stamps must survive pagination
-    assert result.get('project_id') == 'dark_factory'
-    assert result.get('project_root') == '/home/leo/src/dark-factory'
 
-    # (b) Last item: offset=4, page_size=2 → only task 5
-    task_interceptor.get_tasks = AsyncMock(return_value={'tasks': list(_FIVE_TASKS)})
-    result2 = await mcp_server_with_tasks._tool_manager.call_tool(
-        'get_tasks',
-        {'project_root': '/home/leo/src/dark-factory', 'page_size': 2, 'offset': 4},
-    )
-    assert result2.get('tasks') == _FIVE_TASKS[4:], f'Expected last task, got: {result2.get("tasks")}'
-    assert result2['pagination']['returned'] == 1
-    assert result2['pagination']['has_more'] is False
-    assert result2['pagination']['total'] == 5
-
-    # (c) Past end: offset=10
-    task_interceptor.get_tasks = AsyncMock(return_value={'tasks': list(_FIVE_TASKS)})
-    result3 = await mcp_server_with_tasks._tool_manager.call_tool(
-        'get_tasks',
-        {'project_root': '/home/leo/src/dark-factory', 'page_size': 2, 'offset': 10},
-    )
-    assert result3.get('tasks') == [], f'Expected empty list, got: {result3.get("tasks")}'
-    assert result3['pagination']['returned'] == 0
-    assert result3['pagination']['has_more'] is False
+    task_interceptor.get_task_page.assert_awaited_once()
+    kwargs = task_interceptor.get_task_page.call_args.kwargs
+    assert kwargs['limit'] == 2
+    assert kwargs['offset'] == offset
+    assert kwargs['statuses'] == ['pending']
+    assert kwargs['fields'] == ['id', 'title']
+    task_interceptor.get_tasks.assert_not_awaited()
+    assert result == {
+        'tasks': page,
+        'project_id': 'dark_factory',
+        'project_root': '/home/leo/src/dark-factory',
+        'pagination': {
+            'total': 5,
+            'offset': offset,
+            'page_size': 2,
+            'returned': len(page),
+            'has_more': has_more,
+        },
+    }
 
 
 @pytest.mark.asyncio
@@ -2425,6 +2426,27 @@ async def test_get_tasks_pagination_validation_and_backward_compat(
     task_interceptor.get_tasks.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('arguments', 'named'),
+    [({'page_size': 2**63}, 'page_size'), ({'page_size': 2, 'offset': 2**63}, 'offset')],
+)
+async def test_get_tasks_rejects_a_window_count_sqlite_cannot_bind(
+    mcp_server_with_tasks, task_interceptor, arguments, named,
+):
+    """A count past SQLite's integer range is a ValidationError naming it, before the store."""
+    task_interceptor.get_task_page = _page_seam([], 0)
+
+    result = await mcp_server_with_tasks._tool_manager.call_tool(
+        'get_tasks', {'project_root': '/home/leo/src/dark-factory', **arguments},
+    )
+
+    assert result.get('error_type') == 'ValidationError', result
+    assert named in result['error']
+    assert str(2**63) in result['error']
+    task_interceptor.get_task_page.assert_not_awaited()
+
+
 # ---------------------------------------------------------------------------
 # get_tasks statuses filter (task 1758)
 # ---------------------------------------------------------------------------
@@ -2442,7 +2464,7 @@ async def test_get_tasks_status_filter_forwarded_and_composes(
     """get_tasks tool: statuses forwarded to interceptor; composes with pagination; validation.
 
     (a) statuses=['pending'] forwarded as kwarg; result tasks + provenance stamps pass through.
-    (b) statuses=['pending'] + page_size=1 → pagination slices the already-filtered list.
+    (b) statuses=['pending'] + page_size=1 → get_task_page windows the filtered population.
     (c) no statuses (default) → interceptor called with statuses=None, full result returned.
     (d) statuses=[] → forwarded as-is (NOT a ValidationError).
     (e) statuses='done' (non-list) → ValidationError, interceptor NOT awaited.
@@ -2464,12 +2486,17 @@ async def test_get_tasks_status_filter_forwarded_and_composes(
     assert result_a.get('project_id') == 'dark_factory', f'Missing project_id: {result_a}'
     assert result_a.get('project_root') == '/home/leo/src/dark-factory', f'Missing project_root: {result_a}'
 
-    # (b) Compose: statuses + page_size → pagination slices the already-filtered list
+    # (b) Compose: statuses + page_size → the page seam windows the filtered population
     task_interceptor.get_tasks = AsyncMock(return_value={'tasks': list(_PENDING_TASKS)})
+    task_interceptor.get_task_page = _page_seam(_PENDING_TASKS[:1], 2)
     result_b = await mcp_server_with_tasks._tool_manager.call_tool(
         'get_tasks',
         {'project_root': '/home/leo/src/dark-factory', 'statuses': ['pending'], 'page_size': 1},
     )
+    kwargs_b = task_interceptor.get_task_page.call_args.kwargs
+    assert (kwargs_b['statuses'], kwargs_b['limit'], kwargs_b['offset']) == (['pending'], 1, 0)
+    task_interceptor.get_tasks.assert_not_awaited()
+    assert 'total' not in result_b
     assert result_b.get('tasks') == _PENDING_TASKS[:1], (
         f'Expected first 1 task from filtered list, got: {result_b.get("tasks")}'
     )
@@ -3848,3 +3875,114 @@ async def test_client_op_id_defaults_to_none_when_omitted(
         f'{tool_name} must forward client_op_id=None when omitted; '
         f'got {kwargs.get("client_op_id")!r}'
     )
+
+
+# ------------------------------------------------------------------
+# submit_task cross-project provenance stamp (task 4868)
+#
+# A reconciliation run of one project filing into another names its origin
+# through the run its _causation_id carries; the boundary stamps
+# metadata.filed_from_project and opens the description with a line naming
+# both projects, so the filing never reads as the target project's own
+# (the task-3057 defect).
+# ------------------------------------------------------------------
+
+_RECON_STARTED_AT = '2026-12-05T00:00:00+00:00'
+_REIFY_RECON_PROSE = 'Filed by reify reconciliation Stage 2 (run run-reify) from Stage 1 finding f-1'
+_STAMP_KNOWN = {'dark_factory': '/srv/dark-factory', 'reify': '/srv/reify'}
+
+
+@pytest.mark.asyncio
+async def test_submit_task_stamps_another_projects_recon_filing_end_to_end(
+    real_task_stack, tmp_path,
+):
+    _server, interceptor = real_task_stack
+    root = str(tmp_path)
+    harness_dir = tmp_path / 'recon'
+    harness_dir.mkdir()
+    registry = ActiveRunRegistry()
+
+    async with open_harness(harness_dir, taskmaster=None, active_runs=registry) as harness:
+        server = create_mcp_server(
+            AsyncMock(),
+            task_interceptor=interceptor,
+            reconciliation_harness=harness,
+            known_projects={'dark_factory': root, 'reify': '/srv/reify'},
+        )
+        with registry.track('run-reify', 'reify', _RECON_STARTED_AT):
+            submitted = await server._tool_manager.call_tool(
+                'submit_task',
+                {
+                    'project_root': root,
+                    'planning_mode': True,
+                    'agent_id': 'recon-stage-task_knowledge_sync',
+                    'title': 'T',
+                    'description': _REIFY_RECON_PROSE,
+                    'metadata': {'_causation_id': 'run-reify', 'execution_class': 'code_tdd'},
+                },
+            )
+
+    assert submitted.get('status') == 'deferred', f'got {submitted!r}'
+    task = await interceptor.get_task(submitted['task_id'], root)
+    assert task['description'] == (
+        cross_project_line('reify', 'dark_factory') + '\n\n' + _REIFY_RECON_PROSE
+    )
+    assert task['metadata'][FILED_FROM_PROJECT_KEY] == 'reify'
+
+
+@pytest.mark.asyncio
+async def test_submit_task_forwards_a_recon_filing_into_its_own_project_unchanged(
+    task_interceptor, tmp_path,
+):
+    task_interceptor.submit_task = AsyncMock(return_value={'ticket': 'tkt_x'})
+    registry = ActiveRunRegistry()
+
+    async with open_harness(tmp_path, taskmaster=None, active_runs=registry) as harness:
+        server = create_mcp_server(
+            AsyncMock(),
+            task_interceptor=task_interceptor,
+            reconciliation_harness=harness,
+            known_projects=_STAMP_KNOWN,
+        )
+        with registry.track('run-df', 'dark_factory', _RECON_STARTED_AT):
+            result = await server._tool_manager.call_tool(
+                'submit_task',
+                {
+                    'project_root': _STAMP_KNOWN['dark_factory'],
+                    'agent_id': 'recon-stage-task_knowledge_sync',
+                    'title': 'T',
+                    'description': 'Own work',
+                    'metadata': {'_causation_id': 'run-df', 'execution_class': 'code_tdd'},
+                },
+            )
+
+    assert 'error' not in result, f'got {result!r}'
+    kwargs = task_interceptor.submit_task.call_args.kwargs
+    assert kwargs['description'] == 'Own work'
+    assert FILED_FROM_PROJECT_KEY not in kwargs['metadata']
+
+
+@pytest.mark.asyncio
+async def test_submit_task_without_reconciliation_stamps_a_declared_origin(task_interceptor):
+    task_interceptor.submit_task = AsyncMock(return_value={'ticket': 'tkt_x'})
+    server = create_mcp_server(
+        AsyncMock(), task_interceptor=task_interceptor, known_projects=_STAMP_KNOWN,
+    )
+
+    result = await server._tool_manager.call_tool(
+        'submit_task',
+        {
+            'project_root': _STAMP_KNOWN['dark_factory'],
+            'agent_id': 'claude-interactive',
+            'title': 'T',
+            'description': 'Work from reify',
+            'metadata': {FILED_FROM_PROJECT_KEY: 'reify'},
+        },
+    )
+
+    assert 'error' not in result, f'got {result!r}'
+    kwargs = task_interceptor.submit_task.call_args.kwargs
+    assert kwargs['description'] == (
+        cross_project_line('reify', 'dark_factory') + '\n\nWork from reify'
+    )
+    assert kwargs['metadata'][FILED_FROM_PROJECT_KEY] == 'reify'

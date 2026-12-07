@@ -18,14 +18,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from orchestrator.config import ModuleConfig
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MODULE_PREFIX = 'tests/repo_guards'
@@ -53,15 +53,8 @@ MOVED_GUARDS = (
     'test_usage_gate_shutdown_pairing.py',
     'test_wildcard_mcp_scoping_gate.py',
     'test_tree_scan_sharing.py',
-    'test_lock_charter_reify_parity.py::TestFileExtensionsDriftGuard',
-    'test_lock_charter_reify_parity.py::TestExtensionlessFilenamesDriftGuard',
-    'test_lock_charter_reify_parity.py::TestExtensionlessFilenames::test_no_canonical_name_is_also_a_directory',
-    'test_lock_charter_reify_parity.py::TestExtensionlessFilenames::test_every_tracked_extensionless_file_is_allowlisted',
-    'test_lock_charter_reify_parity.py::TestReifyCheckoutAdapter',
-    'test_lock_charter_reify_parity.py::TestPlantedLayoutHarnessAdapter',
-    'test_lock_charter_reify_parity.py::TestReifyCheckoutPlantedLayout',
-    'test_lock_charter_reify_parity.py::TestSkipUnlessCheckout',
-    'test_lock_charter_reify_parity.py::TestReifyGuardVectorNoneGuard',
+    'test_lock_charter_tracked_corpus.py::TestExtensionlessFilenames::test_no_canonical_name_is_also_a_directory',
+    'test_lock_charter_tracked_corpus.py::TestExtensionlessFilenames::test_every_tracked_extensionless_file_is_allowlisted',
     'TestSingleResetsParserOwnership',
     'TestOwnershipScanUsesTheSharedTree',
     'test_only_allowlisted_modules_import_declared_scope',
@@ -225,6 +218,7 @@ def test_the_module_is_registered_and_never_cached(
     )
 
 
+@pytest.mark.large
 def test_every_moved_guard_is_collected_from_the_module() -> None:
     collected = _collected_node_ids()
     missing = [

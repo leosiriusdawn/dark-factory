@@ -34,9 +34,9 @@ import pathlib
 import subprocess
 
 import pytest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
@@ -67,6 +67,13 @@ ALLOWED_UNCONDITIONALLY = {
         'FROZEN historical census record — task 3102\'s merge snapshot, with '
         'metadata_files as measured 2026-07-30. Rewriting it would falsify a '
         'past measurement, so it is allowlisted rather than edited'
+    ),
+    'fused-memory/calibration/consolidation_adjudicator_eval_set.jsonl': (
+        'FROZEN measurement artifact — the consolidation adjudicator PRD\'s eval '
+        'set (plans/consolidation-adjudicator-prd.md N6), quoting Mem0 memory '
+        'texts verbatim; task β pins its sha256 as a module constant. A quoted '
+        'memory that names the retired wiring is data, not a live reference; '
+        'editing it would break that pin and falsify the eval set'
     ),
     'fused-memory/calibration/write_triage_pairs_to_rate.jsonl': (
         'FROZEN measurement artifact — task 6151\'s blind rater input, quoting '
@@ -256,17 +263,25 @@ def test_hard_constraint_stage2_reconciliation_preserved():
     stops asserting liveness, and the corroboration verdict is what stops a
     post-redeploy task from being reported live and blocking remediation.
 
-    The pair lives in ``reconciliation/live_workflow_section.py``, and Stage 2
+    The renderer lives in ``reconciliation/live_workflow_section.py`` and
+    reaches the verdict through ``corroboration_verdict``; the verdict and the
+    ``corroboration_for_task`` assembler behind it live in
+    ``services/live_workflow_detector.py`` (task 4875). Stage 2
     (``reconciliation/stages/task_knowledge_sync.py``) must still name the
-    renderer, which is its import and call site. Without that second check
+    renderer, which is its import and call site. Without that check
     "renderer preserved" could not be told apart from "Stage 2 stopped
     calling it".
     """
-    reconciliation = REPO_ROOT / "fused-memory" / "src" / "fused_memory" / "reconciliation"
+    fused_memory = REPO_ROOT / "fused-memory" / "src" / "fused_memory"
+    reconciliation = fused_memory / "reconciliation"
     required_symbols = {
         reconciliation / "live_workflow_section.py": (
             "render_live_workflow_section",
-            "corroboration_for_task",
+            "corroboration_verdict",
+        ),
+        fused_memory / "services" / "live_workflow_detector.py": (
+            "def corroboration_verdict",
+            "def corroboration_for_task",
         ),
         reconciliation / "stages" / "task_knowledge_sync.py": (
             "render_live_workflow_section",

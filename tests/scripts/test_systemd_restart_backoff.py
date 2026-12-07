@@ -21,7 +21,7 @@ import pathlib
 import subprocess
 
 import pytest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from systemd_unit_invariants import (
     FACTORY_INIT_REFERENCE,
     NON_UNIT_PATHSPECS,
@@ -29,7 +29,8 @@ from systemd_unit_invariants import (
     restart_directive,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+# Sweeps every tracked file through discover_units_declaring_a_restart_cap; carries the sweep ceiling by need (task 9396).
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 
@@ -42,7 +43,6 @@ _EXPECTED_SWEPT_PATHS = frozenset(
         "fused-memory/fused-memory.service.example-systemd-config",
         "scripts/dashboard.service.template",
         "scripts/fused-memory.service.template",
-        "scripts/jcodemunch-watcher.service.template",
         "scripts/orchestrator-autopilot-video.service",
         "scripts/orchestrator-dark-factory.service",
         "scripts/orchestrator-know-live.service",

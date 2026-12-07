@@ -59,6 +59,7 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.harness import Harness, TaskReport
 from orchestrator.scheduler import TaskAssignment
+from orchestrator.slot_lease import SlotLease
 from orchestrator.workflow_types import (
     CancellationScope,
     TerminalReport,
@@ -67,6 +68,8 @@ from orchestrator.workflow_types import (
     WorkflowState,
     outcome_allows_status,
 )
+
+pytestmark = pytest.mark.medium
 
 
 def _make_recording_on_terminal(
@@ -671,6 +674,7 @@ class TestRunSingleCatchHardCancel:
         # registered slot task).
         run_task.cancel()
         report = await _assert_cancel_report(run_task, workflow, WorkflowOutcome.CANCELLED)
+        assert report.hard_cancelled is True
 
         # The live scheduler row was claimed 'in-progress' by
         # _setup_worktree_and_artifacts and never advanced (no terminal
@@ -1012,7 +1016,8 @@ class TestSoftCancelCoversNewAwait:
         # Mirrors a human release_workflow / watcher-triggered soft-cancel
         # arriving while wedged on a wait _await_cancellable never sees.
         workflow._cancel_event.set()
-        await _assert_cancel_report(run_task, workflow, WorkflowOutcome.SOFT_CANCELLED)
+        report = await _assert_cancel_report(run_task, workflow, WorkflowOutcome.SOFT_CANCELLED)
+        assert report.hard_cancelled is False
 
         assert release_calls == ['42'], (
             'kind=soft must release the lane even from a still-working state'
@@ -1177,6 +1182,7 @@ def _make_harness_for_run_slot() -> Harness:
     h._merge_worker = None
     h._merge_inflight_registry = None  # type: ignore[assignment]
     h._task_verify_dispatcher = MagicMock()
+    h._verify_cache = MagicMock()
     h.cost_store = None
     h._run_store = None
     h._run_id = None
@@ -1236,7 +1242,7 @@ class TestHarnessSyntheticCancelRetirement:
             mock_wf.run = _wedge
             mock_wf_cls.return_value = mock_wf
 
-            wrapper_task = asyncio.create_task(h._run_slot(assignment, sem))
+            wrapper_task = asyncio.create_task(h._run_slot(assignment, SlotLease(assignment.task_id, h.scheduler, sem)))
 
             # Poll until _run_slot registers itself in _workflow_slot_tasks.
             # task 3307: monotonic-deadline poll (house idiom, e.g.

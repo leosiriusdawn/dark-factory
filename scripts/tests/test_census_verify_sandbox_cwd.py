@@ -27,7 +27,6 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-import census as mod
 import pytest
 from legibility import (
     account_pool,
@@ -38,11 +37,10 @@ from legibility import (
     session_runner,
     synthesis,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from legibility import census as mod
+from legibility import config as config_mod
 
-import config as config_mod
-
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 _VERDICT = '{"verified": true, "reason": "observed"}'
 _REAL_OPEN_POOLED_RUNNER = session_runner.open_pooled_runner
@@ -252,9 +250,8 @@ def test_build_stage_invokes_runs_each_stage_in_the_project_under_the_runners_co
     for call in (mining_call, verify_call, synth_call):
         assert Path(call["cwd"]) == tmp_path
         assert not Path(call["env"]["CLAUDE_CONFIG_DIR"]).is_relative_to(sentinel_login)
-        assert call["credentials"] == {
-            "claudeAiOauth": {"accessToken": pool_roster.token("max-p")},
-        }
+        assert call["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == pool_roster.token("max-p")
+        assert call["credentials"] is None
     assert len({call["env"]["CLAUDE_CONFIG_DIR"] for call in fake_claude_cli.calls()}) == 1, (
         "one runner, one config dir, for every stage"
     )

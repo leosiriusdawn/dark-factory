@@ -42,7 +42,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import pytest_asyncio
 from _fm_helpers import complete_paged_read, incomplete_paged_read
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.backends.graphiti_client import INCOMPLETE_SHORT_READ
 from fused_memory.backends.task_backend_errors import TaskmasterError
@@ -78,7 +77,7 @@ from fused_memory.reconciliation.stale_status_snapshot_edge_sweep import (
     STATUS_SNAPSHOT_ENUMERATION_COMPLETE_STAT_KEY,
     STATUS_SNAPSHOT_ENUMERATION_INCOMPLETE_KIND_STAT_KEY,
 )
-from fused_memory.reconciliation.task_filter import FilteredTaskTree
+from fused_memory.reconciliation.task_filter import FilteredTaskTree, TaskTreeUnavailableReason
 from fused_memory.services.landed_on_main import LandingVerdict
 from fused_memory.services.live_workflow_detector import WorkflowLiveness
 
@@ -91,7 +90,7 @@ from fused_memory.services.live_workflow_detector import WorkflowLiveness
 from reconciliation.consolidator_fixtures import make_consolidator, make_scope
 from reconciliation.harness_fixtures import make_harness, make_harness_config
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 # ---------------------------------------------------------------------------
 # project_root in legacy (time-windowed) assemble_payload
@@ -4543,6 +4542,24 @@ class TestMemoryConsolidatorGateBacklogWiring:
         assert 'stage1_gate_backlog_stalled' not in report.stats
 
     @pytest.mark.asyncio
+    async def test_an_unavailable_tree_claims_no_gate_backlog(self, tmp_path, monkeypatch):
+        """An unknown tree publishes no gate-backlog count, exactly like an unset one."""
+        from escalation.queue import EscalationQueue
+
+        stage = make_consolidator(project_root='/tmp/reify')
+        stage._escalation_queue = EscalationQueue(tmp_path / 'gate_esc')
+        stage.filtered_task_tree = FilteredTaskTree(
+            unavailable_reason=TaskTreeUnavailableReason.fetch_error,
+        )
+
+        report = await self._run(stage, monkeypatch, 'run-gate-unavailable')
+
+        assert 'stage1_gate_backlog_stalled' not in report.stats, (
+            'a zero gate-backlog count over an unknown tree is a false zero claim'
+        )
+        assert 'stage1_gate_backlog_escalated' not in report.stats
+
+    @pytest.mark.asyncio
     async def test_none_queue_noops(self, monkeypatch):
         """(c2) _escalation_queue is None → block no-ops: no raise, no stat."""
         stage = make_consolidator(project_root='/tmp/reify')
@@ -6108,6 +6125,20 @@ class TestMemoryConsolidatorLiveWorkflowCitationGuard:
             'an absent section tells Stage 1 no task is live, so citing one contradicts it'
         )
         assert _annotation_for(report, '5891') is not None
+
+    @pytest.mark.asyncio
+    async def test_an_unavailable_task_tree_leaves_the_guard_inert(self, stage, monkeypatch):
+        _stub_live_workflow_probes(monkeypatch)
+        stage.filtered_task_tree = FilteredTaskTree(
+            unavailable_reason=TaskTreeUnavailableReason.fetch_error,
+        )
+
+        report = await _run_assembling_payload(stage, [_citing_flag(_CITATION_INCIDENT)])
+
+        assert report.stats[_CITATION_STAT] == 0, (
+            'an unknown tree is not evidence that no task is live'
+        )
+        assert _annotation_for(report, '5891') is None
 
     @pytest.mark.asyncio
     async def test_a_run_never_compares_against_a_previous_runs_section(

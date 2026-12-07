@@ -14,10 +14,9 @@ import pytest
 import pytest_asyncio
 from escalation.queue import EscalationQueue
 from shared.project_layout import escalation_queue_dir
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.config.schema import CuratorConfig, FusedMemoryConfig, TicketJanitorConfig
-from fused_memory.middleware.curation_deferral import DeferReason
+from fused_memory.middleware.curation_deferral import BacklogKind, DeferReason
 from fused_memory.middleware.curator_types import (
     CandidateTask,
     CuratorDecision,
@@ -30,11 +29,13 @@ from fused_memory.middleware.ticket_store import TicketStatus, TicketStore
 from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.server.main import _build_ticket_janitor
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 PROJECT_ROOT = '/project'
 PROJECT_ID = 'project'
 DEADLINE_SECONDS = 5.0
+# timedelta keeps whole microseconds, so a ticket parked with this backoff is due the instant it is parked.
+SUB_MICROSECOND_BACKOFF_SECONDS = 1e-9
 
 
 class _DeferThenHoldCurator:
@@ -68,8 +69,8 @@ class _DeferThenHoldCurator:
 def config() -> FusedMemoryConfig:
     cfg = FusedMemoryConfig()
     cfg.curator = CuratorConfig(
-        deferral_backoff_base_seconds=0.001,
-        deferral_backoff_max_seconds=0.001,
+        deferral_backoff_base_seconds=SUB_MICROSECOND_BACKOFF_SECONDS,
+        deferral_backoff_max_seconds=SUB_MICROSECOND_BACKOFF_SECONDS,
         janitor=TicketJanitorConfig(curation_backlog_escalation_min_attempts=1),
     )
     return cfg
@@ -114,6 +115,19 @@ async def _park_through(interceptor: TaskInterceptor) -> str:
     return ticket_id
 
 
+async def _await_curation(curator: _DeferThenHoldCurator, store: TicketStore, ticket_id: str) -> None:
+    try:
+        # noqa: wall-clock-deadline — bounds a wait that used to hang to the pytest timeout  # debt: ticket tkt_0RXE77AQ50Z12K8SJ91XQDEB9E
+        await asyncio.wait_for(curator.reached.wait(), timeout=DEADLINE_SECONDS)
+    except TimeoutError:
+        row = await store.get(ticket_id) or {}
+        pytest.fail(
+            f'the janitor did not hand ticket {ticket_id} to the curator within {DEADLINE_SECONDS}s: '
+            f'status={row.get("status")!r} attempts={row.get("attempts")!r} '
+            f'next_attempt_at={row.get("next_attempt_at")!r}'
+        )
+
+
 @pytest.mark.asyncio
 async def test_built_janitor_drains_through_the_interceptor(config, store, make_interceptor):
     ticket_id = await _park_through(make_interceptor(_DeferThenHoldCurator(defer_first=True)))
@@ -125,7 +139,7 @@ async def test_built_janitor_drains_through_the_interceptor(config, store, make_
     assert janitor is not None
     await janitor.tick()
 
-    await curator.reached.wait()
+    await _await_curation(curator, store, ticket_id)
     row = await store.get(ticket_id)
     assert row is not None
     assert (row['status'], row['attempts']) == ('pending', 1)
@@ -143,7 +157,7 @@ async def test_built_janitor_escalates_the_backlog_at_the_configured_attempts(
     await janitor.tick()
 
     queue = EscalationQueue(escalation_queue_dir(str(tmp_path)))
-    anchor = curation_backlog_anchor(DeferReason.ALL_ACCOUNTS_CAPPED)
+    anchor = curation_backlog_anchor(DeferReason.ALL_ACCOUNTS_CAPPED, BacklogKind.NOTHING_CURATED)
     assert len(queue.get_by_task(anchor, status='pending')) == 1
 
 

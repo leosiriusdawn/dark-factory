@@ -19,6 +19,8 @@ from _utf8_codec import names_the_utf8_codec
 
 from orchestrator import fleet_files
 
+pytestmark = pytest.mark.medium
+
 #: The directory that plays the role of ``orchestrator/src``, resolved from
 #: THIS FILE so the encoding child below is CWD-independent.
 _PKG_ROOT = Path(__file__).resolve().parents[1] / 'src'
@@ -192,7 +194,7 @@ class TestAtomicWriteSemantics:
     # wrote bytes that the registries' own readers then reject —
     # ``session_registry.py::read_record`` raises ``CorruptSessionRecord``,
     # ``decision_registry.py::list_decisions`` and
-    # ``session_registry.py::reap_stale_leases`` log and skip the file — i.e.
+    # ``session_leases.py::reap_stale_leases`` log and skip the file — i.e.
     # silent data loss.  (NOT
     # ``shared.safe_io.load_json_or_warn``, which an earlier version of this
     # comment named: that helper never reads session, decision or lease

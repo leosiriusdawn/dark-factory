@@ -52,6 +52,8 @@ from typing import Any
 
 import pytest
 
+pytestmark = pytest.mark.medium
+
 # Same src-root expression as shared/tests/conftest.py and
 # test_public_api.py:255 — read the LOCAL tree, never an installed copy.
 _SRC = Path(__file__).resolve().parent.parent / 'src'
@@ -60,15 +62,21 @@ _SRC = Path(__file__).resolve().parent.parent / 'src'
 #: See the module docstring: this list is a contract, not a snapshot.
 PURE_STDLIB_LEAVES = (
     'agent_result',
+    'agentic_turns',
     'asyncio_tasks',
     'backends',
     'branch_names',
+    'cgroup_slice',
+    'cgroup_stats',
+    'claude_executable',
     'cli_boundary',
     'config_dir',
     'escalation_layout',
     'eval_lane',
     'git_async',
     'governed_exceptions',
+    'host_half',
+    'junit_cases',
     'locking',
     'mcp_envelope',
     'mcp_idempotency',
@@ -96,9 +104,16 @@ PURE_STDLIB_LEAVES = (
     'ratchet',
     'reify_checkout',
     'safe_io',
+    'sandbox',
+    'sandbox.backends',
+    'sandbox.bwrap',
+    'sandbox.landlock',
+    'sandbox.landlock_exec',
     'secret_env',
     'secret_redaction',
     'session_liveness',
+    'spawned_from',
+    'sqlite_durability',
     'streak',
     'task_claimant',
     'task_created_at',
@@ -110,17 +125,27 @@ PURE_STDLIB_LEAVES = (
     'task_timestamp',
     'task_transitions',
     'tasks_db_readonly',
+    'testing_ceiling_anchors',
+    'testing_code_writer_contract',
     'testing_fake_claude',
+    'testing_fake_clock',
     'testing_mcp_stub',
-    'testing_reify_layout',
+    'testing_own_time',
     'testing_repo_wide_tests',
+    'testing_sandbox',
+    'testing_sockets',
     'testing_streams',
+    'testing_timeout_headroom',
     'testing_timeout_markers',
     'testing_virtual_clock',
     'timestamps',
     'transcript_archive',
+    'transcript_fields',
     'verify_admission',
+    'verify_scope_tag',
+    'watchdog_bounds',
     'whole_tree_guard_family',
+    'write_queue_statuses',
 )
 
 # Child program: snapshot sys.modules, import argv[1], report the top-level

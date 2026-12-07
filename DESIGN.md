@@ -102,8 +102,11 @@ Latency-tolerant — queue and process async, return episode ID immediately.
 
 #### `add_memory` (direct write path)
 
-Lightweight classified write. Skips the extraction pipeline. Use when the agent has
-already identified a specific, discrete memory to store.
+Classified write: the caller names the category. Only the Mem0-primary categories
+skip extraction: an entities_and_relations, temporal_facts or decisions_and_rationale
+write (or `dual_write=true`) runs Graphiti's full entity and edge extraction on its
+content, as `add_episode` does. Use when the agent has already identified a specific,
+discrete memory to store.
 
 ```
 add_memory(
@@ -120,18 +123,21 @@ add_memory(
 **Internal flow by category:**
 
 - Categories 1-3 (Graphiti-primary):
-  Create a lightweight episode (content = the fact, source = "text") to maintain
-  provenance, but skip context chaining. Faster than full add_episode but still
-  gives traceability.
+  Enqueue a Graphiti episode (content = the fact, source = "text"). graphiti_core's
+  `add_episode` runs on it in full: it retrieves previous episodes, extracts entities
+  and edges, and resolves them, exactly as for `add_episode`. The post-write identity
+  passes then run, the first of which deletes the corroboration-commentary edges the
+  write minted (`fused-memory/src/fused_memory/services/corroboration_commentary.py`).
 
 - Categories 4-6 (Mem0-primary):
   Write directly to Mem0. No Graphiti episode created (these don't need graph
   provenance).
 
 - `dual_write=true`:
-  Both paths execute. Graphiti gets a lightweight episode; Mem0 gets a direct write.
+  Both paths execute. Graphiti gets a fully extracted episode; Mem0 gets a direct write.
 
-**Cost:** 0-3 LLM calls depending on path. Low latency.
+**Cost:** the Mem0 path costs 0-3 LLM calls. The Graphiti path costs what `add_episode`'s
+Graphiti leg costs, because it is the same extraction.
 
 
 ### Read Operations
@@ -247,7 +253,7 @@ delete_memory(
 )
 ```
 
-For Graphiti: cascading delete — removes facts exclusive to the source episode.
+For Graphiti: removes that one edge (fact); its endpoint entities and source episode stay.
 For Mem0: direct vector deletion.
 
 
@@ -257,9 +263,15 @@ For Mem0: direct vector deletion.
 delete_episode(
   episode_id: str       # Graphiti episode UUID
   project_id: str       # required
-  cascade:    bool      # optional — also delete exclusive facts (default: true)
+  cascade:    bool      # optional — recorded as requested, NOT applied (default: true)
 )
 ```
+
+Removes the Episodic node and its MENTIONS links only. The entities and
+RELATES_TO edges extracted from it survive and keep citing its uuid in
+`r.episodes`. The response reports `cascade_requested` and
+`cascade_applied: false`; the cascade policy awaits a human ruling
+(`docs/dangling-episode-refs-sweep-2026-12/`).
 
 
 ### Management Operations

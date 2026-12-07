@@ -1,6 +1,6 @@
 """Tests for orchestrator.recover_main CLI — step-7 RED.
 
-Mirrors test_b3_gate.py's CLI-invocation + JSON-parse pattern:
+Mirrors test_b3_gate_cli.py's CLI-invocation + JSON-parse pattern:
 monkeypatch recover_red_main to return a known result, capture stdout,
 json.loads it, assert required keys.
 """
@@ -11,6 +11,8 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
+
+pytestmark = pytest.mark.medium
 
 # Minimal YAML that load_config accepts and carries a main_gate_mark_command.
 _MINIMAL_CONFIG_YAML = """\
