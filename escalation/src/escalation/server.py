@@ -118,6 +118,7 @@ from escalation.models import (
 from escalation.note_to_file import file_note_to_file, note_to_file_refusal
 from escalation.pins import classify_pins
 from escalation.policy_gate import (
+    cascade_candidates,
     identity_resolve_refusal,
     perform_claim,
     queue_kind_of,
@@ -2845,7 +2846,9 @@ def create_server(
         abandon or close_only when the target or any pending cascade member
         carries a non-empty ``cancel_children``: neither seat can run
         ``/cancel-with-children <parent> --late``.  Header-less callers and the
-        coordinator are unaffected.  The payload is
+        coordinator are unaffected: ``claim_policy_class`` refuses the executor
+        the same records, so no claim it could never spend holds the coordinator
+        off.  The payload is
         ``escalation/src/escalation/policy_gate.py::residue_close_refusal``'s.
 
         NOTE: resolve_issue itself writes no task status — this call changes
@@ -3073,11 +3076,7 @@ def create_server(
         # needs the filter for the same reason a member does — queue.get falls
         # back to the ARCHIVE, so `rec` itself may already be closed.
         members = [queue.get(member_id) for member_id in rec.members]
-        pending_members = [
-            member for member in members
-            if member is not None and member.status == 'pending'
-        ]
-        candidates = [rec, *pending_members] if rec.status == 'pending' else pending_members
+        candidates = cascade_candidates(rec, members)
         blocked = blocking_pin_declarations(
             candidates, acknowledged=acknowledge_declared_pins or (),
         )
@@ -3580,6 +3579,11 @@ def create_server(
         uncommitted changes.  A record on the executor's deny list gets
         ``level_forbidden``.  A claim expires ``authority.CLAIM_TTL`` after
         ``claimed_at``.  ``stamp_triage`` stays ungated.
+
+        A record that is, or whose L2 cascade reaches, a pending cancel-children
+        residue record is refused with
+        ``cancel_children_residue_requires_late_disposition``, as
+        ``resolve_issue`` refuses its close (task 12940).
         """
         return perform_claim(
             queue,

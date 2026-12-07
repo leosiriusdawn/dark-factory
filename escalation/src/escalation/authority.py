@@ -74,7 +74,8 @@ every act gated by :func:`executor_refusal`) and ``COORDINATOR_IDENTITY``
 Task 12940 adds ``RESIDUE_CLOSE_FORBIDDEN`` and :func:`residue_close_blockers`: the
 auto-watcher and executor may not archive a pending record carrying ``cancel_children``,
 directly or through an L2's cascade, enforced by
-``escalation/src/escalation/policy_gate.py::residue_close_refusal`` from ``resolve_issue``.
+``escalation/src/escalation/policy_gate.py::residue_close_refusal`` from ``resolve_issue`` and,
+for the executor's claim, ``claim_policy_class``.
 """
 
 from __future__ import annotations
@@ -126,7 +127,7 @@ RESIDUE_CLOSE_FORBIDDEN: frozenset[str] = frozenset({_WATCHER_AUTO_IDENTITY, EXE
 def residue_close_blockers(identity: str | None, records: Iterable[Escalation]) -> tuple[Escalation, ...]:
     """The pending cancel-children residue records among *records* that *identity* may not archive.
 
-    The caller passes the resolve target plus its readable cascade members; order is kept.
+    The caller passes the resolve or claim target plus its readable cascade members; order is kept.
     """
     if identity not in RESIDUE_CLOSE_FORBIDDEN:
         return ()

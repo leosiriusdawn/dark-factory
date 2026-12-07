@@ -92,24 +92,59 @@ async def test_the_watcher_cannot_archive_the_residue_record_itself(served, acti
     assert _status(queue, residue.id) == (1, 'pending')
 
 
-@pytest.mark.parametrize('target', ['l2', 'l1'])
-async def test_the_executor_cannot_stale_close_a_residue(served, target):
-    base_url, queue = served
+async def _residue_and_its_l2(base_url: str, queue: EscalationQueue, target: str) -> tuple[Escalation, str]:
+    """The seeded residue record and the id *target* names: its 1-member L2, or the record itself."""
     residue = seed_cancel_children_residue(queue, _PARENT)
     l2_id = await _promote_alone(base_url, residue)
-    subject = l2_id if target == 'l2' else residue.id
     set_class_state(queue.queue_dir, _STALE, ClassSwitch.LIVE)
+    return residue, l2_id if target == 'l2' else residue.id
+
+
+@pytest.mark.parametrize('target', ['l2', 'l1'])
+async def test_the_executor_cannot_claim_a_residue_so_the_coordinator_is_never_held_off(served, target):
+    base_url, queue = served
+    residue, subject = await _residue_and_its_l2(base_url, queue, target)
+
     claimed = await escalation_http_call(
         base_url, 'claim_policy_class', identity=EXECUTOR_IDENTITY,
         escalation_id=subject, policy_class=_STALE,
     )
-    assert claimed.get('policy_class') == _STALE, claimed
+
+    assert claimed.get('code') == _REFUSED, claimed
+    assert claimed['cancel_children_residue'] == [{'escalation_id': residue.id, 'task_id': _PARENT}]
+    unclaimed = queue.get(subject)
+    assert unclaimed is not None and unclaimed.claimed_by is None, unclaimed
+    closed = await _resolve(base_url, subject, identity=COORDINATOR_IDENTITY)
+    assert 'error' not in closed, closed
+    assert _status(queue, residue.id)[1] != 'pending'
+
+
+@pytest.mark.parametrize('target', ['l2', 'l1'])
+async def test_the_executor_cannot_stale_close_a_residue_it_already_holds_a_claim_on(served, target):
+    """A claim stamped before the claim gate existed still buys no close."""
+    base_url, queue = served
+    residue, subject = await _residue_and_its_l2(base_url, queue, target)
+    queue.claim_policy_class(subject, policy_class=_STALE, claimed_by=EXECUTOR_IDENTITY, refuse=lambda _: None)
 
     result = await _resolve(base_url, subject, identity=EXECUTOR_IDENTITY)
 
     assert result.get('code') == _REFUSED, result
     assert _status(queue, subject)[1] == 'pending'
     assert _status(queue, residue.id) == (1, 'pending')
+
+
+async def test_the_watcher_may_still_park_a_residue_record(served):
+    """Park keeps the record open, so the gate's position after park's early return exempts it."""
+    base_url, queue = served
+    residue = seed_cancel_children_residue(queue, _PARENT)
+
+    result = await _resolve(base_url, residue.id, action='park', **_WATCHER_HEADERS)
+
+    assert 'error' not in result, result
+    parked = queue.get(residue.id)
+    assert parked is not None
+    assert (parked.level, parked.status) == (2, 'pending')
+    assert parked.cancel_children == residue.cancel_children
 
 
 @pytest.mark.parametrize('identity', [None, COORDINATOR_IDENTITY])

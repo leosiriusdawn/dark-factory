@@ -14,7 +14,7 @@ file at most.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -113,10 +113,20 @@ def identity_resolve_refusal(
     return None
 
 
-def residue_close_refusal(identity: str | None, candidates: Sequence[Escalation]) -> dict[str, Any] | None:
-    """The error ``resolve_issue`` returns when *identity* would archive a residue record, or ``None``.
+def cascade_candidates(target: Escalation, members: Iterable[Escalation | None]) -> list[Escalation]:
+    """The records a resolve of *target* could close: *target* if pending, then each pending member.
 
-    *candidates* are the records the resolve could close: its pending target and pending members.
+    *members* are *target*'s member records as read; an unreadable one is ``None`` and skipped.
+    """
+    pending_members = [member for member in members if member is not None and member.status == 'pending']
+    return [target, *pending_members] if target.status == 'pending' else pending_members
+
+
+def residue_close_refusal(identity: str | None, candidates: Sequence[Escalation]) -> dict[str, Any] | None:
+    """The error ``resolve_issue`` or ``claim_policy_class`` returns when *identity* would archive,
+    or claim to archive, a residue record, or ``None``.
+
+    *candidates* are the :func:`cascade_candidates` of the resolve or claim target.
     """
     blockers = residue_close_blockers(identity, candidates)
     if not blockers:
@@ -124,7 +134,7 @@ def residue_close_refusal(identity: str | None, candidates: Sequence[Escalation]
     named = ', '.join(f'{record.id} (cancelled parent {record.task_id})' for record in blockers)
     return {
         'error': (
-            f'{identity} may not archive the cancel-children residue record(s) {named}: '
+            f'{identity} may not claim or archive the cancel-children residue record(s) {named}: '
             'closing one, or an L2 whose cascade reaches one, leaves its parent\'s '
             'undispositioned children undecided. Only a human disposes them, by running '
             '/cancel-with-children <parent> --late and then close_only from a header-less '
@@ -164,7 +174,9 @@ def perform_claim(
     """Stamp the executor's claim on the record, then answer ``claim_policy_class``.
 
     The answer is the claimed record, or why the claim was refused and nothing
-    was written.
+    was written. A record whose close would archive a residue record is refused
+    as ``resolve_issue`` would refuse its close: a claim the executor could never
+    spend would only hold the coordinator off for ``CLAIM_TTL``.
     """
     if identity != EXECUTOR_IDENTITY:
         return _level_forbidden(f'only {EXECUTOR_IDENTITY} may claim a policy class')
@@ -173,17 +185,20 @@ def perform_claim(
     except PolicyStateUnreadable as exc:
         return _state_unreadable(exc)
 
-    def refuse(record: Escalation) -> tuple[PolicyRefusal, Escalation] | None:
+    def refuse(record: Escalation) -> dict[str, Any] | None:
         refusal = claim_refusal(
             record, policy_class, state, now=now, clean=clean, queue_kind=queue_kind,
         )
-        return None if refusal is None else (refusal, record)
+        if refusal is not None:
+            return _claim_refused(refusal, record)
+        members = [queue.get(member_id) for member_id in record.members]
+        return residue_close_refusal(identity, cascade_candidates(record, members))
 
     result = queue.claim_policy_class(
         escalation_id, policy_class=policy_class, claimed_by=EXECUTOR_IDENTITY, refuse=refuse,
     )
     if result.refusal is not None:
-        return _claim_refused(*result.refusal)
+        return result.refusal
     if result.record is None:
         return {'error': f'Escalation {escalation_id} not found or not pending'}
     return result.record.to_dict()
