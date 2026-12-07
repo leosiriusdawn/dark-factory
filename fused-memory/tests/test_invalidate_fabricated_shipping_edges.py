@@ -5,17 +5,20 @@ on PYTHONPATH) can be tested without sys.path pollution — the same idiom as
 ``test_cleanup_count_snapshots.py`` / ``test_tag_cgl_eta_rehome_scope.py``.
 
 Scope note: this file covers the ``--apply`` store-mutation preflight
-(task 4293) and ``find_shipping_edges``' graph read. The script has no injectable ``run(args, memory=...)`` seam —
-``_run`` builds its own ``FusedMemoryConfig``/``MemoryService`` — but that
-costs nothing here, because the guard is placed ABOVE those lazy imports: a
-denied probe must abort while never importing or constructing a backend at
-all, which is precisely what makes these tests hermetic.
+(task 4293), ``find_shipping_edges``' graph read, and which store the live
+``_run`` reads its candidates from. The script has no injectable
+``run(args, stores=...)`` seam -- ``_run`` opens its own stores -- but that
+costs nothing for the preflight tests, because the guard is placed ABOVE those
+lazy imports: a denied probe must abort while never importing or constructing
+a backend at all, which is precisely what makes these tests hermetic. The
+candidate-read test replaces the store factory instead.
 """
 from __future__ import annotations
 
 import argparse
 import logging
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -28,6 +31,7 @@ from _store_mutation_preflight_contract import (
     neutralise_fixture,
 )
 
+from fused_memory.services.memory_service import MemoryService
 from fused_memory.utils.store_mutation_preflight import StoreMutationUnavailable
 
 SCRIPT_PATH = (
@@ -247,3 +251,38 @@ class TestFindShippingEdges:
         assert raw.ro_query.await_args.kwargs == {}
         assert 'shipped via' in cypher
         assert 'invalid_at IS NULL' in cypher
+
+
+class TestTheLiveRunReadsTheStoresGraphBackend:
+    """``_run`` reads its candidates from the graph backend the stores carry.
+
+    The service double is spec'd on MemoryService, so it has no ``graphiti``
+    to reach through. With no task backend configured the run stops right
+    after the candidate read, before any provenance lookup.
+    """
+
+    @pytest.mark.asyncio
+    async def test_the_candidate_scan_reads_the_stores_graph_backend(
+        self, monkeypatch, make_backend, mock_config, make_fake_maintenance_stores,
+    ):
+        raw = MagicMock()
+        raw.ro_query = AsyncMock(return_value=MagicMock(
+            result_set=[['e1', 'Task 123 shipped via fused-memory/src/x.py']],
+        ))
+        graphiti = make_backend(mock_config, graph_access=FakeGraphAccess({'dark_factory': raw}))
+        fake = make_fake_maintenance_stores(
+            mock_config, MagicMock(spec=MemoryService), graphiti=graphiti,
+        )
+        monkeypatch.setattr('fused_memory.maintenance._utils.maintenance_stores', fake)
+        monkeypatch.setattr(
+            'fused_memory.config.schema.FusedMemoryConfig', lambda: SimpleNamespace(taskmaster=None),
+        )
+        args = argparse.Namespace(
+            project='dark_factory', project_root='/some/path', config=None,
+            apply=False, keep_unverified=False,
+        )
+
+        with pytest.raises(RuntimeError, match='Task backend not configured'):
+            await _mod._run(args)
+
+        raw.ro_query.assert_awaited_once()
