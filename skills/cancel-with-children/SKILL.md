@@ -83,7 +83,7 @@ mcp__escalation__resolve_issue(
 On success `set_task_status` lists `executed`: what was done to each child. An abandon's success is the dismissed record, carrying the `children` and `superseded_by` it recorded; the orchestrator then cancels each abandoned task, children before parents. Two keys on it need action:
 
 - `cancel_children_would_refuse`, present while `cancel_children.enforce` is off: the abandon went through, but the children in its `undispositioned` were not decided. Each becomes a residue record; decide them in late mode.
-- `task_status_effect: 'none_no_orchestrator'`: nothing was cancelled. Make the `set_task_status` call yourself with the same map.
+- `task_status_effect: 'none_no_orchestrator'`: nothing was cancelled. Cancel each abandoned task yourself through `set_task_status`, each with its own children from the map, children before parents.
 
 A cancel the orchestrator's gate refuses later comes back as a new L2 `scope_violation` naming the refused children, with the task left blocked: run this skill again for that L2 (`escalation/src/escalation/server.py::resolve_issue`, `orchestrator/src/orchestrator/abandon_cascade.py::file_abandon_refusal`).
 
