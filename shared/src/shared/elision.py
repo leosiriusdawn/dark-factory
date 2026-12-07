@@ -18,18 +18,23 @@ def word_boundary_head(text: str, budget: int) -> str:
     return head.rstrip()
 
 
-def elide_at_word(text: str, cap: int) -> str:
-    """``text`` if it fits ``cap``, else a word-boundary head plus the counted marker, the whole within ``cap``."""
-    if len(text) <= cap:
-        return text
+def _budget_beside_marker(text: str, cap: int) -> int:
+    """The chars of ``text`` a ``cap``-char clip keeps beside its marker, refusing a cap too small to hold the marker."""
     reserve = len(elision_marker(len(text)))
     budget = cap - reserve
     if budget < 1:
         raise ValueError(
-            f'elide_at_word cap {cap} cannot hold the {reserve}-char elision marker '
+            f'elision cap {cap} cannot hold the {reserve}-char elision marker '
             f'for a {len(text)}-char text'
         )
-    head = word_boundary_head(text, budget)
+    return budget
+
+
+def elide_at_word(text: str, cap: int) -> str:
+    """``text`` if it fits ``cap``, else a word-boundary head plus the counted marker, the whole within ``cap``."""
+    if len(text) <= cap:
+        return text
+    head = word_boundary_head(text, _budget_beside_marker(text, cap))
     return head + elision_marker(len(text) - len(head))
 
 
@@ -46,12 +51,5 @@ def elide_tail_at_word(text: str, cap: int) -> str:
     """``text`` if it fits ``cap``, else the counted marker plus a word-boundary tail, the whole within ``cap``."""
     if len(text) <= cap:
         return text
-    reserve = len(elision_marker(len(text)))
-    budget = cap - reserve
-    if budget < 1:
-        raise ValueError(
-            f'elide_tail_at_word cap {cap} cannot hold the {reserve}-char elision marker '
-            f'for a {len(text)}-char text'
-        )
-    tail = word_boundary_tail(text, budget)
+    tail = word_boundary_tail(text, _budget_beside_marker(text, cap))
     return elision_marker(len(text) - len(tail)) + tail
