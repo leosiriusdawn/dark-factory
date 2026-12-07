@@ -484,12 +484,14 @@ type_check_command: "uv run --project shared pyright scripts/"
 # this command; runs 5-6 are otherwise the same command against the same two
 # target trees as runs 3-4.
 #
-# (2) THE SIZING ARITHMETIC (task 11916). W = 1757.71s, run 8 of (1), the
-# worst GREEN run on record, never the mean. The key declares the larger of
-# the two gated floors (see the RAISE-TOGETHER RULE); at this W that is
-# MIN_MODULE_BUDGET_SECS = min_budget(W) = 3500, not the CEILING FLOOR
-# stated just above the key, min_leg_budget_for_ceiling(W, ceiling) = 3000. The ~2.6x
-# multiple below is this family's sizing habit, not a gate; 3500 is ~2.0x W.
+# (2) THE SIZING ARITHMETIC (tasks 11916 and 13082). W = 1757.71s, run 8 of
+# (1), the worst GREEN run on record, never the mean. The key declares the
+# larger of the two gated floors (see the RAISE-TOGETHER RULE); at this W and
+# the sweep ceiling that is the CEILING FLOOR stated just above the key,
+# min_leg_budget_for_ceiling(W, ceiling) = 3600, above
+# MIN_MODULE_BUDGET_SECS = min_budget(W) = 3500. The ~2.6x multiple below is
+# this family's sizing habit, not a gate; 3600 is ~2.05x W.
+# HISTORY (task 11916): min_budget bound at 3500 while the ceiling was <= 1560.
 # HISTORY (task 11825): W = 1219.31s (run 7) sized the key at 2500 through
 # the ceiling floor, which was the larger one at that W.
 # HISTORY (task 3458): W = 930.59s (run 4), the largest wall-clock of
@@ -583,4 +585,5 @@ type_check_command: "uv run --project shared pyright scripts/"
 # min_budget binds above it. Paragraph (2) holds the arithmetic at the current
 # W. Gated by
 # tests/scripts/test_module_verify_budgets.py::test_every_leg_outlasts_the_longest_ceiling_its_tests_carry.
-verify_command_timeout_secs: 3500
+# Task 13082 raised this key with the sweep ceiling, 1560 -> 1800; the gate above owns W and the floor.
+verify_command_timeout_secs: 3600

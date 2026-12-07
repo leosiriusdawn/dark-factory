@@ -73,7 +73,7 @@ __all__ = [
 # change for every leg whose tests hold it (min_leg_budget_for_ceiling, gated
 # by tests/scripts/test_module_verify_budgets.py).  Value history:
 # plans/pytest-per-test-timeout-measurement-2026-09-17.md.
-WHOLE_TREE_SCAN_TEST_TIMEOUT = 1560
+WHOLE_TREE_SCAN_TEST_TIMEOUT = 1800
 
 #: The spelling a timeout mark binds the sweep ceiling through.  Censuses read
 #: the ceiling by this NAME, never by the mark's value: a literal equal to the
@@ -81,14 +81,13 @@ WHOLE_TREE_SCAN_TEST_TIMEOUT = 1560
 WHOLE_TREE_SCAN_TIMEOUT_NAME = 'WHOLE_TREE_SCAN_TEST_TIMEOUT'
 
 # The sweep population's worst non-retired member row in the verify archive,
-# the figure the nightly self-check judges: orchestrator
-# tests.test_archive_sole_locator_gate::test_durable_archive_path_is_the_sole_archive_locator@whole_tree_pass,
-# the shared tree pass, in task 7056 attempt-1, local, tip tree,
-# 2026-11-29T22:29Z.  It ran today's four-worker pass code (last perf change
-# a62823b3ea, 2026-11-19).  Rows measured on code since replaced are
-# registered_retirements(), not prose.  The worst run is kept, never the
-# freshest.  Task 12918 addendum of the corpus.
-WHOLE_TREE_SCAN_MEASURED_WORST_SECS = 193.54
+# the figure the nightly self-check judges: tests/scripts
+# tests.scripts.test_quality_metrics_snapshot::test_the_cluster_numbers_agree_with_the_ratchet,
+# run preflight attempt-1, remote laptop (scripts leg), 2026-12-06T14:20Z.
+# The local worst is 193.54 (the shared tree pass, task 7056).  Rows measured
+# on code since replaced are registered_retirements(), not prose.  The worst
+# run is kept, never the freshest.  Task 13082 addendum of the corpus.
+WHOLE_TREE_SCAN_MEASURED_WORST_SECS = 222.10
 
 # fused-memory/tests/test_check_bare_magicmock_config.py's repo-wide scan
 # classes, which sweep all seven packages' tests/.  The worst row, the figure
