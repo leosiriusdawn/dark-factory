@@ -935,6 +935,14 @@ if [[ ${#failures[@]} -gt 0 ]]; then
     exit 1
 fi
 
+# The stamp records a full-fleet redeploy, which an --only run is not:
+# stamping after one unit would postpone every other unit's next redeploy by
+# up to the 72h window while they run old code.
+if [[ -n "$ONLY_UNIT" ]]; then
+    echo "${ONLY_UNIT} restarted and verified fresh; fleet-deploy clock left unstamped (--only)."
+    exit 0
+fi
+
 # Clock first, lease second -- automatic, but easy to misread as unordered.
 # The stamp runs here, `exit 0` below fires the EXIT trap, and only then is the
 # lease released. Inverting it would open a window in which no sweep is
