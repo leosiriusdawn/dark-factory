@@ -1271,16 +1271,19 @@ class TestAuditEscape:
         assert str(audited) in message and str(wrong) in message
 
 
+_RESIDUE_ROWS = rows_to_json([child_row(910011)])
+
+
 def _residue(
     escalation_id: str = 'esc-91001-1',
     *,
     status: str = 'pending',
-    cancel_children: list[dict[str, Any]] | None = None,
+    cancel_children: list[dict[str, Any]] | None = _RESIDUE_ROWS,
 ) -> Escalation:
     return Escalation(
         id=escalation_id, task_id='91001', agent_role='reconciliation', severity='blocking',
         category='scope_violation', summary='s', level=1, status=status,
-        cancel_children=rows_to_json([child_row(910011)]) if cancel_children is None else cancel_children,
+        cancel_children=cancel_children,
     )
 
 
@@ -1314,11 +1317,11 @@ class TestResidueCloseBlockers:
         assert residue_close_blockers(self.WATCHER, [_residue(status=status)]) == ()
 
     def test_a_record_without_cancel_children_does_not_block(self) -> None:
-        unset = dataclasses.replace(_residue(), cancel_children=None)
+        unset = _residue(cancel_children=None)
         empty = _residue(cancel_children=[])
         assert residue_close_blockers(self.WATCHER, [unset, empty]) == ()
 
     def test_the_blockers_keep_input_order(self) -> None:
-        ordinary = dataclasses.replace(_residue('esc-91003-1'), cancel_children=None)
+        ordinary = _residue('esc-91003-1', cancel_children=None)
         first, second = _residue('esc-91001-1'), _residue('esc-91002-1')
         assert residue_close_blockers(EXECUTOR_IDENTITY, [ordinary, first, second]) == (first, second)
