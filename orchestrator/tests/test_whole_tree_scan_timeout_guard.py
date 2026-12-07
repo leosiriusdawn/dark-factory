@@ -165,10 +165,9 @@ OUTSIDE_THE_SHARED_PASS_DECLARATION = governed_exceptions(
 
 # ABSOLUTE floor in seconds: the sweep population's worst non-retired member
 # row, recorded at
-# shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_MEASURED_WORST_SECS
-# (re-anchored by task 13082), times UNDER_LOAD_HEADROOM_FACTOR, rounded up to
-# a whole minute.  Deliberately independent of PYPROJECT_DEFAULT_TIMEOUT, and
-# never-narrow.
+# shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_MEASURED_WORST_SECS,
+# times UNDER_LOAD_HEADROOM_FACTOR, rounded up to a whole minute.  Deliberately
+# independent of PYPROJECT_DEFAULT_TIMEOUT, and never-narrow.
 #
 # WHOLE_TREE_SCAN_TEST_TIMEOUT used to be DERIVED (`5 *
 # PYPROJECT_DEFAULT_TIMEOUT`), which tracked the hazard UPWARD but also tracked
@@ -281,8 +280,9 @@ class TestTimeoutConstants:
     def test_whole_tree_scan_timeout_clears_default_with_margin(self) -> None:
         """``WHOLE_TREE_SCAN_TEST_TIMEOUT`` must clear the default several times over.
 
-        Measured basis: ``WHOLE_TREE_SCAN_MEASURED_WORST_SECS``, whose corpus is the
-        task 6556 addendum of plans/pytest-per-test-timeout-measurement-2026-09-17.md.
+        Measured basis:
+        shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_MEASURED_WORST_SECS,
+        whose comment names the row and the corpus addendum that recorded it.
 
         The floor clears 8 x the anchor, and the constant clears both the floor
         and the ini default.  Asserted as ``>=`` rather than ``==`` so raising the
@@ -327,11 +327,11 @@ class TestTimeoutConstants:
             'against TWO independent bounds -- this floor, and the ini default '
             f'({PYPROJECT_DEFAULT_TIMEOUT}s, asserted separately below) -- so '
             'the likeliest cause of this failure is the constant being lowered '
-            'by hand. The family ceiling must stay anchored to the measured '
-            f'cost ({WHOLE_TREE_SCAN_MEASURED_WORST_SECS}s under load, with worker '
-            'deaths at loadavg 250-423), not to whichever '
-            'setting it happens to clear -- pin it explicitly rather than '
-            'lowering this floor.'
+            'by hand. The family ceiling must stay anchored to the sweep '
+            "family's measured worst row "
+            f'({WHOLE_TREE_SCAN_MEASURED_WORST_SECS}s under load), not to '
+            'whichever setting it happens to clear -- pin it explicitly rather '
+            'than lowering this floor.'
         )
         assert WHOLE_TREE_SCAN_TEST_TIMEOUT >= PYPROJECT_DEFAULT_TIMEOUT, (
             f'WHOLE_TREE_SCAN_TEST_TIMEOUT ({WHOLE_TREE_SCAN_TEST_TIMEOUT}) has '
@@ -1744,9 +1744,10 @@ _SWEEPER_MARK_REMEDY = (
     '        pytest.mark.whole_tree_guard,\n'
     '        pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),\n'
     '    ]\n\n'
-    'A private sweeper ast.parse()s every *.py in a tree; under `-n auto` that '
-    f'has been MEASURED at up to {WHOLE_TREE_SCAN_MEASURED_WORST_SECS}s under '
-    f'load, against the per-test default in {ORCH_PYPROJECT.name}. With '
+    'A private sweeper ast.parse()s every *.py in a tree, and the sweep '
+    "family's worst member has been MEASURED at up to "
+    f'{WHOLE_TREE_SCAN_MEASURED_WORST_SECS}s under load, against the per-test '
+    f'default in {ORCH_PYPROJECT.name}. With '
     'timeout_method = "signal" a breach fails that one item, with its own '
     'traceback: a false red on a healthy-but-slow guard, which the ceiling '
     'exists to prevent.\n\n'
