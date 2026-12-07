@@ -4166,7 +4166,6 @@ class TaskWorkflow:
                 outcome=outcome, reason='', phase=self.machine.state,
                 detail='', category=None,
             ),
-            merge_sha=self._merge_sha,
             hard_cancelled=cancel_kind == 'hard',
         )
         status_row, write_failure = await self._exit_status_facts(cancel_kind)

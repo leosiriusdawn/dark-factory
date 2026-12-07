@@ -175,9 +175,6 @@ class TerminalReport:
     # PRD plans/quality-dashboard-prd.md decision 9: the architect-stage block
     # cause, carried to TaskReport by Harness._run_slot.
     charter_class: CharterClass | None = None
-    # The merge commit this run landed on main (TaskWorkflow._merge_sha), None
-    # when it landed none; the harness hands it to ReviewCheckpoint.record_merge.
-    merge_sha: str | None = None
     # True when run() ended because its task was hard-cancelled
     # (``WorkflowCancelled('hard')``). The harness, which knows why it
     # cancelled, maps it onto ``TaskReport.block_reason``.
