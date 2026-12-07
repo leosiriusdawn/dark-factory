@@ -151,6 +151,38 @@ class TestRunnersForProject:
         assert runner.enabled is True
 
 
+HOSTS_WITH_AND_WITHOUT_A_WATCHDOG_WINDOW = """\
+hosts:
+  slow-link:
+    ssh_host: verify-slow
+    df_checkout_path: /srv/slow/dark-factory
+    watchdog_heartbeat_timeout_secs: 600
+    projects:
+      p:
+        git_remote: verify-slow-p
+      q:
+        git_remote: verify-slow-q
+  plain:
+    ssh_host: verify-plain
+    df_checkout_path: /srv/plain/dark-factory
+    projects:
+      p:
+        git_remote: verify-plain-p
+"""
+
+
+class TestWatchdogHeartbeatTimeout:
+    def test_a_host_window_reaches_every_project_on_that_host_and_only_that_host(self, tmp_path: Path) -> None:
+        roster = load_roster(_write(tmp_path, HOSTS_WITH_AND_WITHOUT_A_WATCHDOG_WINDOW))
+
+        p_runners = {runner.name: runner for runner in roster.runners_for_project('p')}
+        (q_runner,) = roster.runners_for_project('q')
+
+        assert p_runners['slow-link'].watchdog_heartbeat_timeout_secs == 600.0
+        assert q_runner.watchdog_heartbeat_timeout_secs == 600.0
+        assert p_runners['plain'].watchdog_heartbeat_timeout_secs is None
+
+
 class TestHostSideKeys:
     def test_host_configs_maps_each_project_to_its_host_config(self, tmp_path: Path) -> None:
         assert _two_hosts(tmp_path).host_configs('box-a') == {

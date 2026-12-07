@@ -218,6 +218,14 @@ class TestRosterFileIsRead:
             VerifyRunnerConfig.model_validate(runner) for runner in INLINE_EQUIVALENT_OF_ROSTER
         ]
 
+    def test_a_roster_hosts_watchdog_window_reaches_its_runner(self, tmp_path, monkeypatch):
+        monkeypatch.setenv('ORCH_VERIFY_RUNNERS', '[]')
+        _write_roster(tmp_path, monkeypatch, _roster_with_one_host('box-w', watchdog_heartbeat_timeout_secs=600))
+
+        (runner,) = load_config(_write_yaml(tmp_path, 'roster-only.yaml')).verify_runners
+
+        assert runner.watchdog_heartbeat_timeout_secs == 600.0
+
     @pytest.mark.parametrize(
         'roster_text',
         [
@@ -245,13 +253,16 @@ class TestRosterFileIsRead:
             load_config(_write_yaml(tmp_path, 'bare.yaml'))
 
 
-def _roster_with_one_host(name: str, *, df_checkout_path: str = '/srv/x/dark-factory', enabled: bool = True) -> str:
+def _roster_with_one_host(
+    name: str, *, df_checkout_path: str = '/srv/x/dark-factory', enabled: bool = True, **host_keys: object,
+) -> str:
     return yaml.safe_dump({
         'hosts': {
             name: {
                 'ssh_host': f'{name}-ssh',
                 'df_checkout_path': df_checkout_path,
                 'enabled': enabled,
+                **host_keys,
                 'projects': {PROJECT: {'git_remote': f'{name}-p'}},
             },
         },
@@ -284,6 +295,10 @@ class TestOneHome:
         [
             pytest.param(_roster_with_one_host('box-rel', df_checkout_path='srv/df'), id='relative-checkout-path'),
             pytest.param(_roster_with_one_host('local'), id='local-slot-name'),
+            pytest.param(
+                _roster_with_one_host('box-starved', watchdog_heartbeat_timeout_secs=5),
+                id='below-floor-watchdog-window',
+            ),
         ],
     )
     def test_a_roster_runner_that_breaks_the_runner_rules_names_the_roster_file(
