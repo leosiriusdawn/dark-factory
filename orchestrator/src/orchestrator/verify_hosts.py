@@ -147,6 +147,7 @@ def remote_runner_for(
         gate_checkouts_path=gate.root,
         deployed_sha=deployed_sha,
         code_checkout=code_checkout,
+        watchdog_heartbeat_timeout_secs=runner_config.watchdog_heartbeat_timeout_secs,
     )
 
 
