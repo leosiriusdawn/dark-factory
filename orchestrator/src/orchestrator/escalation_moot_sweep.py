@@ -155,13 +155,15 @@ class MootSweep:
         )
         task = await self._ports.get_task(task_id) if status == TaskStatus.DONE or landed else None
         state = subject_state(status, task, landed=landed)
-        if landed and task is not None and is_deterministic(task):
+        if landed and state is not SubjectState.LANDED:
             logger.warning(
-                'Escalation-revalidation-sweep: a branch under deterministic task %s has '
-                'landed on main; not treating the task as landed (a deterministic task '
-                "completes only through its runner or its gate's resolve; a landed branch "
-                "under a gate's id usually means a session named a fix branch after the gate)",
+                'Escalation-revalidation-sweep: task %s has a landed branch on main that '
+                'the judge does not count as landing (%s), so its escalations stay open; '
+                "a deterministic task completes only through its runner or its gate's "
+                "resolve, and a landed branch under a gate's id usually means a session "
+                'named a fix branch after the gate',
                 task_id,
+                'task row unreadable' if task is None else f'deterministic={is_deterministic(task)}',
             )
         return state
 

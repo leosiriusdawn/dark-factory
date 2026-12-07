@@ -11,6 +11,7 @@ from dataclasses import replace
 from typing import Any
 
 import pytest
+from _deterministic_task_rows import PURE_GATE_METADATA
 from escalation.classify import (
     DONE_STEP_COMMIT_SUGGESTED_ACTION,
     SCOPE_DIVERGENCE_SUGGESTED_ACTION,
@@ -62,12 +63,6 @@ def _running_row(status: str | None, **metadata: Any) -> dict[str, Any]:
     return {'id': '3587', 'status': status, 'metadata': dict(metadata)}
 
 
-_PURE_GATE_METADATA: dict[str, Any] = {
-    'task_kind': 'deterministic', 'always_escalates': True,
-    'execution_class': 'operational',
-}
-
-
 class TestSubjectState:
     @pytest.mark.parametrize(
         'kind',
@@ -99,10 +94,6 @@ class TestSubjectState:
         assert subject_state('cancelled', None, landed=landed) is SubjectState.CANCELLED
 
     @pytest.mark.parametrize('status', ['in-progress', 'blocked'])
-    def test_a_landed_branch_on_a_running_status_is_landed(self, status):
-        assert subject_state(status, _running_row(status), landed=True) is SubjectState.LANDED
-
-    @pytest.mark.parametrize('status', ['in-progress', 'blocked'])
     @pytest.mark.parametrize(
         'metadata', [{}, {'task_kind': 'normal'}], ids=['no-kind', 'normal-kind'],
     )
@@ -113,7 +104,7 @@ class TestSubjectState:
 
     @pytest.mark.parametrize('status', ['in-progress', 'blocked'])
     @pytest.mark.parametrize(
-        'metadata', [_PURE_GATE_METADATA, {'task_kind': 'deterministic'}],
+        'metadata', [PURE_GATE_METADATA, {'task_kind': 'deterministic'}],
         ids=['pure-gate', 'plain-deterministic'],
     )
     def test_a_landed_branch_never_completes_a_deterministic_task(self, status, metadata):
