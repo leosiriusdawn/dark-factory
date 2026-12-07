@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+import dataclasses
 import re
 import sqlite3
+from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.strict_event_reads import EventReadError, task_ids_with_event
+from orchestrator.strict_event_reads import (
+    EventReadError,
+    TaskEvent,
+    latest_task_event,
+    task_ids_with_event,
+)
 
 GATE = EventType.zero_progress_requeue
 
@@ -57,3 +65,81 @@ def test_a_store_without_the_events_table_raises(db):
 
     with pytest.raises(EventReadError, match='no such table'):
         task_ids_with_event(db, GATE)
+
+
+class TestLatestTaskEvent:
+    def test_the_newest_row_of_that_run_and_task_is_read(self, db):
+        EventStore(db, run_id='earlier-run').emit(EventType.task_started, task_id='10', data={})
+        current = EventStore(db, run_id='this-run')
+        before = datetime.now(UTC)
+        current.emit(EventType.phase_enter, task_id='10', phase='plan', data={})
+        current.emit(EventType.invocation_end, task_id='10', phase='plan', role='architect', data={})
+        after = datetime.now(UTC)
+        current.emit(EventType.phase_enter, task_id='11', phase='execute', data={})
+        EventStore(db, run_id='later-run').emit(EventType.task_started, task_id='10', data={})
+
+        event = latest_task_event(db, 'this-run', '10')
+
+        assert event is not None
+        assert (event.event_type, event.phase, event.role) == ('invocation_end', 'plan', 'architect')
+        assert event.timestamp.tzinfo is not None
+        assert before <= event.timestamp <= after
+
+    def test_the_event_is_frozen(self, db):
+        EventStore(db, run_id='this-run').emit(EventType.phase_enter, task_id='10', phase='plan', data={})
+
+        event = latest_task_event(db, 'this-run', '10')
+
+        assert isinstance(event, TaskEvent)
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            event.phase = 'execute'  # type: ignore[misc]
+
+    def test_only_reads_the_newest_row_of_that_type(self, db):
+        current = EventStore(db, run_id='this-run')
+        current.emit(EventType.phase_enter, task_id='10', phase='plan', data={})
+        current.emit(EventType.phase_enter, task_id='10', phase='execute', data={})
+        current.emit(EventType.invocation_end, task_id='10', phase='execute', role='implementer', data={})
+
+        event = latest_task_event(db, 'this-run', '10', only=EventType.phase_enter)
+
+        assert event is not None
+        assert (event.event_type, event.phase, event.role) == ('phase_enter', 'execute', None)
+
+    def test_excluded_types_are_skipped(self, db):
+        current = EventStore(db, run_id='this-run')
+        current.emit(EventType.phase_enter, task_id='10', phase='review', data={})
+        current.emit(EventType.invocation_end, task_id='10', phase='review', role='reviewer', data={})
+
+        event = latest_task_event(db, 'this-run', '10', exclude={EventType.invocation_end})
+
+        assert event is not None
+        assert (event.event_type, event.phase) == ('phase_enter', 'review')
+
+    def test_a_task_without_a_row_in_that_run_reads_as_none(self, db):
+        EventStore(db, run_id='earlier-run').emit(EventType.phase_enter, task_id='10', phase='plan', data={})
+        EventStore(db, run_id='this-run').emit(EventType.phase_enter, task_id='11', phase='plan', data={})
+
+        assert latest_task_event(db, 'this-run', '10') is None
+
+    @pytest.mark.parametrize('spelling', [Path, str])
+    def test_a_missing_store_raises_naming_it_and_is_not_created(self, db, spelling):
+        with pytest.raises(EventReadError, match=re.escape(str(db))):
+            latest_task_event(spelling(db), 'this-run', '10')
+
+        assert list(db.parent.iterdir()) == []
+
+    def test_a_corrupt_store_raises(self, db):
+        EventStore(db, run_id='this-run')
+        db.write_bytes(b'not a database ' * 64)
+
+        with pytest.raises(EventReadError, match='not a database'):
+            latest_task_event(db, 'this-run', '10')
+
+    def test_an_unparseable_timestamp_raises_naming_the_task(self, db):
+        EventStore(db, run_id='this-run').emit(EventType.phase_enter, task_id='10', phase='plan', data={})
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute("UPDATE events SET timestamp = 'yesterday-ish'")
+            conn.commit()
+
+        with pytest.raises(EventReadError, match="task '10'"):
+            latest_task_event(db, 'this-run', '10')
