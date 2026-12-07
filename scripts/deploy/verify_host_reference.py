@@ -11,6 +11,7 @@ the daemon. A daemon environment that cannot be read is refused, never
 replaced by the calling shell's.
 """
 
+import dataclasses
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -35,6 +36,7 @@ from systemd_unit_environment import (
     inspect_unit,
     read_process_environ,
 )
+from verify_host_observe import EnvironmentFacts, observe_environment
 
 DAEMON_UNIT = 'orchestrator-dark-factory.service'
 DAEMON_PID_ENV = 'VERIFY_HOST_DAEMON_PID'
@@ -96,3 +98,38 @@ def _live_problem(live: NoLiveProcess | LiveNotRead) -> str:
             return f'main process {pid}: cannot read {path} ({strerror})'
         case LiveEnvironEmpty(pid=pid, path=path):
             return f'main process {pid}: {path} holds no assignments'
+
+
+@dataclass(frozen=True)
+class FactDifference:
+    fact: str
+    daemon: object
+    shell: object
+
+
+@dataclass(frozen=True)
+class Reference:
+    """The workstation's facts under the daemon's environment, which rows judge against, and under this shell's."""
+
+    daemon_source: str
+    daemon: EnvironmentFacts
+    shell: EnvironmentFacts
+
+    def differences(self) -> list[FactDifference]:
+        pairs = ((field.name, getattr(self.daemon, field.name), getattr(self.shell, field.name))
+                 for field in dataclasses.fields(EnvironmentFacts))
+        return [FactDifference(name, daemon, shell) for name, daemon, shell in pairs if daemon != shell]
+
+
+def observe_reference(daemon: DaemonEnvironment, shell_environ: Mapping[str, str]) -> Reference:
+    return Reference(daemon.source, observe_environment(daemon.environ), observe_environment(shell_environ))
+
+
+def difference_lines(reference: Reference) -> list[str]:
+    """Nothing when the daemon and this shell agree; else a header and one line per differing fact."""
+    differences = reference.differences()
+    if not differences:
+        return []
+    header = (f'reference: rows judge against the daemon environment ({reference.daemon_source}); '
+              'this shell differs:')
+    return [header, *(f'  {d.fact}: daemon {d.daemon!r}, this shell {d.shell!r}' for d in differences)]
