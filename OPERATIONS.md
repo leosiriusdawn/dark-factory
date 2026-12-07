@@ -1505,6 +1505,114 @@ escalation-grade alarm, at observation time. Its shape is pre-chosen in
 detection PRD D-7. The recorded downgrade is C4-E7 of
 `docs/prds/claimant-invariant-enforcement.md`.
 
+### A workflow that makes no progress (`workflow_progress_stalled`, task 3171)
+
+The orchestrator's `progress-age` background service watches every held
+workflow slot for progress. Every 15 minutes it reads the newest runs.db
+event each slot's task wrote in the current run. It ignores the detector's
+own `workflow_progress_stalled` rows. The age counts from that event, but
+never from earlier than the slot's grant (`SlotLease.granted_at`), so a
+re-dispatch does not inherit the last slot's silence. Nor does it count from
+earlier than the end of a fleet-wide usage pause. While
+`UsageGate.is_paused` holds, the service files nothing, and the first pass
+after the pause floors every age at that pass. The phase is the newest
+`phase_enter` inside the slot. A pause only postpones a filing: it
+never resolves an open alarm. The service resolves one when the task's
+silence is back under its threshold: the task wrote an event, or a reload
+raised that phase's threshold above the silence. It also resolves one when the
+task leaves its slot. The resolution states the silence it measured; it never
+claims the task progressed.
+
+**Why not the claimant.** The detector never reads `claimant_run_id` or
+`heartbeat_at`. `TaskWorkflow._claimant_heartbeat_loop` runs as its own task
+and keeps the heartbeat fresh while the workflow body waits forever. So a
+workflow can be alive, heartbeating and doing nothing. Every other stranded-work
+sweep keys on liveness and calls that slot live: stranded reconcile and the
+stranded-blocked redispatch check for a live claimant, and the orphan-L0 reaper
+checks for a registered slot. This is the one signal for that quadrant.
+
+**Thresholds.** Each is a green-tier knob, so a reload applies it from the next
+pass:
+
+| phase | knob | default |
+|---|---|---|
+| `escalated` | `progress_age.escalated_threshold_secs` | 6h |
+| `verify`, `merge`, `merge-deferred` | `progress_age.queue_wait_threshold_secs` | 72h |
+| every other phase, or no phase yet | `progress_age.threshold_secs` | 12h |
+
+These figures come from in-slot event gaps measured on 2026-12-07: DF runs.db
+since 2026-10-01 (160k gaps) and reify runs.db since 2026-07-01 (205k). A gap is
+the time between consecutive events of one task in one run, inside its
+`task_started`..`task_completed` window. Each gap is keyed by the phase of the
+latest `phase_enter` before it. The table gives the count of gaps longer than N
+hours:
+
+| phase | DF | reify |
+|---|---|---|
+| plan | 4h:66 6h:53 8h:40 12h:3 16h:0 | 6h:20 12h:3 16h:0 |
+| execute | 4h:24 6h:7 12h:0 | 6h:30 12h:5 24h:3 |
+| review | 4h:27 6h:23 12h:2 16h:0 | 6h:90 12h:31 24h:4 |
+| verify | 12h:22 16h:5 24h:0 | 24h:208 36h:62 48h:21 72h:1 |
+| merge | 12h:177 24h:37 36h:4 48h:0 | 24h:57 36h:19 48h:9 72h:0 |
+| escalated | 4h:2 6h:1 12h:0 | 4h:6 6h:4 8h:3 12h:2 24h:1 |
+
+What the measurement found, and why each default sits where it does:
+
+- **Escalated, 6h.** Four gaps ended in a `phase_exit` at a restart, the strand
+  signature: reify 5321 (35.5h), 5189 (20.5h), 5583 (10.6h) and 5424 (7.6h).
+  The longest benign escalated wait was 5.3h (DF 4899; reify 5017 waited 5.0h).
+  6h catches all four strands and pages on no benign wait in either corpus.
+- **Agent phases, 12h.** Every DF agent-phase gap over 6h falls in a few
+  fleet-wide episodes. On 2026-11-10 at 23:49, for example, 17 tasks stalled in
+  the same minute for about 11h, with no `invocation_end` anywhere in the fleet
+  in that window. reify's long gaps cluster in the same hours (11-03, 11-07,
+  11-24, 11-30). Hypothesis: these were shared-account usage-cap pauses. The
+  journal for those windows has rotated, so this is not corroborated. The pause
+  floor handles them. Isolated benign gaps reach 8.5h (long implementer
+  invocations write nothing between `sandbox_applied` and `invocation_end`), so
+  12h clears them by 3.5h.
+- **Verify and merge, 72h.** These are queue waits with long legitimate tails,
+  and they already have their own stall alarms: the verify admission-wait
+  alarm, `merge_request_stuck` and the in-flight verify no-progress abort. At
+  72h this detector is a quiet last-resort backstop, which fired once in reify
+  in five months.
+
+Retune from this table, and remeasure the same way before moving a default.
+
+**The record.** A breach files one level-1 `blocking` L1 with category
+`workflow_progress_stalled` and role `orchestrator-progress-age`, under the
+sentinel task id `__progress_stall__<task_id>`. One `workflow_progress_stalled`
+event goes with it, keyed on the real task id. The sentinel is deliberate. An
+L1 under the real id would be a queue hand-off that pins recovery (rule 3 of
+`escalation/src/escalation/pins.py`), so after a restart the startup sweep
+would leave the task stranded until a human resolved the alarm. The role is in
+`escalation/src/escalation/authority.py::PROMOTE_SENTINEL_BOUND_ROLES`, so an
+L2 over the record stays under the sentinel too. The first line of `detail` is
+the slot's `Culprit:` line, the same shape as a `workflow_slot_wedged` L1. The
+detector only escalates: it never cancels, re-pends or pins the task, which may
+hold uncommitted work. It resolves its own record when the task writes an event
+or leaves its slot, then discharges any L2 that wraps only settled progress-age
+records, so a shared fleet-cluster L2 closes when its last member task recovers
+(the rule is in `orchestrator/src/orchestrator/sentinel_alarm_wrappers.py`).
+If the condition still holds after a human resolves the
+record, the next pass files a fresh one.
+
+**Unreadable store.** The service reads runs.db through
+`orchestrator/src/orchestrator/strict_event_reads.py::latest_task_event`, which
+raises rather than answering "no rows". A pass that cannot read files nothing
+and resolves nothing. After three consecutive unreadable passes it files one
+`infra_issue` L1 under `__progress_age_unreadable__`, same role. The next pass
+that reads runs.db resolves it and discharges any L2 over it, by the same rule
+as a stall record. A pass with no held slot reads nothing, so it neither breaks
+the streak nor resolves this record; it only resolves the stall records of
+slots that were released.
+
+**Knobs.** `progress_age.enabled` is the kill switch, read on every pass.
+Together with the three thresholds it is green-tier: reload it with
+`mcp__escalation__reload_config` and no restart. `progress_age.interval_secs`
+(default 900) is read once, when the service is registered, so changing it
+needs a restart.
+
 ### Useful MCP reads
 
 These are read-only and safe to call at any time from an interactive

@@ -3605,6 +3605,47 @@ class TaskMetaGcConfig(BaseModel):
         return self.grace_days * 86400
 
 
+class ProgressAgeConfig(BaseModel):
+    """The progress-age detector (task 3171).
+
+    Knobs for ``orchestrator/src/orchestrator/progress_age.py::ProgressAgeDetector``,
+    which runs as the ``progress-age`` background service. Every leaf except
+    ``interval_secs`` is read on each pass; the measured basis of the thresholds
+    is OPERATIONS.md §"A workflow that makes no progress".
+    """
+
+    enabled: bool = Field(
+        default=True,
+        description="Kill switch for the 'progress-age' detector, read on every pass.",
+    )
+    interval_secs: float = Field(
+        default=900.0,
+        gt=0,
+        description='Seconds between passes. Read when the service is registered.',
+    )
+    threshold_secs: float = Field(
+        default=43200.0,
+        gt=0,
+        description=(
+            'Seconds without a runs.db event before a slot in any phase not named by '
+            'the two thresholds below, or in no phase yet, is escalated (12h).'
+        ),
+    )
+    escalated_threshold_secs: float = Field(
+        default=21600.0,
+        gt=0,
+        description="The same limit for a slot in phase 'escalated' (6h).",
+    )
+    queue_wait_threshold_secs: float = Field(
+        default=259200.0,
+        gt=0,
+        description=(
+            "The same limit for a slot in phase 'verify', 'merge' or 'merge-deferred' (72h), "
+            'queue waits that have their own stall alarms.'
+        ),
+    )
+
+
 class RecoveryEmissionConfig(BaseModel):
     """Structured recovery-decision emission (task 3535, PRD D5).
 
@@ -6439,6 +6480,9 @@ class OrchestratorConfig(BaseSettings):
     # Terminal-task .task-meta/task-<id>/ GC sweep (task 3159).
     task_meta_gc: TaskMetaGcConfig = Field(default_factory=TaskMetaGcConfig)
 
+    # Progress-age detector (task 3171).
+    progress_age: ProgressAgeConfig = Field(default_factory=ProgressAgeConfig)
+
     # Structured recovery-decision emission (task 3535, PRD D5). An absent
     # stanza in orchestrator.yaml yields the ENABLED-by-default instance —
     # without it a stranded task held by an open escalation leaves no
@@ -7844,6 +7888,12 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         'starvation_watchdog.auto_pin_ttl_secs',
         'warm_base_hard_down.enabled',
         'warm_base_hard_down.l2_window_secs',
+        # Progress-age detector (task 3171): read on every pass.  interval_secs is
+        # restart-tier, read when the service is registered.
+        'progress_age.enabled',
+        'progress_age.threshold_secs',
+        'progress_age.escalated_threshold_secs',
+        'progress_age.queue_wait_threshold_secs',
         # Loop-pass thresholds (+ the two crashloop-window params read live
         # per rotation; the misconfigured-guard params are a distinct
         # failure-mode family and stay restart-only)

@@ -230,6 +230,7 @@ from orchestrator.pause_policy import (
     policy_for,
 )
 from orchestrator.proc_supervision import EscalationSpec
+from orchestrator.progress_age import HeldSlot, ProgressAgeDetector
 from orchestrator.project_slice_weight import ensure_project_slice_weight
 from orchestrator.provenance_conflict import ProvenanceConflictSink
 from orchestrator.ptodo_liveness_sweep import run_ptodo_liveness_pass
@@ -2597,7 +2598,7 @@ class Harness:
         deterministic-recon-sweep, scheduled-deploy-settle, warm-lane-gc,
         ptodo-liveness-sweep, task-meta-gc, stale-service-restart,
         merge-heartbeat, verify-admission-watch, flake-debt-drain,
-        flake-debt-resolution, flake-ledger-health.
+        flake-debt-resolution, flake-ledger-health, progress-age.
         loop-stall-monitor starts first so it watches every other service's
         whole life, and stops last (task 7366). escalation-server and
         merge-worker start next: the recovery block (which runs immediately
@@ -2607,11 +2608,12 @@ class Harness:
         that has a config enable gate is registered only when that gate is
         on (ptodo-liveness-sweep's defaults off, task 5796) — ``BackgroundService`` itself has no
         ``enabled`` field (PRD §5.3 shape); a disabled sweep is simply
-        absent from the registry. The last six always run: they must keep
+        absent from the registry. The last seven always run: they must keep
         their cadence whatever the dispatch loop is doing (task 5344; the
         verify-admission watch, task 5628; the flake-debt drain, task 6934;
         the flake-debt resolution sweep, task 8409; the flake-ledger health
-        sweep, task 3792, whose kill switch is read per tick).
+        sweep, task 3792, whose kill switch is read per tick; the progress-age
+        detector, task 3171, whose kill switch is read per pass).
         """
         if self._lifecycle is not None:
             return
@@ -2784,6 +2786,7 @@ class Harness:
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
         ))
+        registry.register(self._progress_age_service(sweep_backoff))
         self._lifecycle = registry
 
     def _task_meta_gc_service(self, backoff: BackoffPolicy) -> BackgroundService:
@@ -2804,6 +2807,37 @@ class Harness:
             name='task-meta-gc',
             pass_fn=gc.run_pass,
             interval_secs=settings.interval_secs,
+            backoff=backoff,
+            stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
+            max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+        )
+
+    def _held_workflow_slots(self) -> dict[str, HeldSlot]:
+        """Each live TaskWorkflow slot that holds a lease, from when its permit was granted."""
+        leases = self._slot_lease_registry()
+        return {
+            task_id: HeldSlot(leases[task_id].granted_at, task)
+            for task_id, task in self._workflow_slot_tasks.items()
+            if not task.done() and task_id in leases
+        }
+
+    def _progress_age_service(
+        self, backoff: BackoffPolicy, *, clock: Callable[[], datetime] = _utc_now,
+    ) -> BackgroundService:
+        """The 'progress-age' detector, whose closures read the event store, the escalation
+        queue, the usage gate and the config when a pass runs (task 3171)."""
+        detector = ProgressAgeDetector(
+            slots=self._held_workflow_slots,
+            event_store=lambda: self.event_store,
+            queue=lambda: self._escalation_queue,
+            fleet_paused=lambda: self.usage_gate is not None and self.usage_gate.is_paused,
+            settings=lambda: self.config.progress_age,
+            clock=clock,
+        )
+        return BackgroundService(
+            name='progress-age',
+            pass_fn=detector.run_pass,
+            interval_secs=self.config.progress_age.interval_secs,
             backoff=backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,

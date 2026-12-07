@@ -12,9 +12,9 @@ rest of the run; a second ``scheduler.release`` after a re-dispatch would drop
 the new dispatch's locks. :meth:`SlotLease.wait_released` is the slot-ended
 signal, set once the locks are released and the permit returned.
 
-:func:`suspended_slot_tasks`, :func:`culprit` and :func:`wedged_slot_escalation`
-build that force-release's loud signal: which await of which task holds the slot,
-and the L1 a human reads.
+:func:`suspended_slot_tasks`, :func:`culprit`, :func:`await_listing` and
+:func:`wedged_slot_escalation` build that force-release's loud signal: which await
+of which task holds the slot, and the L1 a human reads.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import os
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Protocol
 
 from escalation.categories import EscalationCategory
@@ -31,6 +32,7 @@ __all__ = [
     'SlotLease',
     'SuspendedTask',
     'await_chain',
+    'await_listing',
     'culprit',
     'suspended_slot_tasks',
     'wedged_slot_escalation',
@@ -44,8 +46,16 @@ class _LockReleaser(Protocol):
 class SlotLease:
     """The release obligations of one slot: its module locks and its permit."""
 
-    def __init__(self, task_id: str, scheduler: _LockReleaser, sem: asyncio.Semaphore) -> None:
+    def __init__(
+        self,
+        task_id: str,
+        scheduler: _LockReleaser,
+        sem: asyncio.Semaphore,
+        *,
+        granted_at: datetime | None = None,
+    ) -> None:
         self._task_id = task_id
+        self._granted_at = granted_at if granted_at is not None else datetime.now(UTC)
         self._scheduler = scheduler
         self._sem = sem
         self._released = False
@@ -54,6 +64,11 @@ class SlotLease:
     @property
     def task_id(self) -> str:
         return self._task_id
+
+    @property
+    def granted_at(self) -> datetime:
+        """When the slot's permit was granted."""
+        return self._granted_at
 
     @property
     def released(self) -> bool:
@@ -135,6 +150,14 @@ def suspended_slot_tasks(slot_task: asyncio.Task) -> tuple[SuspendedTask, ...]:
     return tuple(SuspendedTask(t.get_name(), await_chain(t)) for t in (slot_task, *children))
 
 
+def await_listing(stuck: tuple[SuspendedTask, ...]) -> str:
+    """Each task's name, then the awaits it is suspended in, indented, outermost first."""
+    return '\n'.join(
+        f'{t.name}:\n' + ('\n'.join(f'  {line}' for line in t.awaits) or '  (no suspended coroutine frame)')
+        for t in stuck
+    )
+
+
 def culprit(tasks: tuple[SuspendedTask, ...]) -> SuspendedTask:
     """The task whose await holds the slot: a cleanup entry, else the body, else the slot.
 
@@ -158,10 +181,7 @@ def wedged_slot_escalation(
 ) -> Escalation:
     """The L1 for a slot the watcher had to force-release."""
     blamed = culprit(stuck)
-    listing = '\n'.join(
-        f'{t.name}:\n' + ('\n'.join(f'  {line}' for line in t.awaits) or '  (no suspended coroutine frame)')
-        for t in stuck
-    )
+    listing = await_listing(stuck)
     return Escalation(
         id=escalation_id,
         task_id=task_id,

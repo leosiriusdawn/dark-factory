@@ -76,7 +76,8 @@ pytestmark = pytest.mark.medium
 # that keep their cadence whatever the dispatch loop does (task 5344; the
 # verify-admission watch, task 5628; the flake-debt drain, task 6934; the
 # flake-debt resolution sweep, task 8409; the flake-ledger health sweep, task
-# 3792). task-meta-gc follows warm-lane-gc on its own timer (task 3159).
+# 3792). task-meta-gc follows warm-lane-gc on its own timer (task 3159), and
+# progress-age, whose kill switch is read per pass, comes last (task 3171).
 _CANONICAL_ORDER = [
     'loop-stall-monitor',
     'escalation-server',
@@ -98,6 +99,7 @@ _CANONICAL_ORDER = [
     'flake-debt-drain',
     'flake-debt-resolution',
     'flake-ledger-health',
+    'progress-age',
 ]
 
 

@@ -238,6 +238,15 @@ class TestPromoteSentinelBoundRoles:
             f'({ZERO_PROGRESS_REQUEUE_ROLE!r}) must be sentinel-bound'
         )
 
+    def test_progress_age_role_is_bound_in_lockstep(self) -> None:
+        """The duplicated progress-age alarm role stays pinned to the REAL orchestrator constant."""
+        from orchestrator.progress_age import PROGRESS_AGE_ROLE
+
+        assert PROGRESS_AGE_ROLE in PROMOTE_SENTINEL_BOUND_ROLES, (
+            f'The role the progress-age detector actually files under '
+            f'({PROGRESS_AGE_ROLE!r}) must be sentinel-bound'
+        )
+
     def test_disjoint_from_caller_identities(self) -> None:
         assert 'orchestrator-escalation-watcher-auto' not in PROMOTE_SENTINEL_BOUND_ROLES
         assert PROMOTE_SENTINEL_BOUND_ROLES.isdisjoint(PROMOTE_ALLOWED)

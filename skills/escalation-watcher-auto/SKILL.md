@@ -65,8 +65,8 @@ Understanding the system helps you form accurate root-cause hypotheses without p
 - RCA tool: fused-memory `get_task` on each escalated task to compare its `metadata.prd_path` and its `dependencies` (a task record has no parent field), `search_tasks` on the PRD title for siblings that have not escalated, `search` for related design decisions
 
 **Monitor signal** — a synthetic sentinel `task_id` that reports ON a task rather than recording work done on one:
-- Signature: the `task_id` is not a task number but a sentinel — `__recovery_veto_streak__<real_task_id>` (the same recovery veto held a task for N consecutive sweeps) and, by the same shape, `__zero_progress_requeue__<real_task_id>`. The record pins nothing real: the sentinel exists precisely so that observing a hold cannot deepen it, which is why an open L2 in this class never blocks the task it names.
-- Promote a record of either sentinel class, when it is promoted at all — see [Sentinel detector L1s — Q6 rules](#sentinel-detector-l1s--q6-rules) — under its sentinel `task_id` VERBATIM, never under the real id read out of its body: for both classes the server refuses a real id with `code: 'sentinel_task_id_required'` (`escalation.authority.PROMOTE_SENTINEL_BOUND_ROLES`) and returns the `required_task_ids` to re-issue with.
+- Signature: the `task_id` is not a task number but a sentinel — `__recovery_veto_streak__<real_task_id>` (the same recovery veto held a task for N consecutive sweeps) and, by the same shape, `__zero_progress_requeue__<real_task_id>` and `__progress_stall__<real_task_id>` (see [`workflow_progress_stalled`](#workflow_progress_stalled)). The record pins nothing real: the sentinel exists precisely so that observing a hold cannot deepen it, which is why an open L2 in this class never blocks the task it names.
+- Promote a record of any of these sentinel classes, when it is promoted at all — see [Sentinel detector L1s — Q6 rules](#sentinel-detector-l1s--q6-rules) and the class's own section — under its sentinel `task_id` VERBATIM, never under the real id read out of its body: for every one of them the server refuses a real id with `code: 'sentinel_task_id_required'` (`escalation.authority.PROMOTE_SENTINEL_BOUND_ROLES`) and returns the `required_task_ids` to re-issue with.
 - Every record in a class like this looks alike at the mechanism level, so clustering by that shared mechanism over-folds unrelated incidents into one L2. Key each by its ORIGINATING cause instead — for veto streaks, the escalations the record already names as open on the held task: see [Recovery veto-streak sentinel L1s](#recovery-veto-streak-sentinel-l1s-__recovery_veto_streak__).
 
 ## Shallow-by-default → Deepen-on-signal RCA
@@ -1266,6 +1266,20 @@ Add to digest: `PROMOTED (L2 <id>): workflow_exit_contract — <task_id> — <ch
 `root_cause="workflow-slot-wedged:<file>:<function of the Culprit line>"`; options: `A: file a fix for that await (bound it, e.g. shared/src/shared/asyncio_tasks.py::cancel_bounded)`, `B: an existing task already owns it — link it and keep the record open until it lands`, `C: something else`.
 
 Add to digest: `PROMOTED (L2 <id>): workflow_slot_wedged — <task_id> — <Culprit line>`
+
+#### `workflow_progress_stalled`
+
+**Producer.** The harness's `progress-age` background service (`orchestrator/src/orchestrator/progress_age.py::ProgressAgeDetector`, task 3171) files ONE L1 per task under the sentinel `task_id` `__progress_stall__<task_id>`, `agent_role="orchestrator-progress-age"`, `severity="blocking"`, `suggested_action="investigate_stalled_workflow"`. `workflow_state` is the slot's phase. `evidence[0]` measures the task's silence in the run its `ref` names. `evidence[1]`, present only when the task has an event in that run, is its newest runs.db event, and its `measured_at` is that event's time. A `workflow_progress_stalled` event under the real task id goes with it.
+
+**Meaning.** A live workflow holds a slot, and its task has written no runs.db event for longer than its phase's threshold, which the record's summary states. The age never counts through a fleet-wide usage pause, and a pause never resolves an open record: only a new event from the task, a reload raising its phase's threshold above the task's silence, or the task leaving its slot does. Claimant liveness was not consulted, so a fresh heartbeat on the task says nothing against the record. The first line of `detail` is the slot's `Culprit: <task name> at <file>:<line> in <function>`, as in [`workflow_slot_wedged`](#workflow_slot_wedged). Thresholds and their measured basis: OPERATIONS.md §"A workflow that makes no progress".
+
+**Disposition.** Never cancel or re-pend the task, and never close the record as a fix: the task may hold uncommitted work, and the detector resolves the record itself when the task writes an event or leaves its slot. So re-read it with `mcp__escalation__get_escalation` first. If it has already auto-resolved, there is nothing to do. Otherwise [promote](#promote-to-l2) it under its sentinel `task_id` VERBATIM, quoting the Culprit line and the evidence; the detector discharges that L2 itself once every stall record it wraps has resolved, so never hand-close it as a fix.
+
+**Cluster.** Three or more pending `workflow_progress_stalled` L1s whose newest-event times (`evidence[1].measured_at`) fall within the same clock hour share a fleet-wide cause, such as a usage cap, a verify host or a merge halt, whatever their Culprit lines say. File one L2 keyed on that cause: `root_cause="workflow-progress-stalled:fleet:<the shared cause>"`. A record without `evidence[1]` has no event in its run and does not cluster by time. Otherwise, records whose Culprit lines name the same `<file>` and `<function>` share one cause.
+
+`root_cause="workflow-progress-stalled:<file>:<function of the Culprit line>"`; options: `A: file a fix for the await the Culprit line names`, `B: the wait is legitimate — record why, and retune the progress_age threshold for that phase (OPERATIONS.md §"A workflow that makes no progress")`, `C: something else`.
+
+Add to digest: `PROMOTED (L2 <id>): workflow_progress_stalled — <sentinel task_id> — <phase> — <Culprit line>`
 
 #### `cold_build_fallback`
 
