@@ -4080,3 +4080,107 @@ class TestStewardDispatchArgv:
         argv = claude_argv(mock_invoke.call_args.kwargs)
         assert_uncalled_builtins_denied(argv, 'triage')
         assert ('--strict-mcp-config' in argv) is strict
+
+
+# ---------------------------------------------------------------------------
+# escalation_in_hand: the steward's read-only "busy with this record" signal
+# (task 12346)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+class TestEscalationInHand:
+    """``escalation_in_hand`` names the record whose handling is in progress.
+
+    The workflow's adjudication wait reads it to decide whether a grace expiry
+    is an idle steward (stop it) or one mid-invocation (wait once more).
+    """
+
+    @contextlib.asynccontextmanager
+    async def _gated_loop(self, steward, pending):
+        """Run the real loop with a gated agent invocation and an idle watcher.
+
+        Yields ``(started, release, relooked, channel)``: ``started`` is set
+        once the stubbed agent invocation is entered, ``release`` lets it
+        return a successful result, and ``relooked`` is set when the loop asks
+        for its next level-0 record after an outcome was published on
+        ``channel``.  ``get_by_task`` reports *pending* only until then, so the
+        loop does not re-handle it.
+        """
+        channel: asyncio.Queue = asyncio.Queue()
+        steward.set_outcome_channel(channel)
+        relooked = asyncio.Event()
+        concluded = False
+
+        def _pending(*args, **kwargs):
+            nonlocal concluded
+            concluded = concluded or not channel.empty()
+            if not concluded:
+                return list(pending)
+            if kwargs.get('level') == 0:
+                relooked.set()
+            return []
+
+        steward.escalation_queue.get_by_task.side_effect = _pending
+        if pending:
+            steward.escalation_queue.get.return_value = _make_escalation(
+                id=pending[0].id, status='resolved', resolution='the fix',
+            )
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _gated_invoke(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return _make_result()
+
+        async def _blocking_watch():
+            await asyncio.sleep(30)
+
+        with (
+            patch(
+                'orchestrator.steward.invoke_agent', new_callable=AsyncMock,
+                side_effect=_gated_invoke,
+            ),
+            patch.object(
+                steward, '_watch_for_escalation', new_callable=AsyncMock,
+                side_effect=_blocking_watch,
+            ),
+        ):
+            await steward.start()
+            try:
+                yield started, release, relooked, channel
+            finally:
+                await steward.stop()
+
+    async def test_names_the_record_while_its_invocation_runs(self, steward):
+        esc = _make_escalation(id='esc-42-1')
+        async with self._gated_loop(steward, [esc]) as (started, release, *_):
+            await asyncio.wait_for(started.wait(), 5)
+            assert steward.escalation_in_hand == esc.id
+            release.set()
+
+    async def test_is_none_once_the_outcome_is_published(self, steward):
+        esc = _make_escalation(id='esc-42-1')
+        async with self._gated_loop(steward, [esc]) as (started, release, relooked, channel):
+            await asyncio.wait_for(started.wait(), 5)
+            release.set()
+            await asyncio.wait_for(relooked.wait(), 5)
+            assert channel.get_nowait() == PublishedStewardOutcome(
+                esc.id, StewardResolved(resolution_text='the fix'),
+            )
+            assert steward.escalation_in_hand is None
+
+    async def test_is_none_for_a_steward_with_nothing_pending(self, steward):
+        async with self._gated_loop(steward, []) as (started, *_):
+            await asyncio.sleep(0)
+            assert not started.is_set()
+            assert steward.escalation_in_hand is None
+
+    async def test_stop_mid_invocation_clears_it(self, steward):
+        esc = _make_escalation(id='esc-42-1')
+        async with self._gated_loop(steward, [esc]) as (started, *_):
+            await asyncio.wait_for(started.wait(), 5)
+            assert steward.escalation_in_hand == esc.id
+            await steward.stop()
+            assert steward.escalation_in_hand is None
