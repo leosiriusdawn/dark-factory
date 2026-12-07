@@ -23,6 +23,7 @@ marker is registered in orchestrator/pyproject.toml's ``markers`` list
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -115,6 +116,65 @@ async def test_concurrent_startup_no_hang(orch_project_dir: Path, worktree: Path
         )
         assert probe.error is None, (
             f'Probe {i}: no error expected on success; got {probe.error!r}'
+        )
+
+
+def _inject_load(monkeypatch, loadavg: float, cpu_count: int = 32) -> None:
+    monkeypatch.setattr(os, 'getloadavg', lambda: (loadavg, loadavg, loadavg))
+    monkeypatch.setattr(os, 'cpu_count', lambda: cpu_count)
+
+
+def _deadline_at(monkeypatch, loadavg: float) -> int:
+    _inject_load(monkeypatch, loadavg)
+    return probe_deadline_secs()
+
+
+def test_probe_deadline_scales_with_host_load_and_stays_under_the_per_test_timeout(
+    monkeypatch,
+) -> None:
+    """The per-probe deadline keeps 30s idle, widens under load, and fires before pytest-timeout."""
+    idle = _deadline_at(monkeypatch, 0.1)
+    assert idle == PROBE_DEADLINE_BASE_SECS == 30, (
+        f'loadavg 0.1 on 32 cores: expected the 30s idle base; got {idle!r}'
+    )
+
+    sighting_band = _deadline_at(monkeypatch, 192.0)
+    assert sighting_band > PROBE_DEADLINE_BASE_SECS, (
+        f'loadavg 192 on 32 cores: expected wider than the base; got {sighting_band!r}'
+    )
+    assert sighting_band >= 5 * PROBE_DEADLINE_BASE_SECS, (
+        f'loadavg 192 on 32 cores: expected at least 5x the base; got {sighting_band!r}'
+    )
+
+    runaway = _deadline_at(monkeypatch, 6400.0)
+    assert runaway == PROBE_DEADLINE_CAP_SECS, (
+        f'loadavg 6400 on 32 cores: expected the cap {PROBE_DEADLINE_CAP_SECS!r}; got {runaway!r}'
+    )
+    assert PROBE_DEADLINE_CAP_SECS < VERIFY_CLI_PER_TEST_TIMEOUT, (
+        f'cap {PROBE_DEADLINE_CAP_SECS!r} must expire before the pytest-timeout '
+        f'marker {VERIFY_CLI_PER_TEST_TIMEOUT!r}'
+    )
+
+    loads = (0.0, 1.0, 32.0, 96.0, 192.0, 1000.0, 6400.0)
+    deadlines = [_deadline_at(monkeypatch, load) for load in loads]
+    assert deadlines == sorted(deadlines), (
+        f'more load must never tighten the deadline; loads {loads!r} gave {deadlines!r}'
+    )
+    assert min(deadlines) >= PROBE_DEADLINE_BASE_SECS, (
+        f'no load may go below the base; loads {loads!r} gave {deadlines!r}'
+    )
+
+    def _raise_oserror():
+        raise OSError('getloadavg not supported on this platform')
+
+    def _raise_attributeerror():
+        raise AttributeError('os has no getloadavg on this platform')
+
+    for no_loadavg in (_raise_oserror, _raise_attributeerror):
+        monkeypatch.setattr(os, 'getloadavg', no_loadavg)
+        fallback = probe_deadline_secs()
+        assert fallback == PROBE_DEADLINE_BASE_SECS, (
+            f'no loadavg ({no_loadavg.__name__}): expected the base; got {fallback!r}'
         )
 
 
