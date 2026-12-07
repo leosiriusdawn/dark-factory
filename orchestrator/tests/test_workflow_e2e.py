@@ -2552,13 +2552,10 @@ class TestWipRecoveryNoAdvance:
 
         monkeypatch.setattr(git_ops, 'advance_main', _fake_advance)
 
-        # Task 3537 (spec §7.9 / §8-E3): _handle_wip_recovery_no_advance no
-        # longer parks on _escalation_event — it files the halt-owning L1 and
-        # blocks immediately, so run() completes on its own.  The old
-        # poll-for-the-escalation-then-.set()-to-release block is gone; nothing
-        # would ever set that event now.  Awaited under a timeout so a
-        # regression back to the unbounded wait fails loudly instead of hanging.
-        outcome = (await asyncio.wait_for(workflow.run(), timeout=30)).outcome
+        # Awaited directly: run() absorbs a hard cancel as a CANCELLED report
+        # (workflow_types.py::CancellationScope), so a wall-clock bound misreports
+        # a slow host. A park on the L1 fails the pending assert or pytest-timeout.
+        outcome = (await workflow.run()).outcome
 
         # Merge did NOT land — must return BLOCKED, not DONE
         assert outcome == WorkflowOutcome.BLOCKED
@@ -2578,6 +2575,9 @@ class TestWipRecoveryNoAdvance:
         assert recovery_branch in (esc.summary + esc.detail)
         # Detail must explain merge did not advance (not the same as done_wip_recovery)
         assert 'did not advance' in esc.detail.lower() or 'merge did not' in esc.detail.lower()
+        assert esc.status == 'pending', (
+            f'run() must return without waiting for the L1 to resolve: got {esc.status!r}'
+        )
 
 
 # ---------------------------------------------------------------------------

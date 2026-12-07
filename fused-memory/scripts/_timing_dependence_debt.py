@@ -121,7 +121,7 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_verify_merge_env_overrides.py': 3,
     'orchestrator/tests/test_verify_relocated_scope_reap.py': 3,
     'orchestrator/tests/test_workflow_cancellation.py': 3,
-    'orchestrator/tests/test_workflow_e2e.py': 3,
+    'orchestrator/tests/test_workflow_e2e.py': 2,
     'orchestrator/tests/test_workflow_halt_owner.py': 3,
     'orchestrator/tests/_shared_host_fixtures.py': 3,
     'orchestrator/tests/_verify_merge_cli_fixtures.py': 2,
