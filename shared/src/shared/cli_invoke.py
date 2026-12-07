@@ -386,7 +386,8 @@ class AgentResult:
       ``shared.process_cost.derive_process_cost`` and is never the session's
       running total; ``cost_basis`` says how it was obtained
     - ``duration_ms``: wall-clock time in milliseconds
-    - ``turns``: number of agentic turns (0 if not tracked)
+    - ``turns``: the CLI's ``num_turns``, not the ``--max-turns`` quantity; see
+      ``agentic_turns`` (0 if not tracked)
     - ``session_id``: provider session identifier for resumption
     - ``structured_output``: parsed JSON output if an output schema was requested
     - ``subtype``: provider-specific result subtype (e.g. ``"success"``, ``"error"``)
