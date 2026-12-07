@@ -6,13 +6,28 @@ import asyncio
 import contextlib
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 import pytest_asyncio
+from escalation.models import Escalation
+from escalation.queue import EscalationQueue
+from shared.task_claimant import is_stranded
 
-from orchestrator.config import ProgressAgeConfig
-from orchestrator.progress_age import HeldSlot, SlotEvents, measure, threshold_secs_for
-from orchestrator.strict_event_reads import TaskEvent
+from orchestrator.config import OrchestratorConfig, ProgressAgeConfig
+from orchestrator.event_store import EventStore, EventType
+from orchestrator.progress_age import (
+    PROGRESS_AGE_ROLE,
+    PROGRESS_AGE_UNREADABLE_SENTINEL,
+    PROGRESS_STALL_SENTINEL_PREFIX,
+    UNREADABLE_PASSES_TO_ESCALATE,
+    HeldSlot,
+    ProgressAgeDetector,
+    SlotEvents,
+    measure,
+    threshold_secs_for,
+)
+from orchestrator.strict_event_reads import TaskEvent, latest_task_event
 from orchestrator.workflow_types import WorkflowState
 
 T0 = datetime(2026, 12, 7, 9, 0, tzinfo=UTC)
@@ -145,3 +160,263 @@ class TestMeasure:
         )
 
         assert age.breached is breached
+
+
+RUN = 'run-a'
+TID = '42'
+STALL_SENTINEL = f'{PROGRESS_STALL_SENTINEL_PREFIX}{TID}'
+DEFAULTS = ProgressAgeConfig()
+
+
+class _Clock:
+    """The detector's clock, set relative to the wall clock EventStore stamps rows with."""
+
+    def __init__(self) -> None:
+        self.now = datetime.now(UTC)
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def at(self, secs_after_wall_now: float) -> datetime:
+        self.now = datetime.now(UTC) + timedelta(seconds=secs_after_wall_now)
+        return self.now
+
+
+async def _workflow_body(gate: asyncio.Event) -> None:
+    await gate.wait()
+
+
+class _Rig:
+    def __init__(self, tmp_path: Path, slot: asyncio.Task) -> None:
+        self.tmp_path = tmp_path
+        self.store: EventStore | None = EventStore(tmp_path / 'runs.db', run_id=RUN)
+        self.queue: EscalationQueue | None = EscalationQueue(tmp_path / 'esc')
+        self.clock = _Clock()
+        self.started_at = self.clock.now
+        self.slot_task = slot
+        self.slots: dict[str, HeldSlot] = {TID: HeldSlot(self.started_at, slot)}
+        self.paused = False
+        self.settings = DEFAULTS
+        self.detector = ProgressAgeDetector(
+            slots=lambda: self.slots,
+            event_store=lambda: self.store,
+            queue=lambda: self.queue,
+            fleet_paused=lambda: self.paused,
+            settings=lambda: self.settings,
+            clock=self.clock,
+        )
+
+    @property
+    def db(self) -> Path:
+        assert self.store is not None
+        return self.store.db_path
+
+    def emit(self, event_type: EventType, **kwargs: object) -> None:
+        assert self.store is not None
+        self.store.emit(event_type, task_id=TID, data={}, **kwargs)  # type: ignore[arg-type]
+
+    def enter_escalated(self) -> None:
+        self.emit(EventType.phase_enter, phase='escalated')
+        self.emit(EventType.invocation_end, phase='escalated', role='steward')
+
+    def pending(self, sentinel: str = STALL_SENTINEL) -> list[Escalation]:
+        assert self.queue is not None
+        return self.queue.get_by_task(sentinel, status='pending')
+
+    def stalled_events(self) -> list[dict]:
+        assert self.store is not None
+        return [e for e in self.store.fetch_events_by_type(EventType.workflow_progress_stalled) if e['task_id'] == TID]
+
+
+@pytest_asyncio.fixture
+async def rig(tmp_path: Path) -> AsyncIterator[_Rig]:
+    gate = asyncio.Event()
+    slot = asyncio.create_task(_workflow_body(gate), name='slot-42')
+    await asyncio.sleep(0)
+    yield _Rig(tmp_path, slot)
+    slot.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await slot
+
+
+def _past(threshold_secs: float) -> float:
+    return threshold_secs + 60.0
+
+
+@pytest.mark.asyncio
+class TestAStalledSlotWithALiveClaimant:
+    async def test_the_claimant_is_live_and_the_stall_is_still_filed(self, rig):
+        rig.enter_escalated()
+        now = rig.clock.at(_past(DEFAULTS.escalated_threshold_secs))
+        row = {'status': 'in-progress', 'claimant_run_id': f'{RUN}/{TID}/pid=1', 'heartbeat_at': now.isoformat()}
+        ttl = timedelta(seconds=OrchestratorConfig.model_fields['claimant_liveness_ttl_secs'].default)
+        assert is_stranded(row, now, ttl) is False
+
+        await rig.detector.run_pass()
+
+        [l1] = rig.pending()
+        assert l1.level == 1
+        assert l1.severity == 'blocking'
+        assert l1.category == 'workflow_progress_stalled'
+        assert l1.agent_role == PROGRESS_AGE_ROLE
+        assert l1.workflow_state == 'escalated'
+        last = latest_task_event(rig.db, RUN, TID)
+        assert last is not None
+        hours = (now - last.timestamp).total_seconds() / 3600
+        for fragment in (TID, 'escalated', f'{hours:.1f}h', 'invocation_end (steward)'):
+            assert fragment in l1.summary
+        [evidence] = l1.evidence
+        assert RUN in evidence['ref']
+        assert last.timestamp.isoformat() in evidence['observation']
+        culprit_line = l1.detail.splitlines()[0]
+        assert culprit_line.startswith('Culprit: slot-42 at ')
+        assert culprit_line.endswith(' in _workflow_body')
+
+    async def test_each_filing_writes_one_stalled_event_and_its_own_event_keeps_the_alarm_open(self, rig):
+        rig.enter_escalated()
+        rig.clock.at(_past(DEFAULTS.escalated_threshold_secs))
+        await rig.detector.run_pass()
+        [stalled] = rig.stalled_events()
+        assert stalled['phase'] == 'escalated'
+        assert latest_task_event(rig.db, RUN, TID, only=EventType.workflow_progress_stalled) is not None
+
+        rig.clock.at(_past(DEFAULTS.escalated_threshold_secs) + 900)
+        await rig.detector.run_pass()
+
+        assert len(rig.stalled_events()) == 1
+        assert len(rig.pending()) == 1
+
+
+@pytest.mark.asyncio
+class TestResolution:
+    async def test_below_the_threshold_nothing_is_filed(self, rig):
+        rig.enter_escalated()
+        rig.clock.at(DEFAULTS.escalated_threshold_secs - 60)
+
+        await rig.detector.run_pass()
+
+        assert rig.pending() == []
+        assert rig.stalled_events() == []
+
+    async def test_a_new_event_resolves_the_alarm_naming_it(self, rig):
+        rig.enter_escalated()
+        rig.clock.at(_past(DEFAULTS.escalated_threshold_secs))
+        await rig.detector.run_pass()
+        [l1] = rig.pending()
+
+        rig.emit(EventType.phase_enter, phase='execute')
+        rig.clock.at(1)
+        await rig.detector.run_pass()
+
+        assert rig.pending() == []
+        resolved = rig.queue.get(l1.id)
+        assert resolved.status == 'resolved'
+        assert 'phase_enter' in resolved.resolution
+        assert resolved.resolved_by == PROGRESS_AGE_ROLE
+
+    async def test_a_slot_no_longer_held_resolves_its_alarm(self, rig):
+        rig.enter_escalated()
+        rig.clock.at(_past(DEFAULTS.escalated_threshold_secs))
+        await rig.detector.run_pass()
+        [l1] = rig.pending()
+
+        del rig.slots[TID]
+        await rig.detector.run_pass()
+
+        resolved = rig.queue.get(l1.id)
+        assert resolved.status == 'resolved'
+        assert 'slot no longer held' in resolved.resolution
+
+
+@pytest.mark.asyncio
+class TestFleetPause:
+    async def test_nothing_is_filed_during_a_pause_or_until_the_threshold_elapses_after_it(self, rig):
+        rig.enter_escalated()
+        rig.paused = True
+        rig.clock.at(_past(DEFAULTS.escalated_threshold_secs))
+        await rig.detector.run_pass()
+        assert rig.pending() == []
+
+        rig.paused = False
+        resumed = rig.clock.at(_past(DEFAULTS.escalated_threshold_secs) + 30)
+        await rig.detector.run_pass()
+        assert rig.pending() == []
+
+        rig.clock.now = resumed + timedelta(seconds=DEFAULTS.escalated_threshold_secs - 1)
+        await rig.detector.run_pass()
+        assert rig.pending() == []
+
+        rig.clock.now = resumed + timedelta(seconds=DEFAULTS.escalated_threshold_secs)
+        await rig.detector.run_pass()
+        assert len(rig.pending()) == 1
+
+
+@pytest.mark.asyncio
+class TestKillSwitch:
+    async def test_a_disabled_detector_reads_and_files_nothing(self, rig):
+        rig.enter_escalated()
+        rig.clock.at(_past(DEFAULTS.escalated_threshold_secs))
+        rig.settings = ProgressAgeConfig(enabled=False)
+        reads: list[str] = []
+        detector = ProgressAgeDetector(
+            slots=lambda: reads.append('slots') or rig.slots,
+            event_store=lambda: reads.append('event_store') or rig.store,
+            queue=lambda: reads.append('queue') or rig.queue,
+            fleet_paused=lambda: False,
+            settings=lambda: rig.settings,
+            clock=rig.clock,
+        )
+
+        await detector.run_pass()
+
+        assert reads == []
+        assert rig.pending() == []
+
+
+@pytest.mark.asyncio
+class TestUnreadableStore:
+    async def test_unreadable_passes_hold_every_alarm_then_escalate_and_recover(self, rig):
+        rig.enter_escalated()
+        rig.clock.at(_past(DEFAULTS.escalated_threshold_secs))
+        await rig.detector.run_pass()
+        [l1] = rig.pending()
+
+        del rig.slots[TID]
+        rig.slots['43'] = HeldSlot(rig.started_at, rig.slot_task)
+        rig.db.write_bytes(b'not a database ' * 64)
+        for _ in range(UNREADABLE_PASSES_TO_ESCALATE - 1):
+            await rig.detector.run_pass()
+        assert rig.pending(PROGRESS_AGE_UNREADABLE_SENTINEL) == []
+        assert rig.queue.get(l1.id).status == 'pending'
+        assert rig.pending(f'{PROGRESS_STALL_SENTINEL_PREFIX}43') == []
+
+        await rig.detector.run_pass()
+        [unreadable] = rig.pending(PROGRESS_AGE_UNREADABLE_SENTINEL)
+        assert unreadable.level == 1
+        assert unreadable.category == 'infra_issue'
+        assert unreadable.agent_role == PROGRESS_AGE_ROLE
+
+        rig.store = EventStore(rig.tmp_path / 'runs-readable.db', run_id=RUN)
+        await rig.detector.run_pass()
+
+        assert rig.queue.get(unreadable.id).status == 'resolved'
+
+
+@pytest.mark.asyncio
+class TestMissingCollaborators:
+    async def test_without_a_queue_the_pass_returns(self, rig):
+        rig.enter_escalated()
+        rig.clock.at(_past(DEFAULTS.escalated_threshold_secs))
+        rig.queue = None
+
+        await rig.detector.run_pass()
+
+        assert rig.stalled_events() == []
+
+    async def test_without_an_event_store_the_pass_returns(self, rig):
+        rig.clock.at(_past(DEFAULTS.threshold_secs))
+        rig.store = None
+
+        await rig.detector.run_pass()
+
+        assert EscalationQueue(rig.tmp_path / 'esc').get_pending() == []
