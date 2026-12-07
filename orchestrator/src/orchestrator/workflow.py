@@ -172,6 +172,7 @@ from orchestrator.exit_contract import (
     judge_exit,
     record_exit_verdict,
 )
+from orchestrator.flake_ledger import debt_test_of, resolving_commit
 from orchestrator.git_ops import (
     BranchResetError,
     GitOps,
@@ -208,6 +209,9 @@ from orchestrator.merge_lane.gates import (
 )
 from orchestrator.merge_lane.landed_outbox import LandedRow, MergeProvenance
 from orchestrator.merge_lane.landing_evidence import (
+    DependencyLanding,
+    DependencySkip,
+    DependencySkipReason,
     LandingReason,
     LandingVerdict,
     file_unattributed_landing_escalation,
@@ -8450,7 +8454,9 @@ class TaskWorkflow:
         patch-id landing check (a non-empty change still in main's history,
         task 11477; ``orchestrator/src/orchestrator/merge_lane/landing_evidence.py::validate_reported_landing``);
         the report's prose is never attribution. A review-suggestion follow-up may also be attributed a
-        commit its spawning task's landing merge brought into main.
+        commit its spawning task's landing merge brought into main, and a
+        flake-ledger debt task a commit through a done dependency's landing
+        (:meth:`_ledger_dependency_landings`).
         **Capability** (task 3057, seam 5 of eleven): when the
         task declares ``metadata.delivered_checks`` those are re-checked
         against the SAME main SHA the reachability test used (forwarded as
@@ -8531,6 +8537,7 @@ class TaskWorkflow:
         metadata = self.task.get('metadata') or {}
         branch = f'{self.config.git.branch_prefix}{self.task_id}'
         parent = review_suggestion_parent(metadata)
+        dependency_landings, dependency_skips = await self._ledger_dependency_landings()
         verdict = await validate_reported_landing(
             self.git_ops, self.task_id, branch,
             reported_sha=commit,
@@ -8540,6 +8547,8 @@ class TaskWorkflow:
             review_parent_branch=(
                 None if parent is None else f'{self.config.git.branch_prefix}{parent}'
             ),
+            dependency_landings=dependency_landings,
+            dependency_skips=dependency_skips,
         )
         if not verdict.accepted or verdict.evidence_sha is None:
             return await self._hold_unattributed_already_done(
@@ -8596,6 +8605,56 @@ class TaskWorkflow:
             )
         self._enter_phase(WorkflowState.DONE)
         return WorkflowOutcome.DONE
+
+    async def _ledger_dependency_landings(
+        self,
+    ) -> tuple[tuple[DependencyLanding, ...], tuple[DependencySkip, ...]]:
+        """The done dependencies' landings offered to a flake-ledger debt task's report, and the others' skips.
+
+        Only a task the ledger owns is offered any, because a wrong closure
+        re-opens its debt row on the test's next failure
+        (``plans/flake-ledger-prd.md`` §5.9).  The dependency edges and each
+        dependency are read live.
+        """
+        if debt_test_of(self.task.get('metadata') or {}) is None:
+            return (), ()
+        record = await self.scheduler.get_task(self.task_id)
+        if record is None:
+            return (), ()
+        offers = await asyncio.gather(*(
+            self._done_dependency_landing(str(dep_id))
+            for dep_id in record.get('dependencies') or []
+        ))
+        return (
+            tuple(offer for offer in offers if isinstance(offer, DependencyLanding)),
+            tuple(offer for offer in offers if isinstance(offer, DependencySkip)),
+        )
+
+    async def _done_dependency_landing(self, dep_id: str) -> DependencyLanding | DependencySkip:
+        """*dep_id*'s landing and own declarations, read live, unless it is not done with a full-sha landing."""
+        dependency = await self.scheduler.get_task(dep_id)
+        if dependency is None:
+            logger.info('Task %s: dependency %s offers no landing: it is unreadable', self.task_id, dep_id)
+            return DependencySkip(dep_id, DependencySkipReason.unreadable, None)
+        status = dependency.get('status')
+        if status != 'done':
+            logger.info(
+                'Task %s: dependency %s offers no landing: its status is %r, not done',
+                self.task_id, dep_id, status,
+            )
+            return DependencySkip(dep_id, DependencySkipReason.not_done, status)
+        landing = resolving_commit(dependency)
+        if not is_valid_sha_40(landing):
+            logger.info(
+                'Task %s: dependency %s offers no landing: its done_provenance.commit %r '
+                'is not a full sha',
+                self.task_id, dep_id, landing,
+            )
+            return DependencySkip(dep_id, DependencySkipReason.no_landing_sha, status)
+        metadata = dependency.get('metadata') or {}
+        return DependencyLanding(
+            dep_id, landing, tuple(_declared_files(metadata)), declared_checks(metadata).checks,
+        )
 
     async def _hold_unattributed_already_done(
         self, branch: str, verdict: LandingVerdict, commit: str, evidence: str,

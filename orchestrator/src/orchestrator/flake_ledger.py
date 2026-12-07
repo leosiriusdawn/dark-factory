@@ -1528,7 +1528,9 @@ _DEFLAKE_TASK_TEXT: Final[
 }
 
 
-#: The de-flake owner's origin keys, read back by flake_health.py.
+#: The de-flake owner's origin keys, read back by flake_health.py, and the debt's test
+#: key, read back by :func:`debt_test_of`.
+DEBT_TEST_KEY: Final = 'flake_debt_test'
 DEBT_CALL_SITE_KEY: Final = 'flake_debt_call_site'
 DEBT_TRIGGER_KEY: Final = 'flake_debt_trigger'
 DEBT_COMMAND_KEY: Final = 'flake_debt_command'
@@ -1537,7 +1539,7 @@ DEBT_COMMAND_KEY: Final = 'flake_debt_command'
 def _deflake_metadata(row: DebtRow, ctx: DebtContext | None) -> dict[str, Any]:
     metadata: dict[str, Any] = {
         'spawn_context': 'flake_ledger_debt',
-        'flake_debt_test': row.test_id,
+        DEBT_TEST_KEY: row.test_id,
         'flake_debt_open_count': row.open_count,
         'flake_debt_opened_at': row.opened_at,
     }
@@ -1547,6 +1549,12 @@ def _deflake_metadata(row: DebtRow, ctx: DebtContext | None) -> dict[str, Any]:
         if ctx.command is not None:
             metadata[DEBT_COMMAND_KEY] = ctx.command
     return metadata
+
+
+def debt_test_of(metadata: Mapping[str, Any]) -> str | None:
+    """The pytest node id of the debt a ledger-filed task owns, or None for any other task."""
+    test_id = metadata.get(DEBT_TEST_KEY)
+    return test_id if isinstance(test_id, str) and test_id else None
 
 
 def build_deflake_task_arguments(row: DebtRow, context: DebtContext | None = None) -> dict:
