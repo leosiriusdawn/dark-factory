@@ -20,6 +20,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Protocol
 
+from shared.asyncio_tasks import gather_unwound
 from shared.merge_evidence import Check, CheckKind, FailingChecks
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig
@@ -50,6 +51,7 @@ __all__ = [
     'TreeProblem',
     'TreeRun',
     'attribute',
+    'run_scan',
     'run_tree',
     'scan_input',
 ]
@@ -614,3 +616,116 @@ async def run_tree(
     return await _run_tree_spec(
         env, _TreeSpec(name=tree, start=commit), checks, mapper, budget_secs=budget_secs, gate=_OpenGate(),
     )
+
+
+# ---------------------------------------------------------------------------
+# Running a scan
+# ---------------------------------------------------------------------------
+
+
+class _SharedLimit:
+    """A gate that admits up to *concurrency* trees at once, for their first runs and their confirms alike."""
+
+    def __init__(self, concurrency: int) -> None:
+        self._slots = asyncio.Semaphore(concurrency)
+
+    @contextlib.asynccontextmanager
+    async def shared(self) -> AsyncIterator[None]:
+        async with self._slots:
+            yield
+
+    @contextlib.asynccontextmanager
+    async def alone(self) -> AsyncIterator[None]:
+        async with self._slots:
+            yield
+
+
+def _fixed(mapping: Mapping[Check, _Target]) -> _Mapper:
+    """A mapper that gives every tree the one mapping made on the tip."""
+
+    def mapper(_worktree: Path) -> Mapping[Check, _Target]:
+        return mapping
+
+    return mapper
+
+
+async def _map_on_tip(env: _Env, scan: ScanInput) -> Mapping[Check, _Target] | None:
+    """Each check's module, mapped once in an unprovisioned checkout of the tip; None when there is none."""
+    try:
+        async with env.git_ops.ephemeral_worktree(WorktreeKind.CULPRIT_SCAN, scan.tip_commit) as tip:
+            return _map_checks(tip, env.module_configs, scan.checks, scan.red_test_modules)
+    except Exception:
+        logger.warning('culprit scan %s: no checkout of the tip %s to map on', scan.observation_id,
+                       scan.tip_commit[:12], exc_info=True)
+        return None
+
+
+def _control_specs(scan: ScanInput) -> tuple[_TreeSpec, ...]:
+    root, tip = _TreeSpec('root', scan.root_commit), _TreeSpec('tip', scan.tip_commit)
+    if scan.base_commit == scan.root_commit:
+        return (root, tip)
+    return (root, _TreeSpec('base', scan.base_commit), tip)
+
+
+def _live_checks(scan: ScanInput, controls: Sequence[TreeRun]) -> tuple[Check, ...]:
+    """The checks that fail on the tip and pass or are absent on the root and the base; none after a problem."""
+    found = _controls(scan, {run.tree: run for run in controls})
+    return () if found is None else _classify(scan.checks, found).of(_Class.LIVE)
+
+
+def _member_spec(scan: ScanInput, member: ScanMember) -> _TreeSpec | None:
+    """The member's own tree, or the root with its tip merged onto it; None when it has neither."""
+    if member.own_tree is not None:
+        return _TreeSpec(member.request_id, member.own_tree)
+    if member.tip is not None:
+        return _TreeSpec(member.request_id, scan.root_commit, merge_tip=member.tip)
+    return None
+
+
+def _no_tree(name: str, problem: TreeProblem) -> TreeRun:
+    return TreeRun(tree=name, statuses={}, confirm={}, failure=None, secs=0.0, problem=problem)
+
+
+async def run_scan(
+    git_ops: GitOps,
+    config: OrchestratorConfig,
+    module_configs: Mapping[str, ModuleConfig],
+    scan: ScanInput,
+    *,
+    tree_budget_secs: float,
+    concurrency: int,
+) -> tuple[TreeRun, ...]:
+    """Run *scan*'s checks on the root, the base (when it differs) and the tip, then on each member alone.
+
+    The checks are mapped to modules once, on the tip. The controls run one
+    after the other; the members run only on the live checks, ``concurrency``
+    at a time, starting in land order, and only when no control has a problem.
+    Returns the controls' runs, then the members' in land order; with no
+    checkout of the tip to map on, one ``tip`` run with ``PROVISION_FAILED``.
+    Every worktree is removed on every exit, a cancellation included.
+    """
+    if concurrency < 1:
+        raise ValueError(f'run_scan needs a concurrency of at least 1 (concurrency={concurrency!r})')
+    env = _Env(git_ops, config, module_configs)
+    mapping = await _map_on_tip(env, scan)
+    if mapping is None:
+        return (_no_tree('tip', TreeProblem.PROVISION_FAILED),)
+    mapper = _fixed(mapping)
+    controls: list[TreeRun] = []
+    for spec in _control_specs(scan):
+        controls.append(await _run_tree_spec(
+            env, spec, scan.checks, mapper, budget_secs=tree_budget_secs, gate=_OpenGate(),
+        ))
+    live = _live_checks(scan, controls)
+    if not live:
+        return tuple(controls)
+    gate = _SharedLimit(concurrency)
+
+    async def run_member(member: ScanMember) -> TreeRun:
+        spec = _member_spec(scan, member)
+        if spec is None:
+            return _no_tree(member.request_id, TreeProblem.NO_TREE)
+        return await _run_tree_spec(env, spec, live, mapper, budget_secs=tree_budget_secs, gate=gate)
+
+    members = await gather_unwound(*(run_member(member) for member in scan.members))
+    return (*controls, *members)
