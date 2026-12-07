@@ -1747,6 +1747,12 @@ A sustained burst of truncation files its own `info` infra escalation (under the
 for the live fold rate or root-cause matching is over-folding unrelated clusters into one L2. If you
 see one, the named L2s are where to look.
 
+Orchestrator-filed text uses a different marker. A `summary`, `detail` or block reason that ends in
+`…[+N chars elided]` was clipped at a triage-text cap (`orchestrator/src/orchestrator/triage_text.py`),
+so it is the head of the cause, not all of it; a provider-error tail that *starts* with the marker
+kept the end instead. Read `detail`, or the report it cites, before deciding what the failure is,
+and do not treat two summaries as the same failure just because their kept heads match.
+
 ### Ruled-elsewhere check (answered-but-unrecorded)
 
 The most expensive queue failure measured to date is a pending L2 whose question has already been

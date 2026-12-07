@@ -474,6 +474,38 @@ class TestCompletionJudge:
         assert workflow.metrics.judge_early_exits == 1
         assert 'judge' in stub.calls
 
+    async def test_early_exit_log_entry_keeps_the_judges_whole_reasoning(
+        self, config, git_ops, task_assignment, monkeypatch
+    ):
+        reasoning = 'The diff implements step-1 and step-2 end to end, with tests. ' * 24
+        assert 1_200 < len(reasoning) < 2_000
+        judge_cfg = _config_with_judge(config, enabled=True)
+        stub = AgentStub(judge_verdicts=[{
+            'complete': True,
+            'reasoning': reasoning,
+            'uncovered_plan_steps': [],
+            'substantive_work': True,
+        }])
+        workflow, _ = _build_workflow(judge_cfg, git_ops, task_assignment, stub)
+
+        monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
+        monkeypatch.setattr(
+            'orchestrator.workflow.run_scoped_verification',
+            AsyncMock(return_value=VerifyResult(
+                passed=True, test_output='OK', lint_output='',
+                type_output='', summary='All checks passed',
+            )),
+        )
+
+        await workflow.run()
+
+        assert workflow.artifacts is not None
+        entries, _ = workflow.artifacts.read_iteration_log()
+        [early_exit] = [
+            e for e in entries if e.get('agent') == 'judge' and e.get('event') == 'early_exit'
+        ]
+        assert early_exit['summary'] == reasoning
+
     async def test_execute_iterations_rejects_judge_complete_when_substantive_work_false(
         self, config, git_ops, task_assignment, monkeypatch
     ):

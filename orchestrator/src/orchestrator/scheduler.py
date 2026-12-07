@@ -226,6 +226,7 @@ from orchestrator.task_status import ACTIVE_TASK_STATUSES, TERMINAL_STATUSES
 from orchestrator.time_sources import resolve_monotonic_time_source, resolve_wall_time_source
 from orchestrator.timed_gates import timed_gates
 from orchestrator.tip_checks import TipChecks
+from orchestrator.triage_text import clip_cause, clip_passage, clip_summary, tail_passage
 from orchestrator.work_product import (
     BranchWork,
     WorkProductProbe,
@@ -906,7 +907,9 @@ class _ProviderOutage:
         return {str(status): count for status, count in self.status_counts}
 
     def last_error_tail(self) -> str:
-        return self.last_error_detail[-500:]
+        """The end of the last provider error on one line; a marker counts chars of that one-line rendering."""
+        one_line =' '.join(self.last_error_detail.split())
+        return tail_passage(one_line)
 
 
 @dataclass(frozen=True)
@@ -1023,7 +1026,7 @@ def _render_retry_cap_report(
             '- **Outcome:** REQUEUED',
             f'- **Lane:** {record.lane.value}{status}',
             f'- **Block reason:** {record.reason}',
-            f'- **Block detail:** {record.detail[:500]}',
+            f'- **Block detail:** {clip_passage(record.detail)}',
             f'- **Cost (this attempt):** ${record.cost_usd:.2f}',
             '',
         ])
@@ -5982,10 +5985,10 @@ class Scheduler:
                 agent_role='orchestrator-scheduler',
                 severity='blocking',
                 category='infra_issue',
-                summary=(
+                summary=clip_summary(
                     f'fused-memory unreadable for {streak} consecutive dispatch '
                     f'ticks — park-eviction drain deferred each tick'
-                )[:200],
+                ),
                 detail=(
                     'Scheduler.get_tasks() has failed (exception or parse error) '
                     f'for {streak} consecutive acquire_next ticks. The '
@@ -10151,11 +10154,11 @@ class Scheduler:
                 agent_role='orchestrator-scheduler',
                 severity='blocking',
                 category='risk_identified',
-                summary=(
+                summary=clip_summary(
                     f'EASY-backfill overstay rate {rate * 100:.0f}% '
                     f'({breaches} of the last {settled} settled grants) — '
                     f'well above the modelled 7-9% at safety x2.5'
-                )[:200],
+                ),
                 detail=(
                     f'{breaches} of the last {settled} settled backfill '
                     f'grants held their locks LONGER than the bound their '
@@ -10567,7 +10570,7 @@ class Scheduler:
                 data={
                     'requeue_count': n_attempts,
                     'cap': cap,
-                    'last_reason': last_reason[:200],
+                    'last_reason': clip_cause(last_reason),
                     'requeue_cause': last_cause.value,
                     'report_path': str(report_path) if report_path else '',
                     'n_genuine': n_genuine,
@@ -10588,7 +10591,7 @@ class Scheduler:
                 summary = (
                     f'Retry cap hit: {n_attempts} REQUEUED iterations '
                     f'({n_genuine} genuine/{n_transient} transient, cap={cap}); '
-                    f'{outage_clause}last reason: {last_reason[:120]}'
+                    f'{outage_clause}last reason: {last_reason}'
                 )
                 detail_lines = [
                     f'Task {task_id} exceeded requeue cap after {n_attempts} '
@@ -10619,7 +10622,7 @@ class Scheduler:
                     agent_role='orchestrator',
                     severity='blocking',
                     category='retry_cap_exhausted',
-                    summary=summary[:200],
+                    summary=clip_summary(summary),
                     detail='\n'.join(detail_lines),
                     suggested_action='investigate_and_retry',
                     level=1,

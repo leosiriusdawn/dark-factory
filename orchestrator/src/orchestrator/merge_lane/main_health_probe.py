@@ -33,6 +33,7 @@ from orchestrator.main_probe_turns import MainProbeTurns
 from orchestrator.merge_lane.disposition import MergeFailureDisposition
 from orchestrator.merge_lane.gates import _emit_merge_attempt
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, OutcomeKind
+from orchestrator.triage_text import clip_cause, clip_summary
 from orchestrator.verify import (
     FlakeObservationSink,
     VerifyResult,
@@ -96,7 +97,7 @@ def _build_main_health_outcome(verify: VerifyResult, probe_sha: str) -> MergeOut
     main HEAD fold to one escalation parent).
     """
     detail = verify.failure_report()
-    suffix = (verify.cause_hint or verify.summary or '')[:160]
+    suffix = clip_cause(verify.cause_hint or verify.summary or '')
     reason = (
         f'{MAIN_HEALTH_RED_REASON_PREFIX} '
         f'(category={verify.category!r}): {suffix}'
@@ -408,7 +409,7 @@ def file_main_health_escalation(
 ) -> str | None:
     """File (or fold) a dedup'd ``preexisting_main_break`` escalation for a
     confirmed pre-existing main-red *outcome* (task 2564).  *detail* defaults
-    to ``outcome.reason``.
+    to ``outcome.reason``, and the summary is its first line, the cause.
 
     Returns the id of the SURVIVING (parent) escalation, or ``None`` when
     *escalation_queue* is None.  A folded submission returns the PARENT's id
@@ -444,7 +445,7 @@ def file_main_health_escalation(
         agent_role='orchestrator',
         severity='blocking',
         category='preexisting_main_break',
-        summary=outcome.reason[:200],
+        summary=clip_summary(outcome.reason.split('\n', 1)[0]),
         detail=outcome.reason if detail is None else detail,
         suggested_action=suggested_action,
         dedupe_fingerprint=fp,
