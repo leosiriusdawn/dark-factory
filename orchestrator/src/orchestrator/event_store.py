@@ -424,6 +424,13 @@ class EventType(StrEnum):
     # -- and are null unless that verify was another request's, not its own.
     # The serializer is merge_lane/types.py::TerminalOutcomeRecord.merge_finalized_data.
     merge_finalized = 'merge_finalized'
+    # One review checkpoint that RAN (task 5343); a skipped or capped review
+    # emits nothing.  Payload: {review_id, mode, findings_count, tasks_filed,
+    # cost_usd, reviewed_through, landings_covered}, where reviewed_through is
+    # the events-table id of the newest 'done' merge_finalized row the review
+    # covered.  Serializer: review_cadence.py::ReviewRun.event_data; reader:
+    # review_cadence.py::read_review_backlog.
+    review_checkpoint_run = 'review_checkpoint_run'
     # Unconditional observability of the generic merge-blocked fall-through in
     # TaskWorkflow._submit_to_merge_queue.  Emitted BEFORE _mark_blocked and
     # ungated by has_open_l1, so `merge_finalized state=blocked` can never again
@@ -1749,7 +1756,12 @@ class EventStore:
             return []
 
     def fetch_events_by_type_all_runs(
-        self, event_type: str | EventType, *, task_id: str | None = None,
+        self,
+        event_type: str | EventType,
+        *,
+        task_id: str | None = None,
+        after_id: int = 0,
+        fire_safe: bool = True,
     ) -> list[dict]:
         """Return all events of *event_type* across ALL runs, ordered by id.
 
@@ -1762,9 +1774,13 @@ class EventStore:
 
         When *task_id* is given, an additional ``task_id = ?`` predicate bounds
         the result set to that one task's rows (a handful, not the whole
-        cross-run history).  The ``data`` column of every returned row is
+        cross-run history).  *after_id* keeps only rows whose events-table id
+        is greater than it, so a caller holding a durable watermark reads just
+        what came after.  The ``data`` column of every returned row is
         parsed from JSON back to a dict.  Returns an empty list when no rows
-        match.  Errors are logged and return [] (read path is fire-safe).
+        match.  Fire-safe by default: an error is logged and reads as [].
+        ``fire_safe=False`` re-raises it without logging, the same policy as
+        latest_merge_finalized, so a caller can tell a failed read from none.
         """
         try:
             type_str = event_type.value if isinstance(event_type, EventType) else str(event_type)
@@ -1778,6 +1794,9 @@ class EventStore:
             if task_id is not None:
                 sql += ' AND task_id = ?'
                 params.append(task_id)
+            if after_id:
+                sql += ' AND id > ?'
+                params.append(after_id)
             sql += ' ORDER BY id'
             conn = self._connect()
             try:
@@ -1786,6 +1805,8 @@ class EventStore:
                 conn.close()
             return [_event_row_dict(row) for row in rows]
         except Exception:
+            if not fire_safe:
+                raise
             logger.warning(
                 'event_store.fetch_events_by_type_all_runs failed', exc_info=True
             )
