@@ -241,7 +241,10 @@ esac
         systemctl = badctl / 'systemctl'
         systemctl.write_text('#!/nonexistent/interpreter\n')
         systemctl.chmod(0o755)
-        monkeypatch.setenv('PATH', f'{badctl}{os.pathsep}' + os.environ['PATH'])
+        fake_systemd_run_bin = os.environ['PATH'].split(os.pathsep)[0]
+        # PATH holds nothing else: on ENOENT the spawn's PATH search moves on
+        # to the next entry, which would reach the host's real systemctl.
+        monkeypatch.setenv('PATH', f'{badctl}{os.pathsep}{fake_systemd_run_bin}')
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.verify'):
             report = await verify.reap_leftover_verify_scopes(tmp_path)

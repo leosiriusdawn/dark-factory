@@ -5861,6 +5861,77 @@ async def _kill_cgroup_scope(unit: str) -> None:
                 await asyncio.wait_for(p.wait(), 10)
 
 
+_SCOPE_ENUMERATION_TIMEOUT_SECS = 30.0
+_SCOPE_PROBE_TIMEOUT_SECS = 10.0
+_SYSTEMCTL_STDERR_TAIL_CHARS = 300
+
+
+@dataclass(frozen=True)
+class SystemctlOutcome:
+    """What one bounded ``systemctl --user`` call returned.
+
+    ``returncode`` is None when the call never completed, and ``error`` then
+    says why: the spawn failed or the call timed out.
+    """
+
+    args: tuple[str, ...]
+    returncode: int | None
+    stdout: str
+    stderr: str
+    error: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.error is None and self.returncode == 0
+
+    def describe(self) -> str:
+        call = f"systemctl --user {' '.join(self.args)}"
+        if self.error is not None:
+            return f'{call}: {self.error}'
+        stderr = self.stderr.strip()[-_SYSTEMCTL_STDERR_TAIL_CHARS:]
+        return f'{call}: rc={self.returncode} stderr={stderr!r}'
+
+
+async def run_systemctl_user(*args: str, timeout_secs: float) -> SystemctlOutcome:
+    """Run ``systemctl --user *args*`` to completion or *timeout_secs*.
+
+    Never raises Exception: a spawn failure or a timeout is an outcome whose
+    ``error`` names it, and a timed-out child is killed and reaped.
+    """
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            'systemctl', '--user', *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except Exception as exc:
+        return SystemctlOutcome(args, None, '', '', f'{type(exc).__name__}: {exc}')
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), timeout_secs)
+    except TimeoutError:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        await proc.wait()
+        return SystemctlOutcome(args, None, '', '', f'timed out after {timeout_secs}s')
+    except Exception as exc:
+        return SystemctlOutcome(args, None, '', '', f'{type(exc).__name__}: {exc}')
+    return SystemctlOutcome(
+        args,
+        proc.returncode,
+        out.decode('utf-8', 'replace'),
+        err.decode('utf-8', 'replace'),
+    )
+
+
+@dataclass(frozen=True)
+class VerifyScopeReapReport:
+    """What one startup sweep of leftover verify scopes found and did."""
+
+    reaped: tuple[str, ...] = ()
+    survivors: tuple[str, ...] = ()
+    enumeration_failure: SystemctlOutcome | None = None
+
+
 async def _scope_is_gone(unit: str) -> bool:
     """Best-effort liveness probe: ``True`` iff ``systemctl --user is-active``
     reports *unit* is no longer active (``inactive`` / ``failed`` / unknown),
@@ -5886,65 +5957,66 @@ async def _scope_is_gone(unit: str) -> bool:
     return True
 
 
-async def reap_leftover_verify_scopes(project_root: Path) -> list[str]:
+def _tagged_scope_units(listing: str, tag: str) -> tuple[str, ...]:
+    """The unit names in a ``list-units --plain --no-legend`` *listing* that
+    carry exactly this project's *tag*.
+
+    The re-filter is defensive: never stop a name outside this project's tag,
+    regardless of any surprise in systemctl glob semantics.
+    """
+    keep = re.compile(rf'^df-verify-{re.escape(tag)}-.*\.scope$')
+    units: list[str] = []
+    for line in listing.splitlines():
+        parts = line.split()
+        if parts and keep.match(parts[0]):
+            units.append(parts[0])
+    return tuple(units)
+
+
+async def reap_leftover_verify_scopes(project_root: Path) -> VerifyScopeReapReport:
     """Stop THIS project's leftover transient verify-scope units at startup.
 
     A crash/SIGKILL of a prior orchestrator incarnation can strand a
     ``df-verify-{tag}-{uuid}.scope`` whose processes keep running (the
     controller died but the scope's cgroup subtree — bash → cargo → rustc —
     lives on).  Run once before the first dispatch, this sweep enumerates and
-    reaps ONLY this project's leftovers, returning the names of the scopes
-    CONFIRMED gone after the reap.  A scope that survives the reap attempt (a
-    genuinely un-killable, still-``active`` unit) is NOT returned and is logged
-    loudly at WARNING, rather than being silently over-reported as reaped.
+    reaps ONLY this project's leftovers and returns a report.  ``reaped``
+    holds the scopes CONFIRMED gone after the reap; a scope that survives the
+    attempt goes to ``survivors`` and is logged at WARNING.
 
     Cross-project safety: every ``orchestrator-*.service`` unit shares ONE
     per-user ``systemctl --user`` session, so ``df-verify-*.scope`` is a single
     shared namespace.  The enumeration is TAG-SCOPED to
     ``df-verify-{tag}-*.scope`` (``shared.verify_scope_tag.scope_tag_for``) AND
-    the returned names are DEFENSIVELY re-filtered to the same
-    ``df-verify-{tag}-…\\.scope`` shape,
-    so a sibling project's LIVE in-flight verify scope can never be reaped even
-    if the ``systemctl`` glob were to over-return.  systemd guarantees one
+    the listed names are DEFENSIVELY re-filtered to the same shape, so a
+    sibling project's LIVE in-flight verify scope can never be reaped even if
+    the ``systemctl`` glob were to over-return.  systemd guarantees one
     incarnation per unit, and this runs before this incarnation's first
     dispatch, so any same-tag scope is necessarily a dead predecessor's leak.
 
-    Fully fail-soft: returns ``[]`` (never raises) when ``systemctl`` /
-    ``systemd-run`` are unavailable, or on any enumeration/parse error — a
-    systemd fault must never abort startup.
+    A failed enumeration (spawn failure, timeout, non-zero exit) is reported
+    as ``enumeration_failure`` with a WARNING, never as an empty success.  A
+    host without ``systemctl`` / ``systemd-run`` gets an empty report.  Never
+    raises: a systemd fault must not abort startup.
     """
     if shutil.which('systemctl') is None or shutil.which('systemd-run') is None:
-        return []
+        return VerifyScopeReapReport()
     tag = scope_tag_for(project_root)
     pattern = f'df-verify-{tag}-*.scope'
-    listing = ''
-    with contextlib.suppress(Exception):
-        proc = await asyncio.create_subprocess_exec(
-            'systemctl', '--user', 'list-units', '--all', '--plain',
-            '--no-legend', pattern,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+    listing = await run_systemctl_user(
+        'list-units', '--all', '--plain', '--no-legend', pattern,
+        timeout_secs=_SCOPE_ENUMERATION_TIMEOUT_SECS,
+    )
+    if not listing.ok:
+        logger.warning(
+            'Verify-scope reaper: could not enumerate df-verify-%s-*.scope, '
+            'so nothing was reaped: %s',
+            tag, listing.describe(),
         )
-        out, _ = await asyncio.wait_for(proc.communicate(), 30)
-        listing = out.decode('utf-8', 'replace') if out else ''
-    keep = re.compile(rf'^df-verify-{re.escape(tag)}-.*\.scope$')
+        return VerifyScopeReapReport(enumeration_failure=listing)
     reaped: list[str] = []
     survivors: list[str] = []
-    for line in listing.splitlines():
-        parts = line.split()
-        if not parts:
-            continue
-        unit = parts[0]
-        # Defensive re-filter: never stop a name outside this project's tag,
-        # regardless of any surprise in systemctl glob semantics.
-        if not keep.match(unit):
-            continue
-        # `_kill_cgroup_scope` already suppresses every systemctl failure
-        # internally and never raises an Exception, so no outer suppress is
-        # needed here (it would be dead code).  CONFIRM the reap before
-        # reporting it: a best-effort kill can leave a genuinely un-killable
-        # scope alive, so only count a unit as reaped once it is verified gone
-        # and surface any survivor LOUDLY instead of over-reporting success.
+    for unit in _tagged_scope_units(listing.stdout, tag):
         await _kill_cgroup_scope(unit)
         if await _scope_is_gone(unit):
             reaped.append(unit)
@@ -5957,7 +6029,7 @@ async def reap_leftover_verify_scopes(project_root: Path) -> list[str]:
             len(survivors),
             ', '.join(survivors),
         )
-    return reaped
+    return VerifyScopeReapReport(reaped=tuple(reaped), survivors=tuple(survivors))
 
 
 # The orchestrator's own control-plane env namespace.  ``OrchestratorConfig`` is
