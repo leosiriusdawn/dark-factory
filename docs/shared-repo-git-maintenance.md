@@ -219,10 +219,75 @@ what rerere staged.
 `git check-attr merge -- orchestrator/tests/merge_lane_ratchet_baseline.json`
 prints `ratchet-baseline`.
 
+## Pseudo-refs a sandboxed git cannot delete
+
+**What.** On git 2.43, deleting any ref goes through the files backend, which
+takes `<common>/packed-refs.lock` for every deletion, pseudo-refs included.
+The sandbox write set keeps the common `.git` root read-only, so that lock
+cannot be taken. A replaying `git rebase`, a `git cherry-pick`, or a
+cherry-pick or revert finished with `--continue`, prints
+`error: Unable to create '<common>/packed-refs.lock': Permission denied`,
+exits 0 with its commits landed, and leaves `CHERRY_PICK_HEAD` or
+`REVERT_HEAD` in the per-worktree git dir (task 6852, measured under real
+Landlock with `compute_write_set`'s grants). A clean `git revert` leaves
+nothing.
+
+**Effects inside the session.** `git status` reports a cherry-pick or revert
+in progress. The next `git commit` exits 0 but takes its author name, email
+and date from the picked commit, and the marker survives that commit, because
+the commit's own deletion attempt fails the same way. `git merge` refuses with
+rc 128.
+
+**Effects on the harness.** Each of these reads the marker as "a pick
+stopped" or "an operation is in progress":
+
+- `orchestrator/src/orchestrator/own_work_replay.py::_range_to_replay`, through
+  `orchestrator/src/orchestrator/rebase_recovery.py::operation_still_in_progress`,
+  refuses the settle's replay;
+- `orchestrator/src/orchestrator/rebase_recovery.py::guarded_abort` logs a
+  false "STILL THERE" warning;
+- `orchestrator/src/orchestrator/rebase_recovery.py::quarantine_interrupted_operation`
+  moves the marker aside as a specimen at lane handover;
+- `orchestrator/src/orchestrator/merge_lane/unmeasured_delivery.py::_STOPPED_PICK_HEADS`
+  misdiagnoses a stopped pick.
+
+A leftover `AUTO_MERGE` is harmless, because the next commit unlinks it, and
+so is the `REBASE_HEAD` that `git rebase --apply` leaves, because nothing
+outside a rebase reads it.
+
+**Remedy.** `orchestrator/src/orchestrator/stale_pick_markers.py::clear_stale_pick_markers`
+deletes `CHERRY_PICK_HEAD` and `REVERT_HEAD` only when nothing is left to
+conclude: no `rebase-merge`, `rebase-apply` or `sequencer` dir in the
+per-worktree git dir, and `git diff-index --cached --quiet HEAD --` exits 0.
+A genuinely stopped pick always has unmerged entries, a staged resolution or
+one of those dirs. A conflicted single cherry-pick creates no `sequencer`
+dir, so the index condition is what keeps its marker. Deletion is
+`git update-ref --no-deref -d <marker> <oid>`, a compare-and-swap in git's
+own ref API. The unsandboxed orchestrator runs it before and after every
+sandboxed invocation, from
+`orchestrator/src/orchestrator/workflow.py::TaskWorkflow._invoke`, and logs
+each clear as event `stale_pick_markers_cleared`. Inside a session, nothing
+outside the agent can reach the marker, so the agent guidance in
+`orchestrator/src/orchestrator/agents/roles.py::_SCOPE_BOUNDARY_FACTS` tells
+it how to recognise a stale marker and remove it.
+
+**Why not widen the sandbox.** Landlock create rights are directory-granular,
+so granting `packed-refs.lock` would mean granting the whole common `.git`
+root. `plans/os-sandbox-worktree-containment-prd.md`'s "agents never delete
+refs" did not account for git's implicit pseudo-ref deletion.
+
+**Retiring it.** Matrix row
+`orchestrator/tests/test_sandbox_enforcement_matrix.py::TestSandboxEnforcementMatrix::test_row28_sandboxed_rebase_marker_cleared_outside_sandbox`
+asserts that the marker is present before it asserts the clear. If that
+first assert fails after a host git upgrade, git no longer leaves the marker
+and the clear may be retirable.
+
 ## See also
 
 - `plans/os-sandbox-worktree-containment-prd.md` — task α5 (Shared-repo git
   maintenance discipline) and decision D2 (narrow shared-`.git` write-set).
+- `orchestrator/src/orchestrator/stale_pick_markers.py` — the stale
+  `CHERRY_PICK_HEAD`/`REVERT_HEAD` clear and its staleness rule (task 6852).
 - `orchestrator/src/orchestrator/git_ops.py` —
   `GitOps.disable_shared_repo_auto_maintenance()` and its `create_worktree()`
   call site.
