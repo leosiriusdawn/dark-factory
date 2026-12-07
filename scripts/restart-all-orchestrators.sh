@@ -425,13 +425,25 @@ release_sweep_state() {
 }
 
 DRAIN_ENABLED=0
-for arg in "$@"; do
-    case "$arg" in
+ONLY_UNIT=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
         --drain)
             DRAIN_ENABLED=1
+            shift
+            ;;
+        --only)
+            if [[ $# -ge 2 && -n "$2" && -z "$ONLY_UNIT" ]]; then
+                ONLY_UNIT="$2"
+                shift 2
+            else
+                echo "ERROR: --only takes exactly one UNIT, once" >&2
+                echo "usage: restart-all-orchestrators.sh [--drain] [--only UNIT]" >&2
+                exit 2
+            fi
             ;;
         *)
-            echo "ERROR: unexpected argument: $arg" >&2
+            echo "ERROR: unexpected argument: $1" >&2
             exit 1
             ;;
     esac
