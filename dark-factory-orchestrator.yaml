@@ -1393,6 +1393,53 @@ routing:
     claude-fable-5-1: 150.0
     claude-fable-5-2: 150.0
   rules:
+    # Effort experiment, salt routing-exp-effort-impl-1 (task 10581; Leo's ruling 2026-11-16/17):
+    # implementer and debugger run xhigh in control and high in the treated arm; the architect
+    # is not in it. These rows stay live until ruling gate task 10583 decides keep/revert/extend.
+    - id: effort-impl-high-large-plan-steps
+      match:
+        role: [implementer, debugger]
+        plan_min_steps: 12
+        split:
+          salt: routing-exp-effort-impl-1
+          buckets: 2
+          bucket: 1
+      set:
+        model: opus
+        max_turns: 120
+        effort: high
+    - id: effort-impl-high-large-plan-modules
+      match:
+        role: [implementer, debugger]
+        plan_min_modules: 3
+        split:
+          salt: routing-exp-effort-impl-1
+          buckets: 2
+          bucket: 1
+      set:
+        model: opus
+        max_turns: 120
+        effort: high
+    - id: effort-impl-high-retry-tier-up
+      match:
+        role: [implementer, debugger]
+        min_routing_tier: 1
+        split:
+          salt: routing-exp-effort-impl-1
+          buckets: 2
+          bucket: 1
+      set:
+        model: "+1"
+        effort: high
+    - id: effort-impl-high
+      match:
+        role: [implementer, debugger]
+        split:
+          salt: routing-exp-effort-impl-1
+          buckets: 2
+          bucket: 1
+      set:
+        effort: high
     - id: large-plan-steps
       match:
         role: [implementer, debugger]
