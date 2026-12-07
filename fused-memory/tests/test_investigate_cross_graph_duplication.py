@@ -12,6 +12,7 @@ import logging
 import os
 import sys
 import types
+from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -21,6 +22,8 @@ from _graph_access_fake import FakeGraphAccess
 
 from fused_memory.backends.graphiti_client import GraphitiBackend
 from fused_memory.config.schema import QueueConfig
+from fused_memory.maintenance._utils import ServiceOpen
+from fused_memory.services.memory_service import MemoryService
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'investigate_cross_graph_duplication.py'
 
@@ -501,49 +504,41 @@ class TestBuildInvestigationReport:
 # ===========================================================================
 
 class TestRun:
-    """Tests for async run(args, memory_service) -> dict."""
+    """Tests for async run(args, graphiti) -> dict."""
 
     def _args(self, uuid=None):
-        import types as _types
-        return _types.SimpleNamespace(uuid=uuid)
+        return types.SimpleNamespace(uuid=uuid)
 
     @pytest.fixture
-    def make_memory_service(self, make_backend, mock_config):
-        """Factory fixture: (graphs, presence_rows_by_graph) -> (memory_service, graph_mocks).
+    def make_graphiti(self, make_backend, mock_config):
+        """Factory fixture: (graphs, presence_rows_by_graph) -> (graphiti, graph_mocks).
 
-        memory_service.graphiti is a real backend over one stable raw graph
-        per name, so the backend's own list_graphs enumerates exactly those
-        names; delete_memory/update_edge are AsyncMocks for the read-only
-        guarantee. graph_mocks lets tests inspect the per-graph mocks.
+        graphiti is a real backend over one stable raw graph per name, so its
+        own list_graphs enumerates exactly those names. graph_mocks lets tests
+        inspect the per-graph mocks.
         """
         def _factory(graphs, presence_rows_by_graph=None):
             rows_by_graph = presence_rows_by_graph or {}
             graph_mocks = {name: _make_graph_mock(rows_by_graph.get(name, [])) for name in graphs}
-
-            memory_service = AsyncMock()
-            memory_service.graphiti = make_backend(
-                mock_config, graph_access=FakeGraphAccess(graph_mocks),
-            )
-            memory_service.delete_memory = AsyncMock(return_value=None)
-            memory_service.update_edge = AsyncMock(return_value=None)
-            return memory_service, graph_mocks
+            graphiti = make_backend(mock_config, graph_access=FakeGraphAccess(graph_mocks))
+            return graphiti, graph_mocks
 
         return _factory
 
     @pytest.mark.asyncio
-    async def test_enumerates_every_listed_graph(self, make_memory_service):
+    async def test_enumerates_every_listed_graph(self, make_graphiti):
         """The backend's graph listing is what run() enumerates and probes."""
         graphs = ['-home-leo-src-dark-factory', 'dark-factory', 'reify']
-        memory_service, graph_mocks = make_memory_service(graphs)
+        graphiti, graph_mocks = make_graphiti(graphs)
 
-        report = await _mod.run(self._args(uuid='some-uuid'), memory_service)
+        report = await _mod.run(self._args(uuid='some-uuid'), graphiti)
 
         assert report['all_graphs'] == graphs
         for graph in graph_mocks.values():
             graph.ro_query.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_report_built_end_to_end(self, make_memory_service):
+    async def test_report_built_end_to_end(self, make_graphiti):
         """The returned report has present_in, collision_groups, verdict,
         and scope -- the full pipeline ran, not a partial stub."""
         graphs = ['reify', 'dark_factory', 'know_live']
@@ -552,9 +547,9 @@ class TestRun:
             'dark_factory': [['target-uuid', 'orchestrator', 'reify']],
             'know_live': [['target-uuid', 'orchestrator', 'reify']],
         }
-        memory_service, _ = make_memory_service(graphs, rows_by_graph)
+        graphiti, _ = make_graphiti(graphs, rows_by_graph)
 
-        report = await _mod.run(self._args(uuid='target-uuid'), memory_service)
+        report = await _mod.run(self._args(uuid='target-uuid'), graphiti)
 
         assert report['target_uuid'] == 'target-uuid'
         assert report['all_graphs'] == sorted(graphs)
@@ -565,39 +560,38 @@ class TestRun:
         assert report['scope'] == 'single_node'
 
     @pytest.mark.asyncio
-    async def test_uuid_none_falls_back_to_target_node_uuid(self, make_memory_service):
+    async def test_uuid_none_falls_back_to_target_node_uuid(self, make_graphiti):
         """args.uuid=None uses the module's default TARGET_NODE_UUID."""
-        memory_service, _ = make_memory_service(['reify'])
+        graphiti, _ = make_graphiti(['reify'])
 
-        report = await _mod.run(self._args(uuid=None), memory_service)
+        report = await _mod.run(self._args(uuid=None), graphiti)
 
         assert report['target_uuid'] == _mod.TARGET_NODE_UUID
 
     @pytest.mark.asyncio
-    async def test_strictly_read_only(self, make_memory_service):
-        """run() never issues a mutating graph query, memory delete, or
-        edge update."""
+    async def test_strictly_read_only(self, make_graphiti):
+        """run() issues only read-only graph queries; it holds no service to
+        delete a memory or update an edge through."""
         graphs = ['reify', 'dark_factory']
-        memory_service, graph_mocks = make_memory_service(graphs)
+        graphiti, graph_mocks = make_graphiti(graphs)
 
-        await _mod.run(self._args(uuid='some-uuid'), memory_service)
+        await _mod.run(self._args(uuid='some-uuid'), graphiti)
 
         for graph in graph_mocks.values():
             graph.query.assert_not_called()
-        memory_service.delete_memory.assert_not_called()
-        memory_service.update_edge.assert_not_called()
+            graph.ro_query.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_probe_failure_surfaced_in_report_without_aborting_run(self, make_memory_service):
+    async def test_probe_failure_surfaced_in_report_without_aborting_run(self, make_graphiti):
         """A single graph raising on probe does not abort run(): the
         failure is surfaced under report['errors'] and the report is still
         built from the remaining, healthy graphs."""
         graphs = ['reify', 'bad-graph']
         rows_by_graph = {'reify': [['target-uuid', 'orchestrator', 'reify']]}
-        memory_service, graph_mocks = make_memory_service(graphs, rows_by_graph)
+        graphiti, graph_mocks = make_graphiti(graphs, rows_by_graph)
         graph_mocks['bad-graph'].ro_query = AsyncMock(side_effect=RuntimeError('no such graph'))
 
-        report = await _mod.run(self._args(uuid='target-uuid'), memory_service)
+        report = await _mod.run(self._args(uuid='target-uuid'), graphiti)
 
         assert report['errors'] == [{'graph': 'bad-graph', 'error': 'no such graph'}]
         assert len(report['present_in']) == 1
@@ -610,8 +604,8 @@ class TestRun:
 
 class _StubConfig:
     """Lightweight stand-in for FusedMemoryConfig -- main() only needs to
-    be able to construct one and hand it to MemoryService, whose backend
-    reads only its queue budgets."""
+    be able to construct one and hand it to the store factory, whose graph
+    backend reads only its queue budgets."""
 
     def __init__(self, recon_dir):
         self.queue = QueueConfig()
@@ -619,43 +613,47 @@ class _StubConfig:
         self.taskmaster = None
 
 
-class _StubMemoryService:
-    """Lightweight stand-in for MemoryService -- a real .graphiti backend over
-    one empty 'reify' graph, sufficient for run() to complete end-to-end
-    without a live FalkorDB."""
-
-    def __init__(self, config, **_collaborators):
-        self.config = config
-        self.graphiti = GraphitiBackend.with_driver(
-            config, MagicMock(), registered_graph_ids=(),
-            graph_access=FakeGraphAccess({'reify': _make_graph_mock([])}),
-        )
-
-    async def initialize(self):
-        return None
-
-    async def close(self):
-        return None
-
-
 class TestMainCliWiring:
     """Tests for main()/_run_live(): argparse default resolution, --config
-    -> CONFIG_PATH env wiring, and the report being JSON-serialized to
-    stdout. Every other test in this module hits the pure/orchestration
-    core directly via mocks; main() itself -- the thing an operator
-    actually runs -- was previously untested."""
+    -> CONFIG_PATH env wiring, the read-only opening, and the report being
+    JSON-serialized to stdout.
 
-    def _patch_live_deps(self, monkeypatch, tmp_path):
-        monkeypatch.setattr(
-            'fused_memory.config.schema.FusedMemoryConfig', lambda: _StubConfig(tmp_path / 'recon'),
+    The store factory is replaced by one yielding a service double with no
+    backend attribute beside a real graph backend over one empty 'reify'
+    graph, so the run reads only the backend the stores carry."""
+
+    @pytest.fixture
+    def opened(self, monkeypatch, mock_config, make_fake_maintenance_stores) -> list[ServiceOpen]:
+        """Patches the live wiring; the ``open_as`` each store-factory entry used."""
+        monkeypatch.setattr('fused_memory.config.schema.FusedMemoryConfig', lambda: mock_config)
+        graphiti = GraphitiBackend.with_driver(
+            mock_config, MagicMock(), registered_graph_ids=(),
+            graph_access=FakeGraphAccess({'reify': _make_graph_mock([])}),
         )
-        monkeypatch.setattr('fused_memory.services.memory_service.MemoryService', _StubMemoryService)
+        fake = make_fake_maintenance_stores(mock_config, MagicMock(spec=MemoryService), graphiti=graphiti)
+        opened: list[ServiceOpen] = []
 
-    def test_default_uuid_falls_back_to_target_node_uuid_and_prints_json(self, monkeypatch, tmp_path, capsys):
+        @asynccontextmanager
+        async def opener(config_path=None, *, config=None, open_as=ServiceOpen.FULL, recon_ledger=None):
+            opened.append(open_as)
+            async with fake(config_path, config=config, open_as=open_as) as stores:
+                yield stores
+
+        monkeypatch.setattr('fused_memory.maintenance._utils.maintenance_stores', opener)
+        return opened
+
+    def test_the_run_opens_the_stores_read_only(self, monkeypatch, opened):
+        monkeypatch.setattr(sys, 'argv', ['investigate_cross_graph_duplication.py'])
+
+        assert _mod.main() == 0
+        assert opened == [ServiceOpen.READS]
+
+    def test_default_uuid_falls_back_to_target_node_uuid_and_prints_json(
+        self, monkeypatch, capsys, opened,
+    ):
         """No --uuid on argv -> argparse's own default (TARGET_NODE_UUID)
         flows through end-to-end, and stdout is valid JSON matching the
         report shape."""
-        self._patch_live_deps(monkeypatch, tmp_path)
         monkeypatch.setattr(sys, 'argv', ['investigate_cross_graph_duplication.py'])
 
         rc = _mod.main()
@@ -667,9 +665,10 @@ class TestMainCliWiring:
         assert 'verdict' in report
         assert 'scope' in report
 
-    def test_uuid_flag_overrides_default(self, monkeypatch, tmp_path, capsys):
+    def test_uuid_flag_overrides_default(
+        self, monkeypatch, capsys, opened,
+    ):
         """--uuid on argv overrides the TARGET_NODE_UUID default end-to-end."""
-        self._patch_live_deps(monkeypatch, tmp_path)
         monkeypatch.setattr(
             sys, 'argv',
             ['investigate_cross_graph_duplication.py', '--uuid', 'custom-uuid'],
@@ -680,10 +679,11 @@ class TestMainCliWiring:
         report = json.loads(capsys.readouterr().out)
         assert report['target_uuid'] == 'custom-uuid'
 
-    def test_config_flag_sets_config_path_env_var(self, monkeypatch, tmp_path, capsys):
+    def test_config_flag_sets_config_path_env_var(
+        self, monkeypatch, capsys, opened,
+    ):
         """--config <path> sets os.environ['CONFIG_PATH'] before the live
         config/MemoryService are constructed."""
-        self._patch_live_deps(monkeypatch, tmp_path)
         monkeypatch.delenv('CONFIG_PATH', raising=False)
         monkeypatch.setattr(
             sys, 'argv',
@@ -698,8 +698,8 @@ class TestMainCliWiring:
 
 
 class _UnopenableMemoryService:
-    """A store whose open fails the way ``MemoryService.initialize`` measurably
-    does when it cannot create ``config.queue.data_dir``."""
+    """A store whose read-only open fails the way ``MemoryService.initialize``
+    measurably does when it cannot create ``config.queue.data_dir``."""
 
     instances: list[_UnopenableMemoryService] = []
 
@@ -707,7 +707,7 @@ class _UnopenableMemoryService:
         self.closed = False
         type(self).instances.append(self)
 
-    async def initialize(self):
+    async def initialize_for_reads(self):
         raise PermissionError(errno.EACCES, 'Permission denied', '/unwritable/queue-data')
 
     async def close(self):
@@ -721,7 +721,9 @@ class TestAStoreThatCannotBeOpened:
     reported as "cannot write to stdout".
     """
 
-    def test_is_a_run_failure_naming_the_store_not_stdout(self, monkeypatch, tmp_path, capsys, caplog):
+    def test_is_a_run_failure_naming_the_store_not_stdout(
+        self, monkeypatch, tmp_path, capsys, caplog, stub_maintenance_backends,
+    ):
         monkeypatch.setattr(_UnopenableMemoryService, 'instances', [])
         monkeypatch.setattr(
             'fused_memory.config.schema.FusedMemoryConfig', lambda: _StubConfig(tmp_path / 'recon'),

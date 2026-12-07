@@ -235,15 +235,15 @@ def build_investigation_report(
 # Orchestration
 # ---------------------------------------------------------------------------
 
-async def run(args: Any, memory_service: Any) -> dict:
+async def run(args: Any, graphiti: Any) -> dict:
     """Enumerate GRAPH.LIST, detect collisions, probe the target uuid, and
-    build the investigation report. Strictly read-only: never issues a
-    mutating graph query, memory delete, or edge update."""
-    graphs = await memory_service.graphiti.list_graphs()
+    build the investigation report. Strictly read-only: it holds only the
+    graph backend, and issues no mutating graph query."""
+    graphs = await graphiti.list_graphs()
     collision_result = detect_collision_groups(graphs)
     uuid = getattr(args, 'uuid', None) or TARGET_NODE_UUID
     errors: list[dict] = []
-    presence = await probe_node_across_graphs(memory_service.graphiti, uuid, graphs, errors=errors)
+    presence = await probe_node_across_graphs(graphiti, uuid, graphs, errors=errors)
     verdict = classify_config_routing(collision_result, presence)
     return build_investigation_report(uuid, graphs, presence, collision_result, verdict, errors=errors)
 
@@ -253,7 +253,7 @@ async def run(args: Any, memory_service: Any) -> dict:
 # ---------------------------------------------------------------------------
 
 def main() -> int:
-    """Parse CLI args, build a live MemoryService, and run the investigation."""
+    """Parse CLI args, open the live stores read-only, and run the investigation."""
     logging.basicConfig(
         level=logging.INFO,
         format='%(asctime)s %(name)s %(levelname)s %(message)s',
@@ -280,12 +280,14 @@ def main() -> int:
 
     async def _run_live() -> int:
         from fused_memory.config.schema import FusedMemoryConfig
-        from fused_memory.maintenance._utils import maintenance_service
+        from fused_memory.maintenance._utils import ServiceOpen, maintenance_stores
 
         config = FusedMemoryConfig()
         async with contextlib.AsyncExitStack() as stack:
             try:
-                _, memory = await stack.enter_async_context(maintenance_service(config=config))
+                stores = await stack.enter_async_context(
+                    maintenance_stores(config=config, open_as=ServiceOpen.READS),
+                )
             except OSError as exc:
                 # Only the store open is converted; see
                 # shared/src/shared/cli_boundary.py::run_cli.
@@ -294,7 +296,7 @@ def main() -> int:
                     type(exc).__name__, exc,
                 )
                 return EXIT_RUN_FAILED
-            report = await run(args, memory)
+            report = await run(args, stores.graphiti)
         print(json.dumps(report, indent=2, default=str))
         return 0
 
