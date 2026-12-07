@@ -36,7 +36,7 @@ from orchestrator.sentinel_l1 import (
     resolve_sentinel_l1,
 )
 from orchestrator.slot_lease import await_listing, culprit, suspended_slot_tasks
-from orchestrator.strict_event_reads import EventReadError, TaskEvent, latest_task_event
+from orchestrator.strict_event_reads import EventReadError, TaskEvent, task_event_reader
 from orchestrator.workflow_types import WorkflowState
 
 if TYPE_CHECKING:
@@ -151,13 +151,14 @@ def stall_sentinel(task_id: str) -> str:
 def _read_slot_events(
     db_path: str | os.PathLike[str], run_id: str, task_ids: Collection[str],
 ) -> dict[str, SlotEvents]:
-    return {
-        task_id: SlotEvents(
-            last=latest_task_event(db_path, run_id, task_id, exclude=(EventType.workflow_progress_stalled,)),
-            last_phase_enter=latest_task_event(db_path, run_id, task_id, only=EventType.phase_enter),
-        )
-        for task_id in task_ids
-    }
+    with task_event_reader(db_path) as reader:
+        return {
+            task_id: SlotEvents(
+                last=reader.latest_task_event(run_id, task_id, exclude=(EventType.workflow_progress_stalled,)),
+                last_phase_enter=reader.latest_task_event(run_id, task_id, only=EventType.phase_enter),
+            )
+            for task_id in task_ids
+        }
 
 
 def _where(phase: WorkflowState | None) -> str:

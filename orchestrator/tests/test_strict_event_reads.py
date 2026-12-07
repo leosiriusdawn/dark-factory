@@ -16,6 +16,7 @@ from orchestrator.strict_event_reads import (
     EventReadError,
     TaskEvent,
     latest_task_event,
+    task_event_reader,
     task_ids_with_event,
 )
 
@@ -142,3 +143,35 @@ class TestLatestTaskEvent:
 
         with pytest.raises(EventReadError, match="task '10'"):
             latest_task_event(db, 'this-run', '10')
+
+
+class TestTaskEventReader:
+    def test_every_read_of_one_reader_answers_from_one_snapshot(self, db):
+        store = EventStore(db, run_id='this-run')
+        store.emit(EventType.phase_enter, task_id='10', phase='plan', data={})
+
+        with task_event_reader(db) as reader:
+            first = reader.latest_task_event('this-run', '10')
+            store.emit(EventType.invocation_end, task_id='10', phase='plan', role='architect', data={})
+            again = reader.latest_task_event('this-run', '10', exclude={EventType.phase_enter})
+
+        assert first is not None
+        assert first.event_type == 'phase_enter'
+        assert again is None
+        latest = latest_task_event(db, 'this-run', '10')
+        assert latest is not None
+        assert latest.event_type == 'invocation_end'
+
+    @pytest.mark.parametrize('spelling', [Path, str])
+    def test_a_missing_store_raises_naming_it_and_is_not_created(self, db, spelling):
+        with pytest.raises(EventReadError, match=re.escape(str(db))), task_event_reader(spelling(db)):
+            pass
+
+        assert list(db.parent.iterdir()) == []
+
+    def test_a_corrupt_store_raises_on_read(self, db):
+        EventStore(db, run_id='this-run')
+        db.write_bytes(b'not a database ' * 64)
+
+        with pytest.raises(EventReadError, match='not a database'), task_event_reader(db) as reader:
+            reader.latest_task_event('this-run', '10')
