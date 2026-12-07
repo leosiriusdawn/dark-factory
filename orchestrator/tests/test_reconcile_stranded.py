@@ -3439,9 +3439,6 @@ _PURE_GATE_METADATA = {
 def _blocked_gate_on_main(harness: Harness, tid: str) -> None:
     """Wire *tid* as a blocked pure gate whose ``task/<tid>`` branch is an ancestor of main."""
     harness.git_ops.is_ancestor = AsyncMock(return_value=True)  # type: ignore[attr-defined]
-    harness.scheduler.get_statuses.return_value = (  # type: ignore[attr-defined]
-        {tid: 'blocked'}, None,
-    )
     harness.scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
         return_value={'status': 'blocked', 'metadata': dict(_PURE_GATE_METADATA)},
     )
@@ -3458,9 +3455,9 @@ async def test_blocked_deterministic_gate_with_branch_on_main_is_not_marked_done
     _blocked_gate_on_main(harness, '11739')
 
     with caplog.at_level(logging.WARNING, logger='orchestrator.harness'):
-        changed = await harness._reconcile_stranded_in_progress()
+        result = await _reconcile_stranded(harness, '11739', 'blocked')
 
-    assert changed == 0
+    assert result is None
     harness.scheduler.mark_done.assert_not_awaited()  # type: ignore[attr-defined]
     harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
     assert any(
@@ -3485,7 +3482,7 @@ async def test_blocked_deterministic_gate_on_main_keeps_its_relaxable_escalation
     )
     queue.submit(seeded)
 
-    await harness._reconcile_stranded_in_progress()
+    await _reconcile_stranded(harness, '11739', 'blocked')
 
     harness.scheduler.mark_done.assert_not_awaited()  # type: ignore[attr-defined]
     harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
