@@ -19,7 +19,7 @@ from fused_memory.reconciliation.known_projects_section import (
     KNOWN_PROJECTS_HEADER,
     render_known_projects_section,
 )
-from fused_memory.reconciliation.stages.task_knowledge_sync import IntegrityCheck
+from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 
 THREE_PROJECTS = {
     'reify': '/home/leo/src/reify',

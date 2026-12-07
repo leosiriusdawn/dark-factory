@@ -4,7 +4,8 @@ Verifies the following cleanup:
   - queue_service.py deleted from fused_memory.services
   - fused_memory.services.__init__ no longer exports QueueService
   - orchestrator.protocols module deleted
-  - fused_memory.reconciliation.stages.integrity_check shim deleted
+  - fused_memory.reconciliation.stages.integrity_check is no longer a shim: it
+    is IntegrityCheck's own home, and task_knowledge_sync re-exports nothing (task 9743)
   - fused_memory.server.storm_counter shim deleted (task 6547)
   - fused_memory.backends.__init__ no longer re-exports GraphitiBackend / Mem0Backend
 
@@ -70,17 +71,25 @@ class TestOrchestratorProtocolsRemoved:
         )
 
 
-class TestIntegrityCheckShimRemoved:
-    """Assert the integrity_check.py re-export shim has been deleted."""
+class TestIntegrityCheckHasItsOwnModule:
+    """Assert IntegrityCheck is defined in stages/integrity_check.py, not re-exported (task 9743)."""
 
-    def test_integrity_check_shim_not_importable(self):
-        """fused_memory.reconciliation.stages.integrity_check should not exist."""
-        spec = importlib.util.find_spec(
+    def test_integrity_check_is_defined_in_its_own_module(self):
+        """The class lives in stages.integrity_check rather than being re-exported there."""
+        from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
+
+        assert IntegrityCheck.__module__ == (
             "fused_memory.reconciliation.stages.integrity_check"
         )
-        assert spec is None, (
-            "fused_memory.reconciliation.stages.integrity_check still exists — "
-            "delete the shim file"
+
+    def test_stage2_module_does_not_re_export_integrity_check(self):
+        """stages.task_knowledge_sync no longer carries IntegrityCheck under any form."""
+        task_knowledge_sync = importlib.import_module(
+            "fused_memory.reconciliation.stages.task_knowledge_sync"
+        )
+        assert not hasattr(task_knowledge_sync, "IntegrityCheck"), (
+            "stages.task_knowledge_sync still exposes IntegrityCheck — its home is "
+            "stages/integrity_check.py and the Stage-2 module re-exports nothing"
         )
 
 

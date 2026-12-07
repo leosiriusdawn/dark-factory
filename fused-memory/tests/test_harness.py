@@ -65,8 +65,8 @@ from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.reconciliation.harness import BacklogIterator
 from fused_memory.reconciliation.known_projects_section import render_known_projects_section
 from fused_memory.reconciliation.stages.base import BaseStage
+from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
-from fused_memory.reconciliation.stages.task_knowledge_sync import IntegrityCheck
 from fused_memory.reconciliation.task_filter import (
     ACTIVE_TASK_TREE_HEADER,
     TaskTreeUnavailableReason,
@@ -17150,7 +17150,7 @@ async def test_run_full_cycle_injects_filtered_task_tree_into_integrity_check(
     tree that Stage 1/2 receive.
     """
     from fused_memory.models.reconciliation import StageReport
-    from fused_memory.reconciliation.stages.task_knowledge_sync import IntegrityCheck
+    from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
     from fused_memory.reconciliation.task_filter import FilteredTaskTree
 
     await event_buffer.push(_make_event_with_root())

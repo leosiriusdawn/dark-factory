@@ -98,13 +98,13 @@ from fused_memory.reconciliation.stage_report_format import (
     format_flagged_items,
 )
 from fused_memory.reconciliation.stages.base import BaseStage, RequiredSection
+from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 from fused_memory.reconciliation.stages.task_knowledge_sync import (
     _FLAG_FOR_STAGE2_GC_SWEEP_SOURCE,
     _FLAG_FOR_STAGE2_MEM0_MAX_AGE_DAYS,
     _FLAG_FOR_STAGE2_TASKLESS_MAX_AGE_DAYS,
     STAGE1_FLAG_MARKER_MEM0_MAX_AGE_DAYS,
-    IntegrityCheck,
     TaskKnowledgeSync,
     _git_show_name_only,
     _needs_hint_attention,
