@@ -117,7 +117,12 @@ from escalation.models import (
 )
 from escalation.note_to_file import file_note_to_file, note_to_file_refusal
 from escalation.pins import classify_pins
-from escalation.policy_gate import identity_resolve_refusal, perform_claim, queue_kind_of
+from escalation.policy_gate import (
+    identity_resolve_refusal,
+    perform_claim,
+    queue_kind_of,
+    residue_close_refusal,
+)
 from escalation.project_root_guard import ProjectRootGuard
 from escalation.queue import (
     AmendmentOutcome,
@@ -2746,7 +2751,8 @@ def create_server(
         (``park_on_info``, via ``_park_on_info_refusal``; ``park`` only, on an
         info-severity target, because an info record never pins its task,
         pins.py link 1) → park's early return → the declared-pin gate
-        (``declared_pin_refused``) → the abandon pre-flight (the
+        (``declared_pin_refused``) → the residue gate
+        (``cancel_children_residue_requires_late_disposition``) → the abandon pre-flight (the
         ``cancel_children_*`` refusals above; ``abandon`` of a pending record
         only) → the level-2 class refusal
         (``resolution_class_required``), raised inside ``queue.resolve``. A
@@ -2833,6 +2839,14 @@ def create_server(
         gates learns about the capability and legality problems first.  None
         of them mutates the record, so the ordering is an error-reporting
         precedence only.
+
+        **Residue gate** (task 12940).  The auto-watcher and executor identities
+        (``authority.RESIDUE_CLOSE_FORBIDDEN``) are refused any resume, restart,
+        abandon or close_only when the target or any pending cascade member
+        carries a non-empty ``cancel_children``: neither seat can run
+        ``/cancel-with-children <parent> --late``.  Header-less callers and the
+        coordinator are unaffected.  The payload is
+        ``escalation/src/escalation/policy_gate.py::residue_close_refusal``'s.
 
         NOTE: resolve_issue itself writes no task status — this call changes
         only the escalation record. The orchestrator harness applies the
@@ -3080,6 +3094,11 @@ def create_server(
                     for d in blocked
                 ],
             }
+
+        # After park's early return and before queue.resolve for the declared-pin gate's
+        # reasons; `candidates` carries the pending members the cascade would close.
+        if (refusal := residue_close_refusal(identity, candidates)) is not None:
+            return refusal
 
         # ABANDON PRE-FLIGHT (plans/cancel-with-children-prd.md §4.12 step 2): after
         # the declared-pin gate and before queue.resolve, for the declared-pin gate's
