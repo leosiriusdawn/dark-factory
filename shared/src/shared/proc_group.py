@@ -300,7 +300,7 @@ def _display_cmdline(entry: Path) -> str:
     return argv
 
 
-def process_cmdline(pid: int) -> str:
+def process_display_cmdline(pid: int) -> str:
     """The display argv of *pid*: ``?`` unreadable, ``(empty)`` no argv, truncated."""
     return _display_cmdline(_PROC_ROOT / str(pid))
 

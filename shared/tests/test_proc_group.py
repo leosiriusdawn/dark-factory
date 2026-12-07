@@ -30,7 +30,7 @@ from shared.proc_group import (
     cpu_ticks_under_path,
     parse_start_ticks,
     pid_running,
-    process_cmdline,
+    process_display_cmdline,
     process_group_members,
     process_group_terminated,
     read_cpu_ticks,
@@ -1417,7 +1417,7 @@ class TestSnapshotProcessGroup:
 
 
 class TestProcessCmdline:
-    """process_cmdline renders one pid's argv for a diagnostic message."""
+    """process_display_cmdline renders one pid's argv for a diagnostic message."""
 
     def _proc_root(self, monkeypatch, tmp_path: Path) -> Path:
         proc_root = tmp_path / 'proc'
@@ -1430,19 +1430,19 @@ class TestProcessCmdline:
         entry.mkdir()
         (entry / 'cmdline').write_bytes(b'sleep\x003517\x00')
 
-        assert process_cmdline(4242) == 'sleep 3517'
+        assert process_display_cmdline(4242) == 'sleep 3517'
 
     def test_a_pid_with_no_proc_entry_renders_unreadable(self, monkeypatch, tmp_path):
         self._proc_root(monkeypatch, tmp_path)
 
-        assert process_cmdline(4242) == '?'
+        assert process_display_cmdline(4242) == '?'
 
     def test_an_empty_cmdline_renders_no_argv(self, monkeypatch, tmp_path):
         entry = self._proc_root(monkeypatch, tmp_path) / '4242'
         entry.mkdir()
         (entry / 'cmdline').write_bytes(b'')
 
-        assert process_cmdline(4242) == '(empty)'
+        assert process_display_cmdline(4242) == '(empty)'
 
 
 class TestScanProcessGroupsUnderPath:
