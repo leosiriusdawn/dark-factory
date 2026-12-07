@@ -115,13 +115,17 @@ ROLE_LEVEL_ALLOWLIST: dict[str, frozenset[int]] = {
     EXECUTOR_IDENTITY: frozenset({0, 1, 2}),
 }
 
-# Identities refused when they assert ruled_by_human=True: neither seat is a
-# human (plans/instruments-honesty-prd.md decision 9).
-RULED_BY_HUMAN_FORBIDDEN: frozenset[str] = frozenset({_WATCHER_AUTO_IDENTITY, EXECUTOR_IDENTITY})
+# The identified automated seats. The policies below that refuse them are
+# denylists and fail open, so a new rotation identity must join this set.
+AUTOMATED_SEATS: frozenset[str] = frozenset({_WATCHER_AUTO_IDENTITY, EXECUTOR_IDENTITY})
 
-# Neither seat can run `/cancel-with-children <parent> --late`, the only disposition of a
-# residue record's children (plans/cancel-with-children-prd.md §4.11, D8).
-RESIDUE_CLOSE_FORBIDDEN: frozenset[str] = frozenset({_WATCHER_AUTO_IDENTITY, EXECUTOR_IDENTITY})
+# Identities refused when they assert ruled_by_human=True: no automated seat is
+# a human (plans/instruments-honesty-prd.md decision 9).
+RULED_BY_HUMAN_FORBIDDEN: frozenset[str] = AUTOMATED_SEATS
+
+# No automated seat can run `/cancel-with-children <parent> --late`, the only disposition
+# of a residue record's children (plans/cancel-with-children-prd.md §4.11, D8).
+RESIDUE_CLOSE_FORBIDDEN: frozenset[str] = AUTOMATED_SEATS
 
 
 def residue_close_blockers(identity: str | None, records: Iterable[Escalation]) -> tuple[Escalation, ...]:

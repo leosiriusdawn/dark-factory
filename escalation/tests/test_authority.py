@@ -47,6 +47,7 @@ from escalation.authority import (
     REVERSIBILITY_WAIVED_ACTIONS,
     REVERSIBLE_POLICY_ACTIONS,
     ROLE_LEVEL_ALLOWLIST,
+    RULED_BY_HUMAN_FORBIDDEN,
     ClassSwitch,
     IllegalClassTransition,
     PolicyAction,
@@ -1292,6 +1293,12 @@ class TestResidueCloseBlockers:
         assert self.WATCHER in ROLE_LEVEL_ALLOWLIST
         assert {self.WATCHER, EXECUTOR_IDENTITY} <= RESIDUE_CLOSE_FORBIDDEN
         assert COORDINATOR_IDENTITY not in RESIDUE_CLOSE_FORBIDDEN
+
+    @pytest.mark.parametrize('identity', sorted(ROLE_LEVEL_ALLOWLIST))
+    def test_every_rotation_identity_is_refused_by_both_automated_seat_policies(self, identity: str) -> None:
+        """Both policies are denylists, so a rotation identity missing from one would pass its gate."""
+        assert identity in RESIDUE_CLOSE_FORBIDDEN
+        assert identity in RULED_BY_HUMAN_FORBIDDEN
 
     @pytest.mark.parametrize('identity', (WATCHER, EXECUTOR_IDENTITY))
     def test_a_forbidden_seat_is_blocked_by_a_pending_residue(self, identity: str) -> None:
