@@ -5,6 +5,7 @@ from __future__ import annotations
 from os.path import commonprefix
 
 import pytest
+from shared.elision import elision_marker
 
 from orchestrator.triage_text import (
     CAUSE_CHARS,
@@ -17,7 +18,6 @@ from orchestrator.triage_text import (
     clip_summary,
     tail_passage,
 )
-from shared.elision import elision_marker
 
 HEAD_CLIPS = [
     pytest.param(clip_summary, SUMMARY_CHARS, id='summary'),
