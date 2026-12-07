@@ -42,10 +42,18 @@ def _ledger(tmp_path: Path) -> Path:
     return db_path
 
 
-def _seeded(tmp_path: Path, **overrides) -> Path:
+def _seeded(
+    tmp_path: Path,
+    *,
+    owner_task_id: str | None = OWNER,
+    open_count: int = 1,
+    resolved_at: str | None = None,
+) -> Path:
     db_path = _ledger(tmp_path)
-    seed_debt(db_path, **({'test_id': TEST_ID, 'opened_at': OPENED, 'owner_task_id': OWNER}
-                          | overrides))
+    seed_debt(
+        db_path, test_id=TEST_ID, opened_at=OPENED, owner_task_id=owner_task_id,
+        open_count=open_count, resolved_at=resolved_at,
+    )
     return db_path
 
 
