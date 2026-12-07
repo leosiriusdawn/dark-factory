@@ -1,8 +1,9 @@
 """The one process-wide interception of side-effecting entry points, delivering typed calls to listeners.
 
-What is intercepted, and the rules a call is delivered by: ``docs/test-cost-classes.md``
-§ "What the raiser intercepts". STDLIB ONLY, and imports neither plugin that listens
-to it (``df_pytest_cost_class.py``, ``df_verify_cache_plugin.py``).
+``_ENTRY_POINTS`` is the full list of what is intercepted. The rules a call is
+delivered by: ``docs/test-cost-classes.md`` § "What the raiser intercepts". STDLIB
+ONLY, and imports neither plugin that listens to it (``df_pytest_cost_class.py``,
+``df_verify_cache_plugin.py``).
 """
 from __future__ import annotations
 
@@ -115,7 +116,12 @@ class Read:
 
 @dataclass(frozen=True)
 class SourceLines:
-    """A ``linecache`` lookup of *filename*, which may name no file (``'<string>'``)."""
+    """A ``linecache`` lookup of *filename*, which may name no file (``'<string>'``).
+
+    Its own kind because linecache reads through tokenize's import-time ``open``, or
+    answers from its cache, so ``inspect.getsource`` of a body the test never calls is
+    seen only here (pinned in ``orchestrator/tests/test_verify_cache_plugin.py``).
+    """
 
     filename: str
 
@@ -283,13 +289,25 @@ def _stat(path: Any, *_: Any, dir_fd: int | None = None, **__: Any) -> Stat | No
 @dataclass(frozen=True)
 class _EntryPoint:
     """One wrapped attribute: the kind of call it makes, how its arguments parse into one,
-    and whether the call is delivered after the original returns rather than before it."""
+    and whether the call is delivered after the original returns rather than before it.
+    *accepts* is the signature the arguments must bind to, when it is not *parse*'s own."""
 
     owner: object
     attribute: str
     kind: type
     parse: Parse
     after: bool = False
+    accepts: inspect.Signature | None = field(default=None, compare=False)
+
+    def binds(self, args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> bool:
+        try:
+            (self.accepts or _signature(self.parse)).bind(*args, **kwargs)
+        except TypeError:
+            return False
+        return True
+
+
+_signature = functools.cache(inspect.signature)
 
 
 #: Python 3.13's glob._StringGlobber binds os.scandir at class definition,
@@ -301,7 +319,7 @@ _GLOBBER: type = getattr(glob, '_StringGlobber', object)
 #: Popen row covers it; asyncio.create_subprocess_* stay unwrapped because
 #: orchestrator/tests/_spawn_seam_guard.py fails a test whose seam identity moves.
 _ENTRY_POINTS: tuple[_EntryPoint, ...] = (
-    _EntryPoint(subprocess.Popen, '_execute_child', Spawn, _popen_spawn),
+    _EntryPoint(subprocess.Popen, '_execute_child', Spawn, _popen_spawn, accepts=_EXECUTE_CHILD_SIGNATURE),
     _EntryPoint(os, 'system', Spawn, _system_spawn),
     _EntryPoint(os, 'posix_spawn', Spawn, _posix_spawn),
     _EntryPoint(os, 'posix_spawnp', Spawn, _posix_spawn),
@@ -427,7 +445,7 @@ def _wrapped(original: Callable[..., Any], entry: _EntryPoint) -> Callable[..., 
         async def delivering_coroutine(*args: Any, **kwargs: Any) -> Any:
             listeners = _REGISTRY.by_kind.get(kind)
             if listeners and not _THREAD.dispatching and kind not in _THREAD.running:
-                _deliver(entry.parse, listeners, args, kwargs, sys._getframe(1))
+                _deliver(entry, listeners, args, kwargs, sys._getframe(1))
             return await original(*args, **kwargs)
         return delivering_coroutine
 
@@ -439,30 +457,33 @@ def _wrapped(original: Callable[..., Any], entry: _EntryPoint) -> Callable[..., 
             return original(*args, **kwargs)
         frame = sys._getframe(1)
         if not entry.after:
-            _deliver(entry.parse, listeners, args, kwargs, frame)
+            _deliver(entry, listeners, args, kwargs, frame)
         _THREAD.running = running | {kind}
         try:
             result = original(*args, **kwargs)
         finally:
             _THREAD.running = running
         if entry.after:
-            _deliver(entry.parse, listeners, args, kwargs, frame)
+            _deliver(entry, listeners, args, kwargs, frame)
         return result
     return delivering
 
 
 def _deliver(
-    parse: Parse, listeners: tuple[Listener, ...], args: tuple[Any, ...], kwargs: Mapping[str, Any],
+    entry: _EntryPoint, listeners: tuple[Listener, ...], args: tuple[Any, ...], kwargs: Mapping[str, Any],
     frame: FrameType | None,
 ) -> None:
     """Parse the call and hand it to every listener with this thread marked dispatching,
-    then raise the first listener's exception. Arguments the parser cannot take are
-    left for the original to refuse."""
+    then raise the first listener's exception. Arguments that do not bind to the entry
+    point's signature are left for the original to refuse; any other parser failure
+    propagates, so a parser defect is never a silently unobserved call."""
     _THREAD.dispatching = True
     try:
         try:
-            call = parse(*args, **kwargs)
+            call = entry.parse(*args, **kwargs)
         except TypeError:
+            if entry.binds(args, kwargs):
+                raise
             return
         if call is None:
             return

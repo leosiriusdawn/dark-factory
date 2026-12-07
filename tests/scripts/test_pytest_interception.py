@@ -16,6 +16,7 @@ import socket
 import subprocess
 import sys
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from types import FrameType
 
@@ -61,6 +62,13 @@ class TestKindsAndFields:
         assert spawn.args == ('true',)
         assert spawn.shell is False
         assert spawn.cwd == str(tmp_path)
+
+    def test_arguments_the_original_refuses_are_delivered_to_no_one(self) -> None:
+        recorded: Recorded = []
+        exists: Callable[..., bool] = os.path.exists
+        with interception.listening({interception.Probe}, _recorder(recorded)), pytest.raises(TypeError):
+            exists()
+        assert recorded == []
 
     def test_a_probe_listener_hears_nothing_of_a_spawn(self, tmp_path: Path) -> None:
         recorded: Recorded = []
@@ -183,36 +191,43 @@ class TestLifetimeAndThreads:
         source = tmp_path / 'read-by-a-worker'
         source.write_text('x')
         entered, released = threading.Event(), threading.Event()
-        reads: Recorded = []
+        read_while_blocked: list[bool] = []
 
         def blocking(call: object, frame: FrameType | None) -> None:
             entered.set()
-            released.wait(timeout=10)
+            released.wait()
+
+        def note_the_read(call: object, frame: FrameType | None) -> None:
+            if isinstance(call, interception.Read) and os.fsdecode(call.path) == str(source):
+                read_while_blocked.append(entered.is_set() and not released.is_set())
 
         def worker() -> None:
-            entered.wait(timeout=10)
+            entered.wait()
             try:
                 source.read_text()
             finally:
                 released.set()
 
-        thread = threading.Thread(target=worker)
+        thread = threading.Thread(target=worker, daemon=True)
         with (
             interception.listening({interception.Probe}, blocking),
-            interception.listening({interception.Read}, _recorder(reads)),
+            interception.listening({interception.Read}, note_the_read),
         ):
             thread.start()
             os.path.exists(tmp_path)
             thread.join()
-        read = [os.fsdecode(call.path) for call in _calls(reads, interception.Read)
-                if isinstance(call, interception.Read)]
-        assert str(source) in read
+        assert read_while_blocked == [True]
 
 
 def test_a_wrapped_os_stat_keeps_its_capabilities(tmp_path: Path) -> None:
-    with interception.listening({interception.Stat}, _recorder([])):
+    recorded: Recorded = []
+    with interception.listening({interception.Stat}, _recorder(recorded)):
+        os.stat(tmp_path)
         assert os.stat in os.supports_follow_symlinks
         assert os.stat in os.supports_dir_fd
+    assert [call for call, _ in recorded if isinstance(call, interception.Stat) and call.path == tmp_path] == [
+        interception.Stat(tmp_path),
+    ]
 
 
 class TestConnectEndpoint:

@@ -68,7 +68,11 @@ test:
 Every row is an entry point of `df_pytest_interception.py`, the one
 interception layer that this raiser and the verify-result cache's per-test
 observer both listen to. Each entry point is wrapped once per process, the
-first time a listener asks for its kind, and never unwrapped. A call made on a
+first time a listener asks for its kind, and never unwrapped: a test that calls
+`listen` installs the wrappers of its kinds for the rest of that worker's
+session, and a monkeypatch active at that moment is captured as the original.
+Arguments that do not bind to an entry point's signature are left for the
+original to refuse; any other parser failure propagates. A call made on a
 thread while the layer parses a call or runs any listener there (any plugin's
 bookkeeping) is delivered to no one. A call nested inside an entry point of the
 same kind is part of that call: `subprocess.run` is one spawn, not also the
