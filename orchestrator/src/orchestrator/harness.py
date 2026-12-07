@@ -14345,6 +14345,7 @@ class Harness:
             escalations=self._escalation_queue,
             reconcile_landing=self._reconcile_landing,
             merge_halt=self._merge_worker,
+            in_flight=self._merge_inflight_registry,
             event_store=self.event_store,
             holds=holds,
             stopping=lambda: self.draining,

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -28,6 +28,7 @@ from orchestrator.merge_lane import (
     InFlightMergeRegistry,
     MergeBlockCategory,
     MergeOutcome,
+    QueuedBranch,
     WaiterRecord,
 )
 from orchestrator.recovered_merge_owner import RecoveredMergeOwner, Settled
@@ -94,12 +95,29 @@ class FakeMergeHalt:
         self.is_wip_halted = False
         self.unhalt_reasons.append(reason)
 
+    def unhalt_all_lanes(self, reason: str | None = None) -> None:
+        self.is_wip_halted = False
+        self.halt_owner_esc_id = None
+
+    def halt_for_wip(self, reason: str) -> None:
+        self.is_wip_halted = True
+        self.halt_owner_esc_id = None
+
+
+def _unhalt_when_its_owner_resolves(halt: FakeMergeHalt) -> Callable[[Escalation], None]:
+    """The halt rule of ``harness.py::Harness._on_escalation_resolved``."""
+    def on_resolved(esc: Escalation) -> None:
+        if esc.status != 'pending' and halt.is_halt_owner(esc.id):
+            halt.unhalt_wip()
+    return on_resolved
+
 
 @dataclass(frozen=True)
 class Request:
     result: asyncio.Future
     task_id: str = _TID
     request_id: str = _REQUEST_ID
+    branch: QueuedBranch = QueuedBranch.parse(_TID, 'task/')
 
 
 @dataclass
@@ -123,10 +141,13 @@ def reconcile_landing() -> AsyncMock:
 def _owner(
     store: FakeTaskStore, queue: EscalationQueue, reconcile_landing: AsyncMock,
     event_store: MagicMock | None = None, *, merge_halt: FakeMergeHalt | None = None,
+    in_flight: InFlightMergeRegistry | None = None,
 ) -> RecoveredMergeOwner:
     return RecoveredMergeOwner(
         tasks=store, escalations=queue, reconcile_landing=reconcile_landing,
-        merge_halt=merge_halt, event_store=event_store,
+        merge_halt=merge_halt,
+        in_flight=in_flight if in_flight is not None else InFlightMergeRegistry(),
+        event_store=event_store,
     )
 
 
@@ -351,6 +372,34 @@ async def _workflow_attached_to(
     ))
 
 
+def _adopt_as_recovered(
+    owner: RecoveredMergeOwner, registry: InFlightMergeRegistry, request: Request,
+) -> list[asyncio.Task[Settled]]:
+    """Acquire *request*'s slot as journal recovery does, then adopt it; its settles, once scheduled."""
+    registry.acquire(_TID, _TID, request.result, request_id=_REQUEST_ID, source='recovery')
+    settles: list[asyncio.Task[Settled]] = []
+    owner.adopt(
+        [request], schedule=lambda coro, *, label: settles.append(asyncio.create_task(coro)),
+    )
+    return settles
+
+
+async def _finalize(
+    request: Request, outcome: MergeOutcome, settles: list[asyncio.Task[Settled]],
+) -> Settled:
+    request.result.set_result(outcome)
+    await asyncio.sleep(0)
+    [settle] = settles
+    return await settle
+
+
+async def _settle_adopted(
+    owner: RecoveredMergeOwner, registry: InFlightMergeRegistry, request: Request,
+    outcome: MergeOutcome,
+) -> Settled:
+    return await _finalize(request, outcome, _adopt_as_recovered(owner, registry, request))
+
+
 @pytest.mark.asyncio
 class TestHaltOutcomeOwnsTheMergeHalt:
     @pytest.mark.parametrize('status', sorted(_HALT_OUTCOMES))
@@ -426,21 +475,48 @@ class TestHaltOutcomeOwnsTheMergeHalt:
         assert store.writes == []
 
     @pytest.mark.parametrize('status', sorted(_HALT_OUTCOMES))
-    async def test_a_held_task_is_left_to_its_workflow(
+    async def test_a_held_task_no_workflow_attached_to_gets_one_halt_owning_record(
         self, queue: EscalationQueue, reconcile_landing: AsyncMock, status: str,
     ) -> None:
         store = FakeTaskStore('in-progress', held=True)
         halt = FakeMergeHalt()
+        registry = InFlightMergeRegistry()
+        owner = _owner(store, queue, reconcile_landing, merge_halt=halt, in_flight=registry)
 
-        settled = await _owner(store, queue, reconcile_landing, merge_halt=halt).settle(
-            _request(), _HALT_OUTCOMES[status],
-        )
+        settled = await _settle_adopted(owner, registry, _request(), _HALT_OUTCOMES[status])
 
-        assert settled == Settled.WORKFLOW_HELD
-        assert _open_l1s(queue) == []
-        assert halt.owners == []
+        assert settled == Settled.HALTED
+        [esc] = _open_l1s(queue)
+        assert esc.category == MERGE_HALT_CATEGORY_BY_STATUS[status]
+        assert esc.agent_role == 'harness-recovered-merge-owner'
+        assert halt.owners == [esc.id]
         assert store.writes == []
         reconcile_landing.assert_not_awaited()
+
+    async def test_a_workflow_that_detached_before_the_outcome_leaves_the_halt_to_the_owner(
+        self, queue: EscalationQueue, reconcile_landing: AsyncMock,
+    ) -> None:
+        halt = FakeMergeHalt()
+        registry = InFlightMergeRegistry()
+        owner = _owner(
+            FakeTaskStore('in-progress', held=True), queue, reconcile_landing,
+            merge_halt=halt, in_flight=registry,
+        )
+        request = _request()
+        settles = _adopt_as_recovered(owner, registry, request)
+        assert registry.attach(_TID, WaiterRecord(
+            request_id='mr-workflow', future=asyncio.get_running_loop().create_future(),
+            source='workflow',
+        ))
+        registry.detach(_TID, 'mr-workflow')
+
+        settled = await _finalize(request, _HALT_OUTCOMES['wip_halted'], settles)
+
+        assert settled == Settled.HALTED
+        [esc] = _open_l1s(queue)
+        assert esc.category == MERGE_HALT_CATEGORY_BY_STATUS['wip_halted']
+        assert esc.agent_role == 'harness-recovered-merge-owner'
+        assert halt.owners == [esc.id]
 
     @pytest.mark.parametrize('status', ['wip_halted', 'done_wip_recovery'])
     async def test_a_workflow_attached_to_the_recovered_request_alone_owns_the_halt(
@@ -451,7 +527,10 @@ class TestHaltOutcomeOwnsTheMergeHalt:
         registry.acquire(_TID, _TID, primary.result, request_id=_REQUEST_ID, source='recovery')
         halt = FakeMergeHalt()
         settles: list[asyncio.Task[Settled]] = []
-        _owner(FakeTaskStore('in-progress', held=True), queue, reconcile_landing, merge_halt=halt).adopt(
+        _owner(
+            FakeTaskStore('in-progress', held=True), queue, reconcile_landing,
+            merge_halt=halt, in_flight=registry,
+        ).adopt(
             [primary], schedule=lambda coro, *, label: settles.append(asyncio.create_task(coro)),
         )
         workflow = asyncio.create_task(_workflow_attached_to(registry, queue, halt))
@@ -478,6 +557,29 @@ class TestHaltOutcomeOwnsTheMergeHalt:
 
         assert len(_open_l1s_in(queue, 'stash_failed')) == 1
         assert len(halt.owners) == 1
+
+    async def test_a_recurrence_after_a_force_unhalt_files_and_owns_a_fresh_record(
+        self, queue: EscalationQueue, reconcile_landing: AsyncMock,
+    ) -> None:
+        halt = FakeMergeHalt()
+        queue.set_resolve_callback(_unhalt_when_its_owner_resolves(halt))
+        owner = _owner(FakeTaskStore('in-progress'), queue, reconcile_landing, merge_halt=halt)
+        await owner.settle(_request(), _STASH_FAILED)
+        [first] = _open_l1s_in(queue, 'stash_failed')
+
+        halt.unhalt_all_lanes()
+        halt.halt_for_wip('stash failed again')
+        await owner.settle(_request(), _STASH_FAILED)
+
+        records = _open_l1s_in(queue, 'stash_failed')
+        assert len(records) == 2
+        [fresh] = [esc for esc in records if esc.id != first.id]
+        assert halt.owners == [first.id, fresh.id]
+        assert halt.is_halt_owner(fresh.id)
+        queue.resolve(first.id, 'the earlier stash failure')
+        assert halt.is_wip_halted, 'resolving the stale record released a halt it does not own'
+        queue.resolve(fresh.id, 'the recurrence')
+        assert not halt.is_wip_halted
 
 
 @pytest.mark.asyncio
