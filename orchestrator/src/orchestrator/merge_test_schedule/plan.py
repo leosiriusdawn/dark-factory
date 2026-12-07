@@ -152,7 +152,7 @@ def _decide(state: FileState, snapshot: ScheduleSnapshot, fit: ModelFit, params:
         return decided(RunReason.FULL_BREADTH)
     if state.changed:
         return decided(RunReason.CHANGED)
-    if any(_is_under(state.path, module) for module in snapshot.helper_changed_modules):
+    if any(is_under_module(state.path, module) for module in snapshot.helper_changed_modules):
         return decided(RunReason.HELPER_CHANGED)
     if state.gate_only:
         return decided(RunReason.GATE_ONLY)
@@ -171,7 +171,8 @@ def _decide(state: FileState, snapshot: ScheduleSnapshot, fit: ModelFit, params:
     return decided(None, worth)
 
 
-def _is_under(path: str, module_prefix: str) -> bool:
+def is_under_module(path: str, module_prefix: str) -> bool:
+    """True when *path* sits under the module *module_prefix*; the root module holds every path."""
     prefix = module_prefix.strip('/')
     return prefix in ('', '.') or path.startswith(prefix + '/')
 

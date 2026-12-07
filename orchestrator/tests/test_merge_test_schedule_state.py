@@ -10,14 +10,6 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from _merge_test_schedule_fixtures import SchedRepo, module_configs, tree_for
-from orchestrator.merge_test_schedule.state import (
-    ScheduleStore,
-    advance_cursor,
-    cache_guard_flags,
-    read_snapshot,
-    record_move,
-    record_verdict,
-)
 from shared.whole_tree_guard_family import WHOLE_TREE_GUARD_MARKER
 
 from orchestrator.config import ModuleConfig
@@ -39,6 +31,14 @@ from orchestrator.merge_test_schedule.plan import (
     ScheduleUnavailable,
     ScheduleUnavailableReason,
     plan_selection,
+)
+from orchestrator.merge_test_schedule.state import (
+    ScheduleStore,
+    advance_cursor,
+    cache_guard_flags,
+    read_snapshot,
+    record_move,
+    record_verdict,
 )
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
 
@@ -95,9 +95,14 @@ async def _snapshot(
     )
 
 
-async def _states(store, git, tree, **kwargs) -> dict[str, FileState]:
+async def _ready(store, git, tree, **kwargs) -> ScheduleSnapshot:
     snapshot = await _snapshot(store, git, tree, **kwargs)
     assert isinstance(snapshot, ScheduleSnapshot), snapshot
+    return snapshot
+
+
+async def _states(store, git, tree, **kwargs) -> dict[str, FileState]:
+    snapshot = await _ready(store, git, tree, **kwargs)
     return {state.path: state for state in snapshot.files}
 
 
@@ -290,7 +295,7 @@ class TestHelpersAndRootInputs:
     async def _after_direct(self, repo, git, store, files):
         await _move(store, git, repo.commit({'README.md': '1\n'}), 'k1')
         repo.commit(files)
-        return await _snapshot(store, git, tree_for(_tip_above(repo), repo.head()))
+        return await _ready(store, git, tree_for(_tip_above(repo), repo.head()))
 
     async def test_a_conftest_edit_in_an_unrecorded_advance_names_its_module(self, repo, git, store):
         snapshot = await self._after_direct(repo, git, store, {'A/tests/conftest.py': '# edited\n'})
@@ -308,7 +313,7 @@ class TestHelpersAndRootInputs:
     async def test_a_helper_edit_the_lane_recorded_forces_nothing(self, repo, git, store):
         await _move(store, git, repo.commit({'A/tests/conftest.py': '# by the lane\n'}), 'k1')
 
-        snapshot = await _snapshot(store, git, tree_for(_tip_above(repo), repo.head()))
+        snapshot = await _ready(store, git, tree_for(_tip_above(repo), repo.head()))
 
         assert snapshot.helper_changed_modules == frozenset()
 
@@ -318,7 +323,7 @@ class TestHelpersAndRootInputs:
 
     async def test_a_root_input_changed_by_the_tree(self, repo, git, store):
         root = repo.head()
-        snapshot = await _snapshot(store, git, tree_for(_tip_above(repo, {'uv.lock': 'tree\n'}), root))
+        snapshot = await _ready(store, git, tree_for(_tip_above(repo, {'uv.lock': 'tree\n'}), root))
         assert snapshot.root_input_changed is True
 
 
@@ -435,9 +440,8 @@ class TestCursor:
         assert await advance_cursor(store) == 2
         assert store.path.exists()
 
-        snapshot = await _snapshot(store, git, tree_for(_tip_above(repo), repo.head()))
+        snapshot = await _ready(store, git, tree_for(_tip_above(repo), repo.head()))
 
-        assert isinstance(snapshot, ScheduleSnapshot), snapshot
         assert snapshot.cursor == 2
 
 
@@ -453,10 +457,9 @@ class TestRestart:
         await cache_guard_flags(writer, git, tip)
         tree = tree_for(tip, repo.head())
 
-        first = await _snapshot(ScheduleStore(path), git, tree)
-        second = await _snapshot(ScheduleStore(path), git, tree)
+        first = await _ready(ScheduleStore(path), git, tree)
+        second = await _ready(ScheduleStore(path), git, tree)
 
-        assert isinstance(first, ScheduleSnapshot), first
         assert first == second
         assert plan_selection(first, _fit(), CONFIG.schedule_params()) == plan_selection(
             second, _fit(), CONFIG.schedule_params(),
