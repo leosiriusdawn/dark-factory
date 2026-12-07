@@ -80,6 +80,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import math
 import os
 import re
 import select
@@ -1035,6 +1036,20 @@ HEARTBEAT_INTERVAL_SECS: float = 5.0
 WATCHDOG_HEARTBEAT_TIMEOUT_SECS: float = (
     WATCHDOG_TRANSPORT_HEADROOM * SSH_TRANSPORT_DEAD_PEER_SECS
 )
+
+#: The narrowest watchdog window any host may run: two heartbeat periods.
+WATCHDOG_HEARTBEAT_TIMEOUT_FLOOR_SECS: float = 2 * HEARTBEAT_INTERVAL_SECS
+
+
+def check_watchdog_heartbeat_timeout(owner: str, value: float) -> None:
+    """Refuse a watchdog window that is not finite or narrower than two beats."""
+    if not math.isfinite(value) or value < WATCHDOG_HEARTBEAT_TIMEOUT_FLOOR_SECS:
+        raise ValueError(
+            f'{owner}: watchdog heartbeat timeout is {value!r} s, expected a finite value of at '
+            f'least {WATCHDOG_HEARTBEAT_TIMEOUT_FLOOR_SECS!r} s (two {HEARTBEAT_INTERVAL_SECS!r} s '
+            'heartbeat periods); a narrower window starves between the dispatcher\'s beats and '
+            'kills a healthy verify'
+        )
 
 #: Grace period between the SIGTERM and SIGKILL passes when the watchdog
 #: fires and kills the build subtree (see :func:`fire_watchdog_kill`).
