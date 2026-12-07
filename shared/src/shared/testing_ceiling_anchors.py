@@ -91,16 +91,15 @@ WHOLE_TREE_SCAN_TIMEOUT_NAME = 'WHOLE_TREE_SCAN_TEST_TIMEOUT'
 WHOLE_TREE_SCAN_MEASURED_WORST_SECS = 193.54
 
 # fused-memory/tests/test_check_bare_magicmock_config.py's repo-wide scan
-# classes, which sweep all seven packages' tests/:
-# TestAllScannedTestDirsClean::test_every_scanned_tests_directory_exits_zero in
-# task 5254 attempt-1, local, 2026-11-29: 184.34 x 8 = 1474.72, rounded up to a
-# whole minute.  The row predates the window (task 10939's merge) but ran the
-# scan's current code, and a ceiling may rise on local evidence alone.  Task
-# 8254's scan-once change (merged 2026-11-23, one walk per file where there
-# were two) retired the 222.11s row of 2026-11-21.  Task 9396 addendum of the
-# corpus.
-MAGICMOCK_REPO_SCAN_TEST_TIMEOUT = 1500
-MAGICMOCK_REPO_SCAN_MEASURED_WORST_SECS = 184.34
+# classes, which sweep all seven packages' tests/.  The worst row, the figure
+# the nightly self-check judges:
+# TestAllScannedTestDirsClean::test_every_scanned_tests_directory_exits_zero@bare_magicmock_repo_scan,
+# run preflight attempt-1, remote laptop, 2026-12-06T14:20Z.
+# It is this anchor's first remote row; a second laptop pass at 22:30Z measured
+# 268.69.  The local worst is still 184.34 (task 5254).  268.76 x 8 = 2150.08,
+# rounded up to a whole minute.  Task 13083 addendum of the corpus.
+MAGICMOCK_REPO_SCAN_TEST_TIMEOUT = 2160
+MAGICMOCK_REPO_SCAN_MEASURED_WORST_SECS = 268.76
 
 # Unmarked tests, which run under [tool.pytest.ini_options].timeout:
 # orchestrator/tests/test_hard_v2_fixture_pool.py::TestMintedPool::

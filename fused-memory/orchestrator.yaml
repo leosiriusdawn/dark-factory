@@ -64,9 +64,12 @@ type_check_command: "uv run --directory fused-memory pyright src/ tests/ scripts
 #     verbatim test_command is 2363.17s (task 11882 attempt-1, task role,
 #     2026-11-27; `scripts/timeout_headroom_selfcheck.py --dry-run`), so
 #     W = 2363.17 and B = max(min_budget(W) = 4700,
-#     min_leg_budget_for_ceiling(W, 1500) = 3900) = 4700. 1500 is the longest
-#     anchored ceiling this leg's tests hold,
-#     shared/src/shared/testing_ceiling_anchors.py::MAGICMOCK_REPO_SCAN_TEST_TIMEOUT. Max-not-mean is forced by recorded evidence:
+#     min_leg_budget_for_ceiling(W, the longest anchored ceiling this leg's
+#     tests hold)) = 4700. Task 13083 raised bare_magicmock_repo_scan
+#     (shared/src/shared/testing_ceiling_anchors.py::MAGICMOCK_REPO_SCAN_TEST_TIMEOUT)
+#     1500 -> 2160 with no budget change; the gate in paragraph (8) owns the
+#     floor.
+# Max-not-mean is forced by recorded evidence:
 # scripts/orchestrator.yaml logs a ~3x spread (310.33s -> 914.61s) for a
 # BYTE-IDENTICAL command on a BYTE-IDENTICAL tree — host load at measurement
 # time, not suite variance. This module's own load-band p50s span ~2x.

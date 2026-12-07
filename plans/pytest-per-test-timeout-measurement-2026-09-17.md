@@ -1169,3 +1169,116 @@ branch's yamls.
   slot `timeout-headroom:leg_budget:orchestrator:7200` is unchanged and
   already holds `esc-timeout-headroom:leg_budget:orchestrator:7200-1`, so it
   is not re-filed.
+
+## Task 13083 addendum (2026-12-07): the first remote rows re-anchor bare_magicmock_repo_scan
+
+### The filing
+
+`esc-timeout-headroom:per_test_headroom:bare_magicmock_repo_scan:1500-1`
+asked for 2160 s. It is the nightly self-check's first judgement of remote
+laptop rows for this anchor. Until now the anchor rested on local rows only
+(184.34 s, task 5254; task 9396 addendum).
+
+### The rows
+
+Every remote row for
+`TestAllScannedTestDirsClean::test_every_scanned_tests_directory_exits_zero@bare_magicmock_repo_scan`
+in main's archive (`data/verify-logs/`), read first-hand from each
+`*.remote-laptop.fused-memory.timings-*.json` on 2026-12-07. All passed. The
+row bills the module-scoped `repo_test_scan` fixture (setup) to its first
+consumer.
+
+| seconds | run | stamp |
+|---|---|---|
+| 268.764 | preflight attempt-1 | 2026-12-06T14:20Z |
+| 268.694 | preflight attempt-1 | 2026-12-06T22:30Z |
+| 145.716 | task 5336 attempt-2 | 2026-12-07T01:41Z |
+| 111.540 | task 5336 attempt-1 | 2026-12-07T02:10Z, landed after planning |
+| 78.745 | task 5336 attempt-1 | 2026-12-07T01:09Z |
+
+- The local worst is still 184.337 s (task 5254).
+- Remote laptop legs now ship timings tables into the archive. Task 11211
+  found none on 2026-11-25.
+- The two preflight runs are full-fleet passes under load, eight hours apart,
+  and agree to 0.07 s. So 268 s is the laptop's pace for this scan, not a
+  one-off.
+
+### Why no retirement
+
+- The rows ran the scan's current code. Task 8254's scan-once change
+  (2026-11-23) is the last change that affects the scan's cost.
+- Task 11478 (2026-12-03) only added stale-row reporting. The local rows from
+  before it (184.34 s) and after it (179.54 s, task 12754) agree.
+- A retirement would silence a real measurement, which is what
+  `registered_retirements` exists to avoid.
+
+### Anchors
+
+- `MAGICMOCK_REPO_SCAN_MEASURED_WORST_SECS` 184.34 -> 268.76: the
+  2026-12-06T14:20Z preflight row, rounded to two decimals as the 184.34 and
+  193.54 anchors were.
+- `required_ceiling_secs(268.76)` = 2160 (the same for 268.764), so
+  `MAGICMOCK_REPO_SCAN_TEST_TIMEOUT` rises 1500 -> 2160. The admissible worst
+  at 2160 is 270 s, above both preflight rows.
+- The decision was to re-size, not to make the scan cheaper. The scan costs
+  about 44-47 s of CPU, and 268.7 s is host inflation of that cost. Getting
+  the laptop row back under 187.5 s (1500 / 8) would mean restructuring the
+  shared `repo_test_scan` fixture that three scan classes read.
+
+### Leg floors at 2160
+
+Each leg's view as the gate derives it
+(`tests/scripts/test_module_verify_budgets.py::test_every_leg_outlasts_the_longest_ceiling_its_tests_carry`
+helpers, run on this branch). W is the recorded figure the gate reads.
+
+| leg | W | budget | held ceiling | floor at 2160 |
+|---|---|---|---|---|
+| fused-memory | 2363.17 | 4700 | whole_tree_scan 1560 -> bare_magicmock_repo_scan 2160 | 4600 (was 4000) |
+| merge-gate-history | 520.95 | root 7200 | whole_tree_scan 1560 -> bare_magicmock_repo_scan 2160 | 2700 (was 2100) |
+| `__fallback__` | 7033.84 | 7200 | whole_tree_scan 1560 -> bare_magicmock_repo_scan 2160 | 9200 (was 8600), still short, excused under esc-9396-1 |
+
+No budget changes. The legs that hold only whole_tree_scan (orchestrator,
+scripts, shared, tests/scripts, tests/repo_guards) are untouched.
+`fused-memory/orchestrator.yaml` paragraph (2) no longer restates the ceiling
+and its floor; it cites this change and defers the floor to the gate.
+
+### The margin
+
+- The anchor clears its own row by 1.24 s (270 against 268.764). Both
+  preflight rows came from loaded full-fleet passes, so a slightly slower
+  laptop pass is likely to re-file at 2220. That is expected and needs no
+  budget change; only a row above 285 s also moves the fused-memory budget.
+- fused-memory's 4700 covers ceilings up to 2280, a recorded worst of at most
+  285 s.
+- A worse remote row re-anchors to 2340 or more, and also raises that leg's
+  budget (floor 4800 at 2340).
+- The alternative to keep in mind is restructuring the shared
+  `repo_test_scan` fixture.
+
+### The sibling slot
+
+`whole_tree_scan:1560` is a separate anchor with its own slot, filed for a
+re-size by task 13082 (the filing asks 1560 -> 1800 on a laptop row of
+222.102 s; pending at this writing). At 2160
+bare_magicmock_repo_scan is the longest ceiling of every leg that holds it,
+whether whole_tree_scan is 1560 or 1800, so the two changes do not interact.
+
+### What the nightly self-check reports after this merge
+
+Measured 2026-12-07T02:12:29Z by `scripts/timeout_headroom_selfcheck.py
+--project-root /home/leo/src/dark-factory --dry-run --json`, run with this
+branch's code (task 13083 worktree interpreter, `shared` imported from the
+worktree) over main's archive: 2216 runs, 1721 read at HEAD, 495 at their own
+tip; remote runs laptop 33, verify-trial 66. The leg budgets were read from
+main's yamls, which this task does not change.
+
+- `bare_magicmock_repo_scan` (2160 s, admissible 270 s): no breach, slot
+  None. 220 member rows, none retired, censored or timed out. Worst by
+  runner: local 184.337 s (task 5254 attempt-1), laptop 268.764 s (preflight
+  attempt-1, 2026-12-06T14:20Z).
+- fused-memory leg: holds `bare_magicmock_repo_scan` 2160, required budget
+  4600 against 4700, ok. Archive W 2363.17 s (task 11882 attempt-1).
+- Findings this task leaves as they were: `whole_tree_scan:1560` (required
+  1800; worst the laptop row of 222.102 s, `tests.scripts.test_quality_metrics_snapshot`;
+  task 13082), `ini_default:420` (required 2040) and the orchestrator
+  `leg_budget:7200` (required 8100). Each slot is unchanged by this task.
