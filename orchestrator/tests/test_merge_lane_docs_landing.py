@@ -637,10 +637,10 @@ class TestADocsLandingVerifyingIsInTheSnapshot:
     async def test_its_advance_after_the_verify_is_no_verify(self, scene: _Scene) -> None:
         advancing = asyncio.Event()
         release = asyncio.Event()
-        held = dataclasses.replace(
+        advance_held_scene = dataclasses.replace(
             scene, git_ops=_AdvanceHeldGitOps(GIT_CONFIG, scene.repo, advancing=advancing, release=release),
         )
-        async with _running_lane(held) as run:
+        async with _running_lane(advance_held_scene) as run:
             req_d = await run.submit('dl-d', _DOCS_CHANGE)
             assert req_d.lane == 'docs'
             await wait_responsive(advancing.wait(), timeout=_SETTLE_SECS, label='D advancing after its verify')

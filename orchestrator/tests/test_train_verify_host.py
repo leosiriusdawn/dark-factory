@@ -260,11 +260,13 @@ async def test_a_two_member_train_verifies_on_a_free_remote_under_prefer_remote(
 
 @dataclasses.dataclass(frozen=True)
 class _Unwound:
-    """A remote's host census row, and whether its verify was still live,
-    read the moment a cancelled lane's ``run()`` finished."""
+    """A remote's host census row, whether its verify was still live, and the
+    verifies the snapshot still reports in flight, read the moment a
+    cancelled lane's ``run()`` finished."""
 
     host: dict[str, Any]
     verify_live: bool
+    inflight_total: int
 
 
 async def _abort_a_train_verifying_on(scene: _Scene, remote: FakeRemoteRunner) -> _Unwound:
@@ -284,8 +286,12 @@ async def _abort_a_train_verifying_on(scene: _Scene, remote: FakeRemoteRunner) -
             await wait_responsive(remote.entered.wait(), label='train verify under way on the remote')
             run.task.cancel()
             await wait_responsive(asyncio.wait({run.task}), label='lane run() unwound')
-            (row,) = [host for host in lane.snapshot()['hosts'] if host['name'] == remote.name]
-            unwound = _Unwound(host=row, verify_live=remote.live)
+            snap = lane.snapshot()
+            (row,) = [host for host in snap['hosts'] if host['name'] == remote.name]
+            unwound = _Unwound(
+                host=row, verify_live=remote.live,
+                inflight_total=snap['occupancy']['inflight_total'],
+            )
 
     assert not remote.release.is_set()
     return unwound
@@ -307,6 +313,7 @@ async def test_cancelling_a_train_mid_verify_aborts_its_remote_verify_while_it_i
     )
     assert unwound.verify_live is False
     assert (unwound.host['slot_state'], unwound.host['quarantined']) == ('free', False)
+    assert unwound.inflight_total == 0
 
 
 async def test_a_refused_cancel_parks_the_aborted_trains_remote_until_it_probes_clean(
@@ -536,6 +543,39 @@ async def test_a_train_verifying_on_a_remote_occupies_that_remote(remote_scene: 
     assert outcome.status == 'done', outcome
 
 
+async def test_a_train_verify_moved_off_an_unreachable_remote_is_reported_on_local(
+    remote_scene: _Scene,
+) -> None:
+    """The fallback verify runs on local, so it is reported there and never on the benched remote."""
+    train = await _stacked_train(remote_scene, 2)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    remote = FakeRemoteRunner(unreachable=True)
+    verifier = FakeVerifier(scripts={train.tip: hangs_until(release, entered=entered)})
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    lane = make_lane(
+        remote_scene.git_ops, queue,
+        verifier=verifier, remote_runners=[remote],
+    )
+
+    async with running_lane(lane) as run:
+        await queue.put(train.request)
+        await wait_responsive(entered.wait(), label='fallback train verify under way on local')
+        snap = lane.snapshot()
+        records = _in_flight(lane, train.tip)
+        release.set()
+        outcome = await run.outcome(train.request)
+
+    assert len(remote.calls) == 1
+    occupancy = snap['occupancy']
+    assert occupancy['inflight_by_host'] == {'local': [train.tip]}
+    assert [row['host'] for row in occupancy['leases']] == ['local']
+    assert snap['verify_in_progress'] is not None
+    assert snap['verify_in_progress']['task_id'] == train.tip
+    assert [(r['host'], r['kind']) for r in records] == [('local', 'train')]
+    assert outcome.status == 'done', outcome
+
+
 async def test_a_train_flipping_its_members_after_its_verify_reports_no_verify(
     scene: _Scene,
 ) -> None:
@@ -571,9 +611,18 @@ async def test_a_train_flipping_its_members_after_its_verify_reports_no_verify(
     assert outcome.status == 'done', outcome
 
 
-async def test_a_train_parked_behind_its_predecessor_occupies_no_host(scene: _Scene) -> None:
-    """Until its own verify starts, a train merging or parked behind an
-    unadvanced predecessor names no host: only the predecessor occupies one."""
+def _parked_behind(records: list[logging.LogRecord], pred_task_id: str) -> bool:
+    return any(
+        f'parking behind unadvanced predecessor {pred_task_id} ' in record.getMessage()
+        for record in records
+    )
+
+
+async def test_a_train_parked_behind_its_predecessor_occupies_no_host(
+    scene: _Scene, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Until its own verify starts, a train parked behind an unadvanced
+    predecessor names no host: only the predecessor occupies one."""
     pred = await _single(scene, 'pred')
     train = await _stacked_train(scene, 2)
     release_pred = asyncio.Event()
@@ -583,19 +632,23 @@ async def test_a_train_parked_behind_its_predecessor_occupies_no_host(scene: _Sc
     # fake clock's free sleeps would exhaust at once.
     lane = MergeLane(scene.git_ops, queue, verifier=verifier)
 
-    async with running_lane(lane) as run:
-        await queue.put(pred)
-        await wait_responsive(verifier.await_entry(1), label='predecessor verify under way')
-        await queue.put(train.request)
-        await wait_responsive(
-            _until(lambda: lane_state(lane, train.request.request_id) == 'merging'),
-            label='train dequeued and parked behind its predecessor',
-        )
-        snap = lane.snapshot()
-        records = _in_flight(lane, train.tip)
-        release_pred.set()
-        pred_outcome = await run.outcome(pred)
-        train_outcome = await run.outcome(train.request)
+    with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
+        async with running_lane(lane) as run:
+            await queue.put(pred)
+            await wait_responsive(verifier.await_entry(1), label='predecessor verify under way')
+            await queue.put(train.request)
+            await wait_responsive(
+                _until(lambda: _parked_behind(caplog.records, 'pred')),
+                label='train parked behind its predecessor',
+            )
+            state = lane_state(lane, train.request.request_id)
+            snap = lane.snapshot()
+            records = _in_flight(lane, train.tip)
+            release_pred.set()
+            pred_outcome = await run.outcome(pred)
+            train_outcome = await run.outcome(train.request)
+
+    assert state == 'merging'
 
     assert snap['occupancy']['inflight_by_host'] == {'local': ['pred']}
     assert snap['occupancy']['inflight_total'] == 1
