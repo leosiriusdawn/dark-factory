@@ -75,7 +75,7 @@ _MAX_TURNS_BY_ROLE_SQL = (
     ' GROUP BY role'
 )
 
-_INVOCATION_END_TURNS_SQL = (
+_INVOCATION_END_AGENTIC_TURNS_SQL = (
     "SELECT role, json_extract(data, '$.agentic_turns') AS agentic_turns "
     f'  FROM {_EVENTS_TABLE} '
     " WHERE event_type = 'invocation_end' "
@@ -163,14 +163,14 @@ async def _compute_turn_cap_saturation_raw(
         if row['max_turns'] is not None
     }
 
-    turns_rows = await db.execute_fetchall(
-        _INVOCATION_END_TURNS_SQL, (window_start_iso, window_end_iso),
+    agentic_turns_rows = await db.execute_fetchall(
+        _INVOCATION_END_AGENTIC_TURNS_SQL, (window_start_iso, window_end_iso),
     )
 
     raw: dict[str, dict] = {}
-    for row in turns_rows:
-        turns = row['agentic_turns']
-        if turns is None:
+    for row in agentic_turns_rows:
+        agentic_turns = row['agentic_turns']
+        if agentic_turns is None:
             continue
         role = row['role']
         entry = raw.setdefault(
@@ -178,7 +178,7 @@ async def _compute_turn_cap_saturation_raw(
         )
         entry['total'] += 1
         max_turns = max_turns_by_role.get(role)
-        if max_turns is not None and turns >= max_turns:
+        if max_turns is not None and agentic_turns >= max_turns:
             entry['hits'] += 1
     return raw
 

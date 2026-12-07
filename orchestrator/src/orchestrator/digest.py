@@ -844,27 +844,27 @@ def _compute_turn_cap_saturation(
         role: max_turns for role, max_turns in max_turns_rows if max_turns is not None
     }
 
-    turns_rows = conn.execute(
+    agentic_turns_rows = conn.execute(
         "SELECT role, json_extract(data, '$.agentic_turns') FROM events "
         "WHERE event_type = 'invocation_end' "
         '  AND timestamp BETWEEN ? AND ? '
         '  AND role IS NOT NULL',
         (window_start_iso, window_end_iso),
     ).fetchall()
-    turns_by_role: dict[str, list[float]] = {}
-    for role, turns in turns_rows:
-        if turns is None:
+    agentic_turns_by_role: dict[str, list[float]] = {}
+    for role, agentic_turns in agentic_turns_rows:
+        if agentic_turns is None:
             continue
-        turns_by_role.setdefault(role, []).append(turns)
+        agentic_turns_by_role.setdefault(role, []).append(agentic_turns)
 
     saturation: dict[str, float | None] = {}
-    for role, turns_list in turns_by_role.items():
+    for role, agentic_turns_list in agentic_turns_by_role.items():
         max_turns = max_turns_by_role.get(role)
         if max_turns is None:
             saturation[role] = None
         else:
-            hits = sum(1 for turns in turns_list if turns >= max_turns)
-            saturation[role] = hits / len(turns_list)
+            hits = sum(1 for agentic_turns in agentic_turns_list if agentic_turns >= max_turns)
+            saturation[role] = hits / len(agentic_turns_list)
 
     return saturation
 
