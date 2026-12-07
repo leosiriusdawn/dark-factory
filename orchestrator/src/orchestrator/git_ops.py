@@ -3919,6 +3919,33 @@ class GitOps:
         finally:
             os.close(lock_fd)
 
+    async def merge_commit_into_worktree(self, worktree: Path, commit: str) -> bool:
+        """``git merge --no-ff`` *commit* by sha into *worktree*'s HEAD; True when it completed.
+
+        Unlike :meth:`merge_branch_into_worktree`, nothing is resolved by
+        branch name. A commit HEAD already contains completes with HEAD
+        unchanged. Any failure aborts the merge, logs rc and stderr at INFO,
+        and returns False; a git failure never raises.
+        """
+        try:
+            _rc, head, _err = await _run(['git', 'rev-parse', 'HEAD'], cwd=worktree)
+            message = f'culprit scan: {commit[:12]} alone on {head.strip()[:12]}'
+            rc, _out, err = await _run(
+                ['git', 'merge', '--no-ff', '-m', message, commit], cwd=worktree,
+            )
+        except Exception:
+            logger.info('merge_commit_into_worktree: merging %s in %s raised', commit, worktree, exc_info=True)
+            rc, err = -1, ''
+        if rc == 0:
+            return True
+        logger.info(
+            'merge_commit_into_worktree: %s did not merge in %s (rc=%d): %s',
+            commit, worktree, rc, err.strip(),
+        )
+        with contextlib.suppress(Exception):
+            await self.abort_merge(worktree)
+        return False
+
     def pool_in_use(self) -> bool:
         """True iff a warm or spec lane pool is configured on this host (task 2099).
 
