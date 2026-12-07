@@ -5412,9 +5412,11 @@ class TestOpenDebtOwnerClaimIsConditional:
         seen: list[tuple[str, str | None]] = []
         real = fl._write_owner_task_id
 
-        def _recording(db, test_id, owner_task_id, *, expected_owner):
+        def _recording(db, test_id, owner_task_id, *, expected_owner, assigned_at):
             seen.append((owner_task_id, expected_owner))
-            return real(db, test_id, owner_task_id, expected_owner=expected_owner)
+            return real(
+                db, test_id, owner_task_id, expected_owner=expected_owner, assigned_at=assigned_at,
+            )
 
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(fl, '_write_owner_task_id', _recording)
