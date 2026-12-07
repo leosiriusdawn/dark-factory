@@ -907,7 +907,8 @@ class _ProviderOutage:
         return {str(status): count for status, count in self.status_counts}
 
     def last_error_tail(self) -> str:
-        one_line = ' '.join(self.last_error_detail.split())
+        """The end of the last provider error on one line; a marker counts chars of that one-line rendering."""
+        one_line =' '.join(self.last_error_detail.split())
         return tail_passage(one_line)
 
 
