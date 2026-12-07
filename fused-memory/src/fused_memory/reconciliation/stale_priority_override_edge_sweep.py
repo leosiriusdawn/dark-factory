@@ -266,6 +266,16 @@ def _canonical_project_root(project_root: str) -> str:
         return str(Path(project_root).resolve())
 
 
+def _locate_existing_overrides_db(project_root: str) -> tuple[str, Path] | None:
+    """Return the canonical *project_root* and its ``scheduler_overrides.db``
+    path, or ``None`` when that DB does not exist yet."""
+    canonical_root = _canonical_project_root(project_root)
+    db_path = _overrides_db_path(canonical_root)
+    if not db_path.exists():
+        return None
+    return canonical_root, db_path
+
+
 async def read_live_override_state(project_root: str) -> dict[str, dict]:
     """Read live scheduler-override state from ``scheduler_overrides.db``.
 
@@ -293,10 +303,10 @@ async def read_live_override_state(project_root: str) -> dict[str, dict]:
     the caller (``sweep_stale_priority_override_edges``) treats that
     best-effort — aborting the cycle no-op, self-healing next cycle.
     """
-    project_root = _canonical_project_root(project_root)
-    db_path = _overrides_db_path(project_root)
-    if not db_path.exists():
+    located = await asyncio.to_thread(_locate_existing_overrides_db, project_root)
+    if located is None:
         return {}
+    project_root, db_path = located
 
     db = await connect_daemon(str(db_path))
     try:
