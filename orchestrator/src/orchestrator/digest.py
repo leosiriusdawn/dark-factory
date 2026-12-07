@@ -801,8 +801,9 @@ class ModelRoleRollup:
     """Per-(model, role) outcome rollup + per-role turn-cap saturation.
 
     turn_cap_saturation maps role -> fraction of invocation_end events with
-    turns >= that role's max_turns, or None when the role has no
-    routing_decision max_turns in the window (fail-open, never crash).
+    agentic_turns (the quantity --max-turns bounds) >= that role's max_turns,
+    or None when the role has no routing_decision max_turns in the window
+    (fail-open, never crash). Rows without agentic_turns are not counted.
     Populated by model_role_rollup(); empty on a missing/unreadable DB.
     """
 
@@ -820,13 +821,16 @@ def _compute_turn_cap_saturation(
     max_turns is role-constant config, not stored on invocation_end, but
     dep 2533's routing_decision event persists it per invocation — MAX(...)
     over the window recovers the effective per-role cap. saturation[role] =
-    fraction of that role's invocation_end events with data.turns >=
-    max_turns[role]. Roles with invocation_end rows but no routing_decision
-    max_turns in the window report None (fail-open — not 0/1, which would
-    misleadingly claim zero or total saturation for an unmeasured cap).
+    fraction of that role's invocation_end events with data.agentic_turns
+    (the quantity --max-turns bounds; data.turns is the CLI's num_turns and
+    is never compared) >= max_turns[role]. A row without agentic_turns,
+    such as one predating the field, is not counted. Roles with
+    invocation_end rows but no routing_decision max_turns in the window
+    report None (fail-open — not 0/1, which would misleadingly claim zero or
+    total saturation for an unmeasured cap).
 
-    Only workflow roles that emit invocation_end are covered — steward/
-    triage/module_tagger go through invoke_with_cap_retry and emit none.
+    Only roles that emit invocation_end are covered — triage/module_tagger
+    go through invoke_with_cap_retry and emit none.
     """
     max_turns_rows = conn.execute(
         "SELECT role, MAX(json_extract(data, '$.max_turns')) FROM events "
@@ -841,7 +845,7 @@ def _compute_turn_cap_saturation(
     }
 
     turns_rows = conn.execute(
-        "SELECT role, json_extract(data, '$.turns') FROM events "
+        "SELECT role, json_extract(data, '$.agentic_turns') FROM events "
         "WHERE event_type = 'invocation_end' "
         '  AND timestamp BETWEEN ? AND ? '
         '  AND role IS NOT NULL',
