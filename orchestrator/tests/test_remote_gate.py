@@ -100,7 +100,7 @@ def test_wire_fingerprint_is_pinned_for_todays_wire_classes():
     change re-pins only this vector.
     """
     assert wire_fingerprint(wire_classes()) == (
-        'a1956be8326e0767c87a3694ac91deb81ec221624916ba6c49e3fef4cea45b03'
+        '2be622f7358bad5b6ac94295bb7de0c0edc832368c2f636ab801109d90f0fbca'
     )
 
 
