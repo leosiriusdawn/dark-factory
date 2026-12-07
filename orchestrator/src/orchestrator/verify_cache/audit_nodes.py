@@ -29,10 +29,6 @@ class PytestNode:
         return f'{self.module}{NODE_SEPARATOR}{self.test}'
 
     @property
-    def unit_id(self) -> str:
-        return module_leg_name(self.module, Leg.TEST)
-
-    @property
     def repo_nodeids(self) -> tuple[str, str]:
         """The test's node id from the repository root, under a module rooted at its own directory, then at the tree."""
         return (f'{self.module}/{self.test}', self.test)
@@ -59,10 +55,6 @@ class LegNode:
 
     def __str__(self) -> str:
         return f'{self.module}{NODE_SEPARATOR}{LEG_FILE}{NODE_SEPARATOR}{self.leg}'
-
-    @property
-    def unit_id(self) -> str:
-        return module_leg_name(self.module, self.leg)
 
     @property
     def unit_ids(self) -> tuple[str, ...]:
