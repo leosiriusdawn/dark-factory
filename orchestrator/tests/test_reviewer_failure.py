@@ -10,6 +10,7 @@ import json
 import pytest
 from shared.cli_invoke import AgentResult
 
+from orchestrator.requeue_cause import RequeueCause
 from orchestrator.reviewer_failure import (
     ReviewerFailure,
     ReviewerFailureKind,
@@ -285,6 +286,33 @@ class TestTriageRequeues:
         })
         assert triage.requeue
         assert triage.api_error_status == 529
+
+
+class TestTriageRequeueCause:
+    def test_single_5xx_reviewer_carries_provider_server_error(self):
+        triage = _triage({ROLE: _SERVER_529})
+        assert triage.requeue_cause is RequeueCause.PROVIDER_SERVER_ERROR
+
+    def test_two_5xx_reviewers_carry_provider_server_error(self):
+        triage = _triage({'reviewer_a': _SERVER_529, 'reviewer_b': _SERVER_503})
+        assert triage.requeue_cause is RequeueCause.PROVIDER_SERVER_ERROR
+
+    def test_5xx_plus_zero_work_keeps_reviewer_transient_on_the_transient_lane(self):
+        triage = _triage({
+            'reviewer_a': _SERVER_529,
+            'reviewer_b': _zero_work(transcript_turns=0),
+        })
+        assert triage.requeue_cause is RequeueCause.REVIEWER_TRANSIENT
+        assert triage.api_error_status == 529
+
+    def test_zero_work_only_carries_reviewer_transient(self):
+        triage = _triage({ROLE: _zero_work(transcript_turns=0)})
+        assert triage.requeue_cause is RequeueCause.REVIEWER_TRANSIENT
+
+    def test_blocking_panel_carries_no_cause(self):
+        triage = _triage({'reviewer_a': _SERVER_529, 'reviewer_b': _NO_VERDICT})
+        assert triage.requeue_cause is None
+        assert not triage.requeue
 
 
 class TestTriageBlocks:
