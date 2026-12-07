@@ -19016,7 +19016,8 @@ class TaskWorkflow:
                     # or timeout) with real work already committed must
                     # resume the plan, not be triaged as "steward
                     # failed".  Dismiss the still-pending L0 — its only
-                    # consumer (the steward) is done — and re-pend.
+                    # consumer (the steward) has been stopped by the wait —
+                    # and re-pend.
                     #
                     # Task 3236 — WHICH records this dismisses is deliberately
                     # unchanged; only its OBSERVABILITY is.  Notes for anyone
@@ -20894,8 +20895,10 @@ class TaskWorkflow:
         the terminal check preceded the L0-resolved check.  Absent an
         override, the published outcome (if any) is returned as-is;
         otherwise (nothing published) a synthesized
-        ``StewardInterrupted('timeout', wip=...)`` is returned — wip/no-wip
-        routing is resolved later, by ``_mark_blocked``'s single branch (the
+        ``StewardInterrupted('timeout', wip=...)`` is returned, and under
+        ``ADJUDICATION`` the steward has been stopped and cleared before the
+        status read, so the interruption is real and the wip probe sees its
+        final writes.  Wip/no-wip routing is resolved later, by ``_mark_blocked``'s single branch (the
         task-2060 fix), not here.  **Cancel-safety amendment**: when
         ``self._cancel_event`` is (or becomes) set — whether already set on
         entry, skipping the wait outright, or fired mid-wait — the
@@ -20958,6 +20961,8 @@ class TaskWorkflow:
             outcome = await self._receive_steward_outcome(
                 channel, escalation_id=escalation_id, timeout=extension,
             )
+        if wait is StewardWait.ADJUDICATION and outcome is None:
+            await self._stop_and_clear_steward()
 
         # Single fresh read of the store — a terminal/deferred status always
         # wins, regardless of what (if anything) the channel produced.
