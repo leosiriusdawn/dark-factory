@@ -63,3 +63,74 @@ class TestCulpritScanKind:
         assert not tree.exists()
         assert not tree.with_name(f'{tree.name}.lock').exists()
         assert str(tree.resolve()) not in _registered(repo)
+
+
+def _leak(repo: Path, git_ops: GitOps, name: str, *, lock: bool) -> Path:
+    """A registered worktree under worktree_base that no live process owns."""
+    git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
+    tree = git_ops.worktree_base / name
+    _git(repo, 'worktree', 'add', '--detach', str(tree), 'HEAD')
+    if lock:
+        tree.with_name(f'{name}.lock').write_text('', encoding='utf-8')
+    return tree
+
+
+class TestReclaimLeaked:
+    @pytest.mark.parametrize('lock', [False, True], ids=['no-lock-file', 'unheld-lock-file'])
+    def test_a_leaked_tree_is_removed(self, tmp_path: Path, lock: bool) -> None:
+        repo = seed_repo(tmp_path / 'repo')
+        git_ops = GitOps(GitConfig(), repo)
+        tree = _leak(repo, git_ops, '_culpritscan-dead', lock=lock)
+
+        reclaimed = asyncio.run(git_ops.reclaim_leaked(WorktreeKind.CULPRIT_SCAN))
+
+        assert reclaimed == (tree,)
+        assert not tree.exists()
+        assert str(tree.resolve()) not in _registered(repo)
+        assert not tree.with_name('_culpritscan-dead.lock').exists()
+
+    def test_a_live_tree_is_untouched(self, tmp_path: Path) -> None:
+        repo = seed_repo(tmp_path / 'repo')
+        sha = _git(repo, 'rev-parse', 'HEAD')
+        git_ops = GitOps(GitConfig(), repo)
+
+        async def _reclaim_while_live() -> tuple[tuple[Path, ...], Path, str]:
+            async with git_ops.ephemeral_worktree(WorktreeKind.CULPRIT_SCAN, sha) as tree:
+                reclaimed = await git_ops.reclaim_leaked(WorktreeKind.CULPRIT_SCAN)
+                return reclaimed, tree, _git(tree, 'rev-parse', 'HEAD')
+
+        reclaimed, tree, head = asyncio.run(_reclaim_while_live())
+
+        assert reclaimed == ()
+        assert head == sha
+
+    def test_only_the_named_kind_is_reclaimed(self, tmp_path: Path) -> None:
+        repo = seed_repo(tmp_path / 'repo')
+        git_ops = GitOps(GitConfig(), repo)
+        probe = _leak(repo, git_ops, '_mainprobe-x', lock=False)
+
+        assert asyncio.run(git_ops.reclaim_leaked(WorktreeKind.CULPRIT_SCAN)) == ()
+        assert probe.is_dir()
+        assert str(probe.resolve()) in _registered(repo)
+
+        assert asyncio.run(git_ops.reclaim_leaked(WorktreeKind.MAIN_PROBE)) == (probe,)
+        assert not probe.exists()
+        assert str(probe.resolve()) not in _registered(repo)
+
+    def test_an_orphan_lock_file_is_removed(self, tmp_path: Path) -> None:
+        repo = seed_repo(tmp_path / 'repo')
+        git_ops = GitOps(GitConfig(), repo)
+        git_ops.worktree_base.mkdir(parents=True)
+        lock = git_ops.worktree_base / '_culpritscan-gone.lock'
+        lock.write_text('', encoding='utf-8')
+
+        reclaimed = asyncio.run(git_ops.reclaim_leaked(WorktreeKind.CULPRIT_SCAN))
+
+        assert reclaimed == (git_ops.worktree_base / '_culpritscan-gone',)
+        assert not lock.exists()
+
+    def test_nothing_of_the_kind_reclaims_nothing(self, tmp_path: Path) -> None:
+        repo = seed_repo(tmp_path / 'repo')
+        git_ops = GitOps(GitConfig(), repo)
+
+        assert asyncio.run(git_ops.reclaim_leaked(WorktreeKind.CULPRIT_SCAN)) == ()
