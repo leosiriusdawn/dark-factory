@@ -99,11 +99,9 @@ from fused_memory.reconciliation.stages.task_knowledge_sync import (
     _FLAG_FOR_STAGE2_GC_SWEEP_SOURCE,
     _FLAG_FOR_STAGE2_MEM0_MAX_AGE_DAYS,
     _FLAG_FOR_STAGE2_TASKLESS_MAX_AGE_DAYS,
-    _FLAGGED_ITEMS_CHAR_BUDGET,
     STAGE1_FLAG_MARKER_MEM0_MAX_AGE_DAYS,
     IntegrityCheck,
     TaskKnowledgeSync,
-    _format_flagged,
     _git_show_name_only,
     _needs_hint_attention,
     _render_done_provenance_section,
@@ -115,6 +113,10 @@ from fused_memory.reconciliation.stages.task_knowledge_sync import (
     queue_briefing_refresh_tasks,
     retire_flag_markers_for_terminal_task,
     select_tasks_needing_hint_attention,
+)
+from fused_memory.reconciliation.stage_report_format import (
+    FLAGGED_ITEMS_CHAR_BUDGET,
+    format_flagged_items,
 )
 from fused_memory.reconciliation.standing_decision_constants import (
     CATEGORY_STANDING_DECISION_STORM,
@@ -158,6 +160,7 @@ def _scope(project_id: str, project_root: str) -> ProjectScope:
 
 
 _TKS_LOGGER = 'fused_memory.reconciliation.stages.task_knowledge_sync'
+_REPORT_FORMAT_LOGGER = 'fused_memory.reconciliation.stage_report_format'
 
 
 class TestMockTypesConstant:
@@ -2058,7 +2061,7 @@ class TestDoneProvenanceSection:
         """Many tasks with long notes exceed a deliberately small section
         budget: rendering stops early, a truncation footer names the
         remaining count, and a structured WARNING is logged — mirroring
-        _format_flagged's char-budget pattern (TestFormatFlaggedCharBudget).
+        format_flagged_items's char-budget pattern (TestFormatFlaggedCharBudget).
 
         Guards the amendment that gives '### Done-task Provenance' a total
         char budget: before task 4702's argv fix, a done task citing a merge
@@ -4867,17 +4870,17 @@ class TestCliStageRunnerCapWaitSanityBound:
 
 
 # ---------------------------------------------------------------------------
-# _format_flagged: no-silent-truncation tests (step-1)
+# format_flagged_items: no-silent-truncation tests (step-1)
 # ---------------------------------------------------------------------------
 
 
 class TestFormatFlaggedNoSilentTruncation:
-    """_format_flagged renders all items — no silent [:50] truncation."""
+    """format_flagged_items renders all items — no silent [:50] truncation."""
 
     def test_all_100_items_present_in_text(self):
         """100 items must all appear in the rendered text — no [:50] cap."""
         items = [{'description': f'item-{i}', 'severity': 'minor'} for i in range(100)]
-        text = _format_flagged(items)
+        text = format_flagged_items(items)
         for i in range(100):
             assert f'item-{i}' in text, (
                 f'Expected item-{i} description in rendered text; got:\n{text[:500]}...'
@@ -4886,37 +4889,37 @@ class TestFormatFlaggedNoSilentTruncation:
     def test_no_truncation_footer_when_all_items_rendered(self):
         """When all 100 items render, there must be no '... and N more' footer line."""
         items = [{'description': f'item-{i}', 'severity': 'minor'} for i in range(100)]
-        text = _format_flagged(items)
+        text = format_flagged_items(items)
         assert '... and ' not in text, (
             f'Unexpected truncation footer found in rendered text; got:\n{text[:500]}...'
         )
 
     def test_empty_list_returns_no_flagged_items(self):
         """Empty list must return the sentinel string."""
-        text = _format_flagged([])
+        text = format_flagged_items([])
         assert text == 'No flagged items.'
 
 
 # ---------------------------------------------------------------------------
-# _format_flagged: char budget tests (step-3)
+# format_flagged_items: char budget tests (step-3)
 # ---------------------------------------------------------------------------
 
 
 class TestFormatFlaggedCharBudget:
-    """_format_flagged applies a char budget and emits a warning when truncating."""
+    """format_flagged_items applies a char budget and emits a warning when truncating."""
 
     def test_under_budget_no_warning(self, caplog):
         """10 small items stay well under the 40000-char budget — no warning."""
         items = [{'description': f'small-{i}', 'severity': 'minor'} for i in range(10)]
         with caplog.at_level(
             logging.WARNING,
-            logger=_TKS_LOGGER,
+            logger=_REPORT_FORMAT_LOGGER,
         ):
-            _format_flagged(items)
+            format_flagged_items(items)
 
         assert not any(
             rec.levelno == logging.WARNING
-            and rec.name == _TKS_LOGGER
+            and rec.name == _REPORT_FORMAT_LOGGER
             for rec in caplog.records
         ), (
             'Expected no WARNING for 10 small items; '
@@ -4927,22 +4930,22 @@ class TestFormatFlaggedCharBudget:
         """200 items with ~300-byte descriptions exceed 40000 chars; text is capped."""
         # Each item produces ~320+ chars when JSON-serialised + '- ' prefix
         items = [{'description': 'x' * 300, 'index': i} for i in range(200)]
-        text = _format_flagged(items)
+        text = format_flagged_items(items)
         # Tight upper bound: running_chars ≤ budget + \n separator + footer line.
         # running_chars can be at most budget_chars when truncation fires.
         max_dropped = len(items)  # worst-case: only first item fully rendered
         max_footer = len(f'... and {max_dropped} more (truncated: char budget)')
-        tight_bound = _FLAGGED_ITEMS_CHAR_BUDGET + 1 + max_footer
+        tight_bound = FLAGGED_ITEMS_CHAR_BUDGET + 1 + max_footer
         assert len(text) <= tight_bound, (
             f'Expected text ≤ {tight_bound} chars '
-            f'(budget={_FLAGGED_ITEMS_CHAR_BUDGET} + 1 newline + footer={max_footer}) '
+            f'(budget={FLAGGED_ITEMS_CHAR_BUDGET} + 1 newline + footer={max_footer}) '
             f'but got {len(text)}'
         )
 
     def test_over_budget_has_footer(self):
         """Over-budget render must end with a truncation footer line."""
         items = [{'description': 'x' * 300, 'index': i} for i in range(200)]
-        text = _format_flagged(items)
+        text = format_flagged_items(items)
         assert '... and ' in text, (
             f'Expected truncation footer in text; last 200 chars: {text[-200:]!r}'
         )
@@ -4952,14 +4955,14 @@ class TestFormatFlaggedCharBudget:
         items = [{'description': 'x' * 300, 'index': i} for i in range(200)]
         with caplog.at_level(
             logging.WARNING,
-            logger=_TKS_LOGGER,
+            logger=_REPORT_FORMAT_LOGGER,
         ):
-            _format_flagged(items)  # result not needed here; warning is what we check
+            format_flagged_items(items)  # result not needed here; warning is what we check
 
         warning_records = [
             rec for rec in caplog.records
             if rec.levelno == logging.WARNING
-            and rec.name == _TKS_LOGGER
+            and rec.name == _REPORT_FORMAT_LOGGER
         ]
         assert len(warning_records) == 1, (
             f'Expected exactly 1 WARNING; got {len(warning_records)}: '
@@ -4981,8 +4984,8 @@ class TestFormatFlaggedCharBudget:
         )
         assert rendered > 0, f'rendered must be > 0, got {rendered}'
         assert dropped > 0, f'dropped must be > 0, got {dropped}'
-        assert budget_chars == _FLAGGED_ITEMS_CHAR_BUDGET, (
-            f'budget_chars must be {_FLAGGED_ITEMS_CHAR_BUDGET}, got {budget_chars}'
+        assert budget_chars == FLAGGED_ITEMS_CHAR_BUDGET, (
+            f'budget_chars must be {FLAGGED_ITEMS_CHAR_BUDGET}, got {budget_chars}'
         )
         # 200×~330-char items — none of them is the oversized-first-item case
         assert rec.first_item_fragmented is False, (
@@ -4992,12 +4995,12 @@ class TestFormatFlaggedCharBudget:
 
 
 # ---------------------------------------------------------------------------
-# _format_flagged: first-item-exceeds-budget edge case (amendment: suggestion 3)
+# format_flagged_items: first-item-exceeds-budget edge case (amendment: suggestion 3)
 # ---------------------------------------------------------------------------
 
 
 class TestFormatFlaggedFirstItemEdgeCase:
-    """_format_flagged always renders at least a truncated fragment of the first item."""
+    """format_flagged_items always renders at least a truncated fragment of the first item."""
 
     def test_single_oversized_item_renders_truncated_fragment(self, caplog):
         """A single item whose JSON exceeds the budget produces a truncated line, not a footer-only body."""
@@ -5005,9 +5008,9 @@ class TestFormatFlaggedFirstItemEdgeCase:
         items = [{'description': 'y' * 50_000, 'severity': 'critical'}]
         with caplog.at_level(
             logging.WARNING,
-            logger=_TKS_LOGGER,
+            logger=_REPORT_FORMAT_LOGGER,
         ):
-            text = _format_flagged(items)
+            text = format_flagged_items(items)
 
         assert text.startswith('- ')
         assert_elided(text[len('- '):], json.dumps(items[0]))
@@ -5015,14 +5018,14 @@ class TestFormatFlaggedFirstItemEdgeCase:
         assert '... and ' not in text, (
             f'Unexpected "... and N more" footer for single-item list; text: {text[:200]!r}'
         )
-        assert len(text) <= _FLAGGED_ITEMS_CHAR_BUDGET, (
-            f'Text too long: {len(text)} chars; expected ≤ {_FLAGGED_ITEMS_CHAR_BUDGET}'
+        assert len(text) <= FLAGGED_ITEMS_CHAR_BUDGET, (
+            f'Text too long: {len(text)} chars; expected ≤ {FLAGGED_ITEMS_CHAR_BUDGET}'
         )
         # A truncation warning must still be emitted
         warning_records = [
             rec for rec in caplog.records
             if rec.levelno == logging.WARNING
-            and rec.name == _TKS_LOGGER
+            and rec.name == _REPORT_FORMAT_LOGGER
         ]
         assert len(warning_records) == 1, (
             f'Expected exactly 1 WARNING for oversized single item; got {len(warning_records)}'
@@ -5037,9 +5040,9 @@ class TestFormatFlaggedFirstItemEdgeCase:
         ]
         with caplog.at_level(
             logging.WARNING,
-            logger=_TKS_LOGGER,
+            logger=_REPORT_FORMAT_LOGGER,
         ):
-            text = _format_flagged(items)
+            text = format_flagged_items(items)
 
         first_line = text.splitlines()[0]
         assert_elided(first_line[len('- '):], json.dumps(items[0]))
@@ -5055,14 +5058,14 @@ class TestFormatFlaggedFirstItemEdgeCase:
         items = [{'description': 'y' * 50_000, 'severity': 'critical'}]
         with caplog.at_level(
             logging.WARNING,
-            logger=_TKS_LOGGER,
+            logger=_REPORT_FORMAT_LOGGER,
         ):
-            _format_flagged(items)
+            format_flagged_items(items)
 
         warning_records = [
             rec for rec in caplog.records
             if rec.levelno == logging.WARNING
-            and rec.name == _TKS_LOGGER
+            and rec.name == _REPORT_FORMAT_LOGGER
             and rec.message == 'reconciliation.flagged_items_truncated'
         ]
         assert len(warning_records) == 1, (
@@ -5090,9 +5093,9 @@ class TestFormatFlaggedFirstItemEdgeCase:
         ]
         with caplog.at_level(
             logging.WARNING,
-            logger=_TKS_LOGGER,
+            logger=_REPORT_FORMAT_LOGGER,
         ):
-            text = _format_flagged(items)
+            text = format_flagged_items(items)
 
         # Footer shows only completely_missing items (not the fragmented first item)
         assert '... and 1 more (truncated: char budget)' in text, (
@@ -5102,7 +5105,7 @@ class TestFormatFlaggedFirstItemEdgeCase:
         warning_records = [
             rec for rec in caplog.records
             if rec.levelno == logging.WARNING
-            and rec.name == _TKS_LOGGER
+            and rec.name == _REPORT_FORMAT_LOGGER
             and rec.message == 'reconciliation.flagged_items_truncated'
         ]
         assert len(warning_records) == 1
@@ -5119,7 +5122,7 @@ class TestFormatFlaggedFirstItemEdgeCase:
     def test_budget_too_small_for_the_marker_raises(self):
         """A budget that cannot hold the counted marker is refused, not rendered as a footer-only body."""
         with pytest.raises(ValueError, match='elision marker'):
-            _format_flagged([{'description': 'y' * 100}], budget_chars=10)
+            format_flagged_items([{'description': 'y' * 100}], budget_chars=10)
 
 
 # ---------------------------------------------------------------------------
@@ -5131,7 +5134,7 @@ def _make_stage1_report_with_n_large_items(n: int) -> StageReport:
     """Build a Stage 1 StageReport whose items_flagged list has *n* large dicts.
 
     Each item's 'description' is ~300 bytes so that 200 items exceed the
-    40000-char budget when rendered by _format_flagged.
+    40000-char budget when rendered by format_flagged_items.
     """
     now = datetime.now(tz=UTC)
     return StageReport(
@@ -5146,10 +5149,10 @@ def _make_stage1_report_with_n_large_items(n: int) -> StageReport:
 
 
 class TestStage2HandoffShortfallWarning:
-    """TaskKnowledgeSync.assemble_payload warns via _format_flagged when items are truncated.
+    """TaskKnowledgeSync.assemble_payload warns via format_flagged_items when items are truncated.
 
     After collapsing the two-warning design (suggestions 1+2), the single
-    ``reconciliation.flagged_items_truncated`` warning emitted by ``_format_flagged``
+    ``reconciliation.flagged_items_truncated`` warning emitted by ``format_flagged_items``
     carries ``run_stage='stage2'`` so ops can correlate the drop to Stage 2 without
     a separate stage-specific shortfall warning.
     """
@@ -5176,15 +5179,15 @@ class TestStage2HandoffShortfallWarning:
 
         with caplog.at_level(
             logging.WARNING,
-            logger=_TKS_LOGGER,
+            logger=_REPORT_FORMAT_LOGGER,
         ):
             await stage.assemble_payload([], watermark, [stage1_report])
 
-        # The single collapsed warning comes from _format_flagged with run_stage='stage2'
+        # The single collapsed warning comes from format_flagged_items with run_stage='stage2'
         truncation_records = [
             rec for rec in caplog.records
             if rec.levelno == logging.WARNING
-            and rec.name == _TKS_LOGGER
+            and rec.name == _REPORT_FORMAT_LOGGER
             and 'reconciliation.flagged_items_truncated' in rec.getMessage()
             and getattr(rec, 'run_stage', None) == 'stage2'
         ]
@@ -5226,14 +5229,14 @@ class TestStage2HandoffShortfallWarning:
 
         with caplog.at_level(
             logging.WARNING,
-            logger=_TKS_LOGGER,
+            logger=_REPORT_FORMAT_LOGGER,
         ):
             await stage.assemble_payload([], watermark, [stage1_report])
 
         truncation_records = [
             rec for rec in caplog.records
             if rec.levelno == logging.WARNING
-            and rec.name == _TKS_LOGGER
+            and rec.name == _REPORT_FORMAT_LOGGER
             and 'flagged_items_truncated' in rec.getMessage()
             and getattr(rec, 'run_stage', None) == 'stage2'
         ]
