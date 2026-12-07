@@ -1,0 +1,252 @@
+"""The shared interception layer's contract, through its public seam.
+
+Every listener here is a recorder of ``(call, frame)``, removed when its
+``listening`` scope exits. The calls are real (a spawn of ``true``, loopback
+binds, a sleep), so the module is medium; every tree it builds is under
+tmp_path, so the outer session's cost-class raiser charges no walk.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import glob
+import linecache
+import os
+import socket
+import subprocess
+import sys
+import threading
+from pathlib import Path
+from types import FrameType
+
+import pytest
+
+import df_pytest_interception as interception
+
+pytestmark = pytest.mark.medium
+
+Recorded = list[tuple[object, FrameType | None]]
+
+
+def _recorder(recorded: Recorded) -> interception.Listener:
+    def record(call: object, frame: FrameType | None) -> None:
+        recorded.append((call, frame))
+    return record
+
+
+def _calls(recorded: Recorded, kind: type) -> list[object]:
+    return [call for call, _ in recorded if isinstance(call, kind)]
+
+
+class TestKindsAndFields:
+    def test_os_system_is_one_shell_spawn_seen_from_the_callers_frame(self) -> None:
+        recorded: Recorded = []
+        with interception.listening({interception.Spawn}, _recorder(recorded)):
+            os.system('true')
+        assert [call for call, _ in recorded] == [
+            interception.Spawn(args='true', shell=True, executable=None, cwd=None, env=None),
+        ]
+        frame = recorded[0][1]
+        assert frame is not None
+        assert frame.f_code is sys._getframe().f_code
+
+    def test_a_popen_spawn_is_delivered_once_with_its_cwd(self, tmp_path: Path) -> None:
+        recorded: Recorded = []
+        with interception.listening({interception.Spawn}, _recorder(recorded)):
+            subprocess.run(['true'], cwd=tmp_path, check=False)
+        spawns = _calls(recorded, interception.Spawn)
+        assert len(spawns) == 1
+        (spawn,) = spawns
+        assert isinstance(spawn, interception.Spawn)
+        assert spawn.args == ('true',)
+        assert spawn.shell is False
+        assert spawn.cwd == str(tmp_path)
+
+    def test_a_probe_listener_hears_nothing_of_a_spawn(self, tmp_path: Path) -> None:
+        recorded: Recorded = []
+        with interception.listening({interception.Probe}, _recorder(recorded)):
+            os.system('true')
+            subprocess.run(['true'], cwd=tmp_path, check=False)
+        assert recorded == []
+
+
+class TestNesting:
+    def test_a_recursive_glob_is_one_walk(self, tmp_path: Path) -> None:
+        (tmp_path / 'a').mkdir()
+        recorded: Recorded = []
+        with interception.listening({interception.Walk}, _recorder(recorded)):
+            glob.glob(f'{tmp_path}/**', recursive=True)
+        assert [call for call, _ in recorded] == [interception.Walk(root=str(tmp_path))]
+
+    def test_the_listings_inside_a_walk_are_still_delivered(self, tmp_path: Path) -> None:
+        (tmp_path / 'a').mkdir()
+        recorded: Recorded = []
+        with interception.listening({interception.Listing}, _recorder(recorded)):
+            glob.glob(f'{tmp_path}/**', recursive=True)
+        assert _calls(recorded, interception.Listing)
+
+    def test_path_read_text_is_one_read(self, tmp_path: Path) -> None:
+        source = tmp_path / 'f.txt'
+        source.write_text('x')
+        recorded: Recorded = []
+        with interception.listening({interception.Read}, _recorder(recorded)):
+            source.read_text()
+        reads = [call for call in _calls(recorded, interception.Read)
+                 if isinstance(call, interception.Read) and os.fsdecode(call.path) == str(source)]
+        assert len(reads) == 1
+
+
+class TestTheBookkeepingGuard:
+    def test_a_listeners_own_calls_are_delivered_to_no_one(self, tmp_path: Path) -> None:
+        seen_by_a: Recorded = []
+        seen_by_b: Recorded = []
+
+        def bookkeeping(call: object, frame: FrameType | None) -> None:
+            seen_by_a.append((call, frame))
+            os.path.exists('/')
+            subprocess.run(['true'], check=False)
+
+        with (
+            interception.listening({interception.Probe}, bookkeeping),
+            interception.listening({interception.Probe, interception.Spawn}, _recorder(seen_by_b)),
+        ):
+            os.path.exists(tmp_path)
+        assert len(_calls(seen_by_a, interception.Probe)) == 1
+        assert len(_calls(seen_by_b, interception.Probe)) == 1
+        assert _calls(seen_by_b, interception.Spawn) == []
+
+
+class _Refused(Exception):
+    pass
+
+
+class TestRefusal:
+    def test_a_refusal_raises_after_every_listener_saw_the_call(self, tmp_path: Path) -> None:
+        marker = tmp_path / 'spawned'
+        recorded: Recorded = []
+
+        def refuse(call: object, frame: FrameType | None) -> None:
+            raise _Refused
+
+        with (
+            interception.listening({interception.Spawn}, refuse),
+            interception.listening({interception.Spawn}, _recorder(recorded)),
+            pytest.raises(_Refused),
+        ):
+            os.system(f'touch {marker}')
+        assert not marker.exists()
+        assert len(_calls(recorded, interception.Spawn)) == 1
+
+
+class TestBind:
+    def test_a_bind_is_delivered_after_it_with_the_bound_port(self) -> None:
+        recorded: Recorded = []
+        with socket.socket() as sock, interception.listening({interception.Bind}, _recorder(recorded)):
+            sock.bind(('127.0.0.1', 0))
+            port = sock.getsockname()[1]
+        binds = _calls(recorded, interception.Bind)
+        assert len(binds) == 1
+        (bind,) = binds
+        assert isinstance(bind, interception.Bind)
+        assert bind.endpoint is not None
+        assert bind.endpoint[1] == port
+
+
+class TestCoroutines:
+    async def test_an_asyncio_sleep_is_one_sleep(self) -> None:
+        recorded: Recorded = []
+        with interception.listening({interception.Sleep}, _recorder(recorded)):
+            await asyncio.sleep(0)
+        assert [call for call, _ in recorded] == [interception.Sleep(seconds=0)]
+
+
+class TestLifetimeAndThreads:
+    def test_nothing_is_delivered_after_stop(self, tmp_path: Path) -> None:
+        recorded: Recorded = []
+        stop = interception.listen({interception.Probe}, _recorder(recorded))
+        os.path.exists(tmp_path)
+        stop()
+        os.path.exists(tmp_path)
+        assert len(recorded) == 1
+
+    def test_another_threads_call_is_delivered(self, tmp_path: Path) -> None:
+        recorded: Recorded = []
+        with interception.listening({interception.Probe}, _recorder(recorded)):
+            thread = threading.Thread(target=os.path.exists, args=(tmp_path / 'from-a-thread',))
+            thread.start()
+            thread.join()
+        probed = [os.fsdecode(call.path) for call in _calls(recorded, interception.Probe)
+                  if isinstance(call, interception.Probe)]
+        assert str(tmp_path / 'from-a-thread') in probed
+
+    def test_the_guard_is_per_thread(self, tmp_path: Path) -> None:
+        source = tmp_path / 'read-by-a-worker'
+        source.write_text('x')
+        entered, released = threading.Event(), threading.Event()
+        reads: Recorded = []
+
+        def blocking(call: object, frame: FrameType | None) -> None:
+            entered.set()
+            released.wait(timeout=10)
+
+        def worker() -> None:
+            entered.wait(timeout=10)
+            try:
+                source.read_text()
+            finally:
+                released.set()
+
+        thread = threading.Thread(target=worker)
+        with (
+            interception.listening({interception.Probe}, blocking),
+            interception.listening({interception.Read}, _recorder(reads)),
+        ):
+            thread.start()
+            os.path.exists(tmp_path)
+            thread.join()
+        read = [os.fsdecode(call.path) for call in _calls(reads, interception.Read)
+                if isinstance(call, interception.Read)]
+        assert str(source) in read
+
+
+def test_a_wrapped_os_stat_keeps_its_capabilities(tmp_path: Path) -> None:
+    with interception.listening({interception.Stat}, _recorder([])):
+        assert os.stat in os.supports_follow_symlinks
+        assert os.stat in os.supports_dir_fd
+
+
+class TestConnectEndpoint:
+    def test_a_bytes_loopback_host_decodes(self) -> None:
+        connect = interception.Connect(socket.AF_INET, (b'127.0.0.1', 80))
+        assert connect.endpoint == ('127.0.0.1', 80)
+        assert connect.is_loopback
+
+    def test_an_ipv4_mapped_loopback_is_its_ipv4_endpoint(self) -> None:
+        connect = interception.Connect(socket.AF_INET6, ('::ffff:127.0.0.1', 80, 0, 0))
+        assert connect.endpoint == ('127.0.0.1', 80)
+        assert connect.is_loopback
+
+    def test_a_routable_host_is_not_loopback(self) -> None:
+        assert not interception.Connect(socket.AF_INET, ('192.0.2.1', 80)).is_loopback
+
+    def test_a_unix_socket_has_no_endpoint(self) -> None:
+        assert interception.Connect(socket.AF_UNIX, '/run/x.sock').endpoint is None
+
+
+class TestSourceLines:
+    def test_linecache_is_its_own_kind_with_an_unfiltered_filename(self, tmp_path: Path) -> None:
+        source = tmp_path / 'module.py'
+        source.write_text('x = 1\n')
+        lines: Recorded = []
+        reads: Recorded = []
+        with (
+            interception.listening({interception.SourceLines}, _recorder(lines)),
+            interception.listening({interception.Read}, _recorder(reads)),
+        ):
+            linecache.getlines(str(source))
+            linecache.getlines('<string>')
+        assert [call for call, _ in lines] == [
+            interception.SourceLines(filename=str(source)), interception.SourceLines(filename='<string>'),
+        ]
+        assert [call for call, _ in reads
+                if isinstance(call, interception.Read) and os.fsdecode(call.path) in (str(source), '<string>')] == []
