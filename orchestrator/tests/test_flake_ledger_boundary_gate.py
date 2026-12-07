@@ -42,6 +42,7 @@ from _flake_boundary_scene import (
     failing_result,
     passing_result,
 )
+from _merge_lane_fakes import FakeVerifier, VerifyScript
 from escalation.categories import EscalationCategory
 
 from orchestrator import verify
@@ -49,6 +50,7 @@ from orchestrator.config import ModuleConfig
 from orchestrator.flake_debt_drain import REGRESSED_AFTER_RESOLUTION
 from orchestrator.flake_health import non_convergence_sentinel
 from orchestrator.flake_ledger import DebtRow, FlakeVerdict
+from orchestrator.flake_report import render_report
 from orchestrator.git_ops import WorktreeKind
 from orchestrator.merge_lane.gates import PostMergePyrightResult
 from orchestrator.merge_lane.main_health_probe import MAIN_HEALTH_RED_REASON_PREFIX
@@ -69,6 +71,11 @@ FIX = 'f1' * 20
 BETA_2_ID = 'beta/tests/test_b.py::test_b2'
 #: Three offline-lane tests, none of them on the merge gate.
 LANE_IDS = tuple(f'lane/tests/test_lane.py::test_{n}' for n in range(3))
+
+#: A reify ``run_all.sh`` member its own retry-once keeps passing.
+CHRONIC_MEMBER = 'test_reify_member.sh'
+#: The JSONL ledger the chronic-marker path retired; nothing may read or write it.
+RETIRED_JSONL = 'data/verify-logs/flaky-ledger.jsonl'
 
 NON_CONVERGENCE = EscalationCategory.FLAKE_LEDGER_NON_CONVERGENCE
 SYSTEMIC = EscalationCategory.FLAKE_LEDGER_SYSTEMIC
@@ -569,3 +576,39 @@ class TestB11SystemicBeatsPerTest:
         await scene.health_tick(at=window[0] + timedelta(minutes=61))
 
         assert scene.escalations(SYSTEMIC) == []
+
+
+@pytest.mark.asyncio
+class TestB14MarkerPathFeedsTheLedgerWithoutJsonl:
+    """reify's own retry-once absorbs the red, so the merge verify is GREEN and the merge
+    gate suppresses nothing; the chronic-flaky WARNING line it prints is the observation."""
+
+    async def test_a_chronic_member_is_recorded_owned_once_and_reported_by_severity(
+        self, tmp_path, monkeypatch,
+    ) -> None:
+        scene = FlakeBoundaryScene.build(tmp_path, monkeypatch, chronic_markers=True)
+        retired = scene.root / RETIRED_JSONL
+        assert not retired.exists()
+
+        local_port = FakeVerifier(VerifyScript(result=scene.marker_green(CHRONIC_MEMBER)))
+        assert await scene.drive_merge('b14-local', verifier=local_port) is None
+        assert [
+            (r.test_id, r.call_site, r.merge_sha, r.task_id) for r in scene.occurrences()
+        ] == [(CHRONIC_MEMBER, 'chronic_marker', MERGE_SHA, 'b14-local')]
+        await scene.drain()
+        assert len(scene.client.filed) == 1, 'the first marker files one owner'
+        owner = _open_debt(scene, CHRONIC_MEMBER).owner_task_id
+
+        runner = scene.remote_runner(scene.marker_green(CHRONIC_MEMBER))
+        assert await scene.drive_merge('b14-remote', runner=runner) is None
+        await scene.drain()
+
+        assert len(scene.client.filed) == 1, 'a live owner gets no second task'
+        row = _open_debt(scene, CHRONIC_MEMBER)
+        assert (row.owner_task_id, row.open_count) == (owner, 1)
+        report = scene.report()
+        (chain,) = [c for c in report.chains if c.test_id == CHRONIC_MEMBER]
+        assert chain.call_site_counts == {'chronic_marker': 2}, chain
+        assert 'chronic_marker=2' in render_report(report)
+        assert scene.suppression_events() == [], 'the merge gate suppressed nothing'
+        assert not retired.exists()
