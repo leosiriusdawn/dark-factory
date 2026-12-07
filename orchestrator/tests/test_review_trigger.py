@@ -22,7 +22,6 @@ from _merge_lane_fakes import FakeVerifier, branch_merge_request, lane_scene_con
 from _orch_helpers import wait_responsive
 from _review_checkpoint_root import review_scratch_root
 from _review_landings import record_landing
-from orchestrator.review_trigger import ReviewTrigger
 from shared.cli_invoke import AgentResult
 
 from orchestrator.config import GitConfig, OrchestratorConfig, ReviewConfig
@@ -31,6 +30,7 @@ from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.intake import enqueue_merge_request
 from orchestrator.merge_lane.worker import MergeRequest, SpeculativeMergeWorker
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewReport
+from orchestrator.review_trigger import ReviewTrigger
 from orchestrator.verify import VerifyResult
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures('code_default_config'), pytest.mark.medium]
