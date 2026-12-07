@@ -44,7 +44,7 @@ MUTATING_BACKEND_METHODS = (
     'merge_entities',
     'rename_entity_node',
     'update_node_name',
-    'delete_entity_node',
+    '_detach_delete_entity_node',
     'ensure_entity_node',
 )
 

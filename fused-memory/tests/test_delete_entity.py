@@ -12,7 +12,12 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from _fm_helpers import extract_cypher, extract_params
+from _fm_helpers import (
+    detach_deleted_uuids,
+    extract_cypher,
+    extract_params,
+    log_detach_deletes,
+)
 from _graph_access_fake import FakeGraphAccess
 
 from fused_memory.backends.graphiti_client import (
@@ -87,16 +92,24 @@ class TestGetConnectedEntityUuids:
 # ---------------------------------------------------------------------------
 
 class TestDeleteEntityBackend:
-    """GraphitiBackend.delete_entity(uuid, *, group_id, force=False) orchestrates deletion."""
+    """GraphitiBackend.delete_entity(uuid, *, group_id, force=False) orchestrates deletion.
+
+    The node's removal is observed as the DETACH DELETE write on the raw graph
+    double behind a FakeGraphAccess; the read-side sub-methods are stubbed.
+    """
 
     @pytest.fixture
-    def backend_with_mocks(self, mock_config, make_backend):
-        """GraphitiBackend with sub-methods mocked for orchestration testing."""
-        backend = make_backend(mock_config)
+    def graph(self, make_graph_mock):
+        """The raw graph double: its ro_query answers the node pre-check as present."""
+        return make_graph_mock(ro_rows=[['NodeName', 'some summary']], q_rows=[])
+
+    @pytest.fixture
+    def backend(self, mock_config, make_backend, graph):
+        """GraphitiBackend over ``graph`` with an edgeless, neighbourless node."""
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         backend.get_node_text = AsyncMock(return_value=('NodeName', 'some summary'))
         backend.get_valid_edges_for_node = AsyncMock(return_value=[])
         backend.get_connected_entity_uuids = AsyncMock(return_value=[])
-        backend.delete_entity_node = AsyncMock()
         backend.refresh_entity_summary = AsyncMock(return_value={
             'uuid': 'target-uuid',
             'name': 'Neighbour',
@@ -106,30 +119,45 @@ class TestDeleteEntityBackend:
         })
         return backend
 
+    def test_delete_entity_node_is_not_public(self):
+        """The bare DETACH DELETE is reachable only through delete_entity / merge_entities."""
+        assert not hasattr(GraphitiBackend, 'delete_entity_node')
+
     @pytest.mark.asyncio
-    async def test_calls_get_node_text_to_validate(self, backend_with_mocks):
+    async def test_calls_get_node_text_to_validate(self, backend):
         """Calls get_node_text to validate existence before proceeding."""
-        backend = backend_with_mocks
-        await backend.delete_entity(  'target-uuid', group_id='test')
+        await backend.delete_entity('target-uuid', group_id='test')
         backend.get_node_text.assert_awaited_once()
         assert backend.get_node_text.call_args[0][0] == 'target-uuid'
 
     @pytest.mark.asyncio
-    async def test_raises_node_not_found_when_missing(self, mock_config, make_backend):
+    async def test_raises_node_not_found_when_missing(self, backend, graph):
         """Re-raises NodeNotFoundError from get_node_text when node is missing."""
-        backend = make_backend(mock_config)
         backend.get_node_text = AsyncMock(side_effect=NodeNotFoundError('missing'))
-        backend.delete_entity_node = AsyncMock()
         with pytest.raises(NodeNotFoundError):
             await backend.delete_entity('missing-uuid', group_id='test')
-        backend.delete_entity_node.assert_not_awaited()
+        assert detach_deleted_uuids(graph) == []
 
     @pytest.mark.asyncio
-    async def test_happy_path_no_edges(self, backend_with_mocks):
+    async def test_node_gone_at_the_delete_raises_node_not_found(
+        self, mock_config, make_backend, make_graph_mock,
+    ):
+        """A node that vanishes between the reads and the delete raises
+        NodeNotFoundError from delete_entity, and no DETACH DELETE is issued."""
+        graph = make_graph_mock(ro_rows=[], q_rows=[])
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
+        backend.get_node_text = AsyncMock(return_value=('NodeName', ''))
+        backend.get_valid_edges_for_node = AsyncMock(return_value=[])
+        backend.get_connected_entity_uuids = AsyncMock(return_value=[])
+        with pytest.raises(NodeNotFoundError):
+            await backend.delete_entity('missing-uuid', group_id='test')
+        graph.query.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_happy_path_no_edges(self, backend, graph):
         """HAPPY PATH: no active edges → deletes node, returns audit dict."""
-        backend = backend_with_mocks
         result = await backend.delete_entity('target-uuid', group_id='test')
-        backend.delete_entity_node.assert_awaited_once_with('target-uuid', group_id='test')
+        assert detach_deleted_uuids(graph) == ['target-uuid']
         assert result['deleted_uuid'] == 'target-uuid'
         assert result['deleted_name'] == 'NodeName'
         assert result['active_edge_count'] == 0
@@ -138,36 +166,31 @@ class TestDeleteEntityBackend:
         assert result['refresh_errors'] == []
 
     @pytest.mark.asyncio
-    async def test_guard_raises_active_edges_error_when_force_false(self, mock_config, make_backend):
+    async def test_guard_raises_active_edges_error_when_force_false(self, backend, graph):
         """GUARD: active edges + force=False raises ActiveEdgesError, delete NOT called."""
-        backend = make_backend(mock_config)
         backend.get_node_text = AsyncMock(return_value=('NodeName', ''))
-        # Return 2 active edges
         backend.get_valid_edges_for_node = AsyncMock(return_value=[
             {'uuid': 'e1', 'fact': 'fact1', 'name': 'e1'},
             {'uuid': 'e2', 'fact': 'fact2', 'name': 'e2'},
         ])
-        backend.delete_entity_node = AsyncMock()
         with pytest.raises(ActiveEdgesError):
             await backend.delete_entity('target-uuid', group_id='test', force=False)
-        backend.delete_entity_node.assert_not_awaited()
+        graph.query.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_force_true_deletes_with_active_edges(self, mock_config, make_backend):
+    async def test_force_true_deletes_with_active_edges(self, backend, graph):
         """FORCE: active edges + force=True proceeds to delete and refreshes neighbours."""
-        backend = make_backend(mock_config)
         backend.get_node_text = AsyncMock(return_value=('NodeName', ''))
         backend.get_valid_edges_for_node = AsyncMock(return_value=[
             {'uuid': 'e1', 'fact': 'fact1', 'name': 'e1'},
             {'uuid': 'e2', 'fact': 'fact2', 'name': 'e2'},
         ])
         backend.get_connected_entity_uuids = AsyncMock(return_value=['nbr-a', 'nbr-b'])
-        backend.delete_entity_node = AsyncMock()
         backend.refresh_entity_summary = AsyncMock(return_value={
             'uuid': 'nbr-a', 'name': 'N', 'old_summary': '', 'new_summary': '', 'edge_count': 0
         })
         result = await backend.delete_entity('target-uuid', group_id='test', force=True)
-        backend.delete_entity_node.assert_awaited_once_with('target-uuid', group_id='test')
+        assert detach_deleted_uuids(graph) == ['target-uuid']
         assert backend.refresh_entity_summary.await_count == 2
         assert result['forced'] is True
         assert result['active_edge_count'] == 2
@@ -175,19 +198,14 @@ class TestDeleteEntityBackend:
         assert result['refresh_errors'] == []
 
     @pytest.mark.asyncio
-    async def test_order_collect_before_delete_before_refresh(self, mock_config, make_backend):
-        """ORDER: get_connected_entity_uuids called BEFORE delete_entity_node, which is BEFORE refresh."""
-        backend = make_backend(mock_config)
+    async def test_order_collect_before_delete_before_refresh(self, backend, graph):
+        """ORDER: get_connected_entity_uuids runs BEFORE the DETACH DELETE, which is BEFORE refresh."""
         call_order: list[str] = []
-
         backend.get_node_text = AsyncMock(return_value=('N', ''))
-        backend.get_valid_edges_for_node = AsyncMock(return_value=[])
         backend.get_connected_entity_uuids = AsyncMock(
             side_effect=lambda *a, **kw: call_order.append('collect') or ['nbr-x']
         )
-        backend.delete_entity_node = AsyncMock(
-            side_effect=lambda *a, **kw: call_order.append('delete')
-        )
+        log_detach_deletes(graph, call_order)
         backend.refresh_entity_summary = AsyncMock(
             side_effect=lambda *a, **kw: call_order.append('refresh') or {}
         )
@@ -195,18 +213,15 @@ class TestDeleteEntityBackend:
         assert call_order == ['collect', 'delete', 'refresh']
 
     @pytest.mark.asyncio
-    async def test_partial_refresh_failure_best_effort(self, mock_config, make_backend):
+    async def test_partial_refresh_failure_best_effort(self, backend, graph):
         """PARTIAL FAILURE: node deleted, one neighbour refresh raises.
 
         The exception must NOT propagate (node is already gone — irreversible).
         Remaining neighbours must still be refreshed.
         Audit dict must split outcome into connected_refreshed and refresh_errors.
         """
-        backend = make_backend(mock_config)
         backend.get_node_text = AsyncMock(return_value=('NodeName', ''))
-        backend.get_valid_edges_for_node = AsyncMock(return_value=[])
         backend.get_connected_entity_uuids = AsyncMock(return_value=['nbr-ok', 'nbr-fail', 'nbr-ok2'])
-        backend.delete_entity_node = AsyncMock()
 
         # First and third succeed; second raises
         call_count = [0]
@@ -220,7 +235,7 @@ class TestDeleteEntityBackend:
         result = await backend.delete_entity('target-uuid', group_id='test')
 
         # The delete itself must succeed (not raise)
-        backend.delete_entity_node.assert_awaited_once_with('target-uuid', group_id='test')
+        assert detach_deleted_uuids(graph) == ['target-uuid']
 
         # All three refresh attempts were made (best-effort, not short-circuited)
         assert call_count[0] == 3
@@ -489,7 +504,7 @@ class TestCountForeignRelationships:
     ``invalid_at IS NULL``.  Every other count query in ``graphiti_client.py``
     is likewise typed to ``RELATES_TO``.  So a node's INVALIDATED temporal
     history and its Episodic ``MENTIONS`` provenance links are invisible to
-    every primitive this backend has — while ``delete_entity_node`` issues a
+    every primitive this backend has — while ``_detach_delete_entity_node`` issues a
     bare ``MATCH (n:Entity {uuid: $uuid}) DETACH DELETE n`` that destroys all
     of them.
 

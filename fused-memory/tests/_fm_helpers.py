@@ -340,6 +340,30 @@ def extract_params(call_args: Any) -> dict:
     return call_args.kwargs.get('params', {})
 
 
+def detach_deleted_uuids(graph: Any) -> list[str]:
+    """The uuid of every DETACH DELETE write a raw graph double received, in order."""
+    return [
+        extract_params(call).get('uuid')
+        for call in graph.query.await_args_list
+        if 'DETACH DELETE' in extract_cypher(call)
+    ]
+
+
+def log_detach_deletes(graph: Any, call_order: list[str], label: str = 'delete') -> None:
+    """Append ``label`` to ``call_order`` each time ``graph`` receives a DETACH DELETE write.
+
+    ``graph`` is a ``make_graph_mock`` double; its existing answers are kept.
+    """
+    respond = graph.query.side_effect
+
+    def _logging(cypher: Any = '', params: Any = None, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(cypher, str) and 'DETACH DELETE' in cypher:
+            call_order.append(label)
+        return respond(cypher, params, *args, **kwargs)
+
+    graph.query.side_effect = _logging
+
+
 # ---------------------------------------------------------------------------
 # PagedRead test doubles (task 4386)
 # ---------------------------------------------------------------------------
