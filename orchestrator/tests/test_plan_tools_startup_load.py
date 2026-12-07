@@ -95,14 +95,15 @@ def worktree(tmp_path: Path) -> Path:
 @pytest.mark.asyncio
 @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)  # per-probe anyio deadline is primary
 @pytest.mark.slow  # heavyweight: 6 real subprocesses; deselect with -m "not slow and not warm_lane_bash"
+@pytest.mark.timing(reason='per-probe hang deadline is the behaviour under test; load-scaled via load_scaled_grace')
 async def test_concurrent_startup_no_hang(orch_project_dir: Path, worktree: Path) -> None:
     """6 concurrent plan-tools servers each complete MCP initialize within the per-probe deadline.
 
     Proves the acceptance criterion: plan_tools cannot hang the agent pre-turn-1
     under realistic load with the production no-uv (sys.executable) hot path.
 
-    The per-probe deadline is load-scaled from a 30s idle base up to
-    PROBE_DEADLINE_CAP_SECS, and the backstop is the VERIFY_CLI_PER_TEST_TIMEOUT
+    The per-probe deadline is load-scaled from PROBE_DEADLINE_BASE_SECS on an
+    idle host up to PROBE_DEADLINE_CAP_SECS, and the backstop is the VERIFY_CLI_PER_TEST_TIMEOUT
     marker. The deadlines detect hangs/gross regressions, not micro-latency — a
     warm host completes in single-digit seconds (measured initialize ≈ 1.65s).
     """
@@ -190,15 +191,17 @@ def test_probe_deadline_scales_with_host_load_and_stays_under_the_per_test_timeo
     def _raise_oserror():
         raise OSError('getloadavg not supported on this platform')
 
-    def _raise_attributeerror():
-        raise AttributeError('os has no getloadavg on this platform')
+    monkeypatch.setattr(os, 'getloadavg', _raise_oserror)
+    unsupported = probe_deadline_secs()
+    assert unsupported == PROBE_DEADLINE_BASE_SECS, (
+        f'getloadavg raising OSError: expected the base; got {unsupported!r}'
+    )
 
-    for no_loadavg in (_raise_oserror, _raise_attributeerror):
-        monkeypatch.setattr(os, 'getloadavg', no_loadavg)
-        fallback = probe_deadline_secs()
-        assert fallback == PROBE_DEADLINE_BASE_SECS, (
-            f'no loadavg ({no_loadavg.__name__}): expected the base; got {fallback!r}'
-        )
+    monkeypatch.delattr(os, 'getloadavg')
+    absent = probe_deadline_secs()
+    assert absent == PROBE_DEADLINE_BASE_SECS, (
+        f'os without getloadavg: expected the base; got {absent!r}'
+    )
 
 
 @pytest.mark.asyncio
