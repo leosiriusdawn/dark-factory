@@ -5,8 +5,8 @@ test_harness_interactive_reaper.py's structure:
 
   step-07/08 — ``_run_leftover_verify_scope_reaper_pass()`` delegates to
                ``verify.reap_leftover_verify_scopes(self.config.project_root)``,
-               logs one INFO line per reaped unit + a summary INFO line, and
-               never raises.
+               logs one INFO line per reaped unit + a summary INFO line,
+               returns the reaper's report, and never raises.
   step-09/10 — an unconditional sweep runs once at ``run()`` startup, before
                first dispatch.
   step-11    — the task's mandated real-systemd live-sleeper acceptance signal
@@ -24,9 +24,11 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
 from shared.proc_group import pid_running
 from shared.verify_scope_tag import scope_tag_for
 
+from orchestrator import verify
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness
@@ -69,15 +71,17 @@ class TestRunLeftoverVerifyScopeReaperPass:
         line naming each reaped unit + a summary INFO line with the count."""
         harness, _rs = _make_harness(tmp_path)
         units = ['df-verify-proj-1a2b3c4d-abcabcabcabc.scope']
-        mock_reap = AsyncMock(return_value=units)
+        report = verify.VerifyScopeReapReport(reaped=(units[0],))
+        mock_reap = AsyncMock(return_value=report)
 
         with (
             patch('orchestrator.verify.reap_leftover_verify_scopes', mock_reap),
             caplog.at_level(logging.INFO, logger='orchestrator.harness'),
         ):
-            await harness._run_leftover_verify_scope_reaper_pass()
+            result = await harness._run_leftover_verify_scope_reaper_pass()
 
         mock_reap.assert_awaited_once_with(harness.config.project_root)
+        assert result is report
 
         info_records = [r for r in caplog.records if r.levelno == logging.INFO]
         assert any(units[0] in r.getMessage() for r in info_records), (
@@ -98,15 +102,17 @@ class TestRunLeftoverVerifyScopeReaperPass:
     ) -> None:
         """No leftovers -> no INFO summary noise (DEBUG instead), never raises."""
         harness, _rs = _make_harness(tmp_path)
-        mock_reap = AsyncMock(return_value=[])
+        report = verify.VerifyScopeReapReport()
+        mock_reap = AsyncMock(return_value=report)
 
         with (
             patch('orchestrator.verify.reap_leftover_verify_scopes', mock_reap),
             caplog.at_level(logging.INFO, logger='orchestrator.harness'),
         ):
-            await harness._run_leftover_verify_scope_reaper_pass()
+            result = await harness._run_leftover_verify_scope_reaper_pass()
 
         mock_reap.assert_awaited_once_with(harness.config.project_root)
+        assert result is report
         info_records = [r for r in caplog.records if r.levelno == logging.INFO]
         assert not info_records, (
             f'expected NO INFO lines when nothing was reaped; '
@@ -127,13 +133,29 @@ class TestRunLeftoverVerifyScopeReaperPass:
             caplog.at_level(logging.ERROR, logger='orchestrator.harness'),
         ):
             # Must not raise.
-            await harness._run_leftover_verify_scope_reaper_pass()
+            result = await harness._run_leftover_verify_scope_reaper_pass()
 
         mock_reap.assert_awaited_once()
+        assert result is None
         errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
         assert errors, (
             'expected an ERROR log when reap_leftover_verify_scopes raises'
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures('no_leftover_verify_scopes')
+    async def test_shared_fake_reaper_yields_an_empty_report(
+        self, tmp_path: Path, caplog,
+    ) -> None:
+        """The run-loop rigs' in-process reaper honours the real contract, so
+        the harness pass never logs a spurious ERROR under it."""
+        harness, _rs = _make_harness(tmp_path)
+
+        with caplog.at_level(logging.ERROR, logger='orchestrator.harness'):
+            result = await harness._run_leftover_verify_scope_reaper_pass()
+
+        assert result == verify.VerifyScopeReapReport()
+        assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
 
 
 # ---------------------------------------------------------------------------
@@ -218,8 +240,9 @@ class TestVerifyScopeReaperStartupSweep:
 # ---------------------------------------------------------------------------
 # Step-11: the task's mandated real-systemd SIGNAL test (skip-guarded).
 # Create a real live-sleeper df-verify-{tag}-*.scope plus a DIFFERENTLY-tagged
-# sibling scope; run the reaper; assert the tagged scope + sleeper are dead and
-# a summary line is logged, while the sibling SURVIVES (cross-project safety).
+# sibling scope; run the reaper; assert its report confirms the tagged scope
+# reaped, the scope + sleeper are dead, and the sibling SURVIVES (cross-project
+# safety).
 # ---------------------------------------------------------------------------
 
 
@@ -296,7 +319,7 @@ class TestVerifyScopeReaperRealSystemd:
     @pytest.mark.host
     @pytest.mark.asyncio
     async def test_tagged_scope_reaped_sibling_survives(
-        self, tmp_path: Path, caplog,
+        self, tmp_path: Path,
     ) -> None:
         # Two distinct project roots -> two distinct tags (unique tmp_path, so
         # the sweep can never touch a real orchestrator's scopes).
@@ -326,8 +349,14 @@ class TestVerifyScopeReaperRealSystemd:
             )
 
             harness, _rs = _make_harness(root)
-            with caplog.at_level(logging.INFO, logger='orchestrator.harness'):
-                await harness._run_leftover_verify_scope_reaper_pass()
+            report = await harness._run_leftover_verify_scope_reaper_pass()
+            assert report is not None, 'the reaper raised; see the harness ERROR log'
+            assert report.reaped == (unit,), (
+                f'reaper did not confirm {unit} gone: {report!r}'
+            )
+            assert sibling_unit not in (
+                report.reaped + report.survivors + report.unconfirmed
+            ), report
 
             # The tagged scope + its sleeper(s) are reaped (poll briefly for the
             # SIGKILL/stop to settle).
@@ -342,22 +371,6 @@ class TestVerifyScopeReaperRealSystemd:
             )
             assert not any(pid_running(p) for p in sleeper_pids), (
                 f'sleeper(s) {sleeper_pids} still alive after reap'
-            )
-
-            # A summary line naming the reaped tagged unit was logged; the
-            # sibling unit is NEVER named.
-            info_msgs = [
-                r.getMessage() for r in caplog.records if r.levelno == logging.INFO
-            ]
-            assert any('reaper' in m.lower() for m in info_msgs), (
-                f'expected a summary INFO line; got: {info_msgs}'
-            )
-            assert any(unit in m for m in info_msgs), (
-                f'expected an INFO line naming reaped {unit!r}; got: {info_msgs}'
-            )
-            assert not any(sibling_unit in m for m in info_msgs), (
-                f'sibling {sibling_unit!r} must never be named as reaped; '
-                f'got: {info_msgs}'
             )
 
             # Cross-project safety: the DIFFERENTLY-tagged sibling SURVIVES.
