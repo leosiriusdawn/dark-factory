@@ -1234,8 +1234,8 @@ helpers, run on this branch). W is the recorded figure the gate reads.
 | leg | W | budget | held ceiling | floor at 2160 |
 |---|---|---|---|---|
 | fused-memory | 2363.17 | 4700 | whole_tree_scan 1560 -> bare_magicmock_repo_scan 2160 | 4600 (was 4000) |
-| merge-gate-history | 520.95 | root 7200 | bare_magicmock_repo_scan 2160 | 2700 (was 2100) |
-| `__fallback__` | 7033.84 | 7200 | bare_magicmock_repo_scan 2160 | 9200 (was 8600), still short, excused under esc-9396-1 |
+| merge-gate-history | 520.95 | root 7200 | whole_tree_scan 1560 -> bare_magicmock_repo_scan 2160 | 2700 (was 2100) |
+| `__fallback__` | 7033.84 | 7200 | whole_tree_scan 1560 -> bare_magicmock_repo_scan 2160 | 9200 (was 8600), still short, excused under esc-9396-1 |
 
 No budget changes. The legs that hold only whole_tree_scan (orchestrator,
 scripts, shared, tests/scripts, tests/repo_guards) are untouched.
@@ -1244,6 +1244,10 @@ and its floor; it cites this change and defers the floor to the gate.
 
 ### The margin
 
+- The anchor clears its own row by 1.24 s (270 against 268.764). Both
+  preflight rows came from loaded full-fleet passes, so a slightly slower
+  laptop pass is likely to re-file at 2220. That is expected and needs no
+  budget change; only a row above 285 s also moves the fused-memory budget.
 - fused-memory's 4700 covers ceilings up to 2280, a recorded worst of at most
   285 s.
 - A worse remote row re-anchors to 2340 or more, and also raises that leg's
@@ -1253,8 +1257,9 @@ and its floor; it cites this change and defers the floor to the gate.
 
 ### The sibling slot
 
-`whole_tree_scan:1560` is a separate anchor with its own slot, re-sized by
-task 13082 (1560 -> 1800 on a laptop row of 222.102 s). At 2160
+`whole_tree_scan:1560` is a separate anchor with its own slot, filed for a
+re-size by task 13082 (the filing asks 1560 -> 1800 on a laptop row of
+222.102 s; pending at this writing). At 2160
 bare_magicmock_repo_scan is the longest ceiling of every leg that holds it,
 whether whole_tree_scan is 1560 or 1800, so the two changes do not interact.
 

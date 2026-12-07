@@ -94,8 +94,7 @@ WHOLE_TREE_SCAN_MEASURED_WORST_SECS = 193.54
 # classes, which sweep all seven packages' tests/.  The worst row, the figure
 # the nightly self-check judges:
 # TestAllScannedTestDirsClean::test_every_scanned_tests_directory_exits_zero@bare_magicmock_repo_scan,
-# run preflight attempt-1, remote laptop, 2026-12-06T14:20Z
-# (data/verify-logs/preflight/attempt-1.remote-laptop.fused-memory.timings-20261206T142044_947081Z.json).
+# run preflight attempt-1, remote laptop, 2026-12-06T14:20Z.
 # It is this anchor's first remote row; a second laptop pass at 22:30Z measured
 # 268.69.  The local worst is still 184.34 (task 5254).  268.76 x 8 = 2150.08,
 # rounded up to a whole minute.  Task 13083 addendum of the corpus.
