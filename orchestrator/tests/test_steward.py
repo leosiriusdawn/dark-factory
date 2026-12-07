@@ -1587,6 +1587,11 @@ class TestStewardTimeoutKillRecovery:
         data = _sole_invocation_end_data(steward.event_store.emit)
         assert data['timed_out'] is False
 
+
+@pytest.mark.asyncio
+class TestStewardInvocationEndTurnFields:
+    """The steward's invocation_end row carries the CLI's turns and agentic_turns."""
+
     async def _invocation_end_data_for(self, steward, mock_config, result) -> dict:
         mock_config.steward_max_attempts = 2
         mock_config.timeouts.steward = 900.0
