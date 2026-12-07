@@ -382,7 +382,7 @@ def _cargo_scope_str(cmd: str | None, crates: list[str]) -> str | None:
 # would say True. See verify_plan._is_test_file's docstring for the full
 # narrowed contract.
 _is_conftest = verify_plan._is_conftest
-_is_collectable_test_file = verify_plan._is_collectable_test_file
+_is_collectable_test_file = verify_plan.is_collectable_test_file
 _is_test_file = verify_plan._is_test_file
 
 

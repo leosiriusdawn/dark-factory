@@ -142,7 +142,7 @@ def _is_conftest(path: str) -> bool:
     return classify_file(path, None) is FileKind.CONFTEST
 
 
-def _is_collectable_test_file(path: str) -> bool:
+def is_collectable_test_file(path: str) -> bool:
     """Return True for files pytest will actually collect when passed as a target.
 
     NARROW predicate: ``COLLECTABLE_TEST`` only. A data module under ``tests/``
@@ -157,7 +157,7 @@ def _is_test_file(path: str) -> bool:
     """Return True for test-tree members: collectable tests plus test data.
 
     BROAD predicate: ``COLLECTABLE_TEST ∪ TEST_DATA``, excluding conftest.
-    Distinct from ``_is_collectable_test_file`` (narrow, collectable only).
+    Distinct from ``is_collectable_test_file`` (narrow, collectable only).
 
     ``.py``-only contract: TEST_DATA (like every ``FileKind`` besides
     CONFTEST/COLLECTABLE_TEST) is only ever assigned to a ``.py`` path —
@@ -1032,7 +1032,7 @@ def whole_tree_guard_family(
         return ()
     return tuple(sorted(
         path for path in list_pkg_tests(prefix)
-        if is_whole_tree_guard_module(worktree_reader(path)) and _is_collectable_test_file(path)
+        if is_whole_tree_guard_module(worktree_reader(path)) and is_collectable_test_file(path)
     ))
 
 
@@ -2321,7 +2321,7 @@ def reverse_dependent_test_targets(
         import_names = [_package_import_name(pkg) for pkg in dependent_triggers[dependent]]
         coupled = sorted(
             f for f in list_pkg_tests(dependent)
-            if _is_collectable_test_file(f) and _imports_any(read_content(f), import_names)
+            if is_collectable_test_file(f) and _imports_any(read_content(f), import_names)
         )
         if coupled:
             result.append((dependent, coupled))

@@ -11279,7 +11279,7 @@ class TestVerifyPlanClassificationDelegation:
         assert verify._is_conftest is verify_plan._is_conftest
 
     def test_is_collectable_test_file_delegates_to_verify_plan(self):
-        assert verify._is_collectable_test_file is verify_plan._is_collectable_test_file
+        assert verify._is_collectable_test_file is verify_plan.is_collectable_test_file
 
     def test_is_test_file_delegates_to_verify_plan(self):
         assert verify._is_test_file is verify_plan._is_test_file
