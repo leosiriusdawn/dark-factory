@@ -47,7 +47,10 @@ from typing import Any
 
 from fused_memory.backends.graph_access import GraphHandle
 from fused_memory.backends.graphiti_client import NodeNotFoundError
-from fused_memory.backends.relates_to_schema import cross_graph_property_map
+from fused_memory.backends.relates_to_schema import (
+    CROSS_GRAPH_REASSERTED_PROPERTIES,
+    cross_graph_property_map,
+)
 from fused_memory.utils.validation import is_path_shaped_name
 
 logger = logging.getLogger(__name__)
@@ -532,6 +535,19 @@ async def create_moved_node(
 # and re-asserted by cross_graph_embedding_reassert.
 
 
+def _sole_cross_graph_reasserted_property() -> str:
+    if len(CROSS_GRAPH_REASSERTED_PROPERTIES) != 1:
+        raise RuntimeError(
+            'cross_graph_embedding_reassert re-asserts exactly one vector property, but a '
+            f'cross-graph copy strips {CROSS_GRAPH_REASSERTED_PROPERTIES!r}'
+        )
+    [reasserted] = CROSS_GRAPH_REASSERTED_PROPERTIES
+    return reasserted
+
+
+_REASSERTED_EDGE_EMBEDDING = _sole_cross_graph_reasserted_property()
+
+
 def cross_graph_embedding_reassert(compact_reply: str | None) -> str:
     """The comma-prefixed SET fragment re-asserting a copied edge's ``fact_embedding`` as ``r``.
 
@@ -541,7 +557,7 @@ def cross_graph_embedding_reassert(compact_reply: str | None) -> str:
     transport, ``_embedding_set_clause``. Why the embedding is not carried in
     the property map: ``relates_to_schema.py::CROSS_GRAPH_REASSERTED_PROPERTIES``.
     """
-    return _embedding_set_clause('r.fact_embedding', compact_reply)
+    return _embedding_set_clause(f'r.{_REASSERTED_EDGE_EMBEDDING}', compact_reply)
 
 
 @dataclass(frozen=True)
@@ -600,7 +616,7 @@ async def _read_edge_fact_embedding(graph: GraphHandle, edge_uuid: str, *, op: s
         graph,
         cypher=(
             f'MATCH ()-[e:RELATES_TO {{uuid: {_quote_cypher_string(edge_uuid)}}}]-() '
-            'RETURN e.fact_embedding'
+            f'RETURN e.{_REASSERTED_EDGE_EMBEDDING}'
         ),
         op=op,
     )
