@@ -953,6 +953,27 @@ class TestRetryCapTriageText:
             assert _HOUSE_MARKER_AT_START.search(error)
             assert error.endswith(' FINAL upstream overloaded')
 
+    @pytest.mark.asyncio
+    async def test_a_multi_line_provider_error_stays_on_its_labelled_line(
+        self, scheduler: Scheduler, tmp_path: Path,
+    ):
+        last_detail = (
+            'iteration=1 api_error_status=529 policy=transient-requeue\n'
+            'stderr tail: upstream overloaded_error'
+        )
+        for i, status in enumerate([529] * 10):
+            scheduler.record_requeue(
+                't1', phase='execute', reason=f'Execute requeued: session {i} ended',
+                detail=last_detail, run_id='run-abc', cost_usd=0.0,
+                api_error_status=status, requeue_cause=RequeueCause.PROVIDER_SERVER_ERROR,
+            )
+
+        queue, _, _ = await self._trigger(scheduler, tmp_path)
+
+        error = _line_after(queue.submitted[0].detail, 'Last provider error: ')
+        assert 'api_error_status=529' in error
+        assert error.endswith('upstream overloaded_error')
+
 
 class TestRequeueCauseRecorded:
     """Task 6771: record_requeue keeps the structured requeue cause on the
