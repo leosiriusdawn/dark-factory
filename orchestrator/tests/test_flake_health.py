@@ -898,3 +898,20 @@ class TestRecordsFiledBeforeOwnerKeying:
         (record,) = _pending(fx.queue, NON_CONVERGENCE)
         assert report == HealthPassReport(filed=(record.task_id,), deduped=0)
         assert 'deflake-1' in record.detail
+
+    async def test_a_pending_pre_owner_record_for_a_replaced_owner_does_not_cover_the_replacement(
+        self, fx,
+    ):
+        seed_debt(fx.db_path, test_id=A, opened_at=_days_ago(4), owner_task_id='9001')
+        fx.tasks.tasks['9001'] = {'status': 'cancelled'}
+        old = _pre_owner_record(fx.queue, A, 1, '9001', dismissed=False)
+        await _accept_as_wont_fix(fx.db_path, A, '9001')
+
+        await _recur(fx)
+        report = await fx.tick(_cfg())
+
+        pending = {e.task_id: e for e in _pending(fx.queue, NON_CONVERGENCE)}
+        (new_id,) = set(pending) - {old.task_id}
+        assert report == HealthPassReport(filed=(new_id,), deduped=0)
+        assert old.task_id in pending
+        assert 'deflake-1' in pending[new_id].detail
