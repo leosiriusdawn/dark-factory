@@ -122,6 +122,17 @@ class HealthAlarm:
     evidence: tuple[EvidenceEntry, ...]
     also_covered_by: tuple[RecordCover, ...] = ()
 
+    @property
+    def covers(self) -> tuple[RecordCover, ...]:
+        return _alarm_covers(self.sentinel, self.also_covered_by)
+
+
+def _alarm_covers(
+    sentinel: str, also_covered_by: tuple[RecordCover, ...],
+) -> tuple[RecordCover, ...]:
+    """Every cover that answers an alarm filed under *sentinel*."""
+    return (RecordCover(sentinel), *also_covered_by)
+
 
 @dataclass(frozen=True)
 class HealthPassReport:
@@ -279,9 +290,14 @@ def non_convergence_candidates(report: FlakeLedgerReport) -> list[DebtReportRow]
     ]
 
 
+def _cycle_sentinel(debt: DebtRow) -> str:
+    """The class-2 task_id before task 13174 keyed it on the owner: one per debt cycle."""
+    return f'flake-ledger-non-convergence-{_token(debt.test_id)}-cycle-{debt.open_count}'
+
+
 def non_convergence_sentinel(debt: DebtRow) -> str:
     """The class-2 record's task_id: one record per debt row per cycle and owner."""
-    cycle = f'flake-ledger-non-convergence-{_token(debt.test_id)}-cycle-{debt.open_count}'
+    cycle = _cycle_sentinel(debt)
     if debt.owner_task_id is None:
         return f'{cycle}-unowned'
     return f'{cycle}-owner-{_token(debt.owner_task_id)}'
@@ -295,15 +311,17 @@ def _owner_ref(owner_task_id: str | None) -> str:
 def _pre_owner_cover(debt: DebtRow) -> RecordCover:
     """Covers records filed before task 13174 keyed the identity on the owner, which name
     their owner only in that evidence ref."""
-    return RecordCover(
-        f'flake-ledger-non-convergence-{_token(debt.test_id)}-cycle-{debt.open_count}',
-        evidence_ref=_owner_ref(debt.owner_task_id),
-    )
+    return RecordCover(_cycle_sentinel(debt), evidence_ref=_owner_ref(debt.owner_task_id))
+
+
+def _non_convergence_also_covered_by(debt: DebtRow) -> tuple[RecordCover, ...]:
+    return (_pre_owner_cover(debt),)
 
 
 def _non_convergence_covers(debt: DebtRow) -> tuple[RecordCover, ...]:
-    """Every cover that answers *debt*'s class-2 alarm, at the pre-filter and at filing."""
-    return (RecordCover(non_convergence_sentinel(debt)), _pre_owner_cover(debt))
+    """Every cover that answers *debt*'s class-2 alarm: the pre-filter's set, and the
+    alarm's ``covers`` at filing, from the same two parts."""
+    return _alarm_covers(non_convergence_sentinel(debt), _non_convergence_also_covered_by(debt))
 
 
 async def _same_open_cycle(db_path: Path, debt: DebtRow) -> DebtRow | None:
@@ -366,7 +384,7 @@ def _non_convergence_alarm(
                 'ref': _owner_ref(debt.owner_task_id),
             },
         ),
-        also_covered_by=(_pre_owner_cover(debt),),
+        also_covered_by=_non_convergence_also_covered_by(debt),
     )
 
 
@@ -478,8 +496,7 @@ class _PassFiler:
                 alarm.summary,
             )
             return
-        covers = (RecordCover(alarm.sentinel), *alarm.also_covered_by)
-        if self._covered(self._queue, covers, alarm.category):
+        if self._covered(self._queue, alarm.covers, alarm.category):
             self._deduped += 1
             return
         self._queue.submit(
