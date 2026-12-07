@@ -1,7 +1,9 @@
 """The read-only ``merge-test-schedule plan --tip`` report: what the schedule would run on a tip, and why.
 
 It plans as a record-only (log) dispatch would, whatever the configured mode, and its header says so. It opens
-the store read-only, reads the flake ledger only when one exists and calls no writer.
+the schedule store read-only, never creates it and calls none of its writers. It reads the flake ledger only
+from a runs.db that already exists, through ``flake_ledger.read_occurrences``, which provisions the ledger's
+tables there as every ledger entry point does.
 Contract: plans/rotating-merge-test-schedule-prd.md §6.2 and §6.3 (leaf A1).
 """
 from __future__ import annotations
@@ -82,7 +84,7 @@ def _tree_for_tip(git: GitCli, tip: str) -> TestedTree | ScheduleUnavailable:
 
 
 def _recent_reds(project_root: Path, since: datetime) -> list[FlakeOccurrenceRow]:
-    """The flake ledger's rows since *since*; none when the project has no ledger, which is never created."""
+    """The flake ledger's rows since *since*; none when the project has no runs.db, which is never created."""
     ledger = ledger_db_path(project_root)
     return read_occurrences(ledger, since=since.isoformat()) if ledger.exists() else []
 
