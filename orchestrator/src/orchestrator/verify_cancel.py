@@ -1039,7 +1039,9 @@ WATCHDOG_HEARTBEAT_TIMEOUT_SECS: float = (
 #: The environment variable a remote verify reads its watchdog window from.
 WATCHDOG_HEARTBEAT_TIMEOUT_ENV: str = 'ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS'
 
-#: The narrowest watchdog window any host may run: two heartbeat periods.
+#: The narrowest window a runner may be configured to send (``config.py::VerifyRunnerConfig``,
+#: ``verify_runner.py::RemoteRunner``): two heartbeat periods.  The remote reader is
+#: unclamped; see :data:`WATCHDOG_HEARTBEAT_TIMEOUT_SECS`.
 WATCHDOG_HEARTBEAT_TIMEOUT_FLOOR_SECS: float = 2 * HEARTBEAT_INTERVAL_SECS
 
 
