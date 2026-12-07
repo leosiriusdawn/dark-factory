@@ -3,8 +3,9 @@
 :class:`FlakeBoundaryScene` is the wiring behind ``test_flake_ledger_boundary_gate.py``
 (``plans/flake-ledger-prd.md`` §9, task λ). It builds a real project tree loaded
 through ``config.load_config``, so the module registry is the one discovery finds:
-``alpha`` and ``beta``, in the per-module command shape γ's suite proves the merge
-gate maps node ids through. Beside it sit a real ``EventStore`` (outside
+``alpha`` and ``beta``, each in the ``uv run --directory X`` command shape every
+production package's ``orchestrator.yaml`` carries, so the merge gate maps node ids
+through the render production does. Beside it sit a real ``EventStore`` (outside
 ``data/orchestrator``, so a blocked ledger cannot take it down), a real
 ``EscalationQueue`` and the ledger's task-client fake.
 
@@ -32,6 +33,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import yaml
 from _flake_ledger_fakes import FakeLedgerTaskClient
+from _flake_verify_answers import chronic_warning_line, over_the_wire
 from _merge_lane_fakes import FakeVerifier, VerifyScript
 from _merge_worker_drive import make_merge_request
 from escalation.models import Escalation
@@ -72,7 +74,6 @@ MERGE_SHA = 'd' * 40
 MAIN_SHA = 'a' * 40
 #: The head an offline-lane pass ran at.
 LANE_HEAD_SHA = 'e' * 40
-REMOTE = 'remote-lab-1'
 PROJECT_ID = 'flake_boundary'
 ROOT_CONFIG = 'dark-factory-orchestrator.yaml'
 
@@ -100,6 +101,9 @@ FLAKE_LEDGER_SETTINGS = {
 
 #: Far enough ahead that every due item reads as due.
 _DUE_HORIZON = timedelta(days=3650)
+
+#: The files sqlite keeps beside a database while writing it.
+_SQLITE_SIDE_SUFFIXES = ('-wal', '-journal', '-shm')
 
 
 def passing_result() -> VerifyResult:
@@ -131,26 +135,12 @@ def _failing_rerun_result() -> VerifyResult:
     )
 
 
-def _over_the_wire(result: VerifyResult) -> VerifyResult:
-    """*result* as a dispatcher reads it back from a remote host."""
-    return result_from_json(result_to_json(result))
-
-
-def _chronic_warning(member: str) -> str:
-    """reify ``tests/infra/run_all.sh::_ra_flaky_chronic_check``'s WARNING line, byte for byte."""
-    return (
-        f'WARNING: chronic flaky member {member} (flaky in 4 of last 20 recorded runs; N=3) '
-        f'-- run_all.sh serial retry-once is masking it; observability only, not '
-        f'hard-failing (policy deferred, task #5142)'
-    )
-
-
 def _module_yaml(prefix: str) -> str:
-    """*prefix*'s module config, in the ``uv run --project X --directory X`` shape."""
+    """*prefix*'s module config, in the ``uv run --directory X`` shape production uses."""
     return yaml.safe_dump({
-        'test_command': f'uv run --project {prefix} --directory {prefix} pytest tests/ --tb=short -q',
-        'lint_command': f'uv run --project {prefix} ruff check src/',
-        'type_check_command': f'uv run --project {prefix} pyright src/',
+        'test_command': f'uv run --directory {prefix} pytest tests/ --tb=short -q',
+        'lint_command': f'uv run --directory {prefix} ruff check src/',
+        'type_check_command': f'uv run --directory {prefix} pyright src/',
     })
 
 
@@ -229,8 +219,6 @@ class FlakeBoundaryScene:
         self.probe_wt = probe_wt
         self.reruns: list[Rerun] = []
         self.worktrees: list[ProbeWorktree] = []
-        #: The ``VerifyPort`` the latest local merge verified through.
-        self.verifier = FakeVerifier()
 
     @classmethod
     def build(
@@ -285,7 +273,7 @@ class FlakeBoundaryScene:
         then re-runs it in isolation, passing or failing per *rerun_passes*. A remote
         *runner* answers on its own.
         """
-        self.verifier = (
+        port = (
             FakeVerifier(VerifyScript(result=failing_result(red_node_id)))
             if verifier is None else verifier
         )
@@ -300,7 +288,7 @@ class FlakeBoundaryScene:
                 escalation_queue=self.queue,
                 merge_sha=MERGE_SHA,
                 runner=runner,
-                verifier=self.verifier,
+                verifier=port,
             )
 
     async def classify_main_probe(
@@ -320,15 +308,6 @@ class FlakeBoundaryScene:
                 self._git_ops(probe_fails=worktree_fails), self._merge_request(task_id), failing,
                 self.event_store, escalation_queue=self.queue,
             )
-
-    def remote_runner(self, *results: VerifyResult, name: str = REMOTE) -> MagicMock:
-        """A remote ``VerifyRunner`` answering each dispatch with the next of *results*;
-        ``run_merge_verify.await_args`` holds the spec it was handed."""
-        runner = MagicMock(spec=VerifyRunner)
-        runner.name = name
-        runner.is_local = False
-        runner.run_merge_verify = AsyncMock(side_effect=list(results))
-        return runner
 
     @staticmethod
     def suppressed_remote_result(
@@ -355,16 +334,16 @@ class FlakeBoundaryScene:
             )
             if verdict == FlakeVerdict.passes_in_isolation else failing_result(test_id)
         )
-        return _over_the_wire(dataclasses.replace(carrier, flake_suppression=observation))
+        return over_the_wire(dataclasses.replace(carrier, flake_suppression=observation))
 
     @staticmethod
     def marker_green(member: str) -> VerifyResult:
         """A green verify whose output carries reify's chronic-flaky WARNING line for
         *member*: reify's own retry-once absorbed the red, so the merge gate had nothing
         to suppress. Wire round-tripped, so a remote can send it as is."""
-        return _over_the_wire(dataclasses.replace(
+        return over_the_wire(dataclasses.replace(
             passing_result(),
-            test_output=f'running tests/infra/run_all.sh\n{_chronic_warning(member)}\n',
+            test_output=f'running tests/infra/run_all.sh\n{chronic_warning_line(member)}\n',
         ))
 
     @staticmethod
@@ -441,6 +420,15 @@ class FlakeBoundaryScene:
 
     def unblock_ledger(self) -> None:
         self.ledger.rmdir()
+
+    def ledger_residue(self) -> list[Path]:
+        """What runs wrote while the ledger was blocked: anything inside the directory
+        standing in for it, and any sqlite side file beside it."""
+        assert self.ledger.is_dir(), 'the ledger is not blocked'
+        side_files = [
+            self.ledger.with_name(self.ledger.name + suffix) for suffix in _SQLITE_SIDE_SUFFIXES
+        ]
+        return [*self.ledger.iterdir(), *(path for path in side_files if path.exists())]
 
     def _recorded_rerun(self, passes: bool) -> AsyncMock:
         answer = passing_result() if passes else _failing_rerun_result()

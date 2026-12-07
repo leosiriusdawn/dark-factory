@@ -36,19 +36,19 @@ from _flake_boundary_scene import (
     DELTA_ID,
     MAIN_SHA,
     MERGE_SHA,
-    REMOTE,
     FlakeBoundaryScene,
     ProbeWorktree,
     failing_result,
     passing_result,
 )
+from _flake_verify_answers import REMOTE, over_the_wire, remote_runner
 from _merge_lane_fakes import FakeVerifier, VerifyScript
 from escalation.categories import EscalationCategory
 
 from orchestrator import verify
 from orchestrator.config import ModuleConfig
 from orchestrator.flake_debt_drain import REGRESSED_AFTER_RESOLUTION
-from orchestrator.flake_health import non_convergence_sentinel
+from orchestrator.flake_health import HealthPassReport, non_convergence_sentinel
 from orchestrator.flake_ledger import DebtRow, FlakeVerdict
 from orchestrator.flake_report import render_report
 from orchestrator.git_ops import WorktreeKind
@@ -56,11 +56,7 @@ from orchestrator.merge_lane.gates import PostMergePyrightResult
 from orchestrator.merge_lane.main_health_probe import MAIN_HEALTH_RED_REASON_PREFIX
 from orchestrator.merge_lane.types import MergeOutcome
 from orchestrator.verify import VerifyResult
-from orchestrator.verify_runner import (
-    result_from_json,
-    result_to_json,
-    run_merge_verify_on_worktree,
-)
+from orchestrator.verify_runner import run_merge_verify_on_worktree
 
 pytestmark = pytest.mark.medium
 
@@ -79,6 +75,9 @@ RETIRED_JSONL = 'data/verify-logs/flaky-ledger.jsonl'
 
 NON_CONVERGENCE = EscalationCategory.FLAKE_LEDGER_NON_CONVERGENCE
 SYSTEMIC = EscalationCategory.FLAKE_LEDGER_SYSTEMIC
+
+#: A health pass that ran, filed nothing and found nothing already filed.
+QUIET_PASS = HealthPassReport(filed=(), deduped=0)
 
 
 def _commands(modules: list[ModuleConfig] | tuple[ModuleConfig, ...]) -> list[tuple]:
@@ -99,7 +98,7 @@ async def _suppress_and_drain(scene: FlakeBoundaryScene, task_id: str) -> str:
     """One remote suppression of beta's test, observed now, then one drain pass; the
     debt row's owner afterwards."""
     observed_at = datetime.now(UTC).isoformat()
-    runner = scene.remote_runner(scene.suppressed_remote_result(BETA_ID, observed_at=observed_at))
+    runner = remote_runner(scene.suppressed_remote_result(BETA_ID, observed_at=observed_at))
     assert await scene.drive_merge(task_id, runner=runner) is None
     await scene.drain()
     row = scene.debt(BETA_ID)
@@ -120,9 +119,10 @@ def _opened(row: DebtRow) -> datetime:
 async def _remote_suppressions(
     scene: FlakeBoundaryScene, test_ids: tuple[str, ...], stamps: list[datetime],
 ) -> None:
-    """One remote merge per test, each suppressing it at its own stamp, all at psi 92."""
+    """One remote merge per test and stamp, suppressing that test at that stamp, all at
+    psi 92; a test may repeat."""
     for test_id, stamp in zip(test_ids, stamps, strict=True):
-        runner = scene.remote_runner(scene.suppressed_remote_result(
+        runner = remote_runner(scene.suppressed_remote_result(
             test_id, observed_at=stamp.isoformat(), psi=92.0,
         ))
         assert await scene.drive_merge(f'b11-{test_id}', runner=runner) is None
@@ -178,14 +178,15 @@ class TestB2LocalAndRemoteResolveTheIdenticalModuleSet:
         self, tmp_path, monkeypatch,
     ) -> None:
         scene = FlakeBoundaryScene.build(tmp_path, monkeypatch, breadth='full')
+        local_port = FakeVerifier(VerifyScript(result=failing_result(BETA_ID)))
 
-        await scene.drive_merge('b2', red_node_id=BETA_ID)
-        local_calls = scene.verifier.verify_calls
+        await scene.drive_merge('b2', verifier=local_port)
+        local_calls = local_port.verify_calls
         assert len(local_calls) == 1, local_calls
         local = _commands(local_calls[0].module_configs)
 
-        runner = scene.remote_runner(result_from_json(result_to_json(passing_result())))
-        await scene.drive_merge('b2', red_node_id=BETA_ID, runner=runner)
+        runner = remote_runner(over_the_wire(passing_result()))
+        await scene.drive_merge('b2', runner=runner)
         dispatched_sha, spec = runner.run_merge_verify.await_args.args
         scoped = AsyncMock(return_value=passing_result())
         await run_merge_verify_on_worktree(
@@ -212,7 +213,7 @@ class TestB3RemoteSuppressionReachesTheDispatcher:
         self, tmp_path, monkeypatch,
     ) -> None:
         scene = FlakeBoundaryScene.build(tmp_path, monkeypatch)
-        runner = scene.remote_runner(*(
+        runner = remote_runner(*(
             scene.suppressed_remote_result(BETA_ID, observed_at=stamp) for stamp in _stamps(5)
         ))
 
@@ -250,7 +251,7 @@ class TestB13WireSkewIsSafe:
         assert (old_suppressed_pass.passed, old_suppressed_pass.category) == (
             True, 'merge_flake_suppressed',
         )
-        runner = scene.remote_runner(old_green, old_suppressed_pass)
+        runner = remote_runner(old_green, old_suppressed_pass)
 
         assert await scene.drive_merge('b13-green', runner=runner) is None
         assert await scene.drive_merge('b13-suppressed', runner=runner) is None
@@ -306,7 +307,7 @@ class TestB12LedgerFailureNeverFailsAMerge:
 
         scene.block_ledger()
         blocked = await scene.drive_merge('b12', red_node_id=BETA_ID)
-        assert not scene.ledger.is_file(), 'a blocked run must create no ledger file'
+        assert scene.ledger_residue() == [], 'a blocked run must write nothing'
         scene.unblock_ledger()
         writable = await scene.drive_merge('b12', red_node_id=BETA_ID)
 
@@ -339,7 +340,7 @@ class TestB12LedgerFailureNeverFailsAMerge:
             and r.name in ('orchestrator.flake_recorder', 'orchestrator.flake_ledger')
         ]
         assert loud, [(r.name, r.levelname, r.getMessage()) for r in caplog.records]
-        assert not scene.ledger.is_file()
+        assert scene.ledger_residue() == []
 
 
 @pytest.mark.asyncio
@@ -472,16 +473,18 @@ class TestB10AgeBackstopFires:
         opened = _opened(_open_debt(scene, BETA_ID))
         interval = timedelta(seconds=scene.config.flake_ledger.health_sweep_interval_secs)
 
-        await scene.health_tick(at=opened + timedelta(days=2))
+        assert await scene.health_tick(at=opened + timedelta(days=2)) == QUIET_PASS
         assert scene.escalations(NON_CONVERGENCE) == []
 
-        await scene.health_tick(at=opened + timedelta(days=4))
+        filing = await scene.health_tick(at=opened + timedelta(days=4))
+        sentinel = non_convergence_sentinel(_open_debt(scene, BETA_ID))
+        assert filing == HealthPassReport(filed=(sentinel,), deduped=0)
         records = scene.escalations(NON_CONVERGENCE)
-        assert [e.level for e in records] == [2]
-        assert [e.task_id for e in records] == [non_convergence_sentinel(_open_debt(scene, BETA_ID))]
+        assert [(e.level, e.task_id) for e in records] == [(2, sentinel)]
 
-        await scene.health_tick(at=opened + timedelta(days=4) + interval)
-        assert len(scene.escalations(NON_CONVERGENCE)) == 1, 'the sentinel dedups the row'
+        deduping = await scene.health_tick(at=opened + timedelta(days=4) + interval)
+        assert deduping == HealthPassReport(filed=(), deduped=1), 'the sentinel dedups the row'
+        assert len(scene.escalations(NON_CONVERGENCE)) == 1
 
     async def test_a_younger_offline_lane_row_beside_it_files_nothing_of_its_own(
         self, tmp_path, monkeypatch,
@@ -499,13 +502,13 @@ class TestB10AgeBackstopFires:
         age_bound = timedelta(days=scene.config.flake_ledger.debt_age_escalate_days)
 
         # Between the two rows' age bounds: the merge gate's is past, the lane's is not.
-        await scene.health_tick(
+        report = await scene.health_tick(
             at=merge_gate_opened + age_bound + (lane_opened - merge_gate_opened) / 2,
         )
 
-        assert [e.task_id for e in scene.escalations(NON_CONVERGENCE)] == [
-            non_convergence_sentinel(_open_debt(scene, BETA_ID)),
-        ]
+        sentinel = non_convergence_sentinel(_open_debt(scene, BETA_ID))
+        assert report == HealthPassReport(filed=(sentinel,), deduped=0)
+        assert [e.task_id for e in scene.escalations(NON_CONVERGENCE)] == [sentinel]
 
     async def test_a_hot_reloaded_age_bound_applies_to_the_running_sweep(
         self, tmp_path, monkeypatch,
@@ -516,7 +519,7 @@ class TestB10AgeBackstopFires:
         live_settings = scene.config.flake_ledger
         interval = timedelta(seconds=live_settings.health_sweep_interval_secs)
 
-        await scene.health_tick(at=opened + timedelta(days=2))
+        assert await scene.health_tick(at=opened + timedelta(days=2)) == QUIET_PASS
         assert scene.escalations(NON_CONVERGENCE) == []
 
         result = scene.reload(debt_age_escalate_days=1)
@@ -526,13 +529,17 @@ class TestB10AgeBackstopFires:
         assert scene.config.flake_ledger is live_settings
         assert scene.config.flake_ledger.debt_age_escalate_days == 1
 
-        await scene.health_tick(at=opened + timedelta(days=2) + interval)
-        assert len(scene.escalations(NON_CONVERGENCE)) == 1
+        report = await scene.health_tick(at=opened + timedelta(days=2) + interval)
+        sentinel = non_convergence_sentinel(_open_debt(scene, BETA_ID))
+        assert report == HealthPassReport(filed=(sentinel,), deduped=0)
+        assert [e.task_id for e in scene.escalations(NON_CONVERGENCE)] == [sentinel]
 
 
 @pytest.mark.asyncio
 class TestB11SystemicBeatsPerTest:
-    """Classes 1 and 3 are decided per call site and never summed."""
+    """Class 3 counts DISTINCT tests in one window, per call site: one test suppressed
+    again and again is that test's own problem, never the host's, and two call sites
+    are never summed over the threshold."""
 
     @staticmethod
     def _window() -> list[datetime]:
@@ -555,10 +562,25 @@ class TestB11SystemicBeatsPerTest:
             )
         assert len(scene.client.filed) == 4, 'four fresh debts'
 
-        await scene.health_tick(at=window[0] + timedelta(minutes=61))
+        report = await scene.health_tick(at=window[0] + timedelta(minutes=61))
 
-        assert [e.level for e in scene.escalations(SYSTEMIC)] == [2]
-        assert scene.escalations(NON_CONVERGENCE) == []
+        (systemic,) = scene.escalations(SYSTEMIC)
+        assert systemic.level == 2
+        assert report == HealthPassReport(filed=(systemic.task_id,), deduped=0)
+
+    async def test_one_test_suppressed_four_times_in_one_window_is_not_systemic(
+        self, tmp_path, monkeypatch,
+    ) -> None:
+        scene = FlakeBoundaryScene.build(tmp_path, monkeypatch)
+        window = self._window()
+        await _remote_suppressions(scene, (BETA_ID,) * len(window), window)
+        assert [r.test_id for r in scene.occurrences()] == [BETA_ID] * len(window)
+        assert scene.config.flake_ledger.systemic_distinct_tests == len(window)
+
+        report = await scene.health_tick(at=window[0] + timedelta(minutes=61))
+
+        assert report == QUIET_PASS
+        assert scene.escalations(SYSTEMIC) == []
 
     async def test_two_call_sites_below_the_threshold_are_never_summed_over_it(
         self, tmp_path, monkeypatch,
@@ -573,8 +595,9 @@ class TestB11SystemicBeatsPerTest:
             )
         assert scene.config.flake_ledger.systemic_distinct_tests == 4
 
-        await scene.health_tick(at=window[0] + timedelta(minutes=61))
+        report = await scene.health_tick(at=window[0] + timedelta(minutes=61))
 
+        assert report == QUIET_PASS
         assert scene.escalations(SYSTEMIC) == []
 
 
@@ -599,7 +622,7 @@ class TestB14MarkerPathFeedsTheLedgerWithoutJsonl:
         assert len(scene.client.filed) == 1, 'the first marker files one owner'
         owner = _open_debt(scene, CHRONIC_MEMBER).owner_task_id
 
-        runner = scene.remote_runner(scene.marker_green(CHRONIC_MEMBER))
+        runner = remote_runner(scene.marker_green(CHRONIC_MEMBER))
         assert await scene.drive_merge('b14-remote', runner=runner) is None
         await scene.drain()
 
