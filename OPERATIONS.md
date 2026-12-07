@@ -1586,7 +1586,10 @@ L2 over the record stays under the sentinel too. The first line of `detail` is
 the slot's `Culprit:` line, the same shape as a `workflow_slot_wedged` L1. The
 detector only escalates: it never cancels, re-pends or pins the task, which may
 hold uncommitted work. It resolves its own record when the task writes an event
-or leaves its slot. If the condition still holds after a human resolves the
+or leaves its slot, then discharges any L2 that wraps only settled progress-age
+records, so a shared fleet-cluster L2 closes when its last member task recovers
+(the rule is in `orchestrator/src/orchestrator/sentinel_alarm_wrappers.py`).
+If the condition still holds after a human resolves the
 record, the next pass files a fresh one.
 
 **Unreadable store.** The service reads runs.db through
