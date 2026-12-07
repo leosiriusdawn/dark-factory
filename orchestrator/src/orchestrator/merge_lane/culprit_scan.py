@@ -557,7 +557,7 @@ async def _enter_worktree(env: _Env, spec: _TreeSpec, stack: contextlib.AsyncExi
             env.git_ops.ephemeral_worktree(WorktreeKind.CULPRIT_SCAN, spec.start),
         )
     except Exception:
-        logger.info('culprit scan: no worktree for %s at %s', spec.name, spec.start, exc_info=True)
+        logger.warning('culprit scan: no worktree for %s at %s', spec.name, spec.start, exc_info=True)
         return None
 
 

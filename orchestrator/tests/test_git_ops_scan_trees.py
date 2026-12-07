@@ -157,7 +157,7 @@ class TestMergeCommitIntoWorktree:
                 return (
                     merged,
                     _git(tree, 'rev-parse', 'HEAD'),
-                    _git(tree, 'log', '-1', '--format=%P'),
+                    _git(tree, 'rev-parse', 'HEAD^@'),
                     _git(tree, 'status', '--porcelain'),
                     tree,
                 )

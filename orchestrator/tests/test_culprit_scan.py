@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import re
+import socket
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import replace
@@ -19,7 +20,6 @@ from _culprit_scan_repo import (
     Batch,
     ScanRepo,
     Session,
-    files_seen,
     init_scan_repo,
     make_config,
     module_configs,
@@ -177,7 +177,11 @@ CANCEL = _check('pkg/tests/test_cancel.py::test_c')
 
 _FAILING_TEST = "\n\ndef test_new():\n    raise AssertionError('brought by its member')\n"
 _HANGING_T = 'import time\n\n\ndef test_t():\n    time.sleep(3600)\n'
+#: How long the cancellation test waits for a member tree to start its run, after the controls.
+_MEMBER_START_WAIT_SECS = 120
+#: Signals on *port* that it is running, then hangs, in a tree holding hang.txt but not fast.txt.
 _CANCEL_PROBE = '''\
+import socket
 import time
 from pathlib import Path
 
@@ -186,7 +190,8 @@ _TREE = Path(__file__).resolve().parents[2]
 
 def test_c():
     if (_TREE / 'hang.txt').exists() and not (_TREE / 'fast.txt').exists():
-        time.sleep(3600)
+        with socket.create_connection(('127.0.0.1', {port!r})):
+            time.sleep(3600)
     assert not (_TREE / 'bad_c.txt').exists()
 '''
 
@@ -448,9 +453,10 @@ class TestRunScan:
         assert scan_worktrees(git_ops) == ()
 
     def test_a_cancelled_scan_leaves_nothing_behind(self, tmp_path: Path) -> None:
-        log = tmp_path / 'sessions.log'
-        repo = init_scan_repo(tmp_path / 'repo', session_log=log)
-        root = repo.commit_root({'pkg/tests/test_cancel.py': _CANCEL_PROBE})
+        listening = socket.create_server(('127.0.0.1', 0))
+        port = listening.getsockname()[1]
+        repo = init_scan_repo(tmp_path / 'repo')
+        root = repo.commit_root({'pkg/tests/test_cancel.py': _CANCEL_PROBE.format(port=port)})
         tips = [
             repo.member_branch('m1', root, {'hang.txt': 'hang\n', 'bad_c.txt': 'breaks test_c\n'}),
             repo.member_branch('m2', root, {'fast.txt': 'fast\n'}),
@@ -459,16 +465,25 @@ class TestRunScan:
         config = make_config(repo.path)
         git_ops = GitOps(config.git, repo.path)
 
-        async def member_one_runs() -> None:
-            while not any('hang.txt' in files and 'fast.txt' not in files for files in files_seen(log)):
-                await asyncio.sleep(0.1)
-
         async def scenario() -> None:
+            member_runs = asyncio.Event()
+
+            def on_connect(_reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                member_runs.set()
+                writer.close()
+
+            server = await asyncio.start_server(on_connect, sock=listening)
             scan_task = asyncio.create_task(culprit_scan.run_scan(
                 git_ops, config, module_configs(), scan, tree_budget_secs=240.0, concurrency=1,
             ))
-            await wait_responsive(member_one_runs(), timeout=60, label="member r1's tree starts its run")
-            scan_task.cancel()
+            try:
+                await wait_responsive(
+                    member_runs.wait(), timeout=_MEMBER_START_WAIT_SECS, max_wall_s=_MEMBER_START_WAIT_SECS,
+                    label="member r1's tree starts its run",
+                )
+            finally:
+                scan_task.cancel()
+                server.close()
             with pytest.raises(asyncio.CancelledError):
                 await scan_task
 

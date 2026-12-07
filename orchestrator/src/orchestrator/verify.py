@@ -12251,15 +12251,15 @@ def _group_node_ids_by_subproject(
                 log_label, node_id, worktree,
             )
             return None
+        matched_prefix, matched_node_id = candidates[0]
         if len(candidates) > 1:
             logger.warning(
                 '%s: node-id %r matched %d discovered subprojects (%s) in %s '
                 '— using %r; a relative path shared across subprojects can '
                 'mis-attribute the isolated re-run to the wrong ModuleConfig',
                 log_label, node_id, len(candidates), [c[0] for c in candidates],
-                worktree, candidates[0][0],
+                worktree, matched_prefix,
             )
-        matched_prefix, matched_node_id = candidates[0]
         groups.setdefault(matched_prefix, []).append(matched_node_id)
     return groups
 
@@ -12586,7 +12586,7 @@ async def _collect_only_rc(
             env=_resolve_verify_env(config, module_config, role='merge'),
         )
     except Exception:
-        logger.info('node_id_collection: collecting %s in %s raised', target, tree, exc_info=True)
+        logger.warning('node_id_collection: collecting %s in %s raised', target, tree, exc_info=True)
         return None
     if isinstance(outcome, ScopeLaunchRefused) or outcome[2]:
         return None

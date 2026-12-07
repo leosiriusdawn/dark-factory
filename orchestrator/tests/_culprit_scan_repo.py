@@ -39,7 +39,6 @@ __all__ = [
     'Batch',
     'ScanRepo',
     'Session',
-    'files_seen',
     'init_scan_repo',
     'make_config',
     'module_configs',
@@ -305,19 +304,6 @@ class Session:
 
     def overlaps(self, other: Session) -> bool:
         return self.start_ns < other.end_ns and other.start_ns < self.end_ns
-
-
-def files_seen(log: Path) -> tuple[tuple[str, ...], ...]:
-    """Each started session's root-level ``*.txt`` names, in log order, ended or not."""
-    if not log.exists():
-        return ()
-    return tuple(
-        tuple(name for name in value.split(',') if name)
-        for _tree, event, value in (
-            (*line.split(' ', 2), '', '')[:3] for line in log.read_text(encoding='utf-8').splitlines()
-        )
-        if event == 'files'
-    )
 
 
 def sessions(log: Path) -> tuple[Session, ...]:
