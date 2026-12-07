@@ -38,6 +38,8 @@ so a red is caused by a file and not by a call's position; ``TreeTest``
 selects trees (``no_tree`` selects none). A passing verify reports the tree
 its unscoped type gate passed on only when a test opts in: ``FakeRemoteRunner``
 through *gate_tree_repo*, and the local host through ``TreeReportingVerifier``.
+``GatedAdvanceGitOps`` is the real ``GitOps`` with ``advance_main`` held on an
+Event, which keeps a finalize head at FINALIZING with its verify done.
 
 Since task 5037 every merge-lane module, and ``suffix_graph``, logs under
 exactly ``'orchestrator.merge_lane'``; filter caplog by that name. A
@@ -629,6 +631,28 @@ class TreeKeyedRemote(FakeRemoteRunner):
             finally:
                 self.live = False
         return self.verdict(files)
+
+
+class GatedAdvanceGitOps:
+    """The real GitOps with ``advance_main`` gated on an Event.
+
+    Injected through ``SpeculativeMergeWorker``'s existing ``git_ops``
+    constructor argument. ``advance_main`` is what ``_journal_landed_then_advance``
+    calls from inside ``_finalize_inflight``'s CAS loop, so gating it there
+    holds the finalize head at FINALIZING (verify already done) without
+    patching a module-level function.
+    """
+
+    def __init__(self, inner: GitOps, gate: asyncio.Event) -> None:
+        self._inner = inner
+        self._gate = gate
+
+    def __getattr__(self, name: str):  # type: ignore[no-untyped-def]
+        return getattr(self._inner, name)
+
+    async def advance_main(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        await self._gate.wait()
+        return await self._inner.advance_main(*args, **kwargs)
 
 
 class FakeClock:
