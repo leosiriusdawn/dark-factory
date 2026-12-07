@@ -99,7 +99,7 @@ WHOLE_TREE_SCAN_MEASURED_WORST_SECS = 193.54
 # It is this anchor's first remote row; a second laptop pass at 22:30Z measured
 # 268.69.  The local worst is still 184.34 (task 5254).  268.76 x 8 = 2150.08,
 # rounded up to a whole minute.  Task 13083 addendum of the corpus.
-MAGICMOCK_REPO_SCAN_TEST_TIMEOUT = 1500
+MAGICMOCK_REPO_SCAN_TEST_TIMEOUT = 2160
 MAGICMOCK_REPO_SCAN_MEASURED_WORST_SECS = 268.76
 
 # Unmarked tests, which run under [tool.pytest.ini_options].timeout:
