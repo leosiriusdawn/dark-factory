@@ -47,7 +47,8 @@ from escalation.categories import EscalationCategory
 from orchestrator import verify
 from orchestrator.config import ModuleConfig
 from orchestrator.flake_debt_drain import REGRESSED_AFTER_RESOLUTION
-from orchestrator.flake_ledger import FlakeVerdict
+from orchestrator.flake_health import non_convergence_sentinel
+from orchestrator.flake_ledger import DebtRow, FlakeVerdict
 from orchestrator.git_ops import WorktreeKind
 from orchestrator.merge_lane.gates import PostMergePyrightResult
 from orchestrator.merge_lane.main_health_probe import MAIN_HEALTH_RED_REASON_PREFIX
@@ -63,6 +64,14 @@ pytestmark = pytest.mark.medium
 
 #: The commit a de-flake owner's fix merged at.
 FIX = 'f1' * 20
+
+#: A fourth merge-gate test, so B11 has four distinct ones.
+BETA_2_ID = 'beta/tests/test_b.py::test_b2'
+#: Three offline-lane tests, none of them on the merge gate.
+LANE_IDS = tuple(f'lane/tests/test_lane.py::test_{n}' for n in range(3))
+
+NON_CONVERGENCE = EscalationCategory.FLAKE_LEDGER_NON_CONVERGENCE
+SYSTEMIC = EscalationCategory.FLAKE_LEDGER_SYSTEMIC
 
 
 def _commands(modules: list[ModuleConfig] | tuple[ModuleConfig, ...]) -> list[tuple]:
@@ -89,6 +98,27 @@ async def _suppress_and_drain(scene: FlakeBoundaryScene, task_id: str) -> str:
     row = scene.debt(BETA_ID)
     assert row is not None and row.owner_task_id is not None, row
     return row.owner_task_id
+
+
+def _open_debt(scene: FlakeBoundaryScene, test_id: str) -> DebtRow:
+    row = scene.debt(test_id)
+    assert row is not None and row.resolved_at is None, row
+    return row
+
+
+def _opened(row: DebtRow) -> datetime:
+    return datetime.fromisoformat(row.opened_at)
+
+
+async def _remote_suppressions(
+    scene: FlakeBoundaryScene, test_ids: tuple[str, ...], stamps: list[datetime],
+) -> None:
+    """One remote merge per test, each suppressing it at its own stamp, all at psi 92."""
+    for test_id, stamp in zip(test_ids, stamps, strict=True):
+        runner = scene.remote_runner(scene.suppressed_remote_result(
+            test_id, observed_at=stamp.isoformat(), psi=92.0,
+        ))
+        assert await scene.drive_merge(f'b11-{test_id}', runner=runner) is None
 
 
 def _stamps(count: int) -> list[str]:
@@ -421,3 +451,121 @@ class TestB9RecurrenceFiresAtL2:
         assert [e.level for e in regressions] == [2]
         assert FIX in regressions[0].detail
         assert second != first and scene.client.filed == [first, second]
+
+
+@pytest.mark.asyncio
+class TestB10AgeBackstopFires:
+    """Class 2 is decided per debt row. Every tick runs on the sweep's injected clock."""
+
+    async def test_an_over_age_row_files_exactly_one_level_2_record_per_window(
+        self, tmp_path, monkeypatch,
+    ) -> None:
+        scene = FlakeBoundaryScene.build(tmp_path, monkeypatch)
+        await _suppress_and_drain(scene, 'b10')
+        opened = _opened(_open_debt(scene, BETA_ID))
+        interval = timedelta(seconds=scene.config.flake_ledger.health_sweep_interval_secs)
+
+        await scene.health_tick(at=opened + timedelta(days=2))
+        assert scene.escalations(NON_CONVERGENCE) == []
+
+        await scene.health_tick(at=opened + timedelta(days=4))
+        records = scene.escalations(NON_CONVERGENCE)
+        assert [e.level for e in records] == [2]
+        assert [e.task_id for e in records] == [non_convergence_sentinel(_open_debt(scene, BETA_ID))]
+
+        await scene.health_tick(at=opened + timedelta(days=4) + interval)
+        assert len(scene.escalations(NON_CONVERGENCE)) == 1, 'the sentinel dedups the row'
+
+    async def test_a_younger_offline_lane_row_beside_it_files_nothing_of_its_own(
+        self, tmp_path, monkeypatch,
+    ) -> None:
+        scene = FlakeBoundaryScene.build(tmp_path, monkeypatch)
+        await _suppress_and_drain(scene, 'b10')
+        await scene.record_offline_lane(
+            [ALPHA_ID], verdict=FlakeVerdict.passes_in_isolation,
+            observed_at=datetime.now(UTC).isoformat(), debt_eligible=True,
+        )
+        await scene.drain()
+        merge_gate_opened = _opened(_open_debt(scene, BETA_ID))
+        lane_opened = _opened(_open_debt(scene, ALPHA_ID))
+        assert lane_opened > merge_gate_opened, 'the lane row is opened second'
+        age_bound = timedelta(days=scene.config.flake_ledger.debt_age_escalate_days)
+
+        # Between the two rows' age bounds: the merge gate's is past, the lane's is not.
+        await scene.health_tick(
+            at=merge_gate_opened + age_bound + (lane_opened - merge_gate_opened) / 2,
+        )
+
+        assert [e.task_id for e in scene.escalations(NON_CONVERGENCE)] == [
+            non_convergence_sentinel(_open_debt(scene, BETA_ID)),
+        ]
+
+    async def test_a_hot_reloaded_age_bound_applies_to_the_running_sweep(
+        self, tmp_path, monkeypatch,
+    ) -> None:
+        scene = FlakeBoundaryScene.build(tmp_path, monkeypatch)
+        await _suppress_and_drain(scene, 'b10')
+        opened = _opened(_open_debt(scene, BETA_ID))
+        live_settings = scene.config.flake_ledger
+        interval = timedelta(seconds=live_settings.health_sweep_interval_secs)
+
+        await scene.health_tick(at=opened + timedelta(days=2))
+        assert scene.escalations(NON_CONVERGENCE) == []
+
+        result = scene.reload(debt_age_escalate_days=1)
+
+        assert 'flake_ledger.debt_age_escalate_days' in result['applied']
+        assert 'flake_ledger.debt_age_escalate_days' not in result['restart_required']
+        assert scene.config.flake_ledger is live_settings
+        assert scene.config.flake_ledger.debt_age_escalate_days == 1
+
+        await scene.health_tick(at=opened + timedelta(days=2) + interval)
+        assert len(scene.escalations(NON_CONVERGENCE)) == 1
+
+
+@pytest.mark.asyncio
+class TestB11SystemicBeatsPerTest:
+    """Classes 1 and 3 are decided per call site and never summed."""
+
+    @staticmethod
+    def _window() -> list[datetime]:
+        """Four instants a minute apart in a 60-minute window that ends ten minutes from
+        now, so every debt's wall-clock opened_at precedes the tick after it."""
+        start = datetime.now(UTC) - timedelta(minutes=50)
+        return [start + timedelta(minutes=n) for n in range(4)]
+
+    async def test_four_distinct_suppressions_in_one_window_file_one_systemic_record(
+        self, tmp_path, monkeypatch,
+    ) -> None:
+        scene = FlakeBoundaryScene.build(tmp_path, monkeypatch)
+        window = self._window()
+        await _remote_suppressions(scene, (ALPHA_ID, BETA_ID, BETA_2_ID, DELTA_ID), window)
+        await scene.drain()
+        for offset, test_id in enumerate(LANE_IDS):
+            await scene.record_offline_lane(
+                [test_id], verdict=FlakeVerdict.passes_in_isolation,
+                observed_at=(window[0] + timedelta(minutes=offset)).isoformat(), psi=92.0,
+            )
+        assert len(scene.client.filed) == 4, 'four fresh debts'
+
+        await scene.health_tick(at=window[0] + timedelta(minutes=61))
+
+        assert [e.level for e in scene.escalations(SYSTEMIC)] == [2]
+        assert scene.escalations(NON_CONVERGENCE) == []
+
+    async def test_two_call_sites_below_the_threshold_are_never_summed_over_it(
+        self, tmp_path, monkeypatch,
+    ) -> None:
+        scene = FlakeBoundaryScene.build(tmp_path, monkeypatch)
+        window = self._window()
+        await _remote_suppressions(scene, (ALPHA_ID, BETA_ID, DELTA_ID), window[:3])
+        for test_id, stamp in zip(LANE_IDS, window[:3], strict=True):
+            await scene.record_offline_lane(
+                [test_id], verdict=FlakeVerdict.passes_in_isolation,
+                observed_at=stamp.isoformat(), psi=92.0,
+            )
+        assert scene.config.flake_ledger.systemic_distinct_tests == 4
+
+        await scene.health_tick(at=window[0] + timedelta(minutes=61))
+
+        assert scene.escalations(SYSTEMIC) == []
