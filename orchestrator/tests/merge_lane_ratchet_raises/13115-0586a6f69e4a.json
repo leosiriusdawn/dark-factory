@@ -1,0 +1,24 @@
+{
+  "task_id": "13115",
+  "reason": "acquire_spec_lane tries each other FREE _spec- lane once after a seed lane-lock timeout before building cold, releasing each contended lane first so none leaks ASSIGNED (Leo's ruling 2026-12-07 option B; #7721's lesson); net-additive",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/git_ops.py",
+      "baseline": 1580,
+      "current": 1589
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/git_ops.py::GitOps::acquire_spec_lane",
+      "baseline": 4,
+      "current": 6
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5822,
+      "current": 5831
+    }
+  ]
+}
