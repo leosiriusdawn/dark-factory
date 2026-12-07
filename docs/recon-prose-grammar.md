@@ -117,7 +117,7 @@ tagged as contradicted, an operator escalation already sitting in the human
 queue. For those the original narrow alphabet is the fail-safe choice, even
 though it re-imports the dotted-token shatter as an accepted recall loss.
 
-Two consumers meet that test today; each states its own consequence at its
+Three consumers meet that test today; each states its own consequence at its
 point of use rather than repeating the argument above:
 
 - `reconciliation/status_snapshot_extraction.py::_list_segment` — closes a
@@ -125,8 +125,11 @@ point of use rather than repeating the argument above:
   `memory_service.update_edge(invalid_at=...)`
 - `middleware/dependency_direction_check.extract_dependency_assertions` —
   scopes a dependency-direction assertion that can end in a retired edge
+- `services/corroboration_commentary.py::is_corroboration_commentary` —
+  scopes the corroboration-commentary match that deletes a freshly minted
+  edge (task 5336)
 
-A THIRD importer must first show the same fail-safe direction. Wanting the
+A FOURTH importer must first show the same fail-safe direction. Wanting the
 WIDENING instead means joining `WIDE_CLAUSE_BOUNDARY_RE`'s allowlist (residual
 (i) in §"WIDE_CLAUSE_BOUNDARY_RE") — that is a design conversation, not an
 import.
