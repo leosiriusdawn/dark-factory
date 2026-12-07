@@ -519,8 +519,12 @@ def _main_health_outcome(tmp_path: Path, verify: VerifyResult) -> MergeOutcome:
     return outcome
 
 
+def _cause_line(outcome: MergeOutcome) -> str:
+    return outcome.reason.split('\n', 1)[0]
+
+
 def _cause_part(outcome: MergeOutcome, verify: VerifyResult) -> str:
-    first_line = outcome.reason.split('\n', 1)[0]
+    first_line = _cause_line(outcome)
     prefix = f'{MAIN_HEALTH_RED_REASON_PREFIX} (category={verify.category!r}): '
     assert first_line.startswith(prefix)
     return first_line[len(prefix):]
@@ -560,7 +564,21 @@ class TestMainHealthTriageText:
 
         [esc] = queue.get_pending()
         assert len(esc.summary) <= SUMMARY_CHARS
-        assert ends_in_elided(esc.summary, outcome.reason)
+        assert ends_in_elided(esc.summary, _cause_line(outcome))
+        assert esc.detail == outcome.reason
+
+    def test_the_filed_summary_is_the_cause_line_not_the_failure_report(self, tmp_path: Path) -> None:
+        outcome = _main_health_outcome(tmp_path, _failing_with_cause(_leg(0)))
+        assert '\n' in outcome.reason
+        queue = EscalationQueue(tmp_path / 'esc')
+
+        file_main_health_escalation(
+            queue, _request(tmp_path, _config(tmp_path)), outcome,
+            suggested_action=MainHealthNextAction.NO_FIX_OWNER,
+        )
+
+        [esc] = queue.get_pending()
+        assert esc.summary == _cause_line(outcome)
         assert esc.detail == outcome.reason
 
     def test_the_filed_summary_of_a_short_reason_is_the_reason(self, tmp_path: Path) -> None:

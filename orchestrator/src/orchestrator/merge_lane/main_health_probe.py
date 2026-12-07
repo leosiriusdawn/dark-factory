@@ -409,7 +409,7 @@ def file_main_health_escalation(
 ) -> str | None:
     """File (or fold) a dedup'd ``preexisting_main_break`` escalation for a
     confirmed pre-existing main-red *outcome* (task 2564).  *detail* defaults
-    to ``outcome.reason``.
+    to ``outcome.reason``, and the summary is its first line, the cause.
 
     Returns the id of the SURVIVING (parent) escalation, or ``None`` when
     *escalation_queue* is None.  A folded submission returns the PARENT's id
@@ -445,7 +445,7 @@ def file_main_health_escalation(
         agent_role='orchestrator',
         severity='blocking',
         category='preexisting_main_break',
-        summary=clip_summary(outcome.reason),
+        summary=clip_summary(outcome.reason.split('\n', 1)[0]),
         detail=outcome.reason if detail is None else detail,
         suggested_action=suggested_action,
         dedupe_fingerprint=fp,
