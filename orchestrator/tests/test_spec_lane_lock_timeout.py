@@ -7,6 +7,7 @@ bounded seed wait, shortened to half a second, expires.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import subprocess
 from collections.abc import Iterator
@@ -16,7 +17,9 @@ from pathlib import Path
 import pytest
 from _cold_fallback_fixtures import ReportedStores, bound_reporter
 from _seed_script_stubs import (
+    BLOCKING_TARGET_MODE_SEED_SCRIPT,
     CURRENT_LOCKING_SEED_SCRIPT,
+    arm_seed_block,
     commit_seed_script,
     make_seed_test_repo,
     warm_pool_git_config,
@@ -59,9 +62,11 @@ def short_seed_lock_wait(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(git_ops_module, '_SEED_WARM_LANE_LOCK_WAIT_SECS', 0.5)
 
 
-async def _staged_spec_git_ops(tmp_path: Path, *, size: int) -> tuple[GitOps, ReportedStores, str]:
+async def _staged_spec_git_ops(
+    tmp_path: Path, *, size: int, seed_script: str = CURRENT_LOCKING_SEED_SCRIPT,
+) -> tuple[GitOps, ReportedStores, str]:
     repo = make_seed_test_repo(tmp_path)
-    await commit_seed_script(repo, CURRENT_LOCKING_SEED_SCRIPT)
+    await commit_seed_script(repo, seed_script)
     stores = bound_reporter(tmp_path / 'stores')
     git_ops = GitOps(
         warm_pool_git_config(), repo,
@@ -107,3 +112,84 @@ async def test_a_held_lane_lock_builds_cold_and_the_record_names_the_holder(
         for message in _warnings(caplog)
     )
     assert pool.state(lane) is LaneState.FREE
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('short_seed_lock_wait')
+async def test_a_held_lane_lock_falls_over_to_the_other_free_lane_warm(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    git_ops, stores, head = await _staged_spec_git_ops(tmp_path, size=2)
+    pool = _spec_pool(git_ops)
+    held, other = pool.lane_paths()
+
+    with (
+        _foreign_lane_lock_holder(lane_lock_path(held), 3517) as child,
+        caplog.at_level(logging.WARNING, logger='orchestrator'),
+    ):
+        acquired = await git_ops.acquire_spec_lane(head)
+
+    assert acquired == (other, True)
+    assert pool.state(held) is LaneState.FREE
+    assert pool.state(other) is LaneState.ASSIGNED
+    assert stores.all_pending() == []
+    assert stores.events() == []
+    assert any(
+        '_spec-0' in message and f'pid {child.pid}' in message and 'sleep 3517' in message
+        for message in _warnings(caplog)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('short_seed_lock_wait')
+async def test_every_free_lane_held_builds_cold_and_the_record_names_each_holder(
+    tmp_path: Path,
+) -> None:
+    git_ops, stores, head = await _staged_spec_git_ops(tmp_path, size=2)
+    pool = _spec_pool(git_ops)
+    lane0, lane1 = pool.lane_paths()
+
+    with (
+        _foreign_lane_lock_holder(lane_lock_path(lane0), 3517) as child0,
+        _foreign_lane_lock_holder(lane_lock_path(lane1), 3518) as child1,
+    ):
+        _, warm = await git_ops.acquire_spec_lane(head)
+
+    assert warm is False
+    [record] = stores.pending(ColdFallbackSite.SPEC_LANE, ShortfallReason.SEED_LANE_LOCK_TIMEOUT)
+    for fact in (
+        f'pid {child0.pid}', f'pid {child1.pid}', 'sleep 3517', 'sleep 3518', '_spec-0', '_spec-1',
+    ):
+        assert fact in record.detail
+    assert [pool.state(lane0), pool.state(lane1)] == [LaneState.FREE, LaneState.FREE]
+    assert stores.pending(ColdFallbackSite.SPEC_LANE, ShortfallReason.SEED_FAILED) == []
+    assert stores.pending(ColdFallbackSite.SPEC_LANE, ShortfallReason.POOL_EXHAUSTED) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('short_seed_lock_wait')
+async def test_an_interrupt_on_the_second_lane_frees_both(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    git_ops, _, head = await _staged_spec_git_ops(
+        tmp_path, size=2, seed_script=BLOCKING_TARGET_MODE_SEED_SCRIPT,
+    )
+    pool = _spec_pool(git_ops)
+    lane0, lane1 = pool.lane_paths()
+    block = arm_seed_block(monkeypatch, tmp_path / 'seed-block')
+
+    try:
+        with _foreign_lane_lock_holder(lane_lock_path(lane0), 3517):
+            task = asyncio.ensure_future(git_ops.acquire_spec_lane(head))
+            started = asyncio.ensure_future(block.wait_started())
+            await asyncio.wait({task, started}, return_when=asyncio.FIRST_COMPLETED)
+            if task.done():
+                started.cancel()
+                pytest.fail('the second FREE lane was never tried')
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        assert [pool.state(lane0), pool.state(lane1)] == [LaneState.FREE, LaneState.FREE]
+    finally:
+        block.disarm()
