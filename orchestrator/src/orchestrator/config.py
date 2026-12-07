@@ -606,16 +606,24 @@ class ReviewConfig(BaseModel):
     """Periodic deep review checkpoint configuration."""
 
     enabled: bool = Field(default=True)
-    interval: int = Field(default=5, description='Trigger checkpoint every N merges')
+    interval: int = Field(
+        default=5,
+        description=(
+            'A focused review is due every N landings: merge_finalized done '
+            'events since the last review checkpoint that ran'
+        ),
+    )
+    # Enables the full review: due on landings and time (the two
+    # full_review_min_* gates below), plus the unconditional full review on
+    # the --until-idle exit path.
     full_review_on_complete: bool = Field(default=True)
     briefing_path: str = Field(default='review/briefing.yaml')
     reports_dir: str = Field(default='data/review-checkpoints')
-    # Run-forever rate-limit on the per-idle-cycle full review.  Both gates
-    # must be open (a true ceiling) before a drain-to-idle triggers another
-    # full review: at least ``full_review_min_interval_secs`` wall-clock since
-    # the last full review AND at least ``full_review_min_tasks`` merges since
-    # then.  Only consulted on the run-forever idle path; the exit /
-    # --until-idle post-loop review stays unconditional.
+    # The full review's two gates, both read off run events
+    # (review_cadence.py::ReviewBacklog.due) and both required: at least
+    # ``full_review_min_interval_secs`` wall-clock since the last full review
+    # that ran AND at least ``full_review_min_tasks`` landings since it.  The
+    # --until-idle exit review ignores them.
     full_review_min_interval_secs: float = Field(default=86400.0)
     full_review_min_tasks: int = Field(default=20)
     # Which reviewer generation a task's review dispatches (task 5369): the

@@ -274,6 +274,7 @@ from orchestrator.reserve_work_class import (
     reserve_tier_names_root_cause,
 )
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewReport
+from orchestrator.review_trigger import ReviewTrigger
 from orchestrator.routing import RoleDefaults
 from orchestrator.routing_dispatch import resolve_and_record_route
 from orchestrator.run_slots import DispatchScope, RunSlots
@@ -1144,8 +1145,6 @@ class TaskReport:
     requeue_cause: RequeueCause = RequeueCause.UNCLASSIFIED
     # PRD plans/quality-dashboard-prd.md decision 9: the architect-stage block cause.
     charter_class: CharterClass | None = None
-    # Mapped from TerminalReport.merge_sha in _run_slot; the review checkpoint's merge-window input.
-    merge_sha: str | None = None
 
     @property
     def charter_class_value(self) -> str | None:
@@ -2077,9 +2076,8 @@ class Harness:
             ReviewCheckpoint(config, self.mcp, self.usage_gate)
             if config.review.enabled else None
         )
-        # The running focused review checkpoint, if any: while set, a merge
-        # cannot start a second one.
-        self._review_task: asyncio.Task | None = None
+        # Starts the review checkpoint a merge landing makes due, one at a time.
+        self._review_trigger = ReviewTrigger(self._account_review)
         # Slot and review-checkpoint tasks still running.  Each task removes
         # itself from its done-callback, so the set is never rebound.
         self._live_tasks: set[asyncio.Task] = set()
@@ -3103,14 +3101,14 @@ class Harness:
             self.usage_gate._run_id = run_id
             self.usage_gate.attach_cost_store(self.cost_store)
 
+        # The review cadence is read from the event store, and each review
+        # that ran is recorded to it, so wire it whenever reviews are on.
+        if self.review_checkpoint:
+            self.review_checkpoint.event_store = self.event_store
         # Wire cost store into review checkpoint for review invocation costs
         if self.review_checkpoint and self.cost_store:
             self.review_checkpoint.cost_store = self.cost_store
             self.review_checkpoint.run_id = run_id
-            # Wire the event store too (task η) so the deep_reviewer route
-            # resolution emits a routing_decision event, matching the
-            # post-construction attribute-wiring pattern above.
-            self.review_checkpoint.event_store = self.event_store
 
         # Hoisted out of the try block so the finally clause can tally the
         # reports of slots cancelled at shutdown.
@@ -3364,27 +3362,19 @@ class Harness:
                         # Under systemd this service is long-lived; stop is via
                         # SIGTERM (→ CancelledError → exit 130), not queue drain.
                         # Idle and re-poll the tree so tasks scheduled after
-                        # startup get picked up.
-                        #
-                        # Invariant: this branch is only reachable with no slot
-                        # or focused review live, so a full-review-on-idle here
-                        # can't race a focused review.
+                        # startup get picked up.  This branch is only reachable
+                        # with no slot live.
                         now = time.monotonic()
                         self._compute_tallies(task_reports)
                         if self.report.completed > 0 or task_reports:
-                            # The cycle did work: emit a per-cycle summary, run a
-                            # rate-limited full review, then reset for next cycle.
-                            # (Dead-idle polls skip this so an empty tree doesn't
-                            # spam journald with 0/0 summaries + reconcile sweeps.)
+                            # The cycle did work: emit a per-cycle summary, then
+                            # reset for next cycle.  (Dead-idle polls skip this so
+                            # an empty tree doesn't spam journald with 0/0
+                            # summaries + reconcile sweeps.)
                             logger.info(self.report.summary())
-                            if (self.review_checkpoint
-                                    and self.config.review.full_review_on_complete
-                                    and self.report.completed > 0
-                                    and self.review_checkpoint.should_run_full(now)):
-                                await self._run_full_review_and_tag()
                             # Reset per-cycle aggregates.  Safe to drop the old
                             # task_reports list here: no live slot still holds
-                            # it (see invariant above).  Recompute
+                            # it.  Recompute
                             # total_tasks cheaply so completed/total stays honest.
                             task_reports = []
                             self.report = HarnessReport(
@@ -3433,10 +3423,10 @@ class Harness:
 
             self._compute_tallies(task_reports)
 
-            # 3b. Optional full review after all tasks complete.  This is the
-            # exit / --until-idle path: the gate is unconditional (no
-            # should_run_full rate-limit — that ceiling applies only to the
-            # run-forever idle path, which can fire repeatedly).
+            # 3b. Optional full review after all tasks complete, on the exit /
+            # --until-idle path only, and unconditional there.  A run-forever
+            # orchestrator gets its full reviews from merge landings
+            # (review_trigger.py::ReviewTrigger), gated on landings and time.
             if (self.review_checkpoint
                     and self.config.review.full_review_on_complete
                     and self.report.completed > 0):
@@ -11286,7 +11276,6 @@ class Harness:
                 api_error_status=terminal_report.api_error_status,
                 requeue_cause=terminal_report.requeue_cause,
                 charter_class=terminal_report.charter_class,
-                merge_sha=terminal_report.merge_sha,
             )
 
             if self.event_store:
@@ -12674,15 +12663,9 @@ class Harness:
     def _record_slot_report(
         self, report: TaskReport, task_reports: list[TaskReport],
     ) -> None:
-        """Append, persist, and feed a finished slot's report to review checkpoints."""
+        """Append and persist a finished slot's report; review checkpoints start from merge landings instead."""
         task_reports.append(report)
         self._persist_task_result(report)
-        if report.outcome == WorkflowOutcome.DONE and self.review_checkpoint:
-            self.review_checkpoint.record_merge(report.merge_sha)
-            if (self.review_checkpoint.should_trigger()
-                    and self._review_task is None
-                    and not self._draining):
-                self._trigger_review_checkpoint()
 
     def _persist_task_result(self, report: TaskReport) -> None:
         """Save *report* to runs.db ``task_results``; a failure is logged, never raised."""
@@ -12714,54 +12697,13 @@ class Harness:
         self.report.total_cost_usd = sum(r.cost_usd for r in task_reports)
 
     async def _run_full_review_and_tag(self) -> None:
-        """Run a full review and tag any tasks it creates with code modules.
-
-        The body of the post-completion review minus its gating ``if`` — the
-        caller owns the gate (unconditional on the exit path; rate-limited via
-        ``should_run_full`` on the run-forever idle path).  Mirrors
-        ``_run_review_checkpoint`` but calls ``run_full`` instead of
-        ``run_focused``.
-        """
+        """Run the --until-idle exit full review and tag any tasks it creates with code modules; the caller owns the gate."""
         assert self.review_checkpoint is not None
         logger.info('Running full post-completion review...')
         try:
             await self._account_review(await self.review_checkpoint.run_full(), 'Full review')
         except Exception as e:
             logger.error(f'Full review failed: {e}')
-
-    def _trigger_review_checkpoint(self) -> None:
-        """Spawn a review checkpoint as a concurrent task that runs beside dispatch.
-
-        Pausing dispatch would protect nothing: in-flight slots and the merge
-        lane land on main during a checkpoint either way (Phase 1's tree
-        stability is task 11085).  The review's merge scope is fixed when it
-        starts (review_checkpoint.py::ReviewCheckpoint.run_focused).
-        """
-        task = asyncio.create_task(
-            self._run_review_checkpoint(), name='review-checkpoint',
-        )
-        self._review_task = task
-        self._live_tasks.add(task)
-        task.add_done_callback(self._finish_review_checkpoint)
-
-    def _finish_review_checkpoint(self, t: asyncio.Task) -> None:
-        """Done-callback of the review task: clear the running-checkpoint mark so a later merge can trigger the next one."""
-        self._live_tasks.discard(t)
-        self._review_task = None
-        error = None if t.cancelled() else t.exception()
-        if error is not None:
-            logger.error(f'Review checkpoint error: {error}')
-
-    async def _run_review_checkpoint(self) -> None:
-        """Execute a focused review checkpoint."""
-        assert self.review_checkpoint is not None
-        logger.info('Starting review checkpoint...')
-        try:
-            await self._account_review(
-                await self.review_checkpoint.run_focused(), 'Review checkpoint',
-            )
-        except Exception as e:
-            logger.error(f'Review checkpoint failed: {e}')
 
     async def _account_review(self, review_report: ReviewReport, label: str) -> None:
         """Tally a finished review, then tag the tasks it created with modules."""
@@ -13074,6 +13016,15 @@ class Harness:
         """The merge lane's readmission hook: re-offer *name* to the task pool's waiters."""
         self._host_pool.note_readmitted(name, self.config)
 
+    def _note_review_landing(self) -> None:
+        """Start the review checkpoint this landing makes due, as a live task the shutdown drain cancels."""
+        if self.review_checkpoint is None or self._draining:
+            return
+        task = self._review_trigger.note_landing(self.review_checkpoint)
+        if task is not None:
+            self._live_tasks.add(task)
+            task.add_done_callback(self._live_tasks.discard)
+
     async def _note_merge_all(
         self, task_id: str, base_sha: str, head_sha: str
     ) -> None:
@@ -13098,7 +13049,10 @@ class Harness:
         the diff fetch below, since it needs only the fact that ``main``
         advanced, not the changed-file list — it must fire on every landed
         advance even when the diff fetch errors (which skips the coordinators).
+
+        First of all, the landing may make a review checkpoint due.
         """
+        self._note_review_landing()
         await self._note_offline_lane(task_id, base_sha, head_sha)
 
         prefetched_diff, err = await self.git_ops.get_merge_diff_files(base_sha, head_sha)
