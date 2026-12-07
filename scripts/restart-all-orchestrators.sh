@@ -865,6 +865,21 @@ stamp_fleet_deploy_clock() {
     mv -f "$tmp_file" "$CLOCK_FILE"
 }
 
+require_running_orchestrator_unit() {
+    # $1 = the --only UNIT. Returns if it is one of running_units; otherwise
+    # exits 2, which the EXIT trap turns into a lease release with nothing
+    # restarted. A plain loop, not a `grep -q` pipeline, which pipefail could
+    # turn into a 141.
+    local unit
+    for unit in "${running_units[@]}"; do
+        if [[ "$unit" == "$1" ]]; then
+            return 0
+        fi
+    done
+    echo "ERROR: --only ${1} is not a running orchestrator-*.service unit; running: ${running_units[*]:-none}" >&2
+    exit 2
+}
+
 # Enumerate running orchestrator units at run time (robust to which projects
 # are enabled on this host), deferring SELF_UNIT to the end.
 mapfile -t running_units < <(
@@ -872,22 +887,25 @@ mapfile -t running_units < <(
         --state=running --no-legend --plain 2>/dev/null | awk '{print $1}'
 )
 
-if [[ ${#running_units[@]} -eq 0 ]]; then
+ordered_units=()
+if [[ -n "$ONLY_UNIT" ]]; then
+    require_running_orchestrator_unit "$ONLY_UNIT"
+    ordered_units=("$ONLY_UNIT")
+elif [[ ${#running_units[@]} -eq 0 ]]; then
     echo "No running orchestrator-*.service units found; nothing to restart."
     exit 0
-fi
-
-ordered_units=()
-self_present=0
-for unit in "${running_units[@]}"; do
-    if [[ "$unit" == "$SELF_UNIT" ]]; then
-        self_present=1
-    else
-        ordered_units+=("$unit")
+else
+    self_present=0
+    for unit in "${running_units[@]}"; do
+        if [[ "$unit" == "$SELF_UNIT" ]]; then
+            self_present=1
+        else
+            ordered_units+=("$unit")
+        fi
+    done
+    if [[ $self_present -eq 1 ]]; then
+        ordered_units+=("$SELF_UNIT")
     fi
-done
-if [[ $self_present -eq 1 ]]; then
-    ordered_units+=("$SELF_UNIT")
 fi
 
 echo "Restarting ${#ordered_units[@]} orchestrator unit(s): ${ordered_units[*]}"
