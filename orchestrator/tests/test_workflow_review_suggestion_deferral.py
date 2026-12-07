@@ -30,6 +30,7 @@ from shared.testing_mcp_stub import StubMcpServer
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.delivered_checks import DeliveredChecksBlock
 from orchestrator.git_ops import GitOps, GitQueryFailed
 from orchestrator.review_suggestions.deferral import DeferredSuggestion, ReviewedTip
 from orchestrator.review_suggestions.disposition import SuggestionDisposition
@@ -38,6 +39,7 @@ from orchestrator.review_suggestions.not_filed import (
     NotFiledReason,
     UnfiledSuggestion,
 )
+from orchestrator.scheduler import SetTaskStatusRejected
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 pytestmark = pytest.mark.medium
@@ -519,6 +521,89 @@ class TestMergeAndFinaliseFlushesTheQueue:
         assert review_issue('alpha')['description'] in filed.detail
         assert _queue(merge.wf) == [queued]
 
+
+_RECOVERY_DEFECT = 'explore:20261204T055413:1'
+
+
+class _RecoveryScene:
+    """``_finalise_recovery_done`` over the real ``task/42`` repo once the branch landed on main."""
+
+    def __init__(self, scene: _Scene) -> None:
+        self.scene = scene
+        self.wf = scene.wf
+        self.route = AsyncMock(return_value=SuggestionDisposition.CURATOR)
+        self.wf._route_review_suggestions_to_curator = self.route
+        self.wf._delivered_checks_block = AsyncMock(return_value=None)
+        self.wf._reconcile_metadata_files_for_done = AsyncMock()
+        self.wf.scheduler.mark_done = AsyncMock()
+        scene.merge_to_main()
+
+    def queue(self, suggestion: dict) -> dict:
+        record = DeferredSuggestion(suggestion, self.scene.c1).to_record()
+        assert self.wf.artifacts is not None
+        self.wf.artifacts.append_deferred_suggestions([record])
+        return record
+
+    async def finalise(self) -> WorkflowOutcome | None:
+        return await self.wf._finalise_recovery_done(
+            basis='journal', sha=self.scene.c1, kind='merged', note='recovered',
+        )
+
+
+@pytest.fixture
+def recovery(scene: _Scene) -> _RecoveryScene:
+    return _RecoveryScene(scene)
+
+
+@pytest.mark.asyncio
+class TestRecoveryDoneFlushesTheQueue:
+    @pytest.mark.defect(_RECOVERY_DEFECT)
+    async def test_a_recovery_done_routes_the_queued_suggestion_once_and_empties_it(
+        self, recovery,
+    ):
+        suggestion = _located('src/a.py:18')
+        recovery.queue(suggestion)
+
+        outcome = await recovery.finalise()
+
+        assert outcome is WorkflowOutcome.DONE
+        recovery.route.assert_awaited_once()
+        assert recovery.route.await_args is not None
+        [aggregation] = recovery.route.await_args.args
+        assert aggregation.suggestions == [suggestion]
+        assert _queue(recovery.wf) == []
+
+    @pytest.mark.defect(_RECOVERY_DEFECT)
+    async def test_a_rejected_done_write_keeps_the_queue_unrouted(self, recovery):
+        record = recovery.queue(_located('src/a.py:18'))
+        recovery.wf.scheduler.mark_done.side_effect = SetTaskStatusRejected(
+            '42', 'phantom_done', 'rejected',
+        )
+        recovery.wf._mark_blocked = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
+
+        outcome = await recovery.finalise()
+
+        assert outcome is WorkflowOutcome.BLOCKED
+        recovery.route.assert_not_awaited()
+        assert _queue(recovery.wf) == [record]
+
+    @pytest.mark.defect(_RECOVERY_DEFECT)
+    async def test_a_withheld_recovery_keeps_the_queue_unrouted(self, recovery):
+        record = recovery.queue(_located('src/a.py:18'))
+        recovery.wf._delivered_checks_block.return_value = DeliveredChecksBlock(reason='errored')
+
+        outcome = await recovery.finalise()
+
+        assert outcome is None
+        recovery.route.assert_not_awaited()
+        assert _queue(recovery.wf) == [record]
+
+    @pytest.mark.defect(_RECOVERY_DEFECT)
+    async def test_an_empty_queue_finishes_done_without_routing(self, recovery):
+        outcome = await recovery.finalise()
+
+        assert outcome is WorkflowOutcome.DONE
+        recovery.route.assert_not_awaited()
 
 class _OneSuggestionReviewer(AgentStub):
     """Every review finds nothing blocking and one *suggestion*."""
