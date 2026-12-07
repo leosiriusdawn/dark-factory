@@ -662,6 +662,47 @@ class FakeBriefing:
         return f'Simple task: {task.get("title", "")}'
 
 
+def lib_task_assignment(task_id: str) -> TaskAssignment:
+    """A pending assignment for *task_id* that declares and locks only ``lib``."""
+    return TaskAssignment(
+        task_id=task_id,
+        task={
+            'id': task_id,
+            'title': 'X',
+            'description': 'Y',
+            'status': 'pending',
+            'metadata': {'files': ['lib']},
+            'dependencies': [],
+        },
+        modules=['lib'],
+    )
+
+
+def submit_blocking_l0(
+    queue: EscalationQueue,
+    task_id: str,
+    *,
+    agent_role: str,
+    category: str,
+    summary: str,
+    detail: str = '',
+    dedupe_fingerprint: str | None = None,
+) -> Escalation:
+    """Submit a pending blocking level-0 escalation for *task_id* and return it."""
+    esc = Escalation(
+        id=queue.make_id(task_id),
+        task_id=task_id,
+        agent_role=agent_role,
+        severity='blocking',
+        category=category,
+        summary=summary,
+        detail=detail,
+        dedupe_fingerprint=dedupe_fingerprint,
+    )
+    queue.submit(esc)
+    return esc
+
+
 def _make_resolving_steward(queue: EscalationQueue, task_id: str) -> type:
     """Return a steward class that resolves all pending L0 escalations in start().
 

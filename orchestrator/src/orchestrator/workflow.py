@@ -382,6 +382,7 @@ from orchestrator.workflow_types import (  # noqa: F401  re-export shim
     StewardReescalatedL1,
     StewardResolved,
     StewardTerminalDecision,
+    StewardWait,
     TerminalReport,
     WorkflowCancelled,
     WorkflowOutcome,
@@ -4324,7 +4325,9 @@ class TaskWorkflow:
         # Info leftovers are the exit finalizer's (_disposition_info_l0s), not a steward's.
         if self._pending_steward_l0s():
             await self._ensure_steward_started()
-        await self._await_steward_completion(escalation_id=None, skip_if_idle=True)
+        await self._await_steward_completion(
+            escalation_id=None, wait=StewardWait.DRAIN_GRACE,
+        )
         return await self._finalise_merged_done()
 
     async def _reviewed_tip(self) -> ReviewedTip:
@@ -19019,7 +19022,10 @@ class TaskWorkflow:
                     # or timeout) with real work already committed must
                     # resume the plan, not be triaged as "steward
                     # failed".  Dismiss the still-pending L0 — its only
-                    # consumer (the steward) is done — and re-pend.
+                    # consumer has given up: either the wait stopped the
+                    # steward (synthesized interruption), or the steward
+                    # published its own give-up and is still alive, capped
+                    # on this record — and re-pend.
                     #
                     # Task 3236 — WHICH records this dismisses is deliberately
                     # unchanged; only its OBSERVABILITY is.  Notes for anyone
@@ -19042,7 +19048,7 @@ class TaskWorkflow:
                     #     test_workflow_merge_gating_strand.py), so preserving
                     #     every steward-role L0 preserves mostly benign
                     #     records — and a preserved severity='info' record
-                    #     defeats skip_if_idle in the post-merge success tail,
+                    #     defeats the DRAIN_GRACE idle skip in the post-merge success tail,
                     #     burning the full steward_completion_timeout on an
                     #     already-merged task.  Escalation.filing_claimant_run_id
                     #     is the field that would make a real
@@ -20538,8 +20544,8 @@ class TaskWorkflow:
 
     def _steward_work_outstanding(self) -> bool:
         """Whether there is anything for :meth:`_await_steward_completion` to
-        wait ON — its ``skip_if_idle`` gate, used by the post-merge success
-        tail (task 3170).
+        wait ON — its ``StewardWait.DRAIN_GRACE`` idle skip, used by the
+        post-merge success tail (task 3170).
 
         Two things count as outstanding: a pending level-0 escalation that
         would hold a steward wait (:meth:`_l0s_holding_the_wait` — an info note
@@ -20623,6 +20629,16 @@ class TaskWorkflow:
                 continue
             total = value if total is None else total + value
         return total
+
+    def _steward_escalation_in_hand(self) -> str | None:
+        """The escalation id the live steward reports working, or ``None``.
+
+        Read defensively like :meth:`_steward_progress_counter`: no steward, a
+        missing attribute or a non-``str`` value all mean nothing in hand, so
+        a ``MagicMock`` or hand-rolled fake keeps the plain grace.
+        """
+        in_hand = getattr(self._steward, 'escalation_in_hand', None)
+        return in_hand if isinstance(in_hand, str) else None
 
     def _drain_steward_outcomes(self) -> StewardOutcome | None:
         """Non-blockingly empty the steward outcome channel and LOG what was
@@ -20761,7 +20777,9 @@ class TaskWorkflow:
         with nothing in scope and once at the deadline, never on cancel.
 
         Out-of-scope publications do not move the deadline.  An in-scope
-        publication still wins a tie with the cancel event.
+        publication still wins a tie with the cancel event.  A deadline expiry
+        is not logged here: the caller may extend, so it alone warns on the
+        final give-up.
         """
         if self._cancel_event.is_set():
             return None
@@ -20800,16 +20818,11 @@ class TaskWorkflow:
                 break
             if (settled := self._awaited_record_outcome(escalation_id)) is not None:
                 return settled
-        if (settled := self._awaited_record_outcome(escalation_id)) is not None:
-            return settled
-        logger.warning(
-            f'Task {self.task_id}: steward completion timed out after '
-            f'{timeout:.0f}s with no outcome published for {escalation_id or "any escalation"}'
-        )
-        return None
+        return self._awaited_record_outcome(escalation_id)
 
     async def _await_steward_completion(
-        self, *, escalation_id: str | None, skip_if_idle: bool = False,
+        self, *, escalation_id: str | None,
+        wait: StewardWait = StewardWait.ADJUDICATION,
     ) -> StewardOutcome:
         """Wait for the steward to publish an outcome, with a grace period
         (task 2248 / W9-delta, SO-1).
@@ -20828,14 +20841,19 @@ class TaskWorkflow:
         chooses its scope; the rule's homes are :meth:`_in_wait_scope` and
         ``escalation/classify.py::closed_by_non_sweep_resolver``.
 
-        *skip_if_idle* (task 3170) is passed by the post-merge success tail,
-        whose contract is "give queued steward work a chance to finish" rather
-        than "join the steward": with nothing outstanding
-        (:meth:`_steward_work_outstanding`) it returns the same synthesized
-        default as the no-channel case instead of burning the whole grace
-        window on a publish that is never coming.  ``_mark_blocked`` never
-        passes it — there the wait IS the point, and an L0 it just filed is
-        outstanding by construction.
+        *wait* names the call's contract (:class:`StewardWait`).
+        ``ADJUDICATION``, the default, is ``_mark_blocked`` waiting on the
+        record it just filed: there the wait IS the point, and when the grace
+        expires while the steward reports an escalation in hand
+        (:meth:`_steward_escalation_in_hand`), the wait is extended once, by
+        ``timeouts.steward``, so an invocation in flight at the deadline can
+        finish and publish (task 12346).  ``DRAIN_GRACE`` is the post-merge
+        success tail, whose contract is "give queued steward work a chance to
+        finish" rather than "join the steward" (task 3170): with nothing
+        outstanding (:meth:`_steward_work_outstanding`) it returns the same
+        synthesized default as the no-channel case instead of burning the
+        whole grace window on a publish that is never coming, and it never
+        extends.
 
         Races ``self._steward_outcome_channel.get()`` against the soft-cancel
         event and the configured grace deadline — replaces the old
@@ -20855,16 +20873,16 @@ class TaskWorkflow:
 
         The two waiters share that PRODUCER invariant but deliberately DIVERGE
         on their bound — do not "re-converge" them onto one knob, which is
-        exactly the defect review fix D1 removed.  This one is a
-        post-completion drain grace (``steward_completion_timeout`` alone,
-        which is precisely what config.py:211-222 defines that knob as, and
-        the right scale for "the task is finished, let the steward drain").
-        :meth:`_wait_for_resolution` instead waits on a steward that is
-        actively working an escalation, where the relevant scale is the
-        per-invocation ceiling — so it uses an idle window of
-        ``timeouts.steward + steward_completion_timeout``, refreshed on
-        observable progress.  Sharing a knob gave that backstop a value a
-        healthy steward routinely exceeds.
+        exactly the defect review fix D1 removed.  This one starts from the
+        drain grace, ``steward_completion_timeout``.  Under ``DRAIN_GRACE``
+        that grace is the whole bound.  Under ``ADJUDICATION`` a steward with
+        an escalation in hand at the deadline earns ONE extension of
+        ``timeouts.steward``, the ceiling of the invocation in flight; it is
+        not refreshed on progress, so the worst case is grace +
+        ``timeouts.steward``.  :meth:`_wait_for_resolution` instead uses an
+        idle window of ``timeouts.steward + steward_completion_timeout``,
+        refreshed on observable progress, because it waits out a steward
+        across invocations.
 
         A steward is only ever started (and the channel only ever created)
         by :meth:`_ensure_steward_started` when there is real pending work
@@ -20881,9 +20899,13 @@ class TaskWorkflow:
         the terminal check preceded the L0-resolved check.  Absent an
         override, the published outcome (if any) is returned as-is;
         otherwise (nothing published) a synthesized
-        ``StewardInterrupted('timeout', wip=...)`` is returned — wip/no-wip
-        routing is resolved later, by ``_mark_blocked``'s single branch (the
-        task-2060 fix), not here.  **Cancel-safety amendment**: when
+        ``StewardInterrupted('timeout', wip=...)`` is returned, and under
+        ``ADJUDICATION`` the steward has been stopped and cleared before the
+        status read, so the interruption is real and the wip probe sees its
+        final writes; the awaited record is read once more after the stop, so a
+        resolve that landed between the deadline read and the kill still
+        settles the wait.  Wip/no-wip routing is resolved later, by
+        ``_mark_blocked``'s single branch (the task-2060 fix), not here.  **Cancel-safety amendment**: when
         ``self._cancel_event`` is (or becomes) set — whether already set on
         entry, skipping the wait outright, or fired mid-wait — the
         synthesized outcome always carries ``wip_commits_present=False``,
@@ -20916,7 +20938,7 @@ class TaskWorkflow:
         channel = self._steward_outcome_channel
         if channel is None:
             return StewardInterrupted('timeout', wip_commits_present=False)
-        if skip_if_idle and not self._steward_work_outstanding():
+        if wait is StewardWait.DRAIN_GRACE and not self._steward_work_outstanding():
             logger.info(
                 'Task %s: no outstanding steward work — skipping the '
                 'completion grace window', self.task_id,
@@ -20931,6 +20953,31 @@ class TaskWorkflow:
         outcome = await self._receive_steward_outcome(
             channel, escalation_id=escalation_id, timeout=timeout,
         )
+        waited = timeout
+        if (
+            wait is StewardWait.ADJUDICATION
+            and outcome is None
+            and not self._cancel_event.is_set()
+            and (in_hand := self._steward_escalation_in_hand()) is not None
+        ):
+            extension = self.config.timeouts.steward
+            logger.info(
+                f'Task {self.task_id}: steward still handling {in_hand} at the '
+                f'grace deadline — extending the wait once by {extension:.0f}s'
+            )
+            outcome = await self._receive_steward_outcome(
+                channel, escalation_id=escalation_id, timeout=extension,
+            )
+            waited += extension
+        if wait is StewardWait.ADJUDICATION and outcome is None:
+            await self._stop_and_clear_steward()
+            if not self._cancel_event.is_set():
+                outcome = self._awaited_record_outcome(escalation_id)
+        if outcome is None and not self._cancel_event.is_set():
+            logger.warning(
+                f'Task {self.task_id}: steward completion timed out after '
+                f'{waited:.0f}s with no outcome published for {escalation_id or "any escalation"}'
+            )
 
         # Single fresh read of the store — a terminal/deferred status always
         # wins, regardless of what (if anything) the channel produced.
