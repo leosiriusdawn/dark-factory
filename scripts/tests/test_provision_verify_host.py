@@ -4,12 +4,14 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 from cli_subprocess_timeout import cli_timeout_from_env
 from fake_verify_host_ssh import write_fake_ssh
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from stand_in_daemon import reaped_pid, stand_in_daemon
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
@@ -69,8 +71,11 @@ hosts:
 
 
 @pytest.fixture
-def scene(tmp_path: Path) -> Scene:
-    return Scene(tmp_path)
+def scene(tmp_path: Path) -> Iterator[Scene]:
+    scene = Scene(tmp_path)
+    with stand_in_daemon(scene.env) as pid:
+        scene.env['VERIFY_HOST_DAEMON_PID'] = str(pid)
+        yield scene
 
 
 def _table_ids() -> list[str]:
@@ -129,6 +134,12 @@ class TestSyncConfig:
         first = [(path.read_bytes(), path.stat().st_mtime_ns) for path in configs]
         assert scene.run('box', '--roster', str(scene.roster), '--sync-config').returncode == 0
         assert [(path.read_bytes(), path.stat().st_mtime_ns) for path in configs] == first
+
+    def test_it_reads_no_daemon_environment(self, scene: Scene, rendered: Path) -> None:
+        scene.env['VERIFY_HOST_DAEMON_PID'] = str(reaped_pid())
+        proc = scene.run('box', '--roster', str(scene.roster), '--sync-config')
+        assert proc.returncode == 0, proc.stderr
+        assert (scene.remote / 'config' / 'p.yaml').read_bytes() == (rendered / 'p.yaml').read_bytes()
 
 
 class TestRefusals:
