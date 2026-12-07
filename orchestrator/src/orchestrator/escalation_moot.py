@@ -26,6 +26,7 @@ from escalation.classify import (
 )
 from escalation.declared_pins import blocking_pin_declarations
 from escalation.models import Escalation, cascade_parent_id
+from shared.task_fields import is_deterministic
 from shared.task_statuses import TaskStatus
 
 
@@ -63,10 +64,15 @@ def needs_landing_evidence(status: str | None) -> bool:
     """Can branch landing evidence change the state of a subject in *status*?
 
     The sweep reads a merge marker only when this holds, and
-    :func:`subject_state` derives LANDED only when it holds, so the read and
-    the derivation cannot drift apart.
+    :func:`subject_state` never derives LANDED unless it holds, so the read
+    and the derivation cannot drift apart.
     """
     return status in _LANDABLE_STATUSES
+
+
+def _landing_counts(task: Mapping[str, Any] | None) -> bool:
+    """A landed branch stands for completion only on a readable, non-deterministic row (docs/task-authoring.md §5)."""
+    return task is not None and not is_deterministic(task)
 
 
 def _merged_provenance(task: Mapping[str, Any] | None) -> bool:
@@ -81,8 +87,10 @@ def subject_state(
     """Classify a subject task from its *status*, its *task* row and branch landing evidence.
 
     *landed* is whether the task's branch carries a merge marker on main and
-    no live workflow is still finishing it.  An absent or unrecognised status
-    is UNKNOWN, never a terminal state.
+    no live workflow is still finishing it.  That evidence counts only when
+    *task* is a readable, non-deterministic row: an unread row or a
+    deterministic task stays LIVE.  An absent or unrecognised status is
+    UNKNOWN, never a terminal state.
     """
     if status not in TaskStatus.__members__.values():
         return SubjectState.UNKNOWN
@@ -90,7 +98,7 @@ def subject_state(
         return SubjectState.DONE_MERGED if _merged_provenance(task) else SubjectState.DONE
     if status == TaskStatus.CANCELLED:
         return SubjectState.CANCELLED
-    if landed and needs_landing_evidence(status):
+    if landed and needs_landing_evidence(status) and _landing_counts(task):
         return SubjectState.LANDED
     return SubjectState.LIVE
 

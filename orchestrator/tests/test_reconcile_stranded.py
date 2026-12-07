@@ -15,6 +15,7 @@ from typing import cast
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
+from _deterministic_task_rows import PURE_GATE_METADATA
 from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
 from _harness_store_paths import point_harness_stores_at
 from _landing_evidence_helpers import landing_reject_rows, stub_landing_commit_check
@@ -3428,6 +3429,95 @@ async def test_blocked_with_branch_on_main_marked_done(harness: Harness):
             'note': 'reconcile: branch on main while task was blocked (out-of-band merge)',
         },
     )
+
+
+def _blocked_gate_on_main(
+    scheduler_double: MagicMock, monkeypatch: pytest.MonkeyPatch, harness: Harness,
+) -> None:
+    """Wire the task as a blocked pure gate whose ``task/<id>`` branch is an ancestor of main."""
+    scheduler_double.get_task = AsyncMock(
+        return_value={'status': 'blocked', 'metadata': dict(PURE_GATE_METADATA)},
+    )
+    monkeypatch.setattr(harness.git_ops, 'is_ancestor', AsyncMock(return_value=True))
+
+
+@pytest.mark.asyncio
+async def test_blocked_deterministic_gate_with_branch_on_main_is_not_marked_done(
+    harness: Harness, scheduler_double: MagicMock, monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    """The 11739 shape: a sitting landed a fix branch named task/11739 after
+    the gate's escalation was already closed.  A deterministic task completes
+    only through its runner or its gate's resolve, so no done-write happens
+    and the gate's dependents stay held."""
+    _blocked_gate_on_main(scheduler_double, monkeypatch, harness)
+
+    with caplog.at_level(logging.WARNING, logger='orchestrator.harness'):
+        result = await _reconcile_stranded(harness, '11739', 'blocked')
+
+    assert result is None
+    scheduler_double.mark_done.assert_not_awaited()
+    scheduler_double.set_task_status.assert_not_awaited()
+    assert any(
+        rec.name == 'orchestrator.harness' and rec.levelno == logging.WARNING
+        and '11739' in rec.getMessage() and 'task/11739' in rec.getMessage()
+        for rec in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_blocked_deterministic_gate_on_main_keeps_its_relaxable_escalation(
+    harness: Harness, scheduler_double: MagicMock, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    """A 'stranded_blocked' pin is one the on-main clause relaxes, so without
+    the deterministic guard the gate would be marked done past it."""
+    _blocked_gate_on_main(scheduler_double, monkeypatch, harness)
+    queue = _bind_queue(harness, tmp_path / 'esc')
+    seeded = Escalation(
+        id=queue.make_id('11739'), task_id='11739', agent_role='steward',
+        severity='blocking', category='stranded_blocked',
+        summary='stranded blocked gate 11739', level=1, status='pending',
+    )
+    queue.submit(seeded)
+
+    await _reconcile_stranded(harness, '11739', 'blocked')
+
+    scheduler_double.mark_done.assert_not_awaited()
+    scheduler_double.set_task_status.assert_not_awaited()
+    assert [e.id for e in queue.get_by_task('11739', status='pending')] == [seeded.id]
+
+
+@pytest.mark.asyncio
+async def test_in_progress_deterministic_task_with_branch_on_main_is_reverted_not_marked_done(
+    harness: Harness, scheduler_double: MagicMock, monkeypatch: pytest.MonkeyPatch,
+):
+    """The _RECOVERY table's IN_PROGRESS + ON_MAIN row reaches the same arm.
+    The landed branch is no evidence for a deterministic task, so the unclaimed
+    row takes the revert it would get with no branch at all, and the runner
+    re-dispatches it.  The landing stubs mirror
+    test_on_main_empty_ordinary_commit_marks_done_on_that_sha, so the
+    deterministic row is the only difference."""
+    tid = '11740'
+    tip = 'deadbeef' + 'b' * 32
+    monkeypatch.setattr(
+        harness.scheduler, 'get_task',
+        AsyncMock(return_value={
+            'status': 'in-progress', 'metadata': {'task_kind': 'deterministic'},
+        }),
+    )
+    monkeypatch.setattr(harness.git_ops, 'is_ancestor', AsyncMock(return_value=True))
+    monkeypatch.setattr(harness.git_ops, 'resolve_branch_sha', AsyncMock(return_value=tip))
+    monkeypatch.setattr(
+        harness.git_ops, 'find_task_citation_commit', AsyncMock(return_value=tip),
+    )
+    stub_landing_commit_check(harness.git_ops, merge=False, net_diff_empty=True)
+
+    result = await _reconcile_stranded(harness, tid, 'in-progress')
+
+    assert result == 'reverted'
+    scheduler_double.mark_done.assert_not_awaited()
+    scheduler_double.set_task_status.assert_awaited_once_with(tid, 'pending')
 
 
 @pytest.mark.asyncio

@@ -2300,7 +2300,9 @@ that still asks.
    §Arguments). The file holds the task's description verbatim, then one trailing line that only
    identifies the gate, in the spirit of the "Additive-context convention for spawned `/unblock`
    prompts": `(gate esc <escalation_id>, task <task_id>: on success resume this escalation with
-   resolve_issue(action='resume'); otherwise leave it pending at your escape row)`. The
+   resolve_issue(action='resume'); otherwise leave it pending at your escape row; name any fix
+   branch for the fix, never task/<task_id>, since a branch under the gate's id reads as the
+   gate's own work)`. The
    description carries no handle on its own gate (it is filed before the escalation exists), and
    two pre-authorised gates can be pending at once, so without that line the session would have
    to guess which one to resume. Set three variables explicitly on the spawn, since
