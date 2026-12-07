@@ -7,7 +7,6 @@ prefix.
 """
 
 import logging
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -126,10 +125,13 @@ DUPLICATE_COMMENTARY_FACT = (
 HOLDING_FACT = 'Task 655 merges the task 452 duplicate into the canonical node.'
 
 
-def edge_remover(**bulk_remove_edges_kwargs) -> SimpleNamespace:
-    return SimpleNamespace(
-        bulk_remove_edges=AsyncMock(return_value=1, **bulk_remove_edges_kwargs)
-    )
+class RecordingEdgeRemover:
+    def __init__(self, **bulk_remove_edges_kwargs) -> None:
+        self.bulk_remove_edges = AsyncMock(return_value=1, **bulk_remove_edges_kwargs)
+
+
+def edge_remover(**bulk_remove_edges_kwargs) -> RecordingEdgeRemover:
+    return RecordingEdgeRemover(**bulk_remove_edges_kwargs)
 
 
 class TestRemoveCorroborationCommentaryEdges:
