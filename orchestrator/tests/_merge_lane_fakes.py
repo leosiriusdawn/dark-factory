@@ -38,6 +38,8 @@ so a red is caused by a file and not by a call's position; ``TreeTest``
 selects trees (``no_tree`` selects none). A passing verify reports the tree
 its unscoped type gate passed on only when a test opts in: ``FakeRemoteRunner``
 through *gate_tree_repo*, and the local host through ``TreeReportingVerifier``.
+``GatedAdvanceGitOps`` is the real ``GitOps`` with ``advance_main`` held on an
+Event, which keeps a finalize head at FINALIZING with its verify done.
 
 Since task 5037 every merge-lane module, and ``suffix_graph``, logs under
 exactly ``'orchestrator.merge_lane'``; filter caplog by that name. A
@@ -70,7 +72,7 @@ import pytest_asyncio
 from _merge_worker_drive import make_merge_request
 
 from orchestrator.config import GitConfig, OrchestratorConfig
-from orchestrator.git_ops import GitOps
+from orchestrator.git_ops import AdvanceOutcome, GitOps
 from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane.gates import PostMergePyrightResult
 from orchestrator.merge_lane.ports import ClockPort, VerifyPort
@@ -629,6 +631,36 @@ class TreeKeyedRemote(FakeRemoteRunner):
             finally:
                 self.live = False
         return self.verdict(files)
+
+
+class GatedAdvanceGitOps(GitOps):
+    """The real GitOps with ``advance_main`` gated on *advance_gate*.
+
+    Injected through ``SpeculativeMergeWorker``'s existing ``git_ops``
+    constructor argument. ``advance_main`` is what ``_journal_landed_then_advance``
+    calls from inside ``_finalize_inflight``'s CAS loop, so gating it there
+    holds the finalize head at FINALIZING (verify already done) without
+    patching a module-level function.
+    """
+
+    def __init__(self, config: GitConfig, project_root: Path, *, advance_gate: asyncio.Event) -> None:
+        super().__init__(config, project_root)
+        self.advance_gate = advance_gate
+
+    async def advance_main(
+        self,
+        merge_sha: str,
+        merge_worktree: Path | None = None,
+        branch: str | None = None,
+        max_attempts: int = 3,
+        expected_main: str | None = None,
+        reverify_on_rebase: bool = False,
+    ) -> AdvanceOutcome:
+        await self.advance_gate.wait()
+        return await super().advance_main(
+            merge_sha, merge_worktree=merge_worktree, branch=branch, max_attempts=max_attempts,
+            expected_main=expected_main, reverify_on_rebase=reverify_on_rebase,
+        )
 
 
 class FakeClock:
