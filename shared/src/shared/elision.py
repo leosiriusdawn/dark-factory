@@ -31,3 +31,27 @@ def elide_at_word(text: str, cap: int) -> str:
         )
     head = word_boundary_head(text, budget)
     return head + elision_marker(len(text) - len(head))
+
+
+def word_boundary_tail(text: str, budget: int) -> str:
+    """At most ``budget`` chars from the end of ``text``, advanced past the first word boundary unless that keeps half or less."""
+    window = text[max(len(text) - budget, 0):]
+    first_ws = next((i for i, ch in enumerate(window) if ch.isspace()), len(window))
+    kept_after_ws = len(window) - first_ws - 1
+    tail = window[first_ws + 1:] if kept_after_ws > budget // 2 else window
+    return tail.lstrip()
+
+
+def elide_tail_at_word(text: str, cap: int) -> str:
+    """``text`` if it fits ``cap``, else the counted marker plus a word-boundary tail, the whole within ``cap``."""
+    if len(text) <= cap:
+        return text
+    reserve = len(elision_marker(len(text)))
+    budget = cap - reserve
+    if budget < 1:
+        raise ValueError(
+            f'elide_tail_at_word cap {cap} cannot hold the {reserve}-char elision marker '
+            f'for a {len(text)}-char text'
+        )
+    tail = word_boundary_tail(text, budget)
+    return elision_marker(len(text) - len(tail)) + tail
