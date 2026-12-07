@@ -5,6 +5,8 @@ writes below build the corrupt-store fixtures the unavailable reasons need.
 """
 from __future__ import annotations
 
+import dataclasses
+import os
 import sqlite3
 from datetime import UTC, datetime, timedelta
 
@@ -30,15 +32,25 @@ from orchestrator.merge_test_schedule.plan import (
     ScheduleSnapshot,
     ScheduleUnavailable,
     ScheduleUnavailableReason,
+    is_bound_due,
     plan_selection,
+    uncovered_moves,
 )
 from orchestrator.merge_test_schedule.state import (
+    BoundBreach,
+    ModeState,
     ScheduleStore,
     advance_cursor,
     cache_guard_flags,
+    effective_mode,
+    last_green_main_commit,
+    left_out_at,
+    read_mode_state,
+    read_model_fit,
     read_snapshot,
     record_move,
     record_verdict,
+    write_model_fit,
 )
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
 
@@ -466,9 +478,208 @@ class TestRestart:
         )
 
 
-def _fit() -> ModelFit:
+def _fit(fit_id: int = 1, flake_rate: dict[str, float] | None = None, fitted_at: datetime = NOW) -> ModelFit:
     start = StartHazards(recent_red=1.9e-3, older_red=1.0e-4, guard=6.5e-6, rest=1.1e-6)
     return ModelFit(
-        fit_id=1, fitted_at=NOW, full_run_seconds=1000.0, seconds={F: 2.0, G: 3.0}, flake_rate=None,
+        fit_id=fit_id, fitted_at=fitted_at, full_run_seconds=1000.0, seconds={F: 2.0, G: 3.0}, flake_rate=flake_rate,
         hazard={cls: start.for_class(cls) for cls in PRICED_CLASSES}, catches={cls: 0 for cls in PRICED_CLASSES},
     )
+
+
+BOUND3 = MergeTestScheduleConfig(bound_main_moves=3)
+
+
+async def _move_leaving_out(store, git, tip, run_key, *left_out, mode=Mode.LOG):
+    run = {path: (None if path in left_out else RunReason.VALUE) for path in (F, G, *left_out)}
+    return await record_move(
+        store, git, tip, members=1, run_key=run_key, mode=mode, selection=_selection(tip, run),
+        now=NOW, config=BOUND3,
+    )
+
+
+@pytest.mark.asyncio
+class TestBoundCheck:
+    async def test_a_file_left_out_after_n_minus_one_earlier_moves_is_a_breach(self, repo, git, store):
+        await _credit(store, repo.head(), F)
+        await _move(store, git, repo.commit({'README.md': '1\n'}), 'k1', config=BOUND3)
+        await _move(store, git, repo.commit({'README.md': '2\n'}), 'k2', config=BOUND3)
+
+        check = await _move_leaving_out(store, git, repo.commit({'README.md': '3\n'}), 'k3', F)
+
+        expected = uncovered_moves(3, ['k1', 'k2'], 0, 0)
+        assert is_bound_due(expected, 3)
+        assert check.breaches == (BoundBreach(F, expected, 3),)
+
+    async def test_a_file_left_out_after_n_minus_two_earlier_moves_is_no_breach(self, repo, git, store):
+        await _credit(store, repo.head(), F)
+        await _move(store, git, repo.commit({'README.md': '1\n'}), 'k1', config=BOUND3)
+
+        check = await _move_leaving_out(store, git, repo.commit({'README.md': '2\n'}), 'k2', F)
+
+        assert not is_bound_due(uncovered_moves(2, ['k1'], 0, 0), 3)
+        assert check.breaches == ()
+
+    async def test_a_file_left_out_with_no_coverage_is_a_breach_with_none(self, repo, git, store):
+        check = await _move_leaving_out(store, git, repo.commit({'README.md': '1\n'}), 'k1', G)
+        assert check.breaches == (BoundBreach(G, None, 3),)
+
+    async def test_rows_of_this_run_key_are_this_move_not_earlier_ones(self, repo, git, store):
+        await _credit(store, repo.head(), F)
+        await _move(store, git, repo.commit({'README.md': '1\n'}), 'k1', config=BOUND3)
+
+        first = await _move_leaving_out(store, git, repo.commit({'README.md': '2\n'}), 'k2', F)
+        second = await _move_leaving_out(store, git, repo.commit({'README.md': '3\n'}), 'k2', F)
+
+        assert first.breaches == ()
+        assert second.breaches == ()
+
+    async def test_a_stacked_tree_planned_with_its_in_flight_base_is_no_breach(self, repo, git, store):
+        root = repo.head()
+        await _credit(store, root, F)
+        planned = await _states(
+            store, git, tree_for(_tip_above(repo), root, members=2), in_flight_below=1, config=BOUND3,
+        )
+        assert planned[F].uncovered_moves == 3 - 2
+
+        await _move(store, git, repo.commit({'README.md': 't1\n'}), 'k1', config=BOUND3)
+        check = await _move_leaving_out(store, git, repo.commit({'README.md': 't2\n'}), 'k2', F)
+
+        assert check.breaches == ()
+
+    async def test_no_selection_is_no_breach(self, repo, git, store):
+        await _credit(store, repo.head(), F)
+        for key in ('k1', 'k2', 'k3', 'k4'):
+            check = await _move(store, git, repo.commit({'README.md': f'{key}\n'}), key, config=BOUND3)
+            assert check.breaches == ()
+
+
+@pytest.mark.asyncio
+class TestLastGreenMainCommit:
+    async def test_no_store_and_no_row_are_none(self, repo, git, store):
+        assert last_green_main_commit(store, git, F) is None
+        assert not store.path.exists()
+        await _credit(store, repo.head(), G)
+        assert last_green_main_commit(store, git, F) is None
+
+    async def test_coverage_at_a_landed_commit_is_that_commit(self, repo, git, store):
+        covered = repo.head()
+        await _credit(store, covered, F)
+        repo.commit({'README.md': '1\n'})
+
+        assert last_green_main_commit(store, git, F) == covered
+
+    async def test_coverage_at_an_unlanded_tree_is_its_merge_base_with_main(self, repo, git, store):
+        landed = repo.commit({'README.md': '1\n'})
+        side = repo.branch_commit({'README.md': 'side\n'})
+        await _credit(store, side, F)
+        repo.commit({'README.md': '2\n'})
+
+        assert last_green_main_commit(store, git, F) == landed
+
+
+@pytest.mark.asyncio
+class TestLeftOutAt:
+    async def test_no_row_for_the_tip_is_unknown(self, repo, git, store):
+        assert left_out_at(store, repo.head(), F) is None
+        await _move(store, git, repo.commit({'README.md': '1\n'}), 'k1')
+        assert left_out_at(store, repo.rev('HEAD~1'), F) is None
+
+    async def test_a_move_in_log_or_off_left_nothing_out(self, repo, git, store):
+        logged = repo.commit({'README.md': '1\n'})
+        await _move_leaving_out(store, git, logged, 'k1', F)
+        off = repo.commit({'README.md': '2\n'})
+        await _move_leaving_out(store, git, off, 'k2', F, mode=Mode.OFF)
+
+        assert left_out_at(store, logged, F) is False
+        assert left_out_at(store, off, F) is False
+
+
+@pytest.mark.asyncio
+class TestModelFitStorage:
+    async def test_write_assigns_an_id_and_read_returns_an_equal_fit(self, store):
+        stored = await write_model_fit(store, _fit(fit_id=0), source_counts={'file_runs': 0})
+
+        assert stored.fit_id >= 1
+        assert stored == dataclasses.replace(_fit(fit_id=0), fit_id=stored.fit_id)
+        assert await read_model_fit(store) == stored
+
+    async def test_flake_rates_round_trip(self, store):
+        stored = await write_model_fit(store, _fit(fit_id=0, flake_rate={F: 0.25}), source_counts={'file_runs': 4})
+        read = await read_model_fit(store)
+        assert read == stored
+        assert isinstance(read, ModelFit)
+        assert read.flake_rate == {F: 0.25}
+
+    async def test_the_newest_fit_is_read(self, store):
+        await write_model_fit(store, _fit(fit_id=0), source_counts={})
+        newer = await write_model_fit(
+            store, _fit(fit_id=0, fitted_at=NOW + timedelta(days=1)), source_counts={},
+        )
+        assert await read_model_fit(store) == newer
+
+    async def test_no_store_is_no_model_fit_and_creates_nothing(self, store):
+        result = await read_model_fit(store)
+        assert isinstance(result, ScheduleUnavailable)
+        assert result.reason is ScheduleUnavailableReason.NO_MODEL_FIT
+        assert result.detail
+        assert not store.path.exists()
+
+    async def test_no_row_is_no_model_fit(self, store):
+        await advance_cursor(store)
+        result = await read_model_fit(store)
+        assert isinstance(result, ScheduleUnavailable)
+        assert result.reason is ScheduleUnavailableReason.NO_MODEL_FIT
+
+    async def test_a_payload_that_is_not_json_is_state_unreadable(self, store):
+        await write_model_fit(store, _fit(fit_id=0), source_counts={})
+        with sqlite3.connect(store.path) as conn:
+            conn.execute(
+                "INSERT INTO model_fit (fitted_at, payload, source_counts) VALUES (?, 'not json', '{}')",
+                (NOW.isoformat(),),
+            )
+        result = await read_model_fit(store)
+        assert isinstance(result, ScheduleUnavailable)
+        assert result.reason is ScheduleUnavailableReason.STATE_UNREADABLE
+        assert result.detail
+
+
+@pytest.mark.asyncio
+class TestStoreReadsAndFailures:
+    async def test_no_store_is_an_untripped_mode_state_and_creates_nothing(self, store):
+        state = await read_mode_state(store)
+        assert state == ModeState(tripped_at=None, trip_reason=None, rearmed_at=None)
+        assert isinstance(state, ModeState)
+        assert state.tripped is False
+        assert not store.path.exists()
+
+    async def test_a_store_in_a_read_only_directory_cannot_advance_the_cursor(self, tmp_path):
+        if os.geteuid() == 0:
+            pytest.skip('root writes through a read-only directory')
+        locked = tmp_path / 'locked'
+        locked.mkdir()
+        locked.chmod(0o500)
+        try:
+            result = await advance_cursor(ScheduleStore(locked / 's.db'))
+        finally:
+            locked.chmod(0o700)
+        assert isinstance(result, ScheduleUnavailable)
+        assert result.reason is ScheduleUnavailableReason.CURSOR_UNAVAILABLE
+        assert result.detail
+
+
+class TestModeState:
+    def test_tripped_needs_a_trip_not_rearmed_since(self):
+        assert ModeState(tripped_at=NOW, trip_reason='leaks', rearmed_at=None).tripped is True
+        assert ModeState(tripped_at=NOW, trip_reason='leaks', rearmed_at=NOW - timedelta(hours=1)).tripped is True
+        assert ModeState(tripped_at=NOW, trip_reason='leaks', rearmed_at=NOW + timedelta(hours=1)).tripped is False
+        assert ModeState(tripped_at=None, trip_reason=None, rearmed_at=None).tripped is False
+
+    def test_effective_mode_is_at_most_log_when_tripped(self):
+        tripped = ModeState(tripped_at=NOW, trip_reason='leaks', rearmed_at=None)
+        untripped = ModeState(tripped_at=None, trip_reason=None, rearmed_at=None)
+        assert effective_mode(Mode.LOG, tripped) is Mode.LOG
+        assert effective_mode(Mode.OFF, tripped) is Mode.OFF
+        order = list(Mode)
+        for configured in Mode:
+            assert effective_mode(configured, untripped) is configured
+            assert order.index(effective_mode(configured, tripped)) <= order.index(Mode.LOG)
