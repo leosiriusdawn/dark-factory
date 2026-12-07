@@ -13,28 +13,24 @@ import asyncio
 import contextlib
 import enum
 import functools
-import glob
-import inspect
-import ipaddress
-import itertools
 import json
 import os
 import shlex
 import socket
 import stat
-import subprocess
 import sys
 import tempfile
 import threading
-import time
 import warnings
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from types import MappingProxyType
+from types import FrameType, MappingProxyType
 from typing import Any
 
 import pytest
+
+import df_pytest_interception as interception
 
 REPO_ROOT = Path(__file__).resolve().parent
 
@@ -96,8 +92,8 @@ HOST_EXECUTABLES = frozenset({
     'systemctl', 'journalctl', 'loginctl', 'crontab', 'systemd-run', 'busctl',
 })
 SLEEP_THRESHOLD_SECS = 0.05
-# Bound at import, so neither a test's fake nor another plugin's observer of
-# os.stat/os.access sees or steers the classifier's own PATH search.
+# Bound at import, so a test's fake of os.stat/os.access does not steer the
+# classifier's own PATH search.
 _stat = os.stat
 _access = os.access
 
@@ -250,27 +246,10 @@ def _is_toolchain(argv: Sequence[str]) -> bool:
     return os.path.basename(argv[0]) in LARGE_EXECUTABLES or _python_module(argv) in LARGE_PYTHON_MODULES
 
 
-def _is_loopback(host: str) -> bool:
-    if host == 'localhost':
-        return True
-    try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    mapped = getattr(address, 'ipv4_mapped', None)
-    return address.is_loopback or (mapped is not None and mapped.is_loopback)
-
-
 def classify_connect(family: int, address: object) -> CostClass:
     """The class a connect to *address* in *family* requires: local is medium, the rest host."""
-    if family == socket.AF_UNIX:
+    if family == socket.AF_UNIX or interception.Connect(family, address).is_loopback:
         return CostClass.MEDIUM
-    if family in (socket.AF_INET, socket.AF_INET6) and isinstance(address, tuple) and address:
-        host = address[0]
-        if isinstance(host, bytes):
-            host = host.decode('ascii', 'replace')
-        if isinstance(host, str) and _is_loopback(host):
-            return CostClass.MEDIUM
     return CostClass.HOST
 
 
@@ -361,6 +340,20 @@ def violation_message(label: str, declared: CostClass, call: CostfulCall) -> str
 
 Observer = Callable[[CostfulCall], None]
 
+#: The files a costful call is delivered through, skipped so a WARN names the caller.
+_DELIVERY_FILES = frozenset({__file__, interception.__file__})
+
+
+def _caller_stacklevel() -> int:
+    """The ``warnings.warn`` stacklevel, from its caller, of the first frame outside ``_DELIVERY_FILES``.
+
+    ``skip_file_prefixes`` says the same, from Python 3.12 only.
+    """
+    frame, level = sys._getframe(1), 1
+    while frame is not None and frame.f_code.co_filename in _DELIVERY_FILES:
+        frame, level = frame.f_back, level + 1
+    return level
+
 
 @dataclass
 class Enforcement:
@@ -384,7 +377,7 @@ class Enforcement:
         message = violation_message(where, self.declared, call)
         if self.mode is Mode.RAISE:
             raise CostClassViolation(message)
-        warnings.warn(CostClassWarning(message), stacklevel=4)
+        warnings.warn(CostClassWarning(message), stacklevel=_caller_stacklevel())
 
 
 class _Scope:
@@ -449,30 +442,6 @@ def _charge(scope: _Scope, call: CostfulCall | None) -> None:
             observer(located)
 
 
-CallOf = Callable[..., CostfulCall | None]
-
-
-def _intercepting(original: Callable[..., Any], call_of: CallOf) -> Callable[..., Any]:
-    if inspect.iscoroutinefunction(original):
-        @functools.wraps(original)
-        async def intercepted_coroutine(*args: Any, **kwargs: Any) -> Any:
-            scope = _charging_scope()
-            if scope is not None:
-                _charge(scope, call_of(*args, **kwargs))
-            return await original(*args, **kwargs)
-        return intercepted_coroutine
-
-    @functools.wraps(original)
-    def intercepted(*args: Any, **kwargs: Any) -> Any:
-        scope = _charging_scope()
-        if scope is None:
-            return original(*args, **kwargs)
-        _charge(scope, call_of(*args, **kwargs))
-        with observing():
-            return original(*args, **kwargs)
-    return intercepted
-
-
 # Read once, at import: a test may re-base tempfile.tempdir onto a private dir
 # (scripts/tests/conftest.py::private_tempdir), leaving its own tmp_path outside it.
 _SESSION_TEMP_ROOT = Path(tempfile.gettempdir())
@@ -491,41 +460,6 @@ def _spawn_call(
     return CostfulCall(CallKind.SPAWN, shlex.join(argv), required)
 
 
-def _popen_call(self: subprocess.Popen[Any], *args: Any) -> CostfulCall:
-    bound = _EXECUTE_CHILD_SIGNATURE.bind(self, *args).arguments
-    given = bound['args']
-    argv = [os.fsdecode(given)] if isinstance(given, (str, bytes, os.PathLike)) else [os.fsdecode(a) for a in given]
-    if bound['shell']:
-        argv = ['/bin/sh', '-c', *argv]
-    return _spawn_call(argv, executable=bound['executable'], env=bound['env'], cwd=bound['cwd'])
-
-
-_EXECUTE_CHILD_SIGNATURE = inspect.signature(vars(subprocess.Popen)['_execute_child'])
-
-
-def _system_call(command: str | bytes) -> CostfulCall:
-    return _spawn_call(['/bin/sh', '-c', os.fsdecode(command)])
-
-
-def _posix_spawn_call(path: Any, argv: Sequence[Any], env: Mapping[str, str], *_: Any, **__: Any) -> CostfulCall:
-    decoded = [os.fsdecode(a) for a in argv] or [os.fsdecode(path)]
-    return _spawn_call(decoded, executable=path, env=env)
-
-
-def _fork_call() -> CostfulCall:
-    return CostfulCall(CallKind.SPAWN, 'os.fork()', CostClass.MEDIUM)
-
-
-def _connect_call(self: socket.socket, address: Any) -> CostfulCall:
-    detail = f'{address[0]}:{address[1]}' if isinstance(address, tuple) else os.fsdecode(address)
-    return CostfulCall(CallKind.CONNECT, detail, classify_connect(self.family, address))
-
-
-def _sleep_call(seconds: float, *_: Any, **__: Any) -> CostfulCall | None:
-    required = classify_sleep(seconds)
-    return None if required is None else CostfulCall(CallKind.SLEEP, repr(seconds), required)
-
-
 _PREFIXES = tuple(Path(p) for p in {sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix})
 
 
@@ -536,75 +470,53 @@ def _walk_call_at(root: str) -> CostfulCall | None:
     return None if required is None else CostfulCall(CallKind.WALK, root, required)
 
 
-def _literal_root(pattern: str | bytes | os.PathLike[str]) -> str:
-    """The directory a glob *pattern* searches: its components before the first wildcard."""
-    components = os.fsdecode(pattern).split(os.sep)[:-1]
-    literal = itertools.takewhile(lambda component: not glob.has_magic(component), components)
-    return os.sep.join(literal) or os.curdir
+def _costful(call: interception.Call) -> CostfulCall | None:
+    """What *call* costs, or None for a call this module does not charge."""
+    match call:
+        case interception.Spawn():
+            argv = [call.args] if isinstance(call.args, str) else list(call.args)
+            if call.shell:
+                argv = ['/bin/sh', '-c', *argv]
+            return _spawn_call(argv, executable=call.executable, env=call.env, cwd=call.cwd)
+        case interception.Fork():
+            return CostfulCall(CallKind.SPAWN, 'os.fork()', CostClass.MEDIUM)
+        case interception.Connect():
+            return CostfulCall(CallKind.CONNECT, _connect_detail(call), classify_connect(call.family, call.address))
+        case interception.Sleep():
+            required = classify_sleep(call.seconds)
+            return None if required is None else CostfulCall(CallKind.SLEEP, repr(call.seconds), required)
+        case interception.Walk():
+            return _walk_call_at(call.root)
+        case _:
+            return None
 
 
-def _os_walk_call(top: Any, *_: Any, **__: Any) -> CostfulCall | None:
-    return _walk_call_at(os.fsdecode(top))
+def _connect_detail(call: interception.Connect) -> str:
+    endpoint = call.endpoint
+    if endpoint is not None:
+        return f'{endpoint[0]}:{endpoint[1]}'
+    address = call.address
+    return os.fsdecode(address) if isinstance(address, str | bytes) else repr(address)
 
 
-def _path_walk_call(self: Path, *_: Any, **__: Any) -> CostfulCall | None:
-    return _walk_call_at(str(self))
+def _on_call(call: interception.Call, frame: FrameType | None) -> None:
+    scope = _charging_scope()
+    if scope is not None:
+        _charge(scope, _costful(call))
 
 
-_RECURSIVE_WILDCARD = '**'
-
-
-def _path_rglob_call(self: Path, pattern: Any, *_: Any, **__: Any) -> CostfulCall | None:
-    return _walk_call_at(os.path.join(self, _literal_root(pattern)))
-
-
-def _path_glob_call(self: Path, pattern: Any, *_: Any, **__: Any) -> CostfulCall | None:
-    """Only a ``**`` pattern walks; any other lists one directory, which costs nothing here."""
-    if _RECURSIVE_WILDCARD not in os.fsdecode(pattern):
-        return None
-    return _path_rglob_call(self, pattern)
-
-
-def _glob_call(
-    pathname: Any, *_: Any, root_dir: Any = None, recursive: bool = False, **__: Any,
-) -> CostfulCall | None:
-    if not (recursive and _RECURSIVE_WILDCARD in os.fsdecode(pathname)):
-        return None
-    base = os.fsdecode(root_dir) if root_dir is not None else os.getcwd()
-    return _walk_call_at(os.path.join(base, _literal_root(pathname)))
-
-
-def _interception_points() -> tuple[tuple[object, str, CallOf], ...]:
-    return (
-        (subprocess.Popen, '_execute_child', _popen_call),
-        (os, 'system', _system_call),
-        (os, 'posix_spawn', _posix_spawn_call),
-        (os, 'posix_spawnp', _posix_spawn_call),
-        (os, 'fork', _fork_call),
-        (socket.socket, 'connect', _connect_call),
-        (socket.socket, 'connect_ex', _connect_call),
-        (time, 'sleep', _sleep_call),
-        (asyncio, 'sleep', _sleep_call),
-        (asyncio.tasks, 'sleep', _sleep_call),
-        (os, 'walk', _os_walk_call),
-        (Path, 'walk', _path_walk_call),
-        (Path, 'glob', _path_glob_call),
-        (Path, 'rglob', _path_rglob_call),
-        (glob, 'glob', _glob_call),
-        (glob, 'iglob', _glob_call),
-    )
+_COSTFUL_KINDS = frozenset({
+    interception.Spawn, interception.Fork, interception.Connect, interception.Sleep, interception.Walk,
+})
 
 
 @functools.cache
 def install_interception() -> None:
-    """Route every interception point through this thread's innermost scope, once per process.
+    """Charge every costful call of the shared layer to this thread's innermost scope, once per process.
 
-    Never uninstalled: with no scope active each call passes straight through.
+    Never stopped: with no scope active each call passes straight through.
     """
-    for owner, name, call_of in _interception_points():
-        original = getattr(owner, name, None)
-        if original is not None:
-            setattr(owner, name, _intercepting(original, call_of))
+    interception.listen(_COSTFUL_KINDS, _on_call)
 
 
 def item_cost_class(item: pytest.Item) -> CostClass:
