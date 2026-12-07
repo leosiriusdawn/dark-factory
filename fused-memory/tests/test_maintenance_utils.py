@@ -518,8 +518,9 @@ class TestMaintenanceStores:
 
         with _service_class_patch(_recording_service([])):
             async with maintenance_stores(config=mock_config, open_as=ServiceOpen.NONE) as stores:
-                with pytest.raises(dataclasses.FrozenInstanceError):
-                    stores.graphiti = MagicMock()  # type: ignore[misc]
+                for field in dataclasses.fields(stores):
+                    with pytest.raises(dataclasses.FrozenInstanceError):
+                        setattr(stores, field.name, MagicMock())
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

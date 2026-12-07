@@ -986,7 +986,7 @@ FAILURES = sweep.Mem0Failures(
 
 
 def service_corpus(service):
-    return sweep.ServiceMem0Corpus(service, FAILURES)
+    return sweep.ServiceMem0Corpus(service, service.mem0, FAILURES)
 
 
 class FakeMemoryService:

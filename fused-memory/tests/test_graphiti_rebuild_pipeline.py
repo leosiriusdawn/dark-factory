@@ -436,9 +436,9 @@ class TestRebuildEntitySummariesForceDryRun:
 
         await svc.rebuild_entity_summaries(project_id='test', force=True, dry_run=True)
 
-        injected_backends(svc).graphiti.enumerate_all_valid_edges.assert_not_awaited()  # type: ignore[attr-defined]
-        injected_backends(svc).graphiti.rebuild_entity_from_edges.assert_not_awaited()  # type: ignore[attr-defined]
-        injected_backends(svc).graphiti.enumerate_entity_nodes.assert_awaited_once()  # type: ignore[attr-defined]
+        injected_backends(svc).graphiti.enumerate_all_valid_edges.assert_not_awaited()
+        injected_backends(svc).graphiti.rebuild_entity_from_edges.assert_not_awaited()
+        injected_backends(svc).graphiti.enumerate_entity_nodes.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_force_dry_run_returns_correct_aggregate(self, mock_config, build_memory_service):
@@ -462,8 +462,8 @@ class TestRebuildEntitySummariesForceDryRun:
         assert len(result['details']) == len(entities)  # length guard: clear diff before per-element check
         assert result['details'] == expected_details
         assert result['errors'] + result['rebuilt'] + result['skipped'] == result['stale_entities']
-        injected_backends(svc).graphiti.rebuild_entity_from_edges.assert_not_awaited()  # type: ignore[attr-defined]
-        injected_backends(svc).graphiti.enumerate_all_valid_edges.assert_not_awaited()  # type: ignore[attr-defined]
+        injected_backends(svc).graphiti.rebuild_entity_from_edges.assert_not_awaited()
+        injected_backends(svc).graphiti.enumerate_all_valid_edges.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_force_no_dry_run_calls_enumerate_all_valid_edges(

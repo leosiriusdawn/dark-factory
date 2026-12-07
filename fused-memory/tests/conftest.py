@@ -939,7 +939,7 @@ def make_fake_maintenance_stores():
         async def fake(config_path=None, *, config=None, open_as=None, recon_ledger=None):
             yield stores
 
-        fake.stores = stores  # type: ignore[attr-defined]
+        fake.stores = stores
         return fake
 
     return _factory

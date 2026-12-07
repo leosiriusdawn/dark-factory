@@ -852,11 +852,11 @@ class TestDedupExemptPermission:
         point lands on every call, not just the first."""
         service = await self._drive_fresh_point_routing(mock_config, build_memory_service)
 
-        assert injected_backends(service).mem0.add_system_record.await_count == 2, (  # type: ignore[attr-defined]
+        assert injected_backends(service).mem0.add_system_record.await_count == 2, (
             'Expected mem0.add_system_record to be awaited once per call '
             '(fresh point every call, no caching/memoization across calls)'
         )
-        injected_backends(service).mem0.add.assert_not_called()  # type: ignore[attr-defined]
+        injected_backends(service).mem0.add.assert_not_called()
 
     # -- driving harness ------------------------------------------------------
 

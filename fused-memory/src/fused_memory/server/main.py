@@ -26,7 +26,6 @@ from functools import partial  # noqa: E402
 
 from shared.systemd_listeners import take_systemd_listeners  # noqa: E402
 
-from fused_memory.backends.graphiti_client import GraphitiBackend  # noqa: E402
 from fused_memory.config.checkout_anchor import (  # noqa: E402  # debt: task 10130
     resolve_data_dir,
 )
@@ -608,6 +607,8 @@ async def run_server():
     recon_stores = await _open_recon_stores(config, write_journal)
     recon_journal = recon_stores.journal if recon_stores is not None else None
     recon_ledger = recon_stores.ledger if recon_stores is not None else None
+
+    from fused_memory.backends.graphiti_client import GraphitiBackend
 
     # main keeps the graph backend it injects: the FalkorDB server alarm
     # watches the same connection the service writes through.

@@ -58,9 +58,9 @@ from fused_memory.backends.graphiti_client import (
 from fused_memory.reconciliation.task_filter import FilteredTaskTree
 
 try:
-    from escalation.dedupe import file_or_fold_l1  # type: ignore[import-untyped]
+    from escalation.dedupe import file_or_fold_l1
 except ImportError:
-    file_or_fold_l1 = None  # type: ignore[assignment]
+    file_or_fold_l1 = None
 
 logger = logging.getLogger(__name__)
 
