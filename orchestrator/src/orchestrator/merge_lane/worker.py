@@ -8460,7 +8460,7 @@ class SpeculativeMergeWorker:
         hazard of cancelling a pending get().
 
         Returns None when all lane-buffer items have been returned and the
-        shutdown sentinel has been seen.
+        shutdown sentinel has been seen or stop() has been requested.
         """
         while True:
             # Buffer anything the persistent getter or the queue delivered.
@@ -8495,6 +8495,8 @@ class SpeculativeMergeWorker:
             # halt_admission arriving during the awaits above is never lost.
             if await self._dissolve_coalesce_trains_if_halted():
                 continue
+            if self._stop_requested.is_set():
+                return None
 
             # Nothing pickable — wait for EITHER a new arrival OR a lane resume;
             # the loop top harvests the arrival.
@@ -11371,16 +11373,16 @@ class SpeculativeMergeWorker:
         # self._speculation_controller (constructed alongside
         # _speculation_slot in __init__).  See
         # merge_speculation_controller.py's module docstring for the full
-        # ownership-transfer lifecycle.  Only exited_via_sentinel remains a
+        # ownership-transfer lifecycle.  Only exited_for_shutdown remains a
         # loop-local: it governs finally-block sentinel forwarding, which is
         # orthogonal to permit/speculation state.
         #
-        # Set True when the loop exits cleanly via the None shutdown sentinel from
+        # Set True when the loop exits cleanly via a shutdown return from
         # _acquire_next_request().  Used in the finally to decide whether to forward
         # the sentinel to the verifier: on the crash path (exception while _running is
         # True) this is False, so the stray put(None) that would silently kill the
         # surviving verifier is suppressed.
-        exited_via_sentinel: bool = False
+        exited_for_shutdown: bool = False
 
         try:
             while self._running:
@@ -11445,8 +11447,8 @@ class SpeculativeMergeWorker:
                 if req is None:
                     req = await self._acquire_next_request()
                     if req is None:
-                        exited_via_sentinel = True
-                        break  # shutdown sentinel
+                        exited_for_shutdown = True
+                        break  # shutdown return
                     # ATTACH to the pending base or the offered base, else
                     # FALLBACK to main: see SpeculationController.on_dequeue.
                     attached = self._speculation_controller.on_dequeue(
@@ -11974,10 +11976,10 @@ class SpeculativeMergeWorker:
             )
             # Send shutdown sentinel ONLY when the merger is genuinely shutting down:
             # either (a) stop() set _running=False, or (b) the loop broke cleanly via
-            # the None shutdown sentinel from _acquire_next_request (exited_via_sentinel).
+            # a shutdown return from _acquire_next_request (exited_for_shutdown).
             #
             # On the crash path (unhandled exception with _running still True and
-            # exited_via_sentinel still False) the merger must NOT push a sentinel.  If
+            # exited_for_shutdown still False) the merger must NOT push a sentinel.  If
             # it did, the still-healthy verifier would consume it, drain _inflight, and
             # return cleanly — _on_loop_task_done would retire the verifier without
             # restarting it, silently killing the verifier on exactly the crash scenario
@@ -11987,14 +11989,14 @@ class SpeculativeMergeWorker:
             #
             # Guard semantics:
             #   • `not self._running` — covers the "stop() was called" case; stop() sets
-            #     _running=False (:6246) BEFORE draining and itself pushes the verifier
-            #     sentinel at :6364, so the re-drain loop there catches any late items.
-            #   • `exited_via_sentinel` — covers the "got None from the input queue"
-            #     case, which includes direct _merger_loop() test calls that put a None
+            #     _running=False BEFORE draining and itself pushes the verifier
+            #     sentinel (see `stop()`), so the re-drain loop there catches any late items.
+            #   • `exited_for_shutdown` — covers a shutdown return from _acquire_next_request,
+            #     which includes direct _merger_loop() test calls that put a None
             #     in the queue without going through stop().  In the real lifecycle both
             #     are True simultaneously (stop() sets _running=False first, THEN puts
             #     the None); here only one may be True, but either is sufficient.
-            if not self._running or exited_via_sentinel:
+            if not self._running or exited_for_shutdown:
                 await self._verifier_queue.put(None)
 
     def _holds_lookahead(self, item: RealMergeItem) -> bool:
@@ -12402,8 +12404,8 @@ class SpeculativeMergeWorker:
               finalized again to resume its CAS (task 6155), or to dispatch its
               rebased commit when the gate decided a full re-verify (task 8525).  If
               _inflight is empty, poll for a host while the redispatch park holds a
-              parked item and the queue is empty, else block on
-              _verifier_queue.get().
+              parked item and the queue is empty, else return once stop() is
+              requested, else block on _verifier_queue.get().
 
         NONE SENTINEL: when the queue yields None, drain the remaining _inflight
         entries (all background verify tasks complete) and return.
@@ -12835,6 +12837,9 @@ class SpeculativeMergeWorker:
                 and not self._stop_requested.is_set()
             ):
                 await self._await_host_for_parked_item()
+            elif self._stop_requested.is_set():
+                # stop() owns the queue now; its re-drain may have taken the sentinel.
+                return
             else:
                 # Nothing dispatched (no items in queue or no host yet free after
                 # putting item back).  Block on the next item from the queue.
@@ -12971,8 +12976,8 @@ class SpeculativeMergeWorker:
     async def _await_host_for_parked_item(self) -> None:
         """Poll until a host is free for the item parked in the redispatch park, the
         park is empty, the queue holds something (a None sentinel must still
-        reach the blocking get), or stop() has been called -- the caller then
-        takes the blocking get, which stop()'s sentinel ends.
+        reach the blocking get), or stop() has been called -- the loop then
+        exits.
 
         Nothing is in flight, so no verify completion will wake the loop.  The
         queue getter is deliberately left alone, and once the queue is
