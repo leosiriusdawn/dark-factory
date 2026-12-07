@@ -41,7 +41,14 @@ from orchestrator.verify_cache.recorder import LegRun
 from orchestrator.verify_cache.registry import Entry, Registry, registry_db_path
 from orchestrator.verify_cache.replay import CacheAccess, ReplayPlan, plan_replay
 from orchestrator.verify_categories import FailureCategory
-from orchestrator.verify_evidence import Leg, UnitFailure, UnitOutcome, UnitTier, VerifyUnit, module_leg_unit
+from orchestrator.verify_evidence import (
+    Leg,
+    UnitFailure,
+    UnitOutcome,
+    UnitTier,
+    VerifyUnit,
+    module_leg_unit,
+)
 from orchestrator.verify_plan import VerifyPlan
 
 pytestmark = pytest.mark.medium

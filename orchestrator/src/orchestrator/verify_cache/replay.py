@@ -36,6 +36,7 @@ from orchestrator.verify_evidence import (
     COMMAND_FIELD_BY_LEG,
     GREEN_OUTCOMES,
     Leg,
+    UnitFailure,
     UnitOutcome,
     UnitTier,
     VerifyUnit,
@@ -201,7 +202,11 @@ class ReplayPlan:
         for unit_id, decided in self.modules.items():
             if unit_id not in ran and decided.decision.decision is not Decision.HIT:
                 continue
-            module = _settled(unit_id, UnitTier.MODULE, decided, _outcome_of(ran.get(unit_id)), leg_of.get(unit_id))
+            ran_unit = ran.get(unit_id)
+            module = _settled(
+                unit_id, UnitTier.MODULE, decided, _outcome_of(ran_unit), leg_of.get(unit_id),
+                failure=None if ran_unit is None else ran_unit.failure,
+            )
             decisions = tests_by_unit.get(unit_id)
             if decisions is not None:
                 leg_run = leg_runs.get(unit_id)
@@ -227,11 +232,13 @@ class ReplayPlan:
 
 def _settled(
     unit_id: str, tier: UnitTier, decided: UnitDecision, ran: UnitOutcome | None, leg: LegResult | None,
+    *, failure: UnitFailure | None = None,
 ) -> RecordedUnit:
     outcome, evidence = settled_outcome(decided.decision, ran)
     unit = VerifyUnit(
         unit=unit_id, tier=tier, key=None if decided.key is None else decided.key.key,
         outcome=outcome, evidence_event_id=evidence, reason=decided.decision.reason,
+        failure=failure if outcome is UnitOutcome.RAN_RED else None,
     )
     return RecordedUnit(unit, decided.key, leg, decided.decision.entry)
 
