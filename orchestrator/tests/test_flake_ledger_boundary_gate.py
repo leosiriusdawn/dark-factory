@@ -24,6 +24,7 @@ there with the row as its reproducing test; a row is never loosened to pass.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
@@ -33,17 +34,24 @@ from _flake_boundary_scene import (
     ALPHA_ID,
     BETA_ID,
     DELTA_ID,
+    MAIN_SHA,
     MERGE_SHA,
     REMOTE,
     FlakeBoundaryScene,
+    ProbeWorktree,
+    failing_result,
     passing_result,
 )
 from escalation.categories import EscalationCategory
 
+from orchestrator import verify
 from orchestrator.config import ModuleConfig
 from orchestrator.flake_ledger import FlakeVerdict
+from orchestrator.git_ops import WorktreeKind
 from orchestrator.merge_lane.gates import PostMergePyrightResult
+from orchestrator.merge_lane.main_health_probe import MAIN_HEALTH_RED_REASON_PREFIX
 from orchestrator.merge_lane.types import MergeOutcome
+from orchestrator.verify import VerifyResult
 from orchestrator.verify_runner import (
     result_from_json,
     result_to_json,
@@ -58,6 +66,13 @@ def _commands(modules: list[ModuleConfig] | tuple[ModuleConfig, ...]) -> list[tu
     return [
         (m.prefix, m.test_command, m.lint_command, m.type_check_command) for m in modules
     ]
+
+
+def _mu_fork_red() -> VerifyResult:
+    """A merge red whose junit ids are exactly main's baseline: the mu fork's input."""
+    return dataclasses.replace(
+        failing_result(BETA_ID, ALPHA_ID), failing_test_ids=[BETA_ID, ALPHA_ID],
+    )
 
 
 def _stamps(count: int) -> list[str]:
@@ -272,3 +287,54 @@ class TestB12LedgerFailureNeverFailsAMerge:
         ]
         assert loud, [(r.name, r.levelname, r.getMessage()) for r in caplog.records]
         assert not scene.ledger.is_file()
+
+
+@pytest.mark.asyncio
+class TestB4MuForkIsGated:
+    """B4 and B5 differ ONLY in the isolated re-run's answer. Were the discriminator to
+    run after the ``(True, main_sha)`` return, this row's outcome would equal B5's."""
+
+    async def test_a_baseline_match_that_passes_in_isolation_is_not_a_main_break(
+        self, tmp_path, monkeypatch,
+    ) -> None:
+        scene = FlakeBoundaryScene.build(tmp_path, monkeypatch)
+
+        outcome = await scene.classify_main_probe(_mu_fork_red(), rerun_passes=True, task_id='b4')
+
+        assert outcome is None, f'an isolated pass must not read as a main break; got {outcome!r}'
+        assert scene.escalations(EscalationCategory.PREEXISTING_MAIN_BREAK) == []
+        assert scene.worktrees == [ProbeWorktree(WorktreeKind.MAIN_PROBE, MAIN_SHA, warm_seed=True)]
+        assert scene.reruns, 'the gate must have re-run the failures'
+        assert {rerun.worktree for rerun in scene.reruns} == {scene.probe_wt}
+        assert sorted(
+            (r.test_id, r.call_site, r.verdict, r.merge_sha, r.task_id)
+            for r in scene.occurrences()
+        ) == [
+            (ALPHA_ID, 'main_probe', 'passes_in_isolation', MAIN_SHA, 'b4'),
+            (BETA_ID, 'main_probe', 'passes_in_isolation', MAIN_SHA, 'b4'),
+        ]
+
+
+@pytest.mark.asyncio
+class TestB5MuForkStillReportsAGenuineBreak:
+    async def test_a_baseline_match_that_fails_in_isolation_stays_today_s_main_break(
+        self, tmp_path, monkeypatch,
+    ) -> None:
+        scene = FlakeBoundaryScene.build(tmp_path, monkeypatch)
+
+        outcome = await scene.classify_main_probe(_mu_fork_red(), rerun_passes=False, task_id='b5')
+
+        assert isinstance(outcome, MergeOutcome)
+        assert outcome.reason.startswith(MAIN_HEALTH_RED_REASON_PREFIX), outcome.reason
+        assert scene.occurrences() == []
+
+        verify.clear_main_probe_caches()
+        control = await scene.classify_main_probe(
+            _mu_fork_red(), rerun_passes=False, worktree_fails=True, task_id='b5',
+        )
+
+        assert control == outcome, (
+            'with no probe worktree the gate cannot run and the pre-delta verdict stands; '
+            'a genuine break must read exactly the same'
+        )
+        assert scene.occurrences() == []
