@@ -113,7 +113,10 @@ parity, operator-cleared only); **untracked PARK** (`slot_state == 'parked'`
 with `quarantine_class == null` — a cancel failed and its probe gave up;
 auto-recovers via `HostAllocator.reprobe_parked_slots` once the host probes
 clean); **leaked slot** (`slot_state == 'busy'` with no matching
-`occupancy.inflight_by_host` occupant); and **free and never asked for**
+`occupancy.inflight_by_host` occupant — but not while a `merging` entry lands
+outside its inline verify: a docs-lane landing holds `local` from its merge
+through its settle, post-advance gates included, and a coalesce train holds its
+slot through its CAS advance); and **free and never asked for**
 (`slot_state == 'free'`, `quarantined == false`). `unavailable_since`
 / `unavailable_secs` / `streak` / `reason` are populated whenever the host is
 RU-tracked, independent of quarantine, so a host accumulating failures below the
