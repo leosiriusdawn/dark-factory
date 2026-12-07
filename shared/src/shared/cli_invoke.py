@@ -2257,11 +2257,13 @@ def classify_cap_kill(
 
     The CLI subtype is authoritative and is checked first, ungated on
     ``success`` (a schema-salvaged run is reported successful yet was still
-    ended at the turn ceiling).  The numeric comparison against *budget_usd* /
-    *max_turns* is only a fallback for a FAILED run whose subtype is
-    inconclusive: a healthy run that spends its whole budget or uses its last
-    turn finished on its own terms.  When both fallbacks fire, budget is
-    reported.  A None ceiling disables its fallback, and so does any
+    ended at the turn ceiling).  The numeric comparison of ``cost_usd`` with
+    *budget_usd* and of ``agentic_turns`` (the quantity ``--max-turns``
+    bounds, never the CLI's ``turns``) with *max_turns* is only a fallback for
+    a FAILED run whose subtype is inconclusive: a healthy run that spends its
+    whole budget or uses its last turn finished on its own terms.  When both
+    fallbacks fire, budget is reported.  A None ceiling or an unknown
+    ``agentic_turns`` disables its fallback, and so does any
     *backend* other than ``'claude'``: the others enforce neither ceiling
     natively (see ``orchestrator/src/orchestrator/agents/invoke.py``), so no
     ceiling can have ended their runs.  Total — never raises.
@@ -2273,7 +2275,11 @@ def classify_cap_kill(
         return None
     if budget_usd is not None and result.cost_usd >= budget_usd:
         return CapReason.BUDGET
-    if max_turns is not None and result.turns >= max_turns:
+    if (
+        max_turns is not None
+        and result.agentic_turns is not None
+        and result.agentic_turns >= max_turns
+    ):
         return CapReason.TURNS
     return None
 
