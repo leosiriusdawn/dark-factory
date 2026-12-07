@@ -495,11 +495,11 @@ async def _live_task_nodes_graph(make_backend, config) -> AsyncIterator[tuple[ob
     async with scratch_graphs('9203') as make_graph:
         name, graph = make_graph('degenerate_sweep')
         await graph.query(
-            "CREATE (:Entity {uuid: 'n42', name: 'tasks 42', summary: ''}), "
-            "(:Entity {uuid: 'n43', name: 'tasks 43', summary: ''})"
+            "CREATE (:Entity {uuid: 'n42', name: 'tasks 42', summary: '', group_id: $group}), "
+            "(:Entity {uuid: 'n43', name: 'tasks 43', summary: '', group_id: $group})"
             "-[:RELATES_TO {uuid: 'e43', name: 'DESCRIBES', fact: 'tasks 43 is done', "
             "group_id: $group, created_at: '2026-01-01T00:00:00Z', episodes: []}]->"
-            "(:Entity {uuid: 'other', name: 'other', summary: ''})",
+            "(:Entity {uuid: 'other', name: 'other', summary: '', group_id: $group})",
             {'group': name},
         )
         yield name, graph, make_backend(config, graph_access=FakeGraphAccess({name: graph}))

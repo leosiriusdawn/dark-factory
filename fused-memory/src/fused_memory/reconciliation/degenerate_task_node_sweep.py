@@ -19,11 +19,18 @@ Design decisions (captured in plan.json):
   newly-required coverage; done closes the same class of degenerate node.
   Active tasks are never swept: their nodes may be legitimately mid-ingestion
   (edge_count could be transiently 0).
-- Detection uses ``GraphitiBackend.find_duplicate_entity_nodes(name)``, which
-  is the only exact-name finder that surfaces ``edge_count`` (despite its
-  dedup-oriented name/docstring — see graphiti_client.py:1209). A returned
-  node is degenerate iff ``edge_count == 0``; a node with >= 1 valid edge is
-  NEVER touched (safety invariant, pinned by tests).
+- Detection uses ``MemoryService.find_duplicate_entity_nodes(name)``, which
+  surfaces ``edge_count`` for every exact-name node. A returned node is
+  degenerate iff ``edge_count == 0``; a node with >= 1 valid edge is NEVER
+  touched (safety invariant, pinned by tests).
+- Deletion goes through ``MemoryService.delete_entity`` (never forced), so
+  every delete is journaled and taken under the project's bounded identity
+  lock, and the backend re-checks the node's active edges under that lock.
+  A delete it refuses (``ActiveEdgesError`` / ``NodeNotFoundError``) is the
+  corroboration working and is counted as ``refused``; a busy lock is counted
+  as ``lock_busy_skipped``. Neither needs retry state: every cycle re-scans
+  every terminal task's name. A per-project streak of lock-busy cycles
+  escalates (``DEGENERATE_LOCK_BUSY_STREAK_THRESHOLD``, owned by the harness).
 - Node-name template defaults to ``("tasks {id}",)`` — lowercase plural,
   matching the evidence exactly — and is matched case-sensitively via
   ``find_duplicate_entity_nodes``'s exact ``{name: $name}`` Cypher match, so
@@ -42,6 +49,11 @@ from __future__ import annotations
 import asyncio
 import logging
 
+from fused_memory.backends.graphiti_client import (
+    ActiveEdgesError,
+    IdentityLockBusy,
+    NodeNotFoundError,
+)
 from fused_memory.reconciliation.task_filter import FilteredTaskTree
 
 logger = logging.getLogger(__name__)
@@ -52,6 +64,10 @@ logger = logging.getLogger(__name__)
 # loop) so a future observed casing/singular form can be added without
 # touching the sweep logic itself.
 DEFAULT_TASK_NODE_NAME_TEMPLATES: tuple[str, ...] = ('tasks {id}',)
+
+# Consecutive cycles with at least one lock-busy skip before a project's
+# streak escalates.
+DEGENERATE_LOCK_BUSY_STREAK_THRESHOLD = 3
 
 
 # --------------------------------------------------------------------------- #
@@ -116,41 +132,40 @@ async def sweep_degenerate_task_nodes(
 
     For each ``task_id`` in *task_ids*, and each template in
     *name_templates*, looks up every exact-name node via
-    ``memory_service.graphiti.find_duplicate_entity_nodes`` and deletes any
-    match whose ``edge_count`` is exactly 0 via
-    ``memory_service.graphiti.delete_entity_node``. A node with >= 1 valid
-    edge is NEVER deleted — this is a safety invariant, not a tuning knob.
+    ``memory_service.find_duplicate_entity_nodes`` and deletes any match whose
+    ``edge_count`` is exactly 0 via ``memory_service.delete_entity`` (journaled,
+    identity-locked, never forced). A node with >= 1 valid edge is NEVER
+    deleted — this is a safety invariant, not a tuning knob.
 
     Args:
-        memory_service: Object exposing a ``.graphiti`` backend with
-            ``find_duplicate_entity_nodes(name, *, group_id)`` and
-            ``delete_entity_node(uuid, *, group_id)``.
-        project_id: Graph/group_id to scope the lookup and delete to.
+        memory_service: The MemoryService (or a double exposing
+            ``find_duplicate_entity_nodes(name, *, project_id)`` and
+            ``delete_entity(uuid, *, project_id, _source)``).
+        project_id: Project whose graph is scanned and deleted from.
         task_ids: Str task ids to check (typically from
             ``extract_terminal_task_ids``).
         name_templates: Node-name templates formatted with ``id=task_id``
             (default: ``DEFAULT_TASK_NODE_NAME_TEMPLATES``).
         log: Logger to use (default: this module's logger).
 
-    Best-effort (mirrors ``EpisodeIdentityReconciler._dedup_episode_nodes``): a transient
-    backend error scanning (``find_duplicate_entity_nodes``) or deleting
-    (``delete_entity_node``) is caught, logged, and tallied into
-    ``stats['errors']`` — it never aborts the sweep for the remaining
-    task_ids/templates. A match with a missing/``None``/unparseable
-    ``edge_count`` is likewise tallied into ``stats['errors']`` and skipped
-    rather than assumed to be 0 — uncertain is never treated as degenerate, so
-    it is never deleted. ``asyncio.CancelledError``/``KeyboardInterrupt``/
-    ``SystemExit`` are re-raised unchanged (never swallowed as best-effort).
+    Per-node delete outcomes: success → ``deleted``; ``IdentityLockBusy`` →
+    ``lock_busy_skipped``; ``NodeNotFoundError`` / ``ActiveEdgesError`` →
+    ``refused``; any other exception → ``errors``. A failed lookup, or a match
+    with a missing/``None``/unparseable ``edge_count`` (uncertain is never
+    treated as degenerate), is also an ``errors`` tally. Best-effort: no
+    single failure aborts the sweep. ``asyncio.CancelledError``/
+    ``KeyboardInterrupt``/``SystemExit`` are re-raised unchanged.
 
     Returns:
-        dict with int counts: ``scanned`` (nodes examined across all
-        task_id/template combinations), ``degenerate`` (nodes seen with
-        edge_count == 0), ``deleted`` (successful deletes), ``errors``
-        (caught find/delete failures).
+        dict with int counts: ``scanned``, ``degenerate``, ``deleted``,
+        ``errors``, ``lock_busy_skipped`` and ``refused``.
 
-    Empty *task_ids* short-circuits to all-zero stats with no graphiti calls.
+    Empty *task_ids* short-circuits to all-zero stats with no store calls.
     """
-    stats = {'scanned': 0, 'degenerate': 0, 'deleted': 0, 'errors': 0}
+    stats = {
+        'scanned': 0, 'degenerate': 0, 'deleted': 0, 'errors': 0,
+        'lock_busy_skipped': 0, 'refused': 0,
+    }
 
     if not task_ids:
         return stats
@@ -159,15 +174,15 @@ async def sweep_degenerate_task_nodes(
         for template in name_templates:
             name = template.format(id=task_id)
             try:
-                matches = await memory_service.graphiti.find_duplicate_entity_nodes(
-                    name, group_id=project_id,
+                matches = await memory_service.find_duplicate_entity_nodes(
+                    name, project_id=project_id,
                 )
             except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
                 raise
             except Exception:
                 log.exception(
                     'degenerate_task_node_sweep: find_duplicate_entity_nodes failed '
-                    'for name=%s group_id=%s',
+                    'for name=%s project_id=%s',
                     name, project_id,
                 )
                 stats['errors'] += 1
@@ -184,7 +199,7 @@ async def sweep_degenerate_task_nodes(
                     # other failure mode in this loop.
                     log.exception(
                         'degenerate_task_node_sweep: match with missing/malformed '
-                        'edge_count for name=%s group_id=%s: %r',
+                        'edge_count for name=%s project_id=%s: %r',
                         name, project_id, match,
                     )
                     stats['errors'] += 1
@@ -192,19 +207,36 @@ async def sweep_degenerate_task_nodes(
                 if not is_degenerate:
                     continue
                 stats['degenerate'] += 1
-                try:
-                    await memory_service.graphiti.delete_entity_node(
-                        match['uuid'], group_id=project_id,
-                    )
-                    stats['deleted'] += 1
-                except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
-                    raise
-                except Exception:
-                    log.exception(
-                        'degenerate_task_node_sweep: delete_entity_node failed '
-                        'for uuid=%s group_id=%s',
-                        match['uuid'], project_id,
-                    )
-                    stats['errors'] += 1
+                stats[await _delete_one(memory_service, match['uuid'], project_id, log)] += 1
 
     return stats
+
+
+async def _delete_one(memory_service, node_uuid: str, project_id: str, log: logging.Logger) -> str:
+    """Delete one degenerate node; return the stats key its outcome counts under."""
+    try:
+        await memory_service.delete_entity(
+            node_uuid, project_id=project_id, _source='reconciliation',
+        )
+    except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
+        raise
+    except IdentityLockBusy:
+        log.info(
+            'degenerate_task_node_sweep: identity lock busy; uuid=%s project_id=%s '
+            'is retried next cycle',
+            node_uuid, project_id,
+        )
+        return 'lock_busy_skipped'
+    except (NodeNotFoundError, ActiveEdgesError) as exc:
+        log.info(
+            'degenerate_task_node_sweep: delete refused for uuid=%s project_id=%s: %s',
+            node_uuid, project_id, exc,
+        )
+        return 'refused'
+    except Exception:
+        log.exception(
+            'degenerate_task_node_sweep: delete_entity failed for uuid=%s project_id=%s',
+            node_uuid, project_id,
+        )
+        return 'errors'
+    return 'deleted'
