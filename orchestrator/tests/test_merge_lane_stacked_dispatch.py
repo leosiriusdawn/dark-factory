@@ -69,11 +69,15 @@ class _RecordingEvents(EventStore):
     def __init__(self, db_path: Path, run_id: str) -> None:
         super().__init__(db_path, run_id)
         self.rows: list[tuple[EventType, dict[str, Any]]] = []
-        self._awaited: dict[tuple[EventType, str], asyncio.Event] = {}
+        self._awaited: dict[tuple[EventType, str | None], asyncio.Event] = {}
+
+    @staticmethod
+    def _row_task(fields: Mapping[str, Any]) -> str | None:
+        return fields.get('task_id')
 
     def emit(self, event_type: EventType, **fields: Any) -> int | None:
         self.rows.append((event_type, fields))
-        awaited = self._awaited.get((event_type, fields.get('task_id') or ''))
+        awaited = self._awaited.get((event_type, self._row_task(fields)))
         if awaited is not None:
             awaited.set()
         return super().emit(event_type, **fields)
@@ -88,7 +92,7 @@ class _RecordingEvents(EventStore):
     def of(self, event_type: EventType, task_id: str) -> list[dict[str, Any]]:
         return [
             fields for kind, fields in self.rows
-            if kind is event_type and fields.get('task_id') == task_id
+            if kind is event_type and self._row_task(fields) == task_id
         ]
 
 
