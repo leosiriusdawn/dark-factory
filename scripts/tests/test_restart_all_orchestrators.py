@@ -3470,3 +3470,141 @@ def test_a_unit_that_acknowledges_the_request_mid_defer_moves_from_busy_to_verif
     assert out.count("resuming restart of") == 1, context
     assert out.index("deferring") < out.index("awaiting") < out.index("resuming"), context
     assert ["--user", "restart", UNIT_R] in state["calls"], context
+
+
+# ---------------------------------------------------------------------------
+# task 13015: --only UNIT. Restricts the sweep to one running unit; how that
+# unit is drained, restarted and verified is exactly the full sweep's.
+# ---------------------------------------------------------------------------
+
+_UNIT_NOSUCH = synthetic_unit("nosuch")
+
+
+def _calls_naming_any_of(state, units):
+    return [
+        call for call in state["calls"]
+        if [arg for arg in call if arg != "--user"][:1] != ["list-units"]
+        and any(unit in call for unit in units)
+    ]
+
+
+@pytest.mark.parametrize("target", [UNIT_S, UNIT_SELF], ids=["other-unit", "self-unit"])
+def test_only_restarts_the_named_unit_and_leaves_the_other_two_untouched(tmp_path, target):
+    units = [UNIT_R, UNIT_S, UNIT_SELF]
+    bin_dir, state_path = _make_fake_systemctl(
+        tmp_path, running_units=units,
+        units={unit: {"scenario": "fresh"} for unit in units},
+    )
+
+    result = _run_script(
+        bin_dir, state_path, tmp_path / "fleet", "--only", target,
+        env={
+            "SELF_UNIT": UNIT_SELF,
+            "RESTART_VERIFY_TIMEOUT": "5",
+            "ORCH_FLEET_LEASE": str(tmp_path / "lease.json"),
+        },
+    )
+
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode == 0, context
+    assert _restart_calls(state_path) == [["--user", "restart", target]], context
+    others = [unit for unit in units if unit != target]
+    assert _calls_naming_any_of(_load_state(state_path), others) == [], (
+        f"no unit but {target} may be shown or restarted. {context}"
+    )
+    assert f"Restarting 1 orchestrator unit(s): {target}\n" in result.stdout, context
+
+
+def test_drain_only_awaits_that_units_in_flight_verify_and_drains_no_other_unit(tmp_path):
+    awaited_polls = 2
+    bin_dir, state_path, fleet_dir, trace_path, env = _three_unit_drain_sweep(
+        tmp_path,
+        {
+            UNIT_R: _hb_drain([_verifying_entry(deadline_in=3600)]),
+            UNIT_S: _hb_drain([]),
+            UNIT_SELF: _hb_drain([_verifying_entry(deadline_in=3600)]),
+        },
+    )
+    env = {**env, "ORCH_FLEET_LEASE": str(tmp_path / "lease.json")}
+
+    with (
+        _drain_requests_seen_at_gate_poll(
+            fleet_dir, trace_path, ("verifying", UNIT_SELF),
+        ) as seen_while_awaiting,
+        _rewrites_on_gate_polls(
+            fleet_dir, UNIT_SELF, trace_path,
+            [_Rewrite(after="verifying", to=_hb_drain([]), polls=awaited_polls)],
+        ),
+    ):
+        result = _run_sweep_while_progressing(
+            bin_dir, state_path, fleet_dir, trace_path, "--drain", "--only", UNIT_SELF,
+            env=env,
+        )
+
+    polls = read_drain_poll_trace(trace_path)
+    context = f"ledger={polls!r} stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode == 0, context
+    awaited = len(polls) - 1
+    assert polls == [("verifying", UNIT_SELF)] * awaited + [("idle", UNIT_SELF)], (
+        f"only {UNIT_SELF}'s gate may be polled: awaited, then drained. {context}"
+    )
+    assert awaited >= awaited_polls, context
+    assert f"awaiting in-flight merge verify on {UNIT_SELF}" in result.stdout, context
+    assert f"resuming restart of {UNIT_SELF}: drained" in result.stdout, context
+    assert seen_while_awaiting == [[f"{UNIT_SELF}.drain.json"]], (
+        f"while {UNIT_SELF} is awaited only its own request may exist; "
+        f"got {seen_while_awaiting!r}. {context}"
+    )
+    held_at_each_restart = [
+        (unit, sorted(held)) for unit, held in _drain_observations(_load_state(state_path))
+    ]
+    assert held_at_each_restart == [(UNIT_SELF, [f"{UNIT_SELF}.drain.json"])], (
+        f"the one restart is {UNIT_SELF}'s, holding only its own request. {context}"
+    )
+    assert not list(fleet_dir.glob("*.drain.json")), (
+        f"the sweep must release the request it wrote. {context}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("running_units", "configured_units", "only"),
+    [
+        ([UNIT_R, UNIT_S, UNIT_SELF], [UNIT_R, UNIT_S, UNIT_SELF], _UNIT_NOSUCH),
+        ([UNIT_R, UNIT_S], [UNIT_R, UNIT_S, UNIT_SELF], UNIT_SELF),
+        ([], [UNIT_R, UNIT_S, UNIT_SELF], UNIT_SELF),
+    ],
+    ids=["unknown-unit", "stopped-unit", "empty-fleet"],
+)
+def test_only_naming_a_unit_that_is_not_running_exits_2_and_restarts_nothing(
+    tmp_path, running_units, configured_units, only,
+):
+    """An empty fleet is no exception: the "nothing to restart" exit 0 means a
+    full sweep had nothing to do, whereas here the named unit is not running."""
+    fleet_dir = tmp_path / "fleet"
+    lease_path = tmp_path / "lease.json"
+    bin_dir, state_path = _make_fake_systemctl(
+        tmp_path, running_units=running_units,
+        units={unit: {"scenario": "fresh"} for unit in configured_units},
+    )
+
+    result = _run_script(
+        bin_dir, state_path, fleet_dir, "--drain", "--only", only,
+        env={
+            "SELF_UNIT": UNIT_SELF,
+            "RESTART_VERIFY_TIMEOUT": "5",
+            "ORCH_FLEET_LEASE": str(lease_path),
+        },
+    )
+
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode == 2, context
+    assert only in result.stderr, context
+    assert _restart_calls(state_path) == [], context
+    state = _load_state(state_path)
+    assert all(o["requests"] == {} for o in state["drain_request_observations"]), (
+        f"no drain request may be written for a unit that is not running. {context}"
+    )
+    assert not list(fleet_dir.glob("*.drain.json")), context
+    assert not lease_path.exists(), (
+        f"the EXIT trap must release the lease; it still holds {lease_path.read_text()!r}"
+    )
