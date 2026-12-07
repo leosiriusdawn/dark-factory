@@ -585,7 +585,7 @@ def test_run_node_ids_is_the_status_projection_of_the_results(tmp_path):
     assert {node_id: result.status for node_id, result in results.items()} == dict(statuses)
 
 
-def _make_two_module_tree(tmp_path: Path) -> Path:
+def _make_pkg_lib_tree(tmp_path: Path) -> Path:
     """Modules ``pkg`` and ``lib`` holding the same relative probe file."""
     tree = _make_tree(tmp_path)
     (tree / 'lib' / 'tests').mkdir(parents=True)
@@ -598,7 +598,7 @@ class TestNodeIdModuleCandidates:
     """Every module whose tree holds an id's file, as the flake gate's mapping probes it."""
 
     def test_a_module_relative_path_in_two_modules_names_both_in_module_order(self, tmp_path):
-        tree = _make_two_module_tree(tmp_path)
+        tree = _make_pkg_lib_tree(tmp_path)
         modules = {'pkg': _module_config('pkg'), 'lib': _module_config('lib')}
 
         assert node_id_module_candidates(tree, modules, 'tests/test_probe.py::test_ok') == (
@@ -607,13 +607,13 @@ class TestNodeIdModuleCandidates:
         )
 
     def test_a_root_qualified_id_names_its_own_module(self, tmp_path):
-        tree = _make_two_module_tree(tmp_path)
+        tree = _make_pkg_lib_tree(tmp_path)
         modules = {'pkg': _module_config('pkg'), 'lib': _module_config('lib')}
 
         assert node_id_module_candidates(tree, modules, OK) == (('pkg', OK),)
 
     def test_a_path_in_no_module_names_none(self, tmp_path):
-        tree = _make_two_module_tree(tmp_path)
+        tree = _make_pkg_lib_tree(tmp_path)
         modules = {'pkg': _module_config('pkg'), 'lib': _module_config('lib')}
 
         assert node_id_module_candidates(tree, modules, ABSENT_FILE) == ()
@@ -675,7 +675,7 @@ class TestRunNodeIdGroups:
         assert 'test_bad' in group_run.verify.failure_report()
 
     def test_one_run_per_group_in_the_order_given(self, tmp_path):
-        tree = _make_two_module_tree(tmp_path)
+        tree = _make_pkg_lib_tree(tmp_path)
 
         runs = asyncio.run(run_node_id_groups(
             tree, _make_config(tree),
