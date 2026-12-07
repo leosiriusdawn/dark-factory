@@ -615,6 +615,49 @@ def test_unexpected_argument_exit_writes_no_lease_at_all(tmp_path: Path) -> None
     )
 
 
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        ("--only",),
+        ("--only", ""),
+        ("--only", UNIT_NAME, "--only", UNIT_NAME),
+    ],
+    ids=["value-missing", "value-empty", "given-twice"],
+)
+def test_a_malformed_only_exits_2_and_writes_no_lease(
+    tmp_path: Path, extra_args: tuple[str, ...],
+) -> None:
+    """A malformed `--only` is a usage error, rejected at the parse boundary.
+
+    Exit 2, not the unexpected-argument exit 1: it is the code a bad
+    `--only UNIT` carries however it is bad. Rejected before the trap and the
+    lease, so no systemctl call ever runs while a lease is on disk, and nothing
+    is enumerated, restarted or stamped.
+    """
+    clock_file = tmp_path / "last_redeploy_orchestrator.json"
+    lease_file = tmp_path / "fleet_redeploy_lease.json"
+
+    result = _run_script(
+        tmp_path, scenario="fresh", clock_file=clock_file, lease_file=lease_file,
+        extra_args=extra_args,
+    )
+
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode == 2, context
+    assert b"--only" in result.stderr, context
+    assert not lease_file.exists(), (
+        f"a malformed --only must leave no lease behind; got {lease_file.read_text()!r}"
+    )
+    assert _lease_observations(tmp_path) == [], (
+        f"no systemctl call may run while a lease is on disk: the rejection "
+        f"precedes acquisition and enumeration. {context}"
+    )
+    assert not (tmp_path / "restarted.marker").exists(), (
+        f"a malformed --only must restart nothing. {context}"
+    )
+    assert not clock_file.exists(), f"a malformed --only must not stamp the clock. {context}"
+
+
 def test_release_refuses_to_delete_a_lease_recorded_under_another_pid(
     tmp_path: Path,
 ) -> None:

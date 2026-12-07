@@ -2387,9 +2387,9 @@ def test_every_exit_after_acquisition_is_covered_by_the_release_trap():
     * the trap is installed before `mapfile -t running_units`, the first
       top-level statement after the definitions -- so no function has yet been
       CALLED, however early its `exit` sits in the file; and
-    * the only `exit` textually before the trap is the argument-parse one,
-      which is also (j): a rejected argument must leave NO lease, because
-      acquisition happens after parsing.
+    * the only exits textually before the trap are the argument-parse
+      rejections, which is also (j): a rejected argument must leave NO lease,
+      because acquisition happens after parsing.
     """
     lines = SCRIPT.read_text().splitlines()
 
@@ -2420,13 +2420,21 @@ def test_every_exit_after_acquisition_is_covered_by_the_release_trap():
         "_drain_validate_verdict's defensive abort) escapes the release"
     )
 
+    parse_at = _sole_index(r"^DRAIN_ENABLED=0$", "argument-parser first statement")
     pre_trap_exits = [
-        (i + 1, lines[i]) for i, line in enumerate(lines[:trap_at])
+        i for i, line in enumerate(lines[:trap_at])
         if re.match(r"^\s*exit \d+\s*$", line)
     ]
-    assert len(pre_trap_exits) == 1, (
-        f"exactly one exit may precede the trap -- the argument-parse "
-        f"rejection, which must write no lease; got {pre_trap_exits!r}"
+    assert pre_trap_exits, (
+        "the argument-parse rejection must exit ahead of the trap, so it writes no lease"
+    )
+    outside_parser = [
+        (i + 1, lines[i]) for i in pre_trap_exits if not parse_at <= i < trap_at
+    ]
+    assert not outside_parser, (
+        f"every exit ahead of the trap must be an argument-parse rejection, "
+        f"between the parser's first statement (line {parse_at + 1}) and the "
+        f"trap (line {trap_at + 1}); got {outside_parser!r}"
     )
     reject_at = _sole_index(r"unexpected argument", "argument-rejection")
     assert reject_at < trap_at < acquire_at, (
