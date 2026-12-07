@@ -287,6 +287,7 @@ class ProgressAgeDetector:
         self._unreadable_passes = 0
 
     async def run_pass(self) -> None:
+        """One sweep; with no slot held it reads nothing, so it keeps the unreadable streak and alarm as they are."""
         settings = self._settings()
         if not settings.enabled:
             return
@@ -297,17 +298,16 @@ class ProgressAgeDetector:
         if store is None or queue is None:
             return
         slots = dict(self._slots())
+        open_sentinels = open_sentinel_l1s(queue, agent_role=PROGRESS_AGE_ROLE)
+        if not slots:
+            self._resolve_cleared(queue, _cleared_stalls(open_sentinels, {}))
+            return
         try:
             events = await asyncio.to_thread(_read_slot_events, store.db_path, store.run_id, tuple(slots))
         except EventReadError as exc:
             self._on_unreadable_pass(queue, exc)
             return
         self._unreadable_passes = 0
-        open_sentinels = open_sentinel_l1s(queue, agent_role=PROGRESS_AGE_ROLE)
-        if PROGRESS_AGE_UNREADABLE_SENTINEL in open_sentinels:
-            resolve_sentinel_l1(
-                queue, PROGRESS_AGE_UNREADABLE_SENTINEL, 'runs.db is readable again', agent_role=PROGRESS_AGE_ROLE,
-            )
         ages = {
             task_id: measure(task_id, slot, events[task_id], resumed_at=self._resumed_at, now=now, cfg=settings)
             for task_id, slot in slots.items()
@@ -315,7 +315,13 @@ class ProgressAgeDetector:
         for age in ages.values():
             if age.breached and stall_sentinel(age.task_id) not in open_sentinels:
                 await self._file_stall(queue, store, age, slots[age.task_id], now)
-        self._resolve_cleared(queue, open_sentinels, ages)
+        cleared = _cleared_stalls(open_sentinels, ages)
+        if PROGRESS_AGE_UNREADABLE_SENTINEL in open_sentinels:
+            cleared.append((
+                PROGRESS_AGE_UNREADABLE_SENTINEL,
+                f'runs.db is readable again: this pass read the newest event of each of {len(slots)} held slot(s)',
+            ))
+        self._resolve_cleared(queue, cleared)
 
     def _fleet_running(self, now: datetime) -> bool:
         """False while the fleet is paused; the first pass after a pause floors every age at *now*."""
@@ -345,10 +351,8 @@ class ProgressAgeDetector:
             data=_stall_facts(age, slot),
         )
 
-    def _resolve_cleared(
-        self, queue: EscalationQueue, open_sentinels: frozenset[str], ages: Mapping[str, ProgressAge],
-    ) -> None:
-        cleared = _cleared_sentinels(open_sentinels, ages)
+    def _resolve_cleared(self, queue: EscalationQueue, cleared: Collection[tuple[str, str]]) -> None:
+        """Resolve each cleared (sentinel, resolution) alarm, then discharge the L2 wrappers it leaves behind."""
         if not cleared:
             return
         for sentinel, resolution in cleared:
@@ -364,7 +368,7 @@ class ProgressAgeDetector:
             )
 
 
-def _cleared_sentinels(
+def _cleared_stalls(
     open_sentinels: Collection[str], ages: Mapping[str, ProgressAge],
 ) -> list[tuple[str, str]]:
     """Each open stall sentinel whose task left its slot or recorded an event within its threshold, with its resolution."""

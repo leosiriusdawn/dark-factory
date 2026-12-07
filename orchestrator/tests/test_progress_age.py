@@ -331,10 +331,10 @@ class TestResolution:
 
 
 def _wrap(queue: EscalationQueue, esc_id: str, *members: Escalation) -> Escalation:
-    """Submit a real level-2 record wrapping *members*, the shape a watcher promotion leaves."""
+    """Submit a real level-2 record wrapping *members*, the shape a watcher promotion leaves under the first's sentinel."""
     wrapper = Escalation(
-        id=esc_id, task_id=STALL_SENTINEL, agent_role='escalation-watcher-auto', severity='blocking',
-        category='workflow_progress_stalled', summary=f'{esc_id} wraps {len(members)} progress stalls',
+        id=esc_id, task_id=members[0].task_id, agent_role='escalation-watcher-auto', severity='blocking',
+        category=members[0].category, summary=f'{esc_id} wraps {len(members)} progress-age alarms',
         level=2, members=[m.id for m in members],
     )
     queue.submit(wrapper)
@@ -494,6 +494,45 @@ class TestUnreadableStore:
         await rig.detector.run_pass()
 
         assert rig.queue.get(unreadable.id).status == 'resolved'
+
+    async def test_the_readable_pass_discharges_the_l2_over_the_unreadable_alarm(self, rig):
+        rig.db.write_bytes(b'not a database ' * 64)
+        for _ in range(UNREADABLE_PASSES_TO_ESCALATE):
+            await rig.detector.run_pass()
+        [unreadable] = rig.pending(PROGRESS_AGE_UNREADABLE_SENTINEL)
+        wrapper = _wrap(rig.queue, 'esc-wrap-1', unreadable)
+
+        rig.store = EventStore(rig.tmp_path / 'runs-readable.db', run_id=RUN)
+        await rig.detector.run_pass()
+
+        assert rig.queue.get(unreadable.id).resolved_by == PROGRESS_AGE_ROLE
+        discharged = rig.queue.get(wrapper.id)
+        assert discharged.status == 'resolved'
+        assert discharged.resolved_by == PROGRESS_AGE_ROLE
+
+    async def test_a_pass_with_no_held_slot_says_nothing_about_the_store(self, rig):
+        rig.enter_escalated()
+        rig.clock.at(_past(DEFAULTS.escalated_threshold_secs))
+        await rig.detector.run_pass()
+        [stall] = rig.pending()
+
+        rig.db.write_bytes(b'not a database ' * 64)
+        for _ in range(UNREADABLE_PASSES_TO_ESCALATE - 1):
+            await rig.detector.run_pass()
+        held = rig.slots.pop(TID)
+        await rig.detector.run_pass()
+
+        assert rig.queue.get(stall.id).status == 'resolved'
+        assert rig.pending(PROGRESS_AGE_UNREADABLE_SENTINEL) == []
+
+        rig.slots['43'] = held
+        await rig.detector.run_pass()
+        [unreadable] = rig.pending(PROGRESS_AGE_UNREADABLE_SENTINEL)
+
+        del rig.slots['43']
+        await rig.detector.run_pass()
+
+        assert rig.queue.get(unreadable.id).status == 'pending'
 
 
 @pytest.mark.asyncio

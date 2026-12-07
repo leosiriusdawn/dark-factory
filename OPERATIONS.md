@@ -1599,8 +1599,11 @@ record, the next pass files a fresh one.
 `orchestrator/src/orchestrator/strict_event_reads.py::latest_task_event`, which
 raises rather than answering "no rows". A pass that cannot read files nothing
 and resolves nothing. After three consecutive unreadable passes it files one
-`infra_issue` L1 under `__progress_age_unreadable__`, same role, and the next
-readable pass resolves it.
+`infra_issue` L1 under `__progress_age_unreadable__`, same role. The next pass
+that reads runs.db resolves it and discharges any L2 over it, by the same rule
+as a stall record. A pass with no held slot reads nothing, so it neither breaks
+the streak nor resolves this record; it only resolves the stall records of
+slots that were released.
 
 **Knobs.** `progress_age.enabled` is the kill switch, read on every pass.
 Together with the three thresholds it is green-tier: reload it with
