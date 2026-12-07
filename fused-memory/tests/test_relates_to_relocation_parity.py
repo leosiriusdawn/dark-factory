@@ -20,8 +20,8 @@ from dataclasses import dataclass
 from typing import Any
 
 import pytest
-from _falkor_index_live import scratch_graphs
-from _fm_falkor_live import FALKOR_HOST, FALKOR_PORT, falkor_skipif
+from _falkor_index_live import live_backends, scratch_graphs
+from _fm_falkor_live import falkor_skipif
 from _graph_access_fake import FakeGraphAccess
 from _relates_to_live import (
     compact_embedding_tokens,
@@ -32,7 +32,7 @@ from _relates_to_live import (
     vector_index_returns,
 )
 
-from fused_memory.backends.graphiti_client import GraphitiBackend, _MultiTenantFalkorDriver
+from fused_memory.backends.graphiti_client import GraphitiBackend
 from fused_memory.backends.relates_to_schema import RELOCATION_REASSERTED_PROPERTIES
 from fused_memory.maintenance.cross_graph_move import (
     merge_foreign_duplicate,
@@ -147,6 +147,11 @@ async def test_a_relocation_carries_every_stored_property_and_its_type(
 
         await relocation.run(backend, name)
 
+        edge_count = await graph.ro_query('MATCH ()-[e:RELATES_TO]->() RETURN count(e)')
+        left_behind = await graph.ro_query(
+            'MATCH (:Entity {uuid: $uuid})-[e:RELATES_TO]-() RETURN count(e)',
+            {'uuid': relocation.left_endpoint},
+        )
         new_uuid = await _sole_edge_uuid(graph, *relocation.relocated_endpoints)
         after = await stored_property_types(graph, new_uuid)
         tokens_after = await compact_embedding_tokens(name, graph, new_uuid)
@@ -156,6 +161,8 @@ async def test_a_relocation_carries_every_stored_property_and_its_type(
             {'uuid': new_uuid},
         )
 
+    assert edge_count.result_set == [[1]]
+    assert left_behind.result_set == [[0]]
     assert _carried(after, relocation) == _carried(before, relocation)
     assert score_exact.result_set == [[True]]
     source, target = relocation.relocated_endpoints
@@ -288,15 +295,8 @@ def cross_graph_pair(mock_config):
             await create_fact_embedding_index(target)
             await source.query(_ENTITY, {'nodes': ['A', 'B']})
             await target.query(_ENTITY, {'nodes': list(copy.target_nodes)})
-            backend = GraphitiBackend.with_driver(
-                mock_config,
-                _MultiTenantFalkorDriver(host=FALKOR_HOST, port=FALKOR_PORT),
-                registered_graph_ids=(),
-            )
-            try:
-                yield source_name, source, target_name, target, backend
-            finally:
-                await backend.close()
+            async with live_backends(mock_config) as make_backend:
+                yield source_name, source, target_name, target, make_backend(())
 
     return open_pair
 

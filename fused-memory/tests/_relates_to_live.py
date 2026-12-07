@@ -10,12 +10,9 @@ from collections.abc import Mapping
 from typing import Any
 
 from _fm_falkor_live import await_index_operational
+from falkordb.query_result import ResultSetScalarTypes
 
 PRODUCTION_EMBEDDING_DIM = 1536
-
-# falkordb.query_result.ResultSetScalarTypes.VALUE_VECTORF32, the compact-reply
-# tag of a Vectorf32 cell.
-_COMPACT_VECTORF32_TAG = 12
 
 
 def float32_exact_embedding(seed: int, dimension: int = PRODUCTION_EMBEDDING_DIM) -> list[float]:
@@ -78,7 +75,7 @@ async def compact_embedding_tokens(graph_name: str, graph, edge_uuid: str) -> li
         '--compact',
     )
     [[(scalar_type, tokens)]] = reply[1]
-    assert scalar_type == _COMPACT_VECTORF32_TAG, f'{edge_uuid} stores no Vectorf32: {reply[1]!r}'
+    assert scalar_type == ResultSetScalarTypes.VALUE_VECTORF32.value, f'{edge_uuid} stores no Vectorf32: {reply[1]!r}'
     return [token.decode() if isinstance(token, bytes) else str(token) for token in tokens]
 
 
