@@ -136,8 +136,8 @@ cp fused-memory/.env.example fused-memory/.env
 
 | File | Loaded by | Key vars |
 |---|---|---|
-| `.env` (repo root) | The orchestrator process (`load_dotenv()` at its `WorkingDirectory`, the repo root — every `orchestrator run` and every `orchestrator-*.service` unit) | `OPENAI_API_KEY`; `CLAUDE_OAUTH_TOKEN_*` (optional pool — see below); `DARK_FACTORY_ROOT` if you did not clone to `/home/leo/src/dark-factory` |
-| `fused-memory/.env` | The fused-memory systemd unit (`dotenv` from its own `WorkingDirectory`) | `OPENAI_API_KEY` (**required**); `FALKORDB_URI` / `QDRANT_URL` (optional — sensible defaults below); `DARK_FACTORY_ROOT` if applicable |
+| `.env` (repo root) | The orchestrator process (`load_dotenv()` at its `WorkingDirectory`, the repo root — every `orchestrator run` and every `orchestrator-*.service` unit) | `OPENAI_API_KEY`; `CLAUDE_OAUTH_TOKEN_*` (optional pool — see below) |
+| `fused-memory/.env` | The fused-memory systemd unit (`dotenv` from its own `WorkingDirectory`) | `OPENAI_API_KEY` (**required**); `FALKORDB_URI` / `QDRANT_URL` (optional — sensible defaults below) |
 
 The two files mirror each other (`.env.example` and
 `fused-memory/.env.example` both carry the same core keys, since
@@ -154,14 +154,10 @@ them in sync, or symlink one to the other.
 - **`RECON_ESCALATION_PORT`** — defaults to `8103`; fused-memory's own
   reconciliation-integrity escalation queue port. Leave it alone unless it
   collides with something else on your host.
-- **`DARK_FACTORY_ROOT`** — **set this if you cloned dark-factory to
-  anywhere other than `/home/leo/src/dark-factory`.** Both
-  `fused-memory/config/config.yaml`'s `usage_cap.accounts_file` and
-  `orchestrator/src/orchestrator/defaults.yaml`'s equivalent hardcode
-  `${DARK_FACTORY_ROOT:/home/leo/src/dark-factory}/config/usage-accounts.yaml`
-  as their fallback — without the env var on a different path, they'll try
-  to read a file that isn't there, which leaves the pool empty (see "Optional:
-  multi-account OAuth pool" below for the single-user routes).
+- **`USAGE_ACCOUNTS_FILE`** — optional. The shipped configs read the account
+  roster from `config/usage-accounts.yaml` in the checkout the code runs from,
+  wherever you cloned it. Set this only to use a different roster (see
+  "Optional: multi-account OAuth pool" below for the single-user routes).
 - **Side-tooling keys** (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`,
   `PERPLEXITY_API_KEY`, `HF_DOWNLOAD_TOKEN`, `RUNPOD_API_KEY`) appear
   commented out in `.env.example` for optional eval harnesses and auxiliary

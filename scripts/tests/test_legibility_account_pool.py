@@ -162,10 +162,10 @@ def test_build_pool_honours_the_USAGE_ACCOUNTS_FILE_override(
 def test_build_pool_hands_the_validator_an_ABSOLUTE_path(
     roster_file, monkeypatch, empty_env_file,
 ):
-    """A relative accounts_file is `.resolve()`d against the CWD by
-    UsageCapConfig's validator, and a path that misses degrades to an empty
-    pool with only a warning. The trickle's CWD is the systemd unit's, not
-    the repo's, so a relative path would resolve somewhere arbitrary."""
+    """A relative accounts_file is resolved by UsageCapConfig against the
+    checkout `shared` was imported from, not this script's, and a path that
+    misses degrades to an empty pool with only a warning. An absolute path
+    reads this checkout's roster whichever `shared` is imported."""
     _set_pool_tokens(monkeypatch, "B", "C", "D")
 
     assert mod.default_accounts_file().is_absolute()

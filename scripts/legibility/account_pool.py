@@ -50,8 +50,8 @@ def default_accounts_file() -> Path:
     never as a hardcoded absolute, so a copy of this script running from a
     worktree reads its own roster — same reasoning as coder.py's ``shared``
     bootstrap (tasks 2881/2882/3329). ABSOLUTE by construction, which
-    matters: ``UsageCapConfig``'s validator ``.resolve()``s a relative path
-    against the CWD, and the trickle's CWD is the systemd unit's.
+    matters: ``UsageCapConfig`` resolves a relative path against the
+    checkout ``shared`` was imported from, not this script's.
     """
     return _REPO_ROOT / "config" / "usage-accounts.yaml"
 
