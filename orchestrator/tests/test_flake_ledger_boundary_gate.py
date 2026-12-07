@@ -46,6 +46,7 @@ from escalation.categories import EscalationCategory
 
 from orchestrator import verify
 from orchestrator.config import ModuleConfig
+from orchestrator.flake_debt_drain import REGRESSED_AFTER_RESOLUTION
 from orchestrator.flake_ledger import FlakeVerdict
 from orchestrator.git_ops import WorktreeKind
 from orchestrator.merge_lane.gates import PostMergePyrightResult
@@ -60,6 +61,9 @@ from orchestrator.verify_runner import (
 
 pytestmark = pytest.mark.medium
 
+#: The commit a de-flake owner's fix merged at.
+FIX = 'f1' * 20
+
 
 def _commands(modules: list[ModuleConfig] | tuple[ModuleConfig, ...]) -> list[tuple]:
     """A module set as the values a verify runs: prefix and its three commands, in order."""
@@ -73,6 +77,18 @@ def _mu_fork_red() -> VerifyResult:
     return dataclasses.replace(
         failing_result(BETA_ID, ALPHA_ID), failing_test_ids=[BETA_ID, ALPHA_ID],
     )
+
+
+async def _suppress_and_drain(scene: FlakeBoundaryScene, task_id: str) -> str:
+    """One remote suppression of beta's test, observed now, then one drain pass; the
+    debt row's owner afterwards."""
+    observed_at = datetime.now(UTC).isoformat()
+    runner = scene.remote_runner(scene.suppressed_remote_result(BETA_ID, observed_at=observed_at))
+    assert await scene.drive_merge(task_id, runner=runner) is None
+    await scene.drain()
+    row = scene.debt(BETA_ID)
+    assert row is not None and row.owner_task_id is not None, row
+    return row.owner_task_id
 
 
 def _stamps(count: int) -> list[str]:
@@ -338,3 +354,70 @@ class TestB5MuForkStillReportsAGenuineBreak:
             'a genuine break must read exactly the same'
         )
         assert scene.occurrences() == []
+
+
+@pytest.mark.asyncio
+class TestB7InvariantHoldsAtFirstSuppression:
+    async def test_the_first_local_suppression_opens_debt_owned_by_a_live_task(
+        self, tmp_path, monkeypatch,
+    ) -> None:
+        scene = FlakeBoundaryScene.build(tmp_path, monkeypatch)
+
+        assert await scene.drive_merge('b7', red_node_id=BETA_ID) is None
+        await scene.drain()
+
+        row = scene.debt(BETA_ID)
+        assert row is not None
+        assert datetime.fromisoformat(row.opened_at).tzinfo is not None
+        assert (row.open_count, row.resolved_at) == (1, None)
+        assert row.owner_task_id is not None
+        task, error = await scene.client.get_task(row.owner_task_id)
+        assert error is None and task is not None
+        assert task['status'] == 'pending'
+        assert scene.client.filed == [row.owner_task_id]
+
+
+@pytest.mark.asyncio
+class TestB8InvariantReCorroborates:
+    async def test_a_cancelled_owner_is_replaced_and_a_live_one_is_kept(
+        self, tmp_path, monkeypatch,
+    ) -> None:
+        scene = FlakeBoundaryScene.build(tmp_path, monkeypatch)
+        first = await _suppress_and_drain(scene, 'b8-1')
+
+        scene.client.cancel(first)
+        second = await _suppress_and_drain(scene, 'b8-2')
+
+        assert scene.client.filed == [first, second], 'a cancelled owner must be replaced'
+        assert scene.client.status(second) == 'pending'
+        row = scene.debt(BETA_ID)
+        assert row is not None and row.open_count == 1, 'a replacement is not a re-entry'
+
+        third = await _suppress_and_drain(scene, 'b8-3')
+
+        assert third == second
+        assert scene.client.filed == [first, second], 'no duplicate while one is genuinely open'
+
+
+@pytest.mark.asyncio
+class TestB9RecurrenceFiresAtL2:
+    async def test_a_resolved_debt_that_re_enters_escalates_citing_the_fix(
+        self, tmp_path, monkeypatch,
+    ) -> None:
+        scene = FlakeBoundaryScene.build(tmp_path, monkeypatch)
+        first = await _suppress_and_drain(scene, 'b9-1')
+
+        scene.client.finish(first, commit=FIX)
+        await scene.resolve()
+        resolved = scene.debt(BETA_ID)
+        assert resolved is not None and resolved.resolved_at is not None, resolved
+
+        second = await _suppress_and_drain(scene, 'b9-2')
+
+        row = scene.debt(BETA_ID)
+        assert row is not None
+        assert (row.open_count, row.prior_resolving_commit) == (2, FIX)
+        regressions = scene.escalations(REGRESSED_AFTER_RESOLUTION)
+        assert [e.level for e in regressions] == [2]
+        assert FIX in regressions[0].detail
+        assert second != first and scene.client.filed == [first, second]
