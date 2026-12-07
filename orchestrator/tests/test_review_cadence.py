@@ -12,6 +12,9 @@ from pathlib import Path
 
 import pytest
 from _review_landings import record_landing
+
+from orchestrator.config import ReviewConfig
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.review_cadence import (
     Landing,
     ReviewBacklog,
@@ -19,9 +22,6 @@ from orchestrator.review_cadence import (
     ReviewRun,
     read_review_backlog,
 )
-
-from orchestrator.config import ReviewConfig
-from orchestrator.event_store import EventStore, EventType
 
 pytestmark = pytest.mark.medium
 
