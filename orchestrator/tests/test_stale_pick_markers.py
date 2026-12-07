@@ -239,7 +239,7 @@ def test_refused_delete_keeps_the_marker_and_warns(repos, caplog):
     assert len(refusals) == 1
     assert 'CHERRY_PICK_HEAD' in refusals[0].getMessage()
     assert 'packed-refs.lock' in refusals[0].getMessage()
-    assert refusals[0].worktree == str(worktree)
+    assert getattr(refusals[0], 'worktree', None) == str(worktree)
 
 
 def test_unreadable_index_keeps_the_marker_and_warns(repos, caplog):
@@ -253,4 +253,4 @@ def test_unreadable_index_keeps_the_marker_and_warns(repos, caplog):
     assert _resolves(worktree, 'CHERRY_PICK_HEAD')
     refusals = _refusals(caplog)
     assert len(refusals) == 1
-    assert refusals[0].returncode not in (0, 1)
+    assert getattr(refusals[0], 'returncode', None) not in (None, 0, 1)
