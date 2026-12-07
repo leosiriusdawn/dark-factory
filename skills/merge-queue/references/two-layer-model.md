@@ -133,7 +133,10 @@ in the steady state.
 The `occupancy` block: `hosts_busy` is the count of **distinct busy hosts**, NOT
 the number of verifies in flight — read `inflight_total` for that.
 `inflight_by_host` is the authoritative lossless `{host: [task_id, ...]}` view
-(finalize head first, then `_inflight` order); `by_host` is the
+(finalize head first, then `_inflight` order, then any verify the merger runs
+inline, such as a coalesce train or a docs-lane landing, as one `verifying` row on
+the host it runs on; task 5245). `verify_in_progress` falls back to that inline
+verify when no in-flight entry is verifying. `by_host` is the
 retained-for-compatibility lossy `{host: task_id}` map, which keeps only the last
 occupant when two entries share a host. All four are **lease** occupancy, and a
 lease is never evidence that its host is reachable: a finished verify holds its
