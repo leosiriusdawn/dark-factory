@@ -544,6 +544,12 @@ class EventType(StrEnum):
     # ...and its recovery half, emitted when the streak breaks and the filed
     # blocking L1 is auto-resolved.  data: {streak, resolved}
     zero_progress_requeue_recovered = 'zero_progress_requeue_recovered'
+    # A held workflow slot whose task recorded no other event for longer than
+    # its phase's threshold (task 3171, orchestrator/src/orchestrator/progress_age.py).
+    # One row per L1 filed, keyed on the REAL task_id, phase = the slot's phase.
+    # data: {age_secs, threshold_secs, measured_from, slot_started_at,
+    #        last_event_type, last_event_role, last_event_at}
+    workflow_progress_stalled = 'workflow_progress_stalled'
 
     # Warm-lane session resume (task γ, plans/warm-lane-session-resume-prd.md).
     # Emitted by the _run_slot eligibility guard, only when a recovered agent

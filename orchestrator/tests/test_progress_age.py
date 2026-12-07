@@ -251,6 +251,8 @@ class TestAStalledSlotWithALiveClaimant:
         row = {'status': 'in-progress', 'claimant_run_id': f'{RUN}/{TID}/pid=1', 'heartbeat_at': now.isoformat()}
         ttl = timedelta(seconds=OrchestratorConfig.model_fields['claimant_liveness_ttl_secs'].default)
         assert is_stranded(row, now, ttl) is False
+        last = latest_task_event(rig.db, RUN, TID)
+        assert last is not None
 
         await rig.detector.run_pass()
 
@@ -260,8 +262,6 @@ class TestAStalledSlotWithALiveClaimant:
         assert l1.category == 'workflow_progress_stalled'
         assert l1.agent_role == PROGRESS_AGE_ROLE
         assert l1.workflow_state == 'escalated'
-        last = latest_task_event(rig.db, RUN, TID)
-        assert last is not None
         hours = (now - last.timestamp).total_seconds() / 3600
         for fragment in (TID, 'escalated', f'{hours:.1f}h', 'invocation_end (steward)'):
             assert fragment in l1.summary

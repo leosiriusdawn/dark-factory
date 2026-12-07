@@ -58,7 +58,7 @@ Task 4541 adds ``PROMOTE_SENTINEL_BOUND_ROLES``, keyed on the agent_role of
 the records being PROMOTED rather than on the caller's identity, so unlike
 the tables above it binds header-less callers too. Tasks 6861 and 5880 bind
 the offline lane's records and the zero-progress requeue alarm by the same
-rule.
+rule, and task 3171 the progress-age alarm.
 
 Task 8422 adds ``POLICY_TABLE`` (PRD ``plans/decision-stream-prd.md`` §5.1):
 the ONE enumeration of escalation policy classes. Each :class:`PolicyRow`
@@ -153,8 +153,9 @@ PROMOTE_ALLOWED: frozenset[str] = frozenset({
 # on that task, so the alarm about a hold becomes part of the hold
 # (esc-5469-11).
 # Must equal orchestrator.recovery_emission.RECOVERY_VETO_STREAK_ROLE,
-# orchestrator.offline_lane_escalations.LANE_ESCALATION_ROLE and
-# orchestrator.zero_progress_requeue.ZERO_PROGRESS_REQUEUE_ROLE; the full WHY is
+# orchestrator.offline_lane_escalations.LANE_ESCALATION_ROLE,
+# orchestrator.zero_progress_requeue.ZERO_PROGRESS_REQUEUE_ROLE and
+# orchestrator.progress_age.PROGRESS_AGE_ROLE; the full WHY is
 # at orchestrator/src/orchestrator/recovery_emission.py::
 # RECOVERY_VETO_STREAK_SENTINEL_PREFIX. Duplicated (not imported) to preserve
 # the escalation -> orchestrator layer direction; each member is pinned in
@@ -163,6 +164,7 @@ PROMOTE_SENTINEL_BOUND_ROLES: frozenset[str] = frozenset({
     'orchestrator-recovery-veto-streak',
     'orchestrator-offline-lane',
     'orchestrator-zero-progress-requeue',
+    'orchestrator-progress-age',
 })
 
 
