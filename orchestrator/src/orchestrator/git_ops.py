@@ -2928,6 +2928,17 @@ def _lane_lock_holder_facts(
     return 'kernel FLOCK holders: ' + ', '.join(rendered)
 
 
+async def _give_back_contended_spec_lane(
+    pool: WarmLanePool, lane: Path, shortfall: WarmShortfall,
+) -> None:
+    """Release a ``_spec-`` lane whose seed timed out on its lane lock, logging its holders."""
+    await complete_despite_cancellation(pool.release(lane))
+    logger.warning(
+        'acquire_spec_lane: %s — released it; trying another FREE %s lane',
+        shortfall.detail, SPEC_LANE_PREFIX,
+    )
+
+
 async def _spec_lane_lock_timeout(lane: Path) -> WarmShortfall:
     """The shortfall for a seed that timed out waiting for *lane*'s lock, naming its holders.
 
@@ -7245,6 +7256,13 @@ class GitOps:
             that was meant to be warm, so both report a ``spec_lane`` cold
             fallback (``cold_fallback.py``, Leo's ruling 2026-11-23).
 
+        **Lane-lock timeout** (task 13115): a seed that times out waiting for
+            its lane's ``<lane>.lock`` releases that lane at once, logs the
+            kernel holders (pid, pgid, cmdline), and tries each other FREE
+            lane once.  Only when no FREE lane is left does the verify build
+            cold, reporting ``seed_lane_lock_timeout`` with every tried lane's
+            holders.  Any other fault on a lane falls back cold at once.
+
         **Vanished lane directory**: a lane still registered whose directory
         is gone has its registration removed and takes the create-once path,
         so a pool that hands out its first FREE lane does not re-draw a
@@ -7261,9 +7279,10 @@ class GitOps:
             merge_commit: The merge commit SHA to check out in the spec lane.
 
         Returns:
-            ``(lane_path, True)`` when the warm spec lane is ready;
-            ``(cold_path, False)`` on knob-off, pool exhaustion or a detected
-            fault (inv.6).  Exceptions propagate after the lane is released
+            ``(lane_path, True)`` when a warm spec lane is ready, possibly one
+            other than the first drawn after a lane-lock timeout;
+            ``(cold_path, False)`` on knob-off, pool exhaustion, a lane-lock
+            timeout on every FREE lane, or another detected fault (inv.6).  Exceptions propagate after the lane is released
             (see Cancellation and errors).
         """
         pool = self.spec_warm_lane_pool
@@ -7276,26 +7295,57 @@ class GitOps:
             wt = await self.create_ephemeral_verify_worktree(merge_commit)
             return wt, False
 
-        lane = await pool.try_acquire()
-        if lane is None:
-            # Pool exhausted — inv.6: cold ephemeral fallback, never block.
-            self._cold_fallbacks.report(
-                ColdFallbackSite.SPEC_LANE,
-                WarmShortfall(ShortfallReason.POOL_EXHAUSTED, f'pool exhausted: no FREE {SPEC_LANE_PREFIX} lane'),
-                commit=merge_commit, wanted_lane=SPEC_LANE_PREFIX,
-                pool_census=pool.census(None),
-            )
-            wt = await self.create_ephemeral_verify_worktree(merge_commit)
-            return wt, False
+        tried: list[Path] = []
+        timeouts: list[WarmShortfall] = []
+        while (lane := await pool.try_acquire(exclude=tried)) is not None:
+            tried.append(lane)
+            shortfall = await self._ready_or_release_spec_lane(pool, lane, merge_commit)
+            if shortfall is None:
+                return lane, True
+            if shortfall.reason is not ShortfallReason.SEED_LANE_LOCK_TIMEOUT:
+                return await self._spec_lane_cold_fallback(pool, lane, merge_commit, shortfall)
+            await _give_back_contended_spec_lane(pool, lane, shortfall)
+            timeouts.append(shortfall)
+        return await self._spec_pool_cold_fallback(pool, merge_commit, tried, timeouts)
 
+    async def _ready_or_release_spec_lane(
+        self, pool: WarmLanePool, lane: Path, merge_commit: str,
+    ) -> WarmShortfall | None:
+        """:meth:`_ready_spec_lane`, giving *lane* back to *pool* if it raises or is cancelled."""
         try:
-            shortfall = await self._ready_spec_lane(lane, merge_commit)
+            return await self._ready_spec_lane(lane, merge_commit)
         except BaseException:
             await complete_despite_cancellation(pool.release(lane))
             raise
-        if shortfall is not None:
-            return await self._spec_lane_cold_fallback(pool, lane, merge_commit, shortfall)
-        return lane, True
+
+    async def _spec_pool_cold_fallback(
+        self,
+        pool: WarmLanePool,
+        merge_commit: str,
+        tried: list[Path],
+        timeouts: list[WarmShortfall],
+    ) -> tuple[Path, bool]:
+        """Report that no ``_spec-`` lane could be readied, and verify cold instead (inv.6).
+
+        With no *timeouts* the pool had no FREE lane at all; otherwise every
+        lane in *tried* timed out on its lane lock, and each one's holders
+        travel in the record.
+        """
+        if timeouts:
+            shortfall = WarmShortfall(
+                ShortfallReason.SEED_LANE_LOCK_TIMEOUT, '; '.join(t.detail for t in timeouts),
+            )
+            wanted_lane = ','.join(lane.name for lane in tried)
+        else:
+            shortfall = WarmShortfall(
+                ShortfallReason.POOL_EXHAUSTED, f'pool exhausted: no FREE {SPEC_LANE_PREFIX} lane',
+            )
+            wanted_lane = SPEC_LANE_PREFIX
+        self._cold_fallbacks.report(
+            ColdFallbackSite.SPEC_LANE, shortfall,
+            commit=merge_commit, wanted_lane=wanted_lane, pool_census=pool.census(None),
+        )
+        return await self.create_ephemeral_verify_worktree(merge_commit), False
 
     async def _ready_spec_lane(self, lane: Path, merge_commit: str) -> WarmShortfall | None:
         """Check the acquired *lane* out at *merge_commit* and re-seed it.
