@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, Protocol, TypeGuard, TypeVar
 
+from shared.agentic_turns import SYNTHETIC_MODEL_SENTINEL
 from shared.claude_endpoint import ClaudeEndpoint
 from shared.claude_executable import ClaudeLaunchSurface, claude_executable, override_var
 from shared.cost_store import CapReason
@@ -1248,17 +1249,12 @@ def detect_ended_awaiting_background(records: list[dict]) -> bool:
     return final_event is _BackgroundEvent.LAUNCH
 
 
-# The CLI writes this in place of a model name on records it synthesised
-# itself rather than received from a model.
-_SYNTHETIC_MODEL_SENTINEL = '<synthetic>'
-
-
 def detect_transcript_model_id(records: list[dict]) -> str | None:
     """Return the exact model id the CLI actually served, from *records*.
 
     Reads the non-empty string ``model`` field (via ``_record_field``) of each
     ``type == 'assistant'`` record, skipping malformed records rather than
-    raising, and discards :data:`_SYNTHETIC_MODEL_SENTINEL` as absent.
+    raising, and discards :data:`shared.agentic_turns.SYNTHETIC_MODEL_SENTINEL` as absent.
 
     Returns the LAST surviving id, or None when no record carries one.  Last
     over first because a run that fails over or is downgraded mid-flight ends
@@ -1272,7 +1268,7 @@ def detect_transcript_model_id(records: list[dict]) -> str | None:
         if not isinstance(record, dict) or record.get('type') != 'assistant':
             continue
         model = _record_field(record, 'model', _is_non_empty_str)
-        if model is not None and model != _SYNTHETIC_MODEL_SENTINEL:
+        if model is not None and model != SYNTHETIC_MODEL_SENTINEL:
             found = model
     return found
 
