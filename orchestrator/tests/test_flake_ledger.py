@@ -2118,7 +2118,7 @@ class TestBuildDeflakeTaskArguments:
         assert debt_test_of(metadata) is None
 
 
-_CHRONIC_HEAD ='7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e0d9c8b'
+_CHRONIC_HEAD = '7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e0d9c8b'
 _CHRONIC_LINE = (
     'reify run_all.sh: chronic flaky member test_reify_member.sh '
     '(flaky in 4 of last 20 recorded runs)'

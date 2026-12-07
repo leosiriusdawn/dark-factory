@@ -338,7 +338,7 @@ through the dependency: it must be reachable from the dependency's live `done_pr
 touch the dependency's own declarations (its `metadata.files`, or a delivered check it made true)
 (`orchestrator/src/orchestrator/merge_lane/landing_evidence.py::validate_reported_landing`). The
 patch-id landing check then judges it as it judges any reported commit. Only tasks the ledger owns
-(`flake_ledger.py::debt_test_of`) are offered their dependencies' landings
+(`orchestrator/src/orchestrator/flake_ledger.py::debt_test_of`) are offered their dependencies' landings
 (`orchestrator/src/orchestrator/workflow.py::TaskWorkflow._ledger_dependency_landings`), because a
 wrong closure here does not stay silent: the test's next failure re-opens the SAME debt row
 (`open_count`+1), and the drain files the born-at-L2 `regressed_after_resolution`
