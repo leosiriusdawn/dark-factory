@@ -2,7 +2,9 @@
 
 The INV-10 tier-1 skill tests (docs/legibility/design-invariants.md) find the
 fenced examples in a SKILL.md and execute them. They read those blocks through
-this one walker, so a change to fence parsing lands once for all of them.
+this one walker, so a change to fence parsing lands once for all of them. The
+escalation and orchestrator suites both run such tests, and neither can import
+the other's test tree, so the walker lives here in the shipped ``shared`` package.
 """
 
 from __future__ import annotations
@@ -11,6 +13,8 @@ import re
 import textwrap
 from pathlib import Path
 from typing import NamedTuple
+
+__all__ = ['FencedBlock', 'fenced_blocks']
 
 _HEADING = re.compile(r'^#+\s+(.*)$')
 

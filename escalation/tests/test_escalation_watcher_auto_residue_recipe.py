@@ -22,7 +22,7 @@ from typing import Any, TypeGuard
 import pytest
 from _escalation_http import escalation_http_call, escalation_http_rows
 from _escalation_seed import seed_cancel_children_residue, seed_escalation
-from _skill_fences import fenced_blocks
+from shared.testing_skill_fences import fenced_blocks
 
 from escalation.queue import EscalationQueue
 
