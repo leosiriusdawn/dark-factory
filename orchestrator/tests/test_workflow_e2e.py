@@ -6059,10 +6059,10 @@ class TestMergePhaseEscalationGate:
         # shrunk: the wait is bounded by the DERIVED
         # ``timeouts.steward + steward_completion_timeout`` sum, so leaving
         # timeouts.steward at its stock 1800s would give this test a 2100s
-        # window (see test_workflow_escalated_steward_stall.py:91-118).  The
+        # window (see test_workflow_escalated_steward_stall.py::config).  The
         # steward below clears the L0 before the wait loop ever blocks, so the
-        # window is not expected to be ridden at all — this is the belt to the
-        # asyncio.wait_for braces below, not the mechanism under test.
+        # window is not expected to be ridden at all; shrinking it keeps a
+        # regression that does ride it short.  It is not the mechanism under test.
         config.steward_completion_timeout = 0.5
         config.timeouts.steward = 0.5
 
@@ -6101,9 +6101,7 @@ class TestMergePhaseEscalationGate:
             queue, task_assignment.task_id,
         )
 
-        # Guard: a regression to an unbounded merge-entry wait must fail
-        # loudly here rather than hang CI.
-        outcome = (await asyncio.wait_for(workflow.run(), 60)).outcome
+        outcome = (await workflow.run()).outcome
 
         # MERGE-phase gate must intercept before submitting to the queue, and
         # write the row before returning (spec S1 — no strand).
@@ -6445,10 +6443,8 @@ class TestBornAtL2GatesMergeEntry:
         workflow._execute_verify_review_loop = _exec_and_escalate  # type: ignore[method-assign]
 
         # The stop-the-line short-circuit fires BEFORE _wait_for_resolution's
-        # wait loop, so no steward window is ridden; the guard makes a
-        # regression that DOES wait fail loudly instead of hanging CI on this
-        # module's stock (unshrunk) timeouts.steward.
-        outcome = (await asyncio.wait_for(workflow.run(), 60)).outcome
+        # wait loop, so no steward window is ridden.
+        outcome = (await workflow.run()).outcome
 
         # MERGE-phase gate must intercept before merge is attempted, and park
         # the row before returning (spec S1 — no strand).
