@@ -31,6 +31,7 @@ from fused_memory.backends.graphiti_client import (
     IdentityLockReentry,
     NodeNotFoundError,
 )
+from fused_memory.backends.relates_to_schema import CROSS_GRAPH_REASSERTED_PROPERTIES
 from fused_memory.maintenance import cross_graph_move
 from fused_memory.maintenance.cross_graph_move import (
     CreateResult,
@@ -42,6 +43,7 @@ from fused_memory.maintenance.cross_graph_move import (
     classify_unique_wrong_edges,
     create_moved_episode,
     create_moved_node,
+    cross_graph_embedding_reassert,
     delete_source_episode,
     delete_source_node,
     format_vecf32_literal,
@@ -171,6 +173,21 @@ class TestEmbeddingSetClause:
         assert clause.startswith(',')
         assert 'r.fact_embedding' in clause
         assert EXPECTED_VECF32_LITERAL_FIXTURE in clause
+
+
+class TestCrossGraphEmbeddingReassert:
+    """A cross-graph copy writes back exactly what the schema's cross-graph map strips."""
+
+    def test_it_reasserts_every_property_the_cross_graph_map_strips(self):
+        clause = cross_graph_embedding_reassert(COMPACT_VECTOR_REPLY_FIXTURE)
+
+        assert clause == ''.join(
+            f', r.{reasserted} = {EXPECTED_VECF32_LITERAL_FIXTURE}'
+            for reasserted in CROSS_GRAPH_REASSERTED_PROPERTIES
+        )
+
+    def test_an_edge_without_an_embedding_reasserts_nothing(self):
+        assert cross_graph_embedding_reassert(None) == ''
 
 
 # ---------------------------------------------------------------------------

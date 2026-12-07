@@ -32,8 +32,17 @@ from fused_memory.backends.graphiti_client import (
     GraphitiBackend,
     NodeNotFoundError,
 )
+from fused_memory.backends.relates_to_schema import relocation_set_clause, reminted_uuid_overrides
 
 pytestmark = [pytest.mark.whole_tree_guard]
+
+_REDIRECT_SET_CLAUSE = relocation_set_clause(
+    new='new', old='old',
+    overrides={
+        **reminted_uuid_overrides(old='old', new_uuid='$new_uuid'),
+        'reassigned_from_node_uuid': '$dep_uuid',
+    },
+)
 
 # ---------------------------------------------------------------------------
 # step-1: GraphitiBackend.redirect_node_edges
@@ -106,8 +115,8 @@ class TestRedirectNodeEdges:
         """Phase 2 (outgoing) enumerates the redirect set by stable internal
         element ID(old) — NOT old.uuid, which may already be duplicated by a
         prior buggy merge — then redirects one edge per query, minting a
-        FRESH uuid4 for each and recording the original uuid as
-        new.superseded_edge_uuid for audit (task 2207 W6-δ / S4)."""
+        FRESH uuid4 for each under the schema's relocation rule, whose remint
+        overrides keep the original merge stamp (task 2207 W6-δ / S4)."""
 
         async def router(cypher, params=None):
             result = MagicMock()
@@ -126,7 +135,7 @@ class TestRedirectNodeEdges:
 
         outgoing_calls = [
             call for call in graph.query.call_args_list
-            if 'CREATE (sur)' in extract_cypher(call) and 'source_node_uuid' in extract_cypher(call)
+            if 'CREATE (sur)-[new:RELATES_TO]->(target)' in extract_cypher(call)
         ]
         assert len(outgoing_calls) == 2, (
             f'expected one per-edge outgoing redirect call per enumerated id, got '
@@ -144,26 +153,8 @@ class TestRedirectNodeEdges:
             assert new_uuid not in ('dep-uuid', 'sur-uuid')
             seen_new_uuids.add(new_uuid)
 
-            assert 'new.superseded_edge_uuid = old.uuid' in cypher
             assert 'ID(old) = $eid' in cypher
-            assert 'new.uuid = old.uuid' not in cypher
-
-            assert 'new.fact_embedding = old.fact_embedding' in cypher
-            assert 'new.name = old.name' in cypher
-            assert 'new.fact = old.fact' in cypher
-            assert 'new.valid_at = old.valid_at' in cypher
-            assert 'new.invalid_at = old.invalid_at' in cypher
-            # task 4986 loss mode 3: `expired_at` SET + `invalid_at` NULL is the
-            # restore hooks' deliberately-restored signature, so dropping it here
-            # re-exposes restored edges to false supersession. Kept adjacent to
-            # `invalid_at`, matching reassign_edge's SET list.
-            assert 'new.expired_at = old.expired_at' in cypher
-            assert 'new.created_at = old.created_at' in cypher
-            assert 'new.group_id = old.group_id' in cypher
-            assert 'new.episodes = old.episodes' in cypher
-            # task 4986 loss mode 4a: which node this endpoint left.
-            assert 'new.reassigned_from_node_uuid = $dep_uuid' in cypher
-            assert 'new.source_node_uuid = $sur_uuid' in cypher
+            assert _REDIRECT_SET_CLAUSE in cypher
 
         assert len(seen_new_uuids) == 2, 'each redirected edge must get a DISTINCT fresh uuid'
 
@@ -174,8 +165,8 @@ class TestRedirectNodeEdges:
         """Phase 3 (incoming) enumerates the redirect set by stable internal
         element ID(old) — NOT old.uuid, which may already be duplicated by a
         prior buggy merge — then redirects one edge per query, minting a
-        FRESH uuid4 for each and recording the original uuid as
-        new.superseded_edge_uuid for audit (task 2207 W6-δ / S4)."""
+        FRESH uuid4 for each under the schema's relocation rule, whose remint
+        overrides keep the original merge stamp (task 2207 W6-δ / S4)."""
 
         async def router(cypher, params=None):
             result = MagicMock()
@@ -194,7 +185,7 @@ class TestRedirectNodeEdges:
 
         incoming_calls = [
             call for call in graph.query.call_args_list
-            if 'CREATE (source)' in extract_cypher(call) and 'target_node_uuid' in extract_cypher(call)
+            if 'CREATE (source)-[new:RELATES_TO]->(sur)' in extract_cypher(call)
         ]
         assert len(incoming_calls) == 2, (
             f'expected one per-edge incoming redirect call per enumerated id, got '
@@ -212,26 +203,8 @@ class TestRedirectNodeEdges:
             assert new_uuid not in ('dep-uuid', 'sur-uuid')
             seen_new_uuids.add(new_uuid)
 
-            assert 'new.superseded_edge_uuid = old.uuid' in cypher
             assert 'ID(old) = $eid' in cypher
-            assert 'new.uuid = old.uuid' not in cypher
-
-            assert 'new.fact_embedding = old.fact_embedding' in cypher
-            assert 'new.name = old.name' in cypher
-            assert 'new.fact = old.fact' in cypher
-            assert 'new.valid_at = old.valid_at' in cypher
-            assert 'new.invalid_at = old.invalid_at' in cypher
-            # task 4986 loss mode 3: `expired_at` SET + `invalid_at` NULL is the
-            # restore hooks' deliberately-restored signature, so dropping it here
-            # re-exposes restored edges to false supersession. Kept adjacent to
-            # `invalid_at`, matching reassign_edge's SET list.
-            assert 'new.expired_at = old.expired_at' in cypher
-            assert 'new.created_at = old.created_at' in cypher
-            assert 'new.group_id = old.group_id' in cypher
-            assert 'new.episodes = old.episodes' in cypher
-            # task 4986 loss mode 4a: which node this endpoint left.
-            assert 'new.reassigned_from_node_uuid = $dep_uuid' in cypher
-            assert 'new.target_node_uuid = $sur_uuid' in cypher
+            assert _REDIRECT_SET_CLAUSE in cypher
 
         assert len(seen_new_uuids) == 2, 'each redirected edge must get a DISTINCT fresh uuid'
 
