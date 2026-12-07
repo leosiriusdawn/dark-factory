@@ -139,10 +139,14 @@ def read_review_backlog(store: EventStore, *, also_ran: Iterable[ReviewRun] = ()
 
 def _runs(store: EventStore, also_ran: Iterable[ReviewRun]) -> list[ReviewRun]:
     rows = store.fetch_events_by_type_all_runs(EventType.review_checkpoint_run, fire_safe=False)
-    by_id = {run.review_id: run for run in map(ReviewRun.from_event, rows)}
-    for run in also_ran:
-        by_id.setdefault(run.review_id, run)
-    return list(by_id.values())
+    written = [ReviewRun.from_event(row) for row in rows]
+    recorded = {_identity(run) for run in written}
+    return written + [run for run in also_ran if _identity(run) not in recorded]
+
+
+def _identity(run: ReviewRun) -> tuple[str, ReviewMode, int]:
+    """What tells two runs apart: review_id alone has one-second resolution, so two runs can share it."""
+    return run.review_id, run.mode, run.reviewed_through
 
 
 def _newest(runs: Iterable[ReviewRun]) -> ReviewRun | None:

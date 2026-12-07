@@ -161,6 +161,19 @@ class TestReadReviewBacklog:
         assert backlog.unreviewed == (Landing(newer, 'sha2'),)
         assert backlog.landings_since_full == 1
 
+    def test_two_runs_sharing_a_review_id_both_count(self, store: EventStore) -> None:
+        first = record_landing(store, '1', 'sha1')
+        _record_run(store, ReviewMode.FULL, first, 'same-second')
+        record_landing(store, '2', 'sha2')
+        focused_through = record_landing(store, '3', 'sha3')
+        _record_run(store, ReviewMode.FOCUSED, focused_through, 'same-second')
+
+        backlog = read_review_backlog(store)
+
+        assert backlog.landings_since_full == 2
+        assert backlog.unreviewed == ()
+        assert backlog.last_full_at is not None
+
     def test_with_no_run_every_done_landing_is_unreviewed(self, store: EventStore) -> None:
         ids = [record_landing(store, str(n), f'sha{n}') for n in range(3)]
 

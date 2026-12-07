@@ -28,8 +28,10 @@ from orchestrator.agents.roles import (
     submit_only_instructions,
 )
 from orchestrator.config import OrchestratorConfig
+from orchestrator.event_store import EventType
 from orchestrator.l0_promotion import promote_l0_to_l1
 from orchestrator.relocated_venv import retire_relocated_venvs
+from orchestrator.review_cadence import ReviewBacklog, ReviewMode, ReviewRun, read_review_backlog
 from orchestrator.review_merge_window import (
     MergeWindow,
     read_merge_window,
@@ -147,18 +149,17 @@ class ReviewReport:
         return self.outcome is ReviewOutcome.RAN
 
 
-def _landed(merges: Sequence[str | None]) -> tuple[str, ...]:
-    """The distinct merge commits among *merges*, in recorded order."""
-    return tuple(dict.fromkeys(sha for sha in merges if sha is not None))
+_NOTHING_LANDED = ReviewBacklog(unreviewed=(), landings_since_full=0, last_full_at=None, reviewed_through=0)
 
 
 class ReviewCheckpoint:
-    """Coordinates periodic deep review checkpoints during an orchestrator run.
+    """Runs the deep review checkpoints, and says when one is due.
 
-    Tracks successful merges, triggers focused reviews every N merges, and
-    optionally runs a full review after all tasks complete.  A review's merge
-    scope is fixed when it starts: merges recorded while it runs stay
-    unreviewed and count toward the next review.
+    A review is due on merge landings counted from run events
+    (review_cadence.py), so the count survives restarts.  A review's scope is
+    fixed when it starts: landings while it runs stay unreviewed and count
+    toward the next review.  Each review that ran records itself as a
+    review_checkpoint_run row.
     """
 
     def __init__(
@@ -177,46 +178,35 @@ class ReviewCheckpoint:
         self.escalation_queue: EscalationQueue | None = None
         self.run_id: str = ''
         # Wired post-construction in the harness (like cost_store/run_id) so the
-        # (config, mcp, usage_gate) constructor stays unchanged (task η). When
-        # set, _run_review emits a routing_decision event for the resolved
-        # deep_reviewer route.
+        # (config, mcp, usage_gate) constructor stays unchanged (task η). The
+        # review cadence is read from it, each review that ran is recorded to
+        # it, and _run_review emits a routing_decision event to it.
         self.event_store: EventStore | None = None
 
-        self._merge_count = 0
-        # The merge commit of each DONE no review that ran has covered, None
-        # for a DONE that landed none, oldest first.
-        self._unreviewed_merges: list[str | None] = []
         self._review_in_flight = False
-        self._reports: list[ReviewReport] = []
+        # Every review that ran in this process: the floor under the backlog
+        # read from event_store, for a run whose row could not be written.
+        self._runs: list[ReviewRun] = []
 
-        # Full-review rate-limit state (run-forever idle path).  Kept SEPARATE
-        # from the unreviewed merges above, which every focused checkpoint that
-        # ran trims; the full-review ceiling must not be perturbed by focused
-        # cadence.
-        self._last_full_review_time: float | None = None
-        self._last_full_review_at_merge: int = 0
+    def due_review(self, now: datetime) -> ReviewMode | None:
+        """The review the landings recorded so far make due at *now*, or None."""
+        if self.event_store is None:
+            logger.warning('Review checkpoint: no event store wired, so no review cadence can be derived')
+            return None
+        return self._read_backlog().due(self.config.review, now)
 
-    def record_merge(self, merge_sha: str | None) -> None:
-        """Record a task's DONE; *merge_sha* is the merge commit it landed on main, None when it landed none."""
-        self._merge_count += 1
-        self._unreviewed_merges.append(merge_sha)
-        logger.debug(
-            'Review checkpoint: DONE %d recorded, %d unreviewed, %d landed a merge',
-            self._merge_count, len(self._unreviewed_merges),
-            len(_landed(self._unreviewed_merges)),
-        )
-
-    def should_trigger(self) -> bool:
-        """Return True when enough merges have accumulated since the last review."""
-        return len(self._unreviewed_merges) >= self.config.review.interval
+    def _read_backlog(self) -> ReviewBacklog:
+        if self.event_store is None:
+            return _NOTHING_LANDED
+        return read_review_backlog(self.event_store, also_ran=self._runs)
 
     @contextmanager
     def _sole_review(self) -> Iterator[None]:
-        """Hold the one review slot: a review marks reviewed the merges unreviewed when it started, so two must never overlap."""
+        """Hold the one review slot: a review marks reviewed the landings unreviewed when it started, so two must never overlap."""
         if self._review_in_flight:
             raise RuntimeError(
                 'a review checkpoint is already running; reviews must not overlap, '
-                'because each marks reviewed the merges unreviewed when it started'
+                'because each marks reviewed the landings unreviewed when it started'
             )
         self._review_in_flight = True
         try:
@@ -225,53 +215,44 @@ class ReviewCheckpoint:
             self._review_in_flight = False
 
     async def run_focused(self) -> ReviewReport:
-        """Run a focused review scoped to the merges unreviewed when it starts."""
-        with self._sole_review():
-            covered = len(self._unreviewed_merges)
-            report = await self._run_review('focused', _landed(self._unreviewed_merges))
-            if report.ran:
-                del self._unreviewed_merges[:covered]
-        self._reports.append(report)
-        return report
-
-    def should_run_full(self, now: float) -> bool:
-        """Return True when the run-forever full-review ceiling is open.
-
-        Both gates must be open (a true AND ceiling): at least
-        ``full_review_min_interval_secs`` since the last full review (the very
-        first review is unconstrained on time — ``_last_full_review_time`` is
-        None) AND at least ``full_review_min_tasks`` merges since the last full
-        review.  ``now`` must be a reading of this checkpoint's
-        ``clock`` (``time.monotonic`` in production), supplied by the
-        caller so it shares a clock with the timestamp ``run_full()`` records.
-
-        Only consulted on the run-forever idle path; the exit / --until-idle
-        post-loop review stays unconditional.
-        """
-        time_gate = (
-            self._last_full_review_time is None
-            or now - self._last_full_review_time
-            >= self.config.review.full_review_min_interval_secs
-        )
-        task_gate = (
-            self._merge_count - self._last_full_review_at_merge
-            >= self.config.review.full_review_min_tasks
-        )
-        return time_gate and task_gate
+        """Run a focused review scoped to the landings unreviewed when it starts."""
+        return await self._review(ReviewMode.FOCUSED)
 
     async def run_full(self) -> ReviewReport:
-        """Run a full review of the entire project, covering the merges recorded when it starts."""
+        """Run a full review of the entire project, covering the landings recorded when it starts."""
+        return await self._review(ReviewMode.FULL)
+
+    async def _review(self, mode: ReviewMode) -> ReviewReport:
         with self._sole_review():
-            covered = len(self._unreviewed_merges)
-            merges_at_start = self._merge_count
-            report = await self._run_review('full', ())
+            backlog = self._read_backlog()
+            merges = backlog.merges if mode is ReviewMode.FOCUSED else ()
+            report = await self._run_review(mode, merges)
             if report.ran:
-                del self._unreviewed_merges[:covered]
-                # Record full-review trackers so should_run_full() re-closes the gate.
-                self._last_full_review_time = self._clock()
-                self._last_full_review_at_merge = merges_at_start
-        self._reports.append(report)
+                self._record_run(mode, backlog, report)
         return report
+
+    def _record_run(self, mode: ReviewMode, backlog: ReviewBacklog, report: ReviewReport) -> None:
+        run = ReviewRun(
+            review_id=report.review_id,
+            mode=mode,
+            findings_count=report.findings_count,
+            tasks_filed=len(report.tasks_created),
+            cost_usd=report.cost_usd,
+            reviewed_through=backlog.covered_through,
+            landings_covered=(
+                len(backlog.unreviewed) if mode is ReviewMode.FOCUSED else backlog.landings_since_full
+            ),
+            finished_at=datetime.now(UTC),
+        )
+        self._runs.append(run)
+        if self.event_store is None:
+            return
+        if self.event_store.emit(EventType.review_checkpoint_run, data=run.event_data()) is None:
+            logger.error(
+                'Review checkpoint [%s]: its review_checkpoint_run row could not be written; '
+                'this process still counts the review, but after a restart its landings read as unreviewed',
+                run.review_id,
+            )
 
     async def _run_review(self, mode: str, merges: Sequence[str]) -> ReviewReport:
         """Shared implementation for focused and full reviews."""
