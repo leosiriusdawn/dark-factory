@@ -96,7 +96,7 @@ class ProgressAge:
         return self.age_secs >= self.threshold_secs
 
     @property
-    def progressed(self) -> bool:
+    def within_threshold(self) -> bool:
         return self.silent_secs < self.threshold_secs
 
 
@@ -232,13 +232,11 @@ def _stall_facts(age: ProgressAge, slot: HeldSlot) -> dict[str, object]:
 
 def _cleared_resolution(age: ProgressAge) -> str:
     newest = (
-        f'recorded {_describe(age.last)} at {age.last.timestamp.isoformat()}'
-        if age.last is not None
-        else 'recorded no event'
+        f'{_describe(age.last)} at {age.last.timestamp.isoformat()}' if age.last is not None else _describe(None)
     )
     return (
-        f'progress resumed: task {age.task_id} {newest}; {_hours(age.silent_secs)} is under '
-        f'its {_hours(age.threshold_secs)} threshold {_where(age.phase)}'
+        f'task {age.task_id} is {_hours(age.silent_secs)} without a runs.db event (newest: {newest}), '
+        f'under its {_hours(age.threshold_secs)} threshold {_where(age.phase)}'
     )
 
 
@@ -371,7 +369,7 @@ class ProgressAgeDetector:
 def _cleared_stalls(
     open_sentinels: Collection[str], ages: Mapping[str, ProgressAge],
 ) -> list[tuple[str, str]]:
-    """Each open stall sentinel whose task left its slot or recorded an event within its threshold, with its resolution."""
+    """Each open stall sentinel whose task left its slot or is now within its threshold, with its resolution."""
     cleared: list[tuple[str, str]] = []
     for sentinel in open_sentinels:
         if not sentinel.startswith(PROGRESS_STALL_SENTINEL_PREFIX):
@@ -379,6 +377,6 @@ def _cleared_stalls(
         age = ages.get(sentinel.removeprefix(PROGRESS_STALL_SENTINEL_PREFIX))
         if age is None:
             cleared.append((sentinel, 'slot no longer held: the task left its workflow slot'))
-        elif age.progressed:
+        elif age.within_threshold:
             cleared.append((sentinel, _cleared_resolution(age)))
     return cleared

@@ -1517,9 +1517,11 @@ earlier than the end of a fleet-wide usage pause. While
 `UsageGate.is_paused` holds, the service files nothing, and the first pass
 after the pause floors every age at that pass. The phase is the newest
 `phase_enter` inside the slot. A pause only postpones a filing: it
-never resolves an open alarm. The service resolves one when the task writes
-an event, so that its silence falls back under the threshold, or when the
-task leaves its slot.
+never resolves an open alarm. The service resolves one when the task's
+silence is back under its threshold: the task wrote an event, or a reload
+raised that phase's threshold above the silence. It also resolves one when the
+task leaves its slot. The resolution states the silence it measured; it never
+claims the task progressed.
 
 **Why not the claimant.** The detector never reads `claimant_run_id` or
 `heartbeat_at`. `TaskWorkflow._claimant_heartbeat_loop` runs as its own task

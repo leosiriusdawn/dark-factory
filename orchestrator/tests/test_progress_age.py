@@ -127,7 +127,7 @@ class TestMeasure:
         assert age.measured_from == resumed
         assert age.age_secs == 60.0
         assert age.silent_secs == 550.0
-        assert age.progressed is True
+        assert age.within_threshold is True
 
     async def test_a_phase_entered_before_the_slot_is_no_phase(self, slot_task):
         age = measure(
@@ -328,6 +328,21 @@ class TestResolution:
         resolved = rig.queue.get(l1.id)
         assert resolved.status == 'resolved'
         assert 'slot no longer held' in resolved.resolution
+
+    async def test_a_raised_threshold_resolves_the_alarm_without_claiming_progress(self, rig):
+        rig.enter_escalated()
+        rig.clock.at(_past(DEFAULTS.escalated_threshold_secs))
+        await rig.detector.run_pass()
+        [l1] = rig.pending()
+
+        raised = DEFAULTS.escalated_threshold_secs * 2
+        rig.settings = ProgressAgeConfig(escalated_threshold_secs=raised)
+        await rig.detector.run_pass()
+
+        resolution = rig.queue.get(l1.id).resolution
+        assert 'invocation_end (steward)' in resolution
+        assert f'under its {raised / 3600:.1f}h threshold in phase escalated' in resolution
+        assert 'resumed' not in resolution
 
 
 def _wrap(queue: EscalationQueue, esc_id: str, *members: Escalation) -> Escalation:
