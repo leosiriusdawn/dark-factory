@@ -1,0 +1,471 @@
+"""The schedule store and the snapshot read from it, over real sqlite and real git.
+
+Store contents are seeded only through state.py's public writers; the raw sqlite3 and byte
+writes below build the corrupt-store fixtures the unavailable reasons need.
+"""
+from __future__ import annotations
+
+import sqlite3
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from _merge_test_schedule_fixtures import SchedRepo, module_configs, tree_for
+from orchestrator.merge_test_schedule.state import (
+    ScheduleStore,
+    advance_cursor,
+    cache_guard_flags,
+    read_snapshot,
+    record_move,
+    record_verdict,
+)
+from shared.whole_tree_guard_family import WHOLE_TREE_GUARD_MARKER
+
+from orchestrator.config import ModuleConfig
+from orchestrator.flake_ledger import FlakeOccurrenceRow, FlakeVerdict
+from orchestrator.merge_test_schedule.git_reads import GitCli
+from orchestrator.merge_test_schedule.model import (
+    PRICED_CLASSES,
+    FileClass,
+    Mode,
+    ModelFit,
+    RunReason,
+    StartHazards,
+)
+from orchestrator.merge_test_schedule.plan import (
+    FileDecision,
+    FileState,
+    MergeTestSelection,
+    ScheduleSnapshot,
+    ScheduleUnavailable,
+    ScheduleUnavailableReason,
+    plan_selection,
+)
+from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
+
+pytestmark = pytest.mark.medium
+
+NOW = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+CONFIG = MergeTestScheduleConfig()
+
+
+
+def _test(name: str) -> str:
+    return f'def test_{name}():\n    pass\n'
+
+
+_TEST = _test('it')
+_GUARD = f'import pytest\npytestmark = pytest.mark.{WHOLE_TREE_GUARD_MARKER}\n\n\n{_TEST}'
+F = 'A/tests/test_a.py'
+G = 'A/tests/test_b.py'
+RG = 'tests/repo_guards/test_rg.py'
+_MODULES = ('A', 'tests/repo_guards')
+_FILES = {
+    F: _test('a'),
+    G: _test('b'),
+    'A/tests/conftest.py': '# conftest\n',
+    'A/src/a.py': 'X = 1\n',
+    RG: _test('rg'),
+    'uv.lock': 'lock\n',
+    'README.md': 'readme\n',
+}
+
+
+@pytest.fixture
+def repo(tmp_path) -> SchedRepo:
+    return SchedRepo.init(tmp_path / 'repo', _FILES)
+
+
+@pytest.fixture
+def git(repo) -> GitCli:
+    return GitCli(repo.root, 'main')
+
+
+@pytest.fixture
+def store(tmp_path) -> ScheduleStore:
+    return ScheduleStore(tmp_path / 's.db')
+
+
+async def _snapshot(
+    store, git, tree, *, flake_rows=(), in_flight_below=0, modules=_MODULES,
+    must_run=frozenset(), full_breadth=False, config=CONFIG,
+):
+    configs = module_configs(modules) if isinstance(modules, tuple) else modules
+    return await read_snapshot(
+        store, git, list(flake_rows), tree, in_flight_below, configs, must_run, full_breadth, NOW, config=config,
+    )
+
+
+async def _states(store, git, tree, **kwargs) -> dict[str, FileState]:
+    snapshot = await _snapshot(store, git, tree, **kwargs)
+    assert isinstance(snapshot, ScheduleSnapshot), snapshot
+    return {state.path: state for state in snapshot.files}
+
+
+async def _credit(store, tip, *paths, selection=None, run_key='r0'):
+    await record_verdict(
+        store, selection, {'A': frozenset(paths)}, tip_commit=tip, run_key=run_key, mode=Mode.LOG, now=NOW,
+    )
+
+
+async def _move(store, git, tip, run_key, *, members=1, moved_from=None, config=CONFIG):
+    return await record_move(
+        store, git, tip, members=members, run_key=run_key, mode=Mode.LOG, selection=None,
+        now=NOW, config=config, moved_from=moved_from,
+    )
+
+
+def _tip_above(repo: SchedRepo, files=None) -> str:
+    return repo.branch_commit(files or {'README.md': 'tip\n'})
+
+
+def _red(test_id: str, observed_at: datetime, verdict: FlakeVerdict = FlakeVerdict.fails_in_isolation):
+    return FlakeOccurrenceRow(
+        id=0, observed_at=observed_at.isoformat(), test_id=test_id, project_id='p', verdict=verdict.value,
+        call_site='merge', runner=None, merge_sha=None, task_id=None, psi_cpu_some10=None, detail='',
+    )
+
+
+def _selection(tip: str, run: dict[str, RunReason | None]) -> MergeTestSelection:
+    return MergeTestSelection(
+        tip_commit=tip, cursor=0, fit_id=1, enumeration_digest='d',
+        decisions=tuple(
+            FileDecision(path=path, cls=FileClass.REST, run=reason, value=-1.0, seconds=1.0)
+            for path, reason in sorted(run.items())
+        ),
+        trimmed=0,
+    )
+
+
+@pytest.mark.asyncio
+class TestColdStart:
+    async def test_no_store_file_is_every_file_uncovered_and_creates_nothing(self, repo, git, store):
+        root = repo.head()
+        tip = _tip_above(repo, {'B/tests/test_new.py': _TEST})
+
+        snapshot = await _snapshot(
+            store, git, tree_for(tip, root, members=2), must_run=frozenset({F}), full_breadth=True,
+        )
+
+        assert isinstance(snapshot, ScheduleSnapshot), snapshot
+        assert [state.path for state in snapshot.files] == [F, G, 'B/tests/test_new.py', RG]
+        assert all(state.uncovered_members is None and state.uncovered_moves is None for state in snapshot.files)
+        assert snapshot.cursor == 0
+        assert snapshot.new_members == 2
+        assert snapshot.tip_commit == tip
+        assert snapshot.must_run == frozenset({F})
+        assert snapshot.full_breadth is True
+        assert snapshot.taken_at == NOW
+        assert not store.path.exists()
+
+
+@pytest.mark.asyncio
+class TestCoverageAndMoves:
+    async def test_covered_at_the_root_is_this_tree_and_what_is_in_flight_below(self, repo, git, store):
+        root = repo.head()
+        await _credit(store, root, F)
+
+        states = await _states(store, git, tree_for(_tip_above(repo), root, members=2), in_flight_below=1)
+
+        assert states[F].uncovered_members == 2
+        assert states[F].uncovered_moves == 1
+        assert states[G].uncovered_members is None
+
+    async def test_rows_sharing_a_run_key_are_one_move_and_members_add_up(self, repo, git, store):
+        root0 = repo.head()
+        await _credit(store, root0, F)
+        for key in ('k1', 'k1', 'k2'):
+            await _move(store, git, repo.commit({'README.md': f'{key}{repo.head()}\n'}), key)
+        root = repo.head()
+
+        states = await _states(store, git, tree_for(_tip_above(repo), root))
+
+        assert states[F].uncovered_moves == 2
+        assert states[F].uncovered_members == 1 + 3
+
+    async def test_moved_from_an_unrecorded_head_is_one_move_with_no_run_key(self, repo, git, store):
+        root0 = repo.head()
+        await _credit(store, root0, F)
+        await _move(store, git, repo.commit({'README.md': '1\n'}), 'k1')
+        direct = repo.commit({'README.md': '2\n'})
+        await _move(store, git, repo.commit({'README.md': '3\n'}), 'k2', moved_from=direct)
+
+        states = await _states(store, git, tree_for(_tip_above(repo), repo.head()))
+
+        assert states[F].uncovered_moves == 3
+        assert states[F].uncovered_members == 1 + 3
+
+    async def test_moved_from_the_newest_recorded_tip_writes_no_extra_row(self, repo, git, store):
+        await _credit(store, repo.head(), F)
+        first = repo.commit({'README.md': '1\n'})
+        await _move(store, git, first, 'k1')
+        await _move(store, git, repo.commit({'README.md': '2\n'}), 'k2', moved_from=first)
+
+        states = await _states(store, git, tree_for(_tip_above(repo), repo.head()))
+
+        assert states[F].uncovered_moves == 2
+        assert states[F].uncovered_members == 1 + 2
+
+    async def test_direct_commits_above_the_newest_row_are_one_advance_and_one_request(self, repo, git, store):
+        await _credit(store, repo.head(), F)
+        await _move(store, git, repo.commit({'README.md': '1\n'}), 'k1')
+        repo.commit({'README.md': '2\n'})
+        repo.commit({'README.md': '3\n'})
+
+        states = await _states(store, git, tree_for(_tip_above(repo), repo.head()))
+
+        assert states[F].uncovered_moves == 2
+        assert states[F].uncovered_members == 1 + 1 + 1
+
+    async def test_coverage_deeper_than_the_history_cap_is_none(self, repo, git, store):
+        await _credit(store, repo.head(), F)
+        for n in range(3):
+            repo.commit({'README.md': f'{n}\n'})
+        tree = tree_for(_tip_above(repo), repo.head())
+
+        capped = await _states(store, git, tree, config=MergeTestScheduleConfig(history_cap_commits=3))
+        within = await _states(store, git, tree, config=MergeTestScheduleConfig(history_cap_commits=4))
+
+        assert capped[F].uncovered_members is None
+        assert capped[F].uncovered_moves is None
+        assert within[F].uncovered_members == 1 + 1
+
+    async def test_an_unlanded_tree_commit_covers_from_its_merge_base_with_the_root(self, repo, git, store):
+        await _credit(store, repo.head(), G)
+        await _move(store, git, repo.commit({'README.md': '1\n'}), 'k1')
+        side = repo.branch_commit({'README.md': 'side\n'})
+        await _credit(store, side, F, run_key='rs')
+        await _move(store, git, repo.commit({'README.md': '2\n'}), 'k2')
+
+        states = await _states(store, git, tree_for(_tip_above(repo), repo.head()))
+
+        assert states[F].uncovered_moves == 1
+        assert states[F].uncovered_members == 1 + 1
+        assert states[G].uncovered_moves == 2
+
+    async def test_a_tip_already_recorded_writes_no_second_row(self, repo, git, store):
+        await _credit(store, repo.head(), F)
+        moved = repo.commit({'README.md': '1\n'})
+        await _move(store, git, moved, 'k1')
+        await _move(store, git, moved, 'k9', members=5)
+
+        states = await _states(store, git, tree_for(_tip_above(repo), moved))
+
+        assert states[F].uncovered_moves == 1
+        assert states[F].uncovered_members == 1 + 1
+
+    async def test_a_verdict_credits_nothing_the_selection_left_out(self, repo, git, store):
+        root = repo.head()
+        selection = _selection(root, {F: RunReason.VALUE, G: None})
+        await _credit(store, root, F, G, selection=selection)
+
+        states = await _states(store, git, tree_for(_tip_above(repo), root))
+
+        assert states[F].uncovered_members == 1
+        assert states[G].uncovered_members is None
+
+
+@pytest.mark.asyncio
+class TestChanged:
+    async def test_a_file_the_tree_changes(self, repo, git, store):
+        root = repo.head()
+        await _credit(store, root, F, G)
+
+        states = await _states(store, git, tree_for(_tip_above(repo, {F: _test('a') + '# edit\n'}), root))
+
+        assert states[F].changed is True
+        assert states[G].changed is False
+
+    async def test_a_file_changed_on_main_since_its_covered_commit(self, repo, git, store):
+        await _credit(store, repo.head(), F, G)
+        root = repo.commit({F: _test('a') + '# on main\n'})
+
+        states = await _states(store, git, tree_for(_tip_above(repo), root))
+
+        assert states[F].changed is True
+        assert states[G].changed is False
+
+
+@pytest.mark.asyncio
+class TestHelpersAndRootInputs:
+    async def _after_direct(self, repo, git, store, files):
+        await _move(store, git, repo.commit({'README.md': '1\n'}), 'k1')
+        repo.commit(files)
+        return await _snapshot(store, git, tree_for(_tip_above(repo), repo.head()))
+
+    async def test_a_conftest_edit_in_an_unrecorded_advance_names_its_module(self, repo, git, store):
+        snapshot = await self._after_direct(repo, git, store, {'A/tests/conftest.py': '# edited\n'})
+        assert snapshot.helper_changed_modules == frozenset({'A'})
+
+    async def test_a_helper_module_under_tests_names_its_module(self, repo, git, store):
+        snapshot = await self._after_direct(repo, git, store, {'A/tests/helpers.py': 'H = 1\n'})
+        assert snapshot.helper_changed_modules == frozenset({'A'})
+
+    async def test_a_non_python_file_under_tests_forces_nothing(self, repo, git, store):
+        snapshot = await self._after_direct(repo, git, store, {'A/tests/data.json': '{}\n'})
+        assert snapshot.helper_changed_modules == frozenset()
+        assert snapshot.root_input_changed is False
+
+    async def test_a_helper_edit_the_lane_recorded_forces_nothing(self, repo, git, store):
+        await _move(store, git, repo.commit({'A/tests/conftest.py': '# by the lane\n'}), 'k1')
+
+        snapshot = await _snapshot(store, git, tree_for(_tip_above(repo), repo.head()))
+
+        assert snapshot.helper_changed_modules == frozenset()
+
+    async def test_a_root_input_changed_by_an_unrecorded_advance(self, repo, git, store):
+        snapshot = await self._after_direct(repo, git, store, {'uv.lock': 'relocked\n'})
+        assert snapshot.root_input_changed is True
+
+    async def test_a_root_input_changed_by_the_tree(self, repo, git, store):
+        root = repo.head()
+        snapshot = await _snapshot(store, git, tree_for(_tip_above(repo, {'uv.lock': 'tree\n'}), root))
+        assert snapshot.root_input_changed is True
+
+
+@pytest.mark.asyncio
+class TestGateOnlyAndGuard:
+    async def test_gate_only_is_a_file_under_a_gate_only_module(self, repo, git, store):
+        states = await _states(store, git, tree_for(_tip_above(repo), repo.head()))
+        assert states[RG].gate_only is True
+        assert states[F].gate_only is False
+
+    async def test_an_uncached_blob_is_a_guard_until_classified(self, repo, git, store):
+        root = repo.commit({G: _GUARD})
+        tip = _tip_above(repo)
+        tree = tree_for(tip, root)
+
+        before = await _states(store, git, tree)
+        classified = await cache_guard_flags(store, git, tip)
+        after = await _states(store, git, tree)
+
+        assert all(state.guard for state in before.values())
+        assert classified == 3
+        assert after[G].guard is True
+        assert after[F].guard is False
+        assert after[RG].guard is False
+
+    async def test_a_second_cache_pass_classifies_nothing_new(self, repo, git, store):
+        tip = repo.head()
+        assert await cache_guard_flags(store, git, tip) == 3
+        assert await cache_guard_flags(store, git, tip) == 0
+
+
+@pytest.mark.asyncio
+class TestLastRedAt:
+    @pytest.fixture
+    def tree(self, repo):
+        root = repo.commit({'B/tests/test_a.py': _TEST})
+        return tree_for(_tip_above(repo), root)
+
+    async def test_a_module_qualified_id_marks_that_module_only(self, git, store, tree):
+        red_at = NOW - timedelta(days=2)
+        states = await _states(store, git, tree, flake_rows=[_red('A::tests/test_a.py::t', red_at)])
+        assert states[F].last_red_at == red_at
+        assert states['B/tests/test_a.py'].last_red_at is None
+
+    async def test_a_module_relative_id_marks_every_candidate(self, git, store, tree):
+        red_at = NOW - timedelta(days=2)
+        states = await _states(store, git, tree, flake_rows=[_red('tests/test_a.py::t', red_at)])
+        assert states[F].last_red_at == red_at
+        assert states['B/tests/test_a.py'].last_red_at == red_at
+        assert states[G].last_red_at is None
+
+    async def test_a_repo_relative_id_and_the_newest_red_wins(self, git, store, tree):
+        older, newer = NOW - timedelta(days=9), NOW - timedelta(days=1)
+        rows = [_red(f'{G}::t', newer), _red(f'{G}::u', older)]
+        states = await _states(store, git, tree, flake_rows=rows)
+        assert states[G].last_red_at == newer
+
+    async def test_only_fails_in_isolation_rows_are_reds(self, git, store, tree):
+        rows = [
+            _red(f'{F}::t', NOW, FlakeVerdict.passes_in_isolation),
+            _red(f'{F}::t', NOW, FlakeVerdict.unconfirmable),
+        ]
+        states = await _states(store, git, tree, flake_rows=rows)
+        assert states[F].last_red_at is None
+
+
+@pytest.mark.asyncio
+class TestUnavailable:
+    async def _reason(self, store, git, tree, **kwargs) -> ScheduleUnavailableReason:
+        result = await _snapshot(store, git, tree, **kwargs)
+        assert isinstance(result, ScheduleUnavailable), result
+        assert result.detail
+        return result.reason
+
+    async def test_garbage_bytes_are_state_unreadable(self, repo, git, store):
+        store.path.write_bytes(b'this is not a database ' * 64)
+        reason = await self._reason(store, git, tree_for(_tip_above(repo), repo.head()))
+        assert reason is ScheduleUnavailableReason.STATE_UNREADABLE
+
+    async def test_a_directory_is_state_unreadable(self, repo, git, store):
+        store.path.mkdir()
+        reason = await self._reason(store, git, tree_for(_tip_above(repo), repo.head()))
+        assert reason is ScheduleUnavailableReason.STATE_UNREADABLE
+
+    async def test_a_cursor_that_is_not_a_number_is_cursor_unavailable(self, repo, git, store):
+        await advance_cursor(store)
+        with sqlite3.connect(store.path) as conn:
+            conn.execute("UPDATE rotation_cursor SET value = 'x' WHERE id = 1")
+        reason = await self._reason(store, git, tree_for(_tip_above(repo), repo.head()))
+        assert reason is ScheduleUnavailableReason.CURSOR_UNAVAILABLE
+
+    async def test_an_unknown_verified_commit_is_tip_unresolved(self, repo, git, store):
+        reason = await self._reason(store, git, tree_for('f' * 40, repo.head()))
+        assert reason is ScheduleUnavailableReason.TIP_UNRESOLVED
+
+    async def test_no_root_is_tip_unresolved(self, repo, git, store):
+        reason = await self._reason(store, git, tree_for(_tip_above(repo), None))
+        assert reason is ScheduleUnavailableReason.TIP_UNRESOLVED
+
+    async def test_no_module_is_no_module_plan(self, repo, git, store):
+        reason = await self._reason(store, git, tree_for(_tip_above(repo), repo.head()), modules=[])
+        assert reason is ScheduleUnavailableReason.NO_MODULE_PLAN
+
+    async def test_no_module_with_a_test_command_is_no_module_plan(self, repo, git, store):
+        tree = tree_for(_tip_above(repo), repo.head())
+        reason = await self._reason(store, git, tree, modules=[ModuleConfig(prefix='A')])
+        assert reason is ScheduleUnavailableReason.NO_MODULE_PLAN
+
+
+@pytest.mark.asyncio
+class TestCursor:
+    async def test_advance_counts_up_from_one_and_the_snapshot_reads_it(self, repo, git, store):
+        assert await advance_cursor(store) == 1
+        assert await advance_cursor(store) == 2
+        assert store.path.exists()
+
+        snapshot = await _snapshot(store, git, tree_for(_tip_above(repo), repo.head()))
+
+        assert isinstance(snapshot, ScheduleSnapshot), snapshot
+        assert snapshot.cursor == 2
+
+
+@pytest.mark.asyncio
+class TestRestart:
+    async def test_fresh_store_objects_over_one_file_give_equal_snapshots_and_selections(self, repo, git, tmp_path):
+        path = tmp_path / 's.db'
+        writer = ScheduleStore(path)
+        await _credit(writer, repo.head(), F)
+        await _move(writer, git, repo.commit({'README.md': '1\n'}), 'k1')
+        await advance_cursor(writer)
+        tip = _tip_above(repo, {G: _test('b') + '# edit\n'})
+        await cache_guard_flags(writer, git, tip)
+        tree = tree_for(tip, repo.head())
+
+        first = await _snapshot(ScheduleStore(path), git, tree)
+        second = await _snapshot(ScheduleStore(path), git, tree)
+
+        assert isinstance(first, ScheduleSnapshot), first
+        assert first == second
+        assert plan_selection(first, _fit(), CONFIG.schedule_params()) == plan_selection(
+            second, _fit(), CONFIG.schedule_params(),
+        )
+
+
+def _fit() -> ModelFit:
+    start = StartHazards(recent_red=1.9e-3, older_red=1.0e-4, guard=6.5e-6, rest=1.1e-6)
+    return ModelFit(
+        fit_id=1, fitted_at=NOW, full_run_seconds=1000.0, seconds={F: 2.0, G: 3.0}, flake_rate=None,
+        hazard={cls: start.for_class(cls) for cls in PRICED_CLASSES}, catches={cls: 0 for cls in PRICED_CLASSES},
+    )
