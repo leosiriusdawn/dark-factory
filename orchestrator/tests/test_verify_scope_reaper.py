@@ -299,6 +299,67 @@ esac
         assert not outcome.ok
         assert not pid_running(int(pid_file.read_text())), 'the timed-out child must be killed'
 
+    @pytest.mark.parametrize(
+        ('token', 'rc', 'stderr', 'bucket'),
+        [
+            ('inactive', 3, '', 'reaped'),
+            ('inactive', 4, 'Unit df-verify-x.scope could not be found.', 'reaped'),
+            ('failed', 3, '', 'reaped'),
+            ('active', 0, '', 'survivors'),
+            ('deactivating', 3, '', 'survivors'),
+            ('', 1, 'Failed to connect to bus', 'unconfirmed'),
+            ('banana', 0, '', 'unconfirmed'),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_is_active_token_decides_the_bucket(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        fake_systemctl: Path, fake_systemd_run: Path,
+        token: str, rc: int, stderr: str, bucket: str,
+    ) -> None:
+        unit = f'df-verify-{scope_tag_for(tmp_path)}-abc123abc123.scope'
+        print_token = f"echo '{token}'" if token else ':'
+        print_stderr = f"echo '{stderr}' >&2" if stderr else ':'
+        _script_systemctl(tmp_path, monkeypatch, f"""
+case "$2" in
+  list-units) echo '{unit} loaded active running Verify'; exit 0;;
+  is-active) {print_token}; {print_stderr}; exit {rc};;
+esac
+""")
+
+        report = await verify.reap_leftover_verify_scopes(tmp_path)
+
+        buckets = {
+            'reaped': report.reaped,
+            'survivors': report.survivors,
+            'unconfirmed': report.unconfirmed,
+        }
+        assert buckets == {
+            name: (unit,) if name == bucket else () for name in buckets
+        }, report
+
+    @pytest.mark.asyncio
+    async def test_unconfirmed_scope_is_warned_with_the_probe_failure(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        fake_systemctl: Path, fake_systemd_run: Path,
+    ) -> None:
+        unit = f'df-verify-{scope_tag_for(tmp_path)}-abc123abc123.scope'
+        _script_systemctl(tmp_path, monkeypatch, f"""
+case "$2" in
+  list-units) echo '{unit} loaded active running Verify'; exit 0;;
+  is-active) echo 'Failed to connect to bus' >&2; exit 1;;
+esac
+""")
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.verify'):
+            report = await verify.reap_leftover_verify_scopes(tmp_path)
+
+        assert unit not in report.reaped, report
+        assert any(
+            unit in m and 'Failed to connect to bus' in m for m in _warnings(caplog)
+        ), _warnings(caplog)
+
 
 def _script_systemctl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str) -> None:
     """Make the fake ``systemctl`` source *body* on each call (``$2`` is the
