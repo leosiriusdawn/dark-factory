@@ -48,6 +48,17 @@ class EventType(StrEnum):
     """Orchestrator event taxonomy."""
 
     # Agent invocations
+    # One per agent process.  Each turn field is present only on rows whose
+    # emitter sets it: TaskWorkflow._invoke sets all three, the steward turns
+    # and agentic_turns, dry_run_unblock none.  Turn fields:
+    #   turns: the CLI's num_turns, verbatim.  On a success, 1 + the tool
+    #     results; on error_max_turns, max_turns + 1.  Never compare it with a
+    #     cap.
+    #   agentic_turns: the model round-trips this process made, the quantity
+    #     --max-turns bounds; null when unknown or on a non-claude backend.
+    #   transcript_turns: the assistant records in the session transcript,
+    #     several per round-trip and cumulative across resumes.
+    # Definition: shared/src/shared/agentic_turns.py::count_agentic_turns.
     invocation_end = 'invocation_end'
     # Adaptive model routing (plans/adaptive-model-routing-prd.md, task γ) —
     # emitted once per LLM invocation by TaskWorkflow._invoke, immediately
