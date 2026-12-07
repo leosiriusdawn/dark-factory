@@ -288,8 +288,8 @@ def build_eval_env() -> dict[str, str]:
 
     WHY THE VAR IS SET RATHER THAN LEFT UNSET. Unsetting it would also
     resolve to the shared pool, since ``dark-factory-orchestrator.yaml``
-    declares ``accounts_file:
-    "${USAGE_ACCOUNTS_FILE:/home/leo/src/dark-factory/config/usage-accounts.yaml}"``.
+    declares ``accounts_file: "${USAGE_ACCOUNTS_FILE:config/usage-accounts.yaml}"``,
+    a relative path ``UsageCapConfig`` anchors at the checkout ``shared`` is imported from.
     ``PROJECT_ROOT`` is the checkout this launcher ships in, so a run
     launched from a worktree (which needs ``RUNPOD_TOOLKIT_PATH`` set)
     rosters that checkout's tracked file and
