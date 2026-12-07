@@ -121,6 +121,7 @@ from fused_memory.services.classification_fallback_alarm import (
     journal_params,
 )
 from fused_memory.services.completion_claim_gate import UNVERIFIED_CLAIM_TAG
+from fused_memory.services.corroboration_commentary import is_corroboration_commentary
 from fused_memory.services.durable_queue import (
     DeadLetterEvent,
     DurableWriteQueue,
@@ -2778,9 +2779,10 @@ class MemoryService:
                     None,
                 )
                 for edge in edges
+                if not is_corroboration_commentary(getattr(edge, 'fact', None))
             ]
-
-            await self.durable_queue.enqueue_batch(batch)
+            if batch:
+                await self.durable_queue.enqueue_batch(batch)
 
         await self._refresh_entity_summaries_from_result(result, group_id=envelope.group_id)
 
@@ -3012,7 +3014,7 @@ class MemoryService:
         declared_referents: list[dict] | None = None,
         defer_transient_mem0_failure: bool = True,
     ) -> AddMemoryResponse:
-        """Lightweight classified write — skip extraction pipeline.
+        """Classified write: the Graphiti-primary leg enqueues a full Graphiti extraction, the Mem0-primary leg writes Mem0 directly.
 
         ``unverified_claim`` (task 4715) is a LABEL set by the tool-layer
         completion-claim gate, never a rejection: the write lands either way.

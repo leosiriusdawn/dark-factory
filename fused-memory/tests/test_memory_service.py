@@ -9,7 +9,11 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from _corroboration_specimens import MIGRATION_PREMISE_COMMENTARY, TASK_ID_FINDING_COMMENTARY
+from _episode_identity_fixtures import BACKEND_METHODS, quiet_graphiti
 from _fm_helpers import (
+    MockAddEpisodeResult,
+    MockEdge,
     _make_rate_limit_error,
     make_insufficient_quota_error,
     make_transient_rate_limit_error,
@@ -1060,6 +1064,65 @@ class TestExecuteGraphitiWrite:
         assert call_kwargs.get('uuid') is None
 
 
+def _quiet_identity_backend(graphiti: MagicMock) -> None:
+    """Give *graphiti* quiet_graphiti's empty answer for every identity-pass backend method."""
+    quiet = quiet_graphiti()
+    for name in BACKEND_METHODS:
+        setattr(graphiti, name, getattr(quiet, name))
+
+
+class TestCorroborationCommentaryWritePath:
+    """A Graphiti write's minted corroboration commentary is removed inside the queued write."""
+
+    @pytest.mark.asyncio
+    async def test_a_decisions_and_rationale_memory_write_runs_the_commentary_pass(self, service):
+        await service.add_memory(
+            content=(
+                "Decompose of the referent PRD: the task_id '3105' corroborates the finding "
+                'recorded for task 5080; task 5081 records the decision to verify referents '
+                'at write time.'
+            ),
+            category='decisions_and_rationale',
+            project_id='test',
+        )
+        [(value, _)] = enqueued(service.durable_queue.enqueue)
+        _quiet_identity_backend(service.graphiti)
+        service.graphiti.add_episode = AsyncMock(return_value=MockAddEpisodeResult(
+            edges=[
+                MockEdge(fact=TASK_ID_FINDING_COMMENTARY, uuid='e-corr', episodes=['ep-df'],
+                         source_node_uuid='n-3105', target_node_uuid='n-5080'),
+                MockEdge(fact='Task 5081 verifies referents at write time.',
+                         uuid='e-hold', episodes=['ep-df'],
+                         source_node_uuid='n-5081', target_node_uuid='n-ref'),
+            ],
+            episode=types.SimpleNamespace(uuid='ep-df'),
+        ))
+
+        await service._execute_graphiti_write(value)
+
+        service.graphiti.bulk_remove_edges.assert_awaited_once_with(['e-corr'], group_id='test')
+
+    @pytest.mark.asyncio
+    async def test_an_episode_write_runs_the_commentary_pass(self, service):
+        await service.add_episode(
+            content=f'Consolidation of the autopilot_video graph: {MIGRATION_PREMISE_COMMENTARY}',
+            project_id='test',
+        )
+        [(value, _)] = enqueued(service.durable_queue.enqueue)
+        _quiet_identity_backend(service.graphiti)
+        service.graphiti.add_episode = AsyncMock(return_value=MockAddEpisodeResult(
+            edges=[
+                MockEdge(fact=MIGRATION_PREMISE_COMMENTARY, uuid='e-corr', episodes=['ep-av'],
+                         source_node_uuid='n-652', target_node_uuid='n-655'),
+            ],
+            episode=types.SimpleNamespace(uuid='ep-av'),
+        ))
+
+        await service._execute_graphiti_write(value)
+
+        service.graphiti.bulk_remove_edges.assert_awaited_once_with(['e-corr'], group_id='test')
+
+
 class TestDurableWriteDispatcher:
     @pytest.mark.asyncio
     async def test_routes_episode_write_to_graphiti(self, service):
@@ -1149,6 +1212,35 @@ class TestDualWriteCallback:
         """None result → no enqueue."""
         await service._dual_write_callback(episode_write(), None)
         service.durable_queue.enqueue_batch.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_corroboration_commentary_is_not_copied_into_mem0(self, service):
+        result = MockAddEpisodeResult(entity_edges=[
+            MockEdge(fact=MIGRATION_PREMISE_COMMENTARY),
+            MockEdge(fact='Redis uses port 6379'),
+        ])
+
+        await service._dual_write_callback(episode_write(), result)
+
+        assert [fact.fact_text for fact in _enqueued_facts(service.durable_queue.enqueue_batch)] == [
+            'Redis uses port 6379',
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_commentary_only_result_enqueues_nothing_but_still_refreshes_its_endpoints(
+        self, service,
+    ):
+        service.graphiti.refresh_entity_summary = AsyncMock(return_value={})
+        result = MockAddEpisodeResult(entity_edges=[
+            MockEdge(fact=MIGRATION_PREMISE_COMMENTARY,
+                     uuid='e-corr', source_node_uuid='n-652', target_node_uuid='n-655'),
+        ])
+
+        await service._dual_write_callback(episode_write(), result)
+
+        service.durable_queue.enqueue_batch.assert_not_called()
+        refreshed = [call.args[0] for call in service.graphiti.refresh_entity_summary.await_args_list]
+        assert refreshed == ['n-652', 'n-655']
 
 
 class TestDualWriteCallbackTemporalContext:
