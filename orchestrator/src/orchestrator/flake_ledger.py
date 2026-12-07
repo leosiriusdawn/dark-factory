@@ -20,9 +20,9 @@ Three tables in the project's existing ``data/orchestrator/runs.db``:
 Living in the shared ``orchestrator`` package, on a DB every client project already
 has, is what hands this facility to all 8 projects with ZERO provisioning: the tables
 appear on first write via ``CREATE TABLE IF NOT EXISTS``, with no migration to sequence
-(§5.2).  The one schema change past §5.3 is a guarded additive column,
-``flake_debt.owner_assigned_at`` (task 13188), which :func:`_open` adds to an older
-ledger.
+(§5.2).  The one schema change past the original §5.3 schema is a guarded additive
+column, ``flake_debt.owner_assigned_at`` (task 13188), which :func:`_open` adds to an
+older ledger.
 
 TWO BINDING CONTRACTS, both machine-checked:
 
