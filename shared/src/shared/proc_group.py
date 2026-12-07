@@ -300,6 +300,11 @@ def _display_cmdline(entry: Path) -> str:
     return argv
 
 
+def process_cmdline(pid: int) -> str:
+    """The display argv of *pid*: ``?`` unreadable, ``(empty)`` no argv, truncated."""
+    return _display_cmdline(_PROC_ROOT / str(pid))
+
+
 def _snapshot_process_group_unsafe(pgid: int) -> str:
     """Implement snapshot_process_group; may raise — caller wraps in try/except."""
     if pgid <= 0:
