@@ -3862,6 +3862,63 @@ class GitOps:
         finally:
             await remove_tree(path, ignore_errors=True)
 
+    async def reclaim_leaked(self, kind: WorktreeKind) -> tuple[Path, ...]:
+        """Remove every *kind* worktree under worktree_base that no live process owns.
+
+        Liveness is the ``<name>.lock`` flock :meth:`ephemeral_worktree` holds
+        for its whole lifetime and takes before its ``git worktree add`` (the
+        same lock warm-lane-gc.sh tests), so an entry whose lock this call wins
+        has no owner. Such an entry gets :meth:`_remove_ephemeral_worktree`'s
+        scoped remove (never a prune, DD5), and its lock file is unlinked while
+        still held once the tree is confirmed absent. An orphan ``.lock`` with
+        no tree counts as an entry. Returns the entries reclaimed; one entry's
+        failure is a WARNING and never raised.
+        """
+        reclaimed: list[Path] = []
+        for path in self._entries_of_kind(kind):
+            try:
+                if await self._reclaim_if_unowned(path, kind):
+                    reclaimed.append(path)
+            except Exception:
+                logger.warning(
+                    'reclaim_leaked(%s): could not reclaim %s', kind.name, path, exc_info=True,
+                )
+        return tuple(reclaimed)
+
+    def _entries_of_kind(self, kind: WorktreeKind) -> list[Path]:
+        """The worktree paths of *kind* under worktree_base, named by a tree or by its lone lock."""
+        base = self.worktree_base
+        if not base.is_dir():
+            return []
+        names = {
+            entry.name.removesuffix('.lock')
+            for entry in base.iterdir()
+            if entry.name.startswith(kind.value)
+        }
+        return [base / name for name in sorted(names)]
+
+    async def _reclaim_if_unowned(self, path: Path, kind: WorktreeKind) -> bool:
+        lock_path = lane_lock_path(path)
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return False
+            if path.exists() or path.is_symlink():
+                await self._remove_ephemeral_worktree(path, kind)
+            if not path_confirmed_absent(path):
+                logger.warning(
+                    'reclaim_leaked(%s): %s survived its removal; keeping %s',
+                    kind.name, path, lock_path,
+                )
+                return False
+            os.unlink(lock_path)
+            logger.info('reclaim_leaked(%s): removed %s, which no live process owned', kind.name, path)
+            return True
+        finally:
+            os.close(lock_fd)
+
     def pool_in_use(self) -> bool:
         """True iff a warm or spec lane pool is configured on this host (task 2099).
 
