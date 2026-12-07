@@ -11,12 +11,8 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
 
-from fused_memory.maintenance._utils import maintenance_stores
-
-if TYPE_CHECKING:
-    from fused_memory.services.memory_service import MemoryService
+from fused_memory.maintenance._utils import MaintenanceStores, maintenance_stores
 
 logger = logging.getLogger(__name__)
 
@@ -54,18 +50,16 @@ class ZombieEdgeVerifier:
     """Verifies and optionally deletes zombie Graphiti edges by UUID.
 
     Args:
-        backend: A GraphitiBackend instance (must be initialized before use),
-            read to verify which edges exist.
-        memory_service: The MemoryService built over *backend*; found edges
-            are deleted through its journaled remove_edges.
+        stores: The opened stores of one operator run. Its graph backend is
+            read to verify which edges exist, and its service, built over
+            that same backend, deletes the found ones through its journaled
+            remove_edges.
     """
 
-    def __init__(
-        self, backend, group_id: str = 'dark_factory', *, memory_service: MemoryService,
-    ) -> None:
-        self.backend = backend
+    def __init__(self, stores: MaintenanceStores, group_id: str = 'dark_factory') -> None:
+        self.backend = stores.graphiti
         self.group_id = group_id
-        self.memory_service = memory_service
+        self.memory_service = stores.service
 
     async def verify(self, uuids: list[str]) -> VerifyResult:
         """Check which UUIDs exist as edges in FalkorDB (read-only).
@@ -76,7 +70,8 @@ class ZombieEdgeVerifier:
         Returns:
             VerifyResult with found/missing UUID lists and deleted=0.
         """
-        found = await self.backend.check_edges_by_uuid(uuids)
+        edges = await self.backend.get_edges_by_uuids(uuids, group_id=self.group_id)
+        found = [edge['uuid'] for edge in edges]
         found_set = set(found)
         missing = [u for u in uuids if u not in found_set]
         logger.info(
@@ -140,8 +135,7 @@ async def run_verify_zombie_edges(
     This is the CLI-callable entrypoint. It:
     1. Loads FusedMemoryConfig (honouring CONFIG_PATH env var or config_path arg).
     2. Opens the stores through maintenance_stores.
-    3. Creates a ZombieEdgeVerifier over the stores' graph backend and service
-       and runs cleanup().
+    3. Creates a ZombieEdgeVerifier over the stores and runs cleanup().
     4. Closes all resources in a finally block.
 
     Args:
@@ -163,7 +157,7 @@ async def run_verify_zombie_edges(
         )
 
     async with maintenance_stores(config_path) as stores:
-        verifier = ZombieEdgeVerifier(backend=stores.graphiti, memory_service=stores.service)
+        verifier = ZombieEdgeVerifier(stores)
         result = await verifier.cleanup(uuids=uuids, dry_run=dry_run)
         logger.info(
             'run_verify_zombie_edges complete: found=%d, missing=%d, deleted=%d, dry_run=%s',

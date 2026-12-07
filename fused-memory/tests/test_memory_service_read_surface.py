@@ -363,9 +363,19 @@ def _callee_name(call: ast.expr) -> str | None:
     return None
 
 
+def _annotates_maintenance_stores(annotation: ast.expr | None) -> bool:
+    if isinstance(annotation, ast.Constant):
+        return annotation.value == 'MaintenanceStores'
+    return annotation is not None and _dotted(annotation).rsplit('.', 1)[-1] == 'MaintenanceStores'
+
+
 def _maintenance_stores_bindings(tree: ast.Module) -> set[str]:
-    """Names bound by ``with maintenance_stores(...) as <name>``: MaintenanceStores, not a service."""
-    return {
+    """Names holding a MaintenanceStores, not a service.
+
+    Those bound by ``with maintenance_stores(...) as <name>``, and parameters
+    annotated ``MaintenanceStores``.
+    """
+    with_bound = {
         item.optional_vars.id
         for node in ast.walk(tree)
         if isinstance(node, (ast.With, ast.AsyncWith))
@@ -373,6 +383,12 @@ def _maintenance_stores_bindings(tree: ast.Module) -> set[str]:
         if _callee_name(item.context_expr) == 'maintenance_stores'
         and isinstance(item.optional_vars, ast.Name)
     }
+    annotated = {
+        node.arg
+        for node in ast.walk(tree)
+        if isinstance(node, ast.arg) and _annotates_maintenance_stores(node.annotation)
+    }
+    return with_bound | annotated
 
 
 def backend_reach_sites(tree: ast.Module, rel: str) -> list[tuple[str, int]]:
@@ -543,6 +559,14 @@ class TestBoundary16SeededFixtures:
             async def run():
                 async with maintenance_stores() as stores:
                     return stores.graphiti
+        """)
+        assert backend_reach_sites(tree, 'maintenance/seeded.py') == []
+
+    def test_a_parameter_annotated_maintenance_stores_is_not_flagged(self, tmp_path):
+        tree = _parse(tmp_path, """
+            class Manager:
+                def __init__(self, stores: MaintenanceStores) -> None:
+                    self.backend = stores.graphiti
         """)
         assert backend_reach_sites(tree, 'maintenance/seeded.py') == []
 

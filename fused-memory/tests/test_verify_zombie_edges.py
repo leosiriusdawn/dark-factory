@@ -6,7 +6,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import pytest_asyncio
 from _fm_helpers import pydantic_spec
+from _graph_access_fake import FakeGraphAccess
 from _journal_rows import journal_rows
+from _maintenance_stores_over import maintenance_stores_over
 
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.maintenance.verify_zombie_edges import (
@@ -25,11 +27,16 @@ async def journal(tmp_path):
     await j.close()
 
 
+def _edge_row(edge_uuid: str) -> list:
+    return [edge_uuid, 'fact', 'a', 'b', [], True]
+
+
 @pytest.fixture
 def backend(make_backend, mock_config):
-    """A graph backend where u1 and u2 exist as edges and u3 does not."""
-    backend = make_backend(mock_config)
-    backend.check_edges_by_uuid = AsyncMock(return_value=['u1', 'u2'])
+    """A graph backend whose real edge read finds u1 and u2 in group 'test', and not u3."""
+    raw = MagicMock()
+    raw.ro_query = AsyncMock(return_value=MagicMock(result_set=[_edge_row('u1'), _edge_row('u2')]))
+    backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': raw}))
     backend.bulk_remove_edges = AsyncMock(return_value=2)
     return backend
 
@@ -37,7 +44,7 @@ def backend(make_backend, mock_config):
 @pytest.fixture
 def verifier(build_memory_service, mock_config, backend, journal):
     service = build_memory_service(mock_config, graphiti=backend, write_journal=journal)
-    return ZombieEdgeVerifier(backend, group_id='test', memory_service=service)
+    return ZombieEdgeVerifier(maintenance_stores_over(mock_config, service, journal), group_id='test')
 
 
 class TestZombieEdgeVerifierDeletesThroughTheService:
@@ -103,7 +110,5 @@ class TestRunVerifyZombieEdgesDelegation:
                 config_path='/tmp/config.yaml',
             )
 
-        mock_verifier_cls.assert_called_once_with(
-            backend=fake_stores.stores.graphiti, memory_service=mock_service,
-        )
+        mock_verifier_cls.assert_called_once_with(fake_stores.stores)
         assert result is mock_result
