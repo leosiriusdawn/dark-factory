@@ -1679,22 +1679,9 @@ def create_mcp_server(
 
     @mcp.custom_route('/health', methods=['GET'])
     async def health_check(request: Request) -> JSONResponse:
-        import asyncio
-
-        graphiti_ok = False
-        mem0_ok = False
-        try:
-            async with asyncio.timeout(5):
-                await memory_service.graphiti.list_graphs()
-                graphiti_ok = True
-        except Exception:
-            pass
-        try:
-            async with asyncio.timeout(5):
-                await memory_service.mem0.list_projects()
-                mem0_ok = True
-        except Exception:
-            pass
+        inventory = await memory_service.store_inventory(timeout_seconds=5)
+        graphiti_ok = inventory.graph_ids is not None
+        mem0_ok = inventory.mem0_projects is not None
 
         ok = graphiti_ok and mem0_ok
         # Additive machine-readable in-flight full-cycle signal (task 2703 δ):

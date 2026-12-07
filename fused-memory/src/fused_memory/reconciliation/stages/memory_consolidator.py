@@ -1026,14 +1026,14 @@ class MemoryConsolidator(BaseStage):
             )
 
         # 2. Mem0 memories (recent)
-        from fused_memory.models.scope import Scope
-        scope = Scope(project_id=self.project_id)
         try:
-            all_memories = await self.memory.mem0.get_all(scope, limit=self.memory_limit)
+            all_memories = await self.memory.list_memories(
+                project_id=self.project_id, limit=self.memory_limit,
+            )
             results = all_memories.get('results') if isinstance(all_memories, dict) else None
             if not isinstance(results, list):
                 logger.warning(
-                    "mem0.get_all returned malformed/absent 'results' key; "
+                    "list_memories returned malformed/absent 'results' key; "
                     "treating as empty. got: %s",
                     repr(all_memories)[:200],
                 )
@@ -1041,7 +1041,7 @@ class MemoryConsolidator(BaseStage):
             mem0_memories = results
         except Exception:
             logger.warning(
-                "mem0.get_all raised an exception; treating as empty memories.",
+                "list_memories raised an exception; treating as empty memories.",
                 exc_info=True,
             )
             mem0_memories = []

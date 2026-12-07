@@ -1643,9 +1643,8 @@ class ReconciliationHarness:
             group_id: The graph to check (a project id).
 
         Returns:
-            A `summarize_index_health()` record, or None when the graphiti
-            backend is unavailable, the graph does not exist yet, or the read
-            failed.  None means UNKNOWN — never a synthesised healthy record.
+            A `summarize_index_health()` record, or None when the graph does
+            not exist yet or the read failed.  None means UNKNOWN — never a synthesised healthy record.
 
         Raises:
             IndexRecordShapeError: `CALL db.indexes()` returned a record shape α
@@ -1654,11 +1653,8 @@ class ReconciliationHarness:
                 a fully-provisioned graph as entirely un-provisioned and file a
                 bogus escalation.
         """
-        graphiti = getattr(self.memory, 'graphiti', None)
-        if graphiti is None:
-            return None
         try:
-            records = await graphiti.list_indices(group_id=group_id)
+            records = await self.memory.list_graph_indices(project_id=group_id)
         except Exception as exc:
             # Decide graph-absence STRUCTURALLY, never by matching FalkorDB's
             # error wording (D2).  A registered project with no graph yet (D6
@@ -1667,13 +1663,17 @@ class ReconciliationHarness:
             # reporting the full expected set as missing would file an
             # escalation an operator cannot act on.
             try:
-                if group_id not in await graphiti.list_graphs():
-                    return None
+                inventory = await self.memory.store_inventory()
+                graph_ids, probe_error = inventory.graph_ids, inventory.graphiti_error
             except Exception as probe_exc:
+                graph_ids, probe_error = None, str(probe_exc)
+            if graph_ids is None:
                 logger.warning(
                     f'_check_index_health could not determine whether graph '
-                    f'{group_id!r} exists after a failed read: {probe_exc}'
+                    f'{group_id!r} exists after a failed read: {probe_error}'
                 )
+                return None
+            if group_id not in graph_ids:
                 return None
             logger.warning(
                 f'_check_index_health failed for group_id={group_id!r}: {exc}'
@@ -1686,7 +1686,7 @@ class ReconciliationHarness:
         # would emit two identical records per project per cycle forever (the
         # third being the stage report's).  Read failures above ARE logged here:
         # those facts exist nowhere else, since this method degrades them to a
-        # None the caller cannot distinguish from "no graphiti backend".
+        # None the caller cannot distinguish from "no graph yet".
         return summarize_index_health(
             normalize_index_records(records), expected_index_set()
         )

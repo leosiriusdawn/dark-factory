@@ -253,7 +253,7 @@ async def sweep_stale_status_snapshot_edges(
     """Enumerate valid status-snapshot edges and invalidate the stale ones.
 
     Enumerates ALL currently-valid Graphiti edges for *project_id* via
-    ``memory_service.graphiti.enumerate_all_valid_edges``, extracts the task
+    ``memory_service.enumerate_valid_edges``, extracts the task
     ids each edge asserts, cross-references those ids' CURRENT status via
     ``taskmaster.get_statuses``, and invalidates
     (``memory_service.update_edge(..., invalid_at=...)``) every edge
@@ -264,8 +264,9 @@ async def sweep_stale_status_snapshot_edges(
     ``_MAX_SUPERSEDE_WRITES_PER_CYCLE``.
 
     Args:
-        memory_service: Object exposing ``.graphiti.enumerate_all_valid_edges``,
-            ``.update_edge`` and ``.add_memory``.
+        memory_service: Object exposing ``.enumerate_valid_edges``,
+            ``.enumerate_valid_edges_mentioning``, ``.update_edge`` and
+            ``.add_memory``.
         taskmaster: Object exposing ``.get_statuses``. A falsy value (e.g.
             unavailable backend) short-circuits to all-zero stats.
         project_id: Graphiti group_id to enumerate and invalidate within.
@@ -276,7 +277,7 @@ async def sweep_stale_status_snapshot_edges(
         now: Invalidation timestamp; defaults to ``datetime.now(UTC)``.
         log: Logger to use (default: this module's logger).
 
-    Best-effort: an exception from ``enumerate_all_valid_edges``,
+    Best-effort: an exception from ``enumerate_valid_edges``,
     ``get_statuses`` or ``update_edge`` is caught, logged and tallied into
     ``stats['errors']``. An enumeration or cross-reference failure ends this
     cycle's sweep and returns the stats so far; an ``update_edge`` failure
@@ -390,17 +391,16 @@ async def _read_corpus(
     §"Read completeness".
     """
     method = (
-        'enumerate_all_valid_edges' if task_id is None
+        'enumerate_valid_edges' if task_id is None
         else 'enumerate_valid_edges_mentioning'
     )
     paged = None
     try:
-        graphiti = memory_service.graphiti
         if task_id is None:
-            grouped, paged = await graphiti.enumerate_all_valid_edges(group_id=project_id)
+            grouped, paged = await memory_service.enumerate_valid_edges(project_id=project_id)
         else:
-            grouped, paged = await graphiti.enumerate_valid_edges_mentioning(
-                str(task_id), group_id=project_id,
+            grouped, paged = await memory_service.enumerate_valid_edges_mentioning(
+                str(task_id), project_id=project_id,
             )
         apply_incompleteness_policy(
             paged,

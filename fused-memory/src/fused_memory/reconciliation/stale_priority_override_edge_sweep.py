@@ -382,7 +382,7 @@ async def sweep_stale_priority_override_edges(
     """Enumerate valid priority-override edges and invalidate the stale ones.
 
     Enumerates ALL currently-valid Graphiti edges for *project_id* via
-    ``memory_service.graphiti.enumerate_all_valid_edges`` (a deterministic bulk
+    ``memory_service.enumerate_valid_edges`` (a deterministic bulk
     query — never the LLM's semantic search), lexically extracts each edge's
     single subject task_id, reads LIVE override state via *read_live*, and
     invalidates (``memory_service.update_edge(..., invalid_at=...)``) every
@@ -390,8 +390,8 @@ async def sweep_stale_priority_override_edges(
     edge's live ``ttl_until`` has elapsed.
 
     Args:
-        memory_service: Object exposing ``.graphiti.enumerate_all_valid_edges``
-            and ``.update_edge``.
+        memory_service: Object exposing ``.enumerate_valid_edges`` and
+            ``.update_edge``.
         project_id: Graphiti group_id to enumerate and invalidate within.
         project_root: Project root whose ``scheduler_overrides.db`` supplies
             live override state.
@@ -467,8 +467,8 @@ async def sweep_stale_priority_override_edges(
     # are never swallowed. A STRUCTURAL incompleteness lands in that same
     # handler by design — see the policy call below. (task 4386)
     try:
-        grouped, paged = await memory_service.graphiti.enumerate_all_valid_edges(
-            group_id=project_id,
+        grouped, paged = await memory_service.enumerate_valid_edges(
+            project_id=project_id,
         )
         # Recorded BEFORE the policy is applied, and the ordering is
         # load-bearing: apply_incompleteness_policy RAISES on a structural
@@ -486,7 +486,7 @@ async def sweep_stale_priority_override_edges(
         # through this sweep's injected ``log`` — and the sweep proceeds.
         apply_incompleteness_policy(
             paged,
-            method='enumerate_all_valid_edges',
+            method='enumerate_valid_edges',
             group_id=project_id,
             returned_count=len(grouped),
             noun='entities',
@@ -497,7 +497,7 @@ async def sweep_stale_priority_override_edges(
         raise
     except Exception:
         log.exception(
-            'stale_priority_override_edge_sweep: enumerate_all_valid_edges failed '
+            'stale_priority_override_edge_sweep: enumerate_valid_edges failed '
             'for group_id=%s',
             project_id,
         )

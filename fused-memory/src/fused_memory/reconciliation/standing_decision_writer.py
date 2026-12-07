@@ -394,8 +394,8 @@ async def write_entity_standing_decision(
 
     # Decision-time edge-count fingerprint — loud-fail (no row) on a sampling
     # error rather than persisting a poisoned count.
-    edges = await memory_service.graphiti.get_valid_edges_for_node(
-        entity_uuid, group_id=project_id
+    edges = await memory_service.valid_edges_for_node(
+        entity_uuid, project_id=project_id
     )
     edge_count_at_decision = len(edges)
 

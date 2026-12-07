@@ -2481,8 +2481,8 @@ async def _sweep_entity_standing_decision_growth(
 
         # Sample the live edge count — a fetch failure leaves the row ACTIVE.
         try:
-            edges = await memory_service.graphiti.get_valid_edges_for_node(
-                row.entity_uuid, group_id=project_id
+            edges = await memory_service.valid_edges_for_node(
+                row.entity_uuid, project_id=project_id
             )
             live = len(edges)
         except Exception:
