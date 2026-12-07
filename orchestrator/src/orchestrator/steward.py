@@ -176,6 +176,7 @@ class TaskSteward:
         self._session_reported_total_usd: float | None = None
         self._stopped = False
         self._task: asyncio.Task | None = None
+        self._escalation_in_hand: str | None = None
         # The four guards below are restart-durable and TTL-bounded (task
         # 5352), keyed by (TASK, escalation id): one file per task under
         # <project_root>/data/orchestrator/guards/<guard>/<task_id>.json, so a
@@ -251,6 +252,11 @@ class TaskSteward:
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
+
+    @property
+    def escalation_in_hand(self) -> str | None:
+        """The id of the escalation whose handling is in progress, or None while idle."""
+        return self._escalation_in_hand
 
     async def start(self) -> None:
         """Start the steward event loop as a background asyncio.Task."""
@@ -393,7 +399,11 @@ class TaskSteward:
                     self._log_capped_idle_once()
                     await asyncio.sleep(1)
                     continue
-                await self._handle_escalation(escalation)
+                self._escalation_in_hand = escalation.id
+                try:
+                    await self._handle_escalation(escalation)
+                finally:
+                    self._escalation_in_hand = None
                 self._capped_idle_logged = False  # a live escalation ends the idle state
                 loop_error_count = 0  # reset on a clean iteration
             except asyncio.CancelledError:
