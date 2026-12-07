@@ -65,6 +65,20 @@ test:
 | sleep | `time.sleep`, `asyncio.sleep` | `medium` at 50 ms or more; nothing below |
 | walk | `os.walk`, `Path.walk`, `Path.rglob`, `Path.glob('**…')`, recursive `glob.glob`/`iglob` | nothing under the temp root or an interpreter prefix; `medium` in the repo; `host` anywhere else |
 
+Every row is an entry point of `df_pytest_interception.py`, the one
+interception layer that this raiser and the verify-result cache's per-test
+observer both listen to. Each entry point is wrapped once per process, the
+first time a listener asks for its kind, and never unwrapped: a test that calls
+`listen` installs the wrappers of its kinds for the rest of that worker's
+session, and a monkeypatch active at that moment is captured as the original.
+Arguments that do not bind to an entry point's signature are left for the
+original to refuse; any other parser failure propagates. A call made on a
+thread while the layer parses a call or runs any listener there (any plugin's
+bookkeeping) is delivered to no one. A call nested inside an entry point of the
+same kind is part of that call: `subprocess.run` is one spawn, not also the
+`os.posix_spawn` inside it. A new entry point is added once, as a row of that
+layer's table (`df_pytest_interception.py::_ENTRY_POINTS`).
+
 A program that cannot run, a path that names no executable file, costs a
 spawn: `medium`. A toolchain or host name that resolves, through the spawn's
 `PATH` or as given, to a file under the temp root is a fake, and is `medium`
@@ -92,13 +106,11 @@ Stated residuals, which the raiser does not see:
 - multiprocessing's spawn and forkserver contexts;
 - traversals built on `os.scandir`, such as `shutil.copytree`, `shutil.rmtree`,
   `os.fwalk` and hand-written `iterdir` recursion;
-- `open()` and reads outside the worktree, which the verify-result cache's
-  per-test observer ζ1 (`df_verify_cache_plugin.py`, the `repo_state` mark)
-  owns. That observer installs its own per-item patches over the same entry
-  points rather than sharing this module's layer; merging the two is follow-up
-  work. Meanwhile this module resolves a spawned program's PATH through
-  `os.stat` and `os.access` bound at import, so the observer never charges
-  that lookup to the test.
+- `open()`, existence probes and directory listings, which the verify-result
+  cache's per-test observer ζ1 (`df_verify_cache_plugin.py`, the `repo_state`
+  mark) owns; it listens to the same layer. This module resolves a spawned
+  program's PATH through `os.stat` and `os.access` bound at import, so a test's
+  fake of either does not steer that search.
 
 ## Fixtures
 
@@ -121,11 +133,13 @@ requesting `first_party_tree` reads as `medium`: "one shared parsed tree".
 ## Observing what a test is charged
 
 `add_item_observer(config, factory)`, called from `pytest_configure` after
-`arm_cost_class_enforcement`, feeds every costful call charged to a test to the
-observer `factory(item)` made for that test, with the phase or fixture the call
-came through, before enforcement sees it. The census is the first such
-observer, and so far the only one: the verify-result cache's observer ζ1 does
-not use this seam.
+`arm_cost_class_enforcement`, feeds the classified costful calls charged to
+one test on its own thread to the observer `factory(item)` made for that test,
+each with its `via` (the phase or fixture it came through), before enforcement
+sees it. The census uses it. The verify-result cache's observer ζ1 listens to
+`df_pytest_interception.py` directly instead: it keys raw paths, cwd, env and
+addresses, and attributes work a test hands to a thread or the event loop by
+walking frames. A new entry point belongs in that layer's table, not here.
 
 ## Keeping large and host off the gate
 
