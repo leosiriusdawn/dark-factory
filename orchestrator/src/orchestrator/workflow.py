@@ -17302,7 +17302,8 @@ class TaskWorkflow:
         computed a more precise diff itself.  ``None`` (the default) leaves
         the existing ``_merge_sha``-derived behaviour unchanged.
 
-        Returns ``WorkflowOutcome.DONE`` on success. If the persistence layer
+        Returns ``WorkflowOutcome.DONE`` on success, after flushing the
+        deferred review-suggestion queue (task 12181). If the persistence layer
         rejects the write, routes to ``_mark_blocked(escalate_to_human=True)``
         (returning its BLOCKED/ESCALATED outcome) instead of reporting a
         phantom DONE.
@@ -17369,6 +17370,8 @@ class TaskWorkflow:
                 escalate_to_human=True,
             )
         self._enter_phase(WorkflowState.DONE)
+        if self.artifacts is not None and self.artifacts.read_deferred_suggestions():
+            await self._flush_deferred_suggestions(await self._reviewed_tip())
         return WorkflowOutcome.DONE
 
     async def _discovered_landing_sha(
