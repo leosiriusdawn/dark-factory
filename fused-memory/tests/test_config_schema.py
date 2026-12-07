@@ -2327,6 +2327,41 @@ class TestQueueConfigTransientErrorFields:
             QueueConfig(max_attempts=10, transient_max_attempts=5)
 
 
+class TestQueueConfigAttemptBudgetCap:
+    """Task 12974: a queued write that overruns its attempt budget gets double
+    the budget next time, up to write_timeout_max_seconds."""
+
+    def test_default_cap_is_480s_and_not_below_the_base(self):
+        cfg = QueueConfig()
+        assert cfg.write_timeout_max_seconds == 480.0
+        assert cfg.write_timeout_max_seconds >= cfg.write_timeout_seconds
+
+    def test_a_cap_below_the_base_is_rejected_naming_both(self):
+        with pytest.raises(ValidationError, match='60') as excinfo:
+            QueueConfig(write_timeout_seconds=120, write_timeout_max_seconds=60)
+        assert '120' in str(excinfo.value)
+
+    def test_a_cap_equal_to_the_base_is_accepted(self):
+        cfg = QueueConfig(write_timeout_seconds=120, write_timeout_max_seconds=120)
+        assert cfg.write_timeout_max_seconds == cfg.write_timeout_seconds
+
+    def test_deployed_config_sets_the_cap_to_the_shipped_default(self, monkeypatch):
+        yaml_path = Path(__file__).resolve().parent.parent / 'config' / 'config.yaml'
+        assert 'write_timeout_max_seconds' in yaml_path.read_text(encoding='utf-8')
+        for var in (
+            'QUEUE_WRITE_TIMEOUT',
+            'QUEUE_WRITE_TIMEOUT_MAX',
+            'QUEUE__WRITE_TIMEOUT_SECONDS',
+            'QUEUE__WRITE_TIMEOUT_MAX_SECONDS',
+        ):
+            monkeypatch.delenv(var, raising=False)
+        monkeypatch.setenv('CONFIG_PATH', str(yaml_path))
+
+        cfg = FusedMemoryConfig()
+
+        assert cfg.queue.write_timeout_max_seconds == QueueConfig().write_timeout_max_seconds
+
+
 class TestSummaryRebuildConfigDefaults:
     """Task 1958: SummaryRebuildConfig is the scheduled staleness backstop
     (fix (b), follow-up to task 1949's best-effort post-ingestion refresh).
