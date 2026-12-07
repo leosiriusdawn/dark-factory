@@ -210,6 +210,8 @@ from orchestrator.merge_lane.gates import (
 from orchestrator.merge_lane.landed_outbox import LandedRow, MergeProvenance
 from orchestrator.merge_lane.landing_evidence import (
     DependencyLanding,
+    DependencySkip,
+    DependencySkipReason,
     LandingReason,
     LandingVerdict,
     file_unattributed_landing_escalation,
@@ -8535,6 +8537,7 @@ class TaskWorkflow:
         metadata = self.task.get('metadata') or {}
         branch = f'{self.config.git.branch_prefix}{self.task_id}'
         parent = review_suggestion_parent(metadata)
+        dependency_landings, dependency_skips = await self._ledger_dependency_landings()
         verdict = await validate_reported_landing(
             self.git_ops, self.task_id, branch,
             reported_sha=commit,
@@ -8544,7 +8547,8 @@ class TaskWorkflow:
             review_parent_branch=(
                 None if parent is None else f'{self.config.git.branch_prefix}{parent}'
             ),
-            dependency_landings=await self._ledger_dependency_landings(),
+            dependency_landings=dependency_landings,
+            dependency_skips=dependency_skips,
         )
         if not verdict.accepted or verdict.evidence_sha is None:
             return await self._hold_unattributed_already_done(
@@ -8602,8 +8606,10 @@ class TaskWorkflow:
         self._enter_phase(WorkflowState.DONE)
         return WorkflowOutcome.DONE
 
-    async def _ledger_dependency_landings(self) -> tuple[DependencyLanding, ...]:
-        """The done dependencies' landings offered to attribute a flake-ledger debt task's report.
+    async def _ledger_dependency_landings(
+        self,
+    ) -> tuple[tuple[DependencyLanding, ...], tuple[DependencySkip, ...]]:
+        """The done dependencies' landings offered to a flake-ledger debt task's report, and the others' skips.
 
         Only a task the ledger owns is offered any, because a wrong closure
         re-opens its debt row on the test's next failure
@@ -8611,26 +8617,32 @@ class TaskWorkflow:
         dependency are read live.
         """
         if debt_test_of(self.task.get('metadata') or {}) is None:
-            return ()
+            return (), ()
         record = await self.scheduler.get_task(self.task_id)
         if record is None:
-            return ()
-        landings = [
-            await self._done_dependency_landing(str(dep_id))
+            return (), ()
+        offers = await asyncio.gather(*(
+            self._done_dependency_landing(str(dep_id))
             for dep_id in record.get('dependencies') or []
-        ]
-        return tuple(landing for landing in landings if landing is not None)
+        ))
+        return (
+            tuple(offer for offer in offers if isinstance(offer, DependencyLanding)),
+            tuple(offer for offer in offers if isinstance(offer, DependencySkip)),
+        )
 
-    async def _done_dependency_landing(self, dep_id: str) -> DependencyLanding | None:
-        """*dep_id*'s landing and own declarations, read live; None unless it is done with a full-sha landing."""
+    async def _done_dependency_landing(self, dep_id: str) -> DependencyLanding | DependencySkip:
+        """*dep_id*'s landing and own declarations, read live, unless it is not done with a full-sha landing."""
         dependency = await self.scheduler.get_task(dep_id)
-        status = None if dependency is None else dependency.get('status')
-        if dependency is None or status != 'done':
+        if dependency is None:
+            logger.info('Task %s: dependency %s offers no landing: it is unreadable', self.task_id, dep_id)
+            return DependencySkip(dep_id, DependencySkipReason.unreadable, None)
+        status = dependency.get('status')
+        if status != 'done':
             logger.info(
-                'Task %s: dependency %s offers no landing: its status reads back %r, not done',
+                'Task %s: dependency %s offers no landing: its status is %r, not done',
                 self.task_id, dep_id, status,
             )
-            return None
+            return DependencySkip(dep_id, DependencySkipReason.not_done, status)
         landing = resolving_commit(dependency)
         if not is_valid_sha_40(landing):
             logger.info(
@@ -8638,7 +8650,7 @@ class TaskWorkflow:
                 'is not a full sha',
                 self.task_id, dep_id, landing,
             )
-            return None
+            return DependencySkip(dep_id, DependencySkipReason.no_landing_sha, status)
         metadata = dependency.get('metadata') or {}
         return DependencyLanding(
             dep_id, landing, tuple(_declared_files(metadata)), declared_checks(metadata).checks,

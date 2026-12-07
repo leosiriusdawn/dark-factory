@@ -25,6 +25,8 @@ from _workflow_helpers import _make_git_ops
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.landing_evidence import (
     DependencyLanding,
+    DependencySkip,
+    DependencySkipReason,
     LandingMethod,
     LandingReason,
     LandingVerdict,
@@ -46,6 +48,7 @@ async def _report(
     declared_files: Sequence[str] = (),
     delivered_checks: Sequence[dict[str, Any]] = (),
     review_parent_branch: str | None = None,
+    dependency_skips: Sequence[DependencySkip] = (),
 ) -> LandingVerdict:
     return await validate_reported_landing(
         git_ops, '10349', 'task/10349',
@@ -55,6 +58,7 @@ async def _report(
         delivered_checks_enabled=True,
         review_parent_branch=review_parent_branch,
         dependency_landings=dependency_landings,
+        dependency_skips=dependency_skips,
     )
 
 
@@ -178,6 +182,23 @@ class TestDependencyAttribution:
 
         assert verdict.accepted is True
         assert verdict.probe['attribution_basis'] == 'dependency_landing'
+
+    async def test_the_skipped_dependencies_are_recorded_beside_the_refusal(
+        self, scene: DependencyScene,
+    ) -> None:
+        verdict = await _report(
+            _make_git_ops(scene.root), scene.dep_work, dependency_landings=(),
+            dependency_skips=(
+                DependencySkip('48', DependencySkipReason.not_done, 'cancelled'),
+                DependencySkip('49', DependencySkipReason.unreadable, None),
+            ),
+        )
+
+        assert verdict.reason == LandingReason.no_attribution
+        assert verdict.probe['dependency_skips'] == [
+            {'task_id': '48', 'reason': 'not_done', 'status': 'cancelled'},
+            {'task_id': '49', 'reason': 'unreadable', 'status': None},
+        ]
 
     async def test_no_dependency_offered_keeps_todays_refusal(
         self, scene: DependencyScene,

@@ -1238,9 +1238,22 @@ class TestHandleAlreadyDoneReportThroughADoneDependency:
         outcome = await f.wf._handle_already_done_report()
 
         _assert_held_behind_one_provenance_l1(f, queue, outcome)
+        get_task.assert_not_awaited()
+
+    async def test_a_task_record_that_reads_back_unreadable_is_offered_no_dependency(
+        self, tmp_path: Path,
+    ):
+        f, queue, get_task = self._arrange(tmp_path)
+        get_task.side_effect = {'50': None}.get
+
+        outcome = await f.wf._handle_already_done_report()
+
+        _assert_held_behind_one_provenance_l1(f, queue, outcome)
         assert call('48') not in get_task.await_args_list
 
-    async def test_a_dependency_that_is_not_done_attributes_nothing(self, tmp_path: Path):
+    async def test_a_dependency_that_is_not_done_attributes_nothing_and_says_so(
+        self, tmp_path: Path,
+    ):
         cancelled = {
             **_done_dependency('48', files=['pkg/fix.py'], landing=_DEP_LANDING),
             'status': 'cancelled',
@@ -1249,7 +1262,10 @@ class TestHandleAlreadyDoneReportThroughADoneDependency:
 
         outcome = await f.wf._handle_already_done_report()
 
-        _assert_held_behind_one_provenance_l1(f, queue, outcome)
+        esc = _assert_held_behind_one_provenance_l1(f, queue, outcome)
+        assert "'dependency_skips': [{'task_id': '48', 'reason': " in esc.detail
+        assert 'not_done' in esc.detail
+        assert "'status': 'cancelled'" in esc.detail
 
     async def test_a_commit_touching_none_of_the_dependencys_files_holds_and_says_why(
         self, tmp_path: Path,
@@ -1261,18 +1277,20 @@ class TestHandleAlreadyDoneReportThroughADoneDependency:
         esc = _assert_held_behind_one_provenance_l1(f, queue, outcome)
         assert 'dependency_attribution' in esc.detail
 
-    @pytest.mark.parametrize('dependency', [
-        pytest.param(None, id='unreadable'),
+    @pytest.mark.parametrize(('dependency', 'skip_reason'), [
+        pytest.param(None, 'unreadable', id='unreadable'),
         pytest.param(
             {'id': '48', 'status': 'done', 'metadata': {'files': ['pkg/fix.py']}},
+            'no_landing_sha',
             id='no-done-provenance',
         ),
         pytest.param(
-            _done_dependency('48', files=['pkg/fix.py'], landing='abc'), id='malformed-landing',
+            _done_dependency('48', files=['pkg/fix.py'], landing='abc'), 'no_landing_sha',
+            id='malformed-landing',
         ),
     ])
-    async def test_a_dependency_with_no_usable_landing_attributes_nothing(
-        self, tmp_path: Path, dependency: dict | None,
+    async def test_a_dependency_with_no_usable_landing_attributes_nothing_and_says_why(
+        self, tmp_path: Path, dependency: dict | None, skip_reason: str,
     ):
         f, queue, get_task = self._arrange(tmp_path)
         records = {
@@ -1283,7 +1301,9 @@ class TestHandleAlreadyDoneReportThroughADoneDependency:
 
         outcome = await f.wf._handle_already_done_report()
 
-        _assert_held_behind_one_provenance_l1(f, queue, outcome)
+        esc = _assert_held_behind_one_provenance_l1(f, queue, outcome)
+        assert 'dependency_skips' in esc.detail
+        assert skip_reason in esc.detail
 
 
 @pytest.mark.asyncio

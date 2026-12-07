@@ -1604,8 +1604,8 @@ def _new_probe(
     *extra* carries each producer's own seeds — ``upstream_ref`` for
     :func:`branch_work_landed`, ``effect_check_sha`` and
     ``delivered_checks_state`` for :func:`validate_landing_evidence` (plus
-    ``declared_files``, ``review_parent_branch`` and ``dependency_landings``
-    for :func:`validate_reported_landing`).  They
+    ``declared_files``, ``review_parent_branch``, ``dependency_landings`` and
+    ``dependency_skips`` for :func:`validate_reported_landing`).  They
     stay per-producer rather than being unioned here: a key seeded for a
     producer that never writes it would read as "measured, and absent" when
     the truth is "never asked".
@@ -2428,6 +2428,23 @@ class DependencyLanding:
             )
 
 
+class DependencySkipReason(enum.StrEnum):
+    #: The dependency's record read back as absent or failed.
+    unreadable = 'unreadable'
+    not_done = 'not_done'
+    #: Done, but its ``done_provenance.commit`` is missing or not a full sha.
+    no_landing_sha = 'no_landing_sha'
+
+
+@dataclass(frozen=True)
+class DependencySkip:
+    """A dependency that offered no landing, why, and its status as read back (None when unreadable)."""
+
+    task_id: str
+    reason: DependencySkipReason
+    status: str | None
+
+
 async def _attribute_reported_commit(
     git_ops: GitOps,
     reported_sha: str,
@@ -2617,6 +2634,7 @@ async def validate_reported_landing(
     delivered_checks_enabled: bool,
     review_parent_branch: str | None,
     dependency_landings: Sequence[DependencyLanding],
+    dependency_skips: Sequence[DependencySkip] = (),
 ) -> LandingVerdict:
     """Validate an agent-REPORTED landing of *task_id* at *reported_sha*.
 
@@ -2650,6 +2668,8 @@ async def validate_reported_landing(
     is *review_parent_branch*: the branch of the task whose review spawned
     this one, None for every other task; and *dependency_landings*: the done
     dependencies' landings offered to attribute the report, empty when none.
+    *dependency_skips* only records, in the probe, why each other dependency
+    offered nothing, so a held task's L1 says so.
     """
     method = LandingMethod.reported_claim
     probe = _new_probe(
@@ -2660,6 +2680,9 @@ async def validate_reported_landing(
         review_parent_branch=review_parent_branch,
         dependency_landings=[
             {'task_id': d.task_id, 'landing_commit': d.landing_commit} for d in dependency_landings
+        ],
+        dependency_skips=[
+            {'task_id': d.task_id, 'reason': d.reason, 'status': d.status} for d in dependency_skips
         ],
     )
     probe['citation'] = reported_sha
