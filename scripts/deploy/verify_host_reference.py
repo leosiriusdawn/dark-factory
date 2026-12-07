@@ -109,7 +109,7 @@ class FactDifference:
 
 @dataclass(frozen=True)
 class Reference:
-    """The workstation's facts under the daemon's environment, which rows judge against, and under this shell's."""
+    """The workstation's facts under the daemon's environment, which is the reference, and under this shell's."""
 
     daemon_source: str
     daemon: EnvironmentFacts
@@ -130,6 +130,5 @@ def difference_lines(reference: Reference) -> list[str]:
     differences = reference.differences()
     if not differences:
         return []
-    header = (f'reference: rows judge against the daemon environment ({reference.daemon_source}); '
-              'this shell differs:')
+    header = f'reference: taken from the daemon environment ({reference.daemon_source}); this shell differs:'
     return [header, *(f'  {d.fact}: daemon {d.daemon!r}, this shell {d.shell!r}' for d in differences)]

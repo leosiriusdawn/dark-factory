@@ -78,6 +78,13 @@ class TestTheKnobNamesTheDaemonProcess:
         assert str(pid) in str(raised.value)
         assert KNOB in str(raised.value)
 
+    def test_a_process_with_an_empty_environ_is_refused(self) -> None:
+        reference = _reference()
+        with stand_in_daemon({}) as pid, pytest.raises(reference.DaemonEnvironmentUnread) as raised:
+            reference.read_daemon_environment({KNOB: str(pid)}, inspect=_never_inspect)
+        assert str(pid) in str(raised.value)
+        assert KNOB in str(raised.value)
+
     def test_a_knob_that_is_not_a_pid_is_refused(self) -> None:
         reference = _reference()
         with pytest.raises(reference.DaemonEnvironmentUnread) as raised:

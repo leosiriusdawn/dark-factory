@@ -95,12 +95,16 @@ hosts:
             capture_output=True, text=True, timeout=CLI_TIMEOUT, check=False,
         )
 
-    def rows(self, **env: str) -> tuple[int, dict[str, dict[str, Any]]]:
+    def report(self, **env: str) -> tuple[int, dict[str, Any]]:
         proc = self.check('box', '--roster', str(self.roster), '--json', **env)
         assert 'Traceback' not in proc.stderr, proc.stderr
         report = json.loads(proc.stdout)
         assert report['host'] == 'box'
-        return proc.returncode, {row['requirement']: row for row in report['rows']}
+        return proc.returncode, report
+
+    def rows(self, **env: str) -> tuple[int, dict[str, dict[str, Any]]]:
+        returncode, report = self.report(**env)
+        return returncode, {row['requirement']: row for row in report['rows']}
 
 
 @pytest.fixture
@@ -265,16 +269,16 @@ def test_the_reference_is_the_daemons_environment_not_the_calling_shells(host: H
     daemon_path = f'{fake_tool(host.tmp / "daemon-bin", "node", "v22.23.4").parent}:{host.env["PATH"]}'
     with stand_in_daemon({**host.env, 'PATH': daemon_path}) as daemon_pid:
         overrides = {'PATH': shell_path, DAEMON_PID_ENV: str(daemon_pid)}
-        _, rows = host.rows(**overrides)
-        report = json.loads(host.check('box', '--roster', str(host.roster), '--json', **overrides).stdout)
+        _, report = host.report(**overrides)
         table = host.check('box', '--roster', str(host.roster), **overrides).stdout
-    toolchain = rows['toolchain']
+    (toolchain,) = [row for row in report['rows'] if row['requirement'] == 'toolchain']
     assert 'node v22.x' in toolchain['needed']
     assert 'v26' not in toolchain['needed']
     assert toolchain['verdict'] == 'fail'
     assert 'node v26.14.0' in toolchain['observed'].split('; ')
-    assert 'v22.23.4' in table
-    assert 'v26.14.0' in table
+    (difference,) = [line for line in table.splitlines() if 'node_version' in line]
+    assert 'v22.23.4' in difference
+    assert 'v26.14.0' in difference
     assert report['reference']['daemon']['node_version'] == 'v22.23.4'
     assert report['reference']['shell']['node_version'] == 'v26.14.0'
 
