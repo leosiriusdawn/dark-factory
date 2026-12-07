@@ -26,7 +26,7 @@ import json
 from collections.abc import AsyncIterator, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -38,7 +38,7 @@ from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
 from orchestrator import verify
-from orchestrator.config import ModuleConfig, OrchestratorConfig, load_config
+from orchestrator.config import ModuleConfig, OrchestratorConfig, apply_reload, load_config
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.flake_debt_drain import (
     DebtResolutionSweep,
@@ -46,6 +46,7 @@ from orchestrator.flake_debt_drain import (
     ResolutionPassReport,
     run_drain_pass,
 )
+from orchestrator.flake_health import FlakeHealthSweep, HealthPassReport
 from orchestrator.flake_ledger import (
     DebtRow,
     DueRow,
@@ -168,6 +169,16 @@ def _materialize(worktree: Path) -> Path:
     return worktree
 
 
+class _VirtualClock:
+    """The health sweep's clock, set by each tick."""
+
+    def __init__(self) -> None:
+        self.now = datetime.now(UTC)
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
 @dataclasses.dataclass(frozen=True)
 class ProbeWorktree:
     """One ``GitOps.ephemeral_worktree`` request: what kind, pinned where, seeded how."""
@@ -200,6 +211,10 @@ class FlakeBoundaryScene:
         self.queue = queue
         self.client = FakeLedgerTaskClient()
         self.resolution_sweep = DebtResolutionSweep()
+        self.health_clock = _VirtualClock()
+        #: Built once for the scene's lifetime, as the harness builds it: a reload reaches
+        #: it through the config each tick reads, never through a rebuild.
+        self.health_sweep = FlakeHealthSweep(clock=self.health_clock)
         self.merge_wt = merge_wt
         self.task_wt = task_wt
         self.probe_wt = probe_wt
@@ -379,6 +394,26 @@ class FlakeBoundaryScene:
         return await self.resolution_sweep.run_pass(
             self.ledger, self.config.fused_memory.project_id, task_client=self.client,
         )
+
+    # -- ledger health -----------------------------------------------------
+
+    async def health_tick(self, at: datetime) -> HealthPassReport | None:
+        """One harness tick of the health sweep at *at*, reading the scene's live
+        ``flake_ledger`` settings, as ``harness.py::Harness._run_flake_ledger_health_tick``
+        reads them."""
+        self.health_clock.now = at
+        return await self.health_sweep.run_tick(
+            self.ledger, self.config.fused_memory.project_id, self.config.flake_ledger,
+            task_client=self.client, escalation_queue=self.queue, filing_claimant_run_id=None,
+        )
+
+    def reload(self, **flake_ledger_leaves: object) -> dict[str, Any]:
+        """Rewrite the yaml's ``flake_ledger`` block with *flake_ledger_leaves* and
+        hot-apply it to the live config, as ``reload_config`` does."""
+        document = yaml.safe_load(self.config_path.read_text())
+        document['flake_ledger'] = {**document['flake_ledger'], **flake_ledger_leaves}
+        self.config_path.write_text(yaml.safe_dump(document))
+        return apply_reload(self.config, load_config(self.config_path))
 
     def block_ledger(self) -> None:
         """Make the ledger unwritable: a directory where its database belongs fails every
