@@ -4,8 +4,10 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import pytest_asyncio
 from _fm_helpers import extract_params, pydantic_spec
 from _graph_access_fake import FakeGraphAccess
+from _journal_rows import journal_rows
 
 from fused_memory.backends.graphiti_client import GraphitiBackend
 from fused_memory.config.schema import FusedMemoryConfig
@@ -15,6 +17,24 @@ from fused_memory.maintenance.cleanup_stale_edges import (
     EdgeOutsideWindowError,
     run_cleanup,
 )
+from fused_memory.services.write_journal import WriteJournal
+
+
+@pytest_asyncio.fixture
+async def journal(tmp_path):
+    j = WriteJournal(tmp_path / 'wj_cleanup_stale_edges')
+    await j.initialize()
+    yield j
+    await j.close()
+
+
+@pytest.fixture
+def service_over(build_memory_service, mock_config, journal):
+    """callable(backend) -> a real MemoryService over *backend*, journaling to *journal*."""
+    def _factory(backend):
+        return build_memory_service(mock_config, graphiti=backend, write_journal=journal)
+
+    return _factory
 
 # ---------------------------------------------------------------------------
 # step-1: GraphitiBackend.query_edges_by_time_range
@@ -184,13 +204,13 @@ class TestCleanupManager:
     """CleanupManager orchestrates find_stale_edges + bulk_remove_edges."""
 
     @pytest.mark.asyncio
-    async def test_find_stale_edges_delegates_to_backend(self, mock_config, make_backend):
+    async def test_find_stale_edges_delegates_to_backend(self, mock_config, make_backend, service_over):
 
         backend = make_backend(mock_config)
         backend.query_edges_by_time_range = AsyncMock(return_value=[
             {'uuid': 'u1', 'fact': 'f1', 'name': 'n1', 'valid_at': '2026-03-22T17:51:00', 'invalid_at': None},
         ])
-        manager = CleanupManager(backend, group_id='test')
+        manager = CleanupManager(backend, group_id='test', memory_service=service_over(backend))
         result = await manager.find_stale_edges(
             start='2026-03-22T17:50:00', end='2026-03-22T18:15:00'
         )
@@ -202,7 +222,7 @@ class TestCleanupManager:
         assert result[0]['uuid'] == 'u1'
 
     @pytest.mark.asyncio
-    async def test_cleanup_queries_and_deletes(self, mock_config, make_backend):
+    async def test_cleanup_queries_and_deletes(self, mock_config, make_backend, service_over):
 
         edge_details = [
             {'uuid': 'u1', 'fact': 'f1', 'name': 'n1', 'valid_at': '2026-03-22T17:51:00', 'invalid_at': None},
@@ -211,7 +231,7 @@ class TestCleanupManager:
         backend = make_backend(mock_config)
         backend.query_edges_by_time_range = AsyncMock(return_value=edge_details)
         backend.bulk_remove_edges = AsyncMock(return_value=2)
-        manager = CleanupManager(backend, group_id='test')
+        manager = CleanupManager(backend, group_id='test', memory_service=service_over(backend))
         result = await manager.cleanup(
             start='2026-03-22T17:50:00', end='2026-03-22T18:15:00'
         )
@@ -221,7 +241,7 @@ class TestCleanupManager:
         backend.bulk_remove_edges.assert_awaited_once_with(['u1', 'u2'], group_id='test')
 
     @pytest.mark.asyncio
-    async def test_dry_run_queries_but_does_not_delete(self, mock_config, make_backend):
+    async def test_dry_run_queries_but_does_not_delete(self, mock_config, make_backend, service_over):
 
         edge_details = [
             {'uuid': 'u1', 'fact': 'f1', 'name': 'n1', 'valid_at': '2026-03-22T17:51:00', 'invalid_at': None},
@@ -229,7 +249,7 @@ class TestCleanupManager:
         backend = make_backend(mock_config)
         backend.query_edges_by_time_range = AsyncMock(return_value=edge_details)
         backend.bulk_remove_edges = AsyncMock(return_value=0)
-        manager = CleanupManager(backend, group_id='test')
+        manager = CleanupManager(backend, group_id='test', memory_service=service_over(backend))
         result = await manager.cleanup(
             start='2026-03-22T17:50:00', end='2026-03-22T18:15:00', dry_run=True
         )
@@ -239,12 +259,12 @@ class TestCleanupManager:
         backend.bulk_remove_edges.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_cleanup_empty_result(self, mock_config, make_backend):
+    async def test_cleanup_empty_result(self, mock_config, make_backend, service_over):
 
         backend = make_backend(mock_config)
         backend.query_edges_by_time_range = AsyncMock(return_value=[])
         backend.bulk_remove_edges = AsyncMock(return_value=0)
-        manager = CleanupManager(backend, group_id='test')
+        manager = CleanupManager(backend, group_id='test', memory_service=service_over(backend))
         result = await manager.cleanup(
             start='2026-03-22T17:50:00', end='2026-03-22T18:15:00'
         )
@@ -262,10 +282,10 @@ def _edge(edge_uuid: str, valid_at: str | None) -> dict:
     return {'uuid': edge_uuid, 'fact': 'f', 'name': 'n', 'valid_at': valid_at, 'invalid_at': None}
 
 
-def _manager_over(backend, edges: list[dict]) -> CleanupManager:
+def _manager_over(backend, edges: list[dict], service_over) -> CleanupManager:
     backend.query_edges_by_time_range = AsyncMock(return_value=edges)
     backend.bulk_remove_edges = AsyncMock(return_value=len(edges))
-    return CleanupManager(backend, group_id='test')
+    return CleanupManager(backend, group_id='test', memory_service=service_over(backend))
 
 
 class TestCleanupRefusesEdgesOutsideTheWindow:
@@ -273,13 +293,13 @@ class TestCleanupRefusesEdgesOutsideTheWindow:
 
     @pytest.mark.asyncio
     async def test_cleanup_deletes_nothing_when_the_read_returns_an_edge_after_the_window(
-        self, mock_config, make_backend,
+        self, mock_config, make_backend, service_over,
     ):
         backend = make_backend(mock_config)
         manager = _manager_over(backend, [
             _edge('u1', '2026-03-22T17:51:00'),
             _edge('u9', '2026-03-22T19:00:00'),
-        ])
+        ], service_over)
 
         with pytest.raises(EdgeOutsideWindowError) as excinfo:
             await manager.cleanup(start=_START, end=_END)
@@ -290,12 +310,12 @@ class TestCleanupRefusesEdgesOutsideTheWindow:
             assert expected in message
 
     @pytest.mark.asyncio
-    async def test_dry_run_refuses_too(self, mock_config, make_backend):
+    async def test_dry_run_refuses_too(self, mock_config, make_backend, service_over):
         backend = make_backend(mock_config)
         manager = _manager_over(backend, [
             _edge('u1', '2026-03-22T17:51:00'),
             _edge('u9', '2026-03-22T19:00:00'),
-        ])
+        ], service_over)
 
         with pytest.raises(EdgeOutsideWindowError):
             await manager.cleanup(start=_START, end=_END, dry_run=True)
@@ -303,13 +323,13 @@ class TestCleanupRefusesEdgesOutsideTheWindow:
     @pytest.mark.parametrize('valid_at', ['2026-03-22T17:49:59', None])
     @pytest.mark.asyncio
     async def test_an_edge_before_start_or_without_valid_at_is_refused(
-        self, valid_at, mock_config, make_backend,
+        self, valid_at, mock_config, make_backend, service_over,
     ):
         backend = make_backend(mock_config)
         manager = _manager_over(backend, [
             _edge('u1', '2026-03-22T17:51:00'),
             _edge('u0', valid_at),
-        ])
+        ], service_over)
 
         with pytest.raises(EdgeOutsideWindowError):
             await manager.cleanup(start=_START, end=_END)
@@ -317,9 +337,9 @@ class TestCleanupRefusesEdgesOutsideTheWindow:
         backend.bulk_remove_edges.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_edges_on_either_bound_are_deleted(self, mock_config, make_backend):
+    async def test_edges_on_either_bound_are_deleted(self, mock_config, make_backend, service_over):
         backend = make_backend(mock_config)
-        manager = _manager_over(backend, [_edge('u-start', _START), _edge('u-end', _END)])
+        manager = _manager_over(backend, [_edge('u-start', _START), _edge('u-end', _END)], service_over)
 
         result = await manager.cleanup(start=_START, end=_END)
 
@@ -327,29 +347,75 @@ class TestCleanupRefusesEdgesOutsideTheWindow:
         assert result.edges_deleted == 2
 
 
+class TestCleanupDeletesThroughTheService:
+    """The delete is MemoryService.remove_edges: one journaled row carrying the reason."""
+
+    @pytest.mark.asyncio
+    async def test_a_delete_journals_one_remove_edges_row_with_its_reason(
+        self, mock_config, make_backend, service_over, journal,
+    ):
+        backend = make_backend(mock_config)
+        manager = _manager_over(
+            backend, [_edge('u1', _START), _edge('u2', _END)], service_over,
+        )
+
+        result = await manager.cleanup(start=_START, end=_END)
+
+        assert result.edges_deleted == 2
+        (row,) = await journal_rows(journal, 'remove_edges')
+        assert row['success'] == 1
+        assert row['project_id'] == 'test'
+        assert row['params'] == {'uuids': ['u1', 'u2'], 'reason': 'cleanup_stale_edges'}
+
+    @pytest.mark.asyncio
+    async def test_a_dry_run_journals_nothing(
+        self, mock_config, make_backend, service_over, journal,
+    ):
+        backend = make_backend(mock_config)
+        manager = _manager_over(backend, [_edge('u1', _START)], service_over)
+
+        await manager.cleanup(start=_START, end=_END, dry_run=True)
+
+        assert await journal_rows(journal, 'remove_edges') == []
+        backend.bulk_remove_edges.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_removed_counts_what_the_graph_actually_removed(
+        self, mock_config, make_backend, service_over, journal,
+    ):
+        backend = make_backend(mock_config)
+        manager = _manager_over(backend, [_edge('u1', _START), _edge('u2', _END)], service_over)
+        backend.bulk_remove_edges = AsyncMock(return_value=1)
+
+        result = await manager.cleanup(start=_START, end=_END)
+
+        assert result.edges_found == 2
+        assert result.edges_deleted == 1
+
+
 # ---------------------------------------------------------------------------
 # step-7: run_cleanup async entrypoint
 # ---------------------------------------------------------------------------
 
 class TestRunCleanup:
-    """run_cleanup() delegates service lifecycle to maintenance_service(), runs cleanup.
+    """run_cleanup() delegates service lifecycle to maintenance_stores(), runs cleanup.
 
     Lifecycle behaviour (initialize, close, CONFIG_PATH management) is fully
     covered by TestMaintenanceService in test_maintenance_utils.py.
     """
 
     @pytest.mark.asyncio
-    async def test_calls_cleanup_with_correct_args(self, make_fake_maintenance_service):
+    async def test_calls_cleanup_with_correct_args(self, make_fake_maintenance_stores):
         """run_cleanup() constructs CleanupManager and calls cleanup with correct args."""
         mock_cfg = MagicMock(spec_set=pydantic_spec(FusedMemoryConfig))
         mock_service = AsyncMock()
-        mock_service.graphiti = MagicMock()
         mock_result = CleanupResult(edges_found=2, edges_deleted=2)
 
+        fake_stores = make_fake_maintenance_stores(mock_cfg, mock_service)
         with (
             patch(
-                'fused_memory.maintenance.cleanup_stale_edges.maintenance_service',
-                side_effect=make_fake_maintenance_service(mock_cfg, mock_service),
+                'fused_memory.maintenance.cleanup_stale_edges.maintenance_stores',
+                side_effect=fake_stores,
             ),
             patch('fused_memory.maintenance.cleanup_stale_edges.CleanupManager') as mock_mgr_cls,
         ):
@@ -362,7 +428,9 @@ class TestRunCleanup:
                 end='2026-03-22T18:15:00',
             )
 
-        mock_mgr_cls.assert_called_once_with(backend=mock_service.graphiti)
+        mock_mgr_cls.assert_called_once_with(
+            backend=fake_stores.stores.graphiti, memory_service=mock_service,
+        )
         mock_mgr.cleanup.assert_awaited_once_with(
             start='2026-03-22T17:50:00',
             end='2026-03-22T18:15:00',
@@ -371,17 +439,17 @@ class TestRunCleanup:
         assert result == mock_result
 
     @pytest.mark.asyncio
-    async def test_passes_dry_run_flag(self, make_fake_maintenance_service):
+    async def test_passes_dry_run_flag(self, make_fake_maintenance_stores):
         """run_cleanup(dry_run=True) passes dry_run=True to CleanupManager.cleanup()."""
         mock_cfg = MagicMock(spec_set=pydantic_spec(FusedMemoryConfig))
         mock_service = AsyncMock()
-        mock_service.graphiti = MagicMock()
         mock_result = CleanupResult(edges_found=3, edges_deleted=0)
 
+        fake_stores = make_fake_maintenance_stores(mock_cfg, mock_service)
         with (
             patch(
-                'fused_memory.maintenance.cleanup_stale_edges.maintenance_service',
-                side_effect=make_fake_maintenance_service(mock_cfg, mock_service),
+                'fused_memory.maintenance.cleanup_stale_edges.maintenance_stores',
+                side_effect=fake_stores,
             ),
             patch('fused_memory.maintenance.cleanup_stale_edges.CleanupManager') as mock_mgr_cls,
         ):
@@ -400,28 +468,28 @@ class TestRunCleanup:
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
-# step-3: run_cleanup delegates to maintenance_service
+# step-3: run_cleanup delegates to maintenance_stores
 # ---------------------------------------------------------------------------
 
 class TestRunCleanupDelegation:
-    """run_cleanup() delegates service lifecycle to maintenance_service().
+    """run_cleanup() delegates service lifecycle to maintenance_stores().
 
     (Replaces TestRunCleanupEdgeCases — lifecycle behaviour is fully covered
     by TestMaintenanceService in test_maintenance_utils.py.)
     """
 
     @pytest.mark.asyncio
-    async def test_delegates_to_maintenance_service(self, make_fake_maintenance_service):
-        """run_cleanup() calls maintenance_service(config_path) and uses yielded service.graphiti."""
+    async def test_delegates_to_maintenance_stores(self, make_fake_maintenance_stores):
+        """run_cleanup() calls maintenance_stores(config_path) and uses the yielded graphiti and service."""
         mock_cfg = MagicMock(spec_set=pydantic_spec(FusedMemoryConfig))
         mock_service = AsyncMock()
-        mock_service.graphiti = MagicMock()
         mock_result = CleanupResult(edges_found=1, edges_deleted=1)
 
+        fake_stores = make_fake_maintenance_stores(mock_cfg, mock_service)
         with (
             patch(
-                'fused_memory.maintenance.cleanup_stale_edges.maintenance_service',
-                side_effect=make_fake_maintenance_service(mock_cfg, mock_service),
+                'fused_memory.maintenance.cleanup_stale_edges.maintenance_stores',
+                side_effect=fake_stores,
             ),
             patch('fused_memory.maintenance.cleanup_stale_edges.CleanupManager') as mock_mgr_cls,
         ):
@@ -435,5 +503,7 @@ class TestRunCleanupDelegation:
                 config_path='/tmp/config.yaml',
             )
 
-        mock_mgr_cls.assert_called_once_with(backend=mock_service.graphiti)
+        mock_mgr_cls.assert_called_once_with(
+            backend=fake_stores.stores.graphiti, memory_service=mock_service,
+        )
         assert result is mock_result

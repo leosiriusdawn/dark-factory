@@ -64,13 +64,13 @@ from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.reconciliation.harness import BacklogIterator
 from fused_memory.reconciliation.known_projects_section import render_known_projects_section
 from fused_memory.reconciliation.stages.base import BaseStage
-from fused_memory.services.memory_service import StoreInventory
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 from fused_memory.reconciliation.stages.task_knowledge_sync import IntegrityCheck
 from fused_memory.reconciliation.task_filter import (
     ACTIVE_TASK_TREE_HEADER,
     TaskTreeUnavailableReason,
 )
+from fused_memory.services.memory_service import StoreInventory
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 

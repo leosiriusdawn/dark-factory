@@ -887,6 +887,40 @@ def make_fake_maintenance_service():
 
 
 @pytest.fixture
+def make_fake_maintenance_stores():
+    """Factory fixture: callable(mock_cfg, mock_service, *, graphiti=None, mem0=None,
+    write_journal=None) -> a stand-in for ``maintenance_stores``.
+
+    The sibling of make_fake_maintenance_service. The stand-in yields one
+    ``MaintenanceStores`` whatever it is entered with, and exposes it as
+    ``.stores`` so a test can assert on the handles it yielded. Unnamed
+    handles default to MagicMock backends and an ``AsyncMock(spec=WriteJournal)``.
+    """
+    from fused_memory.maintenance._utils import MaintenanceStores
+    from fused_memory.services.write_journal import WriteJournal
+
+    def _factory(mock_cfg, mock_service, *, graphiti=None, mem0=None, write_journal=None):
+        stores = MaintenanceStores(
+            config=mock_cfg,
+            service=mock_service,
+            graphiti=MagicMock() if graphiti is None else graphiti,
+            mem0=MagicMock() if mem0 is None else mem0,
+            write_journal=(
+                AsyncMock(spec=WriteJournal) if write_journal is None else write_journal
+            ),
+        )
+
+        @asynccontextmanager
+        async def fake(config_path=None, *, config=None, open_as=None, recon_ledger=None):
+            yield stores
+
+        fake.stores = stores  # type: ignore[attr-defined]
+        return fake
+
+    return _factory
+
+
+@pytest.fixture
 def make_edge_backend():
     """Factory fixture: callable(backend, *, nodes, edges, nodes_read=None, edges_read=None) -> backend.
 

@@ -2175,7 +2175,7 @@ class TestProjectIdValidation(BaseStageValidationTest):
         two stale-edge sweeps contribute.
 
         ``_mock_stage_deps`` hands back a bare ``AsyncMock`` memory_service, so
-        ``graphiti.enumerate_all_valid_edges`` would otherwise be an AUTO-CREATED
+        ``enumerate_valid_edges`` would otherwise be an AUTO-CREATED
         child whose return value unpacks as ``grouped, paged = <AsyncMock>`` and
         raises ValueError.  Both sweeps catch that INSIDE their own try and
         return normally with ``errors=1``, so the stage would report a *failed*
@@ -2185,7 +2185,7 @@ class TestProjectIdValidation(BaseStageValidationTest):
         ``test_stage1.py``'s bare-AsyncMock factories.  (task 4386)
         """
         deps = _mock_stage_deps()
-        deps['memory_service'].graphiti.enumerate_all_valid_edges = AsyncMock(
+        deps['memory_service'].enumerate_valid_edges = AsyncMock(
             return_value=({}, complete_paged_read()),
         )
         return deps
@@ -15118,14 +15118,14 @@ _MC_LOGGER = 'fused_memory.reconciliation.stages.memory_consolidator'
 
 
 class TestMemoryConsolidatorMem0ResultsKeyWarns:
-    """MemoryConsolidator.assemble_payload emits WARNING when mem0.get_all returns malformed 'results'.
+    """MemoryConsolidator.assemble_payload emits WARNING when list_memories returns malformed 'results'.
 
     Step-9 (RED): `all_memories.get('results', [])` defaults silently — no WARNING emitted.
     Step-10 (GREEN): guard + logger.warning when 'results' is absent/non-list.
     """
 
     def _make_stage(self, get_all_return):
-        """Build a MemoryConsolidator with mem0.get_all returning the given value."""
+        """Build a MemoryConsolidator with list_memories returning the given value."""
         config = ReconciliationConfig()
         mem_svc = AsyncMock()
         mem_svc.get_episodes = AsyncMock(return_value=[])
@@ -15144,7 +15144,7 @@ class TestMemoryConsolidatorMem0ResultsKeyWarns:
 
     @pytest.mark.asyncio
     async def test_missing_results_key_emits_warning(self, caplog):
-        """mem0.get_all returning dict without 'results' key => [] AND a WARNING.
+        """list_memories returning dict without 'results' key => [] AND a WARNING.
 
         Currently RED: .get('results', []) defaults silently.
         """
@@ -15157,13 +15157,13 @@ class TestMemoryConsolidatorMem0ResultsKeyWarns:
             if r.name == _MC_LOGGER and r.levelno >= logging.WARNING
         ]
         assert warns, (
-            "expected a WARNING when mem0.get_all returns a dict with no 'results' key; "
+            "expected a WARNING when list_memories returns a dict with no 'results' key; "
             f"got warns={[r.message for r in warns]!r}"
         )
 
     @pytest.mark.asyncio
     async def test_non_list_results_emits_warning(self, caplog):
-        """mem0.get_all returning {'results': 'not-a-list'} => [] AND a WARNING.
+        """list_memories returning {'results': 'not-a-list'} => [] AND a WARNING.
 
         Currently RED: .get('results', []) returns 'not-a-list', no warning emitted.
         """
@@ -15176,13 +15176,13 @@ class TestMemoryConsolidatorMem0ResultsKeyWarns:
             if r.name == _MC_LOGGER and r.levelno >= logging.WARNING
         ]
         assert warns, (
-            "expected a WARNING when mem0.get_all returns {'results': 'not-a-list'}; "
+            "expected a WARNING when list_memories returns {'results': 'not-a-list'}; "
             f"got warns={[r.message for r in warns]!r}"
         )
 
     @pytest.mark.asyncio
     async def test_empty_list_results_no_warning(self, caplog):
-        """REGRESSION: mem0.get_all returns {'results': []} => [] with ZERO warnings."""
+        """REGRESSION: list_memories returns {'results': []} => [] with ZERO warnings."""
         stage = self._make_stage({'results': []})
         watermark = Watermark(project_id='dark_factory')
         with caplog.at_level(logging.WARNING, logger=_MC_LOGGER):

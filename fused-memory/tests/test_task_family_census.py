@@ -662,21 +662,21 @@ class TestTaskFamilyCensusSweepCompleteness:
 
 
 class TestRunTaskFamilyCensusDelegation:
-    """run_task_family_census() delegates its lifecycle to maintenance_service."""
+    """run_task_family_census() delegates its lifecycle to maintenance_stores."""
 
     @pytest.mark.asyncio
-    async def test_delegates_to_maintenance_service_and_uses_service_graphiti(
-        self, make_fake_maintenance_service,
+    async def test_delegates_to_maintenance_stores_and_uses_the_stores_graphiti(
+        self, make_fake_maintenance_stores,
     ):
         mock_cfg = MagicMock(spec_set=pydantic_spec(FusedMemoryConfig))
         mock_service = AsyncMock()
-        mock_service.graphiti = MagicMock()
         sentinel = object()
 
+        fake_stores = make_fake_maintenance_stores(mock_cfg, mock_service)
         with (
             patch(
-                'fused_memory.maintenance.task_family_census.maintenance_service',
-                side_effect=make_fake_maintenance_service(mock_cfg, mock_service),
+                'fused_memory.maintenance.task_family_census.maintenance_stores',
+                side_effect=fake_stores,
             ),
             patch(
                 'fused_memory.maintenance.task_family_census.TaskFamilyCensus'
@@ -688,21 +688,21 @@ class TestRunTaskFamilyCensusDelegation:
 
             result = await run_task_family_census(config_path='/tmp/config.yaml')
 
-        mock_census_cls.assert_called_once_with(backend=mock_service.graphiti)
+        mock_census_cls.assert_called_once_with(backend=fake_stores.stores.graphiti)
         assert result is sentinel
 
     @pytest.mark.asyncio
     async def test_passes_the_group_id_through_to_the_sweep(
-        self, make_fake_maintenance_service,
+        self, make_fake_maintenance_stores,
     ):
         mock_cfg = MagicMock(spec_set=pydantic_spec(FusedMemoryConfig))
         mock_service = AsyncMock()
-        mock_service.graphiti = MagicMock()
 
+        fake_stores = make_fake_maintenance_stores(mock_cfg, mock_service)
         with (
             patch(
-                'fused_memory.maintenance.task_family_census.maintenance_service',
-                side_effect=make_fake_maintenance_service(mock_cfg, mock_service),
+                'fused_memory.maintenance.task_family_census.maintenance_stores',
+                side_effect=fake_stores,
             ),
             patch(
                 'fused_memory.maintenance.task_family_census.TaskFamilyCensus'
@@ -717,16 +717,16 @@ class TestRunTaskFamilyCensusDelegation:
         mock_census.sweep.assert_awaited_once_with(group_id='know_live')
 
     @pytest.mark.asyncio
-    async def test_opens_the_store_for_reads_only(self, make_fake_maintenance_service):
+    async def test_opens_the_store_for_reads_only(self, make_fake_maintenance_stores):
         from fused_memory.maintenance._utils import ServiceOpen
 
         mock_service = AsyncMock()
-        mock_service.graphiti = MagicMock()
 
+        fake_stores = make_fake_maintenance_stores(MagicMock(), mock_service)
         with (
             patch(
-                'fused_memory.maintenance.task_family_census.maintenance_service',
-                side_effect=make_fake_maintenance_service(MagicMock(), mock_service),
+                'fused_memory.maintenance.task_family_census.maintenance_stores',
+                side_effect=fake_stores,
             ) as entered,
             patch(
                 'fused_memory.maintenance.task_family_census.TaskFamilyCensus'

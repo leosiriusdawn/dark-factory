@@ -1,6 +1,5 @@
 """Tests for fused_memory.maintenance._utils: override_config_path and maintenance_service."""
 
-import functools
 import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -8,13 +7,15 @@ import pytest
 from _fm_helpers import durable_queue_worker_tasks, seed_queue_store
 from _fm_polling import poll_until_stable
 
+from fused_memory.backends.graphiti_client import GraphitiBackend
+from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.config.checkout_anchor import resolve_data_dir
 from fused_memory.maintenance._utils import override_config_path
 from fused_memory.models.scope import configured_known_projects_map
-from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.write_journal import WriteJournal
 
 SERVICE_CLASS = 'fused_memory.services.memory_service.MemoryService'
+_UTILS = 'fused_memory.maintenance._utils'
 
 
 class TestOverrideConfigPath:
@@ -305,12 +306,15 @@ def _as_an_unchecked_caller(**kwargs):
 
 
 def _assert_built_with_the_live_collaborators(service_cls, config, *, recon_ledger=None):
-    """The service is built with the server's journal location and project registry (S26-4)."""
+    """The service is built with the server's journal location, project registry and
+    config-built backends (S26-4)."""
     ((args, kwargs),) = service_cls.call_args_list
     assert args == (config,)
     journal = kwargs.pop('write_journal')
     assert isinstance(journal, WriteJournal)
     assert journal.data_dir == resolve_data_dir(config)
+    assert isinstance(kwargs.pop('graphiti'), GraphitiBackend)
+    assert isinstance(kwargs.pop('mem0'), Mem0Backend)
     assert kwargs == {
         'known_projects': configured_known_projects_map(config.taskmaster),
         'recon_ledger': recon_ledger,
@@ -466,6 +470,112 @@ class TestServiceOpen:
 
 
 # ---------------------------------------------------------------------------
+# TestMaintenanceStores: the one construction home, and the handles it yields
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def backend_doubles(monkeypatch) -> tuple[MagicMock, MagicMock]:
+    """The (graphiti, mem0) maintenance_stores builds, replaced on _utils."""
+    graphiti, mem0 = MagicMock(name='graphiti'), MagicMock(name='mem0')
+    monkeypatch.setattr(f'{_UTILS}.GraphitiBackend', MagicMock(return_value=graphiti))
+    monkeypatch.setattr(f'{_UTILS}.Mem0Backend', MagicMock(return_value=mem0))
+    return graphiti, mem0
+
+
+class TestMaintenanceStores:
+    """maintenance_stores yields the service and the very handles it was built over."""
+
+    @pytest.mark.asyncio
+    async def test_the_service_is_built_over_exactly_the_yielded_handles(
+        self, mock_config, backend_doubles,
+    ):
+        from fused_memory.maintenance._utils import ServiceOpen, maintenance_stores
+
+        graphiti, mem0 = backend_doubles
+        service = _recording_service([])
+
+        with patch(SERVICE_CLASS, _service_class(service)) as service_cls:
+            async with maintenance_stores(config=mock_config, open_as=ServiceOpen.NONE) as stores:
+                assert stores.config is mock_config
+                assert stores.service is service
+                assert stores.graphiti is graphiti
+                assert stores.mem0 is mem0
+
+        ((args, kwargs),) = service_cls.call_args_list
+        assert args == (mock_config,)
+        assert kwargs['graphiti'] is stores.graphiti
+        assert kwargs['mem0'] is stores.mem0
+        assert kwargs['write_journal'] is stores.write_journal
+        assert isinstance(stores.write_journal, WriteJournal)
+        assert stores.write_journal.data_dir == resolve_data_dir(mock_config)
+
+    @pytest.mark.asyncio
+    async def test_the_stores_are_frozen(self, mock_config, backend_doubles):
+        import dataclasses
+
+        from fused_memory.maintenance._utils import ServiceOpen, maintenance_stores
+
+        with _service_class_patch(_recording_service([])):
+            async with maintenance_stores(config=mock_config, open_as=ServiceOpen.NONE) as stores:
+                with pytest.raises(dataclasses.FrozenInstanceError):
+                    stores.graphiti = MagicMock()  # type: ignore[misc]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('open_as', 'opened'),
+        [('full', ['initialize']), ('reads', ['initialize_for_reads']), ('none', [])],
+    )
+    async def test_opened_per_service_open_and_closed_once(
+        self, mock_config, backend_doubles, open_as, opened,
+    ):
+        from fused_memory.maintenance._utils import ServiceOpen, maintenance_stores
+
+        calls: list[str] = []
+        service = _recording_service(calls)
+
+        with _service_class_patch(service):
+            async with maintenance_stores(config=mock_config, open_as=ServiceOpen(open_as)):
+                assert calls == opened
+
+        assert calls == [*opened, 'close']
+
+    @pytest.mark.asyncio
+    async def test_a_body_error_still_closes_and_propagates(self, mock_config, backend_doubles):
+        from fused_memory.maintenance._utils import ServiceOpen, maintenance_stores
+
+        calls: list[str] = []
+        service = _recording_service(calls)
+
+        with _service_class_patch(service), pytest.raises(RuntimeError, match='body'):
+            async with maintenance_stores(config=mock_config, open_as=ServiceOpen.NONE):
+                raise RuntimeError('body')
+
+        assert calls == ['close']
+
+    @pytest.mark.asyncio
+    async def test_maintenance_service_yields_the_stores_config_and_service(
+        self, mock_config, backend_doubles,
+    ):
+        from fused_memory.maintenance._utils import ServiceOpen, maintenance_service
+
+        graphiti, mem0 = backend_doubles
+        service = _recording_service([])
+
+        with patch(SERVICE_CLASS, _service_class(service)) as service_cls:
+            async with maintenance_service(
+                config=mock_config, open_as=ServiceOpen.NONE,
+            ) as (cfg, svc):
+                assert cfg is mock_config
+                assert svc is service
+
+        ((_, kwargs),) = service_cls.call_args_list
+        assert kwargs['graphiti'] is graphiti
+        assert kwargs['mem0'] is mem0
+        service.close.assert_awaited_once_with()
+
+
+# ---------------------------------------------------------------------------
 # Boundary row 5c: what each opening opens, on a REAL service over doubles
 # ---------------------------------------------------------------------------
 
@@ -482,9 +592,8 @@ async def _queue_counts(service) -> dict[str, int]:
 def graphiti(monkeypatch) -> AsyncMock:
     """maintenance_service builds a real MemoryService whose backends are doubles."""
     graphiti = AsyncMock()
-    monkeypatch.setattr(
-        SERVICE_CLASS, functools.partial(MemoryService, graphiti=graphiti, mem0=AsyncMock()),
-    )
+    monkeypatch.setattr(f'{_UTILS}.GraphitiBackend', MagicMock(return_value=graphiti))
+    monkeypatch.setattr(f'{_UTILS}.Mem0Backend', MagicMock(return_value=AsyncMock()))
     return graphiti
 
 

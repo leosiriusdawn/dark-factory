@@ -2051,7 +2051,7 @@ class TestConsolidatorFetchDegradedSources:
     Case A (episodes): when get_episodes raises, a WARNING must be emitted AND
     'episodes' must appear in stage._fetch_degraded_sources.
 
-    Case B (mem0): when mem0.get_all raises, 'mem0' must appear in
+    Case B (mem0): when list_memories raises, 'mem0' must appear in
     stage._fetch_degraded_sources.
 
     Case C (status): when get_status raises, a WARNING must be emitted AND
@@ -2098,7 +2098,7 @@ class TestConsolidatorFetchDegradedSources:
 
     @pytest.mark.asyncio
     async def test_mem0_fetch_failure_tracks_degraded_source(self):
-        """Case B: mem0.get_all raises → 'mem0' in _fetch_degraded_sources.
+        """Case B: list_memories raises → 'mem0' in _fetch_degraded_sources.
 
         NOTE: the mem0 except already emits a WARNING on main (added by a sibling task),
         so the RED driver is solely the missing _fetch_degraded_sources tracking
