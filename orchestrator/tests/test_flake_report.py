@@ -380,6 +380,20 @@ class TestBackstopAgeIsTheOwnersTenure:
         ) is None
         assert backstop_age(_debt(opened_at='not-a-date'), _NOW) is None
 
+    def test_a_bad_assignment_stamp_is_warned_about_as_the_age_stamp(self):
+        nc = compute_non_convergence(
+            [_debt(test_id='unreadable', opened_at=_ago(1), owner_assigned_at='not-a-date'),
+             _debt(test_id='skewed', opened_at=_ago(1), owner_assigned_at=_ago(-1))],
+            _NOW,
+        )
+        rendered = render_report(_report(non_convergence=nc))
+        warnings = [
+            ln for ln in rendered.splitlines()
+            if 'WARNING' in ln and ('unreadable' in ln or 'FUTURE-DATED' in ln)
+        ]
+        assert len(warnings) == 2, rendered
+        assert all('owner_assigned_at' in ln for ln in warnings), warnings
+
     def test_the_report_row_and_its_marker_read_the_owners_tenure(self, tmp_path):
         db_path = tmp_path / 'runs.db'
         ensure_schema(db_path)

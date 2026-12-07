@@ -265,6 +265,12 @@ def backstop_since(debt: DebtRow) -> BackstopSince:
     return BackstopSince(BackstopAnchor.OWNER_ASSIGNED_AT, debt.owner_assigned_at)
 
 
+_AGE_STAMP = (
+    f'{BackstopAnchor.OWNER_ASSIGNED_AT}, or {BackstopAnchor.OPENED_AT} when no owner '
+    'assignment is recorded'
+)
+
+
 def backstop_age(debt: DebtRow, now: datetime) -> timedelta | None:
     """How long *debt*'s CURRENT owner has held the row, from :func:`backstop_since`.
 
@@ -1355,15 +1361,16 @@ def render_report(report: FlakeLedgerReport) -> str:
     )
     if nc.unparseable_opened_at:
         lines.append(
-            f'      WARNING: {nc.unparseable_opened_at} row(s) have an unreadable '
-            'opened_at and are excluded from the age figures above'
+            f'      WARNING: {nc.unparseable_opened_at} row(s) have an unreadable age '
+            f'stamp ({_AGE_STAMP}) and are excluded from the age figures above'
         )
     if nc.future_dated:
         # Not cosmetic: a future-dated row can never trip the age backstop, so its debt
         # is invisible to the one trigger that would otherwise catch it eventually.
         lines.append(
-            f'      WARNING: {nc.future_dated} row(s) are FUTURE-DATED (opened_at is '
-            'ahead of now — clock skew) and can never reach the age backstop'
+            f'      WARNING: {nc.future_dated} row(s) are FUTURE-DATED (their age stamp, '
+            f'{_AGE_STAMP}, is ahead of now — clock skew) and can never reach the age '
+            'backstop'
         )
     lines += _owner_liveness_lines(report)
 
