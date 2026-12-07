@@ -1,6 +1,7 @@
 """Where OrchestratorConfig.verify_runners comes from, and which names it may carry."""
 
 import json
+import math
 import re
 import textwrap
 from collections.abc import Mapping, Sequence
@@ -116,11 +117,18 @@ class TestRunnerNames:
         assert config.verify_runners == original
 
 
+TWO_BEATS = 2 * HEARTBEAT_INTERVAL_SECS
+
+
 class TestWatchdogHeartbeatTimeout:
     def test_an_unset_leaf_reads_none(self):
         assert _runner('box').watchdog_heartbeat_timeout_secs is None
 
-    @pytest.mark.parametrize('value', [WATCHDOG_HEARTBEAT_TIMEOUT_SECS, 600])
+    @pytest.mark.parametrize(
+        'value',
+        [TWO_BEATS, WATCHDOG_HEARTBEAT_TIMEOUT_SECS, 600],
+        ids=['two-beats', 'derived', 'held'],
+    )
     def test_a_window_of_at_least_two_beats_is_accepted_as_a_float(self, value):
         leaf = _runner('box', watchdog_heartbeat_timeout_secs=value).watchdog_heartbeat_timeout_secs
 
@@ -129,8 +137,15 @@ class TestWatchdogHeartbeatTimeout:
 
     @pytest.mark.parametrize(
         'value',
-        [0.0, -1.0, HEARTBEAT_INTERVAL_SECS, float('nan'), float('inf')],
-        ids=['zero', 'negative', 'one-beat', 'nan', 'inf'],
+        [
+            0.0,
+            -1.0,
+            HEARTBEAT_INTERVAL_SECS,
+            math.nextafter(TWO_BEATS, 0),
+            float('nan'),
+            float('inf'),
+        ],
+        ids=['zero', 'negative', 'one-beat', 'just-under-two-beats', 'nan', 'inf'],
     )
     def test_a_window_that_would_starve_between_beats_is_refused_naming_the_runner(self, value):
         with pytest.raises(ValidationError) as caught:
