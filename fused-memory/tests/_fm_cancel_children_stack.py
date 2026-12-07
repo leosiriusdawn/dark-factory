@@ -36,7 +36,7 @@ from fused_memory.backends.task_backend_types import StatusWriteNotPersistedResu
 from fused_memory.config.schema import FusedMemoryConfig, TaskmasterConfig
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.middleware.ticket_store import TicketStore
-from fused_memory.models.reconciliation import ReconciliationEvent
+from fused_memory.models.reconciliation import ReconciliationEvent, ReconciliationRun, RunStatus
 from fused_memory.models.scope import resolve_project_id
 from fused_memory.reconciliation.backlog_policy import BacklogPolicy
 from fused_memory.reconciliation.event_buffer import EventBuffer
@@ -46,6 +46,8 @@ from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.write_journal import WriteJournal
 
 EVENT_PEEK_LIMIT = 1000
+RUN_PAGE = 10_000
+SETTLE_ROUND_LIMIT = 10
 CHECKOUT_FILE = 'seed.txt'
 """The one file every checkout's main holds, for rows that declare a file present on main."""
 
@@ -151,13 +153,41 @@ class Stack:
     def pending_escalations(self) -> list[Escalation]:
         return EscalationQueue(escalation_queue_dir(self.root)).get_pending()
 
-    async def settle(self) -> None:
-        """Await the interceptor's background work and what that work spawns.
+    async def reconcile_runs(self) -> list[ReconciliationRun]:
+        """Every reconcile run the stack's backstop recorded, across all its projects."""
+        if self.reconciler is None:
+            return []
+        return [
+            run
+            for known in (self.project, *self.others)
+            for run in await self.reconciler.journal.get_recent_runs(known.project_id, RUN_PAGE)
+        ]
 
-        Two drain rounds are exhaustive for the backstop: a parent's sweep may late-moot a
-        leaf child, and that child's own reconcile is spawned during the first round."""
-        for _ in range(2):
+    async def reconciled(self) -> list[str]:
+        """The trigger_reason of every reconcile run, e.g. ``task_cancelled:<id>``."""
+        return [run.trigger_reason for run in await self.reconcile_runs()]
+
+    async def settle(self) -> None:
+        """Await the interceptor's background work, and what that work spawns, until a drain
+        records no new reconcile run; then require every run to have completed.
+
+        The backstop chains: a parent's sweep late-moots a child, whose own reconcile is
+        spawned inside the drain that ran the sweep. drain() only logs a task that raised, and
+        reconcile_task journals a crash as 'failed', so without the completion check a backstop
+        that crashed reads exactly like one that found nothing to file."""
+        recorded = -1
+        for _ in range(SETTLE_ROUND_LIMIT):
             await self.interceptor.drain()
+            runs = await self.reconcile_runs()
+            if len(runs) == recorded:
+                unfinished = [
+                    (run.trigger_reason, run.status) for run in runs
+                    if run.status != RunStatus.completed
+                ]
+                assert unfinished == [], unfinished
+                return
+            recorded = len(runs)
+        raise AssertionError(f'reconciles still being spawned after {SETTLE_ROUND_LIMIT} drains')
 
 
 StackBuilder = Callable[..., Awaitable[Stack]]

@@ -43,7 +43,6 @@ from fused_memory.config.schema import FusedMemoryConfig
 pytestmark = pytest.mark.medium
 
 _CANCELLER = 'canceller-agent'
-_RUN_PAGE = 100
 
 
 @pytest_asyncio.fixture
@@ -81,20 +80,13 @@ def _rows(record: Escalation) -> list[ChildRow]:
     return [ChildRow.model_validate(row) for row in record.cancel_children or []]
 
 
-async def _runs(stack: Stack) -> list[str]:
-    """The trigger_reason of every reconcile run the stack's reconciler recorded."""
-    assert stack.reconciler is not None
-    runs = await stack.reconciler.journal.get_recent_runs(stack.project_id, limit=_RUN_PAGE)
-    return [run.trigger_reason for run in runs]
-
-
 async def _run_details(stack: Stack) -> list[dict[str, Any]]:
     """The detail of every action row of every reconcile run, with its operation."""
     assert stack.reconciler is not None
     journal = stack.reconciler.journal
     return [
         {**row['detail'], 'operation': row['operation']}
-        for run in await journal.get_recent_runs(stack.project_id, limit=_RUN_PAGE)
+        for run in await stack.reconcile_runs()
         for row in await journal.get_run_actions(run.id)
     ]
 
@@ -157,7 +149,7 @@ async def test_a_compliant_cancel_through_the_tool_leaves_nothing_for_the_backst
         ('descendant_skipped_dispositioned', keep, 'keep'),
         ('descendant_skipped_dispositioned', repoint, 'repoint'),
     ])
-    reconciled = await _runs(stack)
+    reconciled = await stack.reconciled()
     for child in (moot, fold):
         assert f'task_cancelled:{child}' in reconciled, reconciled
     assert [detail for detail in details if detail.get('parent_id') in {moot, fold}] == []
@@ -182,7 +174,7 @@ async def test_a_bare_cancel_under_enforcement_is_refused_and_nothing_is_swept(
     assert (result['success'], result['error']) == (False, 'cancel_children_undispositioned')
     assert result['undispositioned'] == [dependent]
     assert (await stack.read(parent))['status'] == 'pending'
-    assert await _runs(stack) == []
+    assert await stack.reconciled() == []
     assert stack.pending_escalations() == []
 
 

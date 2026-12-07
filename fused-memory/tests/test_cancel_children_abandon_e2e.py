@@ -232,6 +232,7 @@ async def test_an_abandon_with_a_map_cancels_through_the_gate(rig: _Rig) -> None
     entry = _only_entry(await stack.read(dependent))
     assert isinstance(entry, RepointEntry)
     assert (entry.parent, entry.onto) == (stack.ref(parent), (int(superseder),))
+    assert f'task_cancelled:{parent}' in await stack.reconciled()
     assert stack.pending_escalations() == []
 
 
@@ -275,6 +276,9 @@ async def test_a_cascade_abandon_gives_each_parent_its_own_keys(rig: _Rig) -> No
     for child, parent in ((family.child, family.parent), (family.other_child, family.other)):
         kept = _only_entry(await stack.read(child))
         assert (kept.action, kept.parent) == ('keep', stack.ref(parent)), child
+    reconciled = await stack.reconciled()
+    for parent in (family.parent, family.other):
+        assert f'task_cancelled:{parent}' in reconciled, reconciled
     assert stack.pending_escalations() == []
 
 
@@ -377,4 +381,7 @@ async def test_a_cascade_member_on_a_child_lands_before_its_parent(rig: _Rig) ->
     assert 'cancel_dispositions' not in ((await stack.read(member_child)).get('metadata') or {})
     kept = _only_entry(await stack.read(dependent))
     assert (kept.action, kept.parent) == ('keep', stack.ref(parent))
+    reconciled = await stack.reconciled()
+    for cancelled in (member_child, parent):
+        assert f'task_cancelled:{cancelled}' in reconciled, reconciled
     assert stack.pending_escalations() == []
