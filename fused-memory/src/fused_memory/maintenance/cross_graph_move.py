@@ -47,6 +47,7 @@ from typing import Any
 
 from fused_memory.backends.graph_access import GraphHandle
 from fused_memory.backends.graphiti_client import NodeNotFoundError
+from fused_memory.backends.relates_to_schema import cross_graph_property_map
 from fused_memory.utils.validation import is_path_shaped_name
 
 logger = logging.getLogger(__name__)
@@ -525,17 +526,22 @@ async def create_moved_node(
 # RELATES_TO edge carry (shared by S5, Phase B and S6)
 # ---------------------------------------------------------------------------
 
-# Every RELATES_TO property a recreate carries, in the edge read's RETURN order.
-# fact_embedding is absent: it travels the raw --compact transport
-# (_embedding_set_clause). Why expired_at is load-bearing:
-# fused_memory/backends/graphiti_client.py::GraphitiBackend.redirect_node_edges.
-_CARRIED_EDGE_PROPERTIES: tuple[str, ...] = (
-    'uuid', 'name', 'fact', 'valid_at', 'invalid_at', 'expired_at', 'created_at',
-    'group_id', 'episodes', 'superseded_edge_uuid', 'reassigned_from_node_uuid',
-)
-_EDGE_READ_COLUMNS: tuple[str, ...] = (
-    *(f'e.{prop}' for prop in _CARRIED_EDGE_PROPERTIES), 's.uuid', 't.uuid',
-)
+# A recreate carries every stored property of the source edge, read as
+# properties(e). What it cannot carry in a parameter map is declared in
+# fused_memory/backends/relates_to_schema.py::CROSS_GRAPH_REASSERTED_PROPERTIES
+# and re-asserted by cross_graph_embedding_reassert.
+
+
+def cross_graph_embedding_reassert(compact_reply: str | None) -> str:
+    """The comma-prefixed SET fragment re-asserting a copied edge's ``fact_embedding`` as ``r``.
+
+    Renders the byte-exact ``--compact`` tokens of *compact_reply* (never
+    ``float()``, never ``vecf32($props.fact_embedding)``), or ``''`` when the
+    source edge stores no embedding. Node ``name_embedding`` uses the same
+    transport, ``_embedding_set_clause``. Why the embedding is not carried in
+    the property map: ``relates_to_schema.py::CROSS_GRAPH_REASSERTED_PROPERTIES``.
+    """
+    return _embedding_set_clause('r.fact_embedding', compact_reply)
 
 
 @dataclass(frozen=True)
@@ -553,22 +559,21 @@ class _SourceEdge:
 
     @property
     def group_id(self) -> str | None:
-        return self.properties['group_id']
+        return self.properties.get('group_id')
 
     @classmethod
     def from_row(cls, row: Sequence[Any]) -> _SourceEdge:
-        if len(row) != len(_EDGE_READ_COLUMNS):
+        """Parse a ``properties(e), s.uuid, t.uuid`` row, dropping what a copy re-asserts."""
+        if len(row) != 3 or not isinstance(row[0], Mapping) or 'uuid' not in row[0]:
             raise ValueError(
-                f'RELATES_TO edge read returned a {len(row)}-column row where '
-                f'{len(_EDGE_READ_COLUMNS)} columns {list(_EDGE_READ_COLUMNS)} '
-                f'were requested: {list(row)!r}'
+                'RELATES_TO edge read must return [properties(e) carrying a uuid, '
+                f's.uuid, t.uuid], got: {list(row)!r}'
             )
+        properties, src_uuid, dst_uuid = row
         return cls(
-            properties=types.MappingProxyType(
-                dict(zip(_CARRIED_EDGE_PROPERTIES, row[:-2], strict=True))
-            ),
-            src_uuid=row[-2],
-            dst_uuid=row[-1],
+            properties=types.MappingProxyType(cross_graph_property_map(properties)),
+            src_uuid=src_uuid,
+            dst_uuid=dst_uuid,
         )
 
 
@@ -582,11 +587,23 @@ async def _read_incident_edges(
     result = await graph.ro_query(
         'MATCH (n:Entity {uuid: $uuid})-[e:RELATES_TO]-(m:Entity) '
         'WITH DISTINCT e, startNode(e) AS s, endNode(e) AS t '
-        f'RETURN {", ".join(_EDGE_READ_COLUMNS)}',
+        'RETURN properties(e), s.uuid, t.uuid',
         {'uuid': entity_uuid},
         op=op,
     )
     return [_SourceEdge.from_row(row) for row in result.result_set or []]
+
+
+async def _read_edge_fact_embedding(graph: GraphHandle, edge_uuid: str, *, op: str) -> str | None:
+    """The ``--compact`` reply carrying edge *edge_uuid*'s ``fact_embedding``, or None when it stores none."""
+    return await _read_compact_vector(
+        graph,
+        cypher=(
+            f'MATCH ()-[e:RELATES_TO {{uuid: {_quote_cypher_string(edge_uuid)}}}]-() '
+            'RETURN e.fact_embedding'
+        ),
+        op=op,
+    )
 
 
 async def _create_edge_copy(
@@ -594,24 +611,23 @@ async def _create_edge_copy(
     edge: _SourceEdge,
     *,
     group_id: str | None,
-    embedding_clause: str,
+    embedding_reply: str | None,
     op: str,
 ) -> Any:
-    """CREATE a copy of *edge* in *graph*, carrying every ``_CARRIED_EDGE_PROPERTIES``
-    value verbatim except ``group_id``, and return the query result.
+    """CREATE a copy of *edge* in *graph*, carrying every stored property verbatim
+    except ``group_id``, re-assert its embedding from *embedding_reply*, and
+    return the query result.
 
     Both endpoints are MATCHed, never CREATEd: if either is absent from
     *graph* the MATCH yields no rows, nothing is created, and the result's
     ``relationships_created`` stat reads 0.
     """
-    assignments = ', '.join(f'r.{prop} = ${prop}' for prop in _CARRIED_EDGE_PROPERTIES)
     return await graph.query(
         'MATCH (a:Entity {uuid: $src_uuid}), (b:Entity {uuid: $dst_uuid}) '
         'CREATE (a)-[r:RELATES_TO]->(b) '
-        f'SET {assignments}{embedding_clause}',
+        f'SET r += $props{cross_graph_embedding_reassert(embedding_reply)}',
         {
-            **edge.properties,
-            'group_id': group_id,
+            'props': {**edge.properties, 'group_id': group_id},
             'src_uuid': edge.src_uuid,
             'dst_uuid': edge.dst_uuid,
         },
@@ -787,12 +803,8 @@ async def move_entity_across_graphs(
         edges_moved = 0
         edges_skipped = 0
         for edge in await _read_incident_edges(source, uuid, op='move_entity_across_graphs'):
-            edge_embedding_cypher = (
-                f'MATCH ()-[e:RELATES_TO {{uuid: {_quote_cypher_string(edge.uuid)}}}]-() '
-                'RETURN e.fact_embedding'
-            )
-            edge_embedding_reply = await _read_compact_vector(
-                source, cypher=edge_embedding_cypher, op='move_entity_across_graphs',
+            edge_embedding_reply = await _read_edge_fact_embedding(
+                source, edge.uuid, op='move_entity_across_graphs',
             )
 
             # The other endpoint must already exist in target_graph for the
@@ -803,7 +815,7 @@ async def move_entity_across_graphs(
             # edges_moved only counts a genuine create, never a silent no-op MATCH.
             edge_create_result = await _create_edge_copy(
                 target, edge, group_id=new_group_id,
-                embedding_clause=_embedding_set_clause('r.fact_embedding', edge_embedding_reply),
+                embedding_reply=edge_embedding_reply,
                 op='move_entity_across_graphs',
             )
             if edge_create_result.relationships_created:
@@ -1295,23 +1307,17 @@ async def _recreate_subgraph_relationships_batch(
             continue
 
         try:
-            edge_embedding_cypher = (
-                f'MATCH ()-[e:RELATES_TO {{uuid: {_quote_cypher_string(edge_uuid)}}}]-() '
-                'RETURN e.fact_embedding'
+            edge_embedding_reply = await _read_edge_fact_embedding(
+                graphiti.graph_access.graph(source_graph), edge_uuid, op=op,
             )
-            edge_embedding_reply = await _read_compact_vector(
-                graphiti.graph_access.graph(source_graph),
-                cypher=edge_embedding_cypher,
-                op=op,
-            )
-            embedding_clause = _embedding_set_clause('r.fact_embedding', edge_embedding_reply)
 
             edge_create_result = await _create_edge_copy(
-                target, edge, group_id=target_graph_name, embedding_clause=embedding_clause, op=op,
+                target, edge, group_id=target_graph_name,
+                embedding_reply=edge_embedding_reply, op=op,
             )
             if edge_create_result.relationships_created:
                 result.edges_recreated += 1
-                if not embedding_clause:
+                if edge_embedding_reply is None:
                     result.embedding_omitted += 1
             else:
                 result.edges_skipped += 1
@@ -1513,15 +1519,7 @@ async def _recreate_subgraph_relationships_batch(
             edge = wrong_edges_by_uuid[edge_uuid]
 
             try:
-                edge_embedding_cypher = (
-                    f'MATCH ()-[e:RELATES_TO {{uuid: {_quote_cypher_string(edge_uuid)}}}]-() '
-                    'RETURN e.fact_embedding'
-                )
-                edge_embedding_reply = await _read_compact_vector(
-                    wrong, cypher=edge_embedding_cypher,
-                    op=op,
-                )
-                embedding_clause = _embedding_set_clause('r.fact_embedding', edge_embedding_reply)
+                edge_embedding_reply = await _read_edge_fact_embedding(wrong, edge_uuid, op=op)
 
                 # The home copy of this MERGE node and the edge's other
                 # endpoint must already exist in home_graph, or the edge is
@@ -1531,11 +1529,11 @@ async def _recreate_subgraph_relationships_batch(
                 # analogue (mirrors merge_foreign_duplicate).
                 edge_create_result = await _create_edge_copy(
                     home, edge, group_id=edge.group_id,
-                    embedding_clause=embedding_clause, op=op,
+                    embedding_reply=edge_embedding_reply, op=op,
                 )
                 if edge_create_result.relationships_created:
                     result.edges_recreated += 1
-                    if not embedding_clause:
+                    if edge_embedding_reply is None:
                         result.embedding_omitted += 1
                 else:
                     result.edges_skipped += 1
@@ -1944,12 +1942,8 @@ async def merge_foreign_duplicate(
         for edge_uuid in unique_wrong_edge_uuids:
             edge = wrong_edges_by_uuid[edge_uuid]
 
-            edge_embedding_cypher = (
-                f'MATCH ()-[e:RELATES_TO {{uuid: {_quote_cypher_string(edge_uuid)}}}]-() '
-                'RETURN e.fact_embedding'
-            )
-            edge_embedding_reply = await _read_compact_vector(
-                wrong, cypher=edge_embedding_cypher, op='merge_foreign_duplicate',
+            edge_embedding_reply = await _read_edge_fact_embedding(
+                wrong, edge_uuid, op='merge_foreign_duplicate',
             )
 
             # The home copy of the moved-duplicate's node and the edge's other
@@ -1957,7 +1951,7 @@ async def merge_foreign_duplicate(
             # silently skipped (same convention as move_entity_across_graphs).
             await _create_edge_copy(
                 home, edge, group_id=edge.group_id,
-                embedding_clause=_embedding_set_clause('r.fact_embedding', edge_embedding_reply),
+                embedding_reply=edge_embedding_reply,
                 op='merge_foreign_duplicate',
             )
             edges_recreated += 1
