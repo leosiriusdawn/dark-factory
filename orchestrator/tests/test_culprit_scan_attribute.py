@@ -13,6 +13,7 @@ from collections.abc import Mapping, Sequence
 import pytest
 from shared.merge_evidence import Check, CheckKind, FailingChecks, ScanBlocker
 
+from orchestrator.merge_lane import tested_tree
 from orchestrator.merge_lane.culprit_scan import (
     CheckStatus,
     MemberVerdict,
@@ -25,7 +26,6 @@ from orchestrator.merge_lane.culprit_scan import (
     attribute,
     scan_input,
 )
-from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember
 
 T = Check(kind=CheckKind.TEST, module=None, test_id='pkg/tests/test_probe.py::test_t')
 U = Check(kind=CheckKind.TEST, module=None, test_id='pkg/tests/test_probe.py::test_u')
@@ -119,13 +119,13 @@ class TestScanInputInvariants:
         assert issubclass(ScanInputViolation, ValueError)
 
 
-def _tested_tree(*, stacked: bool) -> TestedTree:
-    built_on = (TreeMember('r-x', 'x', 'c-x', 'tip-x', own=False),) if stacked else ()
+def _tested_tree(*, stacked: bool) -> tested_tree.TestedTree:
+    built_on = (tested_tree.TreeMember('r-x', 'x', 'c-x', 'tip-x', own=False),) if stacked else ()
     own = (
-        TreeMember('r-a', 'a', 'c-a', 'tip-a', own=True),
-        TreeMember('r-b', 'b', 'c-b', 'tip-b', own=True),
+        tested_tree.TreeMember('r-a', 'a', 'c-a', 'tip-a', own=True),
+        tested_tree.TreeMember('r-b', 'b', 'c-b', 'tip-b', own=True),
     )
-    return TestedTree(
+    return tested_tree.TestedTree(
         base_commit='c-x' if stacked else 'c-root', root_commit='c-root', members=built_on + own,
     )
 
@@ -157,9 +157,9 @@ class TestScanInputFromATestedTree:
         assert scan.members == (ScanMember('r-a', 'tip-a', None), ScanMember('r-b', 'tip-b', None))
 
     def test_a_tree_with_no_root_is_refused(self) -> None:
-        tree = TestedTree(
+        tree = tested_tree.TestedTree(
             base_commit='c-elsewhere', root_commit=None,
-            members=(TreeMember('r-a', 'a', 'c-a', 'tip-a', own=True),),
+            members=(tested_tree.TreeMember('r-a', 'a', 'c-a', 'tip-a', own=True),),
         )
         with pytest.raises(ScanInputViolation) as caught:
             scan_input('obs-9', tree, FailingChecks(checks=(T,), complete=True, blocker=None))
