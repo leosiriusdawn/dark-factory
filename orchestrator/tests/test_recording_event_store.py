@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -11,7 +12,7 @@ from orchestrator.event_store import EventType
 
 
 def _rows(db_path: Path) -> list[tuple[str, str | None]]:
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn:
         return conn.execute('SELECT event_type, task_id FROM events ORDER BY id').fetchall()
 
 

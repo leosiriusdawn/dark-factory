@@ -2343,7 +2343,7 @@ class TestSpeculativeMergeWorker:
         assert outcome_n.failure_category == 'test_failure', f'N: {outcome_n}'
         assert outcome_n1.status == 'done', f'N+1: {outcome_n1}'
 
-        with sqlite3.connect(tmp_path / 'events.db') as conn:
+        with contextlib.closing(sqlite3.connect(tmp_path / 'events.db')) as conn:
             rows = conn.execute(
                 "SELECT event_type, task_id, json_extract(data, '$.reason'), "
                 "json_extract(data, '$.base_sha') FROM events ORDER BY id"
