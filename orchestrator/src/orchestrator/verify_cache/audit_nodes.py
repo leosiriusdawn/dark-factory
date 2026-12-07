@@ -30,7 +30,10 @@ class PytestNode:
 
     @property
     def repo_nodeids(self) -> tuple[str, str]:
-        """The test's node id from the repository root, under a module rooted at its own directory, then at the tree."""
+        """The test's node id from the repository root, under a module rooted at its own directory, then at the tree.
+
+        At most one names a real file: tests/repo_guards/test_module_test_path_twins.py fails on a twin.
+        """
         return (f'{self.module}/{self.test}', self.test)
 
     @property
