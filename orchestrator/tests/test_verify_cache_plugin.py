@@ -231,6 +231,12 @@ class TestClassifyConnect:
 
         assert access.read_class is not ReadClass.UNKEYABLE
 
+    def test_a_bytes_loopback_host_on_a_port_this_process_bound_is_not_unkeyable(self, scope):
+        access = plugin.classify_connect(socket.AF_INET, (b'127.0.0.1', 8080), scope, bound={8080})
+
+        assert access.read_class is ReadClass.SCRATCH
+        assert access.target == '127.0.0.1:8080'
+
     def test_a_unix_socket_elsewhere_is_unkeyable(self, scope):
         access = plugin.classify_connect(socket.AF_UNIX, '/run/user/1000/bus', scope, bound=set())
 
@@ -310,6 +316,35 @@ def test_connect():
         except ConnectionRefusedError:
             pass
 """
+_OS_SYSTEM = """\
+import os
+
+
+def test_os_system():
+    os.system('git rev-parse HEAD >/dev/null')
+"""
+_POSIX_SPAWN = """\
+import os
+
+
+def test_posix_spawn():
+    os.waitpid(os.posix_spawnp('git', ['git', 'rev-parse', 'HEAD'], dict(os.environ)), 0)
+"""
+#: Another layer listener's bookkeeping, made while it handles the test's own probe.
+_LISTENER_BOOKKEEPING = """\
+import os
+
+import df_pytest_interception as interception
+
+
+def _listener(call, frame):
+    os.stat('/')
+
+
+def test_listener_bookkeeping(tmp_path):
+    with interception.listening({interception.Probe}, _listener):
+        os.path.exists(tmp_path)
+"""
 
 _UNMARKED_GIT = 'tests/test_git_unmarked.py::test_git_in_repo'
 _MARKED_GIT = 'tests/test_git_marked.py::test_git_in_repo'
@@ -317,6 +352,9 @@ _TMP_GIT = 'tests/test_git_tmp.py::test_git_in_tmp_repo'
 _TRACKED_READ = 'tests/test_tracked_read.py::test_read'
 _UNTRACKED_READ = 'tests/test_untracked_read.py::test_read'
 _CONNECT_NODE = 'tests/test_connect.py::test_connect'
+_OS_SYSTEM_NODE = 'tests/test_os_system.py::test_os_system'
+_POSIX_SPAWN_NODE = 'tests/test_posix_spawn.py::test_posix_spawn'
+_BOOKKEEPING_NODE = 'tests/test_listener_bookkeeping.py::test_listener_bookkeeping'
 _ENFORCE = {plugin.ROLE_ENV: 'task', plugin.ENFORCE_ENV: '1'}
 
 
@@ -338,6 +376,9 @@ class EnforcementRepo:
             'tests/test_tracked_read.py': _READ.format(relpath='plans/x.yaml'),
             'tests/test_untracked_read.py': _READ.format(relpath='data/state.json'),
             'tests/test_connect.py': _CONNECT.format(port=self.port),
+            'tests/test_os_system.py': _OS_SYSTEM,
+            'tests/test_posix_spawn.py': _POSIX_SPAWN,
+            'tests/test_listener_bookkeeping.py': _LISTENER_BOOKKEEPING,
         })
         (root / 'data').mkdir()
         (root / 'data' / 'state.json').write_text('{}\n')
@@ -372,6 +413,9 @@ class TestEnforcement:
             _TRACKED_READ: 'PASSED',
             _UNTRACKED_READ: 'FAILED',
             _CONNECT_NODE: 'FAILED',
+            _OS_SYSTEM_NODE: 'FAILED',
+            _POSIX_SPAWN_NODE: 'FAILED',
+            _BOOKKEEPING_NODE: 'PASSED',
         }, done.stdout + done.stderr
 
     @pytest.mark.large
@@ -380,6 +424,12 @@ class TestEnforcement:
 
         assert f'subprocess {enforcement.repo.root}:' in line
         assert '@pytest.mark.repo_state' in line
+
+    @pytest.mark.large
+    def test_an_os_system_in_the_repo_names_its_cwd(self, enforcement):
+        line = _message_line(enforcement.run('task', _ENFORCE).stdout, _OS_SYSTEM_NODE)
+
+        assert f'subprocess {enforcement.repo.root}:' in line
 
     @pytest.mark.large
     def test_an_untracked_existing_read_names_its_path(self, enforcement):
@@ -403,7 +453,7 @@ class TestEnforcement:
 
         assert done.returncode == 0, done.stdout + done.stderr
         assert set(outcomes(done.stdout).values()) == {'PASSED'}, done.stdout
-        assert len(outcomes(done.stdout)) == 6, done.stdout
+        assert len(outcomes(done.stdout)) == 9, done.stdout
 
 
 _T = 'tests/test_x.py::test_t'
