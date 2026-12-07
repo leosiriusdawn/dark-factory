@@ -14,7 +14,7 @@ import re
 import sys
 import tempfile
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -6413,6 +6413,42 @@ class TestRunSubprocessStampsModelId:
         assert result.timed_out is True
         assert result.model_id == 'claude-sonnet-5'
         assert result.transcript_turns == 3
+
+    async def test_timeout_path_stamps_agentic_turns(self, tmp_path):
+        """The kill path counts this process's round-trips from the same re-read."""
+        sid = str(uuid.uuid4())
+        cfg_dir = tmp_path / 'cfg'
+        after_start = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=1)
+        stamp = after_start.isoformat().replace('+00:00', 'Z')
+
+        def assistant(message_id: str) -> dict:
+            return {
+                'type': 'assistant',
+                'timestamp': stamp,
+                'message': {'id': message_id, 'model': 'claude-sonnet-5', 'content': []},
+            }
+
+        _write_model_transcript(
+            cfg_dir, sid,
+            [assistant('msg_1'), assistant('msg_1'), assistant('msg_2'), assistant('msg_3')],
+        )
+
+        with (
+            patch(
+                'shared.cli_invoke.asyncio.create_subprocess_exec',
+                AsyncMock(return_value=_sigkill_proc()),
+            ),
+            patch('shared.cli_invoke.terminate_process_group', new_callable=AsyncMock),
+        ):
+            result = await run_cli_subprocess(
+                ['fake'], cwd=tmp_path, env={},
+                backend='claude', model='opus', timeout_seconds=0.1,
+                transcript=TranscriptWatch(session_id=sid, config_dir=cfg_dir),
+            )
+
+        assert result.timed_out is True
+        assert result.agentic_turns == 3
+        assert result.transcript_turns == 4
 
     async def test_timeout_path_model_id_none_without_session_id(self, tmp_path):
         with (
