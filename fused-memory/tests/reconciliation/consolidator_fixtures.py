@@ -40,6 +40,7 @@ rather than something callers reach past.
 
 from __future__ import annotations
 
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 from _fm_helpers import complete_paged_read
@@ -59,12 +60,14 @@ def make_consolidator(
     project_root: str = '/tmp/test',
     recon_report_port: int | None = None,
     project_id: str = 'test_project',
+    **stage_kwargs: Any,
 ) -> MemoryConsolidator:
     """Build a MemoryConsolidator with mocked deps — mirrors test_stages.py ~L1418.
 
     ``recon_report_port`` is forwarded to the constructor only when given, so
     ``BaseStage``'s own default stays the single point of truth for the port.
-    ``project_id`` names the stage's scope project.
+    ``project_id`` names the stage's scope project. ``stage_kwargs`` are
+    forwarded to the constructor.
 
     NOTE: callers must pass a non-empty absolute ``project_root``. Passing
     ``project_root=''`` (the pre-task-2146 "unset root" sentinel) raises
@@ -106,6 +109,7 @@ def make_consolidator(
         config,
         scope=make_scope(project_id, project_root),
         **port_kwargs,
+        **stage_kwargs,
     )
     stage.episode_limit = 5
     stage.memory_limit = 10
