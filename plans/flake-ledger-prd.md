@@ -323,7 +323,8 @@ decision the ledger neither detects nor carries such a rename. The orphaned row 
 is `done`, because the close is keyed on the owner task, not on the id still collecting:
 `orchestrator/src/orchestrator/flake_debt_drain.py::DebtResolutionSweep` resolves every owned open row
 through `flake_ledger.py::resolve_debt`. A cancelled owner leaves it open for good, breaching the
-invariant above for that row: only `open_debt` replaces an owner, on a suppression of the same id, and
+invariant above for that row (a won't-fix ruling can be recorded against it: the accepted exception,
+below): only `open_debt` replaces an owner, on a suppression of the same id, and
 a renamed-away id gets no more of them. So the owner of a renamed-away test finishes on the successor test,
 as 12570 did, rather than cancelling. A recurrence under the new id still opens a row and files a
 de-flake task for it, so the invariant holds for the new row. What is lost is cycle continuity: the new
@@ -344,6 +345,23 @@ wrong closure here does not stay silent: the test's next failure re-opens the SA
 (`open_count`+1), and the drain files the born-at-L2 `regressed_after_resolution`
 (`orchestrator/src/orchestrator/flake_debt_drain.py::_escalate_regressed_after_resolution`). The
 ledger still never writes task status: the done stamp is the orchestrator's.
+
+(Amended 2026-12-07, task 13113.) **The accepted exception.** A debt row whose owner a human cancelled
+under a won't-fix ruling stays open, and stays a breach of the invariant: the ledger closes a cycle only
+on a `done` owner. It is ACCEPTED once an operator records the ruling against that cycle and owner with
+`orchestrator flake-ledger-accept TEST_ID --ruling TEXT`, which writes one row to the
+`flake_debt_acceptance` table, keyed `(test_id, open_count, owner_task_id)`
+(`orchestrator/src/orchestrator/flake_debt_acceptance.py`, the one home). The verb refuses unless a
+live read finds the owner cancelled or gone. The acceptance holds only while the row is that open cycle
+with that owner and the owner still reads cancelled or gone
+(`orchestrator/src/orchestrator/flake_debt_acceptance.py::DebtAcceptance.holds_for`). While it holds,
+the class-2 age backstop skips the row (`orchestrator/src/orchestrator/flake_health.py::non_convergence_candidates`),
+and `orchestrator flake-ledger` shows the row ACCEPTED with its ruling and counts it as `accepted=`, not
+as `over_age=` or `owner_closed=`. A recurrence still replaces the owner through `open_debt`, so the
+acceptance stops covering the row and the backstop is re-armed. The row keeps its cycle's `opened_at`,
+so a recurrence past T is reported at the next pass, naming the fresh owner. A cancelled owner with no
+acceptance, an acceptance of another cycle or owner, an owner set back to live, and a failed owner read
+all still alarm. The coupling rule is unchanged: the verb writes the ledger only, never task state.
 
 ### 5.10 Chronic 3-in-20 is retired as a gate, repurposed as severity
 
