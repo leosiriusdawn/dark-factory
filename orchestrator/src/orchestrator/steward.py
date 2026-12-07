@@ -748,7 +748,8 @@ class TaskSteward:
                 task_id=self.task_id, phase=WorkflowState.ESCALATED.value, role='steward',
                 cost_usd=result.cost_usd, duration_ms=result.duration_ms,
                 data={
-                    'turns': result.turns, 'success': result.success,
+                    'turns': result.turns, 'agentic_turns': result.agentic_turns,
+                    'success': result.success,
                     'escalation_id': escalation.id,
                     'category': escalation.category,
                     'retry_count': retry_count,

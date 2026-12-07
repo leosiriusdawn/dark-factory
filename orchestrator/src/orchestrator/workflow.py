@@ -16256,6 +16256,7 @@ class TaskWorkflow:
                 duration_ms=result.duration_ms,
                 data={
                     'turns': result.turns,
+                    'agentic_turns': result.agentic_turns,
                     'success': result.success,
                     'subtype': result.subtype,
                     'model': model,
