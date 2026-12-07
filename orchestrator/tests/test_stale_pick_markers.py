@@ -205,3 +205,52 @@ def test_subdirectory_never_repairs_its_enclosing_worktree(repos):
     assert clear_stale_pick_markers(nested) == ()
 
     assert _resolves(worktree, 'CHERRY_PICK_HEAD')
+
+
+def test_both_markers_are_cleared_in_declared_order(repos):
+    _, worktree = repos
+    picked = _plant_stale(worktree, 'REVERT_HEAD')
+    _ok(worktree, 'update-ref', '--no-deref', 'CHERRY_PICK_HEAD', picked)
+
+    assert clear_stale_pick_markers(worktree) == ('CHERRY_PICK_HEAD', 'REVERT_HEAD')
+
+    assert not _resolves(worktree, 'CHERRY_PICK_HEAD')
+    assert not _resolves(worktree, 'REVERT_HEAD')
+
+
+def _refusals(caplog) -> list[logging.LogRecord]:
+    return [
+        r for r in caplog.records
+        if getattr(r, 'event', None) == 'stale_pick_markers_clear_refused'
+    ]
+
+
+def test_refused_delete_keeps_the_marker_and_warns(repos, caplog):
+    main, worktree = repos
+    _plant_stale(worktree, 'CHERRY_PICK_HEAD')
+    _ok(main, 'config', 'core.packedRefsTimeout', '0')
+    (main / '.git' / 'packed-refs.lock').touch()
+
+    with caplog.at_level(logging.WARNING, logger='orchestrator.stale_pick_markers'):
+        assert clear_stale_pick_markers(worktree) == ()
+
+    assert _resolves(worktree, 'CHERRY_PICK_HEAD')
+    refusals = _refusals(caplog)
+    assert len(refusals) == 1
+    assert 'CHERRY_PICK_HEAD' in refusals[0].getMessage()
+    assert 'packed-refs.lock' in refusals[0].getMessage()
+    assert refusals[0].worktree == str(worktree)
+
+
+def test_unreadable_index_keeps_the_marker_and_warns(repos, caplog):
+    _, worktree = repos
+    _plant_stale(worktree, 'CHERRY_PICK_HEAD')
+    (_git_dir(worktree) / 'index').write_bytes(b'not an index')
+
+    with caplog.at_level(logging.WARNING, logger='orchestrator.stale_pick_markers'):
+        assert clear_stale_pick_markers(worktree) == ()
+
+    assert _resolves(worktree, 'CHERRY_PICK_HEAD')
+    refusals = _refusals(caplog)
+    assert len(refusals) == 1
+    assert refusals[0].returncode not in (0, 1)

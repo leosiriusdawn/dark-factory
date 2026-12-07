@@ -54,8 +54,12 @@ def clear_stale_pick_markers(worktree: Path) -> tuple[str, ...]:
 def _nothing_left_to_conclude(worktree: Path, git_dir: Path) -> bool:
     if any(os.path.lexists(git_dir / name) for name in _IN_PROGRESS_DIRS):
         return False
-    index_matches_head = _git(worktree, 'diff-index', '--cached', '--quiet', 'HEAD', '--')
-    return index_matches_head is not None and index_matches_head.returncode == 0
+    index_vs_head = _git(worktree, 'diff-index', '--cached', '--quiet', 'HEAD', '--')
+    if index_vs_head is None:
+        return False
+    if index_vs_head.returncode not in (0, 1):
+        _warn_refused(worktree, 'could not compare its index with HEAD', index_vs_head)
+    return index_vs_head.returncode == 0
 
 
 def _delete_marker(worktree: Path, marker: str) -> bool:
@@ -64,7 +68,23 @@ def _delete_marker(worktree: Path, marker: str) -> bool:
         return False
     oid = read.stdout.strip()
     deleted = _git(worktree, 'update-ref', '--no-deref', '-d', marker, oid)
-    return deleted is not None and deleted.returncode == 0
+    if deleted is None:
+        return False
+    if deleted.returncode != 0:
+        _warn_refused(worktree, f'could not delete stale {marker}', deleted)
+    return deleted.returncode == 0
+
+
+def _warn_refused(worktree: Path, failure: str, proc: subprocess.CompletedProcess) -> None:
+    logger.warning(
+        'git in %s %s (rc=%d: %s); leaving its pick markers in place.',
+        worktree, failure, proc.returncode, proc.stderr.strip(),
+        extra={
+            'event': 'stale_pick_markers_clear_refused',
+            'worktree': str(worktree),
+            'returncode': proc.returncode,
+        },
+    )
 
 
 def _git(worktree: Path, *args: str) -> subprocess.CompletedProcess | None:
