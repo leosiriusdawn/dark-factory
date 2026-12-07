@@ -7375,7 +7375,9 @@ class MemoryService:
         """Delete RELATES_TO edges by uuid, journaling one ``remove_edges`` row with *reason*.
 
         Takes no identity lock, like update_edge. An empty *uuids* touches
-        neither the graph nor the journal.
+        neither the graph nor the journal. The row carries every uuid, unbounded:
+        it is the audit record of exactly which edges an operator run deleted,
+        and its callers are operator runs bounded by their own window or list.
         """
         edge_uuids = list(uuids)
         if not edge_uuids:
