@@ -159,7 +159,10 @@ async def sweep_degenerate_task_nodes(
         log: Logger to use (default: this module's logger).
 
     Per-node delete outcomes: success → ``deleted``; ``IdentityLockBusy`` →
-    ``lock_busy_skipped``; ``NodeNotFoundError`` / ``ActiveEdgesError`` →
+    ``lock_busy_skipped``, and so is every later degenerate match in the same
+    sweep without another delete attempt: the lock is per project, so each
+    attempt would wait out its own acquire timeout and be skipped anyway.
+    ``NodeNotFoundError`` / ``ActiveEdgesError`` →
     ``refused``; any other exception → ``errors``. A failed lookup, or a match
     with a missing/``None``/unparseable ``edge_count`` (uncertain is never
     treated as degenerate), is also an ``errors`` tally. Best-effort: no
@@ -180,6 +183,7 @@ async def sweep_degenerate_task_nodes(
     if not task_ids:
         return stats
 
+    lock_busy = False
     for task_id in task_ids:
         for template in name_templates:
             name = template.format(id=task_id)
@@ -217,7 +221,12 @@ async def sweep_degenerate_task_nodes(
                 if not is_degenerate:
                     continue
                 stats['degenerate'] += 1
-                stats[await _delete_one(memory_service, match['uuid'], project_id, log)] += 1
+                if lock_busy:
+                    stats['lock_busy_skipped'] += 1
+                    continue
+                outcome = await _delete_one(memory_service, match['uuid'], project_id, log)
+                lock_busy = outcome == 'lock_busy_skipped'
+                stats[outcome] += 1
 
     return stats
 

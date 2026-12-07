@@ -33,6 +33,7 @@ from falkordb.asyncio.graph import AsyncGraph
 from fused_memory.backends.graphiti_client import (
     ActiveEdgesError,
     GraphitiBackend,
+    IdentityLockBusy,
     NodeNotFoundError,
 )
 from fused_memory.reconciliation.degenerate_task_node_sweep import (
@@ -411,6 +412,28 @@ class TestSweepDegenerateTaskNodesRefused:
         stats = await sweep_degenerate_task_nodes(memory_service, 'test_project', ['142'])
 
         assert stats == _stats(scanned=1, degenerate=1, refused=1)
+
+
+class TestSweepDegenerateTaskNodesLockBusy:
+    """One busy identity lock skips the project's remaining nodes without waiting again."""
+
+    @pytest.mark.asyncio
+    async def test_the_first_busy_lock_skips_the_rest_without_another_delete(self):
+        memory_service = _make_memory_service()
+        memory_service.find_duplicate_entity_nodes = AsyncMock(side_effect=[
+            [{'uuid': 'node-1', 'created_at': 100, 'edge_count': 0}],
+            [{'uuid': 'node-2', 'created_at': 100, 'edge_count': 0}],
+        ])
+        memory_service.delete_entity = AsyncMock(
+            side_effect=IdentityLockBusy('test_project', 5.0),
+        )
+
+        stats = await sweep_degenerate_task_nodes(
+            memory_service, 'test_project', ['1', '2'], name_templates=('tasks {id}',),
+        )
+
+        assert stats == _stats(scanned=2, degenerate=2, lock_busy_skipped=2)
+        memory_service.delete_entity.assert_awaited_once()
 
 
 # --------------------------------------------------------------------------- #
