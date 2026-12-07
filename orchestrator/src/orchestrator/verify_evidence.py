@@ -4,6 +4,7 @@ row that records a branch verdict at its tip or the TipUnresolved reason it has 
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -11,6 +12,7 @@ from enum import Enum, StrEnum
 from types import MappingProxyType
 from typing import Any, Protocol
 
+from orchestrator.config import ModuleConfig
 from orchestrator.verify_cache.modes import CacheMode
 from orchestrator.verify_categories import FailureCategory
 from orchestrator.verify_spec_shared import canonical_json
@@ -276,6 +278,14 @@ def module_unit_ids(module_prefix: str | None, commands: LegCommands) -> tuple[s
     return tuple(
         module_leg_name(module_prefix, leg) for leg, attr in COMMAND_FIELD_BY_LEG.items() if getattr(commands, attr)
     )
+
+
+def without_legs(mc: ModuleConfig, legs: Iterable[Leg]) -> ModuleConfig | None:
+    """*mc* minus the commands of *legs*; None when no command is left."""
+    remaining = dataclasses.replace(mc, **{COMMAND_FIELD_BY_LEG[leg]: None for leg in legs})
+    if not any(getattr(remaining, attr) for attr in COMMAND_FIELD_BY_LEG.values()):
+        return None
+    return remaining
 
 
 def module_leg_unit(

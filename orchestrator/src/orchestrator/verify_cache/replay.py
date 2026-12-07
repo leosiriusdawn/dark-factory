@@ -33,7 +33,6 @@ from orchestrator.verify_cache.registry import (
 )
 from orchestrator.verify_cache.remote_view import ShippedView
 from orchestrator.verify_evidence import (
-    COMMAND_FIELD_BY_LEG,
     GREEN_OUTCOMES,
     Leg,
     UnitFailure,
@@ -42,6 +41,7 @@ from orchestrator.verify_evidence import (
     VerifyUnit,
     module_leg_name,
     module_unit_ids,
+    without_legs,
 )
 from orchestrator.verify_plan import VerifyPlan
 from orchestrator.verify_spec_shared import canonical_json
@@ -180,13 +180,7 @@ class ReplayPlan:
 
     def without_replayed(self, mc: ModuleConfig) -> ModuleConfig | None:
         """*mc* minus its replayed legs; None when nothing is left to run."""
-        replayed = self.replayed_legs(mc.prefix)
-        if not replayed:
-            return mc
-        remaining = dataclasses.replace(mc, **{COMMAND_FIELD_BY_LEG[leg]: None for leg in replayed})
-        if not any(getattr(remaining, attr) for attr in COMMAND_FIELD_BY_LEG.values()):
-            return None
-        return remaining
+        return without_legs(mc, self.replayed_legs(mc.prefix))
 
     def settle(
         self, ran_units: Sequence[VerifyUnit], legs: Sequence[LegRun],
