@@ -63,7 +63,14 @@ from _fill_drive_harness import (  # noqa: F401,E402
     _drive_fill,
     _teardown_fill_drive,
 )
-from _merge_lane_fakes import FakeVerifier, VerifyScript, fails, hangs_until, passes
+from _merge_lane_fakes import (
+    FakeVerifier,
+    GatedAdvanceGitOps,
+    VerifyScript,
+    fails,
+    hangs_until,
+    passes,
+)
 from _merge_worker_drive import make_merge_request
 from _orch_helpers import MERGE_RESULT_TIMEOUT, wait_responsive
 from _stacked_repo import rev_parse
@@ -861,6 +868,66 @@ class TestHostFreedWhileHeadVerifies:
             assert (row['quarantine_class'], row['kind']) == ('skew', 'wire_shape'), row
             assert row['slot_state'] == 'free', row
             lane.remote.cancel_verify.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# task 12177: a loop still finishing work past stop()'s shutdown window
+# ---------------------------------------------------------------------------
+
+
+async def _hold_head_finalizing(lane: _Lane, task_id: str) -> MergeRequest:
+    """Submit *task_id*, let its verify pass, and wait until its gated CAS
+    advance holds it at FINALIZING -- the state stop() leaves running."""
+    lane.worker._shutdown_timeout = 0.0
+    head = await lane.enqueue(task_id)
+    lane.local_gate.set()
+    lane.remote_gate.set()
+    await lane.settle(
+        lambda: lane.states().get(task_id) == 'finalizing',
+        expected=f'{task_id} held at finalizing',
+        why='its verify passed; its CAS advance is gated',
+    )
+    return head
+
+
+async def _assert_lane_finishes(lane: _Lane) -> None:
+    assert lane.run_task is not None
+    try:
+        await asyncio.wait_for(asyncio.shield(lane.run_task), timeout=5.0)
+    except TimeoutError:
+        pytest.fail(
+            'the lane never finished after stop(): a loop that outlived '
+            "stop()'s shutdown window is blocked on a queue get whose None "
+            f"sentinel stop()'s re-drain already discarded; {lane.observed()}"
+        )
+
+
+@pytest.mark.asyncio
+class TestStopOutlastedByAFinishingHead:
+    """stop() waits only its shutdown window for the loops to end. It then
+    re-drains its queues and discards the None sentinels it put there, so a
+    loop still finishing work past that window must exit on the stop request
+    itself, not on a sentinel."""
+
+    async def test_the_lane_finishes_when_its_head_outlasts_the_shutdown_window(
+        self, git_ops: GitOps, config: OrchestratorConfig,
+    ) -> None:
+        advance_gate = asyncio.Event()
+        gated = GatedAdvanceGitOps(git_ops, advance_gate)
+        async with _running_lane(gated, config) as lane:  # type: ignore[arg-type]
+            try:
+                head = await _hold_head_finalizing(lane, 'outlast-head')
+
+                await lane.worker.stop()
+                advance_gate.set()
+
+                await wait_responsive(
+                    head.result,
+                    label="the outlasting head's own merge() Future after its advance was released",
+                )
+                await _assert_lane_finishes(lane)
+            finally:
+                advance_gate.set()
 
 
 # ---------------------------------------------------------------------------
