@@ -15,8 +15,11 @@ from _poll_responsive import poll_responsive
 
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.verify import (
+    NodeIdCollection,
     NodeIdGroup,
+    node_id_collection,
     node_id_module_candidates,
+    provision_merge_tree,
     run_node_id_groups,
     run_node_id_results,
     run_node_ids,
@@ -685,3 +688,61 @@ class TestRunNodeIdGroups:
         assert [run.module for run in runs] == ['lib', 'pkg']
         assert runs[0].results['lib/tests/test_probe.py::test_ok'].status == 'pass'
         assert runs[1].results[BAD].status == 'fail'
+
+
+def _collection(tree: Path, qualified_id: str) -> NodeIdCollection:
+    return asyncio.run(node_id_collection(tree, _make_config(tree), _module_config('pkg'), qualified_id))
+
+
+@pytest.mark.large
+class TestNodeIdCollection:
+    """Whether a tree holds an id, decided from pytest's collect-only exit codes alone."""
+
+    @pytest.mark.parametrize('node_id', [OK, PARAMETRIZED_ALL_PASS, 'pkg/tests/test_probe.py::TestBox'])
+    def test_a_collected_id_is_contained(self, tmp_path, node_id):
+        assert _collection(_make_tree(tmp_path), node_id) is NodeIdCollection.CONTAINS
+
+    def test_a_test_missing_from_a_collecting_file_is_not_in_it(self, tmp_path):
+        assert _collection(_make_tree(tmp_path), MISSING) is NodeIdCollection.NOT_IN_FILE
+
+    def test_any_id_of_a_file_with_no_tests_is_not_in_it(self, tmp_path):
+        tree = _make_tree(tmp_path)
+        (tree / 'pkg' / 'tests' / 'test_empty.py').write_text('VALUE = 1\n', encoding='utf-8')
+
+        assert _collection(tree, 'pkg/tests/test_empty.py::test_x') is NodeIdCollection.NOT_IN_FILE
+
+    @pytest.mark.parametrize('name', ['test_ok', 'test_missing'])
+    def test_an_id_of_a_file_that_fails_to_import_is_not_collected(self, tmp_path, name):
+        tree = _make_tree(tmp_path)
+        (tree / 'pkg' / 'tests' / 'test_broken.py').write_text(
+            'import not_a_module_anywhere\n\n\ndef test_ok():\n    pass\n', encoding='utf-8',
+        )
+
+        assert _collection(tree, f'pkg/tests/test_broken.py::{name}') is NodeIdCollection.NOT_COLLECTED
+
+    @pytest.mark.parametrize('node_id', [OK, MISSING])
+    def test_any_id_under_a_broken_conftest_is_not_collected(self, tmp_path, node_id):
+        tree = _make_tree(tmp_path)
+        (tree / 'pkg' / 'conftest.py').write_text('raise RuntimeError("conftest fails")\n', encoding='utf-8')
+
+        assert _collection(tree, node_id) is NodeIdCollection.NOT_COLLECTED
+
+    def test_quiet_addopts_change_nothing(self, tmp_path):
+        tree = _make_tree(tmp_path)
+        (tree / 'pkg' / 'pytest.ini').write_text('[pytest]\naddopts = -q\n', encoding='utf-8')
+
+        assert _collection(tree, OK) is NodeIdCollection.CONTAINS
+        assert _collection(tree, MISSING) is NodeIdCollection.NOT_IN_FILE
+
+
+class TestProvisionMergeTree:
+    def test_no_provisioning_command_provisions(self, tmp_path):
+        tree = _make_tree(tmp_path)
+
+        assert asyncio.run(provision_merge_tree(tree, _make_config(tree))) is True
+
+    def test_a_failing_provisioning_command_does_not(self, tmp_path):
+        tree = _make_tree(tmp_path)
+        config = _make_config(tree).model_copy(update={'verify_cold_preprovision_command': 'false'})
+
+        assert asyncio.run(provision_merge_tree(tree, config)) is False
