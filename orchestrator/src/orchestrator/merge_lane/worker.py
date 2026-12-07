@@ -8495,8 +8495,6 @@ class SpeculativeMergeWorker:
             # halt_admission arriving during the awaits above is never lost.
             if await self._dissolve_coalesce_trains_if_halted():
                 continue
-            if self._stop_requested.is_set():
-                return None
 
             # Nothing pickable — wait for EITHER a new arrival OR a lane resume;
             # the loop top harvests the arrival.
@@ -12222,10 +12220,6 @@ class SpeculativeMergeWorker:
             if isinstance(exc, asyncio.CancelledError):
                 await self._preempt_parked_gate_head()
             raise
-        if self._stop_requested.is_set():
-            await self._drain_redispatch_park_for_shutdown(
-                MergeOutcome('blocked', reason=MERGE_WORKER_SHUTDOWN_REASON),
-            )
 
     async def _run_merger_loop(self) -> None:
         """The merger loop task: run :meth:`_merger_loop`, and on any exception
@@ -12841,8 +12835,6 @@ class SpeculativeMergeWorker:
                 and not self._stop_requested.is_set()
             ):
                 await self._await_host_for_parked_item()
-            elif self._stop_requested.is_set():
-                return
             else:
                 # Nothing dispatched (no items in queue or no host yet free after
                 # putting item back).  Block on the next item from the queue.
