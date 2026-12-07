@@ -266,8 +266,11 @@ def non_convergence_candidates(report: FlakeLedgerReport) -> list[DebtReportRow]
 
 
 def non_convergence_sentinel(debt: DebtRow) -> str:
-    """The class-2 record's task_id: one record per debt row per cycle."""
-    return f'flake-ledger-non-convergence-{_token(debt.test_id)}-cycle-{debt.open_count}'
+    """The class-2 record's task_id: one record per debt row per cycle and owner."""
+    cycle = f'flake-ledger-non-convergence-{_token(debt.test_id)}-cycle-{debt.open_count}'
+    if debt.owner_task_id is None:
+        return f'{cycle}-unowned'
+    return f'{cycle}-owner-{_token(debt.owner_task_id)}'
 
 
 async def _same_open_cycle(db_path: Path, debt: DebtRow) -> DebtRow | None:
