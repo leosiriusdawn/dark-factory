@@ -29,8 +29,8 @@ class FakeLedgerTaskClient:
     *statuses* pre-seeds or overrides that per id.  ``get_task`` reads the SAME status
     map, and a ``done`` task carries ``metadata.done_provenance`` naming its entry in
     *commits*.  An unknown id is a corroborated absence, ``(None, None)``.
-    :meth:`finish` is the orchestrator completing a task: the live state changes and the
-    ledger is never told.
+    :meth:`finish` and :meth:`cancel` are the orchestrator completing or cancelling a
+    task: the live state changes and the ledger is never told.
 
     ``get_statuses`` returns the ``(statuses, error)`` PAIR the Protocol declares — a
     bare dict would make every corroboration raise into the ledger's degrade branch and
@@ -166,6 +166,11 @@ class FakeLedgerTaskClient:
         self._statuses[task_id] = 'done'
         if commit is not None:
             self._commits[task_id] = commit
+
+    def cancel(self, task_id: str) -> None:
+        """*task_id* goes ``cancelled``, as the orchestrator cancels a task: the ledger is
+        never told."""
+        self._statuses[task_id] = 'cancelled'
 
     def status(self, task_id: str) -> str | None:
         return self._statuses.get(task_id)

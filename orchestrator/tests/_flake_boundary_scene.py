@@ -40,6 +40,12 @@ from escalation.queue import EscalationQueue
 from orchestrator import verify
 from orchestrator.config import ModuleConfig, OrchestratorConfig, load_config
 from orchestrator.event_store import EventStore, EventType
+from orchestrator.flake_debt_drain import (
+    DebtResolutionSweep,
+    DrainPassReport,
+    ResolutionPassReport,
+    run_drain_pass,
+)
 from orchestrator.flake_ledger import (
     DebtRow,
     DueRow,
@@ -193,6 +199,7 @@ class FlakeBoundaryScene:
         self.event_store = event_store
         self.queue = queue
         self.client = FakeLedgerTaskClient()
+        self.resolution_sweep = DebtResolutionSweep()
         self.merge_wt = merge_wt
         self.task_wt = task_wt
         self.probe_wt = probe_wt
@@ -355,6 +362,22 @@ class FlakeBoundaryScene:
             head_sha=LANE_HEAD_SHA,
             observed_at=observed_at,
             debt_eligible=dict.fromkeys(test_ids) if debt_eligible else {},
+        )
+
+    # -- debt consumers ----------------------------------------------------
+
+    async def drain(self) -> DrainPassReport:
+        """One drain pass over the due list. No git, so no stale-head check: whether an
+        item re-enters is the ledger's call alone."""
+        return await run_drain_pass(
+            self.ledger, self.config.fused_memory.project_id,
+            task_client=self.client, git=None, escalation_queue=self.queue,
+        )
+
+    async def resolve(self) -> ResolutionPassReport:
+        """One pass of the scene's one resolution sweep, the eager path the harness runs."""
+        return await self.resolution_sweep.run_pass(
+            self.ledger, self.config.fused_memory.project_id, task_client=self.client,
         )
 
     def block_ledger(self) -> None:
