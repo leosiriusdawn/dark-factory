@@ -84,14 +84,16 @@ INLINE_LAPTOP = [
 ]
 
 
-def _runner(name: str, *, enabled: bool = True, **fields: object) -> VerifyRunnerConfig:
+def _runner(
+    name: str, *, enabled: bool = True, watchdog_heartbeat_timeout_secs: float | None = None,
+) -> VerifyRunnerConfig:
     return VerifyRunnerConfig(
         name=name,
         ssh_host=f'{name}-ssh',
         git_remote=f'{name}-remote',
         df_checkout_path='/df',
         enabled=enabled,
-        **fields,
+        watchdog_heartbeat_timeout_secs=watchdog_heartbeat_timeout_secs,
     )
 
 
