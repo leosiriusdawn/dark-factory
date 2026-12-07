@@ -273,9 +273,10 @@ def _assert_cap_escalation(
     assert trip['requeue_cause'] == cause.value, f'{where}: retry_cap_trip {trip}'
     assert trip['requeue_count'] == cap, f'{where}: retry_cap_trip {trip}'
     assert trip['cap'] == cap, f'{where}: retry_cap_trip {trip}'
-    last_error = [line for line in esc.detail.splitlines() if line.startswith('Last provider error: ')]
-    assert len(last_error) == 1, f'{where}: detail does not name the last provider error: {esc.detail!r}'
-    assert provider_error in last_error[0], f'{where}: {last_error[0]!r} does not carry {provider_error!r}'
+    label = 'Last provider error: '
+    assert esc.detail.count(label) == 1, f'{where}: detail does not name the last provider error: {esc.detail!r}'
+    last_error = esc.detail.split(label, 1)[1].split('\nSee report: ', 1)[0]
+    assert provider_error in last_error, f'{where}: {last_error!r} does not carry {provider_error!r}'
 
 
 def _assert_end_of_run(ledger: Phase2Ledger) -> None:
