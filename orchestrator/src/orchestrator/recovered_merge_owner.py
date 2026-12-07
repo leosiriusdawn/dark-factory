@@ -333,8 +333,6 @@ class RecoveredMergeOwner:
                 'with unhalt_merge_queue', tid, request.request_id, outcome.status,
             )
             return
-        if self.escalations.has_open_l1(tid, category=text.category):
-            return
         if self._halt_is_ownerless():
             esc = Escalation(
                 id=self.escalations.make_id(tid),
