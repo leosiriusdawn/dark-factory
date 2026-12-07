@@ -117,6 +117,23 @@ class TestListMemories:
         m.get_all.assert_awaited_once_with(Scope(project_id=_PROJECT), limit=7)
 
 
+class TestListGraphIds:
+    @pytest.mark.asyncio
+    async def test_lists_the_graph_store_alone(self, svc, g, m):
+        g.list_graphs = AsyncMock(return_value=['reify', 'dark_factory'])
+        m.list_projects = AsyncMock(return_value=[])
+
+        assert await svc.list_graph_ids() == ('reify', 'dark_factory')
+        m.list_projects.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_graph_store_failure_raises(self, svc, g):
+        g.list_graphs = AsyncMock(side_effect=ConnectionError('falkor down'))
+
+        with pytest.raises(ConnectionError, match='falkor down'):
+            await svc.list_graph_ids()
+
+
 class TestStoreInventory:
     @pytest.mark.asyncio
     async def test_both_stores_answer(self, svc, g, m):

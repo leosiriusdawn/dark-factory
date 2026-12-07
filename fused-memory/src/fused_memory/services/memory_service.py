@@ -7426,10 +7426,14 @@ class MemoryService:
             read_timeout_seconds=self.config.queue.backend_read_timeout_seconds,
         )
 
+    async def list_graph_ids(self) -> tuple[str, ...]:
+        """The graph store's graph ids alone; a store failure raises."""
+        return tuple(await self._graphiti.list_graphs())
+
     async def store_inventory(self, *, timeout_seconds: float | None = None) -> StoreInventory:
         """List both stores concurrently, each under its own optional timeout."""
         (graph_ids, graphiti_error), (mem0_projects, mem0_error) = await asyncio.gather(
-            _listed(self._graphiti.list_graphs(), timeout_seconds),
+            _listed(self.list_graph_ids(), timeout_seconds),
             _listed(self._mem0.list_projects(), timeout_seconds),
         )
         return StoreInventory(

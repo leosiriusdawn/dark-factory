@@ -71,7 +71,6 @@ from fused_memory.reconciliation.task_filter import (
     ACTIVE_TASK_TREE_HEADER,
     TaskTreeUnavailableReason,
 )
-from fused_memory.services.memory_service import StoreInventory
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
@@ -17820,18 +17819,11 @@ def _index_records_for(specs):
     ]
 
 
-def _inventory_listing_graphs(*graph_ids):
-    """A StoreInventory whose graph store answered with *graph_ids*."""
-    return StoreInventory(
-        graph_ids=graph_ids, graphiti_error=None, mem0_projects=(), mem0_error=None,
-    )
-
-
 class TestHarnessCheckIndexHealth:
     """ReconciliationHarness._check_index_health reads and classifies a graph's indices.
 
     It reads through MemoryService.list_graph_indices and, after a failed
-    read, decides graph absence from store_inventory().graph_ids.
+    read, decides graph absence from list_graph_ids() alone.
     """
 
     @pytest.mark.asyncio
@@ -17901,11 +17893,8 @@ class TestHarnessCheckIndexHealth:
         harness.memory.list_graph_indices = AsyncMock(
             side_effect=RuntimeError('connection reset')
         )
-        harness.memory.store_inventory = AsyncMock(
-            return_value=StoreInventory(
-                graph_ids=None, graphiti_error='connection reset',
-                mem0_projects=(), mem0_error=None,
-            )
+        harness.memory.list_graph_ids = AsyncMock(
+            side_effect=RuntimeError('connection reset')
         )
 
         assert await harness._check_index_health('dark_factory') is None
@@ -17930,8 +17919,8 @@ class TestHarnessCheckIndexHealth:
         harness.memory.list_graph_indices = AsyncMock(
             side_effect=RuntimeError('Invalid graph operation on empty key')
         )
-        harness.memory.store_inventory = AsyncMock(
-            return_value=_inventory_listing_graphs('dark_factory', 'some_other_graph')
+        harness.memory.list_graph_ids = AsyncMock(
+            return_value=('dark_factory', 'some_other_graph')
         )
 
         result = await harness._check_index_health('autotrade')
@@ -17951,8 +17940,8 @@ class TestHarnessCheckIndexHealth:
         harness.memory.list_graph_indices = AsyncMock(
             side_effect=RuntimeError('connection reset')
         )
-        harness.memory.store_inventory = AsyncMock(
-            return_value=_inventory_listing_graphs('dark_factory', 'autotrade')
+        harness.memory.list_graph_ids = AsyncMock(
+            return_value=('dark_factory', 'autotrade')
         )
 
         with caplog.at_level(logging.WARNING):
@@ -17976,8 +17965,8 @@ class TestHarnessCheckIndexHealth:
         harness.memory.list_graph_indices = AsyncMock(
             side_effect=RuntimeError('connection reset')
         )
-        harness.memory.store_inventory = AsyncMock(
-            side_effect=RuntimeError('server down')
+        harness.memory.list_graph_ids = AsyncMock(
+            side_effect=TimeoutError()
         )
 
         assert await harness._check_index_health('dark_factory') is None
@@ -18115,8 +18104,8 @@ class TestHarnessDetectIndexDrift:
         harness.memory.list_graph_indices = AsyncMock(
             side_effect=RuntimeError('connection reset')
         )
-        harness.memory.store_inventory = AsyncMock(
-            return_value=_inventory_listing_graphs('dark_factory')
+        harness.memory.list_graph_ids = AsyncMock(
+            return_value=('dark_factory',)
         )
 
         assert await harness._detect_index_drift('dark_factory') is None
@@ -18346,8 +18335,8 @@ class TestHarnessIndexHealthStartupSweep:
         }
         # The graph server also hosts unregistered scratch graphs — the sweep
         # must never health-check these.
-        harness.memory.store_inventory = AsyncMock(
-            return_value=_inventory_listing_graphs(
+        harness.memory.list_graph_ids = AsyncMock(
+            return_value=(
                 'dark_factory',
                 'autotrade',
                 '_test_foo_ab12cd34',

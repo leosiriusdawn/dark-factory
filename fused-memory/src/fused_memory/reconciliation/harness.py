@@ -1663,14 +1663,11 @@ class ReconciliationHarness:
             # reporting the full expected set as missing would file an
             # escalation an operator cannot act on.
             try:
-                inventory = await self.memory.store_inventory()
-                graph_ids, probe_error = inventory.graph_ids, inventory.graphiti_error
+                graph_ids = await self.memory.list_graph_ids()
             except Exception as probe_exc:
-                graph_ids, probe_error = None, str(probe_exc)
-            if graph_ids is None:
                 logger.warning(
                     f'_check_index_health could not determine whether graph '
-                    f'{group_id!r} exists after a failed read: {probe_error}'
+                    f'{group_id!r} exists after a failed read: {probe_exc!r}'
                 )
                 return None
             if group_id not in graph_ids:
