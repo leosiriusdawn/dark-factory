@@ -62,7 +62,23 @@ A `fold` or `moot` candidate whose row says `has_live_children` is refused until
 
 ## Step 5 — one call, then read the result
 
-Make ONE call: `set_task_status(<id>, 'cancelled', project_root, children={...}, superseded_by=[...])`. When an L2 escalation holds the task, the call is instead `resolve_issue(escalation_id, resolution, action='abandon', children={...}, superseded_by=[...], resolution_class=..., ruled_by_human=...)`. A child named in `superseded_by` with no entry defaults to `keep`.
+Make ONE call: `set_task_status(<id>, 'cancelled', project_root, children={...}, superseded_by=[...])`. A child named in `superseded_by` with no entry defaults to `keep`.
+
+When an L2 escalation holds the task, abandon that L2 instead. An abandon cancels the L2's task and the task of each of its pending members, so run steps 1–4 for each of those tasks and send ONE flat `children` map covering all their children, plus `superseded_by`. `resolution_class` is required at L2. Set `ruled_by_human=True` only when a human ruled on this record and `resolution` cites the ruling; otherwise `False`.
+
+```python
+mcp__escalation__resolve_issue(
+    escalation_id="esc-5100-1",
+    resolution="Abandoned on the user's ruling: superseded by task 30. Child 5101 repointed onto 30; child 5102 kept.",
+    action="abandon",
+    children={"5101": {"action": "repoint", "onto": [30]}, "5102": {"action": "keep"}},
+    superseded_by=[30],
+    resolution_class="actionable",
+    ruled_by_human=True,
+)
+```
+
+`orchestrator/tests/test_cancel_with_children_skill_abandon.py` runs this example as written, through a real escalation server and a real orchestrator harness, so keep it one literal call.
 
 On success the result lists `executed`: what was done to each child. A refusal names its slug in `error`; nothing about the parent was written:
 
