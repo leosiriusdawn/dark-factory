@@ -1,4 +1,4 @@
-"""How the verify-cache audit names what failed, and which cache unit each name points at.
+"""How the verify-cache audit names what failed, and which cache units each name points at.
 
 Every name is ``<module prefix>::<rest>``. A failing pytest test's rest is its module-relative
 node id. A red lint or type leg names no test, so its rest is ``__leg__.py::<leg>``: the
@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from orchestrator.verify_evidence import Leg, module_leg_name
+from orchestrator.verify_evidence import Leg, module_leg_name, per_test_unit_id
 
 NODE_SEPARATOR = '::'
 LEG_FILE = '__leg__.py'
@@ -32,6 +32,16 @@ class PytestNode:
     def unit_id(self) -> str:
         return module_leg_name(self.module, Leg.TEST)
 
+    @property
+    def repo_nodeids(self) -> tuple[str, str]:
+        """The test's node id from the repository root, under a module rooted at its own directory, then at the tree."""
+        return (f'{self.module}/{self.test}', self.test)
+
+    @property
+    def unit_ids(self) -> tuple[str, ...]:
+        """Every cache unit a replay of this test's verdict is consumed under: its module's test leg, then itself."""
+        return (module_leg_name(self.module, Leg.TEST), *(per_test_unit_id(nodeid) for nodeid in self.repo_nodeids))
+
 
 @dataclass(frozen=True)
 class LegNode:
@@ -53,6 +63,10 @@ class LegNode:
     @property
     def unit_id(self) -> str:
         return module_leg_name(self.module, self.leg)
+
+    @property
+    def unit_ids(self) -> tuple[str, ...]:
+        return (module_leg_name(self.module, self.leg),)
 
 
 AuditNode = PytestNode | LegNode

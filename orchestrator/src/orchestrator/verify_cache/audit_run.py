@@ -188,11 +188,9 @@ def qualified_test_id(tree: Path, prefix: str, test: str) -> str | None:
     A module rooted at its own directory prints ids relative to it, and one rooted at the tree
     prints them relative to the tree, as ``scripts`` does for ``tests/scripts/...``.
     """
-    file = test.split(NODE_SEPARATOR, 1)[0]
-    if (tree / prefix / file).exists():
-        return f'{prefix}/{test}'
-    if (tree / file).exists():
-        return test
+    for nodeid in PytestNode(prefix, test).repo_nodeids:
+        if (tree / nodeid.split(NODE_SEPARATOR, 1)[0]).exists():
+            return nodeid
     return None
 
 
