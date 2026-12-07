@@ -33,7 +33,7 @@ from orchestrator.verify_cache.audit_nodes import LegNode, PytestNode
 from orchestrator.verify_cache.audit_run import AUDIT_COMMAND
 from orchestrator.verify_cache.modes import CacheMode
 from orchestrator.verify_cache.status import render_status
-from orchestrator.verify_evidence import Leg, UnitTier
+from orchestrator.verify_evidence import Leg, UnitTier, per_test_unit_id
 
 T0 = datetime(2026, 11, 14, 12, 0, tzinfo=UTC)
 HEAD = 'a1' * 20
@@ -43,6 +43,8 @@ ALPHA_NODE = str(PytestNode('alpha', 'tests/test_a.py::t1'))
 ALPHA_NODE_TWO = str(PytestNode('alpha', 'tests/test_a.py::t2'))
 BETA_NODE = str(PytestNode('beta', 'tests/test_b.py::t1'))
 GAMMA_NODE = str(PytestNode('gamma', 'tests/test_g.py::t1'))
+GAMMA_NODE_TWO = str(PytestNode('gamma', 'tests/test_g.py::t2'))
+SCRIPTS_NODE = str(PytestNode('tests/scripts', 'tests/scripts/test_s.py::t1'))
 UNQUALIFIED_NODE = 'tests/test_a.py::t1'
 ALPHA_LINT_NODE = str(LegNode('alpha', Leg.LINT))
 ALPHA_TYPE_NODE = str(LegNode('alpha', Leg.TYPE))
@@ -60,6 +62,29 @@ def _key(module: str, leg: Leg = Leg.TEST) -> keys.UnitKey:
 
 KA, KB, KG = _key('alpha'), _key('beta'), _key('gamma')
 KA_LINT = _key('alpha', Leg.LINT)
+
+
+def _shared_test_key(nodeid: str, *own_inputs: tuple[str, str]) -> keys.UnitKey:
+    """The per-test key of the test *nodeid* names from the repo root, from its file's inputs.
+
+    keys.py::test_unit_key hashes no input naming the test, so with no *own_inputs* two tests
+    of one file whose recordings read the same paths get equal keys, as in production.
+    """
+    test_file = nodeid.split('::', 1)[0]
+    return keys.UnitKey.of(
+        per_test_unit_id(nodeid), UnitTier.TEST, 's',
+        (('spec', 's'), (f'tree:{test_file}', 'f' * 40), *own_inputs),
+    )
+
+
+def _test_key(nodeid: str) -> keys.UnitKey:
+    """*nodeid*'s per-test key, with an input unique to it so its key, and so its eviction, is its own."""
+    return _shared_test_key(nodeid, ('test', nodeid))
+
+
+KA_T1 = _test_key('alpha/tests/test_a.py::t1')
+KG_T1, KG_T2 = _test_key('gamma/tests/test_g.py::t1'), _test_key('gamma/tests/test_g.py::t2')
+KSCRIPTS_T1 = _test_key('tests/scripts/test_s.py::t1')
 
 
 class _Seeded:
@@ -149,6 +174,52 @@ class TestAttribute:
         assert verdict.attributions == ()
         assert verdict.unattributed == (ALPHA_TYPE_NODE,)
 
+    @pytest.mark.defect('followup:9027:26dab1327e9e6ad5')
+    def test_a_node_replayed_per_test_is_attributed_to_its_test_entry(self, seeded):
+        entry = seeded.green(KG_T1)
+        seeded.consume(HEAD, entry)
+
+        verdict = asyncio.run(audit.attribute(HEAD, (GAMMA_NODE,), seeded.registry))
+
+        (attribution,) = verdict.attributions
+        assert attribution.entry == entry
+        assert attribution.nodes == (GAMMA_NODE,)
+        record = attribution.record(T0)
+        assert (record.unit_id, record.key, record.entry_id, record.landing_sha) == (
+            per_test_unit_id('gamma/tests/test_g.py::t1'), KG_T1.key, entry.entry_id, HEAD,
+        )
+        assert verdict.unattributed == ()
+
+    def test_a_tree_rooted_modules_node_is_attributed_to_its_verbatim_test_entry(self, seeded):
+        entry = seeded.green(KSCRIPTS_T1)
+        seeded.consume(HEAD, entry)
+
+        verdict = asyncio.run(audit.attribute(HEAD, (SCRIPTS_NODE,), seeded.registry))
+
+        (attribution,) = verdict.attributions
+        assert (attribution.entry, attribution.nodes) == (entry, (SCRIPTS_NODE,))
+        assert verdict.unattributed == ()
+
+    def test_a_node_is_charged_to_its_module_entry_and_its_test_entry_when_the_landing_consumed_both(self, seeded):
+        entry_test = seeded.green(KA_T1)
+        seeded.consume(HEAD, entry_test)
+
+        verdict = asyncio.run(audit.attribute(HEAD, (ALPHA_NODE,), seeded.registry))
+
+        assert [(attribution.entry, attribution.nodes) for attribution in verdict.attributions] == [
+            (seeded.entry_alpha, (ALPHA_NODE,)), (entry_test, (ALPHA_NODE,)),
+        ]
+        assert verdict.unattributed == ()
+
+    def test_another_tests_per_test_replay_does_not_attribute_a_node(self, seeded):
+        seeded.consume(HEAD, seeded.green(KG_T2))
+
+        verdict = asyncio.run(audit.attribute(HEAD, (GAMMA_NODE,), seeded.registry))
+
+        assert verdict.attributions == ()
+        assert verdict.unattributed == (GAMMA_NODE,)
+        assert seeded.present(KG_T2)
+
     def test_nothing_reproduced_never_touches_the_registry(self, tmp_path):
         db_path = tmp_path / 'absent' / 'verify_cache.db'
 
@@ -180,6 +251,44 @@ class TestApply:
         assert not seeded.present(KA_LINT)
         assert seeded.present(KA)
         assert response.policy.streak == 1
+
+    @pytest.mark.defect('followup:9027:26dab1327e9e6ad5')
+    def test_a_per_test_leak_evicts_its_key_and_starts_the_streak(self, seeded):
+        entry = seeded.green(KG_T1)
+        seeded.consume(HEAD, entry)
+
+        response = seeded.leak(HEAD, GAMMA_NODE)
+
+        assert response.evicted == {KG_T1.key: 1}
+        assert not seeded.present(KG_T1)
+        assert seeded.present(KG)
+        assert response.counted == ((KG_T1.unit_id, KG_T1.key, entry.entry_id),)
+        assert response.policy.streak == 1
+        assert not response.policy.is_disabled(seeded.now)
+        assert response.newly_disabled is False
+
+    def test_a_per_test_leak_evicts_every_green_sharing_its_key_and_counts_only_its_own(self, seeded):
+        t1, t2 = _shared_test_key('gamma/tests/test_g.py::t1'), _shared_test_key('gamma/tests/test_g.py::t2')
+        assert t1.key == t2.key
+        entry_t1, _ = seeded.green(t1), seeded.green(t2)
+        seeded.consume(HEAD, entry_t1)
+
+        response = seeded.leak(HEAD, GAMMA_NODE)
+
+        assert response.evicted == {t1.key: 2}
+        assert not seeded.present(t1)
+        assert not seeded.present(t2)
+        assert response.counted == ((t1.unit_id, t1.key, entry_t1.entry_id),)
+        assert response.policy.streak == 1
+
+    def test_two_per_test_leaks_in_one_verdict_disable_at_once(self, seeded):
+        seeded.consume(HEAD, seeded.green(KG_T1), seeded.green(KG_T2))
+
+        response = seeded.leak(HEAD, GAMMA_NODE, GAMMA_NODE_TWO)
+
+        assert response.policy.streak == 2
+        assert response.policy.is_disabled(seeded.now)
+        assert response.newly_disabled
 
     def test_the_same_leak_delivered_again_counts_once(self, seeded):
         for _ in range(3):
@@ -463,6 +572,19 @@ class TestAuditHook:
         assert note.node == ALPHA_LINT_NODE
         for named in ('module:alpha:lint', KA_LINT.key):
             assert named in note.text, note.text
+
+    @pytest.mark.defect('followup:9027:26dab1327e9e6ad5')
+    def test_a_per_test_leak_is_evicted_and_noted_on_its_node(self, hooked):
+        entry = hooked.seeded.green(KG_T1)
+        hooked.seeded.consume(HEAD, entry)
+
+        (note,) = hooked.call(_reproduced(GAMMA_NODE))
+
+        assert (note.source, note.node) == ('verify-cache-audit', GAMMA_NODE)
+        for named in (per_test_unit_id('gamma/tests/test_g.py::t1'), KG_T1.key, f'entry {entry.entry_id}', HEAD):
+            assert named in note.text, note.text
+        assert not hooked.seeded.present(KG_T1)
+        assert hooked.seeded.policy().streak == 1
 
     def test_the_same_leak_on_three_passes_is_reported_each_time_and_counted_once(self, hooked):
         for _ in range(3):
