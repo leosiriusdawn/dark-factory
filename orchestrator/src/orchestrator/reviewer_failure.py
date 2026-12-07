@@ -255,10 +255,10 @@ def triage_reviewer_errors(errored_reviews: Mapping[str, Mapping]) -> ReviewErro
 
 
 def _panel_requeue_cause(failures: Iterable[ReviewerFailure]) -> RequeueCause | None:
-    kinds = [failure.kind for failure in failures]
-    if not all(_POLICY[kind].requeue_eligible for kind in kinds):
+    failures = list(failures)
+    if not all(failure.requeue_eligible for failure in failures):
         return None
-    if all(kind is ReviewerFailureKind.SERVER_ERROR for kind in kinds):
+    if all(failure.kind is ReviewerFailureKind.SERVER_ERROR for failure in failures):
         return RequeueCause.PROVIDER_SERVER_ERROR
     return RequeueCause.REVIEWER_TRANSIENT
 

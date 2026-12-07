@@ -56,7 +56,7 @@ class RequeueCause(StrEnum):
     REVIEWER_TRANSIENT = 'reviewer_transient'
     """A requeue-eligible review panel that was not all provider 5xx.
 
-    Zero-work reviewers, or a 5xx mixed with zero-work.
+    Decided by orchestrator/src/orchestrator/reviewer_failure.py::triage_reviewer_errors.
     """
 
     ARCHITECT_BLOCKING_DEPENDENCY = 'architect_blocking_dependency'
