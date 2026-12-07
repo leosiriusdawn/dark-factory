@@ -112,3 +112,18 @@ class TestFailuresAreNone:
         plain = tmp_path / 'plain'
         plain.mkdir()
         assert GitCli(plain, 'main').main_head() is None
+
+
+class TestInheritedRedirection:
+    def test_an_inherited_git_dir_naming_another_repo_is_not_followed(self, repo, cli, tmp_path, monkeypatch):
+        other = SchedRepo.init(tmp_path / 'other', {'README.md': 'other\n'})
+        other.commit({'README.md': 'moved on\n'})
+        head = repo.head()
+        entries = {path: repo.rev(f'main:{path}') for path in ('A/tests/test_a.py', 'README.md')}
+        assert other.head() != head
+        monkeypatch.setenv('GIT_DIR', str(other.root / '.git'))
+        monkeypatch.setenv('GIT_WORK_TREE', str(other.root))
+        monkeypatch.setenv('GIT_INDEX_FILE', str(other.root / '.git' / 'index'))
+
+        assert cli.main_head() == head
+        assert cli.tree_entries('main') == entries

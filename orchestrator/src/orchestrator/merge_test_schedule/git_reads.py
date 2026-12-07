@@ -5,12 +5,13 @@ Every query answers None, with a WARNING, when git fails, so a caller degrades i
 from __future__ import annotations
 
 import logging
-import os
 import subprocess
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, TypeVar
+
+from shared.contained_git_env import contained_git_env
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +38,7 @@ class ScheduleGit(Protocol):
 
 @dataclass(frozen=True)
 class GitCli:
-    """``git -C <repo>`` with discovery stopped at *repo*, so it never reads an enclosing repository."""
+    """``git -C <repo>`` under ``contained_git_env``, so it never reads an enclosing or inherited repository."""
 
     repo: Path
     main_ref: str = 'main'
@@ -84,7 +85,8 @@ class GitCli:
         command = ['git', '-C', str(self.repo), *args]
         try:
             proc = subprocess.run(
-                command, input=stdin, capture_output=True, check=False, timeout=self.timeout_secs, env=self._env(),
+                command, input=stdin, capture_output=True, check=False, timeout=self.timeout_secs,
+                env=contained_git_env(self.repo),
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             logger.warning('merge test schedule: %s failed: %s', ' '.join(command), exc)
@@ -94,14 +96,6 @@ class GitCli:
             logger.warning('merge test schedule: %s exited %d: %s', ' '.join(command), proc.returncode, stderr)
             return None
         return proc.stdout
-
-    def _env(self) -> dict[str, str]:
-        return {
-            **os.environ,
-            'LC_ALL': 'C',
-            'LANG': 'C',
-            'GIT_CEILING_DIRECTORIES': str(self.repo.resolve().parent),
-        }
 
 
 def _decode(raw: bytes) -> str:
