@@ -2095,8 +2095,30 @@ class TestBuildDeflakeTaskArguments:
 
         assert opened == []
 
+    @pytest.mark.parametrize('offline_lane', [False, True], ids=['merge-gate', 'offline-lane'])
+    def test_the_reader_names_the_test_the_writer_filed(self, offline_lane) -> None:
+        """``debt_test_of`` reads back exactly the debt ``build_deflake_task_arguments``
+        filed, so the ledger's writer and reader agree on which task the ledger owns."""
+        from orchestrator.flake_ledger import build_deflake_task_arguments, debt_test_of
 
-_CHRONIC_HEAD = '7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e0d9c8b'
+        row = _debt_row()
+        context = _lane_context() if offline_lane else None
+        metadata = build_deflake_task_arguments(row, context)['metadata']
+
+        assert debt_test_of(metadata) == row.test_id
+
+    @pytest.mark.parametrize(
+        'metadata',
+        [{}, {'flake_debt_test': ''}, {'flake_debt_test': 7}, {'flake_debt_test': ['x']}],
+        ids=['absent', 'empty', 'int', 'list'],
+    )
+    def test_a_task_the_ledger_did_not_file_owns_no_debt(self, metadata) -> None:
+        from orchestrator.flake_ledger import debt_test_of
+
+        assert debt_test_of(metadata) is None
+
+
+_CHRONIC_HEAD ='7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e0d9c8b'
 _CHRONIC_LINE = (
     'reify run_all.sh: chronic flaky member test_reify_member.sh '
     '(flaky in 4 of last 20 recorded runs)'
