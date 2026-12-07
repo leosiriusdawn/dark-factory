@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 
 from graphiti_core.embedder.openai import OpenAIEmbedderConfig
@@ -12,7 +11,7 @@ from fused_memory.backends.sdk_client_lifecycle import close_wrapped_sdk_clients
 from fused_memory.backends.sdk_request_timeout import bounded_openai_embedder
 from fused_memory.config.env_precedence import warn_if_ambient_base_url_is_overridden
 from fused_memory.maintenance._utils import maintenance_stores
-from fused_memory.services.journaled_ops import JournaledOp, journaled_op
+from fused_memory.services.journaled_ops import journaled_op
 from fused_memory.services.write_journal import WriteJournal
 
 logger = logging.getLogger(__name__)
@@ -55,12 +54,6 @@ class ReindexManager:
         self.group_id = group_id
         self.write_journal = write_journal
 
-    def _phase(self, operation: str) -> AbstractAsyncContextManager[JournaledOp]:
-        return journaled_op(
-            self.write_journal, operation, {'expected_dim': self.expected_dim},
-            source='maintenance', project_id=self.group_id,
-        )
-
     async def reindex(self) -> ReindexResult:
         """Find all stale-dimension embeddings, re-embed them, and update FalkorDB.
 
@@ -69,7 +62,10 @@ class ReindexManager:
         """
         result = ReindexResult()
 
-        async with self._phase('reindex_node_embeddings') as op:
+        async with journaled_op(
+            self.write_journal, 'reindex_node_embeddings', {'expected_dim': self.expected_dim},
+            source='maintenance', project_id=self.group_id,
+        ) as op:
             stale_nodes = await self.backend.query_stale_node_embeddings(
                 expected_dim=self.expected_dim, group_id=self.group_id,
             )
@@ -90,7 +86,10 @@ class ReindexManager:
                 'stale': len(stale_nodes), 'updated': result.nodes_updated, 'errors': node_errors,
             }
 
-        async with self._phase('reindex_edge_embeddings') as op:
+        async with journaled_op(
+            self.write_journal, 'reindex_edge_embeddings', {'expected_dim': self.expected_dim},
+            source='maintenance', project_id=self.group_id,
+        ) as op:
             stale_edges = await self.backend.query_stale_edge_embeddings(
                 expected_dim=self.expected_dim, group_id=self.group_id,
             )
@@ -159,7 +158,10 @@ class ReindexManager:
         indices_dropped: list[dict] = []
         if drop_indices:
             logger.info('Dropping stale VECTOR indices before reindex')
-            async with self._phase('reindex_drop_vector_indices') as op:
+            async with journaled_op(
+                self.write_journal, 'reindex_drop_vector_indices', {'expected_dim': self.expected_dim},
+                source='maintenance', project_id=self.group_id,
+            ) as op:
                 indices_dropped = await self.backend.drop_vector_indices(group_id=self.group_id)
                 op.result_summary = {'dropped': len(indices_dropped)}
             logger.info(f'Dropped {len(indices_dropped)} VECTOR index(es)')
