@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Restart EVERY running orchestrator-*.service user unit and verify a fresh
-# ActiveEnterTimestampMonotonic for each.
+# Restart every running orchestrator-*.service user unit, or the one named by
+# --only, and verify a fresh ActiveEnterTimestampMonotonic for each.
 #
 # All orchestrator units run the same orchestrator package from this repo, so
 # a change to orchestrator/src must be deployed by restarting all of them —
@@ -26,7 +26,18 @@ set -euo pipefail
 # unit, every other orchestrator still gets restarted before the caller dies.
 #
 # Usage:
-#   restart-all-orchestrators.sh [--drain]
+#   restart-all-orchestrators.sh [--drain] [--only UNIT]
+#
+# Exit codes: 0 = every selected unit verified fresh, or nothing to restart;
+# 1 = an unknown argument, a failed verify or an unreadable monotonic clock;
+# 2 = --only usage error.
+#
+# --only UNIT restricts the sweep to that one running unit; how it is gated
+# (--drain), restarted and verified is unchanged. It still takes the in-flight
+# lease, so it never overlaps a fleet sweep, but does not stamp the
+# fleet-deploy clock, which means the whole fleet redeployed. A UNIT that is
+# not a running orchestrator-*.service, or a malformed --only, exits 2 having
+# restarted nothing.
 #
 # --drain enables the per-unit merge-drain gate (task 2397, γ of the
 # orchestrator fleet-redeploy PRD): before restarting each unit, its
@@ -209,7 +220,7 @@ REPO_DIR="$(dirname "$SCRIPT_DIR")"
 # (task 3799). Read that test before changing this value.
 FLEET_DIR="${ORCH_FLEET_DIR:-/home/leo/src/dark-factory/data/fleet}"
 # Shared fleet-deploy clock (task 2396, fleet-redeploy β): this script is the
-# SOLE on-disk writer, stamped only once every unit has verified fresh below.
+# SOLE on-disk writer, stamped by a full sweep only, after it verifies fresh.
 # Mirrors the coordinator's {ts, iso} state_path schema (service_restart.py
 # FLEET_DEPLOY_CLOCK_RELPATH / _persist_last_fire_wall) so both the
 # coordinator and scripts/orchestrator-watchdog.py read what this writes.
@@ -464,8 +475,8 @@ done
 trap release_sweep_state EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
-# Unconditional, not only under --drain: a non-drain sweep is still a fleet
-# restart that the other tiers must not stack on top of.
+# Unconditional, not only under --drain: a non-drain sweep, or an --only run,
+# is still a fleet restart that the other tiers must not stack on top of.
 lease_acquire
 
 monotonic_secs() {
@@ -825,8 +836,8 @@ stamp_fleet_deploy_clock() {
     # coordinator's _persist_last_fire_wall, so float(raw['ts']) reads it
     # identically from either writer. Called ONLY from the
     # all-units-verified-fresh exit-0 path below -- never on a failed/partial
-    # verify or the early no-running-units exit -- so a failed fleet restart
-    # can never silence the watchdog backstop (I2).
+    # verify, the early no-running-units exit or an --only run -- so a failed
+    # fleet restart can never silence the watchdog backstop (I2).
     #
     # `source` and `pytest_session` are ADDITIVE (task 4823) and inert to
     # every reader -- all three extract `ts` and nothing else. They mirror
