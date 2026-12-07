@@ -136,6 +136,15 @@ def _over_the_wire(result: VerifyResult) -> VerifyResult:
     return result_from_json(result_to_json(result))
 
 
+def _chronic_warning(member: str) -> str:
+    """reify ``tests/infra/run_all.sh::_ra_flaky_chronic_check``'s WARNING line, byte for byte."""
+    return (
+        f'WARNING: chronic flaky member {member} (flaky in 4 of last 20 recorded runs; N=3) '
+        f'-- run_all.sh serial retry-once is masking it; observability only, not '
+        f'hard-failing (policy deferred, task #5142)'
+    )
+
+
 def _module_yaml(prefix: str) -> str:
     """*prefix*'s module config, in the ``uv run --project X --directory X`` shape."""
     return yaml.safe_dump({
@@ -347,6 +356,16 @@ class FlakeBoundaryScene:
             if verdict == FlakeVerdict.passes_in_isolation else failing_result(test_id)
         )
         return _over_the_wire(dataclasses.replace(carrier, flake_suppression=observation))
+
+    @staticmethod
+    def marker_green(member: str) -> VerifyResult:
+        """A green verify whose output carries reify's chronic-flaky WARNING line for
+        *member*: reify's own retry-once absorbed the red, so the merge gate had nothing
+        to suppress. Wire round-tripped, so a remote can send it as is."""
+        return _over_the_wire(dataclasses.replace(
+            passing_result(),
+            test_output=f'running tests/infra/run_all.sh\n{_chronic_warning(member)}\n',
+        ))
 
     @staticmethod
     def old_remote_payload(result: VerifyResult) -> VerifyResult:
