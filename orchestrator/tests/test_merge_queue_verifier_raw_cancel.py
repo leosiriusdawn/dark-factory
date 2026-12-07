@@ -451,9 +451,9 @@ def _pending_verifier_getters(request_queue: asyncio.Queue) -> list[asyncio.Task
 
     Reads the getter coroutine's ``cr_frame`` to tell the two queues apart: a
     bare before/after set difference of ``asyncio.all_tasks()`` cannot, because
-    the merger's own persistent get on the request queue ALSO survives a raw
-    cancel of run() (only stop() cancels it) and is recreated whenever it
-    harvests a request.
+    the merger's own persistent get on the request queue is pending beside the
+    verifier's while the lane settles before the cancel, and is recreated
+    whenever it harvests a request.
     """
     getters = []
     for t in asyncio.all_tasks():
