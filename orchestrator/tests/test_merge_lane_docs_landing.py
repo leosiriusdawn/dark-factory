@@ -29,7 +29,7 @@ from _poll_responsive import poll_responsive
 from _recording_event_store import _RecordingEventStore
 from _reverify_gate_fixtures import GIT_CONFIG, git, merge_request
 
-from orchestrator.config import MergeDeepConfig, OrchestratorConfig, VerifyHostPolicy
+from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig, VerifyHostPolicy
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import AdvanceOutcome, GitOps
 from orchestrator.merge_lane import MergeLane, MergeOutcome, intake
@@ -517,6 +517,31 @@ class _Lane:
         return [row for row in self.rows(EventType.merge_gate_resolution, req) if row['decided_by'] == 'docs_lane']
 
 
+class _AdvanceHeldGitOps(GitOps):
+    """GitOps whose main advance sets *advancing*, then waits for *release*."""
+
+    def __init__(self, config: GitConfig, repo: Path, *, advancing: asyncio.Event, release: asyncio.Event) -> None:
+        super().__init__(config, repo)
+        self.advancing = advancing
+        self.release = release
+
+    async def advance_main(
+        self,
+        merge_sha: str,
+        merge_worktree: Path | None = None,
+        branch: str | None = None,
+        max_attempts: int = 3,
+        expected_main: str | None = None,
+        reverify_on_rebase: bool = False,
+    ) -> AdvanceOutcome:
+        self.advancing.set()
+        await self.release.wait()
+        return await super().advance_main(
+            merge_sha, merge_worktree=merge_worktree, branch=branch, max_attempts=max_attempts,
+            expected_main=expected_main, reverify_on_rebase=reverify_on_rebase,
+        )
+
+
 @contextlib.asynccontextmanager
 async def _running_lane(
     scene: _Scene, *, enabled: bool = True, held: dict[str, asyncio.Event] | None = None,
@@ -607,6 +632,27 @@ class TestADocsLandingVerifyingIsInTheSnapshot:
         assert {host['name']: host['slot_state'] for host in snap['hosts']}['local'] == 'busy'
         drain = snap['restart_drain']['verifies_in_flight']
         assert [(r['host'], r['kind']) for r in drain if r['task_id'] == 'dl-d'] == [('local', 'merging')]
+        assert outcome.status == 'done', outcome
+
+    async def test_its_advance_after_the_verify_is_no_verify(self, scene: _Scene) -> None:
+        advancing = asyncio.Event()
+        release = asyncio.Event()
+        held = dataclasses.replace(
+            scene, git_ops=_AdvanceHeldGitOps(GIT_CONFIG, scene.repo, advancing=advancing, release=release),
+        )
+        async with _running_lane(held) as run:
+            req_d = await run.submit('dl-d', _DOCS_CHANGE)
+            assert req_d.lane == 'docs'
+            await wait_responsive(advancing.wait(), timeout=_SETTLE_SECS, label='D advancing after its verify')
+            snap = run.lane.snapshot()
+            release.set()
+            outcome = await run.outcome(req_d)
+
+        assert snap['verify_in_progress'] is None, snap['occupancy']
+        assert snap['occupancy']['inflight_total'] == 0
+        assert snap['occupancy']['inflight_by_host'] == {}
+        drain = snap['restart_drain']['verifies_in_flight']
+        assert [(r['host'], r['kind']) for r in drain if r['task_id'] == 'dl-d'] == [(None, 'merging')]
         assert outcome.status == 'done', outcome
 
 

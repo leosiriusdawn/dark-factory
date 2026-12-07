@@ -536,6 +536,41 @@ async def test_a_train_verifying_on_a_remote_occupies_that_remote(remote_scene: 
     assert outcome.status == 'done', outcome
 
 
+async def test_a_train_flipping_its_members_after_its_verify_reports_no_verify(
+    scene: _Scene,
+) -> None:
+    """Once its verify returns, a train's landing is no verify, though the item stays held until its members flip."""
+    train = await _stacked_train(scene, 2)
+    flipping = asyncio.Event()
+    release_flip = asyncio.Event()
+
+    async def held_flip(member_id: str, merge_sha: str) -> None:
+        flipping.set()
+        await release_flip.wait()
+
+    train.mark_member_done.side_effect = held_flip
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    lane = make_lane(scene.git_ops, queue, verifier=FakeVerifier())
+
+    async with running_lane(lane) as run:
+        await queue.put(train.request)
+        await wait_responsive(flipping.wait(), label='train landed, flipping its members')
+        snap = lane.snapshot()
+        records = _in_flight(lane, train.tip)
+        slot = slot_states(lane).get('local')
+        release_flip.set()
+        outcome = await run.outcome(train.request)
+
+    assert snap['verify_in_progress'] is None, snap['occupancy']
+    occupancy = snap['occupancy']
+    assert occupancy['inflight_by_host'] == {}
+    assert occupancy['inflight_total'] == 0
+    assert occupancy['verifying_by_host'] == {}
+    assert slot == 'free'
+    assert [(r['host'], r['kind']) for r in records] == [(None, 'train')]
+    assert outcome.status == 'done', outcome
+
+
 async def test_a_train_parked_behind_its_predecessor_occupies_no_host(scene: _Scene) -> None:
     """Until its own verify starts, a train merging or parked behind an
     unadvanced predecessor names no host: only the predecessor occupies one."""
