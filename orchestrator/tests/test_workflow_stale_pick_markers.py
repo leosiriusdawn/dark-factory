@@ -7,15 +7,16 @@ records at entry whether the marker resolves in its cwd.
 
 from __future__ import annotations
 
+import logging
 import subprocess
 from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
-from _workflow_helpers import AgentStub, _build_workflow, _init_repo
+from _workflow_helpers import AgentStub, _build_workflow, _config, _init_repo, _make_git_ops
 
 from orchestrator.agents import sandbox_dispatch
-from orchestrator.config import GitConfig, OrchestratorConfig, SandboxConfig
+from orchestrator.config import OrchestratorConfig, SandboxConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.verify import VerifyResult
@@ -54,22 +55,18 @@ def config(tmp_path: Path) -> OrchestratorConfig:
     repo = tmp_path / 'repo'
     repo.mkdir()
     _init_repo(repo)
-    return OrchestratorConfig(
-        project_root=repo,
-        max_concurrent_tasks=1,
+    return _config(
+        repo,
         max_execute_iterations=5,
         max_verify_attempts=3,
         max_review_cycles=2,
-        git=GitConfig(
-            main_branch='main', branch_prefix='task/', remote='origin', worktree_dir='.worktrees',
-        ),
         sandbox=SandboxConfig(enabled=True),
     )
 
 
 @pytest.fixture
 def git_ops(config: OrchestratorConfig) -> GitOps:
-    return GitOps(config.git, config.project_root)
+    return _make_git_ops(config.project_root)
 
 
 @pytest.fixture
@@ -106,28 +103,40 @@ async def _run_with(stub: _PlantingStub, config, git_ops, task_assignment, monke
     await workflow.run()
 
 
+def _assert_the_clear_removed_the_planted_marker(caplog) -> None:
+    cleared = [
+        r.markers for r in caplog.records
+        if getattr(r, 'event', None) == 'stale_pick_markers_cleared'
+    ]
+    assert ['CHERRY_PICK_HEAD'] in cleared, cleared
+
+
 @pytest.mark.asyncio
 async def test_sandboxed_dispatch_clears_a_stale_pick_marker_before_it_starts(
-    config, git_ops, task_assignment, passing_verify, monkeypatch,
+    config, git_ops, task_assignment, passing_verify, monkeypatch, caplog,
 ):
     stub = _PlantingStub(plant_after='architect')
 
-    await _run_with(stub, config, git_ops, task_assignment, monkeypatch)
+    with caplog.at_level(logging.INFO, logger='orchestrator.stale_pick_markers'):
+        await _run_with(stub, config, git_ops, task_assignment, monkeypatch)
 
     implementer_entries = [seen for role, seen in stub.marker_at_entry if role == 'implementer']
     assert implementer_entries, stub.marker_at_entry
     assert implementer_entries[0] is False, stub.marker_at_entry
+    _assert_the_clear_removed_the_planted_marker(caplog)
 
 
 @pytest.mark.asyncio
 async def test_sandboxed_invocation_clears_its_stale_pick_marker_before_the_next_invocation(
-    config, git_ops, task_assignment, passing_verify, monkeypatch,
+    config, git_ops, task_assignment, passing_verify, monkeypatch, caplog,
 ):
     stub = _PlantingStub(plant_after='implementer')
 
-    await _run_with(stub, config, git_ops, task_assignment, monkeypatch)
+    with caplog.at_level(logging.INFO, logger='orchestrator.stale_pick_markers'):
+        await _run_with(stub, config, git_ops, task_assignment, monkeypatch)
 
     roles = [role for role, _ in stub.marker_at_entry]
     after_implementer = stub.marker_at_entry[roles.index('implementer') + 1:]
     assert after_implementer, stub.marker_at_entry
     assert not any(seen for _, seen in after_implementer), stub.marker_at_entry
+    _assert_the_clear_removed_the_planted_marker(caplog)
