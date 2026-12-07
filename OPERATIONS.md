@@ -2545,8 +2545,9 @@ as `quarantine_class` in the `get_merge_queue()` snapshot (with `kind`,
   `__verify_host_skew__<host>` (the deployed commit is in its detail), and is
   resolved on re-admission. When a restarted orchestrator's merge worker
   starts, it resolves the skew L1s its predecessor left open for every host
-  in its `verify_runners` config (a host since removed from config is not
-  covered).
+  in its `verify_runners` config. A host no longer in this project's runner
+  list is not covered, whether the host was dropped from the roster or only
+  this project's entry under it was removed.
 - **`divergence`**: held after the land-time cross-check found a local/remote
   verdict divergence (the drift check never benches a host). It has no stored
   reason today and is cleared only by an operator.
