@@ -6,15 +6,16 @@ import math
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from _merge_test_schedule_fit import FULL_RUN_SECONDS, START_HAZARDS, model_fit
 
 from orchestrator.merge_test_schedule.model import (
+    PRICED_CLASSES,
     Catch,
     ClassExposure,
     FileClass,
     FileRun,
     FlakyRed,
     Mode,
-    ModelFit,
     Prices,
     RunReason,
     ScheduleParams,
@@ -27,26 +28,10 @@ from orchestrator.merge_test_schedule.model import (
 _NOW = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
 _PRICES = Prices(leak_full_runs=25, delay_full_runs_per_request=0.05, false_red_full_runs=0.05)
 _PARAMS = ScheduleParams(_PRICES, bound_main_moves=8, recent_red_days=7, older_red_days=28)
-_START = StartHazards(recent_red=1.9e-3, older_red=1.0e-4, guard=6.5e-6, rest=1.1e-6)
-_U = 38954.0
-_PRICED = (FileClass.RECENT_RED, FileClass.OLDER_RED, FileClass.GUARD, FileClass.REST)
-
-
-def _fit(hazard=None, **overrides) -> ModelFit:
-    fields = {
-        'fit_id': 1,
-        'fitted_at': _NOW,
-        'full_run_seconds': _U,
-        'seconds': {},
-        'flake_rate': None,
-        'hazard': {cls: _START.for_class(cls) for cls in _PRICED} if hazard is None else hazard,
-        'catches': {cls: 0 for cls in _PRICED},
-    }
-    return ModelFit(**{**fields, **overrides})
 
 
 def _value(cls, seconds, *, flake_rate=None, members=1, fit=None) -> float:
-    return value(cls, seconds, flake_rate, members, members, fit or _fit(), _PRICES)
+    return value(cls, seconds, flake_rate, members, members, fit or model_fit(), _PRICES)
 
 
 def _cls(*, changed=False, gate_only=False, red_age=None, guard=False) -> FileClass:
@@ -140,25 +125,25 @@ class TestFlakeTerm:
 
     def test_rate_lowers_value_by_rate_times_k_times_u(self):
         drop = _value(FileClass.GUARD, 2.0) - _value(FileClass.GUARD, 2.0, flake_rate=0.01)
-        assert drop == pytest.approx(0.01 * 0.05 * _U)
+        assert drop == pytest.approx(0.01 * 0.05 * FULL_RUN_SECONDS)
 
 
 class TestValueTotality:
     def test_class_without_hazard_is_infinitely_valuable(self):
-        assert _value(FileClass.REST, 5.0, fit=_fit(hazard={})) == math.inf
+        assert _value(FileClass.REST, 5.0, fit=model_fit(hazard={})) == math.inf
 
     def test_unpriced_class_is_infinitely_valuable(self):
         assert _value(FileClass.CHANGED, 5.0) == math.inf
 
 
 class TestFitModel:
-    def _fit_of(self, *, file_runs=(), flaky_reds=(), exposure=(), catches=(), start=_START, prior=15):
+    def _fit_of(self, *, file_runs=(), flaky_reds=(), exposure=(), catches=(), start=START_HAZARDS, prior=15):
         return fit_model(file_runs, flaky_reds, exposure, catches, start, prior, fitted_at=_NOW)
 
     def test_no_rows_gives_the_start_hazards(self):
         fit = self._fit_of()
-        for cls in _PRICED:
-            assert fit.hazard[cls] == pytest.approx(_START.for_class(cls), rel=1e-12)
+        for cls in PRICED_CLASSES:
+            assert fit.hazard[cls] == pytest.approx(START_HAZARDS.for_class(cls), rel=1e-12)
             assert fit.catches[cls] == 0
         assert fit.flake_rate is None
         assert fit.full_run_seconds == 0
@@ -207,7 +192,7 @@ class TestFitModel:
     def test_mappings_do_not_alias_the_caller_dicts(self):
         seconds = {'a.py': 1.0}
         hazard = {FileClass.REST: 1e-6}
-        fit = _fit(seconds=seconds, hazard=hazard)
+        fit = model_fit(seconds=seconds, hazard=hazard)
         seconds['b.py'] = 2.0
         hazard[FileClass.GUARD] = 1e-5
         assert dict(fit.seconds) == {'a.py': 1.0}

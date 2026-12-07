@@ -8,6 +8,7 @@ import re
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
+from _merge_test_schedule_fit import model_fit
 
 from orchestrator.merge_test_schedule.model import (
     FileClass,
@@ -16,7 +17,6 @@ from orchestrator.merge_test_schedule.model import (
     Prices,
     RunReason,
     ScheduleParams,
-    StartHazards,
     value,
 )
 from orchestrator.merge_test_schedule.plan import (
@@ -41,22 +41,11 @@ _NOW = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
 _PRICES = Prices(leak_full_runs=25, delay_full_runs_per_request=0.05, false_red_full_runs=0.05)
 _BOUND = 8
 _PARAMS = ScheduleParams(_PRICES, bound_main_moves=_BOUND, recent_red_days=7, older_red_days=28)
-_START = StartHazards(recent_red=1.9e-3, older_red=1.0e-4, guard=6.5e-6, rest=1.1e-6)
-_PRICED = (FileClass.RECENT_RED, FileClass.OLDER_RED, FileClass.GUARD, FileClass.REST)
 _PATH = 'A/tests/test_x.py'
 _SLOW = 100.0
 
 
-def _fit(*, seconds=None, hazard=None, fit_id=4) -> ModelFit:
-    return ModelFit(
-        fit_id=fit_id,
-        fitted_at=_NOW,
-        full_run_seconds=38954.0,
-        seconds={_PATH: _SLOW} if seconds is None else seconds,
-        flake_rate=None,
-        hazard={cls: _START.for_class(cls) for cls in _PRICED} if hazard is None else hazard,
-        catches={cls: 0 for cls in _PRICED},
-    )
+_FIT = model_fit(seconds={_PATH: _SLOW})
 
 
 def _state(
@@ -99,7 +88,7 @@ def _turn_cursor(path: str) -> int:
 
 
 def _decide(state: FileState, *, fit=None, **snapshot_kwargs) -> FileDecision:
-    (decision,) = plan_selection(_snapshot(state, **snapshot_kwargs), fit or _fit(), _PARAMS).decisions
+    (decision,) = plan_selection(_snapshot(state, **snapshot_kwargs), fit or _FIT, _PARAMS).decisions
     return decision
 
 
@@ -195,11 +184,11 @@ class TestDecisionOrder:
         assert (decision.run, decision.value) == (RunReason.MUST_RUN, 0.0)
 
     def test_no_coverage_beats_value(self):
-        decision = _decide(_state(members=None, moves=None), fit=_fit(seconds={}))
+        decision = _decide(_state(members=None, moves=None), fit=model_fit(seconds={}))
         assert (decision.run, decision.value) == (RunReason.NO_COVERAGE, 0.0)
 
     def test_value_beats_bound(self):
-        fit = _fit(seconds={})
+        fit = model_fit(seconds={})
         state = _state(moves=_BOUND - 1)
         decision = _decide(state, fit=fit)
         assert decision.run is RunReason.VALUE
@@ -209,25 +198,25 @@ class TestDecisionOrder:
         state = _state(moves=_BOUND - 1)
         decision = _decide(state, cursor=_turn_cursor(_PATH))
         assert decision.run is RunReason.BOUND
-        assert decision.value == pytest.approx(_computed_value(state, _fit())) and decision.value < 0
+        assert decision.value == pytest.approx(_computed_value(state, _FIT)) and decision.value < 0
 
     def test_rotation_turn(self):
         state = _state(moves=_BOUND - 2)
         decision = _decide(state, cursor=_turn_cursor(_PATH))
         assert decision.run is RunReason.ROTATION
-        assert decision.value == pytest.approx(_computed_value(state, _fit()))
+        assert decision.value == pytest.approx(_computed_value(state, _FIT))
 
     def test_otherwise_left_out_with_its_value(self):
         state = _state(moves=_BOUND - 2)
         decision = _decide(state, cursor=_turn_cursor(_PATH) + 1)
         assert decision.run is None
-        assert decision.value == pytest.approx(_computed_value(state, _fit())) and decision.value < 0
+        assert decision.value == pytest.approx(_computed_value(state, _FIT)) and decision.value < 0
         assert decision.seconds == _SLOW
 
 
 class TestDecisionFields:
     def test_never_timed_rest_file_runs_as_value_with_zero_seconds(self):
-        decision = _decide(_state(moves=0), fit=_fit(seconds={}), cursor=_turn_cursor(_PATH) + 1)
+        decision = _decide(_state(moves=0), fit=model_fit(seconds={}), cursor=_turn_cursor(_PATH) + 1)
         assert (decision.run, decision.cls, decision.seconds) == (RunReason.VALUE, FileClass.REST, 0.0)
 
     def test_class_is_taken_at_the_snapshot_time(self):
@@ -236,14 +225,14 @@ class TestDecisionFields:
 
     def test_recently_red_slow_file_runs_on_value(self):
         state = _state(last_red_at=_NOW - timedelta(days=1), moves=0)
-        assert _decide(state, fit=_fit(seconds={_PATH: 700.0}), cursor=_turn_cursor(_PATH) + 1).run is (
+        assert _decide(state, fit=model_fit(seconds={_PATH: 700.0}), cursor=_turn_cursor(_PATH) + 1).run is (
             RunReason.VALUE
         )
 
 
 def _mixed_snapshot() -> tuple[ScheduleSnapshot, ModelFit]:
     paths = ('A/tests/test_a.py', 'A/tests/test_b.py', 'B/tests/test_c.py', 'B/tests/test_d.py')
-    fit = _fit(seconds={paths[0]: _SLOW, paths[1]: _SLOW, paths[3]: _SLOW})
+    fit = model_fit(seconds={paths[0]: _SLOW, paths[1]: _SLOW, paths[3]: _SLOW})
     files = (
         _state(paths[0], moves=0),
         _state(paths[1], changed=True),
@@ -275,7 +264,7 @@ class TestSelection:
         assert selection.complete is False
 
     def test_nothing_excluded_is_complete(self):
-        selection = plan_selection(_snapshot(_state(changed=True)), _fit(), _PARAMS)
+        selection = plan_selection(_snapshot(_state(changed=True)), _FIT, _PARAMS)
         assert selection.excluded == frozenset()
         assert selection.complete is True
 
@@ -285,7 +274,7 @@ class TestSelection:
 
     def test_a_fit_without_hazards_runs_every_file(self):
         snapshot, _ = _mixed_snapshot()
-        selection = plan_selection(snapshot, _fit(hazard={}), _PARAMS)
+        selection = plan_selection(snapshot, model_fit(hazard={}), _PARAMS)
         assert selection.complete is True
 
     def test_snapshot_files_must_be_in_enumeration_order(self):
@@ -308,7 +297,7 @@ class TestTimesAreAware:
         east = timezone(timedelta(hours=9))
         state = _state(last_red_at=(_NOW - timedelta(days=1)).astimezone(east))
         snapshot = dataclasses.replace(_snapshot(state), taken_at=_NOW.astimezone(east))
-        (decision,) = plan_selection(snapshot, _fit(), _PARAMS).decisions
+        (decision,) = plan_selection(snapshot, _FIT, _PARAMS).decisions
         assert decision.cls is FileClass.RECENT_RED
 
 
@@ -326,7 +315,7 @@ class TestExcludedBits:
         cursor = next(
             c for c in range(10_000) if not any(is_rotation_turn(p, c, _BOUND) for p in paths)
         )
-        fit = _fit(seconds={p: _SLOW for p in paths})
+        fit = model_fit(seconds={p: _SLOW for p in paths})
         selection = plan_selection(_snapshot(*files, cursor=cursor), fit, _PARAMS)
         decoded = excluded_from_bits(excluded_bits(selection), selection.enumeration_digest, paths)
         assert decoded == selection.excluded

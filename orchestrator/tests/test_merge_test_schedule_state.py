@@ -13,20 +13,14 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from _merge_test_schedule_fit import model_fit
 from _merge_test_schedule_fixtures import SchedRepo, module_configs, tree_for
 from shared.whole_tree_guard_family import WHOLE_TREE_GUARD_MARKER
 
 from orchestrator.config import ModuleConfig
 from orchestrator.flake_ledger import FlakeOccurrenceRow, FlakeVerdict
 from orchestrator.merge_test_schedule.git_reads import GitCli
-from orchestrator.merge_test_schedule.model import (
-    PRICED_CLASSES,
-    FileClass,
-    Mode,
-    ModelFit,
-    RunReason,
-    StartHazards,
-)
+from orchestrator.merge_test_schedule.model import FileClass, Mode, ModelFit, RunReason
 from orchestrator.merge_test_schedule.plan import (
     FileDecision,
     FileState,
@@ -548,12 +542,8 @@ class TestRestart:
         )
 
 
-def _fit(fit_id: int = 1, flake_rate: dict[str, float] | None = None, fitted_at: datetime = NOW) -> ModelFit:
-    start = StartHazards(recent_red=1.9e-3, older_red=1.0e-4, guard=6.5e-6, rest=1.1e-6)
-    return ModelFit(
-        fit_id=fit_id, fitted_at=fitted_at, full_run_seconds=1000.0, seconds={F: 2.0, G: 3.0}, flake_rate=flake_rate,
-        hazard={cls: start.for_class(cls) for cls in PRICED_CLASSES}, catches={cls: 0 for cls in PRICED_CLASSES},
-    )
+def _fit(**fields) -> ModelFit:
+    return model_fit(seconds={F: 2.0, G: 3.0}, **fields)
 
 
 BOUND3 = MergeTestScheduleConfig(bound_main_moves=3)

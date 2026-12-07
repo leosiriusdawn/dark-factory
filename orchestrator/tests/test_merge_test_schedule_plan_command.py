@@ -8,13 +8,14 @@ from pathlib import Path
 
 import pytest
 import yaml
+from _merge_test_schedule_fit import model_fit
 from _merge_test_schedule_fixtures import SchedRepo
 from click.testing import CliRunner
 
 from orchestrator.cli import main
 from orchestrator.flake_ledger import ledger_db_path
 from orchestrator.merge_test_schedule.git_reads import GitCli
-from orchestrator.merge_test_schedule.model import PRICED_CLASSES, FileClass, Mode, ModelFit, value
+from orchestrator.merge_test_schedule.model import FileClass, Mode, ModelFit, value
 from orchestrator.merge_test_schedule.plan import is_rotation_turn
 from orchestrator.merge_test_schedule.state import (
     ScheduleStore,
@@ -54,17 +55,10 @@ def _plan(cfg: Path, tip: str):
     return CliRunner().invoke(main, ['merge-test-schedule', 'plan', '--tip', tip, '--config', str(cfg)])
 
 
-def _fit() -> ModelFit:
-    start = CONFIG.start_hazards()
-    return ModelFit(
-        fit_id=0, fitted_at=datetime(2026, 12, 7, tzinfo=UTC), full_run_seconds=700.0, seconds={SLOW: 700.0},
-        flake_rate=None, hazard={cls: start.for_class(cls) for cls in PRICED_CLASSES},
-        catches={cls: 0 for cls in PRICED_CLASSES},
-    )
-
-
 async def _seed(store: ScheduleStore, repo: SchedRepo, tip: str) -> ModelFit:
-    fit = await write_model_fit(store, _fit(), source_counts={'file_runs': 0})
+    fit = await write_model_fit(
+        store, model_fit(fit_id=0, full_run_seconds=700.0, seconds={SLOW: 700.0}), source_counts={'file_runs': 0},
+    )
     await record_verdict(
         store, None, {'A': frozenset({SLOW, FAST, EDITED}), 'tests/repo_guards': frozenset({GUARD})},
         tip_commit=repo.head(), run_key='r0', mode=Mode.LOG, now=datetime(2026, 12, 7, tzinfo=UTC),
