@@ -639,7 +639,8 @@ project's hosts, keyed on `fused_memory.project_id`, as its runner list
   caught by the handshake (below) and benches the host. A verify
   (`verify-merge` / `verify-task`) also carries
   `ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS=<v>` in that `env` prefix when the
-  host's roster entry sets `watchdog_heartbeat_timeout_secs`. Because
+  runner's entry (the host's roster entry, or an inline `verify_runners`
+  entry) sets `watchdog_heartbeat_timeout_secs`. Because
   `wrapper_env` entries render as `:-` defaults, the dispatched value wins;
   with the key unset the wrapper's default applies, else the code's derived
   value (`orchestrator/src/orchestrator/verify_cancel.py::WATCHDOG_HEARTBEAT_TIMEOUT_SECS`).
@@ -980,6 +981,10 @@ verify_runners:
                                       # Default: the sibling `dark-factory-gate` of
                                       # df_checkout_path. Restart-tier.
     enabled: true
+    watchdog_heartbeat_timeout_secs: <seconds>  # optional; sent with every verify as
+                                      # ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS, winning over
+                                      # the host wrapper's default. At least two heartbeat
+                                      # periods. Unset sends nothing.
 verify_drift_check_every_n_lands: 20   # companion setting: periodic remote/local
                                         # verdict cross-check cadence
 ```
@@ -996,6 +1001,7 @@ verify_runners:
     df_checkout_path: /home/<user>/src/dark-factory
     gate_checkouts_path: /home/<user>/src/dark-factory-gate
     enabled: true
+    # watchdog_heartbeat_timeout_secs: 90
 verify_drift_check_every_n_lands: 20
 ```
 
