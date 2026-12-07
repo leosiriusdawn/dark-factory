@@ -5881,14 +5881,15 @@ class TestDriftDetectorDivergence:
         pool, _, _ = _make_drift_pool(
             local_result=_make_fail_result(category='test_failure'),
             remote_result=_make_pass_result(category='merge_flake_suppressed'),
+            local_name='workstation',
         )
         escalation_queue = self._diverge_queue()
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
         await detector.check('mydivergesha', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         esc = escalation_queue.submit.call_args[0][0]
-        assert 'merge_flake_suppressed' in esc.detail
+        assert "category='merge_flake_suppressed'" in esc.detail
         assert 'mydivergesha' in esc.detail
-        assert 'local' in esc.detail
+        assert 'workstation' in esc.detail
         assert 'laptop' in esc.detail
         # The operator footnote fires when an arm IS suppressed.  Pinned by the
         # stable function identifier it names, not by its prose wording.
@@ -5900,13 +5901,14 @@ class TestDriftDetectorDivergence:
         pool, _, _ = _make_drift_pool(
             local_result=_make_pass_result(category='merge_flake_suppressed'),
             remote_result=_make_fail_result(category='test_failure'),
+            local_name='workstation',
         )
         escalation_queue = self._diverge_queue()
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
         await detector.check('divergesha', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         esc = escalation_queue.submit.call_args[0][0]
-        assert 'merge_flake_suppressed' in esc.detail
-        assert 'test_failure' in esc.detail
+        assert "local on workstation at divergesha: passed=True category='merge_flake_suppressed'" in esc.detail
+        assert "remote on laptop at divergesha: passed=False category='test_failure'" in esc.detail
 
     async def test_diverge_escalation_detail_carries_categories_when_neither_suppressed(self):
         """Always-populated at the escalation artifact, including the '' arm."""
