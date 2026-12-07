@@ -64,17 +64,22 @@ KA, KB, KG = _key('alpha'), _key('beta'), _key('gamma')
 KA_LINT = _key('alpha', Leg.LINT)
 
 
-def _test_key(nodeid: str) -> keys.UnitKey:
-    """The per-test key of the test *nodeid* names from the repo root.
+def _shared_test_key(nodeid: str, *own_inputs: tuple[str, str]) -> keys.UnitKey:
+    """The per-test key of the test *nodeid* names from the repo root, from its file's inputs.
 
-    A key's digest omits its unit id and an eviction deletes by key, so an input unique to
-    *nodeid* keeps each test's key, and so its eviction, its own.
+    keys.py::test_unit_key hashes no input naming the test, so with no *own_inputs* two tests
+    of one file whose recordings read the same paths get equal keys, as in production.
     """
     test_file = nodeid.split('::', 1)[0]
     return keys.UnitKey.of(
         per_test_unit_id(nodeid), UnitTier.TEST, 's',
-        (('spec', 's'), (f'tree:{test_file}', 'f' * 40), ('test', nodeid)),
+        (('spec', 's'), (f'tree:{test_file}', 'f' * 40), *own_inputs),
     )
+
+
+def _test_key(nodeid: str) -> keys.UnitKey:
+    """*nodeid*'s per-test key, with an input unique to it so its key, and so its eviction, is its own."""
+    return _shared_test_key(nodeid, ('test', nodeid))
 
 
 KA_T1 = _test_key('alpha/tests/test_a.py::t1')
@@ -261,6 +266,20 @@ class TestApply:
         assert response.policy.streak == 1
         assert not response.policy.is_disabled(seeded.now)
         assert response.newly_disabled is False
+
+    def test_a_per_test_leak_evicts_every_green_sharing_its_key_and_counts_only_its_own(self, seeded):
+        t1, t2 = _shared_test_key('gamma/tests/test_g.py::t1'), _shared_test_key('gamma/tests/test_g.py::t2')
+        assert t1.key == t2.key
+        entry_t1, _ = seeded.green(t1), seeded.green(t2)
+        seeded.consume(HEAD, entry_t1)
+
+        response = seeded.leak(HEAD, GAMMA_NODE)
+
+        assert response.evicted == {t1.key: 2}
+        assert not seeded.present(t1)
+        assert not seeded.present(t2)
+        assert response.counted == ((t1.unit_id, t1.key, entry_t1.entry_id),)
+        assert response.policy.streak == 1
 
     def test_two_per_test_leaks_in_one_verdict_disable_at_once(self, seeded):
         seeded.consume(HEAD, seeded.green(KG_T1), seeded.green(KG_T2))
