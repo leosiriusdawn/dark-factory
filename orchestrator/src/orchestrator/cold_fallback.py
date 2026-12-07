@@ -11,7 +11,11 @@ FALLBACK, reported:
 
 - ``git_ops.py::GitOps.acquire_spec_lane`` with the spec pool exhausted, and
   ``git_ops.py::GitOps._spec_lane_cold_fallback`` (storage absent, worktree
-  add, reset, clean or seed failure): site ``spec_lane``. Both
+  add, reset, clean or seed failure): site ``spec_lane``. A seed that times
+  out on its lane lock first tries each other FREE lane, so the cold build
+  happens only when the lock times out on every FREE lane tried, and
+  ``git_ops.py::GitOps.acquire_spec_lane`` reports that with reason
+  ``seed_lane_lock_timeout``. Both
   ``merge_lane/liveness.py::_acquire_warm_verify_worktree`` and the local arm
   of ``merge_lane/liveness.py::acquire_chain_build_lane`` reach these arms.
 - ``git_ops.py::GitOps.ephemeral_worktree`` with ``warm_seed=True`` whose seed

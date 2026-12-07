@@ -35,6 +35,11 @@ either linked to the task that owns it, filed as a fix task, or filed as a desig
   `n_free=0` means every lane was held. This site cannot tell a dispatched holder from a stuck
   one, so held lanes count as `n_unknown_dispatch`: a steady `n_free=0` with little merge traffic
   points at a leak.
+- **Lane-lock holders.** A `seed_lane_lock_timeout` occurrence names, for each `_spec-` lane
+  tried, the kernel FLOCK holders of `<lane>.lock`: pid, pgid and cmdline, read right after the
+  bounded wait expired (`orchestrator/src/orchestrator/git_ops.py::_spec_lane_lock_timeout`).
+  Those lanes count as free in the census, because the pool does not own the kernel lock. The
+  wait length is #7826.
 - **The full series.** The record's occurrence lines cover only this record, as one
   orchestrator process saw them: the window restarts with the process and whenever a new record
   is filed. Every occurrence is one `cold_build_fallback` event in
