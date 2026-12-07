@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import re
 import time
 from collections.abc import Iterator
 from os.path import commonprefix
@@ -36,6 +35,7 @@ from _main_probe_doubles import MainProbeHarness
 from _orch_helpers import make_placeholder_future, wait_responsive
 from escalation.queue import EscalationQueue
 from shared.elision import elision_marker
+from shared.testing_elision import ends_in_elided
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
@@ -497,9 +497,6 @@ class TestFileMainHealthEscalation:
 # (e) the triage text a main-health-red block carries
 
 
-_HOUSE_MARKER_AT_END = re.compile(r'…\[\+\d+ chars elided\]$')
-
-
 def _leg(i: int) -> str:
     return (
         f'FAILED tests/test_widget_{i}.py::test_roundtrip - AssertionError: '
@@ -563,7 +560,7 @@ class TestMainHealthTriageText:
 
         [esc] = queue.get_pending()
         assert len(esc.summary) <= SUMMARY_CHARS
-        assert _HOUSE_MARKER_AT_END.search(esc.summary)
+        assert ends_in_elided(esc.summary, outcome.reason)
         assert esc.detail == outcome.reason
 
     def test_the_filed_summary_of_a_short_reason_is_the_reason(self, tmp_path: Path) -> None:

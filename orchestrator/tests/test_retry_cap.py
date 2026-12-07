@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -11,6 +10,7 @@ import pytest
 from _orch_helpers import _init_harness_state_for_test
 from _packaged_defaults import load_packaged_defaults
 from pydantic import ValidationError
+from shared.testing_elision import ends_in_elided, starts_with_elided
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
@@ -808,10 +808,6 @@ class TestCapExhaustNamesProviderOutage:
         assert '3 genuine/0 transient' in queue.submitted[0].summary
 
 
-_HOUSE_MARKER_AT_END = re.compile(r'…\[\+\d+ chars elided\]$')
-_HOUSE_MARKER_AT_START = re.compile(r'^…\[\+\d+ chars elided\]')
-
-
 def _words(length: int, tail: str = '') -> str:
     text = 'the architect session ended before confirm_plan was called; '
     body = (text * (length // len(text) + 1))[:length - len(tail)]
@@ -856,14 +852,15 @@ class TestRetryCapTriageText:
     async def test_an_oversized_last_reason_leaves_a_capped_marked_summary(
         self, scheduler: Scheduler, tmp_path: Path,
     ):
+        reason = _words(2_000)
         for _ in range(3):
-            _record_one(scheduler, 't1', reason=_words(2_000))
+            _record_one(scheduler, 't1', reason=reason)
 
         queue, _, _ = await self._trigger(scheduler, tmp_path)
 
         summary = queue.submitted[0].summary
         assert len(summary) <= SUMMARY_CHARS
-        assert _HOUSE_MARKER_AT_END.search(summary)
+        assert ends_in_elided(summary, reason)
 
     @pytest.mark.asyncio
     async def test_the_event_carries_a_long_last_reason_whole(
@@ -905,9 +902,10 @@ class TestRetryCapTriageText:
     async def test_an_oversized_block_detail_ends_in_the_marker(
         self, scheduler: Scheduler, tmp_path: Path,
     ):
+        detail = _words(PASSAGE_CHARS * 2)
         for i in range(3):
             scheduler.record_requeue(
-                't1', phase='plan', reason=f'r{i}', detail=_words(PASSAGE_CHARS * 2),
+                't1', phase='plan', reason=f'r{i}', detail=detail,
                 run_id='run-abc', cost_usd=0.0,
             )
 
@@ -919,7 +917,7 @@ class TestRetryCapTriageText:
             if ln.startswith('- **Block detail:** ')
         ]
         assert len(blocks) == 3
-        assert all(_HOUSE_MARKER_AT_END.search(ln) for ln in blocks)
+        assert all(ends_in_elided(ln, detail) for ln in blocks)
 
     @pytest.mark.parametrize(
         ('last_detail', 'whole'),
@@ -948,7 +946,7 @@ class TestRetryCapTriageText:
             assert error == last_detail
         else:
             assert len(error) <= PASSAGE_CHARS
-            assert _HOUSE_MARKER_AT_START.search(error)
+            assert starts_with_elided(error, ' '.join(last_detail.split()))
             assert error.endswith(' FINAL upstream overloaded')
 
     @pytest.mark.asyncio

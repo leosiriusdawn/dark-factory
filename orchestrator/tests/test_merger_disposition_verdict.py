@@ -23,7 +23,6 @@ pre-γ (included as a regression guard, not a new behavior).
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -31,6 +30,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _workflow_helpers import _make
 from shared.cli_invoke import AgentResult
+from shared.testing_elision import ends_in_elided
 
 from orchestrator.mcp.verdict_tools import _envelope
 from orchestrator.workflow import WorkflowOutcome
@@ -157,7 +157,7 @@ class TestResolveAndResubmitVerdictRouting:
             assert output in args[0]
         else:
             assert args[0].startswith('Merger blocked: conflict in orchestrator/x.py')
-            assert re.search(r'…\[\+\d+ chars elided\]$', args[0])
+            assert ends_in_elided(args[0], output)
         f.wf._submit_to_merge_queue.assert_not_awaited()  # type: ignore[attr-defined]
         assert outcome == WorkflowOutcome.BLOCKED
 

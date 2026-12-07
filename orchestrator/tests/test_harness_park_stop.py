@@ -9,7 +9,6 @@ import asyncio
 import dataclasses
 import json
 import logging
-import re
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -23,6 +22,7 @@ from _harness_mock_rig import query_events as _query_events
 from _orch_helpers import HermeticMcpSession
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from shared.testing_elision import ends_in_elided
 
 import orchestrator.digest as digest
 from orchestrator.config import OrchestratorConfig
@@ -621,7 +621,7 @@ class TestSchedulerPauseEscalation:
         esc = await self._filed_pause_l1(tmp_path, reason)
 
         assert len(esc.summary) <= SUMMARY_CHARS
-        assert re.search(r'…\[\+\d+ chars elided\]$', esc.summary)
+        assert ends_in_elided(esc.summary, reason)
         assert reason in esc.detail
 
     @pytest.mark.asyncio

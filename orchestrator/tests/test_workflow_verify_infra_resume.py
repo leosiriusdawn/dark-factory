@@ -16,12 +16,12 @@ Step 17: Boundary/repro tests end-to-end.
 from __future__ import annotations
 
 import errno as errno_module
-import re
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _verify_infra_retry_helpers import infra_category_verify_result, make_infra_retry_workflow
+from shared.testing_elision import ends_in_elided
 
 from orchestrator.triage_text import CAUSE_CHARS
 from orchestrator.verify import VerifyInfraError, VerifyResult
@@ -1193,7 +1193,7 @@ class TestInfraHoldReasonIsTruthful:
         hold = await _exhausted_hold(
             [_semaphore_stall('stall #1'), _semaphore_stall('stall #2'), _semaphore_stall(cause)],
         )
-        assert re.search(r'…\[\+\d+ chars elided\]$', hold['reason'])
+        assert ends_in_elided(hold['reason'], cause)
         assert 'TRUNCATED-TAIL' not in hold['reason']
 
     @pytest.mark.asyncio

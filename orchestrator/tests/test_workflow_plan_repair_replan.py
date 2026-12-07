@@ -12,7 +12,6 @@ Driven through ``_plan()`` / ``_replan()`` with the agent-dispatch seam
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _orch_helpers import pydantic_spec
 from shared.cli_invoke import AgentResult
+from shared.testing_elision import ends_in_elided
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig
@@ -225,7 +225,8 @@ class TestSchemaRepairDispatch:
 
         detail = f.handle_no_plan.await_args.kwargs['detail']
         assert len(detail) <= len('Plan content:\n') + DOCUMENT_CHARS
-        assert re.search(r'…\[\+\d+ chars elided\]$', detail)
+        plan_dump = json.dumps(f.artifacts.read_plan(), indent=2)
+        assert ends_in_elided(detail, plan_dump)
 
 
 class TestReplanDispatch:

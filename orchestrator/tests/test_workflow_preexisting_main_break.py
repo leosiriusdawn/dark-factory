@@ -16,19 +16,19 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import re
 from contextlib import AbstractContextManager, ExitStack
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from escalation.queue import EscalationQueue
+from shared.testing_elision import ends_in_elided
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.main_health_actions import MainHealthNextAction
 from orchestrator.scheduler import TaskAssignment
-from orchestrator.triage_text import SUMMARY_CHARS
+from orchestrator.triage_text import SUMMARY_CHARS, clip_cause
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import (
     TaskWorkflow,
@@ -382,9 +382,6 @@ class TestInheritedBreakEscalationFiling:
 
 
 
-_HOUSE_MARKER_AT_END = re.compile(r'…\[\+\d+ chars elided\]$')
-
-
 def _compile_leg(i: int) -> str:
     return (
         f'error TS2769: src/widgets/panel_{i}.tsx:12 No overload matches this call; '
@@ -420,7 +417,7 @@ class TestInheritedBreakL0SummaryIsElidedNotSliced:
 
         [esc] = queue.get_by_task(workflow.task_id, level=0)
         assert len(esc.summary) <= SUMMARY_CHARS
-        assert _HOUSE_MARKER_AT_END.search(esc.summary)
+        assert ends_in_elided(esc.summary, clip_cause(cause_hint))
 
 
 class TestCrossTaskInheritedBreakDedup:

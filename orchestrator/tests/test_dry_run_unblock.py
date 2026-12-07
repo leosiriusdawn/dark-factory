@@ -37,6 +37,7 @@ from shared.cli_invoke import (
 from shared.config_dir import TaskConfigDir
 from shared.process_cost import ProcessCostBasis
 from shared.testing import make_gate_mock
+from shared.testing_elision import ends_in_elided
 
 from orchestrator.agents import sandbox_dispatch
 from orchestrator.agents.invoke import invoke_agent
@@ -457,7 +458,7 @@ class TestAgentFailureFallback:
         entry = await self._fallback_entry(tmp_path, output)
 
         assert entry['status'] == 'investigation_failed'
-        assert re.search(r'…\[\+\d+ chars elided\]$', entry['proposal_text'])
+        assert ends_in_elided(entry['proposal_text'], output)
 
 
 # ---------------------------------------------------------------------------
