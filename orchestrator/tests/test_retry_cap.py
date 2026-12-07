@@ -829,21 +829,16 @@ class TestRetryCapTriageText:
 
     async def _trigger(
         self, scheduler: Scheduler, tmp_path: Path,
-    ) -> tuple[_StubEscalationQueue, list[tuple], Path | None]:
+    ) -> tuple[_StubEscalationQueue, MagicMock, Path | None]:
         scheduler.set_task_status = AsyncMock()
-        emitted: list[tuple] = []
-
-        class _FakeEventStore:
-            def emit(self, event_type, **kwargs) -> None:
-                emitted.append((event_type, kwargs))
-
-        scheduler.event_store = _FakeEventStore()  # type: ignore[assignment]
+        event_store = MagicMock(spec=EventStore)
+        scheduler.event_store = event_store
         queue = _StubEscalationQueue()
         report_path = await scheduler.trigger_retry_cap_exhausted(
             't1', run_id='run-abc', cost_usd=0.0, escalation_queue=queue,
             reports_dir=tmp_path / 'reports',
         )
-        return queue, emitted, report_path
+        return queue, event_store, report_path
 
     @pytest.mark.asyncio
     async def test_a_long_last_reason_appears_whole_in_the_summary(
@@ -878,9 +873,12 @@ class TestRetryCapTriageText:
         for _ in range(3):
             _record_one(scheduler, 't1', reason=reason)
 
-        _, emitted, _ = await self._trigger(scheduler, tmp_path)
+        _, event_store, _ = await self._trigger(scheduler, tmp_path)
 
-        [data] = [kw['data'] for (et, kw) in emitted if et == EventType.retry_cap_exhausted]
+        [data] = [
+            call.kwargs['data'] for call in event_store.emit.call_args_list
+            if call.args and call.args[0] == EventType.retry_cap_exhausted
+        ]
         assert data['last_reason'] == reason
 
     @pytest.mark.asyncio
