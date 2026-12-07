@@ -140,8 +140,20 @@ def commit_edit(repo: Path, path: str, text: str) -> None:
     target = repo / path
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(text)
+    _drop_cached_bytecode(target)
     workspace_git(repo, 'add', path)
     workspace_git(repo, 'commit', '-q', '-m', f'edit {path}')
+
+
+def _drop_cached_bytecode(source: Path) -> None:
+    """Remove *source*'s compiled bytecode, which CPython would otherwise trust.
+
+    A .pyc is checked against its source's mtime in whole seconds and its size,
+    so a same-size edit landing in the same second as the run that compiled it
+    would execute the old code.
+    """
+    for compiled in (source.parent / '__pycache__').glob(f'{source.stem}.*.pyc'):
+        compiled.unlink()
 
 
 def full_suite_plan(modules: Sequence[ModuleConfig], role: VerifyRole = 'merge') -> VerifyPlan:
