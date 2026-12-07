@@ -9,6 +9,7 @@ import asyncio
 import dataclasses
 import json
 import logging
+import re
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -35,6 +36,7 @@ from orchestrator.pause_policy import (
 )
 from orchestrator.run_store import RunStore
 from orchestrator.scheduler import Scheduler
+from orchestrator.triage_text import SUMMARY_CHARS
 
 pytestmark = pytest.mark.medium
 
@@ -592,6 +594,35 @@ class TestSchedulerPauseEscalation:
         # The pre-existing scheduler_paused timeline event must still fire.
         rows = _query_events(event_store, 'scheduler_paused')
         assert len(rows) == 1, f'Expected 1 scheduler_paused event; got {len(rows)}'
+
+    async def _filed_pause_l1(self, tmp_path: Path, reason: str) -> Escalation:
+        harness, _, _ = _make_harness_with_mocks(tmp_path)
+        queue = EscalationQueue(tmp_path / 'esc')
+        harness._escalation_queue = queue
+        await harness.pause_scheduler(reason, PauseClass.COST_CEILING)
+        [esc] = [e for e in queue.get_pending() if e.task_id == '__scheduler__']
+        return esc
+
+    @pytest.mark.asyncio
+    async def test_pause_l1_summary_keeps_a_long_reason_whole(self, tmp_path: Path) -> None:
+        reason = 'cost ceiling reached: spend over the rolling window exceeded the cap ' * 6
+        assert 200 < len(reason) < SUMMARY_CHARS - 50
+
+        esc = await self._filed_pause_l1(tmp_path, reason)
+
+        assert reason in esc.summary
+
+    @pytest.mark.asyncio
+    async def test_pause_l1_summary_of_an_oversized_reason_ends_in_the_marker(
+        self, tmp_path: Path,
+    ) -> None:
+        reason = 'cost ceiling reached: spend over the rolling window exceeded the cap ' * 30
+
+        esc = await self._filed_pause_l1(tmp_path, reason)
+
+        assert len(esc.summary) <= SUMMARY_CHARS
+        assert re.search(r'…\[\+\d+ chars elided\]$', esc.summary)
+        assert reason in esc.detail
 
     @pytest.mark.asyncio
     async def test_pause_escalation_deduped(self, tmp_path: Path) -> None:
