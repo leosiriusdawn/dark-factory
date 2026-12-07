@@ -23,6 +23,7 @@ from uuid import uuid4
 from shared.cli_invoke import AllAccountsCappedException
 from shared.project_layout import escalation_queue_dir
 from shared.storm_counter import StormCounter
+from shared.streak import KeyedStreaks
 from shared.usage_gate import UsageGate
 
 from fused_memory.backends.falkor_indices import (
@@ -60,6 +61,9 @@ from fused_memory.reconciliation.cycle_progress_alarm import (
     file_cycle_stall,
 )
 from fused_memory.reconciliation.dangling_citation import dangling_citation_identity
+from fused_memory.reconciliation.degenerate_task_node_sweep import (
+    DEGENERATE_LOCK_BUSY_STREAK_THRESHOLD,
+)
 from fused_memory.reconciliation.drained_event_restore import (
     restore_on_raise,
     restore_unless_completed_best_effort,
@@ -956,6 +960,11 @@ class ReconciliationHarness:
         # a restart resets every streak to 0, which only makes remediation run
         # SOONER than the bound would have — the fail-safe direction.
         self._remediation_deferrals: dict[str, int] = {}
+        # Per-project lock-busy streak of the degenerate sweep; stages are rebuilt
+        # every cycle, so the harness owns it and injects it into each consolidator.
+        self._degenerate_lock_busy_streaks: KeyedStreaks[str] = KeyedStreaks(
+            threshold=DEGENERATE_LOCK_BUSY_STREAK_THRESHOLD,
+        )
 
         # Usage gate (multi-account cap failover): the injected one, else one from config.
         # Either way the harness owns it and shuts it down with itself.
@@ -1308,6 +1317,7 @@ class ReconciliationHarness:
             recon_report_port=self._recon_report_port,
             recon_report_state=self._recon_report_state,
             cost_store=self._cost_store,
+            degenerate_lock_busy_streaks=self._degenerate_lock_busy_streaks,
         )
         stage2 = TaskKnowledgeSync(
             StageId.task_knowledge_sync, self.memory, self.taskmaster, self.journal,

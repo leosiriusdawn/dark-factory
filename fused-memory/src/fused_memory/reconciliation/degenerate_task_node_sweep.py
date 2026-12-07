@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from typing import Any
 
 from fused_memory.backends.graphiti_client import (
     ActiveEdgesError,
@@ -55,6 +56,11 @@ from fused_memory.backends.graphiti_client import (
     NodeNotFoundError,
 )
 from fused_memory.reconciliation.task_filter import FilteredTaskTree
+
+try:
+    from escalation.dedupe import file_or_fold_l1  # type: ignore[import-untyped]
+except ImportError:
+    file_or_fold_l1 = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +74,10 @@ DEFAULT_TASK_NODE_NAME_TEMPLATES: tuple[str, ...] = ('tasks {id}',)
 # Consecutive cycles with at least one lock-busy skip before a project's
 # streak escalates.
 DEGENERATE_LOCK_BUSY_STREAK_THRESHOLD = 3
+
+CATEGORY_DEGENERATE_SWEEP_LOCK_BUSY = 'reconciliation_degenerate_sweep_lock_busy'
+_AGENT_ROLE = 'reconciliation-stage1'
+_LOG_LABEL = 'degenerate sweep lock-busy streak'
 
 
 # --------------------------------------------------------------------------- #
@@ -240,3 +250,38 @@ async def _delete_one(memory_service, node_uuid: str, project_id: str, log: logg
         )
         return 'errors'
     return 'deleted'
+
+
+def escalate_lock_busy_streak(
+    escalation_queue: Any, project_id: str, run_id: str, *, streak: int, skipped: int,
+) -> bool:
+    """File (or fold) the L1 for a project whose sweep hit a busy identity lock *streak* cycles running.
+
+    Best-effort through ``escalation/dedupe.py::file_or_fold_l1``: never raises.
+    Returns True iff a new record was minted.
+    """
+    if file_or_fold_l1 is None or escalation_queue is None:
+        return False
+    return file_or_fold_l1(
+        escalation_queue,
+        project_id=project_id,
+        subject=project_id,
+        category=CATEGORY_DEGENERATE_SWEEP_LOCK_BUSY,
+        finding_category=CATEGORY_DEGENERATE_SWEEP_LOCK_BUSY,
+        agent_role=_AGENT_ROLE,
+        summary=(
+            f'Degenerate task-node sweep in {project_id} skipped nodes for a busy identity '
+            f'lock {streak} consecutive cycles'
+        ),
+        detail='\n'.join([
+            f'project_id: {project_id}',
+            f'run_id: {run_id}',
+            f'streak: {streak}',
+            f'threshold: {DEGENERATE_LOCK_BUSY_STREAK_THRESHOLD}',
+            f'lock_busy_skipped_this_cycle: {skipped}',
+            'remedy: a long-held identity lock (durable-queue LLM extraction) starves the '
+            'sweep; inspect the write queue, or raise identity_lock.acquire_timeout_seconds',
+        ]),
+        log=logger,
+        log_label=_LOG_LABEL,
+    )

@@ -9,6 +9,8 @@ from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, TypeVar
 
+from shared.streak import KeyedStreaks
+
 from fused_memory.models.reconciliation import (
     AssembledPayload,
     ReconciliationEvent,
@@ -27,6 +29,8 @@ from fused_memory.reconciliation.curator_gate_resolution_sweep import (
     sweep_resolved_curator_gates,
 )
 from fused_memory.reconciliation.degenerate_task_node_sweep import (
+    DEGENERATE_LOCK_BUSY_STREAK_THRESHOLD,
+    escalate_lock_busy_streak,
     extract_terminal_task_ids,
     sweep_degenerate_task_nodes,
 )
@@ -155,6 +159,8 @@ _ORPHAN_FLAGS_EMITTED_STAT = 'orphaned_recon_escalations_flags_emitted'
 _DEGENERATE_SWEEP_STATS: _StatMap = (
     ('degenerate_task_nodes_swept', 'deleted'),
     ('degenerate_task_nodes_scanned', 'scanned'),
+    ('degenerate_task_nodes_lock_busy_skipped', 'lock_busy_skipped'),
+    ('degenerate_task_nodes_refused', 'refused'),
 )
 _STATUS_SNAPSHOT_SWEEP_STATS: _StatMap = (
     ('stale_status_snapshot_edges_invalidated', 'invalidated'),
@@ -313,8 +319,18 @@ class MemoryConsolidator(BaseStage):
     # Sampled just before the episode fetch; see reconciliation/episode_window.py.
     _unfinished_graphiti_write_start: datetime | None
 
-    def __init__(self, *args, **kwargs):
+    def __init__(
+        self,
+        *args,
+        degenerate_lock_busy_streaks: KeyedStreaks[str] | None = None,
+        **kwargs,
+    ):
+        """*degenerate_lock_busy_streaks* outlives the cycle: the harness owns it and injects it."""
         super().__init__(*args, **kwargs)
+        self.degenerate_lock_busy_streaks: KeyedStreaks[str] = (
+            KeyedStreaks(threshold=DEGENERATE_LOCK_BUSY_STREAK_THRESHOLD)
+            if degenerate_lock_busy_streaks is None else degenerate_lock_busy_streaks
+        )
         # Per-instance initialisation: avoids shared-mutable-default hazard.
         # A class-level [] would be mutated in-place by any append() that ran before
         # the run-local reset in assemble_payload / _format_assembled_payload, leaking
@@ -789,13 +805,16 @@ class MemoryConsolidator(BaseStage):
         """
         terminal_ids = extract_terminal_task_ids(available_tree(self.filtered_task_tree))
         if terminal_ids:
-            _publish_sweep_stats(report, _DEGENERATE_SWEEP_STATS, await _await_best_effort(
+            degenerate = await _await_best_effort(
                 lambda: sweep_degenerate_task_nodes(self.memory, self.project_id, terminal_ids),
                 event='reconciliation.degenerate_task_node_sweep_failed',
                 project_id=self.project_id,
                 run_id=run_id,
                 terminal_id_count=len(terminal_ids),
-            ))
+            )
+            _publish_sweep_stats(report, _DEGENERATE_SWEEP_STATS, degenerate)
+            if degenerate is not None:
+                self._account_lock_busy_streak(degenerate['lock_busy_skipped'], run_id)
         _publish_sweep_stats(report, _STATUS_SNAPSHOT_SWEEP_STATS, await _await_best_effort(
             lambda: sweep_stale_status_snapshot_edges(
                 self.memory, self.taskmaster, self.project_id, self.project_root, run_id=run_id,
@@ -812,6 +831,18 @@ class MemoryConsolidator(BaseStage):
             project_id=self.project_id,
             run_id=run_id,
         ))
+
+    def _account_lock_busy_streak(self, lock_busy_skipped: int, run_id: str) -> None:
+        """Advance this project's lock-busy streak on a skipping cycle, reset it on a clean one; file when it fires."""
+        if not lock_busy_skipped:
+            self.degenerate_lock_busy_streaks.success(self.project_id)
+            return
+        step = self.degenerate_lock_busy_streaks.failure(self.project_id)
+        if step.fired:
+            escalate_lock_busy_streak(
+                self._escalation_queue, self.project_id, run_id,
+                streak=step.count, skipped=lock_busy_skipped,
+            )
 
     async def _account_suppression_streaks(
         self,

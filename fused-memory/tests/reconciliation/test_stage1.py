@@ -2856,7 +2856,8 @@ class TestDegenerateTaskNodeSweepWiring:
         # keeps this test isolated from that unrelated post-processor.
         dedup_mock = AsyncMock(side_effect=lambda **kw: kw['flags'])
         sweep_mock = AsyncMock(
-            return_value={'scanned': 3, 'degenerate': 2, 'deleted': 2, 'errors': 0}
+            return_value={'scanned': 3, 'degenerate': 2, 'deleted': 2, 'errors': 0,
+                          'lock_busy_skipped': 0, 'refused': 0}
         )
 
         with (
@@ -2924,7 +2925,8 @@ class TestDegenerateTaskNodeSweepGuards:
             stats={},
         )
         sweep_mock = AsyncMock(
-            return_value={'scanned': 1, 'degenerate': 1, 'deleted': 1, 'errors': 0}
+            return_value={'scanned': 1, 'degenerate': 1, 'deleted': 1, 'errors': 0,
+                          'lock_busy_skipped': 0, 'refused': 0}
         )
 
         with (
@@ -2958,7 +2960,8 @@ class TestDegenerateTaskNodeSweepGuards:
             stats={},
         )
         sweep_mock = AsyncMock(
-            return_value={'scanned': 1, 'degenerate': 1, 'deleted': 1, 'errors': 0}
+            return_value={'scanned': 1, 'degenerate': 1, 'deleted': 1, 'errors': 0,
+                          'lock_busy_skipped': 0, 'refused': 0}
         )
 
         with (
