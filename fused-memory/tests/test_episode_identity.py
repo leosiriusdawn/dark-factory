@@ -338,7 +338,7 @@ class TestTheWritePathDrivesTheReconciler:
 
 
 def _episode_touching_every_pass() -> MockAddEpisodeResult:
-    """One write whose shape triggers each of the nine passes once."""
+    """One write whose shape triggers each pass but the corroboration-commentary removal once."""
     stamp = datetime(2026, 1, 1, tzinfo=UTC)
     return MockAddEpisodeResult(
         edges=[
@@ -406,7 +406,7 @@ async def _run_every_pass(graphiti, reconciler):
 
 
 class TestRunOrchestration:
-    """run() awaits the nine passes in a fixed order and degrades each one alone."""
+    """run() awaits the ten passes in a fixed order and degrades each one alone."""
 
     @pytest.mark.asyncio
     async def test_the_passes_run_in_order(self):
@@ -491,9 +491,10 @@ class TestRunOrchestration:
     def test_a_fresh_reconcile_stats_is_all_zero(self):
         stats = ReconcileStats()
 
-        assert (stats.edges_deduped, stats.dependency_edges_restored, stats.sibling_edges_restored,
+        assert (stats.corroboration_commentary_edges_removed, stats.edges_deduped,
+                stats.dependency_edges_restored, stats.sibling_edges_restored,
                 stats.stale_ttl_edges_invalidated, stats.nodes_resolved,
-                stats.task_names_normalized, stats.dependency_direction_flagged) == (0,) * 7
+                stats.task_names_normalized, stats.dependency_direction_flagged) == (0,) * 8
         assert stats.errors == []
 
 
@@ -505,6 +506,96 @@ def graphiti():
 @pytest.fixture
 def reconciler(graphiti):
     return build_reconciler(graphiti)
+
+
+_COMMENTARY_FACT = (
+    "Task 652's open migration premise is corroborated by Task 655's fragmentation premise."
+)
+_DUPLICATE_COMMENTARY_FACT = (
+    "Task 655's fragmentation premise is corroborated by the duplicate node "
+    "'autopilot_video task 452'."
+)
+_HOLDING_FACT = 'Task 655 merges the task 452 duplicate into the canonical node.'
+
+
+def _commentary_write(*edges: MockEdge) -> MockAddEpisodeResult:
+    return MockAddEpisodeResult(edges=list(edges), episode=SimpleNamespace(uuid='ep-c'))
+
+
+class TestCorroborationCommentaryPass:
+    """run()'s first pass deletes the corroboration-commentary edges the write minted."""
+
+    @pytest.mark.asyncio
+    async def test_a_minted_commentary_edge_is_removed_and_its_holding_kept(
+        self, graphiti, reconciler,
+    ):
+        result = _commentary_write(
+            MockEdge(fact=_COMMENTARY_FACT, uuid='e-corr', episodes=['ep-c'],
+                     source_node_uuid='n-652', target_node_uuid='n-655'),
+            MockEdge(fact=_HOLDING_FACT, uuid='e-hold', episodes=['ep-c'],
+                     source_node_uuid='n-655', target_node_uuid='n-452'),
+        )
+
+        stats = await run_locked(reconciler, graphiti, result, group_id=GROUP)
+
+        graphiti.bulk_remove_edges.assert_awaited_once_with(['e-corr'], group_id=GROUP)
+        assert stats.corroboration_commentary_edges_removed == 1
+        assert stats.errors == []
+
+    @pytest.mark.asyncio
+    async def test_commentary_edges_another_episode_minted_are_left_alone(
+        self, graphiti, reconciler,
+    ):
+        result = _commentary_write(
+            MockEdge(fact=_COMMENTARY_FACT, uuid='e-dedupe-hit', episodes=['ep-old', 'ep-c'],
+                     source_node_uuid='n-652', target_node_uuid='n-655'),
+            MockEdge(fact=_DUPLICATE_COMMENTARY_FACT, uuid='e-invalidated', episodes=['ep-old'],
+                     source_node_uuid='n-655', target_node_uuid='n-452',
+                     invalid_at=datetime(2026, 1, 1, tzinfo=UTC)),
+        )
+
+        stats = await run_locked(reconciler, graphiti, result, group_id=GROUP)
+
+        graphiti.bulk_remove_edges.assert_not_awaited()
+        assert stats.corroboration_commentary_edges_removed == 0
+
+    @pytest.mark.asyncio
+    async def test_later_passes_read_the_write_without_the_removed_edges(
+        self, graphiti, reconciler,
+    ):
+        graphiti.bulk_remove_edges = AsyncMock(return_value=2)
+        result = _commentary_write(
+            MockEdge(fact=_DUPLICATE_COMMENTARY_FACT, uuid='8aafae39', episodes=['ep-c'],
+                     source_node_uuid='n-655', target_node_uuid='n-452'),
+            MockEdge(fact=_DUPLICATE_COMMENTARY_FACT, uuid='28b95c1a', episodes=['ep-c'],
+                     source_node_uuid='n-655', target_node_uuid='n-452'),
+        )
+
+        stats = await run_locked(reconciler, graphiti, result, group_id=GROUP)
+
+        graphiti.bulk_remove_edges.assert_awaited_once_with(
+            ['8aafae39', '28b95c1a'], group_id=GROUP,
+        )
+        assert stats.corroboration_commentary_edges_removed == 2
+        assert stats.edges_deduped == 0
+
+    @pytest.mark.asyncio
+    async def test_a_failing_removal_is_labelled_and_the_later_passes_still_run(
+        self, graphiti, reconciler,
+    ):
+        graphiti.bulk_remove_edges = AsyncMock(side_effect=RuntimeError('falkor down'))
+        result = _commentary_write(
+            MockEdge(fact=_COMMENTARY_FACT, uuid='e-corr', episodes=['ep-c'],
+                     source_node_uuid='n-652', target_node_uuid='n-655'),
+            MockEdge(fact='priority override TTL is 2h', uuid='e-ttl', episodes=['ep-c'],
+                     source_node_uuid='n-ttl', target_node_uuid='n-v'),
+        )
+
+        stats = await run_locked(reconciler, graphiti, result, group_id=GROUP)
+
+        assert stats.errors == ['remove_corroboration_commentary_edges']
+        assert stats.corroboration_commentary_edges_removed == 0
+        graphiti.get_valid_edges_for_node.assert_awaited()
 
 
 class TestDedupEpisodeEdges:
