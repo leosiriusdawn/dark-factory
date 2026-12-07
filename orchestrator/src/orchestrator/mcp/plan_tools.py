@@ -54,17 +54,25 @@ from shared.mcp_markup_middleware import (
     HostAttribution,
     MarkupGuardMiddleware,
     RepairPolicy,
+    ResiduePreservation,
 )
 from shared.mcp_missing_arguments import MissingArgumentMiddleware
 from shared.plan_deviation import DeviationRecord, UnknownDeviationKind
 
 from orchestrator import plan_decisions, plan_descope, quarantine_provenance
-from orchestrator.artifacts import Plan, PlanConfirmation, PlanState, TaskArtifacts
+from orchestrator.artifacts import (
+    MARKUP_OUTBOX,
+    Plan,
+    PlanConfirmation,
+    PlanState,
+    TaskArtifacts,
+)
 from orchestrator.mcp import (
     branch_probes,
     foreign_task_meta,
     host_config_paths,
     markup_journal,
+    markup_outbox,
     markup_sink,
     plan_markup_repair,
     plan_markup_stamp,
@@ -1480,7 +1488,7 @@ def _markup_subject_task_id(artifacts: TaskArtifacts) -> str:
 def _markup_escalation_sink(
     artifacts: TaskArtifacts,
     loss_sink: Callable[[dict[str, Any]], Awaitable[object]],
-) -> Callable[[dict[str, Any]], Awaitable[str | None]]:
+) -> Callable[[dict[str, Any]], Awaitable[ResiduePreservation]]:
     """Build plan-tools' emitter — the shared channel, this server's spec.
 
     The queue-or-nothing payload floor is ``markup_sink``'s, shared with
@@ -1493,6 +1501,40 @@ def _markup_escalation_sink(
         loss_sink=loss_sink,
         # Resolved through THIS module's globals per call, so a test that
         # substitutes either seam steers an already-built sink.
+        resolve_root=lambda worktree: _markup_project_root(worktree),
+        open_channel=lambda project_root: _escalation_channel(project_root),
+    )
+
+
+def _markup_outbox(artifacts: TaskArtifacts) -> markup_outbox.MarkupOutbox:
+    """plan-tools' outbox under the task root, filed under this server's spec."""
+    return markup_outbox.MarkupOutbox(
+        root=artifacts.artifact_path(MARKUP_OUTBOX), spec=MARKUP_SINK_SPEC,
+    )
+
+
+def _markup_outbox_sink(
+    artifacts: TaskArtifacts,
+    loss_sink: Callable[[dict[str, Any]], Awaitable[object]],
+) -> Callable[[dict[str, Any]], Awaitable[ResiduePreservation]]:
+    """Build plan-tools' emitter for a launch that cannot write the queue: it spools."""
+    return markup_outbox.outbox_escalation_sink(
+        _markup_outbox(artifacts),
+        worktree=artifacts.worktree,
+        subject_task_id=lambda: _markup_subject_task_id(artifacts),
+        loss_sink=loss_sink,
+    )
+
+
+def deliver_markup_outbox(artifacts: TaskArtifacts) -> markup_outbox.OutboxDelivery:
+    """File what a sandboxed plan-tools spooled for *artifacts* into the queue.
+
+    Resolved through the same seams the direct sink files through, so a relayed
+    record is the record the direct path would have filed.
+    """
+    return markup_outbox.deliver_outbox(
+        _markup_outbox(artifacts),
+        worktree=artifacts.worktree,
         resolve_root=lambda worktree: _markup_project_root(worktree),
         open_channel=lambda project_root: _escalation_channel(project_root),
     )
@@ -1609,7 +1651,7 @@ def _markup_fact_sink(
 
 def create_server(
     artifacts: TaskArtifacts, granted_tools: frozenset[str] | None = None,
-    caller_role: str | None = None,
+    caller_role: str | None = None, *, markup_outbox: bool = False,
 ) -> FastMCP:
     """Create the plan-tools MCP server; the one home of its grant policy.
 
@@ -1622,8 +1664,11 @@ def create_server(
 
     *caller_role* names the role this server serves on its markup records;
     ``None`` leaves them attributed from each call's arguments alone.
+
+    *markup_outbox* spools the guard's escalation records under the task root
+    instead of filing them, for a launch that cannot write the queue.
     """
-    mcp, registered = _server_with_every_tool(artifacts, caller_role)
+    mcp, registered = _server_with_every_tool(artifacts, caller_role, markup_outbox=markup_outbox)
     if granted_tools is not None:
         unknown = sorted(granted_tools - registered)
         if unknown:
@@ -1638,7 +1683,7 @@ def create_server(
 
 
 def _server_with_every_tool(
-    artifacts: TaskArtifacts, caller_role: str | None = None,
+    artifacts: TaskArtifacts, caller_role: str | None = None, *, markup_outbox: bool = False,
 ) -> tuple[FastMCP, frozenset[str]]:
     mcp = FastMCP('plan-tools')
     registered: list[str] = []
@@ -1668,12 +1713,18 @@ def _server_with_every_tool(
     #   one: shared/src/shared/mcp_markup_middleware.py::HostAttribution.
     # * The stored-markup facts a response discloses, journalled through the
     #   same journal: orchestrator/src/orchestrator/mcp/stored_markup_journal.py.
+    # * Outbox mode (sandboxed launches) spools escalation records to the task
+    #   root for the orchestrator to relay:
+    #   orchestrator/src/orchestrator/mcp/markup_outbox.py.
     journal = _markup_fact_journal(artifacts)
     mcp.add_middleware(
         MarkupGuardMiddleware(
             RepairPolicy.REJECT_WITH_REPAIR,
             exempt_tools=frozenset(),
-            escalation_sink=_markup_escalation_sink(artifacts, journal),
+            escalation_sink=(
+                _markup_outbox_sink(artifacts, journal) if markup_outbox
+                else _markup_escalation_sink(artifacts, journal)
+            ),
             fact_sink=_markup_fact_sink(artifacts, journal),
             host_attribution=(
                 None if caller_role is None
@@ -2307,6 +2358,7 @@ def server_from_argv(argv: list[str] | None = None) -> FastMCP:
     args = _cli_parser().parse_args(argv)
     return create_server(
         _artifacts_from_namespace(args), _launch_grant(args), args.caller_role,
+        markup_outbox=args.markup_outbox,
     )
 
 
@@ -2360,6 +2412,15 @@ def _cli_parser() -> argparse.ArgumentParser:
         help=(
             'Attribution only: the role this server serves, named on its '
             'markup records. Optional, because older launchers pass none.'
+        ),
+    )
+    parser.add_argument(
+        '--markup-outbox', action='store_true',
+        help=(
+            "Spool the markup guard's escalation records under the task root "
+            'instead of filing them. The orchestrator passes it for sandboxed '
+            "invocations, whose server cannot write the main checkout's "
+            'escalation queue, and delivers the outbox afterwards.'
         ),
     )
     return parser

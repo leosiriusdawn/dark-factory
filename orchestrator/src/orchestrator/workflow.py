@@ -196,6 +196,7 @@ from orchestrator.main_health_fix_owner import (
     ensure_main_fix_owner,
     verify_failure_key,
 )
+from orchestrator.mcp.plan_tools import deliver_markup_outbox
 from orchestrator.mcp_lifecycle import plan_tools_mcp_server, verdict_tools_mcp_server
 from orchestrator.merge_halt_escalation import (
     MergeHaltEscalationText,
@@ -429,6 +430,7 @@ PER_INVOCATION_MCP_SERVERS = frozenset({PLAN_TOOLS_MCP_SERVER, VERDICT_TOOLS_MCP
 
 def _inject_plan_tools_mcp(
     mcp_config: dict | None, cwd: Path, role: AgentRole, *, task_root: Path,
+    markup_outbox: bool,
 ) -> dict:
     """Inject the plan-tools stdio MCP server entry into *mcp_config*.
 
@@ -463,6 +465,9 @@ def _inject_plan_tools_mcp(
       writes each artifact to the root the orchestrator's own
       ``TaskArtifacts`` reads it from. *task_root* is required so a call site
       cannot silently fall back to a single root.
+
+    *markup_outbox* is required for the same reason: it launches the server
+    with ``--markup-outbox``, which a sandboxed invocation needs (task 7927).
     """
     if not mcp_config:
         mcp_config = {'mcpServers': {}}
@@ -470,6 +475,7 @@ def _inject_plan_tools_mcp(
         _ORCH_PROJECT_DIR, cwd, python_executable=sys.executable,
         meta_root=_meta_root_for_worktree(cwd), task_root=task_root,
         granted_tools=role.plan_tools_grants, caller_role=role.name,
+        markup_outbox=markup_outbox,
     )
     return mcp_config
 
@@ -536,6 +542,7 @@ def compose_invocation_mcp_config(
     cwd: Path,
     task_root: Path,
     strict_mcp_config: bool,
+    sandboxed: bool,
 ) -> dict | None:
     """The ``mcp_config`` one *role* invocation in *cwd* is dispatched with.
 
@@ -549,12 +556,18 @@ def compose_invocation_mcp_config(
     project and user ``.mcp.json``. Strict scoping does nothing without a
     truthy ``--mcp-config``, so a strict role whose families composed no
     servers gets the zero-server config, not the worktree's ambient one.
+
+    A *sandboxed* invocation's plan-tools cannot write the main checkout's
+    escalation queue, so it spools its markup escalation records to the
+    task-root outbox, which ``TaskWorkflow._invoke`` delivers (task 7927).
     """
     mcp_config = None
     if 'orchestrator' in role.mcp_families and mcp is not None:
         mcp_config = mcp.mcp_config_json(escalation_url=escalation_url)
     if 'plan_tools' in role.mcp_families and cwd:
-        mcp_config = _inject_plan_tools_mcp(mcp_config, cwd, role, task_root=task_root)
+        mcp_config = _inject_plan_tools_mcp(
+            mcp_config, cwd, role, task_root=task_root, markup_outbox=sandboxed,
+        )
     if 'verdict_tools' in role.mcp_families and cwd:
         mcp_config = _inject_verdict_tools_mcp(mcp_config, cwd, role, task_root=task_root)
     if strict_mcp_config and not mcp_config:
@@ -15746,6 +15759,7 @@ class TaskWorkflow:
             cwd=cwd,
             task_root=self._artifact_roots(cwd)[1],
             strict_mcp_config=strict_mcp,
+            sandboxed=scope.sandboxed,
         )
 
         # Session-resume lifecycle: if the harness recovered a sidecar that
@@ -16109,6 +16123,22 @@ class TaskWorkflow:
             raise
         finally:
             sidecar.close(cancelled=cancelled)
+            # A sandboxed plan-tools spools the markup escalation records it
+            # cannot file (task 7927). Delivered after EVERY invocation, so a
+            # leftover from an earlier failed delivery goes out too, and
+            # synchronously, so a shutdown cancellation cannot skip it. That
+            # blocks the loop only while entries wait: one git rev-parse and
+            # the queue's fsync'd writes
+            # (orchestrator/src/orchestrator/mcp/markup_sink.py::queue_delivery).
+            if self.artifacts is not None:
+                try:
+                    deliver_markup_outbox(self.artifacts)
+                except Exception:
+                    logger.warning(
+                        'Task %s: delivering the plan-tools markup outbox failed; '
+                        'its entries stay for the next invocation',
+                        self.task_id, exc_info=True,
+                    )
             # Producer hook (task 2742, agent-transcript-archival-prd α): archive
             # this just-finished session's transcripts to a durable archive root
             # OUTSIDE the worktree (project_root / config.root), so they survive

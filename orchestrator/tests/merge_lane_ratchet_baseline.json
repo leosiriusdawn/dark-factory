@@ -1966,6 +1966,7 @@
     "orchestrator/tests/_fill_drive_harness.py": {"patch_targets": [], "private_reads": 3},
     "orchestrator/tests/_flake_boundary_scene.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_info_l0_router_fixtures.py": {"patch_targets": [], "private_reads": 2},
+    "orchestrator/tests/_invoke_probe_fixtures.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_landed_rows.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_lane_test_helpers.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_main_probe_doubles.py": {"patch_targets": [], "private_reads": 0},

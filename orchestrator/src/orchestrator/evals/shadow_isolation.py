@@ -126,6 +126,7 @@ def workflow_leg(
         cwd=cwd,
         task_root=TaskArtifacts.meta_root_for(cwd.parent, cwd.name),
         strict_mcp_config=scope.strict_mcp_config,
+        sandboxed=scope.sandboxed,
     )
     modules = scope.sandbox_modules
     sandbox_modules = None if modules is None else tuple(modules)

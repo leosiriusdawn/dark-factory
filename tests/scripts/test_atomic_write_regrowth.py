@@ -183,6 +183,10 @@ _ALLOWED_RENAMERS = {
         'leg removes it (task 12088). No content to write; the rename is the '
         'operation. Same class as EventQueue.replay_dead_letters / '
         'GitOps._rename_unregistered.',
+    ('orchestrator/src/orchestrator/mcp/markup_outbox.py', '_set_aside'):
+        'MOVES an existing outbox entry aside as <entry>.rejected (task 7927) '
+        'so the relay stops retrying it. No content to write; the rename is '
+        'the operation. Same class as rebase_recovery._move_aside.',
     ('escalation/src/escalation/sweep.py', '_atomic_move'):
         'Out of task 3223 enumerated scope; moves an existing file, does not write.',
     ('orchestrator/src/orchestrator/digest.py', 'write_digest_entry'):
