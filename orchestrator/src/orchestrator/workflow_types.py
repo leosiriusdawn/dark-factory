@@ -58,6 +58,7 @@ __all__ = [
     "StewardReescalatedL1",
     "StewardResolved",
     "StewardTerminalDecision",
+    "StewardWait",
     "TerminalReport",
     "WorkflowCancelled",
     "WorkflowOutcome",
@@ -1042,6 +1043,16 @@ StewardOutcome = (
     | StewardInterrupted
     | StewardBudgetExhausted
 )
+
+
+class StewardWait(enum.Enum):
+    """The contract of one ``TaskWorkflow._await_steward_completion`` call."""
+
+    ADJUDICATION = 'adjudication'
+    """``_mark_blocked`` waiting for the steward to adjudicate the record it just filed."""
+
+    DRAIN_GRACE = 'drain_grace'
+    """The post-merge success tail giving queued steward work a chance to finish."""
 
 
 @dataclass(frozen=True)
