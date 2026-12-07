@@ -8,23 +8,35 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from _culprit_scan_repo import (
+    Batch,
     ScanRepo,
+    files_seen,
     init_scan_repo,
     make_config,
     module_configs,
     probe_id,
     scan_worktrees,
+    sessions,
 )
-from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
+from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT, wait_responsive
 from shared.merge_evidence import Check, CheckKind
 
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import culprit_scan
-from orchestrator.merge_lane.culprit_scan import CheckStatus, TreeProblem, TreeRun
+from orchestrator.merge_lane.culprit_scan import (
+    CheckStatus,
+    MemberVerdict,
+    ScanInput,
+    ScanMember,
+    ScanOutcome,
+    TreeProblem,
+    TreeRun,
+)
 
 pytestmark = [
     pytest.mark.xdist_group('culprit_scan_real_pytest'),
@@ -32,6 +44,9 @@ pytestmark = [
 ]
 
 PASS, FAIL, ABSENT, ERROR = CheckStatus.PASS, CheckStatus.FAIL, CheckStatus.ABSENT, CheckStatus.ERROR
+CULPRIT, CLEARED, RELEASED, FALLBACK = (
+    MemberVerdict.CULPRIT, MemberVerdict.CLEARED, MemberVerdict.RELEASED, MemberVerdict.FALLBACK,
+)
 
 
 def _check(test_id: str) -> Check:
@@ -134,4 +149,312 @@ class TestRunTree:
 
         assert run.problem is TreeProblem.PROVISION_FAILED
         assert run.secs > 0
+        assert scan_worktrees(git_ops) == ()
+
+
+ADDED = _check('pkg/tests/test_added.py::test_new')
+NEW_IN_PROBE = _check(probe_id('new'))
+NOWHERE = _check('tests/test_nowhere.py::test_x')
+A_EITHER_MODULE = _check(probe_id('a', module=None))
+CANCEL = _check('pkg/tests/test_cancel.py::test_c')
+
+_FAILING_TEST = "\n\ndef test_new():\n    raise AssertionError('brought by its member')\n"
+_HANGING_T = 'import time\n\n\ndef test_t():\n    time.sleep(3600)\n'
+_CANCEL_PROBE = '''\
+import time
+from pathlib import Path
+
+_TREE = Path(__file__).resolve().parents[2]
+
+
+def test_c():
+    if (_TREE / 'hang.txt').exists() and not (_TREE / 'fast.txt').exists():
+        time.sleep(3600)
+    assert not (_TREE / 'bad_c.txt').exists()
+'''
+
+
+def _members(batch: Batch, *, owner_own_tree: bool) -> tuple[ScanMember, ...]:
+    """``r1``..``rN`` in land order; the owner's own tree is its merge commit on a batch built on main."""
+    return tuple(
+        ScanMember(
+            request_id=f'r{position}',
+            tip=tip,
+            own_tree=merge if owner_own_tree and position == 1 else None,
+        )
+        for position, (tip, merge) in enumerate(zip(batch.member_tips, batch.merge_commits, strict=True), start=1)
+    )
+
+
+def _on_main(
+    root: str, batch: Batch, checks: Sequence[Check], *, red_test_modules: frozenset[str] = frozenset(),
+) -> ScanInput:
+    return ScanInput(
+        observation_id='obs-1', root_commit=root, base_commit=root, tip_commit=batch.tip,
+        members=_members(batch, owner_own_tree=True), checks=tuple(checks), complete=True,
+        red_test_modules=red_test_modules,
+    )
+
+
+def _stacked(root: str, batch: Batch, checks: Sequence[Check]) -> ScanInput:
+    return ScanInput(
+        observation_id='obs-1', root_commit=root, base_commit=batch.base, tip_commit=batch.tip,
+        members=_members(batch, owner_own_tree=False), checks=tuple(checks), complete=True,
+    )
+
+
+def _run_scan(
+    repo: ScanRepo,
+    scan: ScanInput,
+    *,
+    lib: bool = False,
+    tree_budget_secs: float = 240.0,
+    concurrency: int = 4,
+) -> tuple[dict[str, TreeRun], tuple[str, ...], GitOps]:
+    """The scan's runs by tree, the trees in the order run_scan returned them, and its GitOps."""
+    config = make_config(repo.path)
+    git_ops = GitOps(config.git, repo.path)
+    runs = asyncio.run(culprit_scan.run_scan(
+        git_ops, config, module_configs(lib=lib), scan,
+        tree_budget_secs=tree_budget_secs, concurrency=concurrency,
+    ))
+    return {run.tree: run for run in runs}, tuple(run.tree for run in runs), git_ops
+
+
+def _first_runs(runs: dict[str, TreeRun]) -> dict[str, dict[Check, CheckStatus]]:
+    return {name: dict(run.statuses) for name, run in runs.items()}
+
+
+def _ahead_of(repo: ScanRepo, root: str, files: dict[str, str]) -> str:
+    """A base of unlanded work: one entry's merge commit onto *root*."""
+    return repo.build_batch(root, [repo.member_branch('ahead', root, files)]).tip
+
+
+@pytest.mark.large
+class TestRunScan:
+    """run_scan end to end on real batches, then attribute; nothing is left behind (N3)."""
+
+    def test_one_culprit_among_four_on_main(self, tmp_path: Path) -> None:
+        repo = init_scan_repo(tmp_path / 'repo')
+        root = repo.git('rev-parse', 'HEAD')
+        files = [{'m1.txt': '1\n'}, {'m2.txt': '2\n'}, {'bad_t.txt': 'breaks test_t\n'}, {'m4.txt': '4\n'}]
+        tips = [repo.member_branch(f'm{i}', root, f) for i, f in enumerate(files, start=1)]
+        scan = _on_main(root, repo.build_batch(root, tips), [T])
+
+        runs, order, git_ops = _run_scan(repo, scan)
+
+        assert order == ('root', 'tip', 'r1', 'r2', 'r3', 'r4')
+        assert _first_runs(runs) == {
+            'root': {T: PASS}, 'tip': {T: FAIL}, 'r1': {T: PASS}, 'r2': {T: PASS}, 'r3': {T: FAIL}, 'r4': {T: PASS},
+        }
+        assert dict(runs['r3'].confirm) == {T: FAIL}
+        assert runs['r3'].failure is not None
+        assert 'test_t' in runs['r3'].failure.report
+        assert all(run.problem is None and run.secs > 0 for run in runs.values())
+        verdict = culprit_scan.attribute(scan, tuple(runs.values()))
+        assert verdict.outcome is ScanOutcome.ATTRIBUTED
+        assert dict(verdict.members) == {'r1': CLEARED, 'r2': CLEARED, 'r3': CULPRIT, 'r4': CLEARED}
+        assert dict(verdict.culprit_checks) == {'r3': (T,)}
+        assert scan_worktrees(git_ops) == ()
+
+    def _brought_by_member_two(self, repo: ScanRepo, brought: dict[str, str], check: Check) -> None:
+        root = repo.git('rev-parse', 'HEAD')
+        tips = [
+            repo.member_branch('m1', root, {'m1.txt': '1\n'}),
+            repo.member_branch('m2', root, brought),
+            repo.member_branch('m3', root, {'m3.txt': '3\n'}),
+        ]
+        scan = _on_main(root, repo.build_batch(root, tips), [check])
+
+        runs, _order, git_ops = _run_scan(repo, scan)
+
+        assert _first_runs(runs) == {
+            'root': {check: ABSENT}, 'tip': {check: FAIL},
+            'r1': {check: ABSENT}, 'r2': {check: FAIL}, 'r3': {check: ABSENT},
+        }
+        assert dict(runs['r2'].confirm) == {check: FAIL}
+        verdict = culprit_scan.attribute(scan, tuple(runs.values()))
+        assert dict(verdict.members) == {'r1': CLEARED, 'r2': CULPRIT, 'r3': CLEARED}
+        assert scan_worktrees(git_ops) == ()
+
+    def test_a_test_whose_file_its_culprit_brought(self, tmp_path: Path) -> None:
+        repo = init_scan_repo(tmp_path / 'repo')
+        self._brought_by_member_two(repo, {'pkg/tests/test_added.py': _FAILING_TEST.lstrip()}, ADDED)
+
+    def test_a_test_its_culprit_added_to_a_file_the_root_has(self, tmp_path: Path) -> None:
+        repo = init_scan_repo(tmp_path / 'repo')
+        probe = (repo.path / 'pkg' / 'tests' / 'test_probe.py').read_text(encoding='utf-8')
+        self._brought_by_member_two(repo, {'pkg/tests/test_probe.py': probe + _FAILING_TEST}, NEW_IN_PROBE)
+
+    def test_the_work_ahead_fails(self, tmp_path: Path) -> None:
+        repo = init_scan_repo(tmp_path / 'repo')
+        root = repo.git('rev-parse', 'HEAD')
+        base = _ahead_of(repo, root, {'bad_t.txt': 'the work ahead breaks test_t\n'})
+        tips = [repo.member_branch(f'm{i}', root, {f'm{i}.txt': f'{i}\n'}) for i in (1, 2)]
+        scan = _stacked(root, repo.build_batch(base, tips), [T])
+
+        runs, order, git_ops = _run_scan(repo, scan)
+
+        assert order == ('root', 'base', 'tip')
+        assert _first_runs(runs) == {'root': {T: PASS}, 'base': {T: FAIL}, 'tip': {T: FAIL}}
+        verdict = culprit_scan.attribute(scan, tuple(runs.values()))
+        assert verdict.outcome is ScanOutcome.CONTROL_FAILED
+        assert dict(verdict.members) == {'r1': RELEASED, 'r2': RELEASED}
+        assert verdict.ahead_failed == (T,)
+        assert scan_worktrees(git_ops) == ()
+
+    def test_a_stacked_member_runs_on_the_root_plus_itself(self, tmp_path: Path) -> None:
+        log = tmp_path / 'sessions.log'
+        repo = init_scan_repo(tmp_path / 'repo', session_log=log)
+        root = repo.commit_root({'root.txt': 'root\n'})
+        base = _ahead_of(repo, root, {'ahead.txt': 'unlanded\n'})
+        tips = [
+            repo.member_branch('m1', root, {'m1.txt': '1\n'}),
+            repo.member_branch('m2', root, {'bad_t.txt': 'breaks test_t\n'}),
+        ]
+        scan = _stacked(root, repo.build_batch(base, tips), [T])
+
+        runs, order, git_ops = _run_scan(repo, scan, concurrency=1)
+
+        assert order == ('root', 'base', 'tip', 'r1', 'r2')
+        assert _first_runs(runs) == {
+            'root': {T: PASS}, 'base': {T: PASS}, 'tip': {T: FAIL}, 'r1': {T: PASS}, 'r2': {T: FAIL},
+        }
+        verdict = culprit_scan.attribute(scan, tuple(runs.values()))
+        assert dict(verdict.members) == {'r1': CLEARED, 'r2': CULPRIT}
+        trees: dict[str, list[tuple[str, ...]]] = {}
+        for session in sessions(log):
+            trees.setdefault(session.tree, []).append(session.files)
+        assert len(trees) == 5
+        assert list(trees.values())[-1] == [('bad_t.txt', 'root.txt'), ('bad_t.txt', 'root.txt')]
+        assert scan_worktrees(git_ops) == ()
+
+    def test_nothing_reproduces_on_the_tip(self, tmp_path: Path) -> None:
+        repo = init_scan_repo(tmp_path / 'repo')
+        root = repo.git('rev-parse', 'HEAD')
+        tips = [repo.member_branch(f'm{i}', root, {f'm{i}.txt': f'{i}\n'}) for i in (1, 2)]
+        scan = _on_main(root, repo.build_batch(root, tips), [T])
+
+        runs, order, git_ops = _run_scan(repo, scan)
+
+        assert order == ('root', 'tip')
+        assert _first_runs(runs) == {'root': {T: PASS}, 'tip': {T: PASS}}
+        verdict = culprit_scan.attribute(scan, tuple(runs.values()))
+        assert verdict.outcome is ScanOutcome.NOT_REPRODUCED
+        assert dict(verdict.members) == {'r1': FALLBACK, 'r2': FALLBACK}
+        assert verdict.dropped == (T,)
+        assert scan_worktrees(git_ops) == ()
+
+    def test_an_unmappable_id_and_an_ambiguous_path(self, tmp_path: Path) -> None:
+        repo = init_scan_repo(tmp_path / 'repo', lib=True)
+        root = repo.git('rev-parse', 'HEAD')
+        tips = [
+            repo.member_branch('m1', root, {'m1.txt': '1\n'}),
+            repo.member_branch('m2', root, {
+                'lib/tests/test_probe.py': "def test_a():\n    raise AssertionError('only lib breaks')\n",
+            }),
+            repo.member_branch('m3', root, {'m3.txt': '3\n'}),
+        ]
+        scan = _on_main(
+            root, repo.build_batch(root, tips), [NOWHERE, A_EITHER_MODULE], red_test_modules=frozenset({'lib'}),
+        )
+
+        runs, order, git_ops = _run_scan(repo, scan, lib=True)
+
+        assert order == ('root', 'tip', 'r1', 'r2', 'r3')
+        assert _first_runs(runs) == {
+            'root': {NOWHERE: ERROR, A_EITHER_MODULE: PASS},
+            'tip': {NOWHERE: ERROR, A_EITHER_MODULE: FAIL},
+            'r1': {A_EITHER_MODULE: PASS},
+            'r2': {A_EITHER_MODULE: FAIL},
+            'r3': {A_EITHER_MODULE: PASS},
+        }
+        verdict = culprit_scan.attribute(scan, tuple(runs.values()))
+        assert dict(verdict.members) == {'r1': FALLBACK, 'r2': CULPRIT, 'r3': FALLBACK}
+        assert dict(verdict.culprit_checks) == {'r2': (A_EITHER_MODULE,)}
+        assert scan_worktrees(git_ops) == ()
+
+    def test_a_member_that_will_not_merge_onto_the_root_alone(self, tmp_path: Path) -> None:
+        repo = init_scan_repo(tmp_path / 'repo')
+        older = repo.commit_root({'conflict.txt': 'older\n'})
+        conflicting = repo.member_branch('m2', older, {'conflict.txt': 'member two\n'})
+        root = repo.commit_root({'conflict.txt': 'root\n'})
+        tips = [
+            repo.member_branch('m1', root, {'m1.txt': '1\n'}),
+            conflicting,
+            repo.member_branch('m3', root, {'bad_t.txt': 'breaks test_t\n'}),
+        ]
+        scan = _on_main(root, repo.build_batch(root, tips, take_theirs=True), [T])
+
+        runs, _order, git_ops = _run_scan(repo, scan)
+
+        assert runs['r2'].problem is TreeProblem.MERGE_FAILED
+        assert dict(runs['r3'].statuses) == {T: FAIL}
+        verdict = culprit_scan.attribute(scan, tuple(runs.values()))
+        assert dict(verdict.members) == {'r1': CLEARED, 'r2': RELEASED, 'r3': CULPRIT}
+        assert scan_worktrees(git_ops) == ()
+
+    def test_a_member_with_no_tree(self, tmp_path: Path) -> None:
+        repo = init_scan_repo(tmp_path / 'repo')
+        root = repo.git('rev-parse', 'HEAD')
+        batch = repo.build_batch(root, [repo.member_branch('m1', root, {'bad_t.txt': 'breaks test_t\n'})])
+        scan = replace(
+            _on_main(root, batch, [T]),
+            members=(*_members(batch, owner_own_tree=True), ScanMember('r2', tip=None, own_tree=None)),
+        )
+
+        runs, order, git_ops = _run_scan(repo, scan)
+
+        assert order == ('root', 'tip', 'r1', 'r2')
+        assert runs['r2'].problem is TreeProblem.NO_TREE
+        verdict = culprit_scan.attribute(scan, tuple(runs.values()))
+        assert dict(verdict.members) == {'r1': CULPRIT, 'r2': RELEASED}
+        assert scan_worktrees(git_ops) == ()
+
+    def test_a_hanging_tip_is_over_budget(self, tmp_path: Path) -> None:
+        repo = init_scan_repo(tmp_path / 'repo')
+        root = repo.git('rev-parse', 'HEAD')
+        tips = [
+            repo.member_branch('m1', root, {'pkg/tests/test_probe.py': _HANGING_T}),
+            repo.member_branch('m2', root, {'m2.txt': '2\n'}),
+        ]
+        scan = _on_main(root, repo.build_batch(root, tips), [T])
+
+        runs, order, git_ops = _run_scan(repo, scan, tree_budget_secs=30.0)
+
+        assert order == ('root', 'tip')
+        assert runs['root'].problem is None
+        assert runs['tip'].problem is TreeProblem.OVER_BUDGET
+        verdict = culprit_scan.attribute(scan, tuple(runs.values()))
+        assert verdict.outcome is ScanOutcome.INCOMPLETE
+        assert dict(verdict.members) == {'r1': FALLBACK, 'r2': FALLBACK}
+        assert scan_worktrees(git_ops) == ()
+
+    def test_a_cancelled_scan_leaves_nothing_behind(self, tmp_path: Path) -> None:
+        log = tmp_path / 'sessions.log'
+        repo = init_scan_repo(tmp_path / 'repo', session_log=log)
+        root = repo.commit_root({'pkg/tests/test_cancel.py': _CANCEL_PROBE})
+        tips = [
+            repo.member_branch('m1', root, {'hang.txt': 'hang\n', 'bad_c.txt': 'breaks test_c\n'}),
+            repo.member_branch('m2', root, {'fast.txt': 'fast\n'}),
+        ]
+        scan = _on_main(root, repo.build_batch(root, tips), [CANCEL])
+        config = make_config(repo.path)
+        git_ops = GitOps(config.git, repo.path)
+
+        async def member_one_runs() -> None:
+            while not any('hang.txt' in files and 'fast.txt' not in files for files in files_seen(log)):
+                await asyncio.sleep(0.1)
+
+        async def scenario() -> None:
+            scan_task = asyncio.create_task(culprit_scan.run_scan(
+                git_ops, config, module_configs(), scan, tree_budget_secs=240.0, concurrency=1,
+            ))
+            await wait_responsive(member_one_runs(), timeout=60, label="member r1's tree starts its run")
+            scan_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await scan_task
+
+        asyncio.run(scenario())
+
         assert scan_worktrees(git_ops) == ()
