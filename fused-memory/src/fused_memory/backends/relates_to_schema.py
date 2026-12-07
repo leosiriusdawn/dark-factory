@@ -1,9 +1,13 @@
-"""The active-edge invariant for graphiti RELATES_TO edges, in the two forms its readers need.
+"""The one home of what a graphiti RELATES_TO edge's stored properties mean.
 
-``active_edge_filter()`` is graphiti SearchFilters for reads through graphiti's
-search; ``ACTIVE_EDGE_PREDICATE`` is the same filter compiled to a Cypher
-predicate over the edge alias ``e``.
+The active-edge invariant comes from one retirement-marker list, rendered in
+the three forms its readers need: ``active_edge_filter()`` (graphiti
+SearchFilters, for reads through graphiti's search), ``ACTIVE_EDGE_PREDICATE``
+(the same filter compiled to a Cypher predicate over the edge alias ``e``) and
+``edge_is_active`` (for edges already read into Python).
 """
+
+from typing import Any
 
 from graphiti_core.driver.driver import GraphProvider
 from graphiti_core.search.search_filters import (
@@ -13,26 +17,34 @@ from graphiti_core.search.search_filters import (
     edge_search_filter_query_constructor,
 )
 
-
-# An edge is ACTIVE iff `invalid_at` IS NULL.  `expired_at` is deliberately NOT
-# part of it: graphiti_core never sets `expired_at` without also setting
-# `invalid_at` (graphiti_core/utils/maintenance/edge_operations.py::
-# resolve_extracted_edge and ::resolve_edge_contradictions), so it retires
-# nothing `invalid_at` misses — while the restore hooks clear `invalid_at` and
-# keep `expired_at` as the restored-edge signature (redirect_node_edges), so an
-# `expired_at` clause would hide exactly the edges they restore (task 4714,
-# esc-4714-9).
+# An edge is ACTIVE iff every retirement marker IS NULL, and `invalid_at` is
+# the only one (Leo's ruling A on esc-4714-9, task 4714).
+#
+# `expired_at` is deliberately not a marker. `update_edge(clear_invalid_at=True)`
+# clears `invalid_at` only, so an edge with `expired_at` set and `invalid_at`
+# NULL is a restored, active edge. No fused-memory code reads that shape. Its
+# only reader is graphiti_core's self-expiry guard in
+# `graphiti_core/utils/maintenance/edge_operations.py::resolve_extracted_edge`
+# (`if resolved_edge.expired_at is None:`), which applies only when the edge is
+# re-resolved as an LLM duplicate of a new fact: a kept `expired_at` stops that
+# guard from expiring the restored edge again.
 #
 # Every read answering "what is currently true?" applies this invariant: reads
-# through graphiti's own search pass `active_edge_filter()`, and Cypher written
-# against RELATES_TO interpolates `ACTIVE_EDGE_PREDICATE`, which is compiled
-# from that filter.  Maintenance, audit, and uuid-keyed paths deliberately do
-# NOT — they must see retired edges;
+# through graphiti's own search pass `active_edge_filter()`, Cypher written
+# against RELATES_TO interpolates `ACTIVE_EDGE_PREDICATE`, and Python holding
+# an edge asks `edge_is_active`. Maintenance, audit, and uuid-keyed paths
+# deliberately do NOT — they must see retired edges;
 # `graphiti_client.py::GraphitiBackend.count_foreign_relationships` most
 # emphatically so.
+RETIREMENT_MARKERS: tuple[str, ...] = ('invalid_at',)
+
+
 def active_edge_filter() -> SearchFilters:
     """The active-edge invariant as graphiti SearchFilters, for reads through graphiti's own search."""
-    return SearchFilters(invalid_at=[[DateFilter(comparison_operator=ComparisonOperator.is_null)]])
+    return SearchFilters.model_validate({
+        marker: [[DateFilter(comparison_operator=ComparisonOperator.is_null)]]
+        for marker in RETIREMENT_MARKERS
+    })
 
 
 def _compile_active_edge_predicate() -> str:
@@ -45,3 +57,8 @@ def _compile_active_edge_predicate() -> str:
 
 
 ACTIVE_EDGE_PREDICATE = _compile_active_edge_predicate()
+
+
+def edge_is_active(edge: Any) -> bool:
+    """Whether *edge* (an EntityEdge, or anything carrying its attributes) carries no retirement marker."""
+    return all(getattr(edge, marker, None) is None for marker in RETIREMENT_MARKERS)
