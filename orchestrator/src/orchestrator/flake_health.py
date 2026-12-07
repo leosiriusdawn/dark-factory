@@ -49,6 +49,7 @@ from orchestrator.flake_report import (
     build_configured_report,
     corroborate_owners,
     format_age,
+    is_accepted,
     is_over_age,
 )
 
@@ -250,6 +251,8 @@ def non_convergence_candidates(report: FlakeLedgerReport) -> list[DebtReportRow]
 
     Only from a measured report whose batch owner read succeeded.  An unowned row whose
     owner filing is still on the due list is the drain's to report, so it is left out.
+    So is a row whose won't-fix acceptance holds
+    (``orchestrator/src/orchestrator/flake_debt_acceptance.py``).
     """
     if not report.measured or not isinstance(report.owner_read, OwnerStatuses):
         return []
@@ -258,6 +261,7 @@ def non_convergence_candidates(report: FlakeLedgerReport) -> list[DebtReportRow]
         row for row in report.open_debt
         if is_over_age(row.age, age_days)
         and not (row.debt.owner_task_id is None and row.pending_since is not None)
+        and not is_accepted(row, report.owner_read)
     ]
 
 
