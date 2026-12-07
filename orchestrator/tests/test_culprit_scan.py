@@ -588,6 +588,14 @@ def _tree_blocks(out: str) -> dict[str, list[str]]:
     return blocks
 
 
+def _project_config(root: Path, monkeypatch: pytest.MonkeyPatch, *, lib: bool = False) -> Path:
+    """*root*'s config, loadable here: the suite pins ``ORCH_PROJECT_ROOT`` to ``tmp_path``, which outranks the yaml."""
+    config = write_project_config(root, lib=lib)
+    monkeypatch.setenv('ORCH_CONFIG_PATH', str(config))
+    monkeypatch.setenv('ORCH_PROJECT_ROOT', str(root))
+    return config
+
+
 def _main(root: Path, config: Path, observation_id: str) -> int:
     return culprit_scan.main([observation_id, '--project-root', str(root), '--config', str(config)])
 
@@ -607,8 +615,7 @@ class TestCommand:
             repo.member_branch('m3', root, {'m3.txt': '3\n'}),
         ]
         tree = _tested_tree(root, repo.build_batch(root, tips))
-        config = write_project_config(repo.path, lib=True)
-        monkeypatch.setenv('ORCH_CONFIG_PATH', str(config))
+        config = _project_config(repo.path, monkeypatch, lib=True)
         observation_id = _observe(repo.path, tree, _red(T_EITHER_MODULE))
         _record_red_verify(repo.path, tree, 'pkg')
         rows_before = _event_count(repo.path)
@@ -617,7 +624,7 @@ class TestCommand:
 
         out = capsys.readouterr().out
         blocks = _tree_blocks(out)
-        assert list(blocks) == ['root', 'tip', 'r1', 'r2', 'r3']
+        assert list(blocks) == ['root', 'tip', 'r1', 'r2', 'r3'], out
         for name, block in blocks.items():
             assert re.fullmatch(rf'tree {name}: ok, \d+\.\d+s', block[0]), block[0]
         test_id = T_EITHER_MODULE.test_id
@@ -638,8 +645,7 @@ class TestCommandRefusals:
     def _project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
         root = tmp_path / 'project'
         root.mkdir()
-        config = write_project_config(root)
-        monkeypatch.setenv('ORCH_CONFIG_PATH', str(config))
+        config = _project_config(root, monkeypatch)
         EventStore(runs_db(root), run_id='culprit-scan-test')
         return root, config
 
@@ -691,3 +697,13 @@ class TestCommandRefusals:
         assert _main(root, config, observation_id) == 1
 
         assert 'no root' in capsys.readouterr().err
+
+    def test_a_config_of_another_tree(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        root, config = self._project(tmp_path, monkeypatch)
+        monkeypatch.setenv('ORCH_PROJECT_ROOT', str(tmp_path))
+
+        assert _main(root, config, 'any-observation') == 1
+
+        assert 'is not the project root' in capsys.readouterr().err

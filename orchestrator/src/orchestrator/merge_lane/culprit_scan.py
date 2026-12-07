@@ -4,28 +4,40 @@ plans/merge-pool-batches-prd.md §6.3. The module holds no lane state: every
 call carries what it needs. ``scan_input`` builds a ``ScanInput`` from a
 tested tree and its failing checks; ``run_scan`` runs the trees and returns
 one ``TreeRun`` each; ``attribute`` turns those runs into a ``ScanVerdict``,
-purely. ``run_tree`` runs one tree on its own.
+purely. ``run_tree`` runs one tree on its own. ``main`` is the read-only
+command ``python -m orchestrator.merge_lane.culprit_scan <observation id>``.
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import contextlib
 import logging
+import sys
 import time
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Protocol
+from typing import Any, Protocol
 
 from shared.asyncio_tasks import gather_unwound
-from shared.merge_evidence import Check, CheckKind, FailingChecks
+from shared.merge_evidence import (
+    Check,
+    CheckKind,
+    Evidence,
+    FailingChecks,
+    MergeEvidenceDecodeError,
+    VerdictFacts,
+)
+from shared.project_layout import runs_db
 
-from orchestrator.config import ModuleConfig, OrchestratorConfig
+from orchestrator.config import ModuleConfig, OrchestratorConfig, load_config
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, WorktreeKind
-from orchestrator.merge_lane.tested_tree import TestedTree
+from orchestrator.merge_lane.tested_tree import TestedTree, TestedTreeViolation
 from orchestrator.verify import (
     NodeIdCollection,
     NodeIdGroup,
@@ -36,6 +48,7 @@ from orchestrator.verify import (
     provision_merge_tree,
     run_node_id_groups,
 )
+from orchestrator.verify_evidence import Leg, UnitOutcome, module_leg_of, units_from_wire
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +64,7 @@ __all__ = [
     'TreeProblem',
     'TreeRun',
     'attribute',
+    'main',
     'run_scan',
     'run_tree',
     'scan_input',
@@ -769,3 +783,166 @@ async def run_scan(
 
     members = await gather_unwound(*(run_member(member) for member in scan.members))
     return (*controls, *members)
+
+
+# ---------------------------------------------------------------------------
+# The command
+# ---------------------------------------------------------------------------
+
+#: The defaults of plans/merge-pool-batches-prd.md §6.7's scan_tree_budget_secs and scan_concurrency.
+_DEFAULT_TREE_BUDGET_SECS = 600.0
+_DEFAULT_CONCURRENCY = 4
+
+
+class _Refusal(Exception):
+    """Why the command will not scan an observation."""
+
+
+def _observation_row(store: EventStore, observation_id: str) -> Mapping[str, Any]:
+    for row in store.fetch_events_by_type_all_runs(EventType.merge_observation):
+        if isinstance(row['data'], Mapping) and row['data'].get('observation_id') == observation_id:
+            return row
+    raise _Refusal(
+        f'no merge_observation row has observation id {observation_id!r} '
+        '(a failed read of the event store reads as not found too)'
+    )
+
+
+def _red_test_modules(store: EventStore, task_id: str | None, merge_commit: object) -> frozenset[str]:
+    """The modules whose test unit ran red in the newest red merge verify of *task_id* on *merge_commit*."""
+    reds = [
+        row['data'] for row in store.fetch_events_by_type_all_runs(EventType.merge_verify, task_id=task_id)
+        if isinstance(row['data'], Mapping)
+        and row['data'].get('merge_sha') == merge_commit and row['data'].get('passed') is False
+    ]
+    try:
+        units = units_from_wire(reds[-1].get('units') or ()) if reds else ()
+    except (KeyError, TypeError, ValueError):
+        logger.warning('culprit scan: the units of a merge_verify row of task %s do not decode', task_id,
+                       exc_info=True)
+        return frozenset()
+    legs = [(module_leg_of(unit.unit), unit.outcome) for unit in units]
+    return frozenset(
+        leg[0] for leg, outcome in legs if leg is not None and leg[1] is Leg.TEST and outcome is UnitOutcome.RAN_RED
+    )
+
+
+def _scan_of(store: EventStore, observation_id: str) -> ScanInput:
+    row = _observation_row(store, observation_id)
+    data = row['data']
+    try:
+        facts = VerdictFacts.from_event_data(data.get('facts'))
+        tree = None if data.get('tree') is None else TestedTree.from_wire(data['tree'])
+    except (MergeEvidenceDecodeError, TestedTreeViolation) as exc:
+        raise _Refusal(f'observation {observation_id} does not decode: {exc}') from exc
+    if facts.evidence is not Evidence.RED or facts.failing is None:
+        raise _Refusal(f'observation {observation_id} is not red: its evidence is {facts.evidence.value}')
+    if tree is None:
+        raise _Refusal(f'observation {observation_id} records no tested tree')
+    red_modules = _red_test_modules(store, row['task_id'], data.get('merge_commit'))
+    try:
+        return scan_input(observation_id, tree, facts.failing, red_test_modules=red_modules)
+    except ScanInputViolation as exc:
+        raise _Refusal(f'observation {observation_id} cannot be scanned: {exc}') from exc
+
+
+def _load(root: Path, config_path: Path, observation_id: str) -> tuple[OrchestratorConfig, ScanInput]:
+    try:
+        config = load_config(config_path)
+    except Exception as exc:
+        raise _Refusal(f'the config {config_path} does not load: {exc}') from exc
+    if config.project_root != root:
+        raise _Refusal(
+            f"the config's project_root {config.project_root} is not the project root {root}: "
+            'its modules would be read from another tree'
+        )
+    db = runs_db(root)
+    if not db.is_file():
+        raise _Refusal(f'there is no event store at {db}')
+    return config, _scan_of(EventStore(db, run_id='culprit-scan-cli'), observation_id)
+
+
+def _label(check: Check) -> str:
+    return check.test_id or f'{check.module}:{check.kind.value}'
+
+
+def _labels(checks: Sequence[Check]) -> str:
+    return ', '.join(_label(check) for check in checks)
+
+
+def _render_run(run: TreeRun) -> list[str]:
+    lines = [f'tree {run.tree}: {"ok" if run.problem is None else run.problem.value}, {run.secs:.1f}s']
+    for check, status in run.statuses.items():
+        confirm = run.confirm.get(check)
+        lines.append(f'  {_label(check)}: {status.value}' + ('' if confirm is None else f', confirm {confirm.value}'))
+    if run.failure is not None:
+        hint = f' ({run.failure.cause_hint})' if run.failure.cause_hint else ''
+        lines.append(f'  failure: {run.failure.category}{hint}')
+    return lines
+
+
+def _render_verdict(verdict: ScanVerdict) -> list[str]:
+    lines = [f'outcome: {verdict.outcome.value}']
+    for name, checks in (
+        ('main failed', verdict.main_failed), ('ahead failed', verdict.ahead_failed), ('dropped', verdict.dropped),
+    ):
+        if checks:
+            lines.append(f'{name}: {_labels(checks)}')
+    for request_id, member_verdict in verdict.members.items():
+        culprit_for = verdict.culprit_checks.get(request_id, ())
+        lines.append(f'  {request_id}: {member_verdict.value}' + (f' for {_labels(culprit_for)}' if culprit_for else ''))
+    return lines
+
+
+def _render(scan: ScanInput, runs: Sequence[TreeRun], verdict: ScanVerdict) -> str:
+    """The command's report: what was scanned, each tree's runs, then the verdict."""
+    lines = [
+        f'culprit scan of observation {scan.observation_id}',
+        f'root {scan.root_commit[:12]}, base {scan.base_commit[:12]}, tip {scan.tip_commit[:12]}; '
+        f'{len(scan.members)} members, {len(scan.checks)} checks',
+    ]
+    for run in runs:
+        lines.extend(_render_run(run))
+    lines.extend(_render_verdict(verdict))
+    return '\n'.join(lines)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog='python -m orchestrator.merge_lane.culprit_scan',
+        description=(
+            "Run a red merge observation's culprit scan and print what each tree showed and the verdict. "
+            'It writes no event and changes nothing in the lane.'
+        ),
+    )
+    parser.add_argument('observation_id', help='the observation_id of a merge_observation row')
+    parser.add_argument('--project-root', type=Path, default=None, help='default: the current directory')
+    parser.add_argument('--config', type=Path, default=None,
+                        help='default: <project root>/dark-factory-orchestrator.yaml')
+    parser.add_argument('--tree-budget-secs', type=float, default=_DEFAULT_TREE_BUDGET_SECS)
+    parser.add_argument('--concurrency', type=int, default=_DEFAULT_CONCURRENCY)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Scan one observation and print the report: 0 when the scan ran, 1 for a refusal, 2 for a usage error."""
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    if args.concurrency < 1 or args.tree_budget_secs <= 0:
+        parser.error('--concurrency must be at least 1 and --tree-budget-secs above 0')
+    root = (args.project_root or Path.cwd()).resolve()
+    try:
+        config, scan = _load(root, args.config or root / 'dark-factory-orchestrator.yaml', args.observation_id)
+    except _Refusal as refusal:
+        print(f'culprit scan: {refusal}', file=sys.stderr)
+        return 1
+    runs = asyncio.run(run_scan(
+        GitOps(config.git, root), config, config.module_configs_or_empty, scan,
+        tree_budget_secs=args.tree_budget_secs, concurrency=args.concurrency,
+    ))
+    print(_render(scan, runs, attribute(scan, runs)))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
