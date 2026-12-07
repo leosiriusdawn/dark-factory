@@ -27,6 +27,7 @@ from subprocess import Popen
 import pytest
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
+import df_pytest_interception as interception
 from df_pytest_cost_class import (
     REPO_ROOT,
     CallKind,
@@ -196,6 +197,27 @@ class TestTheCodeUnderTestsPatches:
         with _raising(MEDIUM) as scope:
             assert subprocess.run(['true'], check=False).returncode == 0
         assert scope.violations == []
+
+
+class TestListenerBookkeeping:
+    """Another layer listener's bookkeeping is no call of the test's own (esc-8398-4 in reverse)."""
+
+    @staticmethod
+    def _bookkeeper(call: object, frame: object) -> None:
+        subprocess.run(['true'], check=False)
+
+    def test_a_layer_listeners_own_spawn_is_not_charged_to_the_scope(self, tmp_path: Path) -> None:
+        with _raising() as scope, interception.listening({interception.Probe}, self._bookkeeper):
+            os.path.exists(tmp_path)
+        assert scope.violations == []
+
+    def test_a_violation_is_still_raised_for_the_tests_own_spawn_while_a_listener_is_active(self) -> None:
+        with (
+            interception.listening({interception.Probe}, self._bookkeeper),
+            _raising(),
+            pytest.raises(CostClassViolation),
+        ):
+            subprocess.run(['true'], check=False)
 
 
 class TestModesAndRecording:
