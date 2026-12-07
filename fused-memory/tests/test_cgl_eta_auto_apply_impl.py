@@ -42,6 +42,7 @@ from _fm_helpers import load_script_module
 from _graph_access_fake import FakeGraphAccess
 from _store_mutation_preflight_contract import SENTINEL, deny
 
+from fused_memory.backends.graphiti_client import GraphitiBackend
 from fused_memory.maintenance.cross_graph_move import (
     CreateResult,
     SubgraphEdgeResult,
@@ -102,14 +103,14 @@ def _manifest_path(migrate, tmp_path) -> Path:
 
 
 @pytest.fixture
-def make_shim(make_backend, mock_config):
-    """Factory fixture: () -> production's backend shim shape, ``SimpleNamespace(graphiti=backend)``.
+def make_graphiti(make_backend, mock_config):
+    """Factory fixture: () -> the GraphitiBackend production hands ``migrate.run``.
 
     The backend is real, over one raw graph wired under every graph key the
-    manifest names. The factory returns the shim and that raw graph, so a
+    manifest names. The factory returns the backend and that raw graph, so a
     test can assert no write ever reached a graph.
     """
-    def _factory() -> tuple[types.SimpleNamespace, MagicMock]:
+    def _factory() -> tuple[GraphitiBackend, MagicMock]:
         empty = MagicMock()
         empty.result_set = []
         graph = MagicMock()
@@ -118,7 +119,7 @@ def make_shim(make_backend, mock_config):
         backend = make_backend(
             mock_config, graph_access=FakeGraphAccess({'reify': graph, 'dark_factory': graph}),
         )
-        return types.SimpleNamespace(graphiti=backend), graph
+        return backend, graph
 
     return _factory
 
@@ -176,7 +177,7 @@ class TestInheritedStoreMutationPreflight:
 
     @pytest.mark.asyncio
     async def test_the_unconditional_apply_refuses_when_the_store_is_unwritable(
-        self, make_shim, tmp_path, monkeypatch,
+        self, make_graphiti, tmp_path, monkeypatch,
     ):
         """The behavioural claim, driven through this script's own loader.
 
@@ -190,7 +191,7 @@ class TestInheritedStoreMutationPreflight:
         """
         migrate = _load_migrate_from_this_tree(monkeypatch)
         manifest = _manifest_path(migrate, tmp_path)
-        shim, graph = make_shim()
+        graphiti, graph = make_graphiti()
 
         create = AsyncMock()
         recreate = AsyncMock()
@@ -208,7 +209,7 @@ class TestInheritedStoreMutationPreflight:
         with pytest.raises(
             StoreMutationUnavailable, match=SENTINEL
         ):
-            await migrate.run(apply_args, shim)
+            await migrate.run(apply_args, graphiti)
 
         create.assert_not_awaited()
         recreate.assert_not_awaited()
@@ -217,7 +218,7 @@ class TestInheritedStoreMutationPreflight:
 
     @pytest.mark.asyncio
     async def test_the_apply_is_unchanged_when_the_preflight_passes(
-        self, make_shim, tmp_path, monkeypatch,
+        self, make_graphiti, tmp_path, monkeypatch,
     ):
         """Non-vacuity for the test above: with the probe passing, the SAME
         call migrates exactly as before. Without this, a manifest that silently
@@ -225,7 +226,7 @@ class TestInheritedStoreMutationPreflight:
         pass for the wrong reason."""
         migrate = _load_migrate_from_this_tree(monkeypatch)
         manifest = _manifest_path(migrate, tmp_path)
-        shim, _ = make_shim()
+        graphiti, _ = make_graphiti()
 
         create = AsyncMock(return_value=CreateResult(
             uuid='u-move', source_graph='reify', target_graph='dark_factory',
@@ -243,7 +244,7 @@ class TestInheritedStoreMutationPreflight:
             apply=True, manifest=str(manifest), page_size=1000, config=None,
         )
 
-        report = await migrate.run(apply_args, shim)
+        report = await migrate.run(apply_args, graphiti)
 
         assert report['dry_run'] is False
         create.assert_awaited_once()
@@ -251,7 +252,7 @@ class TestInheritedStoreMutationPreflight:
 
     @pytest.mark.asyncio
     async def test_the_probe_names_the_operation_and_runs_once(
-        self, make_shim, tmp_path, monkeypatch,
+        self, make_graphiti, tmp_path, monkeypatch,
     ):
         """One probe for the whole bulk apply, attributable in a log.
 
@@ -261,7 +262,7 @@ class TestInheritedStoreMutationPreflight:
         """
         migrate = _load_migrate_from_this_tree(monkeypatch)
         manifest = _manifest_path(migrate, tmp_path)
-        shim, _ = make_shim()
+        graphiti, _ = make_graphiti()
 
         monkeypatch.setattr(migrate, 'create_moved_node', AsyncMock(return_value=CreateResult(
             uuid='u-move', source_graph='reify', target_graph='dark_factory',
@@ -281,7 +282,7 @@ class TestInheritedStoreMutationPreflight:
             apply=True, manifest=str(manifest), page_size=1000, config=None,
         )
 
-        await migrate.run(apply_args, shim)
+        await migrate.run(apply_args, graphiti)
 
         assert len(calls) == 1, 'probed ONCE per run, not once per manifest node'
         assert 'migrate_cross_graph_leak' in calls[0]['operation']
@@ -289,7 +290,7 @@ class TestInheritedStoreMutationPreflight:
 
     @pytest.mark.asyncio
     async def test_the_scripts_own_dry_run_census_is_never_gated(
-        self, make_shim, monkeypatch,
+        self, make_graphiti, monkeypatch,
     ):
         """Step 2 of this script's sequence is a fresh dry-run census
         (``SimpleNamespace(apply=False, ...)`` at the ``migrate.run`` above the
@@ -306,7 +307,7 @@ class TestInheritedStoreMutationPreflight:
         buy that back; see the comment at the step-5 call site for why a
         single probe site was preferred anyway."""
         migrate = _load_migrate_from_this_tree(monkeypatch)
-        shim, _ = make_shim()
+        graphiti, _ = make_graphiti()
 
         calls: list[dict] = []
         monkeypatch.setattr(
@@ -317,7 +318,7 @@ class TestInheritedStoreMutationPreflight:
             apply=False, manifest=None, page_size=1000, config=None,
         )
 
-        manifest = await migrate.run(dry_args, shim)
+        manifest = await migrate.run(dry_args, graphiti)
 
         assert manifest['dry_run'] is True
         assert calls == [], 'a census mutates nothing, so it must not probe'
