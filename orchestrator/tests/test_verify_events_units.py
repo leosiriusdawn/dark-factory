@@ -341,6 +341,31 @@ class TestUnitFailure:
         assert module_leg_unit('scripts', 'type', 1, failure=_TYPE_FAILURE).failure == _TYPE_FAILURE
 
 
+class TestWithoutLegs:
+    def test_dropping_the_test_leg_keeps_lint_and_type(self):
+        stripped = verify_evidence.without_legs(_ALPHA, {verify_evidence.Leg.TEST})
+
+        assert stripped is not None
+        assert (stripped.test_command, stripped.lint_command, stripped.type_check_command) == (
+            None, _ALPHA.lint_command, _ALPHA.type_check_command,
+        )
+
+    def test_the_prefix_and_every_non_command_field_survive(self):
+        module = dataclasses.replace(_ALPHA, verify_command_timeout_secs=77.0, verify_env={"K": "v"})
+
+        stripped = verify_evidence.without_legs(module, {verify_evidence.Leg.LINT})
+
+        assert stripped == dataclasses.replace(module, lint_command=None)
+
+    def test_dropping_every_leg_with_a_command_is_none(self):
+        module = dataclasses.replace(_ALPHA, type_check_command=None)
+
+        assert verify_evidence.without_legs(module, {verify_evidence.Leg.TEST, verify_evidence.Leg.LINT}) is None
+
+    def test_dropping_nothing_is_the_same_config(self):
+        assert verify_evidence.without_legs(_ALPHA, ()) == _ALPHA
+
+
 def _tally(**overrides: Any) -> verify_evidence.PerTestTally:
     fields: dict[str, Any] = {
         'cache_hit': 2, 'would_hit': 0, 'ran_green': 1, 'ran_red': 0,

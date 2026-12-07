@@ -19,11 +19,20 @@ from _verify_artifact_fixtures import registry_config
 from orchestrator import verify
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.verify import VerifyResult
+from orchestrator.verify_plan import derive_verify_plan, planned_run_leg
 
 pytestmark = pytest.mark.medium
 
 A, B = PROBE_MODULES['A'], PROBE_MODULES['B']
 BOTH_TEST_FILES = ['A/tests/test_a.py', 'B/tests/test_b.py']
+LEGGED = {
+    prefix: ModuleConfig(
+        prefix=prefix, test_command=f'pytest {prefix.lower()}/tests',
+        lint_command=f'ruff check {prefix}', type_check_command=f'pyright {prefix}',
+    )
+    for prefix in ('A', 'B')
+}
+BOTH_SOURCES = {'A/src/a.py': 'x = 1\n', 'B/src/b.py': 'y = 2\n'}
 
 
 class _Recorder:
@@ -137,3 +146,12 @@ class TestOnlyModulesInvariant:
     def test_a_merge_verify_is_refused(self, worktree, config):
         with pytest.raises(ValueError, match=r'only_modules.*merge'):
             _verify(worktree, config, BOTH_TEST_FILES, frozenset({'A'}), role='merge')
+
+
+def test_a_plan_restricted_to_units_keeps_exactly_the_named_runs():
+    plan = derive_verify_plan(list(BOTH_SOURCES), list(LEGGED.values()), None, BOTH_SOURCES.get)
+
+    cut = plan.restricted_to_units(frozenset({'module:A:lint'}))
+
+    (a_lint,) = [run for run in plan.runs if run.module_prefix == 'A' and planned_run_leg(run) == 'lint']
+    assert cut.runs == (a_lint,)
