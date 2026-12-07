@@ -394,7 +394,7 @@ class MemoryConsolidator(BaseStage):
         """Publish, at its default, every stat key a Stage 1 report always carries.
 
         Stage 1's stats blob is serialized verbatim into Stage 2's prompt
-        (``stages/task_knowledge_sync.py::_format_report``), so each key
+        (``stage_report_format.py::format_stage_report``), so each key
         published here is present on every report, remediation passes
         included; the full-cycle steps overwrite their own. Other keys stay
         absent until the step that observes them publishes them, because a

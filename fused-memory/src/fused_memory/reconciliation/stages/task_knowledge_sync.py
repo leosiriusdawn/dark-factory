@@ -19,7 +19,6 @@ if TYPE_CHECKING:
     from fused_memory.services.memory_service import MemoryService
 
 from shared.cancel_dispositions import GET_CANCEL_CHILDREN_TOOL
-from shared.elision import elide_at_word
 from shared.task_claimant import DEFAULT_CLAIMANT_HEARTBEAT_TTL, has_live_claimant
 from shared.task_statuses import TERMINAL as TERMINAL_STATUSES
 
@@ -79,6 +78,10 @@ from fused_memory.reconciliation.recon_pool_map import (
 )
 from fused_memory.reconciliation.stage2_counter_grounding import (
     ground_stage2_counters,
+)
+from fused_memory.reconciliation.stage_report_format import (
+    format_flagged_items,
+    format_stage_report,
 )
 from fused_memory.reconciliation.stages.base import BaseStage, RequiredSection
 from fused_memory.reconciliation.standing_decision_constants import (
@@ -659,7 +662,7 @@ def _query_recon_report_findings(
     Dropping rather than merely deprioritising is load-bearing:
     ``assemble_payload``'s poll loop dedups FIRST-WINS on signature/content
     fingerprint, so a superseded finding appearing earlier in this run-scoped
-    list would SHADOW its own replacement; and ``_format_flagged`` truncates
+    list would SHADOW its own replacement; and ``format_flagged_items`` truncates
     the TAIL at a fixed char budget, so a retained-but-dead row can also push
     the live one off the end.
 
@@ -3782,7 +3785,7 @@ class TaskKnowledgeSync(BaseStage):
                     'content': finding.get('description'),
                     # Hook B (task 2897 δ): carry the standing-decision
                     # annotation through this re-projection so it renders into
-                    # the Stage 2 payload (_format_flagged json.dumps verbatim);
+                    # the Stage 2 payload (format_flagged_items json.dumps verbatim);
                     # None when the finding was not adjudicated.
                     'standing_decision_id': finding.get('standing_decision_id'),
                 }
@@ -3794,7 +3797,7 @@ class TaskKnowledgeSync(BaseStage):
             appended += 1
         self._recon_report_systemic_polled = appended
 
-        flagged_text = _format_flagged(combined_flags, run_stage='stage2')
+        flagged_text = format_flagged_items(combined_flags, run_stage='stage2')
 
         # Stash for the post-run guard flow (task-2029 scenario b): run()'s
         # _apply_post_flight_guards joins report.stats['flag_deleted_records']
@@ -3882,7 +3885,7 @@ class TaskKnowledgeSync(BaseStage):
 ## Project: {self.project_id}
 
 {remediation_note}### Stage 1 Report Summary
-{_format_report(stage1_report)}
+{format_stage_report(stage1_report)}
 
 ### Stage 1 Flagged Items (Task-Relevant)
 {flagged_text}
@@ -4197,7 +4200,7 @@ class IntegrityCheck(BaseStage):
         if stage2_report:
             flagged.extend(stage2_report.items_flagged)
 
-        flagged_text = _format_flagged(flagged, run_stage='stage3')
+        flagged_text = format_flagged_items(flagged, run_stage='stage3')
         known_projects_section = render_known_projects_section(
             self.known_projects, current_project_id=self.project_id
         )
@@ -4206,10 +4209,10 @@ class IntegrityCheck(BaseStage):
 ## Project: {self.project_id}
 
 ### Stage 1 Report
-{_format_report(stage1_report)}
+{format_stage_report(stage1_report)}
 
 ### Stage 2 Report
-{_format_report(stage2_report)}
+{format_stage_report(stage2_report)}
 
 ### Items Flagged for Cross-System Verification ({len(flagged)})
 {flagged_text}{known_projects_section}
@@ -4225,23 +4228,6 @@ will be addressed in the next cycle's Stage 1 and Stage 2.
 {PROJECT_ID_GUIDELINE.format(project_id=self.project_id)}
 Use project_root="{self.project_root}" for tasks scoped to this project.
 """
-
-
-def _format_report(report: StageReport | None) -> str:
-    if report is None:
-        return 'No report available.'
-    duration = (report.completed_at - report.started_at).total_seconds()
-    return (
-        f'Stage: {report.stage.value}\n'
-        f'Duration: {duration:.1f}s | LLM calls: {report.llm_calls} | '
-        f'Tokens: {report.tokens_used}\n'
-        f'Agent outcome: {report.agent_outcome or "unrecorded"}\n'
-        f'Stats: {json.dumps(report.stats, default=str)}\n'
-        f'Items flagged: {len(report.items_flagged)}'
-    )
-
-
-_FLAGGED_ITEMS_CHAR_BUDGET = 40_000
 
 
 def _inject_flag_id(flag: dict) -> dict:
@@ -4301,72 +4287,6 @@ def _flag_content_fingerprint(item: dict) -> str | None:
     return content_fingerprint(text) if normalize_description(text) else None
 
 
-def _format_flagged(
-    items: list[dict],
-    *,
-    budget_chars: int = _FLAGGED_ITEMS_CHAR_BUDGET,
-    run_stage: str | None = None,
-) -> str:
-    """Render flagged items as a bullet list, capped by *budget_chars*.
-
-    Returns the rendered bullet-list text.  The per-render breakdown
-    (``rendered``, ``dropped``, ``first_item_fragmented``) is emitted in the
-    structured warning's ``extra`` when truncation fires — callers that need
-    telemetry should read it from the warning record, not the return value.
-
-    When *run_stage* is provided it is embedded in the warning's ``extra`` dict
-    so ops can correlate the drop to its call site without a separate
-    stage-specific shortfall warning.
-
-    Edge case: if the very first item's JSON alone exceeds *budget_chars*, a
-    truncated fragment is always rendered so the LLM receives at least some
-    signal rather than an opaque footer-only body.  The fragment is cut by
-    ``shared/elision.py::elide_at_word``, whose counted marker keeps the line
-    within *budget_chars*; a budget too small to hold that marker raises its
-    ``ValueError``.  ``rendered`` stays 0 (the fragment is not a full render) and the
-    warning's ``extra`` includes ``first_item_fragmented=True`` so
-    callers/telemetry can distinguish fragmented-first-item from all-dropped.
-    """
-    if not items:
-        return 'No flagged items.'
-    lines: list[str] = []
-    running_chars = 0
-    first_item_fragmented = False
-    for idx, item in enumerate(items):
-        json_str = json.dumps(item, default=str)
-        line = f'- {json_str}'
-        # +1 for the '\n' separator between lines
-        separator = 1 if lines else 0
-        if running_chars + separator + len(line) > budget_chars:
-            # Budget exceeded — stop and emit a truncation footer + warning.
-            if idx == 0:
-                # First item alone exceeds the budget.  Always show at least a
-                # truncated fragment so the LLM has some signal rather than an
-                # opaque footer-only body.
-                lines.append(f'- {elide_at_word(json_str, budget_chars - len("- "))}')
-                first_item_fragmented = True
-            dropped = len(items) - idx
-            # Footer shows only items that are completely absent (not the
-            # fragmented first item, which already appears as a truncated line).
-            completely_missing = dropped - (1 if first_item_fragmented else 0)
-            if completely_missing > 0:
-                lines.append(f'... and {completely_missing} more (truncated: char budget)')
-            extra: dict = {
-                'total': len(items),
-                'rendered': idx,
-                'dropped': dropped,
-                'budget_chars': budget_chars,
-                'first_item_fragmented': first_item_fragmented,
-            }
-            if run_stage is not None:
-                extra['run_stage'] = run_stage
-            logger.warning('reconciliation.flagged_items_truncated', extra=extra)
-            return '\n'.join(lines)
-        lines.append(line)
-        running_chars += separator + len(line)
-    return '\n'.join(lines)
-
-
 _DONE_PROVENANCE_SECTION_CHAR_BUDGET = 20_000
 
 
@@ -4392,7 +4312,7 @@ async def _render_done_provenance_section(
     - Without either: emits ``provenance: unknown (legacy)``.
 
     The section as a whole is additionally capped at *section_budget_chars*,
-    mirroring :func:`_format_flagged`'s pattern: once appending the next
+    mirroring :func:`format_flagged_items`'s pattern: once appending the next
     task's block would exceed the budget, rendering stops, a ``... and N
     more (truncated: section char budget)`` footer line is appended, and a
     ``reconciliation.done_provenance_section_truncated`` warning is logged

@@ -93,6 +93,10 @@ from fused_memory.reconciliation.prompts import (
 from fused_memory.reconciliation.prompts.stage1 import STAGE1_SYSTEM_PROMPT
 from fused_memory.reconciliation.prompts.stage2 import build_stage2_system_prompt
 from fused_memory.reconciliation.prompts.stage3 import STAGE3_SYSTEM_PROMPT
+from fused_memory.reconciliation.stage_report_format import (
+    FLAGGED_ITEMS_CHAR_BUDGET,
+    format_flagged_items,
+)
 from fused_memory.reconciliation.stages.base import BaseStage, RequiredSection
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 from fused_memory.reconciliation.stages.task_knowledge_sync import (
@@ -113,10 +117,6 @@ from fused_memory.reconciliation.stages.task_knowledge_sync import (
     queue_briefing_refresh_tasks,
     retire_flag_markers_for_terminal_task,
     select_tasks_needing_hint_attention,
-)
-from fused_memory.reconciliation.stage_report_format import (
-    FLAGGED_ITEMS_CHAR_BUDGET,
-    format_flagged_items,
 )
 from fused_memory.reconciliation.standing_decision_constants import (
     CATEGORY_STANDING_DECISION_STORM,

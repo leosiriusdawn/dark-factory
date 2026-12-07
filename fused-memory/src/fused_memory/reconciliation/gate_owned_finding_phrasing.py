@@ -28,7 +28,7 @@ established shape for that (the Flag Suppression Check, and
 
 WHICH CHANNEL HALF B CORRECTS, and the one it does not.  It rewrites
 ``report.items_flagged``, which reaches Stage 2 through
-``stages/task_knowledge_sync.py::_format_flagged`` (via ``assemble_payload``'s
+``stage_report_format.py::format_flagged_items`` (via ``assemble_payload``'s
 ``combined_flags``).  ``assemble_payload`` builds that same list from a SECOND
 channel as well — surviving ``mem0_active_query`` markers rendered from the
 LLM's raw Mem0 ``content`` — and Stage 1's "## Stage 2 Flag Relay (FIX B)"
@@ -65,8 +65,8 @@ from fused_memory.reconciliation.task_metadata_selection import select_task_ids_
 #: against.  Matching the whole ~470-character sentence would demand verbatim
 #: reproduction of 70 words — the least likely model outcome — so a compliant
 #: paraphrase would be answered by prepending a near-duplicate of itself, at
-#: ~470 chars of the shared ``_FLAGGED_ITEMS_CHAR_BUDGET`` that
-#: ``task_knowledge_sync.py::_format_flagged`` drops later findings against.
+#: ~470 chars of the shared ``stage_report_format.py::FLAGGED_ITEMS_CHAR_BUDGET``
+#: that ``stage_report_format.py::format_flagged_items`` drops later findings against.
 CANONICAL_HUMAN_GATE_ACTION_MARKER = 'HUMAN DECISION GATE:'
 
 #: The ONE sentence both halves of task 4814 quote (INV-5).
