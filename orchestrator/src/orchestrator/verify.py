@@ -11800,7 +11800,7 @@ async def _probe_units_on_main(
 ) -> tuple[verify_evidence.VerifyUnit, ...] | None:
     """*units* as they ran alone on bare *main_sha*, each scoped as *role* scopes it; None when unknown."""
     if role == 'merge':
-        raise NotImplementedError('the merge-role unit probe lands in task 12046 step-16')
+        return await _probe_merge_units_on_main(config, module_configs, git_ops, main_sha, units)
 
     async def _run(worktree: Path) -> VerifyResult:
         return await run_scoped_verification(
@@ -11809,6 +11809,54 @@ async def _probe_units_on_main(
 
     result = await _on_main_probe_worktree(git_ops, main_sha, _run, log_label='verify_failure_is_preexisting_on_main')
     return None if result is None else result.units
+
+
+async def _probe_merge_units_on_main(
+    config: 'OrchestratorConfig',
+    module_configs: 'list[ModuleConfig]',
+    git_ops: object,
+    main_sha: str,
+    units: frozenset[str],
+) -> tuple[verify_evidence.VerifyUnit, ...] | None:
+    """*units* run on bare *main_sha* as the merge gate runs them: each registered whole-module
+    command, minus the unnamed legs. None when a unit's module is unregistered or a run cannot answer."""
+    registered = {mc.prefix: mc for mc in verify_plan.effective_merge_module_configs(config, module_configs)}
+    named = _named_legs_by_module(units)
+    if not named.keys() <= registered.keys():
+        logger.info(
+            'verify_failure_is_preexisting_on_main: units %s name modules outside the merge registry %s',
+            sorted(units), sorted(registered),
+        )
+        return None
+    stripped = [
+        verify_evidence.without_legs(registered[prefix], frozenset(verify_evidence.Leg) - legs)
+        for prefix, legs in sorted(named.items())
+    ]
+    to_run = [mc for mc in stripped if mc is not None]
+    sem = _module_fanout_semaphore(config, 'merge')
+
+    async def _probe(worktree: Path, mc: 'ModuleConfig') -> VerifyResult:
+        async with sem:
+            return await run_verification(worktree, config, mc, max_retries=0, role='merge')
+
+    async def _probe_each(worktree: Path) -> list[VerifyResult | BaseException]:
+        return await asyncio.gather(*(_probe(worktree, mc) for mc in to_run), return_exceptions=True)
+
+    results = await _on_main_probe_worktree(
+        git_ops, main_sha, _probe_each, log_label='verify_failure_is_preexisting_on_main',
+    )
+    if results is None:
+        return None
+    collected: list[verify_evidence.VerifyUnit] = []
+    for mc, result in zip(to_run, results, strict=True):
+        if isinstance(result, BaseException) or result.units is None:
+            logger.warning(
+                'verify_failure_is_preexisting_on_main: unit probe of module %s gave no units', mc.prefix,
+                exc_info=result if isinstance(result, BaseException) else None,
+            )
+            return None
+        collected.extend(result.units)
+    return tuple(collected)
 
 
 async def run_main_tip_sweep(
