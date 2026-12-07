@@ -8233,6 +8233,15 @@ def _incomplete_causes(
     return list(dict.fromkeys(causes))
 
 
+def _unit_failure(
+    check: CheckRun, leg_categories: Mapping[LegSlot, FailureCategory],
+) -> verify_evidence.UnitFailure | None:
+    """*check*'s own failure signature: its leg's category and cause hint; None when it passed."""
+    if check.rc == 0:
+        return None
+    return verify_evidence.UnitFailure(leg_categories[LegSlot(check.label)], _extract_cause_hint(check.output))
+
+
 @_holding_worktree_in_use
 async def run_verification(
     worktree: Path,
@@ -9318,7 +9327,9 @@ async def run_verification(
         incomplete_causes=_incomplete_causes(attempt, leg_categories),
         admission_legs=tuple(run.admission for run in test_runs if run.admission is not None) or None,
         units=tuple(
-            verify_evidence.module_leg_unit(module_prefix, check.label, check.rc)
+            verify_evidence.module_leg_unit(
+                module_prefix, check.label, check.rc, failure=_unit_failure(check, leg_categories),
+            )
             for check in attempt.checks if check.cmd is not None
         ),
         cache_record=CacheRecord(

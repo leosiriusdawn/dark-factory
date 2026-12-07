@@ -460,11 +460,13 @@ class TestMergeVerifyEventCarriesUnits:
 
         (row,) = store.fetch_events_by_type(EventType.merge_verify)
         data = row['data']
+        red_failure = {'failure': {'category': 'unknown_test_failure', 'cause_hint': ''}}
         assert sorted(data['units'], key=lambda unit: unit['unit']) == [
             {
                 'unit': f'module:{module}:{leg}', 'tier': 'module', 'key': None,
                 'outcome': 'ran_red' if (module, leg) == ('beta', 'test') else 'ran_green',
                 'evidence_event_id': None, 'reason': None,
+                **(red_failure if (module, leg) == ('beta', 'test') else {}),
             }
             for module in ('alpha', 'beta') for leg in ('lint', 'test', 'type')
         ]
