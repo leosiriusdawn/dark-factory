@@ -692,6 +692,9 @@ link_heal:
   # Writes stay off until gate θ (task 6191, the report-mode week) and task ξ (6192) turn them on;
   # a writing sweep also needs a passing calibration (INV-12 owned hold; runbook: OPERATIONS.md).
   writes: false
+  # Re-based 2026-12-07 from the hand links to the triage population the sweep adjudicates
+  # (plans/write-triage-link-healing-prd.md section 9, "Threshold home and re-bases").
+  misfile_share_ceiling: 0.50
 #   # Heal actions a sweep may stage; the rest are recorded as not_enabled.
 #   sweep_actions: [detach, relabel]
 #   # How far back the first sweep looks; later sweeps resume from the last complete one.
