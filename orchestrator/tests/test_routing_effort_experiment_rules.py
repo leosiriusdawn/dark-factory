@@ -16,16 +16,18 @@ from __future__ import annotations
 
 import dataclasses
 import re
-from pathlib import Path
 
 import pytest
+from _dark_factory_routing import (
+    DARK_FACTORY_CONFIG,
+    SENTINEL_ROLE_DEFAULTS,
+    load_dark_factory_config,
+)
 from shared.roles import Effort
 from shared.routing_split import split_bucket
 
 from orchestrator.config import OrchestratorConfig
-from orchestrator.routing import PlanShape, RoleDefaults, RouteInputs, resolve_route
-
-DARK_FACTORY_CONFIG = Path(__file__).resolve().parents[2] / 'dark-factory-orchestrator.yaml'
+from orchestrator.routing import PlanShape, RouteInputs, resolve_route
 
 SALT = 'routing-exp-effort-impl-1'
 TREATED_RULE_PREFIX = 'effort-impl-high'
@@ -43,16 +45,10 @@ PLAN_SHAPES = (
 )
 ROUTING_TIERS = (0, 1)
 
-_SENTINEL_ROLE_DEFAULTS = RoleDefaults(
-    model='role-default-sentinel', effort='role-default-sentinel',
-    budget_usd=-1.0, max_turns=-1,
-)
-
 
 @pytest.fixture
 def dark_factory_config(monkeypatch: pytest.MonkeyPatch) -> OrchestratorConfig:
-    monkeypatch.setenv('ORCH_CONFIG_PATH', str(DARK_FACTORY_CONFIG))
-    return OrchestratorConfig()
+    return load_dark_factory_config(monkeypatch)
 
 
 def _is_experiment_rule(rule) -> bool:
@@ -79,7 +75,7 @@ def _resolve(cfg, role_name, task_id, plan_shape, routing_tier):
             plan_shape=plan_shape,
             routing_tier=routing_tier,
             dispatch_count=0,
-            role_defaults=_SENTINEL_ROLE_DEFAULTS,
+            role_defaults=SENTINEL_ROLE_DEFAULTS,
         ),
         cfg,
     )
