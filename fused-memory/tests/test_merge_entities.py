@@ -28,6 +28,7 @@ from _fm_helpers import (
     make_rebuild_detail,
 )
 from _graph_access_fake import FakeGraphAccess
+from _injected_backends import injected_backends
 from falkordb.asyncio import FalkorDB
 
 from fused_memory.backends.graphiti_client import (
@@ -923,7 +924,7 @@ class TestMemoryServiceMergeEntities:
     def service(self, mock_config, build_memory_service):
         """MemoryService with mocked graphiti backend."""
         svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
-        svc.graphiti.merge_entities = AsyncMock(return_value={
+        injected_backends(svc).graphiti.merge_entities = AsyncMock(return_value={
             'surviving_uuid': 'sur-uuid',
             'surviving_name': 'SurvivingName',
             'deprecated_uuid': 'dep-uuid',
@@ -943,7 +944,7 @@ class TestMemoryServiceMergeEntities:
             surviving_uuid='sur-uuid',
             project_id='dark_factory',
         )
-        service.graphiti.merge_entities.assert_awaited_once_with('dep-uuid', 'sur-uuid', group_id='dark_factory')
+        injected_backends(service).graphiti.merge_entities.assert_awaited_once_with('dep-uuid', 'sur-uuid', group_id='dark_factory')
         assert result['surviving_uuid'] == 'sur-uuid'
 
     @pytest.mark.asyncio
@@ -978,7 +979,7 @@ class TestMemoryServiceMergeEntities:
     @pytest.mark.asyncio
     async def test_backend_failure_is_journaled(self, service):
         """When backend raises, journal is still called with success=False."""
-        service.graphiti.merge_entities = AsyncMock(
+        injected_backends(service).graphiti.merge_entities = AsyncMock(
             side_effect=ValueError('node not found')
         )
         mock_journal = service.write_journal

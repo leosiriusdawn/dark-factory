@@ -28,6 +28,7 @@ from _fm_helpers import (
     MockNode,
     identity_lock_held_by_another_task,
 )
+from _injected_backends import injected_backends
 from _queued_write_fixtures import queued
 
 from fused_memory.services.episode_identity import (
@@ -314,7 +315,7 @@ class TestTheWritePathDrivesTheReconciler:
         self, mock_config, build_memory_service,
     ):
         service = build_memory_service(mock_config, graphiti=quiet_graphiti())
-        service.graphiti.add_episode = AsyncMock(side_effect=RuntimeError('extraction failed'))
+        injected_backends(service).graphiti.add_episode = AsyncMock(side_effect=RuntimeError('extraction failed'))
 
         with pytest.raises(RuntimeError, match='extraction failed'):
             await service._execute_graphiti_write(queued('add_episode', _episode_payload()))
@@ -327,7 +328,7 @@ class TestTheWritePathDrivesTheReconciler:
     ):
         service = build_memory_service(mock_config, graphiti=quiet_graphiti())
         result = MockAddEpisodeResult(episode=SimpleNamespace(uuid='ep-wired'))
-        service.graphiti.add_episode = AsyncMock(return_value=result)
+        injected_backends(service).graphiti.add_episode = AsyncMock(return_value=result)
         run = AsyncMock(wraps=service.identity.run)
         monkeypatch.setattr(service.identity, 'run', run)
 

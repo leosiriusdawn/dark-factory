@@ -229,7 +229,7 @@ async def _run(args: argparse.Namespace) -> int:
     config = FusedMemoryConfig()
     async with maintenance_service(config=config) as (_, memory):
         candidates = await find_shipping_edges(
-            memory.graphiti, args.project, op='invalidate_fabricated_shipping_edges',
+            memory.graphiti, args.project, op='invalidate_fabricated_shipping_edges',  # pyright: ignore[reportAttributeAccessIssue]  # debt: task 9208
         )
         logger.info('Found %d candidate shipping-edge(s) in %s',
                     len(candidates), args.project)

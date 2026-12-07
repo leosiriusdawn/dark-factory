@@ -19,6 +19,7 @@ import logging
 from unittest.mock import patch
 
 import pytest
+from _injected_backends import injected_backends
 from _mem0_record_shapes import mem0_record
 from mcp.server.fastmcp.exceptions import ToolError
 
@@ -3179,7 +3180,7 @@ class TestCiteMemoryOverRealMemoryService:
         from unittest.mock import AsyncMock, MagicMock
 
         service = build_memory_service(mock_config, mem0=MagicMock())
-        service.mem0.get = AsyncMock(
+        injected_backends(service).mem0.get = AsyncMock(
             return_value=mem0_record(cls._PAYLOAD, memory_id=cls._UUID)
         )
         return service

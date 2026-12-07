@@ -18,6 +18,7 @@ import pytest
 import pytest_asyncio
 from _fm_helpers import install_identity_mocks
 from _fm_polling import poll_until
+from _injected_backends import injected_backends
 from _queued_write_fixtures import queued
 
 from fused_memory.config.reload import RELOADABLE_FIELDS, apply_reload
@@ -36,14 +37,14 @@ GROUP = 'dark_factory'
 
 def _service(build_memory_service, config, **collaborators) -> MemoryService:
     svc = build_memory_service(config, graphiti=MagicMock(), mem0=MagicMock(), **collaborators)
-    svc.graphiti.initialize = AsyncMock()
-    svc.graphiti.close = AsyncMock()
-    svc.graphiti.add_episode = AsyncMock(return_value=SimpleNamespace(
+    injected_backends(svc).graphiti.initialize = AsyncMock()
+    injected_backends(svc).graphiti.close = AsyncMock()
+    injected_backends(svc).graphiti.add_episode = AsyncMock(return_value=SimpleNamespace(
         episode=SimpleNamespace(uuid='ep-1'), edges=[SimpleNamespace(uuid='e1')],
     ))
-    install_identity_mocks(svc.graphiti)
-    svc.mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
-    svc.mem0.close = AsyncMock()
+    install_identity_mocks(injected_backends(svc).graphiti)
+    injected_backends(svc).mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
+    injected_backends(svc).mem0.close = AsyncMock()
     return svc
 
 
@@ -117,8 +118,8 @@ async def live(build_memory_service, mock_config):
     mock_config.queue.workers_per_group = 2
     svc = _service(build_memory_service, mock_config)
     graph, judge = _Graph(), _Judge()
-    svc.graphiti.add_episode = AsyncMock(side_effect=graph.add_episode)
-    svc.graphiti.get_edges_by_uuids = AsyncMock(side_effect=graph.get_edges_by_uuids)
+    injected_backends(svc).graphiti.add_episode = AsyncMock(side_effect=graph.add_episode)
+    injected_backends(svc).graphiti.get_edges_by_uuids = AsyncMock(side_effect=graph.get_edges_by_uuids)
     with patch('fused_memory.services.overreach_shadow.build_llm_client', return_value=judge):
         await svc.initialize()
         await svc.start()
@@ -199,7 +200,7 @@ class TestTheWritePath:
         )
         await _completed(live.service, 1)
         assert await _flagged(live.service) == ['ep-1']
-        assert 'memory_category' not in live.service.graphiti.add_episode.await_args.kwargs
+        assert 'memory_category' not in injected_backends(live.service).graphiti.add_episode.await_args.kwargs
 
     @pytest.mark.asyncio
     async def test_a_slow_judge_holds_up_neither_its_write_nor_a_same_group_one(self, live) -> None:
@@ -208,7 +209,7 @@ class TestTheWritePath:
         await poll_until(live.judge.entered.is_set, message='the first judge never started')
         await svc.add_memory(content=RULING + ' Again.', category='decisions_and_rationale',
                              project_id=GROUP)
-        await poll_until(lambda: svc.graphiti.add_episode.await_count == 2,
+        await poll_until(lambda: injected_backends(svc).graphiti.add_episode.await_count == 2,
                          message='the second write was serialized behind the first judge')
         await _completed(svc, 2)
         assert not live.judge.release.is_set()
@@ -247,7 +248,7 @@ class TestTheWritePath:
 
     @pytest.mark.asyncio
     async def test_a_result_naming_no_episode_is_not_judged(self, live) -> None:
-        live.service.graphiti.add_episode = AsyncMock(return_value=None)
+        injected_backends(live.service).graphiti.add_episode = AsyncMock(return_value=None)
         await live.service.add_memory(
             content=RULING, category='decisions_and_rationale', project_id=GROUP,
         )
@@ -269,7 +270,7 @@ class TestTheWritePath:
             await _completed(live.service, 1)
         finally:
             live.service.overreach_shadow = opened
-        assert live.service.graphiti.add_episode.await_count == 1
+        assert injected_backends(live.service).graphiti.add_episode.await_count == 1
 
 
 # --------------------------------------------------------------------------- #
@@ -282,7 +283,7 @@ class TestLifecycle:
     async def test_the_shadow_closes_after_the_queue_and_before_graphiti(self, service) -> None:
         order: list[str] = []
         service.durable_queue.close = AsyncMock(side_effect=lambda: order.append('durable_queue'))
-        service.graphiti.close = AsyncMock(side_effect=lambda: order.append('graphiti'))
+        injected_backends(service).graphiti.close = AsyncMock(side_effect=lambda: order.append('graphiti'))
         service.overreach_shadow = _ClosingShadow(order=order)
         await service.close()
         assert order == ['durable_queue', 'overreach_shadow', 'graphiti']
@@ -304,7 +305,7 @@ class TestLifecycle:
         await self._initialize(service, opener)
         assert service.overreach_shadow is opened
         opener.assert_awaited_once_with(
-            service.config, read_edges=service.graphiti.get_edges_by_uuids,
+            service.config, read_edges=injected_backends(service).graphiti.get_edges_by_uuids,
         )
 
     @pytest.mark.asyncio
@@ -318,7 +319,7 @@ class TestLifecycle:
         """Run initialize() with the queue store's open stubbed, returning that stub."""
         queue_initialize = AsyncMock()
         service.durable_queue.initialize = queue_initialize
-        service.graphiti.initialize = AsyncMock()
+        injected_backends(service).graphiti.initialize = AsyncMock()
         with patch('fused_memory.services.memory_service.open_overreach_shadow', opener):
             await service.initialize()
         return queue_initialize

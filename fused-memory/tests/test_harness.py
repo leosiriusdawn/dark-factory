@@ -17,6 +17,7 @@ import pytest_asyncio
 from _code_writer_links import assert_writes_c5, structural_task_links, subject_task
 from _escalation_queue_probe import probe_escalation_queue_io
 from _fm_helpers import LoopFreedomProbe
+from _injected_backends import injected_backends
 from _qdrant_responses import missing_collection_404
 from qdrant_client.http.exceptions import UnexpectedResponse
 from reconciliation.harness_fixtures import (
@@ -18530,7 +18531,7 @@ def _real_metadata_read_raising(
     real_svc = build_memory_service(config)
     client = AsyncMock()
     client.scroll = AsyncMock(side_effect=scroll_failure)
-    with patch.object(real_svc.mem0, '_get_async_qdrant', AsyncMock(return_value=client)):
+    with patch.object(injected_backends(real_svc).mem0, '_get_async_qdrant', AsyncMock(return_value=client)):
         harness.memory.get_memories_by_metadata = real_svc.get_memories_by_metadata
         yield
 

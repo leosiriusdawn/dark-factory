@@ -658,7 +658,12 @@ def build_memory_service(make_backend):
     ``queue_clock``.  It never calls ``initialize()``.  A test that asserts
     journaling passes a real ``WriteJournal`` over ``tmp_path``, as
     ``tests/test_journaling_integration.py``'s ``write_journal`` fixture does.
+    The service's backends are private: the factory records the two it
+    injected, so ``_injected_backends.injected_backends(service)`` returns them.
     """
+    from _injected_backends import InjectedBackends, record_injected
+
+    from fused_memory.backends.mem0_client import Mem0Backend
     from fused_memory.services.memory_service import MemoryService
     from fused_memory.services.write_journal import WriteJournal
 
@@ -673,16 +678,22 @@ def build_memory_service(make_backend):
         planned_registry=None,
         **optional,
     ) -> MemoryService:
-        return MemoryService(
+        backends = InjectedBackends(
+            graphiti=make_backend(config) if graphiti is None else graphiti,
+            mem0=Mem0Backend(config) if mem0 is None else mem0,
+        )
+        service = MemoryService(
             config,
             write_journal=AsyncMock(spec=WriteJournal) if write_journal is None else write_journal,
             known_projects={} if known_projects is None else known_projects,
-            graphiti=make_backend(config) if graphiti is None else graphiti,
-            mem0=mem0,
+            graphiti=backends.graphiti,
+            mem0=backends.mem0,
             taskmaster=taskmaster,
             planned_registry=planned_registry,
             **optional,
         )
+        record_injected(service, backends)
+        return service
 
     return _factory
 

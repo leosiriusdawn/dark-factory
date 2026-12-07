@@ -19,6 +19,7 @@ from _fm_helpers import (
     log_detach_deletes,
 )
 from _graph_access_fake import FakeGraphAccess
+from _injected_backends import injected_backends
 
 from fused_memory.backends.graphiti_client import (
     ActiveEdgesError,
@@ -260,7 +261,7 @@ class TestMemoryServiceDeleteEntity:
     def service(self, mock_config, build_memory_service):
         """MemoryService with mocked graphiti backend."""
         svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
-        svc.graphiti.delete_entity = AsyncMock(return_value={
+        injected_backends(svc).graphiti.delete_entity = AsyncMock(return_value={
             'deleted_uuid': 'e-uuid',
             'deleted_name': 'N',
             'active_edge_count': 0,
@@ -278,7 +279,7 @@ class TestMemoryServiceDeleteEntity:
             entity_uuid='e-uuid',
             project_id='dark_factory',
         )
-        service.graphiti.delete_entity.assert_awaited_once_with(
+        injected_backends(service).graphiti.delete_entity.assert_awaited_once_with(
             'e-uuid', group_id='dark_factory', force=False,
         )
         assert result['deleted_uuid'] == 'e-uuid'
@@ -291,7 +292,7 @@ class TestMemoryServiceDeleteEntity:
             project_id='dark_factory',
             force=True,
         )
-        call_kwargs = service.graphiti.delete_entity.call_args[1]
+        call_kwargs = injected_backends(service).graphiti.delete_entity.call_args[1]
         assert call_kwargs.get('force') is True
 
     @pytest.mark.asyncio
@@ -314,7 +315,7 @@ class TestMemoryServiceDeleteEntity:
     @pytest.mark.asyncio
     async def test_backend_failure_is_journaled_with_success_false(self, service):
         """When backend raises, journal is still called with success=False."""
-        service.graphiti.delete_entity = AsyncMock(
+        injected_backends(service).graphiti.delete_entity = AsyncMock(
             side_effect=ValueError('node not found')
         )
         mock_journal = service.write_journal

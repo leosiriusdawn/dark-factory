@@ -29,6 +29,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _injected_backends import injected_backends
 
 from fused_memory.memory_metadata import ParentHasChildrenError
 from fused_memory.server.tools import create_mcp_server
@@ -2418,12 +2419,12 @@ class TestMissingParentCascadeOverARealService:
         async def _count(scope, filters):
             return 1 if filters.get('parent_id') == DOOMED else 0
 
-        svc.mem0.get_point_by_id = AsyncMock(side_effect=_point)
-        svc.mem0.count_by_metadata = AsyncMock(side_effect=_count)
-        svc.mem0.scroll_by_metadata = AsyncMock(
+        injected_backends(svc).mem0.get_point_by_id = AsyncMock(side_effect=_point)
+        injected_backends(svc).mem0.count_by_metadata = AsyncMock(side_effect=_count)
+        injected_backends(svc).mem0.scroll_by_metadata = AsyncMock(
             return_value=[{'id': CHILD, 'memory': 'live child', 'metadata': {'parent_id': DOOMED}}],
         )
-        svc.mem0.delete = AsyncMock(return_value={'message': 'deleted'})
+        injected_backends(svc).mem0.delete = AsyncMock(return_value={'message': 'deleted'})
         return svc
 
     @pytest.mark.asyncio
@@ -2443,10 +2444,10 @@ class TestMissingParentCascadeOverARealService:
         assert result['error_type'] == 'MemoryNotFound'
         assert 'cascade_citation_repoint' not in result
         interceptor.update_task.assert_not_awaited()
-        service.mem0.delete.assert_not_awaited()
+        injected_backends(service).mem0.delete.assert_not_awaited()
         assert not [r for r in caplog.records if 'dangling' in r.getMessage()]
         # Control: the miss was actually read from the store, not assumed.
         assert any(
             DOOMED in c.args or DOOMED in c.kwargs.values()
-            for c in service.mem0.get_point_by_id.await_args_list
+            for c in injected_backends(service).mem0.get_point_by_id.await_args_list
         )

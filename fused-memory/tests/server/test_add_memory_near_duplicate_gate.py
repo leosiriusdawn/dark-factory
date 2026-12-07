@@ -26,6 +26,7 @@ from _fm_helpers import (
     MERGE_BASE_NEGATIVE_CONTROL_NOTE,
     TOOL_ENUMERATION_NEGATIVE_CONTROL_NOTE,
 )
+from _injected_backends import injected_backends
 
 from fused_memory.config.schema import (
     Mem0UpdateConfig,
@@ -437,7 +438,7 @@ class TestAddMemoryNearDuplicateGate:
         """
         # Real _search_mem0, real stamping, stubbed only at the backend seam.
         svc = build_memory_service(mock_config, mem0=MagicMock())
-        svc.mem0.search = AsyncMock(return_value={
+        injected_backends(svc).mem0.search = AsyncMock(return_value={
             'results': [
                 {
                     'id': 'm-real-1',

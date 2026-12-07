@@ -380,8 +380,9 @@ def backend_reach_sites(tree: ast.Module, rel: str) -> list[tuple[str, int]]:
             if not _names_a_config(receiver) and receiver not in stores_names:
                 hits.append((f'{receiver}.{node.attr}', node.lineno))
         elif (
-            _callee_name(node) in ('getattr', 'hasattr')
+            isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
+            and node.func.id in ('getattr', 'hasattr')
             and len(node.args) >= 2
             and isinstance(node.args[1], ast.Constant)
             and node.args[1].value in BACKEND_ATTRS

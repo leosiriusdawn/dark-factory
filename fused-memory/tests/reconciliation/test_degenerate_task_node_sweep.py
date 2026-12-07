@@ -28,8 +28,13 @@ from _falkor_index_live import scratch_graphs
 from _fm_falkor_live import falkor_skipif
 from _fm_helpers import identity_lock_held_by_another_task
 from _graph_access_fake import FakeGraphAccess
+from falkordb.asyncio.graph import AsyncGraph
 
-from fused_memory.backends.graphiti_client import ActiveEdgesError, NodeNotFoundError
+from fused_memory.backends.graphiti_client import (
+    ActiveEdgesError,
+    GraphitiBackend,
+    NodeNotFoundError,
+)
 from fused_memory.reconciliation.degenerate_task_node_sweep import (
     extract_terminal_task_ids,
     sweep_degenerate_task_nodes,
@@ -491,7 +496,9 @@ class TestSweepThroughTheService:
 
 
 @contextlib.asynccontextmanager
-async def _live_task_nodes_graph(make_backend, config) -> AsyncIterator[tuple[object, object]]:
+async def _live_task_nodes_graph(
+    make_backend, config,
+) -> AsyncIterator[tuple[str, AsyncGraph, GraphitiBackend]]:
     async with scratch_graphs('9203') as make_graph:
         name, graph = make_graph('degenerate_sweep')
         await graph.query(
