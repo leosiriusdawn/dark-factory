@@ -105,7 +105,8 @@ DEFAULT_SYSTEMIC_WINDOW_MINUTES = _CODE_DEFAULTS.systemic_window_minutes
 # truncated rather than silently yielding a rate over an unknown window.
 DEFAULT_OCCURRENCE_READ_LIMIT = 20000
 
-# An interactive report must not ride out fused-memory's ~120s restart retry window.
+# An interactive owner read, this report's or `orchestrator flake-ledger-accept`'s, must
+# not ride out fused-memory's ~120s restart retry window.
 DEFAULT_OWNER_READ_BUDGET_SECS = 15.0
 
 

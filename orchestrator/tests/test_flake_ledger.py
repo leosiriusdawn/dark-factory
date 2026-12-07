@@ -4256,6 +4256,7 @@ class TestRecurrenceOfAnAcceptedRow:
             acceptances_covering,
         )
         from orchestrator.flake_ledger import open_debt, read_debt
+        from orchestrator.flake_report import DEFAULT_OWNER_READ_BUDGET_SECS
 
         db_path = tmp_path / 'runs.db'
         fake = FakeLedgerTaskClient()
@@ -4263,7 +4264,7 @@ class TestRecurrenceOfAnAcceptedRow:
         fake.cancel('deflake-1')
         accepted = await accept_debt(
             db_path, self.TEST_ID, ruling='Leo 2026-11-28, item 731', task_client=fake,
-            now=self.T1,
+            now=self.T1, owner_read_budget_secs=DEFAULT_OWNER_READ_BUDGET_SECS,
         )
         assert isinstance(accepted, DebtAcceptance)
 

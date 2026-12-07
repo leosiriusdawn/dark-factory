@@ -676,6 +676,7 @@ async def _accept_as_wont_fix(db_path: Path, test_id: str, owner: str) -> None:
     accepted = await accept_debt(
         db_path, test_id, ruling='Leo 2026-11-28, item 731',
         task_client=FakeLedgerTaskClient(statuses={owner: 'cancelled'}), now=NOW,
+        owner_read_budget_secs=flake_report.DEFAULT_OWNER_READ_BUDGET_SECS,
     )
     assert isinstance(accepted, DebtAcceptance), accepted
 

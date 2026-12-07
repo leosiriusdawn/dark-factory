@@ -27,6 +27,7 @@ from shared.task_statuses import OwnerLiveness
 from orchestrator.flake_debt_acceptance import DebtAcceptance, accept_debt
 from orchestrator.flake_ledger import DebtRow, DueSummary, ensure_schema
 from orchestrator.flake_report import (
+    DEFAULT_OWNER_READ_BUDGET_SECS,
     DebtReportRow,
     FlakeLedgerReport,
     OwnerReadFailed,
@@ -483,6 +484,7 @@ class TestAcceptedRowsAsync:
         accepted = await accept_debt(
             db_path, _ACCEPTED.test_id, ruling=_RULING,
             task_client=FakeLedgerTaskClient(statuses={'9291': 'cancelled'}), now=NOW,
+            owner_read_budget_secs=DEFAULT_OWNER_READ_BUDGET_SECS,
         )
         assert isinstance(accepted, DebtAcceptance)
 

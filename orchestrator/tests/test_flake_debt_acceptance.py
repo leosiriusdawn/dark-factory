@@ -11,6 +11,7 @@ docstring for why a sync test in an async class is a collection error).
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
@@ -28,6 +29,7 @@ from orchestrator.flake_debt_acceptance import (
     acceptances_covering,
 )
 from orchestrator.flake_ledger import DebtRow, ensure_schema, read_debt
+from orchestrator.flake_report import DEFAULT_OWNER_READ_BUDGET_SECS
 
 TEST_ID = 'tests/test_a.py::test_one'
 OWNER = '9001'
@@ -72,8 +74,17 @@ def _execute(db_path: Path, sql: str, params: tuple = ()) -> None:
         conn.close()
 
 
-async def _accept(db_path: Path, client: FakeLedgerTaskClient, ruling: str = RULING):
-    return await accept_debt(db_path, TEST_ID, ruling=ruling, task_client=client, now=NOW)
+async def _accept(
+    db_path: Path,
+    client: FakeLedgerTaskClient,
+    ruling: str = RULING,
+    *,
+    owner_read_budget_secs: float = DEFAULT_OWNER_READ_BUDGET_SECS,
+):
+    return await accept_debt(
+        db_path, TEST_ID, ruling=ruling, task_client=client, now=NOW,
+        owner_read_budget_secs=owner_read_budget_secs,
+    )
 
 
 def _acceptance(**overrides) -> DebtAcceptance:
@@ -181,7 +192,7 @@ class TestRecordingAnAcceptance:
 
         again = await accept_debt(
             db_path, TEST_ID, ruling='a second ruling', task_client=client,
-            now=NOW + timedelta(days=1),
+            now=NOW + timedelta(days=1), owner_read_budget_secs=DEFAULT_OWNER_READ_BUDGET_SECS,
         )
 
         assert again == first
@@ -191,6 +202,12 @@ class TestRecordingAnAcceptance:
 class _RaisingOwnerRead(FakeLedgerTaskClient):
     async def get_task(self, task_id: str):
         raise RuntimeError('get_task exploded')
+
+
+class _HangingOwnerRead(FakeLedgerTaskClient):
+    async def get_task(self, task_id: str):
+        await asyncio.Event().wait()
+        raise AssertionError('an owner read that never answers answered')
 
 
 @pytest.mark.asyncio
@@ -251,6 +268,15 @@ class TestRefusals:
         assert refused.refusal is AcceptRefusal.OWNER_UNREADABLE
         assert _covering(db_path) == {}
 
+    async def test_an_owner_read_that_outlives_its_budget_is_unreadable(self, tmp_path: Path):
+        db_path = _seeded(tmp_path)
+
+        refused = await _accept(db_path, _HangingOwnerRead(), owner_read_budget_secs=0.01)
+
+        assert isinstance(refused, AcceptRefused)
+        assert refused.refusal is AcceptRefusal.OWNER_UNREADABLE
+        assert _covering(db_path) == {}
+
     @pytest.mark.parametrize('ruling', ['', '   \n\t'], ids=['empty', 'whitespace'])
     async def test_a_blank_ruling_is_refused(self, tmp_path: Path, ruling: str):
         db_path = _seeded(tmp_path)
@@ -271,6 +297,19 @@ class TestRefusals:
         assert isinstance(refused, AcceptRefused)
         assert refused.refusal is AcceptRefusal.NO_LEDGER
         assert not db_path.exists()
+
+    async def test_a_ledger_that_cannot_be_read_is_a_failure_not_an_absent_row(
+        self, tmp_path: Path,
+    ):
+        db_path = tmp_path / 'runs.db'
+        db_path.write_bytes(b'this is not a sqlite database ' * 64)
+        client = FakeLedgerTaskClient(statuses={OWNER: 'cancelled'})
+
+        refused = await _accept(db_path, client)
+
+        assert isinstance(refused, AcceptRefused)
+        assert refused.refusal is AcceptRefusal.LEDGER_FAILED
+        assert client.task_calls == []
 
     async def test_a_failed_write_is_refused_not_raised(self, tmp_path: Path):
         db_path = _seeded(tmp_path)

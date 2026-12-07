@@ -19,6 +19,7 @@ Like the ledger, no entry point raises (§8.3, B12), and nothing here writes tas
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import sqlite3
 from collections.abc import Sequence
@@ -30,7 +31,7 @@ from pathlib import Path
 from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
 from shared.task_statuses import OwnerLiveness, owner_liveness
 
-from orchestrator.flake_ledger import DebtRow, FlakeLedgerTaskClient, OwnerRead, read_debt
+from orchestrator.flake_ledger import DebtRow, FlakeLedgerTaskClient, OwnerRead, read_open_debt
 
 logger = logging.getLogger(__name__)
 
@@ -117,16 +118,21 @@ async def accept_debt(
     *,
     ruling: str,
     task_client: FlakeLedgerTaskClient,
+    owner_read_budget_secs: float,
     now: datetime | None = None,
 ) -> DebtAcceptance | AcceptRefused:
     """Record *ruling* as a won't-fix acceptance of *test_id*'s open debt cycle.
 
-    Refused unless the ruling is non-blank, the ledger exists, the row is open and owned,
-    and a live read of its owner classifies it cancelled or gone.  Re-accepting a cycle
-    and owner already accepted returns the first acceptance unchanged.
+    Refused unless the ruling is non-blank, the ledger exists and reads, the row is open
+    and owned, and a live read of its owner, answered within *owner_read_budget_secs*,
+    classifies it cancelled or gone.  Re-accepting a cycle and owner already accepted
+    returns the first acceptance unchanged.
     """
     try:
-        return await _accept(db_path, test_id, ruling=ruling, task_client=task_client, now=now)
+        return await _accept(
+            db_path, test_id, ruling=ruling, task_client=task_client,
+            owner_read_budget_secs=owner_read_budget_secs, now=now,
+        )
     except Exception:
         logger.warning(
             'flake_debt_acceptance: failed to record an acceptance for test_id=%s in %s',
@@ -143,6 +149,7 @@ async def _accept(
     *,
     ruling: str,
     task_client: FlakeLedgerTaskClient,
+    owner_read_budget_secs: float,
     now: datetime | None,
 ) -> DebtAcceptance | AcceptRefused:
     cited = ruling.strip()
@@ -150,14 +157,19 @@ async def _accept(
         return AcceptRefused(AcceptRefusal.NO_RULING, 'cite who ruled, when, and the item')
     if not db_path.exists():
         return AcceptRefused(AcceptRefusal.NO_LEDGER, f'no ledger at {db_path}')
-    row = read_debt(db_path, test_id)
-    if row is None or row.resolved_at is not None:
+    open_rows = read_open_debt(db_path)
+    if open_rows is None:
+        return AcceptRefused(
+            AcceptRefusal.LEDGER_FAILED, f'the open debt rows in {db_path} could not be read',
+        )
+    row = next((open_row for open_row in open_rows if open_row.test_id == test_id), None)
+    if row is None:
         return AcceptRefused(AcceptRefusal.NO_OPEN_DEBT, f'{test_id} has no open debt row')
     if row.owner_task_id is None:
         return AcceptRefused(
             AcceptRefusal.UNOWNED, f'{test_id} cycle {row.open_count} has no owner to accept',
         )
-    owner = await _read_owner(task_client, row.owner_task_id)
+    owner = await _read_owner(task_client, row.owner_task_id, budget_secs=owner_read_budget_secs)
     if isinstance(owner, AcceptRefused):
         return owner
     candidate = DebtAcceptance(
@@ -176,10 +188,12 @@ async def _accept(
 
 
 async def _read_owner(
-    task_client: FlakeLedgerTaskClient, owner_task_id: str,
+    task_client: FlakeLedgerTaskClient, owner_task_id: str, *, budget_secs: float,
 ) -> OwnerRead | AcceptRefused:
     try:
-        task, error = await task_client.get_task(owner_task_id)
+        task, error = await asyncio.wait_for(
+            task_client.get_task(owner_task_id), timeout=budget_secs,
+        )
     except Exception as exc:
         task, error = None, exc
     if error is not None:

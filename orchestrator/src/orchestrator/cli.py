@@ -486,11 +486,13 @@ def flake_ledger_accept_cmd(config: OrchestratorConfig, test_id: str, ruling: st
     from orchestrator.chronic_flake import SchedulerChronicFlakeTaskClient
     from orchestrator.flake_debt_acceptance import AcceptRefused, accept_debt
     from orchestrator.flake_ledger import ledger_db_path
+    from orchestrator.flake_report import DEFAULT_OWNER_READ_BUDGET_SECS
     from orchestrator.scheduler import Scheduler
 
     client = SchedulerChronicFlakeTaskClient(Scheduler(config), config.project_root)
     outcome = asyncio.run(accept_debt(
         ledger_db_path(Path(config.project_root)), test_id, ruling=ruling, task_client=client,
+        owner_read_budget_secs=DEFAULT_OWNER_READ_BUDGET_SECS,
     ))
     if isinstance(outcome, AcceptRefused):
         click.echo(f'flake-ledger-accept: {outcome.refusal}: {outcome.detail}', err=True)
