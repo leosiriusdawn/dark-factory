@@ -974,11 +974,13 @@ JSON). It cannot use both a roster entry and an inline list. Keep hosts out of
 the project's tracked `dark-factory-orchestrator.yaml`: the environment ranks
 above the yaml (`config.py::OrchestratorConfig.settings_customise_sources`) and
 keeps a private host name out of a tracked file, and the roster does the same.
-Each inline entry carries the values of one host's project entry in the roster.
+Each inline entry carries what the roster splits between one host's entry and
+that host's project entry.
 
-Entry shape (`VerifyRunnerConfig`; the roster entry for a host's project holds
-these fields, and the `verify_runners` list below is also the shape the
-loaded config carries):
+Entry shape (`VerifyRunnerConfig`; the `verify_runners` list below is the shape
+the loaded config carries, one entry per roster host that names the project.
+Its fields come partly from the host entry and partly from that host's project
+entry; `config/verify-hosts.example.yaml` shows which field goes where):
 
 ```yaml
 verify_runners:

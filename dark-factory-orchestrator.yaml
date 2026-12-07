@@ -1741,8 +1741,8 @@ verify_cache:
 # zero mismatch or inconclusive. reload_config re-reads this file and takes no arguments,
 # so OFF needs this key; deleting it restores TRUE on the next reload.
 # ROLLBACK: verify_host_policy: prefer_local (green tier, mcp__escalation__reload_config);
-# enabled: false on the roster entry, or dropping it, needs a restart (verify_runners and
-# verify_drift_check_every_n_lands are restart-only).
+# enabled: false on the host's roster entry, or dropping that entry, needs a restart
+# (verify_runners and verify_drift_check_every_n_lands are restart-only).
 verify_host_policy: prefer_remote
 verify_drift_check_every_n_lands: 20
 verify_cross_check_remote_green: false
