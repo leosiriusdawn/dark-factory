@@ -75,13 +75,13 @@ from orchestrator.verify_plan import (
     PlannedRun,
     ScopeKind,
     VerifyPlan,
-    _is_collectable_test_file,
     _is_conftest,
     _is_test_file,
     classify_file,
     derive_verify_plan,
     effective_merge_module_configs,
     executed_module_prefixes,
+    is_collectable_test_file,
     is_trivial_diff,
     reverse_dependent_test_targets,
     scope_prefix_to_keyword,
@@ -256,7 +256,7 @@ class TestClassifyFile:
 
 
 # ---------------------------------------------------------------------------
-# Derived predicates: _is_conftest / _is_collectable_test_file / _is_test_file
+# Derived predicates: _is_conftest / is_collectable_test_file / _is_test_file
 # (step-3: RED)
 # ---------------------------------------------------------------------------
 
@@ -284,7 +284,7 @@ _PREDICATE_PATH_TABLE: list[str] = [
 
 
 class TestDerivedPredicates:
-    """_is_conftest / _is_collectable_test_file / _is_test_file are DERIVED from classify_file.
+    """_is_conftest / is_collectable_test_file / _is_test_file are DERIVED from classify_file.
 
     Never recombined: each predicate is pinned as an exact FileKind membership
     check, and each must stay behaviorally equivalent to the legacy verify.py
@@ -299,7 +299,7 @@ class TestDerivedPredicates:
 
     def test_is_collectable_test_file_matches_legacy(self):
         for path in _PREDICATE_PATH_TABLE:
-            assert _is_collectable_test_file(path) == _legacy_is_collectable_test_file(path), path
+            assert is_collectable_test_file(path) == _legacy_is_collectable_test_file(path), path
 
     def test_is_test_file_matches_legacy(self):
         for path in _PREDICATE_PATH_TABLE:
@@ -316,7 +316,7 @@ class TestDerivedPredicates:
         """NARROW: COLLECTABLE_TEST only."""
         for path in _PREDICATE_PATH_TABLE:
             expected = classify_file(path, None) is FileKind.COLLECTABLE_TEST
-            assert _is_collectable_test_file(path) == expected, path
+            assert is_collectable_test_file(path) == expected, path
 
     def test_is_test_file_is_broad_membership(self):
         """BROAD: COLLECTABLE_TEST ∪ TEST_DATA, excludes conftest."""

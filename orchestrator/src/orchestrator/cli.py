@@ -598,6 +598,27 @@ def verify_cache_enable_cmd(reason: str, config: OrchestratorConfig):
         click.echo(f'resolved kill-switch blocker {escalation_id}')
 
 
+@main.group('merge-test-schedule')
+def merge_test_schedule_group():
+    """The rotating merge test schedule (plans/rotating-merge-test-schedule-prd.md)."""
+
+
+@merge_test_schedule_group.command('plan')
+@pass_config()
+@click.option('--tip', required=True, help='The commit to plan, as one request on its merge-base with main.')
+def merge_test_schedule_plan_cmd(config: OrchestratorConfig, tip: str):
+    """Print what the schedule would run on --tip, and why, as a record-only dispatch would plan it.
+
+    READ ONLY: it will NOT create the schedule store.
+    """
+    from datetime import UTC, datetime
+
+    from orchestrator.merge_test_schedule.plan_command import plan_report
+
+    for line in plan_report(config, tip, datetime.now(UTC)):
+        click.echo(line)
+
+
 @main.command('probe-models')
 @pass_config()
 @click.option('--models', 'models_csv', default=None,

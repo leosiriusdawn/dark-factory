@@ -1960,6 +1960,7 @@
     "orchestrator/tests/_merge_phase_fixtures.py": {"patch_targets": [], "private_reads": 6},
     "orchestrator/tests/_merge_queue_doubles.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_merge_queue_harness.py": {"patch_targets": [], "private_reads": 3},
+    "orchestrator/tests/_merge_test_schedule_fixtures.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_merge_worker_drive.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_offline_lane_drive.py": {"patch_targets": [], "private_reads": 3},
     "orchestrator/tests/_offline_lane_red_path_fixtures.py": {"patch_targets": [], "private_reads": 0},
