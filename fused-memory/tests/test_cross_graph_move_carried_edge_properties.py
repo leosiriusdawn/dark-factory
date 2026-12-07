@@ -1,27 +1,26 @@
 """Every cross-graph RELATES_TO recreate in ``fused_memory.maintenance.cross_graph_move``
-must carry ``expired_at`` (with ``invalid_at`` NULL) and the merge audit stamps
-``superseded_edge_uuid`` / ``reassigned_from_node_uuid`` to the target copy.
-That pair is the restore hooks' deliberately-restored signature; why losing it
-matters is in ``fused_memory/backends/graphiti_client.py::GraphitiBackend.redirect_node_edges``.
+carries every stored property of the source edge to the target copy, custom
+attributes included, rewriting only ``group_id`` where the site does. Among
+them are ``expired_at`` (with ``invalid_at`` NULL) and the merge audit stamps
+``superseded_edge_uuid`` / ``reassigned_from_node_uuid``; what ``expired_at``
+protects is in ``fused_memory/backends/relates_to_schema.py``. The
+``fact_embedding`` is never carried in the property map: the copy re-asserts it
+from the byte-exact ``--compact`` reply. The live round trip is
+tests/test_relates_to_relocation_parity.py.
 """
 
 from __future__ import annotations
 
-import contextlib
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-import pytest_asyncio
-from _fm_falkor_live import FALKOR_HOST, FALKOR_PORT, falkor_skipif, unique_graph_name
 from _fm_helpers import (
     extract_cypher,
     extract_params,
 )
 from _graph_access_fake import FakeGraphAccess
 from _relates_to_doubles import EdgeFixture, answer_edge_read, written_edge_properties
-from falkordb.asyncio import FalkorDB
 
-from fused_memory.backends.graphiti_client import GraphitiBackend, _MultiTenantFalkorDriver
 from fused_memory.maintenance import cross_graph_move
 from fused_memory.maintenance.cross_graph_move import (
     merge_foreign_duplicate,
@@ -58,6 +57,11 @@ RESTORED_EDGE = EdgeFixture(
         'episodes': ['episode-carry-1'],
         'superseded_edge_uuid': SUPERSEDED_EDGE_UUID,
         'reassigned_from_node_uuid': REASSIGNED_FROM_NODE_UUID,
+        'x_weight': 3,
+        'x_tags': ['a', 'b'],
+        'x_flag': True,
+        # As the client decodes a Vectorf32: lossy, so it must never be written.
+        'fact_embedding': [0.500000059604645, 0.25],
     },
 )
 
@@ -91,24 +95,35 @@ def _spec(uuid: str, disposition: str) -> dict:
     }
 
 
-def _relates_to_writes(graph: MagicMock) -> dict[str, dict]:
-    """The properties each RELATES_TO CREATE on *graph* wrote, keyed by edge uuid."""
+def _relates_to_writes(graph: MagicMock) -> dict[str, tuple[dict, str]]:
+    """Each RELATES_TO CREATE on *graph* as (written properties, Cypher), keyed by edge uuid."""
     writes = {}
     for call in graph.query.call_args_list:
         cypher = extract_cypher(call)
         if 'RELATES_TO' in cypher and 'CREATE' in cypher:
             written = written_edge_properties(cypher, extract_params(call))
-            writes[written['uuid']] = written
+            writes[written['uuid']] = (written, cypher)
     return writes
 
 
 def _assert_restored_signature_and_stamps(written: dict) -> None:
     assert written['uuid'] == RESTORED_EDGE_UUID
     assert written.get('expired_at') == RESTORED_EXPIRED_AT
-    assert 'invalid_at' in written
-    assert written['invalid_at'] is None
+    assert written.get('invalid_at') is None
     assert written.get('superseded_edge_uuid') == SUPERSEDED_EDGE_UUID
     assert written.get('reassigned_from_node_uuid') == REASSIGNED_FROM_NODE_UUID
+
+
+def _assert_carries_every_stored_property(
+    write: tuple[dict, str], edge: EdgeFixture, *, group_id: str,
+) -> None:
+    """*write* carries *edge*'s stored map verbatim but for *group_id*, and re-asserts the embedding."""
+    written, cypher = write
+    stored = {prop: value for prop, value in edge.properties.items() if value is not None}
+    stored.pop('fact_embedding', None)
+    assert 'fact_embedding' not in written
+    assert written == {**stored, 'group_id': group_id}
+    assert 'r.fact_embedding = vecf32([0.5, 0.25])' in cypher
 
 
 @pytest.mark.asyncio
@@ -133,8 +148,11 @@ async def test_move_entity_across_graphs_carries_restored_signature_and_audit_st
     await move_entity_across_graphs(backend, NODE_UUID, SOURCE_GRAPH, TARGET_GRAPH)
 
     writes = _relates_to_writes(target)
-    _assert_restored_signature_and_stamps(writes[RESTORED_EDGE_UUID])
-    plain = writes[PLAIN_EDGE_UUID]
+    _assert_restored_signature_and_stamps(writes[RESTORED_EDGE_UUID][0])
+    _assert_carries_every_stored_property(
+        writes[RESTORED_EDGE_UUID], RESTORED_EDGE, group_id=SOURCE_GRAPH,
+    )
+    plain, _cypher = writes[PLAIN_EDGE_UUID]
     assert plain.get('expired_at') is None
     assert plain.get('superseded_edge_uuid') is None
     assert plain.get('reassigned_from_node_uuid') is None
@@ -164,7 +182,9 @@ async def test_phase_b_move_pass_carries_restored_signature_and_audit_stamps(
     )
 
     assert result.edges_recreated == 1
-    _assert_restored_signature_and_stamps(_relates_to_writes(target)[RESTORED_EDGE_UUID])
+    write = _relates_to_writes(target)[RESTORED_EDGE_UUID]
+    _assert_restored_signature_and_stamps(write[0])
+    _assert_carries_every_stored_property(write, RESTORED_EDGE, group_id=TARGET_GRAPH)
 
 
 @pytest.mark.asyncio
@@ -188,9 +208,9 @@ async def test_phase_b_merge_fold_carries_restored_signature_and_audit_stamps(
 
     await recreate_subgraph_relationships(backend, [_spec(NODE_UUID, 'MERGE')])
 
-    written = _relates_to_writes(home)[RESTORED_EDGE_UUID]
-    _assert_restored_signature_and_stamps(written)
-    assert written['group_id'] == RESTORED_EDGE.properties['group_id']
+    write = _relates_to_writes(home)[RESTORED_EDGE_UUID]
+    _assert_restored_signature_and_stamps(write[0])
+    _assert_carries_every_stored_property(write, RESTORED_EDGE, group_id=SOURCE_GRAPH)
 
 
 @pytest.mark.asyncio
@@ -212,15 +232,22 @@ async def test_merge_foreign_duplicate_carries_restored_signature_and_audit_stam
 
     await merge_foreign_duplicate(backend, NODE_UUID, SOURCE_GRAPH, TARGET_GRAPH)
 
-    _assert_restored_signature_and_stamps(_relates_to_writes(home)[RESTORED_EDGE_UUID])
+    write = _relates_to_writes(home)[RESTORED_EDGE_UUID]
+    _assert_restored_signature_and_stamps(write[0])
+    _assert_carries_every_stored_property(write, RESTORED_EDGE, group_id=SOURCE_GRAPH)
 
 
+@pytest.mark.parametrize('row', [
+    ['edge-x', NODE_UUID, OTHER_NODE_UUID],
+    [{'name': 'edge-x'}, NODE_UUID, OTHER_NODE_UUID],
+    [{'uuid': 'edge-x'}, NODE_UUID],
+], ids=['properties-not-a-mapping', 'properties-without-uuid', 'two-cells'])
 @pytest.mark.asyncio
-async def test_edge_read_row_width_mismatch_fails_loudly_before_any_mutation(
-    mock_config, make_backend, make_graph_mock, fixed_fact_embedding,
+async def test_a_malformed_edge_read_row_fails_loudly_before_any_mutation(
+    row, mock_config, make_backend, make_graph_mock, fixed_fact_embedding,
 ):
     wrong = make_graph_mock()
-    wrong.ro_query = AsyncMock(return_value=MagicMock(result_set=[['edge-x', 'name', 'fact']]))
+    wrong.ro_query = AsyncMock(return_value=MagicMock(result_set=[row]))
     home = make_graph_mock()
     backend = make_backend(
         mock_config, graph_access=FakeGraphAccess({SOURCE_GRAPH: wrong, TARGET_GRAPH: home}),
@@ -229,91 +256,6 @@ async def test_edge_read_row_width_mismatch_fails_loudly_before_any_mutation(
     with pytest.raises(ValueError) as excinfo:
         await merge_foreign_duplicate(backend, NODE_UUID, SOURCE_GRAPH, TARGET_GRAPH)
 
-    message = str(excinfo.value)
-    assert 'expired_at' in message
-    assert 'edge-x' in message
+    assert 'edge-x' in str(excinfo.value)
     home.query.assert_not_awaited()
     wrong.query.assert_not_awaited()
-
-
-@pytest_asyncio.fixture
-async def live_source_and_target():
-    """Two throwaway, uniquely-named FalkorDB graphs as (name, graph) pairs, deleted afterwards."""
-    client = FalkorDB(host=FALKOR_HOST, port=FALKOR_PORT)
-    pairs = [
-        (name, client.select_graph(name))
-        for name in (unique_graph_name('6616_carry_source'), unique_graph_name('6616_carry_target'))
-    ]
-    try:
-        yield pairs
-    finally:
-        for _name, graph in pairs:
-            with contextlib.suppress(Exception):
-                await graph.delete()
-        with contextlib.suppress(Exception):
-            await client.aclose()
-
-
-def _as_stored(edge: EdgeFixture) -> dict:
-    """*edge*'s properties as FalkorDB keeps them: a null property is absent."""
-    return {prop: value for prop, value in edge.properties.items() if value is not None}
-
-
-async def _seed_edge(graph, edge: EdgeFixture) -> None:
-    await graph.query(
-        'MATCH (a:Entity {uuid: $src}), (b:Entity {uuid: $dst}) '
-        'CREATE (a)-[e:RELATES_TO]->(b) '
-        'SET e = $stored, e.fact_embedding = vecf32([0.5, 0.25])',
-        {'src': edge.src_uuid, 'dst': edge.dst_uuid, 'stored': _as_stored(edge)},
-    )
-
-
-@falkor_skipif()
-@pytest.mark.timeout(15)
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_live_move_round_trips_every_stored_edge_property_and_invents_none(
-    mock_config, live_source_and_target,
-):
-    """Only a real server shows that the generated RETURN/SET Cypher runs, that an
-    absent property reads back null, and that SETting that null leaves it absent."""
-    (source_name, source), (target_name, target) = live_source_and_target
-    node_uuid, name, group_id, summary, created_at = NODE_ROW
-    await source.query(
-        'CREATE (n:Entity {uuid: $node, name: $name, group_id: $group_id, '
-        '                  summary: $summary, created_at: $created_at}), '
-        '       (:Entity {uuid: $other, name: "Bob"}), (:Entity {uuid: $third, name: "Carol"}) '
-        'SET n.name_embedding = vecf32([0.125, 0.0625])',
-        {'node': node_uuid, 'name': name, 'group_id': group_id, 'summary': summary,
-         'created_at': created_at, 'other': OTHER_NODE_UUID, 'third': THIRD_NODE_UUID},
-    )
-    await target.query(
-        'CREATE (:Entity {uuid: $other, name: "Bob"}), (:Entity {uuid: $third, name: "Carol"})',
-        {'other': OTHER_NODE_UUID, 'third': THIRD_NODE_UUID},
-    )
-    for edge in (RESTORED_EDGE, PLAIN_EDGE):
-        await _seed_edge(source, edge)
-
-    backend = GraphitiBackend.with_driver(
-        mock_config,
-        _MultiTenantFalkorDriver(host=FALKOR_HOST, port=FALKOR_PORT),
-        registered_graph_ids=(),
-    )
-    try:
-        result = await move_entity_across_graphs(backend, NODE_UUID, source_name, target_name)
-    finally:
-        await backend.close()
-
-    assert result.edges_moved == 2
-    copies = await target.ro_query(
-        'MATCH (s:Entity)-[e:RELATES_TO]->(t:Entity) RETURN s.uuid, t.uuid, properties(e)'
-    )
-    arrived = {
-        stored['uuid']: (src_uuid, dst_uuid, stored)
-        for src_uuid, dst_uuid, stored in copies.result_set
-    }
-    for edge in (RESTORED_EDGE, PLAIN_EDGE):
-        src_uuid, dst_uuid, stored = arrived[edge.properties['uuid']]
-        assert (src_uuid, dst_uuid) == (edge.src_uuid, edge.dst_uuid)
-        assert stored.pop('fact_embedding') is not None
-        assert stored == _as_stored(edge)
