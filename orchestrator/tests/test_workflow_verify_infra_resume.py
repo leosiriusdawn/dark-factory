@@ -16,12 +16,14 @@ Step 17: Boundary/repro tests end-to-end.
 from __future__ import annotations
 
 import errno as errno_module
+import re
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _verify_infra_retry_helpers import infra_category_verify_result, make_infra_retry_workflow
 
+from orchestrator.triage_text import CAUSE_CHARS
 from orchestrator.verify import VerifyInfraError, VerifyResult
 from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES, FailureCategory
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
@@ -1175,12 +1177,23 @@ class TestInfraHoldReasonIsTruthful:
         assert '<FailureCategory' not in hold['reason']
 
     @pytest.mark.asyncio
-    async def test_reason_carries_only_the_first_200_characters_of_the_cause(self):
-        cause = 'error: ' + 'a' * 193 + 'TRUNCATED-TAIL'
+    async def test_a_cause_within_the_cause_cap_ends_the_reason_whole(self):
+        cause = 'error: ' + 'semaphore acquisition stalled behind a sibling verify ' * 11
+        cause = cause.strip()
+        assert 200 < len(cause) < CAUSE_CHARS
         hold = await _exhausted_hold(
             [_semaphore_stall('stall #1'), _semaphore_stall('stall #2'), _semaphore_stall(cause)],
         )
-        assert hold['reason'].endswith(f': {cause[:200]}')
+        assert hold['reason'].endswith(f': {cause}')
+
+    @pytest.mark.asyncio
+    async def test_a_cause_past_the_cause_cap_ends_the_reason_in_the_house_marker(self):
+        cause = 'error: ' + 'semaphore acquisition stalled behind a sibling verify ' * 30 + 'TRUNCATED-TAIL'
+        assert len(cause) > CAUSE_CHARS
+        hold = await _exhausted_hold(
+            [_semaphore_stall('stall #1'), _semaphore_stall('stall #2'), _semaphore_stall(cause)],
+        )
+        assert re.search(r'…\[\+\d+ chars elided\]$', hold['reason'])
         assert 'TRUNCATED-TAIL' not in hold['reason']
 
     @pytest.mark.asyncio
