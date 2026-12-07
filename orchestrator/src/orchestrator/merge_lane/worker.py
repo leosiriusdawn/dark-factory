@@ -12211,6 +12211,10 @@ class SpeculativeMergeWorker:
         (task 6155), as stop() does, since no loop is left to resume it.  Any
         other exit leaves the gate running on the deque, for a restarted loop
         to resume.
+
+        A loop that ends after stop() was requested resolves whatever it left
+        in the redispatch park, which stop()'s own drains may already have
+        passed.
         """
         try:
             await self._verifier_loop()
@@ -12222,6 +12226,10 @@ class SpeculativeMergeWorker:
             if isinstance(exc, asyncio.CancelledError):
                 await self._preempt_parked_gate_head()
             raise
+        if self._stop_requested.is_set():
+            await self._drain_redispatch_park_for_shutdown(
+                MergeOutcome('blocked', reason=MERGE_WORKER_SHUTDOWN_REASON),
+            )
 
     async def _run_merger_loop(self) -> None:
         """The merger loop task: run :meth:`_merger_loop`, and on any exception
