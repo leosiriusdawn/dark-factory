@@ -1,13 +1,19 @@
-"""``offline_lane_runs.py::command_cwd``: a lane command runs inside the offline-deep worktree."""
+"""``offline_lane_runs.py``: where a lane command runs, and how the lane provisions its worktree.
+
+``command_cwd`` keeps a lane command inside the offline-deep worktree;
+``provision_worktree`` provisions that worktree, fail-open.
+"""
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import pytest
+from shared.lane_probe import LANE_ROLE_VARIABLE, OFFLINE_LANE_ROLE
 
 from orchestrator.config import LaneCommand
-from orchestrator.offline_lane_runs import command_cwd
+from orchestrator.offline_lane_runs import command_cwd, provision_worktree
 
 _ESCAPES = 'outside the offline-deep worktree'
 
@@ -54,3 +60,66 @@ def test_command_cwd_accepts_a_worktree_reached_through_a_symlink(tmp_path: Path
 
     assert command_cwd(worktree, LaneCommand(name='q', command='true')) == worktree
     assert command_cwd(worktree, LaneCommand(name='q', command='true', cwd='sub')) == worktree / 'sub'
+
+
+_PROVISION_LOGGER = 'orchestrator.offline_lane_runs'
+
+
+def _provision_records(caplog: pytest.LogCaptureFixture, level: int) -> list[logging.LogRecord]:
+    return [record for record in caplog.records if record.name == _PROVISION_LOGGER and record.levelno == level]
+
+
+@pytest.mark.asyncio
+async def test_provision_worktree_runs_the_command_through_the_shell_in_the_worktree_under_the_lane_env(
+    tmp_path: Path,
+):
+    provisioned = await provision_worktree(tmp_path, f'echo "${LANE_ROLE_VARIABLE}" > provisioned', 30.0)
+
+    assert provisioned is True
+    assert (tmp_path / 'provisioned').read_text().strip() == OFFLINE_LANE_ROLE
+
+
+@pytest.mark.asyncio
+async def test_provision_worktree_with_an_empty_command_runs_nothing(tmp_path: Path):
+    assert await provision_worktree(tmp_path, '', 30.0) is True
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_provision_worktree_reports_a_failing_command_with_its_exit_status_and_output_tail(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+):
+    caplog.set_level(logging.INFO, logger=_PROVISION_LOGGER)
+    command = 'echo jsdom-missing; exit 3'
+
+    assert await provision_worktree(tmp_path, command, 30.0) is False
+
+    [warning] = _provision_records(caplog, logging.WARNING)
+    message = warning.getMessage()
+    assert command in message
+    assert 'exit 3' in message
+    assert 'jsdom-missing' in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_provision_worktree_cuts_off_a_command_that_outlives_its_bound(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+):
+    caplog.set_level(logging.INFO, logger=_PROVISION_LOGGER)
+
+    assert await provision_worktree(tmp_path, 'sleep 30', 0.5) is False
+
+    [error] = _provision_records(caplog, logging.ERROR)
+    assert 'timed out' in error.getMessage()
+
+
+@pytest.mark.asyncio
+async def test_provision_worktree_that_cannot_start_returns_false_rather_than_raising(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+):
+    caplog.set_level(logging.INFO, logger=_PROVISION_LOGGER)
+
+    assert await provision_worktree(tmp_path / 'missing', 'true', 30.0) is False
+
+    assert _provision_records(caplog, logging.ERROR)
