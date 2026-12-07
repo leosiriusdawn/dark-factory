@@ -6260,6 +6260,7 @@ async def test_run_full_cycle_failure_escalates_even_when_failure_bookkeeping_is
 
 
 _FILING_WAIT_SECONDS = 30.0
+_HELD_CANCELLATION_WINDOW_SECONDS = 0.2
 
 
 @pytest.mark.asyncio
@@ -6288,7 +6289,7 @@ async def test_run_full_cycle_failure_keeps_filing_and_bookkeeping_when_cancelle
     try:
         assert await asyncio.to_thread(entered.wait, _FILING_WAIT_SECONDS)
         outer.cancel()
-        await asyncio.wait({outer}, timeout=0.2)
+        await asyncio.wait({outer}, timeout=_HELD_CANCELLATION_WINDOW_SECONDS)
         assert not outer.done(), 'the in-flight filing holds the cancellation'
     finally:
         release.set()
@@ -20682,7 +20683,7 @@ class TestPerRunConfigDirGCLeavesTheLoopFree:
         try:
             assert await asyncio.to_thread(entered.wait, _FILING_WAIT_SECONDS)
             outer.cancel()
-            await asyncio.wait({outer}, timeout=0.2)
+            await asyncio.wait({outer}, timeout=_HELD_CANCELLATION_WINDOW_SECONDS)
             assert not outer.done(), 'the in-flight GC holds the cancellation'
         finally:
             release.set()

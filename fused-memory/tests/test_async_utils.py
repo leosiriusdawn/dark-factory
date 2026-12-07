@@ -18,6 +18,7 @@ from fused_memory.utils.async_utils import (
 )
 
 _WAIT_SECONDS = 30.0
+_HELD_CANCELLATION_WINDOW_SECONDS = 0.2
 
 
 async def _ok(v):
@@ -306,11 +307,11 @@ class TestRunToCompletionInThread:
         try:
             assert await asyncio.to_thread(started.wait, _WAIT_SECONDS)
             task.cancel()
-            await asyncio.wait({task}, timeout=0.2)
+            await asyncio.wait({task}, timeout=_HELD_CANCELLATION_WINDOW_SECONDS)
             assert not task.done()
             assert not finished.is_set()
             task.cancel()
-            await asyncio.wait({task}, timeout=0.2)
+            await asyncio.wait({task}, timeout=_HELD_CANCELLATION_WINDOW_SECONDS)
             assert not task.done()
         finally:
             release.set()
