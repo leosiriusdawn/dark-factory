@@ -8,8 +8,9 @@ gate maps node ids through. Beside it sit a real ``EventStore`` (outside
 ``data/orchestrator``, so a blocked ledger cannot take it down), a real
 ``EscalationQueue`` and the ledger's task-client fake.
 
-The merge worktree holds ``alpha``'s, ``beta``'s and ``delta``'s test files;
-``delta`` is on disk but registered in no module, so a red naming it maps nowhere.
+The merge worktree, and the main-probe worktree the main-health classifier is handed,
+hold ``alpha``'s, ``beta``'s and ``delta``'s test files; ``delta`` is on disk but
+registered in no module, so a red naming it maps nowhere.
 
 One thing is patched: ``orchestrator.verify.run_verification``, the isolated re-run
 one layer below the ``VerifyPort``. Every re-run is recorded in :attr:`reruns`.
@@ -19,9 +20,10 @@ Imported by bare module name, like the other ``_``-prefixed helpers here.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
@@ -53,8 +55,9 @@ from orchestrator.flake_ledger import (
 from orchestrator.flake_recorder import record_call_site_observations
 from orchestrator.flake_report import FlakeLedgerReport, build_configured_report
 from orchestrator.git_ops import EphemeralWorktreeError, GitOps, WorktreeKind
+from orchestrator.merge_lane.main_health_probe import classify_main_health_red
 from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
-from orchestrator.merge_lane.types import MergeOutcome
+from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_runner import VerifyRunner, result_from_json, result_to_json
 
@@ -159,21 +162,13 @@ def _materialize(worktree: Path) -> Path:
     return worktree
 
 
-class _UnmakeableWorktree:
-    """A probe worktree ``git worktree add`` could not make."""
+@dataclasses.dataclass(frozen=True)
+class ProbeWorktree:
+    """One ``GitOps.ephemeral_worktree`` request: what kind, pinned where, seeded how."""
 
-    def __init__(self, kind: WorktreeKind, sha: str) -> None:
-        self.kind, self.sha = kind, sha
-
-    async def __aenter__(self) -> Path:
-        raise EphemeralWorktreeError(f'no {self.kind} worktree at {self.sha} in this scene')
-
-    async def __aexit__(self, *exc_info: object) -> None:
-        return None
-
-
-def _unmakeable_worktree(kind: WorktreeKind, sha: str, *, warm_seed: bool = False) -> _UnmakeableWorktree:
-    return _UnmakeableWorktree(kind, sha)
+    kind: WorktreeKind
+    sha: str
+    warm_seed: bool
 
 
 @dataclasses.dataclass(frozen=True)
@@ -190,6 +185,7 @@ class FlakeBoundaryScene:
     def __init__(
         self, *, root: Path, config_path: Path, config: OrchestratorConfig,
         event_store: EventStore, queue: EscalationQueue, merge_wt: Path, task_wt: Path,
+        probe_wt: Path,
     ) -> None:
         self.root = root
         self.config_path = config_path
@@ -199,7 +195,9 @@ class FlakeBoundaryScene:
         self.client = FakeLedgerTaskClient()
         self.merge_wt = merge_wt
         self.task_wt = task_wt
+        self.probe_wt = probe_wt
         self.reruns: list[Rerun] = []
+        self.worktrees: list[ProbeWorktree] = []
         #: The ``VerifyPort`` the latest local merge verified through.
         self.verifier = FakeVerifier()
 
@@ -230,6 +228,7 @@ class FlakeBoundaryScene:
             queue=EscalationQueue(tmp_path / 'queue'),
             merge_wt=_materialize(tmp_path / 'merge-wt'),
             task_wt=task_wt,
+            probe_wt=_materialize(tmp_path / 'probe-wt'),
         )
 
     @property
@@ -259,13 +258,9 @@ class FlakeBoundaryScene:
             FakeVerifier(VerifyScript(result=failing_result(red_node_id)))
             if verifier is None else verifier
         )
-        req = make_merge_request(
-            task_id, f'{self.config.git.branch_prefix}{task_id}', self.task_wt, self.config,
-        )
-        req.module_configs = [self.module('alpha')]
         with patch.object(verify, 'run_verification', new=self._recorded_rerun(rerun_passes)):
             return await run_post_merge_verify(
-                self._git_ops(), req, self.merge_wt,
+                self._git_ops(probe_fails=True), self._merge_request(task_id), self.merge_wt,
                 timeouts={},
                 enospc_retries={},
                 max_timeouts=3,
@@ -275,6 +270,24 @@ class FlakeBoundaryScene:
                 merge_sha=MERGE_SHA,
                 runner=runner,
                 verifier=self.verifier,
+            )
+
+    async def classify_main_probe(
+        self, failing: VerifyResult, *, rerun_passes: bool, worktree_fails: bool = False,
+        task_id: str = 'mu-fork',
+    ) -> MergeOutcome | None:
+        """The production main-health classifier on *failing*, main's baseline seeded
+        with exactly its junit ids, so the mu fork's ids wholly match.
+
+        The isolated re-run passes or fails per *rerun_passes*, in a probe worktree
+        recorded in :attr:`worktrees`, or none can be made when *worktree_fails*.
+        """
+        assert failing.failing_test_ids is not None, 'the mu fork needs junit ids'
+        verify.seed_main_baseline(MAIN_SHA, failing.failing_test_ids)
+        with patch.object(verify, 'run_verification', new=self._recorded_rerun(rerun_passes)):
+            return await classify_main_health_red(
+                self._git_ops(probe_fails=worktree_fails), self._merge_request(task_id), failing,
+                self.event_store, escalation_queue=self.queue,
             )
 
     def remote_runner(self, *results: VerifyResult, name: str = REMOTE) -> MagicMock:
@@ -364,15 +377,38 @@ class FlakeBoundaryScene:
 
         return AsyncMock(side_effect=rerun)
 
-    def _git_ops(self) -> MagicMock:
-        """The merge path's git: its main-health probe can make no worktree, so a red
-        stays the task's fault without a probe of a real main."""
+    def _merge_request(self, task_id: str) -> MergeRequest:
+        """A request for *task_id*, which touched alpha alone."""
+        req = make_merge_request(
+            task_id, f'{self.config.git.branch_prefix}{task_id}', self.task_wt, self.config,
+        )
+        req.module_configs = [self.module('alpha')]
+        return req
+
+    def _git_ops(self, *, probe_fails: bool) -> MagicMock:
+        """Git at main ``MAIN_SHA``. Its probe worktree is :attr:`probe_wt`, or cannot be
+        made when *probe_fails*; the merge path's main-health probe is never given one,
+        so a merge red stays the task's fault without probing a real main."""
         git_ops = MagicMock(spec=GitOps)
         git_ops.project_root = self.root
         git_ops.cleanup_merge_worktree = AsyncMock(return_value=None)
         git_ops.get_main_sha = AsyncMock(return_value=MAIN_SHA)
-        git_ops.ephemeral_worktree = _unmakeable_worktree
+        git_ops.ephemeral_worktree = self._probe_worktrees(fails=probe_fails)
         return git_ops
+
+    def _probe_worktrees(
+        self, *, fails: bool,
+    ) -> Callable[..., contextlib.AbstractAsyncContextManager[Path]]:
+        @contextlib.asynccontextmanager
+        async def ephemeral_worktree(
+            kind: WorktreeKind, sha: str, *, warm_seed: bool = False,
+        ) -> AsyncIterator[Path]:
+            self.worktrees.append(ProbeWorktree(kind, sha, warm_seed))
+            if fails:
+                raise EphemeralWorktreeError(f'no {kind} worktree at {sha} in this scene')
+            yield self.probe_wt
+
+        return ephemeral_worktree
 
     # -- readers -----------------------------------------------------------
 
