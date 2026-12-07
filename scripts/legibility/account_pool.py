@@ -34,7 +34,6 @@ if str(_SHARED_SRC) not in sys.path:
 
 from dotenv import load_dotenv  # noqa: E402
 from shared.config_models import UsageCapConfig  # noqa: E402
-from shared.project_layout import USAGE_ACCOUNTS_FILE_ENV, usage_accounts_file  # noqa: E402
 from shared.usage_gate import UsageGate  # noqa: E402
 
 logger = logging.getLogger("legibility.account_pool")
@@ -55,6 +54,8 @@ def default_accounts_file() -> Path:
     imported from, which the bootstrap above makes this one unless ``shared``
     was imported first; an absolute path removes that dependency.
     """
+    from shared.project_layout import usage_accounts_file
+
     return usage_accounts_file(_REPO_ROOT)
 
 
@@ -90,6 +91,8 @@ def build_pool(*, accounts_file=None, env_file=None) -> UsageGate:
     naming this exact condition). What must never happen is the quiet
     version.
     """
+    from shared.project_layout import USAGE_ACCOUNTS_FILE_ENV
+
     load_dotenv(env_file if env_file is not None else _REPO_ROOT / ".env")
     os.environ.pop("ANTHROPIC_API_KEY", None)
 
