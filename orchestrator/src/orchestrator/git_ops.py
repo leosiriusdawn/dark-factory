@@ -660,6 +660,12 @@ _TASK_VERIFY_LEASE_WAIT_SECS: float = 300.0
 # inside git_ops.py rather than reaching into config.py's green/red
 # reload-tier surface for what is a narrow, self-contained safety margin.
 #
+# acquire_spec_lane pays this wait once per `_spec-` lane it tries: after a
+# timeout it gives the lane back and tries any FREE lane not yet tried, one
+# freed mid-loop included (task 13115). One speculative acquire can wait up to
+# spec-pool size x (lane reset + this wait + _LANE_LOCK_HOLDER_SETTLE_SECS)
+# before it builds cold; size any raise against that total, not one lane.
+#
 # Declared `int` (task 2599 amendment), not `float`: the value is passed to
 # the `flock(1)` CLI as `str(_SEED_WARM_LANE_LOCK_WAIT_SECS)` for `-w`, and
 # an int stringifies to an unambiguous whole-second literal ("30") rather
