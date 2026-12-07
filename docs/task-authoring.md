@@ -1318,6 +1318,19 @@ committed action, escalates born-at-L2 when required, and marks the task
 `done` once both are satisfied. Dispatch eligibility uses the same
 dependency gate as every other task (§3).
 
+**A branch never completes a deterministic task.** The runner, or a
+gate's own resolve, is the only path to `done`, so a `task/<id>` branch
+that lands on main under a deterministic task's id is not completion
+evidence. Three consumers of landing evidence skip it: the
+already-landed dispatch gate
+(`orchestrator/src/orchestrator/scheduler.py`), the stranded reconciler
+(`orchestrator/src/orchestrator/harness.py::Harness._reconcile_one_stranded`)
+and the escalation moot sweep
+(`orchestrator/src/orchestrator/escalation_moot.py::subject_state`). The
+latter two log a WARNING, because such a branch is usually a fix branch
+a sitting named after the gate. Name fix branches for the fix, never
+`task/<gate id>` (task 13052; the 11739 incident of 2026-12-06).
+
 `task_kind` is a first-class `submit_task` parameter (`'normal'` default |
 `'deterministic'`), persisted to `metadata.task_kind`.
 
