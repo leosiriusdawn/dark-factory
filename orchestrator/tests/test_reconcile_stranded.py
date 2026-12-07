@@ -3436,30 +3436,33 @@ _PURE_GATE_METADATA = {
 }
 
 
-def _blocked_gate_on_main(harness: Harness, tid: str) -> None:
-    """Wire *tid* as a blocked pure gate whose ``task/<tid>`` branch is an ancestor of main."""
-    harness.git_ops.is_ancestor = AsyncMock(return_value=True)  # type: ignore[attr-defined]
-    harness.scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
+def _blocked_gate_on_main(
+    scheduler_double: MagicMock, monkeypatch: pytest.MonkeyPatch, harness: Harness,
+) -> None:
+    """Wire the task as a blocked pure gate whose ``task/<id>`` branch is an ancestor of main."""
+    scheduler_double.get_task = AsyncMock(
         return_value={'status': 'blocked', 'metadata': dict(_PURE_GATE_METADATA)},
     )
+    monkeypatch.setattr(harness.git_ops, 'is_ancestor', AsyncMock(return_value=True))
 
 
 @pytest.mark.asyncio
 async def test_blocked_deterministic_gate_with_branch_on_main_is_not_marked_done(
-    harness: Harness, caplog: pytest.LogCaptureFixture,
+    harness: Harness, scheduler_double: MagicMock, monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ):
     """The 11739 shape: a sitting landed a fix branch named task/11739 after
     the gate's escalation was already closed.  A deterministic task completes
     only through its runner or its gate's resolve, so no done-write happens
     and the gate's dependents stay held."""
-    _blocked_gate_on_main(harness, '11739')
+    _blocked_gate_on_main(scheduler_double, monkeypatch, harness)
 
     with caplog.at_level(logging.WARNING, logger='orchestrator.harness'):
         result = await _reconcile_stranded(harness, '11739', 'blocked')
 
     assert result is None
-    harness.scheduler.mark_done.assert_not_awaited()  # type: ignore[attr-defined]
-    harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
+    scheduler_double.mark_done.assert_not_awaited()
+    scheduler_double.set_task_status.assert_not_awaited()
     assert any(
         rec.name == 'orchestrator.harness' and rec.levelno == logging.WARNING
         and '11739' in rec.getMessage() and 'task/11739' in rec.getMessage()
@@ -3469,11 +3472,12 @@ async def test_blocked_deterministic_gate_with_branch_on_main_is_not_marked_done
 
 @pytest.mark.asyncio
 async def test_blocked_deterministic_gate_on_main_keeps_its_relaxable_escalation(
-    harness: Harness, tmp_path: Path,
+    harness: Harness, scheduler_double: MagicMock, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ):
     """A 'stranded_blocked' pin is one the on-main clause relaxes, so without
     the deterministic guard the gate would be marked done past it."""
-    _blocked_gate_on_main(harness, '11739')
+    _blocked_gate_on_main(scheduler_double, monkeypatch, harness)
     queue = _bind_queue(harness, tmp_path / 'esc')
     seeded = Escalation(
         id=queue.make_id('11739'), task_id='11739', agent_role='steward',
@@ -3484,14 +3488,14 @@ async def test_blocked_deterministic_gate_on_main_keeps_its_relaxable_escalation
 
     await _reconcile_stranded(harness, '11739', 'blocked')
 
-    harness.scheduler.mark_done.assert_not_awaited()  # type: ignore[attr-defined]
-    harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
+    scheduler_double.mark_done.assert_not_awaited()
+    scheduler_double.set_task_status.assert_not_awaited()
     assert [e.id for e in queue.get_by_task('11739', status='pending')] == [seeded.id]
 
 
 @pytest.mark.asyncio
 async def test_in_progress_deterministic_task_with_branch_on_main_is_neither_marked_done_nor_reverted(
-    harness: Harness, monkeypatch: pytest.MonkeyPatch,
+    harness: Harness, scheduler_double: MagicMock, monkeypatch: pytest.MonkeyPatch,
 ):
     """The _RECOVERY table's IN_PROGRESS + ON_MAIN row reaches the same arm;
     the landing stubs mirror test_on_main_empty_ordinary_commit_marks_done_on_that_sha,
@@ -3514,8 +3518,8 @@ async def test_in_progress_deterministic_task_with_branch_on_main_is_neither_mar
     result = await _reconcile_stranded(harness, tid, 'in-progress')
 
     assert result is None
-    harness.scheduler.mark_done.assert_not_awaited()  # type: ignore[attr-defined]
-    harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
+    scheduler_double.mark_done.assert_not_awaited()
+    scheduler_double.set_task_status.assert_not_awaited()
 
 
 @pytest.mark.asyncio
