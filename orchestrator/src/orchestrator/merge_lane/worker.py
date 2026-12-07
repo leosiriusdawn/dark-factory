@@ -3625,7 +3625,7 @@ class _WorkerDocsLandingPorts:
     async def verify(
         self, req: MergeRequest, merge: DocsMerge, lease: HostLease, gate: DecidedGate,
     ) -> MergeOutcome | None:
-        self._worker._note_verify_started(req.request_id)
+        self._worker._note_verify_started(req.request_id, host=lease.name)
         red = await _worker_post_merge_verify(self._worker)(
             self._worker._git_ops, req, merge.merge_wt, merge_sha=merge.merge_sha,
             runner=None if lease.is_local else lease.runner, decided_gate=gate,
