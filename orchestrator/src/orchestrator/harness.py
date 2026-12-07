@@ -7126,15 +7126,20 @@ class Harness:
 
         if action == RecoveryAction.MARK_DONE_WITH_PROVENANCE:
             # A branch never completes a deterministic task: docs/task-authoring.md §5 (task 13052).
+            # It takes the no-landing-evidence disposition, as a degenerate branch does below.
             if task is not None and is_deterministic(task):
                 logger.warning(
                     'Reconcile: task %s is deterministic (always_escalates=%s) and its '
-                    'branch %s has landed on main; not marking it done — a deterministic '
-                    "task completes only through its runner or its gate's resolve, and a "
-                    "landed branch under a gate's id usually means a session named a fix "
-                    'branch after the gate',
+                    'branch %s has landed on main; not counting it as landing evidence — '
+                    "a deterministic task completes only through its runner or its gate's "
+                    "resolve, and a landed branch under a gate's id usually means a "
+                    'session named a fix branch after the gate',
                     tid, metadata.get('always_escalates') is True, branch,
                 )
+                if status == 'in-progress':
+                    return await self._revert_in_progress_if_no_live_claimant(
+                        tid, mid_run=mid_run, metadata=metadata, status=status,
+                    )
                 return None
             # BranchState docstring invariant (task_ground_truth.py): sha is
             # always populated for ON_MAIN / GONE_WITH_MERGE_MARKER — the

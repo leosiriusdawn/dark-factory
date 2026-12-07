@@ -15,6 +15,7 @@ from typing import cast
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
+from _deterministic_task_rows import PURE_GATE_METADATA
 from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
 from _harness_store_paths import point_harness_stores_at
 from _landing_evidence_helpers import landing_reject_rows, stub_landing_commit_check
@@ -3430,18 +3431,12 @@ async def test_blocked_with_branch_on_main_marked_done(harness: Harness):
     )
 
 
-_PURE_GATE_METADATA = {
-    'task_kind': 'deterministic', 'always_escalates': True,
-    'execution_class': 'operational',
-}
-
-
 def _blocked_gate_on_main(
     scheduler_double: MagicMock, monkeypatch: pytest.MonkeyPatch, harness: Harness,
 ) -> None:
     """Wire the task as a blocked pure gate whose ``task/<id>`` branch is an ancestor of main."""
     scheduler_double.get_task = AsyncMock(
-        return_value={'status': 'blocked', 'metadata': dict(_PURE_GATE_METADATA)},
+        return_value={'status': 'blocked', 'metadata': dict(PURE_GATE_METADATA)},
     )
     monkeypatch.setattr(harness.git_ops, 'is_ancestor', AsyncMock(return_value=True))
 
@@ -3494,12 +3489,15 @@ async def test_blocked_deterministic_gate_on_main_keeps_its_relaxable_escalation
 
 
 @pytest.mark.asyncio
-async def test_in_progress_deterministic_task_with_branch_on_main_is_neither_marked_done_nor_reverted(
+async def test_in_progress_deterministic_task_with_branch_on_main_is_reverted_not_marked_done(
     harness: Harness, scheduler_double: MagicMock, monkeypatch: pytest.MonkeyPatch,
 ):
-    """The _RECOVERY table's IN_PROGRESS + ON_MAIN row reaches the same arm;
-    the landing stubs mirror test_on_main_empty_ordinary_commit_marks_done_on_that_sha,
-    so the deterministic row is the only difference."""
+    """The _RECOVERY table's IN_PROGRESS + ON_MAIN row reaches the same arm.
+    The landed branch is no evidence for a deterministic task, so the unclaimed
+    row takes the revert it would get with no branch at all, and the runner
+    re-dispatches it.  The landing stubs mirror
+    test_on_main_empty_ordinary_commit_marks_done_on_that_sha, so the
+    deterministic row is the only difference."""
     tid = '11740'
     tip = 'deadbeef' + 'b' * 32
     monkeypatch.setattr(
@@ -3517,9 +3515,9 @@ async def test_in_progress_deterministic_task_with_branch_on_main_is_neither_mar
 
     result = await _reconcile_stranded(harness, tid, 'in-progress')
 
-    assert result is None
+    assert result == 'reverted'
     scheduler_double.mark_done.assert_not_awaited()
-    scheduler_double.set_task_status.assert_not_awaited()
+    scheduler_double.set_task_status.assert_awaited_once_with(tid, 'pending')
 
 
 @pytest.mark.asyncio
