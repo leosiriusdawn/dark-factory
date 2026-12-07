@@ -27,8 +27,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _flake_golden import merge_gate_deflake_description
+from _flake_ledger_fakes import FakeLedgerTaskClient
 from escalation.queue import EscalationQueue
-from test_flake_debt_drain import _FakeLedgerTaskClient
 from test_merge_boundary_effective_module_configs import (
     _ALPHA_TEST,
     _BETA_FAILING_ID,
@@ -678,7 +678,7 @@ class TestDispatcherEnqueuesDebt:
             'last reset (merge_gate: merge-verify reds)',
         )
 
-        client = _FakeLedgerTaskClient()
+        client = FakeLedgerTaskClient()
         report = await run_drain_pass(
             ledger_db_path(tmp_path),
             _make_config(tmp_path).fused_memory.project_id,
@@ -768,7 +768,7 @@ class TestChronicMarkerFeedsTheLedger:
     async def test_a_test_with_a_live_owner_gets_no_second_task(self, tmp_path: Path) -> None:
         db = ledger_db_path(tmp_path)
         project_id = _make_config(tmp_path).fused_memory.project_id
-        client = _FakeLedgerTaskClient()
+        client = FakeLedgerTaskClient()
         seeded = await open_debt(db, project_id, _CHRONIC, task_client=client)
         assert seeded is not None and seeded.owner_task_id, seeded
         assert len(client.submit_calls) == 1
@@ -794,7 +794,7 @@ class TestChronicMarkerFeedsTheLedger:
 
     async def test_a_first_marker_files_one_task_worded_for_reify(self, tmp_path: Path) -> None:
         project_id = _make_config(tmp_path).fused_memory.project_id
-        client = _FakeLedgerTaskClient()
+        client = FakeLedgerTaskClient()
 
         await _drive(
             tmp_path, task_id='b14-first', runner=_remote_runner(_wired(_green_with_marker())),
