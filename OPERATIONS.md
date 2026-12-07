@@ -5914,7 +5914,11 @@ file, refuses every test of that shard as unkeyable. So does, for its test, a
 listing of a repository directory git tracks nothing in, and a subprocess
 that runs in the repository, runs Python (a child imports repository code
 through the editable install), or names a repository path in its argv or in
-`GIT_DIR`/`GIT_WORK_TREE`, wherever it runs. The plugin hides
+`GIT_DIR`/`GIT_WORK_TREE`, wherever it runs. The observer sees subprocesses
+started through `subprocess.Popen` (and so asyncio's subprocess transport),
+`os.system` and `os.posix_spawn[p]`, through the shared interception layer
+`df_pytest_interception.py`, which the cost-class raiser listens to as well.
+The plugin hides
 `DF_VERIFY_CACHE_RECORD`, `DF_VERIFY_CACHE_RECORD_DIR`,
 `DF_VERIFY_CACHE_ENFORCE_REPO_STATE` and `COVERAGE_PROCESS_START` from each
 test, so a test's child processes neither record nor enforce.
@@ -5939,13 +5943,18 @@ Known residuals:
   path (a path it derives itself, or one passed on stdin) is not seen.
 - `os.stat`/`os.lstat` called by library code are not probes (`realpath`
   lstats every ancestor of what it resolves), so a library helper without its
-  own patch that stats a repository path on a test's behalf is not seen.
-- The observer's own bookkeeping (resolving a path, probing whether it
-  exists, locating a spawned program) is never recorded as an access, even
-  when a test has installed its own wrapper over `os.stat`/`os.lstat`, which
-  still sees those calls. So I/O that a finalizer, a signal handler, or a user
-  object's `__fspath__` or `Mapping`/`Sequence` method runs while the observer
-  is doing its bookkeeping on that thread is not observed.
+  own entry point in `df_pytest_interception.py` that stats a repository path
+  on a test's behalf is not seen.
+- A child forked without exec (`os.fork`, multiprocessing's fork context)
+  carries no argv or cwd to key, so it is not seen.
+- A call made on a thread while `df_pytest_interception.py` parses a call or
+  runs any listener there (the observer's own bookkeeping: resolving a path,
+  probing whether it exists, locating a spawned program; the cost-class
+  raiser's PATH search) is recorded by no one: that layer's per-thread
+  dispatch guard is the mechanism. A test that has installed its own wrapper
+  over `os.stat`/`os.lstat` still sees those calls. So I/O that a finalizer, a
+  signal handler, or a user object's `__fspath__` or `Mapping`/`Sequence`
+  method runs in that window on that thread is not observed.
 - While a test's own wrapper over `os.stat`/`os.lstat` is armed, a stat that
   other infrastructure makes through it (coverage resolving each file it
   meets for the first time, every ancestor included; pytest reporting a
