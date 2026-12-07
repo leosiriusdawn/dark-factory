@@ -164,6 +164,7 @@ from orchestrator.verify_cmd import (
     serial_pytest,
     split_and_chain_segments,
     split_chain_tail,
+    with_collect_only,
     with_defect_plugin,
     with_junitxml,
     with_pytest_timeout,
@@ -8054,6 +8055,15 @@ async def _provision_main_tip_worktree(
     )
 
 
+async def provision_merge_tree(worktree: Path, config: OrchestratorConfig) -> bool:
+    """Provision a tree the caller has already merged into, as the merge gate provisions its own.
+
+    ``_provision_main_tip_worktree`` in the merge role: False only when the
+    provisioning command ran and failed.
+    """
+    return await _provision_main_tip_worktree(worktree, config, role='merge')
+
+
 @contextlib.asynccontextmanager
 async def _provisioned_ephemeral_worktree(
     config: OrchestratorConfig,
@@ -12507,6 +12517,80 @@ def _group_verify(
         if results and any(result.status == 'fail' for result in results.values()):
             return verify
     return runs[0][1] if runs else None
+
+
+class NodeIdCollection(StrEnum):
+    """What a tree's pytest collection says of one node id (:func:`node_id_collection`)."""
+
+    CONTAINS = 'contains'
+    NOT_IN_FILE = 'not_in_file'
+    NOT_COLLECTED = 'not_collected'
+
+
+#: pytest's exit codes for a session that collected, and one that collected no tests.
+_PYTEST_RC_OK = 0
+_PYTEST_RC_NO_TESTS = 5
+
+
+async def node_id_collection(
+    tree: Path, config: OrchestratorConfig, module_config: ModuleConfig, qualified_id: str,
+) -> NodeIdCollection:
+    """Whether *tree* holds *qualified_id*, from pytest ``--collect-only`` exit codes alone.
+
+    The id itself is probed first: exit 0 is ``CONTAINS``. pytest exits 4 both
+    for an id missing from a collecting file and for a file or conftest that
+    does not collect, so the id's file is probed next: 0 or 5 (no tests) is
+    ``NOT_IN_FILE``, anything else ``NOT_COLLECTED``. No output is parsed:
+    an ``addopts = -q`` listing is not parseable. A probe that cannot be
+    formed or run reads ``NOT_COLLECTED``, the fail-safe side; never raises.
+    Each probe is the module's test command in ``_node_id_test_config``'s
+    form, minus the per-test timeout, plus ``--collect-only``.
+    """
+    if await _collect_only_rc(tree, config, module_config, qualified_id) == _PYTEST_RC_OK:
+        return NodeIdCollection.CONTAINS
+    file_rc = await _collect_only_rc(tree, config, module_config, qualified_id.split('::', 1)[0])
+    if file_rc in (_PYTEST_RC_OK, _PYTEST_RC_NO_TESTS):
+        return NodeIdCollection.NOT_IN_FILE
+    return NodeIdCollection.NOT_COLLECTED
+
+
+def _collect_only_command(module_config: ModuleConfig, target: str, *, tree: Path) -> str | None:
+    """The module's test command scoped to *target*, serial, collect-only; None when it cannot be."""
+    if module_config.test_command is None:
+        return None
+    peeled = peel_uv_run_sync_flags(module_config.test_command)
+    serial = _serial_confirm_pytest_str(
+        _scope_to_keyword(peeled.core, 'pytest', [target]), invocation_dir=tree,
+    )
+    if serial is None:
+        return None
+    parsed = parse_config_command(serial)
+    probe = with_collect_only(parsed)
+    return None if probe is parsed else peeled.restore(render(probe))
+
+
+async def _collect_only_rc(
+    tree: Path, config: OrchestratorConfig, module_config: ModuleConfig, target: str,
+) -> int | None:
+    """The exit code of collecting *target* alone; None when it was not run to an exit."""
+    cmd = _collect_only_command(module_config, target, tree=tree)
+    if cmd is None:
+        logger.info(
+            'node_id_collection: module %r test command %r cannot be made collect-only for %s',
+            module_config.prefix, module_config.test_command, target,
+        )
+        return None
+    try:
+        outcome = await _run_cmd(
+            cmd, tree, _NODE_ID_RUN_TIMEOUT_SECS,
+            env=_resolve_verify_env(config, module_config, role='merge'),
+        )
+    except Exception:
+        logger.info('node_id_collection: collecting %s in %s raised', target, tree, exc_info=True)
+        return None
+    if isinstance(outcome, ScopeLaunchRefused) or outcome[2]:
+        return None
+    return outcome[0]
 
 
 def _node_ids_by_module(

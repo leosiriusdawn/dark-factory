@@ -735,6 +735,7 @@ class TestNodeIdCollection:
         assert _collection(tree, MISSING) is NodeIdCollection.NOT_IN_FILE
 
 
+@pytest.mark.medium
 class TestProvisionMergeTree:
     def test_no_provisioning_command_provisions(self, tmp_path):
         tree = _make_tree(tmp_path)
