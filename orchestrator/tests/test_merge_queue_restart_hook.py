@@ -1078,7 +1078,7 @@ async def test_stop_does_not_preempt_finalizing_head_mid_advance(
     # pre-empting it — unlike the VERIFYING-sub-case tests above, where stop()
     # is expected to resolve the request itself.
     worker = SpeculativeMergeWorker(
-        GatedAdvanceGitOps(git_ops, advance_gate),  # type: ignore[arg-type]
+        GatedAdvanceGitOps(git_ops.config, git_ops.project_root, advance_gate=advance_gate),
         queue,
         verifier=FakeVerifier(),
     )

@@ -915,8 +915,8 @@ class TestStopOutlastedByAFinishingHead:
         self, git_ops: GitOps, config: OrchestratorConfig,
     ) -> None:
         advance_gate = asyncio.Event()
-        gated = GatedAdvanceGitOps(git_ops, advance_gate)
-        async with _running_lane(gated, config) as lane:  # type: ignore[arg-type]
+        gated = GatedAdvanceGitOps(git_ops.config, git_ops.project_root, advance_gate=advance_gate)
+        async with _running_lane(gated, config) as lane:
             try:
                 head = await _hold_head_finalizing(lane, 'outlast-head')
 
@@ -935,8 +935,8 @@ class TestStopOutlastedByAFinishingHead:
         self, git_ops: GitOps, config: OrchestratorConfig,
     ) -> None:
         advance_gate = asyncio.Event()
-        gated = GatedAdvanceGitOps(git_ops, advance_gate)
-        async with _running_lane(gated, config) as lane:  # type: ignore[arg-type]
+        gated = GatedAdvanceGitOps(git_ops.config, git_ops.project_root, advance_gate=advance_gate)
+        async with _running_lane(gated, config) as lane:
             try:
                 head = await _hold_head_finalizing(lane, 'redispatch-late-head')
                 # Main moves under the held head, so its released CAS rebases and

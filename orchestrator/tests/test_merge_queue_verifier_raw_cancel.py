@@ -520,8 +520,8 @@ class TestRawCancelReapsPendingVerifierGetter:
         is DONE but unconsumed when run() is raw-cancelled.  stop() must still
         find it and resolve X's merge() Future."""
         advance_gate = asyncio.Event()
-        gated = GatedAdvanceGitOps(git_ops, advance_gate)
-        async with _running_lane(gated, config) as lane:  # type: ignore[arg-type]
+        gated = GatedAdvanceGitOps(git_ops.config, git_ops.project_root, advance_gate=advance_gate)
+        async with _running_lane(gated, config) as lane:
             try:
                 await lane.enqueue('harvest-head')
                 await lane.settle(
