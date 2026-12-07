@@ -89,11 +89,11 @@ def _svc(store, *, edges=0, raises=False):
     service = MagicMock()
     service.recon_ledger = store
     if raises:
-        service.graphiti.get_valid_edges_for_node = AsyncMock(
+        service.valid_edges_for_node = AsyncMock(
             side_effect=RuntimeError('graphiti down')
         )
     else:
-        service.graphiti.get_valid_edges_for_node = AsyncMock(
+        service.valid_edges_for_node = AsyncMock(
             return_value=[{'uuid': f'e{i}'} for i in range(edges)]
         )
     return service
@@ -121,8 +121,8 @@ class TestGrowthSweep:
         assert active == []
         assert len(expired) == 1
         assert json.loads(expired[0].payload_json)['expiry_reason'] == EXPIRY_REASON_GROWTH
-        service.graphiti.get_valid_edges_for_node.assert_called_once_with(
-            'u-a', group_id=_PROJECT_ID
+        service.valid_edges_for_node.assert_called_once_with(
+            'u-a', project_id=_PROJECT_ID
         )
 
     @pytest.mark.asyncio
@@ -191,7 +191,7 @@ class TestGrowthSweep:
         result = await _sweep_entity_standing_decision_growth(service, _PROJECT_ID, 'run-1')
         assert result['checked'] == 0
         assert result['expired'] == 0
-        service.graphiti.get_valid_edges_for_node.assert_not_called()
+        service.valid_edges_for_node.assert_not_called()
         active, expired = await _states(ledger)
         assert active == []
         assert len(expired) == 1

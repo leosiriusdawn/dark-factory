@@ -63,7 +63,7 @@ from reconciliation.counting_str import CountingStr
 
 
 def _make_memory_service() -> MagicMock:
-    """MagicMock memory_service with an AsyncMock .graphiti, .update_edge and
+    """MagicMock memory_service with an AsyncMock .enumerate_valid_edges, .update_edge and
     .add_memory (mirrors test_degenerate_task_node_sweep.py's
     _make_memory_service).
 
@@ -73,8 +73,7 @@ def _make_memory_service() -> MagicMock:
     (task 3037)
     """
     memory_service = MagicMock()
-    memory_service.graphiti = MagicMock()
-    memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+    memory_service.enumerate_valid_edges = AsyncMock(
         return_value=({}, complete_paged_read()),
     )
     memory_service.update_edge = AsyncMock()
@@ -662,7 +661,7 @@ class TestSelectStaleStatusSnapshotEdgesBlockedRule:
 
 class TestSweepStaleStatusSnapshotEdgesCore:
     """sweep_stale_status_snapshot_edges enumerates valid edges via
-    memory_service.graphiti.enumerate_all_valid_edges, cross-references each
+    memory_service.enumerate_valid_edges, cross-references each
     candidate id's CURRENT status via taskmaster.get_statuses (never
     semantic search), and invalidates only the edges
     select_stale_status_snapshot_edges identifies as stale.
@@ -684,7 +683,7 @@ class TestSweepStaleStatusSnapshotEdgesCore:
         healthy_edge = {
             'uuid': 'edge-healthy', 'fact': 'Task 999 is an active pending task', 'name': '',
         }
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [stale_edge, healthy_edge]},
                 complete_paged_read(rows_seen=2),
@@ -764,7 +763,7 @@ class TestSweepStaleStatusSnapshotEdgesCore:
         control_edge = {
             'uuid': 'edge-3001-control', 'fact': 'Task 3001 is blocked.', 'name': '',
         }
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [repro_edge_1, repro_edge_2, control_edge]},
                 complete_paged_read(rows_seen=3),
@@ -866,7 +865,7 @@ class TestSweepStaleStatusSnapshotEdgesCore:
         control_edge = {
             'uuid': 'edge-3100-control', 'fact': 'Task 3100 is pending.', 'name': '',
         }
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [genitive_edge, plural_edge, control_edge]},
                 complete_paged_read(rows_seen=3),
@@ -958,7 +957,7 @@ class TestSweepStaleStatusSnapshotEdgesCore:
             'fact': 'Dependencies for tasks 1020 and task 1030 are pending in blocked status',
             'name': '',
         }
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [true_edge]},
                 complete_paged_read(rows_seen=1),
@@ -1038,7 +1037,7 @@ class TestSweepStaleStatusSnapshotEdgesBlockedRuleAndCounters:
         control_edge = {
             'uuid': 'edge-3001-control', 'fact': 'Task 3001 is blocked.', 'name': '',
         }
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [blocked_edge, control_edge]},
                 complete_paged_read(rows_seen=2),
@@ -1092,7 +1091,7 @@ class TestSweepStaleStatusSnapshotEdgesBlockedRuleAndCounters:
         """
         memory_service = _make_memory_service()
         taskmaster = _make_taskmaster()
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [{'uuid': 'edge-1', 'fact': fact, 'name': ''}]},
                 complete_paged_read(rows_seen=1),
@@ -1143,7 +1142,7 @@ class TestSweepStaleStatusSnapshotEdgesBlockedRuleAndCounters:
         failing = {
             'uuid': 'edge-failing', 'fact': 'Task 144 is an active pending task', 'name': '',
         }
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [terminal_stale, blocked_stale, healthy, failing]},
                 complete_paged_read(rows_seen=4),
@@ -1221,7 +1220,7 @@ class TestSweepStaleStatusSnapshotEdgesBlockedRuleAndCounters:
             {'uuid': f'edge-{i}', 'fact': fact, 'name': ''}
             for i, fact in enumerate(facts)
         ]
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': edges},
                 complete_paged_read(rows_seen=len(edges)),
@@ -1268,7 +1267,7 @@ class TestSweepStaleStatusSnapshotEdgesSupersedeWrite:
         """One add_memory per contradicted task, with the full write envelope."""
         memory_service = _make_memory_service()
         taskmaster = _make_taskmaster()
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [
                     {'uuid': 'edge-2848', 'fact': self.BLOCKED_FACT, 'name': ''},
@@ -1314,7 +1313,7 @@ class TestSweepStaleStatusSnapshotEdgesSupersedeWrite:
         """
         memory_service = _make_memory_service()
         taskmaster = _make_taskmaster()
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [
                     {'uuid': 'edge-a', 'fact': self.BLOCKED_FACT, 'name': ''},
@@ -1355,7 +1354,7 @@ class TestSweepStaleStatusSnapshotEdgesSupersedeWrite:
         """
         memory_service = _make_memory_service()
         taskmaster = _make_taskmaster()
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [
                     {'uuid': 'edge-a', 'fact': self.BLOCKED_FACT, 'name': ''},
@@ -1410,7 +1409,7 @@ class TestSweepStaleStatusSnapshotEdgesSupersedeWrite:
         task_ids = list(range(9000, 9000 + total))
         memory_service = _make_memory_service()
         taskmaster = _make_taskmaster()
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [
                     {
@@ -1462,7 +1461,7 @@ class TestSweepStaleStatusSnapshotEdgesSupersedeWrite:
         """The common case logs nothing — the warning marks real truncation."""
         memory_service = _make_memory_service()
         taskmaster = _make_taskmaster()
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [
                     {'uuid': 'edge-2848', 'fact': self.BLOCKED_FACT, 'name': ''},
@@ -1493,7 +1492,7 @@ class TestSweepStaleStatusSnapshotEdgesSupersedeWrite:
         """
         memory_service = _make_memory_service()
         taskmaster = _make_taskmaster()
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [
                     {'uuid': 'edge-2848', 'fact': self.BLOCKED_FACT, 'name': ''},
@@ -1526,7 +1525,7 @@ class TestSweepStaleStatusSnapshotEdgesSupersedeWrite:
         """
         memory_service = _make_memory_service()
         taskmaster = _make_taskmaster()
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [
                     {'uuid': 'edge-142', 'fact': 'Task 142 is an active pending task', 'name': ''},
@@ -1557,7 +1556,7 @@ class TestSweepStaleStatusSnapshotEdgesSupersedeWrite:
         """
         memory_service = _make_memory_service()
         taskmaster = _make_taskmaster()
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [
                     {'uuid': 'edge-2848', 'fact': self.BLOCKED_FACT, 'name': ''},
@@ -1625,7 +1624,7 @@ class TestSweepStaleStatusSnapshotEdgesGuards:
             'supersede_skipped': 0,
             'enumeration_complete': None, 'enumeration_incomplete_kind': None,
         }
-        memory_service.graphiti.enumerate_all_valid_edges.assert_not_awaited()
+        memory_service.enumerate_valid_edges.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_no_candidate_ids_skips_get_statuses(self):
@@ -1636,7 +1635,7 @@ class TestSweepStaleStatusSnapshotEdgesGuards:
         count_only_edge = {
             'uuid': 'edge-count', 'fact': 'There are 8 tasks in progress', 'name': '',
         }
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [count_only_edge]},
                 complete_paged_read(rows_seen=1),
@@ -1677,7 +1676,7 @@ class TestSweepStaleStatusSnapshotEdgesBestEffort:
         stale_edge_2 = {
             'uuid': 'edge-stale-2', 'fact': 'Task 144 is an active pending task', 'name': '',
         }
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [stale_edge_1, stale_edge_2]},
                 complete_paged_read(rows_seen=2),
@@ -1713,7 +1712,7 @@ class TestSweepStaleStatusSnapshotEdgesBestEffort:
         tallied) without raising and without calling get_statuses/update_edge."""
         memory_service = _make_memory_service()
         taskmaster = _make_taskmaster()
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             side_effect=RuntimeError('transient read timeout'),
         )
 
@@ -1751,7 +1750,7 @@ class TestSweepStaleStatusSnapshotEdgesBestEffort:
         """
         memory_service = _make_memory_service()
         taskmaster = _make_taskmaster()
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [
                     {'uuid': 'edge-142', 'fact': 'Task 142 is an active pending task',
@@ -1794,7 +1793,7 @@ class TestSweepStaleStatusSnapshotEdgesBestEffort:
         candidate_edge = {
             'uuid': 'edge-candidate', 'fact': 'Task 142 is an active pending task', 'name': '',
         }
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [candidate_edge]},
                 complete_paged_read(rows_seen=1),
@@ -1826,7 +1825,7 @@ class TestSweepStaleStatusSnapshotEdgesBestEffort:
         stale_edge = {
             'uuid': 'edge-stale', 'fact': 'Task 142 is an active pending task', 'name': '',
         }
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [stale_edge]},
                 complete_paged_read(rows_seen=1),
@@ -1865,7 +1864,7 @@ class TestSweepStaleStatusSnapshotEdgesBestEffort:
         """
         memory_service = _make_memory_service()
         taskmaster = _make_taskmaster()
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [
                     {'uuid': 'edge-2848', 'fact': self.BLOCKED_FACT_2848, 'name': ''},
@@ -1917,7 +1916,7 @@ class TestSweepStaleStatusSnapshotEdgesBestEffort:
         """
         memory_service = _make_memory_service()
         taskmaster = _make_taskmaster()
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [
                     {'uuid': 'edge-2848', 'fact': self.BLOCKED_FACT_2848, 'name': ''},
@@ -1953,7 +1952,7 @@ class TestSweepStaleStatusSnapshotEdgesBestEffort:
         """
         memory_service = _make_memory_service()
         taskmaster = _make_taskmaster()
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [
                     {'uuid': 'edge-2848', 'fact': self.BLOCKED_FACT_2848, 'name': ''},
@@ -1999,7 +1998,7 @@ class TestSweepStaleStatusSnapshotEdgesBestEffort:
         """
         memory_service = _make_memory_service()
         taskmaster = _make_taskmaster()
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [
                     {'uuid': 'edge-2848', 'fact': self.BLOCKED_FACT_2848, 'name': ''},
@@ -2030,7 +2029,7 @@ class TestSweepStaleStatusSnapshotEdgesBestEffort:
         """
         memory_service = _make_memory_service()
         taskmaster = _make_taskmaster()
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [
                     {'uuid': 'edge-stale', 'fact': 'Task 142 is an active pending task', 'name': ''},
@@ -2121,7 +2120,7 @@ class TestSweepStaleStatusSnapshotEdgesEnumerationCompleteness:
     def _memory_reading(self, paged) -> MagicMock:
         """A memory service whose enumeration returns one stale edge + *paged*."""
         memory_service = _make_memory_service()
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [
                     {'uuid': 'edge-142', 'fact': self.STALE_FACT, 'name': ''},
@@ -2282,7 +2281,7 @@ class TestSweepStaleStatusSnapshotEdgesEnumerationCompleteness:
             f'The short-circuit is not an error — that is what distinguishes it '
             f'from a failed read, got {stats!r}'
         )
-        memory_service.graphiti.enumerate_all_valid_edges.assert_not_awaited()
+        memory_service.enumerate_valid_edges.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_transport_failure_observes_no_corpus(self):
@@ -2292,7 +2291,7 @@ class TestSweepStaleStatusSnapshotEdgesEnumerationCompleteness:
         apart, which is why the tri-state does not need a fourth value.
         """
         memory_service = _make_memory_service()
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             side_effect=RuntimeError('transient read timeout'),
         )
 
@@ -2367,7 +2366,7 @@ def _make_memory_service_mentioning(edges, paged=None) -> MagicMock:
     never awaited.
     """
     memory_service = _make_memory_service()
-    memory_service.graphiti.enumerate_valid_edges_mentioning = AsyncMock(
+    memory_service.enumerate_valid_edges_mentioning = AsyncMock(
         return_value=(
             {'entity-a': edges},
             paged if paged is not None else complete_paged_read(rows_seen=len(edges)),
@@ -2410,10 +2409,10 @@ class TestSweepStaleStatusSnapshotEdgesForTask:
 
         await self._sweep(memory_service, self._taskmaster_saying({'142': 'done'}), 142)
 
-        memory_service.graphiti.enumerate_valid_edges_mentioning.assert_awaited_once_with(
-            '142', group_id='test_project',
+        memory_service.enumerate_valid_edges_mentioning.assert_awaited_once_with(
+            '142', project_id='test_project',
         )
-        memory_service.graphiti.enumerate_all_valid_edges.assert_not_awaited()
+        memory_service.enumerate_valid_edges.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_the_substring_superset_is_post_filtered_to_the_task(self):
@@ -2497,7 +2496,7 @@ class TestSweepStaleStatusSnapshotEdgesForTask:
     @pytest.mark.asyncio
     async def test_a_failing_narrowed_read_is_swallowed_and_counted(self):
         memory_service = _make_memory_service()
-        memory_service.graphiti.enumerate_valid_edges_mentioning = AsyncMock(
+        memory_service.enumerate_valid_edges_mentioning = AsyncMock(
             side_effect=RuntimeError('falkordb down'),
         )
         taskmaster = self._taskmaster_saying({'142': 'done'})
@@ -2588,10 +2587,10 @@ class _LiveEdgeGraph:
         edges = [edge for edge in self.valid.values() if keep(edge['fact'])]
         return {'entity-a': edges}, complete_paged_read(rows_seen=len(edges))
 
-    async def enumerate_all_valid_edges(self, *, group_id):
+    async def enumerate_valid_edges(self, *, project_id):
         return await self._read(lambda fact: True)
 
-    async def enumerate_valid_edges_mentioning(self, substring, *, group_id):
+    async def enumerate_valid_edges_mentioning(self, substring, *, project_id):
         return await self._read(lambda fact: substring in fact)
 
     async def retire(self, uuid, **_kwargs):
@@ -2620,7 +2619,8 @@ class TestOverlappingSweepsOfOneProject:
     async def test_each_task_gets_exactly_one_superseding_fact(self, sweep_task_ids):
         graph = _LiveEdgeGraph([self.AGGREGATE])
         memory_service = MagicMock()
-        memory_service.graphiti = graph
+        memory_service.enumerate_valid_edges = graph.enumerate_valid_edges
+        memory_service.enumerate_valid_edges_mentioning = graph.enumerate_valid_edges_mentioning
         memory_service.update_edge = AsyncMock(side_effect=graph.retire)
         memory_service.add_memory = AsyncMock()
         taskmaster = _make_taskmaster()
