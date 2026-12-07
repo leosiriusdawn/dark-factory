@@ -267,12 +267,25 @@ class TestAStalledSlotWithALiveClaimant:
         hours = (now - last.timestamp).total_seconds() / 3600
         for fragment in (TID, 'escalated', f'{hours:.1f}h', 'invocation_end (steward)'):
             assert fragment in l1.summary
-        [evidence] = l1.evidence
-        assert RUN in evidence['ref']
-        assert last.timestamp.isoformat() in evidence['observation']
+        silence, newest = l1.evidence
+        assert silence['ref'] == newest['ref'] == f'run_id={RUN}'
+        assert silence['measured_at'] == now.isoformat()
+        assert f'{hours:.1f}h' in silence['observation']
+        assert newest['measured_at'] == last.timestamp.isoformat()
+        assert 'invocation_end (steward)' in newest['observation']
         culprit_line = l1.detail.splitlines()[0]
         assert culprit_line.startswith('Culprit: slot-42 at ')
         assert culprit_line.endswith(' in _workflow_body')
+
+    async def test_a_task_with_no_event_in_the_run_carries_no_newest_event_evidence(self, rig):
+        now = rig.clock.at(_past(DEFAULTS.threshold_secs))
+
+        await rig.detector.run_pass()
+
+        [l1] = rig.pending()
+        [silence] = l1.evidence
+        assert silence['measured_at'] == now.isoformat()
+        assert 'none in this run' in silence['observation']
 
     async def test_each_filing_writes_one_stalled_event_and_its_own_event_keeps_the_alarm_open(self, rig):
         rig.enter_escalated()

@@ -174,17 +174,25 @@ def _hours(secs: float) -> str:
     return f'{secs / 3600:.1f}h'
 
 
-def _evidence(age: ProgressAge, run_id: str, now: datetime) -> EvidenceEntry:
-    newest = (
-        f'newest runs.db event of task {age.task_id}: {_describe(age.last)} at {age.last.timestamp.isoformat()}'
-        if age.last is not None
-        else f'task {age.task_id} has no runs.db event in this run'
-    )
-    return {
-        'observation': f'{newest}; {_hours(age.age_secs)} without one, measured from {age.measured_from.isoformat()}',
+def _evidence(age: ProgressAge, run_id: str, now: datetime) -> tuple[EvidenceEntry, ...]:
+    """The silence measured at *now*, then the task's newest event at its own time when it has one in this run."""
+    ref = f'run_id={run_id}'
+    silence: EvidenceEntry = {
+        'observation': (
+            f'task {age.task_id}: {_hours(age.age_secs)} without a runs.db event, measured from '
+            f'{age.measured_from.isoformat()}; newest: {_describe(age.last)}'
+        ),
         'measured_at': now.isoformat(),
-        'ref': f'run_id={run_id}',
+        'ref': ref,
     }
+    if age.last is None:
+        return (silence,)
+    newest: EvidenceEntry = {
+        'observation': f'newest runs.db event of task {age.task_id}: {_describe(age.last)}',
+        'measured_at': age.last.timestamp.isoformat(),
+        'ref': ref,
+    }
+    return (silence, newest)
 
 
 def _stall_l1(age: ProgressAge, slot: HeldSlot, run_id: str, now: datetime) -> SentinelL1:
@@ -214,7 +222,7 @@ def _stall_l1(age: ProgressAge, slot: HeldSlot, run_id: str, now: datetime) -> S
         suggested_action='investigate_stalled_workflow',
         agent_role=PROGRESS_AGE_ROLE,
         workflow_state=age.phase.value if age.phase is not None else None,
-        evidence=(_evidence(age, run_id, now),),
+        evidence=_evidence(age, run_id, now),
     )
 
 
