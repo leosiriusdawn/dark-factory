@@ -407,6 +407,7 @@ def the_records_dir(outbox: markup_outbox.MarkupOutbox) -> Path:
 class TestDeliveryActsOnlyOnRealOutboxDirectories:
     """The outbox's directories are agent-writable, and Landlock does not bound a symlink's target."""
 
+    @pytest.mark.defect('review:7927:7a3e89998d31')
     @pytest.mark.asyncio
     @pytest.mark.parametrize('link', SYMLINKED_DIRECTORIES)
     async def test_a_symlinked_directory_leaves_its_target_untouched(
@@ -429,6 +430,7 @@ class TestDeliveryActsOnlyOnRealOutboxDirectories:
         assert not escalation_queue_dir(checkout).exists()
         assert any(str(outbox.root) in r.getMessage() for r in error_records(caplog))
 
+    @pytest.mark.defect('review:7927:7a3e89998d31')
     @pytest.mark.asyncio
     async def test_a_records_dir_linked_to_the_queue_cannot_set_a_record_aside(
         self, tmp_path, checkout_and_lane, outbox,
@@ -448,6 +450,7 @@ class TestDeliveryActsOnlyOnRealOutboxDirectories:
         assert snapshot(escalation_queue_dir(checkout)) == before
         assert [e.id for e in pending_under(checkout, SPEC.residue_anchor_task_id)] == [queued.id]
 
+    @pytest.mark.defect('review:7927:7a3e89998d31')
     @pytest.mark.parametrize('directory', [
         pytest.param(the_outbox_root, id='outbox-root-is-a-file'),
         pytest.param(the_records_dir, id='records-dir-is-a-file'),
