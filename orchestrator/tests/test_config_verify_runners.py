@@ -16,6 +16,7 @@ from orchestrator.config import (
     VerifyRunnersDeclaredTwiceError,
     load_config,
 )
+from orchestrator.verify_cancel import HEARTBEAT_INTERVAL_SECS, WATCHDOG_HEARTBEAT_TIMEOUT_SECS
 from orchestrator.verify_host_roster_file import ROSTER_FILE_ENV, RosterFileError
 
 PROJECT = 'p'
@@ -83,13 +84,14 @@ INLINE_LAPTOP = [
 ]
 
 
-def _runner(name: str, *, enabled: bool = True) -> VerifyRunnerConfig:
+def _runner(name: str, *, enabled: bool = True, **fields: object) -> VerifyRunnerConfig:
     return VerifyRunnerConfig(
         name=name,
         ssh_host=f'{name}-ssh',
         git_remote=f'{name}-remote',
         df_checkout_path='/df',
         enabled=enabled,
+        **fields,
     )
 
 
@@ -110,6 +112,31 @@ class TestRunnerNames:
             config.verify_runners = [_runner('dup'), _runner('dup')]
 
         assert config.verify_runners == original
+
+
+class TestWatchdogHeartbeatTimeout:
+    def test_an_unset_leaf_reads_none(self):
+        assert _runner('box').watchdog_heartbeat_timeout_secs is None
+
+    @pytest.mark.parametrize('value', [WATCHDOG_HEARTBEAT_TIMEOUT_SECS, 600])
+    def test_a_window_of_at_least_two_beats_is_accepted_as_a_float(self, value):
+        leaf = _runner('box', watchdog_heartbeat_timeout_secs=value).watchdog_heartbeat_timeout_secs
+
+        assert leaf == float(value)
+        assert isinstance(leaf, float)
+
+    @pytest.mark.parametrize(
+        'value',
+        [0.0, -1.0, HEARTBEAT_INTERVAL_SECS, float('nan'), float('inf')],
+        ids=['zero', 'negative', 'one-beat', 'nan', 'inf'],
+    )
+    def test_a_window_that_would_starve_between_beats_is_refused_naming_the_runner(self, value):
+        with pytest.raises(ValidationError) as caught:
+            _runner('box-w', watchdog_heartbeat_timeout_secs=value)
+
+        message = str(caught.value)
+        assert 'box-w' in message
+        assert repr(value) in message
 
 
 def _write_yaml(tmp_path: Path, name: str, runners: Sequence[Mapping[str, object]] | None = None) -> Path:
