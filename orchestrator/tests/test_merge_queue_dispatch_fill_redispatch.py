@@ -72,7 +72,7 @@ from _merge_lane_fakes import (
     passes,
 )
 from _merge_worker_drive import make_merge_request
-from _orch_helpers import MERGE_RESULT_TIMEOUT, wait_responsive
+from _orch_helpers import MERGE_RESULT_TIMEOUT, STOP_WORKER_JOIN_TIMEOUT, wait_responsive
 from _stacked_repo import rev_parse
 from test_merge_queue_concurrent_verify import (
     _inject_host_allocator,
@@ -893,7 +893,9 @@ async def _hold_head_finalizing(lane: _Lane, task_id: str) -> MergeRequest:
 async def _assert_lane_finishes(lane: _Lane) -> None:
     assert lane.run_task is not None
     try:
-        await asyncio.wait_for(asyncio.shield(lane.run_task), timeout=5.0)
+        await asyncio.wait_for(
+            asyncio.shield(lane.run_task), timeout=STOP_WORKER_JOIN_TIMEOUT,
+        )
     except TimeoutError:
         pytest.fail(
             'the lane never finished after stop(): a loop that outlived '
