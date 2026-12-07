@@ -25,7 +25,7 @@ from _fm_helpers import load_script_module
 
 from fused_memory.config.schema import ConsolidationAutoConfig
 
-pytestmark = [pytest.mark.whole_tree_guard]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.usefixtures('stub_maintenance_backends')]
 
 _ROOT = Path(__file__).resolve().parents[2]
 _SCRIPTS = _ROOT / 'scripts'

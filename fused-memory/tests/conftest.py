@@ -887,6 +887,20 @@ def make_fake_maintenance_service():
 
 
 @pytest.fixture
+def stub_maintenance_backends(monkeypatch):
+    """Replace the backend classes maintenance_stores builds with MagicMock classes.
+
+    For a test that replaces the MemoryService class on its home module and
+    hands the factory a stub config the real backends could not be built
+    from. Returns the (GraphitiBackend, Mem0Backend) class doubles.
+    """
+    graphiti_cls, mem0_cls = MagicMock(name='GraphitiBackend'), MagicMock(name='Mem0Backend')
+    monkeypatch.setattr('fused_memory.maintenance._utils.GraphitiBackend', graphiti_cls)
+    monkeypatch.setattr('fused_memory.maintenance._utils.Mem0Backend', mem0_cls)
+    return graphiti_cls, mem0_cls
+
+
+@pytest.fixture
 def make_fake_maintenance_stores():
     """Factory fixture: callable(mock_cfg, mock_service, *, graphiti=None, mem0=None,
     write_journal=None) -> a stand-in for ``maintenance_stores``.

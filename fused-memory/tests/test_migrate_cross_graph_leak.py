@@ -2185,7 +2185,8 @@ class TestOpenMemoryService:
 
         async with _mod.open_memory_service(args, config) as result:
             memory_service_cls.assert_called_once_with(
-                config, write_journal=ANY, known_projects=ANY, recon_ledger=None,
+                config, graphiti=ANY, mem0=ANY, write_journal=ANY, known_projects=ANY,
+                recon_ledger=None,
             )
             memory_instance.initialize.assert_awaited_once_with()
             backend_cls.assert_not_called()
