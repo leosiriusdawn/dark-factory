@@ -972,6 +972,7 @@ class WorktreeKind(Enum):
     MAIN_SWEEP = '_mainsweep-'
     DRIFT_CHECK = '_driftcheck-'
     MERGE_SCREEN = '_mergescreen-'
+    CULPRIT_SCAN = '_culpritscan-'
 
 
 #: The kinds :meth:`GitOps.ephemeral_worktree` may warm-seed, and the site each
@@ -1049,6 +1050,7 @@ PROTECTED_PREFIXES: dict[str, str] = {
     ScreenLane.MERGER.value: 'merge-screen-lane',
     ScreenLane.CHAIN.value: 'merge-screen-lane',
     WorktreeKind.MERGE_SCREEN.value: 'merge-screen-fallback',
+    WorktreeKind.CULPRIT_SCAN.value: 'merge-culprit-scan',
 }
 
 

@@ -8066,10 +8066,12 @@ async def _provisioned_ephemeral_worktree(
 ) -> AsyncIterator[Path]:
     """``GitOps.ephemeral_worktree``, provisioned before the body runs.
 
-    Every ``WorktreeKind`` is a main-tip kind, so each takes
-    ``_provision_main_tip_worktree``'s policy; a kind that is not would need
-    its own. Provisioning follows any warm seed: the seed fills ``target/``,
-    provisioning fills the venv and ``node_modules``.
+    Every ``WorktreeKind`` passed here is a main-tip kind, so each takes
+    ``_provision_main_tip_worktree``'s policy. ``CULPRIT_SCAN`` is not one:
+    the culprit scan merges into its tree first and then provisions it itself,
+    through ``provision_merge_tree`` (merge_lane/culprit_scan.py). Provisioning
+    follows any warm seed: the seed fills ``target/``, provisioning fills the
+    venv and ``node_modules``.
     """
     async with git_ops.ephemeral_worktree(
         kind, sha, warm_seed=warm_seed,
