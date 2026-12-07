@@ -43,6 +43,7 @@ from fused_memory.models.scope import Scope, resolve_project_id_for_root
 from fused_memory.services import memory_service
 from fused_memory.services.memory_service import (
     MemoryService,
+    StoreInventory,
     _is_rate_limit_or_quota_error,
     _serialize_temporal,
     metadata_row_text,
@@ -8563,8 +8564,11 @@ class TestGetStatusUptime:
         """get_status() returns 'uptime_seconds' as a non-decreasing int."""
         # Override the monotonic baseline so we control the delta precisely
         service._start_monotonic = 1000.0
-        service.graphiti.list_graphs = AsyncMock(return_value=[])
-        service.mem0.list_projects = AsyncMock(return_value=[])
+        # The store listing yields to the event loop, whose scheduler also reads
+        # time.monotonic; an empty inventory keeps the patched clock for uptime alone.
+        service.store_inventory = AsyncMock(return_value=StoreInventory(
+            graph_ids=(), graphiti_error=None, mem0_projects=(), mem0_error=None,
+        ))
 
         with patch('fused_memory.services.memory_service.time.monotonic',
                    side_effect=[1005.4, 1010.9]):

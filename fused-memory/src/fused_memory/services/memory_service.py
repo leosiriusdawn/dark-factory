@@ -10,15 +10,18 @@ import json
 import logging
 import time
 import uuid as uuid_mod
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, NamedTuple, assert_never, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar, assert_never, cast
 
 from graphiti_core.errors import EdgeNotFoundError
 from graphiti_core.nodes import EpisodeType
 
 from fused_memory.backends.episode_toolcall_leak_scan import EpisodeToolcallLeakScan
 from fused_memory.backends.graphiti_client import (
+    DatedEdgeDict,
+    EdgeDict,
     GraphitiBackend,
     ReadCompleteness,
     build_llm_client,
@@ -32,6 +35,7 @@ from fused_memory.backends.mem0_client import (
     Mem0Backend,
     split_managed_metadata,
 )
+from fused_memory.backends.paged_read import PagedRead
 from fused_memory.backends.relates_to_schema import edge_is_active
 from fused_memory.config.schema import (
     FusedMemoryConfig,
@@ -132,6 +136,7 @@ from fused_memory.services.episode_identity import (
     EpisodeIdentityReconciler,
     EpisodeWriteResult,
 )
+from fused_memory.services.id_resolver import IdResolver
 from fused_memory.services.journaled_ops import journaled_op
 from fused_memory.services.mem0_add_outcome import (
     RAISED_MEM0_ADD,
@@ -1711,6 +1716,53 @@ class DescendantScan(NamedTuple):
 
     ids: list[str]
     truncated: bool
+
+
+@dataclass(frozen=True)
+class StoreInventory:
+    """Which stores answered a listing, and what they hold.
+
+    Each store contributes one pair: its listing, or the error that stopped
+    it. Exactly one of each pair is set.
+    """
+
+    graph_ids: tuple[str, ...] | None
+    graphiti_error: str | None
+    mem0_projects: tuple[tuple[str, str], ...] | None
+    mem0_error: str | None
+
+    def __post_init__(self) -> None:
+        for store, listing, error in (
+            ('graphiti', self.graph_ids, self.graphiti_error),
+            ('mem0', self.mem0_projects, self.mem0_error),
+        ):
+            if (listing is None) == (error is None):
+                raise ValueError(
+                    f'StoreInventory {store}: exactly one of listing and error must be set, '
+                    f'got listing={listing!r} error={error!r}'
+                )
+
+
+@dataclass(frozen=True)
+class RemoveEdgesResult:
+    """How many edges a remove_edges call asked for, and how many existed and were removed."""
+
+    requested: int
+    removed: int
+
+
+_T = TypeVar('_T')
+
+
+async def _listed(
+    read: Awaitable[Iterable[_T]], timeout_seconds: float | None,
+) -> tuple[tuple[_T, ...] | None, str | None]:
+    """One store's listing as ``(items, None)``, or ``(None, error)`` when it failed or timed out."""
+    try:
+        async with asyncio.timeout(timeout_seconds):
+            return tuple(await read), None
+    except Exception as exc:
+        return None, str(exc) or type(exc).__name__
 
 
 def _elapsed_ms_since(started: float) -> float:
@@ -7312,6 +7364,79 @@ class MemoryService:
 
         return result
 
+    async def remove_edges(
+        self,
+        uuids: Iterable[str],
+        *,
+        project_id: str,
+        reason: str,
+        _source: str = 'maintenance',
+    ) -> RemoveEdgesResult:
+        """Delete RELATES_TO edges by uuid, journaling one ``remove_edges`` row with *reason*.
+
+        Takes no identity lock, like update_edge. An empty *uuids* touches
+        neither the graph nor the journal.
+        """
+        edge_uuids = list(uuids)
+        if not edge_uuids:
+            return RemoveEdgesResult(requested=0, removed=0)
+        async with self._journaled_op(
+            'remove_edges', {'uuids': edge_uuids, 'reason': reason},
+            source=_source, project_id=project_id,
+        ) as op:
+            removed = await self.graphiti.bulk_remove_edges(edge_uuids, group_id=project_id)
+            op.result_summary = {'requested': len(edge_uuids), 'removed': removed}
+        return RemoveEdgesResult(requested=len(edge_uuids), removed=removed)
+
+    # ------------------------------------------------------------------
+    # Read surface (C7): what in-process consumers read, never which backend
+    # ------------------------------------------------------------------
+
+    async def valid_edges_for_node(
+        self, node_uuid: str, *, project_id: str,
+    ) -> list[DatedEdgeDict]:
+        return await self.graphiti.get_valid_edges_for_node(node_uuid, group_id=project_id)
+
+    async def enumerate_valid_edges(
+        self, *, project_id: str,
+    ) -> tuple[dict[str, list[EdgeDict]], PagedRead]:
+        return await self.graphiti.enumerate_all_valid_edges(group_id=project_id)
+
+    async def enumerate_valid_edges_mentioning(
+        self, needle: str, *, project_id: str,
+    ) -> tuple[dict[str, list[EdgeDict]], PagedRead]:
+        return await self.graphiti.enumerate_valid_edges_mentioning(needle, group_id=project_id)
+
+    async def find_duplicate_entity_nodes(self, name: str, *, project_id: str) -> list[dict]:
+        return await self.graphiti.find_duplicate_entity_nodes(name, group_id=project_id)
+
+    async def list_memories(self, *, project_id: str, limit: int) -> dict[str, Any]:
+        return await self.mem0.get_all(Scope(project_id=project_id), limit=limit)
+
+    async def list_graph_indices(self, *, project_id: str) -> list[dict]:
+        return await self.graphiti.list_indices(group_id=project_id)
+
+    def id_resolver(self) -> IdResolver:
+        """An IdResolver over this service's stores, reading config live per call."""
+        return IdResolver(
+            mem0=self.mem0,
+            graphiti=self.graphiti,
+            tombstones=self.find_mem0_deletion_tombstones,
+            collection_prefix=self.config.mem0.collection_prefix,
+            read_timeout_seconds=self.config.queue.backend_read_timeout_seconds,
+        )
+
+    async def store_inventory(self, *, timeout_seconds: float | None = None) -> StoreInventory:
+        """List both stores concurrently, each under its own optional timeout."""
+        (graph_ids, graphiti_error), (mem0_projects, mem0_error) = await asyncio.gather(
+            _listed(self.graphiti.list_graphs(), timeout_seconds),
+            _listed(self.mem0.list_projects(), timeout_seconds),
+        )
+        return StoreInventory(
+            graph_ids=graph_ids, graphiti_error=graphiti_error,
+            mem0_projects=mem0_projects, mem0_error=mem0_error,
+        )
+
     # ------------------------------------------------------------------
     # Management
     # ------------------------------------------------------------------
@@ -7320,35 +7445,32 @@ class MemoryService:
         """Health check and per-project statistics for both backends."""
         status: dict[str, Any] = {}
 
-        # Graphiti connectivity + project discovery
+        inventory = await self.store_inventory()
+
         graphiti_counts: dict[str, int] = {}
         graphiti_status: dict[str, Any]
-        try:
-            graphs = await self.graphiti.list_graphs()
-            for graph_name in graphs:
+        if inventory.graph_ids is None:
+            graphiti_status = {'connected': False, 'error': inventory.graphiti_error}
+        else:
+            for graph_name in inventory.graph_ids:
                 try:
                     graphiti_counts[graph_name] = await self.graphiti.node_count(graph_name)
                 except Exception:
                     graphiti_counts[graph_name] = -1
             graphiti_status = {'connected': True}
-        except Exception as e:
-            graphiti_status = {'connected': False, 'error': str(e)}
         graphiti_status['server_settings'] = (await self.graphiti.read_server_settings()).to_status()
         status['graphiti'] = graphiti_status
 
-        # Mem0 connectivity + project discovery
         mem0_counts: dict[str, int] = {}
-        try:
-            mem0_projects = await self.mem0.list_projects()
-            for pid, _collection_name in mem0_projects:
+        if inventory.mem0_projects is None:
+            status['mem0'] = {'connected': False, 'error': inventory.mem0_error}
+        else:
+            for pid, _collection_name in inventory.mem0_projects:
                 try:
-                    scope = Scope(project_id=pid)
-                    mem0_counts[pid] = await self.mem0.count(scope)
+                    mem0_counts[pid] = await self.mem0.count(Scope(project_id=pid))
                 except Exception:
                     mem0_counts[pid] = -1
             status['mem0'] = {'connected': True}
-        except Exception as e:
-            status['mem0'] = {'connected': False, 'error': str(e)}
 
         # Merge into per-project dict
         all_project_ids = sorted(set(graphiti_counts) | set(mem0_counts))

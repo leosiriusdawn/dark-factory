@@ -121,7 +121,6 @@ from fused_memory.reconciliation.task_filter import (
 )
 from fused_memory.reconciliation.tree_read_instant import resolve_tree_read_instant
 from fused_memory.server.embedded_uvicorn import EmbeddedUvicornServer, embedded_uvicorn_config
-from fused_memory.services.id_resolver import IdResolver
 from fused_memory.services.live_workflow_detector import (
     Corroboration,
     TaskLiveness,
@@ -2587,9 +2586,9 @@ class ReconciliationHarness:
                 project_id=None,
                 project_root=None,
             ),
-            prefix_resolver=lambda project_id, prefix: IdResolver.for_memory_service(
-                self.memory
-            ).resolve_prefix(project_id, prefix),
+            prefix_resolver=lambda project_id, prefix: self.memory.id_resolver().resolve_prefix(
+                project_id, prefix,
+            ),
             # This store serves every project, so each call is scoped by its
             # stage's X-Escalation-Project header, honoured only for a known project.
             per_call_projects=frozenset(self._known_projects),

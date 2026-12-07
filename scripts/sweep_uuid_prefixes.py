@@ -997,7 +997,6 @@ async def open_live_stores(config_path: str | None, *, mem0_apply: bool) -> Asyn
     """
     from fused_memory.config.schema import FusedMemoryConfig
     from fused_memory.maintenance._utils import maintenance_service
-    from fused_memory.services.id_resolver import IdResolver
     from fused_memory.utils.store_mutation_preflight import assert_store_mutation_allowed
 
     if config_path is not None:
@@ -1006,7 +1005,7 @@ async def open_live_stores(config_path: str | None, *, mem0_apply: bool) -> Asyn
         assert_store_mutation_allowed(operation='sweep_uuid_prefixes --apply --lane mem0')
     async with maintenance_service(config=FusedMemoryConfig()) as (_, memory):
         yield LiveStores(
-            resolve=IdResolver.for_memory_service(memory).resolve_prefix,
+            resolve=memory.id_resolver().resolve_prefix,
             mem0=ServiceMem0Corpus(memory, live_mem0_failures()),
         )
 

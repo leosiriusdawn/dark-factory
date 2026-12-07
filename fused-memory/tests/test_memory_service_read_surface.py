@@ -145,7 +145,7 @@ class TestStoreInventory:
         import asyncio
 
         async def hang():
-            await asyncio.sleep(10)
+            await asyncio.Event().wait()
 
         g.list_graphs = AsyncMock(side_effect=hang)
         m.list_projects = AsyncMock(return_value=[])

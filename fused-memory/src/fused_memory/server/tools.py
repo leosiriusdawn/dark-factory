@@ -745,7 +745,7 @@ def per_use_id_resolver(
     service's CURRENT config, so a hot reload of the Mem0 read timeout or
     collection prefix applies to the next resolution.
     """
-    return lambda: id_resolver or IdResolver.for_memory_service(memory_service)
+    return lambda: id_resolver or memory_service.id_resolver()
 
 
 def per_use_prefix_resolver(
