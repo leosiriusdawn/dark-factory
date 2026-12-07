@@ -101,6 +101,7 @@ SECTION_6_ROWS: dict[int, tuple[str, ...]] = {
         'test_x_prefixed_unknown_key_silent_zero_warnings',
     ),
     27: (
+        f'{_E2E}::test_reloading_the_shipped_config_enforces_the_gate',
         f'{_E2E}::test_a_bare_cancel_under_enforcement_is_refused_and_nothing_is_swept',
         f'{_GATE}::test_a_bare_cancel_of_a_parent_with_live_children_is_undispositioned',
     ),

@@ -37,6 +37,9 @@ from shared.cancel_dispositions import (
     parse_entries,
 )
 
+from fused_memory.config.reload import apply_reload
+from fused_memory.config.schema import FusedMemoryConfig
+
 pytestmark = pytest.mark.medium
 
 _CANCELLER = 'canceller-agent'
@@ -246,3 +249,28 @@ async def test_observe_mode_hands_an_undispositioned_cancel_to_the_backstop(
     [record] = stack.pending_escalations()
     assert record.task_id == parent
     assert [str(row.id) for row in _rows(record)] == [dependent]
+
+
+# Row 27 after the flip: the shipped config, reloaded into a server still in observe mode.
+
+
+@pytest.mark.asyncio
+async def test_reloading_the_shipped_config_enforces_the_gate(build_stack: StackBuilder) -> None:
+    """An operator's reload_config turns a running observe-mode server into an enforcing one.
+
+    ``FusedMemoryConfig()`` re-reads the tracked fused-memory/config/config.yaml, which
+    tests/conftest.py pins CONFIG_PATH at: the file reload_config re-reads."""
+    stack = await build_stack(enforce=False, backstop=True)
+    _orchestrator_live(stack)
+    parent = await stack.seed('pending', 'P')
+    dependent = await stack.seed('pending', 'C2', dependencies=[parent])
+
+    report = apply_reload(stack.config, FusedMemoryConfig())
+    result = await _cancel(stack, parent, agent_id=_CANCELLER)
+    await stack.settle()
+
+    assert report['applied'] == {'cancel_children.enforce': {'old': False, 'new': True}}
+    assert (result['success'], result['error']) == (False, 'cancel_children_undispositioned')
+    assert result['undispositioned'] == [dependent]
+    assert (await stack.read(parent))['status'] == 'pending'
+    assert await stack.journal_rows('cancel_children_would_refuse') == []
