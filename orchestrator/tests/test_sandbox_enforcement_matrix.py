@@ -58,6 +58,7 @@ from orchestrator.agents.write_set import compute_write_set, ensure_sandbox_dirs
 from orchestrator.artifacts import MARKUP_OUTBOX, TaskArtifacts
 from orchestrator.mcp import markup_journal, plan_tools
 from orchestrator.mcp_lifecycle import plan_tools_mcp_server
+from orchestrator.stale_pick_markers import clear_stale_pick_markers
 
 pytestmark = pytest.mark.medium
 
@@ -581,7 +582,7 @@ class TestSandboxEnforcementMatrix:
         assert not target.exists()
         _assert_denied(result, side_effect_verified=True)
 
-    # -- Group 3: git operations (rows 2/6/12) ----------------------------
+    # -- Group 3: git operations (rows 2/6/12/28) -------------------------
 
     def test_row02_worktree_commit_allowed(self, landlock_matrix_scaffold):
         scaffold = landlock_matrix_scaffold
@@ -611,6 +612,50 @@ class TestSandboxEnforcementMatrix:
         )
         for token in noise_tokens:
             assert token not in result.stderr, result.stderr
+
+    def test_row28_sandboxed_rebase_marker_cleared_outside_sandbox(
+        self, landlock_matrix_scaffold,
+    ):
+        scaffold = landlock_matrix_scaffold
+        _git(
+            ['commit', '--author=Picked Author <picked@test.invalid>',
+             '--date=2001-01-01T00:00:00', '-m', 'row28 picked commit'],
+            scaffold.worktree,
+        )
+        (scaffold.main / 'main-1.txt').write_text('main 1\n')
+        _git(['add', 'main-1.txt'], scaffold.main)
+        _git(['commit', '-m', 'row28 main advance 1'], scaffold.main)
+
+        rebase = _run_sandboxed(scaffold, ['git', 'rebase', 'main'])
+        assert rebase.returncode == 0, rebase.stderr
+        verify_marker = ['git', 'rev-parse', '-q', '--verify', 'CHERRY_PICK_HEAD']
+        residue = subprocess.run(
+            verify_marker, cwd=scaffold.worktree, capture_output=True, text=True,
+        )
+        assert residue.returncode == 0, (
+            'a sandboxed replaying rebase no longer leaves CHERRY_PICK_HEAD on '
+            'this host git; the orchestrator-side clear may be retirable (see '
+            'docs/shared-repo-git-maintenance.md, "Pseudo-refs a sandboxed git '
+            'cannot delete")'
+        )
+
+        assert clear_stale_pick_markers(scaffold.worktree) == ('CHERRY_PICK_HEAD',)
+        cleared = subprocess.run(
+            verify_marker, cwd=scaffold.worktree, capture_output=True, text=True,
+        )
+        assert cleared.returncode != 0, cleared.stdout
+
+        (scaffold.worktree / 'after.txt').write_text('after\n')
+        _git(['add', 'after.txt'], scaffold.worktree)
+        commit = _run_sandboxed(scaffold, ['git', 'commit', '-m', 'row28 own commit'])
+        assert commit.returncode == 0, commit.stderr
+        assert _git(['log', '-1', '--format=%an'], scaffold.worktree) == 'Landlock Matrix Test'
+
+        (scaffold.main / 'main-2.txt').write_text('main 2\n')
+        _git(['add', 'main-2.txt'], scaffold.main)
+        _git(['commit', '-m', 'row28 main advance 2'], scaffold.main)
+        merge = _run_sandboxed(scaffold, ['git', 'merge', '--no-edit', 'main'])
+        assert merge.returncode == 0, merge.stderr
 
     # -- Group 4: child-tree + uv-cache (rows 7/8) ------------------------
 
