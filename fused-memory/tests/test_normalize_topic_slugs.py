@@ -49,14 +49,14 @@ from _topic_slug_migration_doubles import (
     task_listing,
     write_boundary_service,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from df_pytest_child_env import workspace_child_env
 
 from fused_memory.maintenance.topic_slug_gates import GateCensus, pair_gate_blocks
 from fused_memory.maintenance.topic_slug_plan import Rename, plan_renames
 from fused_memory.reconciliation.consolidation_gate import GATE_METADATA_KEY
 from fused_memory.utils.store_mutation_preflight import StoreMutationUnavailable
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'normalize_topic_slugs.py'
 
@@ -1787,7 +1787,7 @@ class TestNoLiveCorpusCountIsPinned:
         probe = subprocess.run(
             [sys.executable, '-c', _IMPORT_CLOSURE_PROBE, *sorted(BACKEND_FREE_MODULES)],
             cwd=SCRIPT_PATH.parent.parent, capture_output=True, text=True,
-            check=False, timeout=120,
+            check=False, timeout=120, env=workspace_child_env(),
         )
         assert probe.returncode == 0, probe.stderr
         loaded = set(json.loads(probe.stdout.splitlines()[-1]))

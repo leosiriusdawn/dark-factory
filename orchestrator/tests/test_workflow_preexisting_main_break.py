@@ -365,6 +365,17 @@ class TestInheritedBreakEscalationFiling:
         )
         assert esc.suggested_action == MainHealthNextAction.STEWARD_RERUN_IN_ISOLATION
 
+    def test_inherited_break_l0_carries_the_red_verifys_identity(self, tmp_path: Path) -> None:
+        workflow, queue = _make_workflow_with_queue(tmp_path)
+
+        _block_at_the_verify_call_site(workflow)
+
+        [esc] = queue.get_by_task(workflow.task_id, level=0)
+        assert esc.verify_failure == {
+            'category': COMPILE_ERROR_RESULT.category,
+            'cause_hint': COMPILE_ERROR_RESULT.cause_hint,
+        }
+
 
 class TestCrossTaskInheritedBreakDedup:
     """Step-15 / test-expectation #4: N tasks with same (category, cause_hint, main_sha)

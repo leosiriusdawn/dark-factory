@@ -24,9 +24,8 @@ from shared.governed_exceptions import (
     governed_exceptions,
 )
 from shared.task_metadata import _BLESSED_METADATA_KEYS
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -128,7 +127,9 @@ BLESSED_TASK_METADATA_KEYS = governed_exceptions(
         'merge_phase_liveness': Policy('inv12-task-metadata-blessed-keys'),
         'predicate_recheck': Policy('inv12-task-metadata-blessed-keys'),
         'predicate_verdict': Policy('inv12-task-metadata-blessed-keys'),
+        'ptodo_fingerprints': Policy('inv12-task-metadata-blessed-keys'),
         'pure_gate_from': Policy('inv12-task-metadata-blessed-keys'),
+        'review_suggestions_not_filed': Policy('inv12-task-metadata-blessed-keys'),
         'superseded_by': Policy('inv12-task-metadata-blessed-keys'),
         'trigger_chain': Policy('inv12-task-metadata-blessed-keys'),
     },

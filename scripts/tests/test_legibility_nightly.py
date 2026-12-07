@@ -56,9 +56,8 @@ from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
 from shared.cli_invoke import resolve_claude_binary
 from shared.testing_mcp_stub import StubMcpServer
 from shared.testing_sockets import refused_port
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 # ---------------------------------------------------------------------------
 # Shared test fixtures

@@ -49,7 +49,6 @@ from collections.abc import Callable
 
 import pytest
 from git_listing import git, tracked_files
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shell_logical_lines import logical_lines
 from systemd_unit_invariants import (
     EXEC_START_PREFIX,
@@ -59,7 +58,7 @@ from systemd_unit_invariants import (
     logical_exec_start,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 
@@ -76,6 +75,7 @@ _EXPECTED_UV_RUN_UNITS = frozenset(
         "scripts/client-feed-filer.service.template",
         "scripts/client-feed.service.template",
         "scripts/dashboard.service.template",
+        "scripts/declared-files-remap.service",
         "scripts/exception-owner-sweep.service",
         "scripts/fused-memory-duplicate-audit.service",
         "scripts/fused-memory-flag-marker-sweep.service",
@@ -98,6 +98,7 @@ _EXPECTED_UV_RUN_UNITS = frozenset(
         "scripts/orchestrator-stream-touch.service",
         "scripts/return-brief.service",
         "scripts/timeout-headroom-selfcheck.service",
+        "scripts/transcript-retention-sweep.service",
         "scripts/transcript-secret-sweep.laptop.conf",
         "scripts/transcript-secret-sweep.service",
     }
@@ -111,6 +112,7 @@ _EXPECTED_UV_RUN_SCRIPTS = frozenset(
         "scripts/check_dashboard_payload_budgets.sh",
         "scripts/check_sandbox_soak.sh",
         "scripts/check_write_triage_flip_preconditions.sh",
+        "scripts/declared-files-remap.sh",
         "scripts/deploy/install_laptop_transcript_secret_sweep.sh",
         "scripts/eval_bootstrap_smoke.sh",
         "scripts/exception-owner-sweep.sh",
@@ -119,9 +121,11 @@ _EXPECTED_UV_RUN_SCRIPTS = frozenset(
         "scripts/fused-memory-flag-marker-sweep.sh",
         "scripts/fused-memory-link-heal.sh",
         "scripts/fused-memory-memory-eval.sh",
+        "scripts/install-declared-files-remap-timer.sh",
         "scripts/install-exception-owner-sweep-timer.sh",
         "scripts/install-lock-charter-drift-check-timer.sh",
         "scripts/install-timeout-headroom-selfcheck-timer.sh",
+        "scripts/install-transcript-retention-sweep-timer.sh",
         "scripts/legibility/install-transcript-check-timer.sh",
         "scripts/legibility/install-trickle-health-timer.sh",
         "scripts/legibility/install-trickle-timer.sh",
@@ -131,6 +135,7 @@ _EXPECTED_UV_RUN_SCRIPTS = frozenset(
         "scripts/rerun_cap_tainted.sh",
         "scripts/return-brief.sh",
         "scripts/timeout-headroom-selfcheck.sh",
+        "scripts/transcript-retention-sweep.sh",
         "scripts/transcript-secret-sweep.sh",
     }
 )

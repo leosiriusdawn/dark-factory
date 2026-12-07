@@ -35,9 +35,8 @@ import types
 from collections.abc import Callable, Mapping
 
 import pytest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 SCRIPTS_DIR = pathlib.Path(__file__).parents[2] / "scripts"
 
@@ -358,6 +357,7 @@ FM_CLEAN = _fm_unit(
 )
 FM_DRIFTED = _fm_unit(("Restart=on-failure", "RestartSec=5", FM_EXEC_START_PRE))
 FM_TEMPLATE_DRIFTED = FM_CLEAN.replace("WatchdogSec=120\n", "")
+FM_PROJECT_HOOK = '[Service]\nEnvironment="FUSED_MEMORY_PREDONE_HOOK_GOLDEN=/srv/golden/hook --task {id}"\n'
 
 
 def _fused_memory(
@@ -366,6 +366,7 @@ def _fused_memory(
     installed: str | None = FM_CLEAN,
     template: str | None = FM_CLEAN,
     dropin: bool = False,
+    project_hook: bool = False,
 ) -> Invocation:
     installed_path = tmp_path / "installed" / "fused-memory.service"
     template_path = tmp_path / "repo" / "fused-memory.service.template"
@@ -375,6 +376,8 @@ def _fused_memory(
         _write(template_path, template)
     if dropin:
         _write(installed_path.parent / "fused-memory.service.d" / "override.conf", DROPIN_TEXT)
+    if project_hook:
+        _write(installed_path.parent / "fused-memory.service.d" / "predone-hook-golden.conf", FM_PROJECT_HOOK)
     argv = ("--installed", str(installed_path), "--template", str(template_path))
     return Invocation("check_fused_memory_unit_parity", argv)
 
@@ -385,6 +388,7 @@ FUSED_MEMORY_SCENARIOS: dict[str, Callable[[pathlib.Path], Invocation]] = {
     "drift": lambda tmp: _fused_memory(tmp, installed=FM_DRIFTED),
     "override": lambda tmp: _fused_memory(tmp, dropin=True),
     "override+drift": lambda tmp: _fused_memory(tmp, installed=FM_DRIFTED, dropin=True),
+    "project-hook": lambda tmp: _fused_memory(tmp, project_hook=True),
     "template-missing": lambda tmp: _fused_memory(tmp, template=None),
     "template-drift": lambda tmp: _fused_memory(tmp, template=FM_TEMPLATE_DRIFTED),
 }
@@ -531,6 +535,14 @@ GOLDENS: dict[str, tuple[int, str, str]] = {
     'fused-memory/parity': (
         0,
         (
+            '[fused_memory_unit_parity] [ok] <TMP>/installed/fused-memory.service: parity — all required directives present.\n'
+        ),
+        "",
+    ),
+    'fused-memory/project-hook': (
+        0,
+        (
+            '[fused_memory_unit_parity] [known-dropin] <TMP>/installed/fused-memory.service.d/predone-hook-golden.conf: project-owned pre-done hook, sets only FUSED_MEMORY_PREDONE_HOOK_GOLDEN\n'
             '[fused_memory_unit_parity] [ok] <TMP>/installed/fused-memory.service: parity — all required directives present.\n'
         ),
         "",
@@ -821,7 +833,13 @@ def test_every_output_line_carries_the_tag_consumers_grep_for(
 LADDER: dict[str, tuple[int, tuple[str, ...]]] = {
     "parity": (
         0,
-        ("dashboard/parity", "orchestrator/parity", "lms/parity", "fused-memory/parity"),
+        (
+            "dashboard/parity",
+            "orchestrator/parity",
+            "lms/parity",
+            "fused-memory/parity",
+            "fused-memory/project-hook",
+        ),
     ),
     "absent-only": (
         2,

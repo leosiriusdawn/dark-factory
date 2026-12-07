@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from orchestrator.verify_categories import FailureCategory
+from orchestrator.verify_categories import FailureCategory, IncompleteRunCause
 from orchestrator.verify_classify import classify_failure
 from orchestrator.verify_cmd import ToolKind
 from orchestrator.verify_event_channel import (
@@ -288,6 +288,110 @@ def test_complete_run_with_no_failures_gives_empty() -> None:
     producer = run_start() + run_finish(failed=[], failures=0)
 
     assert parse(header('V') + producer).failed_run_all_members() == []
+
+
+# (h) did the run_all run complete? -------------------------------------------
+
+
+def member_finish(member: str, rc: int, attempt: int = 1) -> bytes:
+    verdict = 'PASS' if rc == 0 else 'FAIL'
+    return record(
+        event='member_finish', member=member, attempt=attempt, rc=rc, verdict=verdict,
+        duration_ms=1, fail_detail=[], fail_detail_omitted=0,
+    )
+
+
+@pytest.mark.parametrize('rc', [124, 137], ids=['term', 'kill'])
+def test_every_failed_member_killed_is_member_killed(rc: int) -> None:
+    producer = (
+        run_start() + member_finish('a.sh', rc) + member_finish('b.sh', 0)
+        + run_finish(failed=['a.sh'])
+    )
+
+    assert parse(header('V') + producer).incomplete_run_cause() is (
+        IncompleteRunCause.MEMBER_KILLED
+    )
+
+
+def test_one_completed_failure_beside_a_killed_member_is_a_verdict() -> None:
+    producer = (
+        run_start() + member_finish('a.sh', 124) + member_finish('b.sh', 1)
+        + run_finish(failed=['a.sh', 'b.sh'])
+    )
+
+    assert parse(header('V') + producer).incomplete_run_cause() is None
+
+
+@pytest.mark.defect('followup:11000:esc-11000-3-member-killed-truncated')
+@pytest.mark.parametrize(
+    'producer',
+    [
+        pytest.param(
+            run_start() + member_finish('a.sh', 124)
+            + run_finish(failed=['a.sh'], names_omitted=1),
+            id='names-omitted',
+        ),
+        pytest.param(
+            run_start() + member_finish('a.sh', 124)
+            + run_finish(failed=['a.sh'], interrupted=None),
+            id='interrupted-null',
+        ),
+        pytest.param(
+            run_start() + member_finish('a.sh', 124) + run_finish(failed=['a.sh'])
+            + run_start() + member_finish('a.sh', 124)
+            + run_finish(failed=['a.sh'], names_omitted=1),
+            id='one-of-two-runs-truncated',
+        ),
+        pytest.param(
+            member_finish('a.sh', 124) + run_finish(failed=['a.sh']),
+            id='run-finish-without-start',
+        ),
+    ],
+)
+def test_a_truncated_failed_list_never_claims_member_killed(producer: bytes) -> None:
+    assert parse(header('V') + producer).incomplete_run_cause() is None
+
+
+def test_the_last_attempt_decides_whether_a_member_finished() -> None:
+    producer = (
+        run_start()
+        + member_finish('a.sh', 124, attempt=1) + member_finish('a.sh', 1, attempt=2)
+        + run_finish(failed=['a.sh'])
+    )
+
+    assert parse(header('V') + producer).incomplete_run_cause() is None
+
+
+@pytest.mark.parametrize(
+    'producer',
+    [
+        pytest.param(run_start(), id='run-start-without-finish'),
+        pytest.param(run_start() + run_finish(interrupted=True), id='interrupted-finish'),
+    ],
+)
+def test_an_unfinished_or_interrupted_run_is_run_interrupted(producer: bytes) -> None:
+    assert parse(header('V') + producer).incomplete_run_cause() is (
+        IncompleteRunCause.RUN_INTERRUPTED
+    )
+
+
+@pytest.mark.parametrize(
+    'data',
+    [
+        pytest.param(
+            header('V') + run_start() + member_finish('a.sh', 1) + run_finish(failed=['a.sh']),
+            id='failures-all-exited-1',
+        ),
+        pytest.param(header('V'), id='no-run_all-records'),
+        pytest.param(
+            header('OTHER') + run_start() + member_finish('a.sh', 124)
+            + run_finish(failed=['a.sh']),
+            id='absent-channel',
+        ),
+    ],
+)
+def test_a_completed_or_absent_run_has_no_incomplete_cause(data: bytes) -> None:
+    assert parse(data).incomplete_run_cause() is None
 
 
 # allocator: VerifyEventLog / allocate_verify_event_log -----------------------

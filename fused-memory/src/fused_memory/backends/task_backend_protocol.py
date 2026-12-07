@@ -27,6 +27,7 @@ from fused_memory.backends.task_backend_types import (
     SetTaskStatusResult,
     StatusWriteNotPersistedResult,
     TaskFactsRow,
+    TaskPageResult,
     UpdateTaskResult,
     ValidateDependenciesResult,
 )
@@ -74,6 +75,17 @@ class TaskBackendProtocol(Protocol):
         """``fields`` projects each row; the contract is ``fused_memory/backends/task_projection.py``."""
         ...
 
+    async def get_task_page(
+        self, project_root: str, tag: str | None = None,
+        statuses: list[str] | None = None,
+        fields: Sequence[str] | None = None,
+        *,
+        limit: int,
+        offset: int,
+    ) -> TaskPageResult:
+        """One window of ``get_tasks``' rows plus their total; the statement is ``fused_memory/backends/task_rows_sql.py``."""
+        ...
+
     async def get_task(
         self, task_id: str, project_root: str, tag: str | None = None
     ) -> dict: ...
@@ -101,6 +113,12 @@ class TaskBackendProtocol(Protocol):
         ids: list[str] | None = None,
     ) -> dict[str, str]:
         """Return ``{id_str: status_str}`` without decoding metadata columns."""
+        ...
+
+    async def get_status_counts(
+        self, project_root: str, tag: str | None = None,
+    ) -> dict[str, int]:
+        """Return ``{status: n}`` per-status task counts from one read; ``NULL`` counts as ``'unknown'``."""
         ...
 
     async def get_task_facts(

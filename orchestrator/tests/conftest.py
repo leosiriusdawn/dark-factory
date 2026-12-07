@@ -26,7 +26,8 @@ from _live_mcp_guard import (
     assert_no_live_attempts,
     install_live_mcp_guard,
 )
-from _tree_pass_workers import TreePass, pass_requested_by
+from _tree_pass_workers import TreePass, tree_pass_for
+from _tree_scan import builder_first
 
 # Repo root of this worktree.  Also used by the autouse ``_isolate_orch_config``
 # fixture to pin ``ORCH_CONFIG_PATH`` at the canonical top-level
@@ -44,6 +45,7 @@ from _tree_pass_workers import TreePass, pass_requested_by
 if str(REPO_ROOT := Path(__file__).resolve().parents[2]) not in sys.path:
     sys.path.append(str(REPO_ROOT))
 
+from df_pytest_cost_class import arm_cost_class_enforcement
 from df_pytest_isolation import (
     arm_fleet_dir_isolation,
     arm_leaked_drain_process_guard,
@@ -51,6 +53,7 @@ from df_pytest_isolation import (
     arm_usage_gate_sweep_confinement,
     reject_unsafe_basetemp,
 )
+from df_verify_cache_plugin import arm_verify_cache_plugin
 
 # Insert this worktree's src directories at the front of sys.path so that
 # `import orchestrator` and `import shared` load the local (possibly modified)
@@ -109,6 +112,7 @@ from orchestrator.config import (  # noqa: E402
     OrchestratorConfig,
     ReviewConfig,
     SandboxConfig,
+    TaskMetaGcConfig,
 )
 from orchestrator.merge_lane import worker  # noqa: E402
 
@@ -311,16 +315,15 @@ def pristine_repo_templates(
 
 @pytest.fixture(scope='session')
 def tree_pass(request: pytest.FixtureRequest) -> TreePass:
-    """The one streaming whole-tree pass every ``TREE_ANALYSES`` consumer shares.
+    """The one streaming whole-tree pass every ``TREE_ANALYSES`` consumer shares, kept in the config stash.
 
-    LAZY: only a worker that runs a consumer pays for it, and that cost is
-    billed to the first consumer item it runs, which is why every consumer
-    carries the whole-tree family mark.  NOT prebuilt at collection time
-    (unlike shared/tests/session_prebuild.py): every xdist worker collects
-    every item, so a prebuild would make every worker parse.  ``_tree_scan``
-    holds the mechanism; ``_tree_pass_workers`` runs it in worker processes.
+    Billed to ``test_tree_pass_build.py``, which :func:`pytest_collection_modifyitems`
+    puts first; a run without it bills its first consumer for a pass over the
+    selected modules only, at the default ceiling.  NOT prebuilt at collection
+    time: every xdist worker collects every item, so a prebuild would make
+    every worker parse.  ``_tree_pass_workers`` runs it in worker processes.
     """
-    return pass_requested_by(request.session.items)
+    return tree_pass_for(request.config, request.session.items)
 
 
 @pytest.fixture
@@ -637,6 +640,12 @@ def df_warm_lane_script_dir(monkeypatch, tmp_path: Path):
     return _pin
 
 
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Put the shared tree pass's builder first, so it is the one item billed the pass."""
+    items[:] = builder_first(items)
+
+
 def pytest_configure(config: pytest.Config) -> None:
     """Refuse an unsafe ``--basetemp``, arm the suite-wide defences, register plugins and markers.
 
@@ -664,6 +673,8 @@ def pytest_configure(config: pytest.Config) -> None:
     """
     reject_unsafe_basetemp(config)
     arm_test_root_isolation(config)
+    arm_cost_class_enforcement(config)
+    arm_verify_cache_plugin(config)
     arm_fleet_dir_isolation(config)
     arm_leaked_drain_process_guard(config)
     from shared import usage_gate
@@ -1126,6 +1137,8 @@ def make_steward(tmp_path: Path):
       - ``timeouts.steward`` / ``steward_completion_timeout`` — the
         spawn/completion-timeout path
       - ``fused_memory.url`` / ``fused_memory.project_id``
+      - ``strict_mcp_config`` = False, the code default (unassigned, a truthy
+        Mock would reach the dispatch kwargs through ``invocation_scope``)
       - ``stamp_stock_routing_config(config)`` — real ``routing.*`` containers, so
         anything NOT patching the invoke seam reaches the real ``resolve_route``
         (which does membership/dict ops a bare ``MagicMock`` cannot satisfy)
@@ -1202,9 +1215,11 @@ def make_steward(tmp_path: Path):
         config.escalation.host = '127.0.0.1'
         config.escalation.port = 8100
         config.timeouts.steward = 1800.0
+        config.timeouts.triage = 300.0
         config.steward_completion_timeout = 300.0
         config.fused_memory.url = 'http://localhost:8002'
         config.fused_memory.project_id = 'dark_factory'
+        config.strict_mcp_config = False
         # Real routing.* containers: anything not patching the invoke seam reaches
         # the real resolve_route, which does membership/dict ops a bare MagicMock
         # child cannot satisfy.  Stock values => byte-equivalent role_default routes.
@@ -1364,6 +1379,10 @@ def mock_orch_config(tmp_path: Path) -> MagicMock:
     # asyncio.sleep() argument instead of a MagicMock crash.
     config.warm_lane_gc_enabled = False
     config.warm_lane_gc_interval_secs = 600.0
+    config.ptodo_liveness_sweep_enabled = False
+    config.ptodo_liveness_sweep_interval_secs = 21600.0
+    # Disabled like warm-lane-gc; a real model so its interval is a float (task 3159).
+    config.task_meta_gc = TaskMetaGcConfig(enabled=False)
     # Gates both the deterministic recon sweep and the scheduled-deploy
     # settler, which share this interval.
     config.deterministic_recon_sweep_enabled = False

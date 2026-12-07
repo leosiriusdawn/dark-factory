@@ -149,10 +149,7 @@ def _raw_args(cypher: str, params: dict[str, Any] | None) -> tuple[Any, ...]:
 class FalkorGraphAccess(GraphAccess):
     """The production provider: each group's graph from the driver's one connection.
 
-    graphiti_core annotates ``FalkorDriver._get_graph`` as returning falkordb's
-    synchronous ``Graph``, although the asyncio connection returns an
-    ``AsyncGraph``; task 9189 resolves the graph through
-    ``driver.client.select_graph`` instead and drops the suppression below.
+    Each group's graph comes from that connection's ``client.select_graph``.
     """
 
     __slots__ = ('_driver', '_read_budget_s', '_write_budget_s')
@@ -166,7 +163,7 @@ class FalkorGraphAccess(GraphAccess):
 
     def graph(self, group_id: str) -> GraphHandle:
         return BudgetedGraph(
-            self._driver._get_graph(group_id),  # pyright: ignore[reportArgumentType]  # debt: task 9189
+            self._driver.client.select_graph(group_id),
             name=group_id,
             read_budget_s=self._read_budget_s,
             write_budget_s=self._write_budget_s,

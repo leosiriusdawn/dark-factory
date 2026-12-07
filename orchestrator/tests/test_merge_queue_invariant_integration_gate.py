@@ -134,6 +134,8 @@ from orchestrator.merge_lane.worker import (
 )
 from orchestrator.verify_runner import RunnerUnavailable
 
+pytestmark = pytest.mark.medium
+
 _STOP_TIMEOUT = 30.0
 
 #: Poll ceiling for a state the lane reaches on its own (a verify entering, a
@@ -1133,12 +1135,13 @@ class TestB8MidPipelineCensus:
             )
 
             # ── Let the cascade run to completion (mirrors Row 1) ───────────
+            # N's red is delivered before N+1 answers: a green N+1, whose tree
+            # contains N, would otherwise adopt N (task 10995).
             head_gate.set()
-            follower_release.set()
-
             outcome_a = await wait_responsive(
                 req_a.result, label='b8-a (N, head) outcome after the mid-pipeline sample',
             )
+            follower_release.set()
             outcome_b = await wait_responsive(
                 req_b.result, label='b8-b (N+1, remote) outcome after cascade re-merge',
             )

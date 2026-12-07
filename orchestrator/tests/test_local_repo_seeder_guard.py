@@ -22,30 +22,23 @@ from _tree_scan import (
     TreePass,
     python_files,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-# The family mark and shared group: shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_SCAN_TEST_TIMEOUT, _tree_scan.py.
+# The family marker and shared group: shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_GUARD_MARKER, _tree_scan.py.
 pytestmark = [
-    pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),
+    pytest.mark.whole_tree_guard,
     pytest.mark.xdist_group(TREE_PASS_XDIST_GROUP),
+    pytest.mark.medium,
 ]
 
 _NOT_YET_MIGRATED = frozenset({
     '_verify_merge_cli_fixtures.py',  # debt: task 11025
-    'test_atomic_train_merge.py',
-    'test_create_merge_worktree_retry.py',
     'test_deterministic_provenance_wire_e2e.py',  # debt: task 11025
     'test_dry_run_unblock.py',  # debt: task 11026
-    'test_git_repo_isolation_guard.py',
     'test_reopen_sticks_e2e.py',  # debt: task 11025
     'test_roles_ancestry_check.py',  # debt: task 11025
     'test_roles_staging_command.py',  # debt: task 11026
     'test_scheduler_park_owner_state.py',  # debt: task 11026
-    'test_session_hooks_install.py',
-    'test_train_integration.py',
     'test_verify_events_units.py',  # debt: task 11025
-    'test_verify_scope_inversion_boundary.py',
-    'test_workflow.py',
 })
 
 

@@ -366,9 +366,10 @@ def ensure_sandbox_dirs(write_set: WriteSet) -> list[Path]:
 
     ``compute_write_set`` is intentionally PURE (no makedirs — pinned by
     ``test_purity_no_makedirs_side_effect``), yet neither backend can grant a
-    nonexistent writable path: bwrap ``build_bwrap_command`` binds a writable
-    extra only if it is an existing file or dir (sandbox.py), and landlock
-    ``_add_path`` skips any other path (landlock_exec.py). Both merely warn and
+    nonexistent writable path: bwrap binds a writable extra only if it is an
+    existing file or dir (``shared/src/shared/sandbox/bwrap.py::build_bwrap_command``),
+    and landlock skips any other path
+    (``shared/src/shared/sandbox/landlock_exec.py::_add_path``). Both merely warn and
     drop the grant. The agent cannot create these dirs from inside either,
     because their parents ``~/.claude``, ``~/.cache`` and the main checkout's
     ``data/`` (for ``markup_guard_journal``) are read-only under both

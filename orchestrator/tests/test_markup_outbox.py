@@ -28,6 +28,8 @@ from shared.project_layout import escalation_queue_dir
 
 from orchestrator.mcp import markup_outbox, plan_tools
 
+pytestmark = pytest.mark.medium
+
 SPEC = plan_tools.MARKUP_SINK_SPEC
 SUBJECT = 'T'
 OUTBOX_LOGGER = 'orchestrator.mcp.markup_outbox'

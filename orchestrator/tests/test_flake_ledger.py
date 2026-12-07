@@ -1739,10 +1739,10 @@ class TestDebtContext:
         with pytest.raises(dataclasses.FrozenInstanceError):
             cast(Any, _lane_context()).command = 'other'
 
-    def test_debt_trigger_has_exactly_two_members(self) -> None:
+    def test_debt_trigger_has_exactly_three_members(self) -> None:
         from orchestrator.flake_ledger import DebtTrigger
 
-        assert {t.value for t in DebtTrigger} == {'cleared', 'recovered'}
+        assert {t.value for t in DebtTrigger} == {'cleared', 'recovered', 'reported_chronic'}
 
     def test_only_the_call_site_and_the_trigger_are_required(self) -> None:
         from orchestrator.flake_ledger import DebtContext, DebtTrigger, FlakeCallSite
@@ -2094,6 +2094,131 @@ class TestBuildDeflakeTaskArguments:
         build_deflake_task_arguments(_debt_row(), _lane_context())
 
         assert opened == []
+
+    @pytest.mark.parametrize('offline_lane', [False, True], ids=['merge-gate', 'offline-lane'])
+    def test_the_reader_names_the_test_the_writer_filed(self, offline_lane) -> None:
+        """``debt_test_of`` reads back exactly the debt ``build_deflake_task_arguments``
+        filed, so the ledger's writer and reader agree on which task the ledger owns."""
+        from orchestrator.flake_ledger import build_deflake_task_arguments, debt_test_of
+
+        row = _debt_row()
+        context = _lane_context() if offline_lane else None
+        metadata = build_deflake_task_arguments(row, context)['metadata']
+
+        assert debt_test_of(metadata) == row.test_id
+
+    @pytest.mark.parametrize(
+        'metadata',
+        [{}, {'flake_debt_test': ''}, {'flake_debt_test': 7}, {'flake_debt_test': ['x']}],
+        ids=['absent', 'empty', 'int', 'list'],
+    )
+    def test_a_task_the_ledger_did_not_file_owns_no_debt(self, metadata) -> None:
+        from orchestrator.flake_ledger import debt_test_of
+
+        assert debt_test_of(metadata) is None
+
+
+_CHRONIC_HEAD = '7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e0d9c8b'
+_CHRONIC_LINE = (
+    'reify run_all.sh: chronic flaky member test_reify_member.sh '
+    '(flaky in 4 of last 20 recorded runs)'
+)
+
+
+def _chronic_context():
+    """The context a reify chronic-flaky WARNING line hands ``open_debt``."""
+    from orchestrator.flake_ledger import (
+        DebtContext,
+        DebtTrigger,
+        EvidenceKind,
+        FlakeCallSite,
+        RecentOccurrence,
+    )
+
+    return DebtContext(
+        call_site=FlakeCallSite.chronic_marker,
+        trigger=DebtTrigger.reported_chronic,
+        heads=(_CHRONIC_HEAD,),
+        evidence=(
+            RecentOccurrence(
+                pass_id=None, head=_CHRONIC_HEAD, kind=EvidenceKind.failed,
+                first_line=_CHRONIC_LINE,
+            ),
+        ),
+    )
+
+
+class TestChronicMarkerDeflakeText:
+    """A chronic-marker debt's de-flake task is worded for reify's retry, not for a
+    merge-gate suppression the gate never performed (plans/flake-ledger-prd.md §5.10).
+    SYNC-ONLY CLASS."""
+
+    def test_the_title_names_reify_as_the_reporter(self) -> None:
+        from orchestrator.flake_ledger import build_deflake_task_arguments
+
+        row = _debt_row(test_id='test_reify_member.sh', open_count=2)
+        title = build_deflake_task_arguments(row, _chronic_context())['title']
+
+        assert title == (
+            f'Flake debt: {row.test_id} — reported chronic by reify run_all.sh, '
+            f'cycle {row.open_count}'
+        )
+        scanned = title.replace(row.test_id, '').lower()
+        for word in TestBuildDeflakeTaskArguments.REMEDY_WORDS:
+            assert word not in scanned, word
+
+    def test_the_description_carries_the_evidence_and_the_constraints(self) -> None:
+        from orchestrator.flake_ledger import (
+            NEVER_WIDEN_A_TIMEOUT,
+            RESPONSIBILITY_FIX_ROOT_DEFECT,
+            RESPONSIBILITY_KEEP_NODE_ID_STABLE,
+            build_deflake_task_arguments,
+        )
+
+        row = _debt_row(test_id='test_reify_member.sh')
+        description = build_deflake_task_arguments(row, _chronic_context())['description']
+
+        for text in (
+            _CHRONIC_LINE,
+            row.test_id,
+            NEVER_WIDEN_A_TIMEOUT,
+            RESPONSIBILITY_FIX_ROOT_DEFECT,
+            RESPONSIBILITY_KEEP_NODE_ID_STABLE,
+        ):
+            assert text in description, text
+
+    def test_the_description_makes_no_merge_gate_suppression_claim(self) -> None:
+        from orchestrator.flake_ledger import build_deflake_task_arguments
+
+        description = build_deflake_task_arguments(
+            _debt_row(test_id='test_reify_member.sh'), _chronic_context(),
+        )['description']
+
+        assert 'SUPPRESSED the red' not in description
+        assert 'merge landed' not in description
+
+    def test_the_metadata_names_the_call_site_and_the_trigger(self) -> None:
+        from orchestrator.flake_ledger import (
+            DEBT_CALL_SITE_KEY,
+            DEBT_TRIGGER_KEY,
+            build_deflake_task_arguments,
+        )
+
+        args = build_deflake_task_arguments(
+            _debt_row(test_id='test_reify_member.sh'), _chronic_context(),
+        )
+
+        assert args['metadata'][DEBT_CALL_SITE_KEY] == 'chronic_marker'
+        assert args['metadata'][DEBT_TRIGGER_KEY] == 'reported_chronic'
+        assert (args['priority'], args['planning_mode']) == ('medium', True)
+
+    def test_the_context_round_trips_through_the_due_list_codec(self) -> None:
+        from orchestrator.flake_ledger import debt_context_from_json, debt_context_to_json
+
+        ctx = _chronic_context()
+
+        assert debt_context_from_json(debt_context_to_json(ctx)) == ctx
+
 
 def _task(task_id: str, status: str | None = 'deferred', combined: bool = False) -> SubmittedTask:
     """A planning-mode ``submit_task`` outcome: the task, created ``deferred``."""
@@ -4447,12 +4572,9 @@ class TestOpenDebtInvariantDegrades:
     the merge queue: a ledger failure must never fail a verify or a merge.  Every case
     below degrades to an honest value and logs LOUDLY with ``exc_info``.
 
-    The DIRECTION of the failure matters as much as the fact of it.  Unlike
-    ``chronic_flake._has_open_dedup_match``, which fails OPEN towards filing, an
-    unreadable status here must NOT file: there, a duplicate is bounded by
-    ``FilingLedger``'s multi-day per-test rate limit; here there is no rate limit, so a
-    transient MCP outage during a suppression burst would file one duplicate per
-    suppression.  And INV-3 says corroborate BEFORE acting — an unreadable status is not
+    The DIRECTION of the failure matters as much as the fact of it.  An unreadable
+    status must NOT file: there is no rate limit here, so a transient MCP outage during
+    a suppression burst would file one duplicate per suppression.  And INV-3 says corroborate BEFORE acting — an unreadable status is not
     evidence the owner went terminal, so filing on it is acting on a FAILED
     corroboration.  A missed filing is cheaply recoverable (the next suppression of the
     same test retries); a duplicate task tree is not.

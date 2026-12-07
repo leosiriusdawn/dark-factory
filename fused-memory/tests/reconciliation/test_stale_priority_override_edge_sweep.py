@@ -59,6 +59,8 @@ from fused_memory.reconciliation.stale_priority_override_edge_sweep import (
     sweep_stale_priority_override_edges,
 )
 
+pytestmark = pytest.mark.medium
+
 
 def _make_memory_service() -> MagicMock:
     """MagicMock memory_service with an AsyncMock
@@ -275,7 +277,7 @@ class TestExtractPriorityOverrideTaskId:
 class TestIsTtlOverrideFact:
     """is_ttl_override_fact(fact) is True iff BOTH the "priority override"
     phrase AND a "TTL" token are present (either order, separator-tolerant),
-    mirroring memory_service._PRIORITY_OVERRIDE_TTL_FACT_RE. Requiring both
+    mirroring episode_identity._PRIORITY_OVERRIDE_TTL_FACT_RE. Requiring both
     tokens keeps this classifier scoped to the genuinely single-valued TTL
     scalar (never a boost/pin edge, never a bare-TTL non-override fact).
     """

@@ -66,7 +66,6 @@ from fused_memory.backends.graphiti_client import (
     build_llm_client,
 )
 from fused_memory.config.schema import FusedMemoryConfig
-from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.planned_episode_registry import PlannedEpisodeRegistry
 from fused_memory.services.queued_writes import QueuedEpisodeWrite
 
@@ -76,13 +75,14 @@ from fused_memory.services.queued_writes import QueuedEpisodeWrite
 
 
 @pytest.fixture
-def svc_and_fake(mock_config, make_backend_over_fake_graphiti):
+def svc_and_fake(build_memory_service, mock_config, make_backend_over_fake_graphiti):
     """MemoryService with a real GraphitiBackend over the stateful fake."""
-    svc = MemoryService(mock_config)
     fake = FakeGraphitiClient()
-    svc.graphiti = make_backend_over_fake_graphiti(mock_config, fake)
-
-    svc.mem0 = MagicMock()
+    svc = build_memory_service(
+        mock_config,
+        graphiti=make_backend_over_fake_graphiti(mock_config, fake),
+        mem0=MagicMock(),
+    )
     svc.mem0.search = AsyncMock(return_value={'results': []})
     svc.mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
 
@@ -794,12 +794,12 @@ async def _live_episodic_count(graph_name: str, episode_uuid: str) -> tuple[int,
 
     DEVIATION from step-11 as written, recorded here and in esc-3561-10: the
     step names ``_fm_helpers.assert_ro_query_only`` for this. That helper
-    installs a MagicMock over ``backend._driver._get_graph`` and asserts a
-    backend METHOD used ro_query; against a live graph it would return canned
-    rows and make this test vacuous — the exact opposite of its purpose. Its
-    stated rationale ("so the test cannot mutate the graph it is inspecting")
-    is what ``ro_query`` delivers directly, so the rationale is honoured and
-    only the mechanism differs.
+    awaits a backend METHOD call on a backend whose graph provider serves a
+    graph DOUBLE, and asserts the call used ro_query; here it would read the
+    double's canned rows and make this test vacuous — the exact opposite of
+    its purpose. Its stated rationale ("so the test cannot mutate the graph
+    it is inspecting") is what ``ro_query`` delivers directly, so the
+    rationale is honoured and only the mechanism differs.
     """
     from falkordb.asyncio import FalkorDB
 
@@ -876,7 +876,9 @@ def test_the_live_config_runs_graphiti_on_the_configured_clients(mock_config):
 # infrastructure crash rather than a slow test.
 @pytest.mark.timeout(300)
 @pytest.mark.asyncio
-async def test_the_write_creates_a_real_episodic_node_in_falkordb(mock_config):
+async def test_the_write_creates_a_real_episodic_node_in_falkordb(
+    build_memory_service, mock_config,
+):
     """Acceptance 1 + 3, against the REAL graph: the node exists AND carries the body.
 
     The task description's measurement was that 0 of 28 historical episode_ids
@@ -907,9 +909,7 @@ async def test_the_write_creates_a_real_episodic_node_in_falkordb(mock_config):
         # skips it; this explicit ensure_indices call is what indexes it.
         await backend.ensure_indices(group_id=graph_name)
 
-        svc = MemoryService(config)
-        svc.graphiti = backend
-        svc.mem0 = MagicMock()
+        svc = build_memory_service(config, graphiti=backend, mem0=MagicMock())
         svc.mem0.add = AsyncMock(return_value={'results': []})
         svc.durable_queue = MagicMock()
         svc.durable_queue.enqueue = AsyncMock(return_value=1)

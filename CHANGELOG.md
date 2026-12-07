@@ -10,15 +10,75 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- `resolve_issue` now refuses the `escalation-watcher-auto` and executor identities any `close_only`, `resume`, `restart` or `abandon` of a pending cancel-children residue record, or of an L2 whose cascade reaches one, with code `cancel_children_residue_requires_late_disposition` and a structured `cancel_children_residue` list of `{escalation_id, task_id}`. Before, a `stale_task_scoped` close quoting `status=cancelled` cascade-closed the residue record with its children never dispositioned. `claim_policy_class` refuses the executor the same records with the same code, so it holds no claim it could never spend, and such a claim would refuse the coordinator `claimed_by_executor` for `CLAIM_TTL`. Header-less callers and the coordinator are unaffected (task 12940).
+- The `escalation-watcher-auto` rotation now promotes a cancel-children residue record (a `scope_violation` with `cancel_children` set) to its own 1-member L2 per cancelled parent, root_cause `cancel-children-residue:<parent>`, with explicit `severity='blocking'`. Before, its cancelled subject let the rotation close it as stale, resume it or file it as work, leaving the parent's children undecided. The rotation also never closes an L2 holding one under the `stale_task_scoped` carve-out. Whoever resolves that L2 runs `/cancel-with-children <parent> --late`, then closes the L2; its cascade closes the residue record (task 12874).
+- The cancel-with-children gate now enforces: `fused-memory/config/config.yaml` ships `cancel_children.enforce: true`. A cancel of a task with live children must carry a disposition for each one (`children={...}`, keyed by child id), or it is refused `cancel_children_undispositioned`; the refusal lists the children and points at `/cancel-with-children`. Before, such a cancel went through and only journalled a `cancel_children_would_refuse` row, leaving the backstop to file a residue record. A running fused-memory takes the shipped value at its next staleness redeploy, or at once on an operator `reload_config` (the leaf is hot-reloadable). The schema default stays observe until task 8148 removes the leaf (task 8147).
+- `submit_task` now stamps a filing whose origin project differs from the project it goes into: `metadata.filed_from_project` is set to the origin, and the description opens with a cross-project provenance sentence naming both projects. The origin is the in-flight reconciliation run named by `metadata._causation_id` (`ReconciliationHarness.project_of_run`), else the declared `filed_from_project`. Before, a Stage 2 filing from one project's reconciliation into another read as the target project's own work. The Stage 2 prompt now tells reconciliation agents to write a cross-project filing in the target project's terms and to set `filed_from_project`. Only the `submit_task` MCP tool stamps; a direct in-process `TaskInterceptor.submit_task` caller gets no stamp (`docs/task-authoring.md` §1 "Filing into another project") (task 4868; tasks 3428, 3432).
+- The five park-stop trip knobs (`park_stop_enabled`, `park_stop_parked_threshold`, `park_stop_parked_window_hours`, `park_stop_streak_threshold`, `park_stop_streak_window_secs`) are now hot-reloadable (green tier), like their `digest_ewa_*` siblings. A widened window does not restore transitions already evicted. A park-stop trip or streak record (agent_role `orchestrator-park-stop`) no longer counts toward the EWA numerator: it joins the starvation watchdog's and the EWA trip's own reports in `digest._OBSERVATION_ROLES` (task 12749).
+- `consolidate_memories`' retain arm now refuses a peer already stamped into another topic instead of silently moving it off that topic's scroll: the peer is left untouched and reported in `retain_failures` as `RetainedPeerInOtherTopic`, with its `current_topic`, while the other peers are still tagged. This matches the automatic consolidation path's `member_different_topic`; both read one predicate, `fused_memory/topic_marker.py::is_stamped_with_other_topic`. A deliberate re-home is one `update_memory` `metadata_patch` (task 5967).
 - A main-health fix task is now pinned at the head of the scheduler's pin queue with `reserve_now` when its filer files it, re-releases a half-filed one, or adopts it while pending, so it dispatches ahead of every operator pin and critical candidate, and parks immediately behind a held module lock at pin rank. A held lock is still never preempted: the fix takes the module first when its holder releases. The pin is a new override owner, `main_health_fix` (`OverrideStore.pin_main_health_fix`): every other pin moves back one place, an operator's row or unpin of the task stands, and a starvation-watchdog pin is taken over with its TTL dropped. The pin survives dispatch and is cleared by the existing terminal sweep when the fix is done or cancelled. `get_pin_queue` can now report `source: 'main_health_fix'`. Rationale: `docs/main-health-fix-run-slot-reserve.md` §7 (task 10399).
 - A held follow-up is now promoted when any waiting task depends on it (`in-progress`, `blocked`, `review`, `merge-deferred` or `infra-hold`, not only `pending`), and when a dependent starts waiting by any landing (a reopen of a `done` or `cancelled` task, or `deferred → blocked`), not only `deferred → pending`. Before, such a dependent waited silently on its held dependency. `followup_hold.WAITING_STATUSES` is now the one waiting set the promotion triggers and the startup backfill share, with `followup_hold.waits_on_its_dependencies` and `followup_hold.starts_waiting` beside it (task 11407; `plans/follow-up-filing-shape-prd.md` §9 open question 7).
 - `scan_memory_content` now reports records containing a caller-supplied needle. Before, every walked record was re-checked with the tool-call-leak detector, so a custom-needle hunt never reported a match and came back as a clean, complete scan (false absence). Custom needles are now the verdict, as a literal, case-sensitive substring match, and they are honoured with `exhaustive=True`, which now skips only the prefilter. The MCP tool's default `limit` is 1000 (pass `null` for an uncapped walk), and each match's `metadata` omits `data`/`memory`/`content`; `get_memory_by_id` returns the full body. A match's `excerpt` is now a window centred where its earliest matched fragment begins, with `…` on each elided side, not always the first 240 characters. An empty-string needle is rejected with a `ValueError`, since every record contains it. A prefiltered custom-needle scan is complete only while `data` has no text index; `exhaustive=True` does not depend on that. The Mem0 content-key tuple and its text reader have one home, `fused_memory/utils/mem0_content_keys.py` (task 4857).
 - The starvation watchdog's `esc-__starvation_auto_pin_cap__` L1 now reports a CHANGE in the capped cohort, not the standing backlog. It is filed only on a new non-live holder, a new module behind a non-live holder (a live holder's lock turnover is never news), or growth past `max(10, 50%)` of the last announcement. It is refreshed in place while open, and resolved when the cohort drains or every holder is live. It is filed only when some blocker's holder is non-live, or when no waiting task has a recorded blocker while locks are held: a progressing holder, including one just dispatched or finishing, never files it. A tick with no lock held (the first ticks after a restart) leaves an open L1 as it is. A cap alarm parked at L2 for a human counts as open: no L1 is filed beside it, it is never rewritten, and it is resolved with the rest. The watchdog's refusal counts, waiting cohort, per-task announcements and last announcement now survive restarts in `scheduler_eligibility.db`, so a restart no longer re-announces the cohort a day later. A hot-reload that stops the cohort firing, or disabling the watchdog, drains it and resolves the L1. The cap stays 3, and the interim `skip_threshold: 150` stays until task 10578. Amends PRD D9 (Leo, 2026-11-13 and 2026-11-16) (task 9636).
+- A task whose starvation-watchdog pin lapsed unstarted can now be pinned again. Before, it was never pinned again while it stayed pending, because the watchdog skipped every task it had announced. The override TTL sweep now records a lapsed watchdog pin, one still pinned when its TTL ran out, of a task still pending and not in flight (so an operator's Unpin of a watchdog pin is not undone when its TTL passes), and the watchdog reconsiders that task when it fires a pinning gate and no override row stands for it. A freed slot goes to the waiting task never pinned first, then the least recently pinned, then the oldest. A re-pin files no second per-task escalation and never joins the cap cohort or its L1. Each task's latest pin (its time, and whether it lapsed) survives restarts in a new `watchdog_pins` table of `scheduler_eligibility.db`; the tasks already announced when it is created count as pins that lapsed then. The cap, TTL, thresholds and tail pin position are unchanged. Amends PRD C4 "Bounds" (task 12331).
 - `update_task` with none of `prompt`, `metadata`, `title`, `description`, `details`, `priority` or `dependencies` now raises `NoFieldsToUpdateError` (wire `error_type='NoFieldsToUpdateError'`) instead of bumping `updated_at` and returning `updated: True`; `dependencies=[]` and `metadata='{}'` still write (task 4867).
 - fused-memory's primary and recon-report MCP servers now refuse a tool call naming an argument the tool does not declare, instead of silently dropping it: a structured `ToolError` with `code='unknown_argument'`, each unknown name with its `closest_declared` name (a spelling guess, so no ready-to-resubmit call is offered) and the `declared` list. Nothing runs, and the server logs one WARNING per refusal. The declared set is read live from the tool's schema; the guard lets the call through unchecked when there is no usable schema. Fixed the in-repo callers that relied on the drop: the dashboard's Unpin no longer clears the whole override row (it sent `fields`; now one `field` per call), and its pin-queue reorder sends `ordered_task_ids` (task 4867).
 - fused-memory's task-mention scan (`fused_memory/utils/canonical_labels.py::scan_content`) now refuses digits glued to a letter or underscore (`task 8c7e163fcf` and `reify:8c7e163` yield nothing, no longer Task 8 and reify:8), reads every number of a `tasks A, B and C` / `tasks A/B` list after the plural task word (not only the first), and, given a project registry, reads `Reify task N` and `in reify, task N` as `reify:N` instead of the local Task N. Write-time derived referents (`utils/referent_resolution.py::resolve_referents`) change accordingly; without a registry the project-name reading is off (task 10082).
 
 ### Added
+
+#### The steward heals a confirmed main break through `ensure_main_fix_task` (task 8795)
+
+A new escalation-server tool, `ensure_main_fix_task(escalation_id)`, is for the
+steward once it has confirmed an escalation's failure is already on bare main.
+It adopts the break's open fix-main task (`metadata.main_health_signature`) or
+files one, through the orchestrator's `MainFixTaskFiler`. So a steward's heal
+and the probe's owner share one signature and one task, and the heal can take
+the main-health run-slot reserve and its head pin. The steward prompt now
+routes heals through the tool instead of `submit_task`, and the steward alone
+holds it.
+
+- It answers `{ensured: true, task_id, filed, signature}`, or
+  `{ensured: false, reason, detail}` with `reason` drawn from
+  `escalation.models::MainFixTaskRefusal` (`no_orchestrator`,
+  `unknown_escalation`, `no_verify_failure`, `no_task_store`, `not_ensured`).
+- `Escalation.verify_failure` (`{category, cause_hint}`, default `None`) carries
+  the red verify's identity. `TaskWorkflow` stamps it on every generic
+  merge-blocked L0 and L1 whose merge outcome carries a failure category or
+  cause hint (a post-merge verify, but also a merge-screen bounce, whose
+  category is `merge_screen`), and on the inherited-break L0. Older records
+  load with `None`.
+- A fix task this tool files carries the new `FixSpawnContext` value
+  `main_health_fix_steward` as its `spawn_context`.
+- Every fix-main task's description now says its details predate it, so a
+  note there that main is being healed separately means the task itself. The
+  inherited-break L0 no longer appends a steward instruction to its detail
+  when no fix owner exists, because that detail becomes the fix task's details.
+
+#### The `/cancel-with-children` skill and its prose sites (task 8146)
+
+A new skill, `skills/cancel-with-children/SKILL.md`, cancels a task together
+with a disposition for every live child: it reads `get_cancel_children`,
+decides each child with the decision table, and makes one
+`set_task_status(<id>, 'cancelled', children=..., superseded_by=...)` call, or
+`resolve_issue(action='abandon', ...)` when an L2 holds the task. Its `--late`
+mode resolves a cancel-children residue record, followed by `close_only`.
+`setup-host.sh` §8 wires it into `~/.claude/skills` (re-run it on an existing
+host). Contract: `plans/cancel-with-children-prd.md` §4.13, §4.15 and §5.
+
+- The skill's table is rendered from
+  `shared/src/shared/cancel_dispositions.py::DECISION_TABLE` and pinned to that
+  render by `tests/scripts/test_cancel_with_children_skill.py`.
+- Recon Stage 2 renders the shared cancel-children rules inside its Authority
+  Model, lists `get_cancel_children` among its tools, and points every cancel
+  instruction, in the system prompt and the user payload, at those rules. The
+  blanket "update dependent tasks" instruction is gone.
+- The escalation-watcher's supersession carve-out cancels through the skill,
+  and `irreversible_deletion` narrows to cancels that lose content (D7). A
+  `scope_violation` residue record is resolved with the skill's `--late` mode,
+  then `close_only`.
+- A review-all `cancel` lead action may carry `children`; the clerk passes it,
+  with `target` as `superseded_by`, in one `set_task_status`.
 
 #### The later gates age a task from its first-eligible stamp (task 9934)
 
@@ -68,6 +128,10 @@ ordinary combine path, under every combine guard.
 - The curator prompt harness is now `curator-v2`. Heuristics artifacts pinned
   under `curator-v1` stop resolving, and the in-code baseline is used until
   they are re-pinned.
+
+#### A status-count read for census callers (task 9309)
+
+- fused-memory's new `get_status_counts(project_root, tag=None)` MCP read returns `{'counts': {status: n}, 'total': n}` from one SQL `GROUP BY`. A `NULL` status counts as `'unknown'`. It is the preferred census read for count-only callers, who before had to page the whole `get_statuses` map (task 9309).
 
 #### Held follow-ups are promoted (task 8418)
 

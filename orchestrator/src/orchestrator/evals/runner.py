@@ -15,10 +15,10 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from shared.eval_lane import is_eval_fixture_task_id
+from shared.task_submit import looks_like_task_id
 from shared.usage_gate import UsageGate
 
 from orchestrator.agents.briefing import BriefingAssembler
-from orchestrator.agents.token_pricing import TokenUsage
 from orchestrator.config import (
     BackendsConfig,
     BudgetsConfig,
@@ -73,20 +73,29 @@ from .hermeticity import (
     refuse_production_writers,
     writers_held_by,
 )
+from .measurement import format_invocation_errors
 from .metrics import (
     BridgeStamps,
     DispatchRecord,
     EndpointKind,
     EvalMetrics,
+    ReviewRoundStamps,
     RoleUnderTest,
+    TaintStamps,
     bridge_stamps,
+    candidate_usage,
     compute_composite,
     dispatched_models,
     is_false_green,
     is_null_work,
     is_proxied_endpoint,
     off_pin_roles,
-    resolve_cost_usd,
+    reached_done,
+    review_round_records,
+    review_round_stamps,
+    role_usage,
+    sum_role_usage,
+    workflow_taint_stamps,
 )
 from .profile import apply_eval_profile
 from .replay_frame import REPLAY_FRAME_ID, ReplayFramedBriefingAssembler
@@ -659,7 +668,7 @@ async def _run_workflow_cell(
         wall_clock_ms = int(time.monotonic() * 1000) - start_ms
         metrics = await _cell_metrics(
             workflow, worktree, task, role=role, replay_frame=replay_frame,
-            sandbox_backend=sandbox_backend, endpoint_kind=endpoint_kind,
+            sandbox_backend=sandbox_backend, endpoint_kind=endpoint_kind, outcome=outcome,
         )
         result = EvalResult(
             task_id=address.task_id,
@@ -786,12 +795,13 @@ async def _cell_metrics(
     replay_frame: str | None,
     sandbox_backend: CellSandbox,
     endpoint_kind: EndpointKind,
+    outcome: str,
 ) -> dict[str, Any]:
     """The cell's metrics; a collection that raised leaves only the stamps the executor knows."""
     try:
         metrics = await collect_metrics(
             workflow, worktree, task, role=role, replay_frame=replay_frame,
-            sandbox_backend=sandbox_backend, endpoint_kind=endpoint_kind,
+            sandbox_backend=sandbox_backend, endpoint_kind=endpoint_kind, outcome=outcome,
         )
     except Exception as e:
         logger.warning(f'Metric collection failed: {e}')
@@ -800,6 +810,8 @@ async def _cell_metrics(
             'sandbox_backend': sandbox_backend, 'endpoint_kind': endpoint_kind,
             'dispatched_models': _dispatched_models_or_none(workflow),
             **_bridge_stamps_or_unrecorded(workflow),
+            **_taint_stamps_or_unrecorded(workflow),
+            **_review_rounds_or_unrecorded(workflow),
         }
     return metrics.to_dict()
 
@@ -822,6 +834,24 @@ def _bridge_stamps_or_unrecorded(workflow: TaskWorkflow) -> BridgeStamps | dict[
         return {}
 
 
+def _taint_stamps_or_unrecorded(workflow: TaskWorkflow) -> TaintStamps | dict[str, Any]:
+    """The workflow's taint stamps, or none of them (not recorded) when reading its record raised."""
+    try:
+        return workflow_taint_stamps(workflow.metrics.failed_invocations)
+    except Exception as e:
+        logger.warning(f'Failed-invocation record unreadable: {e}')
+        return {}
+
+
+def _review_rounds_or_unrecorded(workflow: TaskWorkflow) -> ReviewRoundStamps | dict[str, Any]:
+    """The workflow's review rounds and amendment count, or neither (not recorded) when reading them raised."""
+    try:
+        return review_round_stamps(workflow.metrics.review_rounds, workflow.metrics.amendment_rounds)
+    except Exception as e:
+        logger.warning(f'Review-round record unreadable: {e}')
+        return {}
+
+
 async def collect_metrics(
     workflow: TaskWorkflow,
     worktree: Path,
@@ -831,8 +861,12 @@ async def collect_metrics(
     replay_frame: str | None = None,
     sandbox_backend: CellSandbox,
     endpoint_kind: EndpointKind,
+    outcome: str,
 ) -> EvalMetrics:
-    """Collect metrics from a completed workflow run, stamped with *role*, *replay_frame*, *sandbox_backend* and *endpoint_kind*."""
+    """Collect metrics from a completed workflow run, stamped with *role*, *replay_frame*, *sandbox_backend* and *endpoint_kind*.
+
+    Only a run whose *outcome* reached DONE persists a non-zero composite.
+    """
     wf_metrics = workflow.metrics
 
     # Plan completion
@@ -858,37 +892,25 @@ async def collect_metrics(
     # Inference speed metrics
     duration_secs = wf_metrics.total_duration_ms / 1000 if wf_metrics.total_duration_ms else 0.0
     tps = wf_metrics.total_output_tokens / duration_secs if duration_secs > 0 else 0.0
-    # Via the shared predicate, NOT an inline env read: the same signal decides
-    # whether build_eval_orch_config seeds the proxied price table, so the two
-    # must not be able to drift apart (see is_proxied_endpoint).
+    # A persisted stamp, not a pricing input: whether env_overrides, and so the
+    # config.py::ENV_OVERRIDE_ROLES roles, reached a proxied endpoint. It reads
+    # the predicate build_eval_orch_config seeds the proxied price table by.
     cli_cost_untrusted = is_proxied_endpoint(workflow.config.env_overrides)
 
-    # Cost provenance (Invariant P5): the CLI's own cost figure is wrong for a
-    # proxied endpoint, so resolve cost from the config price table by the run's
-    # model, tracking which source was used. The workflow totals include every
-    # role's tokens (judge and reviewer too), cache reads and writes included,
-    # and all of them are priced at config.models.implementer whatever *role*
-    # the cell is stamped with; per-role pricing is task 9968.
-    # ``run_architect_eval`` resolves through this SAME seam (task 3656) — with
-    # ``model=EvalConfig.model`` and ``prices`` from its own eval orch config,
-    # the leaves that actually produced its tokens — and then composes its
-    # two-component (architect + plan-judge) label via ``compose_cost_source``.
-    # So both eval paths share ONE cost-provenance seam rather than one
-    # resolving and one copying the raw CLI number.
-    run_model = workflow.config.models.implementer
-    resolved_cost, cost_source = resolve_cost_usd(
-        TokenUsage(
-            input_tokens=wf_metrics.total_input_tokens,
-            output_tokens=wf_metrics.total_output_tokens,
-            cache_read_tokens=wf_metrics.total_cache_read_tokens,
-            cache_create_tokens=wf_metrics.total_cache_create_tokens,
-        ),
-        model=run_model,
+    # Cost provenance (Invariant P5): each role is priced at its own route's
+    # model, its CLI figure trusted or not per role
+    # (metrics.py::role_cli_cost_untrusted), and cost_usd is the sum over every
+    # role. run_architect_eval still resolves its single architect component
+    # through resolve_cost_usd.
+    usage_by_role = role_usage(
+        wf_metrics.invocation_usages,
         prices=workflow.config.prices,
-        cli_cost_usd=wf_metrics.total_cost_usd,
-        cli_cost_untrusted=cli_cost_untrusted,
+        env_overrides=workflow.config.env_overrides,
+        role_env_overrides=workflow.config.role_env_overrides,
     )
+    cell_usage = sum_role_usage(usage_by_role.values())
     dispatched = dispatched_models(wf_metrics.dispatched_routes, workflow.config.models)
+    taint = workflow_taint_stamps(wf_metrics.failed_invocations)
 
     m = EvalMetrics(
         tests_pass=verification.passed if verification else False,
@@ -896,8 +918,8 @@ async def collect_metrics(
         typecheck_clean=(not verification.type_output) if verification else False,
         plan_completion_pct=plan_completion,
         plan_steps=total_steps,
-        cost_usd=resolved_cost,
-        cost_source=cost_source,
+        cost_usd=cell_usage['cost_usd'],
+        cost_source=cell_usage['cost_source'],
         workflow_duration_ms=wf_metrics.total_duration_ms,
         turns_used=wf_metrics.total_turns,
         iterations=wf_metrics.execute_iterations,
@@ -911,6 +933,8 @@ async def collect_metrics(
         cache_create_tokens=wf_metrics.total_cache_create_tokens,
         review_blocking_issues=blocking_issues,
         review_suggestions=suggestions,
+        review_rounds=review_round_records(wf_metrics.review_rounds),
+        amendment_rounds=wf_metrics.amendment_rounds,
         lines_changed=lines_changed,
         files_changed=files_changed,
         tokens_per_second=round(tps, 2),
@@ -920,9 +944,13 @@ async def collect_metrics(
         sandbox_backend=sandbox_backend,
         endpoint_kind=endpoint_kind,
         **bridge_stamps(wf_metrics.bridge_settings),
+        **taint,
         dispatched_models=dispatched,
+        role_usage=usage_by_role,
+        candidate_usage=candidate_usage(usage_by_role, role),
     )
     _warn_off_pin_dispatch(task.get('id', '?'), dispatched)
+    _warn_refused_cell(task.get('id', '?'), taint)
     # False-green guard — catches the 404-bug signature so the same class of
     # silent failure doesn't need manual quarantine in future runs.
     enforced_cap = execute_iteration_cap(
@@ -954,7 +982,7 @@ async def collect_metrics(
         m.lint_clean = None
         m.typecheck_clean = None
 
-    m.composite_score = compute_composite(m)
+    m.composite_score = compute_composite(m) if reached_done(outcome) else 0.0
 
     # Stamp the adversarial flag from the task record BEFORE recovery scoring
     # runs, so it is set regardless of whether recovery scoring succeeds, is
@@ -998,6 +1026,16 @@ def _warn_off_pin_dispatch(task_id: str, dispatched: Mapping[str, list[DispatchR
             )
             for role in roles
         ),
+    )
+
+
+def _warn_refused_cell(task_id: str, taint: TaintStamps) -> None:
+    """One WARNING naming every workflow invocation the provider refused."""
+    if not taint['cap_tainted']:
+        return
+    logger.warning(
+        'Eval cell %s is cap_tainted and excluded from aggregates: %s',
+        task_id, format_invocation_errors(taint['invocation_errors']),
     )
 
 
@@ -1357,12 +1395,20 @@ def _resume_plan_from_worktree(worktree: Path, task: dict) -> dict | None:
 # ---------------------------------------------------------------------------
 
 
+def _is_eval_cell_task_id(task_id: str) -> bool:
+    """A numeric task id or an eval fixture id, the ids an eval cell's tasks carry."""
+    return looks_like_task_id(task_id) or is_eval_fixture_task_id(task_id)
+
+
 def _build_eval_scheduler(
     orch_config: OrchestratorConfig,
     task_id: str,
     modules: list[str],
 ) -> tuple[Scheduler, _StubMcpSession]:
     """Build a production Scheduler wired with an in-memory MCP session stub.
+
+    The Scheduler accepts eval fixture ids as task ids, which the production
+    default refuses.
 
     Pre-installs the module lock for ``task_id`` so that a later
     ``handle_blast_radius_expansion`` call cannot ``KeyError`` (production
@@ -1372,7 +1418,7 @@ def _build_eval_scheduler(
     needed (e.g. tests asserting on ``_statuses``).
     """
     stub = _StubMcpSession()
-    scheduler = Scheduler(orch_config, mcp_session=stub)
+    scheduler = Scheduler(orch_config, mcp_session=stub, is_task_id=_is_eval_cell_task_id)
     # Pre-install the module lock so handle_blast_radius_expansion's
     # try_acquire_additional can find the _held[task_id] entry.
     scheduler.lock_table.try_acquire(task_id, modules)

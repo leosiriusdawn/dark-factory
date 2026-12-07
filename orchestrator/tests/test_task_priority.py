@@ -17,6 +17,7 @@ from typing import Any, Generic, TypeVar
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from df_pytest_child_env import workspace_child_env
 from shared.project_layout import scheduler_state_json
 from shared.scheduler_state import SchedulerStateSnapshot
 
@@ -40,6 +41,8 @@ from orchestrator.task_priority import (
     task_age,
     tier_order,
 )
+
+pytestmark = pytest.mark.medium
 
 _ANCHOR = datetime(2026, 11, 1, 12, 0, tzinfo=UTC)
 _NOW = datetime(2026, 11, 2, 12, 0, tzinfo=UTC)
@@ -412,7 +415,10 @@ def test_task_priority_imports_nothing_from_the_orchestrator() -> None:
         'print(json.dumps(sorted(m for m in sys.modules if m.startswith("orchestrator."))))'
     )
 
-    ran = subprocess.run([sys.executable, '-c', probe], capture_output=True, text=True, check=True)
+    ran = subprocess.run(
+        [sys.executable, '-c', probe],
+        capture_output=True, text=True, check=True, env=workspace_child_env(),
+    )
 
     assert json.loads(ran.stdout) == ['orchestrator.task_priority']
 
@@ -587,7 +593,7 @@ class TestChainMembersOnTheVerifyRow:
 
         assert facts.event_fields() == {
             'runner_reason': 'remote_busy', 'base_relation': None,
-            'chain_depth_reason': None,
+            'chain_depth_reason': None, 'anchor_reason': None,
             'chain_request_ids': ['mr-a', 'mr-b'], 'chain_task_ids': ['1', '2'],
         }
 

@@ -65,7 +65,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal, NamedTuple, TypedDict, TypeGuard
+from typing import Any, Concatenate, Literal, NamedTuple, ParamSpec, TypedDict, TypeGuard
 
 from shared.branch_names import bare_queued_branch_id, canonical_queued_branch_name
 from shared.git_async import run_git
@@ -102,6 +102,13 @@ from orchestrator.branch_stack import (
     base_owners,
     foreign_commit_cut,
     rebase_own_delta,
+)
+from orchestrator.cold_fallback import (
+    ColdFallbackReporter,
+    ColdFallbackSite,
+    ShortfallReason,
+    WarmShortfall,
+    reporter_or_log_only,
 )
 from orchestrator.config import (
     TASK_META_DIRNAME,
@@ -692,6 +699,14 @@ _SEED_WARM_LANE_LOCK_WAIT_SECS: int = 30
 # no env override), monkeypatchable in tests via the module global.
 _RESET_WARM_LANE_LOCK_WAIT_SECS: int = 30
 
+# Bounded wait (seconds) for GitOps._acquire_warm_lane_impl's own
+# <lane_dir>.lock hold, taken before any acquire route touches the lane.  Split
+# out per call site like _RESET_WARM_LANE_LOCK_WAIT_SECS above, and kept at the
+# seed's prior 30s so the acquire hot path's contention latency is unchanged (a
+# release-thin racing a just-freed lane is still absorbed).  Monkeypatchable in
+# tests via the module global.
+_ACQUIRE_WARM_LANE_LOCK_WAIT_SECS: float = 30.0
+
 #: Bounded wait for a merge screen lane's flock. Short on purpose: a contended
 #: lane falls back to a cold ephemeral worktree rather than stalling the merger.
 SCREEN_LANE_LOCK_WAIT_SECS: float = 5.0
@@ -735,9 +750,14 @@ _SEED_ASSUME_LANE_LOCK_HELD_FLAG = '--assume-lane-lock-held'
 # the module global, so it costs no testability.
 _WARM_LANE_STEAL_MAX_ATTEMPTS: int = 3
 
-# Which acquire outcomes justify stealing a DIFFERENT lane.  Both are
+# Which acquire outcomes justify stealing a DIFFERENT lane.  All three are
 # LANE-scoped: the hostility lives in the lane that was just stolen, so another
-# lane is genuinely likely to be healthy.
+# lane is genuinely likely to be healthy.  LANE_LOCK_CONTENDED joined FAULT and
+# LANE_LOCK_TIMEOUT when acquire began holding <lane_dir>.lock up front (task
+# 12581): like LANE_LOCK_TIMEOUT it means a live holder on THAT lane, such as a
+# GC reseed, so a different lane helps.  It is now the only lock-contention
+# outcome the acquire path produces, since the seeds inside acquire run
+# HELD_BY_CALLER and can no longer time out on the lock.
 #
 # Deliberately ABSENT, and each for its own reason — do not widen this set
 # without one:
@@ -746,8 +766,6 @@ _WARM_LANE_STEAL_MAX_ATTEMPTS: int = 3
 #     burn the acquire hot path re-confirming a condition already established.
 #   * RESEED_CONTAMINATED — already requeues onto a different lane through its
 #     own typed exception (task 2854); retrying here would duplicate that.
-#   * LANE_LOCK_CONTENDED — seed's own rc-77 refusal (task 4211) likewise
-#     requeues through its own typed exception; same reason as above.
 #   * EXHAUSTED / STEAL_FAILED / DISABLED — not per-lane outcomes at all.
 _STEAL_RETRYABLE: frozenset['WarmLaneUnavailable'] = frozenset()  # populated below
 # The seed-warm-lane.sh opt-in flag under which BOTH of the script's lane-lock
@@ -956,6 +974,22 @@ class WorktreeKind(Enum):
     MERGE_SCREEN = '_mergescreen-'
 
 
+#: The kinds :meth:`GitOps.ephemeral_worktree` may warm-seed, and the site each
+#: reports a cold fallback at.  Here rather than in ``cold_fallback`` because
+#: that module must not import this one.
+_WARM_SEED_SITES: Mapping[WorktreeKind, ColdFallbackSite] = {
+    WorktreeKind.MAIN_PROBE: ColdFallbackSite.MAIN_PROBE_SEED,
+    WorktreeKind.MAIN_SWEEP: ColdFallbackSite.MAIN_SWEEP_SEED,
+}
+
+
+def _require_warm_seed_site(kind: WorktreeKind, warm_seed: bool) -> None:
+    if warm_seed and kind not in _WARM_SEED_SITES:
+        raise ValueError(
+            f'ephemeral_worktree({kind.name}): warm_seed=True has no cold-fallback site',
+        )
+
+
 class ScreenLane(Enum):
     """The merge screen's persistent warm lanes, held through :meth:`GitOps.screen_lane`.
 
@@ -983,6 +1017,9 @@ class ScreenLaneUnavailable(RuntimeError):
         self.wait_secs = wait_secs
 
 
+#: The merge-speculation pool's lane-name prefix.
+SPEC_LANE_PREFIX = '_spec-'
+
 # Band-ownership registry for worktree_base's ephemeral-worktree namespace
 # (gitops-chokepoints PRD, Mechanism 3 / task ε).  Maps a band TOKEN to an
 # owner tag identifying the subsystem that mints/reaps it.  A key ending in
@@ -995,7 +1032,7 @@ class ScreenLaneUnavailable(RuntimeError):
 # above (not independent literals) so this registry cannot drift from them.
 PROTECTED_PREFIXES: dict[str, str] = {
     '_lane-': 'warm-lane-pool',
-    '_spec-': 'merge-speculation-pool',
+    SPEC_LANE_PREFIX: 'merge-speculation-pool',
     '_merge-': 'merge-queue',
     '_solo-': 'attribution-solo',
     '_substrate-gate-': 'harness-substrate-gate',
@@ -1025,7 +1062,7 @@ PROTECTED_PREFIXES: dict[str, str] = {
 #: vocabulary :meth:`GitOps._refuse_foreign_band` already takes an ``owned``
 #: argument in, so the Python guard and the bash consumer agree on what
 #: "owned" means.
-PROTECT_GLOB_OWNED_POOL_BANDS: frozenset[str] = frozenset({'_lane-', '_spec-'})
+PROTECT_GLOB_OWNED_POOL_BANDS: frozenset[str] = frozenset({'_lane-', SPEC_LANE_PREFIX})
 
 
 def default_protected_prefixes(iact_prefix: str | None = None) -> dict[str, str]:
@@ -1269,17 +1306,24 @@ class WarmBaseHealth(Enum):
     INDETERMINATE = 'indeterminate'
 
 
+_WARM_BASE_SHORTFALLS: Mapping[WarmBaseHealth, ShortfallReason] = {
+    WarmBaseHealth.ABSENT: ShortfallReason.WARM_BASE_ABSENT,
+    WarmBaseHealth.INDETERMINATE: ShortfallReason.WARM_BASE_INDETERMINATE,
+}
+
+
 class SeedLaneLock(Enum):
     """Who holds ``<lane_dir>.lock`` while seed-warm-lane.sh runs — the one
     axis :meth:`GitOps._seed_warm_lane`'s locking varies on (task 4913).
 
     * ``TAKE`` — ``_seed_warm_lane`` takes the lock itself with its bounded
-      outer ``flock -x`` and tells the script it is held.  The default, and
-      the pool-acquire path.
-    * ``HELD_BY_CALLER`` — the caller already holds it for the whole call.  No
-      outer flock (re-taking it would self-deadlock into rc 124), but the
-      script is still told it is held, otherwise a self-locking script refuses
-      against the caller's own lock.
+      outer ``flock -x`` and tells the script it is held.  The default, used
+      by prewarm, spec-lane readying and interactive worktrees.
+    * ``HELD_BY_CALLER`` — the caller already holds it for the whole call, as
+      pool acquire and the warm ephemeral worktree seed do.  No outer flock
+      (re-taking it would self-deadlock into rc 124), but the script is still
+      told it is held, otherwise a self-locking script refuses against the
+      caller's own lock.
     * ``LEFT_TO_SCRIPT`` — nobody holds it.  No outer flock and no assertion;
       a self-locking script takes it itself.  No production caller uses it.
     """
@@ -1346,9 +1390,11 @@ class WarmLaneUnavailable(Enum):
       operator reads and the ``_consecutive_exhausted`` counter that fires the
       structural-exhaustion escalation, mislabelling a hostile-lane event as
       structural exhaustion.
-    * ``LANE_LOCK_CONTENDED`` — seed exited 77: another live consumer holds
-      ``<lane_dir>.lock``, so seed refused rather than seeding.  Explicitly NOT
-      disk pressure — seed has no disk-pressure exit-75 path at all.  Transient
+    * ``LANE_LOCK_CONTENDED`` — another live consumer holds
+      ``<lane_dir>.lock``: either acquire's own bounded hold on it timed out
+      before any route touched the lane (task 12581), or seed exited 77,
+      refusing rather than seeding.  Explicitly NOT disk pressure — seed has no
+      disk-pressure exit-75 path at all.  Transient
       shared-resource contention — requeue
       (:class:`WarmLaneLockContention`), never a per-task fault.  Contract:
       :func:`_seed_rc_to_unavailable`.
@@ -1436,6 +1482,7 @@ def _seed_rc_to_unavailable(rc: int) -> WarmLaneUnavailable:
 _STEAL_RETRYABLE = frozenset({
     WarmLaneUnavailable.FAULT,
     WarmLaneUnavailable.LANE_LOCK_TIMEOUT,
+    WarmLaneUnavailable.LANE_LOCK_CONTENDED,
 })
 
 
@@ -2107,8 +2154,9 @@ class WarmLaneStealFailed(WarmLaneRequeue):
 
 
 class WarmLaneLockContention(WarmLaneRequeue):
-    """Seed exited 77 — it REFUSED because another live consumer holds
-    ``<lane_dir>.lock``.
+    """Another live consumer holds ``<lane_dir>.lock``: acquire's own bounded
+    hold on it timed out before any route touched the lane, or seed exited 77,
+    REFUSING to seed.
 
     See :func:`_seed_rc_to_unavailable` for the rc-77 contract and
     :data:`_SEED_DISTINCT_LOCK_REFUSAL_RC_FLAG` for the opt-in flag that makes
@@ -3166,6 +3214,30 @@ def parse_diff_added_line_ranges(diff_text: str) -> dict[str, list[tuple[int, in
     return result
 
 
+
+_AdvanceArgs = ParamSpec('_AdvanceArgs')
+
+
+def _one_advance_at_a_time(
+    advance: Callable[Concatenate['GitOps', _AdvanceArgs], Awaitable[AdvanceOutcome]],
+) -> Callable[Concatenate['GitOps', _AdvanceArgs], Awaitable[AdvanceOutcome]]:
+    """Run *advance* only while holding its instance's ``_advance_main_lock``.
+
+    The merge worker has two in-process writers of main (the verifier's CAS
+    and a docs-lane landing, task 10996).  ``GitOps.advance_main``'s WIP park
+    on MERGE_PARK_REF, its index.lock stand-off and its ``_last_*`` side
+    channels all assume no second advance overlaps them, so a second call
+    waits until the first has returned.
+    """
+    @functools.wraps(advance)
+    async def serialized(
+        self: 'GitOps', *args: _AdvanceArgs.args, **kwargs: _AdvanceArgs.kwargs,
+    ) -> AdvanceOutcome:
+        async with self._advance_main_lock:
+            return await advance(self, *args, **kwargs)
+    return serialized
+
+
 class GitOps:
     """Git worktree and merge operations."""
 
@@ -3179,9 +3251,13 @@ class GitOps:
         transcript_archive: TranscriptArchiveConfig | None = None,
         proc_root: Path = PROC_ROOT,
         holder_scanner: IndexLockHolderScanner = scan_index_lock_holders,
+        cold_fallbacks: ColdFallbackReporter | None = None,
     ):
         self.config = config
         self.project_root = project_root
+        # Reports a warm lane wanted and not obtained (cold_fallback.py).  The
+        # cli/recover/evals sites pass none and get a log-only reporter.
+        self._cold_fallbacks = reporter_or_log_only(cold_fallbacks, project_root=project_root)
         self.proc_root = proc_root
         self.holder_scanner = holder_scanner
         # Teardown-archival backstop config (task 2786,
@@ -3234,7 +3310,7 @@ class GitOps:
             self.spec_warm_lane_pool: WarmLanePool | None = WarmLanePool(
                 worktree_base=self.worktree_base,
                 size=merge_spec_warm_lane_pool_size,
-                name_prefix='_spec-',
+                name_prefix=SPEC_LANE_PREFIX,
             )
         else:
             self.spec_warm_lane_pool = None
@@ -3253,6 +3329,8 @@ class GitOps:
         # matches the pool's own in-process concurrency scope, not
         # cross-process safe.
         self._interactive_wt_lock: asyncio.Lock = asyncio.Lock()
+        # Held for the whole of each advance_main call (_one_advance_at_a_time).
+        self._advance_main_lock: asyncio.Lock = asyncio.Lock()
         # Reclaim-on-exhaustion safety valve callbacks (task 1933).
         # Declared here (default None), installed by Harness.__init__ when
         # config.git.warm_lane_reclaim_on_exhaustion is True — mirrors the
@@ -3556,7 +3634,11 @@ class GitOps:
                 subprocess. Every cold fallback is logged with its reason,
                 at INFO for a ``MAIN_SWEEP`` (its warm/cold mode is a
                 verdict input) and DEBUG for a hot-path ``MAIN_PROBE``.
-                Default ``False``: cold.
+                While :meth:`pool_in_use`, a cold fallback is also reported
+                (``cold_fallback.py``); with no pool in use the cold build is
+                deliberate.  Only ``MAIN_PROBE`` and ``MAIN_SWEEP`` may pass
+                True: any other kind raises ``ValueError`` before anything
+                is minted.  Default ``False``: cold.
 
         Yields:
             The minted worktree path, already checked out at *sha*.
@@ -3598,6 +3680,7 @@ class GitOps:
             and the #5584 reclaim.  A cancelled ``git worktree add`` is not
             torn down in-process.
         """
+        _require_warm_seed_site(kind, warm_seed)
         base = self.worktree_base
         base.mkdir(parents=True, exist_ok=True)
         tmp_path = base / f'{kind.value}{uuid.uuid4().hex[:8]}'
@@ -3649,7 +3732,7 @@ class GitOps:
 
             try:
                 if warm_seed:
-                    await self._warm_seed_fail_soft(tmp_path, kind)
+                    await self._warm_seed_fail_soft(tmp_path, kind, sha)
                 yield tmp_path
             finally:
                 await complete_despite_cancellation(
@@ -3670,12 +3753,16 @@ class GitOps:
             with contextlib.suppress(Exception):
                 os.close(lock_fd)
 
-    def _warm_base_unready_reason(self) -> str | None:
+    def _warm_base_shortfall(self) -> WarmShortfall | None:
         """Why no seed can run from the warm-lane base right now, or None when one can."""
         health = self._warm_lane_base_resolvable()
-        return None if health is WarmBaseHealth.OK else f'warm base not resolvable ({health.name})'
+        if health is WarmBaseHealth.OK:
+            return None
+        return WarmShortfall(
+            _WARM_BASE_SHORTFALLS[health], f'warm base not resolvable ({health.name})',
+        )
 
-    async def _attempt_warm_seed(self, path: Path) -> str | None:
+    async def _attempt_warm_seed(self, path: Path) -> WarmShortfall | None:
         """CoW-seed *path*'s ``target/`` from the warm-lane base; never raises.
 
         Returns None once seeded, else why *path* is unseeded; what an unseeded
@@ -3683,7 +3770,7 @@ class GitOps:
         holds ``<name>.lock`` across the seed.
         """
         try:
-            unready = self._warm_base_unready_reason()
+            unready = self._warm_base_shortfall()
             if unready is not None:
                 return unready
             seed_rc = await self._seed_warm_lane(
@@ -3691,21 +3778,38 @@ class GitOps:
             )
         except Exception as e:
             logger.warning('warm-seed gate raised unexpectedly for %s', path, exc_info=True)
-            return f'warm-seed gate raised {e.__class__.__name__}: {e}'
-        return None if seed_rc == 0 else f'warm seed failed (rc={seed_rc})'
+            return WarmShortfall(
+                ShortfallReason.SEED_RAISED,
+                f'warm-seed gate raised {e.__class__.__name__}: {e}',
+            )
+        if seed_rc == 0:
+            return None
+        return WarmShortfall(ShortfallReason.SEED_FAILED, f'warm seed failed (rc={seed_rc})')
 
-    async def _warm_seed_fail_soft(self, path: Path, kind: WorktreeKind) -> None:
+    async def _warm_seed_fail_soft(self, path: Path, kind: WorktreeKind, sha: str) -> None:
         """:meth:`_attempt_warm_seed`, logging an unseeded *path* as a COLD fallback.
 
         At INFO for a ``MAIN_SWEEP``, whose warm/cold mode is a verdict input,
-        and DEBUG for the hot-path ``MAIN_PROBE``.
+        and DEBUG for the hot-path ``MAIN_PROBE``.  While :meth:`pool_in_use`,
+        the fallback is also reported; with no pool in use it is deliberate.
         """
-        reason = await self._attempt_warm_seed(path)
-        if reason is not None:
+        shortfall = await self._attempt_warm_seed(path)
+        if shortfall is not None:
             logger.log(
                 {WorktreeKind.MAIN_SWEEP: logging.INFO}.get(kind, logging.DEBUG),
                 'ephemeral_worktree(%s): %s for %s — proceeding COLD (fail-soft)',
-                kind.name, reason, path,
+                kind.name, shortfall.detail, path,
+            )
+            self._report_warm_seed_fallback(kind, shortfall, sha)
+
+    def _report_warm_seed_fallback(
+        self, kind: WorktreeKind, shortfall: WarmShortfall, sha: str,
+    ) -> None:
+        """Report an unseeded warm-seed tree, unless no pool is in use, which makes it deliberate."""
+        if self.pool_in_use():
+            self._cold_fallbacks.report(
+                _WARM_SEED_SITES[kind], shortfall,
+                commit=sha, wanted_lane=str(self.warm_lane_base_target_path),
             )
 
     @contextlib.asynccontextmanager
@@ -3720,16 +3824,18 @@ class GitOps:
                 An unresolvable warm base is refused before anything is minted;
                 a seed that fails leaves its minted tree already removed.
         """
-        unready = self._warm_base_unready_reason()
+        unready = self._warm_base_shortfall()
         if unready is not None:
             raise WarmSeedUnavailable(
-                f'warm_ephemeral_worktree({kind.name}): {unready} at {sha[:8]}; nothing minted'
+                f'warm_ephemeral_worktree({kind.name}): {unready.detail} at {sha[:8]}; '
+                'nothing minted'
             )
         async with self.ephemeral_worktree(kind, sha) as path:
-            reason = await self._attempt_warm_seed(path)
-            if reason is not None:
+            shortfall = await self._attempt_warm_seed(path)
+            if shortfall is not None:
                 raise WarmSeedUnavailable(
-                    f'warm_ephemeral_worktree({kind.name}): {reason} for {path} at {sha[:8]}'
+                    f'warm_ephemeral_worktree({kind.name}): {shortfall.detail} '
+                    f'for {path} at {sha[:8]}'
                 )
             yield path
 
@@ -5075,14 +5181,14 @@ class GitOps:
                     f'requeue to re-acquire a different lane (task 2854)'
                 )
             if pool_info is WarmLaneUnavailable.LANE_LOCK_CONTENDED:
-                # Seed exited 77 — another live consumer holds <lane_dir>.lock.
-                # Transient shared-resource contention: requeue
-                # (WarmLaneRequeue), and say so.  The message deliberately
-                # never mentions disk pressure; see WarmLaneLockContention.
+                # Another live consumer holds <lane_dir>.lock: acquire's own
+                # bounded hold timed out, or seed exited 77.  Transient
+                # shared-resource contention: requeue (WarmLaneRequeue), and
+                # say so.  The message deliberately never mentions disk
+                # pressure; see WarmLaneLockContention.
                 raise WarmLaneLockContention(
-                    f'warm-lane seed refused: lane lock contention for branch '
-                    f'{branch_name!r} (another consumer holds the lane lock); '
-                    f'requeue (task 4211)'
+                    f'warm-lane lane lock contention for branch {branch_name!r} '
+                    f'(another consumer holds the lane lock); requeue'
                 )
             if pool_info is WarmLaneUnavailable.LANE_LOCK_TIMEOUT:
                 # Transient shared-resource contention (task 4930): the seed
@@ -5878,8 +5984,8 @@ class GitOps:
 
         **``lane_lock``**: who holds ``<lane_dir>.lock`` during the seed —
         see :class:`SeedLaneLock`.  Only ``TAKE`` (the default:
-        ``acquire_warm_lane``, ``create_interactive_worktree``, recycle)
-        builds the OUTER wrapper above; the INNER per-gen-dir
+        ``create_interactive_worktree``, ``prewarm_pool``,
+        ``_ready_spec_lane``) builds the OUTER wrapper above; the INNER per-gen-dir
         ``flock -s <gen>.lock`` (symlink branch only; a different path) is
         taken in every mode.
 
@@ -7027,10 +7133,11 @@ class GitOps:
 
         **Cold-fallback path** (inv.6: a fault never blocks the scheduler):
             Knob off or pool exhausted returns a cold worktree with warm=False.
-            Knob off is the configured state and logs at DEBUG; an exhausted
-            pool degrades a verify that was meant to be warm, so it logs at
-            INFO.  A fault while holding a lane goes through
-            :meth:`_spec_lane_cold_fallback`, which logs at WARNING.
+            Knob off is the configured state: deliberate, logged at DEBUG and
+            never reported.  An exhausted pool, and a fault while holding a
+            lane (through :meth:`_spec_lane_cold_fallback`), degrade a verify
+            that was meant to be warm, so both report a ``spec_lane`` cold
+            fallback (``cold_fallback.py``, Leo's ruling 2026-11-23).
 
         **Vanished lane directory**: a lane still registered whose directory
         is gone has its registration removed and takes the create-once path,
@@ -7066,28 +7173,30 @@ class GitOps:
         lane = await pool.try_acquire()
         if lane is None:
             # Pool exhausted — inv.6: cold ephemeral fallback, never block.
-            logger.info(
-                'acquire_spec_lane: pool exhausted — cold fallback for %s',
-                merge_commit[:8],
+            self._cold_fallbacks.report(
+                ColdFallbackSite.SPEC_LANE,
+                WarmShortfall(ShortfallReason.POOL_EXHAUSTED, f'pool exhausted: no FREE {SPEC_LANE_PREFIX} lane'),
+                commit=merge_commit, wanted_lane=SPEC_LANE_PREFIX,
+                pool_census=pool.census(None),
             )
             wt = await self.create_ephemeral_verify_worktree(merge_commit)
             return wt, False
 
         try:
-            fault = await self._ready_spec_lane(lane, merge_commit)
+            shortfall = await self._ready_spec_lane(lane, merge_commit)
         except BaseException:
             await complete_despite_cancellation(pool.release(lane))
             raise
-        if fault is not None:
-            return await self._spec_lane_cold_fallback(pool, lane, merge_commit, fault)
+        if shortfall is not None:
+            return await self._spec_lane_cold_fallback(pool, lane, merge_commit, shortfall)
         return lane, True
 
-    async def _ready_spec_lane(self, lane: Path, merge_commit: str) -> str | None:
+    async def _ready_spec_lane(self, lane: Path, merge_commit: str) -> WarmShortfall | None:
         """Check the acquired *lane* out at *merge_commit* and re-seed it.
 
         The create-once or reset-in-place and the inv.8 re-seed that
         :meth:`acquire_spec_lane` describes.  Returns None when the lane is
-        warm and ready, else the fault reason for
+        warm and ready, else the shortfall for
         :meth:`_spec_lane_cold_fallback`.  The lane stays ASSIGNED either way;
         giving it back is the caller's.
         """
@@ -7104,12 +7213,14 @@ class GitOps:
                 cwd=lane,
             )
             if rc != 0:
-                return f'reset --hard failed (rc={rc}, err={err!r})'
+                return WarmShortfall(
+                    ShortfallReason.RESET_FAILED, f'reset --hard failed (rc={rc}, err={err!r})',
+                )
             ok, err = await self._clean_lane_retaining_artifacts(
                 lane, caller='acquire_spec_lane',
             )
             if not ok:
-                return f'git clean failed (err={err!r})'
+                return WarmShortfall(ShortfallReason.CLEAN_FAILED, f'git clean failed (err={err!r})')
             logger.info(
                 'acquire_spec_lane: reset %s to HEAD=%s', lane, merge_commit[:8],
             )
@@ -7117,7 +7228,7 @@ class GitOps:
         # ── inv.8: ALWAYS re-seed target/ from the current warm base ─────────
         rc = await self._seed_warm_lane(lane, '--fresh-checkout')
         if rc != 0:
-            return f'seed failed (rc={rc})'
+            return WarmShortfall(ShortfallReason.SEED_FAILED, f'seed failed (rc={rc})')
         return None
 
     async def _spec_lane_registered(self, lane: Path) -> bool:
@@ -7144,8 +7255,8 @@ class GitOps:
         )
         return False
 
-    async def _create_spec_lane(self, lane: Path, merge_commit: str) -> str | None:
-        """Create-once: register *lane* at *merge_commit*; None, or the fault reason."""
+    async def _create_spec_lane(self, lane: Path, merge_commit: str) -> WarmShortfall | None:
+        """Create-once: register *lane* at *merge_commit*; None, or the shortfall."""
         # Create-once: serialized via _spec_wt_create_lock so that the K>1
         # initial warm-up burst does not issue concurrent `git worktree add`
         # calls against the same repo-level git lock (which would cause
@@ -7184,9 +7295,10 @@ class GitOps:
                     self.mark_pool_storage_present()
                 else:
                     self._note_pool_storage_absent()
-                    return (
+                    return WarmShortfall(
+                        ShortfallReason.POOL_STORAGE_ABSENT,
                         'create-once refused: pool storage absent/unmounted '
-                        f'at {self.worktree_base}'
+                        f'at {self.worktree_base}',
                     )
             # Self-heal a stale unregistered directory first
             # (mirrors reset_persistent_merge_worktree's self-heal pattern).
@@ -7198,21 +7310,29 @@ class GitOps:
                 cwd=self.project_root,
             )
             if rc != 0:
-                return f'worktree add failed (rc={rc}, err={err!r})'
+                return WarmShortfall(
+                    ShortfallReason.WORKTREE_ADD_FAILED,
+                    f'worktree add failed (rc={rc}, err={err!r})',
+                )
             logger.info(
                 'acquire_spec_lane: created %s (HEAD=%s)', lane, merge_commit[:8],
             )
         return None
 
     async def _spec_lane_cold_fallback(
-        self, pool: WarmLanePool, lane: Path, merge_commit: str, reason: str,
+        self, pool: WarmLanePool, lane: Path, merge_commit: str, shortfall: WarmShortfall,
     ) -> tuple[Path, bool]:
-        """Give an acquired ``_spec-`` lane back and verify cold instead (inv.6)."""
+        """Give an acquired ``_spec-`` lane back, report it, and verify cold instead (inv.6)."""
         logger.warning(
             'acquire_spec_lane: %s for %s — releasing lane; speculative verify '
-            'of %s runs COLD', reason, lane, merge_commit[:8],
+            'of %s runs COLD', shortfall.detail, lane, merge_commit[:8],
         )
+        census = pool.census(None)
         await complete_despite_cancellation(pool.release(lane))
+        self._cold_fallbacks.report(
+            ColdFallbackSite.SPEC_LANE, shortfall,
+            commit=merge_commit, wanted_lane=lane.name, pool_census=census,
+        )
         return await self.create_ephemeral_verify_worktree(merge_commit), False
 
     async def release_spec_lane(self, lane: Path, *, warm: bool) -> None:
@@ -7546,8 +7666,8 @@ class GitOps:
            FREE-lane failure is not evidence that a different lane is
            healthier, so its disposition is unchanged byte-for-byte; and
         2. the sentinel is in :data:`_STEAL_RETRYABLE` (``FAULT`` /
-           ``LANE_LOCK_TIMEOUT``) — every host-scoped or already-requeuing
-           sentinel passes straight through.
+           ``LANE_LOCK_TIMEOUT`` / ``LANE_LOCK_CONTENDED``) — every host-scoped
+           or already-requeuing sentinel passes straight through.
 
         Each failed lane joins a call-LOCAL exclusion set threaded back into
         the next attempt, which is what forces the loop onto a genuinely
@@ -7952,6 +8072,15 @@ class GitOps:
             (``orchestrator/src/orchestrator/rebase_recovery.py::quarantine_interrupted_operation``),
             never aborting it.  No ref, HEAD or tree moves, and it never raises.
 
+        **One consumer per lane** (cow-seeding §9.5 inv.2, task 12581):
+            Once a lane is selected, every route contends on ``<lane>.lock``
+            before it touches the lane, holding it through the seed until the
+            route returns (:meth:`_route_acquired_lane`).  If another consumer,
+            such as a warm-lane-gc.sh reset, still holds it after
+            ``_ACQUIRE_WARM_LANE_LOCK_WAIT_SECS``, the acquire returns
+            ``LANE_LOCK_CONTENDED`` with the lane untouched
+            (:meth:`_refuse_contended_lane`).
+
         **Pre-acquire base-health gate** (task 2061, runs FIRST — before the ε
         disk-guard and before :func:`acquire_for`):
             Calls :meth:`_warm_lane_base_resolvable`.  A definite
@@ -7995,8 +8124,8 @@ class GitOps:
             WorktreeInfo  — success; lane is ASSIGNED and seeded.
             WarmLaneUnavailable.EXHAUSTED — all pool lanes are ASSIGNED
                 (backpressure; caller should requeue).
-            WarmLaneUnavailable.FAULT — seed/worktree-add failure or absent
-                seed script (infra fault; caller should escalate blocked+L1).
+            WarmLaneUnavailable.FAULT — seed/worktree-add failure, absent seed
+                script or unopenable ``<lane>.lock`` (infra; escalate blocked+L1).
             WarmLaneUnavailable.DISK_PRESSURE — pre-acquire ε disk-guard
                 detected persistent pressure (rc=75 after reclaim), OR seed
                 exited 75 (EX_TEMPFAIL); transient disk pressure (caller should
@@ -8010,6 +8139,9 @@ class GitOps:
                 (:meth:`_warm_lane_base_resolvable` returned
                 ``WarmBaseHealth.ABSENT``).  HOST-SCOPED pool condition;
                 caller should requeue (fail-open), never escalate blocked+L1.
+            WarmLaneUnavailable.LANE_LOCK_CONTENDED — another consumer held
+                ``<lane>.lock`` for the whole bounded wait; no route ran
+                (caller should requeue).
             WarmLaneUnavailable.DISABLED — pool knob is off; this is a
                 programming error (callers MUST guard with
                 ``if self.warm_lane_pool is not None`` before calling).
@@ -8019,7 +8151,8 @@ class GitOps:
                 cold path or raise immediately.
 
             Never raises internally; the lane is always released before
-            returning any WarmLaneUnavailable value.
+            returning any WarmLaneUnavailable value, except that a REUSE hit
+            whose lane lock is contended or unopenable keeps its assignment.
         """
         if self.warm_lane_pool is None:
             # Programming error: callers must guard with
@@ -8229,6 +8362,75 @@ class GitOps:
                 # of the same branch being re-handed its existing mapping.
                 self._consecutive_exhausted = 0
 
+        lock_path = lane_lock_path(lane)
+        try:
+            fd = await self._acquire_lane_flock_off_thread(
+                lock_path, _ACQUIRE_WARM_LANE_LOCK_WAIT_SECS,
+            )
+        except OSError:
+            # The lock file could not even be opened (acquire_merge_verify_flock
+            # raises rather than report contention), so nothing touched the lane.
+            logger.warning(
+                'acquire_warm_lane: cannot open lane lock %s for %r; returning '
+                'lane %s untouched', lock_path, branch_name, lane, exc_info=True,
+            )
+            if not reused:
+                await self.warm_lane_pool.release(lane)
+            return WarmLaneUnavailable.FAULT
+        if fd is None:
+            return await self._refuse_contended_lane(
+                lane, branch_name, reused=reused, lock_path=lock_path,
+            )
+        try:
+            return await self._route_acquired_lane(
+                lane, reused, branch_name, full_branch, start_ref,
+                expected_title=expected_title, stack_on=stack_on,
+            )
+        finally:
+            self._release_lane_flock(fd)
+
+    async def _refuse_contended_lane(
+        self, lane: Path, branch_name: str, *, reused: bool, lock_path: Path,
+    ) -> WarmLaneUnavailable:
+        """Refuse *lane* for *branch_name* because another consumer holds its lock.
+
+        No route has touched the lane, so nothing is unwound: no
+        :meth:`_abort_lane_acquisition`, whose commit, detach and branch delete
+        would race the live holder.  Only the pool slot returns to its pre-call
+        state.  A fresh or stolen allocation is released; a REUSE hit keeps its
+        assignment, so the requeued task comes back to its own lane and its
+        uncommitted WIP never meets another task's recycle reset.
+        """
+        assert self.warm_lane_pool is not None
+        logger.warning(
+            'acquire_warm_lane: lane lock %s held by another consumer for %.1fs '
+            '— refusing %s for %r before any route touched it (requeue); %s',
+            lock_path, _ACQUIRE_WARM_LANE_LOCK_WAIT_SECS, lane, branch_name,
+            _lane_lock_holder_facts(lock_path),
+        )
+        if not reused:
+            await self.warm_lane_pool.release(lane)
+        return WarmLaneUnavailable.LANE_LOCK_CONTENDED
+
+    async def _route_acquired_lane(
+        self,
+        lane: Path,
+        reused: bool,
+        branch_name: str,
+        full_branch: str,
+        start_ref: str,
+        *,
+        expected_title: str | None,
+        stack_on: StackTarget | None,
+    ) -> 'WorktreeInfo | WarmLaneUnavailable':
+        """Route and provision *lane*, already selected for *branch_name*.
+
+        The caller, :meth:`_acquire_warm_lane_impl`, holds ``<lane>.lock`` for
+        the whole call, so every seed made here runs
+        ``SeedLaneLock.HELD_BY_CALLER``.
+        """
+        # Called only after the pool handed us a lane, so it cannot be None.
+        assert self.warm_lane_pool is not None
         # Call-LOCAL route classifier (W11 eta, PRD Mechanism 3) — NOT
         # instance state: acquire_warm_lane runs concurrently for different
         # tasks/lanes, so shared state would race. Set at each branch's
@@ -8335,7 +8537,9 @@ class GitOps:
                 # Defensive rmtree is robust even if reify α's replace-capable seed
                 # is not yet landed (an emptied target/ seeds cleanly either way).
                 await remove_tree(lane / 'target', ignore_errors=True)
-                rc = await self._seed_warm_lane(lane, '--fresh-checkout')
+                rc = await self._seed_warm_lane(
+                    lane, '--fresh-checkout', lane_lock=SeedLaneLock.HELD_BY_CALLER,
+                )
                 if rc != 0:
                     if rc == 127:
                         logger.warning(
@@ -8487,7 +8691,9 @@ class GitOps:
                     # Seed as in the normal create-once path; the post-seed tail
                     # is _reuse_warm_lane (commit-WIP → rebase → re-provision),
                     # NOT the shared create tail at the bottom of this method.
-                    _co_seed_rc = await self._seed_warm_lane(lane, '--fresh-checkout')
+                    _co_seed_rc = await self._seed_warm_lane(
+                        lane, '--fresh-checkout', lane_lock=SeedLaneLock.HELD_BY_CALLER,
+                    )
                     if _co_seed_rc != 0:
                         _co_unavail = _seed_rc_to_unavailable(_co_seed_rc)
                         _co_contended = (
@@ -8535,7 +8741,9 @@ class GitOps:
                     )
                     return WarmLaneUnavailable.FAULT
 
-                seed_rc = await self._seed_warm_lane(lane, '--fresh-checkout')
+                seed_rc = await self._seed_warm_lane(
+                    lane, '--fresh-checkout', lane_lock=SeedLaneLock.HELD_BY_CALLER,
+                )
                 if seed_rc != 0:
                     # Seed failed — remove the just-created worktree and release.
                     # rc=127 specifically means seed-warm-lane.sh is absent from
@@ -9146,6 +9354,12 @@ class GitOps:
         )
         return True
 
+    async def clean_retaining_build_artifacts(
+        self, worktree: Path, *, caller: str,
+    ) -> tuple[bool, str]:
+        """:meth:`_clean_lane_retaining_artifacts` for task_verify_lane.py's task-verify lanes."""
+        return await self._clean_lane_retaining_artifacts(worktree, caller=caller)
+
     async def _clean_lane_retaining_artifacts(
         self, cwd: Path, *, caller: str = 'git_ops', also_retain: tuple[str, ...] = (),
     ) -> tuple[bool, str]:
@@ -9331,6 +9545,8 @@ class GitOps:
         (``_seed_warm_lane`` never raises; its rc sentinels are already
         discriminated below).
 
+        Its caller, :meth:`_route_acquired_lane`, holds ``<lane>.lock``.
+
         Returns:
             ``None``
                 Reset+seed succeeded; caller falls through to the shared tail.
@@ -9383,7 +9599,9 @@ class GitOps:
         # Reset succeeded (attempt 1 or 2).  Run the thin re-seed unchanged.
         # β: rm target/ before seeding (no retained bloat).
         await remove_tree(lane / 'target', ignore_errors=True)
-        rc = await self._seed_warm_lane(lane, '--fresh-checkout')
+        rc = await self._seed_warm_lane(
+            lane, '--fresh-checkout', lane_lock=SeedLaneLock.HELD_BY_CALLER,
+        )
         if rc != 0:
             if rc == 127:
                 logger.warning(
@@ -15325,6 +15543,7 @@ class GitOps:
     # See blocked task that depends on task 292.
     # ─────────────────────────────────────────────────────────────────
 
+    @_one_advance_at_a_time
     async def advance_main(
         self,
         merge_sha: str,

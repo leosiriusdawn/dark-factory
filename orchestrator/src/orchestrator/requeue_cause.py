@@ -48,10 +48,19 @@ class RequeueCause(StrEnum):
     """Another task held a module lock the plan needs."""
 
     PROVIDER_SERVER_ERROR = 'provider_server_error'
-    """An agent invocation failed with a provider server-side error."""
+    """An agent invocation failed with a provider server-side error.
+
+    Includes a review round whose every reviewer failed with a provider 5xx.
+    """
 
     REVIEWER_TRANSIENT = 'reviewer_transient'
-    """A reviewer failed transiently, so the review round was requeued."""
+    """A requeue-eligible review panel that was not all provider 5xx.
+
+    Decided by orchestrator/src/orchestrator/reviewer_failure.py::triage_reviewer_errors.
+    """
+
+    ARCHITECT_BLOCKING_DEPENDENCY = 'architect_blocking_dependency'
+    """The architect named an unfinished task this one must wait for."""
 
     UNCLASSIFIED = 'unclassified'
     """A REQUEUED exit whose producer stamps no cause."""

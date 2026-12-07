@@ -19,14 +19,14 @@ from _orch_helpers import (
     DEEP_LANDING_SCENE_TEST_TIMEOUT,
     VERIFY_CLI_PER_TEST_TIMEOUT,
 )
-from shared.whole_tree_guard_family import (
+from shared.testing_ceiling_anchors import (
     WHOLE_TREE_SCAN_TEST_TIMEOUT,
     WHOLE_TREE_SCAN_TIMEOUT_NAME,
 )
 
 #: Names a ``pytest.mark.timeout(...)`` argument may resolve to, and the
 #: seconds each one carries.  Four entries are IMPORTED from their one home:
-#: ``WHOLE_TREE_SCAN_TEST_TIMEOUT`` from ``shared.whole_tree_guard_family``,
+#: ``WHOLE_TREE_SCAN_TEST_TIMEOUT`` from ``shared.testing_ceiling_anchors``,
 #: and the three ``_orch_helpers`` constants imported above.  Two are LITERAL
 #: MIRRORS, because importing their home costs more than mirroring it:
 #: ``HEAVY_BARRIER_TEST_TIMEOUT = 540`` lives in the support module

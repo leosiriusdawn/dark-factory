@@ -14,20 +14,35 @@ Step-1 (Pair A) — legacy mapping + close_only no-op + dispatch skeleton:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
-from collections import Counter
+from collections import Counter, defaultdict
+from collections.abc import Sequence
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _orch_helpers import wire_scheduler_liveness_mock
+from escalation.abandon_children import child_row_evidence
 from escalation.action_effects import ACTION_EFFECTS, ANY, WORKFLOW_NONE, TaskEffect
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 from fastmcp.tools.function_tool import FunctionTool
+from shared.cancel_dispositions import (
+    CANCEL_CHILDREN_SKILL,
+    CancelChildrenRefusalCode,
+    CancelChildrenView,
+    ChildRow,
+    rows_to_json,
+)
+from shared.testing_cancel_children import EVAL_WORKTREE, PROJECT, child_row, family_view
+from shared.testing_virtual_clock import virtual_clock_test
 
 from orchestrator.harness import Harness
+from orchestrator.scheduler import CancelChildrenRejection, SetTaskStatusRejected
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Fixture — same pattern as test_cascade_unblock.py
@@ -474,7 +489,7 @@ class TestResumeLevelGate:
 # ---------------------------------------------------------------------------
 
 def _make_l1_for_queue(
-    queue: EscalationQueue, esc_id: str, task_id: str,
+    queue: EscalationQueue, esc_id: str, task_id: str, *, worktree: str | None = None,
 ) -> Escalation:
     """Submit a minimal L1 escalation to a real queue."""
     esc = Escalation(
@@ -485,6 +500,7 @@ def _make_l1_for_queue(
         category='design_concern',
         summary='L1 test escalation',
         level=1,
+        worktree=worktree,
     )
     queue.submit(esc)
     return esc
@@ -1525,12 +1541,11 @@ class TestRestartClearsMergeRetryPending:
 # no workflow wake, no cascade, no task-status write, whatever the action.
 # ---------------------------------------------------------------------------
 
-_EVAL_WORKTREE = '/home/leo/src/dark-factory-eval-worktrees/shadow_5383_01JCELL/run-c2fbbe84'
 _PRODUCTION_WORKTREE = '/home/leo/src/dark-factory/.worktrees/5383'
 
 _EVAL_LANE_RECORDS = pytest.mark.parametrize(
     ('task_id', 'worktree'),
-    [('5383', _EVAL_WORKTREE), ('df_task_2430_adv_plan', None)],
+    [('5383', EVAL_WORKTREE), ('df_task_2430_adv_plan', None)],
 )
 
 
@@ -1621,7 +1636,7 @@ class TestEvalLaneResolutionIsInert:
         assert isinstance(tool, FunctionTool)
         result = await tool.fn(
             task_id='5383',
-            worktree=_EVAL_WORKTREE,
+            worktree=EVAL_WORKTREE,
             agent_role='implementer',
             category='design_concern',
             summary='refusing seeded wrong step',
@@ -1635,3 +1650,334 @@ class TestEvalLaneResolutionIsInert:
         await asyncio.gather(*list(harness._background_tasks))
         harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
         harness.scheduler.get_task.assert_not_awaited()  # type: ignore[attr-defined]
+
+
+# ---------------------------------------------------------------------------
+# Cancel-with-children (task 8145): an abandon carries its dispositions to the
+# cancel, and a cancel the gate refuses is re-filed as a born-at-L2 for a human.
+# Contract: plans/cancel-with-children-prd.md §4.12 (rows 21 and 23).
+# ---------------------------------------------------------------------------
+
+_P, _D = '5100', 5201
+
+
+def _abandon_record(
+    task_id: str,
+    *,
+    children: dict[str, dict] | None = None,
+    superseded_by: list[int] | None = None,
+) -> Escalation:
+    return Escalation(
+        id=f'esc-{task_id}-abandon',
+        task_id=task_id,
+        agent_role='workflow',
+        severity='blocking',
+        category='design_concern',
+        summary='abandon with children',
+        level=1,
+        status='dismissed',
+        resolved_by='interactive',
+        resolution_action='abandon',
+        children=children,
+        superseded_by=superseded_by,
+    )
+
+
+def _undispositioned_rejection(task_id: str, *rows: ChildRow) -> CancelChildrenRejection:
+    code = CancelChildrenRefusalCode.UNDISPOSITIONED
+    payload = {
+        'success': False,
+        'error': code.value,
+        'error_type': code.error_type,
+        'task_id': task_id,
+        'children': rows_to_json(rows),
+        'undispositioned': [row.key for row in rows],
+        'defaulted_keep': [],
+        'external_dependents_checked': True,
+        'skill': CANCEL_CHILDREN_SKILL,
+        'hint': f'Run {CANCEL_CHILDREN_SKILL} {task_id}.',
+    }
+    return CancelChildrenRejection(
+        task_id, code, payload, json.dumps(payload), target_status='cancelled',
+    )
+
+
+@pytest.mark.asyncio
+class TestAbandonCarriesItsDispositions:
+    async def _resolve(self, harness: Harness, *records: Escalation) -> None:
+        for record in records:
+            harness._on_escalation_resolved(record)
+            await asyncio.gather(*list(harness._background_tasks))
+
+    async def test_the_cancel_carries_the_records_map_and_superseders(
+        self, harness: Harness, tmp_path: Path,
+    ):
+        harness._escalation_queue = EscalationQueue(tmp_path / 'esc')
+        set_task_status = AsyncMock()
+        harness.scheduler.set_task_status = set_task_status
+        children = {'12': {'action': 'repoint', 'onto': [30]}}
+
+        await self._resolve(
+            harness, _abandon_record(_P, children=children, superseded_by=[30]),
+        )
+
+        set_task_status.assert_awaited_once_with(
+            _P, 'cancelled', children=children, superseded_by=[30],
+        )
+
+    async def test_a_refused_cancel_is_refiled_for_a_human(
+        self, harness: Harness, tmp_path: Path,
+    ):
+        queue = EscalationQueue(tmp_path / 'esc')
+        harness._escalation_queue = queue
+        row = child_row(_D)
+        set_task_status = AsyncMock(side_effect=_undispositioned_rejection(_P, row))
+        harness.scheduler.set_task_status = set_task_status
+        live_workflow = asyncio.Event()
+        harness._workflow_cancel_events[_P] = live_workflow
+
+        await self._resolve(harness, _abandon_record(_P))
+
+        (refiled,) = queue.get_pending()
+        assert refiled.task_id == _P
+        assert (refiled.level, refiled.category) == (2, 'scope_violation')
+        assert refiled.agent_role.startswith('harness-')
+        assert refiled.suggested_action == CANCEL_CHILDREN_SKILL
+        assert refiled.summary.startswith('abandon refused')
+        assert '1 undispositioned' in refiled.summary
+        assert refiled.cancel_children == rows_to_json([row])
+        expected = child_row_evidence(row, measured_at='unused')
+        assert [(e['observation'], e['ref']) for e in refiled.evidence] == [
+            (expected['observation'], f'task:{PROJECT}:{_D}'),
+        ]
+        set_task_status.assert_awaited_once()
+        assert not live_workflow.is_set()
+
+    async def test_a_second_arm_of_one_abandon_files_no_duplicate(
+        self, harness: Harness, tmp_path: Path,
+    ):
+        queue = EscalationQueue(tmp_path / 'esc')
+        harness._escalation_queue = queue
+        harness.scheduler.set_task_status = AsyncMock(
+            side_effect=_undispositioned_rejection(_P, child_row(_D)),
+        )
+        record = _abandon_record(_P)
+
+        await self._resolve(harness, record, record)
+
+        assert len(queue.get_pending()) == 1
+
+    async def test_another_rejection_is_logged_and_files_nothing(
+        self, harness: Harness, tmp_path: Path, caplog,
+    ):
+        queue = EscalationQueue(tmp_path / 'esc')
+        harness._escalation_queue = queue
+        harness.scheduler.set_task_status = AsyncMock(
+            side_effect=SetTaskStatusRejected(_P, 'terminal_exit_rejected', 'raw'),
+        )
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.harness'):
+            await self._resolve(harness, _abandon_record(_P))
+
+        assert queue.get_pending() == []
+        assert any(
+            r.levelname == 'WARNING' and 'rejected' in r.getMessage() for r in caplog.records
+        )
+
+
+# ---------------------------------------------------------------------------
+# Cancel-with-children (task 8145): an abandoned L2 cascade is cancelled by ONE
+# arm, the head's, children before parents. Each task's cancel carries its own
+# keys of the flat map and its cascade children as co_cancelled. A member's own
+# callback writes nothing. Contract: plans/cancel-with-children-prd.md §4.12
+# (rows 22 and 34) and §7's δ cascade-order boundary rows.
+# ---------------------------------------------------------------------------
+
+_Q, _C1, _C2, _D1, _G1, _M = '5200', '5110', '5101', '5201', '5111', '5300'
+_KEEP = {'action': 'keep', 'reason': None}
+
+
+def _family_view(task_id: str, *children: str) -> CancelChildrenView:
+    return family_view(int(task_id), *(child_row(int(child)) for child in children))
+
+
+class _CascadeRig:
+    """A real queue whose resolves call the harness; the scheduler records each cancel."""
+
+    def __init__(
+        self, harness: Harness, tmp_path: Path, views: dict[str, CancelChildrenView],
+        *, step_bound: float = 5.0,
+    ) -> None:
+        self.harness = harness
+        self.queue = EscalationQueue(tmp_path / 'esc')
+        # Bypasses Harness.start(): wires only the queue and its resolve callback.
+        harness._escalation_queue = self.queue
+        self.queue.set_resolve_callback(harness._on_escalation_resolved)
+        self.order: list[str] = []
+        self.held: dict[str, asyncio.Event] = {}
+        self.written: defaultdict[str, asyncio.Event] = defaultdict(asyncio.Event)
+        self.set_task_status = AsyncMock(side_effect=self._write)
+        harness.scheduler.set_task_status = self.set_task_status
+        self.get_cancel_children = AsyncMock(
+            side_effect=lambda task_id, *, superseded_by: views[str(task_id)],
+        )
+        harness.scheduler.get_cancel_children = self.get_cancel_children
+        harness.scheduler.cancel_call_timeout = MagicMock(return_value=step_bound)
+
+    async def _write(self, task_id: str, status: str, **_cancel_args: object) -> None:
+        self.order.append(task_id)
+        self.written[task_id].set()
+        if task_id in self.held:
+            await self.held[task_id].wait()
+
+    def submit(
+        self, head_task: str, *member_tasks: str, eval_lane_tasks: Sequence[str] = (),
+    ) -> Escalation:
+        members = [
+            _make_l1_for_queue(self.queue, f'esc-{task}-member', task) for task in member_tasks
+        ] + [
+            _make_l1_for_queue(
+                self.queue, f'esc-{task}-eval-member', task, worktree=EVAL_WORKTREE,
+            )
+            for task in eval_lane_tasks
+        ]
+        head = Escalation(
+            id=f'esc-{head_task}-head',
+            task_id=head_task,
+            agent_role='escalation-watcher-auto',
+            severity='blocking',
+            category='design_concern',
+            summary='abandoned cluster',
+            level=2,
+            root_cause='cancel-with-children cascade',
+            members=[member.id for member in members],
+        )
+        self.queue.submit(head)
+        return head
+
+    def abandon(
+        self, head: Escalation, children: dict[str, dict] | None = None,
+        superseded_by: list[int] | None = None,
+    ) -> None:
+        self.queue.resolve(
+            head.id, 'superseded', dismiss=True, resolution_class='actionable',
+            resolution_action='abandon', children=children, superseded_by=superseded_by,
+        )
+
+    async def drain(self) -> None:
+        while self.harness._background_tasks:
+            await asyncio.gather(*list(self.harness._background_tasks))
+
+    def cancel_args(self, task_id: str) -> dict[str, object]:
+        """The keyword arguments of the one cancel written for *task_id*."""
+        (call,) = [c for c in self.set_task_status.await_args_list if c.args[0] == task_id]
+        assert call.args == (task_id, 'cancelled')
+        return dict(call.kwargs)
+
+
+@pytest.mark.asyncio
+class TestAbandonCascadeOrder:
+    async def test_each_cancel_carries_only_its_own_keys(self, harness: Harness, tmp_path: Path):
+        rig = _CascadeRig(harness, tmp_path, {_P: _family_view(_P, _C2), _Q: _family_view(_Q, _D1)})
+        head = rig.submit(_P, _P, _Q)
+
+        rig.abandon(head, children={_C2: _KEEP, _D1: _KEEP}, superseded_by=[30])
+        await rig.drain()
+
+        assert rig.cancel_args(_P) == {'children': {_C2: _KEEP}, 'superseded_by': [30]}
+        assert rig.cancel_args(_Q) == {'children': {_D1: _KEEP}, 'superseded_by': [30]}
+
+    async def test_a_member_that_is_a_child_is_cancelled_first_and_co_cancelled(
+        self, harness: Harness, tmp_path: Path,
+    ):
+        rig = _CascadeRig(
+            harness, tmp_path, {_P: _family_view(_P, _C1, _C2), _C1: _family_view(_C1)},
+        )
+        head = rig.submit(_P, _C1)
+
+        rig.abandon(head, children={_C2: _KEEP})
+        await rig.drain()
+
+        assert rig.order == [_C1, _P]
+        assert rig.cancel_args(_C1) == {}
+        assert rig.cancel_args(_P) == {'children': {_C2: _KEEP}, 'co_cancelled': [int(_C1)]}
+        assert rig.queue.get_pending() == []
+
+    async def test_two_levels_cancel_grandchild_child_parent(
+        self, harness: Harness, tmp_path: Path,
+    ):
+        rig = _CascadeRig(harness, tmp_path, {
+            _P: _family_view(_P, _C1), _C1: _family_view(_C1, _G1), _G1: _family_view(_G1),
+        })
+        head = rig.submit(_P, _C1, _G1)
+
+        rig.abandon(head)
+        await rig.drain()
+
+        assert rig.order == [_G1, _C1, _P]
+        assert rig.cancel_args(_C1) == {'co_cancelled': [int(_G1)]}
+        assert rig.cancel_args(_P) == {'co_cancelled': [int(_C1)]}
+
+    async def test_a_head_that_depends_on_a_member_is_cancelled_first(
+        self, harness: Harness, tmp_path: Path,
+    ):
+        rig = _CascadeRig(harness, tmp_path, {_P: _family_view(_P), _M: _family_view(_M, _P)})
+        head = rig.submit(_P, _M)
+
+        rig.abandon(head)
+        await rig.drain()
+
+        assert rig.order == [_P, _M]
+        assert rig.cancel_args(_M) == {'co_cancelled': [int(_P)]}
+
+    async def test_a_member_whose_arm_never_fires_is_still_cancelled_first(
+        self, harness: Harness, tmp_path: Path,
+    ):
+        rig = _CascadeRig(
+            harness, tmp_path, {_P: _family_view(_P, _C1), _C1: _family_view(_C1)},
+        )
+        head = rig.submit(_P, _C1)
+        resolved_head = Escalation.from_dict({
+            **head.to_dict(), 'status': 'dismissed', 'resolved_by': 'interactive',
+            'resolution_action': 'abandon',
+        })
+
+        harness._on_escalation_resolved(resolved_head)
+        await rig.drain()
+
+        assert rig.order == [_C1, _P]
+        assert rig.cancel_args(_P) == {'co_cancelled': [int(_C1)]}
+
+    async def test_an_eval_lane_member_names_no_task_to_cancel(
+        self, harness: Harness, tmp_path: Path,
+    ):
+        rig = _CascadeRig(harness, tmp_path, {_P: _family_view(_P, _C1)})
+        head = rig.submit(_P, eval_lane_tasks=[_C1])
+
+        rig.abandon(head)
+        await rig.drain()
+
+        assert rig.order == [_P]
+        read = [call.args[0] for call in rig.get_cancel_children.await_args_list]
+        assert int(_C1) not in read
+        assert rig.cancel_args(_P) == {}
+
+
+@virtual_clock_test
+async def test_a_member_cancel_past_its_bound_does_not_hold_the_parent(
+    harness: Harness, tmp_path: Path,
+):
+    """The member's cancel is held until its parent's is written: only the bound frees it."""
+    bound = 5.0
+    rig = _CascadeRig(
+        harness, tmp_path, {_P: _family_view(_P, _C1), _C1: _family_view(_C1)}, step_bound=bound,
+    )
+    rig.held[_C1] = rig.written[_P]
+    head = rig.submit(_P, _C1)
+
+    rig.abandon(head)
+    await rig.drain()
+
+    assert asyncio.get_running_loop().time() >= bound
+    assert rig.order == [_C1, _P]
+    assert rig.cancel_args(_P) == {'co_cancelled': [int(_C1)]}

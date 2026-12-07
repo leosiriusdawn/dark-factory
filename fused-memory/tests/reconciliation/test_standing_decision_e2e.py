@@ -48,7 +48,6 @@ from unittest.mock import AsyncMock, patch
 import pytest
 import pytest_asyncio
 from _fm_helpers import load_script_module
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.models.reconciliation import StageId, StageReport, Watermark
 from fused_memory.reconciliation import cli_stage_runner
@@ -63,7 +62,7 @@ from fused_memory.reconciliation.standing_decision_constants import (
 from fused_memory.server.recon_report import ReconReportState
 from reconciliation.consolidator_fixtures import make_consolidator, make_scope
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 #: The migration under certification. ``scripts/`` is not a package, so it is
 #: loaded through the shared helper — the same module object
@@ -182,12 +181,12 @@ async def make_ledger(tmp_path, name: str = 'reconciliation.db') -> ReconLedgerS
 async def backfilled_decision(tmp_path):
     """The migration itself, RUN once against a real ledger: ``(ledger, service)``.
 
-    ``run_backfill(service, apply=True)`` is the script's whole write leg — it
-    fetches and validates the source, derives the entity, plans, and writes the
-    row through β with its own authorization label and evidence. Seeding this
-    way rather than re-spelling the β call is what lets the legs below claim
-    "the BACKFILLED row drives both hooks": a hand-copied call would go on
-    passing after the migration's label, evidence set or ordering changed,
+    ``run_backfill(service, ledger=ledger, apply=True)`` is the script's whole
+    write leg — it fetches and validates the source, derives the entity, plans,
+    and writes the row through β with its own authorization label and evidence.
+    Seeding this way rather than re-spelling the β call is what lets the legs
+    below claim "the BACKFILLED row drives both hooks": a hand-copied call would
+    go on passing after the migration's label, evidence set or ordering changed,
     certifying a row the script no longer writes.
 
     ``main()``'s two run-wide refusals — the store-mutation probe and the
@@ -198,7 +197,7 @@ async def backfilled_decision(tmp_path):
     ledger = await make_ledger(tmp_path)
     service = make_memory_service(ledger)
     try:
-        report = await _mod.run_backfill(service, apply=True)
+        report = await _mod.run_backfill(service, ledger=ledger, apply=True)
         assert report['ledger'] == 'written', report
         yield ledger, service
     finally:

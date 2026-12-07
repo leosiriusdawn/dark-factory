@@ -46,6 +46,8 @@ from orchestrator.workflow import (
     _iteration_entry_is_work,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Real-git harness — mirrors test_harness_plan_step_rederive.py /
 # test_workflow_verify_retry.py (real temp git repo + real worktree via
@@ -513,7 +515,6 @@ async def _make_verify_workflow(
     workflow._run_scoped_verification_with_infra_retry = AsyncMock(  # type: ignore[method-assign]
         side_effect=[_failing_verify_result(), _passing_verify_result()],
     )
-    workflow._maybe_file_chronic_flakes = AsyncMock()  # type: ignore[method-assign]
     workflow._check_escalations = MagicMock(return_value=[])  # type: ignore[method-assign]
     workflow.briefing.build_debugger_prompt = AsyncMock(return_value='debug-prompt')  # type: ignore[attr-defined]
     workflow._invoke = AsyncMock(  # no-op debugger: success, makes no commit

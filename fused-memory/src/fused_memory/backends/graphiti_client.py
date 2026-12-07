@@ -11,7 +11,8 @@ import re
 import time
 import uuid
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, TypedDict, TypeVar
@@ -117,7 +118,12 @@ from fused_memory.backends.paged_read import (
     census_count as _census_count,  # noqa: F401 - re-export; home is paged_read  # debt: task 9363
 )
 from fused_memory.backends.recent_episodes import read_recent_group_episodes
-from fused_memory.backends.relates_to_schema import ACTIVE_EDGE_PREDICATE, active_edge_filter
+from fused_memory.backends.relates_to_schema import (
+    ACTIVE_EDGE_PREDICATE,
+    active_edge_filter,
+    relocation_set_clause,
+    reminted_uuid_overrides,
+)
 from fused_memory.backends.sdk_client_lifecycle import close_wrapped_sdk_clients
 from fused_memory.backends.sdk_request_timeout import bounded_openai_embedder
 from fused_memory.backends.timeout_budget import await_within
@@ -464,8 +470,9 @@ def _canonicalize_group_args(func):
 
     Method BODIES are never touched by this decorator — it only normalizes
     the two argument names above, before delegating to *func* unchanged.
-    Handles both async callables (every DB-facing method) and the one sync
-    accessor, ``_identity_lock_for``, via ``inspect.iscoroutinefunction``.
+    Async callables (every DB-facing method) take the async path; sync
+    callables (the ``_identity_lock_for`` accessor and the identity-lock
+    context managers) take the sync path, via ``inspect.iscoroutinefunction``.
     """
     sig = inspect.signature(func)
 
@@ -607,7 +614,7 @@ class AmbiguousEntityError(Exception):
     THEY ARE REQUIRED KEYWORD ARGUMENTS, NOT DEFAULTED ONES. A structured
     field present at one raise site and empty at another is not an invariant
     a consumer can key off, and this one HAS a consumer that keys off it:
-    ``MemoryService._repair_edge_findings`` composes its whole refusal record
+    ``EpisodeIdentityReconciler._repair_edge_findings`` composes its whole refusal record
     out of these three. Permissive defaults would let a future raise site —
     or any construction from a bare message — book a structurally valid
     ``'unrepairable'`` reading ``Repair target '' names a duplicate-name
@@ -632,6 +639,64 @@ class AmbiguousEntityError(Exception):
         self.name = name
         self.group_id = group_id
         self.uuids = tuple(uuids)
+
+
+class IdentityLockBusy(Exception):
+    """A bounded wait for :meth:`GraphitiBackend.identity_lock` expired.
+
+    Expected contention, not a fault: the call touched nothing and is safe to
+    retry.  ``group_id`` and ``waited_s`` carry the refusal's evidence.
+    """
+
+    def __init__(self, group_id: str, waited_s: float) -> None:
+        super().__init__(
+            f'identity lock for group {group_id!r} is still held by another holder '
+            f'after waiting {waited_s:.3f}s (the durable-queue worker holds it across '
+            'LLM extraction); retry, or raise identity_lock.acquire_timeout_seconds'
+        )
+        self.group_id = group_id
+        self.waited_s = waited_s
+
+
+class IdentityLockReentry(RuntimeError):
+    """The task holding a group's identity lock asked for it again.
+
+    asyncio.Lock is not reentrant, so waiting would deadlock; refusing names
+    the bug instead.
+    """
+
+    def __init__(self, group_id: str) -> None:
+        super().__init__(
+            f'identity lock for group {group_id!r} re-entered by the task holding it '
+            '(or by a task spawned under that hold)'
+        )
+        self.group_id = group_id
+
+
+_HELD_IDENTITY_LOCKS: ContextVar[frozenset[asyncio.Lock]] = ContextVar(
+    'held_identity_locks', default=frozenset(),
+)
+
+
+async def _acquire_identity_lock(
+    lock: asyncio.Lock, group_id: str, timeout: float | None,
+) -> None:
+    if timeout is not None and (
+        isinstance(timeout, bool) or not isinstance(timeout, int | float) or not timeout > 0
+    ):
+        raise ValueError(
+            f'identity_lock timeout must be None or a positive number of seconds, '
+            f'got {timeout!r}'
+        )
+    if timeout is None:
+        await lock.acquire()
+        return
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    try:
+        await asyncio.wait_for(lock.acquire(), timeout)
+    except TimeoutError:
+        raise IdentityLockBusy(group_id, loop.time() - started) from None
 
 
 class IncompleteEnumerationError(Exception):
@@ -1017,7 +1082,7 @@ def _as_sortable_utc(created_at: datetime) -> datetime:
 def _normalize_fact_for_grouping(fact: str | None) -> str:
     """Normalize an edge fact for duplicate-grouping comparison.
 
-    Mirrors ``MemoryService._normalize_fact`` (lowercase + collapse
+    Mirrors ``EpisodeIdentityReconciler._normalize_fact`` (lowercase + collapse
     whitespace) and graphiti-core's ``_normalize_string_exact`` — kept as a
     small local copy rather than an import because the backend layer must
     not depend on the services layer. A None/missing fact coerces to ''.
@@ -1310,7 +1375,7 @@ class GraphitiBackend:
         # Guards ensure_indices' read-diff-write critical section, one Lock per
         # graph.  Deliberately SEPARATE from _identity_locks: asyncio.Lock is not
         # reentrant, and γ's first-write choke point provisions from a write
-        # path that may already hold _identity_lock_for(group_id) —
+        # path that may already hold identity_lock(group_id) —
         # reusing that lock would deadlock rather than serialize.
         self._index_provision_locks: dict[str, asyncio.Lock] = {}
         self._llm_client = None
@@ -1492,17 +1557,68 @@ class GraphitiBackend:
         concurrently and would race on entity-name resolution without their
         own lock.
 
-        Callers (MemoryService) are expected to hold this lock across an
-        add_episode + reconcile critical section (which includes any call to
-        _resolve_or_create_entity), and must NEVER hold it across a Mem0
-        write. Synchronous accessor — returns the Lock object itself, not a
-        coroutine, so callers write ``async with backend._identity_lock_for(gid):``.
+        The private registry under :meth:`identity_lock`, which is how every
+        caller holds it.
         """
         lock = self._identity_locks.get(group_id)
         if lock is None:
             lock = asyncio.Lock()
             self._identity_locks[group_id] = lock
         return lock
+
+    @_canonicalize_group_args
+    @contextlib.asynccontextmanager
+    async def identity_lock(
+        self, group_id: str, *, timeout: float | None,
+    ) -> AsyncIterator[None]:
+        """Hold the group's write-time-identity lock for the ``async with`` body.
+
+        It serializes every in-process identity mutation for one group.  MCP
+        and reconciliation callers pass ``identity_lock.acquire_timeout_seconds``
+        and get :class:`IdentityLockBusy` when it expires.  The durable-queue
+        worker (``MemoryService._execute_graphiti_write``) is the ONE unbounded
+        holder (``timeout=None``), across graphiti_core's LLM extraction.  Never
+        hold it across a Mem0 write (task 2202 B3).
+
+        A task created under the hold inherits the holder's context (D8).  That
+        is right for an awaited child: its lock-taking call raises
+        :class:`IdentityLockReentry` instead of deadlocking.  It is also why a
+        detached task that outlives the hold must never be spawned under it.
+
+        In-process only; the cross-process design is gate σ.
+        """
+        lock = self._identity_lock_for(group_id)
+        held = _HELD_IDENTITY_LOCKS.get()
+        if lock in held:
+            raise IdentityLockReentry(group_id)
+        await _acquire_identity_lock(lock, group_id, timeout)
+        token = _HELD_IDENTITY_LOCKS.set(held | {lock})
+        try:
+            yield
+        finally:
+            _HELD_IDENTITY_LOCKS.reset(token)
+            lock.release()
+
+    @_canonicalize_group_args
+    def identity_lock_held(self, group_id: str) -> bool:
+        """Whether the current task holds :meth:`identity_lock` for the group."""
+        return self._identity_lock_for(group_id) in _HELD_IDENTITY_LOCKS.get()
+
+    @_canonicalize_group_args
+    @contextlib.asynccontextmanager
+    async def identity_locks(
+        self, group_ids: Iterable[str], *, timeout: float | None,
+    ) -> AsyncIterator[None]:
+        """Hold :meth:`identity_lock` for every group, each wait bounded by *timeout*.
+
+        Groups are entered in sorted canonical order, which is what keeps two
+        multi-group callers from deadlocking.  Duplicates are dropped after
+        canonicalization, so two spellings of one group take its lock once.
+        """
+        async with contextlib.AsyncExitStack() as stack:
+            for group_id in sorted(set(group_ids)):
+                await stack.enter_async_context(self.identity_lock(group_id, timeout=timeout))
+            yield
 
     def _index_provision_lock_for(self, group_id: str) -> asyncio.Lock:
         """Return the per-graph index-provisioning lock, creating it lazily.
@@ -1939,14 +2055,10 @@ class GraphitiBackend:
         commitments, each of which is why this method exists at all rather
         than the caller reaching for an existing one:
 
-        1. **Redact, never cascade-delete.** ``delete_episode(cascade=True)``
-           would destroy the entities and edges exclusively sourced from this
-           episode — for the known residual
-           ``d12b0eb4-f027-4d0c-a26c-096ccd0e75c2`` that includes
-           demonstrably-VALID collateral such as edge ``ea4072dc``. Deleting
-           real knowledge to fix appearance is strictly worse than the leak.
-           So this issues exactly one scoped ``SET e.content`` and no removal
-           of any kind.
+        1. **Redact, never delete.** ``delete_episode`` would orphan the
+           provenance of every edge extracted from this episode and lose its
+           text. So this issues exactly one scoped ``SET e.content`` and no
+           removal of any kind.
         2. **No vector is invalidated.** EpisodicNodes carry no embedding
            property of their own (graphiti_core's episode save query writes
            none), so unlike the Mem0 sweep — which must delete and re-add so
@@ -2152,16 +2264,13 @@ class GraphitiBackend:
         stored endpoint uuids (so mutating one and saving would create a SECOND
         edge sharing the uuid rather than move the first).
 
-        Losslessly PRESERVED (copied by direct ``old.<prop>`` reference, which
-        also preserves the vecf32 ``fact_embedding`` type): the edge ``uuid``,
-        ``name``, ``fact``, ``fact_embedding``, ``valid_at``, ``invalid_at``,
-        ``expired_at``, ``created_at``, ``group_id``, ``episodes``, and
-        ``superseded_edge_uuid`` (a merge-lineage stamp, carried unchanged and
-        never minted here). The UNCHANGED endpoint is pinned from the matched
-        TOPOLOGY node (never the unreliable ``old.<end>_node_uuid`` property,
-        which ``redirect_node_edges`` can leave absent).
-        ``new.reassigned_from_node_uuid`` records the endpoint this move left and
-        is overwritten on each move, as ``redirect_node_edges`` does.
+        Losslessly PRESERVED: every stored property is carried by the schema's
+        relocation rule (``relates_to_schema.py::relocation_set_clause``), the
+        endpoint ids are re-asserted from the new edge's own endpoints, and the
+        edge ``uuid`` and any ``superseded_edge_uuid`` merge stamp are kept (a
+        stamp is never minted here). ``new.reassigned_from_node_uuid`` records
+        the endpoint this move left and is overwritten on each move, as
+        ``redirect_node_edges`` does.
 
         A no-op guard returns ``moved=False`` without issuing any write when
         ``new_endpoint_uuid`` already equals the endpoint being moved (making
@@ -2197,10 +2306,10 @@ class GraphitiBackend:
             )
         graph = self.graph_access.graph(group_id)
         # Read the edge's TRUE endpoints from TOPOLOGY, not the
-        # e.source_node_uuid/e.target_node_uuid PROPERTIES: redirect_node_edges
-        # sets only the moved side's property and leaves the other absent/NULL,
-        # and graphiti_core itself derives endpoints from topology (project
-        # memory 41edcf81). startNode/endNode fix source vs target; binding
+        # e.source_node_uuid/e.target_node_uuid PROPERTIES: edges relocated
+        # before the schema's relocation rule carry only the moved side's
+        # property, and graphiti_core itself derives endpoints from topology
+        # (project memory 41edcf81). startNode/endNode fix source vs target; binding
         # them rather than anchoring on labelled endpoints lets FalkorDB seek
         # the edge index, see
         # fused_memory/backends/falkor_entity_edges.py::bind_entity_endpoints.
@@ -2263,55 +2372,24 @@ class GraphitiBackend:
             )
         if moved:
             # Atomic, uuid-PRESERVING CREATE-new-relationship + DELETE-old.
-            # Properties are copied by direct old.<prop> reference (NOT
-            # ``SET new = properties(old)``) to preserve the vecf32
-            # fact_embedding type, exactly as redirect_node_edges does. The
-            # UNCHANGED endpoint property is set from the matched TOPOLOGY node;
-            # the moved endpoint from the new-endpoint param.
             if which_end == 'source':
-                cypher = (
+                relocation = (
                     'MATCH (old_src)-[old:RELATES_TO {uuid: $edge_uuid}]->(target) '
                     'MATCH (new_src:Entity {uuid: $new_endpoint_uuid}) '
                     'CREATE (new_src)-[new:RELATES_TO]->(target) '
-                    'SET new.uuid = old.uuid, '
-                    '    new.superseded_edge_uuid = old.superseded_edge_uuid, '
-                    '    new.name = old.name, '
-                    '    new.fact = old.fact, '
-                    '    new.fact_embedding = old.fact_embedding, '
-                    '    new.valid_at = old.valid_at, '
-                    '    new.invalid_at = old.invalid_at, '
-                    '    new.expired_at = old.expired_at, '
-                    '    new.created_at = old.created_at, '
-                    '    new.group_id = old.group_id, '
-                    '    new.episodes = old.episodes, '
-                    '    new.reassigned_from_node_uuid = $old_endpoint_uuid, '
-                    '    new.source_node_uuid = $new_endpoint_uuid, '
-                    '    new.target_node_uuid = target.uuid '
-                    'DELETE old'
                 )
             else:
-                cypher = (
+                relocation = (
                     'MATCH (source)-[old:RELATES_TO {uuid: $edge_uuid}]->(old_tgt) '
                     'MATCH (new_tgt:Entity {uuid: $new_endpoint_uuid}) '
                     'CREATE (source)-[new:RELATES_TO]->(new_tgt) '
-                    'SET new.uuid = old.uuid, '
-                    '    new.superseded_edge_uuid = old.superseded_edge_uuid, '
-                    '    new.name = old.name, '
-                    '    new.fact = old.fact, '
-                    '    new.fact_embedding = old.fact_embedding, '
-                    '    new.valid_at = old.valid_at, '
-                    '    new.invalid_at = old.invalid_at, '
-                    '    new.expired_at = old.expired_at, '
-                    '    new.created_at = old.created_at, '
-                    '    new.group_id = old.group_id, '
-                    '    new.episodes = old.episodes, '
-                    '    new.reassigned_from_node_uuid = $old_endpoint_uuid, '
-                    '    new.target_node_uuid = $new_endpoint_uuid, '
-                    '    new.source_node_uuid = source.uuid '
-                    'DELETE old'
                 )
+            set_clause = relocation_set_clause(
+                new='new', old='old',
+                overrides={'reassigned_from_node_uuid': '$old_endpoint_uuid'},
+            )
             await graph.query(
-                cypher,
+                f'{relocation}{set_clause} DELETE old',
                 {
                     'edge_uuid': edge_uuid,
                     'new_endpoint_uuid': new_endpoint_uuid,
@@ -2673,7 +2751,7 @@ class GraphitiBackend:
         wholly invisible to every ``RELATES_TO``-typed query in this file.
 
         WHY THE ``episode_uuid`` EXCLUSION IS NARROW AND OPTIONAL.  It exists so
-        the single caller (``MemoryService._cleanup_emptied_nodes``) can ask "is
+        the single caller (``EpisodeIdentityReconciler._cleanup_emptied_nodes``) can ask "is
         this node attached to anything OTHER than the write currently in
         flight?".  graphiti_core's extraction mints a mis-resolved node AND its
         ``MENTIONS`` link from the same episodic node in the same
@@ -3014,7 +3092,7 @@ class GraphitiBackend:
         fact, this leaves the survivor with two distinct-uuid ``RELATES_TO``
         edges to the same neighbor sharing an identical (normalized) fact
         and ``valid_at`` — a duplicate that neither the pre-merge
-        ``MemoryService._dedup_episode_edges`` sweep nor graphiti-core's
+        ``EpisodeIdentityReconciler._dedup_episode_edges`` sweep nor graphiti-core's
         ``resolve_extracted_edges`` fast-path can catch, since those only
         see the edges before they converge onto the same node pair.
 
@@ -3061,12 +3139,11 @@ class GraphitiBackend:
             element ID(old) — not old.uuid, which may already be duplicated by
             a prior buggy merge — then redirect one edge per query:
             deprecated→target becomes surviving→target, minting a FRESH uuid4
-            for the new edge and recording the original as
-            new.superseded_edge_uuid for audit (all other properties copied
-            individually to preserve vecf32 embedding type).
+            for the new edge and stamping new.superseded_edge_uuid for audit
+            (every stored property carried by the relocation rule).
         (3) Symmetrically, enumerate incoming edges (source→deprecated) by
             ID(old) and redirect one edge per query: source→deprecated becomes
-            source→surviving, likewise minting a fresh uuid4 and recording
+            source→surviving, likewise minting a fresh uuid4 and stamping
             new.superseded_edge_uuid.
 
         Redirecting per-edge and keying on the internal ID(old) — rather than
@@ -3075,27 +3152,24 @@ class GraphitiBackend:
         old.uuid would silently coalesce any pre-existing dup-uuid edges
         instead of redirecting each one individually (task 2207 W6-δ).
 
-        Losslessly PRESERVED on a redirected edge (copied by direct
-        ``old.<prop>`` reference, which also preserves the vecf32
-        ``fact_embedding`` type): ``name``, ``fact``, ``fact_embedding``,
-        ``valid_at``, ``invalid_at``, ``expired_at``, ``created_at``,
-        ``group_id`` and ``episodes`` — a set ``reassign_edge``, this method's
-        single-edge sibling, also preserves, which is the reason that set is
-        stated here rather than left to be diffed. The edge ``uuid`` is the ONE
-        exception, and deliberately so: it is re-minted fresh per redirect for
-        the dup-uuid reason above, with the original recorded as
-        ``superseded_edge_uuid``, overwriting any stamp the edge already
-        carried. ``reassign_edge`` keeps the uuid, so it carries that stamp
-        unchanged instead.
+        Losslessly PRESERVED on a redirected edge: every stored property, carried
+        by the same relocation rule ``reassign_edge``, this method's single-edge
+        sibling, uses (``relates_to_schema.py::relocation_set_clause``). The
+        endpoint ids are re-asserted from the new edge's own endpoints. The edge
+        ``uuid`` is the ONE carried property replaced, and deliberately so: it
+        is re-minted fresh (uuid4) per redirect for the dup-uuid reason above.
+        ``superseded_edge_uuid`` then keeps the ORIGINAL stamp when the edge
+        already carries one, else names the replaced uuid
+        (``relates_to_schema.py::reminted_uuid_overrides``). ``reassign_edge``
+        keeps the uuid, so it carries any stamp unchanged.
 
-        ``expired_at`` is load-bearing and its loss was silent (task 4986):
-        ``expired_at`` SET with ``invalid_at`` NULL is the restore hooks'
-        deliberately-restored signature — the hooks clear ``invalid_at`` and
-        never ``expired_at`` — so dropping it re-exposes a restored edge to
-        false supersession. It is written adjacent to ``invalid_at`` in both
-        SET lists, matching ``reassign_edge``, because that adjacency is what
-        makes the next omission visible by inspection; the omission this
-        closes was exactly ``expired_at`` reaching one list and not its twin.
+        ``expired_at`` is carried like every other property. With ``invalid_at``
+        NULL it marks a restored, active edge: ``update_edge(clear_invalid_at=
+        True)`` clears ``invalid_at`` only. No fused-memory code reads that
+        shape; its only reader is graphiti_core's self-expiry guard in
+        ``graphiti_core/utils/maintenance/edge_operations.py::resolve_extracted_edge``,
+        which applies only when the edge is re-resolved as an LLM duplicate of
+        a new fact (see ``relates_to_schema.py``).
 
         ``new.reassigned_from_node_uuid`` records WHICH node the endpoint
         left, the endpoint-relocation audit stamp alongside
@@ -3105,8 +3179,8 @@ class GraphitiBackend:
         against that spelling. A merge relocation also mints a fresh uuid and
         stamps ``superseded_edge_uuid``; a uuid-preserving ``reassign_edge``
         never mints a stamp, but carries an existing one. So an unstamped edge
-        was never re-minted by a merge, while a stamp names the merge that last
-        re-minted the edge's uuid, not necessarily the edge's last relocation.
+        was never re-minted by a merge, while a stamp names the uuid the edge
+        carried before its FIRST merge re-mint, not its last relocation.
 
         This trades a single bulk statement per direction for one query per
         edge (N+1 round-trips) — the deliberate cost of the ID(old) keying
@@ -3135,6 +3209,13 @@ class GraphitiBackend:
             reflect edges actually redirected rather than merely enumerated.
         """
         graph = self.graph_access.graph(group_id)
+        redirect_set_clause = relocation_set_clause(
+            new='new', old='old',
+            overrides={
+                **reminted_uuid_overrides(old='old', new_uuid='$new_uuid'),
+                'reassigned_from_node_uuid': '$dep_uuid',
+            },
+        )
 
         # Phase 1: Delete inter-node edges (edges between the two merging nodes)
         count_inter = await graph.query(
@@ -3156,8 +3237,7 @@ class GraphitiBackend:
         # Phase 2: Redirect outgoing edges (deprecated → target). Enumerate
         # the redirect set by stable internal element ID(old) — NOT old.uuid,
         # which may already be duplicated by a prior buggy merge — then
-        # redirect one edge per query, minting a fresh uuid4 per edge and
-        # recording the original uuid as new.superseded_edge_uuid for audit.
+        # redirect one edge per query, minting a fresh uuid4 per edge.
         out_enum = await graph.query(
             'MATCH (dep:Entity {uuid: $dep_uuid})-[old:RELATES_TO]->() '
             'RETURN ID(old) AS eid',
@@ -3173,20 +3253,7 @@ class GraphitiBackend:
                 'WHERE ID(old) = $eid '
                 'MATCH (sur:Entity {uuid: $sur_uuid}) '
                 'CREATE (sur)-[new:RELATES_TO]->(target) '
-                'SET new.uuid = $new_uuid, '
-                '    new.superseded_edge_uuid = old.uuid, '
-                '    new.name = old.name, '
-                '    new.fact = old.fact, '
-                '    new.fact_embedding = old.fact_embedding, '
-                '    new.valid_at = old.valid_at, '
-                '    new.invalid_at = old.invalid_at, '
-                '    new.expired_at = old.expired_at, '
-                '    new.created_at = old.created_at, '
-                '    new.group_id = old.group_id, '
-                '    new.episodes = old.episodes, '
-                '    new.reassigned_from_node_uuid = $dep_uuid, '
-                '    new.source_node_uuid = $sur_uuid '
-                'DELETE old',
+                f'{redirect_set_clause} DELETE old',
                 {
                     'dep_uuid': deprecated_uuid,
                     'sur_uuid': surviving_uuid,
@@ -3200,8 +3267,7 @@ class GraphitiBackend:
         # Phase 3: Redirect incoming edges (source → deprecated). Enumerate
         # the redirect set by stable internal element ID(old) — NOT old.uuid,
         # which may already be duplicated by a prior buggy merge — then
-        # redirect one edge per query, minting a fresh uuid4 per edge and
-        # recording the original uuid as new.superseded_edge_uuid for audit.
+        # redirect one edge per query, minting a fresh uuid4 per edge.
         in_enum = await graph.query(
             'MATCH (source)-[old:RELATES_TO]->(dep:Entity {uuid: $dep_uuid}) '
             'RETURN ID(old) AS eid',
@@ -3217,20 +3283,7 @@ class GraphitiBackend:
                 'WHERE ID(old) = $eid '
                 'MATCH (sur:Entity {uuid: $sur_uuid}) '
                 'CREATE (source)-[new:RELATES_TO]->(sur) '
-                'SET new.uuid = $new_uuid, '
-                '    new.superseded_edge_uuid = old.uuid, '
-                '    new.name = old.name, '
-                '    new.fact = old.fact, '
-                '    new.fact_embedding = old.fact_embedding, '
-                '    new.valid_at = old.valid_at, '
-                '    new.invalid_at = old.invalid_at, '
-                '    new.expired_at = old.expired_at, '
-                '    new.created_at = old.created_at, '
-                '    new.group_id = old.group_id, '
-                '    new.episodes = old.episodes, '
-                '    new.reassigned_from_node_uuid = $dep_uuid, '
-                '    new.target_node_uuid = $sur_uuid '
-                'DELETE old',
+                f'{redirect_set_clause} DELETE old',
                 {
                     'dep_uuid': deprecated_uuid,
                     'sur_uuid': surviving_uuid,
@@ -3402,7 +3455,7 @@ class GraphitiBackend:
 
         Concurrency note: repair writes are NOT serialized against another
         process's concurrent initialize() (no cross-process lock is taken).
-        `_identity_lock_for` is an in-process asyncio.Lock keyed on this
+        `identity_lock` is an in-process asyncio.Lock keyed on this
         instance's own `_identity_locks` dict — a second orchestrator process
         has an entirely separate registry, so acquiring it here would not
         actually prevent two processes from racing on the same dup-uuid
@@ -3854,7 +3907,7 @@ class GraphitiBackend:
         Sibling to resolve_entity_by_name / get_nodes_by_exact_name: same
         `MATCH (n:Entity {name: $name})` exact, case-sensitive match shape,
         but scoped to surfacing exact-name DUPLICATES for the post-write
-        node-dedup sweep (MemoryService._dedup_episode_nodes) rather than
+        node-dedup sweep (EpisodeIdentityReconciler._dedup_episode_nodes) rather than
         resolving a single canonical node. Results are ordered
         canonical-first — highest provenance_rank, then oldest created_at,
         then uuid — so callers can treat matches[0] as the merge survivor and
@@ -3955,7 +4008,7 @@ class GraphitiBackend:
         RELATES_TO-only meaning; see the sibling's docstring for the two
         consumers that require the split.
 
-        The write-path consequence is the point: ``MemoryService.
+        The write-path consequence is the point: ``EpisodeIdentityReconciler.
         _normalize_task_node_names`` reads only ``uuid`` and ``name`` and relies
         entirely on this row ORDER to pick ``members[0]`` as the survivor, so it
         now keeps the episode-richer node with no service-layer change at all.
@@ -3963,7 +4016,7 @@ class GraphitiBackend:
         A deliberately TASK-AGNOSTIC candidate-NARROWING primitive. It knows
         nothing about task labels or any other vocabulary: it hands back a
         superset and the CALLER applies its own precise membership test. The
-        sole caller today, MemoryService._normalize_task_node_names, probes with
+        sole caller today, EpisodeIdentityReconciler._normalize_task_node_names, probes with
         a task's verbatim digits to reach 'Task 605', 'task 605', 'tasks 605'
         and 'task #605' in one query, then filters the candidates through
         utils/task_naming.canonicalize_task_node_name — which is what keeps
@@ -4164,9 +4217,9 @@ class GraphitiBackend:
     async def _resolve_or_create_entity(self, name: str, *, group_id: str) -> str | None:
         """Exact-name write-time-identity chokepoint: resolve, or collapse duplicates.
 
-        MUST be called only while the caller holds ``_identity_lock_for(group_id)``
-        — this method performs no locking of its own. Idempotent: calling it
-        repeatedly for the same (name, group_id) converges and stays converged.
+        Runs under the caller's ``identity_lock(group_id)`` and does no locking
+        of its own. Idempotent: calling it repeatedly for the same
+        (name, group_id) converges and stays converged.
 
         Behaviour by match count (via get_nodes_by_exact_name, group_id-scoped):
         - 0 matches: returns None. Documented no-op — node minting stays
@@ -4214,8 +4267,8 @@ class GraphitiBackend:
         The orthogonal sibling of :meth:`_resolve_or_create_entity`, carrying
         that method's exact contracts so ``ensure_entity_node`` can fork the
         resolve half alone:
-        - Same lock contract: callers MUST hold ``_identity_lock_for(group_id)``;
-          this method performs no locking of its own.
+        - Runs under the caller's ``identity_lock(group_id)`` and does no
+          locking of its own.
         - Same ``str | None`` return: 0 matches -> None (the caller mints),
           1 match -> that node's uuid.
         - >=2 matches -> raise ``AmbiguousEntityError`` with the structured
@@ -4283,11 +4336,8 @@ class GraphitiBackend:
         so waiting for extraction to produce the qualified node is waiting for
         the bug not to happen.
 
-        LOCK CONTRACT (inherited from ``_resolve_or_create_entity``): callers
-        MUST hold ``_identity_lock_for(group_id)``. This method performs no
-        locking of its own, and a concurrent same-group writer between the
-        resolve and the mint would produce exactly the duplicate-name pair the
-        identity gate exists to prevent.
+        Runs under the caller's ``identity_lock(group_id)`` and does no locking
+        of its own.
 
         Idempotent: once the node exists, every later call for the same
         (name, group_id) takes the resolve path and mints nothing.
@@ -4311,7 +4361,7 @@ class GraphitiBackend:
                 deliberate act, never a side effect (Ratified Decision 1).
 
                 The one current False caller is
-                ``services/memory_service.py::MemoryService._repair_edge_findings``
+                ``services/episode_identity.py::EpisodeIdentityReconciler._repair_edge_findings``
                 (the referent repair pass, which catches the refusal and books
                 the finding ``'unrepairable'`` rather than ``'failed'`` — the
                 backend did not fail, it declined).
@@ -4350,12 +4400,14 @@ class GraphitiBackend:
     async def _mint_entity_node(self, name: str, *, group_id: str, summary: str = '') -> str:
         """CREATE one :Entity node unconditionally, then best-effort embed its name.
 
-        LOCK CONTRACT AND PRECONDITION: the caller MUST hold
-        ``_identity_lock_for(group_id)`` AND must have seen zero exact-name
-        matches for (name, group_id) under that same hold. This method does no
-        locking and no read of its own, so calling it without that observation
-        creates exactly the duplicate-name pair the identity gate exists to
-        prevent. Its two callers establish it differently:
+        Runs under the caller's ``identity_lock(group_id)`` and does no locking
+        of its own.
+
+        PRECONDITION: the caller must have seen zero exact-name matches for
+        (name, group_id) under that same hold. This method does no read of its
+        own, so calling it without that observation creates exactly the
+        duplicate-name pair the identity gate exists to prevent. Its two
+        callers establish it differently:
         ``GraphitiBackend.ensure_entity_node`` after its resolver returns None,
         and ``services/memory_service.py::MemoryService.ensure_entity_node``
         after its guard-2 pre-read returns ``[]``.
@@ -4468,7 +4520,7 @@ class GraphitiBackend:
         blindly copies ``old.uuid`` onto redirected edges, a surviving node can
         end up with two distinct-uuid ``RELATES_TO`` edges to the same neighbor
         carrying an identical fact and ``valid_at`` — a parallel duplicate that
-        neither the pre-merge ``MemoryService._dedup_episode_edges`` sweep nor
+        neither the pre-merge ``EpisodeIdentityReconciler._dedup_episode_edges`` sweep nor
         graphiti-core's ``resolve_extracted_edges`` fast-path can catch, since
         they only converge onto the same node pair *after* the merge.
 
@@ -4700,7 +4752,7 @@ class GraphitiBackend:
         instead of the canonical 'Task 132' form (see
         ``fused_memory.utils.task_naming.canonicalize_task_node_name``). Both the
         write-path post-add_episode normalization hook
-        (``MemoryService._normalize_task_node_names``) and the operator-facing
+        (``EpisodeIdentityReconciler._normalize_task_node_names``) and the operator-facing
         ``rename_entity`` MCP tool delegate here.
 
         Validates that the node exists via ``get_node_text`` (which raises

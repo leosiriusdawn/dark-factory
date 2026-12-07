@@ -13,7 +13,7 @@ import os
 import re
 import shutil
 import stat
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
@@ -640,6 +640,7 @@ def _validate_verdict_role(role: str) -> None:
 
 
 _VALID_TASK_ID_RE = re.compile(r'^[A-Za-z0-9._-]+$')
+_TASK_ROOT_PREFIX = 'task-'
 
 
 def _validate_task_id(task_id: str) -> None:
@@ -675,8 +676,17 @@ _REVIEW_ARCHIVE_PREFIX = 'reviews-'
 _REVIEW_ARCHIVE_FAMILY = f'{_REVIEW_ARCHIVE_PREFIX}<label>/'
 _RETIRED_LINEAGES_KEY = 'retired_lineages'
 _RETIRED_REVIEWS_DIR = 'retired-reviews'
-_ZERO_OUTPUT_EVIDENCE_NAME_TEMPLATE = 'zero_output_evidence-iter{}.json'
-_ZERO_OUTPUT_EVIDENCE_FAMILY = _ZERO_OUTPUT_EVIDENCE_NAME_TEMPLATE.format('<n>')
+
+
+class ZeroOutputEvidencePhase(StrEnum):
+    """Which workflow phase a zero-output timeout happened in; the value is its file-name token."""
+
+    EXECUTE = 'iter'
+    PLAN = 'plan'
+
+
+_ZERO_OUTPUT_EVIDENCE_NAME_TEMPLATE = 'zero_output_evidence-{phase}{n}.json'
+_ZERO_OUTPUT_EVIDENCE_FAMILY = _ZERO_OUTPUT_EVIDENCE_NAME_TEMPLATE.format(phase='<phase>', n='<n>')
 
 #: Where a sandboxed plan-tools spools the escalation records it cannot file,
 #: for the orchestrator to deliver (orchestrator/src/orchestrator/mcp/markup_outbox.py).
@@ -699,6 +709,7 @@ ARTIFACT_ROOTS: Mapping[str, ArtifactRoot] = MappingProxyType({
     'reviews': ArtifactRoot.TASK,
     'verdicts': ArtifactRoot.TASK,
     'review_state.json': ArtifactRoot.TASK,
+    'deferred_suggestions.json': ArtifactRoot.TASK,
     'reconcile_state.json': ArtifactRoot.TASK,
     _REVIEW_ARCHIVE_FAMILY: ArtifactRoot.TASK,
     _RETIRED_REVIEWS_DIR: ArtifactRoot.TASK,
@@ -939,12 +950,16 @@ class TaskArtifacts:
         """Where the round archives of the lineage parked as *parking_name* were retired to."""
         return self._root_for(_RETIRED_REVIEWS_DIR) / _RETIRED_REVIEWS_DIR / parking_name
 
-    def zero_output_evidence_path(self, iteration: int) -> Path:
-        return self._root_for(_ZERO_OUTPUT_EVIDENCE_FAMILY) / _ZERO_OUTPUT_EVIDENCE_NAME_TEMPLATE.format(iteration)
+    def zero_output_evidence_path(
+        self, iteration: int, *, phase: ZeroOutputEvidencePhase = ZeroOutputEvidencePhase.EXECUTE
+    ) -> Path:
+        name = _ZERO_OUTPUT_EVIDENCE_NAME_TEMPLATE.format(phase=phase.value, n=iteration)
+        return self._root_for(_ZERO_OUTPUT_EVIDENCE_FAMILY) / name
 
     def zero_output_evidence_glob(self) -> str:
-        """Every iteration's ``zero_output_evidence_path``, as one glob, for operator-facing text."""
-        return str(self._root_for(_ZERO_OUTPUT_EVIDENCE_FAMILY) / _ZERO_OUTPUT_EVIDENCE_NAME_TEMPLATE.format('*'))
+        """Every phase's and iteration's ``zero_output_evidence_path``, as one glob, for operator-facing text."""
+        name = _ZERO_OUTPUT_EVIDENCE_NAME_TEMPLATE.format(phase='', n='*')
+        return str(self._root_for(_ZERO_OUTPUT_EVIDENCE_FAMILY) / name)
 
     def read_title(self) -> str | None:
         """metadata.json's title, else plan.json's; None unless a non-blank str."""
@@ -986,7 +1001,30 @@ class TaskArtifacts:
             ValueError: *task_id* fails ``_validate_task_id``.
         """
         _validate_task_id(task_id)
-        return worktree_base / TASK_META_DIRNAME / f'task-{task_id}'
+        return worktree_base / TASK_META_DIRNAME / f'{_TASK_ROOT_PREFIX}{task_id}'
+
+    @staticmethod
+    def task_roots(worktree_base: Path) -> dict[str, Path]:
+        """Existing TASK roots by task id: the inverse of ``task_root_for``.
+
+        Raises:
+            OSError: ``.task-meta`` exists but cannot be listed. A missing one
+                is ``{}``.
+        """
+        try:
+            entries = list(os.scandir(worktree_base / TASK_META_DIRNAME))
+        except FileNotFoundError:
+            return {}
+        roots: dict[str, Path] = {}
+        for entry in entries:
+            task_id = entry.name.removeprefix(_TASK_ROOT_PREFIX)
+            if (
+                entry.name.startswith(_TASK_ROOT_PREFIX)
+                and _VALID_TASK_ID_RE.fullmatch(task_id)
+                and entry.is_dir(follow_symlinks=False)
+            ):
+                roots[task_id] = Path(entry.path)
+        return dict(sorted(roots.items()))
 
     @staticmethod
     def read_lane_task_id(meta_root: Path) -> str | None:
@@ -1576,6 +1614,25 @@ class TaskArtifacts:
             return ()
         return tuple(record for record in records if isinstance(record, dict))
 
+    def read_deferred_suggestions(self) -> list[dict]:
+        """The queued review-suggestion records, oldest first; [] when absent or malformed.
+
+        The records are opaque here: their schema is owned by
+        ``orchestrator/src/orchestrator/review_suggestions/deferral.py::DeferredSuggestion``.
+        """
+        data = self._read_json_object('deferred_suggestions.json')
+        entries = data.get('entries') if data is not None else None
+        if not isinstance(entries, list):
+            return []
+        return [entry for entry in entries if isinstance(entry, dict)]
+
+    def append_deferred_suggestions(self, records: Sequence[Mapping[str, Any]]) -> None:
+        entries = [*self.read_deferred_suggestions(), *(dict(record) for record in records)]
+        self._write_json('deferred_suggestions.json', {'entries': entries})
+
+    def clear_deferred_suggestions(self) -> None:
+        self._clear_path('deferred_suggestions.json')
+
     def _read_json_object(self, name: str) -> dict | None:
         """The single fail-safe read seam for the whole-file JSON-object
         sidecars written by ``_write_json``.
@@ -2059,11 +2116,12 @@ class TaskArtifacts:
     # ──────────────────────────────────────────────────────────────────
     # Agent-session sidecar — marker for "an agent subprocess is in flight".
     #
-    # Written before _invoke spawns the subprocess and deleted in the
-    # invocation's finally block.  Presence after an orchestrator restart
-    # signals that the prior orchestrator died mid-invocation; the harness
-    # uses this to preserve the worktree and resume the same Claude session
-    # via --resume rather than spawning a fresh agent.
+    # When it is written and cleared:
+    # orchestrator/src/orchestrator/invocation_sidecar.py::InvocationSidecar.
+    # Presence after an orchestrator restart signals that the prior
+    # orchestrator died mid-invocation; the harness uses this to preserve the
+    # worktree and resume the same Claude session via --resume rather than
+    # spawning a fresh agent.
     # ──────────────────────────────────────────────────────────────────
 
     def write_agent_session(

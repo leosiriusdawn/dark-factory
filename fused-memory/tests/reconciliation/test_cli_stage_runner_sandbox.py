@@ -239,7 +239,7 @@ async def _capture_writables(config, cwd, config_dir):
         'fused_memory.reconciliation.cli_stage_runner.invoke_with_cap_retry',
         mock_invoke,
     ), patch(
-        'orchestrator.agents.landlock.is_landlock_available',
+        'shared.sandbox.landlock.is_landlock_available',
         return_value=True,
     ):
         result = await run_stage_via_cli(

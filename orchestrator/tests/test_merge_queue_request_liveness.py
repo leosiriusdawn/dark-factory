@@ -66,8 +66,12 @@ from _recording_event_store import _RecordingEventStore
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.intake import MERGE_LANES
+from orchestrator.merge_lane.liveness import newest_content_mtime
+from orchestrator.merge_lane.ports import ProductionClock
 from orchestrator.merge_lane.types import InflightEntry, MergeOutcome, MergeRequest, QueuedBranch
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Fixtures + helpers (per-file duplication convention — see
@@ -726,6 +730,24 @@ def _cpu_idle_clock() -> FakeClock:
     return FakeClock(tick=_LANE_SECS_PER_READING, cpu_ticks=100, cpu_tick=0)
 
 
+def _no_verify_process(root: Path) -> int | None:
+    return None
+
+
+def _real_content_clock() -> ProductionClock:
+    """Production's clock with the real merge-worktree content probe and real time.
+
+    Its CPU fingerprint reads as no process under merge_wt, the truth for these scenes. The real
+    one walks every pid on the host per probe
+    (orchestrator/src/orchestrator/merge_lane/liveness.py::verify_tree_cpu_ticks), a cost set by
+    the host's process table and load rather than by the scene, which under a 0.2 s budget
+    dominated the scene's real-time window (task 12954).
+    """
+    return ProductionClock(
+        content_mtime=lambda: newest_content_mtime, cpu_ticks=lambda: _no_verify_process,
+    )
+
+
 def _coasting_remote_lease(never_release: asyncio.Event) -> Any:
     """A remote lease with no live ssh dispatch whose verify never returns.
 
@@ -1338,7 +1360,6 @@ class TestDeadInflightVerifyAborts:
         VERIFY_ABANDON_POLL_SECS tick (10x more often than the no-progress budget elapses), so only
         an extreme multi-hundred-ms event-loop stall could produce a false abort.
         """
-        from orchestrator.merge_lane.worker import PRODUCTION_CLOCK
         from orchestrator.verify_runner import HostLease
 
         never_release = asyncio.Event()
@@ -1348,11 +1369,9 @@ class TestDeadInflightVerifyAborts:
             git_ops, config, 'remote-crosscheck-real-write-a', 'rccrw.py', 'x=1\n',
         )
         q: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        # PRODUCTION_CLOCK, uniquely in this class: the REAL content-mtime
-        # probe walking the REAL merge worktree is this test's whole subject,
-        # so neither the probe nor the clock driving the budget may be faked —
-        # hence the rescaled sub-second budget below, and the real writes.
-        worker = make_lane(git_ops, q, clock=PRODUCTION_CLOCK)
+        # Production's own clock adapter: real monotonic time and the real content-mtime walk of
+        # merge_wt are this pair's subject; its CPU probe reports no process under merge_wt.
+        worker = make_lane(git_ops, q, clock=_real_content_clock())
         worker._register_owned_merge_worktree(item.merge_wt)
 
         worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
@@ -1412,7 +1431,7 @@ class TestDeadInflightVerifyAborts:
         test_remote_lease_content_mtime_seed_is_unconditional_before_first_dispatch_turn below, so
         this test stays a pure behavioural guard.
         """
-        from orchestrator.merge_lane.worker import PRODUCTION_CLOCK, InflightStatus
+        from orchestrator.merge_lane.worker import InflightStatus
         from orchestrator.verify_runner import HostLease
 
         never_release = asyncio.Event()
@@ -1422,11 +1441,10 @@ class TestDeadInflightVerifyAborts:
             git_ops, config, 'remote-crosscheck-no-progress-a', 'rccnp.py', 'x=1\n',
         )
         q: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        # PRODUCTION_CLOCK for the same reason as the positive twin above: the
-        # real probe reading the real static merge worktree is the subject, so
-        # the pair differ ONLY in whether anything writes to it.
+        # The positive twin's clock: production's adapter, real time and the real content walk of
+        # the static merge_wt, so the pair differ ONLY in whether anything writes to it.
         store = _RecordingEventStore()
-        worker = make_lane(git_ops, q, clock=PRODUCTION_CLOCK, event_store=store)
+        worker = make_lane(git_ops, q, clock=_real_content_clock(), event_store=store)
         worker._register_owned_merge_worktree(item.merge_wt)
 
         worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02

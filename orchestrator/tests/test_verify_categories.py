@@ -8,7 +8,7 @@ with ONE table: ``CATEGORY_POLICY: dict[FailureCategory, CategoryPolicy]``.
 
 Test coverage:
   step-1: core surface — FailureCategory member set, StrEnum wire byte-identity,
-          RetryKind, CategoryPolicy shape, CATEGORY_POLICY exhaustiveness, spot rows
+          RetryKind, CATEGORY_POLICY exhaustiveness, spot rows, incomplete-cause rows
   step-3: _validate_exhaustive reusable guard (synthetic enum/policy mismatch)
   step-5: derived registries (CATEGORY_PRIORITY / ARCHIVE_DENY_LIST /
           PREEXISTING_BREAK_SKIP_CATEGORIES / INFRA_TRANSIENT_CATEGORIES) match
@@ -118,33 +118,23 @@ class TestRetryKind:
         assert {m.name for m in RetryKind} == {'NONE', 'TIMEOUT', 'ENV_SERIAL'}
 
 
-class TestCategoryPolicyShape:
-    """CategoryPolicy is a dataclass with the 6 documented fields."""
-
-    def test_has_expected_fields(self):
-        import dataclasses
-
-        from orchestrator.verify_categories import CategoryPolicy
-        assert dataclasses.is_dataclass(CategoryPolicy)
-        field_names = {f.name for f in dataclasses.fields(CategoryPolicy)}
-        assert field_names == {
-            'severity_rank', 'archive', 'preexisting_probe',
-            'is_infra_transient', 'verdict_indeterminate', 'retry_kind',
-        }
-
-    def test_verdict_indeterminate_has_no_default(self):
-        """A new category must ADJUDICATE whether its non-completion is
-        branch-causable, not inherit an answer: getting it wrong in the True
-        direction is a false-GREEN (task 3173)."""
-        import dataclasses
-
-        from orchestrator.verify_categories import CategoryPolicy
-        field = next(
-            f for f in dataclasses.fields(CategoryPolicy)
-            if f.name == 'verdict_indeterminate'
+class TestIncompleteCauseRows:
+    def test_only_the_three_no_verdict_infra_rows_name_an_incomplete_cause(self):
+        from orchestrator.verify_categories import (
+            CATEGORY_POLICY,
+            FailureCategory,
+            IncompleteRunCause,
         )
-        assert field.default is dataclasses.MISSING
-        assert field.default_factory is dataclasses.MISSING
+        named = {
+            category: row.incomplete_cause
+            for category, row in CATEGORY_POLICY.items()
+            if row.incomplete_cause is not None
+        }
+        assert named == {
+            FailureCategory.INFRA_TIMEOUT: IncompleteRunCause.TIMED_OUT,
+            FailureCategory.INFRA_KILL: IncompleteRunCause.KILLED,
+            FailureCategory.INFRA_ABORT: IncompleteRunCause.ABORTED,
+        }
 
 
 class TestCategoryPolicyExhaustive:
@@ -872,6 +862,7 @@ class TestAssertInfraTransientRowsArchive:
             is_infra_transient=is_infra_transient,
             verdict_indeterminate=False,
             retry_kind=RetryKind.NONE,
+            incomplete_cause=None,
         )
 
     def test_infra_transient_row_without_archive_raises_and_names_it(self):

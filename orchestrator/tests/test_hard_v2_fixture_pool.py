@@ -22,6 +22,8 @@ from pathlib import Path
 import pytest
 from _mint_driver_loader import load_mint_driver
 
+pytestmark = pytest.mark.medium
+
 # Matches the parents[2] convention used by conftest.py and the sibling
 # evals tests (test_eval_bootstrap_smoke.py). Defined locally rather than
 # imported: the bare `conftest` module name collides across subprojects in
@@ -511,6 +513,7 @@ class TestMintedPool:
             if f['provenance']['baseline_source'] == 'merge_first_parent':
                 assert f['provenance']['base_is_approximated'] is False, f['id']
 
+    @pytest.mark.host
     def test_reference_unavailable_only_when_no_landing_merge_exists(
         self, pool: list[dict],
     ) -> None:

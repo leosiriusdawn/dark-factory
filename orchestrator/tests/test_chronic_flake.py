@@ -1,33 +1,25 @@
-"""Tests for the chronic-flake auto-file feature (task 2358).
-
-Policy (Leo, 2026-07-08, verify-flakiness survey follow-up): after a verify
-completes, detect a chronic pool-infra flake from reify's ``run_all.sh``
-FLAKY substrate (reify task 5142) and auto-file a medium-priority De-flake
-fix task into the project's task tree — non-blocking (the gate stays
-green), with dedup + a 7-day rate limit.
+"""Tests for chronic_flake.py: reify's chronic-flaky WARNING lines as flake-ledger
+occurrences (tasks 2358, 3794; plans/flake-ledger-prd.md §5.10).
 
 Covers:
 - OrchestratorConfig ChronicFlakeConfig submodel defaults + defaults.yaml
-  round-trip (step-1/step-2)
-- CHRONIC-FLAKY marker line-anchored parsing (step-3/step-4)
-- Flaky ledger read + chronic-test computation (step-5/step-6)
-- De-flake fix-task argument builder (step-7/step-8)
-- FilingLedger rate-limit persistence (step-9/step-10)
-- maybe_file_chronic_flake_tasks happy-path/dedup/rate-limit (step-11/step-12)
-- Non-blocking guarantee (step-13/step-14)
-- SchedulerChronicFlakeTaskClient adapter (step-15/step-16)
+  round-trip
+- reify chronic-flaky WARNING line, column-0 anchored parsing
+- record_chronic_markers: each marker becomes one chronic_marker occurrence and
+  one due item, gated on chronic_flake.enabled, never raising
+- SchedulerChronicFlakeTaskClient, the flake ledger's task-store adapter
 """
 
 from __future__ import annotations
 
 import json
 import logging
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
-from _orch_helpers import CannedMcpSession, mcp_tool_envelope, pydantic_spec
+from _orch_helpers import CannedMcpSession, mcp_tool_envelope
 from _packaged_defaults import load_packaged_defaults
 from _paging_statuses_session import PagingStatusesSession, numbered_statuses
 from shared.mcp_envelope import EnvelopeParseError
@@ -40,14 +32,15 @@ from orchestrator.config import OrchestratorConfig
 
 
 class TestChronicFlakeConfigDefaults:
-    """OrchestratorConfig exposes a ``ChronicFlakeConfig`` submodel with the
-    reify-sourced defaults, shipped OFF (``enabled: false``) until reify:5142
-    lands and is confirmed on the target project's main."""
+    """OrchestratorConfig exposes a ``ChronicFlakeConfig`` submodel whose marker feed
+    ships ON (``enabled: true``, the hot-reloadable kill switch).  The four retired
+    leaves keep their defaults so existing configs still validate
+    (plans/flake-ledger-prd.md §11 Q4)."""
 
-    def test_pydantic_default_enabled_is_false(self):
+    def test_pydantic_default_enabled_is_true(self):
         from orchestrator.config import ChronicFlakeConfig
         field_info = ChronicFlakeConfig.model_fields['enabled']
-        assert field_info.default is False
+        assert field_info.default is True
 
     def test_pydantic_default_threshold(self):
         from orchestrator.config import ChronicFlakeConfig
@@ -72,7 +65,7 @@ class TestChronicFlakeConfigDefaults:
     @pytest.mark.usefixtures("code_default_config")
     def test_reachable_as_orchestrator_config_attribute(self):
         config = OrchestratorConfig()
-        assert config.chronic_flake.enabled is False
+        assert config.chronic_flake.enabled is True
         assert config.chronic_flake.threshold == 3
         assert config.chronic_flake.window == 20
         assert config.chronic_flake.rate_limit_days == 7
@@ -81,14 +74,14 @@ class TestChronicFlakeConfigDefaults:
     @pytest.mark.usefixtures("code_default_config")
     def test_defaults_yaml_block_round_trips(self):
         """The shipped defaults.yaml declares the same chronic_flake: block
-        explicitly (including enabled: false) so the feature is discoverable
-        and retunable in orchestrator.yaml without guessing at Pydantic
-        defaults, mirroring the git:/psi_admission: precedent."""
+        explicitly (including enabled: true) so the kill switch is discoverable
+        in orchestrator.yaml without guessing at Pydantic defaults, mirroring
+        the git:/psi_admission: precedent."""
         config = OrchestratorConfig()
         defaults = load_packaged_defaults()
         assert 'chronic_flake' in defaults
         block = defaults['chronic_flake']
-        assert block['enabled'] is False
+        assert block['enabled'] is True
         assert config.chronic_flake.enabled == block['enabled']
         assert config.chronic_flake.threshold == block['threshold']
         assert config.chronic_flake.window == block['window']
@@ -96,676 +89,233 @@ class TestChronicFlakeConfigDefaults:
         assert config.chronic_flake.ledger_relpath == block['ledger_relpath']
 
 
-# ── Step-3 / Step-4: CHRONIC-FLAKY marker parsing ─────────────────────────────
+# ── Step-3 / Step-4: reify chronic-flaky WARNING line parsing ─────────────────
 
 
-class TestMatchChronicFlakyMarker:
-    """``_match_chronic_flaky_marker``: line-anchored, mirroring
-    ``verify._match_clock_marker`` (reify esc-4791-52 / task 4998 discipline)
-    — an embedded/mid-line or log-prefixed occurrence must NOT match."""
+# Byte-for-byte reify tests/infra/run_all.sh::_ra_flaky_chronic_check echo (reify main 7e64c534ff).
+def _reify_chronic_warning(
+    name: str, *, count: int | str, window: int | str, threshold: int
+) -> str:
+    return (
+        f'WARNING: chronic flaky member {name} (flaky in {count} of last {window} '
+        f'recorded runs; N={threshold}) -- run_all.sh serial retry-once is masking it; '
+        f'observability only, not hard-failing (policy deferred, task #5142)'
+    )
 
-    def test_well_formed_marker_matches(self):
-        from orchestrator.chronic_flake import ChronicFlakeMarker, _match_chronic_flaky_marker
-        line = '=== CHRONIC-FLAKY test=test_pool_x.sh count=3 window=20 ==='
-        result = _match_chronic_flaky_marker(line)
-        assert result == ChronicFlakeMarker(test='test_pool_x.sh', count=3, window=20)
 
-    def test_leading_whitespace_still_matches(self):
-        """A marker with only leading WHITESPACE still matches (lstrip-anchored)."""
-        from orchestrator.chronic_flake import ChronicFlakeMarker, _match_chronic_flaky_marker
-        line = '   \t=== CHRONIC-FLAKY test=test_pool_x.sh count=3 window=20 ==='
-        result = _match_chronic_flaky_marker(line)
-        assert result == ChronicFlakeMarker(test='test_pool_x.sh', count=3, window=20)
-
-    def test_embedded_in_prose_does_not_match(self):
-        """Regression for reify esc-4791-52 / task 4998: a marker quoted
-        MID-LINE (assertion prose) must NOT match — same discipline as the
-        clock-stop parser fix."""
-        from orchestrator.chronic_flake import _match_chronic_flaky_marker
-        line = (
-            'PASS: C: stderr contains === CHRONIC-FLAKY test=test_pool_x.sh '
-            'count=3 window=20 === (hold)'
-        )
-        assert _match_chronic_flaky_marker(line) is None
-
-    def test_harness_prefixed_line_does_not_match(self):
-        """An arbitrary leading log/harness prefix is NOT tolerated either
-        (deliberate tightening, mirroring the clock-stop fix)."""
-        from orchestrator.chronic_flake import _match_chronic_flaky_marker
-        line = (
-            '[harness] 2026-06-26T12:00:00 === CHRONIC-FLAKY test=test_pool_x.sh '
-            'count=3 window=20 ==='
-        )
-        assert _match_chronic_flaky_marker(line) is None
-
-    def test_plain_log_line_returns_none(self):
-        from orchestrator.chronic_flake import _match_chronic_flaky_marker
-        assert _match_chronic_flaky_marker('running tests/infra/run_all.sh') is None
-
-    def test_empty_line_returns_none(self):
-        from orchestrator.chronic_flake import _match_chronic_flaky_marker
-        assert _match_chronic_flaky_marker('') is None
-
-    def test_malformed_count_returns_none(self):
-        from orchestrator.chronic_flake import _match_chronic_flaky_marker
-        line = '=== CHRONIC-FLAKY test=test_pool_x.sh count=abc window=20 ==='
-        assert _match_chronic_flaky_marker(line) is None
-
-    def test_malformed_window_returns_none(self):
-        from orchestrator.chronic_flake import _match_chronic_flaky_marker
-        line = '=== CHRONIC-FLAKY test=test_pool_x.sh count=3 window=abc ==='
-        assert _match_chronic_flaky_marker(line) is None
+_REIFY_WARNING = _reify_chronic_warning('test_pool_x.sh', count=3, window=20, threshold=3)
+_REIFY_HEAD = _REIFY_WARNING.partition('; N=')[0]
 
 
 class TestParseChronicFlakyMarkers:
-    """``parse_chronic_flaky_markers``: scans a multi-line blob and returns
-    every valid (line-anchored) marker, in order, ignoring non-matching
-    lines (embedded/prefixed occurrences, plain log lines)."""
+    """``parse_chronic_flaky_markers`` reads reify's chronic-flaky WARNING
+    line, anchored at column 0, mirroring ``verify._match_clock_marker``
+    (reify esc-4791-52 / task 4998): a quoted, prefixed or indented copy
+    must NOT match."""
 
-    def test_returns_every_valid_marker_in_order(self):
+    def test_reify_warning_line_parses(self):
+        from orchestrator.chronic_flake import ChronicFlakeMarker, parse_chronic_flaky_markers
+        line = _reify_chronic_warning('test_pool_x.sh', count=4, window=20, threshold=3)
+        assert parse_chronic_flaky_markers(line) == [
+            ChronicFlakeMarker(test='test_pool_x.sh', count=4, window=20),
+        ]
+
+    @pytest.mark.parametrize(
+        'line',
+        [
+            pytest.param(f'{_REIFY_HEAD}; N=3)', id='head-alone'),
+            pytest.param(f'{_REIFY_HEAD}; N=3) -- some other prose', id='other-trailer'),
+        ],
+    )
+    def test_trailer_after_the_closing_paren_is_not_load_bearing(self, line):
+        from orchestrator.chronic_flake import ChronicFlakeMarker, parse_chronic_flaky_markers
+        assert parse_chronic_flaky_markers(line) == [
+            ChronicFlakeMarker(test='test_pool_x.sh', count=3, window=20),
+        ]
+
+    def test_merged_verify_output_yields_every_warning_in_order(self):
         from orchestrator.chronic_flake import ChronicFlakeMarker, parse_chronic_flaky_markers
         blob = '\n'.join([
+            'verify.sh: + if test -f tests/infra/run_all.sh; then ... 2>&1; fi',
+            '=== FLAKY (passed on serial retry): test_a.sh test_b.sh ===',
+            _reify_chronic_warning('test_a.sh', count=3, window=20, threshold=3),
             'running tests/infra/run_all.sh',
-            '=== CHRONIC-FLAKY test=test_a.sh count=3 window=20 ===',
-            'PASS: C: stderr contains === CHRONIC-FLAKY test=test_x.sh count=9 '
-            'window=20 === (hold)',
-            '=== CHRONIC-FLAKY test=test_b.sh count=5 window=20 ===',
-            '',
+            _reify_chronic_warning('test_b.sh', count=5, window=20, threshold=3),
+            'verify.sh: all checks passed',
         ])
-        result = parse_chronic_flaky_markers(blob)
-        assert result == [
+        assert parse_chronic_flaky_markers(blob) == [
             ChronicFlakeMarker(test='test_a.sh', count=3, window=20),
             ChronicFlakeMarker(test='test_b.sh', count=5, window=20),
         ]
 
-    def test_empty_output_returns_empty_list(self):
+    @pytest.mark.parametrize(
+        'output',
+        [
+            pytest.param('', id='empty'),
+            pytest.param('all good\nnothing to see\n', id='plain-lines'),
+            pytest.param(f'PASS: T23c: stderr contains {_REIFY_WARNING}', id='quoted-mid-line'),
+            pytest.param(f'[harness] 2026-06-26T12:00:00 {_REIFY_WARNING}', id='harness-prefixed'),
+            pytest.param(f'    {_REIFY_WARNING}', id='indented'),
+            pytest.param(
+                _reify_chronic_warning('test_pool_x.sh', count='abc', window=20, threshold=3),
+                id='non-digit-count',
+            ),
+            pytest.param(
+                _reify_chronic_warning('test_pool_x.sh', count=3, window='abc', threshold=3),
+                id='non-digit-window',
+            ),
+            pytest.param(f'{_REIFY_HEAD})', id='threshold-missing'),
+            pytest.param(f'{_REIFY_HEAD}; N=3)x', id='text-glued-to-paren'),
+            pytest.param(
+                '=== CHRONIC-FLAKY test=test_pool_x.sh count=3 window=20 ===',
+                id='retired-df-invented-form',
+            ),
+        ],
+    )
+    def test_non_reify_lines_yield_nothing(self, output):
         from orchestrator.chronic_flake import parse_chronic_flaky_markers
-        assert parse_chronic_flaky_markers('') == []
-
-    def test_no_markers_returns_empty_list(self):
-        from orchestrator.chronic_flake import parse_chronic_flaky_markers
-        assert parse_chronic_flaky_markers('all good\nnothing to see\n') == []
+        assert parse_chronic_flaky_markers(output) == []
 
 
-# ── Step-5 / Step-6: Flaky ledger read + chronic-test computation ─────────────
+# ── Task 3794: reify's WARNING lines become flake-ledger occurrences ──────────
 
 
-class TestReadFlakyLedger:
-    """``read_flaky_ledger``: best-effort per-line JSON read of reify's
-    ``{ts, test, role, flaky_count_window}`` ledger rows — tolerant of blank
-    lines, malformed JSON, and non-dict rows; missing file → []."""
-
-    def test_reads_well_formed_rows_in_order_skips_blank_and_malformed(self, tmp_path):
-        from orchestrator.chronic_flake import read_flaky_ledger
-        row_a = {'ts': '2026-07-01T00:00:00Z', 'test': 'test_a.sh', 'role': 'verifier', 'flaky_count_window': 1}
-        row_b = {'ts': '2026-07-02T00:00:00Z', 'test': 'test_b.sh', 'role': 'implementer', 'flaky_count_window': 2}
-        ledger_path = tmp_path / 'flaky-ledger.jsonl'
-        ledger_path.write_text(
-            '\n'.join([
-                json.dumps(row_a),
-                '',
-                'not valid json {{{',
-                json.dumps(row_b),
-            ])
-            + '\n'
-        )
-        assert read_flaky_ledger(ledger_path) == [row_a, row_b]
-
-    def test_skips_non_dict_rows(self, tmp_path):
-        from orchestrator.chronic_flake import read_flaky_ledger
-        row_a = {'ts': '2026-07-01T00:00:00Z', 'test': 'test_a.sh', 'role': 'verifier', 'flaky_count_window': 1}
-        ledger_path = tmp_path / 'flaky-ledger.jsonl'
-        ledger_path.write_text(
-            '\n'.join([
-                json.dumps(['not', 'a', 'dict']),
-                json.dumps('just a string'),
-                json.dumps(row_a),
-            ])
-            + '\n'
-        )
-        assert read_flaky_ledger(ledger_path) == [row_a]
-
-    def test_missing_file_returns_empty_list(self, tmp_path):
-        from orchestrator.chronic_flake import read_flaky_ledger
-        assert read_flaky_ledger(tmp_path / 'does-not-exist.jsonl') == []
+_MARKER_HEAD = '3e2d1c0b9a8f7e6d5c4b3a2f1e0d9c8b7a6f5e4d'
+_MARKER_TASK = '4242'
+_MARKER_NOW = datetime(2026, 12, 6, 12, 30, tzinfo=UTC)
+_RETIRED_JSONL = 'data/verify-logs/flaky-ledger.jsonl'
 
 
-class TestComputeChronicFlakes:
-    """``compute_chronic_flakes``: groups the last ``window`` ledger entries
-    by test, flags tests occurring ``>= threshold`` times as chronic."""
+async def _record(output: str, project_root: Path, *, enabled: bool = True) -> object:
+    from orchestrator.chronic_flake import record_chronic_markers
 
-    def _entry(self, ts, test, role, count):
-        return {'ts': ts, 'test': test, 'role': role, 'flaky_count_window': count}
-
-    def test_flags_test_at_or_above_threshold_excludes_sub_threshold(self):
-        from orchestrator.chronic_flake import compute_chronic_flakes
-        entries = [
-            self._entry('2026-07-01', 'test_a.sh', 'verifier', 1),
-            self._entry('2026-07-02', 'test_a.sh', 'verifier', 2),
-            self._entry('2026-07-03', 'test_a.sh', 'implementer', 3),
-            self._entry('2026-07-04', 'test_b.sh', 'verifier', 1),
-            self._entry('2026-07-05', 'test_b.sh', 'verifier', 2),
-        ]
-        result = compute_chronic_flakes(entries, threshold=3, window=20)
-        assert len(result) == 1
-        evidence = result[0]
-        assert evidence.test == 'test_a.sh'
-        assert evidence.count == 3
-        assert evidence.window == 20
-        assert evidence.dates == ['2026-07-01', '2026-07-02', '2026-07-03']
-        assert evidence.roles == ['implementer', 'verifier']
-
-    def test_only_last_window_entries_considered(self):
-        """A test that only appears OUTSIDE the last `window` entries must
-        not be flagged, even if it would meet threshold unwindowed."""
-        from orchestrator.chronic_flake import compute_chronic_flakes
-        older = [self._entry(f'2026-06-0{i}', 'test_c.sh', 'verifier', i) for i in range(1, 4)]
-        recent = [
-            self._entry('2026-07-01', 'test_a.sh', 'verifier', 1),
-            self._entry('2026-07-02', 'test_a.sh', 'verifier', 2),
-            self._entry('2026-07-03', 'test_a.sh', 'implementer', 3),
-        ]
-        entries = older + recent
-        result = compute_chronic_flakes(entries, threshold=3, window=len(recent))
-        assert [e.test for e in result] == ['test_a.sh']
-
-    def test_sub_threshold_test_excluded(self):
-        from orchestrator.chronic_flake import compute_chronic_flakes
-        entries = [
-            self._entry('2026-07-01', 'test_b.sh', 'verifier', 1),
-            self._entry('2026-07-02', 'test_b.sh', 'verifier', 2),
-        ]
-        assert compute_chronic_flakes(entries, threshold=3, window=20) == []
-
-    def test_empty_entries_returns_empty_list(self):
-        from orchestrator.chronic_flake import compute_chronic_flakes
-        assert compute_chronic_flakes([], threshold=3, window=20) == []
+    return await record_chronic_markers(
+        output,
+        enabled=enabled,
+        project_root=project_root,
+        project_id='dark_factory',
+        head_sha=_MARKER_HEAD,
+        observing_task_id=_MARKER_TASK,
+        now=_MARKER_NOW,
+    )
 
 
-# ── Step-7 / Step-8: De-flake fix-task argument builder ───────────────────────
+class _UnsplittableOutput(str):
+    """A verify output whose split into lines fails."""
+
+    def splitlines(self, keepends: bool = False) -> list[str]:
+        raise ValueError('test_output cannot be split into lines')
 
 
-class TestBuildChronicFlakeFixTaskArguments:
-    """``build_chronic_flake_fix_task_arguments``: models the offline lane's
-    fix-task builder (``offline_lane_filing.build_lane_fix_task_arguments``) —
-    deterministic title/priority/project_root, an evidence-bearing description with an
-    explicit root-cause (never blind timeout bumps) instruction, and
-    correlation metadata."""
+def _warned(caplog, logger_name: str, naming: str) -> bool:
+    return any(
+        r.name == logger_name and r.levelno == logging.WARNING and naming in r.getMessage()
+        for r in caplog.records
+    )
 
-    def _evidence(self):
-        from orchestrator.chronic_flake import ChronicFlakeEvidence
-        return ChronicFlakeEvidence(
-            test='test_pool_x.sh',
-            count=3,
-            window=20,
-            dates=['2026-07-01T00:00:00Z', '2026-07-05T00:00:00Z', '2026-07-10T00:00:00Z'],
-            roles=['implementer', 'verifier'],
-            entries=[],
+
+def _marker_rows(project_root):
+    from orchestrator.flake_ledger import ledger_db_path, read_occurrences
+
+    return read_occurrences(ledger_db_path(project_root))
+
+
+def _marker_due(project_root):
+    from orchestrator.flake_ledger import ledger_db_path, read_due_items
+
+    items = read_due_items(
+        ledger_db_path(project_root), now=datetime(2100, 1, 1, tzinfo=UTC), limit=10_000,
+    )
+    return [] if items is None else items
+
+
+@pytest.mark.asyncio
+class TestRecordChronicMarkers:
+    """``record_chronic_markers`` turns each reify chronic-flaky WARNING line in a verify's
+    output into one ``chronic_marker`` occurrence plus one due item, through the one
+    recorder body (plans/flake-ledger-prd.md §5.10, B14).  There is no JSONL ledger."""
+
+    async def test_one_warning_line_is_one_occurrence_and_one_due_item(self, tmp_path):
+        from orchestrator.flake_ledger import (
+            DebtTrigger,
+            FlakeCallSite,
+            due_item_context,
         )
 
-    def test_title_priority_and_project_root(self, tmp_path):
-        from orchestrator.chronic_flake import build_chronic_flake_fix_task_arguments
-        args = build_chronic_flake_fix_task_arguments(self._evidence(), tmp_path)
-        assert args['title'] == 'De-flake test_pool_x.sh: chronic pool flake (auto-filed)'
-        assert args['priority'] == 'medium'
-        assert args['project_root'] == str(tmp_path)
+        jsonl = tmp_path / _RETIRED_JSONL
+        assert not jsonl.exists()
+        output = _reify_chronic_warning('test_reify_member.sh', count=4, window=20, threshold=3)
 
-    def test_description_contains_ledger_evidence(self, tmp_path):
-        from orchestrator.chronic_flake import build_chronic_flake_fix_task_arguments
-        args = build_chronic_flake_fix_task_arguments(self._evidence(), tmp_path)
-        description = args['description']
-        assert 'test_pool_x.sh' in description
-        assert '3' in description
-        assert '20' in description
-        assert '2026-07-01T00:00:00Z' in description
-        assert 'implementer' in description
-        assert 'verifier' in description
+        await _record(f'running run_all.sh\n{output}\nall checks passed\n', tmp_path)
 
-    def test_description_contains_root_cause_instruction(self, tmp_path):
-        from orchestrator.chronic_flake import build_chronic_flake_fix_task_arguments
-        args = build_chronic_flake_fix_task_arguments(self._evidence(), tmp_path)
-        description = args['description'].lower()
-        assert 'condition-poll' in description or 'condition poll' in description
-        assert 'structural assert' in description
-        assert 'never' in description
-        assert 'blind timeout' in description
+        [row] = _marker_rows(tmp_path)
+        assert row.test_id == 'test_reify_member.sh'
+        assert (row.verdict, row.call_site) == ('passes_in_isolation', 'chronic_marker')
+        assert (row.merge_sha, row.task_id) == (_MARKER_HEAD, _MARKER_TASK)
+        assert row.psi_cpu_some10 is None
+        assert row.observed_at == _MARKER_NOW.isoformat()
+        first_line = json.loads(row.detail)['evidence']['first_line']
+        assert 'flaky in 4 of last 20 recorded runs' in first_line
 
-    def test_metadata_correlation_keys(self, tmp_path):
-        from orchestrator.chronic_flake import build_chronic_flake_fix_task_arguments
-        args = build_chronic_flake_fix_task_arguments(self._evidence(), tmp_path)
-        metadata = args['metadata']
-        assert metadata['spawn_context'] == 'chronic_flake_auto_file'
-        assert metadata['chronic_flake_test'] == 'test_pool_x.sh'
-        assert metadata['chronic_flake_count'] == 3
-        assert metadata['chronic_flake_window'] == 20
-        assert metadata['roles'] == ['implementer', 'verifier']
+        [item] = _marker_due(tmp_path)
+        assert (item.test_id, item.call_site) == ('test_reify_member.sh', 'chronic_marker')
+        assert (item.head, item.observing_task_id) == (_MARKER_HEAD, _MARKER_TASK)
+        ctx = due_item_context(item)
+        assert ctx is not None
+        assert ctx.call_site is FlakeCallSite.chronic_marker
+        assert ctx.trigger is DebtTrigger.reported_chronic
+        assert [e.first_line for e in ctx.evidence] == [first_line]
+        assert not jsonl.exists()
 
+    async def test_two_warning_lines_are_two_occurrences_and_two_due_items(self, tmp_path):
+        output = '\n'.join([
+            _reify_chronic_warning('test_a.sh', count=3, window=20, threshold=3),
+            _reify_chronic_warning('test_b.sh', count=5, window=20, threshold=3),
+        ])
 
-# ── Step-9 / Step-10: FilingLedger rate-limit persistence ─────────────────────
+        await _record(output, tmp_path)
 
+        assert sorted(r.test_id for r in _marker_rows(tmp_path)) == ['test_a.sh', 'test_b.sh']
+        assert sorted(i.test_id for i in _marker_due(tmp_path)) == ['test_a.sh', 'test_b.sh']
 
-class TestFilingLedger:
-    """``FilingLedger``: a small persistent JSON store ({test: last_filed_iso})
-    backing the per-test rate limit — injectable ``now`` (never
-    ``datetime.now()`` internally), tolerant of a missing or corrupt on-disk
-    file. Durability verified via re-open (a SECOND instance at the same
-    path), mirroring ``LandedOutbox``'s test idiom."""
+    @pytest.mark.parametrize(
+        'output',
+        [
+            pytest.param('all good\nnothing to see\n', id='no-warning'),
+            pytest.param(f'    {_REIFY_WARNING}', id='indented'),
+        ],
+    )
+    async def test_output_with_no_marker_records_nothing(self, tmp_path, output):
+        await _record(output, tmp_path)
 
-    def test_fresh_ledger_should_file_is_true(self, tmp_path):
-        from orchestrator.chronic_flake import FilingLedger
-        ledger = FilingLedger(tmp_path / 'chronic_flake_filings.json')
-        now = datetime(2026, 7, 17, tzinfo=UTC)
-        assert ledger.should_file('test_a.sh', now, 7) is True
+        assert _marker_rows(tmp_path) == []
+        assert _marker_due(tmp_path) == []
 
-    def test_record_save_reload_rate_limits_within_window(self, tmp_path):
-        from orchestrator.chronic_flake import FilingLedger
-        path = tmp_path / 'chronic_flake_filings.json'
-        now = datetime(2026, 7, 17, tzinfo=UTC)
-        ledger = FilingLedger(path)
-        ledger.record('test_a.sh', now)
-        ledger.save()
+    async def test_a_disabled_feed_records_nothing(self, tmp_path):
+        await _record(_REIFY_WARNING, tmp_path, enabled=False)
 
-        reloaded = FilingLedger(path)
-        assert reloaded.should_file('test_a.sh', now, 7) is False
+        assert _marker_rows(tmp_path) == []
+        assert _marker_due(tmp_path) == []
 
-    def test_should_file_true_again_once_rate_limit_window_elapses(self, tmp_path):
-        from orchestrator.chronic_flake import FilingLedger
-        path = tmp_path / 'chronic_flake_filings.json'
-        now = datetime(2026, 7, 17, tzinfo=UTC)
-        ledger = FilingLedger(path)
-        ledger.record('test_a.sh', now)
-        ledger.save()
+    async def test_an_unopenable_ledger_is_logged_by_the_ledger_and_never_raised(
+        self, tmp_path, caplog,
+    ):
+        not_a_dir = tmp_path / 'project-root-is-a-file'
+        not_a_dir.write_text('')
 
-        reloaded = FilingLedger(path)
-        later = now + timedelta(days=8)
-        assert reloaded.should_file('test_a.sh', later, 7) is True
+        with caplog.at_level(logging.WARNING):
+            assert await _record(_REIFY_WARNING, not_a_dir) is None
 
-    def test_load_tolerates_missing_file(self, tmp_path):
-        from orchestrator.chronic_flake import FilingLedger
-        ledger = FilingLedger(tmp_path / 'does-not-exist.json')
-        now = datetime(2026, 7, 17, tzinfo=UTC)
-        assert ledger.should_file('test_a.sh', now, 7) is True
-
-    def test_load_tolerates_corrupt_file(self, tmp_path):
-        from orchestrator.chronic_flake import FilingLedger
-        path = tmp_path / 'chronic_flake_filings.json'
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text('not valid json {{{')
-        ledger = FilingLedger(path)
-        now = datetime(2026, 7, 17, tzinfo=UTC)
-        assert ledger.should_file('test_a.sh', now, 7) is True
-
-    def test_second_test_name_is_independent(self, tmp_path):
-        from orchestrator.chronic_flake import FilingLedger
-        path = tmp_path / 'chronic_flake_filings.json'
-        now = datetime(2026, 7, 17, tzinfo=UTC)
-        ledger = FilingLedger(path)
-        ledger.record('test_a.sh', now)
-        ledger.save()
-
-        reloaded = FilingLedger(path)
-        assert reloaded.should_file('test_a.sh', now, 7) is False
-        assert reloaded.should_file('test_b.sh', now, 7) is True
-
-
-# ── Step-11 / Step-12: maybe_file_chronic_flake_tasks happy-path/dedup/rate-limit ──
-
-
-class _FakeChronicFlakeTaskClient:
-    """Fake ``ChronicFlakeTaskClient`` (submit_task/search_tasks) — records
-    every ``submit_task`` call and returns canned ``search_tasks`` results
-    regardless of the query text, since the dedup contract under test is
-    "does an OPEN result's title match the test", not the exact query
-    ``maybe_file_chronic_flake_tasks`` happens to build."""
-
-    def __init__(self, search_results: list[dict] | None = None):
-        self.search_results = search_results if search_results is not None else []
-        self.submit_calls: list[dict] = []
-
-    async def submit_task(self, arguments: dict) -> SubmitOutcome:
-        self.submit_calls.append(arguments)
-        return SubmittedTicket('tkt_fake123')
-
-    async def search_tasks(self, query: str) -> list[dict]:
-        return self.search_results
-
-
-class TestMaybeFileChronicFlakeTasks:
-    """``maybe_file_chronic_flake_tasks``: enabled-gate, union(marker, ledger)
-    chronic-test detection, and the dedup/rate-limit contract — an OPEN
-    (non-terminal, non-deferred) search_tasks title match or an
-    unexpired FilingLedger entry both suppress a submit; a CHRONIC-FLAKY
-    marker is an authoritative trigger even when the ledger itself is
-    sub-threshold for that test."""
-
-    NOW = datetime(2026, 7, 17, tzinfo=UTC)
-
-    def _config(self, tmp_path, **overrides):
-        from orchestrator.config import ChronicFlakeConfig
-        config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
-        config.project_root = tmp_path
-        kwargs = {
-            'enabled': True,
-            'threshold': 3,
-            'window': 20,
-            'rate_limit_days': 7,
-            'ledger_relpath': 'data/verify-logs/flaky-ledger.jsonl',
-        }
-        kwargs.update(overrides)
-        config.chronic_flake = ChronicFlakeConfig(**kwargs)
-        return config
-
-    def _write_ledger(self, path, entries):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text('\n'.join(json.dumps(e) for e in entries) + '\n')
-
-    def _chronic_entries(self, test='test_a.sh', n=3):
-        return [
-            {
-                'ts': f'2026-07-0{i}T00:00:00Z',
-                'test': test,
-                'role': 'verifier',
-                'flaky_count_window': i,
-            }
-            for i in range(1, n + 1)
-        ]
-
-    @pytest.mark.asyncio
-    async def test_disabled_config_returns_empty_and_zero_submits(self, tmp_path):
-        from orchestrator.chronic_flake import maybe_file_chronic_flake_tasks
-        ledger_path = tmp_path / 'ledger.jsonl'
-        self._write_ledger(ledger_path, self._chronic_entries())
-        client = _FakeChronicFlakeTaskClient()
-        result = await maybe_file_chronic_flake_tasks(
-            '',
-            self._config(tmp_path, enabled=False),
-            client,
-            now=self.NOW,
-            ledger_path=ledger_path,
-            filings_path=tmp_path / 'filings.json',
-        )
-        assert result == []
-        assert client.submit_calls == []
-
-    @pytest.mark.asyncio
-    async def test_enabled_chronic_ledger_files_exactly_once_and_records_ledger(self, tmp_path):
-        from orchestrator.chronic_flake import FilingLedger, maybe_file_chronic_flake_tasks
-        ledger_path = tmp_path / 'ledger.jsonl'
-        self._write_ledger(ledger_path, self._chronic_entries())
-        filings_path = tmp_path / 'filings.json'
-        client = _FakeChronicFlakeTaskClient()
-
-        result = await maybe_file_chronic_flake_tasks(
-            '',
-            self._config(tmp_path),
-            client,
-            now=self.NOW,
-            ledger_path=ledger_path,
-            filings_path=filings_path,
+        assert _warned(caplog, 'orchestrator.flake_ledger', 'call_site=chronic_marker'), (
+            caplog.records
         )
 
-        assert result == ['test_a.sh']
-        assert len(client.submit_calls) == 1
-        args = client.submit_calls[0]
-        assert args['title'] == 'De-flake test_a.sh: chronic pool flake (auto-filed)'
-        assert args['project_root'] == str(tmp_path)
-        assert args['metadata']['chronic_flake_test'] == 'test_a.sh'
-        # The rate-limit ledger durably recorded the filing (save() was called).
-        reloaded = FilingLedger(filings_path)
-        assert reloaded.should_file('test_a.sh', self.NOW, 7) is False
+    async def test_output_that_cannot_be_read_is_logged_and_never_raised(self, tmp_path, caplog):
+        with caplog.at_level(logging.WARNING):
+            assert await _record(_UnsplittableOutput(_REIFY_WARNING), tmp_path) is None
 
-    @pytest.mark.asyncio
-    async def test_marker_triggers_even_when_ledger_is_subthreshold(self, tmp_path):
-        """The marker is reify's own authoritative "this is chronic" signal
-        — a test that hasn't yet reached DF's own threshold in the ledger
-        still files when the marker says so."""
-        from orchestrator.chronic_flake import maybe_file_chronic_flake_tasks
-        ledger_path = tmp_path / 'ledger.jsonl'
-        self._write_ledger(ledger_path, self._chronic_entries(test='test_b.sh', n=2))
-        verify_output = '=== CHRONIC-FLAKY test=test_b.sh count=5 window=20 ===\n'
-        client = _FakeChronicFlakeTaskClient()
-
-        result = await maybe_file_chronic_flake_tasks(
-            verify_output,
-            self._config(tmp_path),
-            client,
-            now=self.NOW,
-            ledger_path=ledger_path,
-            filings_path=tmp_path / 'filings.json',
-        )
-
-        assert result == ['test_b.sh']
-        assert len(client.submit_calls) == 1
-        assert client.submit_calls[0]['metadata']['chronic_flake_test'] == 'test_b.sh'
-
-    @pytest.mark.asyncio
-    async def test_open_search_match_skips_submit(self, tmp_path):
-        from orchestrator.chronic_flake import maybe_file_chronic_flake_tasks
-        ledger_path = tmp_path / 'ledger.jsonl'
-        self._write_ledger(ledger_path, self._chronic_entries())
-        client = _FakeChronicFlakeTaskClient(
-            search_results=[
-                {'title': 'De-flake test_a.sh: chronic pool flake (auto-filed)', 'status': 'pending'},
-            ]
-        )
-
-        result = await maybe_file_chronic_flake_tasks(
-            '',
-            self._config(tmp_path),
-            client,
-            now=self.NOW,
-            ledger_path=ledger_path,
-            filings_path=tmp_path / 'filings.json',
-        )
-
-        assert result == []
-        assert client.submit_calls == []
-
-    @pytest.mark.asyncio
-    async def test_closed_search_match_does_not_block_submit(self, tmp_path):
-        """A DONE/cancelled/deferred search hit is NOT an open dedup match
-        (mirrors workflow.py's TERMINAL_STATUSES-or-deferred idiom) — the
-        test still files."""
-        from orchestrator.chronic_flake import maybe_file_chronic_flake_tasks
-        ledger_path = tmp_path / 'ledger.jsonl'
-        self._write_ledger(ledger_path, self._chronic_entries())
-        client = _FakeChronicFlakeTaskClient(
-            search_results=[
-                {'title': 'De-flake test_a.sh: chronic pool flake (auto-filed)', 'status': 'done'},
-            ]
-        )
-
-        result = await maybe_file_chronic_flake_tasks(
-            '',
-            self._config(tmp_path),
-            client,
-            now=self.NOW,
-            ledger_path=ledger_path,
-            filings_path=tmp_path / 'filings.json',
-        )
-
-        assert result == ['test_a.sh']
-        assert len(client.submit_calls) == 1
-
-    @pytest.mark.asyncio
-    async def test_recent_filing_in_ledger_skips_submit(self, tmp_path):
-        from orchestrator.chronic_flake import FilingLedger, maybe_file_chronic_flake_tasks
-        ledger_path = tmp_path / 'ledger.jsonl'
-        self._write_ledger(ledger_path, self._chronic_entries())
-        filings_path = tmp_path / 'filings.json'
-        pre = FilingLedger(filings_path)
-        pre.record('test_a.sh', self.NOW - timedelta(days=1))
-        pre.save()
-        client = _FakeChronicFlakeTaskClient()
-
-        result = await maybe_file_chronic_flake_tasks(
-            '',
-            self._config(tmp_path),
-            client,
-            now=self.NOW,
-            ledger_path=ledger_path,
-            filings_path=filings_path,
-        )
-
-        assert result == []
-        assert client.submit_calls == []
-
-
-# ── Step-13 / Step-14: non-blocking guarantee ──────────────────────────────
-
-
-class _SubmitRaisingTaskClient:
-    """search_tasks never matches; submit_task raises for one configured
-    test and records the rest — pins "one bad test must not take down the
-    whole filing pass"."""
-
-    def __init__(self, raise_for_test: str):
-        self._raise_for_test = raise_for_test
-        self.submit_calls: list[dict] = []
-
-    async def submit_task(self, arguments: dict) -> SubmitOutcome:
-        test = arguments['metadata']['chronic_flake_test']
-        if test == self._raise_for_test:
-            raise RuntimeError(f'boom: submit_task failed for {test}')
-        self.submit_calls.append(arguments)
-        return SubmittedTicket('tkt_ok')
-
-    async def search_tasks(self, query: str) -> list[dict]:
-        return []
-
-
-class _SearchRaisingTaskClient:
-    """search_tasks always raises; submit_task records calls — pins "a
-    search hiccup must degrade to no-match, not block filing"."""
-
-    def __init__(self):
-        self.submit_calls: list[dict] = []
-
-    async def submit_task(self, arguments: dict) -> SubmitOutcome:
-        self.submit_calls.append(arguments)
-        return SubmittedTicket('tkt_ok')
-
-    async def search_tasks(self, query: str) -> list[dict]:
-        raise RuntimeError('boom: search_tasks failed')
-
-
-class TestMaybeFileChronicFlakeTasksNonBlocking:
-    """Pins the task's hardest constraint: "filing failures must never fail
-    the verify/merge path." ``maybe_file_chronic_flake_tasks`` must never
-    raise, regardless of what the task_client or the ledger file does."""
-
-    NOW = datetime(2026, 7, 17, tzinfo=UTC)
-
-    def _config(self, tmp_path, **overrides):
-        from orchestrator.config import ChronicFlakeConfig
-        config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
-        config.project_root = tmp_path
-        kwargs = {
-            'enabled': True,
-            'threshold': 3,
-            'window': 20,
-            'rate_limit_days': 7,
-            'ledger_relpath': 'data/verify-logs/flaky-ledger.jsonl',
-        }
-        kwargs.update(overrides)
-        config.chronic_flake = ChronicFlakeConfig(**kwargs)
-        return config
-
-    def _write_ledger(self, path, entries):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text('\n'.join(json.dumps(e) for e in entries) + '\n')
-
-    def _chronic_entries(self, test='test_a.sh', n=3):
-        return [
-            {
-                'ts': f'2026-07-0{i}T00:00:00Z',
-                'test': test,
-                'role': 'verifier',
-                'flaky_count_window': i,
-            }
-            for i in range(1, n + 1)
-        ]
-
-    @pytest.mark.asyncio
-    async def test_submit_task_raise_for_one_test_does_not_propagate_and_continues(self, tmp_path):
-        from orchestrator.chronic_flake import maybe_file_chronic_flake_tasks
-        ledger_path = tmp_path / 'ledger.jsonl'
-        entries = self._chronic_entries(test='test_a.sh', n=3) + self._chronic_entries(
-            test='test_c.sh', n=3
-        )
-        self._write_ledger(ledger_path, entries)
-        client = _SubmitRaisingTaskClient(raise_for_test='test_a.sh')
-
-        result = await maybe_file_chronic_flake_tasks(
-            '',
-            self._config(tmp_path),
-            client,
-            now=self.NOW,
-            ledger_path=ledger_path,
-            filings_path=tmp_path / 'filings.json',
-        )
-
-        assert result == ['test_c.sh']
-        assert [a['metadata']['chronic_flake_test'] for a in client.submit_calls] == ['test_c.sh']
-
-    @pytest.mark.asyncio
-    async def test_search_tasks_raise_is_treated_as_no_match_and_does_not_propagate(self, tmp_path):
-        from orchestrator.chronic_flake import maybe_file_chronic_flake_tasks
-        ledger_path = tmp_path / 'ledger.jsonl'
-        self._write_ledger(ledger_path, self._chronic_entries())
-        client = _SearchRaisingTaskClient()
-
-        result = await maybe_file_chronic_flake_tasks(
-            '',
-            self._config(tmp_path),
-            client,
-            now=self.NOW,
-            ledger_path=ledger_path,
-            filings_path=tmp_path / 'filings.json',
-        )
-
-        assert result == ['test_a.sh']
-        assert len(client.submit_calls) == 1
-
-    @pytest.mark.asyncio
-    async def test_unreadable_ledger_file_is_swallowed_and_returns_empty(self, tmp_path):
-        """A ledger *path* that raises on read (here: it's actually a
-        directory, portably triggering IsADirectoryError) is swallowed by
-        the outer catch-all — distinct from a malformed JSON *line*, which
-        ``read_flaky_ledger`` itself already tolerates (step-5/step-6)."""
-        from orchestrator.chronic_flake import maybe_file_chronic_flake_tasks
-        ledger_path = tmp_path / 'ledger_is_a_directory'
-        ledger_path.mkdir()
-        client = _FakeChronicFlakeTaskClient()
-
-        result = await maybe_file_chronic_flake_tasks(
-            '',
-            self._config(tmp_path),
-            client,
-            now=self.NOW,
-            ledger_path=ledger_path,
-            filings_path=tmp_path / 'filings.json',
-        )
-
-        assert result == []
-        assert client.submit_calls == []
-
-    @pytest.mark.asyncio
-    async def test_none_task_client_is_log_only_noop(self, tmp_path):
-        from orchestrator.chronic_flake import maybe_file_chronic_flake_tasks
-        ledger_path = tmp_path / 'ledger.jsonl'
-        self._write_ledger(ledger_path, self._chronic_entries())
-
-        result = await maybe_file_chronic_flake_tasks(
-            '',
-            self._config(tmp_path),
-            None,
-            now=self.NOW,
-            ledger_path=ledger_path,
-            filings_path=tmp_path / 'filings.json',
-        )
-
-        assert result == []
+        assert _warned(caplog, 'orchestrator.chronic_flake', _MARKER_HEAD), caplog.records
+        assert _marker_rows(tmp_path) == []
 
 
 # ── Step-15 / Step-16: SchedulerChronicFlakeTaskClient adapter ────────────────
@@ -847,11 +397,7 @@ class TestSchedulerChronicFlakeTaskClient:
         scheduler, client = await self._client(None)
         await client.submit_task({'title': 't'})
         # `project_root` is injected when the block omits it (task ζ) — additive, so
-        # the caller's own keys still reach the wire verbatim.  This bare block is not
-        # a shape chronic_flake itself ever sends: `build_chronic_flake_fix_task_arguments`
-        # always sets the key, and `TestSchedulerClientServesTheFlakeLedgerSeam::
-        # test_chronic_flakes_own_block_reaches_the_wire_unchanged` is the byte-identity
-        # guard for that real path.
+        # the caller's own keys still reach the wire verbatim.
         assert [arguments for arguments, _ in scheduler.submit_calls] == [
             {'title': 't', 'project_root': '/proj'}
         ]
@@ -1145,9 +691,7 @@ class TestSchedulerClientServesTheFlakeLedgerSeam:
 
     @pytest.mark.asyncio
     async def test_submit_task_does_not_clobber_an_explicit_project_root(self):
-        """``setdefault``, not assignment — which is what keeps chronic_flake's OWN
-        path (``build_chronic_flake_fix_task_arguments`` always sets the key) byte-
-        identical to before this change."""
+        """``setdefault``, not assignment: a caller-supplied root is left untouched."""
         scheduler, client = await self._client(None)
         await client.submit_task({'title': 't', 'project_root': '/elsewhere'})
         assert scheduler.submit_calls[0][0]['project_root'] == '/elsewhere'
@@ -1193,25 +737,6 @@ class TestSchedulerClientServesTheFlakeLedgerSeam:
             [r.getMessage() for r in caplog.records]
         )
 
-    @pytest.mark.asyncio
-    async def test_chronic_flakes_own_block_reaches_the_wire_unchanged(self):
-        """Regression guard on the shared path: chronic_flake's own builder sets
-        ``project_root`` explicitly, so the injection must be a no-op for it."""
-        from orchestrator.chronic_flake import (
-            ChronicFlakeEvidence,
-            build_chronic_flake_fix_task_arguments,
-        )
-
-        expected = build_chronic_flake_fix_task_arguments(
-            ChronicFlakeEvidence(
-                test='test_a.sh', count=3, window=20, dates=[], roles=[], entries=[]
-            ),
-            '/proj',
-        )
-        scheduler, client = await self._client(None)
-        await client.submit_task(dict(expected))
-        assert scheduler.submit_calls[0][0] == expected
-
 
 class TestGetStatusesHasOneParser:
     """The adapter and ``scheduler.py::Scheduler.get_statuses`` read one tool's answer,
@@ -1222,7 +747,7 @@ class TestGetStatusesHasOneParser:
     same map or the same failure at the end.
 
     Driven through BOTH public entry points over the SAME real ``Scheduler`` — the
-    adapter's production composition (``merge_lane/worker.py``, ``workflow.py``) —
+    adapter's production composition (``harness.py``) —
     rather than by inspecting which parser runs.  The data-wrapped, the
     structuredContent-vs-text and the already-unwrapped cases are the ones where two
     independent parsers differ.

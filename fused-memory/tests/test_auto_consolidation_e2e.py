@@ -138,6 +138,8 @@ from fused_memory.reconciliation.task_filter import filter_task_tree
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.write_journal import WriteJournal
 
+pytestmark = pytest.mark.medium
+
 if TYPE_CHECKING:
     from openai.types.responses import ResponseFormatTextConfigParam
 
@@ -374,7 +376,7 @@ def build_world(
     memory.recon_ledger = ledger
     memory.config.consolidation_auto = fake.config.consolidation_auto
     memory.config.mem0_update = fake.config.mem0_update
-    memory.durable_queue = None
+    del memory.durable_queue
     queue = EscalationQueue(tmp_path / 'esc')
     stage._escalation_queue = queue
     tasks = FakeTaskBackend()

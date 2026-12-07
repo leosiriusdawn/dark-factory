@@ -34,12 +34,12 @@ import pytest
 from _fm_helpers import load_script_module
 from _fm_qdrant_live import QDRANT_URL, qdrant_skipif
 from shared.cli_boundary import EXIT_STDOUT_FAILED, run_cli
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shared.testing_streams import closed_pipe_stdout
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.eval import retrieval_probe, topic_registry
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'memory_eval_retrieval_probe.py'
 REGISTRY_PATH = Path(__file__).parent / 'fixtures' / 'memory_eval_topic_registry.json'
@@ -3025,7 +3025,7 @@ def _install_double(monkeypatch, double):
     """
     import fused_memory.services.memory_service as ms
 
-    monkeypatch.setattr(ms, 'MemoryService', lambda config: double)
+    monkeypatch.setattr(ms, 'MemoryService', lambda config, **_collaborators: double)
 
 
 class TestReadOnlyGuarantee:
@@ -4484,11 +4484,11 @@ def clean_probe_collection(probe_config, probe_project_id):
 
 
 @contextlib.asynccontextmanager
-async def _seeded_memory_service(probe_config):
+async def _seeded_memory_service(build_memory_service, probe_config):
     """An initialized MemoryService over the ephemeral collection, closed on exit."""
-    from fused_memory.services.memory_service import MemoryService
+    from fused_memory.backends.graphiti_client import GraphitiBackend
 
-    memory = MemoryService(probe_config)
+    memory = build_memory_service(probe_config, graphiti=GraphitiBackend(probe_config))
     await memory.initialize()
     try:
         yield memory
@@ -4537,9 +4537,10 @@ class TestSeededInducedRegression:
     )
     async def test_deleting_the_canonical_flips_its_tripwire_item(
         self, probe_config, probe_project_id, clean_probe_collection, tmp_path,
+        build_memory_service,
     ):
         m = _mod()
-        async with _seeded_memory_service(probe_config) as memory:
+        async with _seeded_memory_service(build_memory_service, probe_config) as memory:
             seeded = await memory.add_memory(
                 FLIP_CANONICAL, category='procedural_knowledge',
                 project_id=probe_project_id, agent_id='e1-probe-seed',
@@ -4662,10 +4663,11 @@ class TestSeededBriefingTopicFlip:
     )
     async def test_deleting_one_briefing_canonical_flips_only_its_item(
         self, probe_config, probe_project_id, clean_probe_collection, tmp_path,
+        build_memory_service,
     ):
         m = _mod()
         registry = _seeded_briefing_registry(probe_project_id)
-        async with _seeded_memory_service(probe_config) as memory:
+        async with _seeded_memory_service(build_memory_service, probe_config) as memory:
             seeded_ids = {}
             for topic, (text, category) in BRIEFING_SEEDS.items():
                 seeded = await memory.add_memory(

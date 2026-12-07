@@ -3,6 +3,9 @@ import subprocess
 import sys
 
 import pytest
+from df_pytest_child_env import workspace_child_env
+
+pytestmark = pytest.mark.medium
 
 _REPORT_LEAVES = ('stats', 'table_render', 'prices', 'cell_admission', 'elo_report')
 _REPORT_SURFACES = ('plan_quality_report', 'composite_report')
@@ -25,6 +28,7 @@ def _evals_modules_loaded_by(module: str) -> set[str]:
         text=True,
         check=False,
         timeout=60,
+        env=workspace_child_env(),
     )
     assert completed.returncode == 0, completed.stderr
     return set(completed.stdout.split())

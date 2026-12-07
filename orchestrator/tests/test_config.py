@@ -1,7 +1,10 @@
 """Tests for configuration loading."""
 
+import json
 import logging
 import os
+import subprocess
+import sys
 import warnings
 from pathlib import Path
 from typing import Any, cast
@@ -9,6 +12,7 @@ from typing import Any, cast
 import pytest
 import yaml
 from _packaged_defaults import load_packaged_defaults
+from df_pytest_child_env import workspace_child_env
 from pydantic import ValidationError
 from shared.project_id import project_id_for_root
 
@@ -20,6 +24,7 @@ from orchestrator.config import (
     BackendsConfig,
     BudgetsConfig,
     ConfigRequiredError,
+    ConfigYamlLoadError,
     CpuPriorityConfig,
     EffortConfig,
     JobserverConfig,
@@ -29,6 +34,7 @@ from orchestrator.config import (
     OrchestratorConfig,
     PriceEntry,
     SccacheConfig,
+    TaskMetaGcConfig,
     TimeoutsConfig,
     TurnsConfig,
     _deep_merge,
@@ -40,6 +46,9 @@ from orchestrator.config import (
     load_config,
     project_review_config,
 )
+from orchestrator.offline_lane_names import LEGACY_COMMANDS
+
+pytestmark = pytest.mark.medium
 
 # Shared diagnostic phrase used by both lock_depth boundary tests.
 # Hoisted to module scope so both the positive and negative tests reference one
@@ -528,11 +537,32 @@ class TestDefaults:
 
 
 class TestYamlLoading:
-    def test_load_config_raises_when_explicit_path_nonexistent(self, tmp_path: Path):
+    @pytest.mark.parametrize('path_type', [Path, str])
+    def test_load_config_raises_when_explicit_path_nonexistent(
+        self, tmp_path: Path, path_type: type,
+    ):
         """Explicit --config pointing at a missing file raises ConfigRequiredError."""
-        nonexistent = tmp_path / 'nonexistent.yaml'
         with pytest.raises(ConfigRequiredError, match='Config file not found'):
-            load_config(nonexistent)
+            load_config(path_type(tmp_path / 'nonexistent.yaml'))
+
+    @pytest.mark.parametrize('path_type', [Path, str])
+    def test_load_config_loads_explicit_path(self, tmp_path: Path, path_type: type):
+        cfg = tmp_path / 'config.yaml'
+        cfg.write_text(yaml.dump({'max_concurrent_tasks': 7}))
+        config = load_config(path_type(cfg))
+        assert config.max_concurrent_tasks == 7
+
+    @pytest.mark.parametrize('path_type', [Path, str])
+    def test_load_config_raises_when_explicit_path_is_directory(
+        self, tmp_path: Path, path_type: type,
+    ):
+        with pytest.raises(ConfigRequiredError, match='Config file not found'):
+            load_config(path_type(tmp_path))
+
+    def test_load_config_raises_when_explicit_path_is_empty_str(self):
+        """'' would otherwise resolve to cwd, which load_config never discovers from."""
+        with pytest.raises(ConfigRequiredError, match='Config file not found'):
+            load_config('')
 
     def test_load_config_uses_orch_config_path_env_var(self, tmp_path: Path, monkeypatch):
         """ORCH_CONFIG_PATH alone (no --config flag) loads the right config."""
@@ -661,6 +691,96 @@ class TestModuleConfigDiscovery:
         assert 'backend' in config._module_configs
         assert config._module_configs['backend'].test_command == 'cargo test'
         assert config._module_configs['backend'].max_per_module == 2
+
+    @staticmethod
+    def _beside_a_valid_module(tmp_path: Path) -> Path:
+        ok = tmp_path / 'ok'
+        ok.mkdir()
+        (ok / 'orchestrator.yaml').write_text(yaml.dump({'test_command': 'pytest'}))
+        bad = tmp_path / 'bad'
+        bad.mkdir()
+        return bad / 'orchestrator.yaml'
+
+    @pytest.mark.parametrize(
+        'content',
+        [b'test_command: [unclosed\n', b'test_command: \xff\n'],
+        ids=['syntax-error', 'non-utf8'],
+    )
+    def test_discover_raises_naming_path_and_parse_error_for_malformed_yaml(
+        self, tmp_path: Path, content: bytes,
+    ):
+        bad_yaml = self._beside_a_valid_module(tmp_path)
+        bad_yaml.write_bytes(content)
+        with pytest.raises(ConfigYamlLoadError) as excinfo:
+            _discover_module_configs(tmp_path)
+        assert excinfo.value.path == bad_yaml
+        assert str(bad_yaml) in str(excinfo.value)
+        assert isinstance(excinfo.value.__cause__, yaml.YAMLError)
+        assert str(excinfo.value.__cause__) in str(excinfo.value)
+
+    @pytest.mark.parametrize(
+        ('content', 'type_name'),
+        [('- test_command\n', 'list'), ('just a string\n', 'str')],
+        ids=['list', 'str'],
+    )
+    def test_discover_raises_for_non_mapping_top_level(
+        self, tmp_path: Path, content: str, type_name: str,
+    ):
+        bad_yaml = self._beside_a_valid_module(tmp_path)
+        bad_yaml.write_text(content)
+        with pytest.raises(ConfigYamlLoadError) as excinfo:
+            _discover_module_configs(tmp_path)
+        assert excinfo.value.path == bad_yaml
+        assert str(bad_yaml) in str(excinfo.value)
+        assert type_name in excinfo.value.reason
+
+    def test_discover_raises_for_unreadable_yaml(self, tmp_path: Path):
+        bad_yaml = self._beside_a_valid_module(tmp_path)
+        os.symlink(tmp_path / 'missing-target.yaml', bad_yaml)
+        with pytest.raises(ConfigYamlLoadError) as excinfo:
+            _discover_module_configs(tmp_path)
+        assert excinfo.value.path == bad_yaml
+        assert isinstance(excinfo.value.__cause__, OSError)
+
+    def test_load_config_refuses_a_malformed_module_yaml(self, tmp_path: Path):
+        config_path = tmp_path / 'config.yaml'
+        config_path.write_text(yaml.dump({'project_root': str(tmp_path)}))
+        backend = tmp_path / 'backend'
+        backend.mkdir()
+        (backend / 'orchestrator.yaml').write_text('test_command: [unclosed\n')
+        with pytest.raises(ConfigYamlLoadError):
+            load_config(config_path)
+
+    @pytest.mark.parametrize(
+        ('content', 'unrecognised_keys'),
+        [
+            ('', ()),
+            (yaml.dump({'models': {'architect': 'sonnet'}, 'tset_command': 'pytest'}), ('models', 'tset_command')),
+            ('on: push\nfoo: bar\n', ('foo',)),
+        ],
+        ids=['empty', 'only-unrecognised-keys', 'mixed-type-keys'],
+    )
+    def test_discover_warns_when_module_yaml_sets_no_overridable_field(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        content: str,
+        unrecognised_keys: tuple[str, ...],
+    ):
+        mod = tmp_path / 'mod'
+        mod.mkdir()
+        (mod / 'orchestrator.yaml').write_text(content)
+        with caplog.at_level(logging.WARNING, logger='orchestrator.config'):
+            configs = _discover_module_configs(tmp_path)
+        assert 'mod' not in configs
+        yaml_path = str(mod / 'orchestrator.yaml')
+        warnings_for_file = [
+            r.getMessage() for r in caplog.records
+            if r.levelno >= logging.WARNING and yaml_path in r.getMessage()
+        ]
+        assert warnings_for_file, f'no WARNING names {yaml_path}; got {[r.getMessage() for r in caplog.records]}'
+        for key in unrecognised_keys:
+            assert any(key in msg for msg in warnings_for_file), f'{key!r} not named in {warnings_for_file}'
 
     def test_discover_finds_nested_orchestrator_yaml_at_depth_2(self, tmp_path: Path):
         """_discover_module_configs finds orchestrator.yaml at depth >= 2."""
@@ -2748,6 +2868,35 @@ class TestTransientRequeueBackoffConfig:
         assert getattr(OrchestratorConfig(), leaf) > 0.0
 
 
+class TestRequeueAndDispatchCooldownTier:
+    """The flat requeue/dispatch scheduler scalars beside the transient backoff pair (task 5309)."""
+
+    _NEW_VALUES = {
+        'requeue_cooldown_secs': 5.0,
+        'dispatch_cooldown_secs': 600.0,
+        'requeue_cap': 3,
+        'transient_requeue_cap': 4,
+    }
+
+    @pytest.mark.parametrize('leaf', sorted(_NEW_VALUES))
+    def test_leaves_are_green_tier_reloadable(self, leaf):
+        assert leaf in RELOADABLE_FIELDS, (
+            f"'{leaf}' must be in RELOADABLE_FIELDS (green-tier hot-reloadable, "
+            'in the # Scheduler tuning slice alongside the transient backoff pair)'
+        )
+
+    @pytest.mark.usefixtures('code_default_config')
+    def test_apply_reload_applies_all_four_in_place(self):
+        live = OrchestratorConfig()
+        fresh = OrchestratorConfig(**self._NEW_VALUES)
+        report = apply_reload(live, fresh)
+        assert report['reloaded'] is True
+        assert report['restart_required'] == {}
+        assert set(report['applied']) == set(self._NEW_VALUES)
+        for leaf, value in self._NEW_VALUES.items():
+            assert getattr(live, leaf) == value
+
+
 class TestVerifyInfraRetryConfig:
     """Tests for verify_infra_retry_* config fields (step-5)."""
 
@@ -2768,6 +2917,31 @@ class TestVerifyInfraRetryConfig:
         """verify_infra_retry_max_backoff_secs defaults to 60.0."""
         config = OrchestratorConfig()
         assert config.verify_infra_retry_max_backoff_secs == 60.0
+
+    @pytest.mark.usefixtures("code_default_config")
+    def test_verify_infra_retry_max_signature_repeat_default(self):
+        """verify_infra_retry_max_signature_repeat defaults to 2."""
+        config = OrchestratorConfig()
+        assert config.verify_infra_retry_max_signature_repeat == 2
+
+    def test_verify_infra_retry_max_signature_repeat_ge_2_rejects_one(self):
+        """A repeat of 1 must raise ValidationError (ge=2).
+
+        "N consecutive identical signatures" needs at least two observations.
+        """
+        with pytest.raises(ValidationError):
+            OrchestratorConfig(verify_infra_retry_max_signature_repeat=1)
+
+    @pytest.mark.usefixtures("code_default_config")
+    def test_verify_infra_retry_max_signature_repeat_from_defaults_yaml(self):
+        """The defaults.yaml stanza and the Field default agree (expected 2)."""
+        config = OrchestratorConfig()
+        defaults = load_packaged_defaults()
+        assert (
+            config.verify_infra_retry_max_signature_repeat
+            == defaults['verify_infra_retry_max_signature_repeat']
+            == 2
+        )
 
     def test_verify_infra_retry_max_attempts_ge_1_rejects_zero(self):
         """verify_infra_retry_max_attempts=0 must raise ValidationError (ge=1)."""
@@ -2906,6 +3080,66 @@ class TestWarmLaneGcConfig:
         )
 
 
+class TestTaskMetaGcConfig:
+    """The task-meta GC sweep's knobs (task 3159): one submodel on OrchestratorConfig."""
+
+    @pytest.mark.usefixtures('code_default_config')
+    def test_ships_enabled_with_six_hour_cadence_and_fourteen_day_grace(self):
+        config = OrchestratorConfig()
+
+        gc = config.task_meta_gc
+        assert gc.enabled is True
+        assert gc.interval_secs == 21600.0
+        assert gc.grace_days == 14.0
+        assert gc.failure_streak_threshold == 3
+
+    @pytest.mark.parametrize(
+        'field', ['grace_days', 'interval_secs', 'failure_streak_threshold'],
+    )
+    def test_zero_is_rejected(self, field: str):
+        with pytest.raises(ValidationError):
+            TaskMetaGcConfig.model_validate({field: 0})
+
+    def test_grace_secs_is_grace_days_in_seconds(self):
+        assert TaskMetaGcConfig.model_validate({'grace_days': 1.5}).grace_secs == 129600.0
+
+    def test_yaml_stanza_overrides_the_defaults(self, monkeypatch, tmp_path: Path):
+        config_path = tmp_path / 'orchestrator.yaml'
+        config_path.write_text(yaml.dump({'task_meta_gc': {'grace_days': 21, 'enabled': False}}))
+        monkeypatch.setenv('ORCH_CONFIG_PATH', str(config_path))
+
+        gc = OrchestratorConfig().task_meta_gc
+
+        assert gc.grace_days == 21.0
+        assert gc.enabled is False
+
+
+# ---------------------------------------------------------------------------
+# task/5796: the PTODO liveness sweep — opt-in, every six hours
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.usefixtures("code_default_config")
+class TestPtodoLivenessSweepConfig:
+    def test_defaults_to_off_every_six_hours(self, tmp_path: Path):
+        config = OrchestratorConfig(project_root=tmp_path)
+
+        assert config.ptodo_liveness_sweep_enabled is False
+        assert config.ptodo_liveness_sweep_interval_secs == 21600.0
+
+    def test_a_project_yaml_enables_it_and_sets_its_interval(self, tmp_path: Path):
+        config_path = tmp_path / 'config.yaml'
+        config_path.write_text(yaml.dump({
+            'ptodo_liveness_sweep_enabled': True,
+            'ptodo_liveness_sweep_interval_secs': 3600,
+        }))
+
+        config = load_config(config_path)
+
+        assert config.ptodo_liveness_sweep_enabled is True
+        assert config.ptodo_liveness_sweep_interval_secs == 3600.0
+
+
 # ---------------------------------------------------------------------------
 # task/2005 (config-hot-reload PRD, task alpha): RELOADABLE_FIELDS + diff_config
 # + apply_reload
@@ -2999,25 +3233,47 @@ class TestConfigReload:
         'digest_dir',
         'digest_ewa_alpha',
         'digest_ewa_threshold',
+        'digest_ewa_streak_threshold',
+        'digest_ewa_streak_window_secs',
     ])
     def test_digest_knobs_are_reloadable(self, path):
         """Task 4559: the EWA breaker's own knobs are green-tier.
 
         Closes an asymmetry that is worse than inert: `recovery_emission.*` is
         already green-tier, so an operator can silence a noisy alarm live — but
-        the breaker that alarm competes with HALTS FLEET-WIDE DISPATCH and,
-        until this entry existed, could only be retuned by restarting every
-        orchestrator.
+        the breaker that alarm competes with HALTED FLEET-WIDE DISPATCH until
+        task 4687 retired the halt and, until this entry existed, could only
+        be retuned by restarting every orchestrator.
 
-        Safe by construction: all five are read FRESH inside
-        `_maybe_write_digest` (harness.py:15036, 15046, 15106, 15110, 15125),
-        so no in-flight state can be split by a mid-process change.
+        Safe by construction: all seven are read FRESH on each digest check,
+        inside `harness.py::Harness._maybe_write_digest` and the trip filer it
+        calls, `harness.py::Harness._escalate_ewa_rate_trip`, so no in-flight
+        state can be split by a mid-process change.
 
         Reload TIER only — `digest_ewa_threshold`'s VALUE is untouched.
         """
         assert path in RELOADABLE_FIELDS, (
             f'{path!r} is read fresh on every digest check and is expected to be '
             f'hot-reloadable, but is missing from RELOADABLE_FIELDS'
+        )
+
+    @pytest.mark.parametrize('path', [
+        'park_stop_enabled',
+        'park_stop_parked_threshold',
+        'park_stop_parked_window_hours',
+        'park_stop_streak_threshold',
+        'park_stop_streak_window_secs',
+    ])
+    def test_park_stop_knobs_are_reloadable(self, path):
+        """Task 12749: the park-stop trip knobs share the tier of their digest_ewa_* siblings.
+
+        `scheduler.py::Scheduler._maybe_fire_park_stop_trip`, `_record_blocked_transition`
+        and `harness.py::Harness._escalate_park_stop_trip` read them fresh off the shared
+        config object.
+        """
+        assert path in RELOADABLE_FIELDS, (
+            f'{path!r} is read fresh at each blocked write or park-stop trip and is '
+            f'expected to be hot-reloadable, but is missing from RELOADABLE_FIELDS'
         )
 
 
@@ -3343,6 +3599,122 @@ class TestLaneCommandOutageProbe:
         (command,) = config.git.offline_lane_commands
         assert command.outage_probe == 'python scripts/lane_dependency_probe.py'
         assert command.outage_probe_timeout_secs == 60
+
+
+class TestLaneCommandConfirmAppendsIds:
+    """``LaneCommand.confirm_appends_ids`` declares a command its confirm narrows by appending ids."""
+
+    def test_a_command_declares_no_appended_ids_narrowing_by_default(self):
+        assert LaneCommand(name='x', command='true').confirm_appends_ids is False
+
+    def test_the_declaration_survives_a_yaml_shaped_load(self):
+        config = OrchestratorConfig.model_validate({
+            'git': {'offline_lane_commands': [{
+                'name': 'verify-cache-audit',
+                'command': 'FOO=1 run-audit --config c.yaml',
+                'confirm_appends_ids': True,
+            }]},
+        })
+
+        (command,) = config.git.offline_lane_commands
+        assert command.confirm_appends_ids is True
+
+
+class TestLaneCommandValidation:
+    """``LaneCommand`` names key run records and escalations; its cwd stays in the worktree."""
+
+    @pytest.mark.parametrize(
+        ('name', 'suggested'),
+        [
+            ('Nightly Deep', 'nightly-deep'),
+            ('qdrant_integration', 'qdrant-integration'),
+            ('Qdrant', 'qdrant'),
+            ('a/b', 'a-b'),
+            ('-lead', 'lead'),
+            ('double--hyphen', 'double-hyphen'),
+        ],
+    )
+    def test_a_name_that_is_not_its_own_record_key_is_rejected_with_its_key_suggested(self, name, suggested):
+        with pytest.raises(ValidationError, match='must be its own run-record key') as excinfo:
+            LaneCommand(name=name, command='pytest')
+
+        assert f'e.g. {suggested!r}' in str(excinfo.value)
+
+    @pytest.mark.parametrize('name', ['..', '', '--'])
+    def test_a_name_with_nothing_to_slug_is_rejected_with_no_suggestion(self, name):
+        with pytest.raises(ValidationError, match='must be its own run-record key') as excinfo:
+            LaneCommand(name=name, command='pytest')
+
+        assert 'e.g.' not in str(excinfo.value)
+
+    @pytest.mark.parametrize('name', sorted(LEGACY_COMMANDS))
+    def test_a_legacy_leg_name_is_rejected(self, name):
+        with pytest.raises(ValidationError, match='is reserved for the legacy numeric/infra legs'):
+            LaneCommand(name=name, command='pytest')
+
+    @pytest.mark.parametrize('name', ['q', 'e2e', 'qdrant-integration', 'warm-lane-bash', 'verify-cache-audit'])
+    def test_slug_names_are_accepted(self, name):
+        assert LaneCommand(name=name, command='pytest').name == name
+
+    @staticmethod
+    def _load_lane_commands(*entries: dict[str, Any]) -> OrchestratorConfig:
+        return OrchestratorConfig.model_validate({'git': {'offline_lane_commands': list(entries)}})
+
+    def test_two_entries_sharing_a_name_are_rejected(self):
+        with pytest.raises(ValidationError) as excinfo:
+            self._load_lane_commands(
+                {'name': 'qdrant-integration', 'command': 'pytest -m integration', 'cwd': 'fused-memory'},
+                {'name': 'qdrant-integration', 'command': 'pytest -m slow', 'cwd': 'orchestrator'},
+            )
+
+        assert "names must be unique" in str(excinfo.value)
+        assert "duplicated: ['qdrant-integration']" in str(excinfo.value)
+
+    def test_a_disabled_entry_still_counts_toward_uniqueness(self):
+        with pytest.raises(ValidationError) as excinfo:
+            self._load_lane_commands(
+                {'name': 'qdrant-integration', 'command': 'pytest -m integration'},
+                {'name': 'qdrant-integration', 'command': 'pytest -m slow', 'enabled': False},
+            )
+
+        assert "duplicated: ['qdrant-integration']" in str(excinfo.value)
+
+    def test_distinct_names_load(self):
+        config = self._load_lane_commands(
+            {'name': 'qdrant-integration', 'command': 'pytest -m integration'},
+            {'name': 'warm-lane-bash', 'command': 'pytest -m warm_lane_bash'},
+        )
+
+        assert [c.name for c in config.git.offline_lane_commands] == ['qdrant-integration', 'warm-lane-bash']
+
+    @pytest.mark.parametrize(
+        'cwd', ['/', '/home/leo/src/dark-factory', '..', '../sibling', 'fused-memory/../..', 'a/../b'],
+    )
+    def test_a_cwd_that_can_leave_the_worktree_is_rejected(self, cwd):
+        with pytest.raises(ValidationError, match="must be relative to the offline-deep worktree root with no '..'"):
+            LaneCommand(name='q', command='pytest', cwd=cwd)
+
+    @pytest.mark.parametrize('cwd', ['.', 'fused-memory', 'orchestrator/tests'])
+    def test_relative_cwds_inside_the_worktree_are_accepted(self, cwd):
+        assert LaneCommand(name='q', command='pytest', cwd=cwd).cwd == cwd
+
+    def test_the_committed_config_lane_commands_load(self, monkeypatch):
+        monkeypatch.setenv('ORCH_CONFIG_PATH', str(_DF_CONFIG_PATH))
+
+        assert OrchestratorConfig().git.offline_lane_commands
+
+    def test_the_config_schema_loads_no_offline_lane_runtime_module(self):
+        probe = (
+            'import json, sys, orchestrator.config; '
+            'print(json.dumps(sorted(m for m in sys.modules if m.startswith("orchestrator.offline_lane"))))'
+        )
+
+        ran = subprocess.run(
+            [sys.executable, '-c', probe],
+            capture_output=True, text=True, check=True, env=workspace_child_env(),
+        )
+
+        assert json.loads(ran.stdout) == ['orchestrator.offline_lane_names']
 
 
 @pytest.mark.usefixtures("code_default_config")

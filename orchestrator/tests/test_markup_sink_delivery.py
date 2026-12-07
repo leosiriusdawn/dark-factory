@@ -26,6 +26,8 @@ from shared.project_layout import escalation_queue_dir
 
 from orchestrator.mcp import markup_sink, plan_tools
 
+pytestmark = pytest.mark.medium
+
 SPEC = plan_tools.MARKUP_SINK_SPEC
 SUBJECT = '7927'
 RAW = 'the caller payload ' + closer('parameter') + ' and its tail'

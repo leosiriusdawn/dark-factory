@@ -5,6 +5,7 @@ import contextlib
 import json
 import logging
 import sqlite3
+import threading
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -14,6 +15,7 @@ import httpx
 import pytest
 import pytest_asyncio
 from _code_writer_links import assert_writes_c5, structural_task_links, subject_task
+from _escalation_queue_probe import probe_escalation_queue_io
 from _fm_helpers import LoopFreedomProbe
 from _qdrant_responses import missing_collection_404
 from qdrant_client.http.exceptions import UnexpectedResponse
@@ -31,7 +33,7 @@ from shared.config_dir import TaskConfigDir
 from shared.project_layout import escalation_queue_dir
 from shared.scheduler_state import SchedulerStateSnapshot
 from shared.testing import make_gate_mock
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.memory_metadata import RECONCILIATION_COMPLETION_ECHO_MARKER
@@ -69,7 +71,7 @@ from fused_memory.reconciliation.task_filter import (
     TaskTreeUnavailableReason,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 
 def _async_is_live(result: bool):
@@ -6257,6 +6259,84 @@ async def test_run_full_cycle_failure_escalates_even_when_failure_bookkeeping_is
     assert len(_pending_recon_failures(esc_queue)) == 1
 
 
+_FILING_WAIT_SECONDS = 30.0
+_HELD_CANCELLATION_WINDOW_SECONDS = 0.2
+
+
+@pytest.mark.asyncio
+async def test_run_full_cycle_failure_keeps_filing_and_bookkeeping_when_cancelled_mid_filing(
+    journal, event_buffer, mock_memory_service, tmp_path, monkeypatch,
+):
+    """esc-5545-1: a cancellation landing while the recon_failure filing is in
+    flight still files it, still journals the run failed, and propagates."""
+    import fused_memory.reconciliation.harness as harness_module
+
+    harness, esc_queue = _make_failing_harness(
+        journal, event_buffer, mock_memory_service, tmp_path,
+    )
+    await event_buffer.push(_make_event())
+    entered, release = threading.Event(), threading.Event()
+    released_while_held: list[bool] = []
+    real_submit = harness_module.submit_or_dedupe
+
+    def held_submit(*args, **kwargs):
+        entered.set()
+        released_while_held.append(release.wait(_FILING_WAIT_SECONDS))
+        return real_submit(*args, **kwargs)
+
+    monkeypatch.setattr(harness_module, 'submit_or_dedupe', held_submit)
+    outer = asyncio.create_task(harness.run_full_cycle('test-project', 'buffer_size:1'))
+    try:
+        assert await asyncio.to_thread(entered.wait, _FILING_WAIT_SECONDS)
+        outer.cancel()
+        await asyncio.wait({outer}, timeout=_HELD_CANCELLATION_WINDOW_SECONDS)
+        assert not outer.done(), 'the in-flight filing holds the cancellation'
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await outer
+    assert released_while_held == [True], (
+        'the cancellation must land while the filing is in flight; a filing '
+        'that holds the loop finishes before the test can cancel'
+    )
+    assert len(_pending_recon_failures(esc_queue)) == 1
+
+    async def journalled_failed():
+        [row] = await journal.get_recent_runs('test-project', limit=1)
+        return row.status == 'failed'
+
+    assert await _poll_until(journalled_failed)
+
+
+@pytest.mark.asyncio
+async def test_escalate_off_loop_drops_and_logs_a_filing_no_thread_can_start_for(
+    journal, event_buffer, mock_memory_service, tmp_path, monkeypatch, caplog,
+):
+    """The off-loop seam never raises, as _escalate never does: a filing whose
+    thread cannot start is logged as dropped and returns, so _record_failed_run
+    still re-raises its stage error and _recover_stale_runs keeps going."""
+    harness, esc_queue = _make_queued_test_harness(
+        journal, event_buffer, mock_memory_service, tmp_path,
+    )
+
+    def refuse(_thread):
+        raise RuntimeError("can't start new thread")
+
+    with monkeypatch.context() as patched, caplog.at_level(
+        logging.WARNING, logger='fused_memory.reconciliation.harness',
+    ):
+        patched.setattr(threading.Thread, 'start', refuse)
+        await harness._escalate_off_loop('recon_failure', 'run-aaaa1111', 'Reconciliation failed')
+
+    assert esc_queue.get_pending() == []
+    dropped = [
+        r.getMessage() for r in caplog.records
+        if r.getMessage().startswith('reconciliation.escalation_dropped (thread start failed')
+    ]
+    assert len(dropped) == 1
+    assert 'category=recon_failure run_id=run-aaaa1111' in dropped[0]
+
+
 @pytest.mark.asyncio
 async def test_run_full_cycle_failure_bookkeeping_lands_despite_a_second_cancellation(
     journal, event_buffer, mock_memory_service, tmp_path,
@@ -10761,6 +10841,34 @@ async def test_backlog_iterator_chunk_failure_restores_only_the_failing_chunk(
     assert await event_buffer.count_buffered('test-project') == 2
     assert [e for e in esc_queue.get_pending() if e.category == 'recon_backlog_overflow']
     assert failed_chunk.id in {c.kwargs.get('run_id') for c in drain_spy.await_args_list}
+
+
+@pytest.mark.asyncio
+async def test_backlog_iterator_files_a_chunk_failure_off_the_loop(
+    journal, event_buffer, mock_memory_service, tmp_path, monkeypatch,
+):
+    """The chunk-failure filing takes the escalation queue's flock and fsyncs
+    its record, so it is made off the loop. The call goes through
+    ``self.harness``, which the loop-blocking gate cannot resolve, so this is
+    the only check on it."""
+    harness, esc_queue = _make_completing_harness(
+        journal, event_buffer, mock_memory_service, tmp_path,
+    )
+    harness.run_full_cycle = AsyncMock(side_effect=RuntimeError('chunk exploded'))
+    await event_buffer.push(_make_event())
+    probe = LoopFreedomProbe()
+    probe_escalation_queue_io(monkeypatch, probe)
+
+    with patch(
+        'fused_memory.reconciliation.context_assembler.ContextAssembler',
+        side_effect=_one_event_per_chunk_assembler,
+    ):
+        await BacklogIterator(
+            harness.config, harness.journal, harness.buffer, harness,
+        ).run('test-project')
+
+    assert [e.category for e in esc_queue.get_pending()] == ['recon_backlog_overflow']
+    probe.assert_loop_stayed_free()
 
 
 @pytest.mark.asyncio
@@ -15904,6 +16012,7 @@ class TestIntegrityGateInputParityWithRenderer:
         import uuid as _uuid
 
         import fused_memory.reconciliation.harness as harness_module
+        import fused_memory.services.live_workflow_detector as live_workflow_detector
         from fused_memory.reconciliation.harness import (
             _INTEGRITY_FINDING_RECURRENCE_THRESHOLD,
         )
@@ -15919,23 +16028,25 @@ class TestIntegrityGateInputParityWithRenderer:
 
         monkeypatch.setattr(harness_module, 'is_workflow_live_for_task', fake_is_live)
 
-        # Pin the two on-disk corroboration inputs to their empty forms. Every
-        # case in this class rests on "no scheduler/orchestrator signal can
-        # corroborate" — but _make_test_harness hard-codes project_root to the
-        # shared, pytest-unmanaged /tmp/test-project, so leaving these real would
-        # make the premise depend on that directory happening not to exist on the
-        # machine. A stale /tmp/test-project/data/orchestrator/scheduler_state.json
-        # dropped by any other process or developer would flip `corroborated` and
-        # break test_uncorroborated_in_progress_cited_task_escalates for reasons
-        # having nothing to do with the code under test. Stub values mirror the
-        # real absent-file returns exactly: read_scheduler_state's
+        # Pin the two on-disk corroboration inputs to their empty forms, on the
+        # live_workflow_detector module whose read_corroboration_inputs reads
+        # them. Every case in this class rests on "no scheduler/orchestrator
+        # signal can corroborate" — but _make_test_harness hard-codes
+        # project_root to the shared, pytest-unmanaged /tmp/test-project, so
+        # leaving these real would make the premise depend on that directory
+        # happening not to exist on the machine. A stale
+        # /tmp/test-project/data/orchestrator/scheduler_state.json dropped by
+        # any other process or developer would flip `corroborated` and break
+        # test_uncorroborated_in_progress_cited_task_escalates for reasons
+        # having nothing to do with the code under test. Stub values are what
+        # the detector's readers yield for an absent file:
         # SchedulerStateSnapshot.empty() and orchestrator_started_at's None
         # for an absent/unparseable lock.
         monkeypatch.setattr(
-            harness_module, 'read_scheduler_state',
+            live_workflow_detector, 'read_scheduler_state_strict',
             lambda _root: SchedulerStateSnapshot.empty(),
         )
-        monkeypatch.setattr(harness_module, 'orchestrator_started_at', lambda _root: None)
+        monkeypatch.setattr(live_workflow_detector, 'orchestrator_started_at', lambda _root: None)
 
         n_seed = max(1, _INTEGRITY_FINDING_RECURRENCE_THRESHOLD - 2)
         base_time = datetime.now(UTC) - timedelta(minutes=n_seed + 1)
@@ -16498,7 +16609,7 @@ class TestRemediationSnapshotClockPinnedToTreeRead:
         Verbatim reuse of the setup
         TestIntegrityGateInputParityWithRenderer._run_gate uses —
         _make_queued_test_harness, the
-        read_scheduler_state/orchestrator_started_at empty-form stubs (so
+        read_scheduler_state_strict/orchestrator_started_at empty-form stubs (so
         neither of the other two corroboration signals can fire), and the
         recurrence-threshold journal seeding loop — but calls
         `_run_remediation_pass` directly instead of `run_full_cycle`, so the
@@ -16517,6 +16628,7 @@ class TestRemediationSnapshotClockPinnedToTreeRead:
         import uuid as _uuid
 
         import fused_memory.reconciliation.harness as harness_module
+        import fused_memory.services.live_workflow_detector as live_workflow_detector
         from fused_memory.reconciliation.harness import (
             _INTEGRITY_FINDING_RECURRENCE_THRESHOLD,
             TierConfig,
@@ -16541,15 +16653,16 @@ class TestRemediationSnapshotClockPinnedToTreeRead:
 
         monkeypatch.setattr(harness_module, 'is_workflow_live_for_task', _fake_is_live)
 
-        # Pin the two on-disk corroboration inputs to their empty forms — see
+        # Pin the two on-disk corroboration inputs to their empty forms, on the
+        # live_workflow_detector module — see
         # TestIntegrityGateInputParityWithRenderer._run_gate for why these
         # must be stubbed rather than left real (shared, pytest-unmanaged
         # /tmp/test-project root).
         monkeypatch.setattr(
-            harness_module, 'read_scheduler_state',
+            live_workflow_detector, 'read_scheduler_state_strict',
             lambda _root: SchedulerStateSnapshot.empty(),
         )
-        monkeypatch.setattr(harness_module, 'orchestrator_started_at', lambda _root: None)
+        monkeypatch.setattr(live_workflow_detector, 'orchestrator_started_at', lambda _root: None)
 
         # Seed threshold-1 prior completed runs carrying the finding; together
         # with this remediation run's own persisted S3 report, the persistence
@@ -17640,12 +17753,12 @@ class TestHarnessCheckGraphitiQueueHealth:
         )
 
     @pytest.mark.asyncio
-    async def test_returns_none_when_durable_queue_is_none(
+    async def test_returns_none_when_memory_has_no_durable_queue(
         self, journal, event_buffer, mock_memory_service
     ):
-        """_check_graphiti_queue_health returns None when durable_queue is None — no exception."""
+        """_check_graphiti_queue_health returns None for a memory without a durable_queue — no exception."""
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        harness.memory.durable_queue = None
+        del harness.memory.durable_queue
 
         result = await harness._check_graphiti_queue_health(ProjectId('test_project'))
 
@@ -18396,13 +18509,13 @@ class TestHarnessIndexHealthStartupSweep:
 
 
 @contextlib.contextmanager
-def _real_metadata_read_raising(harness, config, scroll_failure: BaseException):
+def _real_metadata_read_raising(
+    harness, config, build_memory_service, scroll_failure: BaseException,
+):
     """Route ``harness.memory.get_memories_by_metadata`` through a REAL
     MemoryService and Mem0Backend whose Qdrant scroll raises *scroll_failure*.
     """
-    from fused_memory.services.memory_service import MemoryService
-
-    real_svc = MemoryService(config)
+    real_svc = build_memory_service(config)
     client = AsyncMock()
     client.scroll = AsyncMock(side_effect=scroll_failure)
     with patch.object(real_svc.mem0, '_get_async_qdrant', AsyncMock(return_value=client)):
@@ -18762,7 +18875,8 @@ class TestHarnessReconcileStatusCorrection:
 
     @pytest.mark.asyncio
     async def test_missing_collection_reads_as_no_prior_corrections_via_the_primitive(
-        self, journal, event_buffer, mock_memory_service, mock_config, caplog
+        self, journal, event_buffer, mock_memory_service, mock_config, caplog,
+        build_memory_service,
     ):
         """A project whose Qdrant collection was never provisioned holds no
         prior corrections: the plain found=False record, with no write and no
@@ -18779,7 +18893,7 @@ class TestHarnessReconcileStatusCorrection:
         missing = missing_collection_404(collection)
 
         with (
-            _real_metadata_read_raising(harness, mock_config, missing),
+            _real_metadata_read_raising(harness, mock_config, build_memory_service, missing),
             caplog.at_level(logging.INFO),
         ):
             result = await harness._reconcile_status_correction(
@@ -18802,7 +18916,8 @@ class TestHarnessReconcileStatusCorrection:
 
     @pytest.mark.asyncio
     async def test_non_missing_collection_failure_still_errors_via_the_primitive(
-        self, journal, event_buffer, mock_memory_service, mock_config, caplog
+        self, journal, event_buffer, mock_memory_service, mock_config, caplog,
+        build_memory_service,
     ):
         """Boundary: ONLY the missing-collection 404 degrades.  A 500 from the
         same client is a real backend failure and must keep surfacing as an
@@ -18812,7 +18927,7 @@ class TestHarnessReconcileStatusCorrection:
         failure = UnexpectedResponse(500, 'Internal Server Error', b'boom', httpx.Headers())
 
         with (
-            _real_metadata_read_raising(harness, mock_config, failure),
+            _real_metadata_read_raising(harness, mock_config, build_memory_service, failure),
             caplog.at_level(logging.INFO),
         ):
             result = await harness._reconcile_status_correction(
@@ -20481,6 +20596,127 @@ class TestPerRunConfigDirGC:
         assert announced == [
             f'recon transcript archive root: {recon_archive_root(harness.config)}'
         ]
+
+
+class TestPerRunConfigDirGCLeavesTheLoopFree:
+    """gc_run_config_dir archives and then rmtrees a directory tree, so both
+    harness callers run it off the loop thread, and the dir is still gone
+    when the caller returns."""
+
+    @staticmethod
+    def _probe_gc(monkeypatch) -> LoopFreedomProbe:
+        import fused_memory.reconciliation.harness as harness_module
+
+        probe = LoopFreedomProbe()
+        real_gc = harness_module.gc_run_config_dir
+
+        def probing_gc(*args, **kwargs):
+            probe.block()
+            return real_gc(*args, **kwargs)
+
+        monkeypatch.setattr(harness_module, 'gc_run_config_dir', probing_gc)
+        return probe
+
+    @staticmethod
+    def _harness_whose_cycle_creates_a_config_dir(
+        journal, event_buffer, mock_memory_service,
+    ):
+        mock_memory_service.recon_ledger = None
+        mock_memory_service.get_memories_by_metadata = AsyncMock(return_value=[])
+        harness = _make_test_harness(journal, event_buffer, mock_memory_service)
+        created_dirs: list = []
+        create_config_dir = _config_dir_creator(journal, created_dirs)
+
+        async def stage_creating_config_dir(events, watermark, prior_reports, run_id, model=None):
+            create_config_dir(run_id)
+            assert created_dirs[-1].exists()
+            return StageReport(
+                stage=harness.stages[0].stage_id,
+                started_at=datetime.now(UTC),
+                completed_at=datetime.now(UTC),
+                items_flagged=[],
+                stats={},
+                llm_calls=0,
+                tokens_used=0,
+            )
+
+        harness.stages[0].run = stage_creating_config_dir
+        _mock_stage_run(harness.stages[1])
+        _mock_stage_run(harness.stages[2])
+        return harness, created_dirs
+
+    @pytest.mark.asyncio
+    async def test_full_cycle_gcs_its_config_dir_off_the_loop(
+        self, journal, event_buffer, mock_memory_service, monkeypatch,
+    ):
+        harness, created_dirs = self._harness_whose_cycle_creates_a_config_dir(
+            journal, event_buffer, mock_memory_service,
+        )
+        probe = self._probe_gc(monkeypatch)
+
+        run = await harness.run_full_cycle('test-project', 'test-trigger')
+
+        assert run.status == RunStatus.completed
+        assert len(created_dirs) == 1
+        assert not created_dirs[0].exists()
+        probe.assert_loop_stayed_free()
+
+    @pytest.mark.asyncio
+    async def test_a_cancellation_during_the_gc_waits_for_it_then_propagates(
+        self, journal, event_buffer, mock_memory_service, monkeypatch,
+    ):
+        import fused_memory.reconciliation.harness as harness_module
+
+        harness, created_dirs = self._harness_whose_cycle_creates_a_config_dir(
+            journal, event_buffer, mock_memory_service,
+        )
+        entered, release = threading.Event(), threading.Event()
+        real_gc = harness_module.gc_run_config_dir
+
+        def held_gc(*args, **kwargs):
+            entered.set()
+            release.wait(_FILING_WAIT_SECONDS)
+            return real_gc(*args, **kwargs)
+
+        monkeypatch.setattr(harness_module, 'gc_run_config_dir', held_gc)
+        outer = asyncio.create_task(harness.run_full_cycle('test-project', 'test-trigger'))
+        try:
+            assert await asyncio.to_thread(entered.wait, _FILING_WAIT_SECONDS)
+            outer.cancel()
+            await asyncio.wait({outer}, timeout=_HELD_CANCELLATION_WINDOW_SECONDS)
+            assert not outer.done(), 'the in-flight GC holds the cancellation'
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await outer
+        assert len(created_dirs) == 1
+        assert not created_dirs[0].exists()
+
+    @pytest.mark.asyncio
+    async def test_recovered_run_gcs_its_config_dir_off_the_loop(
+        self, journal, event_buffer, mock_memory_service, monkeypatch,
+    ):
+        harness = _make_test_harness(journal, event_buffer, mock_memory_service)
+        harness._replay_deferred_writes = AsyncMock()
+        run = ReconciliationRun(
+            id=str(uuid.uuid4()),
+            project_id='test-project',
+            run_type=RunType.full,
+            trigger_reason='orphan',
+            started_at=datetime.now(UTC),
+            status=RunStatus.running,
+            instance_id='dead-predecessor',
+        )
+        await journal.start_run(run)
+        created_dirs: list = []
+        _config_dir_creator(journal, created_dirs)(run.id)
+        assert created_dirs[0].exists()
+        probe = self._probe_gc(monkeypatch)
+
+        await harness._recover_one_run(run, lock_holder=None, lock_age=None)
+
+        assert not created_dirs[0].exists()
+        probe.assert_loop_stayed_free()
 
 
 # ── the backlog-mode predicate (task 3049) ────────────────────────────

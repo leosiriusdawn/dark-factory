@@ -64,18 +64,21 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
-from collections.abc import Callable, Collection
+from collections.abc import Awaitable, Callable, Collection
 from pathlib import Path
 
 import pytest
 from _merge_deep_scene import (
+    StackedFrontier,
     _abort_hook_at,
     _canary_predicate_items_per,
     _CapturingEventStore,
     _create_branch_editing,
     _drain_residue,
     _ephemeral_merge_wt,
+    _event_rows,
     _events_for_task,
+    _land_outside_the_stack,
     _local_lease,
     _make_config,
     _make_git_ops,
@@ -92,6 +95,7 @@ from _merge_deep_scene import (
     _spy_advance_main,
     _spy_chain_lane_release,
     _verify_row,
+    _vouching,
     place_and_build,
 )
 from _merge_deep_scene import git_repo as git_repo
@@ -133,13 +137,21 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import PERSISTENT_MERGE_WORKTREE_NAME, GitOps, _run
 from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane import worker as merge_queue
+from orchestrator.merge_lane.intake import enqueue_merge_request
+from orchestrator.merge_lane.landed_outbox import LandedOutbox
+from orchestrator.merge_lane.queue_store import MergeQueueStore, recover_pending_merges
+from orchestrator.merge_lane.tip_relation import select_recovery_winner
 from orchestrator.merge_lane.types import (
     NO_DEEP_PLACEMENT,
+    MergeOutcome,
     MergeResult,
     RealMergeItem,
-    VerifyWorktreeHandle,
+    TerminalOutcomeRetention,
 )
+from orchestrator.merge_lane.vouching_verdict import Vouch, VouchingVerdict
 from orchestrator.merge_lane.worker import MergeRequest, SpeculativeMergeWorker
+
+pytestmark = pytest.mark.medium
 
 # ── spawn budget (task 5582) ─────────────────────────────────────────────────
 
@@ -360,32 +372,9 @@ def _assert_quiescent(
 # ═══════════════════════════════════════════════════════════════════════════
 
 
-def _event_rows(db_path: Path, event_type: str) -> list[dict]:
-    """Return every *event_type* row's parsed ``data`` dict, in order.
-
-    Reads the durable tier through real sqlite (the idiom at
-    test_merge_queue.py:7588-7605) rather than a capturing fake, because a
-    field only reaches η1 if it survives ``json.dumps`` into the ``data``
-    column — a fake that records the dict by reference would pass even for a
-    value the real emit path drops or cannot serialise.
-    """
-    import json
-    import sqlite3
-
-    conn = sqlite3.connect(str(db_path))
-    try:
-        rows = conn.execute(
-            'SELECT data FROM events WHERE event_type = ? ORDER BY rowid',
-            (event_type,),
-        ).fetchall()
-    finally:
-        conn.close()
-    return [json.loads(r[0]) for r in rows]
-
-
 def _finalized_rows(db_path: Path) -> list[dict]:
     """Every ``merge_finalized`` row's ``data``, in order."""
-    return _event_rows(db_path, 'merge_finalized')
+    return [row.data for row in _event_rows(db_path, 'merge_finalized')]
 
 
 @pytest.mark.asyncio
@@ -503,8 +492,9 @@ class TestLandedViaChainCarrier:
         assert len(rows) == 1
         assert set(rows[0]) == {
             'request_id', 'branch', 'state', 'snapshot_tip', 'merge_sha',
-            'superseded_by', 'generation', 'reason', 'landed_via_chain',
+            'superseded_by', 'generation', 'reason', 'landed_via_chain', 'lane',
             'absorbed_request_ids', 'queue_to_land_secs',
+            'vouching_request_id', 'vouching_merge_sha', 'vouching_host',
         }
         assert rows[0]['absorbed_request_ids'] == []
         assert rows[0]['request_id'] == req.request_id
@@ -550,6 +540,62 @@ class TestLandedViaChainCarrier:
         record = retention.get(req.request_id)
         assert record is not None
         assert record.landed_via_chain == 1
+
+    async def test_a_landing_on_another_verdict_names_it_in_both_tiers(
+        self, tmp_path: Path,
+    ) -> None:
+        """Task 7810: whose verify a request landed on reaches the durable row
+        and the retention ring alike."""
+        config = self._config(tmp_path)
+        db_path = tmp_path / 'runs.db'
+        event_store = EventStore(db_path, 'run-7810-vouched')
+        retention = TerminalOutcomeRetention()
+        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
+        req = _make_req('105', '105', config, tmp_path)
+        verdict = VouchingVerdict(request_id='mr-tip', merge_sha='tipsha', host='laptop')
+
+        await enqueue_merge_request(queue, req, event_store, retention=retention)
+        req.result.set_result(
+            MergeOutcome(status='done', merge_sha='abc123', landed_via_chain=1).landed_on(verdict),
+        )
+        await asyncio.sleep(0)
+
+        rows = _finalized_rows(db_path)
+        assert len(rows) == 1
+        assert (
+            rows[0]['vouching_request_id'],
+            rows[0]['vouching_merge_sha'],
+            rows[0]['vouching_host'],
+        ) == ('mr-tip', 'tipsha', 'laptop')
+        record = retention.get(req.request_id)
+        assert record is not None
+        assert record.vouched_by == verdict
+
+    async def test_a_landing_on_its_own_verify_carries_null_vouching_keys(
+        self, tmp_path: Path,
+    ) -> None:
+        config = self._config(tmp_path)
+        db_path = tmp_path / 'runs.db'
+        event_store = EventStore(db_path, 'run-7810-own')
+        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
+        req = _make_req('106', '106', config, tmp_path)
+
+        await enqueue_merge_request(queue, req, event_store)
+        req.result.set_result(MergeOutcome(status='done', merge_sha='def456'))
+        await asyncio.sleep(0)
+
+        rows = _finalized_rows(db_path)
+        assert len(rows) == 1
+        vouching = {k: v for k, v in rows[0].items() if k.startswith('vouching_')}
+        assert vouching == {
+            'vouching_request_id': None, 'vouching_merge_sha': None, 'vouching_host': None,
+        }
+
+    async def test_landing_on_no_verdict_leaves_the_outcome_unchanged(self) -> None:
+        outcome = MergeOutcome(status='done', merge_sha='abc123', landed_via_chain=1)
+
+        assert outcome.landed_on(None) == outcome
+        assert outcome.landed_on(None).vouched_by is None
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1732,8 +1778,13 @@ async def _head_and_prefix_scene(
     per-request OrchestratorConfig — the two must agree, because the warm swap
     reads ``req.config.git`` while the lane paths come from ``git_ops``.
 
+    The tip I1 is on the deque behind the head with its tested tree
+    published, through :class:`StackedFrontier`, and ``spec_slot`` is the
+    slot its verify is handed, so adoption reads containment off that tree as
+    production does (task 10995).
+
     *head_speculative* makes the head a SLOT-2 item.  That is not exotic: in a
-    three-slot round the entry ``_adopt_head_on_tip_authority`` finds at
+    three-slot round the head ``_adopt_contained_entries`` finds at
     ``_inflight[0]`` is itself speculative, and it is the only shape that
     routes the head's warm swap to the ``_spec-`` lane POOL rather than the
     serial ``_merge-verify`` lane.
@@ -1746,7 +1797,6 @@ async def _head_and_prefix_scene(
     """
     from orchestrator.event_store import EventStore
     from orchestrator.merge_lane.intake import enqueue_merge_request
-    from orchestrator.merge_lane.types import InflightEntry, ItemLifecycleState
 
     git_ops = (
         GitOps(git_config, git_repo, merge_spec_warm_lane_pool_size=2)
@@ -1810,19 +1860,12 @@ async def _head_and_prefix_scene(
         head_task_factory(git_ops) if head_task_factory is not None
         else _head_verify_task()
     )
-    head_entry = InflightEntry(
-        item=head_item, lease=head_lease, verify_task=head_task,  # type: ignore[arg-type]
-        merge_wt=head_item.merge_wt, was_speculative=head_speculative,
-        # Mirrors `VerifyDispatcher.dispatch`: the box is built alongside the entry and
-        # seeded with the item's own ephemeral, so a scene whose head runs the
-        # REAL `_run_inflight_verify` has somewhere for the warm swap to publish.
-        verify_wt=VerifyWorktreeHandle(merge_wt=head_item.merge_wt),
-    )
-    worker._note_transition(
-        reqs['100'].request_id, ItemLifecycleState.MERGING,
-        ItemLifecycleState.DISPATCHING, live_obj=head_item,
-    )
-    worker._inflight_append(head_entry)
+    # The frontier seeds the head's VerifyWorktreeHandle with its own ephemeral,
+    # as `VerifyDispatcher.dispatch` does, so a scene whose head runs the REAL
+    # `_run_inflight_verify` has somewhere for the warm swap to publish.
+    frontier = StackedFrontier(worker, main_sha)
+    head_entry = frontier.append(head_item, verify_task=head_task, lease=head_lease).entry
+    assert head_entry is not None
     if head_popped_for_finalize:
         # The FINALIZE-HEAD window: `_finalize_inflight` popped the entry off
         # the deque before its long `await entry.verify_task`, so the head is
@@ -1834,6 +1877,7 @@ async def _head_and_prefix_scene(
     assert chain is not None
     assert [tid for tid, _ in chain.links] == list(_DELTA_LINKS)
     assert chain.truncated_at == _DELTA_TRUNCATOR
+    spec_slot = frontier.append(spec_item, chain=chain)
 
     _spy_chain_lane_release(monkeypatch)
     adv = _spy_advance_main(git_ops, monkeypatch)
@@ -1843,7 +1887,7 @@ async def _head_and_prefix_scene(
         'head_mc': head_mc, 'spec_mc': spec_mc, 'main_sha': main_sha,
         'adv': adv, 'db_path': db_path, 'repo': git_repo,
         'head_entry': head_entry, 'head_item': head_item,
-        'head_task': head_task, 'spec_item': spec_item,
+        'head_task': head_task, 'spec_item': spec_item, 'spec_slot': spec_slot,
         'head_lease': head_lease, 'config': config, 'store': store,
         'verifier': verifier,
     }
@@ -1868,11 +1912,9 @@ async def _adopt_and_land(s: dict) -> dict:
     makes the spec item's ``expected_main`` (= the head's merge commit) correct
     without any coordination.
     """
-    from orchestrator.merge_lane.types import InflightEntry
-
     worker = s['worker']
     res = await worker.verify_dispatch.run_inflight_verify(
-        s['spec_item'], _local_lease(), chain=s['chain'],
+        s['spec_item'], _local_lease(), chain=s['chain'], entry_slot=s['spec_slot'],
     )
     s['verify_result'] = res
     # BOUNDED, and the bound is part of the contract: the head's verify never
@@ -1886,14 +1928,26 @@ async def _adopt_and_land(s: dict) -> dict:
     )
     spec_done: asyncio.Future = asyncio.get_running_loop().create_future()
     spec_done.set_result(res)
-    spec_entry = InflightEntry(
-        item=s['spec_item'], lease=_local_lease(), verify_task=spec_done,  # type: ignore[arg-type]
-        merge_wt=res.merge_wt, was_speculative=True, chain=s['chain'],
-    )
+    spec_entry = s['spec_slot'].entry
+    spec_entry.verify_task = spec_done
+    spec_entry.lease = _local_lease()
     s['spec_entry'] = spec_entry
     s['spec_advanced'] = await worker._finalize_inflight(spec_entry)
     await asyncio.sleep(0)  # let every `_on_finalized` done-callback run
     return s
+
+
+def _tips_vouch(s: dict) -> VouchingVerdict:
+    """The verdict the scene's green chain tip renders: its dispatching request,
+    the tip commit it verified, and the local lease :func:`_adopt_and_land` uses."""
+    return VouchingVerdict(
+        request_id=s['reqs']['101'].request_id, merge_sha=s['chain'].tip, host='local',
+    )
+
+
+def _tips_deep_vouch(s: dict) -> Vouch:
+    """What the green chain tip hands each entry its tree contains."""
+    return Vouch(_tips_vouch(s), None, deep=True)
 
 
 def _delivered_terminal_task(reason: str):
@@ -1985,7 +2039,7 @@ class TestHeadCancelOnAdoption:
         monkeypatch.setattr(worker, '_cancel_and_release_tracked', _cr)
 
         await worker.verify_dispatch.run_inflight_verify(
-            s['spec_item'], _local_lease(), chain=s['chain'],
+            s['spec_item'], _local_lease(), chain=s['chain'], entry_slot=s['spec_slot'],
         )
 
         assert calls == ['teardown:100', 'cancel_release:local'], calls
@@ -2013,7 +2067,7 @@ class TestHeadCancelOnAdoption:
         )
 
         await s['worker'].verify_dispatch.run_inflight_verify(
-            s['spec_item'], _local_lease(), chain=s['chain'],
+            s['spec_item'], _local_lease(), chain=s['chain'], entry_slot=s['spec_slot'],
         )
 
         assert order == ['abort', 'cancelled'], order
@@ -2037,7 +2091,7 @@ class TestHeadCancelOnAdoption:
         assert worker._finalizing_head_entry() is s['head_entry']
 
         await worker.verify_dispatch.run_inflight_verify(
-            s['spec_item'], _local_lease(), chain=s['chain'],
+            s['spec_item'], _local_lease(), chain=s['chain'], entry_slot=s['spec_slot'],
         )
 
         assert s['head_task'].cancelled(), (
@@ -2074,24 +2128,91 @@ class TestHeadCancelOnAdoption:
         by_branch = {r['branch']: r for r in _finalized_rows(s['db_path'])}
         assert by_branch['100']['state'] == 'done'
 
-    async def test_the_head_landing_is_not_attributed_to_the_chain(
+    async def test_the_adopted_head_lands_on_the_tips_verdict(
         self, git_repo: Path, tmp_path: Path, monkeypatch,
     ) -> None:
-        """(b) The head is I0, NOT a chain link — the canary must not count it.
+        """(b) The adopted head is part of the tip verify's yield (task 7810).
 
-        `landed_via_chain` sums to items-landed-per-deep-verify
-        (scripts/merge-deep-canary-predicate.sh:89-91).  The head carries no
-        chain of its own, so stamping it would inflate that ratio by one on
-        every deep round for an item the walk never touched.
+        Its own verify was torn down, so the tip's deep verify is the only one
+        it landed on: it is stamped ``landed_via_chain`` and names that
+        verdict.  The owner landed on the verify it dispatched itself, so it
+        names none; every link names the same verdict as the head.
         """
         s = await _adopt_and_land(await _head_and_prefix_scene(
             git_repo, tmp_path, monkeypatch, db_name='delta-head-canary.db',
         ))
         by_branch = {r['branch']: r for r in _finalized_rows(s['db_path'])}
+        tip = _tips_vouch(s)
+        tips_vouch = (tip.request_id, tip.merge_sha, tip.host)
 
-        assert by_branch['100']['landed_via_chain'] is None
-        for tid in ('101', *_DELTA_LINKS):
+        assert by_branch['100']['landed_via_chain'] == 1
+        assert _vouching(by_branch['100']) == tips_vouch
+        assert by_branch['101']['landed_via_chain'] == 1
+        assert _vouching(by_branch['101']) == (None, None, None)
+        for tid in _DELTA_LINKS:
             assert by_branch[tid]['landed_via_chain'] == 1
+            assert _vouching(by_branch[tid]) == tips_vouch
+
+    @pytest.mark.parametrize(
+        ('cut_at', 'landing_of', 'names_the_tips_vouch'),
+        [
+            pytest.param(1, lambda s: ('100', s['head_mc']), True, id='adopted-head'),
+            pytest.param(2, lambda s: ('101', s['spec_mc']), False, id='owner'),
+            pytest.param(3, lambda s: s['chain'].links[0], True, id='first-link'),
+        ],
+    )
+    async def test_a_landing_cut_off_by_sigterm_is_finalized_at_the_next_start(
+        self, git_repo: Path, tmp_path: Path, monkeypatch,
+        cut_at: int, landing_of, names_the_tips_vouch: bool,
+    ) -> None:
+        """Task 7720's SIGTERM acceptance item, carried by task 7810.
+
+        A SIGTERM between a landing's advance and its finalize leaves main
+        moved but the request unresolved and still journaled.  The next start
+        drops it as already on main; its write-ahead landed row proves this
+        request's own merge commit reached main, so the drop finalizes it
+        'done' with the chain facts its live landing would have stamped.  The
+        three advances are the adopted head, the chain's owner, then the first
+        link, and each journals its own facts: the head and the link name the
+        tip's verdict, while the owner landed on the verify it dispatched.
+        """
+        s = await _head_and_prefix_scene(
+            git_repo, tmp_path, monkeypatch, db_name='delta-sigterm.db',
+        )
+        tid, merge_commit = landing_of(s)
+        journal = tmp_path / 'merge_queue.json'
+        MergeQueueStore(journal).record(s['reqs'][tid])
+
+        async def _sigterm_after_the_cut(ordinal: int, _outcome) -> None:
+            if ordinal == cut_at:
+                raise asyncio.CancelledError
+
+        _spy_advance_main(s['git_ops'], monkeypatch, after=_sigterm_after_the_cut)
+        with pytest.raises(asyncio.CancelledError):
+            await _adopt_and_land(s)
+
+        assert await _rev_parse(s['repo'], 'main') == merge_commit
+        assert tid not in {r['branch'] for r in _finalized_rows(s['db_path'])}
+
+        outbox = LandedOutbox(s['repo'] / 'data' / 'orchestrator' / 'landed_outbox.json')
+        await recover_pending_merges(
+            MergeQueueStore(journal), asyncio.Queue(), s['git_ops'], s['config'],
+            EventStore(s['db_path'], 'run-after-sigterm'),
+            main_branch='main', branch_prefix='task/',
+            enqueue_merge_request=enqueue_merge_request,
+            select_recovery_winner=select_recovery_winner,
+            landed_lookup=outbox.lookup,
+        )
+
+        rows = [r for r in _finalized_rows(s['db_path']) if r['branch'] == tid]
+        assert [(r['state'], r['merge_sha'], r['landed_via_chain']) for r in rows] == [
+            ('done', merge_commit, 1),
+        ]
+        tip = _tips_vouch(s)
+        assert _vouching(rows[0]) == (
+            (tip.request_id, tip.merge_sha, tip.host) if names_the_tips_vouch
+            else (None, None, None)
+        )
 
     async def test_a_red_head_verdict_does_not_block_the_prefix(
         self, git_repo: Path, tmp_path: Path, monkeypatch,
@@ -2127,6 +2248,11 @@ class TestHeadCancelOnAdoption:
         assert head_outcome.status == 'done', (
             f'a red head verdict must not survive a green tip; got {head_outcome!r}'
         )
+        tip = _tips_vouch(s)
+        by_branch = {r['branch']: r for r in _finalized_rows(s['db_path'])}
+        assert _vouching(by_branch['100']) == (tip.request_id, tip.merge_sha, tip.host), (
+            'the declined-red head landed on the tip\'s verdict, not its own'
+        )
         assert await _rev_parse(s['repo'], 'main') == s['chain'].tip
         for tid in ('101', *_DELTA_LINKS):
             assert s['reqs'][tid].result.result().status == 'done'
@@ -2136,7 +2262,7 @@ class TestHeadCancelOnAdoption:
     async def test_a_head_whose_outcome_was_already_delivered_is_not_adopted(
         self, git_repo: Path, tmp_path: Path, monkeypatch,
     ) -> None:
-        """(a) Future already resolved ⇒ `_adopt_head_on_tip_authority` declines.
+        """(a) Future already resolved ⇒ `_adopt_contained_entries` declines.
 
         Decision #3 makes the tip authoritative for an UNDECIDED head; it is
         not a licence to RETRACT an outcome the workflow has already been
@@ -2152,15 +2278,15 @@ class TestHeadCancelOnAdoption:
         await _deliver_terminal_blocked(s, 'dead/hung verify cap-out x3')
         worker, head = s['worker'], s['head_entry']
 
-        adopted = await worker._adopt_head_on_tip_authority(s['spec_item'])
+        adopted = await worker._adopt_contained_entries(s['spec_slot'], _tips_deep_vouch(s))
 
-        assert adopted is None, (
+        assert adopted == (), (
             'a head whose outcome is already delivered must not be adopted; '
             f'got {adopted!r}'
         )
-        assert head.chain_adopted is False, (
-            '`chain_adopted` is what makes _finalize_inflight skip the fail '
-            'arm (merge_queue.py:19905) — it must stay unset for a delivered head'
+        assert head.lands_on_vouch is False, (
+            '`lands_on_vouch` is what makes _finalize_inflight skip the fail '
+            'arm — it must stay unset for a delivered head'
         )
         assert head.verify_task is not None, (
             'the decline must leave the entry untouched: nulling verify_task '
@@ -2173,7 +2299,7 @@ class TestHeadCancelOnAdoption:
     ) -> None:
         """(b)+(c) The ordinary fail arm runs; main never sees its merge commit.
 
-        Today `chain_adopted` skips the fail arm, the PASS arm CASes the head's
+        Today `lands_on_vouch` skips the fail arm, the PASS arm CASes the head's
         merge commit onto main from `entry.merge_wt` — the ephemeral path those
         three terminal routes already `_dispose_verify_worktree()`d — and
         `_resolve_or_drop_abandoned` then SILENTLY DROPS the resulting `'done'`
@@ -2206,6 +2332,9 @@ class TestHeadCancelOnAdoption:
         by_branch = {r['branch']: r for r in _finalized_rows(s['db_path'])}
         assert by_branch['100']['state'] == 'blocked'
         assert by_branch['100']['landed_via_chain'] is None
+        assert _vouching(by_branch['100']) == (None, None, None), (
+            'a delivered head is never adopted, so it names no verdict'
+        )
 
     async def test_no_link_is_cased_against_the_declined_heads_merge_commit(
         self, git_repo: Path, tmp_path: Path, monkeypatch,
@@ -2266,10 +2395,10 @@ class TestHeadCancelOnAdoption:
         assert s['head_task'].done()
         assert not s['reqs']['100'].result.done(), 'future deliberately UNresolved'
 
-        adopted = await s['worker']._adopt_head_on_tip_authority(s['spec_item'])
+        adopted = await s['worker']._adopt_contained_entries(s['spec_slot'], _tips_deep_vouch(s))
 
-        assert adopted is s['head_entry']
-        assert s['head_entry'].chain_adopted is True
+        assert adopted == (s['head_entry'],)
+        assert s['head_entry'].lands_on_vouch is True
 
     async def test_a_head_still_verifying_is_still_adopted(
         self, git_repo: Path, tmp_path: Path, monkeypatch,
@@ -2281,10 +2410,11 @@ class TestHeadCancelOnAdoption:
         assert not s['head_task'].done()
         assert not s['reqs']['100'].result.done()
 
-        adopted = await s['worker']._adopt_head_on_tip_authority(s['spec_item'])
+        adopted = await s['worker']._adopt_contained_entries(s['spec_slot'], _tips_deep_vouch(s))
 
-        assert adopted is s['head_entry']
-        assert s['head_entry'].chain_adopted is True
+        assert adopted == (s['head_entry'],)
+        assert s['head_entry'].lands_on_vouch is True
+        assert s['head_entry'].vouch == _tips_deep_vouch(s)
         assert s['head_entry'].verify_task is None, 'torn down, per topology 1'
 
     async def test_a_non_speculative_tip_adopts_nothing_ahead_of_it(
@@ -2299,7 +2429,13 @@ class TestHeadCancelOnAdoption:
         """
         import dataclasses
 
-        from orchestrator.merge_lane.types import InflightStatus, InflightVerifyResult
+        from orchestrator.merge_lane.tested_tree import TreeMember, resolve_tested_tree
+        from orchestrator.merge_lane.types import (
+            InflightEntry,
+            InflightEntrySlot,
+            InflightStatus,
+            InflightVerifyResult,
+        )
 
         def _requeued_verify(_git_ops) -> asyncio.Future:
             done = asyncio.get_running_loop().create_future()
@@ -2319,11 +2455,22 @@ class TestHeadCancelOnAdoption:
         chained_head = dataclasses.replace(
             s['spec_item'], speculative=False, permit=None, base_sha=s['main_sha'],
         )
+        own = TreeMember(
+            request_id=chained_head.request.request_id, task_id='101',
+            merge_commit=s['spec_mc'], tip=chained_head.merged_branch_tip, own=True,
+        )
+        chained_slot = InflightEntrySlot(InflightEntry(
+            item=chained_head, lease=None, verify_task=None,
+            merge_wt=chained_head.merge_wt, was_speculative=False,
+        ))
+        chained_slot.publish_tree(resolve_tested_tree(
+            base_commit=s['main_sha'], base_on_main=True, live_trees=(), own_members=(own,),
+        ))
 
-        adopted = await s['worker']._adopt_head_on_tip_authority(chained_head)
+        adopted = await s['worker']._adopt_contained_entries(chained_slot, _tips_deep_vouch(s))
 
-        assert adopted is None
-        assert requeued.chain_adopted is False
+        assert adopted == ()
+        assert requeued.lands_on_vouch is False
         assert requeued.status is InflightStatus.REQUEUED
 
 
@@ -2373,7 +2520,7 @@ class TestHeadCancelLeavesTheLaneIdle:
         assert os.getpid() in lane_lock_holder_pids_strict(lock_path)
 
         await s['worker'].verify_dispatch.run_inflight_verify(
-            s['spec_item'], _local_lease(), chain=s['chain'],
+            s['spec_item'], _local_lease(), chain=s['chain'], entry_slot=s['spec_slot'],
         )
 
         assert read_lock_holder_pgid(git_ops.worktree_base) is None, (
@@ -2507,6 +2654,7 @@ async def _adopt_head_only(
     *,
     timeout: float = DEEP_LANDING_ADOPT_WAIT_SECS,
     on_park: Callable[[], object] = lambda: None,
+    after_adoption: Callable[[], Awaitable[object]] | None = None,
 ) -> dict:
     """Run the adopting exit, then finalize ONLY the head.
 
@@ -2514,12 +2662,18 @@ async def _adopt_head_only(
     ``expected_main`` is the head's ORIGINAL merge commit — correct in the
     clean scene, but not after the head has had to rebase.  A test about the
     head's retry loop therefore stops here.  *on_park* runs each time the
-    rebased head parks on its gate re-verify.
+    rebased head parks on its gate re-verify.  *after_adoption* runs between
+    the tip's verdict and the head's finalize: a main moved before the verdict
+    adopts nothing (task 10995), so a scene about an adopted head losing its
+    CAS moves main there.
     """
     worker = s['worker']
     s['verify_result'] = await worker.verify_dispatch.run_inflight_verify(
-        s['spec_item'], _local_lease(), chain=s['chain'],
+        s['spec_item'], _local_lease(), chain=s['chain'], entry_slot=s['spec_slot'],
     )
+    assert s['head_entry'].lands_on_vouch, 'staging: the tip must have adopted the head'
+    if after_adoption is not None:
+        await after_adoption()
     s['head_advanced'] = await asyncio.wait_for(
         finalize_through_gate(worker, s['head_entry'], on_park=on_park),
         timeout=timeout,
@@ -2539,7 +2693,7 @@ class TestAdoptedHeadLandsWithThePostVerifyWorktree:
     ``vr is None`` a PRODUCTION path for an adopted head in BOTH topologies
     (topology 1 nulls ``verify_task``; topology 2 sets ``vr = None`` in the
     ``except asyncio.CancelledError`` handler), so the
-    ``merge_wt is None and entry.chain_adopted`` fallback hands the PASS arm a
+    ``merge_wt is None and entry.lands_on_vouch`` fallback hands the PASS arm a
     path the warm swap already DEREGISTERED and REMOVED.
 
     Four consequences, each pinned below: the D10 warm-base refresh silently
@@ -2636,13 +2790,10 @@ class TestAdoptedHeadLandsWithThePostVerifyWorktree:
         s = await _adopted_warm_head_scene(
             git_repo, tmp_path, monkeypatch, db_name='delta-warm-cas.db',
         )
-        # Main advances past the head's merge commit, exactly as a concurrent
-        # direct-to-main landing would.
-        await _create_branch_editing(git_repo, 'task/199', 'z.txt', 'edit-199\n')
-        await _merge_commit_off_main(git_repo, 'task/199', '199')
-        await _run(['git', 'merge', '--ff-only', 'task/199'], cwd=git_repo)
 
-        await _adopt_head_only(s)
+        # Main advances past the head's merge commit after the adoption, exactly
+        # as a concurrent direct-to-main landing would.
+        await _adopt_head_only(s, after_adoption=lambda: _land_outside_the_stack(git_repo))
 
         outcome = s['reqs']['100'].result.result()
         assert outcome.status == 'done', (
@@ -2663,13 +2814,11 @@ class TestAdoptedHeadLandsWithThePostVerifyWorktree:
         s = await _adopted_warm_head_scene(
             git_repo, tmp_path, monkeypatch, db_name='delta-warm-gated-prefix.db',
         )
-        await _create_branch_editing(git_repo, 'task/199', 'z.txt', 'edit-199\n')
-        await _merge_commit_off_main(git_repo, 'task/199', '199')
-        await _run(['git', 'merge', '--ff-only', 'task/199'], cwd=git_repo)
         prefixes: list[tuple[str, ...]] = []
 
         await _adopt_head_only(
             s, on_park=lambda: prefixes.append(s['worker'].frozen_prefix()),
+            after_adoption=lambda: _land_outside_the_stack(git_repo),
         )
 
         head_id = s['reqs']['100'].request_id
@@ -2776,8 +2925,8 @@ class TestRemoteCancelClearsTheHolderRendezvous:
     Clearing it then makes ``GitOps._merge_verify_lease_active`` fail-OPEN
     (``read_lock_holder_pgid`` -> ``None`` -> "not held"): the typed
     ``MergeVerifyLeaseHeld`` diagnosis ``reset_persistent_merge_worktree``
-    raises is lost, and — per ``_adopt_head_on_tip_authority``'s own LEASE
-    CLEANLINESS paragraph — DF-3071's admission guard reads ``_merge-verify``
+    raises is lost, and — as ``cli.py::cancel_verify``'s identity-gate
+    comment states — DF-3071's admission guard reads ``_merge-verify``
     as IDLE while a verify is live, so the fleet REDEPLOYS over it instead of
     deferring.  That is strictly worse than the wedged-lane risk the clear was
     added to remove.
@@ -3443,7 +3592,10 @@ def _verify_event_for(scene: _DeltaScene, merge_sha: str) -> dict:
     the item's OWN merge commit" a property of the LOOKUP rather than an
     assertion a caller has to remember to read.
     """
-    rows = [r for r in _event_rows(scene.db_path, 'merge_verify') if r['merge_sha'] == merge_sha]
+    rows = [
+        r.data for r in _event_rows(scene.db_path, 'merge_verify')
+        if r.data['merge_sha'] == merge_sha
+    ]
     assert rows, (
         f'no merge_verify event carries {merge_sha}: the round did not verify '
         f"the item's own merge commit"

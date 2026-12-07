@@ -76,6 +76,13 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset({
     # LOAD-BEARING, not cosmetic: anything absent from this frozenset silently
     # degrades to restart-only.
     'reconciliation.topic_anchored_recall_enabled',
+    # Read per call off the shared object by its three readers: the Stage 1/2
+    # renderer (stage self.config, the same ReconciliationConfig instance as
+    # harness.config, stages built per cycle), the harness integrity gate
+    # (harness self.config) and Gate 2 (TaskInterceptor
+    # self._config.reconciliation), so a reload is observed on the next render,
+    # pass or recon write (task 4341).
+    'reconciliation.live_workflow_max_worktree_age_hours',
     # PRD C5's caller bar for `deterministic-*` done provenance (task 5237,
     # consumed by task epsilon). Green tier because the value an operator
     # reaches for during an incident is the EMPTY list -- deny every caller --
@@ -222,13 +229,9 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset({
     # NOTE the bar gates on a SELF-REPORTED agent_id, so it deters misuse by
     # cooperating callers rather than enforcing a security boundary.
     'entity_mint.allowed_agent_prefixes',
-    # Bound on the wait for the per-group_id write-time-identity lock, read live
-    # off the shared config by MemoryService.ensure_entity_node and passed as
-    # the timeout ARGUMENT to asyncio.wait_for on every call. That per-call
-    # argument is the non-obvious part -- a timeout captured at construction
-    # could not observe an in-place mutation, which would make this leaf
-    # restart-only while sitting in this allowlist as if it were green-tier.
-    'entity_mint.lock_timeout_seconds',
+    # Read live per call by MemoryService and cross_graph_move and passed as
+    # the timeout argument to GraphitiBackend.identity_lock (task 9194).
+    'identity_lock.acquire_timeout_seconds',
     # Mint-path storm-alarm knobs, read live off the shared config by
     # MemoryService.ensure_entity_node and passed INTO StormCounter.record() on
     # every call, for exactly the reason spelled out for the mem0_update storm
@@ -319,7 +322,32 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset({
     'link_heal.max_adjudications_per_run',
     'link_heal.calibration_kappa_margin',
     'link_heal.calibration_min_project_items',
+    # The held-follow-up packing sweep (task 8452). PackSweep reads
+    # self._config.curator.pack_sweep off the shared FusedMemoryConfig at every
+    # tick and before every sleep, and captures nothing at construction
+    # (server/main.py only logs the values at start), so ``mode: off`` is a hot
+    # kill switch and every other leaf lands at the next tick or sleep.
+    'curator.pack_sweep.mode',
+    'curator.pack_sweep.interval_seconds',
+    'curator.pack_sweep.max_pack_items',
+    'curator.pack_sweep.max_union_keys',
+    'curator.pack_sweep.max_packs_per_run',
+    'curator.pack_sweep.max_judge_calls_per_run',
+    'curator.pack_sweep.write_failure_streak',
+    # The cancel-children gate's observe/enforce flag (plans/cancel-with-children-prd.md
+    # §4.14). Read per call by middleware/cancel_children_gate.py::enforce_reader off the
+    # interceptor's config, which server/main.py constructs from the same FusedMemoryConfig
+    # instance memory_service.config holds; never captured by value. Restart-only would make
+    # task 8147's flip wait for a redeploy.
+    'cancel_children.enforce',
 })
+
+# The nested submodels (``section.submodel``) whose own leaves are reloaded one by
+# one, derived from the three-part allowlist entries: every other nested submodel
+# stays one whole leaf, so its leaf path never changes.
+_PER_LEAF_SUBMODELS: frozenset[str] = frozenset(
+    path.rsplit('.', 1)[0] for path in RELOADABLE_FIELDS if path.count('.') == 2
+)
 
 
 # Defensive sentinel for a leaf structurally present on only ONE side of a diff.
@@ -388,12 +416,20 @@ class ConfigDiff:
     unchanged: int
 
 
-def _iter_leaves(model: BaseModel):
+def _descends(path: str, annotation: Any) -> bool:
+    """Whether the field at *path* is a submodel :func:`_iter_leaves` yields leaf by leaf."""
+    is_submodel = isinstance(annotation, type) and issubclass(annotation, BaseModel)
+    return is_submodel and ('.' not in path or path in _PER_LEAF_SUBMODELS)
+
+
+def _iter_leaves(model: BaseModel, prefix: str = ''):
     """Yield ``(dotted_path, value)`` for every leaf field of *model*.
 
-    Descends exactly one level into a submodel field ONLY when its DECLARED
+    Descends one level into a submodel field ONLY when its DECLARED
     annotation is a bare, non-Optional ``BaseModel`` subclass (e.g.
-    ``reconciliation``, ``task_metadata``). The descent decision is driven by the
+    ``reconciliation``, ``task_metadata``), and one level further only into the
+    nested submodels :data:`_PER_LEAF_SUBMODELS` names (``curator.pack_sweep``);
+    every other nested submodel is one whole leaf. The descent decision is driven by the
     annotation, NOT the runtime value — so an Optional/nullable submodel field
     (declared ``X | None``, e.g. ``taskmaster: TaskmasterConfig | None`` and
     ``usage_cap: UsageCapConfig | None``) is ALWAYS compared WHOLE as one atomic
@@ -416,17 +452,16 @@ def _iter_leaves(model: BaseModel):
     """
     fields = type(model).model_fields
     for name in fields:
+        path = f'{prefix}{name}'
         value = model.__dict__[name]
-        annotation = fields[name].annotation
         # Descend only into a REQUIRED (bare, non-Optional) submodel. An
         # ``X | None`` field has annotation ``Optional[X]`` — a typing Union, not
         # a ``type`` — so it fails this guard and is yielded whole. That is the
         # fix for the nullable-submodel leaf-path-set divergence (esc-2718-1).
-        if isinstance(annotation, type) and issubclass(annotation, BaseModel):
-            for sub in type(value).model_fields:
-                yield f'{name}.{sub}', value.__dict__[sub]
+        if _descends(path, fields[name].annotation):
+            yield from _iter_leaves(value, prefix=f'{path}.')
         else:
-            yield name, value
+            yield path, value
 
 
 def diff_config(
@@ -485,20 +520,23 @@ def _set_leaf(model: FusedMemoryConfig, path: str, value: Any) -> None:
     """Write *value* to dotted *path* on *model*, bypassing per-write validation.
 
     A one-component path (top-level field) is written via ``object.__setattr__``.
-    A two-component path (submodel leaf, e.g.
-    ``reconciliation.stale_run_recovery_seconds``) is written via plain
-    ``setattr`` on the EXISTING submodel object — mutating it in place to
-    preserve submodel identity (I3), so held references (e.g.
+    A longer path (a submodel leaf, e.g.
+    ``reconciliation.stale_run_recovery_seconds`` or
+    ``curator.pack_sweep.mode``) is written via plain ``setattr`` on the
+    EXISTING innermost submodel object — mutating it in place to preserve
+    submodel identity (I3), so held references (e.g.
     ``ReconciliationHarness.config``) observe the update. The single
     authoritative check is the post-apply whole-config re-validation in
     :func:`apply_reload`.
     """
-    parts = path.split('.')
-    if len(parts) == 1:
-        object.__setattr__(model, parts[0], value)
-    else:
-        sub_name, leaf = parts
-        setattr(getattr(model, sub_name), leaf, value)
+    *owners, leaf = path.split('.')
+    if not owners:
+        object.__setattr__(model, leaf, value)
+        return
+    target: BaseModel = model
+    for name in owners:
+        target = getattr(target, name)
+    setattr(target, leaf, value)
 
 
 def apply_reload(

@@ -20,15 +20,14 @@ from _fm_httpx_leaks import (
     track_async_httpx_clients,
 )
 from _mock_openai_server import mock_openai_server
+from _offline_graphiti import run_graphiti_offline
 from _sdk_client_stubs import completion_client
 from graphiti_core import Graphiti
 from graphiti_core.cross_encoder.openai_reranker_client import OpenAIRerankerClient
-from graphiti_core.driver.falkordb_driver import FalkorDriver
 from graphiti_core.embedder.openai import OpenAIEmbedder, OpenAIEmbedderConfig
 from graphiti_core.llm_client import LLMConfig, OpenAIClient
 from graphiti_core.llm_client.anthropic_client import AnthropicClient
 
-import fused_memory.backends.graphiti_client as graphiti_client_module
 from fused_memory.backends.graphiti_client import (
     GraphitiBackend,
     build_embedder,
@@ -40,6 +39,8 @@ from fused_memory.maintenance.reindex import ReindexResult, run_reindex
 from fused_memory.middleware.task_curator import TaskCurator
 from fused_memory.routing.classifier import WriteClassifier
 from fused_memory.routing.router import ReadRouter
+
+pytestmark = pytest.mark.medium
 
 _LIFECYCLE_LOGGER = 'fused_memory.backends.sdk_client_lifecycle'
 
@@ -148,15 +149,8 @@ def async_httpx_clients_built(monkeypatch) -> list:
 
 @pytest.fixture
 def offline_graphiti(monkeypatch):
-    """A real Graphiti over a spec'd driver double: no FalkorDB, no preflight, no extraction."""
-    def driver_factory(**_kwargs):
-        driver = MagicMock(spec=FalkorDriver)
-        driver.clone.return_value = MagicMock(spec=FalkorDriver)
-        return driver
-
-    monkeypatch.setattr(graphiti_client_module, '_MultiTenantFalkorDriver', driver_factory)
-    monkeypatch.setattr(graphiti_client_module, 'check_openai_responses_api', lambda: None)
-    monkeypatch.setattr(Graphiti, 'add_episode', AsyncMock())
+    """A real Graphiti over an offline FalkorDB connection: no preflight, no extraction."""
+    run_graphiti_offline(monkeypatch, add_episode=AsyncMock())
 
 
 async def _write_one_episode(backend: GraphitiBackend, group_id: str) -> None:

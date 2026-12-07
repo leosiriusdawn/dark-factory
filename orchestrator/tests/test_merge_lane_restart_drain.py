@@ -41,7 +41,7 @@ from orchestrator.merge_lane import GroupMergeRequest, MergeLane, MergeRequest, 
 from orchestrator.merge_lane.types import TrainCallbacks
 from orchestrator.verify import merge_verify_command_budget_secs
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _GIT = GitConfig(
     main_branch='main', branch_prefix='task/', worktree_dir='.worktrees',
@@ -275,7 +275,7 @@ async def test_a_train_verifying_in_the_merger_is_in_flight(scene: _Scene) -> No
         in_flight, task_id=_MEMBERS[-1], host='local', kind='train',
         budget=merge_verify_command_budget_secs(scene.config, []), not_after=captured_at,
     )
-    assert occupancy['inflight_total'] == 0
+    assert occupancy['inflight_by_host'] == {'local': [_MEMBERS[-1]]}
     assert outcome.status == 'done', outcome
     assert _drain_view(lane)['verifies_in_flight'] == []
 

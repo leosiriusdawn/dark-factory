@@ -10,7 +10,6 @@ from typing import Any
 
 import pytest
 from orchestrator.completion_record import completion_record_metadata
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.memory_metadata import (
     ORCHESTRATOR_COMPLETION_SOURCE,
@@ -31,7 +30,7 @@ from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
 from fused_memory.utils.clip_disclosure import fit_at_word
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 PROJECT = 'dark_factory'
 KNOWN = {'dark_factory': '/src/df', 'reify': '/src/reify'}

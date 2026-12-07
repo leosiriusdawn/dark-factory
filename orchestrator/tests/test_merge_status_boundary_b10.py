@@ -3,12 +3,18 @@
 The sibling of ``escalation/tests/test_merge_status_boundary.py`` (rows B1-B9).
 On a store of at least 300k events and 2,500 merge_finalized rows, B10 replays
 the cross-run reads the real merge_status issues for each poll, recorded off
-the store.  It asserts two bounds.  Each read's query plan SEARCHes one of task
-6927's partial ``idx_mf_*`` indexes.  The median of 200 wall-clock replays is
-under 50 ms: INV-8 (``docs/legibility/design-invariants.md``) bounds event-loop
-wall time, and merge_status's cross-run reads run synchronously inside its
-async resolver.  The PRD's B10 row records why these bounds replaced a p99
-bound.  Git is deliberately not touched: B10 is scoped to the cross-run read.
+the store.  The gate pins INV-8 (``docs/legibility/design-invariants.md``) with
+two load-independent checks: each read's query plan SEARCHes one of task 6927's
+partial ``idx_mf_*`` indexes, and each read's SELECT takes at most
+``_STEP_BUDGET`` SQLite VM steps on the seeded store.  The median of 200
+wall-clock replays runs only off the gate (marked large).  The PRD's B10 row
+records why, and the measured basis.  Git is deliberately not touched: B10 is
+scoped to the cross-run read.  The seed writes the store once, without fsync,
+and hands it back in WAL mode itself, so EventStore's reopen switches no journal
+mode; every replayed read then runs on it with production pragmas.  A
+connection held open for the module, as the running orchestrator holds runs.db,
+keeps each read's close from unlinking the -wal and -shm files, so the off-gate
+median times the read and not file creation.
 """
 from __future__ import annotations
 
@@ -18,7 +24,7 @@ import sqlite3
 import statistics
 import time
 from collections.abc import Iterable, Iterator, Mapping
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -30,6 +36,8 @@ from escalation.queue import EscalationQueue
 from escalation.server import create_server
 from fastmcp.tools.function_tool import FunctionTool
 from shared.merge_state import MergeState
+from shared.sqlite_durability import require_wal_journal_mode
+from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
 
 from orchestrator.event_store import EventStore, EventType
 
@@ -37,6 +45,7 @@ pytestmark = pytest.mark.xdist_group('merge_status_boundary_b10')
 
 _BOUND_MS = 50.0
 _SAMPLES = 200
+_STEP_BUDGET = 2_000
 _ABSENT = 'absent-from-every-run'
 
 
@@ -53,15 +62,43 @@ _INSERT = (
     '(timestamp, run_id, task_id, event_type, phase, role, data, cost_usd, duration_ms) '
     'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
 )
+_WRITE_AMPLIFICATION_BOUND = 1.25
+_WAL_HEADER_VERSIONS = (2, 2)
 
 
 @dataclass(frozen=True)
 class _SeededStore:
-    """A restarted run's view of the seeded store, with the sizes B10's premise names."""
+    """A restarted run's view of the seeded store, with the sizes B10's premise names, what seeding it wrote and the header the seed left behind."""
 
     store: EventStore
     events: int
     merge_finalized: int
+    written_bytes: int
+    store_bytes: int
+    header_versions_after_seed: tuple[int, int]
+
+
+def _bytes_this_process_wrote() -> int:
+    """The ``write_bytes`` counter of ``/proc/self/io``: bytes this process has sent toward storage."""
+    counters = dict(line.split(': ') for line in Path('/proc/self/io').read_text().splitlines())
+    return int(counters['write_bytes'])
+
+
+def _header_versions(db: Path) -> tuple[int, int]:
+    """The SQLite header's file-format write and read version bytes (offsets 18, 19): (1, 1) is a rollback-journal file, (2, 2) a WAL file."""
+    with db.open('rb') as f:
+        f.seek(18)
+        write, read = f.read(2)
+    return (write, read)
+
+
+def _wal_files(db: Path) -> tuple[Path, Path]:
+    return (db.with_name(db.name + '-wal'), db.with_name(db.name + '-shm'))
+
+
+def _wal_file_inodes(db: Path) -> dict[str, int]:
+    """The inode of each of *db*'s -wal and -shm files that exists, keyed by file name."""
+    return {path.name: path.stat().st_ino for path in _wal_files(db) if path.exists()}
 
 
 def _task_id(n: int) -> str:
@@ -123,27 +160,76 @@ def _rows(start: datetime) -> Iterator[tuple[object, ...]]:
         )
 
 
+def _drop_durability(conn: sqlite3.Connection) -> None:
+    """Make the seed write the disposable store once, unsynced (test_b10_seeding_writes_the_store_once)."""
+    (journal_mode,) = conn.execute('PRAGMA journal_mode=OFF').fetchone()
+    assert journal_mode == 'off', (
+        f'seed connection read back journal_mode={journal_mode!r}, not off; '
+        'another connection may still hold the WAL'
+    )
+    conn.execute('PRAGMA synchronous=OFF')
+    (synchronous,) = conn.execute('PRAGMA synchronous').fetchone()
+    assert synchronous == 0, f'seed connection read back synchronous={synchronous}, not 0 (OFF)'
+
+
+def _return_to_wal(conn: sqlite3.Connection) -> None:
+    """Hand the seeded store back in WAL mode, unsynced, so EventStore's reopen has no mode switch to fsync (test_b10_seed_hands_over_a_wal_store)."""
+    require_wal_journal_mode(conn.execute('PRAGMA journal_mode=WAL').fetchone())
+
+
+@contextmanager
+def _held_open(db: Path) -> Iterator[None]:
+    """Hold *db* open as the running orchestrator holds runs.db, so no replayed read's close unlinks its -wal and -shm files (test_b10_a_replayed_read_neither_creates_nor_unlinks_the_wal_files)."""
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute('SELECT 1 FROM events LIMIT 1').fetchone()
+        yield
+
+
 @pytest.fixture(scope='module')
-def production_sized_store(tmp_path_factory: pytest.TempPathFactory) -> _SeededStore:
+def production_sized_store(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_SeededStore]:
     db = tmp_path_factory.mktemp('merge_status_boundary_b10') / 'runs.db'
+    before = _bytes_this_process_wrote()
     EventStore(db, 'run-seed')
-    conn = sqlite3.connect(db)
-    try:
+    with closing(sqlite3.connect(db)) as conn:
+        _drop_durability(conn)
         with conn:
             conn.executemany(_INSERT, _rows(datetime(2026, 1, 1, tzinfo=UTC)))
+        _return_to_wal(conn)
         events, merge_finalized = conn.execute(
             'SELECT COUNT(*), SUM(event_type = ?) FROM events',
             (EventType.merge_finalized.value,),
         ).fetchone()
-    finally:
-        conn.close()
     assert events >= 300_000 and merge_finalized >= 2_500, (
         f'B10 needs >= 300,000 events and >= 2,500 merge_finalized rows; '
         f'seeded {events} and {merge_finalized}'
     )
     assert merge_finalized == _MERGE_FINALIZED_ROWS, (merge_finalized, _MERGE_FINALIZED_ROWS)
-    return _SeededStore(
-        store=EventStore(db, 'run-current'), events=events, merge_finalized=merge_finalized,
+    header_versions_after_seed = _header_versions(db)
+    store = EventStore(db, 'run-current')
+    seeded = _SeededStore(
+        store=store, events=events, merge_finalized=merge_finalized,
+        written_bytes=_bytes_this_process_wrote() - before, store_bytes=db.stat().st_size,
+        header_versions_after_seed=header_versions_after_seed,
+    )
+    with _held_open(db):
+        yield seeded
+
+
+def test_b10_seeding_writes_the_store_once(production_sized_store: _SeededStore) -> None:
+    seeded = production_sized_store
+    ratio = seeded.written_bytes / seeded.store_bytes
+    assert seeded.written_bytes <= _WRITE_AMPLIFICATION_BOUND * seeded.store_bytes, (
+        f'seeding wrote {seeded.written_bytes} bytes for a {seeded.store_bytes}-byte store, '
+        f'{ratio:.2f}x against a bound of {_WRITE_AMPLIFICATION_BOUND}x'
+    )
+
+
+def test_b10_seed_hands_over_a_wal_store(production_sized_store: _SeededStore) -> None:
+    versions = production_sized_store.header_versions_after_seed
+    assert versions == _WAL_HEADER_VERSIONS, (
+        f'the seed left runs.db with header versions {versions}, not {_WAL_HEADER_VERSIONS} (WAL); '
+        "EventStore(db, 'run-current') must then switch the store back to WAL, "
+        'which fsyncs the pages the unsynced seed left dirty'
     )
 
 
@@ -224,6 +310,18 @@ _SHAPES: Mapping[str, _Shape] = MappingProxyType({
     'task_id_hit': _Shape('task_id', _task_id(1), _newest_row_of_task(1)),
 })
 
+_DROPPED_INDEX_CASES = (
+    ('request_id_miss', 'idx_mf_request_id', 'latest_merge_finalized'),
+    ('request_id_miss', 'idx_mf_absorbs', 'merge_finalized_absorbing'),
+    ('request_id_miss', 'idx_mf_superseded_by', 'merge_finalized_superseded_by'),
+    ('branch_miss', 'idx_mf_branch', 'latest_merge_finalized'),
+    ('task_id_miss', 'idx_mf_task_id', 'latest_merge_finalized'),
+)
+_DROPPED_INDEX_HIT_CASES = (
+    ('branch_hit', 'idx_mf_branch', 'latest_merge_finalized'),
+    ('task_id_hit', 'idx_mf_task_id', 'latest_merge_finalized'),
+)
+
 
 def _replay(store: EventStore, reads: tuple[_Read, ...]) -> list[object]:
     return [read.issue(store) for read in reads]
@@ -271,6 +369,22 @@ class _IssuedSelect:
         return ' | '.join(
             row[3] for row in conn.execute(f'EXPLAIN QUERY PLAN {self.sql}', self.params)
         )
+
+    def vm_steps(self, conn: sqlite3.Connection) -> int:
+        """The SQLite VM steps the SELECT takes to run to completion, a count of work rather than of time."""
+        conn.execute(self.sql, self.params).fetchall()
+        steps = 0
+
+        def step() -> None:
+            nonlocal steps
+            steps += 1
+
+        conn.set_progress_handler(step, 1)
+        try:
+            conn.execute(self.sql, self.params).fetchall()
+        finally:
+            conn.set_progress_handler(None, 1)
+        return steps
 
 
 def _selects_issued(
@@ -322,6 +436,52 @@ def _plans_off_a_partial_index(
     ]
 
 
+def _reads_over_step_budget(
+    db_path: Path, selects: Iterable[_IssuedSelect],
+) -> list[tuple[_Read, int]]:
+    """Each read whose SELECT takes more than ``_STEP_BUDGET`` VM steps on *db_path*, with its count."""
+    with closing(sqlite3.connect(db_path)) as conn:
+        apply_full_durability_pragmas_sync(conn, busy_timeout_ms=5000)
+        counted = [(select.read, select.vm_steps(conn)) for select in selects]
+    return [(read, steps) for read, steps in counted if steps > _STEP_BUDGET]
+
+
+def _copy_of(db: Path, destination: Path) -> Path:
+    """*db* copied to *destination* through SQLite's backup API, consistent while the fixture holds the store open."""
+    with closing(sqlite3.connect(db)) as source, closing(sqlite3.connect(destination)) as copy:
+        source.backup(copy)
+    return destination
+
+
+@pytest.fixture(scope='module')
+def seeded_store_copy(
+    production_sized_store: _SeededStore, tmp_path_factory: pytest.TempPathFactory,
+) -> Iterator[Path]:
+    """One copy of the seeded store for the step-budget self-test to drop indexes on, removed when the module ends."""
+    destination = tmp_path_factory.mktemp('merge_status_boundary_b10_copy') / 'runs.db'
+    copy = _copy_of(production_sized_store.store.db_path, destination)
+    yield copy
+    for path in (copy, *_wal_files(copy)):
+        path.unlink(missing_ok=True)
+
+
+@contextmanager
+def _index_dropped(db: Path, index: str) -> Iterator[None]:
+    """*db* without *index*, which is re-created from its own schema SQL on exit."""
+    with closing(sqlite3.connect(db)) as conn:
+        (sql,) = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?", (index,),
+        ).fetchone()
+        conn.execute(f'DROP INDEX {index}')
+        conn.commit()
+        try:
+            yield
+        finally:
+            conn.execute(sql)
+            conn.commit()
+
+
+@pytest.mark.large
 @pytest.mark.asyncio
 @pytest.mark.parametrize('shape', sorted(_SHAPES))
 async def test_b10_cross_run_lookup_median_is_under_50_ms(
@@ -339,6 +499,23 @@ async def test_b10_cross_run_lookup_median_is_under_50_ms(
 
 
 @pytest.mark.asyncio
+async def test_b10_a_replayed_read_neither_creates_nor_unlinks_the_wal_files(
+    production_sized_store: _SeededStore, tmp_path: Path,
+) -> None:
+    store = production_sized_store.store
+    reads = await _recorded_reads(store, 'request_id_miss', tmp_path / 'escalations')
+    before = _wal_file_inodes(store.db_path)
+    _replay(store, reads)
+    after = _wal_file_inodes(store.db_path)
+    assert sorted(before) == ['runs.db-shm', 'runs.db-wal'] and after == before, (
+        f'-wal/-shm inodes before a replay {before}, after it {after}. '
+        "Production's orchestrator holds runs.db open, so a cross-run read's close "
+        'neither checkpoints nor unlinks those files; B10 must time the read in that '
+        'state, not per-read file creation'
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('shape', sorted(_SHAPES))
 async def test_b10_every_cross_run_read_searches_a_partial_index(
     production_sized_store: _SeededStore, shape: str, tmp_path: Path,
@@ -351,13 +528,22 @@ async def test_b10_every_cross_run_read_searches_a_partial_index(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(('shape', 'dropped', 'served_read'), [
-    ('request_id_miss', 'idx_mf_request_id', 'latest_merge_finalized'),
-    ('request_id_miss', 'idx_mf_absorbs', 'merge_finalized_absorbing'),
-    ('request_id_miss', 'idx_mf_superseded_by', 'merge_finalized_superseded_by'),
-    ('branch_miss', 'idx_mf_branch', 'latest_merge_finalized'),
-    ('task_id_miss', 'idx_mf_task_id', 'latest_merge_finalized'),
-])
+@pytest.mark.parametrize('shape', sorted(_SHAPES))
+async def test_b10_every_cross_run_read_stays_within_the_vm_step_budget(
+    production_sized_store: _SeededStore, shape: str, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seeded = production_sized_store
+    reads = await _recorded_reads(seeded.store, shape, tmp_path / 'escalations')
+    selects = _selects_issued(seeded.store, reads, monkeypatch)
+    assert _reads_over_step_budget(seeded.store.db_path, selects) == [], (
+        f'{shape}: reads over the {_STEP_BUDGET}-VM-step budget on a store of '
+        f'{seeded.events} events'
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('shape', 'dropped', 'served_read'), _DROPPED_INDEX_CASES)
 async def test_b10_index_check_flags_the_read_whose_partial_index_is_dropped(
     shape: str, dropped: str, served_read: str, tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -371,3 +557,20 @@ async def test_b10_index_check_flags_the_read_whose_partial_index_is_dropped(
         conn.commit()
     off = _plans_off_a_partial_index(store.db_path, selects)
     assert [read.method for read, _ in off] == [served_read], off
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('shape', 'dropped', 'served_read'), _DROPPED_INDEX_CASES + _DROPPED_INDEX_HIT_CASES,
+)
+async def test_b10_step_budget_flags_the_read_whose_partial_index_is_dropped(
+    production_sized_store: _SeededStore, seeded_store_copy: Path,
+    shape: str, dropped: str, served_read: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seeded = production_sized_store
+    reads = await _recorded_reads(seeded.store, shape, tmp_path / 'escalations')
+    selects = _selects_issued(seeded.store, reads, monkeypatch)
+    assert _reads_over_step_budget(seeded_store_copy, selects) == []
+    with _index_dropped(seeded_store_copy, dropped):
+        over = _reads_over_step_budget(seeded_store_copy, selects)
+    assert [read.method for read, _ in over] == [served_read], over

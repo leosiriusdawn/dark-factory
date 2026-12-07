@@ -28,6 +28,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _fm_helpers import extract_params
+from _graph_access_fake import FakeGraphAccess
 
 from fused_memory.backends.graphiti_client import GraphitiBackend
 from fused_memory.utils.validation import PathShapedProjectIdError
@@ -37,32 +38,30 @@ _PATH_SHAPED = '-home-leo-src-x'
 
 class TestReconcilePathKeyFilterAgreement:
     """get_nodes_by_exact_name / find_duplicate_entity_nodes /
-    find_entity_nodes_by_name_substring: graph-KEY (selected via
-    ``_driver._get_graph``) and the Cypher ``$group_id`` FILTER param must both
-    carry the canonical form, and a path-shaped group_id must be rejected
-    before any DB call.
+    find_entity_nodes_by_name_substring: the graph KEY the method resolves and
+    the Cypher ``$group_id`` FILTER param must both carry the canonical form,
+    and a path-shaped group_id must be rejected before any DB call.
     """
 
     @pytest.mark.asyncio
     async def test_get_nodes_by_exact_name_canonicalizes_key_and_filter(
         self, mock_config, make_backend, make_graph_mock
     ):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        access = FakeGraphAccess({'know_live': graph})
+        backend = make_backend(mock_config, graph_access=access)
 
         await backend.get_nodes_by_exact_name('Foo', group_id='know-live')
 
-        backend._driver._get_graph.assert_called_once_with('know_live')
+        assert access.requested_group_ids == ('know_live',)
         assert extract_params(graph.ro_query.call_args)['group_id'] == 'know_live'
 
     @pytest.mark.asyncio
     async def test_get_nodes_by_exact_name_rejects_path_shaped_group_id(
         self, mock_config, make_backend, make_graph_mock
     ):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'know_live': graph}))
 
         with pytest.raises(PathShapedProjectIdError):
             await backend.get_nodes_by_exact_name('Foo', group_id=_PATH_SHAPED)
@@ -73,22 +72,21 @@ class TestReconcilePathKeyFilterAgreement:
     async def test_find_duplicate_entity_nodes_canonicalizes_key_and_filter(
         self, mock_config, make_backend, make_graph_mock
     ):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        access = FakeGraphAccess({'know_live': graph})
+        backend = make_backend(mock_config, graph_access=access)
 
         await backend.find_duplicate_entity_nodes('Foo', group_id='know-live')
 
-        backend._driver._get_graph.assert_called_once_with('know_live')
+        assert access.requested_group_ids == ('know_live',)
         assert extract_params(graph.ro_query.call_args)['group_id'] == 'know_live'
 
     @pytest.mark.asyncio
     async def test_find_duplicate_entity_nodes_rejects_path_shaped_group_id(
         self, mock_config, make_backend, make_graph_mock
     ):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'know_live': graph}))
 
         with pytest.raises(PathShapedProjectIdError):
             await backend.find_duplicate_entity_nodes('Foo', group_id=_PATH_SHAPED)
@@ -103,22 +101,21 @@ class TestReconcilePathKeyFilterAgreement:
         exact-match one does — a graph key from _graph_for and a $group_id
         Cypher filter — so the agreement its pair above pins has to hold here
         too, not merely be inherited by resemblance."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        access = FakeGraphAccess({'know_live': graph})
+        backend = make_backend(mock_config, graph_access=access)
 
         await backend.find_entity_nodes_by_name_substring('605', group_id='know-live')
 
-        backend._driver._get_graph.assert_called_once_with('know_live')
+        assert access.requested_group_ids == ('know_live',)
         assert extract_params(graph.ro_query.call_args)['group_id'] == 'know_live'
 
     @pytest.mark.asyncio
     async def test_find_entity_nodes_by_name_substring_rejects_path_shaped_group_id(
         self, mock_config, make_backend, make_graph_mock
     ):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'know_live': graph}))
 
         with pytest.raises(PathShapedProjectIdError):
             await backend.find_entity_nodes_by_name_substring('605', group_id=_PATH_SHAPED)
@@ -176,57 +173,62 @@ class TestGroupIdsFilterAgreement:
     async def test_search_canonicalizes_client_param_and_driver_selection(
         self, mock_config, make_backend
     ):
-        backend = make_backend(mock_config)
+        driver = MagicMock()
+        backend = make_backend(mock_config, driver=driver)
         backend.client.search = AsyncMock(return_value=[])
 
         await backend.search('q', group_ids=['know-live'])
 
         assert backend.client.search.call_args.kwargs['group_ids'] == ['know_live']
-        assert backend._driver.clone.call_args.kwargs['database'] == 'know_live'
+        assert driver.clone.call_args.kwargs['database'] == 'know_live'
 
     @pytest.mark.asyncio
     async def test_search_group_ids_none_passthrough(self, mock_config, make_backend):
-        backend = make_backend(mock_config)
+        driver = MagicMock()
+        backend = make_backend(mock_config, driver=driver)
         backend.client.search = AsyncMock(return_value=[])
 
         await backend.search('q', group_ids=None)
 
         assert backend.client.search.call_args.kwargs['group_ids'] == []
-        backend._driver.clone.assert_not_called()
+        driver.clone.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_search_rejects_path_shaped_element(self, mock_config, make_backend):
-        backend = make_backend(mock_config)
+        driver = MagicMock()
+        backend = make_backend(mock_config, driver=driver)
         backend.client.search = AsyncMock(return_value=[])
 
         with pytest.raises(PathShapedProjectIdError):
             await backend.search('q', group_ids=[_PATH_SHAPED])
 
         backend.client.search.assert_not_called()
-        backend._driver.clone.assert_not_called()
+        driver.clone.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_search_nodes_canonicalizes_client_param_and_driver_selection(
         self, mock_config, make_backend
     ):
-        backend = make_backend(mock_config)
+        driver = MagicMock()
+        backend = make_backend(mock_config, driver=driver)
         backend.client.search_ = AsyncMock(return_value=MagicMock(nodes=[]))
 
         await backend.search_nodes('q', group_ids=['know-live'])
 
         assert backend.client.search_.call_args.kwargs['group_ids'] == ['know_live']
-        assert backend._driver.clone.call_args.kwargs['database'] == 'know_live'
+        assert driver.clone.call_args.kwargs['database'] == 'know_live'
 
     @pytest.mark.asyncio
     async def test_search_nodes_rejects_path_shaped_element(self, mock_config, make_backend):
-        backend = make_backend(mock_config)
+        driver = MagicMock()
+        backend = make_backend(mock_config, driver=driver)
         backend.client.search_ = AsyncMock(return_value=MagicMock(nodes=[]))
 
         with pytest.raises(PathShapedProjectIdError):
             await backend.search_nodes('q', group_ids=[_PATH_SHAPED])
 
         backend.client.search_.assert_not_called()
-        backend._driver.clone.assert_not_called()
+        driver.clone.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_build_communities_canonicalizes_client_param(
@@ -319,6 +321,9 @@ def _public_group_arg_methods() -> set[str]:
 #
 # `scan_episode_toolcall_leaks` (task 3233) joined because it resolves its
 # group's graph and filters episodes on $group_id, as redact_episode_content does.
+#
+# `identity_lock`, `identity_lock_held` and `identity_locks` (task 9194) joined
+# because they key the identity lock registry, as _identity_lock_for does.
 _ALL_GROUP_ARG_SWEEP_CASES = [
     ('get_episode_by_uuid', ('ep1',), {'group_id': _PATH_SHAPED}),
     ('remove_episode', ('ep1',), {'group_id': _PATH_SHAPED}),
@@ -381,6 +386,9 @@ _ALL_GROUP_ARG_SWEEP_CASES = [
     ),
     ('drop_vector_indices', (), {'group_id': _PATH_SHAPED}),
     ('retrieve_episodes', (), {'group_ids': [_PATH_SHAPED]}),
+    ('identity_lock', (), {'group_id': _PATH_SHAPED, 'timeout': None}),
+    ('identity_lock_held', (), {'group_id': _PATH_SHAPED}),
+    ('identity_locks', (), {'group_ids': [_PATH_SHAPED], 'timeout': None}),
 ]
 
 
@@ -408,7 +416,8 @@ class TestCompletenessSweep:
     async def test_path_shaped_rejected_before_any_db_call(
         self, mock_config, make_backend, method_name, args, kwargs
     ):
-        backend = make_backend(mock_config)
+        driver = MagicMock()
+        backend = make_backend(mock_config, driver=driver)
 
         with pytest.raises(PathShapedProjectIdError) as exc_info:
             await getattr(backend, method_name)(*args, **kwargs)
@@ -417,9 +426,9 @@ class TestCompletenessSweep:
             f'{method_name}: expected offending value {_PATH_SHAPED!r} named in error, '
             f'got: {exc_info.value!r}'
         )
-        assert backend._driver.method_calls == [], (
+        assert driver.method_calls == [], (
             f'{method_name}: expected no driver calls before rejection, '
-            f'got: {backend._driver.method_calls!r}'
+            f'got: {driver.method_calls!r}'
         )
         assert backend.client.method_calls == [], (
             f'{method_name}: expected no client calls before rejection, '

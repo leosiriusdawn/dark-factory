@@ -26,6 +26,8 @@ from orchestrator.review_suggestions.curator_intake import (
 from orchestrator.review_suggestions.disposition import SuggestionDisposition
 from orchestrator.workflow import StewardInterrupted, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -392,18 +394,18 @@ class TestRouteReviewSuggestionsToCurator:
 
     @pytest.mark.asyncio
     async def test_escalation_queue_never_touched(self):
-        """escalation_queue.submit must never be called by the curator path."""
+        """A batch the curator took in full never reaches escalation_queue.submit."""
         suggestions = self._suggestions()
         queue = MagicMock()
         wf = _make_workflow(escalation_queue=queue)
 
         with patch('httpx.AsyncClient.post', new_callable=AsyncMock) as mock_post:
-            mock_post.return_value = MagicMock(
-                status_code=200,
-                json=lambda: {'result': {'ticket': 'tkt-1'}},
+            mock_post.return_value = _ticket_response()
+            disposition = await wf._route_review_suggestions_to_curator(
+                _fake_reviews(suggestions),
             )
-            await wf._route_review_suggestions_to_curator(_fake_reviews(suggestions))
 
+        assert disposition == SuggestionDisposition.CURATOR
         queue.submit.assert_not_called()
 
     @pytest.mark.asyncio
@@ -789,6 +791,27 @@ class TestRouteReviewSuggestionsDisposition:
         )
 
     @pytest.mark.asyncio
+    async def test_only_the_suggestions_without_a_ticket_go_to_steward_triage(self):
+        queue = MagicMock()
+        queue.make_id.return_value = 'esc-42-0'
+        queue.get_by_task.return_value = []
+        wf = _make_workflow(escalation_queue=queue)
+        landed, refused = review_issue('landed'), review_issue('refused')
+        post = AsyncMock(return_value=_batch_result(delivered=1, failed=1))
+
+        with patch.object(wf, '_post_submit_tasks', post):
+            disposition = await wf._route_review_suggestions_to_curator(
+                review_aggregation([], [landed, refused])
+            )
+
+        assert disposition == SuggestionDisposition.UNDELIVERED
+        queue.submit.assert_called_once()
+        [filed] = queue.submit.call_args.args
+        assert (filed.category, filed.severity) == ('review_suggestions', 'info')
+        assert refused['description'] in filed.detail
+        assert landed['description'] not in filed.detail
+
+    @pytest.mark.asyncio
     async def test_identical_reentry_after_undelivered_is_resubmitted(self):
         wf = _make_workflow()
         post = AsyncMock(side_effect=[_batch_result(delivered=0, failed=1), _batch_result()])
@@ -871,8 +894,7 @@ class TestDoneBranchCallSiteViaWorkflow:
     ``_verify_debugfix_loop`` returning DONE, stubbed ``_review`` returning a
     real ``ReviewAggregation``, and stubbed ``_suggestions_in_scope`` returning
     ``[]`` so the amendment branch is skipped.  Only the two DONE-branch
-    routing methods are patched, so the real call site at lines 2437-2440 of
-    workflow.py is exercised.
+    sinks are patched, so the real call site in workflow.py is exercised.
     """
 
     def _make_e2e_workflow(self, tmp_path: Path):
@@ -918,13 +940,14 @@ class TestDoneBranchCallSiteViaWorkflow:
         ([], 0, 1),
     ])
     async def test_done_branch_routing_via_real_workflow(
-        self, tmp_path, suggestions, route_n, write_n
+        self, tmp_path, monkeypatch, suggestions, route_n, write_n
     ):
-        """DONE-branch call site at workflow.py:2437-2440: curator vs memory routing.
+        """DONE-branch call site: deferral vs memory routing.
 
-        With non-empty suggestions the real call site routes to
-        ``_route_review_suggestions_to_curator``; with an empty list it routes
-        to ``_write_suggestions_to_memory``.  ``_execute_verify_review_loop``
+        With non-empty suggestions the real call site defers them through
+        ``_defer_review_suggestions`` until the task merges (task 8031) and
+        the curator router is not awaited; with an empty list it routes to
+        ``_write_suggestions_to_memory``.  ``_execute_verify_review_loop``
         is driven end-to-end, so a regression (swapped branches, dropped
         ``await``, inverted condition) causes this test to fail.
         """
@@ -939,18 +962,21 @@ class TestDoneBranchCallSiteViaWorkflow:
 
         wf._review = AsyncMock(return_value=reviews)  # type: ignore[method-assign]
 
+        defer_mock = AsyncMock(return_value=SuggestionDisposition.DEFERRED)
         route_mock = AsyncMock()
         write_mock = AsyncMock()
+        monkeypatch.setattr(wf, '_defer_review_suggestions', defer_mock)
         wf._route_review_suggestions_to_curator = route_mock  # type: ignore[method-assign]
         wf._write_suggestions_to_memory = write_mock  # type: ignore[method-assign]
 
         outcome = await wf._execute_verify_review_loop()
 
         assert outcome == WorkflowOutcome.DONE
-        assert route_mock.await_count == route_n
+        assert defer_mock.await_count == route_n
         assert write_mock.await_count == write_n
+        route_mock.assert_not_awaited()
         if route_n:
-            route_mock.assert_awaited_once_with(reviews)
+            defer_mock.assert_awaited_once_with(reviews)
         else:
             write_mock.assert_awaited_once_with(reviews)
 

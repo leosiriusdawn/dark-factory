@@ -128,10 +128,9 @@ async def census_consolidation_gates(client, roots) -> GateCensus:
     answering for one project id are a contradiction this census cannot
     settle, so that project is left uncovered.
 
-    Why no paging: ``page_size`` slices a FULL server-side re-read on every
-    page, and an offset shifts when a task is removed between pages, so a gate
-    could be skipped with no error.  One call is one SQL SELECT, an atomic
-    snapshot.  Measured 2026-09-23 through ``FusedMemoryClient``: dark-factory
+    Why no paging: each page is its own snapshot, and an offset shifts when a
+    task is removed between pages, so a gate could be skipped with no error.
+    One call is one SQL SELECT, an atomic snapshot.  Measured 2026-09-23 through ``FusedMemoryClient``: dark-factory
     5,747 tasks, 32.3 MB, 11.4 s, 17 gates; reify 7,760 tasks, 33.1 MB, 5.8 s,
     40 gates — both inside the client's 30 s timeout, and a timeout degrades
     into a failure entry, never into a silent gap.

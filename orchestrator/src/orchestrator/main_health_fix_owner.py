@@ -7,7 +7,9 @@ dedupe ledger: the signature is stored as ``metadata.main_health_signature`` and
 looked up through ``find_tasks_by_metadata``.  An open hit is adopted; a done or
 cancelled one means the break came back, so a fresh task is filed.  An owner the
 scheduler can dispatch next is also pinned at the head of the queue with
-reserve_now (docs/main-health-fix-run-slot-reserve.md).
+reserve_now (docs/main-health-fix-run-slot-reserve.md).  A steward reaches the
+same filer through :func:`ensure_fix_owner_for_escalation`, so the signature
+stays the one dedupe key.
 """
 
 from __future__ import annotations
@@ -19,6 +21,12 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Protocol
 
+from escalation.models import (
+    Escalation,
+    MainFixTaskRefusal,
+    VerifyFailure,
+    main_fix_task_ensured_answer,
+)
 from shared.elision import elide_at_word
 from shared.mcp_envelope import parse_tool_result
 from shared.task_metadata import RetryLedger
@@ -51,12 +59,31 @@ REPRODUCE_FIRST = (
     'and repair the verify environment instead.'
 )
 
+DETAILS_PREDATE_THIS_TASK = (
+    'The details quote the failure as it was reported before this task was '
+    'filed. A note there that main is being healed separately, or that names '
+    'another fix owner, predates this task: this task owns the fix.'
+)
+
 
 class FixSpawnContext(StrEnum):
     """Who put the fix-main task on the board (``metadata.spawn_context``)."""
 
     AUTO_HEAL = 'main_health_auto_heal'
     FILED = 'main_health_fix_filed'
+    STEWARD = 'main_health_fix_steward'
+    """Filed (or adopted) on a steward's confirmation, through the ``ensure_main_fix_task`` escalation tool."""
+
+
+def verify_failure_key(category: str | None, cause_hint: str | None) -> VerifyFailure | None:
+    """A red verify's structured identity, or ``None`` when its signature would hash the reason.
+
+    Mirrors ``compute_merge_outcome_signature``'s ``if cat or hint``: a key
+    exists exactly when the signature is sha- and reason-independent.
+    """
+    if not (category or cause_hint):
+        return None
+    return {'category': category or '', 'cause_hint': cause_hint or ''}
 
 
 @dataclass(frozen=True)
@@ -72,6 +99,14 @@ class MainBreak:
         return RetryLedger.compute_merge_outcome_signature(
             self.category, self.cause_hint, self.reason,
         )
+
+    @classmethod
+    def of_verify_failure(cls, failure: Mapping[str, Any], reason: str) -> MainBreak | None:
+        """The break *failure* identifies, or ``None`` when it carries no usable key."""
+        key = verify_failure_key(failure.get('category'), failure.get('cause_hint'))
+        if key is None:
+            return None
+        return cls(key['category'], key['cause_hint'], reason)
 
 
 def compose_fix_main_brief(category: str, cause_hint: str) -> tuple[str, str]:
@@ -110,7 +145,7 @@ def build_main_fix_task_arguments(
         metadata['main_health_escalation_id'] = escalation_id
     arguments: dict = {
         'title': title,
-        'description': f'{description}\n\n{REPRODUCE_FIRST}',
+        'description': f'{description}\n\n{REPRODUCE_FIRST}\n\n{DETAILS_PREDATE_THIS_TASK}',
         'priority': 'high',
         'project_root': project_root,
         'metadata': metadata,
@@ -340,3 +375,36 @@ async def ensure_main_fix_owner(
         brk, project_root=project_root,
         spawn_context=spawn_context, escalation_id=escalation_id,
     )
+
+
+async def ensure_fix_owner_for_escalation(
+    filer: MainFixTaskFiler | None,
+    escalation: Escalation,
+    *,
+    project_root: str,
+) -> dict[str, Any]:
+    """Adopt or file the fix-main owner of the break *escalation* reports, on a steward's confirmation.
+
+    Answers with ``escalation.models::main_fix_task_ensured_answer``, or a
+    :class:`MainFixTaskRefusal` answer naming what is missing.
+    """
+    brk = MainBreak.of_verify_failure(escalation.verify_failure or {}, escalation.detail)
+    if brk is None:
+        return MainFixTaskRefusal.NO_VERIFY_FAILURE.answer(
+            f'escalation {escalation.id} carries no verify_failure category or '
+            'cause_hint, so its break has no signature to own',
+        )
+    if filer is None:
+        return MainFixTaskRefusal.NO_TASK_STORE.answer(
+            f'no task store is wired to file a fix-main task for escalation {escalation.id}',
+        )
+    owner = await filer.ensure(
+        brk, project_root=project_root,
+        spawn_context=FixSpawnContext.STEWARD, escalation_id=escalation.id,
+    )
+    if owner.task_id is None:
+        return MainFixTaskRefusal.NOT_ENSURED.answer(
+            f'the task store could neither adopt nor file a fix-main task for '
+            f'escalation {escalation.id} (signature {owner.signature})',
+        )
+    return main_fix_task_ensured_answer(owner.task_id, filed=owner.filed, signature=owner.signature)

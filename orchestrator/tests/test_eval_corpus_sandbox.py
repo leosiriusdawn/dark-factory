@@ -72,14 +72,14 @@ def test_shadow_config_inherits_the_base_sandbox_with_no_override_of_its_own(
 
 
 def _landlock_available(monkeypatch: pytest.MonkeyPatch, available: bool) -> None:
-    monkeypatch.setattr('orchestrator.agents.landlock.is_landlock_available', lambda: available)
+    monkeypatch.setattr('shared.sandbox.landlock.is_landlock_available', lambda: available)
 
 
 def test_bind_sets_the_process_backend_to_the_configured_one(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sandbox_dispatch.set_backend('auto')
-    monkeypatch.setattr('orchestrator.agents.sandbox.is_bwrap_available', lambda: True)
+    monkeypatch.setattr('shared.sandbox.bwrap.is_bwrap_available', lambda: True)
     config = OrchestratorConfig(
         project_root=tmp_path, sandbox=SandboxConfig(enabled=True, backend='bwrap'),
     )
@@ -133,14 +133,18 @@ async def _fake_create_wt(*_a, **_k):
     return Path('/fake/wt'), 'run-mu'
 
 
-async def _fake_collect(_wf, _wt, _task, *, role, replay_frame=None, sandbox_backend, endpoint_kind):
+async def _fake_collect(
+    _wf, _wt, _task, *, role, replay_frame=None, sandbox_backend, endpoint_kind, outcome,
+):
     return EvalMetrics(
         role_under_test=role, replay_frame=replay_frame,
         sandbox_backend=sandbox_backend, endpoint_kind=endpoint_kind,
     )
 
 
-async def _raising_collect(_wf, _wt, _task, *, role, replay_frame=None, sandbox_backend, endpoint_kind):
+async def _raising_collect(
+    _wf, _wt, _task, *, role, replay_frame=None, sandbox_backend, endpoint_kind, outcome,
+):
     raise RuntimeError('metric collection exploded')
 
 

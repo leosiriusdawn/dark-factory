@@ -31,7 +31,6 @@ from escalation.archive import archive_dir_for_date
 from escalation.models import Escalation
 from escalation.queue import iter_all_escalation_paths, read_escalation_for_scan
 from shared.project_layout import escalation_queue_dir
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.middleware._folded_escalation import file_folded_escalation
 from fused_memory.models.enums import SourceStore
@@ -39,14 +38,14 @@ from fused_memory.models.scope import configured_primary_root
 from fused_memory.services.billing_exhaustion_alarm import ANCHOR_TASK_ID
 from fused_memory.services.memory_service import MemoryService
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 _BILLING = 'provider_billing_exhausted'
 _DEAD_LETTER = 'durable_write_dead_letter'
 
 
 @asynccontextmanager
-async def _running_service(config, tmp_path) -> AsyncIterator[MemoryService]:
+async def _running_service(config, build_memory_service, tmp_path) -> AsyncIterator[MemoryService]:
     """A MemoryService over a real queue and journal, re-probing parked writes fast.
 
     Every entry over one *tmp_path* opens the same queue and journal files, so
@@ -55,22 +54,23 @@ async def _running_service(config, tmp_path) -> AsyncIterator[MemoryService]:
     from fused_memory.services.write_journal import WriteJournal
 
     config.queue.retry_max_delay_seconds = 0.5
-    svc = mock_memory_backends(MemoryService(config))
-    await svc.initialize()
     journal = WriteJournal(tmp_path / 'wj_billing')
     await journal.initialize()
-    svc.set_write_journal(journal)
-    svc.set_known_projects({'main': str(tmp_path)})
+    svc = build_memory_service(
+        config, write_journal=journal, known_projects={'main': str(tmp_path)},
+        **mock_memory_backends(),
+    )
+    await svc.initialize()
+    await svc.start()
     try:
         yield svc
     finally:
         await svc.close()
-        await journal.close()
 
 
 @pytest_asyncio.fixture
-async def billing_service(mock_config, tmp_path):
-    async with _running_service(mock_config, tmp_path) as svc:
+async def billing_service(mock_config, build_memory_service, tmp_path):
+    async with _running_service(mock_config, build_memory_service, tmp_path) as svc:
         yield svc
 
 
@@ -96,9 +96,7 @@ def _records(root: Path, category: str) -> list[Escalation]:
 
 
 async def _counts(svc: MemoryService) -> dict:
-    queue = svc.durable_queue
-    assert queue is not None
-    return (await queue.get_stats())['counts']
+    return (await svc.durable_queue.get_stats())['counts']
 
 
 async def _add_episode(svc: MemoryService, content: str):
@@ -251,25 +249,25 @@ class TestExhaustedCreditsOnTheMem0Path:
 class TestARestartMidOutage:
     @pytest.mark.asyncio
     async def test_the_first_write_to_land_resolves_the_page_left_open(
-        self, mock_config, tmp_path,
+        self, mock_config, tmp_path, build_memory_service,
     ):
-        async with _running_service(mock_config, tmp_path) as before:
+        async with _running_service(mock_config, build_memory_service, tmp_path) as before:
             before.mem0.add = AsyncMock(side_effect=make_insufficient_quota_error())
             await _add_preference(before, 'prefer explicit imports over star imports')
 
-        async with _running_service(mock_config, tmp_path) as after:
+        async with _running_service(mock_config, build_memory_service, tmp_path) as after:
             await _add_preference(after, 'credits were restored during the restart')
 
             statuses = [r.status for r in _records(_primary_root(after), _BILLING)]
         assert statuses == ['resolved']
 
     @pytest.mark.asyncio
-    async def test_a_park_after_the_restart_pages_nothing_new(self, mock_config, tmp_path):
-        async with _running_service(mock_config, tmp_path) as before:
+    async def test_a_park_after_the_restart_pages_nothing_new(self, mock_config, tmp_path, build_memory_service):
+        async with _running_service(mock_config, build_memory_service, tmp_path) as before:
             before.mem0.add = AsyncMock(side_effect=make_insufficient_quota_error())
             await _add_preference(before, 'prefer explicit imports over star imports')
 
-        async with _running_service(mock_config, tmp_path) as after:
+        async with _running_service(mock_config, build_memory_service, tmp_path) as after:
             after.graphiti.add_episode = AsyncMock(
                 side_effect=wrap_like_graphiti(make_insufficient_quota_error()),
             )

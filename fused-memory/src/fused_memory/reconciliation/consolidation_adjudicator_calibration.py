@@ -773,7 +773,7 @@ class CalibrationResult:
 
 
 @dataclass(frozen=True)
-class _Tally:
+class ScoredCases:
     """What one run's calls came back with; ``outcomes`` only for the cases that finished."""
 
     outcomes: tuple[CaseOutcome, ...]
@@ -784,6 +784,20 @@ class _Tally:
     @property
     def unanswered(self) -> int:
         return sum(o.kind is OutcomeKind.unanswered for o in self.outcomes)
+
+    @property
+    def inconclusive(self) -> bool:
+        """K5 scores nothing from a run that timed out or left too many cases unanswered.
+
+        Too many is more than :data:`MAX_UNANSWERED`.
+        """
+        return self.timed_out or self.unanswered > MAX_UNANSWERED
+
+    @property
+    def cost_usd(self) -> float | None:
+        """The sum over the priced calls; None when no call was priced."""
+        costs = [meta.cost_usd for meta in self.metas if meta.cost_usd is not None]
+        return sum(costs) if costs else None
 
 
 async def run_calibration(
@@ -826,7 +840,7 @@ async def run_calibration(
     )
     if not claimed:
         return CalibrationResult(record=await _read(ledger, identity), ran=False)
-    tally = await _score(
+    tally = await score_cases(
         [case for case in cases if case_exclusion(case, settings) is None],
         settings=settings, model_call=model_call, claim_check=claim_check,
         wall_time_limit_s=wall_time_limit_s, retry_delay_s=retry_delay_s,
@@ -934,7 +948,7 @@ def _running_record(
     )
 
 
-async def _score(
+async def score_cases(
     cases: Sequence[EvalCase],
     *,
     settings: AdjudicatorSettings,
@@ -942,7 +956,7 @@ async def _score(
     claim_check: ClaimCheck,
     wall_time_limit_s: float,
     retry_delay_s: float,
-) -> _Tally:
+) -> ScoredCases:
     """Every case through the adjudicator, :data:`CALLS_IN_FLIGHT` at a time, within the wall time."""
     in_flight = asyncio.Semaphore(CALLS_IN_FLIGHT)
     outcomes: list[CaseOutcome] = []
@@ -962,7 +976,7 @@ async def _score(
                 group.create_task(score(case))
     except TimeoutError:
         timed_out = True
-    return _Tally(tuple(outcomes), tuple(metas), timed_out, time.monotonic() - started)
+    return ScoredCases(tuple(outcomes), tuple(metas), timed_out, time.monotonic() - started)
 
 
 async def _score_case(
@@ -994,21 +1008,20 @@ async def _score_case(
 
 
 def _ended(
-    running: CalibrationRecord, tally: _Tally, *, member_min: int, now: datetime,
+    running: CalibrationRecord, tally: ScoredCases, *, member_min: int, now: datetime,
 ) -> CalibrationRecord:
     """*running* rewritten with the run's measures and the state K5 assigns them.
 
     An inconclusive run counts toward a stall; a scored one clears the count.
     """
-    costs = [meta.cost_usd for meta in tally.metas if meta.cost_usd is not None]
     measured = dataclasses.replace(
         running,
         unanswered=tally.unanswered,
         resolved_models=tuple(sorted({m.resolved_model for m in tally.metas if m.resolved_model})),
-        cost_usd=sum(costs) if costs else None,
+        cost_usd=tally.cost_usd,
         wall_time_s=tally.wall_time_s,
     )
-    if tally.timed_out or tally.unanswered > MAX_UNANSWERED:
+    if tally.inconclusive:
         return _counted_toward_stall(
             dataclasses.replace(measured, state=CalibrationState.INCONCLUSIVE), now,
         )

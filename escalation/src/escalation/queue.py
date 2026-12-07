@@ -1472,6 +1472,8 @@ class EscalationQueue:
         recut: bool = False,
         outcome: ResolveOutcome | None = None,
         ruled_by_human: bool | None = None,
+        children: dict[str, dict] | None = None,
+        superseded_by: list[int] | None = None,
     ) -> Escalation | None:
         """Update an escalation's status to resolved or dismissed.
 
@@ -1489,6 +1491,14 @@ class EscalationQueue:
         path, and not propagated through the member cascade.  Legality is the
         caller's job: ``escalation/action_effects.py::effect_for`` is the
         authority ``escalation/server.py::resolve_issue`` consults first.
+
+        ``children`` / ``superseded_by`` (task 8145): an abandon's
+        cancel-with-children decisions, in their wire form, stamped like
+        ``granted_files`` when not ``None``: on the applied path only, never
+        on the already-terminal path, and not propagated through the member
+        cascade. The archived head is the record the harness's abandon reads
+        them from (plans/cancel-with-children-prd.md §4.12 step 3); shape
+        validation is the caller's, ``escalation/server.py::resolve_issue``.
 
         ``recut`` (task 5516): qualifies a ``'restart'`` resolution — the next
         dispatch re-cuts the task fresh off main.  Any other pairing
@@ -1658,6 +1668,10 @@ class EscalationQueue:
                 esc.ruled_by_human = ruled_by_human
             if granted_files is not None:
                 esc.granted_files = granted_files
+            if children is not None:
+                esc.children = children
+            if superseded_by is not None:
+                esc.superseded_by = superseded_by
             if resolution_action is not None:
                 esc.resolution_action = resolution_action
             esc.recut = recut

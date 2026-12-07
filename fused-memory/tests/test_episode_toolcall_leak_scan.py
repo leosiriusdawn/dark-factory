@@ -24,6 +24,7 @@ import pytest_asyncio
 from _fm_falkor_live import FALKOR_HOST, FALKOR_PORT, falkor_skipif, unique_graph_name
 from _graph_access_fake import FakeGraphAccess, HangingRawGraph
 from falkordb.asyncio import FalkorDB
+from shared.testing_virtual_clock import virtual_clock_test
 
 from fused_memory.backends.episode_toolcall_leak_scan import (
     EpisodeToolcallLeak,
@@ -33,7 +34,6 @@ from fused_memory.backends.episode_toolcall_leak_scan import (
 from fused_memory.backends.graph_access import BudgetedGraph
 from fused_memory.backends.graphiti_client import IncompleteEnumerationError
 from fused_memory.backends.paged_read import INCOMPLETE_SHORT_READ, RESULTSET_SIZE
-from fused_memory.services.memory_service import MemoryService
 from fused_memory.utils.toolcall_xml_leak import PREFILTER_NEEDLES, find_toolcall_xml_leak
 
 GROUP = 'dark_factory'
@@ -102,8 +102,8 @@ class EpisodeGraphDouble:
         return [call for call in self.calls if 'count(*)' not in call[0]]
 
 
-def _handle(raw: Any, **budgets: float) -> Any:
-    return FakeGraphAccess({GROUP: raw}, **budgets).graph(GROUP)
+def _handle(raw: Any) -> Any:
+    return FakeGraphAccess({GROUP: raw}).graph(GROUP)
 
 
 async def _scan(raw: Any, **kwargs: Any) -> EpisodeToolcallLeakScan:
@@ -212,9 +212,10 @@ class TestPopulationDenominator:
 
 
 class TestFailsLoud:
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_a_read_that_never_answers_raises_timeout(self) -> None:
-        handle = _handle(HangingRawGraph(), read_budget_s=0.05, write_budget_s=0.05)
+        access = FakeGraphAccess({GROUP: HangingRawGraph()}, read_budget_s=0.05, write_budget_s=0.05)
+        handle = access.graph(GROUP)
 
         with pytest.raises(TimeoutError):
             await read_episode_toolcall_leaks(handle, group_id=GROUP)
@@ -290,12 +291,12 @@ class TestGraphitiBackendScan:
 class TestMemoryServiceScan:
     @pytest.mark.asyncio
     async def test_delegates_to_the_graphiti_backend_for_the_project(
-        self, mock_config, make_backend,
+        self, mock_config, make_backend, build_memory_service,
     ) -> None:
         double = EpisodeGraphDouble(rows=_leak_rows(), population=30)
-        service = MemoryService(mock_config)
-        service.graphiti = make_backend(
-            mock_config, graph_access=FakeGraphAccess({GROUP: double}),
+        service = build_memory_service(
+            mock_config,
+            graphiti=make_backend(mock_config, graph_access=FakeGraphAccess({GROUP: double})),
         )
 
         scan = await service.scan_episode_toolcall_leaks(project_id=GROUP)

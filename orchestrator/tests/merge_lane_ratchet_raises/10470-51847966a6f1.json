@@ -1,0 +1,24 @@
+{
+  "task_id": "10470",
+  "reason": "Review amendment: the dependency-landing disclosure in done_provenance.note now names the attributing dependency's actual evidence (declared files touched vs declared checks made true), one conditional expression; net-additive, not a failed refactor",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/landing_evidence.py",
+      "baseline": 210,
+      "current": 211
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/landing_evidence.py::_dependency_disclosure",
+      "baseline": 2,
+      "current": 3
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5830,
+      "current": 5831
+    }
+  ]
+}

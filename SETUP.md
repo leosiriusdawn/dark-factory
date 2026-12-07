@@ -61,7 +61,7 @@ The script is idempotent (safe to re-run) and self-reports each step with
 5. **Orchestrator systemd units + watchdog** — see the **Known gap** callout immediately below; this step is the one you must edit for your own project set.
 7. **Dashboard systemd units** — renders and enables `dark-factory-dashboard` + its watchdog timer (installed, not started — see §7).
    - **7a. Client-feed publisher unit template** — renders `scripts/client-feed.service.template` into `~/.config/systemd/user/client-feed@.service` and enables nothing. An instance is per client project and is enabled by hand; see `OPERATIONS.md` §"Client feed". To install or refresh only this unit later, use the targeted `scripts/render_systemd_unit.py` command given there rather than re-running the whole script, which restarts fused-memory whenever `fused-memory/.env` exists.
-   - **7b. Expected user timers** — runs `scripts/user_timers.py arm`, which runs the installer of each nightly-ladder timer and of the load sampler that is not already armed (some installers kick one immediate run) and leaves masked ones alone. The timers and why each is expected: `OPERATIONS.md` §12 "The nightly ladder".
+   - **7b. Expected user timers** — runs `scripts/user_timers.py arm`, which runs the installer of each nightly-ladder timer, of the load sampler and of the ten-minute declared-files remap that is not already armed (some installers kick one immediate run) and leaves masked ones alone. The timers and why each is expected: `OPERATIONS.md` §12 "The nightly ladder".
 8. **Claude Code skill symlinks** — wires the in-repo `skills/` into your Claude Code install. Covered in full in §8 below.
 9. **Git hooks** — runs `hooks/setup.sh`, which points `core.hooksPath` at `hooks/` (pre-commit, pre-merge-commit), then `python3 scripts/merge_lane_ratchet_merge.py install`, which writes dark-factory's own merge driver for the ratchet baseline (`merge.ratchet-baseline.driver`, named by `.gitattributes`) into the repo's `.git/config`. Without the driver a merge of two branches that both moved the baseline conflicts instead of composing.
 10. **Manual steps reminder** — printed only, for migrating data from another host (`export-data.sh`/`import-data.sh`); irrelevant on a genuinely fresh install.
@@ -317,8 +317,8 @@ completes one of them fully:
 2. **`~/.claude/skills/<name>/` symlinks** — the newer, self-contained Skill
    directory mechanism (a `SKILL.md` plus `references/`/`scripts/` living
    together in one folder, matched as a directory rather than a single
-   file). `setup-host.sh` wires exactly four this way: `factory-init`,
-   `prd`, `hotspot-survey`, `review-all`.
+   file). `setup-host.sh` §8 wires these this way: `factory-init`,
+   `prd`, `hotspot-survey`, `review-all`, `cancel-with-children`.
 
 Both are idempotent `ln -sfn` symlinks back into this repo's `skills/`
 directory, so a `git pull` here is picked up immediately — no re-run needed
@@ -329,11 +329,12 @@ all — `escalation-watcher-auto` and `unblock-auto` are sub-agent-only,
 launched internally by the orchestrator and by `/escalation-watcher`
 respectively.
 
-Confirm the wiring landed:
+Confirm the wiring landed, from the checkout root. The second line lists
+every skill directory linked into this checkout:
 
 ```bash
 ls -la ~/.claude/commands/ | grep -E 'orchestrate|review|unblock|reflect|merge-queue'
-ls -la ~/.claude/skills/ | grep -E 'factory-init|prd|hotspot-survey|review-all'
+ls -la ~/.claude/skills/ | grep -F -- "-> $PWD/skills/"
 ```
 
 ## 9. Onboard your first project — `/factory-init`
@@ -534,6 +535,21 @@ unknown key, a duplicated key or an empty document rather than reading fewer
 hosts. Anchors and merge keys (`<<: *anchor`) work as in plain YAML, so hosts
 can share a project block and override single keys.
 
+**A host may waive a requirement it is ruled exempt from.** Its optional
+`waived` map takes a requirement id to a one-line reason citing the ruling
+(who ruled, when, and where it is recorded). The parser refuses a blank or
+multi-line reason at every load, an orchestrator start included.
+`check_verify_host.py` and the provisioning script's render refuse an id that
+names no contract requirement. The checker then reports that row's `fail` as
+`waived`, with the reason and what it observed. A waiver never turns an `ok`
+or a `warn` into `waived`, never hides another row's `fail`, and never covers
+a row whose host went unobserved: that row still fails.
+
+Add `waived` to the roster only once every orchestrator on this workstation
+runs a commit whose parser knows the key. An older one refuses the whole
+roster, so its next start or reload fails.
+`scripts/orchestrator-watchdog.py --report` shows which commit each runs.
+
 **The orchestrator reads it at start.** Each orchestrator takes its own
 project's hosts, keyed on `fused_memory.project_id`, as its runner list
 (`orchestrator/src/orchestrator/config.py::load_config`):
@@ -620,7 +636,15 @@ project's hosts, keyed on `fused_memory.project_id`, as its runner list
   verify runs in the dispatcher's own immutable gate checkout rather than in
   whatever the shared tree holds; with `ORCH_GATE_BIN` unset the wrapper runs
   the shared tree exactly as before. A wrapper that ignores the variable is
-  caught by the handshake (below) and benches the host. The provisioning
+  caught by the handshake (below) and benches the host. A verify
+  (`verify-merge` / `verify-task`) also carries
+  `ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS=<v>` in that `env` prefix when the
+  runner's entry (the host's roster entry, or an inline `verify_runners`
+  entry) sets `watchdog_heartbeat_timeout_secs`. Because
+  `wrapper_env` entries render as `:-` defaults, the dispatched value wins;
+  with the key unset the wrapper's default applies, else the code's derived
+  value (`orchestrator/src/orchestrator/verify_cancel.py::WATCHDOG_HEARTBEAT_TIMEOUT_SECS`).
+  The provisioning
   script's `wrapper` step installs the render atomically and probes it with
   `ORCH_GATE_BIN=/bin/echo`; a hand-written wrapper from before the template
   is brought onto the contract in place by
@@ -694,8 +718,10 @@ scripts/deploy/check_verify_host.py <host> [--roster FILE] [--json]
 It observes this workstation (the reference a host is held to: time zone,
 locale, uv and node versions) and then the host, over the dispatcher's own
 ssh options, and prints one row per contract requirement: `requirement`,
-`verdict` (`ok`, `fail` or `warn`), `observed` and `needed`. It exits 0 iff
-no row fails, 1 when one does, and 2 on a usage or roster error. Its
+`verdict` (`ok`, `fail`, `warn` or `waived`), `observed` and `needed`. A
+`waived` row failed a requirement the host's roster entry waives, and does not
+fail the check. It exits 0 iff no row fails, 1 when one does, and 2 on a usage
+or roster error. Its
 `network` row is `RemoteRunner.health()`'s `ssh <host> true` under the same
 options, so it fails fast on an unreachable host where a hand-run ssh
 without `ConnectTimeout`/`ServerAlive*` would hang. Its `wrapper` row runs
@@ -912,8 +938,9 @@ throughput-and-paging basis rather than a corruption one.
 
 The recorded **cost** of "no", which lands *once a runner is registered*
 and not before: dark_factory sets a `verify_cold_preprovision_command`
-(`uv sync --all-packages && npm ci …`), and `verify.py`'s
-`_PREPROVISION_DONE` memo is in-process with a 5-minute TTL, so every
+(`uv sync --all-packages && npm ci …`), and
+`orchestrator/src/orchestrator/verify_preprovision_coalescer.py::PreprovisionCoalescer`
+remembers a provision only in-process, so every
 stateless `ssh host orchestrator verify-merge …` dispatch pays that
 install cold. **Revisit path:**
 after measuring that cost over its own 14-day window, and only by
@@ -954,6 +981,10 @@ verify_runners:
                                       # Default: the sibling `dark-factory-gate` of
                                       # df_checkout_path. Restart-tier.
     enabled: true
+    watchdog_heartbeat_timeout_secs: <seconds>  # optional; sent with every verify as
+                                      # ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS, winning over
+                                      # the host wrapper's default. At least two heartbeat
+                                      # periods. Unset sends nothing.
 verify_drift_check_every_n_lands: 20   # companion setting: periodic remote/local
                                         # verdict cross-check cadence
 ```
@@ -970,6 +1001,7 @@ verify_runners:
     df_checkout_path: /home/<user>/src/dark-factory
     gate_checkouts_path: /home/<user>/src/dark-factory-gate
     enabled: true
+    # watchdog_heartbeat_timeout_secs: 90
 verify_drift_check_every_n_lands: 20
 ```
 

@@ -21,6 +21,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import pytest
+from df_pytest_child_env import workspace_child_env
 
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.memory_metadata import SUPERSEDED_BY_METADATA_KEY
@@ -40,6 +41,8 @@ from fused_memory.reconciliation.consolidation_auto import (
     shared_category,
 )
 from fused_memory.topic_slug import TOPIC_SLUG_MAX_LEN
+
+pytestmark = pytest.mark.medium
 
 #: The topic every predicate fixture proposes unless a test says otherwise.
 TOPIC = 'memory-consolidation'
@@ -221,7 +224,8 @@ class TestImportLeafAndSingleHomes:
     @staticmethod
     def _probe(body: str):
         return subprocess.run(
-            [sys.executable, '-c', body], capture_output=True, text=True, timeout=300,
+            [sys.executable, '-c', body],
+            capture_output=True, text=True, timeout=300, env=workspace_child_env(),
         )
 
     def test_module_imports_stay_leaf(self):

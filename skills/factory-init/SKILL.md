@@ -17,7 +17,7 @@ Hold this end-state in mind; every stage moves toward it:
 2. The target is a git repo (the orchestrator branches task worktrees from `main` — no repo, no worktrees).
 3. A canonical `project_id` is chosen — lowercase, **no hyphens** — and pinned where the directory name would otherwise disagree with it.
 4. A unique escalation port is chosen and recorded.
-5. The target repo contains `dark-factory-orchestrator.yaml`, `.mcp.json`, `.envrc`, a `.gitignore` covering orchestrator scratch dirs, a `.claude/settings.json` with the `BASH_MAX_TIMEOUT_MS` env (escalation-watcher waits need it), and (where needed) a `CLAUDE.md` project_id pin.
+5. The target repo contains `dark-factory-orchestrator.yaml` (pinning `sandbox: {enabled: true, backend: landlock}`), `.mcp.json`, `.envrc`, a `.gitignore` covering orchestrator scratch dirs, a `.claude/settings.json` with the `BASH_MAX_TIMEOUT_MS` env (escalation-watcher waits need it), and (where needed) a `CLAUDE.md` project_id pin.
 6. The project root is registered in `DASHBOARD_KNOWN_PROJECT_ROOTS` (reconciliation, restarted + verified — **before any task is queued**).
 7. The right next step is launched: existing code → `/spawn /review-briefing` then `/spawn /review` then *offer* `/spawn /prd`; greenfield → a goals discussion, then `/spawn /prd` run 1–5× serially to queue the first task batch.
 
@@ -66,7 +66,7 @@ It reads the known project roots (from the live fused-memory unit and `/home/leo
 
 Exact templates, the verify-command cookbook, and merge-don't-clobber guidance live in **`references/config-templates.md`** — read it before writing. In brief, create/merge in the target repo:
 
-- **`dark-factory-orchestrator.yaml`** — `project_root`, `fused_memory{project_id, url: http://127.0.0.1:8002}`, `escalation{queue_dir: data/escalations, port: <chosen>}`, a `git` block, and `test_command`/`lint_command`/`type_check_command` matched to the detected stack. Detect the stack from the repo (pyproject → pytest/mypy/ruff; Cargo.toml → cargo; package.json → npm/eslint/tsc) and **confirm the commands with the user** — especially when a linter or type-checker isn't configured. Prefer a documented no-op (`"true"`) over a command that will always fail, and say why in a comment.
+- **`dark-factory-orchestrator.yaml`** — `project_root`, `fused_memory{project_id, url: http://127.0.0.1:8002}`, `escalation{queue_dir: data/escalations, port: <chosen>}`, **`sandbox{enabled: true, backend: landlock}` (REQUIRED, never optional)**, a `git` block, and `test_command`/`lint_command`/`type_check_command` matched to the detected stack. The sandbox block is required because `defaults.yaml` ships `enabled: false`: omit it and implementer/debugger/simple_task run unconfined, which is how scoping-intake ran 1,792 sandboxed-role invocations unconfined (gate 12857). Copy the block from `references/config-templates.md`. Detect the stack from the repo (pyproject → pytest/mypy/ruff; Cargo.toml → cargo; package.json → npm/eslint/tsc) and **confirm the commands with the user** — especially when a linter or type-checker isn't configured. Prefer a documented no-op (`"true"`) over a command that will always fail, and say why in a comment.
 - **`.mcp.json`** — `fused-memory` → `8002`, `escalation` → the chosen port. The escalation URL **must** match `dark-factory-orchestrator.yaml` so interactive sessions and the orchestrator share one server. Add `playwright` if the project has a browser surface.
 - **`.envrc`** — `export ORCH_CONFIG_PATH="<absolute path to dark-factory-orchestrator.yaml>"`. direnv may not be installed (don't auto-install — offer it); without direnv this file is inert and the orchestrator needs `--config` explicitly.
 - **`.gitignore`** — ensure `.worktrees/`, `.task/`, `.taskmaster/`, `data/escalations/`, `data/queue/`, and `data/reconciliation/` are ignored. `.task/` is critical: if it ever lands on `main` it contaminates every future worktree. `data/queue/` and `data/reconciliation/` hold the managed fused-memory server's runtime SQLite state (write_queue.db, reconciliation.db, tickets.db); if tracked, that state dirties the tree on every write, tripping the startup dirty-tree-guard and poisoning warm-lane GC (task 2439). Merge into any existing `.gitignore` rather than overwriting.
@@ -81,6 +81,14 @@ cd <dark-factory> && uv run --project orchestrator orchestrator status --config 
 ```
 
 Expect "No tasks found." (or an empty tree) — *not* a config error. This confirms the YAML parses and satisfies the loader before you touch the shared service.
+
+Then the **required** sandbox check, also from the dark-factory repo. The loader accepts a config with no sandbox block, so the status check above cannot catch one:
+
+```bash
+cd <dark-factory> && uv run --project orchestrator python -c 'import sys, yaml; b = yaml.safe_load(open(sys.argv[1])).get("sandbox"); sys.exit(0 if b == {"enabled": True, "backend": "landlock"} else f"sandbox block is {b!r}")' <target>/dark-factory-orchestrator.yaml
+```
+
+Expect exit 0 and no output. A non-zero exit prints the block it found: fix the config before Stage 6.
 
 ## Stage 6 — Register with dark-factory's shared services
 
@@ -134,5 +142,6 @@ Surface these as options once the core onboarding is done; don't do them unpromp
 - **curl is broken on this host** — use python `urllib` for all HTTP probes.
 - **Hyphen → underscore** — pin the canonical id in CLAUDE.md whenever the directory name has a hyphen.
 - **`.task/` contamination** — must be gitignored; never let it reach `main`.
+- **Unconfined sandboxed roles** — `dark-factory-orchestrator.yaml` must pin `sandbox: {enabled: true, backend: landlock}`; `defaults.yaml` ships it off, so a missing or trimmed block runs implementer/debugger/simple_task unconfined (gate 12857).
 - **No global `--config` default** — the orchestrator refuses to run without `--config`/`ORCH_CONFIG_PATH`; that's a safety feature (it once ran 12h on the wrong project). The `.envrc` is the ergonomic fix.
 - **venv-in-worktree (Python)** — a project editable-installed into a local `venv/` won't have that env inside a task worktree (it's gitignored), so bare `pytest`/`mypy` verify commands fail there. Flag this and propose a worktree-safe strategy (a `verify.sh` that provisions a per-worktree env, or `uv run`) — don't ship verify commands that silently can't work under the orchestrator.

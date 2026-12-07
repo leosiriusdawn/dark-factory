@@ -45,12 +45,14 @@ from graphiti_core.llm_client import LLMClient
 if str(REPO_ROOT := Path(__file__).resolve().parents[2]) not in sys.path:
     sys.path.append(str(REPO_ROOT))
 
+from df_pytest_cost_class import arm_cost_class_enforcement
 from df_pytest_isolation import (
     arm_leaked_drain_process_guard,
     arm_test_root_isolation,
     arm_usage_gate_sweep_confinement,
     reject_unsafe_basetemp,
 )
+from df_verify_cache_plugin import arm_verify_cache_plugin
 
 # Make this file's directory importable by test modules so
 # `from _fm_helpers import ...` resolves regardless of whether pytest
@@ -126,6 +128,8 @@ def pytest_configure(config):
     """
     reject_unsafe_basetemp(config)
     arm_test_root_isolation(config)
+    arm_cost_class_enforcement(config)
+    arm_verify_cache_plugin(config)
     arm_leaked_drain_process_guard(config)
     from _fm_httpx_leaks import track_async_httpx_clients
     from shared import usage_gate
@@ -641,22 +645,63 @@ def make_backend():
 
 
 @pytest.fixture
+def build_memory_service(make_backend):
+    """Factory fixture: the one way a test builds a real ``MemoryService``.
+
+    Returns ``_factory(config, *, graphiti=None, mem0=None, write_journal=None,
+    known_projects=None, taskmaster=None, planned_registry=None, **optional)``.
+    Defaults: ``graphiti`` is ``make_backend(config)``; ``mem0`` is the lazy
+    config-built ``Mem0Backend``; ``write_journal`` is an
+    ``AsyncMock(spec=WriteJournal)``; ``known_projects`` is ``{}``;
+    ``taskmaster`` and ``planned_registry`` are unwired.  ``**optional``
+    forwards ``recon_journal``, ``recon_ledger``, ``mem0_retry_policy`` and
+    ``queue_clock``.  It never calls ``initialize()``.  A test that asserts
+    journaling passes a real ``WriteJournal`` over ``tmp_path``, as
+    ``tests/test_journaling_integration.py``'s ``write_journal`` fixture does.
+    """
+    from fused_memory.services.memory_service import MemoryService
+    from fused_memory.services.write_journal import WriteJournal
+
+    def _factory(
+        config,
+        *,
+        graphiti=None,
+        mem0=None,
+        write_journal=None,
+        known_projects=None,
+        taskmaster=None,
+        planned_registry=None,
+        **optional,
+    ) -> MemoryService:
+        return MemoryService(
+            config,
+            write_journal=AsyncMock(spec=WriteJournal) if write_journal is None else write_journal,
+            known_projects={} if known_projects is None else known_projects,
+            graphiti=make_backend(config) if graphiti is None else graphiti,
+            mem0=mem0,
+            taskmaster=taskmaster,
+            planned_registry=planned_registry,
+            **optional,
+        )
+
+    return _factory
+
+
+@pytest.fixture
 def make_graph_driver():
     """Factory fixture: returns a callable(graphs) -> a real _MultiTenantFalkorDriver over *graphs*.
 
-    The driver runs over a FalkorDB double whose ``select_graph(name)`` answers
-    ``graphs[name]``; names are the canonical group ids the backend selects.  Pass
-    it as ``make_backend(config, driver=...)`` instead of assigning
-    ``backend._driver._get_graph``.
+    The driver runs over ``fake_falkordb(graphs)``, which answers
+    ``select_graph(name)`` and ``list_graphs()`` from *graphs*; names are the
+    canonical group ids the backend selects.  Pass the driver as
+    ``make_backend(config, driver=...)``.
     """
-    from _graph_access_fake import wired_graph
+    from _graph_access_fake import fake_falkordb
 
     from fused_memory.backends.graphiti_client import _MultiTenantFalkorDriver
 
     def _factory(graphs: Mapping[str, Any]) -> _MultiTenantFalkorDriver:
-        falkor = MagicMock()
-        falkor.select_graph.side_effect = lambda name: wired_graph(graphs, name)
-        return _MultiTenantFalkorDriver(falkor_db=falkor)
+        return _MultiTenantFalkorDriver(falkor_db=fake_falkordb(graphs))
 
     return _factory
 
@@ -720,8 +765,8 @@ def make_backend_over_fake_graphiti():
     ) -> GraphitiBackend:
         backend = GraphitiBackend(config, registered_graph_ids=registered_graph_ids)
         backend.client = fake  # type: ignore[assignment]
-        backend._client_for = MagicMock(return_value=fake)  # type: ignore[method-assign]
-        backend._driver_for = MagicMock(return_value=None)  # type: ignore[method-assign]
+        backend._client_for = MagicMock(return_value=fake)  # type: ignore[method-assign]  # debt: task 12925
+        backend._driver_for = MagicMock(return_value=None)  # type: ignore[method-assign]  # debt: task 12925
         install_identity_mocks(backend)  # type: ignore[arg-type]
         return backend
 
@@ -833,7 +878,7 @@ def make_fake_maintenance_service():
     """Factory fixture: returns a callable(mock_cfg, mock_service) -> async context manager."""
     def _factory(mock_cfg, mock_service):
         @asynccontextmanager
-        async def fake(config_path=None, *, config=None, open_as=None):
+        async def fake(config_path=None, *, config=None, open_as=None, recon_ledger=None):
             yield mock_cfg, mock_service
 
         return fake

@@ -16,9 +16,9 @@ from cli_subprocess_timeout import cli_timeout_from_env
 from orchestrator.config import GitConfig, OrchestratorConfig, VerifyCgroupMemoryConfig
 from orchestrator.verify_host_roster_file import load_roster
 from orchestrator.verify_runner import GIT_PUSH_SSH_CONFIG, REMOTE_TOOL_PATH_PRELUDE
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from verify_host_roster_waived import with_waived
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEPLOY = REPO_ROOT / 'scripts' / 'deploy'
@@ -68,7 +68,10 @@ P_HOST_CONFIG = """
 """
 
 
-def _roster(tmp_path: Path, *, df: str | None = None, p_host_config: str = P_HOST_CONFIG) -> Path:
+def _roster(
+    tmp_path: Path, *, df: str | None = None, p_host_config: str = P_HOST_CONFIG,
+    waived: dict[str, str] | None = None,
+) -> Path:
     df = df if df is not None else str(tmp_path / 'host' / 'df')
     text = f"""\
 hosts:
@@ -91,7 +94,7 @@ hosts:
           project_root: /srv/host/q
 """
     path = tmp_path / 'verify-hosts.yaml'
-    path.write_text(text)
+    path.write_text(with_waived(text, waived) if waived else text)
     return path
 
 
@@ -271,6 +274,17 @@ class TestRenderRefuses:
         roster.write_text('hosts: [unclosed\n')
         assert str(roster) in self._refused(tmp_path, roster)
 
+    def test_a_waiver_naming_no_requirement(self, tmp_path: Path) -> None:
+        message = self._refused(tmp_path, _roster(tmp_path, waived={'memry': 'typo'}))
+        assert all(word in message for word in ('box', 'memry'))
+
+
+def test_the_tracked_example_builds_a_host_spec_for_every_host() -> None:
+    roster = load_roster(REPO_ROOT / 'config' / 'verify-hosts.example.yaml')
+    assert roster.hosts
+    for name in roster.hosts:
+        _contract().HostSpec.from_roster(roster, name)
+
 
 class TestPins:
     def test_the_ssh_options_are_the_dispatchers(self) -> None:
@@ -358,11 +372,12 @@ class Scene:
             'git_user_name': 'Verify Host', 'git_user_email': 'verify@example.invalid',
             'git_version': 'git version 2.43.0', 'bash_version': 'GNU bash, version 5.2.21',
             'flock_version': 'flock from util-linux 2.39.3', 'npm_version': '10.9.9',
+            'sqlite3_version': '3.45.1 2024-01-30',
             'uv_managed_python_313': '/opt/uv/python/cpython-3.13/bin/python3.13',
             'systemd_run_scope_rc': 0, 'linger': 'yes',
             'landlock_abi': 6, 'var_tmp_writable': True,
             'mem_available_kib': 32 * GIB_IN_KIB, 'swap_total_kib': 8 * GIB_IN_KIB,
-            'disk_free_gib': 100, 'sync_write_ms': 2.0,
+            'disk_free_gib': 100, 'sync_write_ms': 2.0, 'kernel_release': '7.0.0-44-generic',
             'checkouts': {root: {'exists': True, 'receive_deny_current_branch': 'updateInstead'} for root in roots},
             'df_orchestrator_executable': True,
             'wrapper_text': self.contract.render_wrapper(self.spec),
@@ -472,8 +487,9 @@ class TestToolchain:
     @pytest.mark.parametrize('change', [
         _set('environment.uv_version', '0.11.5'), _set('environment.node_version', 'v20.11.1'),
         _set('npm_version', None), _set('git_version', None), _set('flock_version', None),
-        _set('bash_version', None), _set('uv_managed_python_313', None),
-    ], ids=['uv_differs', 'node_major_differs', 'no_npm', 'no_git', 'no_flock', 'no_bash', 'no_python_313'])
+        _set('bash_version', None), _set('uv_managed_python_313', None), _set('sqlite3_version', None),
+    ], ids=['uv_differs', 'node_major_differs', 'no_npm', 'no_git', 'no_flock', 'no_bash', 'no_python_313',
+            'no_sqlite3'])
     def test_fails(self, scene: Scene, change: Any) -> None:
         assert scene.changed('toolchain', change) == 'fail'
 
@@ -491,7 +507,8 @@ class TestSystemd:
 class TestKernel:
     @pytest.mark.parametrize('change', [
         _set('landlock_abi', 1), _set('landlock_abi', -1), _set('var_tmp_writable', False),
-    ], ids=['landlock_abi_1', 'no_landlock', 'var_tmp_read_only'])
+        _set('kernel_release', '6.8.0-155-generic'), _set('kernel_release', 'unknown'),
+    ], ids=['landlock_abi_1', 'no_landlock', 'var_tmp_read_only', 'kernel_6_8', 'kernel_unparsed'])
     def test_fails(self, scene: Scene, change: Any) -> None:
         assert scene.changed('kernel', change) == 'fail'
 
@@ -500,6 +517,11 @@ class TestKernel:
         assert scene.changed('kernel', _set('landlock_abi', minimum - 1)) == 'fail'
         assert scene.changed('kernel', _set('landlock_abi', minimum)) == 'ok'
         assert f'Landlock ABI {minimum}' in scene.verdict('kernel').needed
+
+    def test_the_kernel_floor_is_inclusive(self, scene: Scene) -> None:
+        floor = '.'.join(map(str, scene.contract.MIN_KERNEL))
+        assert scene.changed('kernel', _set('kernel_release', f'{floor}.0-1-generic')) == 'ok'
+        assert f'kernel {floor} or newer' in scene.verdict('kernel').needed
 
 
 class TestMemory:
@@ -571,3 +593,83 @@ class TestPerHostYaml:
 class TestNoCredentials:
     def test_an_agent_credential_file_fails(self, scene: Scene) -> None:
         assert scene.changed('no_credentials', _set('credentials_present', True)) == 'fail'
+
+
+MEMORY_WAIVER = "ruled 2026-11-28 (esc-1), the operator's laptop"
+MEMORY_WAIVED = {'memory': MEMORY_WAIVER}
+WAIVED_ROSTER = with_waived(VERDICT_ROSTER, MEMORY_WAIVED)
+EVERY_HOST_ROW_FAILING = {
+    'os_and_user': _set('uid', 0),
+    'time_zone_and_locale': _set('environment.time_zone', 'UTC'),
+    'toolchain': _set('npm_version', None),
+    'systemd': _set('linger', 'no'),
+    'kernel': _set('var_tmp_writable', False),
+    'memory': _set('mem_available_kib', 19 * GIB_IN_KIB),
+    'disk': _set('disk_free_gib', 49),
+    'checkouts': _set('df_orchestrator_executable', False),
+    'wrapper': _set('wrapper_probe_stdout', 'usage: orchestrator'),
+    'per_host_yaml': _set('configs', {}),
+    'no_credentials': _set('credentials_present', True),
+}
+
+
+def _scene_in(tmp_path: Path, subdir: str, roster_text: str) -> Scene:
+    directory = tmp_path / subdir
+    directory.mkdir()
+    return Scene(directory, roster_text)
+
+
+class TestWaivers:
+    def test_a_waived_failing_row_reports_waived_with_its_reason_and_what_it_observed(self, tmp_path: Path) -> None:
+        short_of_memory = _set('mem_available_kib', 19 * GIB_IN_KIB)
+        verdicts = {}
+        for subdir, roster_text in (('plain', VERDICT_ROSTER), ('waived', WAIVED_ROSTER)):
+            scene = _scene_in(tmp_path, subdir, roster_text)
+            facts = scene.baseline()
+            short_of_memory(facts)
+            verdicts[subdir] = scene.verdict('memory', scene.observation(facts))
+        plain, waived = verdicts['plain'], verdicts['waived']
+        assert plain.verdict == 'fail'
+        assert plain.waiver_reason is None
+        assert waived.verdict == 'waived'
+        assert waived.waiver_reason == MEMORY_WAIVER
+        assert (waived.observed, waived.needed) == (plain.observed, plain.needed)
+
+    def test_a_waived_row_that_passes_stays_ok_without_a_reason(self, tmp_path: Path) -> None:
+        verdict = Scene(tmp_path, WAIVED_ROSTER).verdict('memory')
+        assert (verdict.verdict, verdict.waiver_reason) == ('ok', None)
+
+    def test_a_waived_row_that_warns_stays_warn(self, tmp_path: Path) -> None:
+        verdict = Scene(tmp_path, with_waived(UNSTATED_ROSTER, MEMORY_WAIVED)).verdict('memory')
+        assert (verdict.verdict, verdict.waiver_reason) == ('warn', None)
+
+    def test_with_every_row_failing_only_the_waived_row_turns_waived(self, tmp_path: Path) -> None:
+        scene = Scene(tmp_path, WAIVED_ROSTER)
+        facts = scene.baseline()
+        for change in EVERY_HOST_ROW_FAILING.values():
+            change(facts)
+        observation = scene.observation(facts, reachable=False, detail='timed out')
+        verdicts = {row.id: scene.verdict(row.id, observation) for row in scene.contract.REQUIREMENTS}
+        assert {row_id: verdict.verdict for row_id, verdict in verdicts.items()} == {
+            **dict.fromkeys(TABLE_IDS, 'fail'), 'memory': 'waived',
+        }
+        reasons = {row_id: verdict.waiver_reason for row_id, verdict in verdicts.items() if verdict.waiver_reason}
+        assert reasons == MEMORY_WAIVED
+
+    def test_a_waived_row_on_an_unobserved_host_still_fails(self, tmp_path: Path) -> None:
+        scene = Scene(tmp_path, WAIVED_ROSTER)
+        unobserved = scene.contract.Observation(
+            network=scene.contract.NetworkFacts(reachable=False, host_key_pinned=False, detail='timed out'),
+            host=None, unobserved_reason='the host is unreachable',
+        )
+        verdict = scene.verdict('memory', unobserved)
+        assert (verdict.verdict, verdict.waiver_reason) == ('fail', None)
+        assert verdict.observed == 'not observed: the host is unreachable'
+
+    @pytest.mark.parametrize(('verdict', 'reason'), [('fail', 'a reason'), ('ok', 'a reason'), ('waived', None)])
+    def test_a_verdict_carries_a_reason_exactly_when_it_is_waived(self, verdict: str, reason: str | None) -> None:
+        with pytest.raises(ValueError, match=f'verdict {verdict!r}'):
+            _contract().Verdict(verdict, 'observed', 'needed', reason)
+
+    def test_the_waived_map_reaches_the_host_spec(self, tmp_path: Path) -> None:
+        assert Scene(tmp_path, WAIVED_ROSTER).spec.waived == {'memory': MEMORY_WAIVER}

@@ -502,6 +502,30 @@ async def test_original_is_renamed_only_after_the_redo_is_released(tmp_path: Pat
     ]
 
 
+@pytest.mark.asyncio
+async def test_back_link_lands_before_the_original_is_renamed(tmp_path: Path):
+    f = _make(project_root=tmp_path / 'proj')
+
+    async def _record_update(task_id: str, *, metadata: dict, **_kwargs) -> bool:
+        f.submit_calls.append(('update_task', {'id': task_id, **metadata}))
+        return True
+
+    f.update_task.side_effect = _record_update
+
+    await f.harness._maybe_auto_eval(f.assignment, _make_report())
+
+    assert [
+        (c[0], c[1].get('id'), c[1].get('status'), c[1].get('auto_eval_pair'))
+        for c in f.submit_calls
+        if c[0] != 'submit_task'
+    ] == [
+        ('set_task_status', 'redo-1', 'pending', None),
+        ('update_task', 'orig-task', None, 'redo-1'),
+        ('rename_worktree', None, None, None),
+    ]
+    assert f.submit_calls[0][0] == 'submit_task'
+
+
 def _rejecting_flip(f: _Fixture, *, cancel_raises: Exception | None = None) -> None:
     """Make the redo's pending flip raise; optionally make its cancel raise too."""
     async def _set_task_status(task_id: str, status: str) -> None:

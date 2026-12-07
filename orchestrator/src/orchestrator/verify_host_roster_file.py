@@ -59,7 +59,9 @@ class RosterHost(_Frozen):
     df_checkout_path: str
     gate_checkouts_path: str | None = None
     enabled: bool = True
+    watchdog_heartbeat_timeout_secs: float | None = None
     wrapper_env: dict[str, str] = {}
+    waived: dict[str, str] = {}
     projects: dict[str, RosterProject]
 
     @field_validator('wrapper_env')
@@ -69,6 +71,17 @@ class RosterHost(_Frozen):
         if bad:
             raise ValueError(f'wrapper_env names must be shell identifiers, got {bad}')
         return wrapper_env
+
+    @field_validator('waived')
+    @classmethod
+    def _reasons_are_one_non_blank_line(cls, waived: dict[str, str]) -> dict[str, str]:
+        bad = sorted(
+            requirement_id for requirement_id, reason in waived.items()
+            if not reason.strip() or '\n' in reason or '\r' in reason
+        )
+        if bad:
+            raise ValueError(f'waived reasons must be one non-blank line, got a bad reason for {bad}')
+        return waived
 
 
 @dataclass(frozen=True)
@@ -84,6 +97,7 @@ class RosterRunner:
     enabled: bool
     task_slots: int | None
     trust: Trust
+    watchdog_heartbeat_timeout_secs: float | None = None
 
 
 class Roster(_Frozen):
@@ -126,6 +140,7 @@ def _runner(name: str, host: RosterHost, project: RosterProject) -> RosterRunner
         enabled=host.enabled,
         task_slots=project.task_slots,
         trust=project.trust,
+        watchdog_heartbeat_timeout_secs=host.watchdog_heartbeat_timeout_secs,
     )
 
 

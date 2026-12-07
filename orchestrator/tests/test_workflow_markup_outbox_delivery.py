@@ -37,6 +37,8 @@ from orchestrator.agents.roles import SIMPLE_TASK
 from orchestrator.artifacts import MARKUP_OUTBOX, TaskArtifacts
 from orchestrator.mcp import markup_outbox, plan_tools
 
+pytestmark = pytest.mark.medium
+
 LEAKED = 'a decision ' + closer('decision') + param_opener('rationale') + 'swallowed'
 
 

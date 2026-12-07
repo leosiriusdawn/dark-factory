@@ -25,6 +25,8 @@ from _git_fixtures import seed_repo
 from orchestrator import substrate_gate as gate
 from orchestrator.slot_lease import SlotLease
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Shared scaffolding (pre-1)
 # ---------------------------------------------------------------------------
@@ -1119,6 +1121,7 @@ def _make_mock_workflow():
         review_cycles=0,
     )
     wf._steward = None
+    wf.artifacts = None
     return wf
 
 

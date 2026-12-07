@@ -11,14 +11,16 @@ endpoint-selection variable (``AGENT_ENDPOINT_VARS``: the endpoint and its
 client key) and no Python-environment selection (``shared.python_env``); an
 endpoint reaches a child only through its caller's overrides. A target
 project's verify or offline-lane child inherits every credential except the
-``CLAUDE_OAUTH_TOKEN_*`` account pool (``without_account_pool``). Operator
-view: ``OPERATIONS.md``.
+``CLAUDE_OAUTH_TOKEN_*`` account pool (``without_account_pool``). A report
+that echoes env maps masks every secret-named value, at any depth
+(``redact_secret_env_values``). Operator view: ``OPERATIONS.md``.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from collections.abc import Set as AbstractSet
+from typing import Any
 
 from shared.python_env import without_python_env_selection
 
@@ -30,6 +32,7 @@ __all__ = [
     'POOL_TOKEN_PREFIX',
     'agent_subprocess_env',
     'is_secret_env_name',
+    'redact_secret_env_values',
     'secret_env_values',
     'without_account_pool',
 ]
@@ -81,3 +84,12 @@ def agent_subprocess_env(
 
 def secret_env_values(environ: Mapping[str, str]) -> dict[str, str]:
     return {name: value for name, value in environ.items() if value and is_secret_env_name(name)}
+
+
+def redact_secret_env_values(value: Any) -> Any:
+    if not isinstance(value, Mapping):
+        return value
+    return {
+        name: f'<redacted:{name}>' if is_secret_env_name(str(name)) else redact_secret_env_values(item)
+        for name, item in value.items()
+    }

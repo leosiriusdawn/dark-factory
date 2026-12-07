@@ -1,4 +1,5 @@
-"""`orchestrator verify-cache audit-run`: the merge role's module test legs, uncached, failures module-qualified (task 5655).
+"""`orchestrator verify-cache audit-run`: the merge role's module test, lint and type legs, uncached, failures
+module-qualified (tasks 5655, 9094).
 
 Fixtures are kept MODULE-LOCAL (not conftest.py) for the reason stated in
 test_config_verify_admission_reload.py. conftest's autouse ``_isolate_orch_config``
@@ -10,6 +11,7 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import re
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,13 +22,22 @@ from _poll_responsive import poll_responsive
 from click.testing import CliRunner
 from shared.proc_group import pid_running
 
+from orchestrator import verify_evidence
 from orchestrator.cli import main
 from orchestrator.config import OrchestratorConfig, load_config
-from orchestrator.offline_lane_confirm import ConfirmMode, confirm_mode, reproduce_line
+from orchestrator.offline_lane_confirm import (
+    CONFIRM_TEST_TIMEOUT_SECS,
+    ConfirmMode,
+    confirm_mode,
+    reproduce_line,
+)
 from orchestrator.offline_lane_records import Leg, Phase, RunRecord, RunRecordStore
 from orchestrator.offline_lane_runs import OutputFormat, launch
 from orchestrator.verify import FailureKind, PytestFailure, parse_pytest_failures
 from orchestrator.verify_cache import audit_run
+from orchestrator.verify_cache.audit_nodes import PytestNode, parse_node
+
+pytestmark = pytest.mark.medium
 
 _FAKE_SESSION = '''\
 import json, os, pathlib, signal, subprocess, sys, time
@@ -88,9 +99,13 @@ _BETA_COLLECTION_ERROR = (
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DF_CONFIG_PATH = REPO_ROOT / 'dark-factory-orchestrator.yaml'
 
+_LINT, _TYPE = verify_evidence.Leg.LINT, verify_evidence.Leg.TYPE
 _ALPHA_ONE = 'alpha::tests/test_a.py::test_one'
 _ALPHA_TWO = 'alpha::tests/test_a.py::test_two[x-y]'
 _BETA_FILE = 'beta::tests/test_b.py'
+_ALPHA_LINT = 'alpha::__leg__.py::lint'
+_ALPHA_TYPE = 'alpha::__leg__.py::type'
+_RUFF_RED = 'x.py:1:1: F401 unused\nFound 1 error.\n'
 
 
 class _Tree:
@@ -110,14 +125,28 @@ class _Tree:
 
     def module(self, prefix: str, *, output: str, rc: int, **settings: object) -> Path:
         directory = self.root / prefix
-        directory.mkdir(parents=True, exist_ok=True)
-        (directory / 'orchestrator.yaml').write_text(yaml.safe_dump({
-            'test_command': f'{sys.executable} {self.script} {directory}',
-            **settings,
-        }))
+        self._declare(directory, test_command=f'{sys.executable} {self.script} {directory}', **settings)
         (directory / 'output.txt').write_text(output)
         (directory / 'rc').write_text(str(rc))
         return directory
+
+    def leg(self, prefix: str, leg: verify_evidence.Leg, *, output: str, rc: int) -> Path:
+        """Declare *prefix*'s *leg* leg as a fake session in its own dir ``<prefix>/<leg>``."""
+        directory = self.root / prefix
+        leg_dir = directory / leg
+        leg_dir.mkdir(parents=True, exist_ok=True)
+        self._declare(directory, **{verify_evidence.COMMAND_FIELD_BY_LEG[leg]: f'{sys.executable} {self.script} {leg_dir}'})
+        (leg_dir / 'output.txt').write_text(output)
+        (leg_dir / 'rc').write_text(str(rc))
+        return leg_dir
+
+    @staticmethod
+    def _declare(directory: Path, **settings: object) -> None:
+        """Merge *settings* into *directory*'s orchestrator.yaml, so ``module`` and ``leg`` calls commute."""
+        directory.mkdir(parents=True, exist_ok=True)
+        config_path = directory / 'orchestrator.yaml'
+        declared = yaml.safe_load(config_path.read_text()) if config_path.exists() else {}
+        config_path.write_text(yaml.safe_dump({**declared, **settings}))
 
     def config(self) -> OrchestratorConfig:
         return load_config(self.config_path)
@@ -145,6 +174,69 @@ def tree(tmp_path: Path) -> _Tree:
     return _Tree(tmp_path)
 
 
+_PYTEST_MODULE_TESTS = """\
+def test_one():
+    assert False, 'one'
+
+
+def test_two():
+    pass
+
+
+def test_three():
+    assert False, 'three'
+"""
+
+_PYTEST_SCRIPTS_TEST = """\
+def test_s():
+    assert False, 's'
+"""
+
+
+class _PytestTree:
+    """A project at ``tmp_path`` whose modules ``alpha``, ``beta`` and ``tests/scripts`` run real pytest sessions.
+
+    ``alpha`` and ``beta`` are rooted at their own directory, as the orchestrator module is;
+    ``tests/scripts`` is rooted at the tree, as the scripts modules are.
+    """
+
+    def __init__(self, root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.root = root
+        self.config_path = root / 'dark-factory-orchestrator.yaml'
+        self.config_path.write_text(yaml.safe_dump({'project_root': str(root)}))
+        (root / 'pytest.ini').write_text('[pytest]\n')
+        for module in ('alpha', 'beta'):
+            (root / module / 'tests').mkdir(parents=True)
+            (root / module / 'pytest.ini').write_text('[pytest]\n')
+            (root / module / 'tests' / f'test_{module}.py').write_text(_PYTEST_MODULE_TESTS)
+            self._declare(module, f'cd {module} && pytest tests/ -q')
+        (root / 'tests' / 'scripts').mkdir(parents=True)
+        (root / 'tests' / 'scripts' / 'test_s.py').write_text(_PYTEST_SCRIPTS_TEST)
+        self._declare('tests/scripts', 'pytest tests/scripts/ -q')
+        bin_dir = root / 'bin'
+        bin_dir.mkdir()
+        wrapper = bin_dir / 'pytest'
+        wrapper.write_text(f'#!/bin/sh\nexec {sys.executable} -m pytest "$@"\n')
+        wrapper.chmod(0o755)
+        monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
+        monkeypatch.delenv('PYTEST_ADDOPTS', raising=False)
+
+    def _declare(self, prefix: str, test_command: str) -> None:
+        (self.root / prefix / 'orchestrator.yaml').write_text(yaml.safe_dump({'test_command': test_command}))
+
+    async def audit(self, capsys: pytest.CaptureFixture[str], *nodes: str) -> tuple[int, str]:
+        rc = await audit_run.run_audit(self.root, load_config(self.config_path), self.root / 'logs', nodes=nodes)
+        return rc, capsys.readouterr().out
+
+    def logged_modules(self) -> list[str]:
+        return sorted(path.name for run_dir in (self.root / 'logs').iterdir() for path in run_dir.iterdir())
+
+
+@pytest.fixture
+def pytest_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _PytestTree:
+    return _PytestTree(tmp_path, monkeypatch)
+
+
 async def _audit(tree: _Tree, capsys: pytest.CaptureFixture[str]) -> tuple[int, str]:
     rc = await audit_run.run_audit(tree.root, tree.config(), tree.root / 'logs')
     return rc, capsys.readouterr().out
@@ -163,11 +255,17 @@ async def _lane_record(tmp_path: Path, report: str) -> RunRecord:
     return launched.record
 
 
-def _run(module: str, rc: int, ended: audit_run.ModuleEnd, *failures: PytestFailure) -> audit_run.ModuleRun:
+def _run(module: str, rc: int, ended: audit_run.LegEnd, *failures: PytestFailure) -> audit_run.ModuleRun:
     return audit_run.ModuleRun(module, rc, ended, failures, Path(f'/logs/{module}.log'))
 
 
 _FAILED_ONE = PytestFailure('tests/test_a.py::test_one', FailureKind.FAILED, 'AssertionError: one')
+
+
+def _leg_run(
+    module: str, leg: verify_evidence.Leg, rc: int, ended: audit_run.LegEnd, *tail: str,
+) -> audit_run.LegRun:
+    return audit_run.LegRun(module, leg, rc, ended, Path(f'/logs/{module}.{leg}.log'), tail)
 
 
 def _with_section(run: audit_run.ModuleRun, section: str) -> audit_run.ModuleRun:
@@ -185,39 +283,47 @@ def _no_verdict_header(module: str) -> str:
     return f'# {module} reached no verdict; its output ended:'
 
 
-def _tail_under(report: str, module: str) -> list[str]:
-    """The quoted lines under *module*'s no-verdict header in *report*."""
+def _leg_no_verdict_header(module: str, leg: verify_evidence.Leg) -> str:
+    return f'# {module} {leg} leg reached no verdict; its output ended:'
+
+
+def _quoted_under(report: str, header: str) -> list[str]:
+    """The quoted lines under *header* in *report*."""
     lines = report.splitlines()
-    after = lines[lines.index(_no_verdict_header(module)) + 1:]
+    after = lines[lines.index(header) + 1:]
     return list(itertools.takewhile(lambda line: line.startswith(_QUOTED), after))
 
 
-def _timed_out_cause(tree: _Tree, module: str) -> str:
-    """The quoted verify.py::_run_cmd message for *module*'s test command timing out on its budget."""
+def _tail_under(report: str, module: str) -> list[str]:
+    """The quoted lines under *module*'s no-verdict header in *report*."""
+    return _quoted_under(report, _no_verdict_header(module))
+
+
+def _timed_out_cause(tree: _Tree, module: str, leg: verify_evidence.Leg = verify_evidence.Leg.TEST) -> str:
+    """The quoted verify.py::_run_cmd message for *module*'s *leg* command timing out on its budget."""
     config = tree.config()
     mc = config.module_configs_or_empty[module]
-    return f'{_QUOTED}Command timed out after {audit_run.module_timeout(config, mc)}s: {mc.test_command}'
+    command = getattr(mc, verify_evidence.COMMAND_FIELD_BY_LEG[leg])
+    return f'{_QUOTED}Command timed out after {audit_run.module_timeout(config, mc)}s: {command}'
+
+
+_SUMMARY_RE = re.compile(r'^== (\d+) failed, (\d+) errors in \d+\.\ds ==$')
+
+
+def _summary(report: str) -> tuple[int, int] | None:
+    """The failed and error counts on *report*'s summary line, or None when it has none."""
+    matches = [m for line in report.splitlines() if (m := _SUMMARY_RE.match(line))]
+    return None if not matches else (int(matches[-1][1]), int(matches[-1][2]))
+
+
+def _unrunnable_line(node: str, reason: str) -> str:
+    return f'# {audit_run.unlinked(node)}: unrunnable ({reason})'
 
 
 def _logged(report: str, module: str) -> Path:
     """The log path *report*'s end line for *module* names."""
     line = next(line for line in report.splitlines() if line.startswith(f'# {module}:'))
     return Path(line.partition('log=')[2])
-
-
-class TestAuditNode:
-    def test_a_slashed_module_renders_and_parses_back(self):
-        node = audit_run.AuditNode('tests/scripts', 'tests/scripts/test_x.py::test_y[a-b]')
-
-        assert str(node) == 'tests/scripts::tests/scripts/test_x.py::test_y[a-b]'
-        assert audit_run.AuditNode.parse(str(node)) == node
-
-    def test_a_file_only_node_round_trips(self):
-        assert audit_run.AuditNode.parse(_BETA_FILE) == audit_run.AuditNode('beta', 'tests/test_b.py')
-
-    @pytest.mark.parametrize('unqualified', ['tests/test_x.py::t', '::tests/test_x.py::t', 'tests/test_x.py'])
-    def test_an_unqualified_id_is_not_an_audit_node(self, unqualified):
-        assert audit_run.AuditNode.parse(unqualified) is None
 
 
 @pytest.mark.asyncio
@@ -239,14 +345,14 @@ class TestRunAudit:
 
         parsed = {(failure.node_id, failure.kind) for failure in parse_pytest_failures(report)}
         assert parsed == {
-            (str(audit_run.AuditNode(module, failure.node_id)), failure.kind)
+            (str(PytestNode(module, failure.node_id)), failure.kind)
             for module, output in (('alpha', _ALPHA_RED), ('beta', _BETA_COLLECTION_ERROR))
             for failure in parse_pytest_failures(output)
         }, report
         assert {
             (_ALPHA_ONE, FailureKind.FAILED), (_ALPHA_TWO, FailureKind.FAILED), (_BETA_FILE, FailureKind.ERROR),
         } <= parsed, report
-        assert all(audit_run.AuditNode.parse(node) for node, _ in parsed), report
+        assert all(parse_node(node) for node, _ in parsed), report
 
     async def test_the_lanes_launch_records_the_qualified_nodes(self, tree, capsys, tmp_path):
         tree.module('alpha', output=_ALPHA_RED, rc=1)
@@ -255,7 +361,7 @@ class TestRunAudit:
         record = await _lane_record(tmp_path, report)
 
         assert {_ALPHA_ONE, _ALPHA_TWO} <= {failure.node for failure in record.failures}
-        assert all(audit_run.AuditNode.parse(failure.node) for failure in record.failures)
+        assert all(parse_node(failure.node) for failure in record.failures)
         assert record.session_complete is True
 
     async def test_a_timed_out_module_is_killed_with_its_group_and_the_next_still_runs(self, tree, capsys):
@@ -388,11 +494,13 @@ class TestRunAudit:
         assert [failure.node for failure in record.failures] == [_ALPHA_ONE]
         assert record.session_complete is True
 
-    async def test_no_module_with_a_test_command_is_a_failure_never_a_vacuous_green(self, tmp_path, capsys):
+    async def test_no_module_declaring_a_test_lint_or_type_command_is_a_failure_never_a_vacuous_green(
+        self, tmp_path, capsys,
+    ):
         config_path = tmp_path / 'dark-factory-orchestrator.yaml'
         config_path.write_text(yaml.safe_dump({'project_root': str(tmp_path)}))
-        (tmp_path / 'lint_only').mkdir()
-        (tmp_path / 'lint_only' / 'orchestrator.yaml').write_text(yaml.safe_dump({'lint_command': 'true'}))
+        (tmp_path / 'commandless').mkdir()
+        (tmp_path / 'commandless' / 'orchestrator.yaml').write_text(yaml.safe_dump({'verify_command_timeout_secs': 5}))
 
         rc = await audit_run.run_audit(tmp_path, load_config(config_path), tmp_path / 'logs')
         report = capsys.readouterr().out
@@ -458,30 +566,278 @@ class TestRunAudit:
         assert _has_summary(report.splitlines()), report
 
 
+@pytest.mark.asyncio
+class TestAuditLegs:
+    """The full run also runs every module's lint and type legs, after its test legs."""
+
+    async def test_a_red_lint_leg_is_one_failure_named_by_its_leg_node(self, tree, capsys, tmp_path):
+        tree.leg('alpha', _LINT, output=_RUFF_RED, rc=1)
+
+        rc, report = await _audit(tree, capsys)
+
+        assert rc == 1
+        assert f'FAILED {_ALPHA_LINT} - lint_command exited 1: Found 1 error.' in report.splitlines(), report
+        assert _summary(report) == (1, 0), report
+        record = await _lane_record(tmp_path, report)
+        assert [failure.node for failure in record.failures] == [_ALPHA_LINT], report
+        assert record.session_complete is True
+
+    async def test_every_leg_runs_after_the_test_legs_in_prefix_order(self, tree, capsys):
+        tree.leg('beta', _LINT, output='All checks passed!\n', rc=0)
+        tree.leg('alpha', _TYPE, output='0 errors\n', rc=0)
+        tree.leg('alpha', _LINT, output=_RUFF_RED, rc=1)
+
+        await _audit(tree, capsys)
+
+        assert tree.order() == ['alpha', 'beta', 'tests/scripts', 'alpha/lint', 'alpha/type', 'beta/lint']
+
+    async def test_green_legs_exit_zero_with_a_summary_and_no_failure(self, tree, capsys):
+        tree.leg('alpha', _LINT, output='All checks passed!\n', rc=0)
+        tree.leg('alpha', _TYPE, output='0 errors\n', rc=0)
+
+        rc, report = await _audit(tree, capsys)
+
+        assert rc == 0, report
+        assert parse_pytest_failures(report) == (), report
+        assert _summary(report) == (0, 0), report
+
+    async def test_a_red_legs_output_is_quoted_and_none_of_it_can_be_lifted_as_a_node(self, tree, capsys):
+        output = "FAILED tests/t.py::x - echoed\nworker crashed while running 'a.py::b'\nFound 1 error.\n"
+        tree.leg('alpha', _LINT, output=output, rc=1)
+
+        _, report = await _audit(tree, capsys)
+
+        assert _quoted_under(report, f'# failed {_ALPHA_LINT}:') == [
+            f'{_QUOTED}FAILED tests/t.py:x - echoed', f"{_QUOTED}worker crashed while running 'a.py:b'",
+            f'{_QUOTED}Found 1 error.',
+        ], report
+        assert [failure.node_id for failure in parse_pytest_failures(report)] == [_ALPHA_LINT], report
+
+    @pytest.mark.timing(reason='the module verify timeout expiring is the behaviour under test')
+    async def test_a_timed_out_leg_names_no_failure_quotes_its_tail_and_withholds_the_summary(
+        self, tree, capsys, tmp_path,
+    ):
+        tree.module('alpha', output=_GREEN, rc=0, verify_command_timeout_secs=5)
+        lint = tree.leg('alpha', _LINT, output='All checks passed!\n', rc=0)
+        (lint / 'progress').write_text('checking x.py\n')
+        (lint / 'sleep').write_text('60')
+
+        rc, report = await _audit(tree, capsys)
+
+        assert (lint / 'progress.flushed').exists(), f'the fake session was starved of its 5s budget:\n{report}'
+        assert rc == 1
+        assert parse_pytest_failures(report) == (), report
+        assert _quoted_under(report, _leg_no_verdict_header('alpha', _LINT)) == [
+            f'{_QUOTED}checking x.py', _timed_out_cause(tree, 'alpha', _LINT),
+        ], report
+        assert not _has_summary(report.splitlines()), report
+        assert (await _lane_record(tmp_path, report)).session_complete is False
+
+    async def test_a_leg_whose_tool_never_ran_names_no_failure_and_withholds_the_summary(self, tree, capsys, tmp_path):
+        tree.leg('alpha', _TYPE, output='error: Failed to spawn: `pyright`\n', rc=2)
+
+        rc, report = await _audit(tree, capsys)
+
+        assert rc == 1
+        assert parse_pytest_failures(report) == (), report
+        assert _quoted_under(report, _leg_no_verdict_header('alpha', _TYPE)) == [
+            f'{_QUOTED}error: Failed to spawn: `pyright`',
+        ], report
+        assert not _has_summary(report.splitlines()), report
+        assert (await _lane_record(tmp_path, report)).session_complete is False
+
+    async def test_a_legs_child_env_is_the_merge_gates_plus_cache_off(self, tree, capsys, monkeypatch):
+        monkeypatch.setenv('ORCH_CONFIG_PATH', '/nonexistent/fake.yaml')
+        monkeypatch.setenv('ORCH_AUDIT_PROBE', 'leak')
+        tree.leg('beta', _TYPE, output='0 errors\n', rc=0)
+        tree.module('beta', output=_GREEN, rc=0, verify_env={'AUDIT_OVERRIDE': 'module'})
+
+        await audit_run.run_audit(tree.root, tree.config(), tree.root / 'logs')
+
+        env = tree.env_of('beta/type')
+        assert env['DF_VERIFY_CACHE'] == 'off'
+        assert env['DF_VERIFY_ROLE'] == 'merge'
+        assert (env['AUDIT_SHARED'], env['AUDIT_OVERRIDE']) == ('top', 'module')
+        assert not [name for name in env if name.startswith('ORCH_')]
+
+    async def test_each_legs_raw_output_lands_in_its_own_named_log(self, tree, capsys):
+        tree.leg('alpha', _LINT, output=_RUFF_RED, rc=1)
+        tree.leg('tests/scripts', _TYPE, output='0 errors\n', rc=0)
+
+        _, report = await _audit(tree, capsys)
+
+        lint_log = _logged(report, 'alpha lint')
+        assert lint_log.name == 'alpha.lint.log'
+        assert lint_log.read_text() == _RUFF_RED
+        assert _logged(report, 'tests/scripts type').name == 'tests--scripts.type.log'
+        assert _logged(report, 'alpha').name == 'alpha.log'
+        assert lint_log.parent == _logged(report, 'alpha').parent
+
+    async def test_a_module_with_only_a_lint_command_has_its_lint_leg_audited(self, tree, capsys):
+        tree.leg('lint_only', _LINT, output=_RUFF_RED, rc=1)
+
+        rc, report = await _audit(tree, capsys)
+
+        assert rc == 1
+        assert tree.order() == ['alpha', 'beta', 'tests/scripts', 'lint_only/lint']
+        assert [failure.node_id for failure in parse_pytest_failures(report)] == ['lint_only::__leg__.py::lint'], report
+
+
+_ALPHA_REAL_ONE = 'alpha::tests/test_alpha.py::test_one'
+_ALPHA_REAL_TWO = 'alpha::tests/test_alpha.py::test_two'
+_ALPHA_REAL_THREE = 'alpha::tests/test_alpha.py::test_three'
+_SCRIPTS_REAL = 'tests/scripts::tests/scripts/test_s.py::test_s'
+
+
+@pytest.mark.asyncio
+class TestNarrowedAudit:
+    """``run_audit`` given nodes runs only those tests, each in its module's serial confirm form."""
+
+    async def test_only_the_named_tests_of_the_named_modules_run(self, pytest_tree, capsys):
+        rc, report = await pytest_tree.audit(capsys, _ALPHA_REAL_ONE, _ALPHA_REAL_TWO, _SCRIPTS_REAL)
+
+        assert rc == 1, report
+        assert pytest_tree.logged_modules() == ['alpha.log', 'tests--scripts.log'], report
+        failed = [line for line in report.splitlines() if line.startswith('FAILED ')]
+        assert [line.partition(' - ')[0] for line in failed] == [
+            f'FAILED {_ALPHA_REAL_ONE}', f'FAILED {_SCRIPTS_REAL}',
+        ], report
+        assert 'test_three' not in report, report
+        assert f'# failed {_ALPHA_REAL_ONE}:' in report.splitlines(), report
+        assert _summary(report) == (2, 0), report
+
+    async def test_a_named_test_that_passes_is_green_with_a_summary(self, pytest_tree, capsys):
+        rc, report = await pytest_tree.audit(capsys, _ALPHA_REAL_TWO)
+
+        assert rc == 0, report
+        assert _summary(report) == (0, 0), report
+
+    async def test_the_lane_records_exactly_the_requested_failing_nodes(self, pytest_tree, capsys, tmp_path):
+        _, report = await pytest_tree.audit(capsys, _ALPHA_REAL_ONE, _ALPHA_REAL_TWO, _SCRIPTS_REAL)
+
+        record = await _lane_record(tmp_path, report)
+
+        assert [failure.node for failure in record.failures] == [_ALPHA_REAL_ONE, _SCRIPTS_REAL], report
+        assert record.session_complete is True
+
+    async def test_a_leg_node_runs_only_that_leg(self, tree, capsys):
+        tree.leg('alpha', _LINT, output=_RUFF_RED, rc=1)
+        tree.leg('alpha', _TYPE, output='0 errors\n', rc=0)
+
+        rc = await audit_run.run_audit(tree.root, tree.config(), tree.root / 'logs', nodes=[_ALPHA_LINT])
+        report = capsys.readouterr().out
+
+        assert rc == 1, report
+        assert tree.order() == ['alpha/lint'], report
+        assert f'FAILED {_ALPHA_LINT} - lint_command exited 1: Found 1 error.' in report.splitlines(), report
+        assert _summary(report) == (1, 0), report
+
+    async def test_a_named_leg_that_passes_is_green_with_a_summary(self, tree, capsys):
+        tree.leg('alpha', _LINT, output='All checks passed!\n', rc=0)
+
+        rc = await audit_run.run_audit(tree.root, tree.config(), tree.root / 'logs', nodes=[_ALPHA_LINT])
+        report = capsys.readouterr().out
+
+        assert rc == 0, report
+        assert _summary(report) == (0, 0), report
+
+    async def test_a_test_node_and_a_leg_node_both_run(self, tree, capsys):
+        (tree.root / 'alpha' / 'tests').mkdir()
+        (tree.root / 'alpha' / 'tests' / 'test_a.py').touch()
+        tree.leg('alpha', _LINT, output=_RUFF_RED, rc=1)
+
+        await audit_run.run_audit(tree.root, tree.config(), tree.root / 'logs', nodes=[_ALPHA_ONE, _ALPHA_LINT])
+
+        assert tree.order() == ['alpha', 'alpha/lint']
+
+    @pytest.mark.parametrize(('node', 'reason'), [
+        ('gamma::tests/x.py::t', 'no_such_module'),
+        ('tests/x.py::t', 'not_an_audit_node'),
+        ('alpha::tests/nope.py::t', 'no_such_file'),
+        ('gamma::__leg__.py::lint', 'no_such_module'),
+        (_ALPHA_TYPE, 'no_such_leg'),
+    ])
+    async def test_an_id_the_audit_cannot_run_is_named_and_withholds_the_summary(self, tree, capsys, node, reason):
+        rc = await audit_run.run_audit(tree.root, tree.config(), tree.root / 'logs', nodes=[node])
+        report = capsys.readouterr().out
+
+        assert rc == 1, report
+        assert _unrunnable_line(node, reason) in report.splitlines(), report
+        assert not _has_summary(report.splitlines()), report
+        assert not (tree.root / 'order.txt').exists(), report
+
+    async def test_a_request_naming_no_runnable_id_never_provisions_the_tree(self, tree, capsys):
+        rc = await audit_run.run_audit(
+            tree.root, tree.provisioning_config(0), tree.root / 'logs', nodes=['gamma::tests/x.py::t'],
+        )
+        report = capsys.readouterr().out
+
+        assert rc == 1, report
+        assert not (tree.root / 'provisioned').exists(), report
+        assert _unrunnable_line('gamma::tests/x.py::t', 'no_such_module') in report.splitlines(), report
+        assert not _has_summary(report.splitlines()), report
+
+    async def test_a_runnable_id_still_runs_beside_an_unrunnable_one_and_the_summary_is_withheld(self, tree, capsys):
+        (tree.root / 'alpha' / 'tests').mkdir()
+        (tree.root / 'alpha' / 'tests' / 'test_a.py').touch()
+
+        rc = await audit_run.run_audit(
+            tree.root, tree.config(), tree.root / 'logs', nodes=['gamma::tests/x.py::t', _ALPHA_ONE],
+        )
+        report = capsys.readouterr().out
+
+        assert rc == 1, report
+        assert tree.order() == ['alpha'], report
+        assert _unrunnable_line('gamma::tests/x.py::t', 'no_such_module') in report.splitlines(), report
+        assert not _has_summary(report.splitlines()), report
+
+
+class TestQualifiedTestId:
+    def test_a_module_relative_id_is_qualified_by_its_prefix(self, tmp_path):
+        (tmp_path / 'alpha' / 'tests').mkdir(parents=True)
+        (tmp_path / 'alpha' / 'tests' / 'test_a.py').touch()
+
+        assert audit_run.qualified_test_id(tmp_path, 'alpha', 'tests/test_a.py::t[x]') == 'alpha/tests/test_a.py::t[x]'
+
+    def test_a_tree_rooted_id_stays_verbatim(self, tmp_path):
+        (tmp_path / 'scripts').mkdir()
+        (tmp_path / 'tests' / 'scripts').mkdir(parents=True)
+        (tmp_path / 'tests' / 'scripts' / 'test_s.py').touch()
+
+        assert audit_run.qualified_test_id(tmp_path, 'scripts', 'tests/scripts/test_s.py::t') == (
+            'tests/scripts/test_s.py::t'
+        )
+
+    def test_an_id_naming_no_file_is_none(self, tmp_path):
+        (tmp_path / 'alpha').mkdir()
+
+        assert audit_run.qualified_test_id(tmp_path, 'alpha', 'tests/missing.py::t') is None
+
+
 class TestRenderReport:
     def test_red_modules_that_named_their_failures_completed(self):
         lines = audit_run.render_report([
-            _run('alpha', 1, audit_run.ModuleEnd.EXIT, _FAILED_ONE), _run('beta', 0, audit_run.ModuleEnd.EXIT),
+            _run('alpha', 1, audit_run.LegEnd.EXIT, _FAILED_ONE), _run('beta', 0, audit_run.LegEnd.EXIT),
         ], 2.0)
 
         assert lines[-1] == '== 1 failed, 0 errors in 2.0s ==', lines
 
     @pytest.mark.parametrize('run', [
-        _run('alpha', 1, audit_run.ModuleEnd.EXIT),
-        _run('alpha', 2, audit_run.ModuleEnd.EXIT),
-        _run('alpha', 2, audit_run.ModuleEnd.EXIT, _FAILED_ONE),
-        _run('alpha', -9, audit_run.ModuleEnd.TIMEOUT),
-        _run('alpha', 137, audit_run.ModuleEnd.SIGNAL, _FAILED_ONE),
+        _run('alpha', 1, audit_run.LegEnd.EXIT),
+        _run('alpha', 2, audit_run.LegEnd.EXIT),
+        _run('alpha', 2, audit_run.LegEnd.EXIT, _FAILED_ONE),
+        _run('alpha', -9, audit_run.LegEnd.TIMEOUT),
+        _run('alpha', 137, audit_run.LegEnd.SIGNAL, _FAILED_ONE),
     ])
     def test_no_summary_unless_every_module_completed(self, run):
-        lines = audit_run.render_report([run, _run('beta', 0, audit_run.ModuleEnd.EXIT)], 2.0)
+        lines = audit_run.render_report([run, _run('beta', 0, audit_run.LegEnd.EXIT)], 2.0)
 
         assert not _has_summary(lines), lines
 
     def test_a_reason_carries_no_node_id_a_parser_could_lift(self):
         crash = PytestFailure('tests/test_a.py::t', FailureKind.FAILED, "crashed while running 'tests/t.py::x'")
 
-        lines = audit_run.render_report([_run('alpha', 1, audit_run.ModuleEnd.EXIT, crash)], 1.0)
+        lines = audit_run.render_report([_run('alpha', 1, audit_run.LegEnd.EXIT, crash)], 1.0)
 
         assert [f.node_id for f in parse_pytest_failures('\n'.join(lines))] == ['alpha::tests/test_a.py::t']
 
@@ -491,7 +847,7 @@ class TestRenderReport:
             'FAILED tests/t.py::y - echoed by the test\n'
             'ERROR tests/t.py\n'
         )
-        run = _run('alpha', 1, audit_run.ModuleEnd.EXIT, _FAILED_ONE)
+        run = _run('alpha', 1, audit_run.LegEnd.EXIT, _FAILED_ONE)
 
         lines = audit_run.render_report([_with_section(run, section)], 1.0)
 
@@ -500,7 +856,7 @@ class TestRenderReport:
 
     @pytest.mark.asyncio
     async def test_a_quoted_summary_line_never_completes_the_session(self, tmp_path):
-        run = _with_section(_run('alpha', -9, audit_run.ModuleEnd.TIMEOUT, _FAILED_ONE), '== 1 failed in 1.0s ==\n')
+        run = _with_section(_run('alpha', -9, audit_run.LegEnd.TIMEOUT, _FAILED_ONE), '== 1 failed in 1.0s ==\n')
 
         report = '\n'.join(audit_run.render_report([run], 1.0)) + '\n'
 
@@ -509,7 +865,7 @@ class TestRenderReport:
     @pytest.mark.parametrize(('rc', 'failures'), [(0, ()), (1, (_FAILED_ONE,))])
     def test_a_completed_runs_tail_is_never_quoted(self, rc, failures):
         run = audit_run.ModuleRun(
-            'alpha', rc, audit_run.ModuleEnd.EXIT, failures, Path('/logs/alpha.log'), {}, ('== 3 passed in 1.0s ==',),
+            'alpha', rc, audit_run.LegEnd.EXIT, failures, Path('/logs/alpha.log'), {}, ('== 3 passed in 1.0s ==',),
         )
 
         lines = audit_run.render_report([run], 1.0)
@@ -518,15 +874,45 @@ class TestRenderReport:
         assert not [line for line in lines if line.startswith(_QUOTED)], lines
 
     def test_a_no_verdict_run_with_no_tail_renders_no_tail_header(self):
-        lines = audit_run.render_report([_run('alpha', 1, audit_run.ModuleEnd.TIMEOUT)], 1.0)
+        lines = audit_run.render_report([_run('alpha', 1, audit_run.LegEnd.TIMEOUT)], 1.0)
 
         assert _no_verdict_header('alpha') not in lines, lines
         assert not [line for line in lines if line.startswith(_QUOTED)], lines
 
+    def test_a_red_completed_leg_counts_in_the_summarys_failed_count(self):
+        lines = audit_run.render_report(
+            [_run('beta', 0, audit_run.LegEnd.EXIT)], 2.0,
+            leg_runs=[_leg_run('alpha', _LINT, 1, audit_run.LegEnd.EXIT, 'Found 1 error.')],
+        )
+
+        assert f'FAILED {_ALPHA_LINT} - lint_command exited 1: Found 1 error.' in lines, lines
+        assert lines[-1] == '== 1 failed, 0 errors in 2.0s ==', lines
+
+    @pytest.mark.parametrize(('rc', 'ended'), [(-9, audit_run.LegEnd.TIMEOUT), (137, audit_run.LegEnd.SIGNAL)])
+    def test_a_leg_ended_by_signal_or_timeout_withholds_the_summary(self, rc, ended):
+        lines = audit_run.render_report(
+            [_run('beta', 0, audit_run.LegEnd.EXIT)], 2.0, leg_runs=[_leg_run('alpha', _TYPE, rc, ended)],
+        )
+
+        assert not _has_summary(lines), lines
+        assert parse_pytest_failures('\n'.join(lines)) == (), lines
+
+    @pytest.mark.parametrize('rc', [2, 3, 4, 126, 127])
+    def test_a_leg_exit_other_than_violations_found_is_no_verdict(self, rc):
+        run = _leg_run('alpha', _TYPE, rc, audit_run.LegEnd.EXIT, 'pyright: configuration error')
+
+        lines = audit_run.render_report([_run('beta', 0, audit_run.LegEnd.EXIT)], 2.0, leg_runs=[run])
+
+        assert not run.completed
+        assert not run.red
+        assert parse_pytest_failures('\n'.join(lines)) == (), lines
+        assert _leg_no_verdict_header('alpha', _TYPE) in lines, lines
+        assert not _has_summary(lines), lines
+
     def test_a_long_section_is_cut_and_points_at_the_log(self):
         section = ''.join(f'line {n}\n' for n in range(audit_run.SECTION_MAX_LINES + 5))
 
-        lines = audit_run.render_report([_with_section(_run('alpha', 1, audit_run.ModuleEnd.EXIT, _FAILED_ONE), section)], 1.0)
+        lines = audit_run.render_report([_with_section(_run('alpha', 1, audit_run.LegEnd.EXIT, _FAILED_ONE), section)], 1.0)
 
         quoted = [line for line in lines if line.startswith('#   | ')]
         assert len(quoted) == audit_run.SECTION_MAX_LINES + 1
@@ -534,8 +920,35 @@ class TestRenderReport:
 
 
 class TestAuditRunCli:
-    def _invoke(self, tree: _Tree):
-        return CliRunner().invoke(main, ['verify-cache', 'audit-run', '--config', str(tree.config_path)])
+    def _invoke(self, tree: _Tree, *nodes: str):
+        return CliRunner().invoke(main, ['verify-cache', 'audit-run', '--config', str(tree.config_path), *nodes])
+
+    def test_a_node_argument_narrows_the_run_to_its_module(self, tree):
+        tree.module('alpha', output=_ALPHA_RED, rc=1)
+        (tree.root / 'alpha' / 'tests').mkdir()
+        (tree.root / 'alpha' / 'tests' / 'test_a.py').touch()
+
+        result = self._invoke(tree, _ALPHA_ONE)
+
+        assert result.exit_code == 1, result.output
+        assert tree.order() == ['alpha'], result.output
+        assert f'FAILED {_ALPHA_ONE} - AssertionError: one' in result.output.splitlines(), result.output
+
+    def test_a_leg_node_argument_runs_only_that_leg(self, tree):
+        tree.leg('alpha', _LINT, output=_RUFF_RED, rc=1)
+        tree.leg('alpha', _TYPE, output='0 errors\n', rc=0)
+
+        result = self._invoke(tree, _ALPHA_LINT)
+
+        assert result.exit_code == 1, result.output
+        assert tree.order() == ['alpha/lint'], result.output
+        assert f'FAILED {_ALPHA_LINT} - lint_command exited 1: Found 1 error.' in result.output.splitlines(), result.output
+
+    def test_an_unknown_module_node_exits_one_and_names_it(self, tree):
+        result = self._invoke(tree, 'gamma::tests/x.py::t')
+
+        assert result.exit_code == 1, result.output
+        assert _unrunnable_line('gamma::tests/x.py::t', 'no_such_module') in result.output.splitlines(), result.output
 
     def test_a_red_module_prints_qualified_failures_and_exits_one(self, tree):
         tree.module('alpha', output=_ALPHA_RED, rc=1)
@@ -595,13 +1008,58 @@ class TestCommittedLaneEntry:
             'uv run --project orchestrator orchestrator verify-cache audit-run --config dark-factory-orchestrator.yaml'
             in entry.command
         ), entry.command
+        assert entry.command.endswith('--config dark-factory-orchestrator.yaml'), (
+            f'the narrowed confirm appends node ids after the command, so nothing may follow --config: {entry.command}'
+        )
         assert (entry.cwd, entry.fix_task_priority, entry.outage_probe) == ('.', 'high', None)
 
-    def test_the_lane_treats_the_audit_as_opaque_and_intersects(self, monkeypatch):
+    def test_the_lane_narrows_the_audits_confirm_to_the_failing_ids(self, monkeypatch):
         entry = next(
             entry for entry in _committed_config(monkeypatch).git.offline_lane_commands
             if entry.name == audit_run.AUDIT_COMMAND
         )
 
-        assert reproduce_line(entry, ['m::t.py::x']) is None
-        assert confirm_mode(entry, _detect_naming_ids()) is ConfirmMode.INTERSECTED
+        assert entry.confirm_appends_ids is True
+        assert confirm_mode(entry, _detect_naming_ids()) is ConfirmMode.NARROWED
+        assert reproduce_line(entry, ['m::t.py::x']) == f'cd . && {entry.command} m::t.py::x'
+
+    def test_the_committed_modules_narrow_to_tree_rooted_ids_in_the_serial_form(self, monkeypatch):
+        monkeypatch.delenv('ORCH_PROJECT_ROOT', raising=False)
+        monkeypatch.setenv('PROJECT_ROOT', str(REPO_ROOT))
+        orchestrator_id = 'tests/test_config.py::TestLaneCommandConfirmAppendsIds'
+        scripts_id = 'scripts/tests/test_offline_lane_soak_report.py'
+
+        selection = audit_run.select_runs(
+            REPO_ROOT, load_config(DF_CONFIG_PATH), [f'orchestrator::{orchestrator_id}', f'scripts::{scripts_id}'],
+        )
+
+        commands = {mc.prefix: mc.test_command for mc in selection.modules if mc.test_command}
+        assert set(commands) == {'orchestrator', 'scripts'}, selection
+        assert selection.unrunnable == (), selection
+        assert commands['orchestrator'].endswith(f' orchestrator/{orchestrator_id}'), commands
+        assert commands['scripts'].endswith(f' {scripts_id}'), commands
+        assert selection.rerooted == frozenset({'orchestrator'}), selection
+        for prefix, command in commands.items():
+            assert re.search(r'(^| )(-n 0|-p no:xdist)( |$)', command), (prefix, command)
+        assert '--directory' not in commands['orchestrator'], commands
+        assert f'--timeout {CONFIRM_TEST_TIMEOUT_SECS}' in commands['orchestrator'], commands
+
+    def test_the_committed_modules_rerun_a_named_leg_verbatim(self, monkeypatch):
+        monkeypatch.delenv('ORCH_PROJECT_ROOT', raising=False)
+        monkeypatch.setenv('PROJECT_ROOT', str(REPO_ROOT))
+        config = load_config(DF_CONFIG_PATH)
+
+        selection = audit_run.select_runs(
+            REPO_ROOT, config, ['orchestrator::__leg__.py::type', 'scripts::__leg__.py::lint'],
+        )
+
+        assert (selection.unrunnable, selection.modules) == ((), ()), selection
+        commands = {
+            (leg.mc.prefix, leg.leg): getattr(leg.mc, verify_evidence.COMMAND_FIELD_BY_LEG[leg.leg])
+            for leg in selection.legs
+        }
+        committed = config.module_configs_or_empty
+        assert commands == {
+            ('orchestrator', _TYPE): committed['orchestrator'].type_check_command,
+            ('scripts', _LINT): committed['scripts'].lint_command,
+        }, selection

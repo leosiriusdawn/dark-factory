@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import shutil
@@ -678,7 +679,7 @@ def recon_config_base_dir(data_dir: Path) -> Path:
     ``data_dir`` is used AS GIVEN rather than re-wrapped in ``Path(...)``, which
     honours the annotation instead of widening it to "anything os.PathLike".
     Both production construction sites already pass a real ``Path``
-    (``fused-memory/src/fused_memory/server/main.py::resolve_data_dir`` returns
+    (``fused-memory/src/fused_memory/config/checkout_anchor.py::resolve_data_dir`` returns
     one, and ``fused-memory/scripts/repair_recon_citation.py`` builds
     ``Path(config.reconciliation.data_dir)`` before handing it to
     ``ReconciliationJournal``), so the wrap would buy nothing there — while
@@ -850,9 +851,12 @@ def gc_run_config_dir(
     DISABLED branch (``recon_archive_root`` returned None) and keeps the plain
     rmtree. The keyword is required so every caller states which it means.
 
-    SYNCHRONOUS by contract and never raises: callers must not wrap it in
-    ``asyncio.to_thread``, since an ``await`` is a cancellation point and a
-    SIGTERM-driven teardown is exactly what would then skip it.
+    Synchronous and never raises. A coroutine reaches it only through
+    ``fused_memory.utils.async_utils.run_to_completion_in_thread``, which
+    holds a cancellation until it finishes; a bare ``asyncio.to_thread``
+    would abandon or drop it, and a SIGTERM-driven teardown is exactly what
+    cancels it. It touches only this run's config dir, so its duration grows
+    with that run's transcripts.
     """
     config_dir = run_config_dir_path(data_dir, run_id)
     if archive_root is None:
@@ -972,7 +976,8 @@ async def run_stage_via_cli(
                 'or set reconciliation.sandbox_recon_agents=false.',
             )
         try:
-            sandbox_wrap = resolve_recon_sandbox_wrap(
+            sandbox_wrap = await asyncio.to_thread(
+                resolve_recon_sandbox_wrap,
                 effective_cwd,
                 writable_extras,
                 # Hand the dir back to the guard so the grant above is VERIFIED,

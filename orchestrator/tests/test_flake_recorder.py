@@ -28,8 +28,8 @@ from typing import Any, cast
 
 import pytest
 from _flake_golden import merge_gate_deflake_description
+from _flake_ledger_fakes import FakeLedgerTaskClient, RecordingQueue
 from escalation.queue import EscalationQueue
-from test_flake_debt_drain import _FakeLedgerTaskClient, _RecordingQueue
 
 from orchestrator import flake_debt_drain, flake_recorder
 from orchestrator.flake_debt_drain import run_drain_pass
@@ -775,7 +775,7 @@ class TestScenario32MergeGateUnchanged:
                 task_id=f'{_TASK_ID}-{n}',
                 escalation_queue=queue,
             )
-        client = _FakeLedgerTaskClient()
+        client = FakeLedgerTaskClient()
 
         await run_drain_pass(
             ledger_db_path(tmp_path), _PROJECT_ID,
@@ -1248,7 +1248,7 @@ class TestLaneRegressionFromTheDrain:
     landed raises the ledger's regression escalation, worded for the lane, and files a
     second owner the title fold cannot swallow.  ASYNC-ONLY CLASS."""
 
-    async def _first_cycle(self, tmp_path: Path, client: _FakeLedgerTaskClient) -> None:
+    async def _first_cycle(self, tmp_path: Path, client: FakeLedgerTaskClient) -> None:
         ctx1 = _lane_context(heads=(_H1,), pass_ids=('p1',))
         await _observe(
             tmp_path, (_lane_suppression(observed_at='2026-10-19T12:00:00+00:00'),),
@@ -1262,8 +1262,8 @@ class TestLaneRegressionFromTheDrain:
         assert client.submit_calls[0]['title'].endswith(', cycle 1')
         client.finish('deflake-1', commit=_FIX)
 
-    async def _drain(self, tmp_path: Path, client: _FakeLedgerTaskClient) -> _RecordingQueue:
-        queue = _RecordingQueue(tmp_path / 'queue')
+    async def _drain(self, tmp_path: Path, client: FakeLedgerTaskClient) -> RecordingQueue:
+        queue = RecordingQueue(tmp_path / 'queue')
         await run_drain_pass(
             ledger_db_path(tmp_path), _PROJECT_ID, task_client=client, git=None,
             escalation_queue=queue,
@@ -1273,7 +1273,7 @@ class TestLaneRegressionFromTheDrain:
     async def test_a_clear_after_the_fix_raises_one_lane_worded_regression(
         self, tmp_path: Path,
     ) -> None:
-        client = _FakeLedgerTaskClient(folds_titles=True)
+        client = FakeLedgerTaskClient(folds_titles=True)
         await self._first_cycle(tmp_path, client)
         ctx2 = _lane_context(heads=(_H2,), pass_ids=('p2',))
         await _observe(
@@ -1299,7 +1299,7 @@ class TestLaneRegressionFromTheDrain:
     async def test_a_recovery_after_the_fix_raises_a_recovery_worded_regression(
         self, tmp_path: Path,
     ) -> None:
-        client = _FakeLedgerTaskClient(folds_titles=True)
+        client = FakeLedgerTaskClient(folds_titles=True)
         await self._first_cycle(tmp_path, client)
         recovered = _lane_context(DebtTrigger.recovered, heads=(_H2,), pass_ids=('p2',))
         await _observe(
