@@ -2834,7 +2834,7 @@ def create_server(
         POSITIONALLY (the gate sits after park's early return) so it cannot be
         got wrong by a later edit.
 
-        In the **Gate precedence** ordering this gate runs LAST: after the
+        In the **Gate precedence** ordering this gate runs after the
         capability, Table B and park-on-info gates, so a caller failing several
         gates learns about the capability and legality problems first.  None
         of them mutates the record, so the ordering is an error-reporting
