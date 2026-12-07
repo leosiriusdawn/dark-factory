@@ -9849,7 +9849,7 @@ class SpeculativeMergeWorker:
             The newly-created ``asyncio.Task``.
         """
         if name == 'merger':
-            task: asyncio.Task = asyncio.create_task(self._run_merger_loop())  # type: ignore[type-arg]
+            task: asyncio.Task[None] = asyncio.create_task(self._run_merger_loop())
             self._merger_task = task
         elif name == 'verifier':
             task = asyncio.create_task(self._run_verifier_loop())  # type: ignore[type-arg]
