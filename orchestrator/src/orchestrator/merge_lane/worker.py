@@ -578,6 +578,15 @@ def _is_speculation_race(stderr: str) -> bool:
     return _SPECULATION_RACE_MARKER in stderr
 
 
+def _shutdown_outcome() -> MergeOutcome:
+    """A fresh copy of the outcome a request still live at shutdown is
+    resolved with, the one ``is_merge_worker_shutdown`` matches.
+
+    Built per call because MergeOutcome is mutable.
+    """
+    return MergeOutcome('blocked', reason=MERGE_WORKER_SHUTDOWN_REASON)
+
+
 async def _ensure_verify_disk_space(
     git_ops: GitOps,
     merge_wt: Path,
@@ -10217,7 +10226,7 @@ class SpeculativeMergeWorker:
         """Graceful shutdown: drain queues and resolve all pending Futures."""
         self._running = False
         self._stop_requested.set()
-        shutdown = MergeOutcome('blocked', reason=MERGE_WORKER_SHUTDOWN_REASON)
+        shutdown = _shutdown_outcome()
         # Release speculation-depth permits, all lane halts, and merge-ahead cap
         # so the merger doesn't hang waiting at any synchronisation point.
         # θ (task 2161): routed through each ledger's release_for_shutdown(),
@@ -11971,9 +11980,7 @@ class SpeculativeMergeWorker:
             # cannot use the per-iteration local the way the inner except
             # clauses do; _resolve_merging_requests scans _live_items
             # instead (same helper stop() uses).
-            self._resolve_merging_requests(
-                MergeOutcome('blocked', reason=MERGE_WORKER_SHUTDOWN_REASON)
-            )
+            self._resolve_merging_requests(_shutdown_outcome())
             # Send shutdown sentinel ONLY when the merger is genuinely shutting down:
             # either (a) stop() set _running=False, or (b) the loop broke cleanly via
             # a shutdown return from _acquire_next_request (exited_for_shutdown).
@@ -12031,7 +12038,10 @@ class SpeculativeMergeWorker:
         while ended is None:
             self._harvest_pending_get()
             self._drain_queue_into_lanes()
-            arrival = None if self._shutdown_signaled else self._live_pending_get()
+            arrival = (
+                None if self._shutdown_signaled or self._stop_requested.is_set()
+                else self._live_pending_get()
+            )
             ended = await self._lookahead_hold.wait(
                 req.request_id, alive=verifier, wake=arrival,
             )
@@ -12227,9 +12237,7 @@ class SpeculativeMergeWorker:
                 await self._preempt_parked_gate_head()
             raise
         if self._stop_requested.is_set():
-            await self._drain_redispatch_park_for_shutdown(
-                MergeOutcome('blocked', reason=MERGE_WORKER_SHUTDOWN_REASON),
-            )
+            await self._drain_redispatch_park_for_shutdown(_shutdown_outcome())
 
     async def _run_merger_loop(self) -> None:
         """The merger loop task: run :meth:`_merger_loop`, and on any exception
@@ -12291,9 +12299,7 @@ class SpeculativeMergeWorker:
         head = self._inflight_popleft()
         req = head.item.request
         if not req.result.done():
-            req.result.set_result(
-                MergeOutcome('blocked', reason=MERGE_WORKER_SHUTDOWN_REASON),
-            )
+            req.result.set_result(_shutdown_outcome())
         self._retire_item(req.request_id)
         return head
 
