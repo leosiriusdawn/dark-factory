@@ -9849,7 +9849,7 @@ class SpeculativeMergeWorker:
             The newly-created ``asyncio.Task``.
         """
         if name == 'merger':
-            task: asyncio.Task = asyncio.create_task(self._merger_loop())  # type: ignore[type-arg]
+            task: asyncio.Task[None] = asyncio.create_task(self._run_merger_loop())
             self._merger_task = task
         elif name == 'verifier':
             task = asyncio.create_task(self._run_verifier_loop())  # type: ignore[type-arg]
@@ -10060,10 +10060,12 @@ class SpeculativeMergeWorker:
         tasks in-place (gather binds to fixed task objects and propagates the first
         exception — incompatible with in-process restart).
 
-        The outer-cancellation path (``except BaseException``) and heartbeat/reprobe
-        cleanup (``finally``) preserve the original semantics.  The ``finally`` also
-        cancels any still-live loop task on the terminal-halt path (so the healthy
-        sibling of a cap-exceeded loop does not leak).
+        The outer-cancellation path (``except BaseException``) cancels the loop
+        tasks.  The ``finally`` also cancels any still-live loop task on the
+        terminal-halt path (so the healthy sibling of a cap-exceeded loop does
+        not leak).  On either exit it then ends the verifies the loops left in
+        flight (:meth:`_end_inflight_verifies`), since no loop is left to own
+        them (task 12348), before the heartbeat/reprobe cleanup.
 
         Both arms' raw ``cancel()`` + ``gather()`` shutdown is safe against a
         ``_verifier_loop`` parked on its reused persistent getter as of task 4306:
@@ -10108,12 +10110,32 @@ class SpeculativeMergeWorker:
                 if t and not t.done():
                     t.cancel()
                     await asyncio.gather(t, return_exceptions=True)
+            await self._end_inflight_verifies()
             if self._heartbeat_task and not self._heartbeat_task.done():
                 self._heartbeat_task.cancel()
                 await asyncio.gather(self._heartbeat_task, return_exceptions=True)
             if self._reprobe_task and not self._reprobe_task.done():
                 self._reprobe_task.cancel()
                 await asyncio.gather(self._reprobe_task, return_exceptions=True)
+
+    async def _end_inflight_verifies(self) -> None:
+        """End every in-flight entry's still-running verify, the way stop()'s
+        ``_inflight`` drain does (task 12348).
+
+        The verifier loop only polls these verifies, so cancelling the loop
+        leaves them running.  A restarted loop resumes them, which is why the
+        loop's own exit never ends them; once run() exits (cancel or terminal
+        halt) no loop is left.  The entries stay on ``_inflight`` with their
+        leases and permits: a later stop() still resolves, retires and
+        releases them, and skips their already-ended verifies.
+        """
+        for entry in list(self._inflight):
+            if entry.verify_task is not None and not entry.verify_task.done():
+                await self._teardown_verify_task(
+                    entry.lease, entry.verify_task, entry.item.request.task_id,
+                    cancel=VerifyCancel.of(VerifyCancelCause.SHUTDOWN, entry),
+                    shutdown_defensive=True,
+                )
 
     async def stop(self) -> None:
         """Graceful shutdown: drain queues and resolve all pending Futures."""
@@ -12117,14 +12139,51 @@ class SpeculativeMergeWorker:
         try:
             await self._verifier_loop()
         except BaseException as exc:
-            getter = self._pending_verifier_get
-            if getter is not None and not getter.done():
-                self._pending_verifier_get = None
-                getter.cancel()
-                await asyncio.gather(getter, return_exceptions=True)
+            self._pending_verifier_get, stale = self._detach_pending_getter(
+                self._pending_verifier_get,
+            )
+            await self._cancel_and_reap(stale)
             if isinstance(exc, asyncio.CancelledError):
                 await self._preempt_parked_gate_head()
             raise
+
+    async def _run_merger_loop(self) -> None:
+        """The merger loop task: run :meth:`_merger_loop`, and on any exception
+        exit (CancelledError included) cancel and reap a still-PENDING
+        persistent getter on the request queue, as :meth:`_run_verifier_loop`
+        does for its own, so it cannot outlive the loop (task 12348)."""
+        try:
+            await self._merger_loop()
+        except BaseException:
+            self._pending_get, stale = self._detach_pending_getter(self._pending_get)
+            await self._cancel_and_reap(stale)
+            raise
+
+    @staticmethod
+    def _detach_pending_getter(
+        getter: asyncio.Task[Any] | None,
+    ) -> tuple[asyncio.Task[Any] | None, asyncio.Task[Any] | None]:
+        """Split an exiting loop's persistent getter into the one the worker
+        keeps and the one to reap.
+
+        A still-PENDING getter has taken no item, so cancelling it loses
+        nothing: it is handed back for reaping and the worker keeps None.  The
+        caller stores that None before it awaits the reap, so no other
+        coroutine meets a getter that is being cancelled.  A DONE getter
+        holds an item, so the worker keeps it for a restarted loop to harvest;
+        stop() resolves the item of the verifier's but not of the merger's.
+        """
+        if getter is None or getter.done():
+            return getter, None
+        return None, getter
+
+    @staticmethod
+    async def _cancel_and_reap(task: asyncio.Task[Any] | None) -> None:
+        """Cancel *task* and wait for it to end, consuming its outcome; a
+        no-op for None."""
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def _preempt_parked_gate_head(self) -> None:
         """End a head parked on its gate re-verify with the shutdown outcome
@@ -13500,8 +13559,10 @@ class SpeculativeMergeWorker:
         The sole caller of BOTH steps — :meth:`_abort_remote_verify` and
         ``verify_task.cancel()`` — enforced by
         test_merge_queue_concurrent_verify.py's
-        ``TestVerifyTeardownChokepoint``. Its NINE callers are the two
+        ``TestVerifyTeardownChokepoint``. Its TEN callers are the two
         ``stop()`` drain paths (finalizing head and ``_inflight``),
+        ``run()``'s exit through :meth:`_end_inflight_verifies` (task
+        12348),
         :meth:`_tear_down_inflight_entry` (the head-failure cascade, and the
         successors of a gate re-verify dispatch), the three ``VerifyDispatcher.run_inflight_verify`` abort triggers
         (sole-waiter abandon, operator halt, dead-verify no-progress),
