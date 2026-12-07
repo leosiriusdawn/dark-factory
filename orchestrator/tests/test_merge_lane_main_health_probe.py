@@ -24,8 +24,10 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import re
 import time
 from collections.abc import Iterator
+from os.path import commonprefix
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -33,6 +35,7 @@ import pytest
 from _main_probe_doubles import MainProbeHarness
 from _orch_helpers import make_placeholder_future, wait_responsive
 from escalation.queue import EscalationQueue
+from shared.elision import elision_marker
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
@@ -50,6 +53,7 @@ from orchestrator.merge_lane.types import (
     MergeRequest,
     QueuedBranch,
 )
+from orchestrator.triage_text import CAUSE_CHARS, SUMMARY_CHARS
 from orchestrator.verify import _PROBE_CACHE, VerifyResult, clear_main_probe_caches
 from orchestrator.verify_categories import PREEXISTING_BREAK_SKIP_CATEGORIES
 from orchestrator.workflow import (
@@ -487,3 +491,89 @@ class TestFileMainHealthEscalation:
             _confirmed_break(COMPILE_ERROR, fingerprint='fp-main'),
             suggested_action=MainHealthNextAction.NO_FIX_OWNER,
         ) is None
+
+
+# ---------------------------------------------------------------------------
+# (e) the triage text a main-health-red block carries
+
+
+_HOUSE_MARKER_AT_END = re.compile(r'…\[\+\d+ chars elided\]$')
+
+
+def _leg(i: int) -> str:
+    return (
+        f'FAILED tests/test_widget_{i}.py::test_roundtrip - AssertionError: '
+        'expected the widget to survive a save and reload but the reloaded copy '
+        'lost its colour, its label and its position in the layout grid'
+    )
+
+
+def _failing_with_cause(cause_hint: str) -> VerifyResult:
+    return dataclasses.replace(COMPILE_ERROR, cause_hint=cause_hint, category='test_failure')
+
+
+def _main_health_outcome(tmp_path: Path, verify: VerifyResult) -> MergeOutcome:
+    config = _config(tmp_path)
+    _script_bare_main(verify, fails=True)
+    outcome = asyncio.run(classify_main_health_red(
+        _git_ops(tmp_path), _request(tmp_path, config), verify,
+    ))
+    assert outcome is not None
+    return outcome
+
+
+def _cause_part(outcome: MergeOutcome, verify: VerifyResult) -> str:
+    first_line = outcome.reason.split('\n', 1)[0]
+    prefix = f'{MAIN_HEALTH_RED_REASON_PREFIX} (category={verify.category!r}): '
+    assert first_line.startswith(prefix)
+    return first_line[len(prefix):]
+
+
+class TestMainHealthTriageText:
+    def test_a_three_leg_cause_hint_survives_whole_in_the_reason(self, tmp_path: Path) -> None:
+        cause_hint = ' | '.join(_leg(i) for i in range(3))
+        assert 160 < len(cause_hint) < CAUSE_CHARS
+        verify = _failing_with_cause(cause_hint)
+
+        outcome = _main_health_outcome(tmp_path, verify)
+
+        assert _cause_part(outcome, verify) == cause_hint
+
+    def test_an_oversized_cause_hint_ends_in_the_counted_house_marker(self, tmp_path: Path) -> None:
+        cause_hint = ' | '.join(_leg(i) for i in range(15))
+        assert len(cause_hint) > CAUSE_CHARS
+        verify = _failing_with_cause(cause_hint)
+
+        cause_part = _cause_part(_main_health_outcome(tmp_path, verify), verify)
+
+        head = commonprefix([cause_part, cause_hint])
+        assert len(cause_part) <= CAUSE_CHARS
+        assert cause_part == head + elision_marker(len(cause_hint) - len(head))
+
+    def test_the_filed_summary_of_a_long_reason_is_capped_with_the_marker(self, tmp_path: Path) -> None:
+        verify = _failing_with_cause(' | '.join(_leg(i) for i in range(15)))
+        outcome = _main_health_outcome(tmp_path, verify)
+        assert len(outcome.reason) > SUMMARY_CHARS
+        queue = EscalationQueue(tmp_path / 'esc')
+
+        file_main_health_escalation(
+            queue, _request(tmp_path, _config(tmp_path)), outcome,
+            suggested_action=MainHealthNextAction.NO_FIX_OWNER,
+        )
+
+        [esc] = queue.get_pending()
+        assert len(esc.summary) <= SUMMARY_CHARS
+        assert _HOUSE_MARKER_AT_END.search(esc.summary)
+        assert esc.detail == outcome.reason
+
+    def test_the_filed_summary_of_a_short_reason_is_the_reason(self, tmp_path: Path) -> None:
+        outcome = _confirmed_break(COMPILE_ERROR, fingerprint='fp-short')
+        queue = EscalationQueue(tmp_path / 'esc')
+
+        file_main_health_escalation(
+            queue, _request(tmp_path, _config(tmp_path)), outcome,
+            suggested_action=MainHealthNextAction.NO_FIX_OWNER,
+        )
+
+        [esc] = queue.get_pending()
+        assert esc.summary == outcome.reason
