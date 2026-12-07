@@ -19,13 +19,14 @@ idiom keeps exercising the real (now-shared) helper logic.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import subprocess
 from collections.abc import Callable
 from operator import attrgetter
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
@@ -41,6 +42,7 @@ from orchestrator.delivered_checks import DeliveredCheckResult
 from orchestrator.git_ops import CommitEffectProbe, GitOps
 from orchestrator.merge_lane.landing_evidence import (
     LANDING_TALLY,
+    DependencyLanding,
     EvidenceSource,
     LandingEvidenceVerdict,
     LandingMethod,
@@ -2663,6 +2665,26 @@ class TestSuppressionFailsOpen:
         self._file(queue)
 
         queue.submit.assert_not_called()
+
+
+class TestDependencyLandingConstruction:
+    """A :class:`DependencyLanding` refuses, at construction, a value no landing could have."""
+
+    LANDING = 'd' * 40
+
+    def test_a_landing_commit_that_is_no_full_sha_is_refused(self) -> None:
+        with pytest.raises(ValueError, match="landing_commit.*'abc'"):
+            DependencyLanding('48', 'abc', ('pkg/fix.py',), ())
+
+    def test_an_empty_task_id_is_refused(self) -> None:
+        with pytest.raises(ValueError, match='task_id'):
+            DependencyLanding('', self.LANDING, ('pkg/fix.py',), ())
+
+    def test_a_valid_landing_is_frozen(self) -> None:
+        landing = DependencyLanding('48', self.LANDING, ('pkg/fix.py',), ())
+
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            cast(Any, landing).task_id = '49'
 
 
 # ---------------------------------------------------------------------------
