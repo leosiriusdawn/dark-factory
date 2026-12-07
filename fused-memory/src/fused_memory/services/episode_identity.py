@@ -6,7 +6,7 @@ import asyncio
 import dataclasses
 import logging
 import re
-from collections.abc import Awaitable, Mapping
+from collections.abc import Awaitable, Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -337,6 +337,24 @@ class EpisodeWriteResult:
             episode_uuid=uuid if isinstance(uuid, str) and uuid else None,
             edges=tuple(edges),
             nodes=tuple(nodes),
+        )
+
+    @property
+    def minted_edges(self) -> tuple[Any, ...]:
+        """The edges this episode extracted; graphiti_core sets ``episodes=[episode.uuid]`` on extraction and appends on a dedupe hit.
+
+        Source: docs/ruling-overreach-guard-design-2026-10-01/design.md §2.5.
+        """
+        if self.episode_uuid is None:
+            return ()
+        return tuple(
+            edge for edge in self.edges
+            if (episodes := getattr(edge, 'episodes', None)) and episodes[0] == self.episode_uuid
+        )
+
+    def without_edges(self, uuids: Collection[str]) -> EpisodeWriteResult:
+        return dataclasses.replace(
+            self, edges=tuple(edge for edge in self.edges if getattr(edge, 'uuid', None) not in uuids),
         )
 
 
