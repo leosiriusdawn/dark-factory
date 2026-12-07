@@ -347,6 +347,7 @@ from orchestrator.task_status import (
     WORKFLOW_PRESERVE_STATUSES,
 )
 from orchestrator.task_verify_dispatch import LOCAL_RUNNER, TaskVerifyPort, verdict_runner
+from orchestrator.triage_text import clip_cause, clip_summary
 from orchestrator.unblock_types import BlockClass, classify_block_reason
 from orchestrator.verify import (
     VerifyInfraError,
@@ -11861,7 +11862,7 @@ class TaskWorkflow:
                 f'in-process retries (category={category})'
             )
             if cause:
-                reason += f': {cause[:200]}'
+                reason += f': {clip_cause(cause)}'
             detail = last_infra_result.failure_report()
             hold_phase = None
             hold_errno = None
@@ -11981,7 +11982,7 @@ class TaskWorkflow:
                 )
                 inherited_reason = (
                     f'Verify failure is preexisting on main '
-                    f'(category={result.category!r}): {result.cause_hint[:120]}'
+                    f'(category={result.category!r}): {clip_cause(result.cause_hint or "")}'
                 )
                 self._inherited_break_info = {
                     'reason': inherited_reason,
@@ -18822,7 +18823,7 @@ class TaskWorkflow:
                     agent_role='orchestrator',
                     severity='blocking',
                     category=category,
-                    summary=reason[:200],
+                    summary=clip_summary(reason),
                     detail=filed_detail,
                     suggested_action=suggested_action,
                     worktree=str(self.worktree) if self.worktree else None,
@@ -19337,7 +19338,7 @@ class TaskWorkflow:
             agent_role='orchestrator',
             severity='blocking',
             category=category,
-            summary=f'Workflow blocked, no automated resolution path: {reason[:160]}',
+            summary=clip_summary(f'Workflow blocked, no automated resolution path: {reason}'),
             detail=(detail or reason) + self._durable_ref_suffix(),
             suggested_action='manual_intervention',
             worktree=None,
