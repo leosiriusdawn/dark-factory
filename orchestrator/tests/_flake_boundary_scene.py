@@ -20,6 +20,8 @@ Imported by bare module name, like the other ``_``-prefixed helpers here.
 from __future__ import annotations
 
 import dataclasses
+import json
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
@@ -39,20 +41,27 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.flake_ledger import (
     DebtRow,
     DueRow,
+    FlakeCallSite,
     FlakeOccurrenceRow,
+    FlakeSuppression,
+    FlakeVerdict,
     ledger_db_path,
     read_debt,
     read_due_items,
     read_occurrences,
 )
+from orchestrator.flake_recorder import record_call_site_observations
+from orchestrator.flake_report import FlakeLedgerReport, build_configured_report
 from orchestrator.git_ops import EphemeralWorktreeError, GitOps, WorktreeKind
 from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
 from orchestrator.merge_lane.types import MergeOutcome
 from orchestrator.verify import VerifyResult
-from orchestrator.verify_runner import VerifyRunner
+from orchestrator.verify_runner import VerifyRunner, result_from_json, result_to_json
 
 MERGE_SHA = 'd' * 40
 MAIN_SHA = 'a' * 40
+#: The head an offline-lane pass ran at.
+LANE_HEAD_SHA = 'e' * 40
 REMOTE = 'remote-lab-1'
 PROJECT_ID = 'flake_boundary'
 ROOT_CONFIG = 'dark-factory-orchestrator.yaml'
@@ -110,6 +119,11 @@ def _failing_rerun_result() -> VerifyResult:
         passed=False, test_output='FAILED again\n', lint_output='', type_output='',
         summary='Failures: tests failed', category='test_failure',
     )
+
+
+def _over_the_wire(result: VerifyResult) -> VerifyResult:
+    """*result* as a dispatcher reads it back from a remote host."""
+    return result_from_json(result_to_json(result))
 
 
 def _module_yaml(prefix: str) -> str:
@@ -272,6 +286,72 @@ class FlakeBoundaryScene:
         runner.run_merge_verify = AsyncMock(side_effect=list(results))
         return runner
 
+    @staticmethod
+    def suppressed_remote_result(
+        test_id: str, *, observed_at: str,
+        verdict: FlakeVerdict = FlakeVerdict.passes_in_isolation,
+        psi: float | None = 88.0, reason: str | None = None,
+    ) -> VerifyResult:
+        """What a remote host sends after its merge gate observed *test_id*.
+
+        A ``passes_in_isolation`` observation rides the suppressed pass
+        ``verify.apply_merge_flake_suppression`` returns; any other rides the red. The
+        discriminator stamps ``runner='local'`` wherever it ran.
+        """
+        observation = FlakeSuppression(
+            verdict=verdict, test_ids=(test_id,), observed_at=observed_at,
+            call_site=FlakeCallSite.merge_gate, runner='local',
+            psi_cpu_some10=psi, unconfirmable_reason=reason,
+        )
+        carrier = (
+            VerifyResult(
+                passed=True, test_output=f'FAILED {test_id}\n', lint_output='', type_output='',
+                summary='merge-verify flake suppressed (isolated re-run passed)',
+                category='merge_flake_suppressed',
+            )
+            if verdict == FlakeVerdict.passes_in_isolation else failing_result(test_id)
+        )
+        return _over_the_wire(dataclasses.replace(carrier, flake_suppression=observation))
+
+    @staticmethod
+    def old_remote_payload(result: VerifyResult) -> VerifyResult:
+        """*result* as a remote from before the wire field sends it: the
+        ``flake_suppression`` key ABSENT from the payload, not null."""
+        payload = json.loads(result_to_json(result))
+        del payload['flake_suppression']
+        return result_from_json(json.dumps(payload))
+
+    async def record_offline_lane(
+        self, test_ids: Sequence[str], *, verdict: FlakeVerdict, observed_at: str,
+        debt_eligible: bool = False, psi: float | None = 88.0,
+    ) -> None:
+        """The offline lane's own observation of *test_ids*, through its production entry
+        point; *debt_eligible* puts each test on the due list."""
+        observation = FlakeSuppression(
+            verdict=verdict, test_ids=tuple(test_ids), observed_at=observed_at,
+            call_site=FlakeCallSite.offline_lane, runner='local', psi_cpu_some10=psi,
+            unconfirmable_reason=(
+                'no recoverable node-id' if verdict == FlakeVerdict.unconfirmable else None
+            ),
+        )
+        await record_call_site_observations(
+            (observation,),
+            call_site=FlakeCallSite.offline_lane,
+            project_root=self.root,
+            project_id=self.config.fused_memory.project_id,
+            head_sha=LANE_HEAD_SHA,
+            observed_at=observed_at,
+            debt_eligible=dict.fromkeys(test_ids) if debt_eligible else {},
+        )
+
+    def block_ledger(self) -> None:
+        """Make the ledger unwritable: a directory where its database belongs fails every
+        sqlite open, and unlike a permission bit it holds for root too."""
+        self.ledger.mkdir(parents=True)
+
+    def unblock_ledger(self) -> None:
+        self.ledger.rmdir()
+
     def _recorded_rerun(self, passes: bool) -> AsyncMock:
         answer = passing_result() if passes else _failing_rerun_result()
 
@@ -306,6 +386,10 @@ class FlakeBoundaryScene:
         items = read_due_items(self.ledger, now=datetime.now(UTC) + _DUE_HORIZON, limit=10_000)
         assert items is not None, 'the due list could not be read'
         return items
+
+    def report(self, now: datetime | None = None) -> FlakeLedgerReport:
+        """The operator report under the scene's live ``flake_ledger`` thresholds."""
+        return build_configured_report(self.ledger, self.config.flake_ledger, now=now)
 
     def suppression_events(self) -> list[dict]:
         return self.event_store.fetch_events_by_type(EventType.merge_flake_suppressed)
