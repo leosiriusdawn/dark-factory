@@ -851,11 +851,9 @@ def build_report(
 ) -> FlakeLedgerReport:
     """Read the ledger at *db_path* and aggregate it into a :class:`FlakeLedgerReport`.
 
-    All ledger DATA comes from α's public read API — ``list_open_debt`` /
-    ``read_occurrences`` / ``read_debt_many`` / ``summarize_due`` /
-    ``read_call_sites_written``; the only SQL of this module's own is
-    :func:`probe_ledger`'s ``sqlite_master`` SELECT, which decides whether those readers
-    are safe to call at all.  *now* defaults to the wall clock and is injectable so the
+    All ledger DATA comes from the public readers the module docstring's BINDING CONTRACT
+    names; the only SQL of this module's own is :func:`probe_ledger`'s ``sqlite_master``
+    SELECT, which decides whether those readers are safe to call at all.  *now* defaults to the wall clock and is injectable so the
     whole report is deterministic under test.
 
     The occurrence read is bounded on BOTH axes: ``since`` (so the counters divide by a
