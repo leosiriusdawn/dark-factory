@@ -270,14 +270,15 @@ It is strictly read-only: it opens no debt, files no task, resolves
 nothing and escalates nothing. It will not create a ledger DB for a
 project that has none, and it will not add the flake tables to a
 `runs.db` that lacks them — it prints `NO LEDGER` / `NO FLAKE TABLES`
-and exits 0 instead. On a ledger that predates the due list, its first read adds that one empty table, as every ledger entry point does.
+and exits 0 instead. On a ledger that predates the due list or the won't-fix acceptance table, its first read adds those empty tables (`flake_debt_due`, `flake_debt_acceptance`), as every ledger entry point does.
 
 **The due list and `filing pending`.** A suppressed test no longer gets its de-flake task during the merge. The merge writes the test's occurrence row and one item on the ledger's due list (`flake_debt_due`, in the same `runs.db`) in one local transaction, and the orchestrator's `flake-debt-drain` background service files the owner afterwards, every 30 seconds, through the same `open_debt` rule as before. Beside it, the `flake-debt-resolution` service closes, hourly, the cycle of every open row whose owner reads back done (see `OWNER DONE` below). Until that filing completes, an open debt row with no owner and an item on the due list reads `filing pending since <time>` (its oldest item's enqueue time): expected, and normally gone within a minute. An ownerless row with no item still reads `*** NO OWNER (invariant breach) ***`. The `due list:` line gives the list's size and the age of its oldest item, and says `PAST THE 30-MINUTE BOUND` once that item has waited longer. A failed filing is retried after 5 minutes, then 10, 20, 40, and hourly after that; nothing is dropped, and nothing caps how many de-flake tasks a burst files. A suppression at a merge sha that does not contain a finished de-flake task's fix closes that task's cycle without a regression escalation.
 
 **Owner markers.** A stored owner is only a pointer, so the report reads every open row's owner live and marks the row when no live task owns the test. Each marker is a §5.9 breach, and the non-convergence line counts them as `owner_done=` and `owner_closed=`.
 
 - `OWNER DONE, DEBT CYCLE NOT CLOSED`: the de-flake task finished, but the ledger has not closed its cycle yet. The orchestrator's `flake-debt-resolution` background service closes such cycles hourly, as does the test's next suppression. Each pass writes one `flake_debt_resolution_pass` event (`examined`, `resolved`, `owner_unreadable`, `stop`), an empty pass included, so an hour with no event means the service is not running. A pass reads at most 50 owned rows, resuming where the last pass stopped, so a larger backlog takes more than one pass. It stops at the first owner it cannot read, so `owner_unreadable` is 0 or 1, never a count, and `stop` is then `task_client_failed`; `stop` is `ledger_unreadable` when `runs.db` could not be read, which is not an empty backlog. The first pass runs an hour after the orchestrator starts, and the resume point lives in memory, so a restart starts the walk again from the first row. A marker that survives a pass that reached its row means `get_task` kept failing, and the orchestrator log's `could not read owner` warning says why.
-- `OWNER CANCELLED OR GONE`: the next suppression files a replacement.
+- `OWNER CANCELLED OR GONE`: the next suppression files a replacement. If a human cancelled the owner under a won't-fix ruling, record that ruling so the row reads `ACCEPTED` instead (see *Recording a won't-fix acceptance* below).
+- `owner=N (cancelled) ACCEPTED won't-fix: <ruling> (accepted <time>)`, or `(gone)` for an owner the read did not find: a cancelled or gone owner whose won't-fix ruling was recorded for this cycle and owner. The row is still open, but it carries no `OVER-AGE` marker and is counted as `accepted=`, not as `owner_closed=` or `over_age=`. A row reads `ACCEPTED` only from a live owner read that finds the owner still cancelled or gone; when the owners are not read, or the read fails, it renders as before.
 - `(deferred: filed, never released)` is a note, not a breach.
 - `owner liveness: READ FAILED`: no row carries a marker because nothing could be read, not because the owners are healthy, and both counts read `n/a`.
 
@@ -287,7 +288,16 @@ and exits 0 instead. On a ledger that predates the due list, its first read adds
 
 - `flake_ledger_gate_blind`: at one call site, the unconfirmable share of its flake verdicts over the last `gate_blind_window_hours` (168) is above `gate_blind_rate_threshold` (0.25), with at least `gate_blind_min_observations` (8) verdicts. Call sites are never summed. One record per call site per window, so a site that stays blind files again in the next window.
 - `flake_ledger_systemic`: at one call site, at least `systemic_distinct_tests` (4) distinct tests suppressed or cleared inside `systemic_window_minutes` (60). The distinct count is the whole predicate, so one test suppressed six times is not systemic. The record quotes the peak CPU PSI recorded on that window's rows, or `n/a (not measured)`: look at the host, not the suite. This class reads only the last systemic window plus one sweep interval, so an old escalated spike cannot hide a new one. One record per call site per episode.
-- `flake_ledger_non_convergence`: an open debt row older than `debt_age_escalate_days` (3) days. Before filing, the sweep re-reads the row and its owner's live status. An owner that reads done gets its cycle closed instead and is never escalated; if that close fails, the pass treats the owner as one it cannot read. The detail names the owner's liveness and the origin (call site, trigger, command) read from the owner's metadata. An ownerless row still on the due list is the drain's escalation, not this one. One record per debt row per cycle. A pass skips rows a record already covers and re-reads at most 50 not-yet-escalated rows; the rest are reached on later passes. The first owner it cannot read stops this class for that pass; the other two classes have already run. A test that re-enters debt after a resolution is reported at once as `regressed_after_resolution`, by the drain; the sweep does not re-fire it.
+- `flake_ledger_non_convergence`: an open debt row older than `debt_age_escalate_days` (3) days. Before filing, the sweep re-reads the row and its owner's live status. An owner that reads done gets its cycle closed instead and is never escalated; if that close fails, the pass treats the owner as one it cannot read. The detail names the owner's liveness and the origin (call site, trigger, command) read from the owner's metadata. An ownerless row still on the due list is the drain's escalation, not this one, and a row whose won't-fix acceptance holds is skipped without a live re-read. One record per debt row per cycle. A pass skips rows a record already covers and re-reads at most 50 not-yet-escalated rows; the rest are reached on later passes. The first owner it cannot read stops this class for that pass; the other two classes have already run. A test that re-enters debt after a resolution is reported at once as `regressed_after_resolution`, by the drain; the sweep does not re-fire it.
+
+**Recording a won't-fix acceptance.** When a human cancels a de-flake owner as won't-fix, the row stays open and the age backstop would file `flake_ledger_non_convergence` for it on every new cycle. Record the ruling instead:
+
+```bash
+uv run --project orchestrator orchestrator flake-ledger-accept 'orchestrator/tests/test_x.py::test_a' \
+    --ruling 'Leo 2026-11-28, item 731' --config /path/to/target/dark-factory-orchestrator.yaml
+```
+
+Quote the TEST_ID exactly as `orchestrator flake-ledger` prints it, and cite who ruled, when and the item in `--ruling`. The command reads the owner live and refuses, exiting 1 and writing nothing, when the row is not open, has no owner, its owner reads live, deferred or done, the owner cannot be read, or the ruling is blank. It writes the ledger only (`flake_debt_acceptance` in `runs.db`), never task status. The acceptance covers that cycle and that owner only. A recurrence of the test makes the ledger file a replacement owner, so the acceptance stops covering the row and the row is a backstop candidate again, with `OVER-AGE` back in the report. It does not re-alarm on that alone: the row keeps its cycle and its age, and a record already filed for that cycle, whether pending, resolved or dismissed, still covers it. So the next pass files a record naming the new owner only for a cycle that has never alarmed. A cycle that alarmed before it was accepted stays silent in the sweep however long the replacement owner stalls. That includes the ten rows accepted after their alarms were dismissed on 2026-12-07. Watch such a row in `orchestrator flake-ledger`. If that owner is cancelled under a new ruling too, run the command again. The non-convergence line counts accepted rows as `accepted=`.
 
 Resolving a record does not make the next pass re-file it: a resolved record still covers its window, or its debt cycle. All eight `flake_ledger.*` knobs come back `applied` from `reload_config` and take effect at the next pass, the `enabled` kill switch included. `debt_age_escalate_days` and the gate-blind thresholds are provisional and are re-derived after about 30 days live (`plans/flake-ledger-prd.md` §5.6, §11). The report prints its counters against the `flake_ledger` thresholds of the config it is given, the ones the sweep acts on, so the two agree about what is over threshold.
 
@@ -5837,7 +5847,7 @@ table names the task that landed each command.
 | Lane command | Task | What it does |
 |---|---|---|
 | `verify-cache-audit` | 5655 (ε) | Runs every module's test, lint and type legs uncached (`DF_VERIFY_CACHE=off`) at the head each lane pass runs from (above). A red lint or type leg (exit 1, violations found) is named `<module>::__leg__.py::<leg>`, and a narrowed confirm reruns that whole leg; a leg exiting 2 or more checked nothing (a failed `uv` spawn, a pyright config error), so, like a timed-out leg, it names no failure and withholds the summary. A red attributable to a `cache_hit` unit evicts that unit's entries, bumps the streak and returns the leak record as an evidence note; the lane renders it into the fix task it files once the red persists. A repeated pass of the same leak is counted once. A red pass's confirm reruns only the detect's failing tests (`confirm_appends_ids`: `audit-run <module>::<node id> ...`, task 12491); `scripts/offline_lane_soak_report.py --command verify-cache-audit` reports the command's duty in its `sub_run_hours` figure |
-| `verify-cache-record` | 5656 (ζ1) | Runs every module's test leg with per-test recording on (`orchestrator/src/orchestrator/verify_cache/record_run.py::run_record`). Only a green module is recorded, and its recordings replace that module's earlier ones wholesale. A red module's red tests are rerun alone and unrecorded, in the audit's narrowed confirm form: only those tests, serial, each under the confirm's per-test timeout and all under the module's unscaled timeout. So the rerun costs what the audit's narrowed confirm of the same tests costs, at most that timeout of lane wall time per red module. A module whose tests are red there too is reported `not recorded`, naming them, and left to the audit. A test red under recording but green rerun alone unrecorded fails the run (task 12728). The rerun differs from the recording session in isolation as well as in recording, so such a red may be order- or xdist-dependent rather than caused by recording. A red the run cannot rerun unrecorded, or whose rerun reaches no verdict, fails it too. Each fails the run alongside the recording failures (no verdict, no shard, a malformed shard, or an unreadable tree or registry), so the lane files its fix task. It consumes green runs only, so it does not wait for the audit |
+| `verify-cache-record` | 5656 (ζ1) | Switched off 2026-12-07 (task 13119; see "Per-test recordings" below). When enabled, runs every module's test leg with per-test recording on (`orchestrator/src/orchestrator/verify_cache/record_run.py::run_record`). Only a green module is recorded, and its recordings replace that module's earlier ones wholesale. A red module's red tests are rerun alone and unrecorded, in the audit's narrowed confirm form: only those tests, serial, each under the confirm's per-test timeout and all under the module's unscaled timeout. So the rerun costs what the audit's narrowed confirm of the same tests costs, at most that timeout of lane wall time per red module. A module whose tests are red there too is reported `not recorded`, naming them, and left to the audit. A test red under recording but green rerun alone unrecorded fails the run (task 12728). The rerun differs from the recording session in isolation as well as in recording, so such a red may be order- or xdist-dependent rather than caused by recording. A red the run cannot rerun unrecorded, or whose rerun reaches no verdict, fails it too. Each fails the run alongside the recording failures (no verdict, no shard, a malformed shard, or an unreadable tree or registry), so the lane files its fix task. It consumes green runs only, so it does not wait for the audit |
 
 The audit plugs into the offline lane's red path through the `on_pass_outcome`
 hook ([`plans/offline-lane-red-path-prd.md`](plans/offline-lane-red-path-prd.md)
@@ -5848,6 +5858,8 @@ path untouched. The blocker the audit files itself when it trips the kill switch
 is under "Kill switch and re-enabling".
 
 ### Per-test recordings
+
+As of 2026-12-07 (task 13119, Leo's ruling) the `verify-cache-record` lane command is switched off (`enabled: false`) until the per-test recorder is rebuilt, so no new recordings are made: it recorded one small module and refused every other whole, while each run took 1.5 to 4.7 hours and slowed every offline-lane pass; existing `sampler` recordings stay in the registry and age out.
 
 The `verify-cache-record` report prints, per module, one
 `# <module>: recorded N` line, ending `, refused <reason>=<n> …` when any test
@@ -5912,7 +5924,11 @@ file, refuses every test of that shard as unkeyable. So does, for its test, a
 listing of a repository directory git tracks nothing in, and a subprocess
 that runs in the repository, runs Python (a child imports repository code
 through the editable install), or names a repository path in its argv or in
-`GIT_DIR`/`GIT_WORK_TREE`, wherever it runs. The plugin hides
+`GIT_DIR`/`GIT_WORK_TREE`, wherever it runs. The observer sees subprocesses
+started through `subprocess.Popen` (and so asyncio's subprocess transport),
+`os.system` and `os.posix_spawn[p]`, through the shared interception layer
+`df_pytest_interception.py`, which the cost-class raiser listens to as well.
+The plugin hides
 `DF_VERIFY_CACHE_RECORD`, `DF_VERIFY_CACHE_RECORD_DIR`,
 `DF_VERIFY_CACHE_ENFORCE_REPO_STATE` and `COVERAGE_PROCESS_START` from each
 test, so a test's child processes neither record nor enforce.
@@ -5937,13 +5953,18 @@ Known residuals:
   path (a path it derives itself, or one passed on stdin) is not seen.
 - `os.stat`/`os.lstat` called by library code are not probes (`realpath`
   lstats every ancestor of what it resolves), so a library helper without its
-  own patch that stats a repository path on a test's behalf is not seen.
-- The observer's own bookkeeping (resolving a path, probing whether it
-  exists, locating a spawned program) is never recorded as an access, even
-  when a test has installed its own wrapper over `os.stat`/`os.lstat`, which
-  still sees those calls. So I/O that a finalizer, a signal handler, or a user
-  object's `__fspath__` or `Mapping`/`Sequence` method runs while the observer
-  is doing its bookkeeping on that thread is not observed.
+  own entry point in `df_pytest_interception.py` that stats a repository path
+  on a test's behalf is not seen.
+- A child forked without exec (`os.fork`, multiprocessing's fork context)
+  carries no argv or cwd to key, so it is not seen.
+- A call made on a thread while `df_pytest_interception.py` parses a call or
+  runs any listener there (the observer's own bookkeeping: resolving a path,
+  probing whether it exists, locating a spawned program; the cost-class
+  raiser's PATH search) is recorded by no one: that layer's per-thread
+  dispatch guard is the mechanism. A test that has installed its own wrapper
+  over `os.stat`/`os.lstat` still sees those calls. So I/O that a finalizer, a
+  signal handler, or a user object's `__fspath__` or `Mapping`/`Sequence`
+  method runs in that window on that thread is not observed.
 - While a test's own wrapper over `os.stat`/`os.lstat` is armed, a stat that
   other infrastructure makes through it (coverage resolving each file it
   meets for the first time, every ancestor included; pytest reporting a

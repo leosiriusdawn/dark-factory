@@ -29,6 +29,7 @@ import pytest
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shared.testing_virtual_clock import run_on_virtual_clock
 
+import df_pytest_interception as interception
 from df_pytest_cost_class import (
     REPO_ROOT,
     CallKind,
@@ -301,6 +302,27 @@ class TestTheCodeUnderTestsPatches:
         assert scope.violations == []
 
 
+class TestListenerBookkeeping:
+    """Another layer listener's bookkeeping is no call of the test's own (esc-8398-4 in reverse)."""
+
+    @staticmethod
+    def _bookkeeper(call: object, frame: object) -> None:
+        subprocess.run(['true'], check=False)
+
+    def test_a_layer_listeners_own_spawn_is_not_charged_to_the_scope(self, tmp_path: Path) -> None:
+        with _raising() as scope, interception.listening({interception.Probe}, self._bookkeeper):
+            os.path.exists(tmp_path)
+        assert scope.violations == []
+
+    def test_a_violation_is_still_raised_for_the_tests_own_spawn_while_a_listener_is_active(self) -> None:
+        with (
+            interception.listening({interception.Probe}, self._bookkeeper),
+            _raising(),
+            pytest.raises(CostClassViolation),
+        ):
+            subprocess.run(['true'], check=False)
+
+
 class TestModesAndRecording:
     def test_warn_lets_the_call_proceed_and_warns(self) -> None:
         with (
@@ -310,6 +332,15 @@ class TestModesAndRecording:
             assert subprocess.run(['true'], check=False).returncode == 0
         assert scope.violations == [CostfulCall(CallKind.SPAWN, 'true', MEDIUM)]
         assert issubclass(CostClassWarning, UserWarning)
+
+    def test_a_warning_names_the_line_that_made_the_call(self) -> None:
+        with (
+            cost_class_scope(declared=SMALL, mode=Mode.WARN, label='inner'),
+            pytest.warns(CostClassWarning) as record,
+        ):
+            calling_line = sys._getframe().f_lineno + 1
+            os.system('true')
+        assert (record[0].filename, record[0].lineno) == (__file__, calling_line)
 
     def test_off_lets_the_call_proceed_silently_and_still_records(self) -> None:
         with cost_class_scope(declared=SMALL, mode=Mode.OFF, label='inner') as scope, warnings.catch_warnings():

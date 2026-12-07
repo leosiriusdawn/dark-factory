@@ -133,6 +133,7 @@ from fused_memory.services.live_workflow_detector import (
 )
 from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.orchestrator_detector import is_orchestrator_lock_held
+from fused_memory.utils.async_utils import ThreadStartError, run_to_completion_in_thread
 
 if TYPE_CHECKING:
     from shared.cost_store import CostStore
@@ -2115,7 +2116,7 @@ class ReconciliationHarness:
                         f"projects: {proj_label}) — "
                         f'watchdog SIGABRT churn — full recon runs not completing'
                     )
-                    self._escalate(
+                    await self._escalate_off_loop(
                         'recon_watchdog_kill_storm',
                         run.id,
                         summary,
@@ -2123,7 +2124,7 @@ class ReconciliationHarness:
                         finding=_DEAD_OWNER_STORM_FINDING,
                     )
             else:
-                self._escalate(
+                await self._escalate_off_loop(
                     'recon_stale_run',
                     run.id,
                     f'Run stale (>{cutoff}s, lock expired), recovered',
@@ -2190,7 +2191,8 @@ class ReconciliationHarness:
         # Task 2744: sweep the config dir a dead predecessor process may have left
         # behind for this run. Defensive — never mask the recovery outcome.
         try:
-            gc_run_config_dir(
+            await run_to_completion_in_thread(
+                gc_run_config_dir,
                 self.journal.data_dir, run.id,
                 archive_root=recon_archive_root(self.config),
             )
@@ -2702,6 +2704,8 @@ class ReconciliationHarness:
 
         Every path that files nothing, other than the recently-resolved fold,
         logs ``reconciliation.escalation_dropped``.
+
+        It blocks on queue I/O, so coroutines reach it through :meth:`_escalate_off_loop`.
         """
         if not HAS_ESCALATION or self._escalation_queue is None:
             _log_dropped_escalation(
@@ -2757,6 +2761,36 @@ class ReconciliationHarness:
             submit_or_dedupe(queue, esc, _RECON_DEDUP_CONFIG)  # type: ignore[possibly-undefined]
         except Exception as e:
             _log_dropped_escalation(category, run_id, summary, reason=f'submit failed: {e!r}')
+
+    async def _escalate_off_loop(
+        self,
+        category: str,
+        run_id: str,
+        summary: str,
+        detail: str = '',
+        *,
+        finding: dict | None = None,
+        resolved_fps: frozenset[str] | None = None,
+    ) -> None:
+        """:meth:`_escalate` on its own thread through
+        ``run_to_completion_in_thread``: a cancellation of the caller waits for
+        the filing, then propagates. Like :meth:`_escalate`, it never raises
+        an Exception: a filing no thread can start for is logged as dropped.
+
+        The wait is :meth:`_escalate`'s own duration. Without
+        ``resolved_fps`` it walks the whole escalation archive once for each
+        run of consecutive calls sharing a ``run_id``; then ``make_id`` waits
+        on the queue's flock for as long as another process holds it, and the
+        record is fsynced."""
+        try:
+            await run_to_completion_in_thread(
+                self._escalate, category, run_id, summary, detail,
+                finding=finding, resolved_fps=resolved_fps,
+            )
+        except ThreadStartError as e:
+            _log_dropped_escalation(
+                category, run_id, summary, reason=f'thread start failed: {e.__cause__!r}',
+            )
 
     def _file_finding_task_escalation(
         self,
@@ -2824,6 +2858,9 @@ class ReconciliationHarness:
         failed, not because it was confirmed not live (task 5370). It marks the
         WARNING-level filed log line, and the record's detail lists the target
         under ``LIVENESS_UNKNOWN_DETAIL_KEY``.
+
+        It blocks on the flock probe and queue I/O, so coroutines reach it
+        through ``asyncio.to_thread``.
         """
         # Mirrors _escalate's guard: on ImportError the module-level names are
         # left UNBOUND (not set to None as in targeted.py), so `HAS_ESCALATION`
@@ -4044,15 +4081,18 @@ class ReconciliationHarness:
         )
         run.status = RunStatus.failed
         run.stage_reports['_error'] = failure
-        # Filed first: a failing or cancelled bookkeeping write below must not lose it (esc-5545-1).
-        self._escalate(
-            'recon_failure', run_id,
-            f'Stage {current_stage_name} failed: {exc}',
-        )
-        await self._end_run_unless_completed(
-            run, project_id, current_stage_name,
-            lambda: self._journal_failed_and_restore_drained(run_id, project_id),
-        )
+        # Filed first, so a failing or cancelled bookkeeping write cannot lose it,
+        # and the bookkeeping still runs when a cancellation lands at the filing (esc-5545-1).
+        try:
+            await self._escalate_off_loop(
+                'recon_failure', run_id,
+                f'Stage {current_stage_name} failed: {exc}',
+            )
+        finally:
+            await self._end_run_unless_completed(
+                run, project_id, current_stage_name,
+                lambda: self._journal_failed_and_restore_drained(run_id, project_id),
+            )
 
     async def _journal_failed_and_restore_drained(self, run_id: str, project_id: str) -> None:
         """The ending the failed arms share: journal *run_id* failed, then
@@ -4340,8 +4380,10 @@ class ReconciliationHarness:
         :meth:`run_full_cycle` and :meth:`_run_remediation_pass`, called after
         :meth:`_flush_cycle_summaries` so the persisted copy carries its markers.
 
-        The GC runs even when a second cancellation lands mid-write, and that
-        cancellation still propagates
+        The GC runs on its own thread through ``run_to_completion_in_thread``,
+        so the loop stays free, and a cancellation landing during the GC waits
+        for it, then propagates. It runs even when a second cancellation lands
+        mid-write, and that cancellation still propagates
         (``tests/test_harness.py::test_run_full_cycle_finally_gcs_config_dir_despite_a_second_cancellation``).
         A GC failure is logged, never raised.
         """
@@ -4355,7 +4397,8 @@ class ReconciliationHarness:
             await asyncio.shield(stage_reports_write)
         finally:
             try:
-                gc_run_config_dir(
+                await run_to_completion_in_thread(
+                    gc_run_config_dir,
                     self.journal.data_dir, run.id,
                     archive_root=recon_archive_root(self.config),
                 )
@@ -5128,7 +5171,7 @@ class ReconciliationHarness:
                         f'and recent memory deletions'
                     )
                     storm_detail = f'project={project_id} parent_run={parent_run_id}'
-                    self._escalate(
+                    await self._escalate_off_loop(
                         'recon_remediation_phantom_citation_storm',
                         parent_run_id,
                         storm_summary,
@@ -5165,7 +5208,7 @@ class ReconciliationHarness:
                         f'without a follow-up cite_* call)'
                     )
                     storm_detail = f'project={project_id} parent_run={parent_run_id}'
-                    self._escalate(
+                    await self._escalate_off_loop(
                         'recon_remediation_placeholder_storm',
                         parent_run_id,
                         storm_summary,
@@ -5305,7 +5348,7 @@ class ReconciliationHarness:
             )
         except Exception as e:
             logger.error(f'Remediation check failed for run {parent_run_id}: {e}')
-            self._escalate(
+            await self._escalate_off_loop(
                 _RECON_INTEGRITY_ISSUE_CATEGORY,
                 parent_run_id,
                 f'Remediation orchestration failed: {e}',
@@ -5900,7 +5943,7 @@ class ReconciliationHarness:
                                         'task_ids': sorted(liveness_unknown),
                                     },
                                 )
-                            self._escalate(
+                            await self._escalate_off_loop(
                                 _RECON_INTEGRITY_ISSUE_CATEGORY,
                                 run_id,
                                 f'Persistently unresolved after remediation '
@@ -6047,7 +6090,8 @@ class ReconciliationHarness:
                                 routed_liveness = await _task_liveness_memoised(
                                     routed_task_id
                                 )
-                                self._file_finding_task_escalation(
+                                await asyncio.to_thread(
+                                    self._file_finding_task_escalation,
                                     project_id, run_id, finding, persistence,
                                     task_id=routed_task_id,
                                     liveness_unknown=(
@@ -6120,7 +6164,7 @@ class ReconciliationHarness:
                 )
             # Do NOT re-raise — parent run already completed
             # Do NOT restore events — there are none
-            self._escalate(
+            await self._escalate_off_loop(
                 _RECON_INTEGRITY_ISSUE_CATEGORY,
                 run_id,
                 f'Remediation pass failed at {current_stage_name}: {e}',
@@ -6322,7 +6366,7 @@ class BacklogIterator:
                     )
                 except Exception as e:
                     logger.error(f'Backlog chunk {chunk_num} failed: {e}')
-                    self.harness._escalate(
+                    await self.harness._escalate_off_loop(
                         'recon_backlog_overflow', chunk_id,
                         f'Backlog chunk {chunk_num} failed, stopping iteration: {e}',
                     )

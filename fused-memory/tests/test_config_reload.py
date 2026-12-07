@@ -1574,12 +1574,10 @@ class TestOverlayReloadNeverHalfApplies:
 class TestCancelChildrenEnforceLeaf:
     """The cancel-children gate's observe/enforce flag (plans/cancel-with-children-prd.md §4.14).
 
-    ζ flips it on a running server, so it must be green-tier: a restart-only flip would wait
-    for the next redeploy.
+    ζ (task 8147) flipped it on in the tracked YAML, pinned by
+    tests/test_shipped_cancel_children_config.py; it is green-tier so a running server takes
+    the flip on reload rather than waiting for the next redeploy.
     """
-
-    def test_tracked_yaml_ships_observe_mode(self):
-        assert FusedMemoryConfig().cancel_children.enforce is False
 
     @pytest.mark.usefixtures('code_default_config')
     def test_schema_default_is_observe_mode(self):

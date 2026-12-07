@@ -70,6 +70,7 @@ from shared.task_claimant import (
     compose_claimant_run_id,
     has_live_claimant,
 )
+from shared.task_fields import is_deterministic
 from shared.task_metadata import RoutingState
 from shared.task_submit import SubmittedTask
 from shared.timestamps import parse_timestamp_or_warn
@@ -359,6 +360,7 @@ from orchestrator.task_status import (
 )
 from orchestrator.task_verify_dispatch import TaskVerifyDispatcher, policy_from_config
 from orchestrator.task_verify_lane_alarm import DegradedLaneAlarm
+from orchestrator.triage_text import clip_cause, clip_summary
 from orchestrator.trip_escalation import (
     TripEscalationGate,
     TripEscalationSpec,
@@ -6476,10 +6478,10 @@ class Harness:
                 agent_role='harness-stranded-blocked-reaper',
                 severity='blocking',
                 category='stranded_blocked',
-                summary=(
+                summary=clip_summary(
                     f'Verified-green stranded remediation: task {tid} branch '
                     f'submitted directly to the merge queue (no re-pend).'
-                )[:200],
+                ),
                 detail=(
                     f'Task {tid} was blocked with verified-green, all-steps-done '
                     f'lane work (branch tip {match.tip_sha}) but no open '
@@ -6665,10 +6667,10 @@ class Harness:
             agent_role='harness-stranded-blocked-reaper',
             severity='critical',
             category='stranded_merge_failed',
-            summary=(
+            summary=clip_summary(
                 f'Verified-green stranded merge FAILED for task {tid} '
                 f'(status={status}) — manual intervention.'
-            )[:200],
+            ),
             detail=(
                 f'The verified-green stranded remediation submitted task {tid}\'s '
                 f'branch directly to the merge queue, but the merge/verify failed '
@@ -7124,6 +7126,22 @@ class Harness:
             return 'converted_to_blocked'
 
         if action == RecoveryAction.MARK_DONE_WITH_PROVENANCE:
+            # A branch never completes a deterministic task: docs/task-authoring.md §5 (task 13052).
+            # It takes the no-landing-evidence disposition, as a degenerate branch does below.
+            if task is not None and is_deterministic(task):
+                logger.warning(
+                    'Reconcile: task %s is deterministic (always_escalates=%s) and its '
+                    'branch %s has landed on main; not counting it as landing evidence — '
+                    "a deterministic task completes only through its runner or its gate's "
+                    "resolve, and a landed branch under a gate's id usually means a "
+                    'session named a fix branch after the gate',
+                    tid, metadata.get('always_escalates') is True, branch,
+                )
+                if status == 'in-progress':
+                    return await self._revert_in_progress_if_no_live_claimant(
+                        tid, mid_run=mid_run, metadata=metadata, status=status,
+                    )
+                return None
             # BranchState docstring invariant (task_ground_truth.py): sha is
             # always populated for ON_MAIN / GONE_WITH_MERGE_MARKER — the
             # only variants that reach MARK_DONE_WITH_PROVENANCE. The one
@@ -7434,11 +7452,11 @@ class Harness:
                     agent_role='harness-stranded-blocked-reaper',
                     severity='blocking',
                     category='stranded_blocked',
-                    summary=(
+                    summary=clip_summary(
                         f'Stranded blocked: task {tid} blocked with no open '
                         f'escalation and no active workflow — likely an orphaned '
                         f'recovery; needs re-pend or triage.'
-                    )[:200],
+                    ),
                     detail=(
                         f'Task {tid} is in status=blocked with no commit on '
                         f'main (no out-of-band merge), no pending escalation, '
@@ -7954,10 +7972,10 @@ class Harness:
             agent_role='harness-reconcile',
             severity='blocking',
             category='reconcile_persistent_rejection',
-            summary=(
+            summary=clip_summary(
                 f'Reconcile sweep write refused for task {tid}: '
                 f'{exc.attempted_transition}'
-            )[:200],
+            ),
             detail=(
                 f'Reconcile sweep write for task {tid} was refused by '
                 f'fused-memory.\n\n'
@@ -8057,10 +8075,10 @@ class Harness:
                 severity='blocking',
                 level=1,
                 category=EscalationCategory.CASCADE_STATUS_REJECTION,
-                summary=(
+                summary=clip_summary(
                     f'Cascade resume failed to set task {task_id} to '
                     f'{target_status!r}'
-                )[:200],
+                ),
                 detail=(
                     f'set_task_status({task_id!r}, {target_status!r}) was refused '
                     f'while resuming the task after an escalation resolved.\n\n'
@@ -8278,13 +8296,13 @@ class Harness:
                 agent_role=self._ARCHIVAL_STORM_ROLE,
                 severity='blocking',
                 category='infra_issue',
-                summary=(
+                summary=clip_summary(
                     f'Transcript archival failing in bursts — '
                     f'{summary.get("count")} failures in '
                     f'{summary.get("window_seconds")}s (threshold '
                     f'{summary.get("threshold")}); transcripts are being held '
                     f'undeleted and --resume coverage is eroding'
-                )[:200],
+                ),
                 detail=(
                     f'{summary.get("count")} per-file transcript-archive '
                     f'failures occurred within '
@@ -8370,11 +8388,11 @@ class Harness:
                 agent_role=self._CONFIG_DIR_AMBIGUOUS_ROLE,
                 severity='blocking',
                 category='infra_issue',
-                summary=(
+                summary=clip_summary(
                     f'Recovered session for task {key} cannot be corroborated: '
                     f'{expected.parent} holds {len(found)} config dir(s) but '
                     f'not {expected.name} — the resume is lost'
-                )[:200],
+                ),
                 detail=(
                     f'Crash recovery adopted an agent session for task {key} '
                     f'(session_id={session_id}) from the surviving worktree '
@@ -8465,11 +8483,11 @@ class Harness:
                 agent_role=self._POOL_STORAGE_ABSENT_ROLE,
                 severity='blocking',
                 category='infra_issue',
-                summary=(
+                summary=clip_summary(
                     'Pool storage absent — worktree_base exists but the '
                     '.pool-root sentinel is missing (suspected unmounted '
                     'mount); destructive worktree sweeps are suppressed'
-                )[:200],
+                ),
                 detail=(
                     'GitOps.pool_storage_present() returned False: '
                     'worktree_base exists on disk but its `.pool-root` '
@@ -8724,11 +8742,11 @@ class Harness:
                 agent_role=self._SESSION_RESUME_STORM_ROLE,
                 severity='blocking',
                 category='infra_issue',
-                summary=(
+                summary=clip_summary(
                     'Session-resume storm — '
                     f'{threshold}+ eligible-but-FAILED resumes in a row; '
                     'resume degraded to fresh dispatch for all'
-                )[:200],
+                ),
                 detail=(
                     f'{threshold} or more armed session resumes failed in a '
                     'chained run — each within '
@@ -8853,7 +8871,7 @@ class Harness:
                 agent_role='orchestrator-scheduler',
                 severity='blocking',
                 category=self._SCHEDULER_PAUSE_CATEGORY,
-                summary=(f'Scheduler paused — dispatch halted: {reason}')[:200],
+                summary=clip_summary(f'Scheduler paused — dispatch halted: {reason}'),
                 detail=(
                     'The orchestrator scheduler is paused and will dispatch no '
                     'new tasks until a human resolves this.\n\n'
@@ -8970,7 +8988,7 @@ class Harness:
             agent_role=digest_mod.EWA_RATE_TRIP_ROLE,
             severity='blocking',
             category=self._EWA_RATE_CATEGORY,
-            summary=(f'streak: {summary}' if streak else summary)[:200],
+            summary=clip_summary(f'streak: {summary}' if streak else summary),
             detail='\n'.join(detail),
             suggested_action='triage_escalation_storm',
             level=1,
@@ -9184,10 +9202,8 @@ class Harness:
             agent_role='orchestrator-scheduler',
             severity='critical',
             category=category,
-            # `summary` is deliberately UNTOUCHED: it is truncated to 200
-            # chars and existing e2e tests assert its contents, so the
-            # diagnosis and the owner block are additive to `detail` alone.
-            summary=summary[:200],
+            # The diagnosis and the owner block are additive to `detail` alone.
+            summary=clip_summary(summary),
             detail=detail,
             suggested_action='manual_intervention',
             level=2,
@@ -9254,7 +9270,7 @@ class Harness:
             agent_role=STARVATION_WATCHDOG_ROLE,
             severity='info',
             category='risk_identified',
-            summary=summary[:200],
+            summary=clip_summary(summary),
             detail=detail,
             suggested_action='manual_investigation',
             level=level,
@@ -9357,7 +9373,7 @@ class Harness:
                 agent_role=self._WARM_BASE_HARD_DOWN_ROLE,
                 severity='info',
                 category='infra_issue',
-                summary=summary[:200],
+                summary=clip_summary(summary),
                 detail=detail,
                 suggested_action='Run reify/scripts/ensure-warm-base.sh',
                 level=0,
@@ -9407,7 +9423,7 @@ class Harness:
                 agent_role=self._WARM_BASE_HARD_DOWN_ROLE,
                 severity='critical',
                 category='infra_issue',
-                summary=summary[:200],
+                summary=clip_summary(summary),
                 detail=detail,
                 suggested_action='Run reify/scripts/ensure-warm-base.sh',
                 level=2,
@@ -9504,11 +9520,11 @@ class Harness:
                 agent_role='orchestrator-no-landings-breaker',
                 severity='info',
                 category='risk_identified',
-                summary=(
+                summary=clip_summary(
                     f'No-landings circuit-breaker tripped: '
                     f'{trip.window_samples} samples, 0 landings, '
                     f'disk {trip.free_start:,}→{trip.free_end:,} bytes'
-                )[:200],
+                ),
                 detail=(
                     'The merge-queue no-landings circuit-breaker detected a '
                     'potential churn spiral and has halted scheduler dispatch.\n\n'
@@ -10079,7 +10095,7 @@ class Harness:
             agent_role='orchestrator-scheduler',
             severity='blocking',
             category=category,
-            summary=summary[:200],
+            summary=clip_summary(summary),
             detail=detail,
             suggested_action='manual_intervention',
             level=1,
@@ -10206,7 +10222,7 @@ class Harness:
         )
         _add_stdout, _add_stderr = await proc.communicate()
         if proc.returncode != 0:
-            stderr_snippet = _add_stderr.decode('utf-8', errors='replace').strip()[:200]
+            stderr_snippet = clip_cause(_add_stderr.decode('utf-8', errors='replace').strip())
             reason = (
                 f'substrate unverifiable / git worktree add failed (rc={proc.returncode})'
             )
@@ -10546,10 +10562,10 @@ class Harness:
                 + (f'  → did you mean {uk.shadow_hint}?' if uk.shadow_hint else '')
                 for uk in census
             )
-            summary = (
+            summary = clip_summary(
                 f'{len(census)} unknown config key(s) silently dropped by pydantic '
                 'extra=ignore'
-            )[:200]
+            )
             detail = (
                 f'The project config for {project_id} has {len(census)} key(s) with '
                 'no matching OrchestratorConfig field.  Pydantic discards unknown '
@@ -14145,10 +14161,10 @@ class Harness:
             open_records = self._open_stale_l0_strand_records(queue.get_pending())
 
             max_age = sweep.max_pending_secs
-            summary = (
+            summary = clip_summary(
                 f'{len(strands)} L0 escalation(s) stranded across restart '
                 f'(max pending {max_age}s, {sweep.workflow_waiting} with a workflow waiting)'
-            )[:200]
+            )
             lines = '\n'.join(
                 f'  - {s["escalation_id"]} (task {s["task_id"]}): pending '
                 f'{s["pending_secs"]}s, severity={s["severity"]}, '
@@ -16651,7 +16667,7 @@ class Harness:
             )
             return
 
-        summary = f'Main-tip integrity sweep failed at {swept_sha[:12]}: {vr.category}'[:200]
+        summary = clip_summary(f'Main-tip integrity sweep failed at {swept_sha[:12]}: {vr.category}')
         detail = (
             f'Full verification of main at {swept_sha} failed.\n'
             f'Category: {vr.category}\n'
@@ -16926,11 +16942,11 @@ class Harness:
         from escalation.models import Escalation
 
         description = (task or {}).get('description', '')
-        summary = (
+        summary = clip_summary(
             f'Deterministic strand recovery: task {tid} blocked with '
             f'before_done_ran_at stamped and no open escalation — target unit '
             f'{target_unit} is {verdict}.'
-        )[:200]
+        )
         detail = '\n\n'.join(filter(None, [
             description,
             f'Target unit: {target_unit}',

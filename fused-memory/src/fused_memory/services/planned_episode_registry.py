@@ -68,7 +68,7 @@ class PlannedEpisodeRegistry:
         """
         if self._access is not None:
             return
-        self._data_dir.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(self._data_dir.mkdir, parents=True, exist_ok=True)
         db_path = self._data_dir / _DB_FILENAME
         conn = await connect_daemon(str(db_path))
         await apply_full_durability_pragmas(conn, busy_timeout_ms=5000)

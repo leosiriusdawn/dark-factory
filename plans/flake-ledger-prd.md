@@ -323,7 +323,8 @@ decision the ledger neither detects nor carries such a rename. The orphaned row 
 is `done`, because the close is keyed on the owner task, not on the id still collecting:
 `orchestrator/src/orchestrator/flake_debt_drain.py::DebtResolutionSweep` resolves every owned open row
 through `flake_ledger.py::resolve_debt`. A cancelled owner leaves it open for good, breaching the
-invariant above for that row: only `open_debt` replaces an owner, on a suppression of the same id, and
+invariant above for that row (a won't-fix ruling can be recorded against it: the accepted exception,
+below): only `open_debt` replaces an owner, on a suppression of the same id, and
 a renamed-away id gets no more of them. So the owner of a renamed-away test finishes on the successor test,
 as 12570 did, rather than cancelling. A recurrence under the new id still opens a row and files a
 de-flake task for it, so the invariant holds for the new row. What is lost is cycle continuity: the new
@@ -331,6 +332,45 @@ row starts at cycle 1, with no `regressed_after_resolution` report and no carrie
 commit. Revisit on §11 Q2's trigger: when a rename is observed to hide a recurrence. Nothing in the
 ledger observes that, so re-run the vanished-id census in task 12682's step-1 commit message when κ
 (3794) decides §11 Q2.)
+
+(Amended 2026-12-07, task 10470.) **A debt task fixed by its dependency.** When the architect of a
+ledger-owned debt task reports a commit a dependency landed, the orchestrator attributes that commit
+through the dependency: it must be reachable from the dependency's live `done_provenance.commit`, and
+touch the dependency's own declarations (its `metadata.files`, or a delivered check it made true)
+(`orchestrator/src/orchestrator/merge_lane/landing_evidence.py::validate_reported_landing`). The
+patch-id landing check then judges it as it judges any reported commit. Only tasks the ledger owns
+(`orchestrator/src/orchestrator/flake_ledger.py::debt_test_of`) are offered their dependencies' landings
+(`orchestrator/src/orchestrator/workflow.py::TaskWorkflow._ledger_dependency_landings`), because a
+wrong closure here does not stay silent: the test's next failure re-opens the SAME debt row
+(`open_count`+1), and the drain files the born-at-L2 `regressed_after_resolution`
+(`orchestrator/src/orchestrator/flake_debt_drain.py::_escalate_regressed_after_resolution`). The
+ledger still never writes task status: the done stamp is the orchestrator's.
+
+(Amended 2026-12-07, task 13113.) **The accepted exception.** A debt row whose owner a human cancelled
+under a won't-fix ruling stays open, and stays a breach of the invariant: the ledger closes a cycle only
+on a `done` owner. It is ACCEPTED once an operator records the ruling against that cycle and owner with
+`orchestrator flake-ledger-accept TEST_ID --ruling TEXT`, which writes one row to the
+`flake_debt_acceptance` table, keyed `(test_id, open_count, owner_task_id)`
+(`orchestrator/src/orchestrator/flake_debt_acceptance.py`, the one home). The verb refuses unless a
+live read finds the owner cancelled or gone. The acceptance holds only while the row is that open cycle
+with that owner and the owner still reads cancelled or gone
+(`orchestrator/src/orchestrator/flake_debt_acceptance.py::DebtAcceptance.holds_for`). While it holds,
+the class-2 age backstop skips the row (`orchestrator/src/orchestrator/flake_health.py::non_convergence_candidates`),
+and `orchestrator flake-ledger` shows the row ACCEPTED with its ruling and counts it as `accepted=`, not
+as `over_age=` or `owner_closed=`. A recurrence still replaces the owner through `open_debt`, so the
+acceptance stops covering the row and the row is a backstop candidate again. That alone files nothing.
+The row keeps its cycle and its `opened_at`, and the backstop files one record per cycle
+(`orchestrator/src/orchestrator/flake_health.py::non_convergence_sentinel`, keyed on `test_id` and
+`open_count`). A record already filed for that cycle, pending, resolved or dismissed, still covers it.
+So a recurrence past T is reported at the next pass, naming the fresh owner, only when no record has
+covered that cycle yet. A cycle that alarmed before it was accepted stays silent in the sweep however
+long the replacement owner stalls. That includes the ten rows accepted after their 2026-12-07
+dismissals (task 13133). The report still shows such a row `OVER-AGE`. Making a stalled replacement
+owner re-alarm would mean keying the record on the owner as well; that is a separate decision. A
+cancelled owner with no acceptance, an acceptance of another cycle or owner, and an owner set back to
+live still alarm, under the same one-record-per-cycle rule. A failed owner read honours no
+acceptance: the report renders the row as it would without one, and the sweep files no class-2 record
+in that pass. The coupling rule is unchanged: the verb writes the ledger only, never task state.
 
 ### 5.10 Chronic 3-in-20 is retired as a gate, repurposed as severity
 
@@ -543,6 +583,15 @@ Task λ's observable signal is this table passing end-to-end.
 | B12 | Ledger failure never fails a merge | ledger DB unwritable | Verify/merge outcome byte-identical to a ledger-less run; the failure is logged loudly |
 | B13 | Wire skew is safe | dispatcher new, remote old (field absent) | `flake_suppression is None`; no suppression, no row, no crash |
 | B14 | Marker path feeds the ledger without JSONL | reify chronic-flaky `WARNING` line in verify output; **no** JSONL file present | Occurrence row with `call_site='chronic_marker'`; severity reflected in the report; **no** second de-flake task filed |
+
+**The gate (task λ, 3795).** All 14 rows run end to end in
+`orchestrator/tests/test_flake_ledger_boundary_gate.py`, one class per row, each driving the
+production producer and reading the production consumer over real stores. The
+producer/consumer wiring is `orchestrator/tests/_flake_boundary_scene.py::FlakeBoundaryScene`.
+The gate pins two readings. B13's "field absent" is a wire payload with the `flake_suppression`
+key DELETED, not set to null (`FlakeBoundaryScene.old_remote_payload`). B3's storm streak is
+asserted through the storm L2 it files, never through
+`orchestrator/src/orchestrator/flake_recorder.py`'s module-level streak counter.
 
 **B14, as κ read it (task 3794, 2026-12-06).** "Severity reflected in the report" means the test's
 chain in `orchestrator flake-ledger` shows `chronic_marker=N`, because

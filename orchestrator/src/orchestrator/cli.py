@@ -25,6 +25,7 @@ from orchestrator.config import RELOADABLE_FIELDS, OrchestratorConfig
 from orchestrator.config_census_ignore import audit_census_ignore_entries
 from orchestrator.evals.cli import eval_cli
 from orchestrator.verify_cancel import (
+    WATCHDOG_HEARTBEAT_TIMEOUT_ENV,
     WATCHDOG_HEARTBEAT_TIMEOUT_SECS,
     WATCHDOG_KILL_GRACE_SECS,
     WatchdogTrigger,
@@ -464,6 +465,42 @@ def flake_ledger_cmd(config: OrchestratorConfig):
     report = build_configured_report(ledger_db_path(Path(config.project_root)), config.flake_ledger)
     report = asyncio.run(corroborate_owners(report, read_statuses))
     click.echo(render_report(report))
+
+
+@main.command('flake-ledger-accept')
+@pass_config()
+@click.argument('test_id')
+@click.option(
+    '--ruling', required=True,
+    help='The human won\'t-fix ruling this cites: who ruled, when, and the item, '
+         'for example "Leo 2026-11-28, item 731".',
+)
+def flake_ledger_accept_cmd(config: OrchestratorConfig, test_id: str, ruling: str):
+    """Record a won't-fix acceptance for TEST_ID's open debt row.
+
+    Refused unless the row's owner reads cancelled or gone, read live from
+    fused-memory. While the acceptance holds, the age backstop skips the row and
+    `orchestrator flake-ledger` shows it ACCEPTED. This writes the ledger only,
+    never task status.
+    """
+    from orchestrator.chronic_flake import SchedulerChronicFlakeTaskClient
+    from orchestrator.flake_debt_acceptance import AcceptRefused, accept_debt
+    from orchestrator.flake_ledger import ledger_db_path
+    from orchestrator.flake_report import DEFAULT_OWNER_READ_BUDGET_SECS
+    from orchestrator.scheduler import Scheduler
+
+    client = SchedulerChronicFlakeTaskClient(Scheduler(config), config.project_root)
+    outcome = asyncio.run(accept_debt(
+        ledger_db_path(Path(config.project_root)), test_id, ruling=ruling, task_client=client,
+        owner_read_budget_secs=DEFAULT_OWNER_READ_BUDGET_SECS,
+    ))
+    if isinstance(outcome, AcceptRefused):
+        click.echo(f'flake-ledger-accept: {outcome.refusal}: {outcome.detail}', err=True)
+        sys.exit(1)
+    click.echo(
+        f'accepted {outcome.test_id} cycle {outcome.open_count} owner {outcome.owner_task_id} '
+        f'as won\'t-fix: {outcome.ruling}'
+    )
 
 
 @main.group('verify-cache')
@@ -989,9 +1026,7 @@ def _run_remote_verify(
     watchdog_fired: threading.Event | None = None
     watchdog_thread: threading.Thread | None = None
     if request_id is not None:
-        heartbeat_timeout = _env_float(
-            'ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS', WATCHDOG_HEARTBEAT_TIMEOUT_SECS
-        )
+        heartbeat_timeout = _env_float(WATCHDOG_HEARTBEAT_TIMEOUT_ENV, WATCHDOG_HEARTBEAT_TIMEOUT_SECS)
         grace_secs = _env_float('ORCH_WATCHDOG_KILL_GRACE_SECS', WATCHDOG_KILL_GRACE_SECS)
         watchdog_fired = threading.Event()
 

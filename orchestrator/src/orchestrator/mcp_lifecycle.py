@@ -192,6 +192,7 @@ def plan_tools_mcp_server(
     task_root: Path | None = None,
     granted_tools: Iterable[str] = (),
     caller_role: str | None = None,
+    markup_outbox: bool = False,
 ) -> dict:
     """Return a stdio MCP server config dict for the plan-tools server.
 
@@ -252,6 +253,10 @@ def plan_tools_mcp_server(
         caller_role: The role the launched server serves, emitted as
             ``--caller-role <role>`` after the grants. Attribution on markup
             records only (task 5055); ``None`` (default) emits no flag.
+        markup_outbox: Emit ``--markup-outbox`` after the caller role, so the
+            server spools its markup escalation records under the task root
+            rather than filing them. For a sandboxed invocation, whose server
+            cannot write the main checkout's escalation queue (task 7927).
 
     Returns:
         Claude Code MCP server config dict with ``command`` and ``args``.
@@ -263,6 +268,7 @@ def plan_tools_mcp_server(
             '--grants-enforced',
             *(token for name in sorted(set(granted_tools)) for token in ('--grant', name)),
             *(() if caller_role is None else ('--caller-role', caller_role)),
+            *(('--markup-outbox',) if markup_outbox else ()),
         ),
     )
 

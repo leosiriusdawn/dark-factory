@@ -2095,6 +2095,28 @@ class TestBuildDeflakeTaskArguments:
 
         assert opened == []
 
+    @pytest.mark.parametrize('offline_lane', [False, True], ids=['merge-gate', 'offline-lane'])
+    def test_the_reader_names_the_test_the_writer_filed(self, offline_lane) -> None:
+        """``debt_test_of`` reads back exactly the debt ``build_deflake_task_arguments``
+        filed, so the ledger's writer and reader agree on which task the ledger owns."""
+        from orchestrator.flake_ledger import build_deflake_task_arguments, debt_test_of
+
+        row = _debt_row()
+        context = _lane_context() if offline_lane else None
+        metadata = build_deflake_task_arguments(row, context)['metadata']
+
+        assert debt_test_of(metadata) == row.test_id
+
+    @pytest.mark.parametrize(
+        'metadata',
+        [{}, {'flake_debt_test': ''}, {'flake_debt_test': 7}, {'flake_debt_test': ['x']}],
+        ids=['absent', 'empty', 'int', 'list'],
+    )
+    def test_a_task_the_ledger_did_not_file_owns_no_debt(self, metadata) -> None:
+        from orchestrator.flake_ledger import debt_test_of
+
+        assert debt_test_of(metadata) is None
+
 
 _CHRONIC_HEAD = '7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e0d9c8b'
 _CHRONIC_LINE = (
@@ -4206,6 +4228,54 @@ class TestReEntryDischargesTheOwner:
         stored = read_debt(db_path, self.TEST_ID)
         assert stored is not None and stored.owner_task_id == 'task-902'
         assert stored.open_count == 2
+
+
+@pytest.mark.asyncio
+class TestRecurrenceOfAnAcceptedRow:
+    """A recurrence of a test whose cancelled owner was accepted as won't-fix (task 13113).
+    ASYNC-ONLY CLASS.
+
+    ``open_debt`` replaces the cancelled owner exactly as it replaces any cancelled owner,
+    and that re-point is what stops the acceptance covering the row: the acceptance is
+    keyed on the cycle AND the owner it was recorded against.
+    """
+
+    T0 = datetime(2026, 11, 28, 9, 0, tzinfo=UTC)
+    T1 = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+    T2 = datetime(2026, 12, 9, 12, 0, tzinfo=UTC)
+    TEST_ID = 'tests/test_a.py::test_one'
+
+    async def test_the_replacement_owner_is_filed_and_the_acceptance_stops_covering(
+        self, tmp_path: Path,
+    ) -> None:
+        from _flake_ledger_fakes import FakeLedgerTaskClient
+
+        from orchestrator.flake_debt_acceptance import (
+            DebtAcceptance,
+            accept_debt,
+            acceptances_covering,
+        )
+        from orchestrator.flake_ledger import open_debt, read_debt
+        from orchestrator.flake_report import DEFAULT_OWNER_READ_BUDGET_SECS
+
+        db_path = tmp_path / 'runs.db'
+        fake = FakeLedgerTaskClient()
+        await open_debt(db_path, 'dark_factory', self.TEST_ID, task_client=fake, now=self.T0)
+        fake.cancel('deflake-1')
+        accepted = await accept_debt(
+            db_path, self.TEST_ID, ruling='Leo 2026-11-28, item 731', task_client=fake,
+            now=self.T1, owner_read_budget_secs=DEFAULT_OWNER_READ_BUDGET_SECS,
+        )
+        assert isinstance(accepted, DebtAcceptance)
+
+        await open_debt(db_path, 'dark_factory', self.TEST_ID, task_client=fake, now=self.T2)
+
+        assert fake.filed == ['deflake-1', 'deflake-2']
+        assert fake.commit_calls[-1] == ['deflake-2']
+        row = read_debt(db_path, self.TEST_ID)
+        assert row is not None
+        assert (row.owner_task_id, row.open_count) == ('deflake-2', accepted.open_count)
+        assert acceptances_covering(db_path, [row]) == {}
 
 
 def _seed_debt_raw(

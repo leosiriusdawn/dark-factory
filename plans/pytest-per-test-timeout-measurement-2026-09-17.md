@@ -1282,3 +1282,151 @@ main's yamls, which this task does not change.
   1800; worst the laptop row of 222.102 s, `tests.scripts.test_quality_metrics_snapshot`;
   task 13082), `ini_default:420` (required 2040) and the orchestrator
   `leg_budget:7200` (required 8100). Each slot is unchanged by this task.
+
+## Task 13082 addendum (2026-12-07): whole_tree_scan re-anchored on its first remote row
+
+### The filing
+
+`esc-timeout-headroom:per_test_headroom:whole_tree_scan:1560-1` asked for
+1800 s. Its row: 222.102 s, passed,
+`tests.scripts.test_quality_metrics_snapshot::test_the_cluster_numbers_agree_with_the_ratchet`,
+preflight attempt-1, remote laptop, scripts leg, 2026-12-06T14:20Z, read at
+the head_fallback tree b4ea2392f5. Until now the recorded worst was a local
+row (193.54 s, task 7056; task 12918 addendum).
+
+### The rows
+
+Every remote row for this test in main's archive (`data/verify-logs/`), read
+first-hand from each `*.remote-*timings*.json` (150 files, runners laptop and
+verify-trial) on 2026-12-07 around 05:25Z. All ran on the laptop and all
+passed.
+
+| seconds | run | leg | stamp |
+|---|---|---|---|
+| 222.102 | preflight attempt-1 | scripts | 2026-12-06T14:20Z |
+| 163.956 | task 10581 attempt-1 | tests_scripts | 2026-12-07T03:36Z |
+| 143.611 | preflight attempt-1 | tests_scripts | 2026-12-06T14:20Z |
+| 109.258 | task 3794 attempt-1 | tests_scripts | 2026-12-07T04:41Z |
+| 99.984 | task 12803 attempt-1 | tests_scripts | 2026-12-07T03:23Z |
+| 87.103 | task 12803 attempt-1 | scripts | 2026-12-07T03:23Z |
+| 86.971 | task 10581 attempt-1 | tests_scripts | 2026-12-07T03:57Z |
+| 75.243 | task 3794 attempt-1 | scripts | 2026-12-07T04:41Z |
+| 74.439 | preflight attempt-1 | scripts | 2026-12-06T22:30Z |
+| 65.971 | task 12981 attempt-1 | tests_scripts | 2026-12-07T02:32Z |
+| 65.858 | preflight attempt-1 | tests_scripts | 2026-12-06T22:30Z |
+
+- Local rows: 279 over the 2112 local junits in the archive (2026-11-26 to
+  2026-12-07T05:00Z), median 44.88 s, max 105.35 s (task 12613 attempt-1,
+  scripts leg).
+- The other non-retired remote `whole_tree_scan` member rows above 150 s, as
+  the self-check's own population classifies them (run on this branch):
+  168.97 s (the tree-pass builder `test_tree_pass_build`, 22:30Z preflight,
+  orchestrator leg), 163.96 s (this test, task 10581), and 156.73 and
+  150.97 s (the `test_merge_gate_history_leg` sweep, 14:20Z preflight and
+  task 10581). Only the 222.10 s row exceeds the 195 s that 1560 admits. The
+  one member row above it, 222.93 s, is a `test_deploy_clock_redirect` row
+  that task 12918 retired.
+- Not members: `test_review_all_program_fixture_walk`'s laptop rows (189.55,
+  164.41, 158.12 and 156.72 s) run under `ini_default`. Its module dropped
+  its `WHOLE_TREE_SCAN_TEST_TIMEOUT` mark on 2026-12-05 and keeps only the
+  `whole_tree_guard` enrolment, which sets no timeout. 189.55 s is the
+  `ini_default` anchor's laptop worst.
+- The local worst member is still 193.544 s, the shared tree pass (task
+  7056).
+- Like 13083's preflight rows, the 222.10 row comes from a full-fleet pass
+  under load. Unlike them, it is not this test's steady laptop pace: the
+  22:30Z preflight measured the same leg at 74.44 s, and every other laptop
+  row is at or below 163.96 s.
+
+### Why re-size, not cheaper
+
+- Component split, measured by this task's planning at HEAD c480425789 on a
+  loaded host: `merge_lane_cluster.build_report` took 45.43 s, of which
+  `sweep_repo` took 34.15 s, a sweep this test never reads;
+  `snapshot.measure_domain` took 20.51 s.
+- A cheaper test would leave the archived 222.10 s row judged unless a
+  retirement covered it. Retiring rows of current code is what
+  `registered_retirements` exists to avoid; the 13083 addendum's "Why no
+  retirement" makes the same point. Even with the row retired, the anchor
+  would sit at 193.54 s of an admissible 195.0 s.
+- The 1560 slot never re-files, so leaving the bound would blind the nightly
+  to every later sweep breach.
+- The cheaper-test work is filed as task 13085.
+
+### Anchors
+
+- `WHOLE_TREE_SCAN_MEASURED_WORST_SECS` 193.54 -> 222.10: the 2026-12-06T14:20Z
+  preflight row, rounded to two decimals as the 193.54 and 268.76 anchors
+  were.
+- `required_ceiling_secs(222.10)` = 1800 (the same for 222.102), so
+  `WHOLE_TREE_SCAN_TEST_TIMEOUT` rises 1560 -> 1800, admissible 225 s.
+- `orchestrator/tests/test_whole_tree_scan_timeout_guard.py::_ABSOLUTE_FLOOR_SECONDS`
+  rises 1560 -> 1800. Its comment now points at the anchor instead of
+  restating the row, so the next re-anchor edits the row in one place.
+- The margin is 2.9 s over the row. As with 13083, a slightly slower laptop
+  pass re-files at 1860.
+
+### Leg budgets at 1800
+
+Each leg's view as the gate derives it
+(`tests/scripts/test_module_verify_budgets.py::test_every_leg_outlasts_the_longest_ceiling_its_tests_carry`
+helpers, run on this branch). W is the recorded figure the gate reads.
+
+| leg | W | budget | held ceiling | floor |
+|---|---|---|---|---|
+| shared | 1060.15 | 2700 -> 2900 | whole_tree_scan 1560 -> 1800 | 2900 |
+| tests/scripts | 735.04 | 2300 -> 2600 | whole_tree_scan 1560 -> 1800 | 2600 |
+| tests/repo_guards | 279.85 | 1900 -> 2100 | whole_tree_scan 1560 -> 1800 | 2100 |
+| scripts | 1757.71 | 3500 -> 3600 | whole_tree_scan 1560 -> 1800 | 3600 |
+| orchestrator | 4626.17 | 7200 | whole_tree_scan 1560 -> 1800 | 6500 |
+| fused-memory | 2363.17 | 4700 | bare_magicmock_repo_scan 2160 | 4600, unchanged |
+| merge-gate-history | 520.95 | root 7200 | bare_magicmock_repo_scan 2160 | 2700, unchanged |
+| `__fallback__` | 7033.84 | 7200 | bare_magicmock_repo_scan 2160 | 9200, unchanged, excused under esc-9396-1 |
+
+- The scripts leg now binds on the ceiling floor,
+  `min_leg_budget_for_ceiling(W, 1800)` = 3600, rather than on
+  `min_budget(W)` = 3500. Paragraph (2) of `scripts/orchestrator.yaml` now
+  says so.
+- The three legs holding `bare_magicmock_repo_scan` do not move: 2160 is
+  still their longest ceiling. Every raise stays under the 7200 s D17 cap.
+
+### What the nightly self-check reports after this merge
+
+Measured 2026-12-07T05:24Z by `scripts/timeout_headroom_selfcheck.py
+--project-root /home/leo/src/dark-factory --dry-run`, run with this branch's
+code (task 13082 worktree interpreter, `shared` imported from the worktree)
+over main's archive at main 6fa1f3a3f4: 2262 runs, 1756 read at HEAD, 506 at
+their own tip; remote runs laptop 84, verify-trial 66; 3912 rows kept at
+>= 45.48 s, 27 unresolved. A dry run consults no escalation store, so the slot
+histories below were read from the escalation server by hand. Main's yamls
+still held the old budgets, so the four raised legs were re-judged by hand
+against this branch's yamls.
+
+- `whole_tree_scan` (1800 s, admissible 225 s): no breach. 1317 member rows,
+  worst 222.102 s, the filing's row. Worst by runner: local 193.544 s (task
+  7056), laptop 222.102 s. 0 censored, 0 timed out, 27 retired: 15
+  `test_deploy_clock_redirect`, 12 `test_worker_id_fixture`.
+- `bare_magicmock_repo_scan` (2160 s, admissible 270 s): no breach. 223
+  member rows; worst local 184.337 s, laptop 268.764 s; none retired,
+  censored or timed out.
+- `ini_default` (420 s): breach, worst 248.789 s (client-feed
+  `test_cli_criteria_results`, task 11825); laptop worst 189.552 s, the
+  review-all walk above. 5 rows timed out (`test_merge_queue_restart_hook`,
+  about 300 s each) and 22 `test_worker_id_fixture` rows are retired. Its slot
+  already holds `esc-timeout-headroom:per_test_headroom:ini_default:420-1`,
+  so nothing is filed. Untouched here.
+- Legs the run judged short against main's yamls, re-judged against this
+  branch:
+  - scripts: W 1757.71, needs 3600. Short at main's 3500, met at 3600.
+  - tests/scripts: archive W 628.55, needs 2500. Short at main's 2300, met at
+    2600.
+  - tests/repo_guards: W 279.85, needs 2100. Short at main's 1900, met at
+    2100.
+- shared (archive W 288.32, needs 2100 of 2900) and fused-memory (holds
+  `bare_magicmock_repo_scan` 2160, needs 4600 of 4700) meet their floors.
+- Orchestrator leg_budget: still a breach, untouched by this task. Archive W
+  6535.26 s needs 8400 at 1800 (8100 at 1560), above the 7200 s D17 cap. Its
+  slot `timeout-headroom:leg_budget:orchestrator:7200` is keyed on the budget,
+  which is unchanged, and already holds
+  `esc-timeout-headroom:leg_budget:orchestrator:7200-1`, so it is not
+  re-filed.

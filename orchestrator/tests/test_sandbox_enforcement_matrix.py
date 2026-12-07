@@ -1,9 +1,10 @@
 """Real-kernel Landlock enforcement-matrix suite (test_sandbox_enforcement_matrix).
 
-Pins the 26 rows of ``plans/os-sandbox-worktree-containment-prd.md``'s
+Pins the 27 rows of ``plans/os-sandbox-worktree-containment-prd.md``'s
 §Enforcement matrix (task alpha4; D9; INV-1 machine-pin of the §Write-set
-contract; rows 15-23 are task 4627's docs-only main grant; rows 24-26 are
-task 12150's markup-guard journal grant) against the REAL
+contract; rows 15-23 are task 4627's docs-only main grant; rows 24-25 are
+task 12150's markup-guard journal grant; rows 26-27 are task 7927's markup
+outbox relay) against the REAL
 production chain: ``compute_write_set()`` ->
 ``build_landlock_command()`` -> ``landlock_exec.py``, driven on a real
 landlock-capable kernel (skip-gated elsewhere).
@@ -45,6 +46,7 @@ from pathlib import Path
 import pytest
 from _markup_helpers import INVOKE_CLOSER, closer, param_opener
 from _markup_journal_reader import journal_lines
+from escalation.queue import EscalationQueue
 from shared.project_layout import escalation_queue_dir, markup_guard_journal_dir
 from shared.sandbox.landlock import (
     _reset_probe as _landlock_reset_probe,
@@ -53,7 +55,8 @@ from shared.sandbox.landlock import build_landlock_command, is_landlock_availabl
 from shared.testing_own_time import run_on_own_time
 
 from orchestrator.agents.write_set import compute_write_set, ensure_sandbox_dirs
-from orchestrator.mcp import markup_journal
+from orchestrator.artifacts import MARKUP_OUTBOX, TaskArtifacts
+from orchestrator.mcp import markup_journal, plan_tools
 from orchestrator.mcp_lifecycle import plan_tools_mcp_server
 
 pytestmark = pytest.mark.medium
@@ -316,12 +319,13 @@ def _run_sandboxed_plan_tools_leak(
     """Send one leaked record_step_deviation through the plan-tools server
     production launches for an implementer, inside the sandbox, and return
     the refusal payload with the run. A plan-tools stdio server is a child of
-    the sandboxed CLI, so it inherits the ruleset."""
+    the sandboxed CLI, so it inherits the ruleset, and is launched with
+    ``--markup-outbox`` as a sandboxed invocation's is (task 7927)."""
     launch = plan_tools_mcp_server(
         Path(__file__).resolve().parents[1], scaffold.worktree,
         python_executable=sys.executable, meta_root=scaffold.task_meta,
         task_root=scaffold.task_root, granted_tools=('record_step_deviation',),
-        caller_role='implementer',
+        caller_role='implementer', markup_outbox=True,
     )
     server_args = launch['args'][launch['args'].index('orchestrator.mcp.plan_tools') + 1:]
     result = _run_sandboxed(
@@ -703,7 +707,7 @@ class TestSandboxEnforcementMatrix:
         assert result.returncode == 0, result.stderr
         assert target.read_text() == 'X'
 
-    # -- Group 6: main-checkout data/ (rows 24/25/26, task 12150) ----------
+    # -- Group 6: main-checkout data/ (rows 24-27, tasks 12150 and 7927) ---
 
     def test_row24_plan_tools_markup_fact_reaches_the_main_checkout_journal(
         self, landlock_matrix_scaffold,
@@ -739,37 +743,51 @@ class TestSandboxEnforcementMatrix:
         assert not target.exists()
         _assert_denied(result, side_effect_verified=True)
 
-    def test_row26_unrepairable_leak_journals_the_lost_residue(
+    def test_row26_unrepairable_leak_spools_its_residue_to_the_task_root(
         self, landlock_matrix_scaffold,
     ):
         # The residue escalation cannot be filed from inside the sandbox,
-        # because data/escalations is not granted (row 25). The loss is
-        # journalled beside the fact instead of vanishing.
+        # because data/escalations is not granted (row 25). plan-tools is
+        # launched with --markup-outbox, so it spools the residue under the
+        # task root (write-set row 2b) and names the file to its caller.
         scaffold = landlock_matrix_scaffold
-        assert not markup_guard_journal_dir(scaffold.main).exists()
 
         payload, result = _run_sandboxed_plan_tools_leak(scaffold, _UNREPAIRABLE_OBSERVED)
 
         assert payload['error_type'] == 'mcp_markup_unrepairable', payload
         assert payload['escalation_id'] is None, payload
+        spooled = Path(payload['residue_spool_path'])
+        assert spooled.parent == (scaffold.task_root / MARKUP_OUTBOX / 'plan-tools').resolve()
+        assert spooled.is_file(), f'stderr={result.stderr!r}'
         lines = journal_lines(scaffold.main, 'plan-tools')
-        assert [_journal_identity(line) for line in lines] == [
-            {
-                'fact': 'markup_detected',
-                'tool': 'record_step_deviation',
-                'param': 'observed',
-                'outcome': 'unrepairable',
-            },
-            {
-                'fact': 'markup_record_lost',
-                'tool': 'record_step_deviation',
-                'param': 'observed',
-                'outcome': 'lost',
-            },
-        ], f'stderr={result.stderr!r}'
-        assert lines[1]['cause'] == 'queue_unopened', lines[1]
+        assert [_journal_identity(line) for line in lines] == [{
+            'fact': 'markup_detected',
+            'tool': 'record_step_deviation',
+            'param': 'observed',
+            'outcome': 'unrepairable',
+        }], f'stderr={result.stderr!r}'
         assert not escalation_queue_dir(scaffold.main).exists()
 
+    def test_row27_orchestrator_relays_the_spooled_residue_into_the_queue(
+        self, landlock_matrix_scaffold,
+    ):
+        # The orchestrator is unsandboxed, so it files what the sandboxed
+        # session spooled, through the filer the direct path uses.
+        scaffold = landlock_matrix_scaffold
+        payload, result = _run_sandboxed_plan_tools_leak(scaffold, _UNREPAIRABLE_OBSERVED)
+        spooled = Path(payload['residue_spool_path'])
+
+        report = plan_tools.deliver_markup_outbox(
+            TaskArtifacts(scaffold.worktree, scaffold.task_meta, scaffold.task_root),
+        )
+
+        assert report.filed == 1, f'stderr={result.stderr!r}'
+        queue = EscalationQueue(escalation_queue_dir(scaffold.main))
+        (filed,) = queue.get_by_task(
+            plan_tools.MARKUP_SINK_SPEC.residue_anchor_task_id, status='pending',
+        )
+        assert filed.detail.endswith(_UNREPAIRABLE_OBSERVED)
+        assert not spooled.exists()
 
 _DOCS_DECLARED = ['docs/existing.md', 'docs/prds/new.md', 'CLAUDE.md']
 

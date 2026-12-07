@@ -585,7 +585,9 @@ async def run_server():
     # models/scope.py::configured_known_projects_map (GraphitiBackend calls it
     # too).  This SNAPSHOT is shared with MemoryService, ProjectPrefixRegistry,
     # ReconciliationHarness and TicketJanitor (task 1164).
-    _known_projects_map = configured_known_projects_map(config.taskmaster)
+    _known_projects_map = await asyncio.to_thread(
+        configured_known_projects_map, config.taskmaster
+    )
 
     # Initialize task backend (SqliteTaskBackend).
     taskmaster = None

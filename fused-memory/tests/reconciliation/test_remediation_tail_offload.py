@@ -35,15 +35,19 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
+from _escalation_queue_probe import probe_escalation_queue_io
+from _fm_helpers import LoopFreedomProbe
 
 import fused_memory.reconciliation.harness as harness_module
 from fused_memory.reconciliation import escalation_archive
 from fused_memory.reconciliation.harness import _derive_affected_ids
+from fused_memory.services import live_workflow_detector
 from reconciliation.harness_fixtures import (
     make_memory_service,
     open_event_buffer,
     open_journal,
 )
+from reconciliation.orchestrator_lock_fixtures import held_orchestrator_lock
 from reconciliation.remediation_pass_fixtures import (
     finding_citing,
     in_progress_task,
@@ -55,6 +59,8 @@ pytest.importorskip('escalation.queue')
 from escalation.dedupe import compute_content_fingerprint
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from shared.project_layout import escalation_queue_dir
+from shared.scheduler_state import SchedulerStateSnapshot
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -165,9 +171,8 @@ class TestArchiveScanLeavesTheLoop:
     ):
         """Seconds of scan must not cost the loop seconds of silence.
 
-        Task 901 reads as live so nothing escalates: `_escalate` still fsyncs
-        on the loop (task 5270), and under load that stall would be measured
-        instead of the scan's.
+        Task 901 reads as live so nothing escalates, which keeps the
+        measurement about the scan alone.
         """
         calls: list = []
         _stub_scan(monkeypatch, calls)
@@ -325,9 +330,8 @@ class TestLiveWorkflowProbesLeaveTheLoopAndAreMemoised:
     async def test_loop_keeps_ticking_while_the_git_probes_run(
         self, journal, event_buffer, memory_service, tmp_path, monkeypatch,
     ):
-        """Both cited tasks read as live so nothing escalates: `_escalate` still
-        fsyncs on the loop (task 5270), and under load that stall would be
-        measured instead of the probes'."""
+        """Both cited tasks read as live so nothing escalates, which keeps the
+        measurement about the probes alone."""
         probed: list[str] = []
         _stub_probe(monkeypatch, probed, live_ids=frozenset({'901', '902'}))
         _, _, run_pass = await prepare_remediation_pass(
@@ -504,9 +508,8 @@ class TestHoistedWorktreeIndexLeavesTheLoop:
     async def test_loop_keeps_ticking_while_the_worktree_index_is_listed(
         self, journal, event_buffer, memory_service, tmp_path, monkeypatch,
     ):
-        """Task 901 reads as live so nothing escalates: `_escalate` still
-        fsyncs on the loop (task 5270), and under load that stall would be
-        measured instead of git's."""
+        """Task 901 reads as live so nothing escalates, which keeps the
+        measurement about git alone."""
         git_calls = _slow_git_first_on_path(monkeypatch, tmp_path, block=GIT_BLOCK_SECONDS)
         _stub_scan(monkeypatch, [], block=0.0)
         _stub_detector(monkeypatch, [], live_ids=frozenset({'901'}), block=0.0)
@@ -589,9 +592,9 @@ def escalating_harness(journal, event_buffer, memory_service, esc_queue):
 class TestFallbackArmIsBoundedToOneScanPerRun:
     """`_escalate` stays synchronous, so its archive scan is BOUNDED, not gone.
 
-    Task 5270 owns the full offload of `_escalate`; this task routes the
-    fallback arm through a run-scoped memo, so consecutive calls within one run
-    share one archive walk instead of paying one each.
+    Coroutines reach it off the loop, through `_escalate_off_loop`. Its
+    fallback arm goes through a run-scoped memo, so consecutive calls within
+    one run share one archive walk instead of paying one each.
     """
 
     def test_three_escalates_sharing_a_run_id_scan_once(
@@ -737,6 +740,109 @@ class TestFallbackArmIsBoundedToOneScanPerRun:
             f'a {len(findings)}-finding pass must cost exactly one archive walk, '
             f'got {len(calls)}'
         )
+
+
+# ── SITE 4: the pass's own filings ───────────────────────────────────────────
+
+
+class TestPersistentFindingsAreFiledOffTheLoop:
+    """Each filing takes the escalation queue's flock for its id and fsyncs
+    its record, so the pass files persistent findings off the loop."""
+
+    @pytest.mark.asyncio
+    async def test_filing_persistent_findings_leaves_the_loop_free(
+        self, journal, event_buffer, memory_service, tmp_path, monkeypatch,
+    ):
+        _stub_probe(monkeypatch, [], block=0.0)
+        findings = [finding_citing('901'), finding_citing('902')]
+        _, esc_queue, run_pass = await prepare_remediation_pass(
+            journal=journal, event_buffer=event_buffer, memory_service=memory_service,
+            tmp_path=tmp_path, monkeypatch=monkeypatch,
+            findings=findings,
+            cited_tasks=[in_progress_task('901'), in_progress_task('902')],
+        )
+        probe = LoopFreedomProbe()
+        probe_escalation_queue_io(monkeypatch, probe)
+
+        with caplog_silent():
+            await run_pass()
+
+        stranded = [
+            e for e in esc_queue.get_pending() if 'Persistently unresolved' in e.summary
+        ]
+        assert len(stranded) == len(findings)
+        probe.assert_loop_stayed_free()
+
+
+# ── SITE 5: the pass's corroboration reads and its routed finding-task filing ─
+
+
+class TestCorroborationReadsLeaveTheLoop:
+    """The scheduler-state and orchestrator-lock reads the live-workflow gate
+    consumes are file reads, so the pass makes them off the loop."""
+
+    @pytest.mark.asyncio
+    async def test_corroboration_reads_leave_the_loop_free(
+        self, journal, event_buffer, memory_service, tmp_path, monkeypatch,
+    ):
+        _stub_probe(monkeypatch, [], live_ids=frozenset({'901'}), block=0.0)
+        _, _, run_pass = await prepare_remediation_pass(
+            journal=journal, event_buffer=event_buffer, memory_service=memory_service,
+            tmp_path=tmp_path, monkeypatch=monkeypatch,
+            findings=[finding_citing('901')],
+            cited_tasks=[in_progress_task('901')],
+        )
+        probe = LoopFreedomProbe()
+
+        def probed_scheduler_state(_root):
+            probe.block()
+            return SchedulerStateSnapshot.empty()
+
+        def probed_orchestrator_started_at(_root):
+            probe.block()
+            return None
+
+        monkeypatch.setattr(
+            live_workflow_detector, 'read_scheduler_state_strict', probed_scheduler_state,
+        )
+        monkeypatch.setattr(
+            live_workflow_detector, 'orchestrator_started_at', probed_orchestrator_started_at,
+        )
+
+        with caplog_silent():
+            await run_pass()
+
+        assert len(probe.observations) == 2
+        probe.assert_loop_stayed_free()
+
+
+class TestRoutedFindingTaskFilingLeavesTheLoop:
+    """The routed filing probes the orchestrator flock and writes the
+    project's orchestrator queue, so the pass makes it off the loop."""
+
+    @pytest.mark.asyncio
+    async def test_routed_filing_leaves_the_loop_free(
+        self, journal, event_buffer, memory_service, tmp_path, monkeypatch,
+    ):
+        project_root = tmp_path / 'project'
+        project_root.mkdir()
+        _stub_probe(monkeypatch, [], block=0.0)
+        _, _, run_pass = await prepare_remediation_pass(
+            journal=journal, event_buffer=event_buffer, memory_service=memory_service,
+            tmp_path=tmp_path, monkeypatch=monkeypatch,
+            findings=[finding_citing('901')],
+            cited_tasks=[in_progress_task('901')],
+            project_root=str(project_root),
+        )
+        orchestrator_queue = EscalationQueue(escalation_queue_dir(project_root))
+        probe = LoopFreedomProbe()
+        probe_escalation_queue_io(monkeypatch, probe)
+
+        with held_orchestrator_lock(project_root), caplog_silent():
+            await run_pass()
+
+        assert [e.task_id for e in orchestrator_queue.get_pending()] == ['901']
+        probe.assert_loop_stayed_free()
 
 
 @contextlib.contextmanager

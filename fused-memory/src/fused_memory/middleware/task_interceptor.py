@@ -2200,7 +2200,7 @@ class TaskInterceptor:
                 if not DoneProvenance.vouches_for_declared_files(resolved_provenance):
                     declared = _extract_metadata_files(before)
                     if declared:
-                        missing = _missing_files(project_root, declared)
+                        missing = await asyncio.to_thread(_missing_files, project_root, declared)
                         if missing:
                             return _done_gate_error(
                                 task_id,
@@ -4223,7 +4223,8 @@ class TaskInterceptor:
             # the fingerprint guard ABOVE, they always describe the task the
             # curator actually meant to combine into. The new.* fields record
             # the rewrite that was averted.
-            _append_combine_audit(
+            await asyncio.to_thread(
+                _append_combine_audit,
                 project_id=project_id,
                 target_id=decision.target_id,
                 old_title=target_title,
@@ -4336,7 +4337,8 @@ class TaskInterceptor:
 
         # ── Audit: persist old-vs-new BEFORE the mutation so we can
         # recover if the write crashes mid-flight.
-        _append_combine_audit(
+        await asyncio.to_thread(
+            _append_combine_audit,
             project_id=project_id,
             target_id=decision.target_id,
             old_title=target_title,

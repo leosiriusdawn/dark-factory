@@ -1747,6 +1747,12 @@ A sustained burst of truncation files its own `info` infra escalation (under the
 for the live fold rate or root-cause matching is over-folding unrelated clusters into one L2. If you
 see one, the named L2s are where to look.
 
+Orchestrator-filed text uses a different marker. A `summary`, `detail` or block reason that ends in
+`…[+N chars elided]` was clipped at a triage-text cap (`orchestrator/src/orchestrator/triage_text.py`),
+so it is the head of the cause, not all of it; a provider-error tail that *starts* with the marker
+kept the end instead. Read `detail`, or the report it cites, before deciding what the failure is,
+and do not treat two summaries as the same failure just because their kept heads match.
+
 ### Ruled-elsewhere check (answered-but-unrecorded)
 
 The most expensive queue failure measured to date is a pending L2 whose question has already been
@@ -2300,7 +2306,9 @@ that still asks.
    §Arguments). The file holds the task's description verbatim, then one trailing line that only
    identifies the gate, in the spirit of the "Additive-context convention for spawned `/unblock`
    prompts": `(gate esc <escalation_id>, task <task_id>: on success resume this escalation with
-   resolve_issue(action='resume'); otherwise leave it pending at your escape row)`. The
+   resolve_issue(action='resume'); otherwise leave it pending at your escape row; name any fix
+   branch for the fix, never task/<task_id>, since a branch under the gate's id reads as the
+   gate's own work)`. The
    description carries no handle on its own gate (it is filed before the escalation exists), and
    two pre-authorised gates can be pending at once, so without that line the session would have
    to guess which one to resume. Set three variables explicitly on the spawn, since

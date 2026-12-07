@@ -216,7 +216,7 @@ async def test_a_dispatch_exposes_exactly_its_roles_plan_tools_allowlist(tmp_pat
     await _seed_plan(artifacts)
     config = compose_invocation_mcp_config(
         role, mcp=None, escalation_url=None, cwd=worktree, task_root=artifacts.task_root,
-        strict_mcp_config=False,
+        strict_mcp_config=False, sandboxed=role.sandboxed,
     )
     assert config is not None
     args = config['mcpServers']['plan-tools']['args']

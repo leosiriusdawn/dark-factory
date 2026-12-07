@@ -1375,8 +1375,8 @@ class _TrainMergeHost(Protocol):
         shutdown_defensive: bool = False,
     ) -> None: ...
 
-    # ── restart drain (task 5371) ─────────────────────────────────────────
-    def _note_verify_started(self, request_id: str, *, host: str | None = None) -> None: ...
+    # ── restart drain and snapshot (tasks 5371, 5245) ─────────────────────
+    def _held_verify_on(self, request_id: str, host: str) -> contextlib.AbstractContextManager[None]: ...
 
 
 async def reverify_member_solo(
@@ -3007,12 +3007,14 @@ class _TrainVerifyHost:
         local_factory: Callable[[], LocalRunner],
         lease: HostLease | None,
         task_id: str,
+        request_id: str,
     ) -> None:
         self._worker = worker
         self._allocator = allocator
         self._local_factory = local_factory
         self._lease = lease
         self._task_id = task_id
+        self._request_id = request_id
 
     @classmethod
     async def acquire(
@@ -3029,7 +3031,7 @@ class _TrainVerifyHost:
             lease = allocator.acquire_local(factory)
         else:
             lease = await allocator.acquire(factory, policy=req.config.verify_host_policy)
-        return cls(worker, allocator, factory, lease, req.task_id)
+        return cls(worker, allocator, factory, lease, req.task_id, req.request_id)
 
     @property
     def name(self) -> str:
@@ -3058,13 +3060,16 @@ class _TrainVerifyHost:
     ) -> MergeOutcome | None:
         """Run *verify* on this host as its own task.
 
-        Interrupted, the verify is aborted on its host and reaped through the
-        worker's teardown chokepoint while it is still live.
+        Every train verify, the CAS-retry re-verifies and the local fallback
+        included, restarts the drain's deadline clock and is reported on this
+        host while it runs. Interrupted, the verify is aborted on its host and
+        reaped through the worker's teardown chokepoint while it is still live.
         """
-        return await _run_verify_reaped(verify, reap=functools.partial(
-            self._worker._teardown_verify_task,
-            self._lease, task_id=self._task_id, cancel=None, shutdown_defensive=True,
-        ))
+        with self._worker._held_verify_on(self._request_id, self.name):
+            return await _run_verify_reaped(verify, reap=functools.partial(
+                self._worker._teardown_verify_task,
+                self._lease, task_id=self._task_id, cancel=None, shutdown_defensive=True,
+            ))
 
     async def release(self, *, aborted: bool) -> None:
         """Give the slot back.
@@ -3120,9 +3125,6 @@ async def _leased_train_verify(
     host = await _TrainVerifyHost.acquire(worker, req, merge_wt)
 
     async def train_verify(*args: Any, **kwargs: Any) -> MergeOutcome | None:
-        # Every train verify, the CAS-retry re-verifies included, restarts
-        # the restart drain's deadline clock (task 5371).
-        worker._note_verify_started(req.request_id, host=host.name)
         runner = host.runner
         try:
             return await host.run_verify(verify_once(*args, runner=runner, **kwargs))
@@ -3134,7 +3136,6 @@ async def _leased_train_verify(
                 req.train_id, host.name, exc.kind, exc,
             )
             await host.fall_back_to_local(exc)
-            worker._note_verify_started(req.request_id, host=host.name)
             return await host.run_verify(verify_once(*args, runner=host.runner, **kwargs))
 
     try:
@@ -3625,11 +3626,11 @@ class _WorkerDocsLandingPorts:
     async def verify(
         self, req: MergeRequest, merge: DocsMerge, lease: HostLease, gate: DecidedGate,
     ) -> MergeOutcome | None:
-        self._worker._note_verify_started(req.request_id)
-        red = await _worker_post_merge_verify(self._worker)(
-            self._worker._git_ops, req, merge.merge_wt, merge_sha=merge.merge_sha,
-            runner=None if lease.is_local else lease.runner, decided_gate=gate,
-        )
+        with self._worker._held_verify_on(req.request_id, lease.name):
+            red = await _worker_post_merge_verify(self._worker)(
+                self._worker._git_ops, req, merge.merge_wt, merge_sha=merge.merge_sha,
+                runner=None if lease.is_local else lease.runner, decided_gate=gate,
+            )
         if red is not None:
             self._worker._deregister_owned_merge_worktree(merge.merge_wt)
         return red
@@ -5232,9 +5233,10 @@ class SpeculativeMergeWorker:
         # each of a train's inline verifies starts: where the restart drain
         # measures a verify's deadline from.
         self._phase_started: dict[str, float] = {}
-        # The host each train's current inline verify runs on, beside its
-        # _phase_started stamp and retired with it.
-        self._train_verify_host: dict[str, str] = {}
+        # The host each held item's inline verify runs on (a train's, a docs
+        # landing's): written and retired only by _held_verify_on, so it names
+        # a host exactly while that verify runs.
+        self._held_verify_host: dict[str, str] = {}
         # Cross-workflow auto-heal attempt counter; shared via
         # self.merge_worker on TaskWorkflow instances.
         self.auto_heal_registry: MainHealthAutoHealRegistry = MainHealthAutoHealRegistry()
@@ -5660,7 +5662,6 @@ class SpeculativeMergeWorker:
             self._note_verify_started(request_id)
         elif from_state in _RESTAMPED_STATES:
             self._phase_started.pop(request_id, None)
-            self._train_verify_host.pop(request_id, None)
         if live_obj is not None:
             self._live_items[request_id] = live_obj
 
@@ -8690,19 +8691,25 @@ class SpeculativeMergeWorker:
         self._admission_halt_reason = None
         self._resume_signal.set()
 
-    def _note_verify_started(self, request_id: str, *, host: str | None = None) -> None:
+    def _note_verify_started(self, request_id: str) -> None:
         """Stamp now as the start of *request_id*'s current verify (task 5371).
 
-        Called on every entry into a ``_RESTAMPED_STATES`` state and before
-        each verify a train runs inline, so a deadline is always measured
-        from the verify actually running. A train names the *host* that
-        verify runs on.
+        Called on every entry into a ``_RESTAMPED_STATES`` state, and by
+        :meth:`_held_verify_on` before each verify the merger runs inline, so a
+        deadline is always measured from the verify actually running.
         """
         self._phase_started[request_id] = self._clock.now()
-        if host is None:
-            self._train_verify_host.pop(request_id, None)
-        else:
-            self._train_verify_host[request_id] = host
+
+    @contextlib.contextmanager
+    def _held_verify_on(self, request_id: str, host: str) -> Iterator[None]:
+        """Restart *request_id*'s drain deadline clock and report its inline
+        verify on *host* while it runs, and only then (tasks 5371, 5245)."""
+        self._note_verify_started(request_id)
+        self._held_verify_host[request_id] = host
+        try:
+            yield
+        finally:
+            self._held_verify_host.pop(request_id, None)
 
     def _verifies_in_flight(self, now: float) -> list[VerifyInFlight]:
         """Every merge verify a restart would kill now, on any host (task 5371).
@@ -8713,7 +8720,6 @@ class SpeculativeMergeWorker:
         (task 5245), and a dispatch that passed the admission gate just
         before a halt and has yet to start its verify.
         """
-        held = self._frozen_inflight_entries()
         found = [
             VerifyInFlight.for_request(
                 entry.item.request,
@@ -8724,21 +8730,39 @@ class SpeculativeMergeWorker:
                     entry.started_at if entry.started_at is not None else now,
                 ),
             )
-            for entry in held
+            for entry in self._frozen_inflight_entries()
         ]
-        held_ids = {entry.item.request.request_id for entry in held}
+        return found + [record for _, record in self._held_verifies(now)]
+
+    def _held_verifies(self, now: float) -> list[tuple[MergeRequest, VerifyInFlight]]:
+        """Each item held mid-merge or mid-dispatch that no frozen entry
+        represents, with its record.
+
+        A record names a host only while the item's inline verify runs on it.
+        The request rides beside its record, which carries no request_id.
+        """
+        frozen_ids = self.frozen_prefix()
+        found: list[tuple[MergeRequest, VerifyInFlight]] = []
         for rid, state in self._lifecycle.non_terminal_items().items():
-            if state not in _HELD_STATES or rid in held_ids:
+            if state not in _HELD_STATES or rid in frozen_ids:
                 continue
             request = _request_of(self._live_items[rid])
-            is_train = isinstance(request, GroupMergeRequest)
-            found.append(VerifyInFlight.for_request(
+            found.append((request, VerifyInFlight.for_request(
                 request,
-                host=self._train_verify_host.get(rid, LocalRunner.name) if is_train else None,
-                kind=VerifyInFlightKind.held(state.value, is_train=is_train),
+                host=self._held_verify_host.get(rid),
+                kind=VerifyInFlightKind.held(
+                    state.value, is_train=isinstance(request, GroupMergeRequest),
+                ),
                 started_ts=self._phase_started.get(rid, now),
-            ))
+            )))
         return found
+
+    def _held_verifies_on_hosts(self, now: float) -> list[tuple[MergeRequest, VerifyInFlight]]:
+        """The held verifies :meth:`snapshot` reports beside the in-flight entries (task 5245)."""
+        return [
+            (request, record) for request, record in self._held_verifies(now)
+            if record.host is not None
+        ]
 
     def cancel_request(self, request_id: str) -> MergeCancelVerdict:
         """Cancel the live request *request_id* for an operator, whoever awaits it.
@@ -8810,13 +8834,18 @@ class SpeculativeMergeWorker:
         return self._finalizing_head_entry({e.item.request.request_id for e in occupying}), occupying
 
     def _lease_rows(
-        self, fh_entry: InflightEntry | None, occupying: Sequence[InflightEntry],
+        self,
+        fh_entry: InflightEntry | None,
+        occupying: Sequence[InflightEntry],
+        held: Sequence[tuple[MergeRequest, VerifyInFlight]],
     ) -> list[LeaseRow]:
-        """One :class:`LeaseRow` per entry with a host: the finalize head, then *occupying*."""
-        return [
+        """One :class:`LeaseRow` per entry with a host -- the finalize head, then
+        *occupying* -- and then one per *held* inline verify."""
+        entry_rows = [
             row for entry in (fh_entry, *occupying)
             if entry is not None and (row := self._entry_row(entry)) is not None
         ]
+        return entry_rows + [self._held_row(request, record) for request, record in held]
 
     def _entry_row(self, entry: InflightEntry) -> LeaseRow | None:
         """*entry*'s held lease, or the host it released at its verdict (task 8526)."""
@@ -8838,12 +8867,24 @@ class SpeculativeMergeWorker:
             host_quarantined=self._host_quarantine.is_quarantined(host),
         )
 
+    def _held_row(self, request: MergeRequest, record: VerifyInFlight) -> LeaseRow:
+        """The row of a verify the merger runs inline on *record*'s host."""
+        assert record.host is not None, record
+        return LeaseRow(
+            host=record.host,
+            task_id=record.task_id,
+            request_id=request.request_id,
+            activity=LeaseActivity.VERIFYING,
+            host_quarantined=self._host_quarantine.is_quarantined(record.host),
+        )
+
     def _hosts_total(self) -> int:
         """Hosts the allocator manages; 1 before one is built."""
         return len(self._host_allocator.host_names) if self._host_allocator is not None else 1
 
     def _occupancy_block(self, rows: Sequence[LeaseRow]) -> dict:
-        """:meth:`snapshot`'s ``occupancy``, from :meth:`_lease_rows`.
+        """:meth:`snapshot`'s ``occupancy``, from :meth:`_lease_rows`: the
+        in-flight entries' hosts and the held items' inline verifies.
 
         by_host / inflight_by_host / hosts_busy are LEASE occupancy, so a row
         released at its verdict is left out; inflight_total counts every row,
@@ -8862,6 +8903,53 @@ class SpeculativeMergeWorker:
             'verifying_by_host': _verifying_by_host(rows),
         }
 
+    def _verify_in_progress(
+        self,
+        now: float,
+        fh_entry: InflightEntry | None,
+        occupying: Sequence[InflightEntry],
+        held: Sequence[tuple[MergeRequest, VerifyInFlight]],
+    ) -> dict | None:
+        """:meth:`snapshot`'s ``verify_in_progress``: the head entry while it is
+        verifying or in a post-verify gate phase, else the first *held* inline
+        verify (task 5245), else None."""
+        # Passthrough entries (immediate-outcome delivery, no real verify task)
+        # produce None here — no verify task is running.
+        # Includes 'phase' so consumers can distinguish verifying vs. gate_reverify
+        # vs. finalizing without misreading the presence of this field.
+        # Prefer the finalize-head entry when set — it is the true
+        # submission-order head (popped from _inflight); self._inflight[0]
+        # is the SECOND entry during the finalize window and would
+        # misreport the verifying head.
+        # Prefer the finalize-head entry only when its phase qualifies — a
+        # passthrough finalize entry would otherwise mask a
+        # genuinely-verifying _inflight[0].
+        head = (
+            fh_entry if fh_entry is not None and self._entry_phase(fh_entry) in _VERIFY_PHASES
+            else (occupying[0] if occupying else None)
+        )
+        if head is not None and self._entry_phase(head) in _VERIFY_PHASES:
+            return {
+                'task_id': head.item.request.task_id,
+                'phase': self._entry_phase(head),
+                # age_secs: total time since enqueued (queue wait + verify time).
+                'age_secs': max(0.0, now - head.item.request.enqueued_at),
+                # verify_age_secs: time since dispatch (includes host acquisition).
+                # This is NOT pure verify time — see started_at on InflightEntry.
+                'verify_age_secs': (
+                    max(0.0, now - head.started_at) if head.started_at is not None else None
+                ),
+            }
+        if not held:
+            return None
+        request, record = held[0]
+        return {
+            'task_id': record.task_id,
+            'phase': ItemLifecycleState.VERIFYING.value,
+            'age_secs': max(0.0, now - request.enqueued_at),
+            'verify_age_secs': max(0.0, now - record.started_ts),
+        }
+
     def snapshot(self) -> dict:
         """Return a synchronous read-only snapshot of the merge worker pipeline state.
 
@@ -8874,15 +8962,21 @@ class SpeculativeMergeWorker:
             head-of-line-first).
           head_of_line: task_id of the first entry, or None.
           verify_in_progress: {task_id, phase, age_secs, verify_age_secs} when the
-            deque head is actively verifying (phase in verifying/gate_reverify/finalizing),
-            else None.  Passthrough entries (no verify task) produce None.
+            deque head is actively verifying (phase in verifying/gate_reverify/finalizing);
+            otherwise the first verify the merger runs inline on a host (a
+            coalesce train, a docs landing; task 5245), phase 'verifying';
+            else None.  Passthrough entries (no verify task) produce None, and
+            so does an inline verify's landing: its advance and post-advance
+            gates have no 'finalizing' phase.
             verify_age_secs measures time since dispatch, which includes host-acquisition
-            latency — it is NOT pure verify time.
+            latency — it is NOT pure verify time.  For an inline verify it is
+            measured from the start of the current run, so it restarts on
+            each CAS-retry re-verify and on a fallback to local.
           occupancy: per-host in-flight breakdown —
             hosts_total: number of hosts the allocator manages (1 when no
               allocator has been built yet).
             hosts_busy: count of DISTINCT hosts holding at least one leased
-              in-flight entry.  This is NOT the number of verifies in flight —
+              occupant.  This is NOT the number of verifies in flight —
               two entries sharing a host count once.  Consumers wanting the
               in-flight count must read inflight_total (task 3275).
             by_host: {host: task_id}, retained at its historical shape for
@@ -8890,16 +8984,21 @@ class SpeculativeMergeWorker:
               keeps only the last.  inflight_by_host is the authoritative view.
             inflight_by_host: {host: [task_id, ...]} — lossless, every leased
               occupant present.  Ordered finalize head first, then _inflight
-              order, mirroring `entries`.
-            inflight_total: leased in-flight entries plus entries released
-              at their verdict and awaiting landing (task 8526).
+              order, then each verify the merger runs inline on that host
+              (task 5245).
+            inflight_total: leased occupants plus entries released at their
+              verdict and awaiting landing (task 8526).
             hosts_busy / by_host / inflight_by_host are LEASE occupancy: a
             lease is not evidence that its host is reachable or verifying
             (task 5290).  The activity view:
             leases: one {host, task_id, request_id, activity,
-              host_quarantined} row per such entry, finalize head first;
-              activity is a :class:`LeaseActivity` value, and a released
-              entry's host is the one its verdict came from.
+              host_quarantined} row per such occupant, in inflight_by_host
+              order; activity is a :class:`LeaseActivity` value, and a released
+              entry's host is the one its verdict came from.  An inline verify
+              is a 'verifying' row exactly while it runs; its landing
+              afterwards is no row, though a lease it still holds reads its
+              slot busy.  A train left unleased on local is a row on local
+              beside the slot's holder.
             verifying_by_host: {host: [task_id, ...]} for the leases whose
               activity is live and whose host is not quarantined.
           hosts: list of per-host state dicts (task 3275), one per host the
@@ -8924,7 +9023,13 @@ class SpeculativeMergeWorker:
               - divergence-quarantined : quarantine_class == 'divergence'
                                          (operator-cleared only)
               - leaked slot            : slot_state busy|parked with no matching
-                                         occupancy.inflight_by_host occupant
+                                         occupancy.inflight_by_host occupant.
+                                         Not a leak while a 'merging' entry
+                                         lands outside its inline verify: a
+                                         docs landing holds local from its
+                                         merge through its settle, post-advance
+                                         gates included, and a train holds its
+                                         slot through its CAS advance.
               - free, never asked for  : slot_state == 'free', quarantined False
           is_wip_halted: bool.
           halt_owner_esc_id: str or None.
@@ -9118,11 +9223,10 @@ class SpeculativeMergeWorker:
         # the conservation COUNT via _inflight_speculative_count() and
         # deliberately does not touch entries; this closes the matching
         # observability gap). This restores entries/depth visibility ONLY —
-        # occupancy is deliberately left untouched: it derives solely from
-        # self._inflight (hosts with an actual lease), and a redispatch-parked
-        # item holds no host lease while it waits, so it must NOT be counted
-        # toward occupancy. Mirrors the registry-sourced section above (the
-        # 1b/3 replacement) — items surfaced there hold no host lease either.
+        # a redispatch-parked item holds no host lease while it waits, so it
+        # must NOT be counted toward occupancy. Occupancy derives from the
+        # in-flight entries and from section 1b's held items whose inline
+        # verify is running on a host (_held_verifies_on_hosts, task 5245).
         # the redispatch park is front-priority (drained by
         # the verifier loop's DISPATCH-FILL ahead of _verifier_queue), so its
         # entries are listed here, ahead of the awaiting_verify section below.
@@ -9173,45 +9277,14 @@ class SpeculativeMergeWorker:
         entries, _duplicate_rids = _first_copy_per_request(entries)
         self._duplicate_render_log.report(_duplicate_rids)
 
-        # verify_in_progress: non-None only when the deque head is actively
-        # verifying or in a post-verify gate phase.  Passthrough entries
-        # (immediate-outcome delivery, no real verify task) produce None
-        # here — no verify task is running.
-        # Includes 'phase' so consumers can distinguish verifying vs. gate_reverify
-        # vs. finalizing without misreading the presence of this field.
-        # Prefer the finalize-head entry when set — it is the true
-        # submission-order head (popped from _inflight); self._inflight[0]
-        # is the SECOND entry during the finalize window and would
-        # misreport the verifying head.
-        verify_in_progress = None
-        # Prefer the finalize-head entry only when its phase qualifies — a
-        # passthrough finalize entry would otherwise mask a
-        # genuinely-verifying _inflight[0].
-        _vip_head = (
-            _fh_entry if _fh_entry is not None and self._entry_phase(_fh_entry) in _VERIFY_PHASES
-            else (_occupying[0] if _occupying else None)
-        )
-        if _vip_head is not None and self._entry_phase(_vip_head) in _VERIFY_PHASES:
-            verify_in_progress = {
-                'task_id': _vip_head.item.request.task_id,
-                'phase': self._entry_phase(_vip_head),
-                # age_secs: total time since enqueued (queue wait + verify time).
-                'age_secs': max(0.0, now - _vip_head.item.request.enqueued_at),
-                # verify_age_secs: time since dispatch (includes host acquisition).
-                # This is NOT pure verify time — see started_at on InflightEntry.
-                'verify_age_secs': (
-                    max(0.0, now - _vip_head.started_at)
-                    if _vip_head.started_at is not None else None
-                ),
-            }
-
-        occupancy = self._occupancy_block(self._lease_rows(_fh_entry, _occupying))
+        _held = self._held_verifies_on_hosts(now)
+        occupancy = self._occupancy_block(self._lease_rows(_fh_entry, _occupying, _held))
 
         return {
             'entries': entries,
             'depth': len(entries),
             'head_of_line': entries[0]['task_id'] if entries else None,
-            'verify_in_progress': verify_in_progress,
+            'verify_in_progress': self._verify_in_progress(now, _fh_entry, _occupying, _held),
             'is_wip_halted': self.is_wip_halted,
             'halt_owner_esc_id': self.halt_owner_esc_id,
             'occupancy': occupancy,
@@ -9693,7 +9766,8 @@ class SpeculativeMergeWorker:
 
         occ = snap['occupancy']
         _occ_suffix = _occupancy_suffix(
-            self._lease_rows(*self._rendered_inflight()), hosts_total=occ['hosts_total'],
+            self._lease_rows(*self._rendered_inflight(), self._held_verifies_on_hosts(now)),
+            hosts_total=occ['hosts_total'],
         )
 
         # 3275: degradation segment, built from snap['hosts'] and deliberately

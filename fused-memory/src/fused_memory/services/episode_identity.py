@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from shared.streak import KeyedStreaks
 
 from fused_memory.backends.graphiti_client import ActiveEdgesError, AmbiguousEntityError
+from fused_memory.backends.relates_to_schema import edge_is_active
 from fused_memory.middleware.dependency_direction_check import (
     DependencyDirectionFinding,
     build_dependency_index,
@@ -589,7 +590,7 @@ class EpisodeIdentityReconciler:
         restored = 0
         failed = 0
         for edge in edges:
-            if getattr(edge, 'invalid_at', None) is None:
+            if edge_is_active(edge):
                 continue
             fact = getattr(edge, 'fact', '') or ''
             if not is_dependency_fact(fact):
@@ -644,7 +645,7 @@ class EpisodeIdentityReconciler:
 
         restated_pairs: set[tuple[str, str]] = set()
         for edge in edges:
-            if getattr(edge, 'invalid_at', None) is not None:
+            if not edge_is_active(edge):
                 continue
             src = getattr(edge, 'source_node_uuid', '') or ''
             tgt = getattr(edge, 'target_node_uuid', '') or ''
@@ -653,7 +654,7 @@ class EpisodeIdentityReconciler:
         restored = 0
         failed = 0
         for edge in edges:
-            if getattr(edge, 'invalid_at', None) is None:
+            if edge_is_active(edge):
                 continue
             if is_dependency_fact(getattr(edge, 'fact', '') or ''):
                 # Exclusively _restore_superseded_dependency_edges's domain —
@@ -729,7 +730,7 @@ class EpisodeIdentityReconciler:
         subject_predicates: dict[str, set[str]] = {}
         subject_stamps: dict[str, datetime] = {}
         for edge in edges:
-            if getattr(edge, 'invalid_at', None) is not None:
+            if not edge_is_active(edge):
                 continue
             fresh_predicates = priority_override_scalar_predicates(
                 getattr(edge, 'fact', '') or ''

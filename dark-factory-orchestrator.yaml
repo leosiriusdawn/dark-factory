@@ -408,7 +408,7 @@ test_command: "cd shared && uv run pytest tests/ --timeout=300 && cd ../escalati
 # The doc mirrors the ruff leg ONLY, never the check_bare_magicmock_config.py
 # tail: disjoint target list, and gate-internal rather than something a
 # contributor runs.
-lint_command: "uv run ruff check shared escalation fused-memory orchestrator dashboard sampler cockpit client-feed conftest.py df_pytest_isolation.py df_pytest_child_env.py df_pytest_cost_class.py df_verify_cache_plugin.py skills && python3 fused-memory/scripts/check_bare_magicmock_config.py shared/tests escalation/tests fused-memory/tests orchestrator/tests dashboard/tests sampler/tests cockpit/tests client-feed/tests"
+lint_command: "uv run ruff check shared escalation fused-memory orchestrator dashboard sampler cockpit client-feed conftest.py df_pytest_isolation.py df_pytest_child_env.py df_pytest_cost_class.py df_pytest_interception.py df_verify_cache_plugin.py skills && python3 fused-memory/scripts/check_bare_magicmock_config.py shared/tests escalation/tests fused-memory/tests orchestrator/tests dashboard/tests sampler/tests cockpit/tests client-feed/tests"
 #
 # DECIDED — skills/orchestrator.yaml (task 3554, deciding what task 3485
 # deferred). Supersedes 3485's "WHY NOT" block, which stood here as a
@@ -1490,15 +1490,22 @@ usage_cap:
   # id added here stays in the general scope until the next restart.
   scoped_cap_models: [claude-fable-5, claude-fable-5-1, claude-fable-5-2]
 
-# One-week trial (task 10452, caching-gap study 2026-11-16 lever 3, approved by
-# Leo): reviewer sessions write message content to the prompt cache at the
-# five-minute rate instead of the one-hour rate. Tools and the system prompt
-# stay at one hour, so the role prefix other sessions read is unaffected.
-# Do not add `judge` (see the judge comment in
-# orchestrator/src/orchestrator/workflow.py::TaskWorkflow._invoke) and do not
+# Leo 2026-12-07, gate 10453 option B (data/escalations/brief-10453-2026-12-06.md):
+# these roles write message content to the prompt cache at the five-minute rate
+# instead of the one-hour rate; tools and the system prompt stay at one hour, so
+# the role prefix other sessions read is unaffected. Not the implementer or the
+# merger (their pauses make it a loss); a `steward` entry is never read, since
+# the steward path passes no role env. Do not add `judge` (see the judge comment
+# in orchestrator/src/orchestrator/workflow.py::TaskWorkflow._invoke) and do not
 # set CLAUDE_CODE_PROMPT_CACHE_TTL, which would shorten the role prefix too.
 role_env_overrides:
   reviewer_comprehensive:
+    CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL: "5m"
+  architect:
+    CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL: "5m"
+  debugger:
+    CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL: "5m"
+  simple_task:
     CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL: "5m"
 
 # Project root (absolute path)
@@ -1907,10 +1914,16 @@ git:
       confirm_appends_ids: true
     # Per-test recordings (plans/verify-result-cache-prd.md A3, task 5656): its own
     # command, writing each green module's recordings to the main checkout's registry.
+    # SWITCHED OFF 2026-12-07 by Leo's ruling (task 13119): the recorder records one
+    # small module (sampler) and refuses every other module whole, yet each run took
+    # 1.5 to 4.7 hours and delayed every lane pass. Off until the per-test recorder is
+    # rebuilt (plans/verify-result-cache-prd.md, amendment A7 when it lands); the
+    # rebuild's own leaf switches it back on at one run a day.
     - name: verify-cache-record
       command: 'DF_VERIFY_CACHE=off PROJECT_ROOT="$PWD" uv run --project orchestrator orchestrator verify-cache record-run --config dark-factory-orchestrator.yaml'
       cwd: "."
       fix_task_priority: "medium"
+      enabled: false
 
 # Variable-depth speculative verify placement (task 2359) — ACTIVATE the deep
 # probe (operator decision, 2026-07-19). probe_fraction=0.5: half of second-slot

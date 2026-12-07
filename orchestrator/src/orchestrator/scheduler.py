@@ -12,6 +12,7 @@ import re
 import time
 from collections import Counter, deque
 from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -225,6 +226,7 @@ from orchestrator.task_status import ACTIVE_TASK_STATUSES, TERMINAL_STATUSES
 from orchestrator.time_sources import resolve_monotonic_time_source, resolve_wall_time_source
 from orchestrator.timed_gates import timed_gates
 from orchestrator.tip_checks import TipChecks
+from orchestrator.triage_text import clip_cause, clip_passage, clip_summary, tail_passage
 from orchestrator.work_product import (
     BranchWork,
     WorkProductProbe,
@@ -905,7 +907,9 @@ class _ProviderOutage:
         return {str(status): count for status, count in self.status_counts}
 
     def last_error_tail(self) -> str:
-        return self.last_error_detail[-500:]
+        """The end of the last provider error on one line; a marker counts chars of that one-line rendering."""
+        one_line =' '.join(self.last_error_detail.split())
+        return tail_passage(one_line)
 
 
 @dataclass(frozen=True)
@@ -1022,7 +1026,7 @@ def _render_retry_cap_report(
             '- **Outcome:** REQUEUED',
             f'- **Lane:** {record.lane.value}{status}',
             f'- **Block reason:** {record.reason}',
-            f'- **Block detail:** {record.detail[:500]}',
+            f'- **Block detail:** {clip_passage(record.detail)}',
             f'- **Cost (this attempt):** ${record.cost_usd:.2f}',
             '',
         ])
@@ -4445,47 +4449,44 @@ class Scheduler:
         self._eligibility.forget(gone)
         self._watchdog_state.forget(gone)
 
-    async def _drop_finished_first_eligible(self, ctx: TickContext) -> None:
-        """One status read for the stamped tasks this tick's active fetch left out.
+    async def _terminal_among_absent(
+        self, tracked: AbstractSet[str], ctx: TickContext,
+    ) -> dict[str, str] | None:
+        """One status read for the *tracked* ids this tick's active fetch left out.
 
-        A stamp is dropped only on a ``done`` or ``cancelled`` answer; a failed
-        read, a missing answer or any other status keeps it.
+        Returns the ``done`` / ``cancelled`` answers by id.  A missing answer or
+        any other status is not in the result, so tracked state ends only on a
+        live terminal read, never on absence.  ``None`` means the read failed
+        (warned); callers keep their state until the next tick.
         """
-        absent = sorted(self._eligibility.first_eligible_ids() - ctx.tasks_by_id.keys())
+        absent = sorted(tracked - ctx.tasks_by_id.keys())
         if not absent:
-            return
+            return {}
         statuses, err = await self.get_statuses(absent)
         if err is not None:
             logger.warning(
-                'first_eligible cleanup: status read for %d stamped task(s) failed '
-                '(%s); keeping their stamps until the next tick', len(absent), err,
+                'stale sweep: status read for %d tracked task(s) absent from the '
+                'active fetch failed (%s); keeping their state until the next tick',
+                len(absent), err,
             )
-            return
-        self._eligibility.drop_first_eligible(
-            [tid for tid in absent if statuses.get(tid) in TERMINAL_STATUSES],
-        )
+            return None
+        return {tid: statuses[tid] for tid in absent if statuses.get(tid) in TERMINAL_STATUSES}
 
-    async def _end_finished_storm_escapes(self, ctx: TickContext) -> None:
-        """One status read for the escaped tasks this tick's active fetch left out.
+    async def _end_finished_tracked_state(self, ctx: TickContext) -> None:
+        """Drop the first-eligible stamp and end the storm escape of each task read done or cancelled.
 
-        An escape, with its escalation, ends only on a ``done`` or
-        ``cancelled`` answer; a failed read, a missing answer or any other
-        status keeps it, because the escalation is an escalating streak's.
+        Ending a storm escape also resolves its escalation.
         """
-        absent = sorted(self._storm_escapes.escaped_tasks - ctx.tasks_by_id.keys())
-        if not absent:
+        stamped = self._eligibility.first_eligible_ids()
+        escaped = self._storm_escapes.escaped_tasks
+        finished = await self._terminal_among_absent(stamped | escaped, ctx)
+        if not finished:
             return
-        statuses, err = await self.get_statuses(absent)
-        if err is not None:
-            logger.warning(
-                'storm escape cleanup: status read for %d escaped task(s) failed '
-                '(%s); keeping their escapes until the next tick', len(absent), err,
+        self._eligibility.drop_first_eligible(sorted(stamped & finished.keys()))
+        for tid in sorted(escaped & finished.keys()):
+            self._storm_escapes.forget(
+                tid, f'Task {tid} is {finished[tid]}, which ends its storm escape.',
             )
-            return
-        for tid in absent:
-            status = statuses.get(tid)
-            if status in TERMINAL_STATUSES:
-                self._storm_escapes.forget(tid, f'Task {tid} is {status}, which ends its storm escape.')
 
     async def _settle_starvation_on_dispatch(self, task_id: str) -> None:
         """Close *task_id*'s watchdog state now that it is dispatching.
@@ -5984,10 +5985,10 @@ class Scheduler:
                 agent_role='orchestrator-scheduler',
                 severity='blocking',
                 category='infra_issue',
-                summary=(
+                summary=clip_summary(
                     f'fused-memory unreadable for {streak} consecutive dispatch '
                     f'ticks — park-eviction drain deferred each tick'
-                )[:200],
+                ),
                 detail=(
                     'Scheduler.get_tasks() has failed (exception or parse error) '
                     f'for {streak} consecutive acquire_next ticks. The '
@@ -6639,8 +6640,7 @@ class Scheduler:
                 stale_ids.add(tid_str)
         self.age_anchors.record_departures(stale_ids)
         self._forget_starvation_inputs(ctx.status_map)
-        await self._drop_finished_first_eligible(ctx)
-        await self._end_finished_storm_escapes(ctx)
+        await self._end_finished_tracked_state(ctx)
         starvation_non_eligible = {
             tid for tid in self._starvation_escalated
             if ctx.status_map.get(tid) in _STARVATION_NON_ELIGIBLE
@@ -10154,11 +10154,11 @@ class Scheduler:
                 agent_role='orchestrator-scheduler',
                 severity='blocking',
                 category='risk_identified',
-                summary=(
+                summary=clip_summary(
                     f'EASY-backfill overstay rate {rate * 100:.0f}% '
                     f'({breaches} of the last {settled} settled grants) — '
                     f'well above the modelled 7-9% at safety x2.5'
-                )[:200],
+                ),
                 detail=(
                     f'{breaches} of the last {settled} settled backfill '
                     f'grants held their locks LONGER than the bound their '
@@ -10570,7 +10570,7 @@ class Scheduler:
                 data={
                     'requeue_count': n_attempts,
                     'cap': cap,
-                    'last_reason': last_reason[:200],
+                    'last_reason': clip_cause(last_reason),
                     'requeue_cause': last_cause.value,
                     'report_path': str(report_path) if report_path else '',
                     'n_genuine': n_genuine,
@@ -10591,7 +10591,7 @@ class Scheduler:
                 summary = (
                     f'Retry cap hit: {n_attempts} REQUEUED iterations '
                     f'({n_genuine} genuine/{n_transient} transient, cap={cap}); '
-                    f'{outage_clause}last reason: {last_reason[:120]}'
+                    f'{outage_clause}last reason: {last_reason}'
                 )
                 detail_lines = [
                     f'Task {task_id} exceeded requeue cap after {n_attempts} '
@@ -10622,7 +10622,7 @@ class Scheduler:
                     agent_role='orchestrator',
                     severity='blocking',
                     category='retry_cap_exhausted',
-                    summary=summary[:200],
+                    summary=clip_summary(summary),
                     detail='\n'.join(detail_lines),
                     suggested_action='investigate_and_retry',
                     level=1,

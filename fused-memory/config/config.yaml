@@ -403,10 +403,11 @@ task_metadata:
 task_status:
   enforce_transitions: true
 
-# cancel_children.enforce — green-tier observe/enforce flag for the cancel-with-children gate;
-# see plans/cancel-with-children-prd.md §4.14 (task 8147 flips it, task 8148 removes it).
+# cancel_children.enforce — green-tier observe/enforce flag for the cancel-with-children gate.
+# Enforcing since ζ (task 8147); task 8148 (η) removes the leaf. See
+# plans/cancel-with-children-prd.md §4.14.
 cancel_children:
-  enforce: false
+  enforce: true
 
 reconciliation:
   enabled: true

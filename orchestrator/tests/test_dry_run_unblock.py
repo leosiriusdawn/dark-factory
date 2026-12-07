@@ -37,6 +37,7 @@ from shared.cli_invoke import (
 from shared.config_dir import TaskConfigDir
 from shared.process_cost import ProcessCostBasis
 from shared.testing import make_gate_mock
+from shared.testing_elision import ends_in_elided
 
 from orchestrator.agents import sandbox_dispatch
 from orchestrator.agents.invoke import invoke_agent
@@ -46,6 +47,7 @@ from orchestrator.config import OrchestratorConfig, TranscriptArchiveConfig
 from orchestrator.dry_run_unblock import _TASK_EMPTY_STATE, _TASK_UNAVAILABLE_STATE
 from orchestrator.scheduler import Scheduler
 from orchestrator.task_priority import TaskPriority
+from orchestrator.triage_text import PASSAGE_CHARS
 
 pytestmark = pytest.mark.medium
 
@@ -419,6 +421,44 @@ class TestAgentFailureFallback:
         assert 'session_id' in entry
         assert 'stderr_tail' in entry
         assert 'duration_ms' in entry
+
+    async def _fallback_entry(self, tmp_path, output: str) -> dict:
+        from orchestrator.dry_run_unblock import run_dry_run_unblock
+
+        agent_result = _make_agent_result(
+            success=False, output=output, subtype='error_max_turns',
+            cost_usd=0.1, structured_output=None,
+        )
+        scheduler = MagicMock()
+        scheduler.update_task = AsyncMock(return_value=True)
+        with patch('orchestrator.dry_run_unblock.invoke_agent',
+                   new=AsyncMock(return_value=agent_result)):
+            await run_dry_run_unblock(
+                task_id='77', worktree=str(tmp_path), reason='verify exhausted',
+                detail='', scheduler=scheduler, mcp=MagicMock(), config=_make_config(),
+            )
+        _assert_one_proposal_persist(scheduler)
+        return scheduler.update_task.call_args.args[1]['dry_run_proposals'][0]
+
+    @pytest.mark.asyncio
+    async def test_a_long_agent_output_survives_whole_in_the_fallback(self, tmp_path):
+        output = 'The investigation ran out of turns while reading the verify log. ' * 15
+        assert 200 < len(output) < PASSAGE_CHARS
+
+        entry = await self._fallback_entry(tmp_path, output)
+
+        assert entry['status'] == 'investigation_failed'
+        assert output in entry['proposal_text']
+
+    @pytest.mark.asyncio
+    async def test_an_oversized_agent_output_ends_the_fallback_in_the_marker(self, tmp_path):
+        output = 'The investigation ran out of turns while reading the verify log. ' * 120
+        assert len(output) > PASSAGE_CHARS
+
+        entry = await self._fallback_entry(tmp_path, output)
+
+        assert entry['status'] == 'investigation_failed'
+        assert ends_in_elided(entry['proposal_text'], output)
 
 
 # ---------------------------------------------------------------------------

@@ -42,7 +42,7 @@ tag, and the raw caller payload. Three independent measured reasons:
    and completion passes, ``workflow._replan``, and the evals judge) and agents
    EDIT the document, so a literal stored there reproduces the exact
    over-consumption defect at the one artifact a reader is told to open. It is
-   the same reason ``markup_journal._encode`` escapes its own bytes and the
+   the same reason ``markup_journal.encode_journal_line`` escapes its own bytes and the
    committed specimen corpus escapes every literal.
 2. ``scripts/sweep_toolcall_markup.py`` walks dead-lane ``plan.json``
    RECURSIVELY (``_repair_dict`` over ``list(node.keys())``, ``_string_holes``
