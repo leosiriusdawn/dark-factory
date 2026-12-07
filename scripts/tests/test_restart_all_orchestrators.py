@@ -2891,8 +2891,8 @@ def _assert_the_orchestrator_honours_the_written_request(
         _install_spawn_latency(bin_dir, spawn_latency_secs)
     _write_heartbeat(fleet_dir, UNIT_R, **_HB_IDLE)
 
-    result = _run_script(
-        bin_dir, state_path, fleet_dir, "--drain",
+    result = _run_sweep_while_progressing(
+        bin_dir, state_path, fleet_dir, trace_path, "--drain",
         env={
             "RESTART_VERIFY_TIMEOUT": "5",
             "ORCH_DRAIN_POLL_TRACE_FILE": str(trace_path),
