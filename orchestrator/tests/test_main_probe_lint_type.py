@@ -75,10 +75,12 @@ def _leg_of(name: str) -> Leg:
 
 
 class _LegSide:
-    """Stands in for ``verify.run_verification`` on main: *red* maps a unit name to its failure there."""
+    """Stands in for ``verify.run_verification`` on main: *red* maps a unit name to its failure there,
+    and *ids* a module to the test ids its test leg fails there."""
 
-    def __init__(self, red: Mapping[str, UnitFailure]) -> None:
+    def __init__(self, red: Mapping[str, UnitFailure], ids: Mapping[str, list[str]] | None = None) -> None:
         self.red = red
+        self.ids = ids or {}
         self.runs: list[ModuleConfig] = []
 
     async def run_verification(self, worktree, config, module_config=None, **kwargs) -> VerifyResult:
@@ -90,15 +92,20 @@ class _LegSide:
         ]
         reds = {name: self.red[name] for name in ran if name in self.red}
         units = tuple(_leg_unit(module_config.prefix, _leg_of(name), reds) for name in ran)
+        ids = self.ids.get(module_config.prefix, []) if module_config.test_command else None
+        id_fields = {
+            'failing_test_ids': ids,
+            'failing_test_ids_by_module': None if ids is None else {module_config.prefix: ids},
+        }
         if not reds:
             return VerifyResult(
                 passed=True, test_output='', lint_output='', type_output='', summary='All checks passed',
-                category='passed', units=units,
+                category='passed', units=units, **id_fields,
             )
         category, cause_hint = _run_wide(reds)
         return VerifyResult(
             passed=False, test_output='', lint_output='', type_output='', summary='Failures: main side',
-            category=category, cause_hint=cause_hint, units=units,
+            category=category, cause_hint=cause_hint, units=units, **id_fields,
         )
 
     def ran_prefixes(self) -> set[str]:
@@ -120,14 +127,18 @@ def config(tmp_path: Path) -> OrchestratorConfig:
     return registry_config(list(MODULES.values()), project_root=tmp_path, verify_admission_enabled=False)
 
 
-@pytest.fixture
-def harness(config: OrchestratorConfig, tmp_path: Path) -> MainProbeHarness:
-    harness = MainProbeHarness(config, MAIN_SHA, tmp_path / 'probe')
+def _harness_with_task_files(config: OrchestratorConfig, probe: Path) -> MainProbeHarness:
+    harness = MainProbeHarness(config, MAIN_SHA, probe)
     for task_file in TASK_FILES:
-        path = tmp_path / 'probe' / task_file
+        path = probe / task_file
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('x = 1\n')
     return harness
+
+
+@pytest.fixture
+def harness(config: OrchestratorConfig, tmp_path: Path) -> MainProbeHarness:
+    return _harness_with_task_files(config, tmp_path / 'probe')
 
 
 def _failing(reds: Mapping[str, UnitFailure | None], **overrides) -> VerifyResult:
@@ -152,6 +163,19 @@ def _probe(
             config.project_root, config, list(MODULES.values()), TASK_FILES, failing,
             harness.git_ops, role=role,
         ))
+
+
+def _merge_failing(
+    reds: Mapping[str, UnitFailure | None], ids: Mapping[str, list[str]] | None = None, *,
+    prefixes: tuple[str, ...] = ('A', 'B'),
+) -> VerifyResult:
+    """A full-breadth merge verify's failure: units, plus junit ids attributed to every module."""
+    by_module = {prefix: list((ids or {}).get(prefix, [])) for prefix in prefixes}
+    return _failing(
+        reds, units=_units(prefixes, reds),
+        failing_test_ids=[test_id for module_ids in by_module.values() for test_id in module_ids],
+        failing_test_ids_by_module=by_module,
+    )
 
 
 LINT_TYPE_REDS = {
@@ -223,4 +247,89 @@ class TestTaskRole:
 
         assert _probe(config, harness, _failing(reds), main_side) == (True, MAIN_SHA)
         assert main_side.ran_prefixes() == {'A'}
+        assert main_side.ran_a_test_leg()
+
+
+SCRIPTS = ModuleConfig(
+    prefix='scripts', test_command='pytest scripts/tests', lint_command='ruff check scripts',
+    type_check_command='pyright',
+)
+TEST_ID = 'A/tests/test_a.py::test_x'
+
+
+@pytest.fixture
+def merge_config(tmp_path: Path) -> OrchestratorConfig:
+    return registry_config(
+        [*MODULES.values(), SCRIPTS], project_root=tmp_path, verify_admission_enabled=False,
+        merge_verify_breadth='full',
+    )
+
+
+@pytest.fixture
+def merge_harness(merge_config: OrchestratorConfig, tmp_path: Path) -> MainProbeHarness:
+    return _harness_with_task_files(merge_config, tmp_path / 'probe')
+
+
+def _merge_probe(
+    config: OrchestratorConfig, harness: MainProbeHarness, failing: VerifyResult, main_side: _LegSide,
+) -> tuple[bool, str]:
+    return _probe(config, harness, failing, main_side, role='merge')
+
+
+class TestMergeRole:
+    @pytest.mark.parametrize('reds', LINT_TYPE_REDS.values(), ids=LINT_TYPE_REDS.keys())
+    def test_main_red_alike_is_inherited(self, merge_config, merge_harness, reds):
+        assert _merge_probe(merge_config, merge_harness, _merge_failing(reds), _LegSide(reds)) == (True, MAIN_SHA)
+
+    @pytest.mark.parametrize('reds', LINT_TYPE_REDS.values(), ids=LINT_TYPE_REDS.keys())
+    def test_main_green_for_the_unit_is_task_own(self, merge_config, merge_harness, reds):
+        assert _merge_probe(merge_config, merge_harness, _merge_failing(reds), _LegSide({})) == (False, '')
+
+    def test_main_runs_the_registered_command_of_the_red_leg_only(self, merge_config, merge_harness):
+        reds = {'module:A:lint': LINT}
+        main_side = _LegSide(reds)
+
+        _merge_probe(merge_config, merge_harness, _merge_failing(reds), main_side)
+
+        assert main_side.runs == [ModuleConfig(prefix='A', lint_command=MODULES['A'].lint_command)]
+
+    def test_the_2026_11_02_scripts_type_break_is_inherited(self, merge_config, merge_harness):
+        pyright = UnitFailure(FailureCategory.TYPE_ERROR, '1 error, 0 warnings, 0 informations')
+        reds = {'module:scripts:type': pyright}
+        failing = _merge_failing(reds, prefixes=('A', 'B', 'scripts'))
+        main_side = _LegSide(reds)
+
+        assert _merge_probe(merge_config, merge_harness, failing, main_side) == (True, MAIN_SHA)
+        assert main_side.runs == [ModuleConfig(prefix='scripts', type_check_command='pyright')]
+
+    def test_preexisting_ids_and_a_lint_unit_red_alike_on_main_are_inherited(self, merge_config, merge_harness):
+        reds = {'module:A:test': TEST, 'module:A:lint': LINT}
+        main_side = _LegSide(reds, ids={'A': [TEST_ID]})
+
+        verdict = _merge_probe(merge_config, merge_harness, _merge_failing(reds, {'A': [TEST_ID]}), main_side)
+
+        assert verdict == (True, MAIN_SHA)
+
+    def test_preexisting_ids_do_not_excuse_a_lint_unit_green_on_main(self, merge_config, merge_harness):
+        reds = {'module:A:test': TEST, 'module:A:lint': LINT}
+        main_side = _LegSide({'module:A:test': TEST}, ids={'A': [TEST_ID]})
+
+        verdict = _merge_probe(merge_config, merge_harness, _merge_failing(reds, {'A': [TEST_ID]}), main_side)
+
+        assert verdict == (False, '')
+
+    def test_an_attributable_new_id_blames_the_branch_without_a_unit_probe(self, merge_config, merge_harness):
+        reds = {'module:A:test': TEST, 'module:A:lint': LINT}
+        main_side = _LegSide({'module:A:lint': LINT}, ids={'A': []})
+
+        verdict = _merge_probe(merge_config, merge_harness, _merge_failing(reds, {'A': [TEST_ID]}), main_side)
+
+        assert verdict == (False, '')
+        assert all(mc.test_command for mc in main_side.runs)
+
+    def test_a_red_test_leg_holding_no_id_takes_the_signature_probe(self, merge_config, merge_harness):
+        reds = {'module:A:test': TEST, 'module:A:lint': LINT}
+        main_side = _LegSide(reds)
+
+        assert _merge_probe(merge_config, merge_harness, _merge_failing(reds), main_side) == (True, MAIN_SHA)
         assert main_side.ran_a_test_leg()
