@@ -1375,8 +1375,8 @@ class _TrainMergeHost(Protocol):
         shutdown_defensive: bool = False,
     ) -> None: ...
 
-    # ── restart drain (task 5371) ─────────────────────────────────────────
-    def _note_verify_started(self, request_id: str, *, host: str | None = None) -> None: ...
+    # ── restart drain and snapshot (tasks 5371, 5245) ─────────────────────
+    def _held_verify_on(self, request_id: str, host: str) -> contextlib.AbstractContextManager[None]: ...
 
 
 async def reverify_member_solo(
@@ -3007,12 +3007,14 @@ class _TrainVerifyHost:
         local_factory: Callable[[], LocalRunner],
         lease: HostLease | None,
         task_id: str,
+        request_id: str,
     ) -> None:
         self._worker = worker
         self._allocator = allocator
         self._local_factory = local_factory
         self._lease = lease
         self._task_id = task_id
+        self._request_id = request_id
 
     @classmethod
     async def acquire(
@@ -3029,7 +3031,7 @@ class _TrainVerifyHost:
             lease = allocator.acquire_local(factory)
         else:
             lease = await allocator.acquire(factory, policy=req.config.verify_host_policy)
-        return cls(worker, allocator, factory, lease, req.task_id)
+        return cls(worker, allocator, factory, lease, req.task_id, req.request_id)
 
     @property
     def name(self) -> str:
@@ -3058,13 +3060,16 @@ class _TrainVerifyHost:
     ) -> MergeOutcome | None:
         """Run *verify* on this host as its own task.
 
-        Interrupted, the verify is aborted on its host and reaped through the
-        worker's teardown chokepoint while it is still live.
+        Every train verify, the CAS-retry re-verifies and the local fallback
+        included, restarts the drain's deadline clock and is reported on this
+        host while it runs. Interrupted, the verify is aborted on its host and
+        reaped through the worker's teardown chokepoint while it is still live.
         """
-        return await _run_verify_reaped(verify, reap=functools.partial(
-            self._worker._teardown_verify_task,
-            self._lease, task_id=self._task_id, cancel=None, shutdown_defensive=True,
-        ))
+        with self._worker._held_verify_on(self._request_id, self.name):
+            return await _run_verify_reaped(verify, reap=functools.partial(
+                self._worker._teardown_verify_task,
+                self._lease, task_id=self._task_id, cancel=None, shutdown_defensive=True,
+            ))
 
     async def release(self, *, aborted: bool) -> None:
         """Give the slot back.
@@ -3120,9 +3125,6 @@ async def _leased_train_verify(
     host = await _TrainVerifyHost.acquire(worker, req, merge_wt)
 
     async def train_verify(*args: Any, **kwargs: Any) -> MergeOutcome | None:
-        # Every train verify, the CAS-retry re-verifies included, restarts
-        # the restart drain's deadline clock (task 5371).
-        worker._note_verify_started(req.request_id, host=host.name)
         runner = host.runner
         try:
             return await host.run_verify(verify_once(*args, runner=runner, **kwargs))
@@ -3134,7 +3136,6 @@ async def _leased_train_verify(
                 req.train_id, host.name, exc.kind, exc,
             )
             await host.fall_back_to_local(exc)
-            worker._note_verify_started(req.request_id, host=host.name)
             return await host.run_verify(verify_once(*args, runner=host.runner, **kwargs))
 
     try:
@@ -3625,11 +3626,11 @@ class _WorkerDocsLandingPorts:
     async def verify(
         self, req: MergeRequest, merge: DocsMerge, lease: HostLease, gate: DecidedGate,
     ) -> MergeOutcome | None:
-        self._worker._note_verify_started(req.request_id, host=lease.name)
-        red = await _worker_post_merge_verify(self._worker)(
-            self._worker._git_ops, req, merge.merge_wt, merge_sha=merge.merge_sha,
-            runner=None if lease.is_local else lease.runner, decided_gate=gate,
-        )
+        with self._worker._held_verify_on(req.request_id, lease.name):
+            red = await _worker_post_merge_verify(self._worker)(
+                self._worker._git_ops, req, merge.merge_wt, merge_sha=merge.merge_sha,
+                runner=None if lease.is_local else lease.runner, decided_gate=gate,
+            )
         if red is not None:
             self._worker._deregister_owned_merge_worktree(merge.merge_wt)
         return red
@@ -5232,9 +5233,9 @@ class SpeculativeMergeWorker:
         # each of a train's inline verifies starts: where the restart drain
         # measures a verify's deadline from.
         self._phase_started: dict[str, float] = {}
-        # The host each held item's current inline verify runs on (a train's,
-        # a docs landing's): set when that verify starts, retired with its
-        # _phase_started stamp.
+        # The host each held item's inline verify runs on (a train's, a docs
+        # landing's): written and retired only by _held_verify_on, so it names
+        # a host exactly while that verify runs.
         self._held_verify_host: dict[str, str] = {}
         # Cross-workflow auto-heal attempt counter; shared via
         # self.merge_worker on TaskWorkflow instances.
@@ -8691,19 +8692,25 @@ class SpeculativeMergeWorker:
         self._admission_halt_reason = None
         self._resume_signal.set()
 
-    def _note_verify_started(self, request_id: str, *, host: str | None = None) -> None:
+    def _note_verify_started(self, request_id: str) -> None:
         """Stamp now as the start of *request_id*'s current verify (task 5371).
 
-        Called on every entry into a ``_RESTAMPED_STATES`` state and before
-        each verify the merger runs inline, so a deadline is always measured
-        from the verify actually running. An inline verify names the *host*
-        it runs on, held until the next stamp or the stamp's retirement.
+        Called on every entry into a ``_RESTAMPED_STATES`` state, and by
+        :meth:`_held_verify_on` before each verify the merger runs inline, so a
+        deadline is always measured from the verify actually running.
         """
         self._phase_started[request_id] = self._clock.now()
-        if host is None:
+
+    @contextlib.contextmanager
+    def _held_verify_on(self, request_id: str, host: str) -> Iterator[None]:
+        """Restart *request_id*'s drain deadline clock and report its inline
+        verify on *host* while it runs, and only then (tasks 5371, 5245)."""
+        self._note_verify_started(request_id)
+        self._held_verify_host[request_id] = host
+        try:
+            yield
+        finally:
             self._held_verify_host.pop(request_id, None)
-        else:
-            self._held_verify_host[request_id] = host
 
     def _verifies_in_flight(self, now: float) -> list[VerifyInFlight]:
         """Every merge verify a restart would kill now, on any host (task 5371).
@@ -8988,9 +8995,10 @@ class SpeculativeMergeWorker:
               host_quarantined} row per such occupant, in inflight_by_host
               order; activity is a :class:`LeaseActivity` value, and a released
               entry's host is the one its verdict came from.  An inline verify
-              reads 'verifying' until its item leaves MERGING, so through
-              its landing too; a train left unleased on local is a row on
-              local beside the slot's holder.
+              is a 'verifying' row exactly while it runs; its landing
+              afterwards is no row, though a lease it still holds reads its
+              slot busy.  A train left unleased on local is a row on local
+              beside the slot's holder.
             verifying_by_host: {host: [task_id, ...]} for the leases whose
               activity is live and whose host is not quarantined.
           hosts: list of per-host state dicts (task 3275), one per host the
