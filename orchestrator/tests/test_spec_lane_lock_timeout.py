@@ -32,7 +32,18 @@ from orchestrator.git_ops import GitOps, _run
 from orchestrator.verify_cancel import lane_lock_path
 from orchestrator.warm_lane_pool import LaneState, WarmLanePool
 
-pytestmark = pytest.mark.medium
+pytestmark = [
+    pytest.mark.medium,
+    pytest.mark.timing(reason='the seed lane-lock bounded wait expiring is the behaviour under test'),
+]
+
+#: CURRENT_LOCKING_SEED_SCRIPT, except that seeding ``_spec-1`` fails with rc 1.
+_SPEC_1_SEED_FAULT_SCRIPT = CURRENT_LOCKING_SEED_SCRIPT.replace(
+    'mkdir -p "$lane_dir/target"',
+    'case "$lane_dir" in *_spec-1) echo "seed fault" >&2; exit 1 ;; esac\n'
+    'mkdir -p "$lane_dir/target"',
+)
+assert _SPEC_1_SEED_FAULT_SCRIPT != CURRENT_LOCKING_SEED_SCRIPT
 
 #: Own-time budget for the SIGKILLed holder to exit; see shared/testing_own_time.py.
 _HOLDER_REAP_OWN_TIME_SECS = 5.0
@@ -173,6 +184,37 @@ async def test_every_free_lane_held_builds_cold_and_the_record_names_each_holder
     assert [pool.state(lane0), pool.state(lane1)] == [LaneState.FREE, LaneState.FREE]
     assert stores.pending(ColdFallbackSite.SPEC_LANE, ShortfallReason.SEED_FAILED) == []
     assert stores.pending(ColdFallbackSite.SPEC_LANE, ShortfallReason.POOL_EXHAUSTED) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('short_seed_lock_wait')
+async def test_a_timeout_then_another_fault_files_only_the_second_fault(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    git_ops, stores, head = await _staged_spec_git_ops(
+        tmp_path, size=2, seed_script=_SPEC_1_SEED_FAULT_SCRIPT,
+    )
+    pool = _spec_pool(git_ops)
+    held, faulty = pool.lane_paths()
+
+    with (
+        _foreign_lane_lock_holder(lane_lock_path(held), 3517) as child,
+        caplog.at_level(logging.WARNING, logger='orchestrator'),
+    ):
+        _, warm = await git_ops.acquire_spec_lane(head)
+
+    assert warm is False
+    assert len(stores.pending(ColdFallbackSite.SPEC_LANE, ShortfallReason.SEED_FAILED)) == 1
+    assert stores.pending(
+        ColdFallbackSite.SPEC_LANE, ShortfallReason.SEED_LANE_LOCK_TIMEOUT,
+    ) == []
+    [event] = stores.events()
+    assert event['wanted_lane'] == faulty.name
+    assert any(
+        '_spec-0' in message and f'pid {child.pid}' in message
+        for message in _warnings(caplog)
+    )
+    assert [pool.state(held), pool.state(faulty)] == [LaneState.FREE, LaneState.FREE]
 
 
 @pytest.mark.asyncio
