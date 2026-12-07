@@ -11,6 +11,11 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+import pytest
+
+# Reads test modules across the shared, escalation, orchestrator and fused-memory trees.
+pytestmark = pytest.mark.whole_tree_guard
+
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 _E2E = 'fused-memory/tests/test_cancel_children_e2e.py'
