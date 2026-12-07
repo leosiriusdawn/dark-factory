@@ -8,7 +8,8 @@ exists to see.  The thresholds and their measured basis are in OPERATIONS.md
 :class:`ProgressAgeDetector` only escalates: it never cancels, re-pends or
 pins a task.  It files under a synthetic sentinel id, so its L1 is never read
 as a hold on the real task, and it resolves that L1 itself once the task
-records an event or leaves its slot.
+records an event or leaves its slot, discharging the L2 wrappers of that L1
+with it by the rule in ``sentinel_alarm_wrappers.py``.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ from escalation.models import EvidenceEntry
 from orchestrator.config import ProgressAgeConfig
 from orchestrator.critical_gate import critical_filing_gate
 from orchestrator.event_store import EventType
+from orchestrator.sentinel_alarm_wrappers import discharge_sentinel_wrappers
 from orchestrator.sentinel_l1 import (
     SentinelL1,
     file_sentinel_l1,
@@ -337,14 +339,33 @@ class ProgressAgeDetector:
     def _resolve_cleared(
         self, queue: EscalationQueue, open_sentinels: frozenset[str], ages: Mapping[str, ProgressAge],
     ) -> None:
-        for sentinel in open_sentinels:
-            if not sentinel.startswith(PROGRESS_STALL_SENTINEL_PREFIX):
-                continue
-            age = ages.get(sentinel.removeprefix(PROGRESS_STALL_SENTINEL_PREFIX))
-            if age is None:
-                resolution = 'slot no longer held: the task left its workflow slot'
-            elif not age.breached:
-                resolution = _cleared_resolution(age)
-            else:
-                continue
+        cleared = _cleared_sentinels(open_sentinels, ages)
+        if not cleared:
+            return
+        for sentinel, resolution in cleared:
             resolve_sentinel_l1(queue, sentinel, resolution, agent_role=PROGRESS_AGE_ROLE)
+        try:
+            pending = queue.get_pending()
+        except Exception:
+            logger.warning('progress-age: pending escalations unreadable; L2 wrappers left pending', exc_info=True)
+            return
+        for sentinel, resolution in cleared:
+            discharge_sentinel_wrappers(
+                queue, pending, alarm_role=PROGRESS_AGE_ROLE, sentinel=sentinel, resolution=resolution,
+            )
+
+
+def _cleared_sentinels(
+    open_sentinels: Collection[str], ages: Mapping[str, ProgressAge],
+) -> list[tuple[str, str]]:
+    """Each open stall sentinel whose task left its slot or is back under its threshold, with its resolution."""
+    cleared: list[tuple[str, str]] = []
+    for sentinel in open_sentinels:
+        if not sentinel.startswith(PROGRESS_STALL_SENTINEL_PREFIX):
+            continue
+        age = ages.get(sentinel.removeprefix(PROGRESS_STALL_SENTINEL_PREFIX))
+        if age is None:
+            cleared.append((sentinel, 'slot no longer held: the task left its workflow slot'))
+        elif not age.breached:
+            cleared.append((sentinel, _cleared_resolution(age)))
+    return cleared

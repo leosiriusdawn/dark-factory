@@ -45,9 +45,9 @@ MCP ``resolve_issue`` path. Direct-queue paths also auto-close L2s, gated by
 MEMBERSHIP rather than by class, so the category denylist does not bind them:
 
 - ``orchestrator/src/orchestrator/sentinel_alarm_wrappers.py::discharge_sentinel_wrappers``,
-  called by ``recovery_emission.py::resolve_recovery_veto_streak_escalation``
-  and ``zero_progress_requeue.py::resolve_zero_progress_requeue_alert``,
-  resolves an L2 of ANY category whose every member is an already-resolved
+  called by ``recovery_emission.py::resolve_recovery_veto_streak_escalation``,
+  ``zero_progress_requeue.py::resolve_zero_progress_requeue_alert`` and
+  ``progress_age.py::ProgressAgeDetector``, resolves an L2 of ANY category whose every member is an already-resolved
   alarm of the resolving detector's own class;
 - ``orchestrator/src/orchestrator/offline_lane_escalations.py::release_lane_record``
   resolves an L2 whose only member is the lane's own released record.
