@@ -3430,6 +3430,97 @@ async def test_blocked_with_branch_on_main_marked_done(harness: Harness):
     )
 
 
+_PURE_GATE_METADATA = {
+    'task_kind': 'deterministic', 'always_escalates': True,
+    'execution_class': 'operational',
+}
+
+
+def _blocked_gate_on_main(harness: Harness, tid: str) -> None:
+    """Wire *tid* as a blocked pure gate whose ``task/<tid>`` branch is an ancestor of main."""
+    harness.git_ops.is_ancestor = AsyncMock(return_value=True)  # type: ignore[attr-defined]
+    harness.scheduler.get_statuses.return_value = (  # type: ignore[attr-defined]
+        {tid: 'blocked'}, None,
+    )
+    harness.scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
+        return_value={'status': 'blocked', 'metadata': dict(_PURE_GATE_METADATA)},
+    )
+
+
+@pytest.mark.asyncio
+async def test_blocked_deterministic_gate_with_branch_on_main_is_not_marked_done(
+    harness: Harness, caplog: pytest.LogCaptureFixture,
+):
+    """The 11739 shape: a sitting landed a fix branch named task/11739 after
+    the gate's escalation was already closed.  A deterministic task completes
+    only through its runner or its gate's resolve, so no done-write happens
+    and the gate's dependents stay held."""
+    _blocked_gate_on_main(harness, '11739')
+
+    with caplog.at_level(logging.WARNING, logger='orchestrator.harness'):
+        changed = await harness._reconcile_stranded_in_progress()
+
+    assert changed == 0
+    harness.scheduler.mark_done.assert_not_awaited()  # type: ignore[attr-defined]
+    harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
+    assert any(
+        rec.name == 'orchestrator.harness' and rec.levelno == logging.WARNING
+        and '11739' in rec.getMessage() and 'task/11739' in rec.getMessage()
+        for rec in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_blocked_deterministic_gate_on_main_keeps_its_relaxable_escalation(
+    harness: Harness, tmp_path: Path,
+):
+    """A 'stranded_blocked' pin is one the on-main clause relaxes, so without
+    the deterministic guard the gate would be marked done past it."""
+    _blocked_gate_on_main(harness, '11739')
+    queue = _bind_queue(harness, tmp_path / 'esc')
+    seeded = Escalation(
+        id=queue.make_id('11739'), task_id='11739', agent_role='steward',
+        severity='blocking', category='stranded_blocked',
+        summary='stranded blocked gate 11739', level=1, status='pending',
+    )
+    queue.submit(seeded)
+
+    await harness._reconcile_stranded_in_progress()
+
+    harness.scheduler.mark_done.assert_not_awaited()  # type: ignore[attr-defined]
+    harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
+    assert [e.id for e in queue.get_by_task('11739', status='pending')] == [seeded.id]
+
+
+@pytest.mark.asyncio
+async def test_in_progress_deterministic_task_with_branch_on_main_is_neither_marked_done_nor_reverted(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch,
+):
+    """The _RECOVERY table's IN_PROGRESS + ON_MAIN row reaches the same arm;
+    the landing stubs mirror test_on_main_empty_ordinary_commit_marks_done_on_that_sha,
+    so the deterministic row is the only difference."""
+    tid = '11740'
+    tip = 'deadbeef' + 'b' * 32
+    monkeypatch.setattr(
+        harness.scheduler, 'get_task',
+        AsyncMock(return_value={
+            'status': 'in-progress', 'metadata': {'task_kind': 'deterministic'},
+        }),
+    )
+    monkeypatch.setattr(harness.git_ops, 'is_ancestor', AsyncMock(return_value=True))
+    monkeypatch.setattr(harness.git_ops, 'resolve_branch_sha', AsyncMock(return_value=tip))
+    monkeypatch.setattr(
+        harness.git_ops, 'find_task_citation_commit', AsyncMock(return_value=tip),
+    )
+    stub_landing_commit_check(harness.git_ops, merge=False, net_diff_empty=True)
+
+    result = await _reconcile_stranded(harness, tid, 'in-progress')
+
+    assert result is None
+    harness.scheduler.mark_done.assert_not_awaited()  # type: ignore[attr-defined]
+    harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
+
+
 @pytest.mark.asyncio
 async def test_blocked_without_on_main_evidence_left_alone(harness: Harness):
     """Blocked task with no on-main evidence → untouched.
