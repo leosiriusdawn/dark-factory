@@ -88,14 +88,17 @@ class VerifyEventChannel:
         return list(dict.fromkeys(name for finish in self.run_finishes for name in finish.failed))
 
     def incomplete_run_cause(self) -> IncompleteRunCause | None:
-        """Why this channel's run_all reached no verdict; None when it did, or none ran."""
+        """Why this channel's run_all reached no verdict.
+
+        None when it did, none ran, or its records cannot prove otherwise.
+        """
         if not self._ran_run_all():
             return None
         if self.run_starts > len(self.run_finishes) or any(
             finish.interrupted for finish in self.run_finishes
         ):
             return IncompleteRunCause.RUN_INTERRUPTED
-        failed = {name for finish in self.run_finishes for name in finish.failed}
+        failed = self.failed_run_all_members() or []
         if failed and all(self._last_rc(name) in MEMBER_KILLED_RCS for name in failed):
             return IncompleteRunCause.MEMBER_KILLED
         return None
