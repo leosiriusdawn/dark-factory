@@ -24,6 +24,7 @@ from _seed_script_stubs import (
     make_seed_test_repo,
     warm_pool_git_config,
 )
+from shared.testing_own_time import exited_unreaped, wait_on_own_time
 
 from orchestrator import git_ops as git_ops_module
 from orchestrator.cold_fallback import ColdFallbackSite, ShortfallReason
@@ -32,6 +33,9 @@ from orchestrator.verify_cancel import lane_lock_path
 from orchestrator.warm_lane_pool import LaneState, WarmLanePool
 
 pytestmark = pytest.mark.medium
+
+#: Own-time budget for the SIGKILLed holder to exit; see shared/testing_own_time.py.
+_HOLDER_REAP_OWN_TIME_SECS = 5.0
 
 
 @contextmanager
@@ -47,7 +51,12 @@ def _foreign_lane_lock_holder(lock_path: Path, marker: int) -> Iterator[subproce
         yield child
     finally:
         child.kill()
-        child.wait(timeout=10)
+        if child.returncode is None:
+            wait_on_own_time(
+                child.pid, lambda: exited_unreaped(child.pid),
+                budget=_HOLDER_REAP_OWN_TIME_SECS,
+            )
+        child.wait()
         if child.stdout is not None:
             child.stdout.close()
 
