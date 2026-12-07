@@ -10,9 +10,7 @@ from fused_memory.reconciliation.recon_prose_grammar import (
     TASK_REF_RE,
 )
 
-CORROBORATION_RE: re.Pattern[str] = re.compile(
-    r'\bcorroborat(?:e|es|ed|ing|ion|ions)\b', re.IGNORECASE
-)
+CORROBORATION_RE: re.Pattern[str] = re.compile(r'\bcorroborat(?:e|es|ed|ing)\b', re.IGNORECASE)
 EPISTEMIC_OBJECT_RE: re.Pattern[str] = re.compile(r'\b(?:premises?|findings?)\b', re.IGNORECASE)
 TASK_ID_FIELD_RE: re.Pattern[str] = re.compile(r"\btask_id\b\W{0,3}(\d+)", re.IGNORECASE)
 
@@ -29,7 +27,9 @@ def is_corroboration_commentary(fact: str | None) -> bool:
     Narrow by design: a false positive deletes a true edge, so precision comes
     before recall and the detector fails open on under-firing. Clauses split on
     ``STRICT_CLAUSE_BOUNDARY_RE`` because a longer clause is the unsafe
-    direction on a path that deletes edges.
+    direction on a path that deletes edges. Only the verb and participle forms
+    count: the noun "corroboration" names features (a corroboration window, a
+    corroboration step), so true facts about them would match.
     """
     if not fact:
         return False

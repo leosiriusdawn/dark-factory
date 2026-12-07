@@ -85,6 +85,13 @@ DARK_FACTORY_DOMAIN_FACTS = [
         "evidence for its status 'done'.",
         id='07debc2c',
     ),
+    pytest.param(
+        'Task 5336 specifies a narrow corroboration detector that requires a word-bounded '
+        'corroboration lexeme within a clause together with either premise/finding terminology '
+        'and a task reference, or two distinct task references; it fails open and has no '
+        'kill-switch configuration.',
+        id='890ccae0',
+    ),
 ]
 
 CONSTRUCTED_NON_COMMENTARY = [
@@ -95,6 +102,14 @@ CONSTRUCTED_NON_COMMENTARY = [
     pytest.param(
         "Task 7's premise was recorded. The audit corroborated the census.",
         id='markers-in-different-sentences',
+    ),
+    pytest.param(
+        'Task 4115 replaced the corroboration window introduced by task 4013.',
+        id='feature-named-by-the-noun-with-two-task-references',
+    ),
+    pytest.param(
+        'Task 3802 adds a corroboration step that checks Stage 1 findings against the task store.',
+        id='feature-named-by-the-noun-with-a-finding-and-a-task-reference',
     ),
     pytest.param(None, id='none'),
     pytest.param('', id='empty'),
