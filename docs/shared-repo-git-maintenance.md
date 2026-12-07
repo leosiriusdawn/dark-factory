@@ -268,8 +268,9 @@ sandboxed invocation, from
 `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._invoke`, and logs
 each clear as event `stale_pick_markers_cleared`. Inside a session, nothing
 outside the agent can reach the marker, so the agent guidance in
-`orchestrator/src/orchestrator/agents/roles.py::_SCOPE_BOUNDARY_FACTS` tells
-it how to recognise a stale marker and remove it.
+`orchestrator/src/orchestrator/agents/sandbox_git_guidance.py::SANDBOX_PICK_MARKER_GUIDANCE`
+tells it how to recognise a stale marker and remove it. `roles.py` splices
+that unit into the sandboxed roles.
 
 **Why not widen the sandbox.** Landlock create rights are directory-granular,
 so granting `packed-refs.lock` would mean granting the whole common `.git`
@@ -288,6 +289,8 @@ and the clear may be retirable.
   maintenance discipline) and decision D2 (narrow shared-`.git` write-set).
 - `orchestrator/src/orchestrator/stale_pick_markers.py` — the stale
   `CHERRY_PICK_HEAD`/`REVERT_HEAD` clear and its staleness rule (task 6852).
+- `orchestrator/src/orchestrator/agents/sandbox_git_guidance.py` — the
+  in-session guidance for the same markers.
 - `orchestrator/src/orchestrator/git_ops.py` —
   `GitOps.disable_shared_repo_auto_maintenance()` and its `create_worktree()`
   call site.
