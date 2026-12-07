@@ -44,7 +44,7 @@ from shared.proc_group import unified_cgroup_path
 from shared.testing_virtual_clock import virtual_clock_test
 from shared.verify_scope_tag import parse_verify_scope_unit, scope_tag_for
 
-from orchestrator.config import FusedMemoryConfig, ModuleConfig, OrchestratorConfig
+from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.scope_launch_handshake import ScopeLaunchHandshake
 from orchestrator.verify import _run_cmd, run_verification
 from orchestrator.verify_command_resources import (
@@ -1123,13 +1123,12 @@ class TestRunVerificationRecordsTheRealScope:
     async def test_the_summary_records_cpu_and_peak_captured_at_exit(
         self, tmp_path, real_project_slice: RealProjectSlice
     ):
-        worktree = tmp_path / 'wt'
-        (worktree / '.task').mkdir(parents=True)
+        worktree = real_project_slice.project_root
+        (worktree / '.task').mkdir()
         config = OrchestratorConfig(
             project_root=worktree,
             verify_use_cgroup_scope=True,
             verify_admission_enabled=False,
-            fused_memory=FusedMemoryConfig(project_id=real_project_slice.project_id),
         )
         module = ModuleConfig(
             prefix='pkg',

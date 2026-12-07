@@ -48,7 +48,6 @@ from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
 from orchestrator.config import (
-    FusedMemoryConfig,
     GitConfig,
     LaneCommand,
     ModuleConfig,
@@ -472,8 +471,6 @@ class GateWorkspace:
         return await entries_for(self.registry, result)
 
 
-#: The project a lane pass files its flake-ledger rows under.
-_LANE_PROJECT_ID = 'verify_cache_gate'
 #: Above every audit row's timeout, so only the merge-landed trigger arms a pass.
 _LANE_POLL_OUT_OF_REACH_SECS = 3600.0
 
@@ -512,7 +509,6 @@ class GateLane:
                 offline_lane_legacy_numeric_enabled=False, offline_lane_commands=[audit_lane_command()],
                 offline_lane_poll_interval_secs=_LANE_POLL_OUT_OF_REACH_SECS,
             ),
-            fused_memory=FusedMemoryConfig(project_id=_LANE_PROJECT_ID),
         )
         client, queue, clock = FakeLedgerClient([]), EscalationQueue(scratch / 'escalations'), Clock()
         worker = OfflineLaneWorker(
