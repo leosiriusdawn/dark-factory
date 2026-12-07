@@ -18,7 +18,8 @@ directory.
 The outbox is inside the agent's write set, so every entry is untrusted. One
 the writer could not have produced is set aside as ``.rejected`` and never
 ends the walk; what a forged well-formed entry can still file is bounded in
-D14.
+D14. The outbox's two directories are agent-writable too, so delivery opens
+each without following a symlink and acts on entries only relative to it.
 """
 
 from __future__ import annotations
@@ -45,6 +46,7 @@ logger = logging.getLogger(__name__)
 
 _ENTRY_SUFFIX = '.json'
 _REJECTED_SUFFIX = '.rejected'
+_REAL_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 #: Far above any one tool call's payload after the entry's escaping. A larger
 #: entry is not the writer's, and is never read into the orchestrator.
@@ -118,14 +120,14 @@ class OutboxEntry:
         })
 
 
-def _read_entry(path: Path) -> OutboxEntry:
-    """Read and parse one entry. Raises :class:`MalformedOutboxEntry`.
+def _read_entry(dir_fd: int, name: str) -> OutboxEntry:
+    """Read and parse the entry *name* in *dir_fd*. Raises :class:`MalformedOutboxEntry`.
 
     Opened without following a symlink and without blocking on a FIFO, and
     read only when it is a regular file of at most :data:`MAX_ENTRY_BYTES`.
     """
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
         with os.fdopen(fd, 'rb') as handle:
             info = os.fstat(handle.fileno())
             if not stat.S_ISREG(info.st_mode):
@@ -214,20 +216,27 @@ def deliver_outbox(
     for the next delivery, so a queue outage delays a record and never loses
     it.
     """
-    entries: list[Path] = []
+    names: list[str] = []
     settled: Counter[_Settled] = Counter()
+    dir_fd: int | None = None
     try:
-        entries = sorted(outbox.records_dir.glob(f'*{_ENTRY_SUFFIX}'))
-        if entries:
-            for outcome in _deliver_entries(entries, outbox.spec, worktree, resolve_root, open_channel):
+        dir_fd = _open_records_dir(outbox)
+        if dir_fd is not None:
+            names = sorted(name for name in os.listdir(dir_fd) if name.endswith(_ENTRY_SUFFIX))
+            for outcome in _deliver_entries(
+                dir_fd, names, outbox.records_dir, outbox.spec, worktree, resolve_root, open_channel,
+            ):
                 settled[outcome] += 1
     except Exception:
         logger.exception(
             'markup outbox: delivering %s failed; its remaining entries stay for '
             'the next delivery', outbox.records_dir,
         )
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
     filed, rejected = settled[_Settled.FILED], settled[_Settled.REJECTED]
-    report = OutboxDelivery(filed=filed, kept=len(entries) - filed - rejected, rejected=rejected)
+    report = OutboxDelivery(filed=filed, kept=len(names) - filed - rejected, rejected=rejected)
     if report.filed:
         logger.info(
             'markup outbox: filed %d record(s) from %s into the escalation queue',
@@ -241,19 +250,58 @@ def deliver_outbox(
     return report
 
 
+def _open_records_dir(outbox: MarkupOutbox) -> int | None:
+    """Open the outbox's real records directory. ``None`` when there is none.
+
+    Neither the outbox root nor its records directory is followed through a
+    symlink, because Landlock bounds what the agent writes, not where a link
+    it plants points. The task root above them is not the agent's to replace.
+    """
+    root_fd = _open_real_directory(outbox.root)
+    if root_fd is None:
+        return None
+    try:
+        return _open_real_directory(outbox.records_dir, dir_fd=root_fd)
+    finally:
+        os.close(root_fd)
+
+
+def _open_real_directory(path: Path, *, dir_fd: int | None = None) -> int | None:
+    """Open *path*, or its last component in *dir_fd*, as a directory that is no symlink.
+
+    ``None`` when it is absent, the common case, or not a real directory,
+    which is logged.
+    """
+    try:
+        return os.open(path if dir_fd is None else path.name, _REAL_DIRECTORY, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        logger.error(
+            'markup outbox: %s is not a real directory (%s), so nothing is delivered',
+            path, exc.strerror,
+        )
+        return None
+
+
 def _deliver_entries(
-    entries: list[Path],
+    dir_fd: int,
+    names: list[str],
+    records_dir: Path,
     spec: markup_sink.MarkupSinkSpec,
     worktree: Path,
     resolve_root: Callable[[Path], Path | None],
     open_channel: Callable[[Path], tuple[Any, Any] | None],
 ) -> Iterator[_Settled]:
-    """File *entries* in order, yielding each one that was settled.
+    """File the entries *names* in *dir_fd* in order, yielding each one that was settled.
 
-    Stops at the first entry the queue itself is unavailable for, because
-    every later entry would fail the same way. No single entry's content ends
-    the walk.
+    Every entry is reached only relative to *dir_fd*; *records_dir* names it
+    in the log. Resolves nothing when there is no entry. Stops at the first
+    entry the queue itself is unavailable for, because every later entry
+    would fail the same way. No single entry's content ends the walk.
     """
+    if not names:
+        return
     project_root = resolve_root(worktree)
     if project_root is None:
         logger.error(
@@ -264,32 +312,33 @@ def _deliver_entries(
     deliver = markup_sink.queue_delivery(
         spec=spec, resolve_root=lambda _worktree: project_root, open_channel=open_channel,
     )
-    for path in entries:
+    for name in names:
         try:
-            entry = _read_entry(path)
+            entry = _read_entry(dir_fd, name)
         except MalformedOutboxEntry as exc:
-            if _set_aside(path, f'it is malformed: {exc}'):
+            if _set_aside(dir_fd, name, f'it is malformed: {exc}', records_dir):
                 yield _Settled.REJECTED
             continue
         result = deliver(entry.worktree, entry.subject_task_id, entry.record)
         if not isinstance(result, markup_sink.RecordLost):
-            path.unlink()
+            os.unlink(name, dir_fd=dir_fd)
             yield _Settled.FILED
         elif result.cause is not markup_sink.LossCause.SUBMIT_FAILED:
             return
         elif isinstance(result.error, OSError):
             logger.error(
                 'markup outbox: the escalation queue refused %s; it stays for the '
-                'next delivery', path, exc_info=result.error,
+                'next delivery', records_dir / name, exc_info=result.error,
             )
-        elif _set_aside(path, f'the queue refused its record: {result.error!r}'):
+        elif _set_aside(dir_fd, name, f'the queue refused its record: {result.error!r}', records_dir):
             yield _Settled.REJECTED
 
 
-def _set_aside(path: Path, reason: str) -> bool:
-    """Rename a rejected entry aside as ``.rejected``. ``False`` when even that failed."""
+def _set_aside(dir_fd: int, name: str, reason: str, records_dir: Path) -> bool:
+    """Rename the rejected entry *name* in *dir_fd* aside as ``.rejected``. ``False`` when even that failed."""
+    path = records_dir / name
     try:
-        path.rename(path.with_name(path.name + _REJECTED_SUFFIX))
+        os.rename(name, name + _REJECTED_SUFFIX, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     except OSError:
         logger.error(
             'markup outbox: could not set %s aside, so it is skipped and stays; %s',
