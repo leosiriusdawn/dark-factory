@@ -557,6 +557,15 @@ Task λ's observable signal is this table passing end-to-end.
 | B13 | Wire skew is safe | dispatcher new, remote old (field absent) | `flake_suppression is None`; no suppression, no row, no crash |
 | B14 | Marker path feeds the ledger without JSONL | reify chronic-flaky `WARNING` line in verify output; **no** JSONL file present | Occurrence row with `call_site='chronic_marker'`; severity reflected in the report; **no** second de-flake task filed |
 
+**The gate (task λ, 3795).** All 14 rows run end to end in
+`orchestrator/tests/test_flake_ledger_boundary_gate.py`, one class per row, each driving the
+production producer and reading the production consumer over real stores. The
+producer/consumer wiring is `orchestrator/tests/_flake_boundary_scene.py::FlakeBoundaryScene`.
+The gate pins two readings. B13's "field absent" is a wire payload with the `flake_suppression`
+key DELETED, not set to null (`FlakeBoundaryScene.old_remote_payload`). B3's storm streak is
+asserted through the storm L2 it files, never through
+`orchestrator/src/orchestrator/flake_recorder.py`'s module-level streak counter.
+
 **B14, as κ read it (task 3794, 2026-12-06).** "Severity reflected in the report" means the test's
 chain in `orchestrator flake-ledger` shows `chronic_marker=N`, because
 `orchestrator/src/orchestrator/flake_report.py::build_chains` counts per call site. "No second
