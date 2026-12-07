@@ -151,6 +151,10 @@ queue:
   retry_base_seconds: ${QUEUE_RETRY_BASE:5}
   retry_max_delay_seconds: ${QUEUE_RETRY_MAX_DELAY:300}
   write_timeout_seconds: ${QUEUE_WRITE_TIMEOUT:120}
+  # A queued write that overruns its attempt budget gets double the budget on
+  # its next attempt, up to this cap. Graphiti's add_episode pipeline runs under
+  # this cap too. Restart-only, like the rest of queue.*.
+  write_timeout_max_seconds: ${QUEUE_WRITE_TIMEOUT_MAX:480}
   backend_read_timeout_seconds: ${BACKEND_READ_TIMEOUT:30}
   backend_write_timeout_seconds: ${BACKEND_WRITE_TIMEOUT:120}
   search_timeout_seconds: ${SEARCH_TIMEOUT:30}
