@@ -9,6 +9,8 @@ Every coroutine here runs its sqlite and git work off the loop thread; a degrade
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import json
 import logging
 import sqlite3
 from collections import defaultdict
@@ -17,14 +19,14 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from shared.project_layout import orchestrator_data_dir
 from shared.whole_tree_guard_family import is_whole_tree_guard_module
 
 from orchestrator.flake_ledger import FlakeOccurrenceRow, FlakeVerdict
 from orchestrator.merge_test_schedule.git_reads import ScheduleGit
-from orchestrator.merge_test_schedule.model import Mode
+from orchestrator.merge_test_schedule.model import FileClass, Mode, ModelFit
 from orchestrator.merge_test_schedule.plan import (
     FileState,
     MergeTestSelection,
@@ -33,6 +35,7 @@ from orchestrator.merge_test_schedule.plan import (
     ScheduleUnavailableReason,
     enumerate_test_files,
     excluded_bits,
+    is_bound_due,
     is_under_module,
     uncovered_moves,
 )
@@ -190,15 +193,28 @@ class _StoreView:
 _COLD_STORE = _StoreView(coverage={}, moves=(), cursor=0, guard_flags={})
 
 
+def _coverage(conn: sqlite3.Connection) -> dict[str, str]:
+    return dict(conn.execute('SELECT path, covered_commit FROM file_coverage'))
+
+
+def _moves(conn: sqlite3.Connection) -> tuple[_MoveRow, ...]:
+    rows = conn.execute('SELECT tip_commit, members, run_key FROM main_move ORDER BY seq')
+    return tuple(_MoveRow(*row) for row in rows)
+
+
+def _read_row(store: ScheduleStore, sql: str, args: tuple[str, ...] = ()) -> tuple[Any, ...] | None:
+    """One row from the store, or None when the store or the row does not exist; sqlite errors propagate."""
+    with _reading(store) as conn:
+        return None if conn is None else conn.execute(sql, args).fetchone()
+
+
 def _read_store(store: ScheduleStore) -> _StoreView | ScheduleUnavailable:
     try:
         with _reading(store) as conn:
             if conn is None:
                 return _COLD_STORE
-            coverage = dict(conn.execute('SELECT path, covered_commit FROM file_coverage'))
-            moves = tuple(
-                _MoveRow(*row) for row in conn.execute('SELECT tip_commit, members, run_key FROM main_move ORDER BY seq')
-            )
+            coverage = _coverage(conn)
+            moves = _moves(conn)
             cursor_rows = conn.execute('SELECT value FROM rotation_cursor WHERE id = 1').fetchall()
             guards = {blob: bool(flag) for blob, flag in conn.execute('SELECT blob_id, guard FROM guard_flag')}
     except sqlite3.Error as exc:
@@ -503,7 +519,7 @@ async def record_verdict(
     await asyncio.to_thread(_record_verdict_sync, store, selection, credited, tip_commit, run_key, now)
 
 
-def _record_move_sync(
+def _write_move(
     store: ScheduleStore,
     tip_commit: str,
     members: int,
@@ -512,7 +528,7 @@ def _record_move_sync(
     selection: MergeTestSelection | None,
     now: datetime,
     moved_from: str | None,
-) -> BoundCheck:
+) -> None:
     digest, bits = (None, None) if selection is None else (selection.enumeration_digest, excluded_bits(selection))
     moved_at = now.isoformat()
     with _writing(store) as conn:
@@ -520,7 +536,52 @@ def _record_move_sync(
         if moved_from not in (None, tip_commit) and (newest is None or newest[0] != moved_from):
             conn.execute(_INSERT_MOVE, (moved_from, moved_at, 1, None, mode.value, None, None))
         conn.execute(_INSERT_MOVE, (tip_commit, moved_at, members, run_key, mode.value, digest, bits))
-    return BoundCheck(breaches=())
+
+
+def _bound_check(
+    store: ScheduleStore,
+    git: ScheduleGit,
+    tip_commit: str,
+    run_key: str,
+    left_out: Sequence[str],
+    config: MergeTestScheduleConfig,
+) -> BoundCheck:
+    """S2 at the move: every left-out file whose earlier moves, this run key's rows aside, made it bound due."""
+    with _reading(store) as conn:
+        coverage, moves = ({}, ()) if conn is None else (_coverage(conn), _moves(conn))
+    listing = git.first_parent(tip_commit, config.history_cap_commits)
+    if listing is None:
+        logger.warning('merge test schedule: bound unchecked at %s; every left-out file counts as a breach', tip_commit)
+        listing = ()
+    line = _main_line([row for row in moves if row.run_key != run_key], listing)
+    covered = {path: coverage[path] for path in left_out if path in coverage}
+    positions = {commit: line.position(git, tip_commit, commit) for commit in set(covered.values())}
+    breaches = []
+    for path in left_out:
+        position = positions[covered[path]] if path in covered else None
+        rows = () if position is None else line.rows_above(position)
+        uncovered = uncovered_moves(position, (row.run_key for row in rows), 0, 0)
+        if is_bound_due(uncovered, config.bound_main_moves):
+            breaches.append(BoundBreach(path=path, uncovered=uncovered, bound=config.bound_main_moves))
+    return BoundCheck(breaches=tuple(breaches))
+
+
+def _record_move_sync(
+    store: ScheduleStore,
+    git: ScheduleGit,
+    tip_commit: str,
+    members: int,
+    run_key: str,
+    mode: Mode,
+    selection: MergeTestSelection | None,
+    now: datetime,
+    config: MergeTestScheduleConfig,
+    moved_from: str | None,
+) -> BoundCheck:
+    _write_move(store, tip_commit, members, run_key, mode, selection, now, moved_from)
+    if selection is None:
+        return BoundCheck(breaches=())
+    return _bound_check(store, git, tip_commit, run_key, sorted(selection.excluded), config)
 
 
 async def record_move(
@@ -542,16 +603,19 @@ async def record_move(
     first with no run key. A tip already recorded writes nothing.
     """
     return await asyncio.to_thread(
-        _record_move_sync, store, tip_commit, members, run_key, mode, selection, now, moved_from,
+        _record_move_sync, store, git, tip_commit, members, run_key, mode, selection, now, config, moved_from,
     )
 
 
-def _advance_cursor_sync(store: ScheduleStore) -> int:
-    with _writing(store) as conn:
-        rows = conn.execute(
-            'INSERT INTO rotation_cursor (id, value) VALUES (1, 1) '
-            'ON CONFLICT (id) DO UPDATE SET value = value + 1 RETURNING value'
-        ).fetchall()
+def _advance_cursor_sync(store: ScheduleStore) -> int | ScheduleUnavailable:
+    try:
+        with _writing(store) as conn:
+            rows = conn.execute(
+                'INSERT INTO rotation_cursor (id, value) VALUES (1, 1) '
+                'ON CONFLICT (id) DO UPDATE SET value = value + 1 RETURNING value'
+            ).fetchall()
+    except (sqlite3.Error, OSError) as exc:
+        return _unavailable(ScheduleUnavailableReason.CURSOR_UNAVAILABLE, f'{store.path}: {exc}')
     return rows[0][0]
 
 
@@ -582,3 +646,135 @@ def _cache_guard_flags_sync(store: ScheduleStore, git: ScheduleGit, commit: str)
 async def cache_guard_flags(store: ScheduleStore, git: ScheduleGit, commit: str) -> int:
     """Classify the not yet cached test-file blobs of *commit* as whole-tree guards or not; returns how many."""
     return await asyncio.to_thread(_cache_guard_flags_sync, store, git, commit)
+
+
+def last_green_main_commit(store: ScheduleStore, git: ScheduleGit, path: str) -> str | None:
+    """The main commit *path* last ran green on: its covered commit's merge-base with main; call off the loop thread."""
+    try:
+        row = _read_row(store, 'SELECT covered_commit FROM file_coverage WHERE path = ?', (path,))
+    except sqlite3.Error as exc:
+        logger.warning('merge test schedule: no last green commit for %s; %s: %s', path, store.path, exc)
+        return None
+    head = None if row is None else git.main_head()
+    return None if row is None or head is None else git.merge_base(row[0], head)
+
+
+def left_out_at(store: ScheduleStore, moved_tip: str, path: str) -> bool | None:
+    """Whether the move to *moved_tip* left *path* out; None when unknown. Call off the loop thread.
+
+    No mode before leaf C1 leaves a file out, so every recorded move answers False for every path.
+    """
+    try:
+        row = _read_row(store, 'SELECT mode FROM main_move WHERE tip_commit = ?', (moved_tip,))
+    except sqlite3.Error as exc:
+        logger.warning('merge test schedule: left-out of %s at %s unknown; %s: %s', path, moved_tip, store.path, exc)
+        return None
+    return None if row is None else False
+
+
+def _fit_payload(fit: ModelFit) -> str:
+    return json.dumps(
+        {
+            'full_run_seconds': fit.full_run_seconds,
+            'seconds': dict(fit.seconds),
+            'flake_rate': None if fit.flake_rate is None else dict(fit.flake_rate),
+            'hazard': {cls.value: hazard for cls, hazard in fit.hazard.items()},
+            'catches': {cls.value: count for cls, count in fit.catches.items()},
+        },
+        sort_keys=True,
+    )
+
+
+def _fit_from_row(fit_id: int, fitted_at: str, payload: str) -> ModelFit:
+    data = json.loads(payload)
+    flake_rate = data['flake_rate']
+    return ModelFit(
+        fit_id=fit_id,
+        fitted_at=datetime.fromisoformat(fitted_at),
+        full_run_seconds=float(data['full_run_seconds']),
+        seconds={str(path): float(seconds) for path, seconds in data['seconds'].items()},
+        flake_rate=None if flake_rate is None else {str(path): float(rate) for path, rate in flake_rate.items()},
+        hazard={FileClass(cls): float(hazard) for cls, hazard in data['hazard'].items()},
+        catches={FileClass(cls): int(count) for cls, count in data['catches'].items()},
+    )
+
+
+def _write_model_fit_sync(store: ScheduleStore, fit: ModelFit, source_counts: Mapping[str, int]) -> ModelFit:
+    with _writing(store) as conn:
+        inserted = conn.execute(
+            'INSERT INTO model_fit (fitted_at, payload, source_counts) VALUES (?, ?, ?)',
+            (fit.fitted_at.isoformat(), _fit_payload(fit), json.dumps(dict(source_counts), sort_keys=True)),
+        )
+    if inserted.lastrowid is None:
+        raise sqlite3.DatabaseError(f'{store.path}: model_fit insert returned no row id')
+    return dataclasses.replace(fit, fit_id=inserted.lastrowid)
+
+
+async def write_model_fit(store: ScheduleStore, fit: ModelFit, source_counts: Mapping[str, int]) -> ModelFit:
+    """Store *fit* as the newest fit; returns it with its assigned fit_id."""
+    return await asyncio.to_thread(_write_model_fit_sync, store, fit, source_counts)
+
+
+def _read_model_fit_sync(store: ScheduleStore) -> ModelFit | ScheduleUnavailable:
+    try:
+        row = _read_row(store, 'SELECT fit_id, fitted_at, payload FROM model_fit ORDER BY fit_id DESC LIMIT 1')
+    except sqlite3.Error as exc:
+        return _unavailable(ScheduleUnavailableReason.STATE_UNREADABLE, f'{store.path}: {exc}')
+    if row is None:
+        return _unavailable(ScheduleUnavailableReason.NO_MODEL_FIT, f'{store.path} holds no model fit yet')
+    try:
+        return _fit_from_row(*row)
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        return _unavailable(
+            ScheduleUnavailableReason.STATE_UNREADABLE, f'model fit {row[0]} in {store.path} does not decode: {exc!r}',
+        )
+
+
+async def read_model_fit(store: ScheduleStore) -> ModelFit | ScheduleUnavailable:
+    """The newest stored fit."""
+    return await asyncio.to_thread(_read_model_fit_sync, store)
+
+
+@dataclass(frozen=True)
+class ModeState:
+    tripped_at: datetime | None
+    trip_reason: str | None
+    rearmed_at: datetime | None
+
+    @property
+    def tripped(self) -> bool:
+        """Tripped by the stop rule and not re-armed since."""
+        return self.tripped_at is not None and (self.rearmed_at is None or self.rearmed_at < self.tripped_at)
+
+
+_UNTRIPPED = ModeState(tripped_at=None, trip_reason=None, rearmed_at=None)
+
+
+def _read_mode_state_sync(store: ScheduleStore) -> ModeState | ScheduleUnavailable:
+    try:
+        row = _read_row(store, 'SELECT tripped_at, trip_reason, rearmed_at FROM mode_state WHERE id = 1')
+    except sqlite3.Error as exc:
+        return _unavailable(ScheduleUnavailableReason.STATE_UNREADABLE, f'{store.path}: {exc}')
+    if row is None:
+        return _UNTRIPPED
+    tripped_at, trip_reason, rearmed_at = row
+    try:
+        return ModeState(
+            tripped_at=None if tripped_at is None else datetime.fromisoformat(tripped_at),
+            trip_reason=trip_reason,
+            rearmed_at=None if rearmed_at is None else datetime.fromisoformat(rearmed_at),
+        )
+    except (ValueError, TypeError) as exc:
+        return _unavailable(ScheduleUnavailableReason.STATE_UNREADABLE, f'{store.path}: mode_state: {exc!r}')
+
+
+async def read_mode_state(store: ScheduleStore) -> ModeState | ScheduleUnavailable:
+    """The stop rule's trip state; untripped when the store or the row does not exist."""
+    return await asyncio.to_thread(_read_mode_state_sync, store)
+
+
+def effective_mode(configured: Mode, state: ModeState) -> Mode:
+    """The mode a dispatch runs under: a tripped stop rule caps the configured mode at log."""
+    if not state.tripped:
+        return configured
+    return min(configured, Mode.LOG, key=list(Mode).index)
