@@ -6524,7 +6524,7 @@ class TestClassifyCapKill:
     def test_non_claude_failed_run_past_both_ceilings_is_not_a_cap_kill(self, backend):
         """codex/gemini/pi enforce neither ceiling, so no ceiling ended a run of
         theirs however far its (estimated) cost or turn count went past one."""
-        result = _cap_result(subtype='', cost_usd=9.0, turns=80)
+        result = _cap_result(subtype='', cost_usd=9.0, turns=80, agentic_turns=80)
         assert classify_cap_kill(result, budget_usd=5.0, max_turns=50, backend=backend) is None
 
     def test_claude_is_the_default_backend(self):
@@ -6570,11 +6570,15 @@ class TestClassifyCapKill:
     def test_successful_run_at_both_ceilings_is_not_a_cap_kill(self):
         """The false-positive guard: a healthy run that spends its full budget
         and uses every turn finished on its own terms."""
-        result = _cap_result(success=True, subtype='success', cost_usd=5.0, turns=50)
+        result = _cap_result(
+            success=True, subtype='success', cost_usd=5.0, turns=50, agentic_turns=50,
+        )
         assert classify_cap_kill(result, budget_usd=5.0, max_turns=50) is None
 
     def test_successful_run_over_both_ceilings_is_not_a_cap_kill(self):
-        result = _cap_result(success=True, subtype='success', cost_usd=7.5, turns=80)
+        result = _cap_result(
+            success=True, subtype='success', cost_usd=7.5, turns=80, agentic_turns=80,
+        )
         assert classify_cap_kill(result, budget_usd=5.0, max_turns=50) is None
 
     def test_plain_failure_under_ceilings_is_not_a_cap_kill(self):
@@ -6586,7 +6590,7 @@ class TestClassifyCapKill:
         assert classify_cap_kill(result, budget_usd=5.0, max_turns=50) == 'budget'
 
     def test_failed_run_over_turns_with_inconclusive_subtype_is_turns(self):
-        result = _cap_result(subtype='', cost_usd=0.4, turns=51)
+        result = _cap_result(subtype='', cost_usd=0.4, agentic_turns=51)
         assert classify_cap_kill(result, budget_usd=5.0, max_turns=50) == 'turns'
 
     def test_budget_wins_when_both_fallbacks_fire(self):
@@ -6600,7 +6604,7 @@ class TestClassifyCapKill:
         assert classify_cap_kill(result, budget_usd=5.0, max_turns=50) == 'budget'
 
     def test_exact_turns_equality_is_a_hit(self):
-        result = _cap_result(subtype='error_during_execution', cost_usd=0.4, turns=50)
+        result = _cap_result(subtype='error_during_execution', cost_usd=0.4, agentic_turns=50)
         assert classify_cap_kill(result, budget_usd=5.0, max_turns=50) == 'turns'
 
     def test_none_budget_disables_the_budget_fallback(self):
@@ -6608,13 +6612,37 @@ class TestClassifyCapKill:
         assert classify_cap_kill(result, budget_usd=None, max_turns=50) is None
 
     def test_none_budget_falls_through_to_the_turns_fallback(self):
-        result = _cap_result(subtype='error_during_execution', cost_usd=1_000.0, turns=50)
+        result = _cap_result(subtype='error_during_execution', cost_usd=1_000.0, agentic_turns=50)
         assert classify_cap_kill(result, budget_usd=None, max_turns=50) == 'turns'
 
     def test_none_max_turns_disables_the_turns_fallback(self):
-        result = _cap_result(subtype='error_during_execution', cost_usd=0.4, turns=10_000)
+        result = _cap_result(subtype='error_during_execution', cost_usd=0.4, agentic_turns=10_000)
         assert classify_cap_kill(result, budget_usd=5.0, max_turns=None) is None
 
     def test_both_ceilings_none_never_raises(self):
-        result = _cap_result(subtype='error_during_execution', cost_usd=1_000.0, turns=10_000)
+        result = _cap_result(
+            subtype='error_during_execution', cost_usd=1_000.0, agentic_turns=10_000,
+        )
         assert classify_cap_kill(result, budget_usd=None, max_turns=None) is None
+
+    def test_many_tool_results_in_few_round_trips_is_not_a_turn_cap_kill(self):
+        """num_turns counts tool results, so parallel tool calls push it past
+        the cap while the round-trips the cap bounds stay well under it."""
+        result = _cap_result(
+            subtype='error_during_execution', cost_usd=0.4, turns=60, agentic_turns=20,
+        )
+        assert classify_cap_kill(result, budget_usd=5.0, max_turns=50) is None
+
+    def test_unknown_agentic_turns_is_not_a_turn_cap_kill(self):
+        """An unreadable transcript leaves the round-trips unknown, and an
+        unknown demand is no more a cap hit than an unknown ceiling is."""
+        result = _cap_result(
+            subtype='error_during_execution', cost_usd=0.4, turns=60, agentic_turns=None,
+        )
+        assert classify_cap_kill(result, budget_usd=5.0, max_turns=50) is None
+
+    def test_round_trips_at_the_cap_is_turns_whatever_num_turns_says(self):
+        result = _cap_result(
+            subtype='error_during_execution', cost_usd=0.4, turns=3, agentic_turns=50,
+        )
+        assert classify_cap_kill(result, budget_usd=5.0, max_turns=50) == 'turns'

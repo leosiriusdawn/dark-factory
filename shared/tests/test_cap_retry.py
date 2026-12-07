@@ -12,6 +12,7 @@ import json
 import logging
 import re
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, call, patch
@@ -2561,14 +2562,14 @@ class TestCapRetryUnattributedCapHit:
     async def test_account_reason_outranks_a_ceiling_reason(self):
         """An unattributed usage cap ends the run before any ceiling could be
         reached, so 'account' wins even when the numeric turn fallback would
-        also fire (turns=1 >= max_turns=1 on a failed result)."""
+        also fire (agentic_turns=1 >= max_turns=1 on a failed result)."""
         gate = _mock_gate(
             account_count=1,
             detect_cap_hit=MagicMock(return_value=False),
         )
         gate._handle_cap_detected = MagicMock(return_value=False)
         gate.lease_is_current = MagicMock(return_value=False)
-        heuristic_result = self._make_heuristic_result()
+        heuristic_result = replace(self._make_heuristic_result(), agentic_turns=1)
 
         cost_store = MagicMock()
         cost_store.save_invocation = AsyncMock()
