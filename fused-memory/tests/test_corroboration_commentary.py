@@ -7,6 +7,7 @@ prefix.
 """
 
 import logging
+import re
 from unittest.mock import AsyncMock
 
 import pytest
@@ -224,6 +225,35 @@ class TestRemoveCorroborationCommentaryEdges:
         ):
             for expected in (uuid, 'ep-audit', 'g-audit', fact):
                 assert expected in message, (expected, message)
+
+    @pytest.mark.asyncio
+    async def test_a_backend_matching_fewer_edges_than_requested_is_warned_about(
+        self, caplog
+    ) -> None:
+        graphiti = RecordingEdgeRemover(side_effect=[1])
+        minted = [
+            MockEdge(fact=MIGRATION_PREMISE_COMMENTARY, uuid='e-corr'),
+            MockEdge(fact=DUPLICATE_NODE_COMMENTARY, uuid='e-dup'),
+        ]
+
+        with caplog.at_level(
+            logging.INFO, logger='fused_memory.services.corroboration_commentary'
+        ):
+            removed = await remove_corroboration_commentary_edges(
+                graphiti, minted, group_id='g-audit', episode_uuid='ep-audit'
+            )
+
+        assert removed == ('e-corr', 'e-dup')
+        warnings = [
+            record.getMessage()
+            for record in caplog.records
+            if record.name == 'fused_memory.services.corroboration_commentary'
+            and record.levelno == logging.WARNING
+        ]
+        assert len(warnings) == 1, warnings
+        for expected in ('e-corr', 'e-dup', 'ep-audit', 'g-audit'):
+            assert expected in warnings[0], (expected, warnings[0])
+        assert re.search(r'\b1\b', warnings[0]), warnings[0]
 
     @pytest.mark.asyncio
     async def test_a_backend_failure_propagates(self) -> None:

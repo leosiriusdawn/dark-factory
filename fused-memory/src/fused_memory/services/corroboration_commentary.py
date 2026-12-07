@@ -55,6 +55,8 @@ async def remove_corroboration_commentary_edges(
     """Delete the corroboration-commentary edges among `minted`; return their uuids in edge order.
 
     The caller decides which edges the write minted. Backend errors propagate.
+    A backend that matches fewer edges than requested is logged as a warning,
+    and every requested uuid is still returned so later passes skip it.
     """
     commentary = [
         (edge.uuid, edge.fact)
@@ -65,7 +67,18 @@ async def remove_corroboration_commentary_edges(
     ]
     if not commentary:
         return ()
-    await graphiti.bulk_remove_edges([uuid for uuid, _ in commentary], group_id=group_id)
+    requested = [uuid for uuid, _ in commentary]
+    matched = await graphiti.bulk_remove_edges(requested, group_id=group_id)
+    if matched != len(requested):
+        logger.warning(
+            'bulk_remove_edges matched %d of the %d corroboration-commentary edges %s '
+            'minted by episode %s in group %s',
+            matched,
+            len(requested),
+            requested,
+            episode_uuid,
+            group_id,
+        )
     for uuid, fact in commentary:
         logger.info(
             'Removed corroboration-commentary edge %s minted by episode %s in group %s: %r',
@@ -74,4 +87,4 @@ async def remove_corroboration_commentary_edges(
             group_id,
             fact,
         )
-    return tuple(uuid for uuid, _ in commentary)
+    return tuple(requested)
