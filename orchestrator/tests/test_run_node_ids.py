@@ -14,7 +14,13 @@ from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT, env_resolving_running_int
 from _poll_responsive import poll_responsive
 
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
-from orchestrator.verify import run_node_id_results, run_node_ids
+from orchestrator.verify import (
+    NodeIdGroup,
+    node_id_module_candidates,
+    run_node_id_groups,
+    run_node_id_results,
+    run_node_ids,
+)
 
 pytestmark = [
     pytest.mark.xdist_group('run_node_ids_real_pytest'),
@@ -577,3 +583,105 @@ def test_run_node_ids_is_the_status_projection_of_the_results(tmp_path):
     statuses = asyncio.run(run_node_ids(tree, config, module_configs, ids))
 
     assert {node_id: result.status for node_id, result in results.items()} == dict(statuses)
+
+
+def _make_two_module_tree(tmp_path: Path) -> Path:
+    """Modules ``pkg`` and ``lib`` holding the same relative probe file."""
+    tree = _make_tree(tmp_path)
+    (tree / 'lib' / 'tests').mkdir(parents=True)
+    (tree / 'lib' / 'pytest.ini').write_text('[pytest]\n', encoding='utf-8')
+    (tree / 'lib' / 'tests' / 'test_probe.py').write_text(_PROBE, encoding='utf-8')
+    return tree
+
+
+class TestNodeIdModuleCandidates:
+    """Every module whose tree holds an id's file, as the flake gate's mapping probes it."""
+
+    def test_a_module_relative_path_in_two_modules_names_both_in_module_order(self, tmp_path):
+        tree = _make_two_module_tree(tmp_path)
+        modules = {'pkg': _module_config('pkg'), 'lib': _module_config('lib')}
+
+        assert node_id_module_candidates(tree, modules, 'tests/test_probe.py::test_ok') == (
+            ('pkg', 'pkg/tests/test_probe.py::test_ok'),
+            ('lib', 'lib/tests/test_probe.py::test_ok'),
+        )
+
+    def test_a_root_qualified_id_names_its_own_module(self, tmp_path):
+        tree = _make_two_module_tree(tmp_path)
+        modules = {'pkg': _module_config('pkg'), 'lib': _module_config('lib')}
+
+        assert node_id_module_candidates(tree, modules, OK) == (('pkg', OK),)
+
+    def test_a_path_in_no_module_names_none(self, tmp_path):
+        tree = _make_two_module_tree(tmp_path)
+        modules = {'pkg': _module_config('pkg'), 'lib': _module_config('lib')}
+
+        assert node_id_module_candidates(tree, modules, ABSENT_FILE) == ()
+
+    def test_an_empty_prefix_is_never_a_candidate(self, tmp_path):
+        tree = _make_tree(tmp_path)
+        modules = {'': _module_config(''), 'pkg': _module_config('pkg')}
+
+        assert node_id_module_candidates(tree, modules, OK) == (('pkg', OK),)
+        assert node_id_module_candidates(tree, {'': _module_config('')}, 'pkg/tests/test_probe.py') == ()
+
+
+def _group(prefix: str, *ids: str) -> NodeIdGroup:
+    return NodeIdGroup(module=_module_config(prefix), qualified_by_id={node_id: node_id for node_id in ids})
+
+
+@pytest.mark.large
+class TestRunNodeIdGroups:
+    """Already-mapped groups, run serially, each keeping the verify result of its run."""
+
+    def test_results_match_run_node_id_results(self, tmp_path):
+        tree = _make_tree(tmp_path)
+        config = _make_config(tree)
+        ids = [OK, BAD, SKIP, PARAMETRIZED_ONE_FAILS]
+
+        [group_run] = asyncio.run(run_node_id_groups(tree, config, [_group('pkg', *ids)]))
+        flat = asyncio.run(run_node_id_results(tree, config, [_module_config('pkg')], ids))
+
+        assert group_run.module == 'pkg'
+        assert dict(group_run.results) == dict(flat)
+
+    def test_a_failing_group_keeps_a_red_verify_naming_the_test(self, tmp_path):
+        tree = _make_tree(tmp_path)
+
+        [group_run] = asyncio.run(run_node_id_groups(tree, _make_config(tree), [_group('pkg', OK, BAD)]))
+
+        assert group_run.verify is not None
+        assert group_run.verify.passed is False
+        assert group_run.verify.category
+        assert 'test_bad' in group_run.verify.failure_report()
+
+    def test_a_passing_group_keeps_a_green_verify(self, tmp_path):
+        tree = _make_tree(tmp_path)
+
+        [group_run] = asyncio.run(run_node_id_groups(tree, _make_config(tree), [_group('pkg', OK, BOX_Z)]))
+
+        assert group_run.verify is not None
+        assert group_run.verify.passed is True
+
+    def test_a_bisected_group_keeps_the_run_in_which_an_id_failed(self, tmp_path):
+        tree = _make_tree(tmp_path)
+
+        [group_run] = asyncio.run(run_node_id_groups(tree, _make_config(tree), [_group('pkg', BAD, MISSING)]))
+
+        assert group_run.results[BAD].status == 'fail'
+        assert group_run.results[MISSING].status == 'error'
+        assert group_run.verify is not None
+        assert group_run.verify.passed is False
+        assert 'test_bad' in group_run.verify.failure_report()
+
+    def test_one_run_per_group_in_the_order_given(self, tmp_path):
+        tree = _make_two_module_tree(tmp_path)
+
+        runs = asyncio.run(run_node_id_groups(
+            tree, _make_config(tree),
+            [_group('lib', 'lib/tests/test_probe.py::test_ok'), _group('pkg', BAD)],
+        ))
+
+        assert [run.module for run in runs] == ['lib', 'pkg']
+        assert runs[0].results['lib/tests/test_probe.py::test_ok'].status == 'pass'
+        assert runs[1].results[BAD].status == 'fail'
