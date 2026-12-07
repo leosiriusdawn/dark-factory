@@ -13,9 +13,10 @@ its recovery clause absorbing a cancellation aimed at the loop task itself:
 * A getter-ONLY cancel (``stop()``'s ordering-race shape, where the loop task
   itself is untouched) must still be recovered from, losing no queue item --
   the original intent of that recovery clause.
-* A raw cancel of ``SpeculativeMergeWorker.run()`` itself, mid-verify, must
-  leave no task of the lane running: no in-flight verify, no inner verify (and
-  with it no git subprocess), and no persistent getter -- task 12348.
+* Neither a raw cancel of ``SpeculativeMergeWorker.run()`` itself nor its
+  return on the supervisor's terminal halt, mid-verify, may leave a task of
+  the lane running: no in-flight verify, no inner verify (and with it no git
+  subprocess), and no persistent getter -- task 12348.
 
 Deliberately separate from ``test_merge_queue_dispatch_fill_redispatch.py``,
 whose own docstring disclaims cancellation semantics ("These tests fence the
@@ -31,7 +32,7 @@ import contextlib
 import pytest
 from _merge_lane_fakes import FakeVerifier, hangs_until
 from _merge_worker_drive import make_merge_request, make_real_merge_item
-from _orch_helpers import MERGE_RESULT_TIMEOUT, wait_responsive
+from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, MERGE_RESULT_TIMEOUT, wait_responsive
 
 # Reuse the γ multi-host test harness (established cross-test-module import
 # pattern -- orchestrator/tests/ has no __init__.py; precedent:
@@ -63,11 +64,12 @@ from orchestrator.merge_lane.worker import (
 
 pytestmark = pytest.mark.medium
 
-# The acceptance criterion for the raw-cancel path is "completes within a SHORT
-# bound", and a hang must surface as a readable diagnostic well inside the 60s
-# per-test cap -- pyproject.toml sets `timeout_method = "thread"`, which
-# os._exit()s the whole xdist worker when that cap fires. Deliberately much
-# tighter than MERGE_RESULT_TIMEOUT (used only for "wait for a real event").
+# The acceptance criterion for a raw cancel of the bare ``_verifier_loop`` task
+# is "completes within a SHORT bound": that cancel is purely in-process, so a
+# hang must surface as a readable diagnostic long before the per-test cap.
+# Deliberately much tighter than MERGE_RESULT_TIMEOUT (used only for "wait for
+# a real event"). Not for a join of run(): its exit ends the in-flight verifies,
+# which spawns real git (see _cancel_run).
 _CANCEL_TERMINATION_TIMEOUT = 5.0
 
 # Bound on the poll loops that wait for a purely in-process loop state
@@ -434,14 +436,20 @@ class TestGetterOnlyCancelPreservesQueueItems:
 
 
 async def _cancel_run(run_task: asyncio.Task[None] | None) -> None:
-    """Raw-cancel a worker's run() task and join it within a short bound --
-    run()'s own except arm then raw-cancels both loop tasks and gathers them,
-    the production shape."""
+    """Raw-cancel a worker's run() task and join it -- run()'s own except arm
+    then raw-cancels both loop tasks and gathers them, the production shape.
+
+    The join spans real child-process work: run()'s exit ends the verifies the
+    loops left in flight, whose clean-up removes their merge worktrees with
+    git. So it waits in loop-responsive time, like the gate barriers, rather
+    than under a short wall-clock bound that a loaded host can outrun.
+    """
     assert run_task is not None
     run_task.cancel()
-    await asyncio.wait_for(
+    await wait_responsive(
         asyncio.gather(run_task, return_exceptions=True),
-        timeout=_CANCEL_TERMINATION_TIMEOUT,
+        timeout=MERGE_GATE_BARRIER_TIMEOUT,
+        label='the raw-cancelled run() to return',
     )
 
 
@@ -549,8 +557,63 @@ class TestRawCancelReapsPendingVerifierGetter:
 
 
 # ---------------------------------------------------------------------------
-# task 12348: a raw cancel must not leave the lane's work running
+# task 12348: no exit of run() may leave the lane's work running
 # ---------------------------------------------------------------------------
+
+
+async def _committed_request(
+    git_ops: GitOps,
+    config: OrchestratorConfig,
+    task_id: str,
+) -> MergeRequest:
+    """A merge request for a fresh task branch carrying one commit."""
+    wt = (await git_ops.create_worktree(task_id)).path
+    (wt / f'{task_id.replace("-", "_")}.py').write_text('r = 1\n')
+    await git_ops.commit(wt, f'Add {task_id}')
+    return make_merge_request(task_id, task_id, wt, config)
+
+
+def _tasks_left_running(before: set[asyncio.Task[object]]) -> list[str]:
+    """Every task started since *before* was taken that has not finished --
+    the lane's, when *before* is taken just ahead of run(). Tasks a fixture or
+    plugin already had running are not blamed on the lane."""
+    return sorted(repr(t) for t in asyncio.all_tasks() - before if not t.done())
+
+
+class _BreakableRequestQueue(asyncio.Queue[MergeRequest]):
+    """A request queue that breaks on demand: once broken, every get -- the
+    one already waiting included -- raises, so each merger loop that waits
+    for a request dies, until the supervisor's restart cap halts the worker.
+    Mend it before stop(), whose drain gets from it too.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.broken = False
+
+    async def break_with(self, wake: MergeRequest) -> None:
+        """Break the queue, and hand *wake* to a getter already waiting so it
+        fails too."""
+        self.broken = True
+        await self.put(wake)
+
+    async def get(self) -> MergeRequest:
+        self._fail_if_broken()
+        item = await super().get()
+        self._fail_if_broken()
+        return item
+
+    def get_nowait(self) -> MergeRequest:
+        item = super().get_nowait()
+        self._fail_if_broken()
+        return item
+
+    def mend(self) -> None:
+        self.broken = False
+
+    def _fail_if_broken(self) -> None:
+        if self.broken:
+            raise RuntimeError('the request queue is broken')
 
 
 @pytest.mark.asyncio
@@ -563,6 +626,9 @@ class TestRawCancelLeavesNothingRunning:
     running after run() has returned. Left to the event loop's teardown sweep,
     a verify's git spawn cancelled between ``Popen`` and pipe connection never
     completes on CPython 3.13.9, and the test hangs at teardown.
+
+    The entries stay on the in-flight deque, so a stop() after the cancel still
+    resolves their merge() Futures.
     """
 
     async def test_raw_cancel_mid_verify_leaves_no_task_of_the_lane_running(
@@ -574,14 +640,11 @@ class TestRawCancelLeavesNothingRunning:
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         verifier = FakeVerifier(default=hangs_until(release))
         worker = SpeculativeMergeWorker(git_ops, queue, verifier=verifier)
+        req = await _committed_request(git_ops, config, 'raw-cancel-verify')
+        before = asyncio.all_tasks()
         run_task = asyncio.ensure_future(worker.run())
         try:
-            wt = (await git_ops.create_worktree('raw-cancel-verify')).path
-            (wt / 'raw_cancel_verify.py').write_text('r = 1\n')
-            await git_ops.commit(wt, 'Add raw_cancel_verify.py')
-            await queue.put(
-                make_merge_request('raw-cancel-verify', 'raw-cancel-verify', wt, config),
-            )
+            await queue.put(req)
             await wait_responsive(
                 verifier.await_entry(),
                 timeout=MERGE_RESULT_TIMEOUT,
@@ -590,17 +653,75 @@ class TestRawCancelLeavesNothingRunning:
 
             await _cancel_run(run_task)
 
-            current = asyncio.current_task()
-            leftover = [
-                t for t in asyncio.all_tasks() if t is not current and not t.done()
-            ]
+            leftover = _tasks_left_running(before)
             assert leftover == [], (
                 'tasks of the lane outlived a raw cancel of run() mid-verify; '
                 'the event loop teardown would cancel them, and a git spawn '
-                f'among them can hang it: {sorted(map(repr, leftover))}'
+                f'among them can hang it: {leftover}'
             )
         finally:
             release.set()
             await worker.stop()
             if not run_task.done():
                 await _cancel_run(run_task)
+
+        assert req.result.done(), (
+            "the verifying request's merge() Future was stranded: stop() after "
+            'a raw cancel of run() no longer found its in-flight entry'
+        )
+        assert req.result.result().reason == MERGE_WORKER_SHUTDOWN_REASON
+
+
+@pytest.mark.asyncio
+class TestTerminalHaltLeavesNothingRunning:
+    """run()'s other exit: once a loop dies past its restart cap the
+    supervisor halts, run() returns, and no loop is left to own the in-flight
+    verifies -- task 12348. They must end there too, as on a raw cancel."""
+
+    async def test_terminal_halt_mid_verify_leaves_no_task_of_the_lane_running(
+        self,
+        git_ops: GitOps,
+        config: OrchestratorConfig,
+    ) -> None:
+        release = asyncio.Event()
+        queue = _BreakableRequestQueue()
+        verifier = FakeVerifier(default=hangs_until(release))
+        worker = SpeculativeMergeWorker(git_ops, queue, verifier=verifier)
+        req = await _committed_request(git_ops, config, 'halt-verify')
+        before = asyncio.all_tasks()
+        run_task = asyncio.ensure_future(worker.run())
+        try:
+            await queue.put(req)
+            await wait_responsive(
+                verifier.await_entry(),
+                timeout=MERGE_RESULT_TIMEOUT,
+                label='the halt-verify verify to hang inside the fake verifier',
+            )
+
+            await queue.break_with(
+                make_merge_request('halt-wake', 'halt-wake', git_ops.project_root, config),
+            )
+            await wait_responsive(
+                run_task,
+                timeout=MERGE_GATE_BARRIER_TIMEOUT,
+                label='run() to return once the merger dies past its restart cap',
+            )
+
+            leftover = _tasks_left_running(before)
+            assert leftover == [], (
+                "tasks of the lane outlived run()'s return on a terminal halt "
+                'mid-verify; the event loop teardown would cancel them, and a '
+                f'git spawn among them can hang it: {leftover}'
+            )
+        finally:
+            release.set()
+            queue.mend()
+            await worker.stop()
+            if not run_task.done():
+                await _cancel_run(run_task)
+
+        assert req.result.done(), (
+            "the verifying request's merge() Future was stranded: stop() after "
+            'a terminal halt no longer found its in-flight entry'
+        )
+        assert req.result.result().reason == MERGE_WORKER_SHUTDOWN_REASON
