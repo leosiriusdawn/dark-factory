@@ -48,7 +48,9 @@ class EventType(StrEnum):
     """Orchestrator event taxonomy."""
 
     # Agent invocations
-    # One per agent process (TaskWorkflow._invoke, the steward).  Turn fields:
+    # One per agent process.  Each turn field is present only on rows whose
+    # emitter sets it: TaskWorkflow._invoke sets all three, the steward turns
+    # and agentic_turns, dry_run_unblock none.  Turn fields:
     #   turns: the CLI's num_turns, verbatim.  On a success, 1 + the tool
     #     results; on error_max_turns, max_turns + 1.  Never compare it with a
     #     cap.
