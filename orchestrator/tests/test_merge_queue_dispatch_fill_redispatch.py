@@ -72,7 +72,7 @@ from _merge_lane_fakes import (
     passes,
 )
 from _merge_worker_drive import make_merge_request
-from _orch_helpers import MERGE_RESULT_TIMEOUT, STOP_WORKER_JOIN_TIMEOUT, wait_responsive
+from _orch_helpers import MERGE_RESULT_TIMEOUT, wait_responsive
 from _stacked_repo import rev_parse
 from test_merge_queue_concurrent_verify import (
     _inject_host_allocator,
@@ -875,9 +875,15 @@ class TestHostFreedWhileHeadVerifies:
 # ---------------------------------------------------------------------------
 
 
-async def _hold_head_finalizing(lane: _Lane, task_id: str) -> MergeRequest:
-    """Submit *task_id*, let its verify pass, and wait until its gated CAS
-    advance holds it at FINALIZING -- the state stop() leaves running."""
+async def _hold_head_finalizing_with_no_shutdown_window(
+    lane: _Lane, task_id: str,
+) -> MergeRequest:
+    """Close stop()'s shutdown window, then submit *task_id*, let its verify
+    pass, and wait until its gated CAS advance holds it at FINALIZING -- the
+    state stop() leaves running.
+
+    With no window, stop() re-drains its queues at once, so the head
+    deterministically outlives it."""
     lane.worker._shutdown_timeout = 0.0
     head = await lane.enqueue(task_id)
     lane.local_gate.set()
@@ -892,16 +898,14 @@ async def _hold_head_finalizing(lane: _Lane, task_id: str) -> MergeRequest:
 
 async def _assert_lane_finishes(lane: _Lane) -> None:
     assert lane.run_task is not None
-    try:
-        await asyncio.wait_for(
-            asyncio.shield(lane.run_task), timeout=STOP_WORKER_JOIN_TIMEOUT,
-        )
-    except TimeoutError:
-        pytest.fail(
-            'the lane never finished after stop(): a loop that outlived '
+    await wait_responsive(
+        asyncio.shield(lane.run_task),
+        label=(
+            'the lane finishing after stop() -- a loop that outlived '
             "stop()'s shutdown window is blocked on a queue get whose None "
             f"sentinel stop()'s re-drain already discarded; {lane.observed()}"
-        )
+        ),
+    )
 
 
 @pytest.mark.asyncio
@@ -918,7 +922,7 @@ class TestStopOutlastedByAFinishingHead:
         gated = GatedAdvanceGitOps(git_ops.config, git_ops.project_root, advance_gate=advance_gate)
         async with _running_lane(gated, config) as lane:
             try:
-                head = await _hold_head_finalizing(lane, 'outlast-head')
+                head = await _hold_head_finalizing_with_no_shutdown_window(lane, 'outlast-head')
 
                 await lane.worker.stop()
                 advance_gate.set()
@@ -938,7 +942,7 @@ class TestStopOutlastedByAFinishingHead:
         gated = GatedAdvanceGitOps(git_ops.config, git_ops.project_root, advance_gate=advance_gate)
         async with _running_lane(gated, config) as lane:
             try:
-                head = await _hold_head_finalizing(lane, 'redispatch-late-head')
+                head = await _hold_head_finalizing_with_no_shutdown_window(lane, 'redispatch-late-head')
                 # Main moves under the held head, so its released CAS rebases and
                 # the re-verify gate re-dispatches it onto the park after stop().
                 await _land_foreign_commit(git_ops.project_root)
