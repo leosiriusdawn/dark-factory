@@ -64,7 +64,7 @@ def _leg_rank(name: str) -> int:
 
 def _run_wide(reds: Mapping[str, UnitFailure | None]) -> tuple[str, str]:
     """The one category and joined hint a verify of *reds* reports, in leg order."""
-    failures = [reds[name] for name in sorted(reds, key=_leg_rank) if reds[name] is not None]
+    failures = [failure for _, failure in sorted(reds.items(), key=lambda item: _leg_rank(item[0])) if failure]
     return failures[0].category, ' | '.join(failure.cause_hint for failure in failures if failure.cause_hint)
 
 

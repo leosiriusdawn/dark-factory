@@ -291,6 +291,7 @@ class TestUnitFailure:
 
         rebuilt = result_from_dict(json.loads(json.dumps(result_to_dict(_result(units=(unit,))))))
 
+        assert rebuilt.units is not None
         assert rebuilt.units == (unit,)
         (rebuilt_unit,) = rebuilt.units
         assert rebuilt_unit.failure is not None
