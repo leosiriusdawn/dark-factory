@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -94,6 +94,22 @@ class FakeMergeHalt:
     def unhalt_wip(self, reason: str | None = None) -> None:
         self.is_wip_halted = False
         self.unhalt_reasons.append(reason)
+
+    def unhalt_all_lanes(self, reason: str | None = None) -> None:
+        self.is_wip_halted = False
+        self.halt_owner_esc_id = None
+
+    def halt_for_wip(self, reason: str) -> None:
+        self.is_wip_halted = True
+        self.halt_owner_esc_id = None
+
+
+def _unhalt_when_its_owner_resolves(halt: FakeMergeHalt) -> Callable[[Escalation], None]:
+    """The halt rule of ``harness.py::Harness._on_escalation_resolved``."""
+    def on_resolved(esc: Escalation) -> None:
+        if esc.status != 'pending' and halt.is_halt_owner(esc.id):
+            halt.unhalt_wip()
+    return on_resolved
 
 
 @dataclass(frozen=True)
@@ -541,6 +557,29 @@ class TestHaltOutcomeOwnsTheMergeHalt:
 
         assert len(_open_l1s_in(queue, 'stash_failed')) == 1
         assert len(halt.owners) == 1
+
+    async def test_a_recurrence_after_a_force_unhalt_files_and_owns_a_fresh_record(
+        self, queue: EscalationQueue, reconcile_landing: AsyncMock,
+    ) -> None:
+        halt = FakeMergeHalt()
+        queue.set_resolve_callback(_unhalt_when_its_owner_resolves(halt))
+        owner = _owner(FakeTaskStore('in-progress'), queue, reconcile_landing, merge_halt=halt)
+        await owner.settle(_request(), _STASH_FAILED)
+        [first] = _open_l1s_in(queue, 'stash_failed')
+
+        halt.unhalt_all_lanes()
+        halt.halt_for_wip('stash failed again')
+        await owner.settle(_request(), _STASH_FAILED)
+
+        records = _open_l1s_in(queue, 'stash_failed')
+        assert len(records) == 2
+        [fresh] = [esc for esc in records if esc.id != first.id]
+        assert halt.owners == [first.id, fresh.id]
+        assert halt.is_halt_owner(fresh.id)
+        queue.resolve(first.id, 'the earlier stash failure')
+        assert halt.is_wip_halted, 'resolving the stale record released a halt it does not own'
+        queue.resolve(fresh.id, 'the recurrence')
+        assert not halt.is_wip_halted
 
 
 @pytest.mark.asyncio
