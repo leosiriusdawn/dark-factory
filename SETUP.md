@@ -636,7 +636,14 @@ project's hosts, keyed on `fused_memory.project_id`, as its runner list
   verify runs in the dispatcher's own immutable gate checkout rather than in
   whatever the shared tree holds; with `ORCH_GATE_BIN` unset the wrapper runs
   the shared tree exactly as before. A wrapper that ignores the variable is
-  caught by the handshake (below) and benches the host. The provisioning
+  caught by the handshake (below) and benches the host. A verify
+  (`verify-merge` / `verify-task`) also carries
+  `ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS=<v>` in that `env` prefix when the
+  host's roster entry sets `watchdog_heartbeat_timeout_secs`. Because
+  `wrapper_env` entries render as `:-` defaults, the dispatched value wins;
+  with the key unset the wrapper's default applies, else the code's derived
+  value (`orchestrator/src/orchestrator/verify_cancel.py::WATCHDOG_HEARTBEAT_TIMEOUT_SECS`).
+  The provisioning
   script's `wrapper` step installs the render atomically and probes it with
   `ORCH_GATE_BIN=/bin/echo`; a hand-written wrapper from before the template
   is brought onto the contract in place by

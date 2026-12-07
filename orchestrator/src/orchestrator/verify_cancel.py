@@ -1020,19 +1020,18 @@ HEARTBEAT_INTERVAL_SECS: float = 5.0
 #: builds had been healthy.  The derived 90.0s is 18 heartbeat periods wide
 #: where the old value was 2.
 #:
-#: PER-HOST OVERRIDE — leo-laptop does not run this value, and retuning either input
-#: above will not move it: its /usr/local/bin/orchestrator shim exports
-#: ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS="${ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS:-600}"
-#: (ssh read-only 2026-09-18, still live 09-20), and ``cli.py::_env_float`` lets that env
-#: var displace this constant outright — proof, not re-argued here:
+#: PER-HOST OVERRIDE — a remote verify reads :data:`WATCHDOG_HEARTBEAT_TIMEOUT_ENV`
+#: through ``cli.py::_env_float``, which displaces this constant outright — proof:
 #: ``orchestrator/tests/test_verify_merge_env_overrides.py::test_watchdog_timeout_env_override_fires_fast_without_heartbeat``
+#: The variable never crosses ssh from the dispatcher's own environment.  A host gets it
+#: from its wrapper's ``wrapper_env`` default (the verify-host roster; shape in
+#: ``config/verify-hosts.example.yaml``) or, per dispatch and winning over that default,
+#: from ``config.py::VerifyRunnerConfig.watchdog_heartbeat_timeout_secs``, which
+#: ``verify_runner.py::RemoteRunner`` sends.
 #: Unclamped by choice: a ``max(env, derived)`` clamp reddens that file's 60s wedge
-#: detector, and the override is an operator's only mid-incident lever.  Nothing here
-#: observes that host's value.  It is HELD on purpose (task 5577, ruled 2026-09-21): 90.0s
-#: ran there 2026-09-14 and the first dispatch under it (req 42ef0d6b) still died at 901s;
-#: no 90.0s sample since.  Do NOT delete the export because the numbers agree — they do
-#: not; reversal is gated on that host's leftover-pgid rate at 90.0s.  That sample needs
-#: no shim edit: the ``:-`` defers to whatever the dispatch env already sets.
+#: detector, and the override is an operator's only mid-incident lever.
+#: A host's held override is a roster value (task 5577, ruled 2026-09-21).  Reversing it
+#: is gated on task 5764's 90 s measurement, which sets the runner leaf, not the host.
 WATCHDOG_HEARTBEAT_TIMEOUT_SECS: float = (
     WATCHDOG_TRANSPORT_HEADROOM * SSH_TRANSPORT_DEAD_PEER_SECS
 )
