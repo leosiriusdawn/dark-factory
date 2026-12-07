@@ -3896,6 +3896,14 @@ rather than waiting for the window. Where the text below gives the
 orchestrator fleet's window as 8h, read 72h; fused-memory's own window is
 still 8h.
 
+When landed code or a setting needs only one orchestrator live, for example
+a setting switched on in one project's config, the deploy task passes
+`--drain --only orchestrator-<project>.service` instead (tasks 13006–13009
+do). That unit gets the same merge drain and fresh-start verification, and
+the run takes the fleet lease, but it does NOT stamp the fleet-deploy clock,
+so the other orchestrators still redeploy on the 72h cadence. A UNIT that is
+not a running orchestrator unit exits 2 and restarts nothing.
+
 Three restart mechanisms act on the orchestrator fleet. They're
 deliberately kept orthogonal — don't conflate them when debugging a
 restart:
