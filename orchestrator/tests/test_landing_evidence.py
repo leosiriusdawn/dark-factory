@@ -26,7 +26,7 @@ from collections.abc import Callable
 from operator import attrgetter
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
@@ -2680,11 +2680,12 @@ class TestDependencyLandingConstruction:
         with pytest.raises(ValueError, match='task_id'):
             DependencyLanding('', self.LANDING, ('pkg/fix.py',), ())
 
-    def test_a_valid_landing_is_frozen(self) -> None:
+    @pytest.mark.parametrize('field_name', [f.name for f in dataclasses.fields(DependencyLanding)])
+    def test_a_valid_landing_is_frozen(self, field_name: str) -> None:
         landing = DependencyLanding('48', self.LANDING, ('pkg/fix.py',), ())
 
         with pytest.raises(dataclasses.FrozenInstanceError):
-            cast(Any, landing).task_id = '49'
+            setattr(landing, field_name, 'other')
 
 
 # ---------------------------------------------------------------------------
