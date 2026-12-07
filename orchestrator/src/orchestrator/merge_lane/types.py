@@ -185,6 +185,10 @@ class _InFlightEntry:
         self.released_waiter_ids = tuple(w.request_id for w in self.waiters)
         self.waiters.clear()
 
+    def has_workflow_waiter(self) -> bool:
+        """A TaskWorkflow waits, attached, on this entry; still answerable after the registry released the slot."""
+        return any(w.source == 'workflow' for w in self.waiters)
+
     def absorbed_request_ids(self) -> tuple[str, ...]:
         """Every other request whose outcome is this entry's primary's outcome.
 
@@ -541,7 +545,7 @@ class InFlightMergeRegistry:
         entry = self._slots.get(branch)
         return (
             entry is not None and entry.request_id == request_id
-            and any(w.source == 'workflow' for w in entry.waiters)
+            and entry.has_workflow_waiter()
         )
 
     def primary_entry(self, branch: str, future: asyncio.Future) -> _InFlightEntry | None:
