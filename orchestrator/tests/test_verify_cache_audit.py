@@ -63,8 +63,6 @@ def _key(module: str, leg: Leg = Leg.TEST) -> keys.UnitKey:
 KA, KB, KG = _key('alpha'), _key('beta'), _key('gamma')
 KA_LINT = _key('alpha', Leg.LINT)
 
-PER_TEST_DEFECT = 'followup:9027:26dab1327e9e6ad5'
-
 
 def _test_key(nodeid: str) -> keys.UnitKey:
     """The per-test key of the test *nodeid* names from the repo root.
@@ -171,7 +169,7 @@ class TestAttribute:
         assert verdict.attributions == ()
         assert verdict.unattributed == (ALPHA_TYPE_NODE,)
 
-    @pytest.mark.defect(PER_TEST_DEFECT)
+    @pytest.mark.defect('followup:9027:26dab1327e9e6ad5')
     def test_a_node_replayed_per_test_is_attributed_to_its_test_entry(self, seeded):
         entry = seeded.green(KG_T1)
         seeded.consume(HEAD, entry)
@@ -249,7 +247,7 @@ class TestApply:
         assert seeded.present(KA)
         assert response.policy.streak == 1
 
-    @pytest.mark.defect(PER_TEST_DEFECT)
+    @pytest.mark.defect('followup:9027:26dab1327e9e6ad5')
     def test_a_per_test_leak_evicts_its_key_and_starts_the_streak(self, seeded):
         entry = seeded.green(KG_T1)
         seeded.consume(HEAD, entry)
@@ -556,7 +554,7 @@ class TestAuditHook:
         for named in ('module:alpha:lint', KA_LINT.key):
             assert named in note.text, note.text
 
-    @pytest.mark.defect(PER_TEST_DEFECT)
+    @pytest.mark.defect('followup:9027:26dab1327e9e6ad5')
     def test_a_per_test_leak_is_evicted_and_noted_on_its_node(self, hooked):
         entry = hooked.seeded.green(KG_T1)
         hooked.seeded.consume(HEAD, entry)
