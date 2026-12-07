@@ -30,6 +30,7 @@ from _merge_deep_scene import _external_main_bump
 from _merge_lane_fakes import (
     FakeRemoteRunner,
     FakeVerifier,
+    LaneRun,
     RecordingEscalations,
     VerifyScript,
     hangs_until,
@@ -40,7 +41,7 @@ from _merge_lane_fakes import (
     raises,
     running_lane,
 )
-from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, MERGE_RESULT_TIMEOUT, wait_responsive
+from _orch_helpers import MERGE_RESULT_TIMEOUT, wait_responsive
 
 from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
@@ -230,10 +231,12 @@ async def _until(
 
 @dataclasses.dataclass
 class _Run:
-    """A running lane: H's verify on 'head-host' is held until ``release_h``."""
+    """A running lane: H's verify on 'head-host' is held until ``release_h``;
+    ``lane_run`` is the lane's run() task the gate barriers wait on."""
 
     scene: _Scene
     lane: MergeLane
+    lane_run: LaneRun
     queue: asyncio.Queue[Any]
     reqs: dict[str, MergeRequest]
     changes: Mapping[str, Tree]
@@ -308,12 +311,11 @@ async def _running(
         speculation_depth=speculation_depth, remote_runners=[head_host],
         event_store=scene.events, escalation_queue=scene.escalations,
     )
-    async with running_lane(lane):
-        run = _Run(scene, lane, queue, reqs, changes, local, head_host, release_h)
+    async with running_lane(lane) as lane_run:
+        run = _Run(scene, lane, lane_run, queue, reqs, changes, local, head_host, release_h)
         run.put('H')
-        await wait_responsive(
-            h_entered.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT,
-            label='H verifying on head-host',
+        await lane_run.reaches(
+            h_entered, label='H verifying on head-host', unresolved=(reqs['H'],),
         )
         yield run
 
@@ -325,9 +327,9 @@ async def _stage_behind_a_local_verify(
     speculatively behind it and waiting for a host, T last and on S; returns
     S's original merge commit, read off T's speculative merge."""
     run.put(verifying)
-    await wait_responsive(
-        entered.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT,
-        label=f'{verifying} verifying on local',
+    await run.lane_run.reaches(
+        entered, label=f'{verifying} verifying on local',
+        unresolved=(run.reqs['H'], run.reqs[verifying]),
     )
     run.put(*stacked)
     await run.awaiting_dispatch(*stacked)
