@@ -968,16 +968,17 @@ The runner list the orchestrator dispatches to lives on the **dispatching**
 workstation, never on the remote host. The remote's per-host yaml (above) has
 no knowledge of the pool it belongs to; the workstation is what decides which
 hosts participate. That list is the project's entries in the roster file
-(above). A project with no roster entry can declare it inline instead: either
-the `verify_runners:` block in the dispatching project's own
-`dark-factory-orchestrator.yaml`, or `ORCH_VERIFY_RUNNERS` in the
-orchestrator's environment (the same entries as JSON). It cannot use both a
-roster entry and an inline list. The environment ranks above the yaml
-(`config.py::OrchestratorConfig.settings_customise_sources`), and keeps a
-private host name out of a tracked file. Each inline entry carries the values
-of one host's project entry in the roster.
+(above). A project with no roster entry can declare it inline instead, with
+`ORCH_VERIFY_RUNNERS` in the orchestrator's environment (the same entries as
+JSON). It cannot use both a roster entry and an inline list. Keep hosts out of
+the project's tracked `dark-factory-orchestrator.yaml`: the environment ranks
+above the yaml (`config.py::OrchestratorConfig.settings_customise_sources`) and
+keeps a private host name out of a tracked file, and the roster does the same.
+Each inline entry carries the values of one host's project entry in the roster.
 
-Entry shape (`VerifyRunnerConfig`):
+Entry shape (`VerifyRunnerConfig`; the roster entry for a host's project holds
+these fields, and the `verify_runners` list below is also the shape the
+loaded config carries):
 
 ```yaml
 verify_runners:
@@ -1004,8 +1005,8 @@ verify_drift_check_every_n_lands: 20   # companion setting: periodic remote/loca
                                         # verdict cross-check cadence
 ```
 
-Worked example, the `dark_factory` project of the example roster's
-`example-verify-host`:
+Worked example, the loaded `verify_runners` for the `dark_factory` project of
+the example roster's `example-verify-host`:
 
 ```yaml
 verify_runners:

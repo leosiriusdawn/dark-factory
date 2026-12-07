@@ -1705,23 +1705,25 @@ verify_cache:
   remote_task_mode: log
   remote_merge_mode: log
 
-# ── Lever C (multi-host post-merge verify): laptop runner, prefer_remote ──────
-# ENABLED 2026-09-30 (task 5053 = D1; plans/merge-lane-throughput-prd.md). leo-laptop
-# joins this project's merge-verify pool. It takes effect at the next orchestrator
-# restart of ANY kind (coordinator, staleness backstop, liveness revive); task 5054
-# (D2) is the deliberate one. Measured 2026-09-03 on reify's workload: the laptop
-# verifies ~2.5x faster than this workstation (p50 17.4 vs 43.4 min) and sits
-# 78-88% idle while this host's CPU is the lane bottleneck. DF's own measurement,
-# 2026-09-30: the laptop ran DF's full 9-module gate in ~12.7 min against 57-75 min
-# locally. Fail-safe: an unreachable laptop falls back to local, never stalls.
-# Every laptop verify runs in an immutable checkout of the dispatcher's own deployed
-# sha under gate_checkouts_path, cloned from df_checkout_path (task 6565). Both are
-# laptop paths and are restart-tier.
-# Laptop-side knobs live on leo-laptop, not here: its dark-factory-laptop.yaml sets
-# merge_verify_max_concurrent_modules: 1 and verify_use_cgroup_scope: true.
+# ── Lever C (multi-host post-merge verify): remote verify host, prefer_remote ──
+# ENABLED 2026-09-30 (task 5053 = D1; plans/merge-lane-throughput-prd.md). A remote
+# verify host joins this project's merge-verify pool. The host is declared in the private
+# roster file, not in this file (SETUP.md §12; orchestrator/src/orchestrator/config.py::_roster_verify_runners),
+# and the pool takes effect at the next orchestrator restart of ANY kind (coordinator,
+# staleness backstop, liveness revive); task 5054 (D2) is the deliberate one. Measured
+# 2026-09-03 on reify's workload: the remote host verifies ~2.5x faster than this
+# workstation (p50 17.4 vs 43.4 min) and sits 78-88% idle while this host's CPU is the
+# lane bottleneck. DF's own measurement, 2026-09-30: the remote host ran DF's full
+# 9-module gate in ~12.7 min against 57-75 min locally. Fail-safe: an unreachable host
+# falls back to local, never stalls.
+# Every remote verify runs in an immutable checkout of the dispatcher's own deployed
+# sha under the host's gate_checkouts_path, cloned from its df_checkout_path (task 6565).
+# Both are remote-host paths and are restart-tier.
+# Host-side knobs live in the host's own per-project yaml (verify_runners[].config_path),
+# not here: it sets merge_verify_max_concurrent_modules: 1 and verify_use_cgroup_scope: true.
 # verify_cgroup_memory (orchestrator/src/orchestrator/config.py::VerifyCgroupMemoryConfig,
-# task 6106) is the field that replaces the laptop's per-scope systemd drop-ins; moving
-# leo-laptop onto it, with the ruled values, and removing the drop-ins is task 8384.
+# task 6106) is the field that replaces the host's per-scope systemd drop-ins; moving
+# the host onto it, with the ruled values, and removing the drop-ins is task 8384.
 # A memory-killed leg is a no-verdict that falls back to local (task 6667).
 # TRUST-ANCHOR TRADE-OFF, EYES OPEN: prefer-local existed because local is the trust
 # anchor (a laptop false green landed a red commit, #5120). Under prefer_remote nearly
@@ -1739,9 +1741,8 @@ verify_cache:
 # zero mismatch or inconclusive. reload_config re-reads this file and takes no arguments,
 # so OFF needs this key; deleting it restores TRUE on the next reload.
 # ROLLBACK: verify_host_policy: prefer_local (green tier, mcp__escalation__reload_config);
-# enabled: false, or dropping this block, needs a restart (verify_runners and
+# enabled: false on the roster entry, or dropping it, needs a restart (verify_runners and
 # verify_drift_check_every_n_lands are restart-only).
-# Remote verify hosts come from the private roster file (dark-factory SETUP.md §12), not from this file.
 verify_host_policy: prefer_remote
 verify_drift_check_every_n_lands: 20
 verify_cross_check_remote_green: false
