@@ -164,10 +164,11 @@ OUTSIDE_THE_SHARED_PASS_DECLARATION = governed_exceptions(
 )
 
 # ABSOLUTE floor in seconds: the sweep population's worst non-retired member
-# row, 193.54s (the shared tree pass in task 7056 attempt-1, 2026-11-29), times
-# UNDER_LOAD_HEADROOM_FACTOR, rounded up to a whole minute; recorded at
-# shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_MEASURED_WORST_SECS.
-# Deliberately independent of PYPROJECT_DEFAULT_TIMEOUT, and never-narrow.
+# row, recorded at
+# shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_MEASURED_WORST_SECS
+# (re-anchored by task 13082), times UNDER_LOAD_HEADROOM_FACTOR, rounded up to
+# a whole minute.  Deliberately independent of PYPROJECT_DEFAULT_TIMEOUT, and
+# never-narrow.
 #
 # WHOLE_TREE_SCAN_TEST_TIMEOUT used to be DERIVED (`5 *
 # PYPROJECT_DEFAULT_TIMEOUT`), which tracked the hazard UPWARD but also tracked
@@ -179,7 +180,7 @@ OUTSIDE_THE_SHARED_PASS_DECLARATION = governed_exceptions(
 # derivation was dropped when the ini default was raised 60 -> 300 (for
 # host-contention reasons of its own), because carrying the multiple forward
 # would have set the family ceiling to 1500s on no measurement at all.
-_ABSOLUTE_FLOOR_SECONDS = 1560
+_ABSOLUTE_FLOOR_SECONDS = 1800
 
 # Resolved from _orch_helpers' shared anchor, which is itself resolved from
 # THAT file and never from the process CWD: merge-verify runs pytest from the
