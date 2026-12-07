@@ -10,7 +10,9 @@ from graphiti_core.embedder.openai import OpenAIEmbedderConfig
 from fused_memory.backends.sdk_client_lifecycle import close_wrapped_sdk_clients
 from fused_memory.backends.sdk_request_timeout import bounded_openai_embedder
 from fused_memory.config.env_precedence import warn_if_ambient_base_url_is_overridden
-from fused_memory.maintenance._utils import maintenance_service
+from fused_memory.maintenance._utils import maintenance_stores
+from fused_memory.services.journaled_ops import journaled_op
+from fused_memory.services.write_journal import WriteJournal
 
 logger = logging.getLogger(__name__)
 
@@ -31,17 +33,26 @@ class ReindexManager:
     replayed successfully (deduplication cosine distance queries no longer
     hit dimension mismatches).
 
+    Each raw-write phase (node embeddings, edge embeddings, a requested vector
+    index drop) is one journaled op on *write_journal*, its counts the row's
+    result summary.
+
     Args:
         backend: A GraphitiBackend instance (must be initialized before use).
         embedder: An OpenAIEmbedder (or compatible) instance with a .create(text) method.
         expected_dim: The target embedding dimension (from config, typically 1536).
+        write_journal: The journal each phase's write_ops row lands in.
     """
 
-    def __init__(self, backend, embedder, expected_dim: int, group_id: str = 'dark_factory') -> None:
+    def __init__(
+        self, backend, embedder, expected_dim: int, group_id: str = 'dark_factory',
+        *, write_journal: WriteJournal,
+    ) -> None:
         self.backend = backend
         self.embedder = embedder
         self.expected_dim = expected_dim
         self.group_id = group_id
+        self.write_journal = write_journal
 
     async def reindex(self) -> ReindexResult:
         """Find all stale-dimension embeddings, re-embed them, and update FalkorDB.
@@ -51,40 +62,55 @@ class ReindexManager:
         """
         result = ReindexResult()
 
-        # --- Re-index stale Entity nodes ---
-        stale_nodes = await self.backend.query_stale_node_embeddings(
-            expected_dim=self.expected_dim, group_id=self.group_id,
-        )
-        logger.info(f'Found {len(stale_nodes)} stale node embeddings to reindex')
-        for uuid, name, current_dim in stale_nodes:
-            try:
-                node_name, summary = await self.backend.get_node_text(uuid, group_id=self.group_id)
-                text = f'{node_name} {summary}'
-                embedding = await self.embedder.create(text)
-                await self.backend.update_node_embedding(uuid, embedding, group_id=self.group_id)
-                result.nodes_updated += 1
-                logger.debug(f'Reindexed node {uuid!r} ({name!r}): {current_dim}→{self.expected_dim}')
-            except Exception as exc:
-                result.errors += 1
-                logger.error(f'Failed to reindex node {uuid!r}: {exc}')
+        async with journaled_op(
+            self.write_journal, 'reindex_node_embeddings', {'expected_dim': self.expected_dim},
+            source='maintenance', project_id=self.group_id,
+        ) as op:
+            stale_nodes = await self.backend.query_stale_node_embeddings(
+                expected_dim=self.expected_dim, group_id=self.group_id,
+            )
+            logger.info(f'Found {len(stale_nodes)} stale node embeddings to reindex')
+            node_errors = 0
+            for uuid, name, current_dim in stale_nodes:
+                try:
+                    node_name, summary = await self.backend.get_node_text(uuid, group_id=self.group_id)
+                    text = f'{node_name} {summary}'
+                    embedding = await self.embedder.create(text)
+                    await self.backend.update_node_embedding(uuid, embedding, group_id=self.group_id)
+                    result.nodes_updated += 1
+                    logger.debug(f'Reindexed node {uuid!r} ({name!r}): {current_dim}→{self.expected_dim}')
+                except Exception as exc:
+                    node_errors += 1
+                    logger.error(f'Failed to reindex node {uuid!r}: {exc}')
+            op.result_summary = {
+                'stale': len(stale_nodes), 'updated': result.nodes_updated, 'errors': node_errors,
+            }
 
-        # --- Re-index stale RELATES_TO edges ---
-        stale_edges = await self.backend.query_stale_edge_embeddings(
-            expected_dim=self.expected_dim, group_id=self.group_id,
-        )
-        logger.info(f'Found {len(stale_edges)} stale edge embeddings to reindex')
-        for uuid, name, current_dim in stale_edges:
-            try:
-                edge_name, fact = await self.backend.get_edge_text(uuid, group_id=self.group_id)
-                text = f'{edge_name} {fact}'
-                embedding = await self.embedder.create(text)
-                await self.backend.update_edge_embedding(uuid, embedding, group_id=self.group_id)
-                result.edges_updated += 1
-                logger.debug(f'Reindexed edge {uuid!r} ({name!r}): {current_dim}→{self.expected_dim}')
-            except Exception as exc:
-                result.errors += 1
-                logger.error(f'Failed to reindex edge {uuid!r}: {exc}')
+        async with journaled_op(
+            self.write_journal, 'reindex_edge_embeddings', {'expected_dim': self.expected_dim},
+            source='maintenance', project_id=self.group_id,
+        ) as op:
+            stale_edges = await self.backend.query_stale_edge_embeddings(
+                expected_dim=self.expected_dim, group_id=self.group_id,
+            )
+            logger.info(f'Found {len(stale_edges)} stale edge embeddings to reindex')
+            edge_errors = 0
+            for uuid, name, current_dim in stale_edges:
+                try:
+                    edge_name, fact = await self.backend.get_edge_text(uuid, group_id=self.group_id)
+                    text = f'{edge_name} {fact}'
+                    embedding = await self.embedder.create(text)
+                    await self.backend.update_edge_embedding(uuid, embedding, group_id=self.group_id)
+                    result.edges_updated += 1
+                    logger.debug(f'Reindexed edge {uuid!r} ({name!r}): {current_dim}→{self.expected_dim}')
+                except Exception as exc:
+                    edge_errors += 1
+                    logger.error(f'Failed to reindex edge {uuid!r}: {exc}')
+            op.result_summary = {
+                'stale': len(stale_edges), 'updated': result.edges_updated, 'errors': edge_errors,
+            }
 
+        result.errors = node_errors + edge_errors
         logger.info(
             f'Reindex complete: {result.nodes_updated} nodes, '
             f'{result.edges_updated} edges, {result.errors} errors'
@@ -132,7 +158,12 @@ class ReindexManager:
         indices_dropped: list[dict] = []
         if drop_indices:
             logger.info('Dropping stale VECTOR indices before reindex')
-            indices_dropped = await self.backend.drop_vector_indices(group_id=self.group_id)
+            async with journaled_op(
+                self.write_journal, 'reindex_drop_vector_indices', {'expected_dim': self.expected_dim},
+                source='maintenance', project_id=self.group_id,
+            ) as op:
+                indices_dropped = await self.backend.drop_vector_indices(group_id=self.group_id)
+                op.result_summary = {'dropped': len(indices_dropped)}
             logger.info(f'Dropped {len(indices_dropped)} VECTOR index(es)')
 
         reindex_result = await self.reindex()
@@ -153,12 +184,13 @@ async def run_reindex(
 
     This is the CLI-callable entrypoint.  It:
     1. Loads FusedMemoryConfig (honouring CONFIG_PATH env var or config_path arg).
-    2. Creates and initialises a MemoryService (which owns GraphitiBackend +
-       DurableWriteQueue).
+    2. Opens the stores through maintenance_stores: the service (which owns the
+       DurableWriteQueue), its graph backend and its write journal.
     3. Builds an OpenAIEmbedder with the dimension, the endpoint
        (embedder.providers.openai.api_url) and the bounded request attempts
        (embedder.request_attempts) from config.
-    4. Creates a ReindexManager and runs reindex_and_replay().
+    4. Creates a ReindexManager over the graph backend, journaling to the
+       write journal, and runs reindex_and_replay().
     5. Closes the embedder and the service in finally blocks.
 
     Args:
@@ -172,7 +204,8 @@ async def run_reindex(
         Dict with 'reindex_result' (ReindexResult), 'replay_count' (int), and
         'indices_dropped' (list of {label, field} dicts).
     """
-    async with maintenance_service(config_path) as (config, service):
+    async with maintenance_stores(config_path) as stores:
+        config = stores.config
         # Build a dedicated embedder for re-embedding stale content.
         emb_cfg = config.embedder
         openai_provider = emb_cfg.providers.openai
@@ -202,13 +235,14 @@ async def run_reindex(
         embedder = bounded_openai_embedder(embedder_config, config.embedder.request_attempts)
         try:
             manager = ReindexManager(
-                backend=service.graphiti,
+                backend=stores.graphiti,
                 embedder=embedder,
                 expected_dim=config.embedder.dimensions,
+                write_journal=stores.write_journal,
             )
 
             result = await manager.reindex_and_replay(
-                service.durable_queue,
+                stores.service.durable_queue,
                 drop_indices=drop_indices,
             )
             ri = result['reindex_result']

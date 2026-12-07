@@ -18,6 +18,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _injected_backends import injected_backends
 from _queued_write_fixtures import enqueued, envelope, episode_write, mem0_fact, queued
 
 from fused_memory.backends.graphiti_client import GraphitiBackend
@@ -41,11 +42,11 @@ def service(mock_config, build_memory_service):
     from _fm_helpers import install_identity_mocks
 
     svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
-    svc.graphiti.add_episode = AsyncMock(return_value=None)
-    svc.graphiti._require_client = MagicMock()
-    install_identity_mocks(svc.graphiti)
+    injected_backends(svc).graphiti.add_episode = AsyncMock(return_value=None)
+    injected_backends(svc).graphiti._require_client = MagicMock()
+    install_identity_mocks(injected_backends(svc).graphiti)
 
-    svc.mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
+    injected_backends(svc).mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
 
     svc.durable_queue = MagicMock()
     svc.durable_queue.enqueue = AsyncMock(return_value=1)
@@ -114,13 +115,13 @@ class TestExecuteGraphitiWriteUnverifiedClaim:
             queued('add_episode', _graphiti_payload(unverified_claim=True)),
         )
 
-        assert service.graphiti.add_episode.call_args[1]['unverified_claim'] is True
+        assert injected_backends(service).graphiti.add_episode.call_args[1]['unverified_claim'] is True
 
     @pytest.mark.asyncio
     async def test_absent_flag_forwards_false(self, service):
         await service._execute_graphiti_write(queued('add_episode', _graphiti_payload()))
 
-        assert service.graphiti.add_episode.call_args[1]['unverified_claim'] is False
+        assert injected_backends(service).graphiti.add_episode.call_args[1]['unverified_claim'] is False
 
 
 class TestAddEpisodeEnqueuesTheFlag:
@@ -186,7 +187,7 @@ class TestMem0HalfCarriesTheTag:
             mem0_fact(fact_text='the fix has been applied', unverified_claim=True),
         )
 
-        metadata = service.mem0.add.call_args[1]['metadata']
+        metadata = injected_backends(service).mem0.add.call_args[1]['metadata']
         assert metadata['unverified_claim'] is True
 
     @pytest.mark.asyncio
@@ -204,7 +205,7 @@ class TestMem0HalfCarriesTheTag:
             mem0_fact(fact_text='an ordinary note'),
         )
 
-        metadata = service.mem0.add.call_args[1]['metadata']
+        metadata = injected_backends(service).mem0.add.call_args[1]['metadata']
         # Absent, not present-and-False: no existing record shape changes.
         assert 'unverified_claim' not in metadata
 
@@ -249,7 +250,7 @@ class TestAddMemoryCarriesTheFlag:
 
         await service._execute_graphiti_write(value)
 
-        assert service.graphiti.add_episode.call_args.kwargs['unverified_claim'] is True
+        assert injected_backends(service).graphiti.add_episode.call_args.kwargs['unverified_claim'] is True
 
     @pytest.mark.asyncio
     async def test_mem0_bound_write_stamps_the_record(self, service):
@@ -260,7 +261,7 @@ class TestAddMemoryCarriesTheFlag:
             unverified_claim=True,
         )
 
-        metadata = service.mem0.add.call_args.kwargs['metadata']
+        metadata = injected_backends(service).mem0.add.call_args.kwargs['metadata']
         assert metadata['unverified_claim'] is True
 
     @pytest.mark.asyncio
@@ -271,7 +272,7 @@ class TestAddMemoryCarriesTheFlag:
             project_id='dark_factory',
         )
 
-        metadata = service.mem0.add.call_args.kwargs['metadata']
+        metadata = injected_backends(service).mem0.add.call_args.kwargs['metadata']
         # Absent, not present-and-False: no existing record shape changes.
         assert 'unverified_claim' not in metadata
 
@@ -287,7 +288,7 @@ class TestAddMemoryCarriesTheFlag:
 
         value = service.durable_queue.enqueue.call_args.args[0]
         assert value.unverified_claim is True
-        metadata = service.mem0.add.call_args.kwargs['metadata']
+        metadata = injected_backends(service).mem0.add.call_args.kwargs['metadata']
         assert metadata['unverified_claim'] is True
 
 
@@ -307,7 +308,7 @@ class TestOnlyTheGateWritesTheTag:
             metadata={'unverified_claim': supplied},
         )
 
-        metadata = service.mem0.add.call_args.kwargs['metadata']
+        metadata = injected_backends(service).mem0.add.call_args.kwargs['metadata']
         assert 'unverified_claim' not in metadata, (
             f'caller-supplied {supplied!r} reached the record: {metadata!r}'
         )
@@ -322,14 +323,14 @@ class TestOnlyTheGateWritesTheTag:
             unverified_claim=True,
         )
 
-        metadata = service.mem0.add.call_args.kwargs['metadata']
+        metadata = injected_backends(service).mem0.add.call_args.kwargs['metadata']
         assert metadata['unverified_claim'] is True
 
     @pytest.mark.asyncio
     async def test_the_system_record_seam_discards_it_too(self, service):
         # add_system_record shares add_memory's metadata validator, so the
         # server-stamped registration silenced the census on this seam as well.
-        service.mem0.add_system_record = AsyncMock(
+        injected_backends(service).mem0.add_system_record = AsyncMock(
             return_value={'results': [{'id': 'mem0-sys-1'}]},
         )
 
@@ -341,5 +342,5 @@ class TestOnlyTheGateWritesTheTag:
             metadata={'unverified_claim': True},
         )
 
-        metadata = service.mem0.add_system_record.call_args.kwargs['metadata']
+        metadata = injected_backends(service).mem0.add_system_record.call_args.kwargs['metadata']
         assert 'unverified_claim' not in metadata, f'{metadata!r}'

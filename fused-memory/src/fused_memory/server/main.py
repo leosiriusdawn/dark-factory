@@ -608,8 +608,14 @@ async def run_server():
     recon_journal = recon_stores.journal if recon_stores is not None else None
     recon_ledger = recon_stores.ledger if recon_stores is not None else None
 
+    from fused_memory.backends.graphiti_client import GraphitiBackend
+
+    # main keeps the graph backend it injects: the FalkorDB server alarm
+    # watches the same connection the service writes through.
+    graphiti = GraphitiBackend(config)
     memory_service = MemoryService(
         config,
+        graphiti=graphiti,
         write_journal=write_journal,
         known_projects=_known_projects_map,
         taskmaster=taskmaster,
@@ -1138,7 +1144,7 @@ async def run_server():
     from fused_memory.services.falkor_server_alarm import start_falkor_server_alarm
 
     falkor_alarm_task = start_falkor_server_alarm(
-        memory_service.graphiti, config.graphiti.falkordb.server_alarm,
+        graphiti, config.graphiti.falkordb.server_alarm,
         project_root=_primary_root or None,
     )
 

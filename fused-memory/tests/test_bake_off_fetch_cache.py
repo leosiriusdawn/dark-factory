@@ -1322,6 +1322,10 @@ def _install_driver_doubles(monkeypatch, tmp_path):
     _FakeMemoryService.instances = []
     monkeypatch.setattr(schema_mod, 'FusedMemoryConfig', lambda: _driver_config(tmp_path / 'recon'))
     monkeypatch.setattr(service_mod, 'MemoryService', _FakeMemoryService)
+    # maintenance_stores builds the backends it injects; the fake config
+    # carries no queue budgets, and the fake service ignores them anyway.
+    monkeypatch.setattr('fused_memory.maintenance._utils.GraphitiBackend', lambda _config: types.SimpleNamespace())
+    monkeypatch.setattr('fused_memory.maintenance._utils.Mem0Backend', lambda _config: types.SimpleNamespace())
     drops = _DropRecorder()
     monkeypatch.setattr(_mod(), 'drop_collections', drops)
     return drops

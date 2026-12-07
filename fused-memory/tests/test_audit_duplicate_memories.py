@@ -4077,6 +4077,10 @@ def _install_run_doubles(monkeypatch, tmp_path, raw_by_category, *, t_high: floa
         lambda: _fake_config(tmp_path.with_name(f'{tmp_path.name}-recon'), t_high, t_high_by_category, project_calibrations),
     )
     monkeypatch.setattr(service_mod, 'MemoryService', _FakeMemoryService)
+    # maintenance_stores builds the backends it injects; the fake config
+    # carries no queue budgets, and the fake service ignores them anyway.
+    monkeypatch.setattr('fused_memory.maintenance._utils.GraphitiBackend', lambda _config: types.SimpleNamespace())
+    monkeypatch.setattr('fused_memory.maintenance._utils.Mem0Backend', lambda _config: types.SimpleNamespace())
     return _FakeMemoryService
 
 

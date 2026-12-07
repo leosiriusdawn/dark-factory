@@ -108,6 +108,7 @@ class EscalationCategory(StrEnum):
     RECON_TASK_FINDING = 'recon_task_finding'
     RECON_WATCHDOG_KILL_STORM = 'recon_watchdog_kill_storm'
     RECONCILE_PERSISTENT_REJECTION = 'reconcile_persistent_rejection'
+    RECONCILIATION_DEGENERATE_SWEEP_LOCK_BUSY = 'reconciliation_degenerate_sweep_lock_busy'
     RECONCILIATION_GROWTH_SWEEP_FAILURE = 'reconciliation_growth_sweep_failure'
     RECONCILIATION_PRESERVATION_SPECIMEN_STORM = 'reconciliation_preservation_specimen_storm'
     RECONCILIATION_STALE_GATE_BACKLOG = 'reconciliation_stale_gate_backlog'

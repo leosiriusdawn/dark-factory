@@ -256,7 +256,7 @@ class TestExitCode:
 
 
 @pytest.fixture
-def wiring(monkeypatch, tmp_path):
+def wiring(monkeypatch, tmp_path, stub_maintenance_backends):
     """Stand in for the three live constructions ``main()`` makes.
 
     ``_run_live`` imports each one INSIDE the function, so patching the

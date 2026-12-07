@@ -352,9 +352,9 @@ def main() -> int:
         config = FusedMemoryConfig()
         async with maintenance_service(config=config) as (_, memory):
             collection = Scope(project_id=args.project_id).mem0_collection_name(
-                memory.mem0.config.mem0.collection_prefix,
+                memory.mem0.config.mem0.collection_prefix,  # pyright: ignore[reportAttributeAccessIssue]  # debt: task 9208
             )
-            qdrant = await memory.mem0._get_async_qdrant()
+            qdrant = await memory.mem0._get_async_qdrant()  # pyright: ignore[reportAttributeAccessIssue]  # debt: task 9208
             return await run(args, qdrant, collection)
 
     try:

@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import pytest_asyncio
 from _fm_helpers import assert_ro_query_only, extract_cypher, extract_params
 from _graph_access_fake import FakeGraphAccess, wait_forever, with_backend_budgets
+from _journal_rows import journal_rows
 
 from fused_memory.backends.falkor_indices import vector_drop_statement
 from fused_memory.backends.graphiti_client import (
@@ -16,6 +19,7 @@ from fused_memory.backends.graphiti_client import (
     NodeNotFoundError,
 )
 from fused_memory.maintenance.reindex import ReindexManager, ReindexResult, run_reindex
+from fused_memory.services.write_journal import WriteJournal
 
 # ---------------------------------------------------------------------------
 # step-1: query_stale_node_embeddings / query_stale_edge_embeddings
@@ -715,7 +719,10 @@ class TestReindexManager:
     """ReindexManager.reindex() orchestrates stale-embedding detection and re-embedding."""
 
     def _make_manager(self, backend, embedder, expected_dim=1536):
-        return ReindexManager(backend=backend, embedder=embedder, expected_dim=expected_dim)
+        return ReindexManager(
+            backend=backend, embedder=embedder, expected_dim=expected_dim,
+            write_journal=AsyncMock(spec=WriteJournal),
+        )
 
     @pytest.mark.asyncio
     async def test_reindex_processes_stale_nodes_and_edges(self):
@@ -741,7 +748,10 @@ class TestReindexManager:
         new_embedding = [0.1] * 1536
         embedder.create = AsyncMock(return_value=new_embedding)
 
-        manager = ReindexManager(backend=backend, embedder=embedder, expected_dim=1536)
+        manager = ReindexManager(
+            backend=backend, embedder=embedder, expected_dim=1536,
+            write_journal=AsyncMock(spec=WriteJournal),
+        )
         result = await manager.reindex()
 
         assert result.nodes_updated == 2
@@ -762,7 +772,10 @@ class TestReindexManager:
         backend.query_stale_edge_embeddings = AsyncMock(return_value=[])
         embedder = MagicMock()
 
-        manager = ReindexManager(backend=backend, embedder=embedder, expected_dim=1536)
+        manager = ReindexManager(
+            backend=backend, embedder=embedder, expected_dim=1536,
+            write_journal=AsyncMock(spec=WriteJournal),
+        )
         result = await manager.reindex()
 
         assert result.nodes_updated == 0
@@ -779,7 +792,10 @@ class TestReindexManager:
         backend.query_stale_edge_embeddings = AsyncMock(return_value=[])
         embedder = MagicMock()
 
-        manager = ReindexManager(backend=backend, embedder=embedder, expected_dim=768, group_id='test')
+        manager = ReindexManager(
+            backend=backend, embedder=embedder, expected_dim=768, group_id='test',
+            write_journal=AsyncMock(spec=WriteJournal),
+        )
         await manager.reindex()
 
         backend.query_stale_node_embeddings.assert_called_once_with(expected_dim=768, group_id='test')
@@ -800,7 +816,10 @@ class TestReindexManager:
         embedder = MagicMock()
         embedder.create = AsyncMock(return_value=[0.1] * 1536)
 
-        manager = ReindexManager(backend=backend, embedder=embedder, expected_dim=1536)
+        manager = ReindexManager(
+            backend=backend, embedder=embedder, expected_dim=1536,
+            write_journal=AsyncMock(spec=WriteJournal),
+        )
         await manager.reindex()
 
         embed_call_text = embedder.create.call_args[0][0]
@@ -822,7 +841,10 @@ class TestReindexManager:
         embedder = MagicMock()
         embedder.create = AsyncMock(return_value=[0.1] * 1536)
 
-        manager = ReindexManager(backend=backend, embedder=embedder, expected_dim=1536)
+        manager = ReindexManager(
+            backend=backend, embedder=embedder, expected_dim=1536,
+            write_journal=AsyncMock(spec=WriteJournal),
+        )
         await manager.reindex()
 
         embed_call_text = embedder.create.call_args[0][0]
@@ -833,6 +855,90 @@ class TestReindexManager:
 # ---------------------------------------------------------------------------
 # step-11: ReindexManager.reindex_and_replay()
 # ---------------------------------------------------------------------------
+
+@pytest_asyncio.fixture
+async def journal(tmp_path):
+    j = WriteJournal(tmp_path / 'wj_reindex')
+    await j.initialize()
+    yield j
+    await j.close()
+
+
+def _stale_backend() -> MagicMock:
+    """Two stale nodes (the second fails to re-embed) and one stale edge."""
+    backend = MagicMock()
+    backend.query_stale_node_embeddings = AsyncMock(return_value=[
+        ('n1', 'Alice', 1024), ('n2', 'Bob', 1024),
+    ])
+    backend.query_stale_edge_embeddings = AsyncMock(return_value=[('e1', 'knows', 1024)])
+    backend.get_node_text = AsyncMock(side_effect=[('Alice', 's'), RuntimeError('gone')])
+    backend.get_edge_text = AsyncMock(return_value=('knows', 'Alice knows Bob'))
+    backend.update_node_embedding = AsyncMock()
+    backend.update_edge_embedding = AsyncMock()
+    backend.drop_vector_indices = AsyncMock(return_value=[{'label': 'Entity', 'field': 'e'}])
+    return backend
+
+
+def _embedder() -> MagicMock:
+    embedder = MagicMock()
+    embedder.create = AsyncMock(return_value=[0.1] * 1536)
+    return embedder
+
+
+class TestReindexJournalsEachPhase:
+    """Each raw-write phase is one journaled op whose result carries its counts."""
+
+    @pytest.mark.asyncio
+    async def test_reindex_writes_one_row_per_phase_with_counts(self, journal):
+        manager = ReindexManager(
+            backend=_stale_backend(), embedder=_embedder(), expected_dim=1536,
+            group_id='test', write_journal=journal,
+        )
+
+        await manager.reindex()
+
+        (nodes,) = await journal_rows(journal, 'reindex_node_embeddings')
+        (edges,) = await journal_rows(journal, 'reindex_edge_embeddings')
+        assert nodes['success'] == 1
+        assert nodes['project_id'] == 'test'
+        assert json.loads(nodes['result_summary']) == {'stale': 2, 'updated': 1, 'errors': 1}
+        assert edges['success'] == 1
+        assert json.loads(edges['result_summary']) == {'stale': 1, 'updated': 1, 'errors': 0}
+        assert await journal_rows(journal, 'reindex_drop_vector_indices') == []
+
+    @pytest.mark.asyncio
+    async def test_a_requested_drop_is_its_own_journaled_phase(self, journal):
+        manager = ReindexManager(
+            backend=_stale_backend(), embedder=_embedder(), expected_dim=1536,
+            group_id='test', write_journal=journal,
+        )
+        queue = MagicMock()
+        queue.replay_dead = AsyncMock(return_value=0)
+
+        await manager.reindex_and_replay(queue, drop_indices=True)
+
+        (drop,) = await journal_rows(journal, 'reindex_drop_vector_indices')
+        assert drop['success'] == 1
+        assert json.loads(drop['result_summary']) == {'dropped': 1}
+
+    @pytest.mark.asyncio
+    async def test_a_failing_phase_journals_failure_and_reraises(self, journal):
+        backend = _stale_backend()
+        backend.query_stale_edge_embeddings = AsyncMock(side_effect=RuntimeError('read failed'))
+        manager = ReindexManager(
+            backend=backend, embedder=_embedder(), expected_dim=1536,
+            group_id='test', write_journal=journal,
+        )
+
+        with pytest.raises(RuntimeError, match='read failed'):
+            await manager.reindex()
+
+        (nodes,) = await journal_rows(journal, 'reindex_node_embeddings')
+        (edges,) = await journal_rows(journal, 'reindex_edge_embeddings')
+        assert nodes['success'] == 1
+        assert edges['success'] == 0
+        assert 'read failed' in edges['error']
+
 
 class TestReindexAndReplay:
     """ReindexManager.reindex_and_replay() calls reindex() then replays the dead-letter queue."""
@@ -846,7 +952,10 @@ class TestReindexAndReplay:
         backend = MagicMock()
         embedder = MagicMock()
 
-        manager = ReindexManager(backend=backend, embedder=embedder, expected_dim=1536)
+        manager = ReindexManager(
+            backend=backend, embedder=embedder, expected_dim=1536,
+            write_journal=AsyncMock(spec=WriteJournal),
+        )
 
         async def fake_reindex():
             call_order.append('reindex')
@@ -872,7 +981,10 @@ class TestReindexAndReplay:
         backend = MagicMock()
         embedder = MagicMock()
 
-        manager = ReindexManager(backend=backend, embedder=embedder, expected_dim=1536)
+        manager = ReindexManager(
+            backend=backend, embedder=embedder, expected_dim=1536,
+            write_journal=AsyncMock(spec=WriteJournal),
+        )
         reindex_result = ReindexResult(nodes_updated=3, edges_updated=2, errors=0)
         manager.reindex = AsyncMock(return_value=reindex_result)
 
@@ -891,7 +1003,10 @@ class TestReindexAndReplay:
         backend = MagicMock()
         embedder = MagicMock()
 
-        manager = ReindexManager(backend=backend, embedder=embedder, expected_dim=1536)
+        manager = ReindexManager(
+            backend=backend, embedder=embedder, expected_dim=1536,
+            write_journal=AsyncMock(spec=WriteJournal),
+        )
         manager.reindex = AsyncMock(return_value=ReindexResult())
 
         mock_queue = MagicMock()
@@ -908,7 +1023,10 @@ class TestReindexAndReplay:
         backend = MagicMock()
         embedder = MagicMock()
 
-        manager = ReindexManager(backend=backend, embedder=embedder, expected_dim=1536)
+        manager = ReindexManager(
+            backend=backend, embedder=embedder, expected_dim=1536,
+            write_journal=AsyncMock(spec=WriteJournal),
+        )
         manager.reindex = AsyncMock(return_value=ReindexResult())
 
         mock_queue = MagicMock()
@@ -927,7 +1045,10 @@ class TestReindexAndReplay:
         backend = MagicMock()
         embedder = MagicMock()
 
-        manager = ReindexManager(backend=backend, embedder=embedder, expected_dim=1536)
+        manager = ReindexManager(
+            backend=backend, embedder=embedder, expected_dim=1536,
+            write_journal=AsyncMock(spec=WriteJournal),
+        )
 
         async def fake_drop(group_id=None):
             call_order.append('drop')
@@ -959,7 +1080,10 @@ class TestReindexAndReplay:
         backend.drop_vector_indices = AsyncMock(return_value=[])
         embedder = MagicMock()
 
-        manager = ReindexManager(backend=backend, embedder=embedder, expected_dim=1536)
+        manager = ReindexManager(
+            backend=backend, embedder=embedder, expected_dim=1536,
+            write_journal=AsyncMock(spec=WriteJournal),
+        )
         manager.reindex = AsyncMock(return_value=ReindexResult())
 
         mock_queue = MagicMock()
@@ -977,7 +1101,10 @@ class TestReindexAndReplay:
         backend.drop_vector_indices = AsyncMock(return_value=[])
         embedder = MagicMock()
 
-        manager = ReindexManager(backend=backend, embedder=embedder, expected_dim=1536)
+        manager = ReindexManager(
+            backend=backend, embedder=embedder, expected_dim=1536,
+            write_journal=AsyncMock(spec=WriteJournal),
+        )
         manager.reindex = AsyncMock(return_value=ReindexResult())
 
         mock_queue = MagicMock()
@@ -999,7 +1126,10 @@ class TestReindexAndReplay:
         backend.drop_vector_indices = AsyncMock(return_value=dropped)
         embedder = MagicMock()
 
-        manager = ReindexManager(backend=backend, embedder=embedder, expected_dim=1536)
+        manager = ReindexManager(
+            backend=backend, embedder=embedder, expected_dim=1536,
+            write_journal=AsyncMock(spec=WriteJournal),
+        )
         manager.reindex = AsyncMock(return_value=ReindexResult())
 
         mock_queue = MagicMock()
@@ -1017,7 +1147,10 @@ class TestReindexAndReplay:
         backend.drop_vector_indices = AsyncMock(return_value=[])
         embedder = MagicMock()
 
-        manager = ReindexManager(backend=backend, embedder=embedder, expected_dim=1536)
+        manager = ReindexManager(
+            backend=backend, embedder=embedder, expected_dim=1536,
+            write_journal=AsyncMock(spec=WriteJournal),
+        )
         manager.reindex = AsyncMock(return_value=ReindexResult())
 
         mock_queue = MagicMock()
@@ -1033,25 +1166,25 @@ class TestReindexAndReplay:
 # ---------------------------------------------------------------------------
 
 class TestRunReindex:
-    """run_reindex() delegates service lifecycle to maintenance_service(), runs reindex_and_replay.
+    """run_reindex() delegates service lifecycle to maintenance_stores(), runs reindex_and_replay.
 
     Lifecycle behaviour (initialize, close, CONFIG_PATH management) is fully
     covered by TestMaintenanceService in test_maintenance_utils.py.
     """
 
     @pytest.mark.asyncio
-    async def test_calls_reindex_and_replay_with_correct_args(self, standard_mock_config, make_fake_maintenance_service):
+    async def test_calls_reindex_and_replay_with_correct_args(self, standard_mock_config, make_fake_maintenance_stores):
         """run_reindex() constructs ReindexManager and calls reindex_and_replay."""
         mock_service = AsyncMock()
         mock_service.durable_queue = MagicMock()
-        mock_service.graphiti = MagicMock()
 
         mock_result = {'reindex_result': ReindexResult(2, 1, 0), 'replay_count': 5}
 
+        fake_stores = make_fake_maintenance_stores(standard_mock_config, mock_service)
         with (
             patch(
-                'fused_memory.maintenance.reindex.maintenance_service',
-                side_effect=make_fake_maintenance_service(standard_mock_config, mock_service),
+                'fused_memory.maintenance.reindex.maintenance_stores',
+                side_effect=fake_stores,
             ),
             patch('fused_memory.maintenance.reindex.bounded_openai_embedder'),
             patch('fused_memory.maintenance.reindex.ReindexManager') as mock_mgr_cls,
@@ -1068,18 +1201,18 @@ class TestRunReindex:
         assert result == mock_result
 
     @pytest.mark.asyncio
-    async def test_passes_drop_indices_true(self, standard_mock_config, make_fake_maintenance_service):
+    async def test_passes_drop_indices_true(self, standard_mock_config, make_fake_maintenance_stores):
         """run_reindex(drop_indices=True) passes drop_indices=True to reindex_and_replay."""
         mock_service = AsyncMock()
         mock_service.durable_queue = MagicMock()
-        mock_service.graphiti = MagicMock()
 
         mock_result = {'reindex_result': ReindexResult(), 'replay_count': 0, 'indices_dropped': []}
 
+        fake_stores = make_fake_maintenance_stores(standard_mock_config, mock_service)
         with (
             patch(
-                'fused_memory.maintenance.reindex.maintenance_service',
-                side_effect=make_fake_maintenance_service(standard_mock_config, mock_service),
+                'fused_memory.maintenance.reindex.maintenance_stores',
+                side_effect=fake_stores,
             ),
             patch('fused_memory.maintenance.reindex.bounded_openai_embedder'),
             patch('fused_memory.maintenance.reindex.ReindexManager') as mock_mgr_cls,
@@ -1095,18 +1228,18 @@ class TestRunReindex:
         assert call_kwargs.get('drop_indices') is True
 
     @pytest.mark.asyncio
-    async def test_default_drop_indices_false(self, standard_mock_config, make_fake_maintenance_service):
+    async def test_default_drop_indices_false(self, standard_mock_config, make_fake_maintenance_stores):
         """run_reindex() with no drop_indices arg passes drop_indices=False."""
         mock_service = AsyncMock()
         mock_service.durable_queue = MagicMock()
-        mock_service.graphiti = MagicMock()
 
         mock_result = {'reindex_result': ReindexResult(), 'replay_count': 0, 'indices_dropped': []}
 
+        fake_stores = make_fake_maintenance_stores(standard_mock_config, mock_service)
         with (
             patch(
-                'fused_memory.maintenance.reindex.maintenance_service',
-                side_effect=make_fake_maintenance_service(standard_mock_config, mock_service),
+                'fused_memory.maintenance.reindex.maintenance_stores',
+                side_effect=fake_stores,
             ),
             patch('fused_memory.maintenance.reindex.bounded_openai_embedder'),
             patch('fused_memory.maintenance.reindex.ReindexManager') as mock_mgr_cls,
@@ -1122,21 +1255,21 @@ class TestRunReindex:
         assert call_kwargs.get('drop_indices') is False
 
     @pytest.mark.asyncio
-    async def test_creates_embedder_with_config_dimensions(self, standard_mock_config, make_fake_maintenance_service):
+    async def test_creates_embedder_with_config_dimensions(self, standard_mock_config, make_fake_maintenance_stores):
         """run_reindex() passes config.embedder.dimensions to OpenAIEmbedderConfig."""
         standard_mock_config.embedder.dimensions = 768
         standard_mock_config.embedder.model = 'text-embedding-ada-002'
 
         mock_service = AsyncMock()
         mock_service.durable_queue = MagicMock()
-        mock_service.graphiti = MagicMock()
 
         mock_result = {'reindex_result': ReindexResult(), 'replay_count': 0}
 
+        fake_stores = make_fake_maintenance_stores(standard_mock_config, mock_service)
         with (
             patch(
-                'fused_memory.maintenance.reindex.maintenance_service',
-                side_effect=make_fake_maintenance_service(standard_mock_config, mock_service),
+                'fused_memory.maintenance.reindex.maintenance_stores',
+                side_effect=fake_stores,
             ),
             patch('fused_memory.maintenance.reindex.OpenAIEmbedderConfig') as mock_cfg_cls,
             patch('fused_memory.maintenance.reindex.bounded_openai_embedder'),
@@ -1154,7 +1287,7 @@ class TestRunReindex:
 
     @pytest.mark.asyncio
     async def test_creates_embedder_with_config_base_url(
-        self, standard_mock_config, make_fake_maintenance_service,
+        self, standard_mock_config, make_fake_maintenance_stores,
     ):
         """run_reindex() passes the configured endpoint to OpenAIEmbedderConfig.
 
@@ -1178,14 +1311,14 @@ class TestRunReindex:
 
         mock_service = AsyncMock()
         mock_service.durable_queue = MagicMock()
-        mock_service.graphiti = MagicMock()
 
         mock_result = {'reindex_result': ReindexResult(), 'replay_count': 0}
 
+        fake_stores = make_fake_maintenance_stores(standard_mock_config, mock_service)
         with (
             patch(
-                'fused_memory.maintenance.reindex.maintenance_service',
-                side_effect=make_fake_maintenance_service(standard_mock_config, mock_service),
+                'fused_memory.maintenance.reindex.maintenance_stores',
+                side_effect=fake_stores,
             ),
             patch('fused_memory.maintenance.reindex.OpenAIEmbedderConfig') as mock_cfg_cls,
             patch('fused_memory.maintenance.reindex.bounded_openai_embedder'),
@@ -1207,7 +1340,7 @@ class TestRunReindex:
 
     @pytest.mark.asyncio
     async def test_reports_when_it_overrides_an_ambient_base_url(
-        self, standard_mock_config, make_fake_maintenance_service, monkeypatch, caplog,
+        self, standard_mock_config, make_fake_maintenance_stores, monkeypatch, caplog,
     ):
         """The configured endpoint now WINS over OPENAI_BASE_URL, which is an
         egress change for a re-embed run that used to follow that env var.
@@ -1225,14 +1358,14 @@ class TestRunReindex:
 
         mock_service = AsyncMock()
         mock_service.durable_queue = MagicMock()
-        mock_service.graphiti = MagicMock()
 
         mock_result = {'reindex_result': ReindexResult(), 'replay_count': 0}
 
+        fake_stores = make_fake_maintenance_stores(standard_mock_config, mock_service)
         with (
             patch(
-                'fused_memory.maintenance.reindex.maintenance_service',
-                side_effect=make_fake_maintenance_service(standard_mock_config, mock_service),
+                'fused_memory.maintenance.reindex.maintenance_stores',
+                side_effect=fake_stores,
             ),
             patch('fused_memory.maintenance.reindex.OpenAIEmbedderConfig'),
             patch('fused_memory.maintenance.reindex.bounded_openai_embedder'),
@@ -1253,7 +1386,7 @@ class TestRunReindex:
 
     @pytest.mark.asyncio
     async def test_none_provider_block_yields_base_url_none(
-        self, standard_mock_config, make_fake_maintenance_service,
+        self, standard_mock_config, make_fake_maintenance_stores,
     ):
         """Regression guard: the new plumbing must stay INSIDE the existing
         `if openai_provider is not None` guard.
@@ -1267,14 +1400,14 @@ class TestRunReindex:
 
         mock_service = AsyncMock()
         mock_service.durable_queue = MagicMock()
-        mock_service.graphiti = MagicMock()
 
         mock_result = {'reindex_result': ReindexResult(), 'replay_count': 0}
 
+        fake_stores = make_fake_maintenance_stores(standard_mock_config, mock_service)
         with (
             patch(
-                'fused_memory.maintenance.reindex.maintenance_service',
-                side_effect=make_fake_maintenance_service(standard_mock_config, mock_service),
+                'fused_memory.maintenance.reindex.maintenance_stores',
+                side_effect=fake_stores,
             ),
             patch('fused_memory.maintenance.reindex.OpenAIEmbedderConfig') as mock_cfg_cls,
             patch('fused_memory.maintenance.reindex.bounded_openai_embedder'),
@@ -1292,15 +1425,15 @@ class TestRunReindex:
         assert call_kwargs.get('api_key') is None
 
     @pytest.mark.asyncio
-    async def test_embedder_constructor_failure_propagates(self, standard_mock_config, make_fake_maintenance_service):
+    async def test_embedder_constructor_failure_propagates(self, standard_mock_config, make_fake_maintenance_stores):
         """When OpenAIEmbedderConfig raises inside the context, the exception propagates."""
         mock_service = AsyncMock()
-        mock_service.graphiti = MagicMock()
 
+        fake_stores = make_fake_maintenance_stores(standard_mock_config, mock_service)
         with (
             patch(
-                'fused_memory.maintenance.reindex.maintenance_service',
-                side_effect=make_fake_maintenance_service(standard_mock_config, mock_service),
+                'fused_memory.maintenance.reindex.maintenance_stores',
+                side_effect=fake_stores,
             ),
             patch(
                 'fused_memory.maintenance.reindex.OpenAIEmbedderConfig',
@@ -1311,15 +1444,15 @@ class TestRunReindex:
             await run_reindex()
 
     @pytest.mark.asyncio
-    async def test_manager_constructor_failure_propagates(self, standard_mock_config, make_fake_maintenance_service):
+    async def test_manager_constructor_failure_propagates(self, standard_mock_config, make_fake_maintenance_stores):
         """When ReindexManager raises inside the context, the exception propagates."""
         mock_service = AsyncMock()
-        mock_service.graphiti = MagicMock()
 
+        fake_stores = make_fake_maintenance_stores(standard_mock_config, mock_service)
         with (
             patch(
-                'fused_memory.maintenance.reindex.maintenance_service',
-                side_effect=make_fake_maintenance_service(standard_mock_config, mock_service),
+                'fused_memory.maintenance.reindex.maintenance_stores',
+                side_effect=fake_stores,
             ),
             patch('fused_memory.maintenance.reindex.OpenAIEmbedderConfig'),
             patch('fused_memory.maintenance.reindex.bounded_openai_embedder'),
@@ -1333,17 +1466,16 @@ class TestRunReindex:
 
 
 # ---------------------------------------------------------------------------
-# step-7: run_reindex delegates to maintenance_service
+# step-7: run_reindex delegates to maintenance_stores
 # ---------------------------------------------------------------------------
 
 class TestRunReindexDelegation:
-    """run_reindex() delegates service lifecycle to maintenance_service()."""
+    """run_reindex() delegates service lifecycle to maintenance_stores()."""
 
     @pytest.mark.asyncio
-    async def test_delegates_to_maintenance_service(self, standard_mock_config, make_fake_maintenance_service):
-        """run_reindex() calls maintenance_service(config_path) and uses yielded (config, service)."""
+    async def test_delegates_to_maintenance_stores(self, standard_mock_config, make_fake_maintenance_stores):
+        """run_reindex() calls maintenance_stores(config_path) and uses the yielded stores."""
         mock_service = AsyncMock()
-        mock_service.graphiti = MagicMock()
         mock_service.durable_queue = MagicMock()
 
         mock_result = {
@@ -1352,10 +1484,11 @@ class TestRunReindexDelegation:
             'indices_dropped': [],
         }
 
+        fake_stores = make_fake_maintenance_stores(standard_mock_config, mock_service)
         with (
             patch(
-                'fused_memory.maintenance.reindex.maintenance_service',
-                side_effect=make_fake_maintenance_service(standard_mock_config, mock_service),
+                'fused_memory.maintenance.reindex.maintenance_stores',
+                side_effect=fake_stores,
             ),
             patch('fused_memory.maintenance.reindex.OpenAIEmbedderConfig'),
             patch('fused_memory.maintenance.reindex.bounded_openai_embedder') as mock_build_embedder,
@@ -1368,9 +1501,10 @@ class TestRunReindexDelegation:
             result = await run_reindex(config_path='/tmp/config.yaml')
 
         mock_mgr_cls.assert_called_once_with(
-            backend=mock_service.graphiti,
+            backend=fake_stores.stores.graphiti,
             embedder=mock_build_embedder.return_value,
             expected_dim=1536,
+            write_journal=fake_stores.stores.write_journal,
         )
         assert result is mock_result
 

@@ -1503,8 +1503,7 @@ def _make_consolidator(*, escalation_queue, taskmaster):
     """Build a ``MemoryConsolidator`` wired for the sweep (mirrors test_stage1.py)."""
     memory_mock = AsyncMock()
     memory_mock.get_episodes = AsyncMock(return_value=[])
-    memory_mock.mem0 = AsyncMock()
-    memory_mock.mem0.get_all = AsyncMock(return_value={'results': []})
+    memory_mock.list_memories = AsyncMock(return_value={'results': []})
     memory_mock.get_status = AsyncMock(return_value={})
 
     stage = MemoryConsolidator(

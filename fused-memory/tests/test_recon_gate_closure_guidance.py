@@ -70,8 +70,7 @@ def _make_consolidator(recon_report_port: int = 8003) -> MemoryConsolidator:
     config = ReconciliationConfig()
     memory_mock = AsyncMock()
     memory_mock.get_episodes = AsyncMock(return_value=[])
-    memory_mock.mem0 = AsyncMock()
-    memory_mock.mem0.get_all = AsyncMock(return_value={'results': []})
+    memory_mock.list_memories = AsyncMock(return_value={'results': []})
     memory_mock.get_status = AsyncMock(return_value={})
 
     return MemoryConsolidator(

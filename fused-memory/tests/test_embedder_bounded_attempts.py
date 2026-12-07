@@ -212,18 +212,18 @@ async def test_a_trickling_embedding_still_ends_at_the_write_budget(bounded_conf
 
 
 async def test_a_reindex_embedding_survives_one_stalled_attempt(
-    bounded_config, endpoint, make_fake_maintenance_service,
+    bounded_config, endpoint, make_fake_maintenance_stores,
 ):
     config = bounded_config(WRITE_BUDGET_S)
     endpoint.stall('/embeddings', first=1)
     service = AsyncMock()
     service.durable_queue = MagicMock()
-    service.graphiti = MagicMock()
 
+    fake_stores = make_fake_maintenance_stores(config, service)
     with (
         patch(
-            'fused_memory.maintenance.reindex.maintenance_service',
-            side_effect=make_fake_maintenance_service(config, service),
+            'fused_memory.maintenance.reindex.maintenance_stores',
+            side_effect=fake_stores,
         ),
         patch('fused_memory.maintenance.reindex.ReindexManager') as manager_cls,
     ):

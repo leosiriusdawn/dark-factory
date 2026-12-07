@@ -2051,7 +2051,7 @@ class TestConsolidatorFetchDegradedSources:
     Case A (episodes): when get_episodes raises, a WARNING must be emitted AND
     'episodes' must appear in stage._fetch_degraded_sources.
 
-    Case B (mem0): when mem0.get_all raises, 'mem0' must appear in
+    Case B (mem0): when list_memories raises, 'mem0' must appear in
     stage._fetch_degraded_sources.
 
     Case C (status): when get_status raises, a WARNING must be emitted AND
@@ -2098,14 +2098,14 @@ class TestConsolidatorFetchDegradedSources:
 
     @pytest.mark.asyncio
     async def test_mem0_fetch_failure_tracks_degraded_source(self):
-        """Case B: mem0.get_all raises → 'mem0' in _fetch_degraded_sources.
+        """Case B: list_memories raises → 'mem0' in _fetch_degraded_sources.
 
         NOTE: the mem0 except already emits a WARNING on main (added by a sibling task),
         so the RED driver is solely the missing _fetch_degraded_sources tracking
         (AttributeError or missing 'mem0' entry), not a missing warning.
         """
         stage = make_consolidator()
-        stage.memory.mem0.get_all = AsyncMock(side_effect=RuntimeError('mem0 down'))
+        stage.memory.list_memories = AsyncMock(side_effect=RuntimeError('mem0 down'))
         watermark = Watermark(project_id='test_project')
 
         await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
@@ -2856,7 +2856,8 @@ class TestDegenerateTaskNodeSweepWiring:
         # keeps this test isolated from that unrelated post-processor.
         dedup_mock = AsyncMock(side_effect=lambda **kw: kw['flags'])
         sweep_mock = AsyncMock(
-            return_value={'scanned': 3, 'degenerate': 2, 'deleted': 2, 'errors': 0}
+            return_value={'scanned': 3, 'degenerate': 2, 'deleted': 2, 'errors': 0,
+                          'lock_busy_skipped': 0, 'refused': 0}
         )
 
         with (
@@ -2924,7 +2925,8 @@ class TestDegenerateTaskNodeSweepGuards:
             stats={},
         )
         sweep_mock = AsyncMock(
-            return_value={'scanned': 1, 'degenerate': 1, 'deleted': 1, 'errors': 0}
+            return_value={'scanned': 1, 'degenerate': 1, 'deleted': 1, 'errors': 0,
+                          'lock_busy_skipped': 0, 'refused': 0}
         )
 
         with (
@@ -2958,7 +2960,8 @@ class TestDegenerateTaskNodeSweepGuards:
             stats={},
         )
         sweep_mock = AsyncMock(
-            return_value={'scanned': 1, 'degenerate': 1, 'deleted': 1, 'errors': 0}
+            return_value={'scanned': 1, 'degenerate': 1, 'deleted': 1, 'errors': 0,
+                          'lock_busy_skipped': 0, 'refused': 0}
         )
 
         with (
@@ -3068,7 +3071,7 @@ class TestStaleStatusSnapshotEdgeSweepWiring:
         healthy_edge = {
             'uuid': 'edge-healthy', 'fact': 'Task 999 is an active pending task', 'name': '',
         }
-        stage.memory.graphiti.enumerate_all_valid_edges = AsyncMock(
+        stage.memory.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [stale_edge, healthy_edge]},
                 complete_paged_read(rows_seen=2),
@@ -3141,7 +3144,7 @@ class TestStaleStatusSnapshotEdgeSweepWiring:
         healthy_edge = {
             'uuid': 'edge-healthy', 'fact': 'Task 999 is an active pending task', 'name': '',
         }
-        stage.memory.graphiti.enumerate_all_valid_edges = AsyncMock(
+        stage.memory.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [stale_edge, healthy_edge]},
                 complete_paged_read(rows_seen=2),
@@ -3204,7 +3207,7 @@ class TestStaleStatusSnapshotEdgeSweepWiring:
         the sweep itself RAISES and no key is set at all.
         """
         stage = self._stale_and_healthy_consolidator()
-        stage.memory.graphiti.enumerate_all_valid_edges = AsyncMock(
+        stage.memory.enumerate_valid_edges = AsyncMock(
             side_effect=RuntimeError('falkordb down'),
         )
         stage.memory.update_edge = AsyncMock()
@@ -3253,7 +3256,7 @@ class TestStaleStatusSnapshotEdgeSweepWiring:
         still_blocked_edge = {
             'uuid': 'edge-3001', 'fact': 'Task 3001 is blocked.', 'name': '',
         }
-        stage.memory.graphiti.enumerate_all_valid_edges = AsyncMock(
+        stage.memory.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [unblocked_edge, still_blocked_edge]},
                 complete_paged_read(rows_seen=2),
@@ -3420,7 +3423,7 @@ class TestStalePriorityOverrideEdgeSweepWiring:
             'fact': "Set priority override for task 999: {'boost_tier': 'high'}",
             'name': '',
         }
-        stage.memory.graphiti.enumerate_all_valid_edges = AsyncMock(
+        stage.memory.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [stale_edge, healthy_edge]},
                 complete_paged_read(rows_seen=2),
@@ -3490,7 +3493,7 @@ class TestStalePriorityOverrideEdgeSweepWiring:
         # was untouched" proof asserted below. Without this mock the 2613 sweep
         # itself fails on an unconfigured enumerate_all_valid_edges and never
         # sets it.
-        stage.memory.graphiti.enumerate_all_valid_edges = AsyncMock(
+        stage.memory.enumerate_valid_edges = AsyncMock(
             return_value=({}, complete_paged_read()),
         )
 
@@ -3600,7 +3603,7 @@ class TestSweepEnumerationCompletenessWiring:
         needed.
         """
         stage = make_consolidator(project_root='/tmp/reify')
-        stage.memory.graphiti.enumerate_all_valid_edges = AsyncMock(
+        stage.memory.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [self.STALE_STATUS_EDGE, self.STALE_OVERRIDE_EDGE]},
                 incomplete_paged_read(INCOMPLETE_SHORT_READ, rows_seen=2, expected_rows=90),
@@ -3637,7 +3640,7 @@ class TestSweepEnumerationCompletenessWiring:
         exists to avoid.
         """
         stage = make_consolidator(project_root='/tmp/reify')
-        stage.memory.graphiti.enumerate_all_valid_edges = AsyncMock(
+        stage.memory.enumerate_valid_edges = AsyncMock(
             side_effect=[
                 (
                     {'entity-a': [self.STALE_STATUS_EDGE]},
@@ -5111,11 +5114,10 @@ class TestStage1PhantomCitationRecurrenceRegression:
         config = ReconciliationConfig()
         memory_mock = AsyncMock()
         memory_mock.get_episodes = AsyncMock(return_value=[])
-        memory_mock.mem0 = AsyncMock()
-        memory_mock.mem0.get_all = AsyncMock(return_value={'results': []})
+        memory_mock.list_memories = AsyncMock(return_value={'results': []})
         memory_mock.get_status = AsyncMock(return_value={})
         # Same auto-mock hazard as make_consolidator; see the note there.
-        memory_mock.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_mock.enumerate_valid_edges = AsyncMock(
             return_value=({}, complete_paged_read()),
         )
 

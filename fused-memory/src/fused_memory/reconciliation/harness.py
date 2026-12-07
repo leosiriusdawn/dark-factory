@@ -23,6 +23,7 @@ from uuid import uuid4
 from shared.cli_invoke import AllAccountsCappedException
 from shared.project_layout import escalation_queue_dir
 from shared.storm_counter import StormCounter
+from shared.streak import KeyedStreaks
 from shared.usage_gate import UsageGate
 
 from fused_memory.backends.falkor_indices import (
@@ -60,6 +61,9 @@ from fused_memory.reconciliation.cycle_progress_alarm import (
     file_cycle_stall,
 )
 from fused_memory.reconciliation.dangling_citation import dangling_citation_identity
+from fused_memory.reconciliation.degenerate_task_node_sweep import (
+    DEGENERATE_LOCK_BUSY_STREAK_THRESHOLD,
+)
 from fused_memory.reconciliation.drained_event_restore import (
     restore_on_raise,
     restore_unless_completed_best_effort,
@@ -121,7 +125,6 @@ from fused_memory.reconciliation.task_filter import (
 )
 from fused_memory.reconciliation.tree_read_instant import resolve_tree_read_instant
 from fused_memory.server.embedded_uvicorn import EmbeddedUvicornServer, embedded_uvicorn_config
-from fused_memory.services.id_resolver import IdResolver
 from fused_memory.services.live_workflow_detector import (
     Corroboration,
     TaskLiveness,
@@ -957,6 +960,11 @@ class ReconciliationHarness:
         # a restart resets every streak to 0, which only makes remediation run
         # SOONER than the bound would have — the fail-safe direction.
         self._remediation_deferrals: dict[str, int] = {}
+        # Per-project lock-busy streak of the degenerate sweep; stages are rebuilt
+        # every cycle, so the harness owns it and injects it into each consolidator.
+        self._degenerate_lock_busy_streaks: KeyedStreaks[str] = KeyedStreaks(
+            threshold=DEGENERATE_LOCK_BUSY_STREAK_THRESHOLD,
+        )
 
         # Usage gate (multi-account cap failover): the injected one, else one from config.
         # Either way the harness owns it and shuts it down with itself.
@@ -1309,6 +1317,7 @@ class ReconciliationHarness:
             recon_report_port=self._recon_report_port,
             recon_report_state=self._recon_report_state,
             cost_store=self._cost_store,
+            degenerate_lock_busy_streaks=self._degenerate_lock_busy_streaks,
         )
         stage2 = TaskKnowledgeSync(
             StageId.task_knowledge_sync, self.memory, self.taskmaster, self.journal,
@@ -1634,9 +1643,8 @@ class ReconciliationHarness:
             group_id: The graph to check (a project id).
 
         Returns:
-            A `summarize_index_health()` record, or None when the graphiti
-            backend is unavailable, the graph does not exist yet, or the read
-            failed.  None means UNKNOWN — never a synthesised healthy record.
+            A `summarize_index_health()` record, or None when the graph does
+            not exist yet or the read failed.  None means UNKNOWN — never a synthesised healthy record.
 
         Raises:
             IndexRecordShapeError: `CALL db.indexes()` returned a record shape α
@@ -1645,11 +1653,8 @@ class ReconciliationHarness:
                 a fully-provisioned graph as entirely un-provisioned and file a
                 bogus escalation.
         """
-        graphiti = getattr(self.memory, 'graphiti', None)
-        if graphiti is None:
-            return None
         try:
-            records = await graphiti.list_indices(group_id=group_id)
+            records = await self.memory.list_graph_indices(project_id=group_id)
         except Exception as exc:
             # Decide graph-absence STRUCTURALLY, never by matching FalkorDB's
             # error wording (D2).  A registered project with no graph yet (D6
@@ -1658,13 +1663,14 @@ class ReconciliationHarness:
             # reporting the full expected set as missing would file an
             # escalation an operator cannot act on.
             try:
-                if group_id not in await graphiti.list_graphs():
-                    return None
+                graph_ids = await self.memory.list_graph_ids()
             except Exception as probe_exc:
                 logger.warning(
                     f'_check_index_health could not determine whether graph '
-                    f'{group_id!r} exists after a failed read: {probe_exc}'
+                    f'{group_id!r} exists after a failed read: {probe_exc!r}'
                 )
+                return None
+            if group_id not in graph_ids:
                 return None
             logger.warning(
                 f'_check_index_health failed for group_id={group_id!r}: {exc}'
@@ -1677,7 +1683,7 @@ class ReconciliationHarness:
         # would emit two identical records per project per cycle forever (the
         # third being the stage report's).  Read failures above ARE logged here:
         # those facts exist nowhere else, since this method degrades them to a
-        # None the caller cannot distinguish from "no graphiti backend".
+        # None the caller cannot distinguish from "no graph yet".
         return summarize_index_health(
             normalize_index_records(records), expected_index_set()
         )
@@ -2587,9 +2593,9 @@ class ReconciliationHarness:
                 project_id=None,
                 project_root=None,
             ),
-            prefix_resolver=lambda project_id, prefix: IdResolver.for_memory_service(
-                self.memory
-            ).resolve_prefix(project_id, prefix),
+            prefix_resolver=lambda project_id, prefix: self.memory.id_resolver().resolve_prefix(
+                project_id, prefix,
+            ),
             # This store serves every project, so each call is scoped by its
             # stage's X-Escalation-Project header, honoured only for a known project.
             per_call_projects=frozenset(self._known_projects),

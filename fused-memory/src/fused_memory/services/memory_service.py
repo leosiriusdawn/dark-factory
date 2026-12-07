@@ -10,15 +10,18 @@ import json
 import logging
 import time
 import uuid as uuid_mod
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, NamedTuple, assert_never, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar, assert_never, cast
 
 from graphiti_core.errors import EdgeNotFoundError
 from graphiti_core.nodes import EpisodeType
 
 from fused_memory.backends.episode_toolcall_leak_scan import EpisodeToolcallLeakScan
 from fused_memory.backends.graphiti_client import (
+    DatedEdgeDict,
+    EdgeDict,
     GraphitiBackend,
     ReadCompleteness,
     build_llm_client,
@@ -32,6 +35,7 @@ from fused_memory.backends.mem0_client import (
     Mem0Backend,
     split_managed_metadata,
 )
+from fused_memory.backends.paged_read import PagedRead
 from fused_memory.backends.relates_to_schema import edge_is_active
 from fused_memory.config.schema import (
     FusedMemoryConfig,
@@ -132,6 +136,7 @@ from fused_memory.services.episode_identity import (
     EpisodeIdentityReconciler,
     EpisodeWriteResult,
 )
+from fused_memory.services.id_resolver import IdResolver
 from fused_memory.services.journaled_ops import journaled_op
 from fused_memory.services.mem0_add_outcome import (
     RAISED_MEM0_ADD,
@@ -1713,6 +1718,53 @@ class DescendantScan(NamedTuple):
     truncated: bool
 
 
+@dataclass(frozen=True)
+class StoreInventory:
+    """Which stores answered a listing, and what they hold.
+
+    Each store contributes one pair: its listing, or the error that stopped
+    it. Exactly one of each pair is set.
+    """
+
+    graph_ids: tuple[str, ...] | None
+    graphiti_error: str | None
+    mem0_projects: tuple[tuple[str, str], ...] | None
+    mem0_error: str | None
+
+    def __post_init__(self) -> None:
+        for store, listing, error in (
+            ('graphiti', self.graph_ids, self.graphiti_error),
+            ('mem0', self.mem0_projects, self.mem0_error),
+        ):
+            if (listing is None) == (error is None):
+                raise ValueError(
+                    f'StoreInventory {store}: exactly one of listing and error must be set, '
+                    f'got listing={listing!r} error={error!r}'
+                )
+
+
+@dataclass(frozen=True)
+class RemoveEdgesResult:
+    """How many edges a remove_edges call asked for, and how many existed and were removed."""
+
+    requested: int
+    removed: int
+
+
+_T = TypeVar('_T')
+
+
+async def _listed(
+    read: Awaitable[Iterable[_T]], timeout_seconds: float | None,
+) -> tuple[tuple[_T, ...] | None, str | None]:
+    """One store's listing as ``(items, None)``, or ``(None, error)`` when it failed or timed out."""
+    try:
+        async with asyncio.timeout(timeout_seconds):
+            return tuple(await read), None
+    except Exception as exc:
+        return None, str(exc) or type(exc).__name__
+
+
 def _elapsed_ms_since(started: float) -> float:
     """Milliseconds since a ``time.perf_counter()`` reading, to 3 decimals."""
     return round((time.perf_counter() - started) * 1000, 3)
@@ -1740,8 +1792,8 @@ class MemoryService:
         self.config = config
         self._mem0_retry_policy = mem0_retry_policy
         self._queue_clock = queue_clock
-        self.graphiti = GraphitiBackend(config) if graphiti is None else graphiti
-        self.mem0 = Mem0Backend(config) if mem0 is None else mem0
+        self._graphiti = GraphitiBackend(config) if graphiti is None else graphiti
+        self._mem0 = Mem0Backend(config) if mem0 is None else mem0
         self.classifier = WriteClassifier(config)
         self.router = ReadRouter(config)
         self._billing_alarm = BillingExhaustionAlarm(
@@ -1799,7 +1851,7 @@ class MemoryService:
         # caller's map cannot change resolution under an in-flight escalation.
         self._known_projects = dict(known_projects)
         self.identity = EpisodeIdentityReconciler(
-            graphiti=self.graphiti,
+            graphiti=self._graphiti,
             write_journal=write_journal,
             known_projects=self._known_projects,
             taskmaster=taskmaster,
@@ -1938,7 +1990,7 @@ class MemoryService:
 
     async def initialize(self) -> None:
         """Open the backends, the planned registry, the overreach shadow, the billing alarm's restored state and the queue store's schema; start nothing."""
-        await self.graphiti.initialize(
+        await self._graphiti.initialize(
             llm_client=build_llm_client(
                 self.config,
                 gated_http_client_for=functools.partial(
@@ -1956,7 +2008,7 @@ class MemoryService:
 
         try:
             self.overreach_shadow = await open_overreach_shadow(
-                self.config, read_edges=self.graphiti.get_edges_by_uuids,
+                self.config, read_edges=self._graphiti.get_edges_by_uuids,
             )
         except Exception:
             logger.warning('overreach shadow failed to open; running without it', exc_info=True)
@@ -1974,7 +2026,7 @@ class MemoryService:
         it keeps as initialize() does. It does NOT make the service
         write-proof: mem0 writes would still reach Qdrant.
         """
-        await self.graphiti.initialize(skip_maintenance=True)
+        await self._graphiti.initialize(skip_maintenance=True)
 
         if self.planned_episode_registry is None:
             self.planned_episode_registry = await self._open_planned_registry_read_only()
@@ -2074,8 +2126,8 @@ class MemoryService:
         return (
             ('durable_queue', self.durable_queue, _SUBCLOSE_TIMEOUT),
             ('overreach_shadow', self.overreach_shadow, _SHADOW_CLOSE_TIMEOUT),
-            ('graphiti', self.graphiti, _SUBCLOSE_TIMEOUT),
-            ('mem0', self.mem0, _SUBCLOSE_TIMEOUT),
+            ('graphiti', self._graphiti, _SUBCLOSE_TIMEOUT),
+            ('mem0', self._mem0, _SUBCLOSE_TIMEOUT),
             ('write_journal', self._write_journal, _SUBCLOSE_TIMEOUT),
             ('event_buffer', self._event_buffer, _SUBCLOSE_TIMEOUT),
             ('planned_episode_registry', self.planned_episode_registry, _SUBCLOSE_TIMEOUT),
@@ -2107,7 +2159,7 @@ class MemoryService:
 
     def _bounded_identity_lock(self, group_id: str):
         """``identity_lock`` with the MCP/reconciliation bound, read live per call."""
-        return self.graphiti.identity_lock(
+        return self._graphiti.identity_lock(
             group_id, timeout=self.config.identity_lock.acquire_timeout_seconds,
         )
 
@@ -2453,7 +2505,7 @@ class MemoryService:
         # distinct group_ids/projects still proceed concurrently).
         # Graphiti-only critical section — _execute_mem0_write never acquires
         # this lock (B3). This is the ONE unbounded holder (D8).
-        async with self.graphiti.identity_lock(group_id, timeout=None):
+        async with self._graphiti.identity_lock(group_id, timeout=None):
             result = await self._journaled_backend_call(
                 write_op_id=envelope.write_op_id,
                 causation_id=envelope.causation_id,
@@ -2474,7 +2526,7 @@ class MemoryService:
                     'referent_source': referents.source,
                     'referent_count': len(referents.refs),
                 },
-                coro=self.graphiti.add_episode(
+                coro=self._graphiti.add_episode(
                     name=value.name,
                     content=value.content,
                     source=episode_type,
@@ -2495,7 +2547,7 @@ class MemoryService:
                 # The only LLM-bearing graphiti path. Deletes and edge updates
                 # spend no LLM, so they stay unprobed rather than journaling a
                 # zero that reads like a measurement.
-                token_probe=self.graphiti.token_probe,
+                token_probe=self._graphiti.token_probe,
                 on_landed=release_attempt_budget,
             )
             reconcile_stats = await self.identity.run(
@@ -2608,7 +2660,7 @@ class MemoryService:
                 backend='mem0',
                 operation='add',
                 payload={'content': value.content[:200]},
-                coro=self.mem0.add(
+                coro=self._mem0.add(
                     content=value.content, scope=scope, metadata=metadata
                 ),
                 on_landed=release_attempt_budget,
@@ -2674,7 +2726,7 @@ class MemoryService:
                 backend='mem0',
                 operation='add',
                 payload={'content': fact_text[:200]},
-                coro=self.mem0.add(content=fact_text, scope=scope, metadata=metadata),
+                coro=self._mem0.add(content=fact_text, scope=scope, metadata=metadata),
                 on_landed=release_attempt_budget,
             )
             # Only once the write has landed: a failed write is retried through this
@@ -2720,7 +2772,7 @@ class MemoryService:
 
         for node_uuid in uuids:
             try:
-                await self.graphiti.refresh_entity_summary(node_uuid, group_id=group_id)
+                await self._graphiti.refresh_entity_summary(node_uuid, group_id=group_id)
             except Exception as exc:
                 logger.warning(
                     'post-ingest refresh_entity_summary failed for uuid=%s group=%s: %s',
@@ -3466,10 +3518,10 @@ class MemoryService:
         """
         match write_method:
             case Mem0WriteMethod.ADD:
-                coro = self.mem0.add(content=content, scope=scope, metadata=metadata)
+                coro = self._mem0.add(content=content, scope=scope, metadata=metadata)
                 zero_ids_anomalous = _MEM0_ADD_INFER_PINNED_FALSE
             case Mem0WriteMethod.ADD_SYSTEM_RECORD:
-                coro = self.mem0.add_system_record(
+                coro = self._mem0.add_system_record(
                     content=content, scope=scope, metadata=metadata
                 )
                 # Mem0Backend.add_system_record pins infer=False locally.
@@ -3863,7 +3915,7 @@ class MemoryService:
         target = target_project_id or source_project_id
         scope = Scope(project_id=source_project_id)
         fetch_limit = limit if limit else 1000
-        all_mems = await self.mem0.get_all(scope, limit=fetch_limit)
+        all_mems = await self._mem0.get_all(scope, limit=fetch_limit)
         memories = all_mems.get('results', [])
         if not memories:
             return 0
@@ -4164,7 +4216,7 @@ class MemoryService:
         ``get_node_names_by_uuids`` read over the survivors; that read is not
         caught, so its failure fails this leg.
         """
-        edges = await self.graphiti.search(
+        edges = await self._graphiti.search(
             query=query,
             group_ids=[scope.graphiti_group_id],
             num_results=int(limit * 1.5) + 1,
@@ -4184,7 +4236,7 @@ class MemoryService:
             node_uuid for edge, _ in survivors for node_uuid in _edge_endpoint_uuids(edge)
         ))
         names = (
-            await self.graphiti.get_node_names_by_uuids(
+            await self._graphiti.get_node_names_by_uuids(
                 endpoint_uuids, group_id=scope.graphiti_group_id,
             )
             if endpoint_uuids else {}
@@ -4225,7 +4277,7 @@ class MemoryService:
         # Forward categories so Mem0Backend pushes the filter down to Qdrant
         # (task 1083: prevents false-negatives caused by post-filtering on
         # an already-truncated top-N that excludes low-ranked matching memories).
-        response = await self.mem0.search(query=query, scope=scope, limit=limit, categories=categories)
+        response = await self._mem0.search(query=query, scope=scope, limit=limit, categories=categories)
         mem0_results = response.get('results', [])
         results = []
         for item in mem0_results:
@@ -4374,7 +4426,7 @@ class MemoryService:
         try:
             # See "Performance trade-off" above: this call is intentionally serial —
             # its 0/1/many result decides whether the fuzzy gather runs at all.
-            exact = await self.graphiti.get_nodes_by_exact_name(name, group_id=project_id)
+            exact = await self._graphiti.get_nodes_by_exact_name(name, group_id=project_id)
             if exact:
                 uuids = [uuid for n in exact if (uuid := n.get('uuid'))]
                 # Two-tier check via gather_or_raise (fused_memory.utils.async_utils),
@@ -4385,7 +4437,7 @@ class MemoryService:
                 # logs every exception, then raises the first (get_entity's local
                 # Pass-2 semantics — see async_utils docstring).
                 edge_results = await gather_or_raise(
-                    (self.graphiti.get_valid_edges_for_node(u, group_id=project_id) for u in uuids),
+                    (self._graphiti.get_valid_edges_for_node(u, group_id=project_id) for u in uuids),
                     label='get_entity: get_valid_edges_for_node failed',
                     logger=logger,
                 )
@@ -4422,12 +4474,12 @@ class MemoryService:
             #   are application-level failures from the Graphiti backend.
             results = await gather_or_raise(
                 (
-                    self.graphiti.search_nodes(
+                    self._graphiti.search_nodes(
                         query=name,
                         group_ids=[project_id],
                         max_nodes=5,
                     ),
-                    self.graphiti.search(
+                    self._graphiti.search(
                         query=name,
                         group_ids=[project_id],
                         num_results=edge_limit,
@@ -4463,7 +4515,7 @@ class MemoryService:
         Returns {uuid, name, fact} on success.  Raises EdgeNotFoundError on miss.
         group_id is mapped from project_id to match the Graphiti storage convention.
         """
-        name, fact = await self.graphiti.get_edge_text(edge_uuid, group_id=project_id)
+        name, fact = await self._graphiti.get_edge_text(edge_uuid, group_id=project_id)
         return {'uuid': edge_uuid, 'name': name, 'fact': fact}
 
     # ------------------------------------------------------------------
@@ -4482,7 +4534,7 @@ class MemoryService:
         miss.  group_id is mapped from project_id to match the Graphiti storage
         convention.
         """
-        name, summary = await self.graphiti.get_node_text(entity_uuid, group_id=project_id)
+        name, summary = await self._graphiti.get_node_text(entity_uuid, group_id=project_id)
         return {'uuid': entity_uuid, 'name': name, 'summary': summary}
 
     # ------------------------------------------------------------------
@@ -4550,14 +4602,14 @@ class MemoryService:
         get`` propagates precisely so this function can tell the two apart.
         """
         if store == 'graphiti':
-            name, fact = await self.graphiti.get_edge_text(memory_id, group_id=project_id)
+            name, fact = await self._graphiti.get_edge_text(memory_id, group_id=project_id)
             return {'name': name, 'fact_snippet': fact[:120]}
 
         # mem0 path
         from fused_memory.models.scope import Scope
 
         scope = Scope(project_id=project_id)
-        rec = await self.mem0.get(memory_id, scope)
+        rec = await self._mem0.get(memory_id, scope)
         if rec is None:
             raise MemoryNotFoundError(memory_id)
         metadata = rec.get('metadata') or {}
@@ -4577,7 +4629,7 @@ class MemoryService:
         last_n: int = 10,
     ) -> list[dict]:
         """Retrieve raw episodes from Graphiti."""
-        episodes = await self.graphiti.retrieve_episodes(
+        episodes = await self._graphiti.retrieve_episodes(
             group_ids=[project_id],
             last_n=last_n,
         )
@@ -4620,7 +4672,7 @@ class MemoryService:
         a Graphiti read timeout propagates as ``TimeoutError`` (see
         ``GraphitiBackend.get_episode_by_uuid``).
         """
-        node = await self.graphiti.get_episode_by_uuid(episode_uuid, group_id=project_id)
+        node = await self._graphiti.get_episode_by_uuid(episode_uuid, group_id=project_id)
         return getattr(node, 'content', None) if node is not None else None
 
     # ------------------------------------------------------------------
@@ -4656,7 +4708,7 @@ class MemoryService:
         scope = Scope(project_id=project_id)
         filters = dict(filters)
         _normalize_task_id_metadata(filters)
-        return await self.mem0.count_by_metadata(scope, filters)
+        return await self._mem0.count_by_metadata(scope, filters)
 
     async def scan_memory_content(
         self,
@@ -4715,7 +4767,7 @@ class MemoryService:
         if filters is not None:
             scan_filters = dict(filters)
             _normalize_task_id_metadata(scan_filters)
-        return await self.mem0.scan_payload_text(
+        return await self._mem0.scan_payload_text(
             scope=scope,
             needles=list(needles) if needles is not None else None,
             filters=scan_filters,
@@ -4726,7 +4778,7 @@ class MemoryService:
     async def scan_episode_toolcall_leaks(self, project_id: str) -> EpisodeToolcallLeakScan:
         """The Graphiti counterpart of :meth:`scan_memory_content`: which of the
         project's episodes carry a leaked tool-call fragment."""
-        return await self.graphiti.scan_episode_toolcall_leaks(group_id=project_id)
+        return await self._graphiti.scan_episode_toolcall_leaks(group_id=project_id)
 
     async def get_memories_by_metadata(
         self,
@@ -4760,7 +4812,7 @@ class MemoryService:
         scope = Scope(project_id=project_id)
         filters = dict(filters)
         _normalize_task_id_metadata(filters)
-        return await self.mem0.scroll_by_metadata(scope, filters, limit)
+        return await self._mem0.scroll_by_metadata(scope, filters, limit)
 
     async def get_memory_by_id(
         self,
@@ -4790,7 +4842,7 @@ class MemoryService:
         surfaced at the MCP boundary as ``{'error', 'error_type': 'TimeoutError'}``.
         """
         scope = Scope(project_id=project_id)
-        payload = await self.mem0.get_point_by_id(memory_id, scope)
+        payload = await self._mem0.get_point_by_id(memory_id, scope)
         if payload is None:
             return None
         return {'id': memory_id, 'content': mem0_payload_text(payload), 'metadata': payload}
@@ -4803,7 +4855,7 @@ class MemoryService:
         On the scale search stamps as ``metadata['store_score']``; ids not in
         the store are omitted.  Errors propagate: the caller owns any fail-open.
         """
-        return await self.mem0.cosine_to_points(query, memory_ids, Scope(project_id=project_id))
+        return await self._mem0.cosine_to_points(query, memory_ids, Scope(project_id=project_id))
 
     async def get_mem0_deletion_tombstone(
         self,
@@ -5523,7 +5575,7 @@ class MemoryService:
         if store == SourceStore.mem0:
             return await self.get_memory_by_id(project_id, memory_id) is not None
         try:
-            await self.graphiti.get_edge_text(memory_id, group_id=project_id)
+            await self._graphiti.get_edge_text(memory_id, group_id=project_id)
         except EdgeNotFoundError:
             return False
         return True
@@ -5683,7 +5735,7 @@ class MemoryService:
                     backend='graphiti',
                     operation='remove_edge',
                     payload={'memory_id': memory_id},
-                    coro=self.graphiti.remove_edge(memory_id, group_id=project_id),
+                    coro=self._graphiti.remove_edge(memory_id, group_id=project_id),
                 )
                 result = {'status': 'deleted', 'store': 'graphiti', 'id': memory_id}
             else:
@@ -5693,7 +5745,7 @@ class MemoryService:
                     backend='mem0',
                     operation='delete',
                     payload={'memory_id': memory_id},
-                    coro=self.mem0.delete(memory_id, scope),
+                    coro=self._mem0.delete(memory_id, scope),
                 )
                 result = {'status': 'deleted', 'store': 'mem0', 'id': memory_id, **del_result}
                 if cascaded_child_ids:
@@ -6036,7 +6088,7 @@ class MemoryService:
                     backend='mem0',
                     operation='update_memory',
                     payload=params,
-                    coro=self.mem0.update(
+                    coro=self._mem0.update(
                         memory_id, content, scope, metadata=new_custom,
                     ),
                 )
@@ -6082,7 +6134,7 @@ class MemoryService:
                     # readable by mem0's own get/search.
                     new_payload = {**managed, **new_custom}
                     operation = 'update_memory_overwrite_payload'
-                    coro = self.mem0.overwrite_payload(memory_id, new_payload, scope)
+                    coro = self._mem0.overwrite_payload(memory_id, new_payload, scope)
                 elif metadata_patch:
                     # Qdrant merges server-side, so unlisted pre-existing keys
                     # survive without this layer reconstructing the whole payload.
@@ -6124,14 +6176,14 @@ class MemoryService:
                             'normalization through the overwrite arm instead.'
                         )
                     operation = 'update_memory_set_payload'
-                    coro = self.mem0.set_payload(
+                    coro = self._mem0.set_payload(
                         memory_id,
                         {k: new_custom[k] for k in metadata_patch},
                         scope,
                     )
                 else:
                     operation = 'update_memory_delete_payload'
-                    coro = self.mem0.delete_payload(
+                    coro = self._mem0.delete_payload(
                         memory_id, list(metadata_delete_keys or ()), scope,
                     )
 
@@ -6244,7 +6296,7 @@ class MemoryService:
                 backend='graphiti',
                 operation='update_edge',
                 payload=params,
-                coro=self.graphiti.update_edge(
+                coro=self._graphiti.update_edge(
                     edge_uuid, fact, group_id=project_id, invalid_at=invalid_at,
                     clear_invalid_at=clear_invalid_at,
                 ),
@@ -6255,7 +6307,7 @@ class MemoryService:
             # Only when fact text was supplied — invalid_at-only updates have nothing to compare.
             if fact is not None:
                 try:
-                    _name, readback_fact = await self.graphiti.get_edge_text(
+                    _name, readback_fact = await self._graphiti.get_edge_text(
                         edge_uuid, group_id=project_id
                     )
                     result['verified'] = readback_fact == fact
@@ -6288,7 +6340,7 @@ class MemoryService:
             # verified only when both readbacks confirm.
             if clear_invalid_at:
                 try:
-                    readback_invalid_at = await self.graphiti.get_edge_invalid_at(
+                    readback_invalid_at = await self._graphiti.get_edge_invalid_at(
                         edge_uuid, group_id=project_id
                     )
                     cleared = readback_invalid_at is None
@@ -6372,7 +6424,7 @@ class MemoryService:
             session_id=session_id, causation_id=causation_id,
         ) as op:
             async with self._bounded_identity_lock(project_id):
-                result = await self.graphiti.reassign_edge(
+                result = await self._graphiti.reassign_edge(
                     edge_uuid, new_endpoint_uuid, which_end=which_end, group_id=project_id,
                 )
             op.result_summary = result
@@ -6457,7 +6509,7 @@ class MemoryService:
             session_id=session_id, causation_id=causation_id,
         ) as op:
             async with self._bounded_identity_lock(project_id):
-                existing = await self.graphiti.get_nodes_by_exact_name(
+                existing = await self._graphiti.get_nodes_by_exact_name(
                     name, group_id=project_id,
                 )
                 if len(existing) >= 2:
@@ -6487,7 +6539,7 @@ class MemoryService:
                     }
                 else:
                     # 0 matches observed under the lock we hold: the primitive's precondition.
-                    uuid = await self.graphiti._mint_entity_node(
+                    uuid = await self._graphiti._mint_entity_node(
                         name, group_id=project_id, summary=summary,
                     )
                     result = {
@@ -6654,7 +6706,7 @@ class MemoryService:
                 backend='graphiti',
                 operation='remove_episode',
                 payload={'episode_id': episode_id},
-                coro=self.graphiti.remove_episode(episode_id, group_id=project_id),
+                coro=self._graphiti.remove_episode(episode_id, group_id=project_id),
             )
             result = {
                 'status': 'deleted', 'episode_id': episode_id,
@@ -6701,7 +6753,7 @@ class MemoryService:
                 backend='graphiti',
                 operation='redact_episode_content',
                 payload={'episode_uuid': episode_uuid},
-                coro=self.graphiti.redact_episode_content(
+                coro=self._graphiti.redact_episode_content(
                     episode_uuid, group_id=project_id, new_content=new_content,
                 ),
             )
@@ -6754,7 +6806,7 @@ class MemoryService:
         # Resolve entity_name → UUID when UUID is not directly supplied
         if entity_uuid is None:
             assert entity_name is not None  # guaranteed by the ValueError check above
-            entity_uuid = await self.graphiti.resolve_entity_by_name(
+            entity_uuid = await self._graphiti.resolve_entity_by_name(
                 entity_name, group_id=project_id
             )
 
@@ -6766,7 +6818,7 @@ class MemoryService:
             source=_source, project_id=project_id, agent_id=agent_id,
             session_id=session_id, causation_id=causation_id,
         ) as op:
-            result = await self.graphiti.refresh_entity_summary(entity_uuid, group_id=project_id)
+            result = await self._graphiti.refresh_entity_summary(entity_uuid, group_id=project_id)
             op.result_summary = result
 
         return result
@@ -6819,7 +6871,7 @@ class MemoryService:
         # Resolve entity_name → UUID when UUID is not directly supplied
         if entity_uuid is None:
             assert entity_name is not None  # guaranteed by the ValueError check above
-            entity_uuid = await self.graphiti.resolve_entity_by_name(
+            entity_uuid = await self._graphiti.resolve_entity_by_name(
                 entity_name, group_id=project_id
             )
 
@@ -6831,7 +6883,7 @@ class MemoryService:
             source=_source, project_id=project_id, agent_id=agent_id,
             session_id=session_id, causation_id=causation_id,
         ) as op:
-            result = await self.graphiti.set_entity_summary(entity_uuid, summary, group_id=project_id)
+            result = await self._graphiti.set_entity_summary(entity_uuid, summary, group_id=project_id)
             op.result_summary = result
 
         return result
@@ -6885,7 +6937,7 @@ class MemoryService:
         # Resolve entity_name → UUID when UUID is not directly supplied
         if entity_uuid is None:
             assert entity_name is not None  # guaranteed by the ValueError check above
-            entity_uuid = await self.graphiti.resolve_entity_by_name(
+            entity_uuid = await self._graphiti.resolve_entity_by_name(
                 entity_name, group_id=project_id
             )
 
@@ -6898,7 +6950,7 @@ class MemoryService:
             session_id=session_id, causation_id=causation_id,
         ) as op:
             async with self._bounded_identity_lock(project_id):
-                result = await self.graphiti.rename_entity_node(
+                result = await self._graphiti.rename_entity_node(
                     entity_uuid, new_name, group_id=project_id,
                 )
             op.result_summary = result
@@ -6970,7 +7022,7 @@ class MemoryService:
             if entity_uuids is not None and len(entity_uuids) > 0:
                 requested = list(dict.fromkeys(entity_uuids))  # dedupe, preserve order
                 all_entities, entities_completeness = await read_entity_nodes_checked(
-                    self.graphiti, group_id=project_id, log=logger
+                    self._graphiti, group_id=project_id, log=logger
                 )
                 by_uuid = {e['uuid']: e for e in all_entities}
                 targets = [
@@ -6986,14 +7038,14 @@ class MemoryService:
                 total_entities = len(targets)
                 if not dry_run:
                     all_edges, edges_completeness = await read_all_valid_edges_checked(
-                        self.graphiti, group_id=project_id, log=logger
+                        self._graphiti, group_id=project_id, log=logger
                     )
             elif entity_uuids is not None:
                 # entity_uuids == [] — explicit zero-count no-op, no backend calls.
                 pass
             elif force:
                 all_entities, entities_completeness = await read_entity_nodes_checked(
-                    self.graphiti, group_id=project_id, log=logger
+                    self._graphiti, group_id=project_id, log=logger
                 )
                 targets = [
                     {'uuid': e['uuid'], 'name': e['name'], 'old_summary': e['summary']}
@@ -7002,18 +7054,18 @@ class MemoryService:
                 total_entities = len(all_entities)
                 if not dry_run:
                     all_edges, edges_completeness = await read_all_valid_edges_checked(
-                        self.graphiti, group_id=project_id, log=logger
+                        self._graphiti, group_id=project_id, log=logger
                     )
             else:
                 if dry_run:
-                    probe = await self.graphiti.detect_stale_dry_run(
+                    probe = await self._graphiti.detect_stale_dry_run(
                         group_id=project_id, log=logger
                     )
                     stale = probe.stale
                     total_entities = probe.total_count
                     entities_completeness = probe.entities_completeness
                 else:
-                    detect_result = await self.graphiti.detect_stale_with_edges(
+                    detect_result = await self._graphiti.detect_stale_with_edges(
                         group_id=project_id, log=logger
                     )
                     stale = detect_result.stale
@@ -7046,7 +7098,7 @@ class MemoryService:
                 async def _rebuild_one(t: dict) -> dict:
                     async with sem:
                         edges = all_edges.get(t['uuid'], [])
-                        return await self.graphiti.rebuild_entity_from_edges(
+                        return await self._graphiti.rebuild_entity_from_edges(
                             t['uuid'], t['name'], edges,
                             group_id=project_id,
                             old_summary=t['old_summary'],
@@ -7175,7 +7227,7 @@ class MemoryService:
             session_id=session_id, causation_id=causation_id,
         ) as op:
             async with self._bounded_identity_lock(project_id):
-                result = await self.graphiti.merge_entities(
+                result = await self._graphiti.merge_entities(
                     deprecated_uuid, surviving_uuid, group_id=project_id,
                 )
             op.result_summary = result
@@ -7305,12 +7357,91 @@ class MemoryService:
             session_id=session_id, causation_id=causation_id,
         ) as op:
             async with self._bounded_identity_lock(project_id):
-                result = await self.graphiti.delete_entity(
+                result = await self._graphiti.delete_entity(
                     entity_uuid, group_id=project_id, force=force,
                 )
             op.result_summary = result
 
         return result
+
+    async def remove_edges(
+        self,
+        uuids: Iterable[str],
+        *,
+        project_id: str,
+        reason: str,
+        _source: str = 'maintenance',
+    ) -> RemoveEdgesResult:
+        """Delete RELATES_TO edges by uuid, journaling one ``remove_edges`` row with *reason*.
+
+        Takes no identity lock, like update_edge. An empty *uuids* touches
+        neither the graph nor the journal. The row carries every uuid, unbounded:
+        it is the audit record of exactly which edges an operator run deleted,
+        and its callers are operator runs bounded by their own window or list.
+        """
+        edge_uuids = list(uuids)
+        if not edge_uuids:
+            return RemoveEdgesResult(requested=0, removed=0)
+        async with self._journaled_op(
+            'remove_edges', {'uuids': edge_uuids, 'reason': reason},
+            source=_source, project_id=project_id,
+        ) as op:
+            removed = await self._graphiti.bulk_remove_edges(edge_uuids, group_id=project_id)
+            op.result_summary = {'requested': len(edge_uuids), 'removed': removed}
+        return RemoveEdgesResult(requested=len(edge_uuids), removed=removed)
+
+    # ------------------------------------------------------------------
+    # Read surface (C7): what in-process consumers read, never which backend
+    # ------------------------------------------------------------------
+
+    async def valid_edges_for_node(
+        self, node_uuid: str, *, project_id: str,
+    ) -> list[DatedEdgeDict]:
+        return await self._graphiti.get_valid_edges_for_node(node_uuid, group_id=project_id)
+
+    async def enumerate_valid_edges(
+        self, *, project_id: str,
+    ) -> tuple[dict[str, list[EdgeDict]], PagedRead]:
+        return await self._graphiti.enumerate_all_valid_edges(group_id=project_id)
+
+    async def enumerate_valid_edges_mentioning(
+        self, needle: str, *, project_id: str,
+    ) -> tuple[dict[str, list[EdgeDict]], PagedRead]:
+        return await self._graphiti.enumerate_valid_edges_mentioning(needle, group_id=project_id)
+
+    async def find_duplicate_entity_nodes(self, name: str, *, project_id: str) -> list[dict]:
+        return await self._graphiti.find_duplicate_entity_nodes(name, group_id=project_id)
+
+    async def list_memories(self, *, project_id: str, limit: int) -> dict[str, Any]:
+        return await self._mem0.get_all(Scope(project_id=project_id), limit=limit)
+
+    async def list_graph_indices(self, *, project_id: str) -> list[dict]:
+        return await self._graphiti.list_indices(group_id=project_id)
+
+    def id_resolver(self) -> IdResolver:
+        """An IdResolver over this service's stores, reading config live per call."""
+        return IdResolver(
+            mem0=self._mem0,
+            graphiti=self._graphiti,
+            tombstones=self.find_mem0_deletion_tombstones,
+            collection_prefix=self.config.mem0.collection_prefix,
+            read_timeout_seconds=self.config.queue.backend_read_timeout_seconds,
+        )
+
+    async def list_graph_ids(self) -> tuple[str, ...]:
+        """The graph store's graph ids alone; a store failure raises."""
+        return tuple(await self._graphiti.list_graphs())
+
+    async def store_inventory(self, *, timeout_seconds: float | None = None) -> StoreInventory:
+        """List both stores concurrently, each under its own optional timeout."""
+        (graph_ids, graphiti_error), (mem0_projects, mem0_error) = await asyncio.gather(
+            _listed(self.list_graph_ids(), timeout_seconds),
+            _listed(self._mem0.list_projects(), timeout_seconds),
+        )
+        return StoreInventory(
+            graph_ids=graph_ids, graphiti_error=graphiti_error,
+            mem0_projects=mem0_projects, mem0_error=mem0_error,
+        )
 
     # ------------------------------------------------------------------
     # Management
@@ -7320,35 +7451,32 @@ class MemoryService:
         """Health check and per-project statistics for both backends."""
         status: dict[str, Any] = {}
 
-        # Graphiti connectivity + project discovery
+        inventory = await self.store_inventory()
+
         graphiti_counts: dict[str, int] = {}
         graphiti_status: dict[str, Any]
-        try:
-            graphs = await self.graphiti.list_graphs()
-            for graph_name in graphs:
+        if inventory.graph_ids is None:
+            graphiti_status = {'connected': False, 'error': inventory.graphiti_error}
+        else:
+            for graph_name in inventory.graph_ids:
                 try:
-                    graphiti_counts[graph_name] = await self.graphiti.node_count(graph_name)
+                    graphiti_counts[graph_name] = await self._graphiti.node_count(graph_name)
                 except Exception:
                     graphiti_counts[graph_name] = -1
             graphiti_status = {'connected': True}
-        except Exception as e:
-            graphiti_status = {'connected': False, 'error': str(e)}
-        graphiti_status['server_settings'] = (await self.graphiti.read_server_settings()).to_status()
+        graphiti_status['server_settings'] = (await self._graphiti.read_server_settings()).to_status()
         status['graphiti'] = graphiti_status
 
-        # Mem0 connectivity + project discovery
         mem0_counts: dict[str, int] = {}
-        try:
-            mem0_projects = await self.mem0.list_projects()
-            for pid, _collection_name in mem0_projects:
+        if inventory.mem0_projects is None:
+            status['mem0'] = {'connected': False, 'error': inventory.mem0_error}
+        else:
+            for pid, _collection_name in inventory.mem0_projects:
                 try:
-                    scope = Scope(project_id=pid)
-                    mem0_counts[pid] = await self.mem0.count(scope)
+                    mem0_counts[pid] = await self._mem0.count(Scope(project_id=pid))
                 except Exception:
                     mem0_counts[pid] = -1
             status['mem0'] = {'connected': True}
-        except Exception as e:
-            status['mem0'] = {'connected': False, 'error': str(e)}
 
         # Merge into per-project dict
         all_project_ids = sorted(set(graphiti_counts) | set(mem0_counts))

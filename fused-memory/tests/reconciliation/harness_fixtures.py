@@ -69,8 +69,7 @@ def make_memory_service() -> AsyncMock:
     )
     service.get_entity = AsyncMock(return_value={'nodes': [], 'edges': []})
     service.get_memories_by_metadata = AsyncMock(return_value=[])
-    service.mem0 = AsyncMock()
-    service.mem0.get_all = AsyncMock(return_value={'results': []})
+    service.list_memories = AsyncMock(return_value={'results': []})
     service.earliest_unfinished_graphiti_write_start = MagicMock(return_value=None)
     return service
 

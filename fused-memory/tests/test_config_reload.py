@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock
 import pytest
 import yaml
 from _config_overlay_files import calibration, write_overlay
+from _injected_backends import injected_backends
 from pydantic import ValidationError
 
 from fused_memory.config.overlay import OVERLAY_ENV_VAR
@@ -1084,16 +1085,16 @@ class TestTopicAnchoredRecallReloadTier:
         from _fm_helpers import install_identity_mocks
 
         service = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
-        service.graphiti.search = AsyncMock(return_value=[])
-        service.graphiti.search_nodes = AsyncMock(return_value=[])
-        install_identity_mocks(service.graphiti)
-        service.mem0.search = AsyncMock(return_value={'results': [{
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.search_nodes = AsyncMock(return_value=[])
+        install_identity_mocks(injected_backends(service).graphiti)
+        injected_backends(service).mem0.search = AsyncMock(return_value={'results': [{
             'id': 'sibling-1',
             'memory': 'a narrow sibling',
             'score': 0.85,
             'metadata': {'category': 'procedural_knowledge', 'topic': 'topic-a'},
         }]})
-        service.mem0.scroll_by_metadata = AsyncMock(return_value=[])
+        injected_backends(service).mem0.scroll_by_metadata = AsyncMock(return_value=[])
 
         async def _search() -> None:
             # Spelled out rather than splatted from a dict: a heterogeneous
@@ -1108,7 +1109,7 @@ class TestTopicAnchoredRecallReloadTier:
             )
 
         await _search()
-        assert service.mem0.scroll_by_metadata.await_count == 1
+        assert injected_backends(service).mem0.scroll_by_metadata.await_count == 1
 
         fresh = FusedMemoryConfig()
         object.__setattr__(fresh.reconciliation, 'topic_anchored_recall_enabled', False)
@@ -1116,7 +1117,7 @@ class TestTopicAnchoredRecallReloadTier:
 
         # Same service object, no reconstruction — the next search skips the I/O.
         await _search()
-        assert service.mem0.scroll_by_metadata.await_count == 1
+        assert injected_backends(service).mem0.scroll_by_metadata.await_count == 1
 
 
 class TestLiveWorkflowWorktreeAgeLeafIsGreenTier:

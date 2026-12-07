@@ -548,7 +548,7 @@ def _memory_service(ledger_obj, *, scroll: list[dict] | None = None):
     service.update_memory = AsyncMock(
         return_value={'status': 'updated', 'store': 'mem0'}
     )
-    service.graphiti.get_valid_edges_for_node = AsyncMock(
+    service.valid_edges_for_node = AsyncMock(
         return_value=[{'uuid': f'edge-{n}'} for n in range(FAKE_EDGE_COUNT)]
     )
     return service
@@ -767,7 +767,7 @@ class TestLedgerWriteFailsBeforeAnyStamp:
         """β lets a sampling failure propagate rather than persist a bogus count
         that would corrupt ζ's growth sweep — so no row exists to be cited."""
         service = _memory_service(ledger)
-        service.graphiti.get_valid_edges_for_node = AsyncMock(
+        service.valid_edges_for_node = AsyncMock(
             side_effect=RuntimeError('graphiti unreachable')
         )
         with pytest.raises(RuntimeError, match='graphiti unreachable'):

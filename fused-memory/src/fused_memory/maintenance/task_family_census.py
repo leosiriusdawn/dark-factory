@@ -34,7 +34,7 @@ import logging
 import sys
 from dataclasses import asdict, dataclass, field
 
-from fused_memory.maintenance._utils import ServiceOpen, maintenance_service
+from fused_memory.maintenance._utils import ServiceOpen, maintenance_stores
 from fused_memory.maintenance.graph_sweep import GraphFailure, read_each_graph, sweep_complete
 from fused_memory.utils.task_naming import group_task_node_families
 
@@ -267,7 +267,7 @@ async def run_task_family_census(
     """Load config, open the store for reads only, sweep, close resources.
 
     The CLI-callable entrypoint. Lifecycle is delegated entirely to
-    ``maintenance_service``, exactly as ``verify_zombie_edges.py`` does, so this
+    ``maintenance_stores``, exactly as ``verify_zombie_edges.py`` does, so this
     module owns no setup or teardown of its own. The store is opened with
     ``ServiceOpen.READS``: a census counts, so it runs no Graphiti startup
     maintenance and opens no durable queue (task 6835).
@@ -280,8 +280,8 @@ async def run_task_family_census(
     Returns:
         A :class:`CensusSweep`.
     """
-    async with maintenance_service(config_path, open_as=ServiceOpen.READS) as (_config, service):
-        census = TaskFamilyCensus(backend=service.graphiti)
+    async with maintenance_stores(config_path, open_as=ServiceOpen.READS) as stores:
+        census = TaskFamilyCensus(backend=stores.graphiti)
         return await census.sweep(group_id=group_id)
 
 

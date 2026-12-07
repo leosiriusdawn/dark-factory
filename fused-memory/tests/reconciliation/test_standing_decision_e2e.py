@@ -155,7 +155,7 @@ def make_memory_service(ledger) -> AsyncMock:
     """A mem0/graphiti façade with *ledger* mounted, resolving the one entity."""
     service = AsyncMock()
     service.recon_ledger = ledger
-    service.graphiti.get_valid_edges_for_node = AsyncMock(
+    service.valid_edges_for_node = AsyncMock(
         return_value=[{'uuid': f'edge-{n}'} for n in range(SEEDED_EDGE_COUNT)]
     )
     service.get_memory_by_id = AsyncMock(side_effect=_resolve_reify_record)

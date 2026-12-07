@@ -24,6 +24,7 @@ from _fm_helpers import (
     make_rebuild_detail,
 )
 from _graph_access_fake import FakeGraphAccess
+from _injected_backends import injected_backends
 from falkordb.asyncio import FalkorDB
 
 from fused_memory.backends.graphiti_client import (
@@ -821,7 +822,7 @@ class TestMemoryServiceRefreshEntitySummary:
     def service(self, build_memory_service, mock_config):
         """MemoryService with mocked backends (no real DB needed)."""
         svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
-        svc.graphiti.refresh_entity_summary = AsyncMock(
+        injected_backends(svc).graphiti.refresh_entity_summary = AsyncMock(
             return_value=make_rebuild_detail('node-1', 'Alice', old_summary='old', new_summary='Alice knows Bob', edge_count=1)
         )
         svc.durable_queue = MagicMock()
@@ -835,7 +836,7 @@ class TestMemoryServiceRefreshEntitySummary:
             entity_uuid='node-1',
             project_id='dark_factory',
         )
-        service.graphiti.refresh_entity_summary.assert_awaited_once_with('node-1', group_id='dark_factory')
+        injected_backends(service).graphiti.refresh_entity_summary.assert_awaited_once_with('node-1', group_id='dark_factory')
         assert result['uuid'] == 'node-1'
         assert result['edge_count'] == 1
 
@@ -871,13 +872,13 @@ class TestMemoryServiceRefreshEntitySummary:
     @pytest.mark.asyncio
     async def test_resolves_entity_name_to_uuid(self, service):
         """Resolves entity_name to UUID via graphiti.resolve_entity_by_name, then refreshes."""
-        service.graphiti.resolve_entity_by_name = AsyncMock(return_value='node-1')
+        injected_backends(service).graphiti.resolve_entity_by_name = AsyncMock(return_value='node-1')
         result = await service.refresh_entity_summary(
             entity_name='Alice',
             project_id='dark_factory',
         )
-        service.graphiti.resolve_entity_by_name.assert_awaited_once_with('Alice', group_id='dark_factory')
-        service.graphiti.refresh_entity_summary.assert_awaited_once_with('node-1', group_id='dark_factory')
+        injected_backends(service).graphiti.resolve_entity_by_name.assert_awaited_once_with('Alice', group_id='dark_factory')
+        injected_backends(service).graphiti.refresh_entity_summary.assert_awaited_once_with('node-1', group_id='dark_factory')
         assert result['uuid'] == 'node-1'
 
     @pytest.mark.asyncio
@@ -891,19 +892,19 @@ class TestMemoryServiceRefreshEntitySummary:
     @pytest.mark.asyncio
     async def test_prefers_uuid_when_both_provided(self, service):
         """Uses entity_uuid directly and skips resolve when both params are given."""
-        service.graphiti.resolve_entity_by_name = AsyncMock(return_value='other-node')
+        injected_backends(service).graphiti.resolve_entity_by_name = AsyncMock(return_value='other-node')
         await service.refresh_entity_summary(
             entity_uuid='node-1',
             entity_name='Alice',
             project_id='dark_factory',
         )
-        service.graphiti.resolve_entity_by_name.assert_not_awaited()
-        service.graphiti.refresh_entity_summary.assert_awaited_once_with('node-1', group_id='dark_factory')
+        injected_backends(service).graphiti.resolve_entity_by_name.assert_not_awaited()
+        injected_backends(service).graphiti.refresh_entity_summary.assert_awaited_once_with('node-1', group_id='dark_factory')
 
     @pytest.mark.asyncio
     async def test_journal_includes_entity_name_when_used(self, service):
         """Journal params include entity_name when resolution path is taken."""
-        service.graphiti.resolve_entity_by_name = AsyncMock(return_value='node-1')
+        injected_backends(service).graphiti.resolve_entity_by_name = AsyncMock(return_value='node-1')
         mock_journal = service.write_journal
         await service.refresh_entity_summary(
             entity_name='Alice',
@@ -1249,7 +1250,7 @@ class TestMemoryServiceRefreshEntitySummaryJournalFix:
         """When graphiti.refresh_entity_summary raises ValueError, the journal is
         still called (even on failure) and the ValueError propagates to the caller."""
         svc, mock_journal = service_with_journal
-        svc.graphiti.refresh_entity_summary = AsyncMock(
+        injected_backends(svc).graphiti.refresh_entity_summary = AsyncMock(
             side_effect=ValueError('node not found')
         )
 
@@ -1269,7 +1270,7 @@ class TestMemoryServiceRefreshEntitySummaryJournalFix:
         """When graphiti raises, journal is called with success=False and
         a non-empty error string containing the exception message."""
         svc, mock_journal = service_with_journal
-        svc.graphiti.refresh_entity_summary = AsyncMock(
+        injected_backends(svc).graphiti.refresh_entity_summary = AsyncMock(
             side_effect=ValueError('FalkorDB timeout')
         )
 

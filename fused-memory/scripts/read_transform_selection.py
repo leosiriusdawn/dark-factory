@@ -2330,9 +2330,9 @@ async def fetch_production_rankings(
         try:
             bake.drop_collections([collection], qdrant_url=qdrant_url)
             async with maintenance_service(config=config) as (_, memory):
-                await bake.seed_arm(memory.mem0, seeded, concurrency=seed_concurrency)
+                await bake.seed_arm(memory.mem0, seeded, concurrency=seed_concurrency)  # pyright: ignore[reportAttributeAccessIssue]  # debt: task 9208
                 fetched = await bake.fetch_arm(
-                    memory.mem0, seeded, list(production_queries), [], limit=search_limit,
+                    memory.mem0, seeded, list(production_queries), [], limit=search_limit,  # pyright: ignore[reportAttributeAccessIssue]  # debt: task 9208
                 )
         finally:
             bake.drop_collections([collection], qdrant_url=qdrant_url)

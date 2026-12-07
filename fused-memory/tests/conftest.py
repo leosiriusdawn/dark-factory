@@ -658,7 +658,12 @@ def build_memory_service(make_backend):
     ``queue_clock``.  It never calls ``initialize()``.  A test that asserts
     journaling passes a real ``WriteJournal`` over ``tmp_path``, as
     ``tests/test_journaling_integration.py``'s ``write_journal`` fixture does.
+    The service's backends are private: the factory records the two it
+    injected, so ``_injected_backends.injected_backends(service)`` returns them.
     """
+    from _injected_backends import InjectedBackends, record_injected
+
+    from fused_memory.backends.mem0_client import Mem0Backend
     from fused_memory.services.memory_service import MemoryService
     from fused_memory.services.write_journal import WriteJournal
 
@@ -673,16 +678,22 @@ def build_memory_service(make_backend):
         planned_registry=None,
         **optional,
     ) -> MemoryService:
-        return MemoryService(
+        backends = InjectedBackends(
+            graphiti=make_backend(config) if graphiti is None else graphiti,
+            mem0=Mem0Backend(config) if mem0 is None else mem0,
+        )
+        service = MemoryService(
             config,
             write_journal=AsyncMock(spec=WriteJournal) if write_journal is None else write_journal,
             known_projects={} if known_projects is None else known_projects,
-            graphiti=make_backend(config) if graphiti is None else graphiti,
-            mem0=mem0,
+            graphiti=backends.graphiti,
+            mem0=backends.mem0,
             taskmaster=taskmaster,
             planned_registry=planned_registry,
             **optional,
         )
+        record_injected(service, backends)
+        return service
 
     return _factory
 
@@ -881,6 +892,54 @@ def make_fake_maintenance_service():
         async def fake(config_path=None, *, config=None, open_as=None, recon_ledger=None):
             yield mock_cfg, mock_service
 
+        return fake
+
+    return _factory
+
+
+@pytest.fixture
+def stub_maintenance_backends(monkeypatch):
+    """Replace the backend classes maintenance_stores builds with MagicMock classes.
+
+    For a test that replaces the MemoryService class on its home module and
+    hands the factory a stub config the real backends could not be built
+    from. Returns the (GraphitiBackend, Mem0Backend) class doubles.
+    """
+    graphiti_cls, mem0_cls = MagicMock(name='GraphitiBackend'), MagicMock(name='Mem0Backend')
+    monkeypatch.setattr('fused_memory.maintenance._utils.GraphitiBackend', graphiti_cls)
+    monkeypatch.setattr('fused_memory.maintenance._utils.Mem0Backend', mem0_cls)
+    return graphiti_cls, mem0_cls
+
+
+@pytest.fixture
+def make_fake_maintenance_stores():
+    """Factory fixture: callable(mock_cfg, mock_service, *, graphiti=None, mem0=None,
+    write_journal=None) -> a stand-in for ``maintenance_stores``.
+
+    The sibling of make_fake_maintenance_service. The stand-in yields one
+    ``MaintenanceStores`` whatever it is entered with, and exposes it as
+    ``.stores`` so a test can assert on the handles it yielded. Unnamed
+    handles default to MagicMock backends and an ``AsyncMock(spec=WriteJournal)``.
+    """
+    from fused_memory.maintenance._utils import MaintenanceStores
+    from fused_memory.services.write_journal import WriteJournal
+
+    def _factory(mock_cfg, mock_service, *, graphiti=None, mem0=None, write_journal=None):
+        stores = MaintenanceStores(
+            config=mock_cfg,
+            service=mock_service,
+            graphiti=MagicMock() if graphiti is None else graphiti,
+            mem0=MagicMock() if mem0 is None else mem0,
+            write_journal=(
+                AsyncMock(spec=WriteJournal) if write_journal is None else write_journal
+            ),
+        )
+
+        @asynccontextmanager
+        async def fake(config_path=None, *, config=None, open_as=None, recon_ledger=None):
+            yield stores
+
+        fake.stores = stores
         return fake
 
     return _factory

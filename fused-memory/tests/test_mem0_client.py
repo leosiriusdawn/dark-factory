@@ -3499,3 +3499,83 @@ class TestAmbientBaseUrlPrecedenceIsReported:
         hits = [r for r in caplog.records if 'takes precedence' in r.message]
         # One for the llm block, one for the embedder block — not four.
         assert len(hits) == 2, [r.message for r in hits]
+
+
+class TestNearestPoints:
+    """nearest_points is the public ANN read: one query_points on the scope's collection."""
+
+    @staticmethod
+    def _client(points) -> AsyncMock:
+        from qdrant_client.http import models as qmodels
+
+        client = AsyncMock()
+        client.query_points = AsyncMock(return_value=qmodels.QueryResponse(points=points))
+        return client
+
+    @staticmethod
+    def _point(point_id: str, score: float):
+        from qdrant_client.http import models as qmodels
+
+        return qmodels.ScoredPoint(id=point_id, version=0, score=score)
+
+    @pytest.mark.asyncio
+    async def test_queries_the_scope_collection_without_payload(self, backend):
+        a, b = '00000000-0000-0000-0000-00000000000a', '00000000-0000-0000-0000-00000000000b'
+        client = self._client([self._point(a, 0.97), self._point(b, 0.91)])
+        scope = Scope(project_id='dark_factory')
+
+        with patch.object(backend, '_get_async_qdrant', AsyncMock(return_value=client)):
+            hits = await backend.nearest_points(
+                scope, [0.1, 0.2], limit=6, score_threshold=0.9,
+            )
+
+        assert hits == [(a, 0.97), (b, 0.91)]
+        client.query_points.assert_awaited_once_with(
+            collection_name=scope.mem0_collection_name(backend.config.mem0.collection_prefix),
+            query=[0.1, 0.2],
+            limit=6,
+            score_threshold=0.9,
+            query_filter=None,
+            with_payload=False,
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_category_becomes_one_payload_field_condition(self, backend):
+        from qdrant_client.http import models as qmodels
+
+        client = self._client([])
+
+        with patch.object(backend, '_get_async_qdrant', AsyncMock(return_value=client)):
+            await backend.nearest_points(
+                Scope(project_id='dark_factory'), [0.1], limit=3,
+                category='procedural_knowledge',
+            )
+
+        kwargs = client.query_points.call_args.kwargs
+        assert kwargs['score_threshold'] is None
+        assert kwargs['query_filter'] == qmodels.Filter(must=[
+            qmodels.FieldCondition(
+                key='category', match=qmodels.MatchValue(value='procedural_knowledge'),
+            ),
+        ])
+
+    @pytest.mark.asyncio
+    async def test_an_absent_collection_reads_as_no_neighbours(self, backend):
+        client = AsyncMock()
+        client.query_points = AsyncMock(side_effect=missing_collection_404('fused_dark_factory'))
+
+        with patch.object(backend, '_get_async_qdrant', AsyncMock(return_value=client)):
+            hits = await backend.nearest_points(Scope(project_id='dark_factory'), [0.1], limit=3)
+
+        assert hits == []
+
+    @pytest.mark.asyncio
+    async def test_any_other_failure_propagates(self, backend):
+        client = AsyncMock()
+        client.query_points = AsyncMock(side_effect=TimeoutError('too slow'))
+
+        with (
+            patch.object(backend, '_get_async_qdrant', AsyncMock(return_value=client)),
+            pytest.raises(TimeoutError),
+        ):
+            await backend.nearest_points(Scope(project_id='dark_factory'), [0.1], limit=3)

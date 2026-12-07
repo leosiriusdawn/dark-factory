@@ -5723,7 +5723,7 @@ async def run_bake_off(
                         records,
                         claims,
                     )
-                    await seed_arm(memory.mem0, seeded, concurrency=seed_concurrency)
+                    await seed_arm(memory.mem0, seeded, concurrency=seed_concurrency)  # pyright: ignore[reportAttributeAccessIssue]  # debt: task 9208
                     # Fetched HERE rather than inside `run_arm` only when the cache is
                     # being written, so the unflagged path is byte-for-byte the run it
                     # always was.  The rankings handed to `run_arm` are the same
@@ -5745,12 +5745,12 @@ async def run_bake_off(
                     fetched: dict[str, dict[str, list[ScoredHit]]] | None = None
                     if capture:
                         fetched = await fetch_arm(
-                            memory.mem0, seeded, queries, probes, limit=limit,
+                            memory.mem0, seeded, queries, probes, limit=limit,  # pyright: ignore[reportAttributeAccessIssue]  # debt: task 9208
                         )
                         fetched_by_shape[shape] = fetched
                         records_by_shape[shape] = records
                     arms.update(await run_arm(
-                        memory.mem0, seeded, queries=queries, probes=probes,
+                        memory.mem0, seeded, queries=queries, probes=probes,  # pyright: ignore[reportAttributeAccessIssue]  # debt: task 9208
                         limit=limit, estimator=estimator,
                         guard_threshold=guard_threshold, fetched=fetched,
                     ))
@@ -5786,9 +5786,9 @@ async def run_bake_off(
                         injected,
                         claims,
                     )
-                    await seed_arm(memory.mem0, seeded_pass, concurrency=seed_concurrency)
+                    await seed_arm(memory.mem0, seeded_pass, concurrency=seed_concurrency)  # pyright: ignore[reportAttributeAccessIssue]  # debt: task 9208
                     injected_fetched = await fetch_arm(
-                        memory.mem0, seeded_pass, queries, probes, limit=limit,
+                        memory.mem0, seeded_pass, queries, probes, limit=limit,  # pyright: ignore[reportAttributeAccessIssue]  # debt: task 9208
                     )
                     fetched_by_shape[key] = injected_fetched
                     records_by_shape[key] = injected

@@ -64,11 +64,10 @@ pytestmark = pytest.mark.medium
 
 def _make_memory_service() -> MagicMock:
     """MagicMock memory_service with an AsyncMock
-    .graphiti.enumerate_all_valid_edges and .update_edge (mirrors
+    .enumerate_valid_edges and .update_edge (mirrors
     test_stale_status_snapshot_edge_sweep.py's _make_memory_service)."""
     memory_service = MagicMock()
-    memory_service.graphiti = MagicMock()
-    memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+    memory_service.enumerate_valid_edges = AsyncMock(
         return_value=({}, complete_paged_read()),
     )
     memory_service.update_edge = AsyncMock()
@@ -515,7 +514,7 @@ class TestReadLiveOverrideState:
 
 class TestSweepStalePriorityOverrideEdgesCore:
     """sweep_stale_priority_override_edges enumerates valid edges via
-    memory_service.graphiti.enumerate_all_valid_edges, reads live override state
+    memory_service.enumerate_valid_edges, reads live override state
     via
     the injected read_live, and invalidates only the edges
     select_stale_priority_override_edges identifies as stale.
@@ -540,7 +539,7 @@ class TestSweepStalePriorityOverrideEdgesCore:
             'fact': "Set priority override for task 999: {'boost_tier': 'high'}",
             'name': '',
         }
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [stale_edge, healthy_edge]},
                 complete_paged_read(rows_seen=2),
@@ -625,7 +624,7 @@ class TestSweepStalePriorityOverrideEdgesGuards:
             'enumeration_complete': None,
             'enumeration_incomplete_kind': None,
         }
-        memory_service.graphiti.enumerate_all_valid_edges.assert_not_awaited()
+        memory_service.enumerate_valid_edges.assert_not_awaited()
         read_live.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -635,7 +634,7 @@ class TestSweepStalePriorityOverrideEdgesGuards:
         """enumerate_all_valid_edges raises -> all-zero stats except errors=1, no
         raise, read_live/update_edge not awaited."""
         memory_service = _make_memory_service()
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             side_effect=RuntimeError('transient read timeout'),
         )
         read_live = AsyncMock()
@@ -664,7 +663,7 @@ class TestSweepStalePriorityOverrideEdgesGuards:
         read_live never awaited and invalidated == 0."""
         memory_service = _make_memory_service()
         non_candidate = {'uuid': 'edge-x', 'fact': 'Task 5 is done', 'name': ''}
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [non_candidate]},
                 complete_paged_read(rows_seen=1),
@@ -695,7 +694,7 @@ class TestSweepStalePriorityOverrideEdgesBestEffort:
         """read_live raises -> best-effort no-op: errors tallied, no
         update_edge attempted, no raise."""
         memory_service = _make_memory_service()
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [_boost_fact_edge('edge-c', 5166)]},
                 complete_paged_read(rows_seen=1),
@@ -728,7 +727,7 @@ class TestSweepStalePriorityOverrideEdgesBestEffort:
         still attempted. Only the successful one counts as invalidated, the
         failure counts as an error."""
         memory_service = _make_memory_service()
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {
                     'entity-a': [
@@ -767,7 +766,7 @@ class TestSweepStalePriorityOverrideEdgesBestEffort:
         """asyncio.CancelledError raised from update_edge must propagate — it
         is never swallowed as a best-effort error."""
         memory_service = _make_memory_service()
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=(
                 {'entity-a': [_boost_fact_edge('edge-stale', 5166)]},
                 complete_paged_read(rows_seen=1),
@@ -844,7 +843,7 @@ class TestSweepStalePriorityOverrideEdgesEnumerationCompleteness:
     def _memory_reading(paged) -> MagicMock:
         """A memory service whose enumeration returns one stale edge + *paged*."""
         memory_service = _make_memory_service()
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             return_value=({'entity-a': [_boost_fact_edge('edge-stale', 5166)]}, paged),
         )
         return memory_service
@@ -968,13 +967,13 @@ class TestSweepStalePriorityOverrideEdgesEnumerationCompleteness:
             f'The short-circuit is not an error — that is what distinguishes it '
             f'from a failed read, got {stats!r}'
         )
-        memory_service.graphiti.enumerate_all_valid_edges.assert_not_awaited()
+        memory_service.enumerate_valid_edges.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_transport_failure_observes_no_corpus(self):
         """The read itself raised -> also UNKNOWN, distinguished by ``errors``."""
         memory_service = _make_memory_service()
-        memory_service.graphiti.enumerate_all_valid_edges = AsyncMock(
+        memory_service.enumerate_valid_edges = AsyncMock(
             side_effect=RuntimeError('transient read timeout'),
         )
 

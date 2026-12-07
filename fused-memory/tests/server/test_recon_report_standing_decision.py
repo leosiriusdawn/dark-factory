@@ -62,7 +62,7 @@ async def env(tmp_path):
     service.get_memory_by_id = AsyncMock(return_value=None)
     service.get_memories_by_metadata = AsyncMock(return_value=[])
     service.add_memory = AsyncMock(return_value=AddMemoryResponse(memory_ids=['mirror-id']))
-    service.graphiti.get_valid_edges_for_node = AsyncMock(
+    service.valid_edges_for_node = AsyncMock(
         return_value=[{'uuid': 'e1'}, {'uuid': 'e2'}]
     )
     state = ReconReportState(ttl_seconds=300, clock=lambda: 0.0, memory_service=service)
@@ -173,7 +173,7 @@ class TestWriteEntityStandingDecisionTool:
         service.add_memory = AsyncMock(
             return_value=AddMemoryResponse(memory_ids=['mirror-id'])
         )
-        service.graphiti.get_valid_edges_for_node = AsyncMock(
+        service.valid_edges_for_node = AsyncMock(
             return_value=[{'uuid': 'e1'}, {'uuid': 'e2'}]
         )
         state = ReconReportState(ttl_seconds=300, clock=lambda: 0.0, memory_service=service)

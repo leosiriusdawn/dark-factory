@@ -16,6 +16,7 @@ import pytest
 import pytest_asyncio
 from _fm_helpers import durable_queue_worker_tasks, mock_memory_backends, seed_queue_store
 from _fm_polling import poll_until, poll_until_stable
+from _injected_backends import injected_backends
 from _queued_write_fixtures import envelope, episode_write
 from shared.project_layout import escalation_queue_dir
 from shared.testing_timeout_headroom import UNDER_LOAD_HEADROOM_FACTOR
@@ -52,7 +53,7 @@ async def test_initialize_opens_the_queue_and_starts_no_worker(service, mock_con
     counts = await poll_until_stable(lambda: _counts(service), settle=0.3)
     assert counts == {'pending': 3}
     assert durable_queue_worker_tasks() == []
-    service.graphiti.add_episode.assert_not_awaited()
+    injected_backends(service).graphiti.add_episode.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -72,12 +73,12 @@ async def test_writes_before_start_wait_and_drain_at_start(service, mock_config)
     counts = await poll_until_stable(lambda: _counts(service), settle=0.3)
     assert counts == {'pending': 2}
     assert durable_queue_worker_tasks() == []
-    service.graphiti.add_episode.assert_not_awaited()
+    injected_backends(service).graphiti.add_episode.assert_not_awaited()
 
     await service.start()
 
     await poll_until(lambda: _all_completed(service, 2))
-    assert service.graphiti.add_episode.await_count == 2
+    assert injected_backends(service).graphiti.add_episode.await_count == 2
 
 
 async def _all_completed(service, rows: int) -> bool:
@@ -186,7 +187,7 @@ async def test_constructed_known_projects_reach_the_dead_letter_alarm(
     svc = build_memory_service(
         mock_config, known_projects={'proj_x': str(root)}, **mock_memory_backends(),
     )
-    svc.graphiti.add_episode = AsyncMock(side_effect=RuntimeError('always fails'))
+    injected_backends(svc).graphiti.add_episode = AsyncMock(side_effect=RuntimeError('always fails'))
     try:
         await svc.initialize()
         await svc.start()

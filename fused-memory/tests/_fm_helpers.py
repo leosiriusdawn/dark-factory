@@ -205,7 +205,7 @@ class MockAddEpisodeResult:
 def install_identity_mocks(mock_graphiti: MagicMock) -> None:
     """Stub GraphitiBackend's write-time-identity primitives (task 2198/α) onto a mock.
 
-    MemoryService's identity mutators hold ``self.graphiti.identity_lock(...)``.
+    MemoryService's identity mutators hold its graphiti backend's ``identity_lock(...)``.
     On a bare ``MagicMock`` that hold is a mock that serializes nothing, so a
     test of the lock would pass vacuously. Call this immediately after
     constructing such a mock (before returning it from a fixture) to install:
@@ -223,7 +223,7 @@ def install_identity_mocks(mock_graphiti: MagicMock) -> None:
         resolve/collapse behavior override this per-test.
 
     Args:
-        mock_graphiti: The ``MagicMock()`` standing in for ``svc.graphiti``.
+        mock_graphiti: The ``MagicMock()`` a test injects as the service's ``graphiti=``.
             Mutated in place; nothing is returned.
     """
     locks: dict[str, asyncio.Lock] = {}
@@ -338,6 +338,30 @@ def extract_params(call_args: Any) -> dict:
     if len(call_args.args) > 1:
         return call_args.args[1]
     return call_args.kwargs.get('params', {})
+
+
+def detach_deleted_uuids(graph: Any) -> list[str]:
+    """The uuid of every DETACH DELETE write a raw graph double received, in order."""
+    return [
+        str(extract_params(call)['uuid'])
+        for call in graph.query.await_args_list
+        if 'DETACH DELETE' in extract_cypher(call)
+    ]
+
+
+def log_detach_deletes(graph: Any, call_order: list[str], label: str = 'delete') -> None:
+    """Append ``label`` to ``call_order`` each time ``graph`` receives a DETACH DELETE write.
+
+    ``graph`` is a ``make_graph_mock`` double; its existing answers are kept.
+    """
+    respond = graph.query.side_effect
+
+    def _logging(cypher: Any = '', params: Any = None, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(cypher, str) and 'DETACH DELETE' in cypher:
+            call_order.append(label)
+        return respond(cypher, params, *args, **kwargs)
+
+    graph.query.side_effect = _logging
 
 
 # ---------------------------------------------------------------------------
@@ -1059,9 +1083,10 @@ def mock_memory_backends() -> dict[str, MagicMock]:
     real DurableWriteQueue against it: a backend that grows a new method is
     taught about here once. Pass the result to the constructor
     (``build_memory_service(cfg, **mock_memory_backends())``) so every
-    collaborator built at construction sees the same doubles; callers
-    override individual stubs (for example ``svc.mem0.add.side_effect``) on
-    the injected doubles afterwards.
+    collaborator built at construction sees the same doubles.  The service's
+    backends are private, so callers override individual stubs afterwards on
+    the doubles themselves: the dict they kept, or
+    ``_injected_backends.injected_backends(svc)``.
     """
     graphiti = MagicMock()
     graphiti.initialize = AsyncMock()
@@ -1088,8 +1113,8 @@ def mock_search_backends() -> dict[str, MagicMock]:
     Returned as ``graphiti=``/``mem0=`` constructor keywords: the shared
     definition of a MemoryService driven through its public ``search`` seam,
     so a read the search path grows is taught about here once. Callers seed
-    the hits under test (for example ``svc.mem0.search``) on the injected
-    doubles afterwards.
+    the hits under test on the doubles themselves: the dict they kept, or
+    ``_injected_backends.injected_backends(svc)``.
     """
     graphiti = MagicMock()
     graphiti.search = AsyncMock(return_value=[])
