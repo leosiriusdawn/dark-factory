@@ -259,6 +259,39 @@ class TestMigrateApply:
         assert report.seconds == chunk * report.chunks
         assert report.rows_per_second == round(report.rows_moved / (chunk * report.chunks), 1)
 
+    def test_the_chunk_and_lock_figures_are_the_mean_and_max_over_chunks(self, journal):
+        outside = 2.0
+        commits_seen: list[str] = []
+
+        def seconds_at(statement: str) -> float:
+            if statement == 'COMMIT':
+                commits_seen.append(statement)
+                return float(len(commits_seen))
+            if statement == 'PRAGMA wal_checkpoint(PASSIVE)':
+                return outside
+            return 0.0
+
+        report = _migrate_on_clock(journal, seconds_at)
+
+        n = report.chunks
+        assert n > 1
+        assert report.max_lock_seconds == n
+        assert report.mean_lock_seconds == round((n + 1) / 2, 3)
+        assert report.max_chunk_seconds == n + outside
+        assert report.mean_chunk_seconds == round((n + 1) / 2 + outside, 3)
+
+    def test_chunks_that_take_no_measurable_time_report_zero_figures(self, journal):
+        report = _migrate_on_clock(journal, lambda statement: 0.0)
+
+        assert report.chunks > 1
+        assert report.remaining is None
+        assert report.rows_moved == sum(1 for row in _history_rows() if _is_count_only(row))
+        assert (
+            report.seconds, report.rows_per_second, report.setup_seconds,
+            report.mean_chunk_seconds, report.max_chunk_seconds,
+            report.mean_lock_seconds, report.max_lock_seconds,
+        ) == (0.0,) * 7
+
 
 class TestTheWriteLockHold:
     """What happens before BEGIN, inside the lock, and after COMMIT, seen through
