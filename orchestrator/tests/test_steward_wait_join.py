@@ -1,0 +1,301 @@
+"""A steward wait that gives up must never resume beside a live steward (task 12346, reify 10154).
+
+``_mark_blocked`` files an L0, starts the steward and waits a grace period for
+its outcome.  When that grace expired mid-invocation, the workflow used to
+synthesize an interruption, dismiss the L0 and snapshot the branch tip for the
+merge retry while the steward kept running in the same worktree; its fix landed
+minutes later, after the retry had already resumed from the stale tip.  These
+tests drive the real ``_mark_blocked`` with a real worktree and a real
+``EscalationQueue``.  The fake steward commits its fix only when the test
+releases it, so the incident's ordering is set by events, not by timing.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+from pathlib import Path
+
+import pytest
+from _dispatch_base_scene import commit_file
+from _git_fixtures import seed_repo
+from _workflow_helpers import (
+    GIT_REPO_SEED,
+    AgentStub,
+    FakeScheduler,
+    _build_workflow_with_escalation,
+    _config,
+    _make_git_ops,
+)
+from escalation.models import Escalation
+from escalation.queue import EscalationQueue
+
+from orchestrator.config import TimeoutsConfig, UnblockAutoConfig
+from orchestrator.scheduler import TaskAssignment
+from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
+from orchestrator.workflow_types import (
+    PublishedStewardOutcome,
+    StewardInterrupted,
+    StewardResolved,
+    StewardWait,
+)
+
+pytestmark = pytest.mark.medium
+
+TASK_ID = '42'
+GRACE = 0.05
+EXTENSION = 30.0
+BOUND = 10
+
+
+@pytest.fixture
+def git_repo(tmp_path: Path) -> Path:
+    return seed_repo(tmp_path / 'repo', GIT_REPO_SEED)
+
+
+@pytest.fixture
+def task_assignment() -> TaskAssignment:
+    return TaskAssignment(
+        task_id=TASK_ID,
+        task={
+            'id': TASK_ID,
+            'title': 'X',
+            'description': 'Y',
+            'status': 'pending',
+            'metadata': {'files': ['lib']},
+            'dependencies': [],
+        },
+        modules=['lib'],
+    )
+
+
+def _gated_steward_class(queue: EscalationQueue) -> type:
+    """A steward class that holds the pending L0 until the test releases it.
+
+    ``start()`` takes the oldest pending L0 in hand.  Once the class-level
+    ``release`` is set, its work commits a fix in the worktree, resolves the L0 and publishes
+    ``StewardResolved`` tagged with it, as ``TaskSteward`` does.  Reading
+    ``escalation_in_hand`` sets the class-level ``asked``, which is how a test observes the
+    workflow consulting the steward.
+
+    The class is itself the ``steward_factory``; every built instance lands in
+    ``instances``, so teardown can stop them without reaching into the workflow.
+    """
+
+    class _GatedSteward:
+        instances: list[_GatedSteward] = []
+        release = asyncio.Event()
+        asked = asyncio.Event()
+
+        def __init__(self, wt_path: Path, cfg_dir: Path | None) -> None:
+            self.worktree = wt_path
+            self.in_hand_id: str | None = None
+            self.fix_sha: str | None = None
+            self.stopped = False
+            self._outcome_channel: asyncio.Queue[PublishedStewardOutcome] | None = None
+            self._work: asyncio.Task | None = None
+            _GatedSteward.instances.append(self)
+
+        @property
+        def escalation_in_hand(self) -> str | None:
+            self.asked.set()
+            return self.in_hand_id
+
+        def set_outcome_channel(self, channel) -> None:
+            self._outcome_channel = channel
+
+        def set_wip_probe(self, probe) -> None:
+            pass
+
+        async def start(self) -> None:
+            pending = queue.get_by_task(TASK_ID, status='pending', level=0)
+            if pending:
+                self.in_hand_id = pending[0].id
+                self._work = asyncio.create_task(self._fix(pending[0].id))
+
+        async def _fix(self, esc_id: str) -> None:
+            await self.release.wait()
+            self.fix_sha = commit_file(
+                self.worktree, 'steward_fix.txt', 'fixed\n', 'steward fix',
+            )
+            queue.resolve(esc_id, 'fixed by the steward', resolved_by='fake-steward')
+            assert self._outcome_channel is not None
+            self._outcome_channel.put_nowait(
+                PublishedStewardOutcome(esc_id, StewardResolved('fixed by the steward')),
+            )
+            self.in_hand_id = None
+
+        @property
+        def work_finished(self) -> bool:
+            return self._work is None or self._work.done()
+
+        async def stop(self) -> None:
+            self.stopped = True
+            if self._work is not None:
+                self._work.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._work
+
+    return _GatedSteward
+
+
+async def _build_workflow(
+    git_repo: Path,
+    assignment: TaskAssignment,
+    queue: EscalationQueue,
+    steward_factory: type,
+    tmp_path: Path,
+    *,
+    grace: float,
+    extension: float,
+) -> tuple[TaskWorkflow, FakeScheduler, str]:
+    """The workflow, its scheduler and the branch tip: one commit beyond main."""
+    config = _config(
+        git_repo,
+        steward_completion_timeout=grace,
+        timeouts=TimeoutsConfig(steward=extension),
+        unblock_auto=UnblockAutoConfig(enabled=False),
+    )
+    git_ops = _make_git_ops(git_repo)
+    workflow, scheduler, _queue = _build_workflow_with_escalation(
+        config, git_ops, assignment, AgentStub(), tmp_path,
+        spawn_merge_worker=False,
+        steward_factory=steward_factory,
+        queue=queue,
+    )
+    workflow.worktree = (await git_ops.create_worktree(TASK_ID)).path
+    tip = commit_file(workflow.worktree, 'work.txt', 'work\n', 'task work')
+    return workflow, scheduler, tip
+
+
+def _submit_l0(queue: EscalationQueue) -> Escalation:
+    esc = Escalation(
+        id=queue.make_id(TASK_ID),
+        task_id=TASK_ID,
+        agent_role='orchestrator',
+        severity='blocking',
+        category='task_failure',
+        summary='post-merge verify red',
+    )
+    queue.submit(esc)
+    return esc
+
+
+def _merge_retry_branch_head(scheduler: FakeScheduler) -> str:
+    [stamp] = [
+        metadata['merge_retry_pending']
+        for task_id, metadata in scheduler.update_task_calls
+        if task_id == TASK_ID and isinstance(metadata, dict)
+        and 'merge_retry_pending' in metadata
+    ]
+    return stamp['branch_head']
+
+
+async def _stop_all(steward_cls: type) -> None:
+    for steward in steward_cls.instances:
+        await steward.stop()
+
+
+@pytest.mark.asyncio
+class TestAdjudicationWaitJoinsAStewardMidInvocation:
+
+    async def test_late_steward_commit_after_the_grace_is_what_the_merge_retry_resumes_from(
+        self, git_repo, task_assignment, tmp_path,
+    ):
+        queue = EscalationQueue(tmp_path / 'queue')
+        steward_cls = _gated_steward_class(queue)
+        workflow, scheduler, stale_tip = await _build_workflow(
+            git_repo, task_assignment, queue, steward_cls, tmp_path,
+            grace=GRACE, extension=EXTENSION,
+        )
+
+        async def _scene() -> WorkflowOutcome:
+            mark = asyncio.create_task(
+                workflow._mark_blocked('post-merge verify red', merge_phase=True),
+            )
+            asked = asyncio.create_task(steward_cls.asked.wait())
+            await asyncio.wait({mark, asked}, return_when=asyncio.FIRST_COMPLETED)
+            asked.cancel()
+            steward_cls.release.set()
+            return await mark
+
+        try:
+            outcome = await asyncio.wait_for(_scene(), BOUND)
+            [fake] = steward_cls.instances
+            in_hand_at_return = fake.in_hand_id
+        finally:
+            await _stop_all(steward_cls)
+
+        assert outcome == WorkflowOutcome.REQUEUED
+        [l0] = queue.get_by_task(TASK_ID, level=0)
+        assert (l0.status, l0.resolved_by) == ('resolved', 'fake-steward'), (
+            'the steward resolved its L0; a grace expiry must not dismiss it '
+            f'from under the live steward (status={l0.status!r}, '
+            f'resolved_by={l0.resolved_by!r})'
+        )
+        assert fake.fix_sha is not None
+        assert _merge_retry_branch_head(scheduler) == fake.fix_sha != stale_tip, (
+            'the merge retry must resume from the steward\'s fix, not the tip '
+            'it had before the steward committed'
+        )
+        assert in_hand_at_return is None
+
+
+@pytest.mark.asyncio
+class TestDrainGraceWait:
+
+    async def test_drain_grace_wait_neither_extends_nor_stops_the_steward(
+        self, git_repo, task_assignment, tmp_path,
+    ):
+        queue = EscalationQueue(tmp_path / 'queue')
+        steward_cls = _gated_steward_class(queue)
+        workflow, _scheduler, _tip = await _build_workflow(
+            git_repo, task_assignment, queue, steward_cls, tmp_path,
+            grace=GRACE, extension=EXTENSION,
+        )
+        _submit_l0(queue)
+
+        try:
+            await workflow._ensure_steward_started()
+            [fake] = steward_cls.instances
+            assert fake.in_hand_id is not None, 'precondition: the L0 is in hand'
+            outcome = await asyncio.wait_for(
+                workflow._await_steward_completion(
+                    escalation_id=None, wait=StewardWait.DRAIN_GRACE,
+                ),
+                BOUND,
+            )
+            stopped, asked = fake.stopped, steward_cls.asked.is_set()
+        finally:
+            await _stop_all(steward_cls)
+
+        assert isinstance(outcome, StewardInterrupted)
+        assert outcome.reason == 'timeout'
+        assert not stopped, 'the drain grace leaves the steward to teardown'
+        assert not asked, 'the drain grace must not extend on an in-hand record'
+
+    async def test_drain_grace_wait_skips_when_no_steward_work_is_outstanding(
+        self, git_repo, task_assignment, tmp_path,
+    ):
+        queue = EscalationQueue(tmp_path / 'queue')
+        steward_cls = _gated_steward_class(queue)
+        long_grace = 4 * BOUND
+        workflow, _scheduler, _tip = await _build_workflow(
+            git_repo, task_assignment, queue, steward_cls, tmp_path,
+            grace=long_grace, extension=long_grace,
+        )
+        esc = _submit_l0(queue)
+
+        try:
+            await workflow._ensure_steward_started()
+            queue.resolve(esc.id, 'closed elsewhere', resolved_by='human')
+            outcome = await asyncio.wait_for(
+                workflow._await_steward_completion(
+                    escalation_id=None, wait=StewardWait.DRAIN_GRACE,
+                ),
+                BOUND,
+            )
+        finally:
+            await _stop_all(steward_cls)
+
+        assert outcome == StewardInterrupted('timeout', wip_commits_present=False)
