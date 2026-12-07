@@ -47,8 +47,7 @@ from fused_memory.server.near_duplicate_guard import (
 )
 from fused_memory.server.tools import create_mcp_server
 
-# Reads the shipped fused-memory/config/config.yaml (TestCancelChildrenEnforceLeaf).
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+pytestmark = pytest.mark.medium
 
 
 def _edit_yaml(path: Path, dotted_leaf: str, value: Any) -> None:
@@ -1572,21 +1571,13 @@ class TestOverlayReloadNeverHalfApplies:
         assert svc.config == before
 
 
-_TRACKED_CONFIG = Path(__file__).resolve().parents[1] / 'config' / 'config.yaml'
-"""The shipped fused-memory config, which _pin_config_path otherwise hides from a test."""
-
-
 class TestCancelChildrenEnforceLeaf:
     """The cancel-children gate's observe/enforce flag (plans/cancel-with-children-prd.md §4.14).
 
-    ζ (task 8147) flipped it on in the tracked YAML; it is green-tier so a running server
-    takes the flip on reload rather than waiting for the next redeploy.
+    ζ (task 8147) flipped it on in the tracked YAML, pinned by
+    tests/test_shipped_cancel_children_config.py; it is green-tier so a running server takes
+    the flip on reload rather than waiting for the next redeploy.
     """
-
-    def test_tracked_yaml_ships_enforce_mode(self, monkeypatch):
-        monkeypatch.setenv('CONFIG_PATH', str(_TRACKED_CONFIG))
-
-        assert FusedMemoryConfig().cancel_children.enforce is True
 
     @pytest.mark.usefixtures('code_default_config')
     def test_schema_default_is_observe_mode(self):
@@ -1594,7 +1585,6 @@ class TestCancelChildrenEnforceLeaf:
 
     def test_flip_is_applied_in_place_on_the_held_submodel(self):
         live = FusedMemoryConfig()
-        object.__setattr__(live.cancel_children, 'enforce', False)
         held = live.cancel_children
         fresh = FusedMemoryConfig()
         object.__setattr__(fresh.cancel_children, 'enforce', True)

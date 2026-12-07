@@ -164,7 +164,7 @@ async def test_a_compliant_cancel_through_the_tool_leaves_nothing_for_the_backst
     assert stack.pending_escalations() == []
 
 
-# Rows 1 and 27: a bare cancel under enforcement is refused, so there is nothing to sweep.
+# Row 27: a bare cancel under enforcement is refused, so there is nothing to sweep.
 
 
 @pytest.mark.asyncio
