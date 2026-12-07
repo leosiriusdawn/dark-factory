@@ -186,7 +186,7 @@ class _InFlightEntry:
         self.waiters.clear()
 
     def has_workflow_waiter(self) -> bool:
-        """A TaskWorkflow waits, attached, on this entry; still answerable after the registry released the slot."""
+        """A TaskWorkflow waits, attached, on this entry; answerable after the acquire-time release pops the slot, not after :meth:`release_waiters` clears it."""
         return any(w.source == 'workflow' for w in self.waiters)
 
     def absorbed_request_ids(self) -> tuple[str, ...]:
