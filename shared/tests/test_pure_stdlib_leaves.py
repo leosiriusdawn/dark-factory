@@ -140,6 +140,7 @@ PURE_STDLIB_LEAVES = (
     'testing_virtual_clock',
     'timestamps',
     'transcript_archive',
+    'transcript_fields',
     'verify_admission',
     'verify_scope_tag',
     'watchdog_bounds',

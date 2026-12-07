@@ -13,7 +13,8 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from shared.agentic_turns import SYNTHETIC_MODEL_SENTINEL, count_agentic_turns
+from shared.agentic_turns import count_agentic_turns, describe_uncountable_record
+from shared.transcript_fields import SYNTHETIC_MODEL_SENTINEL
 
 SPAWNED_AT = datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
 
@@ -105,6 +106,22 @@ class TestCountsDistinctApiMessages:
         assert count_agentic_turns([], since=SPAWNED_AT) == 0
 
 
+class TestReadsBothTranscriptNestings:
+    """The ``record_field`` rule every transcript reader shares: a flat
+    ``record[key]`` stands in for ``record['message'][key]``."""
+
+    def test_a_flat_record_counts_like_a_nested_one(self):
+        records = [
+            {'type': 'assistant', 'timestamp': _stamp(1), 'id': 'msg_1', 'model': 'claude-opus-5'},
+            _assistant('msg_2', 2, {'type': 'text', 'text': 'nested'}),
+        ]
+        assert count_agentic_turns(records, since=SPAWNED_AT) == 2
+
+    def test_a_flat_synthetic_record_never_counts(self):
+        records = [{'type': 'assistant', 'model': SYNTHETIC_MODEL_SENTINEL, 'content': []}]
+        assert count_agentic_turns(records, since=SPAWNED_AT) == 0
+
+
 class TestOnlyThisProcessCounts:
     def test_records_before_since_belong_to_an_earlier_process(self):
         """A resumed session appends to its transcript; the cap is per process."""
@@ -154,6 +171,51 @@ class TestUnknownIsNoneNeverAGuess:
         record = _assistant('msg_1', 1, {'type': 'text', 'text': 'naive ts'})
         record['timestamp'] = '2026-12-07T12:00:01'
         assert count_agentic_turns([record], since=SPAWNED_AT) is None
+
+    def test_assistant_record_whose_message_is_not_a_mapping(self):
+        records = [{'type': 'assistant', 'timestamp': _stamp(1), 'message': 'oops'}]
+        assert count_agentic_turns(records, since=SPAWNED_AT) is None
+
+    def test_assistant_record_without_a_message(self):
+        records = [{'type': 'assistant', 'timestamp': _stamp(1)}]
+        assert count_agentic_turns(records, since=SPAWNED_AT) is None
+
+    def test_an_id_less_record_before_since_still_leaves_it_unknown(self):
+        """Its message could continue past *since*, so leaving it out could
+        count that message as this process's: deliberately unknown."""
+        records = [
+            _assistant(None, -10, {'type': 'text', 'text': 'earlier process, no id'}),
+            _assistant('msg_new', 1, {'type': 'text', 'text': 'this process'}),
+        ]
+        assert count_agentic_turns(records, since=SPAWNED_AT) is None
+
+
+class TestDescribeUncountableRecord:
+    def test_none_when_every_record_is_countable(self):
+        records = [
+            _assistant('msg_1', 1, _tool_use('t1')),
+            _tool_result('t1', 2),
+            _synthetic('No response requested.'),
+        ]
+        assert describe_uncountable_record(records) is None
+
+    def test_names_the_records_position_and_keys_never_its_values(self):
+        records = [
+            _assistant('msg_1', 1, {'type': 'text', 'text': 'fine'}),
+            _assistant(None, 2, {'type': 'text', 'text': 'SECRET-CONTENT'}),
+        ]
+        description = describe_uncountable_record(records)
+        assert description is not None
+        assert 'assistant record 1' in description
+        assert "'content'" in description
+        assert 'SECRET-CONTENT' not in description
+
+    def test_names_a_message_that_is_not_a_mapping_by_its_type(self):
+        records = [{'type': 'assistant', 'timestamp': _stamp(1), 'message': 'oops'}]
+        description = describe_uncountable_record(records)
+        assert description is not None
+        assert 'message str' in description
+        assert 'oops' not in description
 
 
 class TestSinceMustBeTimezoneAware:

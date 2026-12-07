@@ -17,9 +17,9 @@ from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Se
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Any, Protocol, TypeGuard, TypeVar
+from typing import IO, TYPE_CHECKING, Any, Protocol, TypeGuard
 
-from shared.agentic_turns import SYNTHETIC_MODEL_SENTINEL, count_agentic_turns
+from shared.agentic_turns import count_agentic_turns, describe_uncountable_record
 from shared.claude_endpoint import ClaudeEndpoint
 from shared.claude_executable import ClaudeLaunchSurface, claude_executable, override_var
 from shared.cost_store import CapReason
@@ -37,6 +37,12 @@ from shared.secret_env import (
     is_secret_env_name,
 )
 from shared.spawn_temp_files import MCP_CONFIG_TEMP_NAME, SYSPROMPT_TEMP_NAME
+from shared.transcript_fields import (
+    SYNTHETIC_MODEL_SENTINEL,
+    is_list,
+    is_non_empty_str,
+    record_field,
+)
 from shared.vllm_bridge_route import BridgeSettings, bridge_upstream
 from shared.watchdog_bounds import (
     KillRegime,
@@ -645,6 +651,24 @@ def _assistant_turn_count(records: list[dict]) -> int:
     return sum(1 for r in records if _is_assistant_turn(r))
 
 
+def _agentic_turns_or_warn(
+    records: list[dict], *, since: datetime, session_id: str | None
+) -> int | None:
+    """``count_agentic_turns`` over *records*, logging a WARNING when it is unknown.
+
+    Every consumer drops an unknown count silently (the cap-kill turn fallback
+    and turn-cap saturation both skip it), so a CLI record-format change that
+    leaves every count unknown is loud only here.
+    """
+    agentic_turns = count_agentic_turns(records, since=since)
+    if agentic_turns is None:
+        logger.warning(
+            f'agentic_turns unknown for session {session_id}: '
+            f'{describe_uncountable_record(records)}'
+        )
+    return agentic_turns
+
+
 def note_unreadable_transcript(
     elapsed_secs: float,
     *,
@@ -838,48 +862,12 @@ def _is_usable_token(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and len(value) >= _MIN_BG_TOKEN_LEN
 
 
-_FieldT = TypeVar('_FieldT')
-
-
-def _record_field(
-    record: object,
-    key: str,
-    accepts: Callable[[object], TypeGuard[_FieldT]],
-) -> _FieldT | None:
-    """Return *record*'s *key* field, tolerating both transcript nestings.
-
-    The real CLI shape nests fields under ``record['message'][key]``; a flat
-    ``record[key]`` is also accepted (older records and the ``nested=False``
-    half of the detectors' parametrized fixtures).  The nested value wins when
-    *accepts* it, else the flat one; anything else — a non-dict record, a
-    missing key, a value *accepts* rejects — yields None rather than raising.
-
-    SOLE expression of that tolerance rule (task 3639): ``_content_blocks`` and
-    ``detect_transcript_model_id`` both route through here, so a future CLI
-    nesting change is a one-line fix in one place.
-    """
-    if not isinstance(record, dict):
-        return None
-    message = record.get('message')
-    if isinstance(message, dict) and accepts(nested := message.get(key)):
-        return nested
-    flat = record.get(key)
-    return flat if accepts(flat) else None
-
-
-def _is_list(value: object) -> TypeGuard[list]:
-    return isinstance(value, list)
-
-
-def _is_non_empty_str(value: object) -> TypeGuard[str]:
-    return isinstance(value, str) and bool(value)
-
-
 def _content_blocks(record: object) -> list:
-    """Return *record*'s content blocks (via ``_record_field``), or an empty
-    list when it carries none.  Shared by ``_iter_result_texts`` and
+    """Return *record*'s content blocks (via
+    ``shared.transcript_fields.record_field``), or an empty list when it
+    carries none.  Shared by ``_iter_result_texts`` and
     ``detect_ended_awaiting_background``'s event walk."""
-    return _record_field(record, 'content', _is_list) or []
+    return record_field(record, 'content', is_list) or []
 
 
 def _iter_result_texts(record: dict):
@@ -1034,7 +1022,7 @@ def _delivered_notification_texts(record: dict) -> list[str] | None:
         origin = record.get('origin')
         if not (isinstance(origin, dict) and origin.get('kind') == _TASK_NOTIFICATION):
             return None
-        text = _record_field(record, 'content', _is_non_empty_str)
+        text = record_field(record, 'content', is_non_empty_str)
         if text is not None:
             return [text]
         return [
@@ -1257,9 +1245,10 @@ def detect_ended_awaiting_background(records: list[dict]) -> bool:
 def detect_transcript_model_id(records: list[dict]) -> str | None:
     """Return the exact model id the CLI actually served, from *records*.
 
-    Reads the non-empty string ``model`` field (via ``_record_field``) of each
-    ``type == 'assistant'`` record, skipping malformed records rather than
-    raising, and discards :data:`shared.agentic_turns.SYNTHETIC_MODEL_SENTINEL` as absent.
+    Reads the non-empty string ``model`` field (via
+    ``shared.transcript_fields.record_field``) of each ``type == 'assistant'``
+    record, skipping malformed records rather than raising, and discards
+    :data:`shared.transcript_fields.SYNTHETIC_MODEL_SENTINEL` as absent.
 
     Returns the LAST surviving id, or None when no record carries one.  Last
     over first because a run that fails over or is downgraded mid-flight ends
@@ -1272,7 +1261,7 @@ def detect_transcript_model_id(records: list[dict]) -> str | None:
     for record in records:
         if not isinstance(record, dict) or record.get('type') != 'assistant':
             continue
-        model = _record_field(record, 'model', _is_non_empty_str)
+        model = record_field(record, 'model', is_non_empty_str)
         if model is not None and model != SYNTHETIC_MODEL_SENTINEL:
             found = model
     return found
@@ -4978,7 +4967,7 @@ async def run_cli_subprocess(
             # `except asyncio.CancelledError:` below, which cancels comm_task and
             # reaps the process group — the same treatment a cancel landing
             # anywhere else in the outer try receives.  No new leak path.
-            # ONE read feeds both stamped signals, as on the normal-exit path.
+            # ONE read feeds every stamped signal, as on the normal-exit path.
             killed_records = (
                 await asyncio.to_thread(read_transcript_records, config_dir, session_id)
                 if (config_dir and session_id)
@@ -5000,7 +4989,9 @@ async def run_cli_subprocess(
                 agentic_turns=(
                     None
                     if killed_records is None
-                    else count_agentic_turns(killed_records, since=spawned_at)
+                    else _agentic_turns_or_warn(
+                        killed_records, since=spawned_at, session_id=session_id
+                    )
                 ),
             )
     except asyncio.CancelledError:
@@ -5036,8 +5027,8 @@ async def run_cli_subprocess(
         )
 
     # Re-read the on-disk transcript ONCE on the normal-exit path and derive
-    # ALL THREE signals from the same parsed records — no double file I/O (task
-    # 2761 amendment):
+    # every signal below from the same parsed records — no double file I/O
+    # (task 2761 amendment):
     #   • transcript_turns — the assistant-turn count surfaced in
     #     classify_agent_failure's diagnostic_detail.  Previously stamped only on
     #     the timeout path, so a normal-exit ENDED_AWAITING_BACKGROUND
@@ -5051,8 +5042,11 @@ async def run_cli_subprocess(
     #     success→failure downgrade.
     #   • model_id — the exact CLI-served model id, which the caller's alias
     #     cannot tell apart across versions.
+    #   • agentic_turns — the round-trips this process made, the quantity
+    #     --max-turns bounds (see shared.agentic_turns).
     # All fail safe when the transcript can't be located (records None →
-    # transcript_turns None, ended_awaiting_background False, model_id None).
+    # transcript_turns None, ended_awaiting_background False, model_id None,
+    # agentic_turns None).
     # OFF-LOOP — see the task-3925 INVARIANT block above the poll loop.  This is
     # the largest of the four reads: it parses the FULL record list, and every
     # successful run pays it.
@@ -5062,8 +5056,8 @@ async def run_cli_subprocess(
     # That is safe and needs no asyncio.shield: comm_task has already completed
     # (proc.communicate() returned), so the child has exited and been reaped —
     # there is no process group left to orphan.  The only loss is the
-    # transcript_turns / ended_awaiting_background / model_id enrichment on a
-    # run that is being torn down anyway.
+    # transcript-derived enrichment above on a run that is being torn down
+    # anyway.
     transcript_records = (
         await asyncio.to_thread(read_transcript_records, config_dir, session_id)
         if (config_dir and session_id)
@@ -5078,7 +5072,9 @@ async def run_cli_subprocess(
         transcript_turns = _assistant_turn_count(transcript_records)
         ended_awaiting_background = detect_ended_awaiting_background(transcript_records)
         model_id = detect_transcript_model_id(transcript_records)
-        agentic_turns = count_agentic_turns(transcript_records, since=spawned_at)
+        agentic_turns = _agentic_turns_or_warn(
+            transcript_records, since=spawned_at, session_id=session_id
+        )
 
     return SubprocessResult(
         stdout=stdout.decode(),
