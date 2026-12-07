@@ -247,8 +247,13 @@ def _is_toolchain(argv: Sequence[str]) -> bool:
 
 
 def classify_connect(family: int, address: object) -> CostClass:
-    """The class a connect to *address* in *family* requires: local is medium, the rest host."""
-    if family == socket.AF_UNIX or interception.Connect(family, address).is_loopback:
+    """The class a connect to *address* in *family* requires."""
+    return _connect_class(interception.Connect(family, address))
+
+
+def _connect_class(connect: interception.Connect) -> CostClass:
+    """Local is medium, the rest host."""
+    if connect.family == socket.AF_UNIX or connect.is_loopback:
         return CostClass.MEDIUM
     return CostClass.HOST
 
@@ -481,7 +486,7 @@ def _costful(call: interception.Call) -> CostfulCall | None:
         case interception.Fork():
             return CostfulCall(CallKind.SPAWN, 'os.fork()', CostClass.MEDIUM)
         case interception.Connect():
-            return CostfulCall(CallKind.CONNECT, _connect_detail(call), classify_connect(call.family, call.address))
+            return CostfulCall(CallKind.CONNECT, _connect_detail(call), _connect_class(call))
         case interception.Sleep():
             required = classify_sleep(call.seconds)
             return None if required is None else CostfulCall(CallKind.SLEEP, repr(call.seconds), required)

@@ -10,6 +10,7 @@ import zlib
 from collections.abc import Mapping
 from pathlib import Path
 
+import df_pytest_interception as interception
 import df_verify_cache_plugin as plugin
 import pytest
 from _verify_cache_plugin_fixture import (
@@ -213,13 +214,13 @@ class TestClassifyListing:
 
 class TestClassifyConnect:
     def test_a_loopback_port_this_process_bound_is_not_unkeyable(self, scope):
-        access = plugin.classify_connect(socket.AF_INET, ('127.0.0.1', 4242), scope, bound={4242})
+        access = plugin.classify_connect(interception.Connect(socket.AF_INET, ('127.0.0.1', 4242)), scope, bound={4242})
 
         assert access.read_class is not ReadClass.UNKEYABLE
 
     @pytest.mark.parametrize('address', [('127.0.0.1', 4243), ('10.1.2.3', 4242)])
     def test_another_port_or_host_is_unkeyable_naming_host_and_port(self, scope, address):
-        access = plugin.classify_connect(socket.AF_INET, address, scope, bound={4242})
+        access = plugin.classify_connect(interception.Connect(socket.AF_INET, address), scope, bound={4242})
 
         assert access.read_class is ReadClass.UNKEYABLE
         assert f'{address[0]}:{address[1]}' in access.reason
@@ -227,18 +228,18 @@ class TestClassifyConnect:
     def test_a_unix_socket_under_the_basetemp_is_not_unkeyable(self, scope):
         address = str(scope.test_tmp / 'test_x0' / 'sock')
 
-        access = plugin.classify_connect(socket.AF_UNIX, address, scope, bound=set())
+        access = plugin.classify_connect(interception.Connect(socket.AF_UNIX, address), scope, bound=set())
 
         assert access.read_class is not ReadClass.UNKEYABLE
 
     def test_a_bytes_loopback_host_on_a_port_this_process_bound_is_not_unkeyable(self, scope):
-        access = plugin.classify_connect(socket.AF_INET, (b'127.0.0.1', 8080), scope, bound={8080})
+        access = plugin.classify_connect(interception.Connect(socket.AF_INET, (b'127.0.0.1', 8080)), scope, bound={8080})
 
         assert access.read_class is ReadClass.SCRATCH
         assert access.target == '127.0.0.1:8080'
 
     def test_a_unix_socket_elsewhere_is_unkeyable(self, scope):
-        access = plugin.classify_connect(socket.AF_UNIX, '/run/user/1000/bus', scope, bound=set())
+        access = plugin.classify_connect(interception.Connect(socket.AF_UNIX, '/run/user/1000/bus'), scope, bound=set())
 
         assert access.read_class is ReadClass.UNKEYABLE
         assert '/run/user/1000/bus' in access.reason

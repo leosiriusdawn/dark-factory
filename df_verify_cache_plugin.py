@@ -246,15 +246,15 @@ def classify_subprocess(
     return Access(AccessKind.SUBPROCESS, target, read_class, f'subprocess runs in {place.value} at {target}')
 
 
-def classify_connect(family: int, address: object, scope: ObservationScope, *, bound: Collection[int]) -> Access:
-    """A connection to *address*: keyless only to a loopback port this process
-    bound, or to a unix socket under the session basetemp."""
+def classify_connect(connect: interception.Connect, scope: ObservationScope, *, bound: Collection[int]) -> Access:
+    """A connection: keyless only to a loopback port this process bound, or to a
+    unix socket under the session basetemp."""
+    family, address = connect.family, connect.address
     if family == socket.AF_UNIX and isinstance(address, str | bytes):
         target = os.fsdecode(address)
         if target.startswith('/') and _under(os.path.normpath(target), scope.test_tmp):
             return Access(AccessKind.CONNECT, target, ReadClass.SCRATCH, f'unix socket {target} under the session basetemp')
         return Access(AccessKind.CONNECT, target, ReadClass.UNKEYABLE, f'connection to unix socket {target}')
-    connect = interception.Connect(family, address)
     if connect.endpoint is not None:
         host, port = connect.endpoint
         target = f'{host}:{port}'
@@ -425,7 +425,7 @@ class _VerifyCachePlugin:
             case interception.Spawn():
                 self.note_spawn(frame, call)
             case interception.Connect():
-                self.note_connect(frame, call.family, call.address)
+                self.note_connect(frame, call)
             case interception.Bind():
                 self.note_bind(call)
 
@@ -478,9 +478,9 @@ class _VerifyCachePlugin:
             functools.partial(_classify_absolute_listing, existed=os.path.isdir(target)), target, resolved,
         )
 
-    def note_connect(self, frame: FrameType | None, family: int, address: object) -> None:
+    def note_connect(self, frame: FrameType | None, call: interception.Connect) -> None:
         if self._watching(frame):
-            self._pend(functools.partial(classify_connect, family, address, bound=self._bound))
+            self._pend(functools.partial(classify_connect, call, bound=self._bound))
 
     def note_bind(self, call: interception.Bind) -> None:
         endpoint = call.endpoint
@@ -1121,16 +1121,13 @@ def _spawn(call: interception.Spawn, child_cwd: str) -> Spawn:
     )
 
 
-def _argv_strings(args: object) -> tuple[str, ...]:
-    if isinstance(args, str | bytes | os.PathLike):
-        line = os.fsdecode(args)
-        try:
-            return tuple(shlex.split(line))
-        except ValueError:
-            return tuple(line.split())
-    if isinstance(args, Sequence):
-        return tuple(os.fsdecode(arg) for arg in args if isinstance(arg, str | bytes | os.PathLike))
-    return ()
+def _argv_strings(args: str | tuple[str, ...]) -> tuple[str, ...]:
+    if not isinstance(args, str):
+        return args
+    try:
+        return tuple(shlex.split(args))
+    except ValueError:
+        return tuple(args.split())
 
 
 def _argument_paths(argv: Sequence[str]) -> tuple[str, ...]:
