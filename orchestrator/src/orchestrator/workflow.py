@@ -334,6 +334,7 @@ from orchestrator.scope_drift import (
 )
 from orchestrator.server_error_failure import is_server_error_failure
 from orchestrator.session_records import build_session_slug
+from orchestrator.stale_pick_markers import clear_stale_pick_markers
 from orchestrator.stranded_verified_green import (
     DURABLE_MERGE_FAILURE_STATUSES,
     SUCCESS_TRANSIENT_MERGE_STATUSES,
@@ -15744,6 +15745,8 @@ class TaskWorkflow:
             # sandboxed invocation emits exactly one of the two.
             resolved_backend = self._guard_sandbox(role.name)
             self._emit_sandbox_applied(role.name, resolved_backend, write_set)
+            # Never start a sandboxed agent on residue; see stale_pick_markers.py.
+            await asyncio.to_thread(clear_stale_pick_markers, cwd)
 
         # Warn once per workflow instance when an escalation-capable role is
         # dispatched without an escalation queue wired up.
@@ -16204,6 +16207,9 @@ class TaskWorkflow:
                         },
                     )
         completed_at = datetime.now(UTC).isoformat()
+        if sandbox_modules is not None:
+            # The marker its sandboxed git could not delete; see stale_pick_markers.py.
+            await asyncio.to_thread(clear_stale_pick_markers, cwd)
 
         # The CLI-stage half of session_resume_failed (task 3578): we DID arm
         # --resume and the CLI rejected the session before any model turn, so
