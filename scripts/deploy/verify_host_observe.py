@@ -2,7 +2,7 @@
 """Observe a verify host's facts and print them as one JSON object.
 
 Stdlib only and Python >= 3.10: check_verify_host.py ships this file to the host
-over ssh stdin, and it and verify_host_contract.py import observe_environment for
+over ssh stdin, and verify_host_reference.py imports observe_environment for
 the workstation's reference facts, so both sides are read by one code path.
 EnvironmentFacts and HostFacts are the single definition of that JSON.
 """

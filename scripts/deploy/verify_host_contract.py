@@ -5,6 +5,9 @@ REQUIREMENTS is the one table of what a remote verify host must provide:
 check_verify_host.py evaluates every row and provision_verify_host.sh runs one
 step per row id. The renders a host installs (its per-project YAML, its
 orchestrator wrapper) are built here from the private verify-host roster.
+render takes host.env's REF_* values from the workstation facts observed under
+the orchestrator daemon's environment (verify_host_reference.py), printing to
+stderr any fact the calling shell sees differently.
 
 Usage:
   verify_host_contract.py requirements [--titles]
@@ -28,6 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import _checkout as _checkout
 import verify_host_observe
+import verify_host_reference
 import yaml
 from orchestrator.config import GitConfig, VerifyRunnerConfig
 from orchestrator.verify_cancel import SSH_SERVER_ALIVE_COUNT_MAX, SSH_SERVER_ALIVE_INTERVAL
@@ -610,10 +614,15 @@ def main(argv: list[str] | None = None) -> int:
             load_roster(args.roster or roster_file_path(os.environ)), args.host,
             os.environ.get(WRAPPER_PATH_ENV, DEFAULT_WRAPPER_PATH),
         )
-        files = renders(spec, verify_host_observe.observe_environment(os.environ), os.environ.get(SSH_BIN_ENV, DEFAULT_SSH_BIN))
-    except (ContractError, RosterFileError) as exc:
+        reference = verify_host_reference.observe_reference(
+            verify_host_reference.read_daemon_environment(os.environ), os.environ,
+        )
+        files = renders(spec, reference.daemon, os.environ.get(SSH_BIN_ENV, DEFAULT_SSH_BIN))
+    except (ContractError, RosterFileError, verify_host_reference.DaemonEnvironmentUnread) as exc:
         print(f'verify_host_contract: {exc}', file=sys.stderr)
         return 1
+    for line in verify_host_reference.difference_lines(reference):
+        print(line, file=sys.stderr)
     args.out.mkdir(parents=True, exist_ok=True)
     for name, text in files.items():
         (args.out / name).write_text(text)
