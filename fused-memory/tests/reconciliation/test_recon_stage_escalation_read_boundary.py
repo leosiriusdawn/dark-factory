@@ -121,7 +121,7 @@ async def spawn(
     journal = AsyncMock()
     journal.data_dir = tmp_path
     memory = AsyncMock()
-    memory.graphiti.enumerate_all_valid_edges = AsyncMock(
+    memory.enumerate_valid_edges = AsyncMock(
         return_value=({}, complete_paged_read()),
     )
     taskmaster = AsyncMock()

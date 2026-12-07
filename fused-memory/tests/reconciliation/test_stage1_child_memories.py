@@ -57,7 +57,7 @@ def _fixture_memories() -> list[dict]:
 async def _render_payload(memories: list[dict] | None = None) -> str:
     stage = make_consolidator()
     results = _fixture_memories() if memories is None else memories
-    stage.memory.mem0.get_all = AsyncMock(return_value={'results': results})
+    stage.memory.list_memories = AsyncMock(return_value={'results': results})
     return await stage.assemble_payload(
         events=[], watermark=Watermark(project_id='test_project'), prior_reports=[]
     )

@@ -82,18 +82,17 @@ def make_consolidator(
     config = ReconciliationConfig()
     memory_mock = AsyncMock()
     memory_mock.get_episodes = AsyncMock(return_value=[])
-    memory_mock.mem0 = AsyncMock()
-    memory_mock.mem0.get_all = AsyncMock(return_value={'results': []})
+    memory_mock.list_memories = AsyncMock(return_value={'results': []})
     memory_mock.get_status = AsyncMock(return_value={})
     # EXPLICIT, not auto-mocked. `memory_mock` is a bare AsyncMock, so
-    # `graphiti.enumerate_all_valid_edges` would otherwise be an auto-created
+    # `enumerate_valid_edges` would otherwise be an auto-created
     # child whose return value unpacks as `grouped, paged = <AsyncMock>` and
     # raises ValueError — which both sweeps silently tally as errors += 1.
     # That would change behaviour for EVERY test reaching the sweeps without
     # an explicit stub, in the direction hardest to notice. Stubbing an empty,
     # proven-complete read reproduces the pre-task-4386 outcome (0 scanned, no
     # error) deterministically instead of depending on auto-mock semantics.
-    memory_mock.graphiti.enumerate_all_valid_edges = AsyncMock(
+    memory_mock.enumerate_valid_edges = AsyncMock(
         return_value=({}, complete_paged_read()),
     )
     # EXPLICIT for the same reason: a sync read that a bare AsyncMock would

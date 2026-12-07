@@ -67,7 +67,6 @@ def _make_memory_service() -> MagicMock:
     .enumerate_valid_edges and .update_edge (mirrors
     test_stale_status_snapshot_edge_sweep.py's _make_memory_service)."""
     memory_service = MagicMock()
-    memory_service.graphiti = MagicMock()
     memory_service.enumerate_valid_edges = AsyncMock(
         return_value=({}, complete_paged_read()),
     )

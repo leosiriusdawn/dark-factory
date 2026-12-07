@@ -64,6 +64,7 @@ from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.reconciliation.harness import BacklogIterator
 from fused_memory.reconciliation.known_projects_section import render_known_projects_section
 from fused_memory.reconciliation.stages.base import BaseStage
+from fused_memory.services.memory_service import StoreInventory
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 from fused_memory.reconciliation.stages.task_knowledge_sync import IntegrityCheck
 from fused_memory.reconciliation.task_filter import (
@@ -17818,11 +17819,18 @@ def _index_records_for(specs):
     ]
 
 
+def _inventory_listing_graphs(*graph_ids):
+    """A StoreInventory whose graph store answered with *graph_ids*."""
+    return StoreInventory(
+        graph_ids=graph_ids, graphiti_error=None, mem0_projects=(), mem0_error=None,
+    )
+
+
 class TestHarnessCheckIndexHealth:
     """ReconciliationHarness._check_index_health reads and classifies a graph's indices.
 
-    step-7 (RED): _check_index_health does not exist yet.
-    step-8 (GREEN): add it to harness.py.
+    It reads through MemoryService.list_graph_indices and, after a failed
+    read, decides graph absence from store_inventory().graph_ids.
     """
 
     @pytest.mark.asyncio
@@ -17834,8 +17842,7 @@ class TestHarnessCheckIndexHealth:
 
         expected = expected_index_set()
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        harness.memory.graphiti = MagicMock()
-        harness.memory.graphiti.list_indices = AsyncMock(
+        harness.memory.list_graph_indices = AsyncMock(
             return_value=_index_records_for(expected)
         )
 
@@ -17845,8 +17852,8 @@ class TestHarnessCheckIndexHealth:
         assert result['healthy'] is True
         assert result['missing'] == []
         assert result['expected_total'] == len(expected)
-        harness.memory.graphiti.list_indices.assert_awaited_once_with(
-            group_id='dark_factory'
+        harness.memory.list_graph_indices.assert_awaited_once_with(
+            project_id='dark_factory'
         )
 
     @pytest.mark.asyncio
@@ -17868,8 +17875,7 @@ class TestHarnessCheckIndexHealth:
         expected = expected_index_set()
         dropped = sorted(expected)[0]
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        harness.memory.graphiti = MagicMock()
-        harness.memory.graphiti.list_indices = AsyncMock(
+        harness.memory.list_graph_indices = AsyncMock(
             return_value=_index_records_for(expected - {dropped})
         )
 
@@ -17886,12 +17892,20 @@ class TestHarnessCheckIndexHealth:
         )
 
     @pytest.mark.asyncio
-    async def test_returns_none_when_graphiti_is_none(
+    async def test_unlisted_graph_store_after_failed_read_is_unknown(
         self, journal, event_buffer, mock_memory_service
     ):
-        """No graphiti backend → None, not an exception."""
+        """A failed read whose absence probe cannot list graphs either → None."""
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        harness.memory.graphiti = None  # type: ignore[assignment]
+        harness.memory.list_graph_indices = AsyncMock(
+            side_effect=RuntimeError('connection reset')
+        )
+        harness.memory.store_inventory = AsyncMock(
+            return_value=StoreInventory(
+                graph_ids=None, graphiti_error='connection reset',
+                mem0_projects=(), mem0_error=None,
+            )
+        )
 
         assert await harness._check_index_health('dark_factory') is None
 
@@ -17912,12 +17926,11 @@ class TestHarnessCheckIndexHealth:
         matching FalkorDB's error wording (D2).
         """
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        harness.memory.graphiti = MagicMock()
-        harness.memory.graphiti.list_indices = AsyncMock(
+        harness.memory.list_graph_indices = AsyncMock(
             side_effect=RuntimeError('Invalid graph operation on empty key')
         )
-        harness.memory.graphiti.list_graphs = AsyncMock(
-            return_value=['dark_factory', 'some_other_graph']
+        harness.memory.store_inventory = AsyncMock(
+            return_value=_inventory_listing_graphs('dark_factory', 'some_other_graph')
         )
 
         result = await harness._check_index_health('autotrade')
@@ -17934,12 +17947,11 @@ class TestHarnessCheckIndexHealth:
         import logging
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        harness.memory.graphiti = MagicMock()
-        harness.memory.graphiti.list_indices = AsyncMock(
+        harness.memory.list_graph_indices = AsyncMock(
             side_effect=RuntimeError('connection reset')
         )
-        harness.memory.graphiti.list_graphs = AsyncMock(
-            return_value=['dark_factory', 'autotrade']
+        harness.memory.store_inventory = AsyncMock(
+            return_value=_inventory_listing_graphs('dark_factory', 'autotrade')
         )
 
         with caplog.at_level(logging.WARNING):
@@ -17960,11 +17972,10 @@ class TestHarnessCheckIndexHealth:
     ):
         """Even the absence check failing degrades to None rather than raising."""
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        harness.memory.graphiti = MagicMock()
-        harness.memory.graphiti.list_indices = AsyncMock(
+        harness.memory.list_graph_indices = AsyncMock(
             side_effect=RuntimeError('connection reset')
         )
-        harness.memory.graphiti.list_graphs = AsyncMock(
+        harness.memory.store_inventory = AsyncMock(
             side_effect=RuntimeError('server down')
         )
 
@@ -17983,10 +17994,9 @@ class TestHarnessCheckIndexHealth:
         from fused_memory.backends.falkor_indices import IndexRecordShapeError
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        harness.memory.graphiti = MagicMock()
         # entity_type bound to the options column (a dict) — the exact
         # mis-binding α's shape check exists to catch.
-        harness.memory.graphiti.list_indices = AsyncMock(
+        harness.memory.list_graph_indices = AsyncMock(
             return_value=[
                 {
                     'label': 'Entity',
@@ -18018,8 +18028,7 @@ class TestHarnessDetectIndexDrift:
         harness, queue = _make_queued_test_harness(
             journal, event_buffer, mock_memory_service, tmp_path, subdir='recon_esc',
         )
-        harness.memory.graphiti = MagicMock()
-        harness.memory.graphiti.list_indices = AsyncMock(
+        harness.memory.list_graph_indices = AsyncMock(
             return_value=_index_records_for(specs)
         )
         return harness, queue.queue_dir
@@ -18087,8 +18096,7 @@ class TestHarnessDetectIndexDrift:
         expected = expected_index_set()
         dropped = sorted(expected)[0]
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        harness.memory.graphiti = MagicMock()
-        harness.memory.graphiti.list_indices = AsyncMock(
+        harness.memory.list_graph_indices = AsyncMock(
             return_value=_index_records_for(expected - {dropped})
         )
 
@@ -18103,7 +18111,12 @@ class TestHarnessDetectIndexDrift:
     ):
         """When the health read reports unknown, the detector propagates None."""
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        harness.memory.graphiti = None  # type: ignore[assignment]
+        harness.memory.list_graph_indices = AsyncMock(
+            side_effect=RuntimeError('connection reset')
+        )
+        harness.memory.store_inventory = AsyncMock(
+            return_value=_inventory_listing_graphs('dark_factory')
+        )
 
         assert await harness._detect_index_drift('dark_factory') is None
 
@@ -18176,17 +18189,17 @@ class TestHarnessDetectIndexDrift:
 
         with caplog.at_level(logging.WARNING):
             await harness._detect_index_drift('dark_factory')  # warns (new)
-            harness.memory.graphiti.list_indices = AsyncMock(
+            harness.memory.list_graph_indices = AsyncMock(
                 return_value=_index_records_for(
                     expected - {first_dropped, second_dropped}
                 )
             )
             await harness._detect_index_drift('dark_factory')  # warns (changed)
-            harness.memory.graphiti.list_indices = AsyncMock(
+            harness.memory.list_graph_indices = AsyncMock(
                 return_value=_index_records_for(expected)
             )
             await harness._detect_index_drift('dark_factory')  # healthy: re-arms
-            harness.memory.graphiti.list_indices = AsyncMock(
+            harness.memory.list_graph_indices = AsyncMock(
                 return_value=_index_records_for(expected - {first_dropped})
             )
             await harness._detect_index_drift('dark_factory')  # warns (re-drift)
@@ -18265,7 +18278,7 @@ class TestHarnessDetectIndexDrift:
 
         with caplog.at_level(logging.INFO):
             await harness._detect_index_drift('dark_factory')
-            harness.memory.graphiti.list_indices = AsyncMock(
+            harness.memory.list_graph_indices = AsyncMock(
                 return_value=_index_records_for(expected | {first_extra, second_extra})
             )
             await harness._detect_index_drift('dark_factory')
@@ -18330,17 +18343,16 @@ class TestHarnessIndexHealthStartupSweep:
             'dark_factory': '/tmp/df',
             'autotrade': '/tmp/at',
         }
-        harness.memory.graphiti = MagicMock()
         # The graph server also hosts unregistered scratch graphs — the sweep
         # must never health-check these.
-        harness.memory.graphiti.list_graphs = AsyncMock(
-            return_value=[
+        harness.memory.store_inventory = AsyncMock(
+            return_value=_inventory_listing_graphs(
                 'dark_factory',
                 'autotrade',
                 '_test_foo_ab12cd34',
                 'probe_e1_gw3',
                 'my_solar_challenge',
-            ]
+            )
         )
         return harness
 
@@ -19649,8 +19661,7 @@ class TestFullCycleWiringIndexHealth:
         dropped = sorted(expected)[0]
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        harness.memory.graphiti = MagicMock()
-        harness.memory.graphiti.list_indices = AsyncMock(
+        harness.memory.list_graph_indices = AsyncMock(
             return_value=_index_records_for(expected - {dropped})
         )
 
@@ -19699,8 +19710,7 @@ class TestFullCycleWiringIndexHealth:
         )
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        harness.memory.graphiti = MagicMock()
-        harness.memory.graphiti.list_indices = AsyncMock(
+        harness.memory.list_graph_indices = AsyncMock(
             return_value=_index_records_for(expected_index_set())
         )
 
@@ -19756,8 +19766,7 @@ class TestFullCycleWiringIndexHealth:
         malformed['entity_type'] = {'some': 'option'}
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-        harness.memory.graphiti = MagicMock()
-        harness.memory.graphiti.list_indices = AsyncMock(return_value=[malformed])
+        harness.memory.list_graph_indices = AsyncMock(return_value=[malformed])
 
         captured: dict = {}
 

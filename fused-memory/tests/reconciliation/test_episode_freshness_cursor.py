@@ -48,8 +48,7 @@ def _make_consolidator(project_root: str = '/tmp/test') -> MemoryConsolidator:
     config = ReconciliationConfig()
     memory_mock = AsyncMock()
     memory_mock.get_episodes = AsyncMock(return_value=[])
-    memory_mock.mem0 = AsyncMock()
-    memory_mock.mem0.get_all = AsyncMock(return_value={'results': []})
+    memory_mock.list_memories = AsyncMock(return_value={'results': []})
     memory_mock.get_status = AsyncMock(return_value={})
     memory_mock.earliest_unfinished_graphiti_write_start = MagicMock(return_value=None)
 
@@ -156,7 +155,7 @@ class TestMem0FreshnessCursor:
         """A memory from earlier the SAME calendar day as the watermark must
         be excluded, not re-surfaced forever (mirrors the episode incident)."""
         stage = _make_consolidator()
-        stage.memory.mem0.get_all = AsyncMock(
+        stage.memory.list_memories = AsyncMock(
             return_value={
                 'results': [
                     {
@@ -183,7 +182,7 @@ class TestMem0FreshnessCursor:
     async def test_genuinely_newer_memory_included(self):
         """A memory from the NEXT calendar day must still be surfaced."""
         stage = _make_consolidator()
-        stage.memory.mem0.get_all = AsyncMock(
+        stage.memory.list_memories = AsyncMock(
             return_value={
                 'results': [
                     {
@@ -209,7 +208,7 @@ class TestMem0FreshnessCursor:
         """No created_at, but a genuinely-newer updated_at: the existing
         created_at -> updated_at fallback must still surface the memory."""
         stage = _make_consolidator()
-        stage.memory.mem0.get_all = AsyncMock(
+        stage.memory.list_memories = AsyncMock(
             return_value={
                 'results': [
                     {
@@ -235,7 +234,7 @@ class TestMem0FreshnessCursor:
         """No created_at, and a same-day-earlier updated_at: the fallback
         value must go through the same instant comparison and be excluded."""
         stage = _make_consolidator()
-        stage.memory.mem0.get_all = AsyncMock(
+        stage.memory.list_memories = AsyncMock(
             return_value={
                 'results': [
                     {
@@ -383,7 +382,7 @@ class TestUndatableFreshnessRecords:
                 {'uuid': 'ep-garbage', 'created_at': 'not-a-timestamp', 'content': 'x'},
             ]
         )
-        stage.memory.mem0.get_all = AsyncMock(
+        stage.memory.list_memories = AsyncMock(
             return_value={
                 'results': [
                     {'id': 'mem-none', 'created_at': None, 'memory': 'x', 'metadata': {}},
@@ -507,7 +506,7 @@ class TestUndatableFreshnessRecords:
         stage.memory.get_episodes = AsyncMock(
             return_value=[{'uuid': 'ep-non-str-ts', 'created_at': 12345, 'content': 'x'}]
         )
-        stage.memory.mem0.get_all = AsyncMock(
+        stage.memory.list_memories = AsyncMock(
             return_value={
                 'results': [
                     {'id': 'mem-non-str-ts', 'created_at': 12345, 'memory': 'x', 'metadata': {}},
@@ -554,7 +553,7 @@ class TestUndatableFreshnessRecords:
                 {'uuid': 'ep-none', 'created_at': None, 'content': 'x'},
             ]
         )
-        stage.memory.mem0.get_all = AsyncMock(
+        stage.memory.list_memories = AsyncMock(
             return_value={
                 'results': [
                     {'id': 'mem-garbage', 'created_at': 'not-a-timestamp', 'memory': 'x', 'metadata': {}},

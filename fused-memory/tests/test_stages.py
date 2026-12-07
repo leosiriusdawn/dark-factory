@@ -3574,8 +3574,7 @@ class TestTierConfig:
         config = ReconciliationConfig()
         memory_mock = AsyncMock()
         memory_mock.get_episodes = AsyncMock(return_value=[])
-        memory_mock.mem0 = AsyncMock()
-        memory_mock.mem0.get_all = AsyncMock(return_value={'results': []})
+        memory_mock.list_memories = AsyncMock(return_value={'results': []})
         memory_mock.get_status = AsyncMock(return_value={})
         memory_mock.earliest_unfinished_graphiti_write_start = MagicMock(return_value=None)
         stage = MemoryConsolidator(
@@ -3645,8 +3644,7 @@ class TestStagePayloadProjectIdGuideline:
     def memory_mock(self):
         m = AsyncMock()
         m.get_episodes = AsyncMock(return_value=[])
-        m.mem0 = AsyncMock()
-        m.mem0.get_all = AsyncMock(return_value={'results': []})
+        m.list_memories = AsyncMock(return_value={'results': []})
         m.get_status = AsyncMock(return_value={})
         m.earliest_unfinished_graphiti_write_start = MagicMock(return_value=None)
         return m
@@ -4047,8 +4045,7 @@ class TestMemoryConsolidatorFilteredTaskTree:
         svc = AsyncMock()
         svc.get_episodes = AsyncMock(return_value=[])
         svc.get_status = AsyncMock(return_value={})
-        svc.mem0 = AsyncMock()
-        svc.mem0.get_all = AsyncMock(return_value={'results': []})
+        svc.list_memories = AsyncMock(return_value={'results': []})
         svc.earliest_unfinished_graphiti_write_start = MagicMock(return_value=None)
         return svc
 
@@ -12334,8 +12331,7 @@ class TestMemoryConsolidatorPayloadIncludesProjectRoot:
     def memory_mock(self):
         m = AsyncMock()
         m.get_episodes = AsyncMock(return_value=[])
-        m.mem0 = AsyncMock()
-        m.mem0.get_all = AsyncMock(return_value={'results': []})
+        m.list_memories = AsyncMock(return_value={'results': []})
         m.get_status = AsyncMock(return_value={})
         m.earliest_unfinished_graphiti_write_start = MagicMock(return_value=None)
         return m
@@ -15134,8 +15130,7 @@ class TestMemoryConsolidatorMem0ResultsKeyWarns:
         mem_svc = AsyncMock()
         mem_svc.get_episodes = AsyncMock(return_value=[])
         mem_svc.get_status = AsyncMock(return_value={})
-        mem_svc.mem0 = AsyncMock()
-        mem_svc.mem0.get_all = AsyncMock(return_value=get_all_return)
+        mem_svc.list_memories = AsyncMock(return_value=get_all_return)
         mem_svc.earliest_unfinished_graphiti_write_start = MagicMock(return_value=None)
         stage = MemoryConsolidator(
             StageId.memory_consolidator,

@@ -33,7 +33,7 @@ class TestAssemblePayloadSnapshotStripping:
         Configures:
         - get_episodes returns one episode whose content contains a snapshot line
           sandwiched between two benign lines.
-        - mem0.get_all returns one memory whose 'memory' field contains a benign
+        - list_memories returns one memory whose 'memory' field contains a benign
           line followed by a snapshot line.
 
         Asserts:
@@ -51,7 +51,7 @@ class TestAssemblePayloadSnapshotStripping:
                 }
             ]
         )
-        stage.memory.mem0.get_all = AsyncMock(
+        stage.memory.list_memories = AsyncMock(
             return_value={
                 'results': [
                     {
@@ -74,6 +74,9 @@ class TestAssemblePayloadSnapshotStripping:
         )
         assert _BENIGN_LINE_B in result, (
             f'Benign line B must be preserved in assembled payload; got result:\n{result!r}'
+        )
+        stage.memory.list_memories.assert_awaited_once_with(
+            project_id=stage.project_id, limit=stage.memory_limit,
         )
         assert stage._entity_summary_snapshot_lines_stripped == 2, (
             f'Expected _entity_summary_snapshot_lines_stripped=2 (1 from episode + 1 from memory), '
@@ -208,7 +211,7 @@ class TestTimeWindowedPayloadDisclosesClips:
         stage.memory.get_episodes = AsyncMock(
             return_value=_episodes(f'{_SNAPSHOT_LINE}\n{episode_body}', 'short episode'),
         )
-        stage.memory.mem0.get_all = AsyncMock(
+        stage.memory.list_memories = AsyncMock(
             return_value=_memories(f'{memory_body}\n{_SNAPSHOT_LINE}', 'short memory'),
         )
 
@@ -229,7 +232,7 @@ class TestTimeWindowedPayloadDisclosesClips:
         memory_body = 'm' * 1_950
         stage = make_consolidator()
         stage.memory.get_episodes = AsyncMock(return_value=_episodes(episode_body))
-        stage.memory.mem0.get_all = AsyncMock(return_value=_memories(memory_body))
+        stage.memory.list_memories = AsyncMock(return_value=_memories(memory_body))
 
         result = await _time_windowed_payload(stage)
 
@@ -242,7 +245,7 @@ class TestTimeWindowedPayloadDisclosesClips:
         stage.episode_limit = 2
         stage.memory_limit = 3
         stage.memory.get_episodes = AsyncMock(return_value=_episodes('a', 'b'))
-        stage.memory.mem0.get_all = AsyncMock(return_value=_memories('x', 'y', 'z'))
+        stage.memory.list_memories = AsyncMock(return_value=_memories('x', 'y', 'z'))
 
         result = await _time_windowed_payload(stage)
 
@@ -276,7 +279,7 @@ class TestTimeWindowedPayloadDisclosesClips:
         """mem0's get_all is not recency-ordered, so a dropped old record proves nothing about the rest."""
         stage = make_consolidator()
         stage.memory_limit = 2
-        stage.memory.mem0.get_all = AsyncMock(return_value=_memories(
+        stage.memory.list_memories = AsyncMock(return_value=_memories(
             'new', 'old', created_at=('2026-05-28T12:00:00+00:00', '2026-05-27T00:00:00+00:00'),
         ))
         watermark = Watermark(
@@ -294,7 +297,7 @@ class TestTimeWindowedPayloadDisclosesClips:
         stage.episode_limit = 2
         stage.memory_limit = 3
         stage.memory.get_episodes = AsyncMock(return_value=_episodes('a'))
-        stage.memory.mem0.get_all = AsyncMock(return_value=_memories('x', 'y'))
+        stage.memory.list_memories = AsyncMock(return_value=_memories('x', 'y'))
 
         result = await _time_windowed_payload(stage)
 
