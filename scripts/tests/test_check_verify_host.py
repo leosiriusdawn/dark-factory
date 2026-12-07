@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 from cli_subprocess_timeout import cli_timeout_from_env
 from fake_verify_host_ssh import write_fake_ssh
-from stand_in_daemon import fake_tool, stand_in_daemon
+from stand_in_daemon import fake_tool, reaped_pid, stand_in_daemon
 from verify_host_roster_waived import with_waived
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
@@ -23,7 +23,6 @@ CONTRACT = DEPLOY / 'verify_host_contract.py'
 CLI_TIMEOUT = cli_timeout_from_env('CHECK_VERIFY_HOST_TEST_TIMEOUT')
 VERDICTS = {'ok', 'fail', 'warn', 'waived'}
 DAEMON_PID_ENV = 'VERIFY_HOST_DAEMON_PID'
-REAP_TIMEOUT_SECS = 10
 
 
 class Host:
@@ -112,11 +111,6 @@ def host(tmp_path: Path) -> Iterator[Host]:
         host.provision()
         yield host
 
-
-def _reaped_pid() -> int:
-    child = subprocess.Popen([sys.executable, '-c', 'pass'])
-    child.wait(timeout=REAP_TIMEOUT_SECS)
-    return child.pid
 
 
 def _table_ids() -> list[str]:
@@ -286,7 +280,7 @@ def test_the_reference_is_the_daemons_environment_not_the_calling_shells(host: H
 
 
 def test_an_unreadable_daemon_environment_exits_2_naming_the_knob(host: Host) -> None:
-    proc = host.check('box', '--roster', str(host.roster), **{DAEMON_PID_ENV: str(_reaped_pid())})
+    proc = host.check('box', '--roster', str(host.roster), **{DAEMON_PID_ENV: str(reaped_pid())})
     assert proc.returncode == 2
     assert DAEMON_PID_ENV in proc.stderr
     assert 'Traceback' not in proc.stderr

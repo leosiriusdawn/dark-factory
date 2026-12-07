@@ -3,7 +3,6 @@
 import functools
 import importlib.util
 import os
-import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -11,14 +10,13 @@ from typing import Any, NoReturn
 
 import pytest
 import systemd_unit_environment as sue
-from stand_in_daemon import fake_tool, stand_in_daemon
+from stand_in_daemon import fake_tool, reaped_pid, stand_in_daemon
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 REFERENCE = Path(__file__).resolve().parents[1] / 'deploy' / 'verify_host_reference.py'
 UNIT = 'orchestrator-dark-factory.service'
 KNOB = 'VERIFY_HOST_DAEMON_PID'
-REAP_TIMEOUT_SECS = 10
 
 
 def _load(name: str, path: Path) -> Any:
@@ -58,11 +56,6 @@ def _inspect_raising(error: Exception) -> Callable[[str], sue.UnitEnvironment]:
     return inspect
 
 
-def _reaped_pid() -> int:
-    child = subprocess.Popen([sys.executable, '-c', 'pass'])
-    child.wait(timeout=REAP_TIMEOUT_SECS)
-    return child.pid
-
 
 VENV = '/opt/daemon-venv'
 DAEMON_ENV = {'PATH': f'{VENV}/bin:/x/bin', 'VIRTUAL_ENV': VENV, 'LANG': 'en_US.UTF-8'}
@@ -78,7 +71,7 @@ class TestTheKnobNamesTheDaemonProcess:
         assert KNOB in daemon.source
 
     def test_a_pid_with_no_process_is_refused(self) -> None:
-        pid = _reaped_pid()
+        pid = reaped_pid()
         reference = _reference()
         with pytest.raises(reference.DaemonEnvironmentUnread) as raised:
             reference.read_daemon_environment({KNOB: str(pid)}, inspect=_never_inspect)

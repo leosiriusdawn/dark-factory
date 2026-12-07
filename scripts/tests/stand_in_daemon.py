@@ -4,7 +4,8 @@
 pid, which a test hands the verify-host scripts as VERIFY_HOST_DAEMON_PID so the
 production /proc environ read runs against an environment the test chose.
 `fake_tool` writes an executable printing a fixed version, so a test can make
-the daemon's `node` and the calling shell's `node` disagree.
+the daemon's `node` and the calling shell's `node` disagree. `reaped_pid` is a
+pid whose process has exited, for the refusal when the named daemon is gone.
 """
 
 import subprocess
@@ -41,3 +42,10 @@ def fake_tool(directory: Path, name: str, version: str) -> Path:
     path.write_text(f'#!/bin/sh\necho {version}\n')
     path.chmod(0o755)
     return path
+
+
+def reaped_pid() -> int:
+    """The pid of a child that has already exited and been reaped."""
+    child = subprocess.Popen([sys.executable, '-c', 'pass'])
+    child.wait(timeout=REAP_TIMEOUT_SECS)
+    return child.pid
