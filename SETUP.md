@@ -970,10 +970,11 @@ no knowledge of the pool it belongs to; the workstation is what decides which
 hosts participate. That list is the project's entries in the roster file
 (above). A project with no roster entry can declare it inline instead, with
 `ORCH_VERIFY_RUNNERS` in the orchestrator's environment (the same entries as
-JSON). It cannot use both a roster entry and an inline list. Keep hosts out of
-the project's tracked `dark-factory-orchestrator.yaml`: the environment ranks
-above the yaml (`config.py::OrchestratorConfig.settings_customise_sources`) and
-keeps a private host name out of a tracked file, and the roster does the same.
+JSON). Keep hosts out of the project's tracked `dark-factory-orchestrator.yaml`:
+a host name there is public, and the roster or `ORCH_VERIFY_RUNNERS` keeps it
+private. On precedence, `ORCH_VERIFY_RUNNERS` ranks above the yaml
+(`config.py::OrchestratorConfig.settings_customise_sources`), while a roster
+entry together with any inline list fails the load rather than shadowing it.
 Each inline entry carries what the roster splits between one host's entry and
 that host's project entry.
 
@@ -1025,11 +1026,12 @@ verify_drift_check_every_n_lands: 20
 
 Four operator-facing facts:
 
-- **`enabled: false` is the kill switch — no need to delete the block.**
+- **`enabled: false` is the kill switch — no need to delete the entry.**
   Every consumer reads runners through the `enabled_verify_runners`
   property (never `verify_runners` directly), which already filters to
-  `enabled=True`. Disabling a runner is a one-line edit, and the config
-  keeps its history of what's been tried.
+  `enabled=True`. In the roster `enabled` sits on the host's entry, so it
+  benches that host for every project on this workstation; to drop it for
+  one project only, remove that project's entry under the host.
 - **`verify_runners` is restart-only, not hot-reloadable.** A config
   reload accepts the edit into the file but reports it under
   `restart_required` — see `OPERATIONS.md`'s config-reload tiers. Don't
