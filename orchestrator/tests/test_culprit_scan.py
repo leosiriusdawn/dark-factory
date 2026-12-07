@@ -15,6 +15,7 @@ import pytest
 from _culprit_scan_repo import (
     Batch,
     ScanRepo,
+    Session,
     files_seen,
     init_scan_repo,
     make_config,
@@ -457,4 +458,58 @@ class TestRunScan:
 
         asyncio.run(scenario())
 
+        assert scan_worktrees(git_ops) == ()
+
+
+def _sessions_by_name(log: Path) -> dict[str, tuple[Session, ...]]:
+    """Each tree's sessions, named by the ``m<i>.txt`` its files hold: none is the root, several the tip."""
+    by_dir: dict[str, list[Session]] = {}
+    for session in sessions(log):
+        by_dir.setdefault(session.tree, []).append(session)
+    named: dict[str, tuple[Session, ...]] = {}
+    for tree_sessions in by_dir.values():
+        marks = [name for name in tree_sessions[0].files if name.startswith('m')]
+        name = 'root' if not marks else 'tip' if len(marks) > 1 else f'r{marks[0].removeprefix("m").removesuffix(".txt")}'
+        named[name] = tuple(tree_sessions)
+    return named
+
+
+@pytest.mark.large
+class TestSideBySide:
+    """Row 25, read from recorded session intervals, never from a wall-clock threshold."""
+
+    def test_members_run_four_at_a_time_and_each_confirm_alone(self, tmp_path: Path) -> None:
+        log = tmp_path / 'sessions.log'
+        repo = init_scan_repo(tmp_path / 'repo', session_log=log, sleep_secs=1.0)
+        root = repo.git('rev-parse', 'HEAD')
+        culprits = (2, 7)
+        tips = [
+            repo.member_branch(f'm{i}', root, {
+                f'm{i}.txt': f'{i}\n', **({'bad_t.txt': 'breaks test_t\n'} if i in culprits else {}),
+            })
+            for i in range(1, 9)
+        ]
+        scan = _on_main(root, repo.build_batch(root, tips), [T])
+
+        runs, _order, git_ops = _run_scan(repo, scan, concurrency=4)
+
+        assert {name for name, run in runs.items() if run.confirm} == {'tip', 'r2', 'r7'}
+        named = _sessions_by_name(log)
+        members = [f'r{i}' for i in range(1, 9)]
+        assert sorted(named) == sorted(['root', 'tip', *members])
+        assert {name: len(named[name]) for name in members} == {
+            name: 2 if name in ('r2', 'r7') else 1 for name in members
+        }
+        control_end = max(s.end_ns for name in ('root', 'tip') for s in named[name])
+        assert control_end < min(s.start_ns for name in members for s in named[name])
+        firsts = [named[name][0] for name in members]
+        assert max(sum(1 for o in firsts if o.start_ns <= s.start_ns < o.end_ns) for s in firsts) <= 4
+        everything = sessions(log)
+        for name in ('r2', 'r7'):
+            confirm = named[name][1]
+            assert [o.tree for o in everything if o != confirm and o.overlaps(confirm)] == []
+        # Admitted in land order, four at a time: the n-th member's first run
+        # starts only once n - 4 first runs have ended.
+        for position, first in enumerate(firsts, start=1):
+            assert sum(1 for o in firsts if o.end_ns < first.start_ns) >= position - 4
         assert scan_worktrees(git_ops) == ()
