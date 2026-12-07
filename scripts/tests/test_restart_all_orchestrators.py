@@ -2436,7 +2436,9 @@ def test_every_exit_after_acquisition_is_covered_by_the_release_trap():
         f"between the parser's first statement (line {parse_at + 1}) and the "
         f"trap (line {trap_at + 1}); got {outside_parser!r}"
     )
-    reject_at = _sole_index(r"unexpected argument", "argument-rejection")
+    reject_at = _sole_index(
+        r'^\s*echo "ERROR: unexpected argument', "argument-rejection"
+    )
     assert reject_at < trap_at < acquire_at, (
         f"the argument rejection (line {reject_at + 1}) must stay ahead of the "
         f"trap and the acquisition, so an unknown argument never writes a lease"
@@ -3605,6 +3607,17 @@ def test_only_naming_a_unit_that_is_not_running_exits_2_and_restarts_nothing(
         f"no drain request may be written for a unit that is not running. {context}"
     )
     assert not list(fleet_dir.glob("*.drain.json")), context
+    at_enumeration = [
+        o for o in state["lease_observations"] if o["args"][:1] == ["list-units"]
+    ]
+    assert len(at_enumeration) == 1, f"observations={at_enumeration!r}. {context}"
+    held = at_enumeration[0]
+    assert held["lease"] is not None and "restart-all-orchestrators.sh" in (
+        held["pid_cmdline"] or ""
+    ), (
+        f"the exit 2 must follow acquisition, so enumeration sees the sweep's own "
+        f"lease; got {held!r}. {context}"
+    )
     assert not lease_path.exists(), (
         f"the EXIT trap must release the lease; it still holds {lease_path.read_text()!r}"
     )

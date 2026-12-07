@@ -6,8 +6,9 @@ set -euo pipefail
 #
 # All orchestrator units run the same orchestrator package from this repo, so
 # a change to orchestrator/src must be deployed by restarting all of them —
-# not only orchestrator-dark-factory (see restart-orchestrator.sh for the
-# single-unit variant this generalizes).
+# not only orchestrator-dark-factory. restart-orchestrator.sh restarts one unit
+# with no merge drain; for a drained single-unit restart use
+# `--drain --only UNIT` here.
 #
 # INTENDED CALLER: an operator shell, or a task_kind='deterministic' deploy
 # task's `before_done.script` with target_unit='orchestrator-dark-factory.service'.
