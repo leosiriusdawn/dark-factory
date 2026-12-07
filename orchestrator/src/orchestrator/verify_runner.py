@@ -133,6 +133,8 @@ from orchestrator.verify_cancel import (
     HEARTBEAT_INTERVAL_SECS,
     SSH_SERVER_ALIVE_COUNT_MAX,
     SSH_SERVER_ALIVE_INTERVAL,
+    WATCHDOG_HEARTBEAT_TIMEOUT_ENV,
+    check_watchdog_heartbeat_timeout,
     start_stdin_heartbeat,
 )
 from orchestrator.verify_categories import (
@@ -1609,13 +1611,18 @@ class RemoteRunner:
         ssh_run: Callable[..., Awaitable[tuple[int, str, str]]] | None = None,
         heartbeat_interval: float | None = None,
         id_factory: Callable[[], str] | None = None,
+        watchdog_heartbeat_timeout_secs: float | None = None,
     ) -> None:
         if not posixpath.isabs(gate_checkouts_path):
             raise ValueError(
                 f'RemoteRunner {name!r}: gate_checkouts_path must be absolute, '
                 f'got {gate_checkouts_path!r}'
             )
+        if watchdog_heartbeat_timeout_secs is not None:
+            check_watchdog_heartbeat_timeout(f'RemoteRunner {name!r}', watchdog_heartbeat_timeout_secs)
         self.name = _undotted(name, 'runner name')
+        # The remote watchdog window every verify on this runner sends; None sends none.
+        self.watchdog_heartbeat_timeout_secs = watchdog_heartbeat_timeout_secs
         self._ssh_host = ssh_host
         self._git_remote = git_remote
         self._cwd = cwd
@@ -1892,14 +1899,16 @@ class RemoteRunner:
             'from_head': from_head, 'to_head': to_head, 'forced': forced,
         })
 
-    def _gate_command(self, args: Sequence[str]) -> str:
+    def _gate_command(self, args: Sequence[str], assignments: Sequence[str] = ()) -> str:
         """The remote command running ``orchestrator <args>`` through this runner's gate binary.
 
-        The explicit ``env`` word keeps ``ORCH_GATE_BIN=...`` an assignment even
-        when shlex has to quote it; the host shim keeps its PATH, its watchdog
-        timeout and its invocation log (design D3).
+        The explicit ``env`` word keeps ``ORCH_GATE_BIN=...`` and each further
+        ``NAME=value`` of *assignments* an assignment even when shlex has to
+        quote it.  The host shim keeps its PATH and its invocation log (design
+        D3).  A verify also carries the runner's watchdog window when the runner
+        sets one, which wins over the shim's ``:-`` default.
         """
-        argv = ['env', f'ORCH_GATE_BIN={self._gate_bin}', 'orchestrator', *args]
+        argv = ['env', f'ORCH_GATE_BIN={self._gate_bin}', *assignments, 'orchestrator', *args]
         return ' '.join(shlex.quote(a) for a in argv)
 
     def _config_args(self) -> list[str]:
@@ -1909,9 +1918,11 @@ class RemoteRunner:
         self, subcommand: RemoteVerifySubcommand, sha: str, request_id: str, spec_json: str,
     ) -> str:
         """The remote command running verify *subcommand* of *sha* under *request_id* with *spec_json*."""
-        return self._gate_command([
-            subcommand, '--sha', sha, '--request-id', request_id, '--spec', spec_json, *self._config_args(),
-        ])
+        window = self.watchdog_heartbeat_timeout_secs
+        return self._gate_command(
+            [subcommand, '--sha', sha, '--request-id', request_id, '--spec', spec_json, *self._config_args()],
+            [] if window is None else [f'{WATCHDOG_HEARTBEAT_TIMEOUT_ENV}={float(window)!r}'],
+        )
 
     async def _shipped_view(
         self,

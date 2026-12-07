@@ -1037,6 +1037,9 @@ WATCHDOG_HEARTBEAT_TIMEOUT_SECS: float = (
     WATCHDOG_TRANSPORT_HEADROOM * SSH_TRANSPORT_DEAD_PEER_SECS
 )
 
+#: The environment variable a remote verify reads its watchdog window from.
+WATCHDOG_HEARTBEAT_TIMEOUT_ENV: str = 'ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS'
+
 #: The narrowest watchdog window any host may run: two heartbeat periods.
 WATCHDOG_HEARTBEAT_TIMEOUT_FLOOR_SECS: float = 2 * HEARTBEAT_INTERVAL_SECS
 
