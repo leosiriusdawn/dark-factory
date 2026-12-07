@@ -109,6 +109,11 @@ def error_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
     return [r for r in caplog.records if r.name == OUTBOX_LOGGER and r.levelno >= logging.ERROR]
 
 
+def snapshot(directory: Path) -> dict[str, bytes]:
+    """Every file *directory* holds, dotfiles included, as its bytes."""
+    return {name: (directory / name).read_bytes() for name in os.listdir(directory)}
+
+
 class TestTheWriterSpoolsEachRecord:
     @pytest.mark.asyncio
     async def test_a_residue_is_spooled_and_named_to_the_caller(
@@ -361,6 +366,121 @@ class TestAgentWritableEntriesAreParsedAtTheBoundary:
         (filed,) = pending_under(checkout, SPEC.residue_anchor_task_id)
         assert filed.detail.endswith(leaked_value('valid'))
         assert len(list(outbox.records_dir.glob('*.rejected'))) == 1
+
+
+NOTHING_DELIVERED = markup_outbox.OutboxDelivery(filed=0, kept=0, rejected=0)
+
+
+def link_the_records_dir(outbox: markup_outbox.MarkupOutbox, victim: Path) -> Path:
+    victim.mkdir()
+    outbox.root.mkdir(parents=True)
+    outbox.records_dir.symlink_to(victim)
+    return victim
+
+
+def link_the_outbox_root(outbox: markup_outbox.MarkupOutbox, victim: Path) -> Path:
+    target = victim / outbox.spec.server_label
+    target.mkdir(parents=True)
+    outbox.root.parent.mkdir(parents=True)
+    outbox.root.symlink_to(victim)
+    return target
+
+
+#: Each outbox directory an agent could replace with a symlink, as what plants
+#: the link and answers the directory the delivery would act in through it.
+SYMLINKED_DIRECTORIES = [
+    pytest.param(link_the_records_dir, id='symlinked-records-dir'),
+    pytest.param(link_the_outbox_root, id='symlinked-outbox-root'),
+]
+
+
+def the_outbox_root(outbox: markup_outbox.MarkupOutbox) -> Path:
+    outbox.root.parent.mkdir(parents=True)
+    return outbox.root
+
+
+def the_records_dir(outbox: markup_outbox.MarkupOutbox) -> Path:
+    outbox.root.mkdir(parents=True)
+    return outbox.records_dir
+
+
+class TestDeliveryActsOnlyOnRealOutboxDirectories:
+    """The outbox's directories are agent-writable, and Landlock does not bound a symlink's target."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('link', SYMLINKED_DIRECTORIES)
+    async def test_a_symlinked_directory_leaves_its_target_untouched(
+        self, tmp_path, checkout_and_lane, outbox, caplog, link,
+    ):
+        checkout, lane = checkout_and_lane
+        target = link(outbox, tmp_path / 'victim')
+        (target / 'esc-123-1.json').write_text(json.dumps({'id': 'esc-123-1'}), encoding='utf-8')
+        (target / '.claude.json').write_text('{}', encoding='utf-8')
+        (target / 'valid.json').write_text(
+            markup_outbox.OutboxEntry(lane, SUBJECT, residue_record()).to_json(), encoding='utf-8',
+        )
+        before = snapshot(target)
+
+        with caplog.at_level(logging.INFO, logger=OUTBOX_LOGGER):
+            report = markup_outbox.deliver_outbox(outbox, worktree=lane)
+
+        assert report == NOTHING_DELIVERED
+        assert snapshot(target) == before
+        assert not escalation_queue_dir(checkout).exists()
+        assert any(str(outbox.root) in r.getMessage() for r in error_records(caplog))
+
+    @pytest.mark.asyncio
+    async def test_a_records_dir_linked_to_the_queue_cannot_set_a_record_aside(
+        self, tmp_path, checkout_and_lane, outbox,
+    ):
+        checkout, lane = checkout_and_lane
+        other = markup_outbox.MarkupOutbox(root=tmp_path / 'other-task-root' / 'markup_outbox', spec=SPEC)
+        await spool(other, lane, residue_record('queued'))
+        markup_outbox.deliver_outbox(other, worktree=lane)
+        (queued,) = pending_under(checkout, SPEC.residue_anchor_task_id)
+        outbox.root.mkdir(parents=True)
+        outbox.records_dir.symlink_to(escalation_queue_dir(checkout))
+        before = snapshot(escalation_queue_dir(checkout))
+
+        report = markup_outbox.deliver_outbox(outbox, worktree=lane)
+
+        assert report == NOTHING_DELIVERED
+        assert snapshot(escalation_queue_dir(checkout)) == before
+        assert [e.id for e in pending_under(checkout, SPEC.residue_anchor_task_id)] == [queued.id]
+
+    @pytest.mark.parametrize('directory', [
+        pytest.param(the_outbox_root, id='outbox-root-is-a-file'),
+        pytest.param(the_records_dir, id='records-dir-is-a-file'),
+    ])
+    def test_a_non_directory_is_reported_and_left_alone(
+        self, checkout_and_lane, outbox, caplog, directory,
+    ):
+        _checkout, lane = checkout_and_lane
+        planted = directory(outbox)
+        planted.write_text('x', encoding='utf-8')
+
+        with caplog.at_level(logging.INFO, logger=OUTBOX_LOGGER):
+            report = markup_outbox.deliver_outbox(outbox, worktree=lane)
+
+        assert report == NOTHING_DELIVERED
+        (error,) = error_records(caplog)
+        assert str(outbox.root) in error.getMessage()
+        assert planted.read_bytes() == b'x'
+
+    @pytest.mark.parametrize('prepare', [
+        pytest.param(lambda outbox: None, id='absent-outbox-root'),
+        pytest.param(lambda outbox: outbox.root.mkdir(parents=True), id='absent-records-dir'),
+    ])
+    def test_an_absent_directory_is_quiet(self, tmp_path, outbox, caplog, prepare):
+        prepare(outbox)
+        resolver = CountingResolver()
+
+        with caplog.at_level(logging.INFO, logger=OUTBOX_LOGGER):
+            report = markup_outbox.deliver_outbox(outbox, worktree=tmp_path, resolve_root=resolver)
+
+        assert report == NOTHING_DELIVERED
+        assert resolver.calls == 0
+        assert error_records(caplog) == []
 
 
 class TestAnEmptyOutboxCostsNothing:
