@@ -2,6 +2,7 @@
 
 import functools
 import importlib.util
+import os
 import subprocess
 import sys
 from collections.abc import Callable
@@ -10,7 +11,7 @@ from typing import Any, NoReturn
 
 import pytest
 import systemd_unit_environment as sue
-from stand_in_daemon import stand_in_daemon
+from stand_in_daemon import fake_tool, stand_in_daemon
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -125,3 +126,41 @@ class TestTheDaemonUnitIsReadByDefault:
         assert UNIT in str(raised.value)
         assert KNOB in str(raised.value)
 
+
+
+def _fronted_by_node(directory: Path, version: str) -> dict[str, str]:
+    bin_dir = fake_tool(directory, 'node', version).parent
+    return {**os.environ, 'PATH': f'{bin_dir}:{os.environ["PATH"]}'}
+
+
+@pytest.mark.large
+class TestTheReferenceSetsTheDaemonBesideTheShell:
+    def test_a_fact_the_two_disagree_on_is_reported_with_both_values(self, tmp_path: Path) -> None:
+        reference_module = _reference()
+        daemon = reference_module.DaemonEnvironment(
+            'the stand-in daemon', _fronted_by_node(tmp_path / 'daemon', 'v22.23.4'),
+        )
+
+        reference = reference_module.observe_reference(daemon, _fronted_by_node(tmp_path / 'shell', 'v26.14.0'))
+
+        assert reference.daemon_source == 'the stand-in daemon'
+        assert reference.daemon.node_version == 'v22.23.4'
+        assert reference.shell.node_version == 'v26.14.0'
+        assert [(d.fact, d.daemon, d.shell) for d in reference.differences()] == [
+            ('node_version', 'v22.23.4', 'v26.14.0'),
+        ]
+        text = '\n'.join(reference_module.difference_lines(reference))
+        for needle in ('the stand-in daemon', 'v22.23.4', 'v26.14.0'):
+            assert needle in text
+
+    def test_identical_environments_report_nothing(self, tmp_path: Path) -> None:
+        reference_module = _reference()
+        environ = _fronted_by_node(tmp_path / 'both', 'v22.23.4')
+
+        reference = reference_module.observe_reference(
+            reference_module.DaemonEnvironment('the stand-in daemon', environ), environ,
+        )
+
+        assert reference.daemon == reference.shell
+        assert list(reference.differences()) == []
+        assert list(reference_module.difference_lines(reference)) == []
