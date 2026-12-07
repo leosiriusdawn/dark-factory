@@ -1218,6 +1218,37 @@ class TestDualWriteCallback:
         await service._dual_write_callback(episode_write(), None)
         service.durable_queue.enqueue_batch.assert_not_called()
 
+    @pytest.mark.asyncio
+    async def test_corroboration_commentary_is_not_copied_into_mem0(self, service):
+        result = MockAddEpisodeResult(entity_edges=[
+            MockEdge(fact="Task 652's open migration premise is corroborated by Task 655's "
+                          'fragmentation premise.'),
+            MockEdge(fact='Redis uses port 6379'),
+        ])
+
+        await service._dual_write_callback(episode_write(), result)
+
+        assert [fact.fact_text for fact in _enqueued_facts(service.durable_queue.enqueue_batch)] == [
+            'Redis uses port 6379',
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_commentary_only_result_enqueues_nothing_but_still_refreshes_its_endpoints(
+        self, service,
+    ):
+        service.graphiti.refresh_entity_summary = AsyncMock(return_value={})
+        result = MockAddEpisodeResult(entity_edges=[
+            MockEdge(fact="Task 652's open migration premise is corroborated by Task 655's "
+                          'fragmentation premise.',
+                     uuid='e-corr', source_node_uuid='n-652', target_node_uuid='n-655'),
+        ])
+
+        await service._dual_write_callback(episode_write(), result)
+
+        service.durable_queue.enqueue_batch.assert_not_called()
+        refreshed = [call.args[0] for call in service.graphiti.refresh_entity_summary.await_args_list]
+        assert refreshed == ['n-652', 'n-655']
+
 
 class TestDualWriteCallbackTemporalContext:
     """step-7: _dual_write_callback propagates temporal_context to Mem0 batch items."""
