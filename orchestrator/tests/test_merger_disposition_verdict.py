@@ -113,8 +113,24 @@ class TestResolveAndResubmitVerdictRouting:
         f.wf._submit_to_merge_queue.assert_not_awaited()  # type: ignore[attr-defined]
         assert outcome == WorkflowOutcome.BLOCKED
 
+    @pytest.mark.parametrize(
+        ('output', 'whole'),
+        [
+            pytest.param('could not resolve safely', True, id='short'),
+            pytest.param(
+                'conflict in orchestrator/x.py could not be reconciled safely; ' * 13,
+                True,
+                id='long',
+            ),
+            pytest.param(
+                'conflict in orchestrator/x.py could not be reconciled safely; ' * 50,
+                False,
+                id='oversized',
+            ),
+        ],
+    )
     async def test_blocked_true_empty_reason_falls_back_to_output(
-        self, tmp_path: Path,
+        self, tmp_path: Path, output: str, whole: bool,
     ):
         """(b2) verdict blocked=True with an empty reason falls back to an
         output-derived reason string.
@@ -122,12 +138,13 @@ class TestResolveAndResubmitVerdictRouting:
         Exercises the merger-output fallback of
         ``TaskWorkflow._blocked_verdict_reason`` — case (b) above always
         supplies a non-empty reason, so the fallback is otherwise never
-        asserted.
+        asserted. Output under the cause cap is quoted whole; longer output
+        is elided with the house marker, never sliced silently.
         """
         f = self._setup(tmp_path)
         f.wf._invoke = AsyncMock(  # type: ignore[method-assign]
             side_effect=_invoke_with_verdict(
-                f, blocked=True, reason='', output='could not resolve safely',
+                f, blocked=True, reason='', output=output,
             ),
         )
 
@@ -136,36 +153,13 @@ class TestResolveAndResubmitVerdictRouting:
         f.wf._mark_blocked.assert_awaited_once()  # type: ignore[attr-defined]
         args, _kwargs = f.wf._mark_blocked.await_args  # type: ignore[attr-defined]
         assert 'Merger blocked:' in args[0]
-        assert 'could not resolve safely' in args[0]
+        if whole:
+            assert output in args[0]
+        else:
+            assert args[0].startswith('Merger blocked: conflict in orchestrator/x.py')
+            assert re.search(r'…\[\+\d+ chars elided\]$', args[0])
         f.wf._submit_to_merge_queue.assert_not_awaited()  # type: ignore[attr-defined]
         assert outcome == WorkflowOutcome.BLOCKED
-
-    async def _fallback_reason(self, tmp_path: Path, output: str) -> str:
-        f = self._setup(tmp_path)
-        f.wf._invoke = AsyncMock(  # type: ignore[method-assign]
-            side_effect=_invoke_with_verdict(f, blocked=True, reason='', output=output),
-        )
-        await f.wf._resolve_and_resubmit('B', 'conflict_X', merge_phase=True)
-        f.wf._mark_blocked.assert_awaited_once()  # type: ignore[attr-defined]
-        return f.wf._mark_blocked.await_args.args[0]  # type: ignore[attr-defined]
-
-    async def test_a_long_merger_output_falls_back_whole(self, tmp_path: Path):
-        output = 'conflict in orchestrator/x.py could not be reconciled safely; ' * 13
-        assert 200 < len(output) < 1_000
-
-        reason = await self._fallback_reason(tmp_path, output)
-
-        assert output in reason
-
-    async def test_an_oversized_merger_output_falls_back_ending_in_the_marker(
-        self, tmp_path: Path,
-    ):
-        output = 'conflict in orchestrator/x.py could not be reconciled safely; ' * 50
-
-        reason = await self._fallback_reason(tmp_path, output)
-
-        assert reason.startswith('Merger blocked: conflict in orchestrator/x.py')
-        assert re.search(r'…\[\+\d+ chars elided\]$', reason)
 
     async def test_absent_verdict_is_failsafe_blocked(self, tmp_path: Path):
         """(c) no verdict written at all => fail-safe blocked-equivalent."""
