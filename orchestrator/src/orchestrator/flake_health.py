@@ -353,17 +353,29 @@ def _non_convergence_alarm(
     else:
         liveness = owner_liveness(None if owner is None else owner.get('status'))
         owner_text = f'task {debt.owner_task_id}, {_OWNER_LABEL[liveness]}'
+    # The same field flake_report.backstop_age measures from.
+    if debt.owner_assigned_at is None:
+        clock = f'since its cycle opened at {debt.opened_at}'
+        cycle = f'open_count {debt.open_count}; no owner assignment recorded'
+        assigned = 'not recorded'
+    else:
+        clock = (
+            f'since the ledger assigned owner task {debt.owner_task_id} '
+            f'at {debt.owner_assigned_at}'
+        )
+        cycle = f'open_count {debt.open_count}, cycle opened at {debt.opened_at}'
+        assigned = debt.owner_assigned_at
     origin = _origin(owner)
     return HealthAlarm(
         category=EscalationCategory.FLAKE_LEDGER_NON_CONVERGENCE,
         sentinel=non_convergence_sentinel(debt),
         summary=(
-            f'Flake debt not converging: {debt.test_id} open {age} '
+            f'Flake debt not converging: {debt.test_id} stalled {age} '
             f'(cycle {debt.open_count}, backstop {age_days}d)'
         ),
         detail=(
-            f'{debt.test_id} has held open flake debt for {age}, past the {age_days} days age '
-            f'backstop (open_count {debt.open_count}, opened at {debt.opened_at}). Owner: '
+            f'{debt.test_id} has stalled for {age} {clock}, past the {age_days} days age '
+            f'backstop ({cycle}). Owner: '
             f'{owner_text}. Origin read off the owner: call site '
             f'{origin[DEBT_CALL_SITE_KEY]}, trigger {origin[DEBT_TRIGGER_KEY]}, '
             f'command {origin[DEBT_COMMAND_KEY]}. A test that re-enters debt after a fix '
@@ -377,10 +389,13 @@ def _non_convergence_alarm(
         evidence=(
             {
                 'observation': (
-                    f'{debt.test_id} open {age} > {age_days}d, open_count {debt.open_count}, '
+                    f'{debt.test_id} stalled {age} > {age_days}d, open_count {debt.open_count}, '
                     f'owner {owner_text}'
                 ),
-                'measured_at': f'opened_at={debt.opened_at}; read at {now.isoformat()}',
+                'measured_at': (
+                    f'opened_at={debt.opened_at}; owner_assigned_at={assigned}; '
+                    f'read at {now.isoformat()}'
+                ),
                 'ref': _owner_ref(debt.owner_task_id),
             },
         ),
