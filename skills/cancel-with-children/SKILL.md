@@ -80,15 +80,22 @@ mcp__escalation__resolve_issue(
 
 `orchestrator/tests/test_cancel_with_children_skill_abandon.py` runs this example as written, through a real escalation server and a real orchestrator harness, so keep it one literal call.
 
-On success the result lists `executed`: what was done to each child. A refusal names its slug in `error`; nothing about the parent was written:
+On success `set_task_status` lists `executed`: what was done to each child. An abandon's success is the dismissed record, carrying the `children` and `superseded_by` it recorded; the orchestrator then cancels each abandoned task, children before parents. Two keys on it need action:
+
+- `cancel_children_would_refuse`, present while `cancel_children.enforce` is off: the abandon went through, but the children in its `undispositioned` were not decided. Each becomes a residue record; decide them in late mode.
+- `task_status_effect: 'none_no_orchestrator'`: nothing was cancelled. Make the `set_task_status` call yourself with the same map.
+
+A cancel the orchestrator's gate refuses later comes back as a new L2 `scope_violation` naming the refused children, with the task left blocked: run this skill again for that L2 (`escalation/src/escalation/server.py::resolve_issue`, `orchestrator/src/orchestrator/abandon_cascade.py::file_abandon_refusal`).
+
+A refusal names its slug in `error`, and an abandon's also in `code`; nothing about the parent was written:
 
 - `cancel_children_undispositioned`: a child appeared since step 1. Re-run step 1 and decide the newcomers.
-- `cancel_children_invalid`: fix the entry named by `field`, per `reason_code`, and re-send the whole call.
-- `cancel_children_unknown`: a key is not this task's child. Check the parent id and the keys.
-- `cancel_children_nested`: a `fold`/`moot` child has live children. Go bottom-up (step 4).
-- `cancel_children_execution_failed`: some dispositions ran, then one failed. Retry the SAME call: the executed steps are idempotent, so it converges.
-- `cancel_children_parent_terminal`: the task is already terminal. Use late mode, then close the record with `action='close_only'`.
-- `cancel_children_unverified`: the abandon pre-flight timed out. Retry, or cancel through `set_task_status` directly.
+- `cancel_children_invalid`: fix the entry named by `field`, per `reason_code`, and re-send the whole call. For an abandon, a key or target that the abandon itself cancels is also invalid.
+- `cancel_children_unknown`: a key is not this task's child (for an abandon: not a live child of any task it cancels). Check the parent id and the keys.
+- `cancel_children_nested` (`set_task_status` only): a `fold`/`moot` child has live children. Go bottom-up (step 4).
+- `cancel_children_execution_failed` (`set_task_status` only): some dispositions ran, then one failed. Retry the SAME call: the executed steps are idempotent, so it converges.
+- `cancel_children_parent_terminal` (abandon only): the task is already terminal. Use late mode, then close the record with `action='close_only'`.
+- `cancel_children_unverified` (abandon only): the pre-flight could not read the children; its `cause` says why, and nothing was written. Retry the abandon, or cancel each abandoned task through `set_task_status` with its own children, then close the record with `action='close_only'` (`escalation/src/escalation/abandon_children.py::unverified`).
 
 ## Late mode
 
