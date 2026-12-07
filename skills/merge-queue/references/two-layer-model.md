@@ -113,7 +113,10 @@ parity, operator-cleared only); **untracked PARK** (`slot_state == 'parked'`
 with `quarantine_class == null` — a cancel failed and its probe gave up;
 auto-recovers via `HostAllocator.reprobe_parked_slots` once the host probes
 clean); **leaked slot** (`slot_state == 'busy'` with no matching
-`occupancy.inflight_by_host` occupant); and **free and never asked for**
+`occupancy.inflight_by_host` occupant — but not while a `merging` entry lands
+outside its inline verify: a docs-lane landing holds `local` from its merge
+through its settle, post-advance gates included, and a coalesce train holds its
+slot through its CAS advance); and **free and never asked for**
 (`slot_state == 'free'`, `quarantined == false`). `unavailable_since`
 / `unavailable_secs` / `streak` / `reason` are populated whenever the host is
 RU-tracked, independent of quarantine, so a host accumulating failures below the
@@ -133,7 +136,10 @@ in the steady state.
 The `occupancy` block: `hosts_busy` is the count of **distinct busy hosts**, NOT
 the number of verifies in flight — read `inflight_total` for that.
 `inflight_by_host` is the authoritative lossless `{host: [task_id, ...]}` view
-(finalize head first, then `_inflight` order); `by_host` is the
+(finalize head first, then `_inflight` order, then any verify the merger runs
+inline, such as a coalesce train or a docs-lane landing, as one `verifying` row on
+the host it runs on; task 5245). `verify_in_progress` falls back to that inline
+verify when no in-flight entry is verifying. `by_host` is the
 retained-for-compatibility lossy `{host: task_id}` map, which keeps only the last
 occupant when two entries share a host. All four are **lease** occupancy, and a
 lease is never evidence that its host is reachable: a finished verify holds its
