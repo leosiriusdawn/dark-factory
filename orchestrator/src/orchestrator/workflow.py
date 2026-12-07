@@ -347,7 +347,7 @@ from orchestrator.task_status import (
     WORKFLOW_PRESERVE_STATUSES,
 )
 from orchestrator.task_verify_dispatch import LOCAL_RUNNER, TaskVerifyPort, verdict_runner
-from orchestrator.triage_text import clip_cause, clip_summary
+from orchestrator.triage_text import clip_cause, clip_document, clip_passage, clip_summary
 from orchestrator.unblock_types import BlockClass, classify_block_reason
 from orchestrator.verify import (
     VerifyInfraError,
@@ -6487,7 +6487,7 @@ class TaskWorkflow:
             )
             return await self._handle_no_plan_failure(
                 'Planning failed: plan missing "steps"',
-                detail=f'Plan content:\n{plan_dump[:4000]}',
+                detail=f'Plan content:\n{clip_document(plan_dump)}',
             )
 
         # Hard-require the completeness marker.  The architect must call
@@ -7158,7 +7158,7 @@ class TaskWorkflow:
             )
             return await self._mark_blocked(
                 f'Planning failed ({context}): invalid prerequisites format — {exc}',
-                detail=f'Plan content:\n{plan_dump[:4000]}',
+                detail=f'Plan content:\n{clip_document(plan_dump)}',
             )
         return None
 
@@ -9954,7 +9954,7 @@ class TaskWorkflow:
                 )
                 return await self._mark_blocked(
                     'Architect replan produced no valid steps',
-                    detail=f'Replan content:\n{plan_dump[:4000]}',
+                    detail=f'Replan content:\n{clip_document(plan_dump)}',
                 )
             if outcome := await self._validate_prerequisites_or_block('replan'):
                 return outcome
@@ -10559,7 +10559,7 @@ class TaskWorkflow:
                             'complete': True,
                             'substantive_work': True,
                             'uncovered_plan_steps': judge_verdict.get('uncovered_plan_steps', []),
-                            'summary': judge_verdict.get('reasoning', '')[:500],
+                            'summary': clip_passage(judge_verdict.get('reasoning', '')),
                             'source': 'orchestrator',
                         })
                         return await self._finish_execute()
