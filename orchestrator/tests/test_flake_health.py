@@ -535,6 +535,8 @@ class TestNonConvergence:
         assert '4d' in record.summary
         for fact in ('3 days', '9001', 'open_count 1', 'offline_lane', 'cleared', 'verify-x'):
             assert fact in record.detail, fact
+        assert f'since its cycle opened at {_days_ago(4)}' in record.detail
+        assert 'owner_assigned_at=not recorded' in record.evidence[0]['measured_at']
         assert fx.tasks.task_calls == ['9001']
         assert pending_at_reread == [0]
 
@@ -717,6 +719,17 @@ class TestNonConvergence:
         assert report == HealthPassReport(filed=(second.task_id,), deduped=0)
         assert second.task_id != first.task_id
         assert 'deflake-1' in second.detail
+        row = read_debt(fx.db_path, A)
+        assert row is not None and row.owner_assigned_at is not None
+        assert (
+            f'since the ledger assigned owner task deflake-1 at {row.owner_assigned_at}'
+            in second.detail
+        )
+        assert f'cycle opened at {_days_ago(4)}' in second.detail
+        assert 'stalled 3d 0h' in second.summary
+        assert 'open 3d' not in second.summary
+        assert f'owner_assigned_at={row.owner_assigned_at}' in second.evidence[0]['measured_at']
+        assert f'opened_at={_days_ago(4)}' in second.evidence[0]['measured_at']
 
         fx.clock.advance(seconds=901)
         assert await fx.tick(_cfg()) == HealthPassReport(filed=(), deduped=1)
