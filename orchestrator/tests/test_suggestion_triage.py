@@ -7,13 +7,14 @@ import json
 import logging
 from pathlib import Path
 from typing import cast
-from unittest.mock import AsyncMock, MagicMock, patch  # noqa: F401
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from _mcp_transport_harness import tool_reply_envelope
+from _mcp_client_recorder import RecordingClientFactory
 from _orch_helpers import pydantic_spec
 from _review_fixtures import review_aggregation, review_issue
 from shared.cli_invoke import AllAccountsCappedException
+from shared.testing_mcp_stub import StubMcpServer, tool_reply_body
 
 from orchestrator.agents.triage import suggestion_hash
 from orchestrator.artifacts import ReviewAggregation, TaskArtifacts
@@ -25,11 +26,13 @@ from orchestrator.review_suggestions.curator_intake import (
 from orchestrator.review_suggestions.disposition import SuggestionDisposition
 from orchestrator.workflow import StewardInterrupted, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _make_workflow(*, escalation_queue=None, escalation_event=None):
+def _make_workflow(*, escalation_queue=None, escalation_event=None, mcp_url='http://mcp.invalid:8002'):
     """Build a minimal TaskWorkflow-like object with the methods under test."""
     from orchestrator.workflow import TaskWorkflow
 
@@ -47,7 +50,7 @@ def _make_workflow(*, escalation_queue=None, escalation_event=None):
     scheduler = MagicMock()
 
     mcp = MagicMock()
-    mcp.url = 'http://localhost:8002'
+    mcp.url = mcp_url
 
     briefing = MagicMock()
 
@@ -76,7 +79,7 @@ def _fake_reviews(suggestions=None, blocking_issues=None):
 
 def _ticket_response(ticket: str = 'tkt-1') -> MagicMock:
     """A delivered ``submit_task`` POST: FastMCP's envelope around a curator ticket."""
-    envelope = tool_reply_envelope({'ticket': ticket})
+    envelope = tool_reply_body({'ticket': ticket})
     return MagicMock(status_code=200, json=lambda: envelope)
 
 
@@ -112,7 +115,8 @@ def _make_escalation(**overrides):
 # ---------------------------------------------------------------------------
 
 class TestEscalateSuggestions:
-    def test_creates_escalation_with_correct_fields(self):
+    @pytest.mark.asyncio
+    async def test_creates_escalation_with_correct_fields(self):
         queue = MagicMock()
         queue.make_id.return_value = 'esc-42-0'
         wf = _make_workflow(escalation_queue=queue)
@@ -125,7 +129,7 @@ class TestEscalateSuggestions:
         ]
         reviews = _fake_reviews(suggestions)
 
-        wf._escalate_suggestions(reviews)
+        await wf._escalate_suggestions(reviews)
 
         queue.submit.assert_called_once()
         esc = queue.submit.call_args[0][0]
@@ -138,16 +142,18 @@ class TestEscalateSuggestions:
         json_start = detail.index('#', 6) + 1
         assert json.loads(detail[json_start:]) == suggestions
 
-    def test_noop_without_queue(self):
+    @pytest.mark.asyncio
+    async def test_noop_without_queue(self):
         wf = _make_workflow(escalation_queue=None)
         reviews = _fake_reviews([{'description': 'something'}])
-        wf._escalate_suggestions(reviews)
+        await wf._escalate_suggestions(reviews)
 
-    def test_noop_without_suggestions(self):
+    @pytest.mark.asyncio
+    async def test_noop_without_suggestions(self):
         queue = MagicMock()
         wf = _make_workflow(escalation_queue=queue)
         reviews = _fake_reviews([])
-        wf._escalate_suggestions(reviews)
+        await wf._escalate_suggestions(reviews)
         queue.submit.assert_not_called()
 
 
@@ -171,7 +177,8 @@ class TestEscalateSuggestionsCharacterization:
              'description': 'Add coverage for X', 'suggested_fix': 'Write test'},
         ]
 
-    def test_detail_uses_shared_hash_helper(self):
+    @pytest.mark.asyncio
+    async def test_detail_uses_shared_hash_helper(self):
         """detail must start with '#hash:<shared_hash>#' — not a re-inlined hash."""
         from orchestrator.review_suggestions.dedup import review_suggestion_payload_hash
 
@@ -183,14 +190,15 @@ class TestEscalateSuggestionsCharacterization:
 
         suggestions = self._suggestions()
         reviews = _fake_reviews(suggestions)
-        wf._escalate_suggestions(reviews)
+        await wf._escalate_suggestions(reviews)
 
         queue.submit.assert_called_once()
         esc = queue.submit.call_args[0][0]
         expected_hash = review_suggestion_payload_hash(suggestions)
         assert esc.detail.startswith(f'#hash:{expected_hash}#')
 
-    def test_skips_when_prior_matching_hash(self):
+    @pytest.mark.asyncio
+    async def test_skips_when_prior_matching_hash(self):
         """submit must NOT be called when a prior escalation with the same hash exists."""
         from orchestrator.review_suggestions.dedup import (
             hash_marker,
@@ -210,11 +218,12 @@ class TestEscalateSuggestionsCharacterization:
         wf = _make_workflow(escalation_queue=queue)
         wf.state = MagicMock(value='review')
 
-        wf._escalate_suggestions(_fake_reviews(suggestions))
+        await wf._escalate_suggestions(_fake_reviews(suggestions))
 
         queue.submit.assert_not_called()
 
-    def test_does_not_skip_when_prior_has_different_hash(self):
+    @pytest.mark.asyncio
+    async def test_does_not_skip_when_prior_has_different_hash(self):
         """submit IS called when the prior escalation has a different hash."""
         from orchestrator.review_suggestions.dedup import hash_marker
 
@@ -231,7 +240,7 @@ class TestEscalateSuggestionsCharacterization:
         wf = _make_workflow(escalation_queue=queue)
         wf.state = MagicMock(value='review')
 
-        wf._escalate_suggestions(_fake_reviews(suggestions))
+        await wf._escalate_suggestions(_fake_reviews(suggestions))
 
         queue.submit.assert_called_once()
 
@@ -385,18 +394,18 @@ class TestRouteReviewSuggestionsToCurator:
 
     @pytest.mark.asyncio
     async def test_escalation_queue_never_touched(self):
-        """escalation_queue.submit must never be called by the curator path."""
+        """A batch the curator took in full never reaches escalation_queue.submit."""
         suggestions = self._suggestions()
         queue = MagicMock()
         wf = _make_workflow(escalation_queue=queue)
 
         with patch('httpx.AsyncClient.post', new_callable=AsyncMock) as mock_post:
-            mock_post.return_value = MagicMock(
-                status_code=200,
-                json=lambda: {'result': {'ticket': 'tkt-1'}},
+            mock_post.return_value = _ticket_response()
+            disposition = await wf._route_review_suggestions_to_curator(
+                _fake_reviews(suggestions),
             )
-            await wf._route_review_suggestions_to_curator(_fake_reviews(suggestions))
 
+        assert disposition == SuggestionDisposition.CURATOR
         queue.submit.assert_not_called()
 
     @pytest.mark.asyncio
@@ -782,6 +791,27 @@ class TestRouteReviewSuggestionsDisposition:
         )
 
     @pytest.mark.asyncio
+    async def test_only_the_suggestions_without_a_ticket_go_to_steward_triage(self):
+        queue = MagicMock()
+        queue.make_id.return_value = 'esc-42-0'
+        queue.get_by_task.return_value = []
+        wf = _make_workflow(escalation_queue=queue)
+        landed, refused = review_issue('landed'), review_issue('refused')
+        post = AsyncMock(return_value=_batch_result(delivered=1, failed=1))
+
+        with patch.object(wf, '_post_submit_tasks', post):
+            disposition = await wf._route_review_suggestions_to_curator(
+                review_aggregation([], [landed, refused])
+            )
+
+        assert disposition == SuggestionDisposition.UNDELIVERED
+        queue.submit.assert_called_once()
+        [filed] = queue.submit.call_args.args
+        assert (filed.category, filed.severity) == ('review_suggestions', 'info')
+        assert refused['description'] in filed.detail
+        assert landed['description'] not in filed.detail
+
+    @pytest.mark.asyncio
     async def test_identical_reentry_after_undelivered_is_resubmitted(self):
         wf = _make_workflow()
         post = AsyncMock(side_effect=[_batch_result(delivered=0, failed=1), _batch_result()])
@@ -864,8 +894,7 @@ class TestDoneBranchCallSiteViaWorkflow:
     ``_verify_debugfix_loop`` returning DONE, stubbed ``_review`` returning a
     real ``ReviewAggregation``, and stubbed ``_suggestions_in_scope`` returning
     ``[]`` so the amendment branch is skipped.  Only the two DONE-branch
-    routing methods are patched, so the real call site at lines 2437-2440 of
-    workflow.py is exercised.
+    sinks are patched, so the real call site in workflow.py is exercised.
     """
 
     def _make_e2e_workflow(self, tmp_path: Path):
@@ -911,13 +940,14 @@ class TestDoneBranchCallSiteViaWorkflow:
         ([], 0, 1),
     ])
     async def test_done_branch_routing_via_real_workflow(
-        self, tmp_path, suggestions, route_n, write_n
+        self, tmp_path, monkeypatch, suggestions, route_n, write_n
     ):
-        """DONE-branch call site at workflow.py:2437-2440: curator vs memory routing.
+        """DONE-branch call site: deferral vs memory routing.
 
-        With non-empty suggestions the real call site routes to
-        ``_route_review_suggestions_to_curator``; with an empty list it routes
-        to ``_write_suggestions_to_memory``.  ``_execute_verify_review_loop``
+        With non-empty suggestions the real call site defers them through
+        ``_defer_review_suggestions`` until the task merges (task 8031) and
+        the curator router is not awaited; with an empty list it routes to
+        ``_write_suggestions_to_memory``.  ``_execute_verify_review_loop``
         is driven end-to-end, so a regression (swapped branches, dropped
         ``await``, inverted condition) causes this test to fail.
         """
@@ -932,18 +962,21 @@ class TestDoneBranchCallSiteViaWorkflow:
 
         wf._review = AsyncMock(return_value=reviews)  # type: ignore[method-assign]
 
+        defer_mock = AsyncMock(return_value=SuggestionDisposition.DEFERRED)
         route_mock = AsyncMock()
         write_mock = AsyncMock()
+        monkeypatch.setattr(wf, '_defer_review_suggestions', defer_mock)
         wf._route_review_suggestions_to_curator = route_mock  # type: ignore[method-assign]
         wf._write_suggestions_to_memory = write_mock  # type: ignore[method-assign]
 
         outcome = await wf._execute_verify_review_loop()
 
         assert outcome == WorkflowOutcome.DONE
-        assert route_mock.await_count == route_n
+        assert defer_mock.await_count == route_n
         assert write_mock.await_count == write_n
+        route_mock.assert_not_awaited()
         if route_n:
-            route_mock.assert_awaited_once_with(reviews)
+            defer_mock.assert_awaited_once_with(reviews)
         else:
             write_mock.assert_awaited_once_with(reviews)
 
@@ -1143,7 +1176,8 @@ class TestAwaitStewardCompletion:
 # ---------------------------------------------------------------------------
 
 class TestReviewLoopRouting:
-    def test_escalates_instead_of_memory_write_when_queue_available(self):
+    @pytest.mark.asyncio
+    async def test_escalates_instead_of_memory_write_when_queue_available(self):
         queue = MagicMock()
         queue.make_id.return_value = 'esc-42-0'
         wf = _make_workflow(escalation_queue=queue)
@@ -1153,15 +1187,16 @@ class TestReviewLoopRouting:
         reviews = _fake_reviews(suggestions)
 
         with patch.object(wf, '_write_suggestions_to_memory') as mock_write:
-            wf._escalate_suggestions(reviews)
+            await wf._escalate_suggestions(reviews)
             mock_write.assert_not_called()
             queue.submit.assert_called_once()
 
-    def test_falls_back_to_memory_write_without_queue(self):
+    @pytest.mark.asyncio
+    async def test_falls_back_to_memory_write_without_queue(self):
         wf = _make_workflow(escalation_queue=None)
         suggestions = [{'description': 'something'}]
         reviews = _fake_reviews(suggestions)
-        wf._escalate_suggestions(reviews)
+        await wf._escalate_suggestions(reviews)
 
 
 # ---------------------------------------------------------------------------
@@ -1540,11 +1575,10 @@ class TestCuratorSubmitTransport:
     The payload-shape tests above stayed green through ~3 months of silently
     discarded submissions: they patch ``httpx.AsyncClient.post`` and inspect
     the body, which cannot distinguish a delivered POST from one absorbed by
-    the ``/mcp/`` -> ``/mcp`` 307.  These drive a real client through the
-    MockTransport server in ``_mcp_transport_harness`` instead — a
-    ``_``-prefixed sibling rather than the ``test_mcp_post_transport`` module
-    that also uses it, so no test module's collection depends on another's.
-    The older tests are left intact — they were never wrong, only insufficient.
+    the ``/mcp/`` -> ``/mcp`` 307.  These drive a real client over a real
+    socket to ``StubMcpServer`` instead, which records what arrived and which
+    tool calls it answered.  The older tests are left intact — they were never wrong, only
+    insufficient.
     """
 
     def _suggestions(self):
@@ -1565,36 +1599,27 @@ class TestCuratorSubmitTransport:
     @pytest.mark.asyncio
     async def test_submit_task_call_lands_at_the_mcp_path(self):
         """THE regression: the submit_task tools/call must arrive at /mcp."""
-        from _mcp_transport_harness import (
-            MCP_PATH,
-            RecordingClientFactory,
-            RecordingMcpServer,
-        )
-
-        wf = _make_workflow()
-        server = RecordingMcpServer()
-        factory = RecordingClientFactory(server)
-
-        with patch('httpx.AsyncClient', factory):
+        with StubMcpServer(stateful=False, payload={'ticket': 'tkt-1'}) as server:
+            wf = _make_workflow(mcp_url=server.url)
             await self._route(wf, self._suggestions())
 
-        calls = server.tool_calls('submit_task')
+        calls = server.tool_call_arguments('submit_task')
         assert len(calls) == 1, (
-            f'expected 1 submit_task delivered at {MCP_PATH}, got {len(calls)}. '
-            f'redirected={server.redirected!r} not_acceptable={server.not_acceptable!r}'
+            f'expected 1 submit_task answered at /mcp, got {len(calls)}. '
+            f'arrived at {[r.path for r in server.requests]!r}'
         )
-        assert server.redirected == [], 'POSTed to the redirecting /mcp/ path'
-        server.assert_every_request_accepted_json()
+        assert server.off_endpoint_paths == (), 'POSTed off /mcp, e.g. to the redirecting /mcp/'
 
     @pytest.mark.asyncio
     async def test_client_is_constructed_with_follow_redirects(self):
         """Task's explicit ask (a), first half."""
-        from _mcp_transport_harness import RecordingClientFactory, RecordingMcpServer
+        factory = RecordingClientFactory()
 
-        wf = _make_workflow()
-        factory = RecordingClientFactory(RecordingMcpServer())
-
-        with patch('httpx.AsyncClient', factory):
+        with (
+            StubMcpServer(stateful=False, payload={'ticket': 'tkt-1'}) as server,
+            patch('httpx.AsyncClient', factory),
+        ):
+            wf = _make_workflow(mcp_url=server.url)
             await self._route(wf, self._suggestions())
 
         factory.assert_follows_redirects()

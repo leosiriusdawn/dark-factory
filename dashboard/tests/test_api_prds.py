@@ -14,12 +14,13 @@ import logging
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+import aiosqlite
 import pytest
 from _boundary_payloads import (
     LANES_ROOT,
@@ -35,10 +36,12 @@ from _boundary_payloads import (
     prd_lanes_family,
     prd_tree,
     prd_view_family,
+    render_prds_settled,
 )
-from _canned_mcp import CannedMCP
+from _canned_mcp import CannedMCP, is_metadata_projection
 from _prd_lanes_tree import prd_key
 from _prd_tree import PRD_A
+from _served_reads import forget_escalation_corpus
 from fastapi.testclient import TestClient
 from shared.task_statuses import TaskStatus
 
@@ -47,16 +50,11 @@ from dashboard.data import escalation_corpus, served_read, task_lineage
 from dashboard.data.census import build_census
 from dashboard.data.prd_view import Segment
 
+pytestmark = pytest.mark.medium
+
 ROOT = 'dark-factory'
 SLOW = 'slow'
 BROKEN = 'broken'
-
-
-@pytest.fixture(scope='module', autouse=True)
-def _module_samplers_off() -> Iterator[None]:
-    with pytest.MonkeyPatch.context() as patched:
-        patched.setenv('DASHBOARD_SAMPLERS', 'off')
-        yield
 
 
 @pytest.fixture(scope='module')
@@ -117,19 +115,70 @@ def test_a_fresh_view_closes_the_census_sum_and_lists_each_open_id_once(bodies):
     assert sorted(_open_ids_listed(value)) == sorted(open_ids)
 
 
-def test_a_new_active_rows_own_prd_and_an_orphan_id_overlay_the_lineage(bodies):
+def test_a_new_active_rows_own_prd_overlays_the_lineage(bodies):
     view = bodies['prd_view_overlay']['PRD_VIEW'][ROOT]
     assert _row(view, PRD_C)['direct_open_ids'] == [OVERLAY_ROW]
-    assert view['value']['dark_matter']['members']['lineage_pending'] == [ORPHAN]
 
 
-def test_a_failed_map_half_serves_an_unknown_view_with_the_maps_own_reason(bodies):
-    view = bodies['prd_view_map_failed']['PRD_VIEW'][ROOT]
-    census = bodies['prd_view_map_failed_tasks']['TASKS_SNAPSHOT'][ROOT]['census']
+def test_an_id_only_the_status_walk_knows_waits_for_the_next_lineage_read(bodies):
+    """The view reads the composed population, never the full status walk (ruling esc-9310-2).
+
+    ORPHAN is in the substrate's status map but in neither the active rows nor
+    the lineage read, so it is not drawn until lineage next refreshes: the
+    lag the ruling accepts.
+    """
+    view = bodies['prd_view_overlay']['PRD_VIEW'][ROOT]
+    assert view['state'] == 'fresh', view['reason']
+    assert ORPHAN not in _open_ids_listed(view['value'])
+
+
+def test_a_failed_census_read_leaves_the_view_drawn(bodies):
+    """The census and the PRD population are separate reads, so one failing spares the other."""
+    view = bodies['prd_view_count_failed']['PRD_VIEW'][ROOT]
+    census = bodies['prd_view_count_failed_tasks']['TASKS_SNAPSHOT'][ROOT]['census']
     assert census['state'] == 'stale'
-    assert view['state'] == 'unknown'
-    assert view['value'] is None
-    assert view['reason'] == census['reason']
+    assert view['state'] == 'fresh', view['reason']
+    assert _row(view, PRD_A)['segments'][Segment.DONE.value] == 2
+
+
+# --- the population: lineage statuses, the active rows, one confirmation read
+
+def _ids_reads(substrate: CannedMCP) -> list[dict]:
+    return [call for call in substrate.calls_to('get_statuses') if 'ids' in call['args']]
+
+
+def _close(substrate: CannedMCP, task_id: int) -> None:
+    [row] = [row for row in substrate.rows if int(row['id']) == task_id]
+    row['status'] = 'done'
+    substrate.status_map[task_id] = 'done'
+
+
+def test_done_tasks_are_counted_from_the_lineage_read(client, tmp_path):
+    """A done task outside the active rows reaches the view through lineage's status."""
+    tree = prd_tree()
+    tree.status_map.clear()
+    with canned_prd_roots(client, tmp_path, {ROOT: tree}):
+        view = render_prds_settled(client, T0)['PRD_VIEW'][ROOT]
+
+    assert view['state'] == 'fresh', view['reason']
+    assert _row(view, PRD_A)['segments'][Segment.DONE.value] == 2
+    assert _ids_reads(tree) == []
+
+
+def test_a_task_closed_inside_the_lineage_ttl_is_confirmed_by_one_ids_read(client, tmp_path):
+    tree = prd_tree()
+    later = T0 + timedelta(seconds=20)
+    assert (later - T0).total_seconds() < task_lineage.LINEAGE_TTL_SECONDS
+    with canned_prd_roots(client, tmp_path, {ROOT: tree}) as render:
+        render_prds_settled(client, T0)
+        before = len(_ids_reads(tree))
+        _close(tree, 2)
+        view = render(later)['PRD_VIEW'][ROOT]
+
+    [confirmation] = _ids_reads(tree)[before:]
+    assert confirmation['args']['ids'] == ['2']
+    assert view['state'] == 'fresh', view['reason']
+    assert _row(view, PRD_A)['segments'][Segment.DONE.value] == 3
 
 
 # --- a view that breaks its contract still answers 200 ---------------------
@@ -174,7 +223,7 @@ def _tighten(monkeypatch: pytest.MonkeyPatch, **bounds: float) -> None:
 def test_a_root_past_its_share_is_unknown_while_the_other_renders(client, tmp_path, monkeypatch):
     _tighten(monkeypatch, per_project=2.0)
     slow = prd_tree()
-    slow.projection_delay = 4.0
+    slow.metadata_projection_delay = 4.0
     with canned_prd_roots(client, tmp_path, {ROOT: prd_tree(), SLOW: slow}) as render:
         views = render(T0)['PRD_VIEW']
     assert views[SLOW]['state'] == 'unknown'
@@ -224,8 +273,8 @@ _PROJECTION_DELAY = 2.0
 _SETTLE_DEADLINE = 15.0
 
 
-def _projected_reads(substrate: CannedMCP) -> list[dict]:
-    return [call for call in substrate.calls_to('get_tasks') if call['args'].get('fields') is not None]
+def _lineage_reads(substrate: CannedMCP) -> list[dict]:
+    return [call for call in substrate.calls_to('get_tasks') if is_metadata_projection(call['args'])]
 
 
 def _render_until_fresh(render: Callable[[datetime], dict[str, Any]], at: datetime) -> dict[str, Any]:
@@ -240,22 +289,27 @@ def _render_until_fresh(render: Callable[[datetime], dict[str, Any]], at: dateti
 def test_a_slow_lineage_read_lands_for_the_next_request(client, tmp_path, monkeypatch):
     monkeypatch.setattr(task_lineage, 'LINEAGE_REQUEST_WAIT_SECONDS', 0.05)
     slow = prd_tree()
-    slow.projection_delay = _PROJECTION_DELAY
+    slow.metadata_projection_delay = _PROJECTION_DELAY
     with canned_prd_roots(client, tmp_path, {ROOT: slow}) as render:
         first = render(T0)['PRD_VIEW'][ROOT]
         later = _render_until_fresh(render, T0 + timedelta(seconds=20))
 
     assert first['state'] == 'unknown'
-    assert first['reason'].startswith('lineage: ')
+    assert first['reason'].startswith('lineage index: ')
     assert later['state'] == 'fresh'
     assert {state['state'] for state in later['value']['inputs']} == {'fresh'}
-    assert len(_projected_reads(slow)) == 1
+    assert len(_lineage_reads(slow)) == 1
 
 
 # --- the request-wide reads are bounded and guarded -------------------------
 
 _REQUEST_READS_WAIT = 0.5
-"""Short, yet long enough for the run-ledger walk the same wait bounds."""
+"""Short, so a held corpus walk's wait ends quickly. It bounds the run-ledger walk too, which a
+cold open can outlast, so a test that needs that walk answered settles its reads first
+(:func:`render_prds_settled`)."""
+_COLD_POOL_WARM_UP = 2.0
+"""Past twice :data:`_REQUEST_READS_WAIT`, so a render issued as soon as the first one's wait expired
+still waits out its own before the pool is warm."""
 
 
 def _unreadable_walk(queues):
@@ -273,11 +327,18 @@ def test_a_corpus_walk_that_raises_degrades_only_the_view(client, tmp_path, monk
     assert body['PRD_CONTENTION'][ROOT]['state'] == 'fresh'
 
 
-def test_a_slow_corpus_walk_never_holds_the_response_and_lands_for_the_next_request(
-    client, tmp_path, monkeypatch,
-):
-    """The walk is released only once the first response is back, so that response cannot have waited on it."""
-    monkeypatch.setattr(prds, 'REQUEST_READS_WAIT_SECONDS', _REQUEST_READS_WAIT)
+def _serve_a_held_corpus_walk(
+    client: TestClient,
+    render: Callable[[datetime], dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The /prds body served while the corpus walk is held, and the view once it has landed.
+
+    Every other input lands first, so the corpus walk is the only read the held render can miss.
+    """
+    landed = render_prds_settled(client, T0)['PRD_CONTENTION'][ROOT]
+    assert landed['state'] == 'fresh', landed['reason']
+    forget_escalation_corpus()
     walk = escalation_corpus.walk_corpus
     answered = threading.Event()
 
@@ -286,18 +347,55 @@ def test_a_slow_corpus_walk_never_holds_the_response_and_lands_for_the_next_requ
         return walk(queues)
 
     monkeypatch.setattr(escalation_corpus, 'walk_corpus', _walk_after_the_first_response)
+    try:
+        held = render(T0)
+    finally:
+        answered.set()
+    later = render_prds_settled(client, T0 + timedelta(seconds=20))['PRD_VIEW'][ROOT]
+    return held, later
+
+
+def test_a_slow_corpus_walk_never_holds_the_response_and_lands_for_the_next_request(
+    client, tmp_path, monkeypatch,
+):
+    """The walk is released only once the first response is back, so that response cannot have waited on it."""
+    monkeypatch.setattr(prds, 'REQUEST_READS_WAIT_SECONDS', _REQUEST_READS_WAIT)
     with canned_prd_roots(client, tmp_path, {ROOT: prd_tree()}) as render:
-        try:
-            first = render(T0)
-        finally:
-            answered.set()
-        later = _render_until_fresh(render, T0 + timedelta(seconds=20))
+        first, later = _serve_a_held_corpus_walk(client, render, monkeypatch)
 
     assert first['PRD_VIEW'][ROOT]['state'] == 'unknown'
     assert 'escalations: ' in first['PRD_VIEW'][ROOT]['reason']
     assert first['PRD_CONTENTION'][ROOT]['state'] == 'fresh'
     assert later['state'] == 'fresh'
     assert {state['state'] for state in later['value']['inputs']} == {'fresh'}
+
+
+def test_a_held_corpus_walk_degrades_only_the_view_when_the_run_ledger_opens_cold(
+    client, tmp_path, monkeypatch,
+):
+    """Every run-ledger open completes only once a response is back, so the scenario's first
+    (settling) render's own open outlasts its request wait at any load."""
+    monkeypatch.setattr(prds, 'REQUEST_READS_WAIT_SECONDS', _REQUEST_READS_WAIT)
+    with canned_prd_roots(client, tmp_path, {ROOT: prd_tree()}) as render:
+        responded = threading.Event()
+        client.event_hooks['response'].append(lambda response: responded.set())
+        connect = aiosqlite.connect
+        gated: list[tuple[Any, ...]] = []
+
+        async def _connect_once_a_response_is_back(*args, **kwargs):
+            gated.append(args)
+            await asyncio.to_thread(responded.wait, _SETTLE_DEADLINE)
+            return await connect(*args, **kwargs)
+
+        monkeypatch.setattr(aiosqlite, 'connect', _connect_once_a_response_is_back)
+        held, later = _serve_a_held_corpus_walk(client, render, monkeypatch)
+
+    assert gated, 'the run-ledger open never reached the response gate, so this test no longer forces a cold open'
+    contention = held['PRD_CONTENTION'][ROOT]
+    assert contention['state'] == 'fresh', contention['reason']
+    assert held['PRD_VIEW'][ROOT]['state'] == 'unknown'
+    assert 'escalations: ' in held['PRD_VIEW'][ROOT]['reason']
+    assert later['state'] == 'fresh'
 
 
 def test_a_failed_corpus_walk_after_a_good_one_serves_the_last_good_walk(
@@ -475,12 +573,53 @@ def test_an_unreachable_scheduler_degrades_only_the_contention_line(bodies):
     assert offline['PRD_VIEW'][LANES_ROOT] == bodies['prd_lanes']['PRD_VIEW'][LANES_ROOT]
 
 
-def test_a_failed_lineage_read_degrades_only_the_view(bodies):
+@pytest.mark.timing(reason='a cold run-ledger walk that outlives its request wait is the scenario')
+def test_a_cold_run_ledger_walk_past_its_wait_never_shapes_a_lanes_family_body(
+    client, tmp_path, monkeypatch,
+):
+    """Every walk waits for one shared warm-up the first walk starts, so a render issued before
+    that walk is joined still finds the pool cold."""
+    monkeypatch.setattr(prds, 'REQUEST_READS_WAIT_SECONDS', _REQUEST_READS_WAIT)
+    walk = prds._project_scoped_dbs_labeled
+    warm_up: list[asyncio.Future[None]] = []
+
+    async def _walk_once_the_pool_is_warm(config, pool, relative):
+        if not warm_up:
+            warm_up.append(asyncio.ensure_future(asyncio.sleep(_COLD_POOL_WARM_UP)))
+        await asyncio.shield(warm_up[0])
+        return await walk(config, pool, relative)
+
+    monkeypatch.setattr(prds, '_project_scoped_dbs_labeled', _walk_once_the_pool_is_warm)
+    family = prd_lanes_family(client, tmp_path)
+
+    view = family['prd_lanes']['PRD_VIEW'][LANES_ROOT]
+    assert view['state'] == 'fresh', view['reason']
+    assert family['prd_lanes_scheduler_offline']['PRD_VIEW'][LANES_ROOT] == view
+
+
+def _without_inputs(value: dict[str, Any]) -> dict[str, Any]:
+    return {figure: served for figure, served in value.items() if figure != 'inputs'}
+
+
+def test_a_lineage_read_failing_before_any_success_makes_the_view_and_contention_unknown(bodies):
     failed = bodies['prd_lanes_lineage_failed']
     view = failed['PRD_VIEW'][LANES_ROOT]
+    contention = failed['PRD_CONTENTION'][LANES_ROOT]
     assert view['state'] == 'unknown'
-    assert view['reason'].startswith('lineage: ')
-    assert failed['PRD_CONTENTION'][LANES_ROOT] == bodies['prd_lanes']['PRD_CONTENTION'][LANES_ROOT]
+    assert view['reason'].startswith('lineage index: ')
+    assert contention['state'] == 'unknown'
+    assert 'lineage index: ' in contention['reason']
+
+
+def test_a_lineage_read_failing_after_a_success_serves_the_last_good_contention_stale(bodies):
+    healthy = bodies['prd_lanes']['PRD_CONTENTION'][LANES_ROOT]
+    contention = bodies['prd_lanes_lineage_lapsed']['PRD_CONTENTION'][LANES_ROOT]
+    assert contention['state'] == 'stale'
+    assert 'lineage index: ' in contention['reason']
+    assert _without_inputs(contention['value']) == _without_inputs(healthy['value'])
+    [degraded] = [state for state in contention['value']['inputs'] if state['state'] != 'fresh']
+    assert (degraded['name'], degraded['state']) == ('status_map', 'stale')
+    assert degraded['reason'].startswith('lineage index: ')
 
 
 def test_an_unreadable_run_ledger_makes_the_activity_input_unknown(bodies):

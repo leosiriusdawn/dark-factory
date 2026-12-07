@@ -27,17 +27,17 @@ plus this one new file.
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _git_fixtures import RepoSeed, seed_repo
 from _orch_helpers import pydantic_spec
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import (
@@ -46,6 +46,8 @@ from orchestrator.workflow import (
     _iteration_entry_is_work,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Real-git harness — mirrors test_harness_plan_step_rederive.py /
 # test_workflow_verify_retry.py (real temp git repo + real worktree via
@@ -53,27 +55,16 @@ from orchestrator.workflow import (
 # ---------------------------------------------------------------------------
 
 
+# Ignoring .task/ keeps TaskArtifacts metadata out of `git status --porcelain`, the invariant
+# GitOps.has_uncommitted_work and _iteration_commit_provenance's dirty read rely on.
+_TASK_IGNORING_LIB_SEED = RepoSeed(
+    files=(('.gitignore', '.task/\n'), ('lib.py', 'x = 1\n')), message='Initial',
+)
+
+
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_init_repo(repo))
-    return repo
-
-
-async def _init_repo(repo: Path) -> None:
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    # Mirror the real repo: .task/ execution metadata (written by
-    # TaskArtifacts.init here, since these harnesses construct in-worktree
-    # artifacts) is gitignored, so it never surfaces in `git status
-    # --porcelain` — exactly the invariant GitOps.has_uncommitted_work
-    # (and thus _iteration_commit_provenance's dirty read) relies on.
-    (repo / '.gitignore').write_text('.task/\n')
-    (repo / 'lib.py').write_text('x = 1\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial'], cwd=repo)
+    return seed_repo(tmp_path / 'repo', _TASK_IGNORING_LIB_SEED)
 
 
 @pytest.fixture
@@ -524,7 +515,6 @@ async def _make_verify_workflow(
     workflow._run_scoped_verification_with_infra_retry = AsyncMock(  # type: ignore[method-assign]
         side_effect=[_failing_verify_result(), _passing_verify_result()],
     )
-    workflow._maybe_file_chronic_flakes = AsyncMock()  # type: ignore[method-assign]
     workflow._check_escalations = MagicMock(return_value=[])  # type: ignore[method-assign]
     workflow.briefing.build_debugger_prompt = AsyncMock(return_value='debug-prompt')  # type: ignore[attr-defined]
     workflow._invoke = AsyncMock(  # no-op debugger: success, makes no commit

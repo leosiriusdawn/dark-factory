@@ -8,9 +8,12 @@ tests/scripts/test_uv_run_venv_isolation.py; this module pins the rest.
 
 import pathlib
 
+import pytest
 import render_systemd_unit
 from systemd_unit_invariants import logical_exec_start
 from systemd_unit_parity import parse_unit_directives
+
+pytestmark = [pytest.mark.whole_tree_guard]
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 TEMPLATE = REPO_ROOT / "scripts" / "client-feed.service.template"

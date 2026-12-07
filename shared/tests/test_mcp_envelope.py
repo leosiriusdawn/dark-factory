@@ -23,6 +23,7 @@ from shared.mcp_envelope import (
     resolver_failed,
     tool_error_text,
     tool_text_blocks,
+    tool_write_failure,
     write_failure_reason,
 )
 
@@ -705,3 +706,42 @@ class TestWriteFailureReason:
         reason = write_failure_reason({})
         assert reason is not None
         assert "no positive write signal" in reason
+
+
+# ---------------------------------------------------------------------------
+# tool_write_failure — the write-success predicate over a whole JSON-RPC body
+# ---------------------------------------------------------------------------
+
+
+class TestToolWriteFailure:
+    def test_a_landed_write_is_not_a_failure(self):
+        body = _env(
+            {"id": "50", "dependency_id": "42", "message": "Added dependency: 50 now depends on 42"}
+        )
+        assert tool_write_failure(body) is None
+
+    def test_a_refusal_names_the_error_type_and_text(self):
+        body = _env(
+            {"error": "dependency_cycle", "error_type": "DependencyCycle", "cycle": ["42", "50", "42"]}
+        )
+        reason = tool_write_failure(body)
+        assert reason is not None
+        assert "DependencyCycle" in reason
+        assert "dependency_cycle" in reason
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {},
+            _is_error_env(),
+            {"jsonrpc": "2.0", "id": 1, "error": {"code": -32603, "message": "internal"}},
+        ],
+        ids=["bare", "is_error", "json_rpc_error"],
+    )
+    def test_a_body_without_a_tool_reply_is_a_failure(self, body):
+        reason = tool_write_failure(body)
+        assert reason is not None
+        assert reason.startswith("reply was not a tool result")
+
+    def test_an_empty_reply_is_never_success(self):
+        assert tool_write_failure(_env({})) is not None

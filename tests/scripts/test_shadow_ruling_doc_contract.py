@@ -67,6 +67,8 @@ from escalation.shadow_ruling import (
     parse_shadow_ruling,
 )
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 # Resolved by walking up from THIS file, never from cwd: the suite is run from
 # the repo root by its module config and from `tests/scripts/` by hand.
 REPO_ROOT = pathlib.Path(__file__).parents[2]

@@ -97,10 +97,14 @@ resolve_issue(escalation_id, resolution, action='abandon', ...,
 ```
 
 `co_cancelled` names local children that the SAME act will cancel separately (an L2 cascade's
-member tasks, §4.12): they are excluded from coverage, and the executor stamps each with a
-`cancel_dispositions` entry `action: 'co_cancelled'` so the backstop's "any entry for this parent
-→ skip" rule covers them while their own cancels are still in flight. CSV and `commit_planning`
-derive the same set from the batch (§4.10). `co_cancelled` is an ENTRY action, never a
+member tasks, §4.12): they are excluded from coverage, and the executor stamps each one still
+live at the parent's gate with a `cancel_dispositions` entry `action: 'co_cancelled'` (one whose
+own cancel already landed is terminal there and carries no entry). The backstop corroborates that entry rather
+than trusting it (§4.11): it skips the child only once the child is terminal on its live re-read,
+and otherwise files it as residue flagged `co_cancel_failed`. So where the act controls the order
+(the §4.12 cascade does) it lands a co-cancelled child's cancel BEFORE the parent's (D2: the
+parent is written last); a CSV batch runs its ids in the order given (§4.10, T10). CSV and
+`commit_planning` derive the same set from the batch (§4.10). `co_cancelled` is an ENTRY action, never a
 `ChildDisposition` a caller may pass.
 
 Shapes, validation and the decision table live in ONE module,
@@ -114,7 +118,7 @@ the skill's rendered table (§2). Heuristic 11 SPOT; INV-1 (the contract is a sc
 | action | fields | meaning | validation |
 |---|---|---|---|
 | `keep` | `reason?` | child stands on main / is independent; a cancelled dep counts as satisfied, so it is released | none beyond shape |
-| `repoint` | `onto: list[int]` (non-empty), `reason?` | child needed the parent's DELIVERY; move the edge | each `onto` id exists in the parent's project, is not the parent, not the child, not `cancelled`; no `onto` cycle through the child (backend `add_dependency` has no cycle check — the gate adds one, depth-bounded by `get_dependency_edges()`) |
+| `repoint` | `onto: list[int]` (non-empty), `reason?` | child needed the parent's DELIVERY; move the edge | each `onto` id exists in the parent's project, is not the parent, not the child, not `cancelled`; no `onto` cycle through the child. The store refuses a cycle-closing edge (task 9490). The gate checks the same rule (`shared/src/shared/dependency_cycle.py`) over the FINAL post-cancel table: cancelled tasks' edges stay, each repointed child's parent edge is gone. Passing it does not guarantee §4.5 step 3 succeeds, because add-before-remove in ascending child order can store a cycle no final table holds, and the store refuses that mid-cancel. β must keep every intermediate state acyclic, or have the gate replay step 3's order (esc-9490-1; `test_a_repointed_childs_dropped_parent_edge_closes_no_cycle` is a map the gate accepts and the store refuses partway through) |
 | `fold` | `into: int`, `reason?` | child's scope is covered by the superseder; the canceller has already transferred uncovered items into `into` | `into` exists, not cancelled, not the child; child has NO live children of its own (§4.7) |
 | `moot` | `reason?` | premise existed only on the parent's branch/plan; nothing replaces it | child has NO live children of its own |
 
@@ -123,7 +127,9 @@ dependents (§4.3) are keyed `"<project_id>:<id>"` and admit `repoint` only (`on
 parent's project, written into the child's `external_deps` as `"<parent_project>:<id>"`). Re-scope
 is `keep` plus the canceller's own `update_task` edit; done-on-main is the canceller marking the
 child `done` (`done_provenance.kind=found_on_main`) BEFORE the cancel, after which it is terminal and
-not listed. No `defer` action (D4).
+not listed. No `defer` action (D4). Seam with the follow-up hold: a `repoint` or `fold` of a held
+child moves only its parent edge and leaves its follow-up holder edge, and `keep` leaves it held
+(plans/follow-up-filing-shape-prd.md §5).
 
 `superseded_by`: list of ≥1 distinct ints; each exists in the project, is not the parent, is not
 `cancelled` (any other status is legal: a `done` superseder is the found-on-main case).
@@ -174,6 +180,50 @@ converge, §4.6). A child named in `superseded_by` with no explicit entry → de
 reported under `defaulted_keep`; an explicit entry for a named superseder wins (a split child may
 legitimately be `repoint`ed).
 
+Held follow-ups of a follow-up holder. When the parent is its project's follow-up holder
+(`fused-memory/src/fused_memory/middleware/followup_hold.py::is_holder` on the parent's stored
+marker), the tasks parked behind it stay in V but are not in L. A task is parked behind the parent
+when `followup_hold.py::held_by` names the parent: the task is active, its `followup_hold` record
+names the parent, and the holder edge is present. The holder's release settles each one, not a
+disposition (`plans/follow-up-filing-shape-prd.md` §3 decisions 13–14): `release_holder=True`
+promotes every one at the act, and without it the holder's own `followup_holder_protected`
+refusal stands. Consequences:
+
+- An unreleased cancel of a holder whose live dependents are all held is refused
+  `followup_holder_protected` in both modes: the gate finds nothing to refuse, and the
+  transition's holder protection does.
+- A holder with a non-held live dependent D (a hand-added edge) meets the gate first, since the
+  gate does not see `release_holder`. With enforce on, an unreleased cancel with no disposition
+  for D is refused `cancel_children_undispositioned` naming D. One whose map covers D has D's
+  disposition executed first; holder protection then refuses the holder
+  `followup_holder_protected` with `executed` naming D's write, and D keeps that entry while the
+  holder stays live. A later release with the same map finds D `unchanged`. With enforce off, the
+  pre-check lets the cancel through and holder protection refuses it, with no would-refuse row.
+- A release needs dispositions only for the holder's non-held live dependents. It may still name a
+  held follow-up: the entry is stamped before the release promotes it.
+- Observe mode journals no `cancel_children_would_refuse` row for a release of a holder whose
+  live dependents are all held.
+- `get_cancel_children` on a holder lists only its non-held children.
+- A held follow-up in a CSV batch with its holder is still stamped `co_cancelled` when the batch
+  cancels the holder first (§4.10, row 47; §10 T10's children-before-parents order would change
+  that). The backstop cannot name it: a promoted follow-up is no longer the holder's relative,
+  and one whose promotion was deferred is held, so the view excludes it. The release's promotion
+  drops its holder edge
+  (`fused-memory/src/fused_memory/middleware/followup_hold.py::promote`;
+  `followup_hold.py::held_by` reads a promoted row as not held), and its `spawned_from` names the
+  task that filed it, not the holder, so
+  `fused-memory/src/fused_memory/middleware/cancel_children_gate.py::enumerate_family` no longer
+  finds it. A follow-up whose promotion was deferred stays held, and the backstop's enumeration
+  (§4.11, through `get_cancel_children`, which lists only non-held children, per the bullet
+  above) excludes it too. A held follow-up whose own cancel fails therefore stays live with no
+  residue record on the holder; its failure is reported only in the CSV call's per-id result
+  (§4.10).
+
+The rule is keyed on the parent being a holder, never on `release_holder`, so for a holder whose
+live dependents are all held the gate never pre-empts holder protection. Both enforcement points
+and the view read the one enumeration
+(`fused-memory/src/fused_memory/middleware/cancel_children_gate.py::enumerate_family`).
+
 ### 4.4 Refusal payloads (house gate shape)
 
 All: `{'success': False, 'error': <slug>, 'task_id', ..., 'hint'}`; id lists IN PAYLOADS capped
@@ -218,8 +268,9 @@ and `commit_planning` per §4.10.
 the first attempt is still executing — waits, then observes a converged state instead of running
 a second executor over the same children. Order: acquire that lock → `get_task(parent)` → decide
 the mode. Parent non-terminal ⇒ pre-cancel mode (below); parent already `cancelled` ⇒ late mode
-(§4.9), which never enters `_apply_status_transition` and so never meets the same-status guard
-that sits inside the non-reentrant `_write_lock`. (Deciding the mode before taking the per-parent
+(§4.9), which never enters `_apply_status_transition` around its child writes and so never meets
+the same-status guard that sits inside the non-reentrant `_write_lock` while they run (§4.9 gives
+a follow-up holder's re-entry after them). (Deciding the mode before taking the per-parent
 lock would let a retry plan a pre-cancel run against a parent the first call has just
 cancelled.)
 
@@ -340,6 +391,14 @@ executed by the same code (heuristic 3: one mechanism per axis; heuristic 6). Fo
 caller the `superseded_by` stamp on the terminal parent is refused by recon Gate 1 (Appendix A item 1): the
 late path skips it and returns `superseded_by_stamped: false` (INV-11), never a silent drop.
 
+A late call on a follow-up holder then hands the holder to its own transition with no plan. That
+is the call a bare cancel of a cancelled parent makes, so `release_holder=True` finishes a release
+that stopped partway (`fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._repeat_release`),
+and without it the holder gets the same-status no-op. It runs after the child writes, outside
+them, so it takes `_write_lock` without the Appendix A item 3 deadlock. A refusal from it is
+returned with `executed`; a successful answer keeps the late shape above and carries any
+`post_write_warnings` the release added.
+
 ### 4.10 CSV and `commit_planning`
 
 `children`/`superseded_by` are accepted on single-id calls only (the `expected_stamped_at` /
@@ -426,10 +485,27 @@ the normal path a two-round trip.
    typical L2 clusters a parent's record with member L1s on its own children, and those members
    are cancelled by the same act; so the pending members' task ids are passed as `co_cancelled` (§4.1) on
    every cascade cancel, in the probe and in the harness — a member that IS a child of the head is
-   excluded from the head's coverage and stamped `co_cancelled`, so the head's fire-and-forget
-   backstop, which runs while the members' separately scheduled teardowns
-   (`Harness._on_escalation_resolved`) are still in flight, skips them instead of filing a false
-   residue record. **Enforcement parity:** `CancelChildrenView` carries `enforce: bool`, read from
+   excluded from the head's coverage and stamped `co_cancelled` if still live at the head's gate.
+   **Children-before-parents cascade order:** the
+   queue fires the head's resolve callback before the member cascade
+   (`escalation/src/escalation/queue.py::EscalationQueue.resolve`) and each callback schedules its
+   own teardown (`orchestrator/src/orchestrator/harness.py::Harness._on_escalation_resolved`), so
+   nothing orders a member's cancel before the head's backstop re-read, nor one member's before
+   another's. The harness therefore orders the whole cascade children before parents: it issues
+   the cancel of each cascade task (the head or a member) only after the teardown-and-cancel of
+   every cascade task that is its child has returned (landed, already terminal, or refused) — D2's
+   parent-last order applied to the cascade. An L2 over P with members on C1 and on G1, C1's
+   child, cancels G1, then C1, then P. A landed member is terminal when its cascade parent's gate
+   and backstop read it, so it is neither stamped nor residue (row 34). A member whose own cancel
+   was refused stays live with its `co_cancelled` stamp and is residue flagged `co_cancel_failed`
+   (§4.11, row 35's rule), alongside the L2 that step 5 re-files on that member. The wait is
+   bounded: a member whose arm never runs (`EscalationQueue.resolve` logs and skips a member whose
+   cascade raises, so its callback never fires) or whose cancel times out still in flight (§4.5,
+   step 4) counts as returned. If it is still live at its parent's gate it is stamped, and the
+   backstop files it as `co_cancel_failed` residue unless its cancel has landed by the live
+   re-read: the record of a cancel nothing confirmed, not a skip. How the harness sequences the
+   cascade (each parent's arm awaiting its children's, or one arm cancelling them in order) and
+   the bound are δ's choice; a grace window in the backstop is not (D11). **Enforcement parity:** `CancelChildrenView` carries `enforce: bool`, read from
    the same `cancel_children.enforce` leaf; the probe refuses only when it is true and otherwise
    attaches the would-refuse payload to the `resolve_issue` response as
    `cancel_children_would_refuse` and lets the resolve proceed — so between δ and ζ an abandon is
@@ -593,8 +669,20 @@ Model: `fused-memory/tests/test_status_authority_gate.py::_fresh_stack` (real `S
 | 31 | same | observe mode | `cancel_children.enforce: false`; bare cancel of P with live C2 | P cancelled; one `cancel_children_would_refuse` journal row carrying the payload; backstop files one residue record |
 | 32 | cancel ↔ backstop (transition window) | β landed, γ not | old sweep; compliant cancel of P with `keep` C1 and `moot` C2 | no L1 for C1 (stamp honoured); C2's cancel does not re-enter the sweep (`cancel_cause`) |
 | 33 | resolve_issue ↔ harness | terminal head refused | residue record on cancelled P; `resolve_issue(abandon, children=…)` | `cancel_children_parent_terminal`; record still pending |
-| 34 | same | cascade member that is a child | L2 head on P with a member L1 on C1 (`spawned_from=P`); abandon with `children` covering only P's OTHER children | C1 passed as `co_cancelled` and stamped so; P and C1 both cancelled; no refusal; the head's backstop files NO residue record although C1's teardown lands after P's |
+| 34 | same | cascade member that is a child | L2 head on P with a member L1 on C1 (`spawned_from=P`); abandon with `children` covering only P's OTHER children | C1 passed as `co_cancelled`; C1's cancel lands before P's (§4.12 children-before-parents cascade order; C1 is P's child), so C1 is not live at P's gate and carries no `co_cancelled` entry; P and C1 both cancelled; no refusal; the head's backstop files NO residue record |
 | 35 | cancel ↔ backstop | co-cancelled child whose own cancel fails | CSV `"P,C1"`, C1 depends on P; C1's cancel refused by a later gate | P cancelled; C1 live with a `co_cancelled` entry; the backstop files ONE residue record on P listing C1 flagged `co_cancel_failed` |
+| 36 | cancel ↔ follow-up holder (`fused-memory/tests/test_cancel_children_holder_release.py`) | release promotes the held follow-ups | enforce on and off; holder P with held follow-ups H1, H2; `set_task_status(P, 'cancelled', release_holder=True)`, no `children` | P cancelled; H1, H2 promoted (`by human`, `ref release_holder`); no refusal; no `cancel_children_would_refuse` row; no `executed` |
+| 37 | same | unreleased holder cancel | enforce on and off; as 36 without `release_holder` | `followup_holder_protected`, `held_count` 2; P live; H1, H2 still held; no would-refuse row |
+| 38 | same | view omits held follow-ups | holder P with held H and non-held dependent D | `get_cancel_children(P)` lists D only |
+| 39 | same | non-held dependent still needs a disposition | as 38; release with no `children` | enforce on: `cancel_children_undispositioned` naming D only, P live, H held. Enforce off: P cancelled, one would-refuse row naming D only, H promoted |
+| 40 | same | release with a map | enforce on; as 38; release with `children={D: keep}` | success; `executed=[D keep stamped]`; D keeps its edge to P and carries the keep entry; H promoted |
+| 41 | same, late path | late call with `release_holder` finishes the release | enforce on; as 38; P cancelled by a direct store write (H still held); late call with `release_holder=True`, `children={D: keep}` | `late_disposition`, `no_op`; `executed=[D keep stamped]`; H promoted; P still cancelled |
+| 42 | same, late path | late call without `release_holder` | as 41 without `release_holder` | `late_disposition`; D stamped; H still held |
+| 43 | same | unreleased cancel of a holder with a non-held dependent | enforce on; as 38; cancel with no `children`, then with `children={D: keep}`, then a release with the same map | `cancel_children_undispositioned` naming D only; then `followup_holder_protected` with `executed=[D keep stamped]`, D carries the keep entry, P live, H held; then success with D `unchanged` and H promoted |
+| 44 | same | as 43, observe mode | enforce off; as 38; cancel with no `children` | `followup_holder_protected`; no `executed`; P live; H held; no would-refuse row |
+| 45 | same | a release may name a held follow-up | enforce on; holder P with held H only; release with `children={H: keep}` | success; `executed=[H keep stamped]`; H carries the keep entry and is promoted |
+| 46 | same, late path | late release that stops partway | enforce on; as 41 with H's promotion write failing | `late_disposition`, `no_op`; `executed=[D keep stamped]`; `post_write_warnings` names stage `release_holder`; H still held; a bare release then promotes H |
+| 47 | same, CSV | held follow-up in a batch with its holder | enforce on; as 45; CSV `"P,H"` with `release_holder=True` | P and H cancelled; H carries a `co_cancelled` entry for P |
 
 ## 7. Decomposition plan (coarse; overlay bands 300–1,500 LOC, ≤10–12 files)
 
@@ -603,7 +691,7 @@ Model: `fused-memory/tests/test_status_authority_gate.py::_fresh_stack` (real `S
 | α | Cancel-disposition contract module + vocabulary | `shared/src/shared/cancel_dispositions.py` (new: models, `DECISION_TABLE`, both renderers, `sibling_lookup_values`; imports NOTHING from `task_metadata` — registration happens from `task_metadata.py`, the `DeferralRecord` precedent), `shared/src/shared/task_metadata.py` (bless `superseded_by`, `cancel_dispositions`; register submodel), `fused-memory/src/fused_memory/middleware/task_curator.py` (`_sibling_lookup_values` moved out, imported back — not duplicated), `escalation/src/escalation/models.py::Escalation` (optional `cancel_children`, `children`, `superseded_by` fields, `granted_files` zero-migration pattern), `docs/task-authoring.md` (Tier-A entries, Tier-B row, "retire a task" pointer), `shared/tests/test_cancel_dispositions.py`, Tier-B test row | `python -c 'from shared.cancel_dispositions import ChildDisposition'` parses the §4.2 examples and rejects the §6 row-6 cases with the named `reason_code`; a task carrying `subsumed_by` warns `unknown_key` while one carrying `x_superseded_by` stays silent (Tier-C) | — | 500–700 |
 | β | Interceptor gate (observe mode), executor, `get_cancel_children` tool, late path, transition-window sweep edits | `fused-memory/src/fused_memory/middleware/task_interceptor.py` (set_task_status params, per-parent lock then mode decision, `_apply_status_transition(cancel_cause, batch_ids)`, verifier, `_journal_params`), `fused-memory/src/fused_memory/reconciliation/backlog_policy.py` (`known_project_roots()`), `fused-memory/src/fused_memory/reconciliation/targeted.py` (the two §4.11 transition-window edits only), `fused-memory/config/config.yaml`, `fused-memory/src/fused_memory/config/schema.py` and `fused-memory/src/fused_memory/config/reload.py` (`cancel_children.enforce: false`, allowlisted, per-call read), new `fused-memory/src/fused_memory/middleware/cancel_children_gate.py` (enumeration + coverage + executor; keeps `task_interceptor.py` from growing — heuristic 14; imports downward only — heuristic 13), `fused-memory/src/fused_memory/server/tools.py` (params, new tool), `fused-memory/tests/test_cancel_children_gate.py` (§6 rows 1–14, 26–31) | §6 row 1 (with enforce on in the test stack) and row 2 through the MCP tool against a real store; row 31 (observe mode allows and journals) | α | 1,100–1,500 |
 | γ | Backstop sweep rewrite | extract `_sweep_*` from `targeted.py` into `fused-memory/src/fused_memory/reconciliation/cancel_backstop.py`; `reconcile_task(cancel_cause=)`; `fused-memory/tests/test_targeted.py::TestSweepCancelledDescendants` rewritten against a real stack (drop the interceptor-kwarg mock assertions — Tests stance); wiring pin for `task_interceptor` | §6 rows 15–19, 32, 35; `descendant_escalated` journal rows carry `task_ids`; residue records carry `cancel_children` | α (Escalation field), β (producer of the stamps the sweep reads — INV-13; same file `targeted.py`) | 600–900 |
-| δ | Abandon path: pre-flight, persistence, pass-through, loud re-file | `escalation/src/escalation/server.py::resolve_issue`, `escalation/src/escalation/queue.py::resolve` (stamps the α fields), `orchestrator/src/orchestrator/harness.py` (`cancel_children_blocker`, cascade `co_cancelled`, terminal-head refusal, teardown arm, re-file), `orchestrator/src/orchestrator/scheduler.py` (`children`/`superseded_by`/`co_cancelled` kwargs, size-scaled timeout, `CancelChildrenRejection`), tests in `escalation/tests/` and `orchestrator/tests/test_harness_action_dispatch.py` | §6 rows 20–24, 33–34 | α, β | 700–1,000 |
+| δ | Abandon path: pre-flight, persistence, pass-through, loud re-file | `escalation/src/escalation/server.py::resolve_issue`, `escalation/src/escalation/queue.py::resolve` (stamps the α fields), `orchestrator/src/orchestrator/harness.py` (`cancel_children_blocker`, cascade `co_cancelled` and children-before-parents cascade order, terminal-head refusal, teardown arm, re-file), `orchestrator/src/orchestrator/scheduler.py` (`children`/`superseded_by`/`co_cancelled` kwargs, size-scaled timeout, `CancelChildrenRejection`), tests in `escalation/tests/` and `orchestrator/tests/test_harness_action_dispatch.py` | §6 rows 20–24, 33–34, plus boundary tests δ adds in `orchestrator/tests/test_harness_action_dispatch.py` (not §6 rows) for the §4.12 children-before-parents cascade order: a two-level cascade (members on C1 and on G1, C1's child: G1, then C1, then P, with no residue); a head whose task depends on a member's task (the head is that member's child, so it is cancelled first); and a member arm that never fires or whose cancel times out (the bounded wait: the cascade still completes, and a member still live at its parent's gate is stamped and filed as `co_cancel_failed` residue unless its cancel lands by the backstop's live re-read) | α, β | 700–1,000 |
 | ε | Skill + prose sites + Stage 2 render | `skills/cancel-with-children/SKILL.md` (new; marker block; late mode; bottom-up; fold transfer recipe), `scripts/setup-host.sh` §8 map + `SETUP.md` §8, `skills/escalation-watcher/SKILL.md` (carve-out rewrite; D7), `fused-memory/src/fused_memory/reconciliation/prompts/stage2.py` (+ render import), `skills/review-all/scripts/program/clerk_batch.py` + `state.py` (`children` on CANCEL), `skills/review/references/phase3-triage.md`, `skills/_shared/filing-the-trigger-chain.md` §5, `OPERATIONS.md` (watcher dispatch row for `scope_violation` residue records: resolved by the late path + `close_only`; `/cancel-with-children --late` is a Skill-tool invocation for a dispatched watcher), `CHANGELOG.md` `[Unreleased]`, pin test for the SKILL.md block | §6 row 25; `grep -c 'repoint every' skills/escalation-watcher/SKILL.md` == 0; `/cancel-with-children` resolves via the symlink | α, β (tool names must exist before prose points at them) | 400–700 |
 | ζ | Integration gate + enforce flip | end-to-end: real fused-memory stack + harness abandon; review the `cancel_children_would_refuse` rows since β, then flip `cancel_children.enforce: true` in `fused-memory/config/config.yaml` (ζ's only edit to a β file; the merged value takes effect at fused-memory's next staleness redeploy, or at once on an operator `reload_config`, since the leaf is allowlisted); `delivered_checks` for α–ε's symbols | §6 table executed green on a real stack; `cancel_children.enforce: true` on main | γ, δ, ε | 300–500 |
 | η | Production observation + retire the enforce flag | delayed milestone, 7 days after ζ is done: the INV-13 production observation — read-only queries of the live store find ≥1 real cancel whose children carry `cancel_dispositions` and count residue records and `cancel_children_*` refusals over the week against the 126-flags-per-4-weeks baseline, recorded in the task and as a "landed" addendum to `plans/superseded-parent-children-2026-11-01.md`; then delete `cancel_children.enforce` from `fused-memory/config/config.yaml`, `config/schema.py`, `config/reload.py` and the interceptor's read; remove the observe-mode branch and its tests | `git grep cancel_children.enforce` finds nothing; §6 row 27 still green | ζ | 100–200 |
@@ -668,6 +756,17 @@ ints only for now. T5 the stamp RMW race when two parents of one child are cance
 (accepted; note in β). T6 `get_cancel_children` paging. T7 whether `/review` phase 3 renders
 `cancel_dispositions` in its disposition lookup. T8 `LeadAction.children` field shape in
 `state.py`. T9 whether the sweep auto-closes a residue record once a late disposition clears it.
+T10 batch order: a CSV or `commit_planning` cancel runs its ids in the order given
+(`TaskInterceptor.set_task_status`), so a parent listed before its in-batch child (row 35's
+`"P,C1"`) can have its backstop re-read the child before the child's cancel lands and file a
+false `co_cancel_failed` residue — the row-34 race in miniature (row 47's `"P,H"` cannot: the
+backstop cannot name a held follow-up, §4.3); ordering each
+batch children-before-parents would close it as §4.12 does (follow-up filed from task 12876);
+that reordering also changes landed behaviour, since a child whose cancel lands first is terminal
+at its parent's gate and so unstamped (row 34): row 47's `co_cancelled` entry on H, the §4.3
+bullet on a held follow-up in a batch with its holder, and
+`fused-memory/tests/test_cancel_children_holder_release.py::test_a_held_followup_cancelled_in_a_batch_with_its_holder_is_stamped_co_cancelled`
+change with it, while row 35 holds (C1's refused cancel leaves it live at P's gate).
 
 ## Appendix A. Substrate notes (verified 2026-11-01; corrections to common belief)
 
@@ -732,3 +831,52 @@ on `x_` keys, so those three sites were corrected in place to: `subsumed_by` war
 aliases are Tier-C-silent spellings to avoid; `superseded_by` / `cancel_dispositions` do not
 warn `unknown_key`. D3 is unchanged. Corrected before ζ (task 8147) executes §6 rows 1–35.
 
+
+## Amendment (2026-12-05 — task 12854, esc-8143-5)
+
+What changed: §4.3 gained the "Held follow-ups of a follow-up holder" paragraph, including what
+the gate still checks on a holder with a non-held dependent; §4.5 and §4.9 say that a late call on
+a follow-up holder re-enters the holder's transition after its child writes; §6 gained rows 36–47.
+
+Why. As β landed, the gate's enumeration
+(`fused-memory/src/fused_memory/middleware/cancel_children_gate.py::enumerate_family`) read every
+dependent of a follow-up holder as a live child, including the follow-ups held behind it. The gate
+runs before the holder's release (`fused-memory/src/fused_memory/middleware/followup_hold.py::release_held`),
+so:
+
+- with `cancel_children.enforce` on, a release (`release_holder=True`) was refused
+  `cancel_children_undispositioned` naming every held follow-up, and an unreleased holder cancel
+  got that refusal in place of `followup_holder_protected`;
+- with enforce off, every release journaled a `cancel_children_would_refuse` row, polluting the
+  would-refuse evidence ζ (task 8147) reads to decide the flip.
+
+Separately, a late call (§4.9) returned without the holder's transition, so `release_holder=True`
+riding on it was dropped.
+
+This amendment lands before ζ executes §6.
+
+## Corrections (2026-12-05 — esc-8144-1, task 12876)
+
+As authored, §4.1 and §4.12 said the head's backstop skips a `co_cancelled` child while its own
+cancel is still in flight, and §6 row 34 expected no residue record although C1's teardown lands
+after P's. §4.11 and row 35 corroborate the stamp instead: the backstop skips a `co_cancelled`
+child only if it is terminal on the live re-read. Both cannot hold without a grace window, which
+D11 rules out. §4.1, §4.12, row 34 and the §7 δ row were corrected in place to order the
+cascade's cancels children before parents, so a member that is the head's descendant lands
+before the head (D2's parent-last order applied to the cascade), and §10 gains T10 for
+the batch path. §4.11, row 35, D2 and D11 are unchanged. Corrected before δ (task 8145) is
+planned.
+
+## Corrections (2026-12-06 — task 12951)
+
+The 12876 correction worded the cascade order as "members before the head" at the §4.12 label,
+row 34's pointer to it, the §7 δ row and its own Corrections sentence. The rule is children
+before parents, and a head whose task depends on a member's task is that member's child and is
+cancelled first; those four sites now say so. §7 δ's acceptance now names boundary tests δ adds
+in `orchestrator/tests/test_harness_action_dispatch.py`: a two-level cascade, a head that
+depends on a member, and a member arm that never fires or times out. §4.3's held-follow-up batch
+bullet said the backstop can name a `co_cancelled` held follow-up whose own cancel did not land,
+and T10 listed row 47's `"P,H"` as a batch that can file a false residue. The release's promotion drops the follow-up's edge to the
+holder, and a held one is excluded from the view, so the backstop cannot name it; the bullet now
+says so and T10 drops that example. §4.11, §4.12's body, row 34's assertions, rows 35 and 47,
+D2 and D11 are unchanged. Corrected before δ (task 8145) is planned.

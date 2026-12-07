@@ -9,6 +9,8 @@ from pathlib import Path
 import pytest
 from legibility import finding_area
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 _NESTED_OVERLAY = """\

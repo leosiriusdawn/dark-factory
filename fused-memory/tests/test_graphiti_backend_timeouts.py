@@ -18,6 +18,7 @@ from _graphiti_fake import FakeGraphitiClient
 from graphiti_core.edges import EntityEdge
 from graphiti_core.errors import NodeNotFoundError
 from graphiti_core.nodes import EpisodicNode
+from shared.testing_virtual_clock import virtual_clock_test
 
 from fused_memory.backends.graphiti_client import GraphitiBackend
 
@@ -49,15 +50,19 @@ def _all_of(*patches: AbstractContextManager) -> Iterator[None]:
         yield
 
 
+class _OneEpisodeGraph:
+    """The raw FalkorDB graph every backend here is served: reads answer one episode's content."""
+
+    async def ro_query(self, *args, **kwargs) -> MagicMock:
+        return MagicMock(result_set=[['old content']])
+
+    async def query(self, *args, **kwargs) -> MagicMock:
+        return MagicMock()
+
+
 def _graph_hanging_on(attr: str) -> Callable[[GraphitiBackend], AbstractContextManager]:
-    """Serve a FalkorDB graph whose *attr* query hangs; the other answers one episode's content."""
-    def _serve(b: GraphitiBackend) -> AbstractContextManager:
-        graph = MagicMock()
-        graph.ro_query = AsyncMock(return_value=MagicMock(result_set=[['old content']]))
-        graph.query = AsyncMock()
-        setattr(graph, attr, AsyncMock(side_effect=_hang))
-        return patch.object(b._driver, '_get_graph', MagicMock(return_value=graph))
-    return _serve
+    """Hang the served graph's *attr* query; the other still answers one episode's content."""
+    return lambda b: patch.object(_OneEpisodeGraph, attr, AsyncMock(side_effect=_hang))
 
 
 def _redact(b: GraphitiBackend) -> Awaitable:
@@ -167,9 +172,9 @@ class _HangingAddEpisodeGraphitiClient(FakeGraphitiClient):
 
 
 @pytest.fixture
-def read_budgeted_backend(mock_config, make_backend) -> GraphitiBackend:
+def read_budgeted_backend(mock_config, make_backend, make_graph_driver) -> GraphitiBackend:
     mock_config.queue.backend_read_timeout_seconds = _BUDGET_S
-    return make_backend(mock_config)
+    return make_backend(mock_config, driver=make_graph_driver({_GROUP: _OneEpisodeGraph()}))
 
 
 async def _assert_named_timeout(backend: GraphitiBackend, timed: _TimedCall) -> None:
@@ -180,8 +185,8 @@ async def _assert_named_timeout(backend: GraphitiBackend, timed: _TimedCall) -> 
         assert part in message, f'{part!r} missing from the timeout message {message!r}'
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize('timed', _READS, ids=lambda timed: timed.id)
+@virtual_clock_test
 async def test_a_read_timeout_propagates_naming_store_op_and_budget(
     read_budgeted_backend, timed,
 ):
@@ -197,18 +202,18 @@ async def test_a_genuine_episode_miss_still_returns_none(read_budgeted_backend):
 
 
 @pytest.fixture
-def write_budgeted_backend(mock_config, make_backend) -> GraphitiBackend:
+def write_budgeted_backend(mock_config, make_backend, make_graph_driver) -> GraphitiBackend:
     mock_config.queue.backend_write_timeout_seconds = _BUDGET_S
-    return make_backend(mock_config)
+    return make_backend(mock_config, driver=make_graph_driver({_GROUP: _OneEpisodeGraph()}))
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize('timed', _WRITES, ids=lambda timed: timed.id)
+@virtual_clock_test
 async def test_a_write_timeout_names_store_op_and_budget(write_budgeted_backend, timed):
     await _assert_named_timeout(write_budgeted_backend, timed)
 
 
-@pytest.mark.asyncio
+@virtual_clock_test
 async def test_an_add_episode_timeout_names_store_op_and_budget(
     mock_config, make_backend_over_fake_graphiti,
 ):

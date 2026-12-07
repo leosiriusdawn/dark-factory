@@ -23,6 +23,8 @@ from collections.abc import Callable
 import _watchdog_dashboard_parity as parity
 import pytest
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 WATCHDOG_PATH = REPO_ROOT / "scripts" / "orchestrator-watchdog.py"
 PARITY_PATH = REPO_ROOT / "scripts" / "_watchdog_dashboard_parity.py"

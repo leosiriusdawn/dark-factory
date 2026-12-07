@@ -21,6 +21,8 @@ from _fm_helpers import (
 
 from fused_memory.utils.target_store_preflight import TargetStoreUnpopulated
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'audit_found_on_main_provenance.py'
 
 
@@ -2029,7 +2031,7 @@ class _RecordingBackendFactory:
     def __init__(self):
         self.constructions: list[object] = []
 
-    def __call__(self, taskmaster_config=None, **kwargs):  # noqa: ARG002
+    def __call__(self, taskmaster_config=None, **kwargs):
         self.constructions.append(taskmaster_config)
         return _FakeRunBackend()
 

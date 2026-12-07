@@ -38,7 +38,6 @@ verify.py's has_conftest full-suite fallback for merge-time verify.
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import shutil
 from dataclasses import replace
@@ -47,6 +46,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from _git_fixtures import seed_repo
 from _lane_test_helpers import (
     acquire_lane,
     add_warm_lane_scripts,
@@ -56,10 +56,11 @@ from _lane_test_helpers import (
     make_plan,
     wire_recovery_scheduler,
 )
+from _seed_script_stubs import seed_default_warm_base
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.event_store import EventType
-from orchestrator.git_ops import WorktreeInfo, _run
+from orchestrator.git_ops import GitOps, WorktreeInfo, _run
 from orchestrator.lane_lifecycle import (
     ESCALATION_SENTINEL_ROLE,
     IllegalLaneTransition,
@@ -69,35 +70,16 @@ from orchestrator.lane_lifecycle import (
 from orchestrator.lane_lifecycle import LaneState as DurableLaneState
 from orchestrator.warm_lane_pool import LaneState, WarmLanePool
 
+pytestmark = pytest.mark.medium
+
 # ── Module-local fixtures + helpers ─────────────────────────────────────
-
-
-async def _init_repo(repo: Path) -> None:
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
 
 
 @pytest.fixture
 def ig_git_repo(tmp_path: Path) -> Path:
-    """Temporary git repo with an initial commit + a resolvable warm base.
-
-    Pre-creates the default derived warm-lane base (task 2061 gate) so the
-    acquire_warm_lane pre-acquire base-health gate sees WarmBaseHealth.OK,
-    and marks `.worktrees/.pool-root` present (task 2099 create-once guard) —
-    mirrors test_lane_lifecycle_gitops.py's git_repo / test_warm_lane_
-    integration_gate.py's ig_git_repo fixtures.
-    """
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_init_repo(repo))
-    default_base = repo / '.worktrees' / '_merge-verify' / 'target'
-    default_base.mkdir(parents=True, exist_ok=True)
-    (default_base / '.keep').write_text('warm base sentinel\n')
-    (repo / '.worktrees' / '.pool-root').touch()
+    """Temporary git repo with an initial commit + a resolvable warm base."""
+    repo = seed_repo(tmp_path / 'repo')
+    seed_default_warm_base(repo)
     return repo
 
 
@@ -176,6 +158,19 @@ class TestB1WriterReaderRoundTrip:
 # ── B2 — crash->quarantine (orphaned admin-entry divergence) ───────────
 
 
+async def _assert_parked_once(git_ops: GitOps, lane: Path) -> None:
+    """*lane* left worktree_base for exactly one quarantine parking, its branch renamed to match.
+
+    Task 4845: a full ``task/42`` record branch must not double-prefix, and an
+    unregistered lane must still be moved.
+    """
+    assert not lane.exists()
+    parkings = list(git_ops.quarantine_base.glob('42-*'))
+    assert len(parkings) == 1, parkings
+    assert await git_ops.resolve_branch_sha('task/42') is None
+    assert await git_ops.resolve_branch_sha(f'task/{parkings[0].name}') is not None
+
+
 @pytest.mark.asyncio
 class TestB2CrashQuarantine:
     """B2: crash-recovery divergence between the durable record and git
@@ -248,6 +243,8 @@ class TestB2CrashQuarantine:
             and 'quarantin' in log_rec.getMessage().lower()
             for log_rec in caplog.records
         ), f'expected a quarantine warning naming task 42; got: {caplog.text!r}'
+
+        await _assert_parked_once(harness.git_ops, lane)
 
         # Next dispatch is clean: a different task can still acquire a lane.
         # Unpack the tuple rather than a bare `is not None` smoke check —
@@ -329,6 +326,8 @@ class TestB2CrashQuarantine:
             and 'identity' in log_rec.getMessage().lower()
             for log_rec in caplog.records
         ), f'expected an identity-mismatch warning naming task 42; got: {caplog.text!r}'
+
+        await _assert_parked_once(harness.git_ops, lane)
 
         # Next dispatch is clean: a different task can still acquire a lane.
         # Unpack the tuple rather than a bare `is not None` smoke check —

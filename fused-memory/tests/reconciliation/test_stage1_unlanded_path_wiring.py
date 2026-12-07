@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from _fm_helpers import _init_git_repo
+from _fm_git_repos import _init_git_repo
 from _merged_branch_repo import INCIDENT_BRIEFING, INCIDENT_GUARD, incident_merge
 
 from fused_memory.models.reconciliation import (
@@ -27,6 +27,8 @@ from fused_memory.models.reconciliation import (
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 from reconciliation.consolidator_fixtures import make_consolidator
+
+pytestmark = pytest.mark.medium
 
 FLAG_TYPE = 'memory_cites_unlanded_path'
 TASK_FILTER = {'task_id': '107'}

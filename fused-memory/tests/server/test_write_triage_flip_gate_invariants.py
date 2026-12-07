@@ -37,6 +37,8 @@ from fused_memory.server.grouped_read import PARENT_ID_KEY
 from fused_memory.server.write_triage_judge import select_judge_candidates
 from fused_memory.services.memory_service import RRF_K
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 # A post-RRF rank-1 relevance score. Spelled out for the same reason
 # ``test_write_triage_judge.py`` spells it out: `relevance_score` is NOT the
 # cosine, and a test that passed by reading it would pass for the wrong

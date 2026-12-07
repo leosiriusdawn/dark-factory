@@ -31,6 +31,7 @@ from shared.async_sqlite_base import (
 from fused_memory.backends.graphiti_client import build_llm_client
 from fused_memory.config.schema import FusedMemoryConfig, OverreachGuardConfig
 from fused_memory.models.enums import MemoryCategory
+from fused_memory.services.episode_identity import EpisodeWriteResult
 from fused_memory.services.overreach_guard import (
     OVERREACH,
     PROMPT_VERSION,
@@ -129,6 +130,14 @@ class OverreachFlag:
 
 
 @dataclass(frozen=True)
+class HandedFlag:
+    """A flag recon has disposed of, and when: shown to Stage 1, or dropped as already gone or retired."""
+
+    flag: OverreachFlag
+    handed_at: datetime
+
+
+@dataclass(frozen=True)
 class OverreachFlagPage:
     """One cycle's slice of *graph*'s flags not yet handed over.
 
@@ -173,6 +182,15 @@ LEFT JOIN flag_handoffs h ON h.graph = j.graph AND h.edge_uuid = j.edge_uuid
 WHERE j.graph = ? AND j.label = ? AND h.edge_uuid IS NULL
 ORDER BY j.judged_at, j.edge_uuid
 LIMIT ?
+"""
+
+_HANDED_FLAGS_SQL = """
+SELECT j.episode_uuid, j.edge_uuid, j.fact, j.rationale, j.judged_at, e.prompt_version, h.handed_at
+FROM edge_judgements j
+JOIN judged_episodes e ON e.graph = j.graph AND e.episode_uuid = j.episode_uuid
+JOIN flag_handoffs h ON h.graph = j.graph AND h.edge_uuid = j.edge_uuid
+WHERE j.graph = ? AND j.label = ? AND h.handed_at >= ? AND h.handed_at < ?
+ORDER BY j.edge_uuid
 """
 
 _JUDGEMENTS_SQL = """
@@ -300,6 +318,25 @@ class OverreachShadowStore:
         total = rows[0][-1] if rows else 0
         return OverreachFlagPage(graph=graph, flags=flags, omitted=total - len(flags))
 
+    async def handed_overreach_flags(
+        self, graph: str, *, handed_from: datetime, handed_until: datetime,
+    ) -> tuple[HandedFlag, ...]:
+        """*graph*'s overreach flags first handed over in ``[handed_from, handed_until)``, by edge uuid."""
+        rows = await self._require_access().read_all(
+            _HANDED_FLAGS_SQL,
+            (graph, OVERREACH, _to_stored_instant(handed_from), _to_stored_instant(handed_until)),
+        )
+        return tuple(
+            HandedFlag(
+                flag=OverreachFlag(
+                    episode_uuid=episode_uuid, edge_uuid=edge_uuid, fact=fact, rationale=rationale,
+                    judged_at=_from_stored_instant(judged_at), prompt_version=prompt_version,
+                ),
+                handed_at=_from_stored_instant(handed_at),
+            )
+            for episode_uuid, edge_uuid, fact, rationale, judged_at, prompt_version, handed_at in rows
+        )
+
     async def record_handoffs(self, graph: str, edge_uuids: Sequence[str]) -> None:
         """Take *edge_uuids* out of *graph*'s pending flags; the first handoff of an edge is kept."""
         if not edge_uuids:
@@ -328,21 +365,16 @@ class EdgeReader(Protocol):
 def shadow_job_from_write(
     result: Any, *, group_id: str, content: str, category: MemoryCategory | None,
 ) -> ShadowJob | None:
-    """The job for a landed write, or None when the result names no episode.
-
-    Read defensively, as memory_service.py::_episode_uuid_of does: the write is
-    already durable, so an unreadable result must cost the judgement, never
-    the write.
-    """
-    episode_uuid = getattr(getattr(result, 'episode', None), 'uuid', None)
-    if not isinstance(episode_uuid, str) or not episode_uuid:
+    """The job for a landed write, or None when the result names no episode."""
+    write = EpisodeWriteResult.from_graphiti(result)
+    if write.episode_uuid is None:
         return None
     edge_uuids = tuple(
-        uuid for edge in (getattr(result, 'edges', None) or ())
+        uuid for edge in write.edges
         if isinstance(uuid := getattr(edge, 'uuid', None), str)
     )
     return ShadowJob(
-        graph=group_id, episode_uuid=episode_uuid, content=content, edge_uuids=edge_uuids,
+        graph=group_id, episode_uuid=write.episode_uuid, content=content, edge_uuids=edge_uuids,
         classifiers=matching_classifiers(category, content),
     )
 

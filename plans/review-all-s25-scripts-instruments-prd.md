@@ -270,10 +270,9 @@ them from being host-local.
 
 **No row.** `CONFIG_PATH`, `PROJECT_ROOT` and `TASKMASTER_DIR` are rendered from `__REPO_ROOT__`,
 so preserving them would pin the server at the old checkout, the `DASHBOARD_PROJECT_ROOT` hazard
-again. `FUSED_MEMORY_PREDONE_HOOK_REIFY` looks host-local because it carries a literal host path,
-but it is committed verbatim with no sentinel, so a re-render reproduces it byte for byte.
-Preserving it would pin a possibly stale hook path over the committed one. The default policy is
-right for all four.
+again. A project's pre-done hook is not in the template at all: it lives in a drop-in the project
+installs (task 13021), so neither the renderer nor this table sees it. The default policy is right
+for all three.
 
 **The impossible rows.** `EnvPolicy.__post_init__` rejects them, so a module declaring one fails at
 import.
@@ -571,9 +570,12 @@ Same-file leaves are chained by real edges.
   - Files: `fused-memory/src/fused_memory/server/manifest_stamping.py`,
     `scripts/audit_manifest_descriptor_drift.py`, `scripts/audit_delivered_checks.py`,
     `scripts/audit_combine_gate_marker_loss.py`, `shared/src/shared/delivered_check_polarity.py`,
-    `shared/tests/capability_manifest_corpus.py`, `fused-memory/tests/test_manifest_stamping.py`,
-    `scripts/tests/test_audit_delivered_checks.py`, `scripts/tests/test_audit_manifest_descriptor_drift.py`,
-    `scripts/tests/test_audit_combine_gate_marker_loss.py`.
+    `shared/tests/cross_suite_helpers/capability_manifest_corpus.py`,
+    `fused-memory/tests/test_manifest_stamping.py`, `scripts/tests/test_audit_delivered_checks.py`,
+    `scripts/tests/test_audit_manifest_descriptor_drift.py`,
+    `scripts/tests/test_audit_combine_gate_marker_loss.py`,
+    `shared/tests/test_capability_manifest.py`,
+    `tests/repo_guards/test_checked_in_capability_manifests.py`.
   - Work:
     - C3 consumers.
     - `_manifest_binding` and `_contained_sidecar_relpath` call `sidecar_for`, and the
@@ -581,6 +583,10 @@ Same-file leaves are chained by real edges.
     - Both audits discover through `tracked_sidecar_paths`. `audit_delivered_checks.AuditCoverage`
       gains a discovery-failed field and a non-clean exit.
     - `audit_combine_gate_marker_loss`'s glob table uses `SIDECAR_SUFFIX`.
+    - `delivered_check_polarity._MANIFEST_SUFFIX` and the corpus helper's `MANIFEST_SUFFIX` are
+      deleted. Their users, including the two test modules that import the corpus helper's, import
+      `SIDECAR_SUFFIX` from `shared.capability_manifest` directly. No alias: `suffix-spellings-gone`
+      refuses `MANIFEST_SUFFIX = SIDECAR_SUFFIX`. No `as` re-export: that check cannot see one.
     - The stamper calls `sidecar_for`.
   - Signal: B6 and B7. Also, `python3 scripts/audit_delivered_checks.py --project-root <non-git dir>`
     prints a discovery-failed coverage row and exits non-zero instead of reporting a clean sweep.

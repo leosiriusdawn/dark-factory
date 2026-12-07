@@ -31,7 +31,7 @@ LogSink = Callable[[str], None]
 # tests/scripts/test_watchdog_state.py. CLOCK_SOURCE names the writer
 # tier deploy_clock_change_report attributes, not this file.
 CLOCK_SOURCE = "orchestrator-watchdog.py"
-PYTEST_SESSION_TOKEN_ENV = "DF_PYTEST_SESSION_TOKEN"
+PYTEST_SESSION_TOKEN_ENV = "DF_PYTEST_SESSION_ID"
 
 
 def atomic_write_json(path: str, payload: dict, log: LogSink) -> bool:
@@ -74,7 +74,7 @@ def atomic_write_json(path: str, payload: dict, log: LogSink) -> bool:
         os.replace(tmp_path, path)
         tmp_path = None  # renamed away — nothing to clean up
         return True
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         if tmp_path is not None:
             # Best-effort cleanup: if the temp file cannot be removed there is
             # nothing further to do, and raising here would mask *exc* (the
@@ -209,11 +209,15 @@ def stamp_clock(path: str, log: LogSink) -> bool:
     )
 
 
-def within_min_interval(secs: int, read_epoch: Callable[[], float | None]) -> bool:
-    """Return True iff *read_epoch*'s clock is newer than *secs* seconds ago.
+def min_interval_remaining_secs(
+    secs: int, read_epoch: Callable[[], float | None], *, now: float | None = None
+) -> float:
+    """Return how many seconds *read_epoch*'s clock still holds a *secs* cap; 0.0 once it does not.
 
-    The shared min-interval GATE, extracted so every cap shares one
-    definition of "too soon" rather than a copy each that could drift.
+    The shared min-interval arithmetic, extracted so every cap shares one
+    definition of "too soon" rather than a copy each that could drift. A cap
+    that must say how long it still holds reads the clock once, here. *now*
+    defaults to the wall clock; a caller that owns its tick time passes it.
 
     Takes the clock READER rather than a path, so each caller keeps its own
     test seam: the watchdog's caps each pass a named reader
@@ -227,10 +231,19 @@ def within_min_interval(secs: int, read_epoch: Callable[[], float | None]) -> bo
       - a None epoch (missing/corrupt/unreadable clock) counts as OUTSIDE the
         window. Failing the other way would let one unreadable file suppress
         every future restart indefinitely.
+    A future-dated clock holds for longer than *secs*; nothing here clamps it.
     """
     if secs <= 0:
-        return False
+        return 0.0
     last = read_epoch()
     if last is None:
-        return False
-    return (time.time() - last) < secs
+        return 0.0
+    current = time.time() if now is None else now
+    return max(0.0, secs - (current - last))
+
+
+def within_min_interval(
+    secs: int, read_epoch: Callable[[], float | None], *, now: float | None = None
+) -> bool:
+    """Return True iff the cap still holds; see min_interval_remaining_secs."""
+    return min_interval_remaining_secs(secs, read_epoch, now=now) > 0

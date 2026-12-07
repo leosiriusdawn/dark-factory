@@ -39,6 +39,8 @@ from fused_memory.arm_harness.metrics_record import (
     record_for,
 )
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 LME_DIR = Path(__file__).parents[2] / 'scripts' / 'local_memory_models_eval'
 UNTIL = '2026-10-08T00:00:00+00:00'
 FIRST_TOKENED = '2026-10-05T11:23:27.123456+00:00'

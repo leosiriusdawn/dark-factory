@@ -12,9 +12,19 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from _git_fixtures import README_SEED, RepoSeed, RepoTemplates, build_repo, seed_repo
+from _git_fixtures import (
+    README_SEED,
+    SEED_REPO_MAX_GIT_SPAWNS,
+    RepoSeed,
+    RepoTemplates,
+    build_repo,
+    copy_repo,
+    seed_repo,
+)
 from _orch_helpers import git_env_with_ceiling
 from _workflow_helpers import _init_git_repo, _init_repo, _init_transcript_repo
+
+pytestmark = pytest.mark.medium
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -298,6 +308,73 @@ def test_a_non_empty_destination_costs_a_full_build(
 
     assert full_build_cost > 1
     assert in_place_cost == full_build_cost
+
+
+def test_seed_repo_max_git_spawns_is_the_costliest_seed_path(
+    templates: RepoTemplates, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    populated = tmp_path / 'populated'
+    populated.mkdir()
+    (populated / 'extra.txt').write_text('already here\n')
+    log = _install_git_spawn_counter(monkeypatch, tmp_path / 'shim')
+
+    costs: dict[str, int] = {}
+    for seed_path, dest in (
+        ('cold copy', tmp_path / 'cold'),
+        ('warm copy', tmp_path / 'warm'),
+        ('in place', populated),
+    ):
+        before = _spawns(log)
+        templates.seed(dest, README_SEED)
+        costs[seed_path] = _spawns(log) - before
+
+    assert max(costs.values()) == SEED_REPO_MAX_GIT_SPAWNS, costs
+    assert costs['cold copy'] == SEED_REPO_MAX_GIT_SPAWNS, costs
+
+
+def test_copy_repo_carries_untracked_files_and_is_stat_clean_to_plumbing(
+    templates: RepoTemplates, tmp_path: Path,
+) -> None:
+    source = templates.seed(tmp_path / 'source', README_SEED)
+    notes = source / 'scratch' / 'notes.txt'
+    notes.parent.mkdir()
+    notes.write_text('untracked\n')
+
+    copy = copy_repo(source, tmp_path / 'copy')
+
+    assert copy == tmp_path / 'copy'
+    assert _out(copy, 'rev-parse', 'HEAD') == _out(source, 'rev-parse', 'HEAD')
+    copied_notes = copy / 'scratch' / 'notes.txt'
+    assert copied_notes.read_text() == 'untracked\n'
+    assert _git(copy, 'diff-files', '--quiet').returncode == 0
+    assert _git(copy, 'diff-index', '--quiet', 'HEAD').returncode == 0
+    copied_notes.write_text('changed in the copy\n')
+    assert notes.read_text() == 'untracked\n'
+
+
+def test_copy_repo_costs_exactly_one_git_spawn(
+    templates: RepoTemplates, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = templates.seed(tmp_path / 'source', README_SEED)
+    log = _install_git_spawn_counter(monkeypatch, tmp_path / 'shim')
+
+    copy_repo(source, tmp_path / 'copy')
+
+    assert _spawns(log) == 1
+
+
+def test_copy_repo_refuses_a_non_empty_destination(
+    templates: RepoTemplates, tmp_path: Path,
+) -> None:
+    source = templates.seed(tmp_path / 'source', README_SEED)
+    dest = tmp_path / 'occupied'
+    dest.mkdir()
+    (dest / 'resident.txt').write_text('already here\n')
+
+    with pytest.raises(ValueError, match=re.escape(str(dest))):
+        copy_repo(source, dest)
+
+    assert sorted(path.name for path in dest.iterdir()) == ['resident.txt']
 
 
 def test_seed_repo_uses_the_session_templates(tmp_path: Path) -> None:

@@ -7,6 +7,10 @@ sys.path manipulation (runpod_toolkit, orchestrator.evals.configs, etc.).
 import ast
 import pathlib
 
+import pytest
+
+pytestmark = [pytest.mark.whole_tree_guard]
+
 SCRIPT = pathlib.Path(__file__).parents[2] / "scripts" / "run_vllm_eval.py"
 
 

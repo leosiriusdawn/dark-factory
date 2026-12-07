@@ -13,14 +13,16 @@ import os
 import sqlite3
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import closing, contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any, NamedTuple
 from unittest.mock import AsyncMock, patch
 
 import aiosqlite
 import httpx
-from _canned_mcp import CannedMCP, _raw_row
+from _canned_mcp import ByRoot, CannedMCP, _raw_row, is_metadata_projection
 from _dt_helpers import fixed_clock, installed_clock
 from _prd_lanes_tree import (
     CARRIER,
@@ -33,6 +35,18 @@ from _prd_lanes_tree import (
     tree_tasks,
 )
 from _prd_tree import prd_tree_tasks
+from _quality_fixture import GitRepo
+from _quality_rows import (
+    NO_COST,
+    NO_OUTCOMES,
+    epochs_from,
+    history,
+    train,
+    write_landing_events,
+    write_marker_state_db,
+    write_quality_db,
+)
+from _quality_snapshots import snapshot_doc, write_snapshot
 from _runs_db_fixture import EVENTS_DDL, EventRow, runs_db_path, write_runs_db
 from _served_reads import forget_escalation_corpus, forget_served_reads
 from escalation.archive import archive_dir_for_date
@@ -41,14 +55,27 @@ from escalation.queue import EscalationQueue
 from fastapi.testclient import TestClient
 from shared.capability_manifest import sidecar_path
 from shared.locking import files_to_modules
+from shared.project_id import project_id_for_root
+from shared.quality_series.git_lines import ModuleLines
+from shared.quality_series.landings import GitCrossCheck, LinesBase
+from shared.quality_series.rows import Cost, LandingRow, Outcomes
 from shared.task_statuses import TaskStatus
 
 import dashboard.data.task_snapshot as snapshot_mod
 from dashboard.app import app
+from dashboard.asset_build import app_asset_build
 from dashboard.config import DashboardConfig
-from dashboard.data import escalation_corpus
+from dashboard.data import escalation_corpus, task_lineage
 from dashboard.data.burndown import BURNDOWN_SCHEMA, collect_snapshot
+from dashboard.data.quality_marker_sampler import refresh_markers
+from dashboard.data.quality_markers import Marker, MarkerKind, MarkerSource, SourceType
+from dashboard.data.quality_sampler import QUALITY_SAMPLE_INTERVAL_SECONDS
+from dashboard.data.quality_snapshot_sampler import refresh_snapshots
+from dashboard.data.quality_snapshots import BASELINE_HOME
+from dashboard.data.quality_store import QualitySample
 from dashboard.data.scheduler import _scheduler_cache_clear
+from dashboard.data.served_read import join_outlived_waits, unanswered_wait_count
+from dashboard.loops import _QualityStore
 
 T0 = datetime(2026, 10, 4, 9, 0, 0, tzinfo=UTC)
 """The instant every scenario's first render is served at."""
@@ -56,12 +83,15 @@ T0 = datetime(2026, 10, 4, 9, 0, 0, tzinfo=UTC)
 TASKS = '/api/v2/dashboard/tasks'
 BURNDOWN = '/api/v2/dashboard/burndown'
 COSTS = '/api/v2/dashboard/costs'
+PERFORMANCE = '/api/v2/dashboard/performance'
 MERGE_QUEUE = '/api/v2/dashboard/merge-queue'
 ESCALATIONS = '/api/v2/dashboard/escalations'
 ESCALATION_ANALYTICS = '/api/v2/dashboard/escalation-analytics'
 MEMORY_GRAPHS = '/api/v2/dashboard/memory-graphs'
 SCHEDULER = '/api/v2/dashboard/scheduler'
 PRDS = '/api/v2/dashboard/prds'
+QUALITY = '/api/v2/dashboard/quality'
+QUALITY_SNAPSHOT_DIFF = '/api/v2/dashboard/quality/snapshot-diff'
 
 # in_flight 43 (running 25), backlog 1310, terminal 4106: total 5459.
 DARK_FACTORY_COUNTS: Mapping[TaskStatus, int] = {
@@ -118,7 +148,10 @@ MERGE_ATTEMPTS: tuple[MergeAttempt, ...] = (
     MergeAttempt(timedelta(hours=50), 'blocked', 0),
     MergeAttempt(timedelta(hours=70), 'done', 3000),
 )
-"""One project's merges over three days: three inside 24h, all six inside 7d."""
+"""One project's merges over three days: three inside 24h, all six inside 7d.
+
+The done ones land, at 2h, 20h, 30h and 70h before T0.
+"""
 
 ESCALATIONS_FILED = 5
 ESCALATIONS_ARCHIVED = 3
@@ -224,38 +257,13 @@ def _substrate(counts: Mapping[TaskStatus, int], *, live_at: datetime | None = N
     return _stock(CannedMCP(status_page_size=2000), counts, live_at=live_at)
 
 
-def _fail_status_map(substrate: CannedMCP) -> None:
-    """Every later ``get_statuses`` on *substrate* raises ``httpx.ReadTimeout``."""
-    substrate.fail_when = lambda call: call['tool'] == 'get_statuses'
+def _fail_count_read(substrate: CannedMCP) -> None:
+    """Every later ``get_status_counts`` on *substrate* raises ``httpx.ReadTimeout``."""
+    substrate.fail_when = lambda call: call['tool'] == 'get_status_counts'
 
 
 def _heal(substrate: CannedMCP) -> None:
     substrate.fail_when = lambda call: False
-
-
-class _ByRoot:
-    """One canned substrate per project root, routed by the read's ``project_root``.
-
-    ``get_external_statuses`` names no root: it answers each ``project:id`` dep
-    from the substrate labelled ``project``, flat, with fused-memory's
-    ``unknown_project`` / ``unknown_task`` sentinels for one no substrate holds.
-    """
-
-    def __init__(self, by_label: Mapping[str, CannedMCP]) -> None:
-        self._by_label = by_label
-
-    async def __call__(self, client, url, tool, args, **kwargs):
-        if tool == 'get_external_statuses':
-            return {dep: self._external_status(dep) for dep in args['deps']}
-        substrate = self._by_label[Path(args['project_root']).name]
-        return await substrate(client, url, tool, args, **kwargs)
-
-    def _external_status(self, dep: str) -> str:
-        label, _, task_id = dep.partition(':')
-        substrate = self._by_label.get(label)
-        if substrate is None:
-            return 'unknown_project'
-        return substrate.status_map.get(int(task_id), 'unknown_task')
 
 
 class _SchedulerByRoot:
@@ -320,7 +328,7 @@ def _canned_roots(
 
     try:
         with (
-            patch('dashboard.data.tasks.mcp_tool_call', new=_ByRoot(substrates)),
+            patch('dashboard.data.tasks.mcp_tool_call', new=ByRoot(substrates)),
             patch('dashboard.data.scheduler.mcp_tool_call', new=_SchedulerByRoot(schedulers or {})),
             patch('dashboard.data.active_tasks.fetch_task_runtime', new=AsyncMock(return_value={})),
             patch.object(snapshot_mod, 'SNAPSHOT_TTL_SECONDS', 0.0),
@@ -342,20 +350,20 @@ def _census_family(client: TestClient, workdir: Path) -> dict[str, Any]:
         bodies['census_nine'] = render(T0)
 
     cold = {'dark-factory': _substrate(DARK_FACTORY_COUNTS), 'reify': _substrate(REIFY_COUNTS)}
-    _fail_status_map(cold['dark-factory'])
+    _fail_count_read(cold['dark-factory'])
     with _canned_roots(client, workdir / 'census_unknown', cold) as render:
         bodies['census_unknown'] = render(T0)
 
     aging = _substrate(DARK_FACTORY_COUNTS)
     with _canned_roots(client, workdir / 'census_stale_3h', {'dark-factory': aging}) as render:
         render(T0)
-        _fail_status_map(aging)
+        _fail_count_read(aging)
         bodies['census_stale_3h'] = render(T0 + timedelta(hours=3))
 
     transient = _substrate(DARK_FACTORY_COUNTS)
     with _canned_roots(client, workdir / 'census_transient', {'dark-factory': transient}) as render:
         bodies['census_transient_before'] = render(T0)
-        _fail_status_map(transient)
+        _fail_count_read(transient)
         bodies['census_transient_during'] = render(T0 + timedelta(seconds=20))
         _heal(transient)
         bodies['census_transient_after'] = render(T0 + timedelta(seconds=40))
@@ -395,7 +403,9 @@ def _cap_every_root(cap: int) -> None:
     """Give every configured root an orchestrator config capping it at *cap* concurrent tasks."""
     config: DashboardConfig = app.state.config
     for root in (config.project_root, *config.known_project_roots):
-        (root / 'dark-factory-orchestrator.yaml').write_text(f'max_concurrent_tasks: {cap}\n')
+        (root / 'dark-factory-orchestrator.yaml').write_text(
+            f'max_concurrent_tasks: {cap}\nmain_health_fix_reserved_slots: 0\n'
+        )
 
 
 def _burndown_family(client: TestClient, workdir: Path) -> dict[str, Any]:
@@ -417,7 +427,7 @@ def _burndown_family(client: TestClient, workdir: Path) -> dict[str, Any]:
             at = ragged_day(index)
             _stock(a, ragged_a(index), live_at=at)
             if at == RAGGED_T2:
-                _fail_status_map(b)
+                _fail_count_read(b)
             else:
                 _stock(b, ragged_b(index), live_at=at)
             _sample(client, at)
@@ -426,10 +436,15 @@ def _burndown_family(client: TestClient, workdir: Path) -> dict[str, Any]:
     return bodies
 
 
-def _write_merge_attempts(root: Path) -> None:
-    """*root*'s runs.db, holding :data:`MERGE_ATTEMPTS` as task ids 1, 2, ..."""
+def _write_merge_history(root: Path) -> None:
+    """*root*'s runs.db, holding :data:`MERGE_ATTEMPTS` as task ids 1, 2, ...
+
+    Each done attempt also lands: a ``merge_finalized`` done event at the same
+    instant, under the sha ``sha-<task id>``.
+    """
     store = runs_db_path(root)
     store.parent.mkdir(parents=True)
+    attempts = list(enumerate(MERGE_ATTEMPTS, start=1))
     with closing(sqlite3.connect(store)) as conn:
         conn.executescript(EVENTS_DDL)
         conn.executemany(
@@ -438,7 +453,17 @@ def _write_merge_attempts(root: Path) -> None:
             [
                 ((T0 - attempt.age).isoformat(), f'run-{task_id}', str(task_id),
                  json.dumps({'outcome': attempt.outcome}), attempt.duration_ms)
-                for task_id, attempt in enumerate(MERGE_ATTEMPTS, start=1)
+                for task_id, attempt in attempts
+            ],
+        )
+        conn.executemany(
+            'INSERT INTO events (timestamp, run_id, task_id, event_type, phase, data) '
+            "VALUES (?, ?, ?, 'merge_finalized', 'merge', ?)",
+            [
+                ((T0 - attempt.age).isoformat(), f'run-{task_id}', str(task_id),
+                 json.dumps({'state': 'done', 'merge_sha': f'sha-{task_id}'}))
+                for task_id, attempt in attempts
+                if attempt.outcome == 'done'
             ],
         )
         conn.commit()
@@ -452,12 +477,34 @@ def _window_family(client: TestClient, workdir: Path) -> dict[str, Any]:
         bodies['costs_90d'] = _get(client, COSTS, window='90d')
 
     with _canned_roots(client, workdir / 'merge', {'dark-factory': _substrate(REIFY_COUNTS)}):
-        _write_merge_attempts(app.state.config.project_root)
+        _write_merge_history(app.state.config.project_root)
         for window in ('7d', '24h'):
             with installed_clock(app, fixed_clock(T0)):
                 bodies[f'merge_{window}'] = _get(client, MERGE_QUEUE, window=window)
 
     return bodies
+
+
+def _write_completions(root: Path) -> None:
+    """*root*'s runs.db holding done completions in two hours before :data:`T0`, beside an empty queue."""
+    write_runs_db(root, task_results=[
+        ('1', 'done', T0 - timedelta(hours=2)),
+        ('2', 'done', T0 - timedelta(hours=1, minutes=30)),
+        ('3', 'done', T0 - timedelta(minutes=30)),
+    ])
+    (root / 'data' / 'escalations').mkdir(parents=True, exist_ok=True)
+
+
+def _performance_family(client: TestClient, workdir: Path) -> dict[str, Any]:
+    """/performance over every hour a project completed in, its history included."""
+    with (
+        _canned_roots(
+            client, workdir / 'performance', {'dark-factory': _substrate(REIFY_COUNTS)},
+            furnish={'dark-factory': _write_completions},
+        ),
+        installed_clock(app, fixed_clock(T0)),
+    ):
+        return {'performance_all': _get(client, PERFORMANCE, window='all')}
 
 
 def _file_escalations(config: DashboardConfig) -> None:
@@ -631,6 +678,40 @@ def _render_prds(client: TestClient, at: datetime) -> dict[str, Any]:
         return _get(client, PRDS)
 
 
+_SETTLE_RENDERS = 5
+"""Livelock guard on :func:`render_prds_settled`: each render after the first follows a join, so
+the deepest chain of dependent reads (run-ledger walk → activity, lineage → documents) settles by
+the third."""
+
+
+def render_prds_settled(client: TestClient, at: datetime) -> dict[str, Any]:
+    """GET /prds at *at* from a render in which every read answered within its request wait."""
+    assert client.portal is not None, 'a settled render joins its reads inside a live TestClient'
+    joined: list[tuple[str, ...]] = []
+    body: dict[str, Any] = {}
+    for _ in range(_SETTLE_RENDERS):
+        unanswered = unanswered_wait_count()
+        body = _render_prds(client, at)
+        if unanswered_wait_count() == unanswered:
+            return body
+        joined.append(client.portal.call(join_outlived_waits))
+    raise AssertionError(
+        f'GET /prds still had reads that did not answer within their request waits after '
+        f'{_SETTLE_RENDERS} renders; the work joined after each render: {joined}; the last '
+        f'body\'s data that are not fresh: {_not_fresh(body)}',
+    )
+
+
+def _not_fresh(body: Mapping[str, Any]) -> list[str]:
+    """Each datum of a /prds *body* that is not fresh, named by section and root, with its reason."""
+    return [
+        f'{section}[{label}] {datum["state"]}: {datum["reason"]}'
+        for section in ('PRD_VIEW', 'PRD_CONTENTION')
+        for label, datum in body.get(section, {}).items()
+        if datum['state'] != 'fresh'
+    ]
+
+
 @contextmanager
 def canned_prd_roots(
     client: TestClient,
@@ -650,9 +731,11 @@ def canned_prd_roots(
 def prd_view_family(client: TestClient, workdir: Path) -> dict[str, Any]:
     """Boundary rows 8, 9 and 12: the PRD view over the census join.
 
-    ``prd_view_map_failed_tasks`` is the /tasks body served at the same
-    instant as ``prd_view_map_failed``, so its census reason is the one the
-    failed map half carried.
+    ``prd_view_count_failed_tasks`` is the /tasks body served at the same
+    instant as ``prd_view_count_failed``, so its census reason is the one the
+    failed count read carried. Every /prds render is settled
+    (:func:`render_prds_settled`): no body is shaped by a read that missed its
+    request wait.
     """
     bodies: dict[str, Any] = {}
 
@@ -660,27 +743,27 @@ def prd_view_family(client: TestClient, workdir: Path) -> dict[str, Any]:
     with _canned_roots(
         client, workdir / 'prd_view_fresh', two_projects, furnish=_quietly(two_projects),
     ):
-        bodies['prd_view_fresh'] = _render_prds(client, T0)
+        bodies['prd_view_fresh'] = render_prds_settled(client, T0)
 
     growing = prd_tree()
     with _canned_roots(
         client, workdir / 'prd_view_overlay', {'dark-factory': growing},
         furnish=_quietly(['dark-factory']),
     ):
-        _render_prds(client, T0)
+        render_prds_settled(client, T0)
         _grow_past_lineage(growing)
-        bodies['prd_view_overlay'] = _render_prds(client, T0 + timedelta(seconds=20))
+        bodies['prd_view_overlay'] = render_prds_settled(client, T0 + timedelta(seconds=20))
 
     failing = prd_tree()
     with _canned_roots(
-        client, workdir / 'prd_view_map_failed', {'dark-factory': failing},
+        client, workdir / 'prd_view_count_failed', {'dark-factory': failing},
         furnish=_quietly(['dark-factory']),
     ) as render_tasks:
-        _render_prds(client, T0)
-        _fail_status_map(failing)
+        render_prds_settled(client, T0)
+        _fail_count_read(failing)
         failed_at = T0 + timedelta(seconds=20)
-        bodies['prd_view_map_failed'] = _render_prds(client, failed_at)
-        bodies['prd_view_map_failed_tasks'] = render_tasks(failed_at)
+        bodies['prd_view_count_failed'] = render_prds_settled(client, failed_at)
+        bodies['prd_view_count_failed_tasks'] = render_tasks(failed_at)
 
     return bodies
 
@@ -762,8 +845,8 @@ def _furnish_lanes(
     return furnish
 
 
-def _projected_read(call: dict) -> bool:
-    return call['tool'] == 'get_tasks' and call['args'].get('fields') is not None
+def _lineage_read(call: dict) -> bool:
+    return call['tool'] == 'get_tasks' and is_metadata_projection(call['args'])
 
 
 CONTENDED_IDS = (950, 951, 952)
@@ -810,10 +893,14 @@ def prd_lanes_family(client: TestClient, workdir: Path) -> dict[str, Any]:
     over the same substrate at the same instant as ``prd_lanes``.
     ``prd_lanes_scheduler_offline`` has an unreachable scheduler on
     :data:`LANES_ROOT`; ``prd_lanes_runs_db_unreadable`` a run ledger that is no
-    database; ``prd_lanes_lineage_failed`` a lineage read that fails;
+    database; ``prd_lanes_lineage_failed`` a lineage read that fails before
+    any succeeded; ``prd_lanes_lineage_lapsed`` one that fails after a first
+    success, served at the same instant so only the lineage read differs;
     ``prd_lanes_contended`` adds :data:`CONTENDED_IDS` under a scheduler whose
     lock :data:`CARRIER` holds; ``prd_lanes_queueless`` lays out no escalation
-    queue, so its view is a lower bound that still draws every row.
+    queue, so its view is a lower bound that still draws every row. Every /prds
+    body is a settled render (:func:`render_prds_settled`): none is shaped by a
+    read that missed its request wait.
     """
     bodies: dict[str, Any] = {}
     with holder_processes() as (live, dead):
@@ -825,13 +912,14 @@ def prd_lanes_family(client: TestClient, workdir: Path) -> dict[str, Any]:
             schedulers: Mapping[str, Mapping[str, Any] | None] | None = None,
             ledger_readable: bool = True,
             lineage_fails: bool = False,
+            lineage_lapses: bool = False,
             contended: bool = False,
             tasks_body: str | None = None,
             queue: bool = True,
         ) -> None:
             substrate = lanes_substrate(tree)
             if lineage_fails:
-                substrate.fail_when = _projected_read
+                substrate.fail_when = _lineage_read
             if contended:
                 _contend(substrate)
             substrates = {LANES_ROOT: substrate, QUEUELESS_ROOT: _substrate(REIFY_COUNTS)}
@@ -842,7 +930,13 @@ def prd_lanes_family(client: TestClient, workdir: Path) -> dict[str, Any]:
             with _canned_roots(
                 client, workdir / name, substrates, schedulers=schedulers, furnish=furnish,
             ) as render_tasks:
-                bodies[name] = _render_prds(client, T0)
+                if lineage_lapses:
+                    render_prds_settled(client, T0)
+                    substrate.fail_when = _lineage_read
+                    with patch.object(task_lineage, 'LINEAGE_TTL_SECONDS', 0.0):
+                        bodies[name] = render_prds_settled(client, T0)
+                else:
+                    bodies[name] = render_prds_settled(client, T0)
                 if tasks_body is not None:
                     bodies[tasks_body] = render_tasks(T0)
 
@@ -850,11 +944,289 @@ def prd_lanes_family(client: TestClient, workdir: Path) -> dict[str, Any]:
         serve('prd_lanes_scheduler_offline', schedulers={LANES_ROOT: None})
         serve('prd_lanes_runs_db_unreadable', ledger_readable=False)
         serve('prd_lanes_lineage_failed', lineage_fails=True)
+        serve('prd_lanes_lineage_lapsed', lineage_lapses=True)
         serve(
             'prd_lanes_contended', contended=True,
             schedulers={LANES_ROOT: _CARRIER_HOLDS_LOCKED_MODULE},
         )
         serve('prd_lanes_queueless', queue=False)
+    return bodies
+
+
+QUALITY_AT = datetime(2026, 11, 10, 12, 0, 0, tzinfo=UTC)
+"""The instant the quality scenarios are read at; their stored landings end a day before it."""
+QUALITY_WINDOW = 100
+QUALITY_STORED = 150
+"""Landings a full quality scenario stores: past the window and past a baseline's 100."""
+QUALITY_SMALL_N = 40
+QUALITY_OFF_LINE = QUALITY_STORED - 3
+QUALITY_LATE_CLAIM = QUALITY_STORED - 2
+"""The ordinals of the fresh scenario's landing off main's first parent and of its late claim,
+which re-claims the sha landed :data:`QUALITY_RECLAIMED_BACK` units before it."""
+QUALITY_RECLAIMED_BACK = 3
+QUALITY_GIT_CHECK = GitCrossCheck(off_first_parent=1, merges_without_landing=1, late_claims=1)
+"""The fresh scenario's git cross-check: its two landings off the line, and a merge commit
+runs.db records no landing for."""
+QUALITY_SOURCE_EPOCH = datetime(2026, 10, 21, tzinfo=UTC)
+"""review_completed's first row in the before-epoch scenario, after every landing it stores."""
+QUALITY_PENDING_TRAIN = ('7001', '7002', '7003')
+"""A train runs.db records after the main-ahead scenario's last tick, which quality.db lacks."""
+QUALITY_TICK = timedelta(seconds=QUALITY_SAMPLE_INTERVAL_SECONDS)
+QUALITY_MODULE = 'dashboard'
+QUALITY_MODULE_ORDINALS = tuple(range(0, QUALITY_STORED, 3))
+"""The module the drill-down scenario is read for, and the stored landings touching it."""
+QUALITY_SHIFT = 300
+"""The landing at which the alarm scenarios' rejection rate jumps from 3 in 10 to every landing:
+past the 200 a frozen baseline needs before the marker nearest it."""
+QUALITY_SHIFTED = 15
+"""Landings the alarm scenarios store from the shift on: enough for the up-CUSUM to cross h, too
+few to give the explaining marker's own segment a baseline of its own."""
+_NO_DISAGREEMENT = GitCrossCheck(0, 0, 0)
+
+
+def _quality_outcome(ordinal: int) -> Outcomes:
+    """Every landing reviewed; every fifth rejected and every fourth blocked in review."""
+    rejections = int(ordinal % 5 == 0)
+    return replace(NO_OUTCOMES, rejected=rejections > 0, rejection_events=rejections,
+                   reviewed=True, review_blocking=ordinal % 4 == 0)
+
+
+def _quality_cost(ordinal: int) -> Cost:
+    usd = 2.0 + (ordinal % 7) / 2
+    return replace(NO_COST, all_role_usd=usd, by_role=(('implementer', usd),),
+                   implementer_invocations=1 + ordinal % 3, turns=40 + ordinal % 11)
+
+
+def _quality_history(
+    n: int, *, cost: Callable[[int], Cost] = lambda ordinal: NO_COST,
+    outcome: Callable[[int], Outcomes] = _quality_outcome,
+    modules: Callable[[int], tuple[ModuleLines, ...]] = lambda ordinal: (),
+) -> list[LandingRow]:
+    """*n* landings two hours apart, the newest a day before :data:`QUALITY_AT`."""
+    return history(n, start=QUALITY_AT - timedelta(days=1, hours=2 * (n - 1)),
+                   outcome=outcome, cost=cost, modules=modules)
+
+
+def _shifted_outcome(ordinal: int) -> Outcomes:
+    """The first three of every ten landings rejected until :data:`QUALITY_SHIFT`, every one from it."""
+    rejected = ordinal >= QUALITY_SHIFT or ordinal % 10 < 3
+    return replace(NO_OUTCOMES, rejected=rejected, rejection_events=int(rejected))
+
+
+_MODULE_TOUCHED = frozenset(QUALITY_MODULE_ORDINALS)
+
+
+def _module_lines(ordinal: int) -> tuple[ModuleLines, ...]:
+    module = QUALITY_MODULE if ordinal in _MODULE_TOUCHED else 'orchestrator'
+    return (ModuleLines(module, 40),)
+
+
+def _off_the_line(rows: list[LandingRow]) -> list[LandingRow]:
+    """*rows* with :data:`QUALITY_OFF_LINE` off main's first parent and :data:`QUALITY_LATE_CLAIM`
+    a late claim on an earlier landing's sha, as α records each."""
+    served = list(rows)
+    off = served[QUALITY_OFF_LINE]
+    served[QUALITY_OFF_LINE] = replace(off, landing=replace(off.landing, git_first_parent=False))
+    late = served[QUALITY_LATE_CLAIM]
+    sha = served[QUALITY_LATE_CLAIM - QUALITY_RECLAIMED_BACK].landing.merge_sha
+    served[QUALITY_LATE_CLAIM] = replace(late, landing=replace(
+        late.landing, merge_sha=sha, unit_id=f'{sha}:{late.landing.task_id}', late_claim=True,
+        lines_base=LinesBase.UNMEASURABLE, base_sha=None,
+    ))
+    return served
+
+
+def _quality_root(workdir: Path) -> Path:
+    """Configure the app over one root named dark_factory under *workdir*."""
+    root = workdir / 'dark_factory'
+    root.mkdir(parents=True)
+    app.state.config = DashboardConfig(project_root=root)
+    return root
+
+
+def _store_quality(
+    client: TestClient, root: Path, rows: list[LandingRow], *, sampled_at: datetime,
+    git_check: GitCrossCheck = _NO_DISAGREEMENT,
+) -> None:
+    """Store *rows* in the app's quality.db with one value sample at *sampled_at* whose cursor is
+    the newest row, as a sampler tick that measured them would."""
+    sample = QualitySample.value(
+        project_id_for_root(root), sampled_at, cursor_sha=rows[-1].landing.merge_sha,
+        landings_sampled=len(rows), landings_deferred=0, git_check=git_check,
+    )
+    assert client.portal is not None, 'quality.db is written inside a live TestClient'
+    client.portal.call(write_quality_db, app.state.config.quality_db, rows, [sample])
+
+
+def _render_quality(client: TestClient, at: datetime, **module: str) -> dict[str, Any]:
+    """GET /quality?project=dark_factory&window=100 on the real route, its clock at *at*; a
+    ``module=`` keyword drills down to that module."""
+    with installed_clock(app, fixed_clock(at)):
+        return _get(client, QUALITY, project='dark_factory', window=str(QUALITY_WINDOW), **module)
+
+
+def _store_routing_marker(client: TestClient, at: datetime, *, refreshed_at: datetime) -> None:
+    """Store one derived reviewer effort change at *at* as dark_factory's marker derivation."""
+    marker = Marker(
+        marker_id=f'routing:reviewer_comprehensive:{at.isoformat()}', at=at, kind=MarkerKind.EFFORT,
+        scope='dark_factory', series=None, until=None,
+        label='reviewer_comprehensive effort high → xhigh',
+        source=MarkerSource(SourceType.ROUTING, role='reviewer_comprehensive'),
+    )
+    assert client.portal is not None, 'quality.db is written inside a live TestClient'
+    client.portal.call(partial(write_marker_state_db, app.state.config.quality_db, 'dark_factory',
+                               (marker,), refreshed_at=refreshed_at))
+
+
+def _alarm_scenario(
+    client: TestClient, workdir: Path, *, marker_before: int, sampled_at: datetime,
+) -> dict[str, Any]:
+    """Sketch row 9: the rejection rate shifts at :data:`QUALITY_SHIFT`, and the one derived
+    marker is dated at the landing *marker_before* landings before it."""
+    root = _quality_root(workdir)
+    rows = _quality_history(QUALITY_SHIFT + QUALITY_SHIFTED, outcome=_shifted_outcome)
+    write_landing_events(root, rows)
+    _store_quality(client, root, rows, sampled_at=sampled_at)
+    _store_routing_marker(client, rows[QUALITY_SHIFT - marker_before].landing.landed_at,
+                          refreshed_at=sampled_at)
+    return _render_quality(client, QUALITY_AT)
+
+
+def _quality_family(client: TestClient, workdir: Path) -> dict[str, Any]:
+    """Quality sketch rows 3, 4, 5, 9, 10 and 12 and the module drill-down: one project's
+    per-landing series as /quality serves it.
+
+    Each scenario stores rows in quality.db and records the same landings in runs.db, so the
+    read side's freshness is runs.db's verdict on the store, never a fixture's say-so.
+    """
+    bodies: dict[str, Any] = {}
+    sampled = QUALITY_AT - timedelta(minutes=5)
+
+    root = _quality_root(workdir / 'quality_fresh')
+    fresh = _off_the_line(_quality_history(QUALITY_STORED, cost=_quality_cost))
+    write_landing_events(root, fresh)
+    _store_quality(client, root, fresh, sampled_at=sampled, git_check=QUALITY_GIT_CHECK)
+    bodies['quality_fresh'] = _render_quality(client, QUALITY_AT)
+    bodies['quality_fresh_again'] = _render_quality(client, QUALITY_AT + timedelta(minutes=1))
+
+    root = _quality_root(workdir / 'quality_before_epoch')
+    start = QUALITY_SOURCE_EPOCH - timedelta(days=40)
+    before = history(QUALITY_STORED, start=start, outcome=_quality_outcome,
+                     epochs=replace(epochs_from(start), review_completed=QUALITY_SOURCE_EPOCH))
+    write_landing_events(root, before)
+    _store_quality(client, root, before, sampled_at=sampled)
+    bodies['quality_before_epoch'] = _render_quality(client, QUALITY_AT)
+
+    root = _quality_root(workdir / 'quality_small_n')
+    small = _quality_history(QUALITY_SMALL_N)
+    write_landing_events(root, small)
+    _store_quality(client, root, small, sampled_at=sampled)
+    bodies['quality_small_n'] = _render_quality(client, QUALITY_AT)
+
+    root = _quality_root(workdir / 'quality_main_ahead')
+    stored = _quality_history(QUALITY_STORED)
+    pending = train(QUALITY_PENDING_TRAIN, 'sha-pending-train', QUALITY_STORED,
+                    sampled + timedelta(minutes=2), epochs=stored[-1].rule_vintage)
+    write_landing_events(root, [*stored, *pending])
+    _store_quality(client, root, stored, sampled_at=sampled)
+    bodies['quality_main_ahead'] = _render_quality(client, QUALITY_AT)
+    next_tick = sampled + QUALITY_TICK
+    _store_quality(client, root, [*stored, *pending], sampled_at=next_tick)
+    bodies['quality_main_ahead_cleared'] = _render_quality(client, next_tick + timedelta(minutes=1))
+
+    bodies['quality_alarm_explained'] = _alarm_scenario(
+        client, workdir / 'quality_alarm_explained', marker_before=10, sampled_at=sampled)
+    bodies['quality_alarm_unexplained'] = _alarm_scenario(
+        client, workdir / 'quality_alarm_unexplained', marker_before=100, sampled_at=sampled)
+
+    root = _quality_root(workdir / 'quality_module')
+    touched = _quality_history(QUALITY_STORED, cost=_quality_cost, modules=_module_lines)
+    write_landing_events(root, touched)
+    _store_quality(client, root, touched, sampled_at=sampled)
+    bodies['quality_module'] = _render_quality(client, QUALITY_AT, module=QUALITY_MODULE)
+
+    return bodies
+
+
+QUALITY_SNAPSHOT_TIMES = (
+    datetime(2026, 10, 8, 18, 30, tzinfo=UTC),
+    datetime(2026, 11, 5, 2, 0, tzinfo=UTC),
+    datetime(2026, 11, 6, 2, 0, tzinfo=UTC),
+)
+"""The committer dates of the snapshot scenario's three shas: the baseline's, then two nightly
+points', the nightly ones inside the window of the landings the scenario also stores."""
+QUALITY_SNAPSHOT_SCANNED_AT = QUALITY_AT - timedelta(minutes=5)
+
+
+def _dated_commits(root: Path, times: Iterable[datetime]) -> list[str]:
+    """A git repository at *root* with one commit per instant in *times*, committed then; its shas."""
+    repo = GitRepo(root)
+    shas: list[str] = []
+    for index, at in enumerate(times):
+        with patch.dict(os.environ, {'GIT_AUTHOR_DATE': at.isoformat(), 'GIT_COMMITTER_DATE': at.isoformat()}):
+            shas.append(repo.commit({'a.txt': f'{index}\n'}, f'commit {index}') if shas else repo.init())
+    return shas
+
+
+async def _scan_snapshots(config: DashboardConfig, root: Path, *, markers: bool) -> None:
+    """The quality loop's snapshot tick over *root*, then its marker tick when *markers*."""
+    async with _QualityStore(config.quality_db) as store:
+        await refresh_snapshots(store.connection, [root], nightly_dir=config.quality_metrics_dir,
+                                now=QUALITY_SNAPSHOT_SCANNED_AT)
+        if markers:
+            await refresh_markers(store.connection, [root], now=QUALITY_SNAPSHOT_SCANNED_AT)
+
+
+def _quality_snapshot_family(client: TestClient, workdir: Path) -> dict[str, Any]:
+    """Quality sketch row 20: a schema-2 baseline then two schema-3 nightly snapshots at three
+    shas, with one params change, through the real snapshot and marker ticks over a project whose
+    landings are stored too, so its instrument marker also sits on the landing axis; the same
+    files with the baseline and the first nightly at one commit; and a root that holds neither
+    home.
+    """
+    assert client.portal is not None, 'the quality ticks run inside a live TestClient'
+    bodies: dict[str, Any] = {}
+
+    root = _quality_root(workdir / 'quality_snapshots')
+    baseline_sha, *nightly_shas = _dated_commits(root, QUALITY_SNAPSHOT_TIMES)
+    landings = _quality_history(QUALITY_STORED)
+    write_landing_events(root, landings)
+    _store_quality(client, root, landings, sampled_at=QUALITY_SNAPSHOT_SCANNED_AT)
+    config = app.state.config
+    write_snapshot(root / BASELINE_HOME / 'review-all-dark_factory-20261008.json',
+                   snapshot_doc(2, as_of_sha=baseline_sha, run_id='review-all-dark_factory-20261008'))
+    for sha in nightly_shas:
+        write_snapshot(config.quality_metrics_dir / project_id_for_root(root) / f'{sha}.json',
+                       snapshot_doc(3, as_of_sha=sha, run_id=f'nightly-{sha[:10]}'))
+    client.portal.call(partial(_scan_snapshots, config, root, markers=True))
+    served = _render_quality(client, QUALITY_AT)
+    bodies['quality_snapshots'] = served
+    second = served['QUALITY_SNAPSHOTS']['value']['points'][1]['id']
+    bodies['quality_snapshot_diff'] = _get(client, QUALITY_SNAPSHOT_DIFF, project='dark_factory', point=second)
+
+    root = _quality_root(workdir / 'quality_snapshots_same_commit')
+    shared_sha, later_sha = _dated_commits(root, QUALITY_SNAPSHOT_TIMES[1:])
+    write_landing_events(root, landings)
+    _store_quality(client, root, landings, sampled_at=QUALITY_SNAPSHOT_SCANNED_AT)
+    config = app.state.config
+    write_snapshot(root / BASELINE_HOME / 'review-all-dark_factory-20261105.json',
+                   snapshot_doc(2, as_of_sha=shared_sha, run_id='review-all-dark_factory-20261105'))
+    for sha in (shared_sha, later_sha):
+        write_snapshot(config.quality_metrics_dir / project_id_for_root(root) / f'{sha}.json',
+                       snapshot_doc(3, as_of_sha=sha, run_id=f'nightly-{sha[:10]}'))
+    client.portal.call(partial(_scan_snapshots, config, root, markers=True))
+    served = _render_quality(client, QUALITY_AT)
+    bodies['quality_snapshots_same_commit'] = served
+    nightly = served['QUALITY_SNAPSHOTS']['value']['points'][1]['id']
+    bodies['quality_snapshots_same_commit_diff'] = _get(
+        client, QUALITY_SNAPSHOT_DIFF, project='dark_factory', point=nightly,
+    )
+
+    root = _quality_root(workdir / 'quality_no_snapshot')
+    _dated_commits(root, QUALITY_SNAPSHOT_TIMES[:1])
+    client.portal.call(partial(_scan_snapshots, app.state.config, root, markers=False))
+    bodies['quality_no_snapshot'] = _render_quality(client, QUALITY_AT)
+
     return bodies
 
 
@@ -870,6 +1242,22 @@ def ragged_store_rows(workdir: Path) -> list[dict[str, Any]]:
     return [{**dict(row), 'project': Path(row['project_id']).name} for row in rows]
 
 
+def _asset_build_family(client: TestClient, workdir: Path) -> dict[str, Any]:
+    """The build identities a real route stamps on its response, beside the ones the app holds."""
+    resp = client.get(MEMORY_GRAPHS)
+    assert resp.status_code == 200, resp.text
+    build = app_asset_build(app)
+    assert build is not None
+    return {
+        'asset_build_served': {
+            'path': MEMORY_GRAPHS,
+            'headers': dict(resp.headers),
+            'body': resp.json(),
+            'expected': {'started': build.started, 'onDisk': build.on_disk()},
+        },
+    }
+
+
 def build_all(workdir: Path) -> dict[str, Any]:
     """Every scenario's served body, keyed by the name the node half reads it under.
 
@@ -880,8 +1268,12 @@ def build_all(workdir: Path) -> dict[str, Any]:
             **_census_family(client, workdir),
             **_burndown_family(client, workdir),
             **_window_family(client, workdir),
+            **_performance_family(client, workdir),
             **_corpus_family(client, workdir),
             **_check_owner_family(client, workdir),
             **prd_view_family(client, workdir),
             **prd_lanes_family(client, workdir),
+            **_quality_family(client, workdir),
+            **_quality_snapshot_family(client, workdir),
+            **_asset_build_family(client, workdir),
         }

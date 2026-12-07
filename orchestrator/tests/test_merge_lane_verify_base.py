@@ -22,7 +22,6 @@ import pytest
 from _merge_lane_fakes import (
     FakeVerifier,
     fails,
-    healthy_verify_clock,
     lane_entry,
     lane_scene_config,
     make_lane,
@@ -33,6 +32,8 @@ from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, MERGE_RESULT_TIMEOUT, wait
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import MergeOutcome, MergeRequest, QueuedBranch
+
+pytestmark = pytest.mark.medium
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -108,9 +109,6 @@ async def _entry_while_verifying(
     """Submit *req* to a lane over *git_ops*, read its ``snapshot()`` entry
     while its verify is parked in ``run_scoped``, then release the verify RED
     so no ``advance_main`` runs; return that entry and the outcome.
-
-    The clock shows content progress, so the abort poll never calls the
-    parked verify dead, whatever the host load.
     """
     gate = asyncio.Event()
     verifier = FakeVerifier(
@@ -119,7 +117,7 @@ async def _entry_while_verifying(
         ),
     )
     queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-    lane = make_lane(git_ops, queue, verifier=verifier, clock=healthy_verify_clock())
+    lane = make_lane(git_ops, queue, verifier=verifier)
 
     async with running_lane(lane) as run:
         await queue.put(req)

@@ -11,14 +11,12 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
-from escalation.models import Escalation
-from orchestrator.session_registry import (
-    DecisionRecord,
-    SessionRecord,
-    Status,
-    normalize_escalations_dir,
-)
+from escalation.models import RESOLUTION_CLASSES, Escalation
+from orchestrator.decision_registry import DecisionRecord, normalize_escalations_dir
+from orchestrator.session_records import SessionRecord, Status
 from shared.project_id import fold_project_token
+from shared.task_statuses import TERMINAL
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from sitting import ledger as ledger_mod
 from sitting import preparation as prep_mod
 from sitting import prepare_sitting as mod
@@ -33,6 +31,8 @@ from sitting.inventory import (
 )
 from sitting.ownership import ProbeResult
 from sitting.preparation import Manual, Standing
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 NOW = '2026-09-26T09:00:00+00:00'
 LATER = '2026-09-26T10:00:00+00:00'
@@ -247,6 +247,7 @@ class TestBuckets:
         }
         assert standing['esc-200-1']['standing']['kind'] == 'owned'
         assert 'task 201' in standing['esc-200-1']['standing']['owner']
+        assert standing['esc-200-1']['standing']['release']['task_status_is']['statuses'] == sorted(TERMINAL)
         assert standing['esc-200-1']['release']['observed'] == 'pending'
         assert standing['esc-200-1']['release']['released'] is False
         assert standing['esc-700-1']['release'] is None
@@ -312,11 +313,13 @@ class TestRecommendOnly:
         assert resolve['tool'] == 'resolve_issue'
         assert resolve['args']['escalation_id'] == 'esc-400-1'
         assert 'Leo 2026-09-20: esc-400-1 option A' in resolve['args']['resolution']
+        assert resolve['args']['ruled_by_human'] is True
+        assert resolve['args']['resolution_class'] in RESOLUTION_CLASSES
         assert close['tool'] == 'cli:session_registry'
-        argv = close['args'][-1]
-        assert argv[argv.index('close-decision') + 1:argv.index('close-decision') + 5] == [
-            '--id', f'{fold_project_token(env.df.name)}-esc-400-1', '--state', 'answered',
-        ]
+        (argv,) = close['args']
+        assert argv[2] == 'file-and-close-decision'
+        assert argv[argv.index('--id') + 1] == 'esc-400-1'
+        assert argv[argv.index('--state') + 1] == 'answered'
         assert argv[argv.index('--project') + 1] == closeable['esc-400-1']['project']
         assert argv[argv.index('--escalations-dir') + 1] == normalize_escalations_dir(env.queue)
         assert 'gate 6 sideways_check_ran: held' in argv[argv.index('--evidence') + 1]
@@ -367,7 +370,7 @@ class TestCloseCollision:
 
         runs = self._apply_the_close(env, capsys)
 
-        assert [run.returncode for run in runs] == [0, 0], [run.stderr for run in runs]
+        assert [run.returncode for run in runs] == [0], [run.stderr for run in runs]
         after = self._decision_files(env)
         closed = DecisionRecord.from_json(after.pop(f'{derived}.json').decode())
         assert after == before
@@ -380,15 +383,35 @@ class TestCloseCollision:
         other = self._seed_other_project(env, f'{fold_project_token(env.df.name)}-esc-400-1')
         before = self._decision_files(env)
 
-        write, close = self._apply_the_close(env, capsys)
+        (run,) = self._apply_the_close(env, capsys)
 
-        assert write.returncode == 0
-        assert close.returncode != 0
-        assert 'close-decision refused' in close.stderr
-        assert 'know_live' in close.stderr
+        assert run.returncode != 0
+        assert 'know_live' in run.stderr
         assert self._decision_files(env) == before
         untouched = DecisionRecord.from_json(other.read_text())
         assert (untouched.state, untouched.closing_evidence, untouched.closed_at) == ('open', '', '')
+
+    def test_a_same_project_legacy_record_at_the_bare_id_is_continued_and_closed(self, env, capsys):
+        """Task 7495: a closed record filed before ids were qualified by project stays unlinked, and still closes."""
+        project = fold_project_token(env.df.name)
+        legacy = DecisionRecord(id='esc-400-1', project=project, text='the earlier ask',
+                                filed_at='2026-08-01T09:00:00+00:00', state='dropped', escalation_id='esc-400-1',
+                                escalations_dir='')
+        (env.fleet / 'decisions' / 'esc-400-1.json').write_text(legacy.to_json())
+        names_before = set(self._decision_files(env))
+
+        (row,) = [r for r in _classify(capsys, env, '--apply-closes')['closeable'] if r['escalation_id'] == 'esc-400-1']
+        assert row['decision_id'] is None
+        runs = self._apply_the_close(env, capsys)
+
+        assert [run.returncode for run in runs] == [0], [run.stderr for run in runs]
+        files = self._decision_files(env)
+        assert set(files) == names_before
+        closed = DecisionRecord.from_json(files['esc-400-1.json'].decode())
+        assert closed.state == 'answered'
+        assert closed.closing_evidence
+        assert datetime.fromisoformat(closed.closed_at).tzinfo is not None
+        assert closed.escalations_dir == normalize_escalations_dir(env.queue)
 
 
 def _snapshot(*roots: Path) -> dict[Path, tuple[bytes, int]]:
@@ -807,6 +830,15 @@ class TestHandoverPerProject:
         assert probe.status == 'mentions'
         assert 'the reify cockpit' in probe.evidence
         assert 'dark-factory watcher' not in probe.evidence
+
+    def test_the_first_scanned_root_of_a_folded_project_supplies_its_handover(self, env):
+        twin = env.tmp / 'elsewhere' / 'dark_factory'
+        df_handover = _write_handover(env.df, '# handover\n\nthe subject root\n')
+        _write_handover(twin, '# handover\n\nthe twin root\n')
+
+        sources = _sources(env, [env.df, twin])
+
+        assert sources.handovers['dark_factory'] == df_handover
 
     def test_an_override_replaces_only_its_projects_handover(self, env, reify, elsewhere):
         probes = _handover_probes(env, [env.df, reify], mod.HandoverOverride('reify', elsewhere))

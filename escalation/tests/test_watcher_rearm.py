@@ -30,6 +30,8 @@ import pytest
 
 from escalation.models import Escalation
 
+pytestmark = pytest.mark.medium
+
 REPO_ROOT = Path(__file__).parents[2]
 SCRIPT = REPO_ROOT / 'scripts' / 'watcher-rearm.sh'
 
@@ -325,6 +327,34 @@ def test_explicit_level_still_filters(tmp_path):
     )
     assert 'esc-' not in result.stdout, (
         f'Expected no escalation JSON on stdout; got {result.stdout!r}'
+    )
+
+
+@pytest.mark.timing(reason='--level 1 --timeout expiry (exit 124, CEILING) is the behaviour under test')
+def test_level_one_ignores_an_l1_covered_by_a_pending_l2(tmp_path):
+    """The escalation-watcher-auto caller's --level 1 wait must not fire on
+    an L1 a pending L2 already holds: only an actionable L1 is work."""
+    queue_dir = tmp_path / 'queue'
+    queue_dir.mkdir()
+    member = _write_pending(queue_dir, 'esc-54-1', task_id='54', level=1)
+    cluster = Escalation(
+        id='esc-55-1', task_id='55', agent_role='escalation-watcher-auto',
+        severity='blocking', category='task_failure', summary='cluster',
+        level=2, members=[member.id],
+    )
+    (queue_dir / f'{cluster.id}.json').write_text(cluster.to_json())
+
+    result = _run(
+        '--queue-dir', str(queue_dir), '--level', '1', '--timeout', '1',
+        env=_live_env(REPO_ROOT),
+    )
+
+    assert result.returncode == 124, (
+        f'Expected exit 124 (L2-covered L1 is not actionable); got '
+        f'{result.returncode}\nstdout={result.stdout!r} stderr={result.stderr!r}'
+    )
+    assert 'WATCHER_REARM_OUTCOME: CEILING exit=124' in result.stderr, (
+        f'Expected the CEILING outcome line on stderr; got {result.stderr!r}'
     )
 
 

@@ -48,6 +48,8 @@ import re
 import pytest
 import yaml
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 
 SHELL_LAUNCHER = REPO_ROOT / "scripts" / "rerun_cap_tainted.sh"

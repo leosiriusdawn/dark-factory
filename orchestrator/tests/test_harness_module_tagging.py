@@ -9,21 +9,30 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 from _orch_helpers import assert_update_wire_mode
 from _recording_event_store import _RecordingEventStore
+from shared.account_reserve import WorkKind, resolve_work_class
 from shared.cli_invoke import AllAccountsCappedException
+from shared.config_models import UsageCapConfig
+from shared.testing import make_gate_mock
 
 import orchestrator.harness as harness_module
 from orchestrator.agents.invoke import AgentResult
+from orchestrator.agents.prompt_digest import digest_for_role
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.harness import Harness
 from orchestrator.module_charter import sanitize_files_for_persist
+from orchestrator.module_tagger_prompt import TAGGER_SYSTEM_PROMPT
 from orchestrator.scheduler import Scheduler
 from orchestrator.task_status import ACTIVE_TASK_STATUSES
 
 
+def _config_without_usage_gate(tmp_path: Path, **overrides) -> OrchestratorConfig:
+    return OrchestratorConfig(project_root=tmp_path, usage_cap=UsageCapConfig(enabled=False), **overrides)
+
+
 @pytest.fixture
 def config(tmp_path: Path) -> OrchestratorConfig:
-    return OrchestratorConfig(project_root=tmp_path)
+    return _config_without_usage_gate(tmp_path)
 
 
 @pytest.fixture
@@ -187,6 +196,24 @@ async def test_tag_task_modules_uses_correct_config(harness, config):
 
 
 @pytest.mark.asyncio
+async def test_a_gated_tagging_run_declares_background_work(harness):
+    """The tagger tells the allowance reserve it is background work (task 10430)."""
+    harness.scheduler.get_tasks = AsyncMock(return_value=SAMPLE_TASKS)
+    harness.scheduler.update_task = AsyncMock()
+    harness.usage_gate = make_gate_mock()
+
+    agent_result = AgentResult(
+        success=True, output='{}', structured_output={'tasks': []}, cost_usd=0.01,
+    )
+    with patch('orchestrator.harness.invoke_agent', AsyncMock(return_value=agent_result)):
+        await harness._tag_task_modules()
+
+    declared = resolve_work_class(harness.usage_gate.invoke_slot.call_args.kwargs['work_class'])
+    assert declared.kind is WorkKind.BACKGROUND
+    assert declared.role == 'module_tagger'
+
+
+@pytest.mark.asyncio
 async def test_tag_task_modules_adopts_resolve_route(harness, config):
     """_tag_task_modules resolves its route through resolve_and_record_route
     (task η) and emits a routing_decision event.
@@ -244,6 +271,7 @@ async def test_tag_task_modules_adopts_resolve_route(harness, config):
     # applied to the invoke.
     assert data['effort'] == config.effort.module_tagger
     assert data['inputs_digest']
+    assert data['prompt_digest'] == digest_for_role('module_tagger', TAGGER_SYSTEM_PROMPT)
     # Batch tag → no single task_id on the event.
     assert entries[0]['task_id'] is None
 
@@ -376,7 +404,7 @@ async def test_tag_task_modules_does_not_cache_directory_wide_module(tmp_path):
     → ['crates/reify-eval'] (a subtree-wide prefix lock) is cached for task 1.
     Passes after step-6 adds strip_directory_locks at the cache-write site.
     """
-    config = OrchestratorConfig(project_root=tmp_path, lock_depth=2)
+    config = _config_without_usage_gate(tmp_path, lock_depth=2)
     h = Harness(config)
 
     tasks = [
@@ -420,7 +448,8 @@ async def test_tag_task_modules_does_not_cache_directory_wide_module(tmp_path):
 
     # Task 1: directory entry must NOT produce a cached wide module.
     # Before fix: cache['1'] = ['crates/reify-eval'] — subtree-wide prefix lock.
-    cached_1 = h.scheduler._module_cache.get('1', [])
+    entry_1 = h.scheduler._module_cache.get('1')
+    cached_1 = [] if entry_1 is None else list(entry_1.modules)
     assert cached_1 == [], (
         f'Directory charter must NOT be cached as a wide module; '
         f'got _module_cache["1"]={cached_1!r}. '
@@ -429,7 +458,8 @@ async def test_tag_task_modules_does_not_cache_directory_wide_module(tmp_path):
 
     # Task 2: real file IS cached (strip keeps it, files_to_modules derives a module).
     # At lock_depth=2, src/config/schema.py → 'src/config'.
-    cached_2 = h.scheduler._module_cache.get('2', [])
+    entry_2 = h.scheduler._module_cache.get('2')
+    cached_2 = [] if entry_2 is None else list(entry_2.modules)
     assert cached_2 != [], (
         f'Real file must produce a cached module; got _module_cache["2"]={cached_2!r}.'
     )
@@ -451,7 +481,7 @@ async def test_tag_task_modules_strips_directories_in_writeback(tmp_path):
 
     A mixed file+directory list must persist only the file-level entries.
     """
-    config = OrchestratorConfig(project_root=tmp_path, lock_depth=2)
+    config = _config_without_usage_gate(tmp_path, lock_depth=2)
     h = Harness(config)
 
     tasks = [
@@ -513,7 +543,7 @@ async def test_tag_task_modules_routes_through_seed_modules(tmp_path):
     solely through seed_modules — so mocking seed_modules to a no-op must
     leave the cache untouched, proving there is no other writer left.
     """
-    config = OrchestratorConfig(project_root=tmp_path, lock_depth=2)
+    config = _config_without_usage_gate(tmp_path, lock_depth=2)
     h = Harness(config)
 
     tasks = [

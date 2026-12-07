@@ -44,10 +44,20 @@ from typing import Literal
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from _merge_lane_fakes import lane_scene_config
+from _git_fixtures import seed_repo
+from _merge_lane_fakes import VerifyTasks, lane_scene_config, pending_verify_task
+from _merge_lane_fakes import verifies as verifies
+from test_merge_queue_two_layer_integration import _make_merged_item
 
 from orchestrator.config import GitConfig, OrchestratorConfig
-from orchestrator.git_ops import GitOps, MergeResult, _run
+from orchestrator.git_ops import GitOps, MergeResult
+from orchestrator.merge_lane.dead_base_ledger import DeadBaseKiller, DeadBaseSite
+from orchestrator.merge_lane.types import (
+    InflightStatus,
+    RemergeBase,
+    RemergeReason,
+    VerifyBaseDivergenceKind,
+)
 from orchestrator.merge_lane.worker import (
     DecidedItem,
     InflightEntry,
@@ -62,31 +72,14 @@ from orchestrator.merge_lane.worker import (
 )
 from orchestrator.verify_runner import HostLease
 
-# ── Module-level sentinel for verify_task in pure unit tests ─────────────────
-#
-# frozen_prefix() only checks `e.verify_task is not None`, so any non-None
-# object doubles as a verifying-entry marker (mirrors test_merge_queue_frozen_prefix.py).
-_SENTINEL_VERIFY_TASK = object()  # noqa: PD901
-
+pytestmark = pytest.mark.medium
 
 # ── Fixtures (mirrored from test_merge_queue_frozen_prefix.py) ───────────────
 
 
-async def _setup_repo(repo: Path) -> None:
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
-
-
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_repo(repo))
-    return repo
+    return seed_repo(tmp_path / 'repo')
 
 
 @pytest.fixture
@@ -142,6 +135,13 @@ def _make_worker(git_ops: GitOps) -> SpeculativeMergeWorker:
     return SpeculativeMergeWorker(git_ops, asyncio.Queue())
 
 
+def _no_permit_worker(git_ops: GitOps) -> SpeculativeMergeWorker:
+    """:func:`_make_worker` with no speculation slot, so an item off the live
+    tip launches as built rather than being restacked onto it first (task
+    11002's dispatch rule needs a permit)."""
+    return SpeculativeMergeWorker(git_ops, asyncio.Queue(), speculation_depth=0)
+
+
 def _make_fake_item(
     task_id: str,
     *,
@@ -182,9 +182,10 @@ def _mark_recovery(item: SpeculativeItem) -> SpeculativeItem:
     Mirrors what `_remerge` does in production — it is the single producer of
     recovery items for all five consumer paths, so the marker is set once at
     the producer rather than threaded through each consumer.  Mirrors the
-    helper of the same name in test_merge_queue_frozen_prefix.py.
+    helper of the same name in test_merge_queue_frozen_prefix.py: since task
+    8524 that is a recovery re-merge that fell to main.
     """
-    return dataclasses.replace(item, remerge_recovery=True)
+    return dataclasses.replace(item, remerge_base=RemergeBase(None, RemergeReason.NO_TIP))
 
 
 def _make_inflight_entry(
@@ -196,7 +197,7 @@ def _make_inflight_entry(
     return InflightEntry(
         item=item,
         lease=None,
-        verify_task=_SENTINEL_VERIFY_TASK if verifying else None,  # type: ignore[arg-type]
+        verify_task=pending_verify_task() if verifying else None,
         merge_wt=None,
         was_speculative=False,
     )
@@ -364,7 +365,8 @@ class TestRemergeCarveOutAfterTheSplit:
         )
         assert violations[0].startswith(
             f'frozen-prefix base-chain broken at {middle.request.request_id}: '
-            f"expected base 'C0' but item has 'real-main' [recovery re-merge (expected):"
+            f"expected base 'C0' but item has 'real-main' "
+            f'[recovery re-merge fell to main (no_tip):'
         ), violations
         assert worker.check_frozen_prefix_invariant('M0') == violations
 
@@ -433,7 +435,7 @@ def _fake_local_allocator() -> MagicMock:
 
 @pytest.mark.asyncio
 class TestDispatchRefreshesLastKnownMainSha:
-    """The ε=1890 §5.3 dispatch guard in `_dispatch_item` refreshes the cached
+    """The ε=1890 §5.3 dispatch guard in `VerifyDispatcher.dispatch` refreshes the cached
     main SHA from its own already-fetched fresh `get_main_sha()` result
     (task 2357 DEFECT 2), so the main snapshot() feeds two_layer_invariants
     never lags the dispatch's view.
@@ -462,11 +464,11 @@ class TestDispatchRefreshesLastKnownMainSha:
         assert isinstance(item, RealMergeItem)  # narrow union arm for item.merge_wt (pyright)
 
         worker._host_allocator = _fake_local_allocator()
-        worker._run_inflight_verify = AsyncMock(  # type: ignore[method-assign]
+        worker.verify_dispatch.run_inflight_verify = AsyncMock(
             return_value=InflightVerifyResult(outcome=None, merge_wt=item.merge_wt)
         )
 
-        entry = await worker._dispatch_item(item)
+        entry = await worker.verify_dispatch.dispatch(item)
 
         assert entry is not None, 'dispatch should succeed with a free local slot'
         assert _cached_main_sha(worker) == new_main
@@ -502,11 +504,11 @@ class TestDispatchRefreshesLastKnownMainSha:
         )
         assert isinstance(item, RealMergeItem)  # narrow union arm for item.merge_wt (pyright)
         worker._host_allocator = _fake_local_allocator()
-        worker._run_inflight_verify = AsyncMock(  # type: ignore[method-assign]
+        worker.verify_dispatch.run_inflight_verify = AsyncMock(
             return_value=InflightVerifyResult(outcome=None, merge_wt=item.merge_wt)
         )
 
-        await worker._dispatch_item(item)
+        await worker.verify_dispatch.dispatch(item)
 
         violations = worker.snapshot()['two_layer_invariants']
         assert violations == [], f'expected a clean snapshot after dispatch, got: {violations!r}'
@@ -536,11 +538,11 @@ class TestDispatchRefreshesLastKnownMainSha:
         )
         assert isinstance(item, RealMergeItem)  # narrow union arm for item.merge_wt (pyright)
         worker._host_allocator = _fake_local_allocator()
-        worker._run_inflight_verify = AsyncMock(  # type: ignore[method-assign]
+        worker.verify_dispatch.run_inflight_verify = AsyncMock(
             return_value=InflightVerifyResult(outcome=None, merge_wt=item.merge_wt)
         )
 
-        entry = await worker._dispatch_item(item)
+        entry = await worker.verify_dispatch.dispatch(item)
 
         assert entry is not None, 'dispatch must still succeed despite the guard error'
         assert _cached_main_sha(worker) == old_main
@@ -617,6 +619,10 @@ class TestAdvisoryContractRegressionPins:
     around it) refuse a dispatch, every test here goes red — which is the
     designed outcome, not a flake to be silenced. Re-derive the evidence in
     PRD §5.3 first.
+
+    The phantom head is also the base policy's live tip, so the mismatch
+    scenes run with no speculation slot: the item launches as built, which
+    is the dispatch the detector judges.
     """
 
     async def test_phantom_frozen_tip_does_not_block_dispatch(
@@ -641,7 +647,7 @@ class TestAdvisoryContractRegressionPins:
         """
         live_main = 'LIVEMAIN'
         git_ops.get_main_sha = AsyncMock(return_value=live_main)  # type: ignore[method-assign]
-        worker = _make_worker(git_ops)
+        worker = _no_permit_worker(git_ops)
         _stranded_finalize_head(
             worker, config, git_repo, dead_commit='DEADPHANTOM',
         )
@@ -656,13 +662,13 @@ class TestAdvisoryContractRegressionPins:
 
         allocator = _fake_local_allocator()
         worker._host_allocator = allocator
-        worker._run_inflight_verify = AsyncMock(  # type: ignore[method-assign]
+        worker.verify_dispatch.run_inflight_verify = AsyncMock(
             return_value=InflightVerifyResult(outcome=None, merge_wt=item.merge_wt)
         )
 
-        entry = await worker._dispatch_item(item)
+        entry = await worker.verify_dispatch.dispatch(item)
 
-        assert entry is not None, (
+        assert isinstance(entry, InflightEntry), (
             'ADVISORY CONTRACT VIOLATED (task 3206, PRD §5.3): a phantom frozen '
             'tip must never refuse a dispatch whose base is the live main tip. '
             'This is the measured 5687 / 5830 shape — that dispatch passed and '
@@ -688,7 +694,7 @@ class TestAdvisoryContractRegressionPins:
 
         live_main = 'LIVEMAIN'
         git_ops.get_main_sha = AsyncMock(return_value=live_main)  # type: ignore[method-assign]
-        worker = _make_worker(git_ops)
+        worker = _no_permit_worker(git_ops)
         _stranded_finalize_head(
             worker, config, git_repo, dead_commit='DEADPHANTOM',
         )
@@ -699,12 +705,12 @@ class TestAdvisoryContractRegressionPins:
         )
         assert isinstance(item, RealMergeItem)
         worker._host_allocator = _fake_local_allocator()
-        worker._run_inflight_verify = AsyncMock(  # type: ignore[method-assign]
+        worker.verify_dispatch.run_inflight_verify = AsyncMock(
             return_value=InflightVerifyResult(outcome=None, merge_wt=item.merge_wt)
         )
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
-            entry = await worker._dispatch_item(item)
+            entry = await worker.verify_dispatch.dispatch(item)
 
         guard_warnings = [
             r for r in caplog.records
@@ -724,7 +730,7 @@ class TestAdvisoryContractRegressionPins:
     ) -> None:
         """(c) NO LEASE LEAK — the trap any future enforcement must solve.
 
-        The guard sits AFTER `allocator.acquire()` in `_dispatch_item`, so a
+        The guard sits AFTER `allocator.acquire()` in `VerifyDispatcher.dispatch`, so a
         bare `return None` inserted at the guard would leak the host lease:
         acquired, never released, never attached to a returned entry.  Pin
         both halves — the lease is acquired and NOT released/cancelled, and it
@@ -732,7 +738,7 @@ class TestAdvisoryContractRegressionPins:
         """
         live_main = 'LIVEMAIN'
         git_ops.get_main_sha = AsyncMock(return_value=live_main)  # type: ignore[method-assign]
-        worker = _make_worker(git_ops)
+        worker = _no_permit_worker(git_ops)
         _stranded_finalize_head(
             worker, config, git_repo, dead_commit='DEADPHANTOM',
         )
@@ -744,11 +750,11 @@ class TestAdvisoryContractRegressionPins:
         assert isinstance(item, RealMergeItem)
         allocator = _fake_local_allocator()
         worker._host_allocator = allocator
-        worker._run_inflight_verify = AsyncMock(  # type: ignore[method-assign]
+        worker.verify_dispatch.run_inflight_verify = AsyncMock(
             return_value=InflightVerifyResult(outcome=None, merge_wt=item.merge_wt)
         )
 
-        entry = await worker._dispatch_item(item)
+        entry = await worker.verify_dispatch.dispatch(item)
 
         assert allocator.acquire.await_count == 1, (
             'fixture precondition: the dispatch must have acquired a lease'
@@ -760,7 +766,7 @@ class TestAdvisoryContractRegressionPins:
                 f'acquire(); an enforcement flip that returns early here must '
                 f'hand the lease back explicitly (task 3206).'
             )
-        assert entry is not None and entry.lease is not None, (
+        assert isinstance(entry, InflightEntry) and entry.lease is not None, (
             'the acquired lease must be attached to the returned entry, not dropped'
         )
 
@@ -785,12 +791,12 @@ class TestAdvisoryContractRegressionPins:
         )
         assert isinstance(item, RealMergeItem)
         worker._host_allocator = _fake_local_allocator()
-        worker._run_inflight_verify = AsyncMock(  # type: ignore[method-assign]
+        worker.verify_dispatch.run_inflight_verify = AsyncMock(
             return_value=InflightVerifyResult(outcome=None, merge_wt=item.merge_wt)
         )
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
-            entry = await worker._dispatch_item(item)
+            entry = await worker.verify_dispatch.dispatch(item)
 
         assert entry is not None, 'a healthy dispatch must complete'
         guard_warnings = [
@@ -801,3 +807,89 @@ class TestAdvisoryContractRegressionPins:
             f'healthy base == frozen tip must emit no §5.3 WARNING, got: '
             f'{[r.getMessage() for r in guard_warnings]}'
         )
+
+
+# ── task 8524: a re-anchor's own detector class (plans/merge-lane-policy-prd.md D12) ──
+
+_VB_DEAD = 'd' * 40
+
+
+async def _straggler_dispatch(
+    git_ops: GitOps, config: OrchestratorConfig, monkeypatch: pytest.MonkeyPatch,
+    verifies: VerifyTasks, *, tip_status: InflightStatus | None,
+) -> tuple[SpeculativeMergeWorker, InflightEntry, str]:
+    """Dispatch a dead-based straggler that holds a permit, past one frontier
+    entry whose verify is running and whose status is *tip_status*.  Returns
+    the worker, the dispatched entry and that frontier entry's commit."""
+    worker = _make_worker(git_ops)
+    worker._host_allocator = _fake_local_allocator()
+    monkeypatch.setattr(worker, '_cleanup_owned_merge_worktree', AsyncMock())
+    monkeypatch.setattr(worker.verify_dispatch, 'run_inflight_verify', AsyncMock(
+        return_value=InflightVerifyResult(outcome=None, merge_wt=Path('/fake/merge-wt')),
+    ))
+    _, tip_item = await _make_merged_item(git_ops, config, 'task/vb-tip', 'vb_tip.py', 't=1\n')
+    worker._inflight.append(InflightEntry(
+        item=tip_item, lease=None, verify_task=verifies.pending(),
+        merge_wt=None, was_speculative=False, status=tip_status,
+    ))
+    worker._record_dead_base(_VB_DEAD, killer=DeadBaseKiller(DeadBaseSite.HEAD_FAILED, 'vb'))
+    _, built = await _make_merged_item(git_ops, config, 'task/vb-strag', 'vb_s.py', 's=1\n')
+    permit = await worker._speculation_ledger.acquire()
+    straggler = dataclasses.replace(built, base_sha=_VB_DEAD, speculative=True, permit=permit)
+    entry = await worker.verify_dispatch.dispatch(straggler)
+    assert isinstance(entry, InflightEntry)
+    tip = tip_item.merge_result.merge_commit
+    assert tip is not None
+    return worker, entry, tip
+
+
+@pytest.mark.asyncio
+class TestReanchorDivergenceAtTheWorker:
+    """A recovery re-merge stacked on a live tip is judged like any stacked
+    dispatch; a hit on one is ``reanchor_onto_dead_tip``, and one that fell to
+    main stays exempt (plans/merge-lane-policy-prd.md D1, D12; §7 row 3)."""
+
+    async def test_a_vacated_tip_owner_sends_the_reanchor_to_main_with_no_divergence(
+        self, git_ops: GitOps, config: OrchestratorConfig,
+        monkeypatch: pytest.MonkeyPatch, verifies: VerifyTasks,
+    ) -> None:
+        """Boundary row 3: the 3082 shape, a tip whose verify requeued."""
+        worker, entry, _ = await _straggler_dispatch(
+            git_ops, config, monkeypatch, verifies, tip_status=InflightStatus.REQUEUED,
+        )
+
+        assert entry.item.remerge_base == RemergeBase(None, RemergeReason.TIP_VACATED)
+        worker._inflight.append(entry)
+        assert worker.verify_base_divergences() == ()
+
+    async def test_a_live_tip_reanchor_on_the_frozen_tip_records_no_divergence(
+        self, git_ops: GitOps, config: OrchestratorConfig,
+        monkeypatch: pytest.MonkeyPatch, verifies: VerifyTasks,
+    ) -> None:
+        _, entry, tip = await _straggler_dispatch(
+            git_ops, config, monkeypatch, verifies, tip_status=None,
+        )
+
+        assert entry.item.remerge_base == RemergeBase(tip, RemergeReason.LIVE_TIP)
+        assert entry.verify_base_divergence is None
+
+    async def test_a_reanchor_whose_tip_owner_vacated_before_dispatch_is_its_own_class(
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+    ) -> None:
+        worker = _make_worker(git_ops)
+        _, owner = _make_fake_item(
+            't-owner', base_sha='M0', merge_commit='C-tip', config=config, git_repo=git_repo,
+        )
+        worker._inflight.append(
+            dataclasses.replace(_make_inflight_entry(owner), status=InflightStatus.REQUEUED),
+        )
+        _, item = _make_fake_item(
+            't-reanchored', base_sha='C-tip', merge_commit='C-r', config=config, git_repo=git_repo,
+        )
+        item = dataclasses.replace(item, remerge_base=RemergeBase('C-tip', RemergeReason.LIVE_TIP))
+
+        record = worker._verify_base_divergence_at_dispatch(item, 'M0')
+
+        assert record is not None
+        assert record.kind is VerifyBaseDivergenceKind.REANCHOR_ONTO_DEAD_TIP
+        assert (record.base_sha, record.expected_tip) == ('C-tip', 'M0')

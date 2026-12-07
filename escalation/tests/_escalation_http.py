@@ -51,6 +51,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastmcp import Client
+from fastmcp.client.client import CallToolResult
 from fastmcp.client.transports import StreamableHttpTransport
 
 
@@ -101,8 +102,38 @@ async def escalation_http_call(
     ``_promote_over_http`` / ``_stamp_triage_over_http``) are one-liners over
     this, so the header construction cannot drift between them.
     """
+    result = await _call_tool(base_url, tool_name, levels, identity, tool_kwargs)
+    return result.data
+
+
+async def escalation_http_rows(
+    base_url: str,
+    tool_name: str,
+    *,
+    levels: str | None = None,
+    identity: str | None = None,
+    **tool_kwargs: Any,
+) -> list[dict[str, Any]]:
+    """The rows of a LIST-returning tool on a running escalation server.
+
+    Same transport and headers as :func:`escalation_http_call`, but returns
+    ``result.structured_content['result']``: ``result.data`` is no use for a
+    list-returning tool, because fastmcp turns each ``dict[str, Any]`` row into
+    an opaque object with no fields.
+    """
+    result = await _call_tool(base_url, tool_name, levels, identity, tool_kwargs)
+    assert result.structured_content is not None
+    return result.structured_content['result']
+
+
+async def _call_tool(
+    base_url: str,
+    tool_name: str,
+    levels: str | None,
+    identity: str | None,
+    tool_kwargs: dict[str, Any],
+) -> CallToolResult:
     headers = capability_headers(levels=levels, identity=identity)
     transport = StreamableHttpTransport(f'{base_url}/mcp/', headers=headers)
     async with Client(transport) as client:
-        result = await client.call_tool(tool_name, tool_kwargs)
-        return result.data
+        return await client.call_tool(tool_name, tool_kwargs)

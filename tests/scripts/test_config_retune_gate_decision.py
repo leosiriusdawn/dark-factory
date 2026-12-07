@@ -23,6 +23,8 @@ from shared.locking import normalize_lock
 
 from orchestrator import verify, verify_plan
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 DF_CONFIG_NAME = 'dark-factory-orchestrator.yaml'
 DECISION_DOC = 'docs/config-retune-gate.md'
 

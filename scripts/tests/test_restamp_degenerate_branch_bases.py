@@ -20,6 +20,8 @@ from committed_git_repo import committed_repo
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps, GitQueryFailed
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 
 def git(cwd: Path, *args: str) -> str:
     proc = subprocess.run(

@@ -47,11 +47,14 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import redis.exceptions
 from _falkor_index_doubles import LIVE_HEADER
+from _graph_access_fake import FakeGraphAccess
 
 from fused_memory.backends.falkor_indices import (
     IndexCatalogUnsettledError,
     vector_drop_statement,
 )
+
+pytestmark = pytest.mark.medium
 
 # --- The measured row shapes -----------------------------------------------
 #
@@ -154,9 +157,7 @@ def _graph_inside_the_rebuild_window():
 
 
 def _backend_on(make_backend, mock_config, graph):
-    backend = make_backend(mock_config)
-    backend._driver._get_graph = MagicMock(return_value=graph)
-    return backend
+    return make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
 
 class TestDropVectorIndicesSettlesTheCatalogFirst:
@@ -184,7 +185,7 @@ class TestDropVectorIndicesSettlesTheCatalogFirst:
     ):
         """An index-free graph is a production steady state, not a build in flight.
 
-        The deliberate divergence from ``_fm_helpers.await_index_operational``,
+        The deliberate divergence from ``_fm_falkor_live.await_index_operational``,
         pinned at the method level; ``unsettled_index_statuses`` says why.
         """
         graph = _graph_returning(_result([]))

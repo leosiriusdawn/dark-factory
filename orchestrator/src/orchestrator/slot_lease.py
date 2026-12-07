@@ -9,7 +9,8 @@ task row is already terminal but whose coroutine never ended after its
 hard-cancel (``orchestrator/src/orchestrator/harness.py::Harness._force_release_wedged_slot``).
 A second ``sem.release()`` would silently widen ``max_concurrent_tasks`` for the
 rest of the run; a second ``scheduler.release`` after a re-dispatch would drop
-the new dispatch's locks.
+the new dispatch's locks. :meth:`SlotLease.wait_released` is the slot-ended
+signal, set once the locks are released and the permit returned.
 
 :func:`suspended_slot_tasks`, :func:`culprit` and :func:`wedged_slot_escalation`
 build that force-release's loud signal: which await of which task holds the slot,
@@ -41,24 +42,33 @@ class _LockReleaser(Protocol):
 
 
 class SlotLease:
-    """The release obligations of one ``_run_slot`` invocation."""
+    """The release obligations of one slot: its module locks and its permit."""
 
     def __init__(self, task_id: str, scheduler: _LockReleaser, sem: asyncio.Semaphore) -> None:
         self._task_id = task_id
         self._scheduler = scheduler
         self._sem = sem
         self._released = False
+        self._released_event = asyncio.Event()
+
+    @property
+    def task_id(self) -> str:
+        return self._task_id
 
     @property
     def released(self) -> bool:
         return self._released
 
+    async def wait_released(self) -> None:
+        """Return once this lease is released: its locks freed and its permit returned."""
+        await self._released_event.wait()
+
     def release(self, *, requeued: bool) -> bool:
-        """Release the slot's module locks, then its semaphore permit; False on a repeat.
+        """Release the slot's module locks, then its permit, then signal; False on a repeat.
 
         *requeued* arms the scheduler's requeue cooldown, as
-        ``scheduler.py::Scheduler.release`` documents. The permit is returned
-        even if the lock release raises.
+        ``scheduler.py::Scheduler.release`` documents. Each step runs even if
+        the one before raises.
         """
         if self._released:
             return False
@@ -66,7 +76,10 @@ class SlotLease:
         try:
             self._scheduler.release(self._task_id, requeued=requeued)
         finally:
-            self._sem.release()
+            try:
+                self._sem.release()
+            finally:
+                self._released_event.set()
         return True
 
 

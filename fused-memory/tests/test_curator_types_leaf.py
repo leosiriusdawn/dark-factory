@@ -20,7 +20,10 @@ import pathlib
 import subprocess
 import sys
 
+import pytest
 from _ast_guard import imported_names_from, parse_python_module
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 SRC_ROOT = pathlib.Path(__file__).parents[1] / 'src' / 'fused_memory'
 MIDDLEWARE = SRC_ROOT / 'middleware'
@@ -40,7 +43,9 @@ FORMER_SCC_MEMBERS = (
 
 ALLOWED_FIRST_PARTY = frozenset({
     'shared.declared_scope',
+    'shared.defects',
     'shared.followup_items',
+    'shared.task_complexity',
     'shared.task_statuses',
     'fused_memory.middleware.curation_deferral',
     'fused_memory.middleware.followup_hold',

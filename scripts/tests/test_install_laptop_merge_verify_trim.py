@@ -17,6 +17,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 SCRIPT = Path(__file__).parent.parent / "deploy" / "install_laptop_merge_verify_trim.sh"
 UNIT = "reify-merge-verify-trim"
 LIB_REL = ".local/lib/reify-verify-host"

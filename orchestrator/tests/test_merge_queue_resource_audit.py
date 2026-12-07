@@ -55,10 +55,13 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from _git_fixtures import seed_repo
 
 from orchestrator.config import GitConfig
-from orchestrator.git_ops import PERSISTENT_MERGE_WORKTREE_NAME, GitOps, _run
+from orchestrator.git_ops import PERSISTENT_MERGE_WORKTREE_NAME, GitOps
 from orchestrator.merge_lane.types import MergeRequest, QueuedBranch
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Fixtures + helpers (per-file duplication convention — see
@@ -66,23 +69,10 @@ from orchestrator.merge_lane.types import MergeRequest, QueuedBranch
 # ---------------------------------------------------------------------------
 
 
-async def _setup_repo(repo: Path) -> None:
-    """Initialise a bare git repository with a single commit on main."""
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
-
-
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
     """Create a temporary git repository with an initial commit."""
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_repo(repo))
-    return repo
+    return seed_repo(tmp_path / 'repo')
 
 
 @pytest.fixture
@@ -112,7 +102,7 @@ class _FakeEscalationQueue:
         self._seq = 0
         self.submitted: list = []
 
-    def has_open_l1(self, task_id: str) -> bool:  # noqa: ARG002
+    def has_open_l1(self, task_id: str) -> bool:
         return self._open_l1
 
     def make_id(self, task_id: str) -> str:
@@ -546,7 +536,7 @@ class TestFinalizeHeadSpeculativeAccounting:
 # task 2096: dispatch-gap (in-dispatch item) speculative permit accounting
 #
 # _verifier_loop's DISPATCH-FILL pops an item off the redispatch park/_verifier_queue
-# then `entry = await self._dispatch_item(item)` — the item is off the queue
+# then `dispatched = await self._dispatch_deciding(item)` — the item is off the queue
 # but not yet appended to _inflight during that await (host-acquisition git
 # calls, in-dispatch speculative-remerge). A speculative item's `.speculative`
 # is stable across this await (Mechanism-2's chain-remerge is skipped for
@@ -1347,7 +1337,7 @@ class TestHeartbeatWiringRunsResourceAuditUnconditionally:
         req = _make_request('hb-task', 'hb-task', wt)
         worker._queue.put_nowait(req)  # non-zero depth so the depth heartbeat would fire
 
-        def _boom(now: float) -> None:  # noqa: ARG001
+        def _boom(now: float) -> None:
             raise RuntimeError('boom')
 
         monkeypatch.setattr(worker, '_check_resource_audit', _boom)

@@ -39,6 +39,8 @@ from manifest_drift_fixtures import (
     task_row,
 )
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 # ---------------------------------------------------------------------------
 # audit_project — the comparison core.
 # ---------------------------------------------------------------------------

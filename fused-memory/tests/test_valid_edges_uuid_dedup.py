@@ -11,10 +11,10 @@ that RELATES_TO edge uuids are unique graph-wide (post tasks 2207/2210).
 from __future__ import annotations
 
 import logging
-from unittest.mock import MagicMock
 
 import pytest
 from _fm_helpers import extract_cypher, extract_params
+from _graph_access_fake import FakeGraphAccess
 
 _LOGGER_NAME = 'fused_memory.backends.graphiti_client'
 
@@ -49,9 +49,8 @@ class TestGetValidEdgesForNodeUuidDedup:
     @pytest.mark.asyncio
     async def test_cypher_has_no_with_distinct(self, mock_config, make_backend, make_graph_mock):
         """Emitted Cypher no longer relies on WITH DISTINCT (B7); read path unchanged."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock(ro_rows=[])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.get_valid_edges_for_node('u', group_id='test')
         cypher = extract_cypher(graph.ro_query.call_args)
         assert 'WITH DISTINCT' not in cypher
@@ -65,9 +64,8 @@ class TestGetValidEdgesForNodeUuidDedup:
     @pytest.mark.asyncio
     async def test_self_loop_collapsed_by_uuid(self, mock_config, make_backend, make_graph_mock):
         """A self-loop's duplicate rows (same e.uuid) collapse to exactly one edge."""
-        backend = make_backend(mock_config)
-        graph = make_graph_mock(ro_rows=[['e1', 'f', 'n'], ['e1', 'f', 'n']])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        graph = make_graph_mock(ro_rows=[['e1', 'f', 'n', None, None], ['e1', 'f', 'n', None, None]])
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.get_valid_edges_for_node('u', group_id='test')
         assert len(result) == 1
         assert result[0]['uuid'] == 'e1'
@@ -75,9 +73,8 @@ class TestGetValidEdgesForNodeUuidDedup:
     @pytest.mark.asyncio
     async def test_distinct_uuid_edges_all_returned(self, mock_config, make_backend, make_graph_mock):
         """Rows with distinct e.uuid values are not over-collapsed."""
-        backend = make_backend(mock_config)
-        graph = make_graph_mock(ro_rows=[['e1', 'f1', 'n1'], ['e2', 'f2', 'n2']])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        graph = make_graph_mock(ro_rows=[['e1', 'f1', 'n1', None, None], ['e2', 'f2', 'n2', None, None]])
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.get_valid_edges_for_node('u', group_id='test')
         assert len(result) == 2
         assert {e['uuid'] for e in result} == {'e1', 'e2'}
@@ -85,9 +82,8 @@ class TestGetValidEdgesForNodeUuidDedup:
     @pytest.mark.asyncio
     async def test_null_fact_name_coerced(self, mock_config, make_backend, make_graph_mock):
         """NULL fact/name properties coerce to empty string via _edge_dict."""
-        backend = make_backend(mock_config)
-        graph = make_graph_mock(ro_rows=[['e1', None, None]])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        graph = make_graph_mock(ro_rows=[['e1', None, None, None, None]])
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.get_valid_edges_for_node('u', group_id='test')
         assert result[0]['fact'] == ''
         assert result[0]['name'] == ''
@@ -104,12 +100,17 @@ class TestGetValidEdgesForNodeUuidDedup:
         directly guards the "invariant silently violated" failure mode called
         out in review: dedup must not silently undercount without a trace.
         """
-        backend = make_backend(mock_config)
-        graph = make_graph_mock(ro_rows=[['e1', 'first-fact', 'first-name'], ['e1', 'second-fact', 'second-name']])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        graph = make_graph_mock(ro_rows=[
+            ['e1', 'first-fact', 'first-name', None, None],
+            ['e1', 'second-fact', 'second-name', None, None],
+        ])
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         with caplog.at_level(logging.DEBUG, logger=_LOGGER_NAME):
             result = await backend.get_valid_edges_for_node('u', group_id='test')
-        assert result == [{'uuid': 'e1', 'fact': 'first-fact', 'name': 'first-name'}]
+        assert result == [{
+            'uuid': 'e1', 'fact': 'first-fact', 'name': 'first-name',
+            'valid_at': None, 'invalid_at': None,
+        }]
         assert any('e1' in record.getMessage() for record in caplog.records)
 
     @pytest.mark.asyncio
@@ -117,9 +118,8 @@ class TestGetValidEdgesForNodeUuidDedup:
         self, mock_config, make_backend, make_graph_mock, caplog
     ):
         """The ordinary self-loop double-match (identical rows) stays silent — no false-positive diagnostic."""
-        backend = make_backend(mock_config)
-        graph = make_graph_mock(ro_rows=[['e1', 'f', 'n'], ['e1', 'f', 'n']])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        graph = make_graph_mock(ro_rows=[['e1', 'f', 'n', None, None], ['e1', 'f', 'n', None, None]])
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         with caplog.at_level(logging.DEBUG, logger=_LOGGER_NAME):
             await backend.get_valid_edges_for_node('u', group_id='test')
         # Scoped to the dedup diagnostic this test is actually about. A bare
@@ -139,9 +139,8 @@ class TestGetAllValidEdgesUuidDedup:
     @pytest.mark.asyncio
     async def test_cypher_has_no_with_distinct(self, mock_config, make_backend, make_graph_mock):
         """Emitted Cypher no longer relies on WITH DISTINCT (B7); read path unchanged."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock(ro_rows=[])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.get_all_valid_edges(group_id='test')
         cypher = page_cypher(graph.ro_query)
         assert 'WITH DISTINCT' not in cypher
@@ -156,9 +155,8 @@ class TestGetAllValidEdgesUuidDedup:
     @pytest.mark.asyncio
     async def test_double_attribution_preserved(self, mock_config, make_backend, make_graph_mock):
         """A directed edge appears under BOTH endpoints: distinct n.uuid, same e.uuid → both kept."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock(ro_rows=[['A', 'e1', 'f', 'n'], ['B', 'e1', 'f', 'n']])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.get_all_valid_edges(group_id='test')
         assert set(result.keys()) == {'A', 'B'}
         assert result['A'] == [{'uuid': 'e1', 'fact': 'f', 'name': 'n'}]
@@ -167,18 +165,16 @@ class TestGetAllValidEdgesUuidDedup:
     @pytest.mark.asyncio
     async def test_self_loop_collapsed_per_entity(self, mock_config, make_backend, make_graph_mock):
         """Two identical (n.uuid, e.uuid) rows (self-loop double-match) collapse to one entry."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock(ro_rows=[['A', 'e1', 'f', 'n'], ['A', 'e1', 'f', 'n']])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.get_all_valid_edges(group_id='test')
         assert result['A'] == [{'uuid': 'e1', 'fact': 'f', 'name': 'n'}]
 
     @pytest.mark.asyncio
     async def test_distinct_edges_same_entity_preserved(self, mock_config, make_backend, make_graph_mock):
         """Two distinct edges under the same entity are both returned (no over-collapse)."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock(ro_rows=[['A', 'e1', 'f1', 'n1'], ['A', 'e2', 'f2', 'n2']])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.get_all_valid_edges(group_id='test')
         assert result['A'] == [
             {'uuid': 'e1', 'fact': 'f1', 'name': 'n1'},
@@ -194,11 +190,10 @@ class TestGetAllValidEdgesUuidDedup:
         Guards the same "invariant silently violated" failure mode as
         get_valid_edges_for_node, keyed on the (entity, edge) pair instead.
         """
-        backend = make_backend(mock_config)
         graph = make_graph_mock(
             ro_rows=[['A', 'e1', 'first-fact', 'first-name'], ['A', 'e1', 'second-fact', 'second-name']]
         )
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         with caplog.at_level(logging.DEBUG, logger=_LOGGER_NAME):
             result = await backend.get_all_valid_edges(group_id='test')
         assert result['A'] == [{'uuid': 'e1', 'fact': 'first-fact', 'name': 'first-name'}]
@@ -209,9 +204,8 @@ class TestGetAllValidEdgesUuidDedup:
         self, mock_config, make_backend, make_graph_mock, caplog
     ):
         """The ordinary self-loop double-match (identical rows) stays silent — no false-positive diagnostic."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock(ro_rows=[['A', 'e1', 'f', 'n'], ['A', 'e1', 'f', 'n']])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         with caplog.at_level(logging.DEBUG, logger=_LOGGER_NAME):
             await backend.get_all_valid_edges(group_id='test')
         # Scoped to the dedup diagnostic this test is actually about — see the

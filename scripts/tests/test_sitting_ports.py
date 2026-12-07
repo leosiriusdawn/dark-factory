@@ -4,10 +4,13 @@ from __future__ import annotations
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import pytest
 import yaml
 from fused_memory.config.schema import ReconciliationConfig
-from orchestrator.session_registry import normalize_escalations_dir
+from orchestrator.decision_registry import normalize_escalations_dir
 from sitting import ports
+
+pytestmark = [pytest.mark.whole_tree_guard]
 
 _CONFIG = 'dark-factory-orchestrator.yaml'
 

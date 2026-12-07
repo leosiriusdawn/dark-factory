@@ -42,6 +42,8 @@ from orchestrator.merge_lane.worker import (
 from orchestrator.provenance_conflict import ProvenanceConflictSink
 from orchestrator.scheduler import StaleEvidenceRejection
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Shared helpers
 # ---------------------------------------------------------------------------
@@ -363,7 +365,7 @@ def _stale_evidence_mark_done(
     callable so each test assigns it directly onto its own fake scheduler's
     ``mark_done``.
     """
-    async def _reject(task_id, *, kind, sha, note=None):  # noqa: ARG001
+    async def _reject(task_id, *, kind, sha, note=None):
         raise StaleEvidenceRejection(
             task_id=task_id,
             evidence_commit=evidence_commit,

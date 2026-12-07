@@ -1,9 +1,26 @@
 """pytest configuration — ensure local src takes precedence over installed package."""
 import importlib
 import sys
-from functools import partial
 from pathlib import Path
 from types import ModuleType
+
+# Suite-wide git isolation (task 3355, incident esc-3072-3).  The verify lane
+# runs `cd shared && uv run pytest tests/`, which makes rootdir the SUBPROJECT —
+# the repo-root conftest.py is never loaded, so each test-root conftest wires
+# the defence itself.  APPEND the repo root, never insert(0, ...): at sys.path[0]
+# it would make the subproject directories resolve as namespace packages
+# pointing at the project folder instead of src/<pkg>/, beating the inserts below.
+if str(REPO_ROOT := Path(__file__).resolve().parents[2]) not in sys.path:
+    sys.path.append(str(REPO_ROOT))
+
+from df_pytest_cost_class import arm_cost_class_enforcement
+from df_pytest_isolation import (
+    arm_leaked_drain_process_guard,
+    arm_test_root_isolation,
+    arm_usage_gate_sweep_confinement,
+    reject_unsafe_basetemp,
+)
+from df_verify_cache_plugin import arm_verify_cache_plugin
 
 # Insert this worktree's src directory at the front of sys.path so that
 # `import shared` loads the local (possibly modified) code rather than
@@ -14,49 +31,33 @@ if str(_SRC) not in sys.path:
 _TESTS_DIR = Path(__file__).parent
 if str(_TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(_TESTS_DIR))
-
-# Suite-wide git isolation (task 3355, incident esc-3072-3).  The verify lane
-# runs `cd shared && uv run pytest tests/`, which makes rootdir the SUBPROJECT —
-# the repo-root conftest.py is never loaded, so each test-root conftest wires
-# the defence itself.  APPEND the repo root, never insert(0, ...): at sys.path[0]
-# it would make the subproject directories resolve as namespace packages
-# pointing at the project folder instead of src/<pkg>/, beating the insert above.
-REPO_ROOT = Path(__file__).resolve().parents[2]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.append(str(REPO_ROOT))
+# Helpers this suite shares with tests/repo_guards/, which inserts the same
+# directory (the orchestrator/tests/cross_suite_helpers precedent, task 8507).
+_CROSS_SUITE_HELPERS_DIR = _TESTS_DIR / 'cross_suite_helpers'
+if str(_CROSS_SUITE_HELPERS_DIR) not in sys.path:
+    sys.path.insert(0, str(_CROSS_SUITE_HELPERS_DIR))
 
 import pytest  # noqa: E402
 from _cross_account_evidence import PAIR_OVERRIDE_VAR  # noqa: E402
 from _oauth_accounts import ALL_TOKEN_LETTERS  # noqa: E402
-from df_pytest_isolation import (  # noqa: E402
-    _df_claude_binary_unset,  # noqa: F401  — the binding IS the wiring  # debt: task 6997
-    _df_deploy_clocks_unwritten,  # noqa: F401  — the binding IS the wiring
-    _df_git_ceiling_at_basetemp,  # noqa: F401  — the binding IS the wiring
-    _df_git_env_hermetic,  # noqa: F401  — the binding IS the wiring
-    arm_leaked_drain_process_guard,
-    arm_usage_gate_sweep_confinement,
-    reject_unsafe_basetemp,
-)
-from session_prebuild import SessionPrebuild  # noqa: E402
-from silent_fallthrough_scan import ParsedFile, parse_first_party_tree  # noqa: E402
 
 from shared import usage_gate  # noqa: E402
-
-_FIRST_PARTY_TREE = SessionPrebuild(
-    'first_party_tree', partial(parse_first_party_tree, REPO_ROOT)
+from shared.pytest_fake_clock import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK
+    fake_clock as fake_clock,
+)
+from shared.pytest_secret_env import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK
+    scrub_secret_env as scrub_secret_env,
 )
 
 
 def pytest_configure(config):
-    """Refuse an unsafe --basetemp (esc-3072-3); arm the drain-leak guard and UsageGate sweep confinement."""
+    """Refuse an unsafe --basetemp (esc-3072-3); arm the suite-wide defences and UsageGate sweep confinement."""
     reject_unsafe_basetemp(config)
+    arm_test_root_isolation(config)
+    arm_cost_class_enforcement(config)
+    arm_verify_cache_plugin(config)
     arm_leaked_drain_process_guard(config)
     arm_usage_gate_sweep_confinement(config, usage_gate)
-
-
-def pytest_collection_finish(session):
-    """Build the first-party tree here: after collection, before any item's pytest-timeout timer."""
-    _FIRST_PARTY_TREE.prebuild_if_requested(session)
 
 
 @pytest.fixture
@@ -80,7 +81,7 @@ def reload_module_under_env(monkeypatch):
     during fixture SETUP and so dodged the hazard only by accident.
 
     Shared by every test module in this directory (visible via ``conftest.py``):
-    ``test_usage_gate``, ``test_cli_invoke_integration`` and
+    ``test_cli_invoke_integration`` and
     ``test_startup_completion_fixtures`` via ``test_oauth_accounts.py``, and
     ``test_cli_invoke_integration`` via ``test_cross_account_evidence.py``.
 
@@ -109,28 +110,3 @@ def reload_module_under_env(monkeypatch):
         monkeypatch.undo()
         for module in reloaded:
             importlib.reload(module)
-
-
-@pytest.fixture(scope='session')
-def first_party_tree(request: pytest.FixtureRequest) -> tuple[ParsedFile, ...]:
-    """The whole first-party source tree, read and parsed ONCE per session.
-
-    The single source every gate module in this directory walks (task 4520).
-    The one read+parse happens in ``pytest_collection_finish``, and only when a
-    collected item requests this fixture, so it sits outside every item's
-    pytest-timeout timer (see ``session_prebuild``). Under xdist each worker
-    collects every item, so each worker that collects a requester builds its
-    own copy.
-
-    The provider is memoized on the resolved root, so a direct
-    ``parse_first_party_tree(REPO_ROOT)`` call returns the same object. Its
-    other cost is memory: ~361 MB of ASTs retained until the process exits.
-    ``parse_first_party_tree``'s docstring records both halves and why the trade
-    is currently made in CPU's favour — read it before tuning either.
-
-    Take it as a fixture argument: a dynamic
-    ``request.getfixturevalue('first_party_tree')`` is invisible at collection
-    and fails loudly. Consumers walk the ASTs READ-ONLY — they are shared with
-    every other gate.
-    """
-    return _FIRST_PARTY_TREE.result(request.session)

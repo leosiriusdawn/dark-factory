@@ -45,6 +45,8 @@ from config_reload_script_fakes import (
 )
 from merge_queue_fakes import FakeMergeQueue, assert_target_checkout_clean, deploy_tmpdir_env
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 SCRIPT = Path(__file__).parent.parent / "merge-deep-set-cap.sh"
 KNOB = "merge_deep.chain_cap"
 CONFIG = "dark-factory-orchestrator.yaml"
@@ -459,7 +461,8 @@ def test_a_dead_socket_fails_at_submit_without_claiming_a_landing(tmp_path, depl
     repo = config.parent
     before = head(repo)
 
-    proc = _run(ClosedPort(), config, "6", env=deploy_env)
+    with ClosedPort() as closed:
+        proc = _run(closed, config, "6", env=deploy_env)
 
     assert failure_tag(proc) == "transport_failed"
     assert last_verdict(proc)["commit"] is None

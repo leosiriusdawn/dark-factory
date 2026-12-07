@@ -64,6 +64,11 @@ tool names as possible, which is why the wait block is now written around
 file path, and `ToolSearch` as the way to discover the current termination
 tool. The hole has little left to bite on.
 
+THE DENY TWIN. The module also checks one fleet-wide DENY, not a grant: no
+scanned prompt may name a tool in `roles.UNCALLED_BUILTIN_TOOLS`, because a
+denied built-in is removed from the session's registry, unlike an
+`allowed_tools` omission.
+
 WHAT THIS DOES NOT COVER, deliberately:
   * prompt text assembled outside those two modules -- `briefing.py`'s
     f-strings, the `skills/` sources -- since the scan reads only their
@@ -97,7 +102,7 @@ import pytest
 
 from orchestrator.agents import harness_guidance as harness_guidance_module
 from orchestrator.agents import roles as roles_module
-from orchestrator.agents.roles import ROLES
+from orchestrator.agents.roles import ROLES, UNCALLED_BUILTIN_TOOLS
 
 # Harness tools measured PRESENT on 2026-09-20, from this dispatched session's
 # own tool list (Agent .. Write below) plus its deferred-tool list, which
@@ -394,3 +399,29 @@ def test_prompt_constant_names_no_phantom_harness_tool(constant: _PromptConstant
     """
     unknown = _unknown_tool_tokens(constant.text)
     assert not unknown, _failure_message(constant.where, unknown)
+
+
+def _denied_tool_tokens(text: str) -> list[str]:
+    """Backticked tool names in `text` that AgentRole denies for every role."""
+    return sorted(set(_BACKTICKED.findall(text)) & set(UNCALLED_BUILTIN_TOOLS))
+
+
+def _denied_message(where: str, denied: list[str]) -> str:
+    return (
+        f'{where} names {denied}, which no role can call: AgentRole denies '
+        'roles.UNCALLED_BUILTIN_TOOLS for every role. Drop the mention.'
+    )
+
+
+@pytest.mark.parametrize('role_key', sorted(ROLES))
+def test_role_prompt_names_no_tool_every_role_is_denied(role_key: str) -> None:
+    denied = _denied_tool_tokens(ROLES[role_key].system_prompt)
+    assert not denied, _denied_message(f"{role_key}'s system_prompt", denied)
+
+
+@pytest.mark.parametrize(
+    'constant', _SCANNED_CONSTANTS, ids=lambda constant: constant.where,
+)
+def test_prompt_constant_names_no_tool_every_role_is_denied(constant: _PromptConstant) -> None:
+    denied = _denied_tool_tokens(constant.text)
+    assert not denied, _denied_message(constant.where, denied)

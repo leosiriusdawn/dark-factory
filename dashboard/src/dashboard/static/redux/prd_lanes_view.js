@@ -105,28 +105,45 @@ function doneOfTotal(row) {
   };
 }
 
+function storeStatusText(status) {
+  return status === null ? 'not in the store' : status;
+}
+
+// A leaf bound to no local task has no store status to show; the served
+// reason line above it says why.
+function signalLeafText(leaf) {
+  if (leaf.task_id === null) return leaf.label;
+  const kind = leaf.done_kind === null ? '' : ` (${leaf.done_kind})`;
+  return `${leaf.label} #${leaf.task_id} ${storeStatusText(leaf.status)}${kind}`;
+}
+
 function signalCell(signal) {
   const text = Object.prototype.hasOwnProperty.call(SIGNAL_MARK_TEXT, signal.mark)
     ? SIGNAL_MARK_TEXT[signal.mark]
     : signal.mark;
-  return { text, detail: signal.reason || null };
+  const lines = [signal.reason, ...signal.leaves.map(signalLeafText)].filter(Boolean);
+  return { text, detail: lines.length === 0 ? null : lines.join('\n') };
 }
 
 // ── The contention line ──
 
+function holdersText(holders, atHolderLimit) {
+  const [first, ...rest] = holders;
+  if (first === undefined) return 'no holder';
+  const more = rest.length === 0 ? '' : ` and ${rest.length} more`;
+  const room = atHolderLimit ? '' : ' · below its holder limit';
+  return `held by #${first.task_id} (${storeStatusText(first.status)})${more}${room}`;
+}
+
 function contentionEntryText(entry) {
-  const holder = entry.holder;
-  const held = holder === null
-    ? 'no holder'
-    : `held by #${holder.task_id} (${holder.status === null ? 'not in the store' : holder.status})`;
-  return `${entry.key} · ${entry.wanted_by_ready} ready want it · ${held}`;
+  return `${entry.key} · ${entry.wanted_by_ready} ready want it · ${holdersText(entry.holders, entry.at_holder_limit)}`;
 }
 
 function heldShareText(heldShare) {
   const bands = Object.entries(heldShare).map(
-    ([band, share]) => `${band} ${share.naming_held_key} of ${share.ready}`,
+    ([band, share]) => `${band} ${share.naming_full_key} of ${share.ready}`,
   );
-  return 'ready naming a held key: ' + (bands.length === 0 ? 'no ready tasks' : bands.join(' · '));
+  return 'ready naming a key at its holder limit: ' + (bands.length === 0 ? 'no ready tasks' : bands.join(' · '));
 }
 
 function neverStartedText(neverStarted) {

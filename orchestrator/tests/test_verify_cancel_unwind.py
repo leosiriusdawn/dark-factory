@@ -23,7 +23,7 @@ from _task_verify_fixtures import VERIFY_MODULE, seed_task_branch_repo
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.verify import VerifyResult, run_full_verification, run_scoped_verification
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures('code_default_config')]
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures('code_default_config'), pytest.mark.medium]
 
 _MODULES = (VERIFY_MODULE, 'mod2')
 _STUBBORN = f'lint-{VERIFY_MODULE}'
@@ -128,8 +128,7 @@ async def test_a_cancelled_merge_verify_returns_only_after_a_leg_only_sigkill_en
 
     verify.cancel()
     with pytest.raises(asyncio.CancelledError):
-        async with asyncio.timeout(30.0):
-            await verify
+        await verify
 
     assert alive_at_return == [False]
     assert [pid for label in spinning for pid in legs.pids(label) if _alive(pid)] == []

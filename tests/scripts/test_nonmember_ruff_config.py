@@ -100,7 +100,10 @@ import subprocess
 import sys
 import tomllib
 
+import pytest
 from git_listing import git, listed_files
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 

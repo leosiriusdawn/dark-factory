@@ -10,17 +10,18 @@ import os
 import socket
 import time
 import traceback
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from shared.cli_invoke import AllAccountsCappedException
 from shared.project_layout import escalation_queue_dir
-from shared.scheduler_state import SchedulerStateSnapshot
 from shared.storm_counter import StormCounter
 from shared.usage_gate import UsageGate
 
@@ -28,8 +29,7 @@ from fused_memory.backends.falkor_indices import (
     expected_index_set,
     normalize_index_records,
 )
-from fused_memory.config.schema import FusedMemoryConfig
-from fused_memory.mcp_tools.scheduler_state import read_scheduler_state
+from fused_memory.config.schema import FusedMemoryConfig, ReconciliationConfig
 from fused_memory.models.reconciliation import (
     AssembledPayload,
     ReconciliationEvent,
@@ -43,17 +43,25 @@ from fused_memory.models.scope import (
     ProjectId,
     ProjectRoot,
     ProjectScope,
-    build_known_projects_map,
+    configured_known_projects_map,
+    configured_primary_root,
 )
 from fused_memory.reconciliation.active_runs import ActiveRunRegistry
 from fused_memory.reconciliation.backlog_policy import BacklogPolicy
 from fused_memory.reconciliation.cli_stage_runner import (
     announce_recon_archive_root,
     gc_run_config_dir,
+    newest_transcript_write,
     recon_archive_root,
+)
+from fused_memory.reconciliation.cycle_progress_alarm import (
+    CycleProgressAlarm,
+    CycleStall,
+    file_cycle_stall,
 )
 from fused_memory.reconciliation.dangling_citation import dangling_citation_identity
 from fused_memory.reconciliation.drained_event_restore import (
+    restore_on_raise,
     restore_unless_completed_best_effort,
 )
 from fused_memory.reconciliation.episode_window import next_episode_window_anchor
@@ -62,22 +70,27 @@ from fused_memory.reconciliation.escalation_archive import (
 )
 from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.reconciliation.finding_task_escalation import (
+    FINDING_TASK_ESCALATION_CATEGORY,
     build_finding_task_escalation_kwargs,
     is_routable_task_id,
+    liveness_unknown_detail,
+    recent_conversion_suppresses_refile,
     resolve_finding_task_target,
+    routed_record_carries_finding,
     routed_record_covers_finding,
 )
 from fused_memory.reconciliation.index_drift_detector import escalate_missing_indices
 from fused_memory.reconciliation.index_health import summarize_index_health
 from fused_memory.reconciliation.journal import ReconciliationJournal
-from fused_memory.reconciliation.judge import Judge
+from fused_memory.reconciliation.judge import Judge, NoVerdict, NoVerdictReason
 from fused_memory.reconciliation.mem0_dedup import find_prior_memory
 from fused_memory.reconciliation.overreach_flags import (
     acknowledge_overreach_flags,
     fetch_overreach_flags,
 )
-from fused_memory.reconciliation.policies import is_snapshot_write_blocked
+from fused_memory.reconciliation.predecessor_drain_recovery import recover_predecessor_drains
 from fused_memory.reconciliation.queue_health import summarize_graphiti_queue_health
+from fused_memory.reconciliation.reserve_step_aside import ReserveStepAside, StepAsideSite
 from fused_memory.reconciliation.scope_freshness import (
     ScopeFreshnessResult,
     compute_scope_signature,
@@ -98,36 +111,32 @@ from fused_memory.reconciliation.stages.task_knowledge_sync import (
     write_stage2_cycle_summary,
 )
 from fused_memory.reconciliation.stats_verifier import verify_and_rewrite_stats
-from fused_memory.reconciliation.task_count_snapshot_cadence import (
-    ESCALATION_CATEGORY as TASK_COUNT_SNAPSHOT_ESCALATION_CATEGORY,
-)
-from fused_memory.reconciliation.task_count_snapshot_cadence import (
-    TASK_COUNT_SNAPSHOT_MISS_THRESHOLD,
-    build_stale_snapshot_finding,
-    evaluate_snapshot_cadence,
-    extract_snapshot_written,
-)
 from fused_memory.reconciliation.task_filter import (
     FilteredTaskTree,
+    TaskTreeUnavailableReason,
+    available_tree,
     cross_verify_task_counts,
     diff_status_correction,
     filter_task_tree,
 )
 from fused_memory.reconciliation.tree_read_instant import resolve_tree_read_instant
+from fused_memory.server.embedded_uvicorn import EmbeddedUvicornServer, embedded_uvicorn_config
 from fused_memory.services.id_resolver import IdResolver
 from fused_memory.services.live_workflow_detector import (
-    corroboration_for_task,
+    Corroboration,
+    TaskLiveness,
+    corroboration_verdict,
     is_pure_gate_metadata,
     is_workflow_live_for_task,
+    read_corroboration_inputs,
     worktree_index_kwargs,
 )
 from fused_memory.services.memory_service import MemoryService
-from fused_memory.services.orchestrator_detector import (
-    is_orchestrator_live_for,
-    orchestrator_started_at,
-)
+from fused_memory.services.orchestrator_detector import is_orchestrator_lock_held
 
 if TYPE_CHECKING:
+    from shared.cost_store import CostStore
+
     from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
     from fused_memory.services.overreach_shadow import OverreachFlagPage
 
@@ -137,6 +146,7 @@ try:
         compute_content_fingerprint,
         submit_or_dedupe,
     )
+    from escalation.disposition import ConvertViaCurator
     from escalation.models import Escalation  # type: ignore[import-untyped]
     from escalation.queue import EscalationQueue  # type: ignore[import-untyped]
     from escalation.server import (  # type: ignore[import-untyped]
@@ -214,10 +224,6 @@ _RECON_DEDUP_CONFIG = (
             # _record_phantom_citation_finding_drop).  Same fold rationale as
             # the two storm categories above it.
             'recon_remediation_phantom_citation_storm',
-            # Task 2278: stable per-project finding identity (build_stale_snapshot_finding)
-            # so a sustained task_count_snapshot cadence gap folds into a single pending
-            # escalation per project instead of firing once per cycle.
-            TASK_COUNT_SNAPSHOT_ESCALATION_CATEGORY,
         ),
     )
     if HAS_ESCALATION else None
@@ -236,6 +242,17 @@ logger = logging.getLogger(__name__)
 # commits). Exceeding the cap is WARN-logged so a wedged judge is visible rather
 # than silently re-run each restart.
 _JUDGE_RECOVERY_MAX_SPAWN = 20
+
+
+class _JudgeRecoveryOccasion(StrEnum):
+    """Why a judge-recovery pass runs; the value completes its log lines."""
+
+    STARTUP = 'after restart'
+    RESERVE_REFUSAL_ENDED = 'after the reserve refusal ended'
+
+
+def _judge_task_name(run_id: str) -> str:
+    return f'judge-{run_id}'
 
 # Task 1755 / PRD β: stable finding identity for the dead_owner_shielded storm alarm.
 # The fingerprint is keyed on finding['category'] / affected_ids / description
@@ -299,7 +316,8 @@ _MAX_BACKLOG_REMEDIATION_DEFERRALS = _INTEGRITY_FINDING_RECURRENCE_THRESHOLD - 3
 # resolved within this window.  Beyond it, a recurrence re-escalates so a
 # re-emerging problem is not hidden forever.  Value is a policy threshold —
 # the exact constant is not load-bearing for tests (60s vs 8d test points sit
-# robustly inside/outside any reasonable 24h window).
+# robustly inside/outside any reasonable 24h window).  Its second consumer is
+# the routed filer's conversion hold (task 7894, `_file_finding_task_escalation`).
 _RESOLVED_RECURRENCE_WINDOW_SECONDS = 86400  # 24h
 
 # Task 1970 amendment (reviewer_comprehensive): coarse safety net for a
@@ -532,6 +550,16 @@ def _finding_is_live_actionable(finding: dict) -> bool:
 # the global asyncio namespace.
 _sleep = asyncio.sleep
 
+_ESCALATION_SERVER_GRACE_SECS = 5
+"""uvicorn's ``timeout_graceful_shutdown`` for the escalation server: its tool
+calls are queue-file writes, so in-flight requests finish well inside it."""
+
+_ESCALATION_SERVER_STOP_BOUND_SECS = 2 * _ESCALATION_SERVER_GRACE_SECS
+"""How long :meth:`ReconciliationHarness._stop_escalation_server` waits for a
+clean uvicorn shutdown before cancelling; it must stay below
+``fused_memory/server/main.py::_HARNESS_CANCEL_TIMEOUT``, as
+``fused-memory/tests/reconciliation/test_escalation_server_lifecycle.py`` pins."""
+
 
 class UnknownProjectError(ValueError):
     """Raised when a project_id has no entry in the KNOWN_PROJECT_ROOTS registry.
@@ -641,7 +669,7 @@ def _cycle_summary_ledger_write_missing(report: object, stage_prefix: str) -> bo
     """Shared core of :func:`_stage1_ledger_write_missing` and
     :func:`_stage2_ledger_write_missing` — the two differ only in the
     ``stage1``/``stage2`` stat prefix, so the predicate lives once (task 3732
-    amendment). Read either wrapper's docstring for the rationale behind each
+    amendment). Read the wrappers' docstrings for the rationale behind each
     clause; this body is deliberately mechanical.
 
     *stage_prefix* is ``'stage1'`` or ``'stage2'``, selecting the
@@ -736,12 +764,7 @@ def _stage2_ledger_write_missing(report: object) -> bool:
     it). It also keeps every stubbed-Stage-2 harness test inert, since the
     shared ``_mock_stage_run`` helper builds reports with ``stats={}``.
 
-    Also excludes the degraded-synth arm's own harness-synthesized report
-    (stamped ``stats['stage2_cycle_summary_degraded_backstop'] = True``), so
-    the two arms of ``_ensure_stage2_cycle_summary`` can never double-process
-    the same run.
-
-    Likewise excludes a report whose write-recovery already CONFIRMED a
+    Excludes a report whose write-recovery already CONFIRMED a
     landed row (``stats['stage2_cycle_summary_write_recovered_backstop'] is
     True``, task 4186), so the driver's ``finally`` does not re-fire the arm
     after the pre-Stage-3 flush recovered it. ``is True`` only: a ``False``
@@ -750,11 +773,9 @@ def _stage2_ledger_write_missing(report: object) -> bool:
 
     Returns False for anything whose ``.stats`` isn't a dict — including a
     non-``StageReport`` object (e.g. a plain dict, the shape
-    ``run.stage_reports['_error']`` entries use, and the shape a
-    journal-round-tripped entry can keep — journal.py reconstructs
-    ``StageReport(**v)`` only when ``isinstance(v, dict) and 'stage' in v``)
-    — since ``run.stage_reports`` is typed ``dict[str, StageReport | dict]``
-    and this predicate must never raise when handed one of those.
+    ``run.stage_reports['_error']`` entries use) — since
+    ``run.stage_reports`` is typed ``dict[str, StageReport | dict]`` and
+    this predicate must never raise when handed one of those.
     """
     return _cycle_summary_ledger_write_missing(report, 'stage2')
 
@@ -765,12 +786,9 @@ def _run_failure_record(
     failed_stage: str | None,
     error_message: str | None = None,
 ) -> dict[str, object]:
-    """The ``_error`` record both S1→S2→S3 drivers' ``except Exception``
-    handlers, and the remediation pass's cancellation handler, write for a
-    run ended by an exception, so the failure can be classified from the row
-    alone. The other ``_error`` records (run_full_cycle's cancellation, both
-    drivers' AllAccountsCapped, the stale-run reaper) are built by hand and
-    carry neither the traceback nor the sqlite keys.
+    """The ``_error`` record for a run ended by ``exc``: its type, message,
+    failed stage, traceback and SQLite classification, so the failure can be
+    classified from the row alone.
     """
     return {
         'error_type': type(exc).__name__,
@@ -781,11 +799,24 @@ def _run_failure_record(
     }
 
 
+def _run_deferral_record(
+    exc: AllAccountsCappedException, *, failed_stage: str | None,
+) -> dict[str, object]:
+    """The ``_error`` record for a run deferred because every account is
+    capped: the failure record, marked ``deferred``."""
+    return {**_run_failure_record(exc, failed_stage=failed_stage), 'deferred': True}
+
+
 def _log_dropped_escalation(category: str, run_id: str, summary: str, *, reason: str) -> None:
     logger.warning(
         'reconciliation.escalation_dropped (%s): category=%s run_id=%s summary=%s',
         reason, category, run_id, summary,
     )
+
+
+def build_reconciliation_usage_gate(config: ReconciliationConfig) -> UsageGate | None:
+    """The reconciliation subsystem's usage gate; the harness given it owns its shutdown."""
+    return UsageGate(config.usage_cap) if config.usage_cap.enabled else None
 
 
 class ReconciliationHarness:
@@ -818,6 +849,9 @@ class ReconciliationHarness:
         escalation_listener: socket.socket | None = None,
         full_cycle_deadline: Callable[[float], asyncio.Timeout] = asyncio.timeout,
         escalation_queue: EscalationQueue | None = None,
+        usage_gate: UsageGate | None = None,
+        cost_store: CostStore | None = None,
+        active_runs: ActiveRunRegistry | None = None,
     ):
         self.memory = memory_service
         # systemd-held listening socket for the escalation port, so it stays
@@ -834,25 +868,17 @@ class ReconciliationHarness:
         # accepting connections.  None when no recon_report server is started.
         self._server_ready_event = server_ready_event
         self._recon_report_port: int = config.server.recon_report_port
-        _raw_root = config.taskmaster.project_root if config.taskmaster else ''
-        if _raw_root:
-            _raw_root = os.path.expanduser(_raw_root)
-        self._project_root = str(Path(_raw_root).resolve()) if _raw_root else ''
+        self._project_root = configured_primary_root(config.taskmaster)
         self.config = config.reconciliation
         self._full_cycle_deadline = full_cycle_deadline
         self._backlog_policy = backlog_policy
-        # Multi-project routing: build a {project_id → project_root} map from
-        # the configured project + DASHBOARD_KNOWN_PROJECT_ROOTS env var so
-        # Stage 2 can surface other projects to its LLM and authorise
-        # cross-project task filing.  Reuses the dashboard's existing env var
-        # to avoid two sources of truth — see plans/deep-squishing-lagoon.md
-        # for the trade-off (rename to a neutral name is a tracked followup).
-        # When a known_projects kwarg is supplied (server startup), the harness
-        # uses that snapshot instead of building its own — single source of
-        # truth across harness, ticket janitor, and path-scope guard (task 1164).
+        # Multi-project routing: Stage 2 surfaces the registered projects to
+        # its LLM and authorises cross-project task filing.  Server startup
+        # passes its known_projects snapshot (task 1164); otherwise derive it
+        # by the same rule, models/scope.py::configured_known_projects_map.
         self._known_projects: dict[str, str] = (
             dict(known_projects) if known_projects is not None
-            else build_known_projects_map(self._project_root)
+            else configured_known_projects_map(config.taskmaster)
         )
         # Task 2998 GAP A: seed the policy's project_root cache NOW, at
         # construction.  Its only other writer is BacklogPolicy.check(), which
@@ -931,10 +957,14 @@ class ReconciliationHarness:
         # SOONER than the bound would have — the fail-safe direction.
         self._remediation_deferrals: dict[str, int] = {}
 
-        # Usage gate (multi-account cap failover)
-        self.usage_gate: UsageGate | None = None
-        if hasattr(self.config, 'usage_cap') and self.config.usage_cap.enabled:
-            self.usage_gate = UsageGate(self.config.usage_cap)
+        # Usage gate (multi-account cap failover): the injected one, else one from config.
+        # Either way the harness owns it and shuts it down with itself.
+        self.usage_gate: UsageGate | None = (
+            usage_gate if usage_gate is not None else build_reconciliation_usage_gate(self.config)
+        )
+        self._reserve_step_aside = ReserveStepAside(self.usage_gate)
+        # The invocations ledger the stages and judge write their LLM calls to; not the gate's.
+        self._cost_store = cost_store
 
         # Judge — receives a callback that clears _halt_escalated so a
         # subsequent halt in the same process re-fires the escalation.
@@ -943,6 +973,7 @@ class ReconciliationHarness:
                 self.config, journal,
                 usage_gate=self.usage_gate,
                 on_unhalt_cb=self._on_judge_unhalt,
+                cost_store=self._cost_store,
             )
             if self.config.judge_enabled else None
         )
@@ -950,6 +981,7 @@ class ReconciliationHarness:
         # Escalation support
         self._escalation_queue: EscalationQueue | None = escalation_queue
         self._escalation_task: asyncio.Task | None = None
+        self._escalation_server: EmbeddedUvicornServer | None = None
         self._escalation_url: str | None = None
 
         # Per-project concurrent loops
@@ -976,11 +1008,23 @@ class ReconciliationHarness:
         self._drain_complete_logged: bool = False
 
         # In-flight full-cycle registry — source of the machine-readable
-        # `recon_busy` signal on /health (task 2703 δ). Updated only inside
+        # `recon_busy` signal on /health (task 2703 δ) and of the progress the
+        # cycle-progress alarm ages (task 3767). Entries open only inside
         # run_full_cycle via `with self._active_runs.track(...)`, so an entry
         # clears on every exit path (return / Exception / the CancelledError a
         # drain or timeout raises mid-stage), never leaking a phantom-busy run.
-        self._active_runs = ActiveRunRegistry()
+        self._active_runs = active_runs if active_runs is not None else ActiveRunRegistry()
+        self._cycle_progress_alarm = CycleProgressAlarm(
+            read_cycles=self._active_runs.progress_snapshot,
+            read_transcript_write=lambda run_id: newest_transcript_write(
+                self.journal.data_dir, run_id,
+            ),
+            file_stall=self._file_cycle_stall,
+            threshold_seconds=self.config.cycle_progress_stall_threshold_seconds,
+            stage_startup_grace_secs=self.config.stage_startup_grace_secs,
+            clock=self._active_runs.clock,
+        )
+        self._cycle_progress_task: asyncio.Task | None = None
 
         # Q4 (task 3709): last-reported set of UNEXPECTED (operator-added)
         # indices per graph, so `_detect_index_drift` logs one at INFO only when
@@ -1158,6 +1202,11 @@ class ReconciliationHarness:
         """
         return self._project_root
 
+    @property
+    def known_projects(self) -> Mapping[str, str]:
+        """The ``{project_id: project_root}`` registry this harness routes by, read-only."""
+        return MappingProxyType(self._known_projects)
+
     def _known_project_scope_for(self, project_id: str) -> ProjectScope:
         """Return the canonical ProjectScope for *project_id* from the registry.
 
@@ -1258,6 +1307,7 @@ class ReconciliationHarness:
             scope=scope, known_projects=self._known_projects,
             recon_report_port=self._recon_report_port,
             recon_report_state=self._recon_report_state,
+            cost_store=self._cost_store,
         )
         stage2 = TaskKnowledgeSync(
             StageId.task_knowledge_sync, self.memory, self.taskmaster, self.journal,
@@ -1265,6 +1315,7 @@ class ReconciliationHarness:
             scope=scope, known_projects=self._known_projects,
             recon_report_port=self._recon_report_port,
             recon_report_state=self._recon_report_state,
+            cost_store=self._cost_store,
         )
         stage3 = IntegrityCheck(
             StageId.integrity_check, self.memory, self.taskmaster, self.journal,
@@ -1272,6 +1323,7 @@ class ReconciliationHarness:
             scope=scope, known_projects=self._known_projects,
             recon_report_port=self._recon_report_port,
             recon_report_state=self._recon_report_state,
+            cost_store=self._cost_store,
         )
         stages = [stage1, stage2, stage3]
         self._propagate_escalation_queue(stages)
@@ -1379,16 +1431,20 @@ class ReconciliationHarness:
     async def _fetch_filtered_task_tree(self, project_root: ProjectRoot) -> FilteredTaskTree:
         """Fetch the task tree once and return a filtered subset of active tasks.
 
-        Degrades gracefully on failure — returns an empty FilteredTaskTree so
-        stages can still do useful memory work without task data. (ref: task 455)
+        Never raises: a failed fetch returns a tree whose unavailable_reason names
+        the failing branch, so stages still do useful memory work and every
+        renderer shows the tree as unavailable rather than as zero tasks.
+        (ref: task 455, task 9487)
 
         Args:
             project_root: Absolute path to the project root for taskmaster.
 
         Returns:
             FilteredTaskTree with active tasks sorted by priority and aggregate
-            counts. Returns empty FilteredTaskTree if taskmaster is unavailable,
-            project_root is empty, non-absolute, or the fetch fails.
+            counts. When taskmaster is unavailable, project_root is empty or
+            non-absolute, or the fetch fails, returns a tree with no tasks whose
+            unavailable_reason is taskmaster_disabled, empty_project_root,
+            non_absolute_project_root or fetch_error respectively.
             Non-absolute paths are rejected before calling taskmaster to avoid
             silent failures from the backend's absolute-path validator.
 
@@ -1407,20 +1463,20 @@ class ReconciliationHarness:
                 'reconciliation.task_tree_taskmaster_disabled',
                 extra={'project_root': project_root},
             )
-            return FilteredTaskTree()
+            return FilteredTaskTree(unavailable_reason=TaskTreeUnavailableReason.taskmaster_disabled)
         if not project_root:
             logger.info(
                 'reconciliation.task_tree_empty_project_root',
                 extra={'project_root_repr': repr(project_root)},
             )
-            return FilteredTaskTree()
+            return FilteredTaskTree(unavailable_reason=TaskTreeUnavailableReason.empty_project_root)
         if not os.path.isabs(project_root):
             logger.warning(
                 '_fetch_filtered_task_tree rejected non-absolute project_root %r'
-                ' — cannot fetch tasks; Stage 2 will see empty tree',
+                ' — cannot fetch tasks; Stage 2 will see the tree as unavailable',
                 project_root,
             )
-            return FilteredTaskTree()
+            return FilteredTaskTree(unavailable_reason=TaskTreeUnavailableReason.non_absolute_project_root)
         try:
             tasks_data = await self.taskmaster.get_tasks(project_root=project_root)
             raw_count = len(tasks_data.get('tasks', []))
@@ -1451,7 +1507,7 @@ class ReconciliationHarness:
             logger.warning(
                 f'_fetch_filtered_task_tree failed for {project_root!r}: {exc}'
             )
-            return FilteredTaskTree()
+            return FilteredTaskTree(unavailable_reason=TaskTreeUnavailableReason.fetch_error)
 
     async def _fetch_task_count_census(self, project_root: ProjectRoot) -> dict[str, str]:
         """Fetch the authoritative {id: status} map from taskmaster.get_statuses_fresh().
@@ -1519,13 +1575,14 @@ class ReconciliationHarness:
             return {}
 
     async def _check_graphiti_queue_health(self, project_id: ProjectId) -> dict | None:
-        """Read the Graphiti async-queue dead-letter count for project_id.
+        """Read the Graphiti async-queue health (dead and parked counts) for project_id.
 
         Uses DurableWriteQueue.get_stats(group_id=project_id) to classify the
-        queue state via summarize_graphiti_queue_health.  When dead_count > 0,
-        emits a WARNING-level log carrying per-operation attribution
-        (dead_by_operation) — this is the observable signal for the silent
-        drop that add_memory's success=True at enqueue time hides.
+        queue state via summarize_graphiti_queue_health.  While the queue is
+        unhealthy, emits one WARNING-level log covering both kinds of write
+        that wait on an operator: dead letters, the silent drop that
+        add_memory's success=True at enqueue time hides (attributed per
+        operation by dead_by_operation), and parked writes (parked_count).
 
         Args:
             project_id: Project identifier, used as the queue group_id.
@@ -1547,6 +1604,7 @@ class ReconciliationHarness:
                         'project_id': project_id,
                         'dead_count': health['dead_count'],
                         'pending_count': health['pending_count'],
+                        'parked_count': health['parked_count'],
                         'oldest_pending_age_seconds': health['oldest_pending_age_seconds'],
                         'dead_by_operation': health['dead_by_operation'],
                     },
@@ -1869,10 +1927,9 @@ class ReconciliationHarness:
                 'source': 'stage1_status_correction',
             }
             content = (
-                f'Stage 1 status-correction reconciliation: the cached '
-                f'project_status_correction memory diverged from the authoritative '
-                f"get_statuses census: done={live['done']} total={live['total']} "
-                f"active={len(live['active_tasks'])}."
+                'Stage 1 status-correction reconciliation: the cached '
+                'project_status_correction record disagreed with the live task '
+                'census and was superseded.'
             )
             # Add-then-delete: guarantees at least one correct memory always exists
             # even if a delete below fails — the fresh memory (supersedes=[<old_id>])
@@ -2084,14 +2141,13 @@ class ReconciliationHarness:
     ) -> dict | None:
         """Recover a single orphaned run row to 'failed'.
 
-        Shared mechanical body for the three recovery passes — the age-based
+        Shared mechanical body for the two recovery passes — the age-based
         ``_recover_stale_runs`` reaper and the startup ``_recover_predecessor_runs``
-        and ``_recover_legacy_interrupted_runs`` passes: error-stamp the run,
-        complete it, GC its per-run config dir, restore the drained events it
-        owned, release the lock when this run's own instance still owns it,
-        and replay any deferred writes for the project. Returns the
-        ``build_stale_run_diagnostics`` dict so the caller can drive its own
-        logging/escalation policy on top of this shared body.
+        pass: error-stamp the run, complete it, GC its per-run config dir,
+        restore the drained events it owned, release the lock when this run's
+        own instance still owns it, and replay any deferred writes for the
+        project. Returns the ``build_stale_run_diagnostics`` dict so the caller
+        can drive its own logging/escalation policy on top of this shared body.
 
         The terminalisation is a compare-and-set on ``run.status``, the status
         the caller's read observed. ``None`` means the row moved on since that
@@ -2138,7 +2194,7 @@ class ReconciliationHarness:
                 self.journal.data_dir, run.id,
                 archive_root=recon_archive_root(self.config),
             )
-        except Exception as gc_err:  # noqa: BLE001
+        except Exception as gc_err:
             logger.warning(
                 'gc_run_config_dir failed for recovered run %s: %r', run.id, gc_err
             )
@@ -2234,61 +2290,12 @@ class ReconciliationHarness:
                 },
             )
 
-    async def _recover_legacy_interrupted_runs(self) -> None:
-        """One-shot startup pass: recover every 'interrupted' row to failed,
-        whatever its owner, lock or age.
-
-        Nothing writes 'interrupted' since task 5514 retired resume; this
-        converts the rows a pre-5514 process left behind, through the same
-        :meth:`_recover_one_run` body the other recovery passes use.
-
-        Rows are recovered one at a time, in isolation. If one row's recovery
-        raises, the error is logged with that row's run id and the sweep moves
-        on, so one bad row cannot strand the hundreds behind it. If the raise
-        came before the row's write to 'failed' landed, the row stays
-        'interrupted' and the next startup's sweep retries it; nothing else
-        selects that status.
-        """
-        runs = await self.journal.get_interrupted_runs()
-        stranded: list[str] = []
-        for run in runs:
-            try:
-                await self._recover_legacy_interrupted_run(run)
-            except Exception as e:
-                stranded.append(run.id)
-                logger.warning(
-                    'Legacy interrupted run %s (project %s) failed to recover at '
-                    'startup: %r',
-                    run.id, run.project_id, e,
-                )
-        if runs:
-            logger.log(
-                logging.WARNING if stranded else logging.INFO,
-                'reconciliation.legacy_interrupted_sweep_finished',
-                extra={'rows': len(runs), 'stranded_run_ids': stranded},
-            )
-
-    async def _recover_legacy_interrupted_run(self, run: ReconciliationRun) -> None:
-        lock_holder, lock_age = await self.buffer.get_lock_status(run.project_id)
-        diag = await self._recover_one_run(
-            run, lock_holder, lock_age,
-            error_type='LegacyInterruptedRunRecovery',
-            error_message=(
-                'Legacy interrupted run (resume retired, task 5514) '
-                'recovered at startup'
-            ),
-        )
-        if diag is None:
-            return
-        logger.info(
-            'reconciliation.legacy_interrupted_run_recovered',
-            extra={
-                'run_id': run.id,
-                'project_id': run.project_id,
-                'instance_id': run.instance_id,
-                'disposition': diag['disposition'],
-            },
-        )
+    async def _recover_predecessor_drains(self) -> None:
+        """One-shot startup pass (task 9655): re-buffer a dead predecessor's
+        run-less drains, replaying deferred writes wherever its lock was released."""
+        for recovered in await recover_predecessor_drains(self.journal, self.buffer):
+            if recovered.lock_released:
+                await self._replay_deferred_writes(ProjectId(recovered.drained.project_id))
 
     # ── Dead-owner suppression storm counter ─────────────────────────
 
@@ -2578,26 +2585,30 @@ class ReconciliationHarness:
                 project_id=None,
                 project_root=None,
             ),
-            # This store serves every project, so create_server leaves the guard
-            # unscoped (resolver='no_project') until task 6910 scopes it per call.
             prefix_resolver=lambda project_id, prefix: IdResolver.for_memory_service(
                 self.memory
             ).resolve_prefix(project_id, prefix),
+            # This store serves every project, so each call is scoped by its
+            # stage's X-Escalation-Project header, honoured only for a known project.
+            per_call_projects=frozenset(self._known_projects),
         )
         host = self.config.escalation_host
         port = self.config.escalation_port
 
         listener = self._escalation_listener
+        server = EmbeddedUvicornServer(
+            embedded_uvicorn_config(
+                mcp_server.http_app(),
+                host=host,
+                port=port,
+                timeout_graceful_shutdown=_ESCALATION_SERVER_GRACE_SECS,
+            )
+        )
+        self._escalation_server = server
 
         async def _serve():
             try:
-                if listener is None:
-                    await mcp_server.run_http_async(host=host, port=port)
-                else:
-                    import uvicorn
-
-                    config = uvicorn.Config(mcp_server.http_app(), log_level='warning')
-                    await uvicorn.Server(config).serve(sockets=[listener])
+                await server.serve(sockets=[listener] if listener is not None else None)
             except Exception as e:
                 logger.error(f'Escalation server error: {e}')
 
@@ -2611,17 +2622,41 @@ class ReconciliationHarness:
         escalation_url = f'http://{host}:{port}/mcp'
         self._escalation_url = escalation_url
 
-    async def _stop_escalation_server(self) -> None:
-        """Stop the escalation server."""
-        if self._escalation_task is not None:
-            self._escalation_task.cancel()
+    async def _stop_escalation_server(
+        self, *, stop_bound_secs: float = _ESCALATION_SERVER_STOP_BOUND_SECS
+    ) -> None:
+        """Stop the escalation server: a started one through uvicorn's own shutdown, otherwise by cancelling it.
+
+        Cancelling a live uvicorn server leaves its lifespan pending, which
+        logs a CancelledError traceback at loop teardown. A started server
+        still running after *stop_bound_secs*, or when this stop is itself
+        cancelled, is cancelled.
+        """
+        task, server = self._escalation_task, self._escalation_server
+        if task is None:
+            return
+        self._escalation_task = None
+        self._escalation_server = None
+        if server is not None and server.started:
+            server.should_exit = True
+            try:
+                await asyncio.wait({task}, timeout=stop_bound_secs)
+            except asyncio.CancelledError:
+                task.cancel()
+                raise
+            if not task.done():
+                logger.warning(
+                    'Reconciliation escalation server did not shut down within %s s; cancelling it',
+                    stop_bound_secs,
+                )
+        if not task.done():
+            task.cancel()
             with suppress(asyncio.CancelledError):
-                await self._escalation_task
-            self._escalation_task = None
-            logger.info('Reconciliation escalation server stopped')
+                await task
+        logger.info('Reconciliation escalation server stopped')
 
     async def _shutdown_usage_gate(self) -> None:
-        """Tear down the usage gate built in ``__init__``, best-effort."""
+        """Tear down the usage gate, best-effort: the one built from config or the one injected."""
         if self.usage_gate is None:
             return
         try:
@@ -2712,7 +2747,7 @@ class ReconciliationHarness:
                 task_id=f'recon-{run_id[:8]}',
                 agent_role='reconciliation-harness',
                 severity='info' if category in (
-                    'recon_stale_run', _RECON_INTEGRITY_ISSUE_CATEGORY, TASK_COUNT_SNAPSHOT_ESCALATION_CATEGORY,
+                    'recon_stale_run', _RECON_INTEGRITY_ISSUE_CATEGORY,
                 ) else 'blocking',
                 category=category,
                 summary=summary,
@@ -2730,6 +2765,8 @@ class ReconciliationHarness:
         finding: dict,
         persistence: int,
         task_id: str | None = None,
+        *,
+        liveness_unknown: bool = False,
     ) -> str | None:
         """File a level-0 record for *finding* on its named task's ORCHESTRATOR queue.
 
@@ -2751,12 +2788,20 @@ class ReconciliationHarness:
           also returned None;
         - the target is not a routable queue key (``is_routable_task_id``);
         - the project is not registered in ``_known_projects``;
-        - no orchestrator is live for that root, so nothing would drain the
-          record;
+        - no process holds that root's orchestrator flock, so nothing would
+          drain the record; or the flock probe raised, so whether anything
+          would is unknown (the recon-queue filing already covers the
+          finding);
         - a pending record already covers this finding: a level-0 record with
           the same finding fingerprint, or a routed record a human already
           holds at a higher level
-          (:func:`~fused_memory.reconciliation.finding_task_escalation.routed_record_covers_finding`).
+          (:func:`~fused_memory.reconciliation.finding_task_escalation.routed_record_covers_finding`);
+        - a routed record of this finding that the info-L0 router converted to
+          a task within the recurrence window
+          (:func:`~fused_memory.reconciliation.finding_task_escalation.recent_conversion_suppresses_refile`).
+          Each refile it holds back bumps that record's ``refiles_suppressed``
+          counter (``EscalationQueue.note_suppressed_refile``, the INV-4 storm
+          counter the citation path keeps too).
 
         LEVEL 0, deliberately: `EscalationQueue.has_open_l1` is level-1-only
         and is what a spread of orchestrator guards read as "a human is already
@@ -2774,6 +2819,11 @@ class ReconciliationHarness:
         A7b note: this WRITES but never RESOLVES, and the queue it writes is
         NOT the recon queue the A7b invariant governs — see the contract block
         at the top of this module.
+
+        *liveness_unknown* says the target is filed because its liveness probe
+        failed, not because it was confirmed not live (task 5370). It marks the
+        WARNING-level filed log line, and the record's detail lists the target
+        under ``LIVENESS_UNKNOWN_DETAIL_KEY``.
         """
         # Mirrors _escalate's guard: on ImportError the module-level names are
         # left UNBOUND (not set to None as in targeted.py), so `HAS_ESCALATION`
@@ -2819,11 +2869,26 @@ class ReconciliationHarness:
             )
             return None
 
-        # Do not pile records into a queue no orchestrator is draining.  This
-        # probe never raises and fails safe to False (missing lock file,
-        # unparseable PID, dead PID), so an ambiguous environment yields no
-        # filing rather than a spurious one.
-        if not is_orchestrator_live_for(project_root):
+        # File only into a queue an orchestrator is draining: one holds this
+        # root's flock (orchestrator_detector.py's module docstring says why
+        # the flock and not the PID line).  A raising probe files nothing;
+        # _escalate has already filed the finding on the recon queue, and a
+        # later pass retries while it persists.
+        try:
+            lock_held = is_orchestrator_lock_held(project_root)
+        except Exception:
+            logger.warning(
+                'reconciliation.finding_task_escalation_orchestrator_probe_failed',
+                extra={
+                    'project_id': project_id,
+                    'run_id': run_id,
+                    'task_id': task_id,
+                    'project_root': project_root,
+                },
+                exc_info=True,
+            )
+            return None
+        if not lock_held:
             logger.debug(
                 'reconciliation.finding_task_escalation_orchestrator_not_live',
                 extra={'project_id': project_id, 'run_id': run_id, 'task_id': task_id},
@@ -2843,8 +2908,9 @@ class ReconciliationHarness:
             fingerprint = _recon_finding_fingerprint(_RECON_INTEGRITY_ISSUE_CATEGORY, finding)
             # Cross-cycle dedupe: the fold policy is
             # `finding_task_escalation.py::routed_record_covers_finding`. The
-            # scan reads PENDING records only, so a finding re-files once its
-            # record is adjudicated.
+            # scan reads PENDING records only.  Once the record is closed, an
+            # adjudication lets the finding re-file; a router conversion holds
+            # it back for the recurrence window (the terminal scan below).
             covering = next(
                 (
                     e for e in queue.get_by_task(task_id, status='pending')
@@ -2865,6 +2931,30 @@ class ReconciliationHarness:
                     },
                 )
                 return None
+            converted = queue.newest_terminal_by_task(
+                task_id,
+                FINDING_TASK_ESCALATION_CATEGORY,
+                lambda e: routed_record_carries_finding(e, fingerprint),
+            )
+            if converted is not None and recent_conversion_suppresses_refile(
+                converted,
+                converted_class=ConvertViaCurator.resolution_class,
+                now=datetime.now(UTC),
+                window=timedelta(seconds=_RESOLVED_RECURRENCE_WINDOW_SECONDS),
+            ):
+                logger.info(
+                    'reconciliation.finding_task_escalation_suppressed_converted',
+                    extra={
+                        'project_id': project_id,
+                        'run_id': run_id,
+                        'task_id': task_id,
+                        'finding_category': finding.get('category', ''),
+                        'converted_escalation_id': converted.id,
+                        'converted_at': converted.resolved_at,
+                    },
+                )
+                queue.note_suppressed_refile(converted.id)
+                return None
             esc = Escalation(  # type: ignore[possibly-undefined]
                 id=queue.make_id(task_id),
                 **build_finding_task_escalation_kwargs(
@@ -2874,6 +2964,7 @@ class ReconciliationHarness:
                     run_id=run_id,
                     persistence=persistence,
                     finding_fingerprint=fingerprint,
+                    target_liveness_unknown=liveness_unknown,
                 ),
             )
             esc_id: str = queue.submit(esc)
@@ -2884,7 +2975,8 @@ class ReconciliationHarness:
                 task_id, project_id, run_id, e,
             )
             return None
-        logger.info(
+        logger.log(
+            logging.WARNING if liveness_unknown else logging.INFO,
             'reconciliation.finding_task_escalation_filed',
             extra={
                 'project_id': project_id,
@@ -2893,6 +2985,7 @@ class ReconciliationHarness:
                 'escalation_id': esc_id,
                 'finding_category': finding.get('category', ''),
                 'persistence': persistence,
+                'liveness_unknown': liveness_unknown,
             },
         )
         return esc_id
@@ -2971,13 +3064,10 @@ class ReconciliationHarness:
         except Exception as e:
             logger.warning(f'_recover_predecessor_runs at startup failed: {e}')
 
-        # One-shot: convert every legacy 'interrupted' row to failed (task 5514).
-        # Guarded like the predecessor pass above so a recovery hiccup can't
-        # crash harness startup.
         try:
-            await self._recover_legacy_interrupted_runs()
+            await self._recover_predecessor_drains()
         except Exception as e:
-            logger.warning(f'_recover_legacy_interrupted_runs at startup failed: {e}')
+            logger.warning(f'_recover_predecessor_drains at startup failed: {e}')
 
         # One-shot: re-fire the judge for any run whose verdict a restart dropped
         # in the cycle-end→verdict-commit window (task 2708). The durable
@@ -2986,7 +3076,7 @@ class ReconciliationHarness:
         # guarded (self.judge is not None) inside the method. Fail-safe wrapped like
         # the sibling one-shot passes so a recovery hiccup never crashes the loop.
         try:
-            await self._recover_pending_judge_reviews()
+            await self._recover_pending_judge_reviews(why=_JudgeRecoveryOccasion.STARTUP)
         except Exception as e:
             logger.warning(f'_recover_pending_judge_reviews at startup failed: {e}')
 
@@ -2998,6 +3088,18 @@ class ReconciliationHarness:
             await self._check_index_health_at_startup()
         except Exception as e:
             logger.warning(f'_check_index_health_at_startup at startup failed: {e}')
+
+        self._cycle_progress_task = asyncio.create_task(
+            self._cycle_progress_alarm.run_forever(), name='recon-cycle-progress-alarm',
+        )
+
+    async def _stop_cycle_progress_alarm(self) -> None:
+        task, self._cycle_progress_task = self._cycle_progress_task, None
+        if task is not None:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+        self._cycle_progress_alarm.close()
 
     async def run_loop(self) -> None:
         """Management loop — discover active projects, spawn per-project loops.
@@ -3071,6 +3173,7 @@ class ReconciliationHarness:
                     *self._project_tasks.values(), return_exceptions=True,
                 )
             self._project_tasks.clear()
+            await self._stop_cycle_progress_alarm()
             # Drain in-flight judge tasks too (task 2708). Cancelled judges leave
             # their judge_pending markers intact for startup re-run, so no verdict
             # is silently dropped by the shutdown.
@@ -3116,6 +3219,10 @@ class ReconciliationHarness:
                 logger.info('reconciliation.drain_ack', extra={'project_id': project_id})
                 return
             try:
+                # Asked before should_trigger, which consumes a manual trigger.
+                if await self.reserve_steps_aside(project_id, site=StepAsideSite.PROJECT_LOOP):
+                    await _sleep(5)
+                    continue
                 should, reason = await self.buffer.should_trigger(project_id)
                 if not should:
                     idle_ticks += 1
@@ -3285,18 +3392,15 @@ class ReconciliationHarness:
         self, project_id: str, reason: str, tier: TierConfig | None,
     ) -> None:
         """Run one full cycle within cycle_timeout_seconds, under the injected
-        ``full_cycle_deadline``, as a caller-minted run; if it raises, the
-        timeout included, its own drained events are restored unless the
-        journal records it completed."""
+        ``full_cycle_deadline``, as a caller-minted run; if it raises or is
+        cancelled, a deadline or a shutdown, its own drained events are
+        restored unless the journal records it completed."""
         run_id = str(uuid4())
-        try:
-            async with self._full_cycle_deadline(self.config.cycle_timeout_seconds):
-                await self.run_full_cycle(project_id, reason, tier=tier, run_id=run_id)
-        except Exception:
-            await restore_unless_completed_best_effort(
-                self.journal, self.buffer, project_id, run_id,
-            )
-            raise
+        async with (
+            restore_on_raise(self.journal, self.buffer, project_id, run_id),
+            self._full_cycle_deadline(self.config.cycle_timeout_seconds),
+        ):
+            await self.run_full_cycle(project_id, reason, tier=tier, run_id=run_id)
 
     async def _heartbeat_loop(self, project_id: str) -> None:
         """Keep the reconciliation lock alive while a run is in progress."""
@@ -3307,8 +3411,24 @@ class ReconciliationHarness:
             except Exception as e:
                 logger.warning(f'Heartbeat failed for {project_id}: {e}')
 
-    async def _spawn_judge(self, run_id: str, project_id: str) -> None:
-        """Durably mark a judge review pending, then fire a tracked judge task.
+    async def reserve_steps_aside(self, project_id: str, *, site: StepAsideSite) -> bool:
+        """Whether *site* defers now because the allowance reserve refuses reconciliation.
+
+        The policy is fused_memory/reconciliation/reserve_step_aside.py's. On the
+        first check after a refusal ends, the judges it left pending are recovered.
+        """
+        check = self._reserve_step_aside.check(project_id, site=site)
+        if check.refusal_ended:
+            try:
+                await self._recover_pending_judge_reviews(
+                    why=_JudgeRecoveryOccasion.RESERVE_REFUSAL_ENDED,
+                )
+            except Exception as e:
+                logger.warning(f'_recover_pending_judge_reviews after a reserve refusal failed: {e}')
+        return check.refused
+
+    async def _spawn_judge(self, run_id: str, project_id: str) -> bool:
+        """Durably mark a judge review pending, then fire a tracked judge task; whether one started.
 
         The single seam for both fresh cycle-end launches (run_full_cycle,
         _run_remediation_pass) and startup recovery (task 2708). Awaiting the
@@ -3317,11 +3437,24 @@ class ReconciliationHarness:
         marker is cleared atomically inside ``add_verdict``. The task is tracked
         in ``_judge_tasks`` (with a done-callback that discards it) so shutdown
         can drain it deterministically.
+
+        While the allowance reserve refuses reconciliation, no task starts and the
+        marker waits for the recovery pass the refusal's end runs. That check comes
+        before the in-flight one because the pass it runs may start this run's judge.
         """
         await self.journal.mark_judge_pending(run_id, project_id)
-        task = asyncio.create_task(self._run_judge(run_id), name=f'judge-{run_id}')
+        if await self.reserve_steps_aside(project_id, site=StepAsideSite.JUDGE):
+            return False
+        if self._judge_in_flight(run_id):
+            return False
+        task = asyncio.create_task(self._run_judge(run_id), name=_judge_task_name(run_id))
         self._judge_tasks.add(task)
         task.add_done_callback(self._judge_tasks.discard)
+        return True
+
+    def _judge_in_flight(self, run_id: str) -> bool:
+        name = _judge_task_name(run_id)
+        return any(task.get_name() == name and not task.done() for task in self._judge_tasks)
 
     async def _drain_judge_tasks(self) -> None:
         """Cancel and await every in-flight judge task on shutdown (task 2708).
@@ -3339,12 +3472,17 @@ class ReconciliationHarness:
             await asyncio.gather(*pending, return_exceptions=True)
         self._judge_tasks.clear()
 
-    async def _recover_pending_judge_reviews(self) -> None:
+    async def _recover_pending_judge_reviews(
+        self, *, why: _JudgeRecoveryOccasion = _JudgeRecoveryOccasion.STARTUP,
+    ) -> None:
         """Re-fire the judge for every run left with a judge_pending marker (task 2708).
 
-        One-shot startup pass: a restart landing in the cycle-end→verdict-commit
+        It runs at startup: a restart landing in the cycle-end→verdict-commit
         window cancels the fire-and-forget judge before add_verdict's atomic
-        marker-clear, so the marker survives. Re-running the judge is safe — the
+        marker-clear, so the marker survives. It runs again when an allowance
+        reserve refusal ends, for the judges _spawn_judge left pending meanwhile.
+        Runs whose judge is still in flight are skipped: their markers clear only
+        when their verdicts commit. Re-running the judge is safe — the
         review is read-only over the run record, and the invariant 'marker present
         ⟹ no committed verdict' (add_verdict clears atomically) means the re-run's
         judge_verdicts INSERT never collides on the run_id PK. Routes through the
@@ -3352,7 +3490,11 @@ class ReconciliationHarness:
         """
         if self.judge is None:
             return
-        pending = await self.journal.get_pending_judge_runs()
+        pending = [
+            (run_id, project_id)
+            for run_id, project_id in await self.journal.get_pending_judge_runs()
+            if not self._judge_in_flight(run_id)
+        ]
         if not pending:
             return
         # Account-availability gate (task 2947 ask c): if a usage gate is wired
@@ -3379,29 +3521,36 @@ class ReconciliationHarness:
         to_spawn = pending[:_JUDGE_RECOVERY_MAX_SPAWN]
         if total > _JUDGE_RECOVERY_MAX_SPAWN:
             logger.warning(
-                f'{total} pending judge review(s) at startup exceeds the '
-                f'{_JUDGE_RECOVERY_MAX_SPAWN}-per-restart recovery cap — a judge may '
+                f'{total} pending judge review(s) {why} exceed the '
+                f'{_JUDGE_RECOVERY_MAX_SPAWN}-per-pass recovery cap — a judge may '
                 'be persistently failing (a judge_pending marker clears only on a '
                 f'committed verdict). Re-firing the {len(to_spawn)} oldest; the '
                 f'remaining {total - len(to_spawn)} will be recovered on '
-                'subsequent restarts.'
+                'later passes.'
             )
-        else:
-            logger.info(
-                f'Recovering {total} pending judge review(s) after restart'
-            )
-        for run_id, project_id in to_spawn:
-            await self._spawn_judge(run_id, project_id)
+        started = [
+            run_id for run_id, project_id in to_spawn if await self._spawn_judge(run_id, project_id)
+        ]
+        held = len(to_spawn) - len(started)
+        logger.info(
+            f'Recovering {len(started)} pending judge review(s) {why}'
+            + (f'; {held} stay pending while the allowance reserve refuses reconciliation' if held else '')
+        )
 
     async def _run_judge(self, run_id: str) -> None:
         """Fire-and-forget judge wrapper with error logging."""
         try:
             assert self.judge is not None
             verdict = await self.judge.review_run(run_id)
-            if verdict:
-                logger.info(f'Judge verdict for {run_id}: severity={verdict.severity}')
+            if isinstance(verdict, NoVerdict):
+                logger.log(
+                    logging.INFO if verdict.reason is NoVerdictReason.PROJECT_HALTED
+                    else logging.WARNING,
+                    'Judge produced no verdict for run %s: reason=%s detail=%s',
+                    run_id, verdict.reason.value, verdict.detail,
+                )
             else:
-                logger.warning(f'Judge returned no verdict for run {run_id}')
+                logger.info(f'Judge verdict for {run_id}: severity={verdict.severity}')
         except asyncio.CancelledError:
             # Shutdown drain (or a cycle-aware restart) cancelled the judge
             # mid-review, before add_verdict's atomic marker-clear ran. The
@@ -3427,10 +3576,11 @@ class ReconciliationHarness:
         ``recon_busy`` field (task 2703 δ) so a cycle-aware restart can defer
         while a cycle is running — machine-readable, no journal scraping.
 
-        Scope — the stage pipeline only (decision, task 2703 δ): an entry is
-        live only for the duration of the ``with self._active_runs.track(...)``
-        block in ``run_full_cycle``, i.e. the three-stage pipeline
-        (memory_consolidator → task_knowledge_sync → integrity_check) plus the
+        Scope (decision, task 2703 δ; widened by task 9655): an entry is live
+        only for the duration of the ``with self._active_runs.track(...)``
+        block in ``run_full_cycle``, i.e. the run's pre-stage reads (reported
+        with stage None), the three-stage pipeline
+        (memory_consolidator → task_knowledge_sync → integrity_check) and the
         inline remediation pass. It is deliberately NOT held for the
         fire-and-forget judge task (``asyncio.create_task(self._run_judge(...))``),
         which outlives the cycle: stage reports are already durably persisted
@@ -3440,9 +3590,22 @@ class ReconciliationHarness:
         accepted trade-off, since the expensive, interruption-sensitive work a
         cycle-aware restart must protect is the stage pipeline, not the judge.
         The inline remediation pass runs inside the same ``track(...)`` block, so
-        it reuses the parent cycle's entry rather than opening its own.
+        it reuses the parent cycle's entry rather than opening its own, and
+        advances that entry's stage through ``enter_stage``.
         """
         return self._active_runs.snapshot()
+
+    def project_of_run(self, run_id: str) -> str | None:
+        """The project of the in-flight cycle whose run id, or whose executing stage's run id, is run_id."""
+        return self._active_runs.project_of(run_id)
+
+    async def check_cycle_progress(self) -> list[CycleStall]:
+        """Run one cycle-progress alarm check; return the stalls it filed."""
+        return await self._cycle_progress_alarm.check_once()
+
+    def _file_cycle_stall(self, stall: CycleStall) -> bool:
+        # Read at file time: _start_escalation_server may create the queue lazily.
+        return file_cycle_stall(self._escalation_queue, stall)
 
     async def run_full_cycle(
         self,
@@ -3463,8 +3626,12 @@ class ReconciliationHarness:
             assembled_payload: Optional token-budgeted payload from ContextAssembler.
                     When provided, Stage 1 uses this instead of generic
                     time-windowed episode/memory fetches.
-            run_id: caller-minted id for this run, so a caller whose deadline
-                    timed out can still scope the restore of its events (task 6453).
+            run_id: caller-minted id for this run. The drain happens before
+                    the run row is written, so the caller must hold
+                    ``restore_on_raise(journal, buffer, project_id, run_id)``
+                    around the call: a raise or cancellation in between would
+                    otherwise strand the drained events under a run id with no
+                    row (tasks 6453, 6695). Task 9757 writes the row first.
         """
         # task 1143: pre-flight guard — raises before any side effects (no journal row,
         # no buffer drain) if project_id has no KNOWN_PROJECT_ROOTS entry.
@@ -3509,79 +3676,77 @@ class ReconciliationHarness:
         # project_root is already hard-bound via _known_project_scope_for at the top
         # of this function (task 1143); no _resolve_project_root call needed here.
 
-        # Load prior S3 findings from last completed run (backstop for normal pass)
-        prior_s3_findings = await self._get_prior_s3_findings(project_id)
-
-        # Fetch filtered task tree once for the whole cycle (ref: task 455)
-        filtered_task_tree = await self._fetch_filtered_task_tree(project_root)
-        # Task 4115: the instant every heartbeat_at in filtered_task_tree was
-        # read. Stamped HERE, immediately after the fetch returns — not later,
-        # e.g. at the _maybe_remediate call below — because the S1->S3 stage
-        # loop that follows is minutes of LLM work and the claimant heartbeat
-        # TTL is only 10 minutes (task 2964). Threaded to Stage 2's
-        # hint-attention selector (task 5093), to both stages' Live-Workflow
-        # Signals sections (task 6027), and through _maybe_remediate ->
-        # _run_remediation_pass to the live-workflow gate, so each ages a task's
-        # heartbeat against the actual read, not a fresh clock taken well after it.
-        filtered_task_tree_fetched_at = datetime.now(UTC)
-
-        # Fetch authoritative task-count census and cross-verify against tree (task 1785)
-        statuses = await self._fetch_task_count_census(project_root)
-        task_count_verification = cross_verify_task_counts(filtered_task_tree, statuses)
-
-        # Diff the cached project_status_correction memory against the same live
-        # census and supersede it on divergence (task 1938).
-        status_correction_reconciliation = await self._reconcile_status_correction(
-            project_id, statuses
-        )
-
-        # Read Graphiti async-queue dead-letter count — surfaces silent-drop tail (task 1785)
-        graphiti_queue_health = await self._check_graphiti_queue_health(scope.project_id)
-
-        # Check FalkorDB index provisioning and escalate on drift (task 3709 / PRD δ).
-        # This is the recon-cadence half of Q3; the startup sweep calls the SAME
-        # detector.  Kept here, outside the _active_runs.track block below, so a
-        # slow `CALL db.indexes()` read cannot be misattributed to a stage —
-        # exactly where the sibling diagnostics reads sit.
-        #
-        # WHY THE GUARD: `_check_index_health` deliberately lets α's fail-closed
-        # errors propagate rather than fabricate a health record —
-        # `IndexRecordShapeError` (a surprising `CALL db.indexes()` record) and
-        # `UnparsedIndexStatementError` (any graphiti-core statement-syntax
-        # change; graphiti-core is pinned open-ended `>=0.28.1`, so that is a
-        # live upgrade hazard, not a hypothetical).  Unguarded HERE, either one
-        # would escape `run_full_cycle` AFTER `journal.start_run` has persisted
-        # the run as `running` and the caller has drained the event buffer,
-        # wedging every full cycle for every project — permanently, in the
-        # graphiti-upgrade case — while the project loop's generic handler only
-        # logs and never calls `restore_drained`.  A read-only diagnostic must
-        # never be able to fail the cycle it diagnoses.  The fail-closed intent
-        # is preserved by logging loudly and yielding UNKNOWN (None), never a
-        # synthesised healthy record.  The guard belongs at THIS call site, not
-        # inside `_check_index_health` (normalisation must stay outside its try)
-        # and not inside `_detect_index_drift` (which would make the startup
-        # sweep's own per-project guard redundant and hide programming errors
-        # from the detector's unit tests).  `except Exception` lets
-        # `asyncio.CancelledError` — a `BaseException` since 3.8 — propagate on
-        # shutdown, exactly as the sibling guards rely on.
-        try:
-            index_health = await self._detect_index_drift(
-                scope.project_id, run_id=run_id
-            )
-        except Exception as e:
-            logger.warning(
-                f'_detect_index_drift failed for project_id={scope.project_id!r}: {e}'
-            )
-            index_health = None
-
         current_stage_name: str | None = None
         stage_1_overreach_flags: OverreachFlagPage | None = None
-        cycle_start_time = datetime.now(UTC)
-        stages = self._make_stages(scope)
+        cycle_start_time: datetime | None = None
         with self._active_runs.track(
             run_id, project_id, run.started_at.isoformat()
         ) as _active:
             try:
+                # Load prior S3 findings from last completed run (backstop for normal pass)
+                prior_s3_findings = await self._get_prior_s3_findings(project_id)
+
+                # Fetch filtered task tree once for the whole cycle (ref: task 455)
+                filtered_task_tree = await self._fetch_filtered_task_tree(project_root)
+                # Task 4115: the instant every heartbeat_at in filtered_task_tree was
+                # read. Stamped HERE, immediately after the fetch returns — not later,
+                # e.g. at the _maybe_remediate call below — because the S1->S3 stage
+                # loop that follows is minutes of LLM work and the claimant heartbeat
+                # TTL is only 10 minutes (task 2964). Threaded to Stage 2's
+                # hint-attention selector (task 5093), to both stages' Live-Workflow
+                # Signals sections (task 6027), and through _maybe_remediate ->
+                # _run_remediation_pass to the live-workflow gate, so each ages a task's
+                # heartbeat against the actual read, not a fresh clock taken well after it.
+                filtered_task_tree_fetched_at = datetime.now(UTC)
+
+                # Fetch authoritative task-count census and cross-verify against tree (task 1785)
+                statuses = await self._fetch_task_count_census(project_root)
+                task_count_verification = cross_verify_task_counts(filtered_task_tree, statuses)
+
+                # Diff the cached project_status_correction memory against the same live
+                # census and supersede it on divergence (task 1938).
+                status_correction_reconciliation = await self._reconcile_status_correction(
+                    project_id, statuses
+                )
+
+                # Read Graphiti async-queue dead-letter count — surfaces silent-drop tail (task 1785)
+                graphiti_queue_health = await self._check_graphiti_queue_health(scope.project_id)
+
+                # Check FalkorDB index provisioning and escalate on drift (task 3709 / PRD δ).
+                # This is the recon-cadence half of Q3; the startup sweep calls the SAME
+                # detector.  It runs beside the sibling diagnostics reads, inside the
+                # _active_runs.track block but before its entry names any stage, so a
+                # slow `CALL db.indexes()` read cannot be misattributed to a stage.
+                #
+                # WHY THE GUARD: `_check_index_health` deliberately lets α's fail-closed
+                # errors propagate rather than fabricate a health record —
+                # `IndexRecordShapeError` (a surprising `CALL db.indexes()` record) and
+                # `UnparsedIndexStatementError` (any graphiti-core statement-syntax
+                # change; graphiti-core is pinned open-ended `>=0.28.1`, so that is a
+                # live upgrade hazard, not a hypothetical).  Unguarded HERE, either one
+                # would fail every full cycle for every project — permanently, in the
+                # graphiti-upgrade case.  A read-only diagnostic must never be able to
+                # fail the cycle it diagnoses.  The fail-closed intent
+                # is preserved by logging loudly and yielding UNKNOWN (None), never a
+                # synthesised healthy record.  The guard belongs at THIS call site, not
+                # inside `_check_index_health` (normalisation must stay outside its try)
+                # and not inside `_detect_index_drift` (which would make the startup
+                # sweep's own per-project guard redundant and hide programming errors
+                # from the detector's unit tests).  `except Exception` lets
+                # `asyncio.CancelledError` — a `BaseException` since 3.8 — propagate on
+                # shutdown, exactly as the sibling guards rely on.
+                try:
+                    index_health = await self._detect_index_drift(
+                        scope.project_id, run_id=run_id
+                    )
+                except Exception as e:
+                    logger.warning(
+                        f'_detect_index_drift failed for project_id={scope.project_id!r}: {e}'
+                    )
+                    index_health = None
+
+                cycle_start_time = datetime.now(UTC)
+                stages = self._make_stages(scope)
                 reports = []
                 for stage in stages:
                     stage_key = stage.stage_id.value
@@ -3593,9 +3758,10 @@ class ReconciliationHarness:
                     # (1) WHY BEFORE STAGE 3, not in the finally: Stage 3's
                     #     presence check is ledger-PRIMARY
                     #     (get_cycle_summary_presence -> get_by_identity) and its
-                    #     prompt rules `ledger_available:true, present:false`
-                    #     GENUINELY ABSENT -> missing_knowledge / actionable /
-                    #     reconstruct, which _maybe_remediate below turns into a
+                    #     prompt rules `present:false, expected:true`
+                    #     (reason='missing') GENUINELY ABSENT -> missing_knowledge /
+                    #     actionable / carry_forward_ledger_write_gap, which
+                    #     _maybe_remediate below turns into a
                     #     real Stage 1 + Stage 2 LLM pass. A CURRENT-cycle in-stage
                     #     write failure must therefore be re-attempted before Stage
                     #     3 is dispatched; the finally's re-attempt lands after both
@@ -3697,8 +3863,8 @@ class ReconciliationHarness:
                 run.completed_at = datetime.now(UTC)
                 run.status = RunStatus.completed
                 await self.journal.complete_run(run_id, 'completed')
-            except asyncio.CancelledError:
-                await self._record_cancelled_run(run, project_id, current_stage_name)
+            except asyncio.CancelledError as e:
+                await self._record_cancelled_run(run, project_id, current_stage_name, e)
                 raise
             except AllAccountsCappedException as e:
                 await self._record_deferred_run(run, project_id, current_stage_name, e)
@@ -3740,13 +3906,18 @@ class ReconciliationHarness:
                 # stage_reports copy captures whatever markers either arm
                 # stamped; the Stage-1-strictly-before-Stage-2 order the pair
                 # fires in is single-sourced on the helper (task 3732).
-                await self._flush_cycle_summaries(
-                    run, run_id, project_id, current_stage_name, cycle_start_time,
-                )
+                if cycle_start_time is not None:
+                    await self._flush_cycle_summaries(
+                        run, run_id, project_id, current_stage_name, cycle_start_time,
+                    )
                 await self._persist_stage_reports_then_gc_config_dir(run)
 
     async def _record_cancelled_run(
-        self, run: ReconciliationRun, project_id: str, current_stage_name: str | None,
+        self,
+        run: ReconciliationRun,
+        project_id: str,
+        current_stage_name: str | None,
+        exc: asyncio.CancelledError,
     ) -> None:
         """Journal a ``run_full_cycle`` cancelled before durable completion:
         failed, with its drained events restored for a later cycle. The caller
@@ -3766,12 +3937,10 @@ class ReconciliationHarness:
         """
         run_id = run.id
         run.status = RunStatus.failed
-        run.stage_reports['_error'] = {
-            'error_type': 'CancelledError',
-            'error_message': 'Run cancelled (timeout or external cancellation)',
-            'failed_stage': current_stage_name,
-            'traceback': '',
-        }
+        run.stage_reports['_error'] = _run_failure_record(
+            exc, failed_stage=current_stage_name,
+            error_message='Run cancelled (timeout or external cancellation)',
+        )
         if await self._end_run_unless_completed(
             run, project_id, current_stage_name,
             lambda: self._journal_failed_and_restore_drained(run_id, project_id),
@@ -3848,12 +4017,7 @@ class ReconciliationHarness:
         failed, with its drained events restored for a later cycle. The caller
         returns the run rather than raising."""
         run.status = RunStatus.failed
-        run.stage_reports['_error'] = {
-            'error_type': 'AllAccountsCappedException',
-            'error_message': str(exc),
-            'failed_stage': current_stage_name,
-            'deferred': True,
-        }
+        run.stage_reports['_error'] = _run_deferral_record(exc, failed_stage=current_stage_name)
         run_id = run.id
         if await self._end_run_unless_completed(
             run, project_id, current_stage_name,
@@ -3941,16 +4105,9 @@ class ReconciliationHarness:
             # so reports must be committed before firing the async task.
             await self.journal.update_run_stage_reports(run_id, run.stage_reports)
 
-            # Task 2278: structural cadence guard for the Stage-2 task_count_snapshot
-            # write — escalates once a confirmed miss has recurred for
-            # TASK_COUNT_SNAPSHOT_MISS_THRESHOLD consecutive full cycles.  Full-cycle
-            # path only (not evaluated from _maybe_remediate); reads the just-persisted
-            # stage report, so this runs after update_run_stage_reports above.
-            await self._maybe_escalate_stale_task_count_snapshot(project_id, run_id, run)
-
             # Async judge review. Fire-and-forget: it outlives this cycle and
-            # is intentionally NOT tracked by _active_runs / recon_busy (which
-            # scopes to the stage pipeline only — see recon_busy_snapshot).
+            # is intentionally NOT tracked by _active_runs / recon_busy (whose
+            # scope is defined at recon_busy_snapshot).
             # Stage reports are already persisted above, so a cycle-aware
             # restart cancelling an in-flight judge here is an accepted
             # trade-off (task 2703 δ) — made non-lossy by the durable
@@ -3976,18 +4133,18 @@ class ReconciliationHarness:
     # ── Shared cycle-summary backstop arms ────────────────────────────
     #
     # _ensure_stage1_cycle_summary and _ensure_stage2_cycle_summary keep their
-    # own (deliberately different) FIRE GATES, but their arm BODIES were
-    # near-verbatim clones; the bodies live here once (task 3732 amendment) so a
-    # fix to either arm cannot be applied to one stage and forgotten on the
-    # other. Each helper may raise — both callers wrap them in the
-    # ``except BaseException`` swallow their own docstrings promise.
+    # own (deliberately different) FIRE GATES, but their write-recovered arm
+    # BODIES were near-verbatim clones; that body lives here once as
+    # _reattempt_cycle_summary_write (task 3732 amendment) so a fix to it
+    # cannot be applied to one stage and forgotten on the other.
+    # _write_degraded_cycle_summary serves Stage 1's arm 1 only. Each helper
+    # may raise — its callers wrap it in the ``except BaseException`` swallow
+    # their own docstrings promise.
     #
     # Concrete log events emitted here, kept greppable despite the f-strings:
     #   reconciliation.stage1_cycle_summary_write_recovered
     #   reconciliation.stage2_cycle_summary_write_recovered
     #   reconciliation.stage1_cycle_summary_backstop_fired
-    #   reconciliation.stage2_cycle_summary_backstop_fired
-    #   reconciliation.stage2_cycle_summary_backstop_row_present
 
     async def _reattempt_cycle_summary_write(
         self,
@@ -4081,11 +4238,11 @@ class ReconciliationHarness:
         run_id: str,
         project_id: str,
         cycle_start_time: datetime,
-        skip_if_row_exists: bool = False,
     ) -> None:
         """Degraded-synth arm: write a zeroed, self-identifying
         ``cycle_summary`` row for a stage that demonstrably ran but whose real
-        numbers are unrecoverable.
+        numbers are unrecoverable. Backs Stage 1's arm 1 in
+        :meth:`_ensure_stage1_cycle_summary`.
 
         The synthesized report is honestly degraded, not fabricated:
         ``llm_calls``/``tokens_used`` are 0 and ``started_at`` is the
@@ -4097,80 +4254,26 @@ class ReconciliationHarness:
         will silently undercount. That stat is the row's non-negotiable
         self-identification.
 
-        *skip_if_row_exists* (task 3732 amendment) makes this a no-op when an
-        authoritative row for the identity already exists. The ledger upsert is
-        last-write-wins on the 5-part identity, so a zeroed synth would
-        otherwise CLOBBER a good row carrying real llm_calls/tokens — strictly
-        worse than doing nothing. Callers whose fire gate already proves no row
-        can exist (Stage 1's arm 1 fires only when the stage raised before its
-        own write) leave it off and skip the read; callers gated only on the
-        SHAPE of the ``stage_reports`` entry (Stage 2's degraded arm, which has
-        no evidence the stage's own write failed) must set it. A read that
-        raises propagates to the caller's swallow, so a ledger fault means no
-        degraded row rather than a possible clobber.
-
-        The read runs INSIDE the ``asyncio.shield`` below, never ahead of it:
-        ``asyncio.shield`` only protects work once its coroutine exists as its
-        own Task, so an unshielded read ahead of the shield would raise
-        ``CancelledError`` on exactly the already-being-cancelled path the
-        shield exists for — landing no row at all, silently, since the
-        caller swallows ``BaseException``. The shield therefore covers the
-        read and the write as one uninterruptible unit; a caller passing
-        *skip_if_row_exists=False* still performs no read at all, shielded or
-        not.
+        The write runs under ``asyncio.shield`` so a second cancellation
+        cannot abort it.
 
         Finally, when the run already carries an ``_error`` record, the arm
         stamps its outcome there as a breadcrumb rather than adding a new
         top-level ``stage_reports`` key — the same place operators already look
         for a failed cycle's diagnosis.
         """
-        # ledger may be None (no ReconLedgerStore wired): there is then no row
-        # to clobber, and the upsert itself is a no-op. Both callers that pass
-        # skip_if_row_exists already gate on the ledger being present, so this
-        # is a type-narrowing belt-and-braces, not a live path.
-        ledger = getattr(self.memory, 'recon_ledger', None)
-
-        async def _read_then_write() -> tuple[bool, bool | None]:
-            """Returns ``(skipped, ledger_written)``. Run as ONE shielded unit
-            (see the call site below) so a second cancellation arriving while
-            the clobber-guard read is in flight cannot separate the read from
-            the write it gates — see the skip_if_row_exists docstring
-            paragraph above.
-            """
-            if skip_if_row_exists and ledger is not None:
-                existing = await ledger.get_by_identity(
-                    project_id,
-                    'cycle_summary',
-                    task_id='',
-                    flag_type=stage_id.value,
-                    run_id=run_id,
-                )
-                if existing is not None:
-                    return True, None
-
-            degraded_report = StageReport(
-                stage=stage_id,
-                # Whole-cycle anchor, not the stage's real start (see docstring).
-                started_at=cycle_start_time,
-                completed_at=datetime.now(UTC),
-                items_flagged=[],
-                stats={f'{stage_prefix}_cycle_summary_degraded_backstop': True},
-                # Zeroed means "unrecoverable", NOT "no work happened" (see docstring).
-                llm_calls=0,
-                tokens_used=0,
-            )
-            return False, await writer(degraded_report)
-
-        # Shielded against a second cancellation arriving mid-read or
-        # mid-write; the read-then-write keeps running to completion in its
-        # own Task even if this method's own task is cancelled again.
-        skipped, ledger_written = await asyncio.shield(_read_then_write())
-        if skipped:
-            logger.info(
-                f'reconciliation.{stage_prefix}_cycle_summary_backstop_row_present',
-                extra={'run_id': run_id, 'project_id': project_id},
-            )
-            return
+        degraded_report = StageReport(
+            stage=stage_id,
+            # Whole-cycle anchor, not the stage's real start (see docstring).
+            started_at=cycle_start_time,
+            completed_at=datetime.now(UTC),
+            items_flagged=[],
+            stats={f'{stage_prefix}_cycle_summary_degraded_backstop': True},
+            # Zeroed means "unrecoverable", NOT "no work happened" (see docstring).
+            llm_calls=0,
+            tokens_used=0,
+        )
+        ledger_written = await asyncio.shield(writer(degraded_report))
         logger.warning(
             f'reconciliation.{stage_prefix}_cycle_summary_backstop_fired',
             extra={
@@ -4208,17 +4311,17 @@ class ReconciliationHarness:
         It exists because the pair's ORDER is load-bearing and must not be able
         to drift between those sites: Stage 1 runs STRICTLY FIRST so a Stage-2
         backstop fault can never starve that pre-existing arm (task 3732). That
-        is the same argument that put the arm BODIES in
-        :meth:`_reattempt_cycle_summary_write` /
-        :meth:`_write_degraded_cycle_summary` — "so a fix to either arm cannot
-        be applied to one stage and forgotten on the other" — applied one level
+        is the same argument that put the shared write-recovered arm body in
+        :meth:`_reattempt_cycle_summary_write` — "so a fix to it cannot be
+        applied to one stage and forgotten on the other" — applied one level
         up, to the sequence itself.
 
-        *anchor* is the cycle-anchor timestamp the degraded-synth paths stamp
-        when a stage's real ``started_at`` is unrecoverable: ``cycle_start_time``
-        on a full cycle, ``run.started_at`` on a remediation pass (that driver
-        has no separate local). *current_stage_name* is read only by Stage 1's
-        arm-1 gate.
+        *anchor* and *current_stage_name* are read only by Stage 1's arm 1:
+        *current_stage_name* by its gate, *anchor* as the cycle-anchor
+        timestamp its degraded synthesis stamps when Stage 1's real
+        ``started_at`` is unrecoverable — ``cycle_start_time`` on a full
+        cycle, ``run.started_at`` on a remediation pass (that driver has no
+        separate local).
 
         Never raises: both callees swallow ``BaseException`` themselves and
         shield their own writes, which is what makes it safe to await unshielded
@@ -4227,9 +4330,7 @@ class ReconciliationHarness:
         await self._ensure_stage1_cycle_summary(
             run, run_id, project_id, current_stage_name, anchor,
         )
-        await self._ensure_stage2_cycle_summary(
-            run, run_id, project_id, anchor,
-        )
+        await self._ensure_stage2_cycle_summary(run, run_id, project_id)
 
     async def _persist_stage_reports_then_gc_config_dir(
         self, run: ReconciliationRun,
@@ -4258,7 +4359,7 @@ class ReconciliationHarness:
                     self.journal.data_dir, run.id,
                     archive_root=recon_archive_root(self.config),
                 )
-            except Exception as gc_err:  # noqa: BLE001
+            except Exception as gc_err:
                 logger.warning(
                     'gc_run_config_dir failed for %s run %s: %r',
                     run.run_type, run.id, gc_err,
@@ -4425,9 +4526,9 @@ class ReconciliationHarness:
                     project_id=project_id,
                 )
             else:
-                # Arm 1 (task 2440): see docstring. No skip_if_row_exists read —
-                # this arm fires only when Stage 1 raised BEFORE its own write,
-                # so no authoritative row can exist to clobber.
+                # Arm 1 (task 2440): see docstring. It fires only when Stage 1
+                # raised BEFORE its own write, so no authoritative row can exist
+                # to clobber.
                 await self._write_degraded_cycle_summary(
                     run,
                     writer,
@@ -4455,151 +4556,99 @@ class ReconciliationHarness:
         run: ReconciliationRun,
         run_id: str,
         project_id: str,
-        cycle_start_time: datetime,
     ) -> None:
-        """Recover a Stage 2 ``cycle_summary`` ledger row for *run_id* when
-        Stage 2 ran but its row did not land (task 3732).
+        """Re-attempt Stage 2's ``cycle_summary`` ledger write for *run_id*
+        when Stage 2 completed but its own in-stage write failed (task 3732).
 
         Stage-2 counterpart of :meth:`_ensure_stage1_cycle_summary`, fired
         from the same :meth:`_flush_cycle_summaries` call pair (both S1→S2→S3
         drivers' ``finally`` blocks, plus task 4186's pre-Stage-3 flush), and
-        deliberately NARROWER than the Stage 1 method in one decisive way:
-        it has no analogue of Stage 1's arm 1 (synthesize a row when the
-        stage produced no report at all). Fabricating a summary for a cycle
-        whose Stage 2 never ran is exactly what this backstop must not do,
-        so BOTH arms are hard-gated on the ``task_knowledge_sync`` key being
-        PRESENT in ``run.stage_reports``.
+        deliberately NARROWER than the Stage 1 method: it has no analogue of
+        Stage 1's arm 1 (synthesize a row when the stage produced no report
+        at all). Fabricating a summary for a cycle whose Stage 2 never ran is
+        exactly what this backstop must not do, so it is hard-gated on a
+        ``StageReport`` being PRESENT under the ``task_knowledge_sync`` key of
+        ``run.stage_reports``. An entry that is not a ``StageReport`` is
+        inert.
 
-        That presence gate is what makes fabrication structurally impossible,
-        and it is exact rather than heuristic: both drivers assign
+        That presence gate is exact rather than heuristic: both drivers assign
         ``run.stage_reports[key] = report`` strictly AFTER ``stage.run()``
-        RETURNS, and :meth:`~fused_memory.reconciliation.stages.base.BaseStage.run`
+        RETURNS its ``StageReport``, and
+        :meth:`~fused_memory.reconciliation.stages.base.BaseStage.run`
         re-raises ``CancelledError`` without returning a partial report — so
         an absent key is proof Stage 2 produced no report, never merely a
-        bookkeeping gap. (``_run_remediation_pass``'s scope-freshness
-        short-circuit returns from inside its ``try:`` block, so its
-        ``finally`` does run on that path; this presence gate keeps the
-        method inert there, since a short-circuited pass runs no stage and
-        records no ``task_knowledge_sync`` key.) A SECOND population the
-        presence gate alone would not exclude — a Stage 2 that started, was
-        recorded, but died before reaching its own write — is excluded by
+        bookkeeping gap. A SECOND population the presence gate alone would
+        not exclude — a Stage 2 that started, was recorded, but died before
+        reaching its own write — is excluded by
         :func:`_stage2_ledger_write_missing` treating an ABSENT
         ``stage2_cycle_summary_ledger_written`` stat as no-fire.
 
-        - **Write-recovered arm** — Stage 2 completed and DID return a real
-          report, but its own in-stage ledger upsert failed transiently
-          (``write_cycle_summary``'s ``ledger.upsert`` caught the failure,
-          logged a WARNING and returned False), leaving the explicit failure
-          signal ``stats['stage2_cycle_summary_ledger_written'] == 0`` (see
-          :func:`_stage2_ledger_write_missing` for the stat/marker
-          predicate). Gated additionally on a ``ReconLedgerStore`` actually
-          being wired (``self.memory.recon_ledger is not None``) — otherwise
-          an intentionally ``recon_ledger_enabled=False`` deployment (whose
-          stat is always 0) would re-fire, and WARNING, every cycle for no
-          reason.
+        It fires when Stage 2's own in-stage ledger upsert failed transiently
+        (``write_cycle_summary``'s ``ledger.upsert`` caught the failure,
+        logged a WARNING and returned False), leaving the explicit failure
+        signal ``stats['stage2_cycle_summary_ledger_written'] == 0`` (see
+        :func:`_stage2_ledger_write_missing` for the stat/marker predicate),
+        and only when a ``ReconLedgerStore`` is actually wired
+        (``self.memory.recon_ledger is not None``) — otherwise an
+        intentionally ``recon_ledger_enabled=False`` deployment (whose stat
+        is always 0) would re-fire, and WARNING, every cycle for no reason.
 
-          It RE-ATTEMPTS ``write_stage2_cycle_summary`` with the REAL Stage 2
-          report (real llm_calls/tokens/stats), not a zeroed synth — the
-          ledger upsert is idempotent (``ON CONFLICT`` on the 5-part
-          identity), so a re-attempt after a transient failure is safe and
-          cannot duplicate. The body is
-          :meth:`_reattempt_cycle_summary_write` (shared with Stage 1's arm 2);
-          read its docstring for the
-          ``stage2_cycle_summary_write_recovered_backstop`` marker discipline
-          — in particular why the writer is handed a marker-stamped COPY while
-          the live report records only the CONFIRMED outcome, and the
-          cancellation-path asymmetry that follows.
-          ``stage2_cycle_summary_ledger_written`` itself is left at its
-          in-stage value of 0 either way — the ledger row's mere EXISTENCE is
-          the authoritative presence signal ``get_cycle_summary_presence``
-          reads, not either stat.
-
-        - **Degraded-synth arm** — the ``task_knowledge_sync`` entry is
-          present but is NOT a ``StageReport``: the plain-dict shape
-          ``run.stage_reports`` (typed ``dict[str, StageReport | dict]``) is
-          allowed to hold. ``journal`` reconstructs ``StageReport(**v)`` only
-          when the stored value ``isinstance(v, dict) and 'stage' in v``, and
-          otherwise keeps the raw dict, so a run whose reports were read back
-          from the journal can carry one (the resume path task 5514 retired
-          was the production route that did). It is the only remaining shape where Stage 2 demonstrably
-          produced a report yet no faithful re-attempt is possible, so it is
-          the one place a synthesized row is honest rather than fabricated.
-
-          Unlike the write-recovered arm it has NO evidence that Stage 2's own
-          write failed — it fires on the SHAPE of the ``stage_reports`` entry
-          alone — and the ledger upsert is last-write-wins on the 5-part
-          identity, so a zeroed synth could otherwise CLOBBER an authoritative
-          row carrying real llm_calls/tokens. It therefore runs with
-          :meth:`_write_degraded_cycle_summary`'s ``skip_if_row_exists``
-          guard: the row is read back first and the write is skipped outright
-          when one already exists. (Stage 1's arm 1 needs no such guard — it
-          fires only when Stage 1 raised BEFORE its own write, so no row can
-          exist to clobber.) Read that method's docstring for the degraded
-          row's contents, the mandatory
-          ``stage2_cycle_summary_degraded_backstop`` self-identification, and
-          the ``_error`` breadcrumb.
-
-        The two arms are mutually exclusive by construction: the first
-        requires a real ``StageReport``, the second requires the entry NOT be
-        one. :func:`_stage2_ledger_write_missing` additionally excludes any
-        report stamped ``stage2_cycle_summary_degraded_backstop``, so even a
-        synthesized row round-tripping back through here cannot be
-        double-processed.
+        It RE-ATTEMPTS ``write_stage2_cycle_summary`` with the REAL Stage 2
+        report (real llm_calls/tokens/stats), not a zeroed synth — the ledger
+        upsert is idempotent (``ON CONFLICT`` on the 5-part identity), so a
+        re-attempt after a transient failure is safe and cannot duplicate.
+        The body is :meth:`_reattempt_cycle_summary_write` (shared with
+        Stage 1's arm 2); read its docstring for the
+        ``stage2_cycle_summary_write_recovered_backstop`` marker discipline —
+        in particular why the writer is handed a marker-stamped COPY while
+        the live report records only the CONFIRMED outcome, and the
+        cancellation-path asymmetry that follows.
+        ``stage2_cycle_summary_ledger_written`` itself is left at its
+        in-stage value of 0 either way — the ledger row's mere EXISTENCE is
+        the authoritative presence signal ``get_cycle_summary_presence``
+        reads, not either stat.
 
         Unlike Stage 1's arm 2, this method applies NO ``RunType.remediation``
         exclusion. Stage 1 excludes remediation because its own ``run()``
         early-returns before its summary write on such a pass, so firing
-        there would fabricate a spurious row. Stage 2 is the exact opposite,
-        and its source says so explicitly (see the cross-reference comment
-        above ``TaskKnowledgeSync.run``'s write: the call "is unconditional —
-        it also fires on remediation passes, not just full cycles. That is
-        intentional, not a missed guard ... Do not 'fix' this to mirror Stage
+        there would fabricate a spurious row. Stage 2 is the exact opposite:
+        its in-stage write is deliberately unconditional on remediation
+        passes too (see the cross-reference comment above
+        ``TaskKnowledgeSync.run``'s write — "Do not 'fix' this to mirror Stage
         1's full-cycle-only gating"). A lost Stage 2 ledger write on a
         remediation pass is therefore a genuine gap this backstop must close,
         so ``remediation`` is derived from the run and forwarded to the write
         — keeping the recovered row's ``payload['remediation']`` identical to
         what the in-stage write would have stamped, which
         ``get_cycle_summary_presence`` reads to disambiguate expected-missing
-        rows. Note this does not weaken the never-fabricate guarantee on that
-        driver either: ``_run_remediation_pass``'s scope-freshness
-        short-circuit returns from inside its ``try:`` block, so its
-        ``finally`` — and therefore this method — does run on that
-        never-ran-any-stage path, but the presence gate keeps this method
-        inert there, since a short-circuited pass records no
-        ``task_knowledge_sync`` key.
+        rows. ``_run_remediation_pass``'s scope-freshness short-circuit
+        returns from inside its ``try:`` block, so its ``finally`` — and
+        therefore this method — does run on that never-ran-any-stage path,
+        but the presence gate keeps this method inert there, since a
+        short-circuited pass records no ``task_knowledge_sync`` key.
 
         Must never raise: awaited unshielded in the ``finally``, immediately
         before ``update_run_stage_reports``, and AFTER
-        :meth:`_ensure_stage1_cycle_summary` (an order now single-sourced on
+        :meth:`_ensure_stage1_cycle_summary` (an order single-sourced on
         :meth:`_flush_cycle_summaries`) so a fault here can never starve that
         pre-existing arm. An exception escaping would replace whatever
         exception is already propagating and skip that persistence call, so
-        the body swallows ``BaseException`` and each write itself runs under
+        the body swallows ``BaseException`` and the write itself runs under
         ``asyncio.shield`` to survive a second cancellation arriving
         mid-write. ``update_run_stage_reports`` itself is now also shielded
         (task 4431), so the persisted copy this guarantee protects actually
         reaches the DB instead of being discarded by a second cancellation
         landing at that next, previously-unshielded await.
         """
-        s2_key = StageId.task_knowledge_sync.value
-        s2_report = run.stage_reports.get(s2_key)
-        if s2_report is None:
-            # Never fabricate a cycle that did not happen.
+        s2_report = run.stage_reports.get(StageId.task_knowledge_sync.value)
+        if not isinstance(s2_report, StageReport):
             return
         if getattr(self.memory, 'recon_ledger', None) is None:
             return
+        if not _stage2_ledger_write_missing(s2_report):
+            return
 
         remediation = run.run_type == RunType.remediation
-        write_recovered = (
-            isinstance(s2_report, StageReport)
-            and _stage2_ledger_write_missing(s2_report)
-        )
-        # Report present but NOT a usable StageReport: Stage 2 demonstrably ran
-        # and produced something, so a row is honest — but its real numbers are
-        # unrecoverable, so the row is degraded rather than re-attempted.
-        degraded = not isinstance(s2_report, StageReport)
-        if not (write_recovered or degraded):
-            return
 
         def writer(report: StageReport) -> Awaitable[bool]:
             # Resolved at call time so a patched module global is honoured.
@@ -4609,30 +4658,14 @@ class ReconciliationHarness:
             )
 
         try:
-            if write_recovered and isinstance(s2_report, StageReport):
-                # See _reattempt_cycle_summary_write for the marker discipline.
-                await self._reattempt_cycle_summary_write(
-                    s2_report,
-                    writer,
-                    stage_prefix='stage2',
-                    run_id=run_id,
-                    project_id=project_id,
-                )
-            else:
-                # skip_if_row_exists, unlike Stage 1's arm 1: this arm fires on
-                # the SHAPE of the stage_reports entry alone, with no evidence
-                # Stage 2's own write failed, so a row may well already exist
-                # and a zeroed synth must never clobber it (see docstring).
-                await self._write_degraded_cycle_summary(
-                    run,
-                    writer,
-                    stage_id=StageId.task_knowledge_sync,
-                    stage_prefix='stage2',
-                    run_id=run_id,
-                    project_id=project_id,
-                    cycle_start_time=cycle_start_time,
-                    skip_if_row_exists=True,
-                )
+            # See _reattempt_cycle_summary_write for the marker discipline.
+            await self._reattempt_cycle_summary_write(
+                s2_report,
+                writer,
+                stage_prefix='stage2',
+                run_id=run_id,
+                project_id=project_id,
+            )
         except BaseException:
             # BaseException (not Exception): also catches a second cancellation
             # and, deliberately, SystemExit/KeyboardInterrupt — this is a single
@@ -4778,106 +4811,6 @@ class ReconciliationHarness:
                 },
             )
             return max(lookback, _INTEGRITY_FINDING_RECURRENCE_THRESHOLD)
-
-    async def _maybe_escalate_stale_task_count_snapshot(
-        self,
-        project_id: str,
-        run_id: str,
-        run: ReconciliationRun,
-    ) -> None:
-        """Escalate a sustained task_count_snapshot write-cadence gap.
-
-        Reads *run*'s Stage-2 freshness stat
-        (``task_count_snapshot_mem0_written``, already computed by
-        ``TaskKnowledgeSync.run()``'s post-flight check); only a CONFIRMED
-        current miss (``False`` — not a fresh write and not an
-        inconclusive/unknown check) is eligible to escalate.  A read-only
-        alias for the pre-task-3045 stat spelling was retired in task 3488,
-        once measurement confirmed no journal row inside the lookback window
-        below could still change the computed streak; a pre-rename row now
-        reads as unknown, which stops the streak rather than extending it.
-        The prior consecutive-miss streak is recomputed each call from
-        ``journal.get_recent_runs`` — mirroring ``_finding_persistence_count``'s
-        journal-recompute pattern — rather than a stored counter, so it
-        naturally resets on any successful write and survives a harness
-        restart with no new schema.
-
-        Prior runs are filtered to full-cycle COMPLETED runs only (mirrors the
-        completed filter in ``_get_prior_s3_findings``): a remediation/targeted
-        run neither counts toward nor resets the streak (the snapshot is a
-        full-cycle Stage-2 final action, so those runs' own stat reflects their
-        own window, not a genuine gap), and a failed full run is skipped so the
-        streak bridges across it to the next completed one.
-
-        Escalates category 'recon_stale_task_count_snapshot' (info severity,
-        deduped via ``_RECON_DEDUP_CONFIG.infra_dedupe_categories`` on the
-        stable per-project ``build_stale_snapshot_finding`` identity) once the
-        streak reaches ``TASK_COUNT_SNAPSHOT_MISS_THRESHOLD``.  Skipped
-        entirely for projects where ``is_snapshot_write_blocked`` — a missing
-        snapshot there is correct-by-design, not a gap. That check runs
-        FIRST, before the current-stat read or the ``journal.get_recent_runs``
-        call, so a blocked project incurs no per-cycle journal query or
-        streak recompute (amendment round: reviewer finding, efficiency).
-
-        Fails open — never raises — mirroring ``_get_prior_s3_findings`` /
-        ``_check_graphiti_queue_health``, so a journal hiccup never aborts a
-        reconciliation cycle.  Wired into ``run_full_cycle`` only, after the
-        Stage-2 report is persisted — NOT evaluated during remediation passes.
-
-        Task 2278.
-        """
-        if not HAS_ESCALATION:
-            return
-        try:
-            if is_snapshot_write_blocked(project_id):
-                return
-            current = extract_snapshot_written(run.stage_reports.get('task_knowledge_sync'))
-            if current is not False:
-                return
-            recent = await self.journal.get_recent_runs(
-                project_id, limit=max(20, TASK_COUNT_SNAPSHOT_MISS_THRESHOLD * 4),
-            )
-            prior_runs = [
-                r for r in recent
-                if getattr(r, 'id', None) != run_id
-                and str(getattr(r, 'run_type', '')) == RunType.full
-                and str(getattr(r, 'status', '')) == 'completed'
-            ]
-            # Defensive re-sort: get_recent_runs already orders by started_at DESC,
-            # but the filtered subset's ordering is re-asserted here rather than
-            # assumed, since compute_snapshot_miss_streak depends on most-recent-first.
-            prior_runs.sort(
-                key=lambda r: getattr(r, 'started_at', None) or datetime.min.replace(tzinfo=UTC),
-                reverse=True,
-            )
-            prior_flags = [
-                extract_snapshot_written(r.stage_reports.get('task_knowledge_sync'))
-                for r in prior_runs
-            ]
-            result = evaluate_snapshot_cadence(
-                current, prior_flags, blocked=is_snapshot_write_blocked(project_id),
-            )
-            if result['escalate']:
-                self._escalate(
-                    TASK_COUNT_SNAPSHOT_ESCALATION_CATEGORY,
-                    run_id,
-                    summary=(
-                        f'task_count_snapshot stale for {result["streak"]} consecutive '
-                        f'full cycles (project {project_id})'
-                    ),
-                    detail=(
-                        'Reconciliation Stage 2 has not confirmed a fresh '
-                        'task_count_snapshot Mem0 write within the run window for '
-                        f'{result["streak"]} consecutive completed full reconciliation '
-                        f'cycles for project {project_id!r}.'
-                    ),
-                    finding=build_stale_snapshot_finding(project_id),
-                )
-        except Exception as e:
-            logger.warning(
-                'reconciliation.stale_task_count_snapshot_check_failed',
-                extra={'project_id': project_id, 'run_id': run_id, 'error': str(e)},
-            )
 
     def _log_non_actionable_finding(
         self,
@@ -5459,7 +5392,7 @@ class ReconciliationHarness:
             #
             # Task 2964: `_tasks_snapshot_at` is the instant the per-task snapshot
             # below (task_by_id, and therefore every heartbeat_at it carries) was
-            # read. It is threaded into corroboration_for_task ONLY to age-check
+            # read. It is threaded into corroboration_verdict ONLY to age-check
             # that snapshot's own heartbeat_at against DEFAULT_CLAIMANT_HEARTBEAT_TTL, so it
             # must be the snapshot's clock, not the clock at the moment the gate
             # runs: the gate fires AFTER the focused S1→S2→S3 stages, i.e. after
@@ -5498,8 +5431,9 @@ class ReconciliationHarness:
             # worktree/branch of their own — routed to DeterministicRunner) do too —
             # which status alone cannot express since 'blocked' is deliberately not in
             # ORCH_LIVE_INELIGIBLE_STATUSES (a normal blocked task may legitimately
-            # auto-unblock mid-pipeline). remediation_tree is always a valid
-            # FilteredTaskTree (degrades to empty on fetch failure), so this is safe.
+            # auto-unblock mid-pipeline). A failed fetch yields a tree carrying an
+            # unavailable_reason and no tasks; available_tree maps it to None, and
+            # the map is then empty.
             #
             # Task 2964 consolidated the former parallel status_by_id/task_kind_by_id
             # scalar maps into this one: the gate now also needs `metadata` (for
@@ -5517,12 +5451,18 @@ class ReconciliationHarness:
             # so status/task_kind/pure_gate/corroborated all degrade to the pre-2031
             # status-blind, fail-safe-toward-live values for that one id, not a new
             # failure mode.
+            fetched_remediation_tree = available_tree(remediation_tree)
+            remediation_tasks: list[dict] = (
+                []
+                if fetched_remediation_tree is None
+                else [
+                    *fetched_remediation_tree.active_tasks,
+                    *fetched_remediation_tree.done_tasks,
+                    *fetched_remediation_tree.cancelled_tasks,
+                ]
+            )
             task_by_id: dict[str, dict] = {}
-            for t in (
-                list(remediation_tree.active_tasks)
-                + list(remediation_tree.done_tasks)
-                + list(remediation_tree.cancelled_tasks)
-            ):
+            for t in remediation_tasks:
                 if not isinstance(t, dict) or t.get('id') is None:
                     continue
                 task_by_id[str(t.get('id'))] = t
@@ -5654,6 +5594,9 @@ class ReconciliationHarness:
             reports = []
             for stage in stages:
                 current_stage_name = stage.stage_id.value
+                self._active_runs.enter_stage(
+                    parent_run_id, current_stage_name, stage_run_id=run_id,
+                )
 
                 # Task 4186 — pre-Stage-3 cycle_summary flush, the very same
                 # call run_full_cycle makes (see the long WHY comment there);
@@ -5772,28 +5715,11 @@ class ReconciliationHarness:
                 # renderer's identical hoist (render_live_workflow_section in
                 # reconciliation/live_workflow_section.py) is safe at the top of
                 # its call only because its read-to-use gap is microseconds; this
-                # one's is not, so the read moves to the use.
-                #
-                # Both are constant for this project_root over the gate loop below,
-                # and both are wrapped fail-safe → None: a None simply means that
-                # corroborating signal cannot fire (corroboration_for_task tolerates
-                # None inputs and never raises on them), which leaves the verdict
-                # biased toward "not corroborated" — the direction that lets a
-                # stranded escalation through only when nothing at all vouches for
-                # the task. read_scheduler_state already returns
-                # SchedulerStateSnapshot.empty() for an absent/invalid file;
-                # orchestrator_started_at returns None for an absent or
-                # unparseable lock.
-                try:
-                    _sched_state: SchedulerStateSnapshot | None = read_scheduler_state(
-                        Path(project_root)
-                    )
-                except Exception:
-                    _sched_state = None
-                try:
-                    _orch_started: datetime | None = orchestrator_started_at(project_root)
-                except Exception:
-                    _orch_started = None
+                # one's is not, so the read moves to the use. It is file I/O, so
+                # it runs off the event loop like the renderer's and Gate 2's.
+                _corroboration_inputs = await asyncio.to_thread(
+                    read_corroboration_inputs, project_root,
+                )
 
                 # Task 3778: hoist the whole-repo `git worktree list --porcelain`
                 # out of the cited-task fan-out below, the same way
@@ -5812,57 +5738,37 @@ class ReconciliationHarness:
                 # tasks). A known-empty repo arrives as {'worktree_index': {}}.
                 _index_kwargs: dict = await worktree_index_kwargs(project_root)
 
-                async def _task_is_live(tid: str) -> bool:
+                async def _task_liveness(tid: str) -> TaskLiveness:
                     """Is task *tid* covered by a live workflow right now?
 
-                    Extracted verbatim (task 4821) from the per-cited-task body
-                    of the live-workflow gate below so a SECOND consumer — the
-                    routed-filing gate on the escalate branch — asks the exact
-                    same question of the exact same inputs.  A re-implementation
-                    would be free to drift; a shared helper cannot.
+                    Shared (task 4821) by the cited-task gate and the
+                    routed-target gate below, so both ask the same question of
+                    the same pass-local, loop-constant inputs (`task_by_id`,
+                    `_tasks_snapshot_at`, `_corroboration_inputs`,
+                    `_index_kwargs`).
 
-                    Closes over the five pass-local, loop-constant inputs
-                    (`task_by_id`, `_tasks_snapshot_at`, `_sched_state`,
-                    `_orch_started`, `_index_kwargs`) plus `project_root`, so
-                    the caller supplies only the task id.
-
-                    Fail-safe direction is UNCHANGED from the inline version it
-                    replaces: a corroboration error leaves the gate inert
-                    (`corroborated=None`), and a detector error is treated as
-                    NOT live — biasing toward escalating rather than toward
-                    silencing a genuine stranded-work escalation.
+                    LIVE suppresses an escalation here, so a probe that could
+                    not run must never answer LIVE (task 5370): see
+                    live_workflow_detector.py::corroboration_verdict.
                     """
                     _task = task_by_id.get(tid)
                     _metadata = _task.get('metadata') if _task else None
                     _status = _task.get('status') if _task else None
-                    # In-progress-only, mirroring the renderer's
-                    # `task.get('status') == 'in-progress'` guard so all
-                    # three consumers gate corroboration identically.
-                    corroborated: bool | None = None
-                    if _status == 'in-progress' and _task is not None:
-                        try:
-                            corroborated = corroboration_for_task(
-                                _task, tid,
-                                # The snapshot's own clock, NOT now() — see
-                                # the _tasks_snapshot_at comment above: the
-                                # heartbeat being aged came from that same
-                                # read, and the 10-minute TTL is comparable
-                                # to a remediation pass.
-                                now=_tasks_snapshot_at,
-                                scheduler_state=_sched_state,
-                                orchestrator_started_at=_orch_started,
-                            )
-                        except Exception as _corr_exc:
-                            logger.debug(
-                                'corroboration_for_task error for task %s; '
-                                'leaving the gate inert: %s',
-                                tid, _corr_exc,
-                            )
+                    verdict = corroboration_verdict(
+                        _task, tid,
+                        status=_status,
+                        # The snapshot's own clock, NOT now() — see the
+                        # _tasks_snapshot_at comment above: the heartbeat
+                        # being aged came from that same read, and the
+                        # 10-minute TTL is comparable to a remediation pass.
+                        now=_tasks_snapshot_at,
+                        inputs=_corroboration_inputs,
+                    )
                     try:
                         # Awaited (task 3778): the detector's three git
                         # probes are async now, so this gate no longer
                         # blocks the loop this pass runs on.
-                        return bool(await is_workflow_live_for_task(
+                        live = await is_workflow_live_for_task(
                             tid, project_root,
                             status=_status,
                             **_index_kwargs,
@@ -5874,32 +5780,34 @@ class ReconciliationHarness:
                             # pure gate). is_pure_gate_metadata's own
                             # non-Mapping -> False contract is the guard,
                             # so an absent or malformed blob degrades
-                            # toward live with no extra check here. This
-                            # completes the input parity: this consumer,
-                            # recon_write_policy Gate 2 and
-                            # render_live_workflow_section now all pass
-                            # the identical status/task_kind/pure_gate/
-                            # corroborated tuple — the invariant task 2964
-                            # exists to establish.
+                            # toward live with no extra check here.
                             pure_gate=is_pure_gate_metadata(_metadata),
-                            corroborated=corroborated,
-                        ))
-                    except Exception as _det_exc:
-                        logger.debug(
-                            'live_workflow_detector error for task %s; treating as not-live: %s',
-                            tid, _det_exc,
+                            corroborated=verdict.detector_input(live_is_protective=False),
+                            max_worktree_age_hours=(
+                                self.config.live_workflow_max_worktree_age_hours
+                            ),
                         )
-                        return False
+                    except Exception:
+                        logger.warning(
+                            'live_workflow_detector failed for task %s; liveness unknown',
+                            tid, exc_info=True,
+                        )
+                        return TaskLiveness.UNKNOWN
+                    if live:
+                        return TaskLiveness.LIVE
+                    if verdict is Corroboration.UNKNOWN:
+                        return TaskLiveness.UNKNOWN
+                    return TaskLiveness.NOT_LIVE
 
                 # Task 5550: liveness is loop-constant per task id here, like
-                # `_sched_state` above, so each id's git probes run once per pass.
-                _live_by_task: dict[str, bool] = {}
+                # `_corroboration_inputs` above, so each id's git probes run once per pass.
+                _liveness_by_task: dict[str, TaskLiveness] = {}
 
-                async def _task_is_live_memoised(tid: str) -> bool:
-                    """`_task_is_live`, asked once per id per pass."""
-                    if tid not in _live_by_task:
-                        _live_by_task[tid] = await _task_is_live(tid)
-                    return _live_by_task[tid]
+                async def _task_liveness_memoised(tid: str) -> TaskLiveness:
+                    """`_task_liveness`, asked once per id per pass."""
+                    if tid not in _liveness_by_task:
+                        _liveness_by_task[tid] = await _task_liveness(tid)
+                    return _liveness_by_task[tid]
 
                 for finding in actionable_remaining:
                     persistence = await self._finding_persistence_count(project_id, finding)
@@ -5909,8 +5817,9 @@ class ReconciliationHarness:
                         # orchestrator), suppress this cycle's escalation with an INFO log.
                         # The finding keeps recurring and will escalate after the workflow
                         # finishes — so genuine stranded cases (all signals False) still
-                        # escalate.  Guard detector errors as not-live (fail toward escalating
-                        # rather than toward silencing a genuine stranded-work escalation).
+                        # escalate.  Only a LIVE verdict suppresses: a probe that failed is
+                        # UNKNOWN, which escalates rather than silencing a genuine
+                        # stranded-work escalation.
                         # Task 2031: cited tasks in a never-dispatched status
                         # (deferred/done/cancelled, via task_by_id above) drop the
                         # project-wide orchestrator_live signal, so a deferred task stuck
@@ -5938,14 +5847,12 @@ class ReconciliationHarness:
                         # with no recent commit. Post-2963 the renderer downgrades
                         # that to indeterminate and drops the task, while this gate
                         # still read it as live and silenced the stranded-work
-                        # escalation indefinitely. The fail-safe direction here is
-                        # UNCHANGED: any assembly error, a non-in-progress status,
-                        # or an absent task_by_id entry all leave corroborated=None,
-                        # the detector's gate stays inert, and the escalation is
-                        # still suppressed — this is never a new silencing path.
-                        # Only an explicit corroborated=False (nothing at all
-                        # vouches for the task) now lets a stranded escalation
-                        # through.
+                        # escalation indefinitely. A non-in-progress status or an
+                        # absent task_by_id entry leaves corroborated=None and the
+                        # detector's gate inert. A corroboration that could not be
+                        # computed is passed as False, so it cannot suppress
+                        # (task 5370); the escalation then lists the task under
+                        # LIVENESS_UNKNOWN_DETAIL_KEY.
                         affected_ids = _derive_affected_ids(finding)
                         # For liveness, iterate only cited task ids.
                         # _derive_affected_ids mixes in entity canonical_names,
@@ -5959,10 +5866,14 @@ class ReconciliationHarness:
                             if isinstance(c, dict) and 'task_id' in c
                         ]
                         any_live = False
+                        liveness_unknown: set[str] = set()
                         for tid in cited_task_ids:
-                            if await _task_is_live_memoised(tid):
+                            liveness = await _task_liveness_memoised(tid)
+                            if liveness is TaskLiveness.LIVE:
                                 any_live = True
                                 break
+                            if liveness is TaskLiveness.UNKNOWN:
+                                liveness_unknown.add(tid)
                         if any_live:
                             logger.info(
                                 'reconciliation.integrity_escalation_suppressed_live_workflow',
@@ -5975,15 +5886,26 @@ class ReconciliationHarness:
                                 },
                             )
                         else:
+                            escalation_detail = {
+                                **finding,
+                                'persistence': persistence,
+                                **liveness_unknown_detail(liveness_unknown),
+                            }
+                            if liveness_unknown:
+                                logger.warning(
+                                    'reconciliation.integrity_escalation_liveness_unknown',
+                                    extra={
+                                        'project_id': project_id,
+                                        'run_id': run_id,
+                                        'task_ids': sorted(liveness_unknown),
+                                    },
+                                )
                             self._escalate(
                                 _RECON_INTEGRITY_ISSUE_CATEGORY,
                                 run_id,
                                 f'Persistently unresolved after remediation '
                                 f'({persistence} cycles): {finding.get("description", "?")}',
-                                detail=json.dumps(
-                                    {**finding, 'persistence': persistence},
-                                    default=str,
-                                ),
+                                detail=json.dumps(escalation_detail, default=str),
                                 finding=finding,
                                 resolved_fps=resolved_fps,
                             )
@@ -6021,7 +5943,7 @@ class ReconciliationHarness:
                             # named task has live work in flight.  Gate the
                             # resolved target explicitly, skipping the recheck
                             # when it is already a cited id (the loop above just
-                            # proved that one not-live, and a recheck would spend
+                            # proved that one not LIVE, and a recheck would spend
                             # git subprocess calls to re-derive the same answer).
                             #
                             # The `_escalate` gate above is deliberately NOT
@@ -6062,9 +5984,10 @@ class ReconciliationHarness:
                                 #
                                 # `task_by_id and ...` is load-bearing, and is
                                 # the ONE place this gate deliberately fails
-                                # OPEN.  `_fetch_filtered_task_tree` degrades to
-                                # an EMPTY tree whenever taskmaster is disabled
-                                # or the fetch fails, and an empty map is not
+                                # OPEN.  `_fetch_filtered_task_tree` returns a
+                                # tree carrying an unavailable_reason and no
+                                # tasks whenever taskmaster is disabled or the
+                                # fetch fails, so the map is empty, and that is not
                                 # evidence that a task is absent — it is evidence
                                 # that we do not know.  Treating "no tree" as
                                 # "no such task" would silently switch this whole
@@ -6101,7 +6024,8 @@ class ReconciliationHarness:
                                 )
                             elif (
                                 routed_task_id not in cited_task_ids
-                                and await _task_is_live_memoised(routed_task_id)
+                                and await _task_liveness_memoised(routed_task_id)
+                                is TaskLiveness.LIVE
                             ):
                                 logger.info(
                                     'reconciliation.integrity_escalation_suppressed_live_workflow_routed_target',
@@ -6118,9 +6042,17 @@ class ReconciliationHarness:
                                 # per DISTINCT persistent finding per task, and
                                 # none filed behind an open routed L1 — see
                                 # `finding_task_escalation.py::routed_record_covers_finding`.
+                                # Memoised: the cited loop or the gate above
+                                # has already probed this id.
+                                routed_liveness = await _task_liveness_memoised(
+                                    routed_task_id
+                                )
                                 self._file_finding_task_escalation(
                                     project_id, run_id, finding, persistence,
                                     task_id=routed_task_id,
+                                    liveness_unknown=(
+                                        routed_liveness is TaskLiveness.UNKNOWN
+                                    ),
                                 )
                     else:
                         logger.info(
@@ -6163,12 +6095,7 @@ class ReconciliationHarness:
             raise
         except AllAccountsCappedException as e:
             run.status = RunStatus.failed
-            run.stage_reports['_error'] = {
-                'error_type': 'AllAccountsCappedException',
-                'error_message': str(e),
-                'failed_stage': current_stage_name,
-                'deferred': True,
-            }
+            run.stage_reports['_error'] = _run_deferral_record(e, failed_stage=current_stage_name)
             await self.journal.complete_run(run_id, 'failed')
             # Do NOT re-raise — parent run already completed
             # Do NOT restore events — there are none (remediation has no drained events)
@@ -6219,6 +6146,12 @@ class ReconciliationHarness:
             await self._flush_cycle_summaries(
                 run, run_id, project_id, current_stage_name, run.started_at,
             )
+            # Hand the parent's entry back before the GC deletes this run's
+            # transcripts, so the cycle's tail ages from this pass's end.
+            if current_stage_name is not None:
+                self._active_runs.enter_stage(
+                    parent_run_id, current_stage_name, stage_run_id=parent_run_id,
+                )
             await self._persist_stage_reports_then_gc_config_dir(run)
 
 
@@ -6266,9 +6199,11 @@ class BacklogIterator:
         events that fit.  Stops when no events remain before the cutoff.
 
         The whole invocation is bounded by cycle_timeout_seconds under the
-        injected ``iteration_deadline`` (task 2040).  On that deadline the
-        in-flight run's events are restored unless it completed, and
-        TimeoutError propagates to the caller's log (task 6453).
+        injected ``iteration_deadline`` (task 2040).  Each chunk and the final
+        consolidation restore their own events on any raise
+        (``restore_on_raise``), so on the deadline the in-flight run's events
+        come back unless it completed, and TimeoutError propagates to the
+        caller's log (tasks 6453, 6695).
         """
         from fused_memory.reconciliation.context_assembler import ContextAssembler
 
@@ -6289,131 +6224,122 @@ class BacklogIterator:
             taskmaster=self.harness.taskmaster,
             config=self.config,
             project_root=scope.project_root,
+            known_projects=self.harness.known_projects,
         )
 
-        in_flight_run_id: str | None = None
-        try:
-            async with self._iteration_deadline(self.config.cycle_timeout_seconds):
-                watermark = await self.journal.get_watermark(project_id)
-
-                chunk_num = 0
-                start = self.time_provider()
-                yielded = False
-                while True:
-                    # Cumulative between-chunks budget (task 2040): once at least one
-                    # chunk has completed and the wall-clock budget is exhausted,
-                    # stop launching new chunks and leave the remainder buffered.
-                    # The per-project lock releases via _project_loop's finally, so
-                    # the next cycle / trigger_reconciliation keeps draining instead
-                    # of one iteration holding the lock forever.
-                    if (
-                        chunk_num > 0
-                        and self.time_provider() - start
-                        >= self.config.backlog_iteration_budget_seconds
-                    ):
-                        stats = await self.buffer.get_buffer_stats(project_id)
-                        logger.info(
-                            'reconciliation.backlog_iteration_yielded',
-                            extra={
-                                'project_id': project_id,
-                                'chunks_processed': chunk_num,
-                                'events_remaining': stats.get('size', 0),
-                            },
-                        )
-                        yielded = True
-                        break
-
-                    # Peek at up to 1000 events (far more than a single budget can hold)
-                    peeked = await self.buffer.peek_buffered(
-                        project_id, limit=1000, before=cutoff,
+        async with self._iteration_deadline(self.config.cycle_timeout_seconds):
+            chunk_num = 0
+            start = self.time_provider()
+            yielded = False
+            while True:
+                # Cumulative between-chunks budget (task 2040): once at least one
+                # chunk has completed and the wall-clock budget is exhausted,
+                # stop launching new chunks and leave the remainder buffered.
+                # The per-project lock releases via _project_loop's finally, so
+                # the next cycle / trigger_reconciliation keeps draining instead
+                # of one iteration holding the lock forever.
+                if (
+                    chunk_num > 0
+                    and self.time_provider() - start
+                    >= self.config.backlog_iteration_budget_seconds
+                ):
+                    stats = await self.buffer.get_buffer_stats(project_id)
+                    logger.info(
+                        'reconciliation.backlog_iteration_yielded',
+                        extra={
+                            'project_id': project_id,
+                            'chunks_processed': chunk_num,
+                            'events_remaining': stats.get('size', 0),
+                        },
                     )
-                    if not peeked:
-                        break
+                    yielded = True
+                    break
+                if await self.harness.reserve_steps_aside(
+                    project_id, site=StepAsideSite.BACKLOG_CHUNK,
+                ):
+                    yielded = True
+                    break
 
-                    # Assemble token-budgeted payload
-                    assembled = await assembler.assemble(peeked, watermark, project_id)
-                    if not assembled.events:
-                        break
-
-                    chunk_num += 1
-                    in_flight_run_id = str(uuid4())
-                    if not await self._run_chunk(
-                        project_id, chunk_num, assembled, in_flight_run_id, opus_tier,
-                    ):
-                        return  # Stop iteration on failure
-                    in_flight_run_id = None
-
-                # Final consolidation pass — skipped when the loop yielded on the
-                # cumulative budget (task 2040): the remaining backlog stays
-                # buffered for the next cycle instead of forcing an extra
-                # consolidation cycle past the budget.
-                if chunk_num > 0 and not yielded:
-                    in_flight_run_id = str(uuid4())
-                    await self._run_final_consolidation(project_id, in_flight_run_id, opus_tier)
-                    in_flight_run_id = None
-        except TimeoutError:
-            if in_flight_run_id is not None:
-                await restore_unless_completed_best_effort(
-                    self.journal, self.buffer, project_id, in_flight_run_id,
+                # Peek at up to 1000 events (far more than a single budget can hold)
+                peeked = await self.buffer.peek_buffered(
+                    project_id, limit=1000, before=cutoff,
                 )
-            raise
+                if not peeked:
+                    break
+
+                # Assemble token-budgeted payload
+                assembled = await assembler.assemble(peeked, project_id)
+                if not assembled.events:
+                    break
+
+                chunk_num += 1
+                if not await self._run_chunk(project_id, chunk_num, assembled, opus_tier):
+                    return  # Stop iteration on failure
+
+            # Final consolidation pass — skipped when the loop yielded on the
+            # cumulative budget (task 2040) or on a reserve refusal (task 10432):
+            # the remaining backlog stays buffered for the next cycle instead of
+            # forcing an extra consolidation cycle.
+            if chunk_num > 0 and not yielded:
+                await self._run_final_consolidation(project_id, opus_tier)
 
     async def _run_chunk(
         self,
         project_id: str,
         chunk_num: int,
         assembled: AssembledPayload,
-        run_id: str,
         tier: TierConfig,
     ) -> bool:
-        """Drain and process one chunk as run *run_id*; False when it failed,
-        its own events restored, and iteration must stop."""
+        """Drain and process one chunk as its own run; False when it failed
+        and iteration must stop. A failure is escalated before its events are
+        restored, so a deadline expiring during the restore cannot suppress the
+        escalation; on any raise, cancellation included, the chunk's own events
+        are restored."""
+        run_id = str(uuid4())
         chunk_id = str(uuid4())
         try:
-            await self.buffer.drain_by_ids(
-                project_id, [e.id for e in assembled.events], run_id=run_id,
-            )
-            await self.journal.record_chunk_boundary(
-                project_id, chunk_id, len(assembled.events),
-            )
+            async with restore_on_raise(self.journal, self.buffer, project_id, run_id):
+                try:
+                    await self.buffer.drain_by_ids(
+                        project_id, [e.id for e in assembled.events], run_id=run_id,
+                    )
+                    await self.journal.record_chunk_boundary(
+                        project_id, chunk_id, len(assembled.events),
+                    )
 
-            logger.info(
-                f'Backlog chunk {chunk_num}: processing {len(assembled.events)} events '
-                f'({assembled.total_tokens} tokens, {len(assembled.context_items)} context items, '
-                f'{assembled.events_remaining} remaining) for {project_id}'
-            )
+                    logger.info(
+                        f'Backlog chunk {chunk_num}: processing {len(assembled.events)} events '
+                        f'({assembled.total_tokens} tokens, {len(assembled.context_items)} context items, '
+                        f'{assembled.events_remaining} remaining) for {project_id}'
+                    )
 
-            await self.harness.run_full_cycle(
-                project_id, f'backlog_chunk:{chunk_num}:{len(assembled.events)}',
-                tier=tier,
-                events=assembled.events,
-                assembled_payload=assembled,
-                run_id=run_id,
-            )
-        except Exception as e:
-            logger.error(f'Backlog chunk {chunk_num} failed: {e}')
-            self.harness._escalate(
-                'recon_backlog_overflow', chunk_id,
-                f'Backlog chunk {chunk_num} failed, stopping iteration: {e}',
-            )
-            await restore_unless_completed_best_effort(
-                self.journal, self.buffer, project_id, run_id,
-            )
+                    await self.harness.run_full_cycle(
+                        project_id, f'backlog_chunk:{chunk_num}:{len(assembled.events)}',
+                        tier=tier,
+                        events=assembled.events,
+                        assembled_payload=assembled,
+                        run_id=run_id,
+                    )
+                except Exception as e:
+                    logger.error(f'Backlog chunk {chunk_num} failed: {e}')
+                    self.harness._escalate(
+                        'recon_backlog_overflow', chunk_id,
+                        f'Backlog chunk {chunk_num} failed, stopping iteration: {e}',
+                    )
+                    raise
+        except Exception:
             return False
         return True
 
-    async def _run_final_consolidation(
-        self, project_id: str, run_id: str, tier: TierConfig,
-    ) -> None:
-        """One consolidation cycle after the chunks, as run *run_id*; on
-        failure its own events are restored."""
+    async def _run_final_consolidation(self, project_id: str, tier: TierConfig) -> None:
+        """One consolidation cycle after the chunks, as its own run; on any
+        raise, cancellation included, its own events are restored first."""
         logger.info(f'Backlog final consolidation for {project_id}')
+        run_id = str(uuid4())
         try:
-            await self.harness.run_full_cycle(
-                project_id, 'backlog_final_consolidation', tier=tier, run_id=run_id,
-            )
+            async with restore_on_raise(self.journal, self.buffer, project_id, run_id):
+                await self.harness.run_full_cycle(
+                    project_id, 'backlog_final_consolidation', tier=tier, run_id=run_id,
+                )
         except Exception as e:
             logger.error(f'Backlog final consolidation failed: {e}')
-            await restore_unless_completed_best_effort(
-                self.journal, self.buffer, project_id, run_id,
-            )

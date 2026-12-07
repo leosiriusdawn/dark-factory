@@ -61,6 +61,8 @@ from pathlib import Path
 import pytest
 from _fm_helpers import load_script_module
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'sweep_toolcall_xml_leak.py'
 
 # Mirrors fused-memory/tests/conftest.py:54 rather than inventing a second

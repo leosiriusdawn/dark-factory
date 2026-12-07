@@ -51,6 +51,8 @@ from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.middleware.ticket_store import TicketStore
 from fused_memory.reconciliation.event_buffer import EventBuffer
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 PROJECT_ID = 'p'
 PROJECT_ROOT = '/x'
 

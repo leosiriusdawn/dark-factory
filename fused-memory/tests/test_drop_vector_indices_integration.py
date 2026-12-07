@@ -37,8 +37,9 @@ barriers, load-bearing rather than defensive.
 The window itself is UNCHANGED, and ``TestDropRebuildWindow`` below still pins
 it; what task 4777 changed is that production no longer walks into it.
 ``fused_memory/backends/graphiti_client.py::GraphitiBackend.drop_vector_indices``
-now reads the catalog through ``GraphitiBackend._await_index_catalog_settled``,
-the production-side barrier, so even a back-to-back second call settles before
+now reads the catalog through
+``fused_memory/backends/falkor_indices.py::await_index_catalog_settled``, the
+production-side barrier, so even a back-to-back second call settles before
 it reads — ``test_a_back_to_back_second_run_settles_without_a_test_side_barrier``
 is the live proof.
 
@@ -58,16 +59,15 @@ import time
 
 import pytest
 import pytest_asyncio
-from _fm_helpers import (
+from _fm_falkor_live import (
     FALKOR_HOST,
     FALKOR_PORT,
     IndexHeaderError,
     await_index_operational,
     falkor_skipif,
-    poll_until,
-    retry_until_observed,
     unique_graph_name,
 )
+from _fm_polling import poll_until, retry_until_observed
 from falkordb.asyncio import FalkorDB
 
 from fused_memory.backends.graphiti_client import GraphitiBackend, _MultiTenantFalkorDriver
@@ -197,12 +197,15 @@ class TestDropVectorIndicesLive:
     async def test_drops_both_vector_indices_and_spares_the_range_index(
         self, mock_config, live_vector_graph,
     ):
-        backend = GraphitiBackend(mock_config)
         # HAZARD: inject the driver and never call initialize() —
         # FalkorDriver.__init__ fire-and-forgets build_indices_and_constraints(),
         # and the absence of indices on real graphs is esc-3375-1's protected
         # evidence.  This graph is a unique_graph_name throwaway either way.
-        backend._driver = _MultiTenantFalkorDriver(host=FALKOR_HOST, port=FALKOR_PORT)
+        backend = GraphitiBackend.with_driver(
+            mock_config,
+            _MultiTenantFalkorDriver(host=FALKOR_HOST, port=FALKOR_PORT),
+            registered_graph_ids=(),
+        )
         try:
             before = await backend.list_indices(group_id=TEST_GRAPH)
             assert _vector_properties(before) == {
@@ -253,8 +256,11 @@ class TestDropVectorIndicesLive:
         index(es)" must mean the graph really has none, which it did not before
         task 3769.
         """
-        backend = GraphitiBackend(mock_config)
-        backend._driver = _MultiTenantFalkorDriver(host=FALKOR_HOST, port=FALKOR_PORT)
+        backend = GraphitiBackend.with_driver(
+            mock_config,
+            _MultiTenantFalkorDriver(host=FALKOR_HOST, port=FALKOR_PORT),
+            registered_graph_ids=(),
+        )
         try:
             first = await backend.drop_vector_indices(group_id=TEST_GRAPH)
             assert len(first) == 2
@@ -267,8 +273,9 @@ class TestDropVectorIndicesLive:
             #   redis.exceptions.ResponseError: Unable to drop index on
             #   :Entity(name_embedding): no such index.
             # As of task 4777, drop_vector_indices() opens with
-            # _await_index_catalog_settled() rather than a bare list_indices(),
-            # so pass 2 settles the catalog for itself before reading it and
+            # falkor_indices.await_index_catalog_settled() rather than a bare
+            # list_indices(), so pass 2 settles the catalog for itself before
+            # reading it and
             # cannot see the stale Entity{name_embedding: ['VECTOR']} row.
             # test_a_back_to_back_second_run_settles_without_a_test_side_barrier
             # below is the test that exercises THAT path, with no test-side
@@ -307,9 +314,12 @@ class TestDropVectorIndicesLive:
         ``test_is_idempotent_and_reports_zero_on_a_second_run``, which keeps the
         test-side barrier itself under test.
         """
-        backend = GraphitiBackend(mock_config)
         # HAZARD (esc-3375-1): inject the driver, never call initialize().
-        backend._driver = _MultiTenantFalkorDriver(host=FALKOR_HOST, port=FALKOR_PORT)
+        backend = GraphitiBackend.with_driver(
+            mock_config,
+            _MultiTenantFalkorDriver(host=FALKOR_HOST, port=FALKOR_PORT),
+            registered_graph_ids=(),
+        )
         try:
             first = await backend.drop_vector_indices(group_id=TEST_GRAPH)
             assert len(first) == 2, (
@@ -533,7 +543,7 @@ async def _reopen_rebuild_window(graph, deadline: float | None = None) -> None:
     #
     # A barrier raising here aborts the WHOLE retry -- reopen failures
     # propagate; retry_until_observed only absorbs a falsy OBSERVATION (pinned
-    # by test_fm_helpers.py::TestRetryUntilObserved
+    # by test_fm_polling.py::TestRetryUntilObserved
     # ::test_an_exception_from_reopen_aborts_the_retry_rather_than_being
     # _retried_around). That is deliberate: continuing to observe a window
     # that was never successfully re-opened would burn the budget and then

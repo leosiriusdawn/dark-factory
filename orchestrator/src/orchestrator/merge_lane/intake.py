@@ -13,11 +13,13 @@ import dataclasses
 import logging
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Protocol, get_args
 
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
+from orchestrator.merge_lane.lane_assignment import assign_queue_lane, lane_assigned_by
 from orchestrator.merge_lane.liveness import INFLIGHT_MERGE_WORKTREE_LIVENESS_SECS
 from orchestrator.merge_lane.tip_relation import (
     C3SubmitAction,
@@ -29,11 +31,20 @@ from orchestrator.merge_lane.tip_relation import (
 from orchestrator.merge_lane.types import (
     InFlightMergeRegistry,
     MergeDispatchResult,
+    MergeLaneName,
     MergeOutcome,
     MergeRequest,
+    SubmitterLane,
     TerminalOutcomeRecord,
     TerminalOutcomeRetention,
     _InFlightEntry,
+)
+from orchestrator.merge_pool_facts import queued_request_fields
+from orchestrator.task_priority import (
+    UNKNOWN_PRIORITY,
+    TaskPriority,
+    TaskPriorityLookup,
+    read_task_priority,
 )
 
 logger = logging.getLogger('orchestrator.merge_lane')
@@ -44,12 +55,15 @@ logger = logging.getLogger('orchestrator.merge_lane')
 # server's merge_request handler to build the {error, code, …} envelope.
 _C3_DUPLICATE_IN_VERIFY_CODE = 'duplicate_in_verify'
 
-MERGE_LANES: tuple[Literal['high', 'normal'], ...] = ('high', 'normal')
-"""Priority-ordered lane names (high first).  ``MergeIntake`` drains and picks
-requests in this order: the first non-halted non-empty lane wins."""
+MERGE_LANES: tuple[MergeLaneName, ...] = get_args(MergeLaneName)
+"""Priority-ordered lane names: high, docs, normal.  ``MergeIntake`` drains and
+picks requests in this order: the first non-halted non-empty lane wins."""
+
+SUBMITTER_LANES: tuple[SubmitterLane, ...] = get_args(SubmitterLane)
+"""The lanes a submitter may name, in pick order; the queue alone assigns the rest."""
 
 
-def normalize_lane(lane: str) -> Literal['high', 'normal']:
+def normalize_lane(lane: str) -> MergeLaneName:
     """Map an unrecognised lane value to 'normal' (defensive; prevents starvation)."""
     return lane if lane in MERGE_LANES else 'normal'
 
@@ -62,6 +76,7 @@ def _emit_merge_queued(
     queue_depth: int | None = None,
     position: int | None = None,
     source: str | None = None,
+    priority: TaskPriority = UNKNOWN_PRIORITY,
 ) -> None:
     """Emit a merge_queued event.  No-op when *event_store* is None.
 
@@ -79,11 +94,21 @@ def _emit_merge_queued(
     (stranding-remediation-scheduler-ergonomics-prd.md leaf α §6α) —
     distinguishing reaper submissions from workflow/MCP ones.  Each key is
     omitted when None so the shape remains backward-compatible with existing
-    consumers.
+    consumers.  The keys of
+    ``orchestrator/src/orchestrator/merge_pool_facts.py::queued_request_fields``
+    are always present, null when unknown; *priority* supplies their tiers, pin and age anchor.
+    ``lane_assigned_by`` says whether the queue or the submitter chose ``lane``,
+    and ``submitted_lane`` is the lane the submitter asked for.
     """
     if event_store is None:
         return
-    data: dict = {'branch': req.branch.bare_id}
+    assignment = req.lane_assignment
+    data: dict = {
+        'branch': req.branch.bare_id,
+        **queued_request_fields(req, priority, now=datetime.now(UTC)),
+        'lane_assigned_by': lane_assigned_by(req.lane),
+        'submitted_lane': assignment.submitted if assignment is not None else req.lane,
+    }
     if reason is not None:
         data['reason'] = reason
     if queue_depth is not None:
@@ -108,6 +133,7 @@ async def enqueue_merge_request(
     retention: TerminalOutcomeRetention | None = None,
     source: str | None = None,
     registry: InFlightMergeRegistry | None = None,
+    task_priority: TaskPriorityLookup | None = None,
 ) -> None:
     """Enqueue a MergeRequest and emit a merge_queued event.
 
@@ -139,7 +165,12 @@ async def enqueue_merge_request(
     Its ``queue_to_land_secs`` is measured on the monotonic clock from this
     call's enqueue, which is the request's last ``merge_queued``: every call
     emits exactly one, queue_store's restart re-enqueue included.
+
+    First the queue assigns the request's lane
+    (``orchestrator/src/orchestrator/merge_lane/lane_assignment.py``), so a
+    resubmitted or restored request is classified again on its own tip.
     """
+    await _assign_lane(req)
     absorbing = (
         registry.primary_entry(req.branch.bare_id, req.result)
         if registry is not None
@@ -147,26 +178,10 @@ async def enqueue_merge_request(
     )
     queued_at = time.monotonic()
 
-    def _on_finalized(fut: asyncio.Future) -> None:  # noqa: ANN001
-        # --- derive terminal state -------------------------------------------
-        superseded_by: str | None = None
-        reason: str | None = None
-        landed_via_chain: int | None = None
+    def _on_finalized(fut: asyncio.Future) -> None:
         try:
-            if fut.cancelled():
-                state: str = 'abandoned'
-                merge_sha: str | None = None
-            elif fut.exception() is not None:
-                state = 'error'
-                merge_sha = None
-            else:
-                outcome: MergeOutcome = fut.result()
-                state = outcome.status
-                merge_sha = outcome.merge_sha
-                superseded_by = outcome.superseded_by
-                reason = outcome.reason or None
-                landed_via_chain = outcome.landed_via_chain
-        except Exception:  # noqa: BLE001
+            record = _terminal_record(req, fut)
+        except Exception:
             logger.warning(
                 'enqueue_merge_request: _on_finalized could not derive terminal '
                 'state for request_id=%s task_id=%s',
@@ -177,19 +192,8 @@ async def enqueue_merge_request(
         #     does not also degrade the O(1) lookup ring) --------------------
         if retention is not None:
             try:
-                retention.record(TerminalOutcomeRecord(
-                    request_id=req.request_id,
-                    task_id=req.task_id,
-                    branch=req.branch.bare_id,
-                    state=state,
-                    snapshot_tip=req.snapshot_tip,
-                    merge_sha=merge_sha,
-                    superseded_by=superseded_by,
-                    generation=req.generation,
-                    reason=reason,
-                    landed_via_chain=landed_via_chain,
-                ))
-            except Exception:  # noqa: BLE001
+                retention.record(record)
+            except Exception:
                 logger.warning(
                     'enqueue_merge_request: _on_finalized retention.record failed '
                     'for request_id=%s task_id=%s',
@@ -202,25 +206,16 @@ async def enqueue_merge_request(
                     EventType.merge_finalized,
                     task_id=req.task_id,
                     phase='merge',
-                    data={
-                        'request_id': req.request_id,
-                        'branch': req.branch.bare_id,
-                        'state': state,
-                        'snapshot_tip': req.snapshot_tip,
-                        'merge_sha': merge_sha,
-                        'superseded_by': superseded_by,
-                        'generation': req.generation,
-                        'reason': reason,
-                        'landed_via_chain': landed_via_chain,
-                        'absorbed_request_ids': (
+                    data=record.merge_finalized_data(
+                        absorbed_request_ids=(
                             list(absorbing.absorbed_request_ids())
                             if absorbing is not None
                             else []
                         ),
-                        'queue_to_land_secs': round(time.monotonic() - queued_at, 3),
-                    },
+                        queue_to_land_secs=round(time.monotonic() - queued_at, 3),
+                    ),
                 )
-            except Exception:  # noqa: BLE001
+            except Exception:
                 logger.warning(
                     'enqueue_merge_request: _on_finalized event_store.emit failed '
                     'for request_id=%s task_id=%s',
@@ -229,7 +224,36 @@ async def enqueue_merge_request(
 
     req.result.add_done_callback(_on_finalized)
     await queue.put(req)
-    _emit_merge_queued(event_store, req, queue_depth=queue.qsize(), source=source)
+    _emit_merge_queued(
+        event_store, req, queue_depth=queue.qsize(), source=source,
+        priority=read_task_priority(task_priority, req.task_id),
+    )
+
+
+async def _assign_lane(req: MergeRequest) -> None:
+    req.lane_assignment = await assign_queue_lane(req)
+    if req.lane_assignment is not None:
+        req.lane = req.lane_assignment.lane
+    elif req.lane == 'docs':
+        req.lane = 'normal'
+
+
+def _terminal_record(req: MergeRequest, fut: asyncio.Future) -> TerminalOutcomeRecord:
+    """The terminal record of *req*'s settled future: resolved, cancelled or raised."""
+    identity = {
+        'request_id': req.request_id,
+        'task_id': req.task_id,
+        'branch': req.branch.bare_id,
+        'snapshot_tip': req.snapshot_tip,
+        'generation': req.generation,
+        'lane': req.lane,
+    }
+    if fut.cancelled():
+        return TerminalOutcomeRecord(state='abandoned', **identity)
+    if fut.exception() is not None:
+        return TerminalOutcomeRecord(state='error', **identity)
+    outcome: MergeOutcome = fut.result()
+    return TerminalOutcomeRecord.of_outcome(outcome=outcome, **identity)
 
 
 async def _enqueue_holding_slot(
@@ -238,6 +262,7 @@ async def _enqueue_holding_slot(
     event_store: EventStore | None,
     registry: InFlightMergeRegistry | None,
     retention: TerminalOutcomeRetention | None,
+    task_priority: TaskPriorityLookup | None = None,
 ) -> None:
     """Enqueue *req* through :func:`enqueue_merge_request`, guarding its slot.
 
@@ -251,6 +276,7 @@ async def _enqueue_holding_slot(
     try:
         await enqueue_merge_request(
             queue, req, event_store, retention=retention, registry=registry,
+            task_priority=task_priority,
         )
     except BaseException:
         if holds_slot and registry is not None:
@@ -264,6 +290,7 @@ async def register_and_enqueue_merge_request(
     registry: InFlightMergeRegistry | None,
     *,
     retention: TerminalOutcomeRetention | None = None,
+    task_priority: TaskPriorityLookup | None = None,
 ) -> bool:
     """Workflow-path enqueue that registers the branch in the in-flight registry.
 
@@ -296,7 +323,7 @@ async def register_and_enqueue_merge_request(
         if registry is not None
         else False
     )
-    await _enqueue_holding_slot(queue, req, event_store, registry, retention)
+    await _enqueue_holding_slot(queue, req, event_store, registry, retention, task_priority)
     return acquired
 
 

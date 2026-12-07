@@ -37,6 +37,8 @@ from reconciliation.stubbed_stage_cli import (
     run_stage_answered_by,
 )
 
+pytestmark = pytest.mark.medium
+
 _RESOLVE_SANDBOX = 'fused_memory.reconciliation.cli_stage_runner.resolve_recon_sandbox_wrap'
 
 
@@ -233,11 +235,10 @@ class TestPresenceReportsAgentOutcome:
     _STAGE = 'task_knowledge_sync'
 
     @pytest_asyncio.fixture
-    async def service(self, mock_config, tmp_path):
-        service = MemoryService(mock_config)
+    async def service(self, mock_config, tmp_path, build_memory_service):
         store = ReconLedgerStore(tmp_path / 'reconciliation.db')
         await store.initialize()
-        service.set_recon_ledger(store)
+        service = build_memory_service(mock_config, recon_ledger=store)
         service.add_system_record = AsyncMock(return_value=SimpleNamespace(memory_ids=['m1']))
         service.get_memories_by_metadata = AsyncMock(return_value=[])
         yield service
@@ -314,8 +315,8 @@ class TestPresenceReportsAgentOutcome:
         assert result['agent_outcome'] is None
 
     @pytest.mark.asyncio
-    async def test_unwired_ledger_carries_no_outcome(self, mock_config):
-        service = MemoryService(mock_config)
+    async def test_unwired_ledger_carries_no_outcome(self, mock_config, build_memory_service):
+        service = build_memory_service(mock_config)
 
         result = await self._presence(service, 'run-anything')
 

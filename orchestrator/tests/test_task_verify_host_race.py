@@ -24,13 +24,14 @@ import logging
 import os
 import shlex
 import subprocess
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
 import pytest
 from _gate_fixtures import gated_remote_runner
+from _poll_responsive import poll_responsive
 from _task_verify_fixtures import VERIFY_MODULE, seed_task_branch_repo
 from shared.verify_admission import acquire_task_slot
 
@@ -56,7 +57,7 @@ from orchestrator.verify_hosts import HostPool
 from orchestrator.verify_runner import HostAllocator, RunnerUnavailable, result_to_json
 from orchestrator.workflow_types import CancellationScope, WorkflowCancelled
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures('code_default_config')]
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures('code_default_config'), pytest.mark.medium]
 
 _REAL = pytest.mark.real_verify_admission
 _DISPATCH_LOGGER = 'orchestrator.task_verify_dispatch'
@@ -65,6 +66,8 @@ _SECOND_MODULE = 'mod2'
 _TEST, _LINT, _TYPE = (f'{kind}-{VERIFY_MODULE}' for kind in ('test', 'lint', 'type'))
 _PROVISION = 'provision'
 _SSH_DOWN = (255, '', 'ssh: connect to host laptop.local port 22: No route to host')
+_STATE_WAIT_SECS = 15.0
+_HANG_GUARD_SECS = 30.0
 _T = TypeVar('_T')
 
 
@@ -90,26 +93,32 @@ def _alive(pid: int) -> bool:
     return True
 
 
-def _pending_tasks() -> set[asyncio.Task[Any]]:
+def _pending_tasks(*, excluding: Collection[asyncio.Task[Any]] = ()) -> set[asyncio.Task[Any]]:
     current = asyncio.current_task()
-    return {t for t in asyncio.all_tasks() if t is not current and not t.done()}
+    return {
+        t for t in asyncio.all_tasks()
+        if t is not current and t not in excluding and not t.done()
+    }
 
 
-async def _bounded(awaitable: Awaitable[_T], timeout: float = 30.0) -> _T:
+async def _bounded(awaitable: Awaitable[_T], timeout: float = _HANG_GUARD_SECS) -> _T:
     async with asyncio.timeout(timeout):
         return await awaitable
 
 
 async def _until(
     predicate: Callable[[], bool], *, watching: asyncio.Task[Any] | None = None,
-    timeout: float = 15.0,
 ) -> None:
-    async with asyncio.timeout(timeout):
-        while not predicate():
-            if watching is not None and watching.done():
-                watching.result()
-                raise AssertionError('the call finished before reaching the awaited state')
-            await asyncio.sleep(0.01)
+    def reached() -> bool:
+        if predicate():
+            return True
+        if watching is not None and watching.done():
+            watching.result()
+            raise AssertionError('the call finished before reaching the awaited state')
+        return False
+
+    name = getattr(predicate, '__qualname__', repr(predicate))
+    await poll_responsive(reached, timeout=_STATE_WAIT_SECS, label=f'_until({name})')
 
 
 async def _no_sleep(_seconds: float) -> None:
@@ -280,6 +289,7 @@ class _RealLocal:
         self.on_start: Callable[[], object] | None = None
         self.at_start: list[object] = []
         self.on_return: Callable[[], object] | None = None
+        self.unwind_until: asyncio.Event | None = None
 
     async def __call__(self, *args: Any, **kwargs: Any) -> VerifyResult:
         self.plans.append(kwargs.get('admission_plan'))
@@ -291,6 +301,8 @@ class _RealLocal:
         except asyncio.CancelledError:
             task = asyncio.current_task()
             self.cancels.append(task.cancelling() if task is not None else -1)
+            if self.unwind_until is not None:
+                await self.unwind_until.wait()
             raise
         if self.on_return is not None:
             self.on_return()
@@ -510,7 +522,9 @@ async def _assert_cancelled_call_unwound(rig: _Rig, before: set[asyncio.Task[Any
     assert rig.local.tasks
     assert all(task is not None and task.done() for task in rig.local.tasks)
     assert rig.local.cancels == [1]
-    await _until(lambda: _pending_tasks() - before == set())
+    test_task = asyncio.current_task()
+    assert test_task is not None
+    await _until(lambda: _pending_tasks(excluding={test_task}) - before == set())
 
 
 def _assert_unwound(rig: _Rig, *, laptop_holders: list[str], local_holders: list[str]) -> None:
@@ -574,9 +588,11 @@ class TestOneHost:
         result = await _bounded(rig.call())
 
         assert result.passed
-        assert rig.local.plans == [None]
+        [plan] = rig.local.plans
+        assert plan is not None and (plan.role, plan.task_id) == ('task', '7')
         [event] = rig.plan_events()
         assert (event['task_id'], event['role'], event['outcome']) == ('7', 'task', 'returned')
+        assert event['plan_id'] == plan.plan_id
         sidecar = rig.sidecar()
         assert (sidecar['reason'], sidecar['runner'], sidecar['remote_wait_secs']) == (
             'no_host', 'local', None,
@@ -664,7 +680,9 @@ class TestTheRace:
         laptop_holder = rig.hold()
         await _bounded(laptop_holder.granted.wait())
         call = rig.start()
-        await _until(lambda: rig.legs.spawned(_TEST), watching=call)
+        await _until(lambda: _holding(rig.local_gate) == ['7'], watching=call)
+        [plan] = rig.local.plans
+        assert plan is not None and plan.has_been_granted()
         next_waiter = rig.hold(task_id='next')
         await _until(lambda: _waiters(rig.laptop) == ['7', 'next'])
 
@@ -676,6 +694,7 @@ class TestTheRace:
         rig.legs.release(_TEST)
         result = await _bounded(call)
         assert result.passed
+        assert len(rig.legs.pids(_TEST)) == 1
         assert rig.sidecar()['reason'] == 'local_granted_first'
         assert rig.local.cancels == []
         assert rig.remotes['laptop'].log == []
@@ -940,6 +959,10 @@ class TestTheRace:
 # ---------------------------------------------------------------------------
 
 
+class _StillUnwinding(AssertionError):
+    """The cancelled call had not raised when ``raised()``'s wait expired, and the wait did not cancel it."""
+
+
 class _Workflow:
     """One dispatcher call as a workflow body under the real ``CancellationScope``,
     cancelled soft (its cancel event) or hard (its task cancelled)."""
@@ -956,9 +979,19 @@ class _Workflow:
         else:
             self.task.cancel()
 
-    async def raised(self) -> None:
+    async def raised(self, *, within: float = _HANG_GUARD_SECS) -> None:
+        """Wait for the call to raise, never cancelling it: a cancel would be a second
+        cancel, on which ``orchestrator/src/orchestrator/task_verify_dispatch.py::TaskVerifyDispatcher._race``
+        abandons its shielded reap and
+        ``orchestrator/src/orchestrator/workflow_types.py::CancellationScope.supervise``
+        still raises an ordinary ``WorkflowCancelled``."""
+        done, _ = await asyncio.wait({self.task}, timeout=within)
+        if not done:
+            raise _StillUnwinding(
+                f'the {self._kind}-cancelled call was still unwinding {within}s after raised() began waiting',
+            )
         with pytest.raises(WorkflowCancelled) as cancelled:
-            await _bounded(self.task)
+            self.task.result()
         assert cancelled.value.kind == self._kind
 
 
@@ -1030,6 +1063,30 @@ class TestCancellation:
         assert rig.remotes['laptop'].log == []
         await local_holder.leave()
 
+    async def test_row31_a_spent_unwind_deadline_leaves_the_call_unwinding(
+        self, tmp_path: Path, kind: Literal['soft', 'hard'],
+    ) -> None:
+        rig = _rig(tmp_path)
+        laptop_holder, local_holder = await rig.hold_both()
+        before = _pending_tasks()
+        call = _Workflow(rig, kind)
+        await rig.queued_on_both(call.task)
+        rig.local.unwind_until = asyncio.Event()
+        await laptop_holder.leave()
+        await _until(lambda: rig.pool.holders() == {'laptop': 'task:7'}, watching=call.task)
+
+        call.cancel()
+        with pytest.raises(_StillUnwinding):
+            await call.raised(within=0.05)
+        assert not call.task.done()
+
+        rig.local.unwind_until.set()
+        await call.raised()
+        _assert_unwound(rig, laptop_holders=[], local_holders=['local-holder'])
+        await _assert_cancelled_call_unwound(rig, before)
+        assert rig.remotes['laptop'].log == []
+        await local_holder.leave()
+
 
 # ---------------------------------------------------------------------------
 # Row 34: admission inactive (the conftest seam neutralises it; no marker)
@@ -1066,6 +1123,36 @@ class TestAdmissionInactive:
 # ---------------------------------------------------------------------------
 # Rows 37, 38, 44, 49: a plan already granted (or already done) stays local
 # ---------------------------------------------------------------------------
+
+
+async def _retry_between_turns(rig: _Rig) -> VerifyResult:
+    """Row 37's second scenario: the test leg's first run times out holding the local turn,
+    an older task takes the turn, and the retry waits behind it while the laptop turn frees.
+    One timeout retry is pinned, so exactly two test-leg turns are granted, and the verdict
+    is green or a pure timeout: load can make a trivial leg overrun, never fail."""
+    rig.config.verify_timeout_retries = 1
+    laptop_holder = rig.hold()
+    await _bounded(laptop_holder.granted.wait())
+    call = rig.start()
+    await _until(lambda: _holding(rig.local_gate) == ['7'], watching=call)
+    older = rig.hold_local(task_id='older', arrival=0.0)
+    await _bounded(older.granted.wait())
+    await _until(lambda: _waiting(rig.local_gate, '7'), watching=call)
+
+    await laptop_holder.leave()
+    await _until(lambda: _holding(rig.laptop) == _waiters(rig.laptop) == [])
+
+    assert not call.done()
+    await older.leave()
+    result = await _bounded(call)
+    assert result.passed or result.timed_out
+    assert result.admission_legs is not None
+    [first, _retry] = result.admission_legs
+    assert first.timed_out
+    assert rig.sidecar()['reason'] == 'local_granted_first'
+    assert rig.local.cancels == []
+    assert rig.remotes['laptop'].log == []
+    return result
 
 
 @_REAL
@@ -1105,26 +1192,13 @@ class TestAGrantedPlanStaysLocal:
         self, tmp_path: Path,
     ) -> None:
         rig = _rig(tmp_path, test_leg='times_out_first', module_timeout=1.0)
-        laptop_holder = rig.hold()
-        await _bounded(laptop_holder.granted.wait())
-        call = rig.start()
-        await _until(lambda: rig.legs.spawned(_TEST), watching=call)
-        older = rig.hold_local(task_id='older', arrival=0.0)
-        await _bounded(older.granted.wait())
-        await _until(lambda: _waiting(rig.local_gate, '7'), watching=call)
-        assert len(rig.legs.pids(_TEST)) == 1
+        await _retry_between_turns(rig)
 
-        await laptop_holder.leave()
-        await _until(lambda: _holding(rig.laptop) == _waiters(rig.laptop) == [])
-
-        assert not call.done()
-        await older.leave()
-        result = await _bounded(call)
-        assert result.passed
-        assert len(rig.legs.pids(_TEST)) == 2
-        assert rig.sidecar()['reason'] == 'local_granted_first'
-        assert rig.local.cancels == []
-        assert rig.remotes['laptop'].log == []
+    async def test_row37_a_retry_that_overruns_too_still_settles_locally(self, tmp_path: Path) -> None:
+        rig = _rig(tmp_path, module_timeout=1.0)
+        rig.legs.block(_TEST, _LINT, _TYPE)
+        result = await _retry_between_turns(rig)
+        assert result.timed_out
 
     async def test_row38_a_leg_granted_but_waiting_for_its_flock_keeps_the_plan_local(
         self, tmp_path: Path,
@@ -1230,6 +1304,7 @@ class TestAroundTheClaim:
         await _bounded(local_holder.granted.wait())
         call = rig.start()
         await _bounded(remote.started.wait())
+        [race_turn] = rig.laptop.snapshot().holders
         younger = rig.hold_local(task_id='younger')
         await _until(lambda: _waiting(rig.local_gate, 'younger'))
 
@@ -1244,7 +1319,8 @@ class TestAroundTheClaim:
         await younger.leave()
         result = await _bounded(call)
         assert result.passed
-        assert rig.local.plans == [None]
+        [plan] = rig.local.plans
+        assert plan is not None and plan.plan_id != race_turn.request.plan_id
         sidecar = rig.sidecar()
         assert sidecar['reason'] == reason
         assert sidecar[parity_field] is not None

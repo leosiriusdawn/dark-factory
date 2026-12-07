@@ -1,20 +1,18 @@
 """build_embedder(cfg) and GraphitiBackend.initialize(embedder=...): a per-arm caller injects the embedder.
 
-No FalkorDB I/O. The driver class is stubbed with the idiom
-tests/test_graphiti_backend_llm_injection.py uses, for the same reason (its
-constructor sends INFO). Search is observed through a fake embedder whose
+No FalkorDB I/O: the FalkorDB connection is the double
+tests/_offline_graphiti.py::connect_offline installs, as in
+tests/test_graphiti_backend_llm_injection.py. Search is observed through a fake embedder whose
 ``create`` records its input and then stops the search, so no driver query runs.
 The per-group client is read through ``_client_for``, the one accessor that
 exposes it (as tests/test_per_group_client_cache.py does); nothing private is
 patched by dotted path.
 """
 
-from unittest.mock import MagicMock
-
 import pytest
+from _offline_graphiti import connect_offline
 from graphiti_core.embedder import EmbedderClient, OpenAIEmbedder
 
-import fused_memory.backends.graphiti_client as graphiti_client_module
 from fused_memory.backends.graphiti_client import GraphitiBackend, build_embedder
 from fused_memory.config.schema import OpenAIProviderConfig
 
@@ -24,11 +22,7 @@ _ARM_URL = 'http://127.0.0.1:8414/v1'
 
 @pytest.fixture
 def offline_config(mock_config, monkeypatch):
-    real_driver_cls = graphiti_client_module._MultiTenantFalkorDriver
-    driver = MagicMock(spec=real_driver_cls)
-    driver.clone.return_value = MagicMock(spec=real_driver_cls)
-    driver_cls = MagicMock(return_value=driver)
-    monkeypatch.setattr(graphiti_client_module, '_MultiTenantFalkorDriver', driver_cls)
+    connect_offline(monkeypatch)
     config = mock_config.model_copy(deep=True)
     config.graphiti.falkordb.uri = _UNROUTABLE_FALKOR
     return config

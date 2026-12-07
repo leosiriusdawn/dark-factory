@@ -13,10 +13,13 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from _orch_helpers import pydantic_spec
+from _rewritten_landing_scene import CAPABILITY_FILE, RewrittenLandingScene
+from _rewritten_landing_scene import scene as scene
+from _workflow_helpers import _make_git_ops
 from escalation.queue import EscalationQueue
 from shared.task_transitions import outcome_allows_status
 
@@ -26,13 +29,18 @@ from orchestrator.delivered_checks import DeliveredCheckResult, DeliveredChecksB
 from orchestrator.scheduler import SetTaskStatusRejected
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome, WorkflowState
 
+pytestmark = pytest.mark.medium
+
+_AD_COMMIT = 'abcdef1234' + '0' * 30
+_UNLANDED_COMMIT = 'feedfacecafebeef' + '0' * 24
+
 
 @dataclass
 class _Fixture:
     wf: TaskWorkflow
     artifacts: TaskArtifacts
     set_task_status: AsyncMock
-    is_ancestor: AsyncMock
+    is_ancestor_checked: AsyncMock
     get_main_sha: AsyncMock
 
 
@@ -41,18 +49,20 @@ def _make(
     worktree: Path,
     project_root: Path,
     task_id: str = '50',
-    commit_on_main: bool = True,
+    commit_on_main: bool | None = True,
     main_sha: str = 'mainsha123',
     declared_files: tuple[str, ...] = ('helpers/foo.py',),
     commit_files: tuple[str, ...] = ('helpers/foo.py',),
-    effect_present: bool = True,
+    net_diff_empty: bool | None = False,
 ) -> _Fixture:
     """A workflow whose architect report will be judged against git stubs.
 
     ``declared_files`` is the task's ``metadata.files``; ``commit_files`` is
-    what the reported commit's own diff touches; ``effect_present`` is the
-    effect-present guard's answer.  The defaults describe a corroborated
-    claim — the commit touches the one file the task declares.
+    what the reported commit's own diff touches; ``net_diff_empty`` is the
+    patch-id no-op guard's answer for the reported commit's own change.  The
+    defaults describe a corroborated claim — the commit touches the one file
+    the task declares and changes something.  Line survival is stubbed to
+    reject, so a test that still reached it would hold rather than pass.
     """
     assignment = MagicMock()
     assignment.task_id = task_id
@@ -94,15 +104,16 @@ def _make(
         await set_task_status(tid, 'done', done_provenance=provenance)
     scheduler.mark_done = AsyncMock(side_effect=_fake_mark_done)
 
-    is_ancestor = AsyncMock(return_value=commit_on_main)
+    is_ancestor_checked = AsyncMock(return_value=commit_on_main)
     get_main_sha = AsyncMock(return_value=main_sha)
     git_ops = MagicMock()
-    git_ops.is_ancestor = is_ancestor
+    git_ops.is_ancestor_checked = is_ancestor_checked
     git_ops.get_main_sha = get_main_sha
     git_ops.get_merge_commit_diff_files = AsyncMock(
         return_value=(list(commit_files), None),
     )
-    git_ops.commit_effect_present_in_main = AsyncMock(return_value=effect_present)
+    git_ops.net_diff_is_empty = AsyncMock(return_value=net_diff_empty)
+    git_ops.commit_effect_present_in_main = AsyncMock(return_value=False)
 
     wf = TaskWorkflow(
         assignment=assignment,
@@ -122,7 +133,7 @@ def _make(
     return _Fixture(
         wf=wf, artifacts=artifacts,
         set_task_status=set_task_status,
-        is_ancestor=is_ancestor,
+        is_ancestor_checked=is_ancestor_checked,
         get_main_sha=get_main_sha,
     )
 
@@ -135,7 +146,7 @@ async def test_valid_commit_sets_done_with_provenance(tmp_path: Path):
         commit_on_main=True,
     )
     f.artifacts.write_already_done(
-        commit='abcdef1234567890',
+        commit=_AD_COMMIT,
         evidence='helpers.foo on main at task 42',
     )
 
@@ -151,13 +162,14 @@ async def test_valid_commit_sets_done_with_provenance(tmp_path: Path):
     # 2026-04-27 hardening: kind discriminator added; verified_by/evidence
     # folded into the structured note field so the schema accepts the call.
     assert provenance['kind'] == 'found_on_main'
-    assert provenance['commit'] == 'abcdef1234567890'
+    assert provenance['commit'] == _AD_COMMIT
     assert 'architect' in provenance['note']
     assert 'helpers.foo on main at task 42' in provenance['note']
     # Artifact cleared so a re-run doesn't see a stale report.
     assert f.artifacts.read_already_done() is None
-    # is_ancestor called with (commit, main_sha) — strictly main-membership check.
-    f.is_ancestor.assert_awaited_once_with('abcdef1234567890', 'mainsha123')
+    # The first is_ancestor_checked await is the workflow's (commit, main_sha)
+    # main-membership check; the producer then re-checks against the main ref.
+    assert f.is_ancestor_checked.await_args_list[0] == call(_AD_COMMIT, 'mainsha123')
 
 
 @pytest.mark.asyncio
@@ -167,7 +179,7 @@ async def test_commit_not_on_main_blocks_without_l1(tmp_path: Path):
         project_root=tmp_path / 'proj',
         commit_on_main=False,
     )
-    f.artifacts.write_already_done('feedfacecafebeef', 'evidence text')
+    f.artifacts.write_already_done(_UNLANDED_COMMIT, 'evidence text')
 
     mark_blocked = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
     f.wf._mark_blocked = mark_blocked  # type: ignore[method-assign]
@@ -178,7 +190,10 @@ async def test_commit_not_on_main_blocks_without_l1(tmp_path: Path):
     mark_blocked.assert_awaited_once()
     assert mark_blocked.await_args is not None
     args, kwargs = mark_blocked.await_args
-    assert 'not reachable from main' in args[0]
+    assert args[0] == (
+        f'Architect reported task already done at {_UNLANDED_COMMIT[:12]} '
+        f'but commit is not reachable from main'
+    )
     # Validation failure must NOT escalate to human — this is an architect bug.
     assert kwargs.get('escalate_to_human') is not True
     # Status NOT set to done.
@@ -206,7 +221,7 @@ async def test_missing_commit_blocks(tmp_path: Path):
     assert 'malformed' in args[0].lower()
     assert kwargs.get('escalate_to_human') is not True
     f.set_task_status.assert_not_called()
-    f.is_ancestor.assert_not_called()
+    f.is_ancestor_checked.assert_not_called()
     assert f.artifacts.read_already_done() is None
 
 
@@ -222,7 +237,75 @@ async def test_empty_commit_string_blocks(tmp_path: Path):
     assert outcome == WorkflowOutcome.BLOCKED
     mark_blocked.assert_awaited_once()
     f.set_task_status.assert_not_called()
-    f.is_ancestor.assert_not_called()
+    f.is_ancestor_checked.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_an_unanswerable_reachability_probe_is_not_reported_as_unreachable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    """A git error on ``merge-base --is-ancestor`` answers nothing about the
+    commit, so the block says reachability was never established instead of
+    claiming the commit is not on main, and names both usual causes without
+    asserting either."""
+    f = _make(
+        worktree=tmp_path / 'wt', project_root=tmp_path / 'proj',
+        commit_on_main=None,
+    )
+    f.artifacts.write_already_done(commit=_AD_COMMIT, evidence='evidence text')
+    mark_blocked = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
+    monkeypatch.setattr(f.wf, '_mark_blocked', mark_blocked)
+
+    outcome = await f.wf._handle_already_done_report()
+
+    assert outcome == WorkflowOutcome.BLOCKED
+    mark_blocked.assert_awaited_once()
+    assert mark_blocked.await_args is not None
+    args, kwargs = mark_blocked.await_args
+    assert 'not reachable' not in args[0]
+    assert 'could not answer' in args[0]
+    assert 'not a commit in this repository' in args[0]
+    assert 'git failure' in args[0]
+    assert _AD_COMMIT[:12] in args[0]
+    assert _AD_COMMIT in kwargs['detail']
+    assert 'mainsha123' in kwargs['detail']
+    assert kwargs.get('escalate_to_human') is not True
+    f.set_task_status.assert_not_called()
+    assert f.artifacts.read_already_done() is None
+
+
+_ESC_4331_SPECIMEN = 'fafc76cd5d9b4a3e50186d011c77351827693209d'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'commit', [_ESC_4331_SPECIMEN, 'fafc76cd5d9a', 'HEAD~1'],
+    ids=['41_chars', 'short_hash', 'not_hex'],
+)
+async def test_a_commit_that_is_not_a_full_sha_is_reported_as_malformed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, commit: str,
+):
+    """A value that is not a full commit sha is the report's own fault, so it
+    is named as malformed; git never sees it, and nothing is said about main
+    (esc-4331's 41-character sha was misreported as "not reachable")."""
+    f = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj')
+    f.artifacts.write_already_done(commit=commit, evidence='evidence text')
+    mark_blocked = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
+    monkeypatch.setattr(f.wf, '_mark_blocked', mark_blocked)
+
+    outcome = await f.wf._handle_already_done_report()
+
+    assert outcome == WorkflowOutcome.BLOCKED
+    mark_blocked.assert_awaited_once()
+    assert mark_blocked.await_args is not None
+    args, kwargs = mark_blocked.await_args
+    assert 'malformed' in args[0]
+    assert commit in args[0]
+    assert 'reachable' not in args[0]
+    f.is_ancestor_checked.assert_not_called()
+    assert kwargs.get('escalate_to_human') is not True
+    f.set_task_status.assert_not_called()
+    assert f.artifacts.read_already_done() is None
 
 
 @pytest.mark.asyncio
@@ -362,7 +445,6 @@ async def test_run_short_circuits_on_plan_escalated(tmp_path: Path):
 
 _AD_GATE_TARGET = 'orchestrator.workflow.gate_mark_done_on_delivered_checks'
 _RUN_CHECK_TARGET = 'orchestrator.delivered_checks.run_delivered_check'
-_AD_COMMIT = 'abcdef1234567890'
 _AD_MAIN_SHA = 'mainsha123'
 _AD_DC_CHECK = {
     'name': 'cap-x', 'kind': 'grep', 'pattern': 'SomePattern', 'expect': 'present',
@@ -371,7 +453,7 @@ _AD_DC_CHECK = {
 
 def _arm_already_done_fixture(
     tmp_path: Path, *, metadata: dict | None = None, enabled: bool = True,
-    commit_on_main: bool = True,
+    commit_on_main: bool | None = True,
 ) -> _Fixture:
     """`_make` plus a live ``delivered_checks`` config and a staged report.
 
@@ -400,7 +482,7 @@ def _arm_already_done_fixture(
 class TestHandleAlreadyDoneReportDeliveredChecksGuard:
     """The delivered-capability guard on the architect's already-done claim.
 
-    ``is_ancestor`` proves only that the cited commit EXISTS on main — never
+    ``is_ancestor_checked`` proves only that the cited commit EXISTS on main — never
     that THIS task's declared capability is present in it.
     ``metadata.delivered_checks``, when declared, is the second,
     capability-level half of that validation.
@@ -630,6 +712,32 @@ def _status_writes(f: _Fixture) -> list[tuple[str, str]]:
     ]
 
 
+async def _made_true_by_the_report(check, *, project_root, ref='main', runner=None):
+    """A declared check false before the reported commit and true at it and at main."""
+    return (
+        DeliveredCheckResult.FAILED if ref == f'{_AD_COMMIT}^1'
+        else DeliveredCheckResult.DELIVERED
+    )
+
+
+def _assert_held_behind_one_provenance_l1(
+    f: _Fixture, queue: EscalationQueue, outcome: WorkflowOutcome,
+):
+    assert outcome == WorkflowOutcome.BLOCKED
+    cast(AsyncMock, f.wf.scheduler.mark_done).assert_not_awaited()
+    assert ('50', 'done') not in _status_writes(f)
+    assert ('50', 'blocked') in _status_writes(f)
+    everything = queue.get_by_task('50')
+    assert len(everything) == 1, [(e.level, e.category) for e in everything]
+    (esc,) = queue.get_by_task('50', status='pending')
+    assert esc.level == 1
+    assert esc.category == 'provenance_unattributed'
+    assert esc.citation_sha == _AD_COMMIT
+    assert esc.agent_role == 'orchestrator-workflow'
+    assert esc.filing_claimant_run_id == f.wf._filing_claimant_run_id
+    return esc
+
+
 @pytest.mark.asyncio
 class TestHandleAlreadyDoneReportAttribution:
 
@@ -637,23 +745,6 @@ class TestHandleAlreadyDoneReportAttribution:
         f.artifacts.write_already_done(
             commit=_AD_COMMIT, evidence='helpers.foo on main at task 42',
         )
-
-    def _assert_held_behind_one_provenance_l1(
-        self, f: _Fixture, queue: EscalationQueue, outcome: WorkflowOutcome,
-    ):
-        assert outcome == WorkflowOutcome.BLOCKED
-        cast(AsyncMock, f.wf.scheduler.mark_done).assert_not_awaited()
-        assert ('50', 'done') not in _status_writes(f)
-        assert ('50', 'blocked') in _status_writes(f)
-        everything = queue.get_by_task('50')
-        assert len(everything) == 1, [(e.level, e.category) for e in everything]
-        (esc,) = queue.get_by_task('50', status='pending')
-        assert esc.level == 1
-        assert esc.category == 'provenance_unattributed'
-        assert esc.citation_sha == _AD_COMMIT
-        assert esc.agent_role == 'orchestrator-workflow'
-        assert esc.filing_claimant_run_id == f.wf._filing_claimant_run_id
-        return esc
 
     async def test_nothing_declared_holds_instead_of_stamping(self, tmp_path: Path):
         """THE RED: a task declaring neither files nor checks used to be
@@ -665,7 +756,7 @@ class TestHandleAlreadyDoneReportAttribution:
 
         outcome = await f.wf._handle_already_done_report()
 
-        esc = self._assert_held_behind_one_provenance_l1(f, queue, outcome)
+        esc = _assert_held_behind_one_provenance_l1(f, queue, outcome)
         assert 'no_attribution' in esc.summary
         assert f.artifacts.read_already_done() is None
 
@@ -679,7 +770,7 @@ class TestHandleAlreadyDoneReportAttribution:
 
         outcome = await f.wf._handle_already_done_report()
 
-        esc = self._assert_held_behind_one_provenance_l1(f, queue, outcome)
+        esc = _assert_held_behind_one_provenance_l1(f, queue, outcome)
         assert 'no_attribution' in esc.summary
 
     async def test_declared_files_in_the_commits_diff_stamp_done(self, tmp_path: Path):
@@ -742,18 +833,64 @@ class TestHandleAlreadyDoneReportAttribution:
         assert ('50', 'done') not in _status_writes(f)
         assert ('50', 'blocked') in _status_writes(f)
 
-    async def test_attributed_claim_whose_effect_is_gone_holds(self, tmp_path: Path):
+    async def test_attributed_claim_that_is_a_no_op_holds(self, tmp_path: Path):
         f = _make(
             worktree=tmp_path / 'wt', project_root=tmp_path / 'proj',
-            effect_present=False,
+            net_diff_empty=True,
         )
         queue = _arm_queue(f, tmp_path)
         self._report(f)
 
         outcome = await f.wf._handle_already_done_report()
 
-        esc = self._assert_held_behind_one_provenance_l1(f, queue, outcome)
-        assert 'effect_absent' in esc.summary
+        esc = _assert_held_behind_one_provenance_l1(f, queue, outcome)
+        assert 'no_op_landing' in esc.summary
+
+    async def test_an_attributed_claim_the_landing_check_refused_is_not_called_unattributed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        """Declared files attributed the commit; the patch-id check refused it."""
+        f = _make(
+            worktree=tmp_path / 'wt', project_root=tmp_path / 'proj',
+            net_diff_empty=True,
+        )
+        mark_blocked = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
+        monkeypatch.setattr(f.wf, '_mark_blocked', mark_blocked)
+        self._report(f)
+
+        await f.wf._handle_already_done_report()
+
+        assert mark_blocked.await_args is not None
+        block_reason = mark_blocked.await_args.args[0]
+        assert 'no_op_landing' in block_reason
+        assert 'attributed' not in block_reason
+
+    async def test_a_reported_landing_whose_lines_were_rewritten_stamps_done_with_no_l1(
+        self, tmp_path: Path, scene: RewrittenLandingScene,
+    ):
+        """Real git: main later rewrote 6 of the reported commit's 30 lines."""
+        f = _make(worktree=tmp_path / 'wt', project_root=scene.root)
+        git_ops = _make_git_ops(scene.root)
+        f.wf.git_ops = git_ops
+        f.wf.config.project_root = scene.root
+        f.wf.task['metadata'] = {'files': [CAPABILITY_FILE]}
+        queue = _arm_queue(f, tmp_path)
+        f.artifacts.write_already_done(
+            commit=scene.work, evidence='pkg/cap.py on main since the task/42 merge',
+        )
+        survival = await git_ops.describe_commit_effect_in_main(scene.work)
+        assert survival.aggregate_survival is not None
+        assert survival.aggregate_survival < 0.98
+
+        outcome = await f.wf._handle_already_done_report()
+
+        assert outcome == WorkflowOutcome.DONE
+        mark_done = cast(AsyncMock, f.wf.scheduler.mark_done)
+        mark_done.assert_awaited_once()
+        assert mark_done.await_args is not None
+        assert mark_done.await_args.kwargs['kind'] == 'found_on_main'
+        assert mark_done.await_args.kwargs['sha'] == scene.work
+        assert queue.get_by_task('50') == []
 
     def _checks_only(self, f: _Fixture, *, enabled: bool) -> None:
         f.wf.task['metadata'] = {'delivered_checks': [_AD_DC_CHECK]}
@@ -767,14 +904,8 @@ class TestHandleAlreadyDoneReportAttribution:
         queue = _arm_queue(f, tmp_path)
         self._report(f)
 
-        async def _made_true(check, *, project_root, ref='main', runner=None):
-            return (
-                DeliveredCheckResult.FAILED if ref == f'{_AD_COMMIT}^1'
-                else DeliveredCheckResult.DELIVERED
-            )
-
         with (
-            patch(_RUN_CHECK_TARGET, _made_true),
+            patch(_RUN_CHECK_TARGET, _made_true_by_the_report),
             patch(_AD_GATE_TARGET, AsyncMock(return_value=None)),
         ):
             outcome = await f.wf._handle_already_done_report()
@@ -784,6 +915,44 @@ class TestHandleAlreadyDoneReportAttribution:
         mark_done.assert_awaited_once()
         assert mark_done.await_args is not None
         assert mark_done.await_args.kwargs['sha'] == _AD_COMMIT
+        note = mark_done.await_args.kwargs['note']
+        assert note.startswith('architect-reported task already on main')
+        assert 'attributed by the delivered-checks differential' in note
+        assert 'cap-x' in note
+        assert 'accepted by the delivered-checks differential' not in note
+        assert 'survive' not in note
+        assert queue.get_by_task('50') == []
+
+    async def test_a_files_attributed_claim_runs_no_differential_and_stamps_without_a_rescue_note(
+        self, tmp_path: Path,
+    ):
+        """Declared files attribute the commit, so its declared checks are never
+        run: the differential only attributes a checks-only claim, and the
+        patch-id check accepts this one on its own.  The mark-done gate is
+        stubbed, so any awaited check run would be the differential's."""
+        f = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj')
+        f.wf.task['metadata'] = {
+            'files': ['helpers/foo.py'], 'delivered_checks': [_AD_DC_CHECK],
+        }
+        f.wf.config.delivered_checks = DeliveredChecksConfig(enabled=True)
+        queue = _arm_queue(f, tmp_path)
+        self._report(f)
+        run_check = AsyncMock(side_effect=_made_true_by_the_report)
+
+        with (
+            patch(_RUN_CHECK_TARGET, run_check),
+            patch(_AD_GATE_TARGET, AsyncMock(return_value=None)),
+        ):
+            outcome = await f.wf._handle_already_done_report()
+
+        assert outcome == WorkflowOutcome.DONE
+        run_check.assert_not_awaited()
+        mark_done = cast(AsyncMock, f.wf.scheduler.mark_done)
+        mark_done.assert_awaited_once()
+        assert mark_done.await_args is not None
+        note = mark_done.await_args.kwargs['note']
+        assert note.startswith('architect-reported task already on main')
+        assert 'delivered-checks differential' not in note
         assert queue.get_by_task('50') == []
 
     async def test_checks_only_claim_with_the_kill_switch_off_holds(
@@ -791,7 +960,7 @@ class TestHandleAlreadyDoneReportAttribution:
     ):
         """``delivered_checks.enabled=False`` leaves a checks-only task nothing
         to corroborate the report with, so it is held rather than stamped on
-        effect survival alone — and no declared check runs."""
+        the patch-id check alone — and no declared check runs."""
         f = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj')
         self._checks_only(f, enabled=False)
         queue = _arm_queue(f, tmp_path)
@@ -801,7 +970,7 @@ class TestHandleAlreadyDoneReportAttribution:
         with patch(_RUN_CHECK_TARGET, run_check):
             outcome = await f.wf._handle_already_done_report()
 
-        esc = self._assert_held_behind_one_provenance_l1(f, queue, outcome)
+        esc = _assert_held_behind_one_provenance_l1(f, queue, outcome)
         assert 'no_attribution' in esc.summary
         run_check.assert_not_awaited()
 
@@ -827,13 +996,146 @@ class TestHandleAlreadyDoneReportAttribution:
         assert any(e.level == 0 for e in filed), 'the steward-facing L0 is the retry route'
 
 
+# ---------------------------------------------------------------------------
+# TestHandleAlreadyDoneReportReviewParent (task 10446)
+#
+# A review-suggestion follow-up whose reported commit its spawning task's
+# landing merge brought into main is stamped done, naming that landing in the
+# note.  Any other commit, and any task no review spawned, is held exactly as
+# before.  The merge marker and ancestry answers are armed on the fixture's
+# MagicMock git_ops; the real-git rule is pinned in
+# test_landing_evidence_review_parent.py.
+# ---------------------------------------------------------------------------
+
+_PARENT_MERGE = 'b53c046af4' + '1' * 30
+_REVIEW_FOLLOWUP_METADATA = {'spawn_context': 'review_suggestions', 'spawned_from': '5494'}
+
+
+def _arm_parent_landing(f: _Fixture, *, introduced: bool) -> AsyncMock:
+    """Main carries task/5494's landing merge; it brought the reported commit in iff *introduced*."""
+    answers = {
+        (_AD_COMMIT, _AD_MAIN_SHA): True,
+        (_AD_COMMIT, 'main'): True,
+        (_AD_COMMIT, _PARENT_MERGE): True,
+        (_AD_COMMIT, f'{_PARENT_MERGE}^1'): not introduced,
+    }
+
+    async def _is_ancestor(ancestor: str, descendant: str) -> bool:
+        return answers[(ancestor, descendant)]
+
+    f.wf.git_ops.is_ancestor_checked = AsyncMock(side_effect=_is_ancestor)
+    find_marker = AsyncMock(return_value=_PARENT_MERGE)
+    f.wf.git_ops.find_merge_marker_checked = find_marker
+    return find_marker
+
+
+@pytest.mark.asyncio
+class TestHandleAlreadyDoneReportReviewParent:
+
+    def _arrange(
+        self, tmp_path: Path, *, metadata: dict, introduced: bool,
+    ) -> tuple[_Fixture, EscalationQueue, AsyncMock]:
+        f = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj')
+        f.wf.task['metadata'] = dict(metadata)
+        find_marker = _arm_parent_landing(f, introduced=introduced)
+        queue = _arm_queue(f, tmp_path)
+        f.artifacts.write_already_done(
+            commit=_AD_COMMIT, evidence='review amend on main at task 5494',
+        )
+        return f, queue, find_marker
+
+    async def test_the_parent_landings_commit_stamps_done_naming_the_landing(
+        self, tmp_path: Path,
+    ):
+        f, queue, find_marker = self._arrange(
+            tmp_path, metadata=_REVIEW_FOLLOWUP_METADATA, introduced=True,
+        )
+
+        outcome = await f.wf._handle_already_done_report()
+
+        assert outcome == WorkflowOutcome.DONE
+        assert f.wf.state == WorkflowState.DONE
+        assert queue.get_by_task('50') == []
+        assert ('50', 'blocked') not in _status_writes(f)
+        mark_done = cast(AsyncMock, f.wf.scheduler.mark_done)
+        mark_done.assert_awaited_once()
+        assert mark_done.await_args is not None
+        kwargs = mark_done.await_args.kwargs
+        assert kwargs['kind'] == 'found_on_main'
+        assert kwargs['sha'] == _AD_COMMIT
+        assert kwargs['note'].startswith('architect-reported task already on main')
+        assert 'task/5494' in kwargs['note']
+        assert _PARENT_MERGE[:12] in kwargs['note']
+        find_marker.assert_awaited_once_with('task/5494')
+
+    async def test_unconfirmed_checks_reach_the_parent_and_still_gate_the_stamp(
+        self, tmp_path: Path,
+    ):
+        """Declared checks the differential cannot confirm do not stop the
+        parent's landing attributing the commit, and still block the stamp when
+        they are absent at main."""
+        f, queue, find_marker = self._arrange(
+            tmp_path,
+            metadata={**_REVIEW_FOLLOWUP_METADATA, 'delivered_checks': [_AD_DC_CHECK]},
+            introduced=True,
+        )
+        f.wf.config.delivered_checks = DeliveredChecksConfig(enabled=True)
+        guard = AsyncMock(return_value=DeliveredChecksBlock(
+            reason='failed', main_sha=_AD_MAIN_SHA, failed_check=_AD_DC_CHECK,
+        ))
+
+        with (
+            patch(_RUN_CHECK_TARGET, AsyncMock(return_value=DeliveredCheckResult.DELIVERED)),
+            patch(_AD_GATE_TARGET, guard),
+        ):
+            outcome = await f.wf._handle_already_done_report()
+
+        assert outcome == WorkflowOutcome.BLOCKED
+        cast(AsyncMock, f.wf.scheduler.mark_done).assert_not_awaited()
+        find_marker.assert_awaited_once_with('task/5494')
+        guard.assert_awaited_once()
+        assert ('50', 'blocked') in _status_writes(f)
+        filed = queue.get_by_task('50')
+        assert filed
+        assert {e.category for e in filed} == {'task_failure'}
+        assert all('delivered_checks are not present on main' in e.summary for e in filed)
+        assert any(e.level == 0 for e in filed), 'the steward-facing L0 is the retry route'
+
+    async def test_a_commit_the_parent_landing_did_not_bring_in_holds(
+        self, tmp_path: Path,
+    ):
+        f, queue, _ = self._arrange(
+            tmp_path, metadata=_REVIEW_FOLLOWUP_METADATA, introduced=False,
+        )
+
+        outcome = await f.wf._handle_already_done_report()
+
+        esc = _assert_held_behind_one_provenance_l1(f, queue, outcome)
+        assert 'no_attribution' in esc.summary
+
+    async def test_a_task_no_review_spawned_holds_without_asking_for_a_parent(
+        self, tmp_path: Path,
+    ):
+        f, queue, find_marker = self._arrange(
+            tmp_path,
+            metadata={'spawn_context': 'agent_followup', 'spawned_from': '5494'},
+            introduced=True,
+        )
+
+        outcome = await f.wf._handle_already_done_report()
+
+        esc = _assert_held_behind_one_provenance_l1(f, queue, outcome)
+        assert 'no_attribution' in esc.summary
+        find_marker.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_rejected_mark_done_blocks_the_row_and_files_an_l1(tmp_path: Path):
     """A corroborated report whose done write the store refuses must block the
     row behind one L1, never report DONE over the row it could not write."""
     f = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj')
     f.artifacts.write_already_done(
-        commit='abcdef1234567890', evidence='helpers.foo on main at task 42',
+        commit=_AD_COMMIT, evidence='helpers.foo on main at task 42',
     )
     f.wf.scheduler.mark_done = AsyncMock(side_effect=SetTaskStatusRejected(
         task_id='50', error_code='pre_done_hook_rejected',
@@ -888,10 +1190,27 @@ def _refusal_malformed_false_premise(
     return f
 
 
+def _refusal_malformed_sha(tmp_path: Path, _mp: pytest.MonkeyPatch) -> _Fixture:
+    f = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj')
+    f.artifacts.write_already_done(commit=_ESC_4331_SPECIMEN, evidence='e')
+    return f
+
+
 def _refusal_unreachable_commit(tmp_path: Path, _mp: pytest.MonkeyPatch) -> _Fixture:
     f = _make(
         worktree=tmp_path / 'wt', project_root=tmp_path / 'proj',
         commit_on_main=False,
+    )
+    f.artifacts.write_already_done(commit=_AD_COMMIT, evidence='e')
+    return f
+
+
+def _refusal_reachability_unanswered(
+    tmp_path: Path, _mp: pytest.MonkeyPatch,
+) -> _Fixture:
+    f = _make(
+        worktree=tmp_path / 'wt', project_root=tmp_path / 'proj',
+        commit_on_main=None,
     )
     f.artifacts.write_already_done(commit=_AD_COMMIT, evidence='e')
     return f
@@ -929,8 +1248,12 @@ def _refusal_rejected_mark_done(tmp_path: Path, _mp: pytest.MonkeyPatch) -> _Fix
 
 _REFUSAL_ARMS = {
     'malformed_report': _Refusal(_refusal_malformed_report, 'malformed'),
+    'malformed_sha': _Refusal(_refusal_malformed_sha, 'malformed'),
     'unreachable_commit': _Refusal(_refusal_unreachable_commit, 'not reachable'),
-    'unattributed_hold': _Refusal(_refusal_unattributed_hold, 'could not be attributed'),
+    'reachability_unanswered': _Refusal(
+        _refusal_reachability_unanswered, 'could not answer',
+    ),
+    'unattributed_hold': _Refusal(_refusal_unattributed_hold, 'was not accepted'),
     'delivered_checks_block': _Refusal(
         _refusal_delivered_checks_block, 'delivered_checks are not present',
     ),

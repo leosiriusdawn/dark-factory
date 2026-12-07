@@ -32,6 +32,8 @@ from raw_envelope_literal_guard import (
 from shared.python_env import without_python_env_selection
 from shared.toolcall_markup import ENVELOPE_LITERALS
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 REPO_ROOT = Path(__file__).parents[2]
 
 _LT = chr(60)

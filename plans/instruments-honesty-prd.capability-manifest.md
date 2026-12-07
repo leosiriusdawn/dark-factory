@@ -23,9 +23,9 @@ pattern in the sidecar had 0 matches on main at authoring (polarity: fails now, 
 |---|---|---|---|
 | Version ladder and additive-column idiom to extend | capability→producer (wired) | `fused-memory/src/fused_memory/backends/sqlite_task_backend.py::_SCHEMA_VERSION` (= 5), `::_migrate_v1_to_v2` template, `add_column_if_missing`; V1 §1 | PASS |
 | One row-creating site to stamp | capability→producer (wired) | `SqliteTaskBackend.add_task` is the only INSERT into `tasks`; six callers (ticket dispatch, batch tickets, planning_mode, `recurrence_mint`, `consolidation_auto_executor`, `task_knowledge_sync`); it already reads one `now` for `pending_since` and `updated_at`; V1 §2 | PASS |
-| Readers tolerate a new column; projection lists keys explicitly | capability→producer (wired) | `fused-memory/src/fused_memory/task_projection.py::TASK_ROW_KEYS`; `_row_to_task` guards on `row_keys` (the `candidate_key` pattern); every direct SQL reader uses explicit column lists; V1 §3 | PASS |
+| Readers tolerate a new column; projection lists keys explicitly | capability→producer (wired) | `fused-memory/src/fused_memory/backends/task_projection.py::TASK_ROW_KEYS`; `_row_to_task` guards on `row_keys` (the `candidate_key` pattern); every direct SQL reader uses explicit column lists; V1 §3 | PASS |
 | Backfill sources exist | field-population | runs.db events cover 5,747 of 8,515 df tasks; `pending_since_backfilled` marks the migration rows; blank `updated_at` rows exist and are skipped; V1 §4 | PASS |
-| Migration is lazy per store on first write; read-only reads never migrate | premise (G6 branch 3) | V1 §5; hence the `'created_at' in row_keys` guard and the separate backfill script | PASS |
+| Migration is lazy per store, never at server start; a raw read-only connection never migrates, but a fused-memory read does: `SqliteTaskBackend._get_read_access` awaits `_get_write_access` (DDL + `_migrate`) on a cache miss, so `get_tasks` on a v5 store migrates it and serves both keys as None until backfilled (corrected by task 8558 review, 2026-11-12) | premise (G6 branch 3) | V1 §5; hence the separate backfill script, and the `'created_at' in row_keys` guard for a connection whose v6 ALTER never landed | PASS |
 | Schema-mirror fixtures do not break | rejection-mechanism | `shared/src/shared/task_store_schema.py` subset guards accept an added reference column; only `fused-memory/tests/test_sqlite_task_backend_schema.py` must agree; nine `user_version == 5` asserts in `test_sqlite_task_backend.py` are updated by α; V1 §1 | PASS |
 
 ## β1 — Scheduler snapshot truth  *(intermediate → η, θ)*
@@ -101,7 +101,7 @@ pattern in the sidecar had 0 matches on main at authoring (polarity: fails now, 
 
 | Capability asserted | Check | Evidence | Verdict |
 |---|---|---|---|
-| Rows 1–21 executable | DAG-direction | all producers upstream through η; rows 3–5 run on a fixture orchestrator by construction (a live pause is not to be induced), the rest on live df and reify stores | PASS |
+| Rows 1–21 executable | DAG-direction | all producers upstream through η; rows 3–5 run on a fixture orchestrator by construction (a live pause is not to be induced); row 8's omit arm is read from α's fixture test, because a fused-memory read migrates a v5 store and so no live store serves rows without the two keys; the rest on live df and reify stores | PASS |
 | Record is appended to the PRD | field-population | the gate writes `## Integration gate record` with observed postconditions; a row whose precondition did not occur in the window is recorded "not yet observed", never seeded (INV-13) | PASS |
 
 ## ι — Seven-day observation  *(leaf; `complexity='simple'`, dated milestone)*

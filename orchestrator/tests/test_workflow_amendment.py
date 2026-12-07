@@ -24,6 +24,7 @@ from _orch_helpers import pydantic_spec
 
 from orchestrator.artifacts import ReviewAggregation, TaskArtifacts
 from orchestrator.config import OrchestratorConfig
+from orchestrator.review_suggestions.disposition import SuggestionDisposition
 from orchestrator.workflow import (
     AmendmentReviewContext,
     TaskWorkflow,
@@ -181,6 +182,18 @@ class TestSuggestionsInScope:
         s3 = _sugg('crates/reify-types/src/c.rs:3', description='third')
         assert wf._suggestions_in_scope([s1, s2, s3]) == [s1, s2, s3]
 
+    def test_parenthetical_annotation_is_not_part_of_the_lock_key(self):
+        """A ``path (symbol)`` location is scoped by ``path``, not the whole string."""
+        wf = _make_workflow(modules=['README.md'])
+        s = _sugg('README.md (setup section)')
+        assert wf._suggestions_in_scope([s]) == [s]
+
+    def test_non_str_location_excluded_without_raising(self):
+        """A reviewer-emitted non-str ``location`` names no file; it never raises."""
+        wf = _make_workflow(modules=['crates/reify-types'])
+        s = {**_sugg(None), 'location': 123}
+        assert wf._suggestions_in_scope([s]) == []
+
 
 # ---------------------------------------------------------------------------
 # task 2750: _apply_amendment_delta_scope — deterministic delta partition
@@ -190,12 +203,14 @@ class TestSuggestionsInScope:
 def _make_scope_workflow(delta: dict) -> TaskWorkflow:
     """Workflow wired for _apply_amendment_delta_scope tests.
 
-    ``get_new_side_changed_line_ranges`` returns *delta*; the curator router
-    is replaced with an AsyncMock so routing is observable without MCP.
+    ``get_new_side_changed_line_ranges`` returns *delta*; the suggestion
+    deferral and the curator router are AsyncMocks so routing is observable
+    without MCP or git.
     """
     wf = _make_workflow(modules=['src'])
     wf.worktree = Path('/tmp/wt-2750')
     wf.git_ops.get_new_side_changed_line_ranges = AsyncMock(return_value=delta)
+    wf._defer_review_suggestions = AsyncMock(return_value=SuggestionDisposition.DEFERRED)
     wf._route_review_suggestions_to_curator = AsyncMock()
     return wf
 
@@ -242,11 +257,12 @@ class TestApplyAmendmentDeltaScope:
         # (ii) blocking fields pass through untouched (safety valve).
         assert result.has_blocking_issues is True
         assert result.blocking_issues == [blocking]
-        # (iii) the out-of-delta suggestion is routed to the curator, once.
-        route_mock = cast(AsyncMock, wf._route_review_suggestions_to_curator)
-        route_mock.assert_awaited_once()
-        routed = route_mock.call_args.args[0]
-        assert routed.suggestions == [out_sugg]
+        # (iii) the out-of-delta suggestion is deferred until the task merges, once.
+        defer_mock = cast(AsyncMock, wf._defer_review_suggestions)
+        defer_mock.assert_awaited_once()
+        deferred = defer_mock.call_args.args[0]
+        assert deferred.suggestions == [out_sugg]
+        cast(AsyncMock, wf._route_review_suggestions_to_curator).assert_not_awaited()
         # the git delta query used the pre-amendment head.
         delta_mock = cast(AsyncMock, wf.git_ops.get_new_side_changed_line_ranges)
         delta_mock.assert_awaited_once()
@@ -270,6 +286,7 @@ class TestApplyAmendmentDeltaScope:
         result = await wf._apply_amendment_delta_scope(reviews, ctx)
 
         assert result.suggestions == [in1, in2]
+        cast(AsyncMock, wf._defer_review_suggestions).assert_not_awaited()
         cast(AsyncMock, wf._route_review_suggestions_to_curator).assert_not_awaited()
 
     async def test_fail_open_on_empty_delta(self, caplog):
@@ -291,6 +308,7 @@ class TestApplyAmendmentDeltaScope:
         # Fail-open: reviews returned unchanged (no suggestion silently dropped).
         assert result is reviews
         assert result.suggestions == [s1, s2]
+        cast(AsyncMock, wf._defer_review_suggestions).assert_not_awaited()
         cast(AsyncMock, wf._route_review_suggestions_to_curator).assert_not_awaited()
         assert any(rec.levelno == logging.WARNING for rec in caplog.records), (
             'fail-open must log a WARNING for audit'
@@ -362,6 +380,7 @@ def _make_loop_workflow(tmp_path, *, round0, round1, call_order):
     wf._execute_iterations = AsyncMock(return_value=WorkflowOutcome.DONE)
     wf._verify_debugfix_loop = AsyncMock(return_value=WorkflowOutcome.DONE)
     wf._write_suggestions_to_memory = AsyncMock()
+    wf._defer_review_suggestions = AsyncMock(return_value=SuggestionDisposition.DEFERRED)
     wf._route_review_suggestions_to_curator = AsyncMock()
 
     # HEAD moves once the amendment commits, so a capture taken AFTER _amend
@@ -473,16 +492,17 @@ class TestAmendmentOutOfScopeRouting:
         assert amend_mock.await_args is not None
         assert amend_mock.await_args.args[0] == [in_scope]
 
-        # The out-of-scope complement is routed to the curator EXACTLY ONCE, as
-        # a non-blocking ReviewAggregation carrying only that suggestion (parent
-        # linkage / priority / dedup all come from _route_review_suggestions_to_curator).
-        route_mock = cast(AsyncMock, wf._route_review_suggestions_to_curator)
-        route_mock.assert_awaited_once()
-        assert route_mock.await_args is not None
-        routed = route_mock.await_args.args[0]
-        assert isinstance(routed, ReviewAggregation)
-        assert routed.suggestions == [out_of_scope]
-        assert routed.has_blocking_issues is False
+        # The out-of-scope complement is deferred until the task merges EXACTLY
+        # ONCE, as a non-blocking ReviewAggregation carrying only that
+        # suggestion (task 8031); nothing reaches the curator router directly.
+        defer_mock = cast(AsyncMock, wf._defer_review_suggestions)
+        defer_mock.assert_awaited_once()
+        assert defer_mock.await_args is not None
+        deferred = defer_mock.await_args.args[0]
+        assert isinstance(deferred, ReviewAggregation)
+        assert deferred.suggestions == [out_of_scope]
+        assert deferred.has_blocking_issues is False
+        cast(AsyncMock, wf._route_review_suggestions_to_curator).assert_not_awaited()
 
     async def test_identical_out_of_scope_batch_deduped_across_rounds(self):
         """The single-slot ``_last_routed_suggestion_hash`` short-circuits an
@@ -503,7 +523,7 @@ class TestAmendmentOutOfScopeRouting:
         wf = _make_workflow(modules=['src'])
         wf.mcp = None
         wf.escalation_queue = MagicMock()
-        wf._escalate_suggestions = MagicMock()
+        wf._escalate_suggestions = AsyncMock()
 
         # Round 0: file the out-of-scope complement (records the hash).
         await wf._route_review_suggestions_to_curator(
@@ -516,4 +536,4 @@ class TestAmendmentOutOfScopeRouting:
         )
 
         # Despite two route calls, the fallback fires exactly once.
-        assert cast(MagicMock, wf._escalate_suggestions).call_count == 1
+        assert cast(AsyncMock, wf._escalate_suggestions).await_count == 1

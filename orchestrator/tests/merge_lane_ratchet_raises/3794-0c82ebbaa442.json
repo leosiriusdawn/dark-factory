@@ -1,0 +1,18 @@
+{
+  "task_id": "3794",
+  "reason": "B14 (task 3794) asserts a chronic_marker occurrence leaves the INV-4 storm streak at 0, read as flake_recorder._merge_flake_suppression_streak exactly as this file's existing B3 rows read it; one more read of that module global, no new private surface",
+  "measures": [
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_merge_queue_flake_recorder.py",
+      "baseline": 11,
+      "current": 12
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6153,
+      "current": 6154
+    }
+  ]
+}

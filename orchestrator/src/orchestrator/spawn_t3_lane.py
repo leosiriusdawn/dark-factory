@@ -11,6 +11,9 @@ fault prints nothing on stdout, a traceback on stderr, and exits 3. ``pair``
 and ``status`` manage this host's credential for T3's ``/mcp``
 (``t3_mcp_client``): ``pair`` prints ``paired`` or ``pair-failed``, and
 ``status`` prints ``paired``, ``expired``, ``unpaired`` or ``status-failed``.
+``sweep_t3_sessions`` is the one entry point that is not a verb: the
+orchestrator calls it at startup, and it returns its verdict instead of
+printing it.
 
 ``launch``, ``provider``, ``await-started`` and ``wait`` reach T3 only through
 ``t3_mcp_client``'s ``/mcp`` client; ``detect`` and ``self-record`` read the
@@ -38,7 +41,14 @@ from pathlib import Path
 from typing import Any, TypeGuard
 from urllib.parse import quote
 
-from orchestrator import session_registry, spawn_t3_provider, t3_mcp_client
+from orchestrator import (
+    session_reaper,
+    session_records,
+    session_registry,
+    spawn_effort,
+    spawn_t3_provider,
+    t3_mcp_client,
+)
 from orchestrator.session_ownership_probes import ProcessTree
 
 MESSAGE_CHAR_LIMIT = 120_000
@@ -429,12 +439,14 @@ def _launch_arguments(
     message: str,
     model: str | None,
     instance_id: str,
+    effort: spawn_effort.EffortLevel | None,
     *,
     skip_permissions: bool,
     strategy: WorkspaceStrategy,
     request_id: str,
 ) -> dict[str, Any]:
-    model_selection = {'modelSelection': {'instanceId': instance_id, 'model': model}} if model else {}
+    options = {'options': [spawn_effort.effort_option(effort)]} if effort else {}
+    model_selection = {'modelSelection': {'instanceId': instance_id, 'model': model, **options}} if model else {}
     return {
         'projectId': project.project_id,
         'title': title,
@@ -451,6 +463,8 @@ class LaunchedThread:
     thread_id: str
     project_id: str | None
     run_id: str | None
+    held_effort: str | None
+    """The effort of the selection T3 answered it stored for the thread; None when it names none."""
 
 
 _LOST_REPLY = frozenset({t3_mcp_client.TransportFault.UNREACHABLE, t3_mcp_client.TransportFault.PROTOCOL})
@@ -477,34 +491,40 @@ def _launch_outcome(reply: t3_mcp_client.CallResult, strategy: WorkspaceStrategy
     thread_id = reply.value.get('threadId')
     if not isinstance(thread_id, str) or not thread_id:
         return LaunchFailed('t3_thread_launch answered no threadId')
-    return LaunchedThread(thread_id, reply.value.get('projectId'), reply.value.get('runId'))
+    return LaunchedThread(
+        thread_id,
+        reply.value.get('projectId'),
+        reply.value.get('runId'),
+        spawn_effort.selection_effort(reply.value.get('modelSelection')),
+    )
 
 
 def _stamp_launched_record(
     record_dir: str, title: str, launched: LaunchedThread, environment_id: str, parent: str | None
 ) -> None:
-    """One read-modify-write: the t3 display, status running, and the parent when given."""
+    """One read-modify-write: the t3 display, status running, and the parent when given; then the thread pointer's reconcile."""
     slug, root = _record_key(record_dir)
     try:
-        record = session_registry.read_record(slug, root=root)
-        record.display = session_registry.Display(
-            kind=session_registry.DisplayKind.T3.value,
+        record = session_records.read_record(slug, root=root)
+        record.display = session_records.Display(
+            kind=session_records.DisplayKind.T3.value,
             wm_title=title,
             t3_thread_id=launched.thread_id,
             t3_environment_id=environment_id,
         )
         if parent is not None:
             record.parent_session_id = parent
-        session_registry.write_record(
-            session_registry.apply_refresh(slug, record, status=session_registry.Status.RUNNING),
+        session_records.write_record(
+            session_records.apply_refresh(slug, record, status=session_records.Status.RUNNING),
             root=root,
         )
+        bind_thread_pointer(record_dir, launched.thread_id)
     except Exception as exc:
         logger.warning(f'registry stamp failed for {record_dir}: {exc}')
 
 
 def _usable_parent(parent: str | None) -> str | None:
-    if parent and not session_registry.is_record_key(parent):
+    if parent and not session_records.is_record_key(parent):
         logger.warning(f'ignoring --parent {parent!r}: not a session record key')
         return None
     return parent or None
@@ -540,6 +560,30 @@ def _provider_verdict(choice: spawn_t3_provider.ProviderChoice) -> str:
     return _verdict('instance', **named)
 
 
+def _unoffered_effort(
+    client: t3_mcp_client.T3McpClient, instance_id: str, model: str, effort: spawn_effort.EffortLevel
+) -> LaunchFailed | None:
+    """Why T3's catalogue rules *effort* out for *model*; None when it is offered, or T3 lists no answer.
+
+    ``t3_thread_launch`` validates no option, and at run time T3 swaps a
+    level the model does not offer for the model's default.
+    """
+    reply = client.call('orchestrator_capabilities', {'search': model}, read_timeout=CALL_TIMEOUT_SECS)
+    if not isinstance(reply, t3_mcp_client.ToolOk):
+        logger.warning(f'effort {effort} is unverified before launch: {_incomplete("orchestrator_capabilities", reply).detail}')
+        return None
+    offered = spawn_effort.offered_levels(reply.value, instance_id, model)
+    if offered is None:
+        logger.warning(f'effort {effort} is unverified before launch: T3 lists no effort for {model} on {instance_id}')
+        return None
+    if effort.value in offered:
+        return None
+    levels = ', '.join(spawn_effort.in_level_order(offered))
+    return LaunchFailed(
+        f'T3 offers effort {levels} for model {model} on instance {instance_id}, not {effort} (orchestrator_capabilities)'
+    )
+
+
 def launch(
     cwd: str,
     title: str,
@@ -550,8 +594,11 @@ def launch(
     *,
     provider: str | None = None,
     parent: str | None = None,
+    effort: spawn_effort.EffortLevel | None = None,
     skip_permissions: bool,
 ) -> str:
+    if effort and not model:
+        return _verdict('refused', reason='effort-needs-model', detail='T3 takes options only inside modelSelection')
     client = _connect(env, t3_mcp_client.CliCodeSource())
     if isinstance(client, NoLauncher):
         return client.verdict()
@@ -561,8 +608,11 @@ def launch(
     choice = _provider_for(project, provider, env)
     if model and choice.enabled is False:
         return _provider_verdict(choice)
+    unoffered = _unoffered_effort(client, choice.instance_id, model, effort) if model and effort else None
+    if unoffered is not None:
+        return unoffered.verdict()
 
-    _sweep_listed_threads(client, project.project_id, cwd)
+    _sweep_listed_threads(client, routine=False)
     message = _message_for(Path(prompt_file).read_text(encoding='utf-8'), record_dir)
     strategy = WorkspaceStrategy.for_cwd(project, cwd)
     arguments = _launch_arguments(
@@ -571,6 +621,7 @@ def launch(
         message,
         model,
         choice.instance_id,
+        effort,
         skip_permissions=skip_permissions,
         strategy=strategy,
         request_id=str(uuid.uuid4()),
@@ -580,6 +631,8 @@ def launch(
         return launched.verdict()
     if record_dir:
         _stamp_launched_record(record_dir, title, launched, client.environment_id, _usable_parent(parent))
+    if effort and launched.held_effort != effort.value:
+        return _verdict('effort-unconfirmed', thread_id=launched.thread_id, asked=effort.value, got=launched.held_effort)
     return _verdict(
         'started',
         thread_id=launched.thread_id,
@@ -604,7 +657,7 @@ def _transcript_dirs(cwd: str) -> list[Path]:
     roots = [Path(os.environ.get('CLAUDE_PROJECTS_DIR') or Path.home() / '.claude' / 'projects')]
     if os.environ.get('CLAUDE_CONFIG_DIR'):
         roots.append(Path(os.environ['CLAUDE_CONFIG_DIR']) / 'projects')
-    encoded = [session_registry.encode_cwd(path) for path in (cwd, os.path.realpath(cwd))]
+    encoded = [session_records.encode_cwd(path) for path in (cwd, os.path.realpath(cwd))]
     return list(dict.fromkeys(root / name for root in roots for name in encoded))
 
 
@@ -651,7 +704,7 @@ def _launch_markers(record_dir: str) -> tuple[str, str]:
     """What only this spawn's own first message says: spawn-claude.sh's result trailer, or the spill pointer."""
     directory = Path(record_dir)
     return (
-        f'write your outcome to: {directory / session_registry.RESULT_FILENAME}',
+        f'write your outcome to: {directory / session_records.RESULT_FILENAME}',
         _spill_pointer(directory / 'prompt.md'),
     )
 
@@ -674,50 +727,67 @@ def _transcript_mtime(cwd: str, session_id: str) -> float | None:
     return None
 
 
+class BindingSource(StrEnum):
+    """How the spawn record reached its session; the ``started`` verdict's ``via=``."""
+
+    THREAD_POINTER = 'thread-pointer'
+    TRANSCRIPT = 'transcript'
+    NONE = 'none'
+
+
 @dataclass(frozen=True)
 class Binding:
-    session_id: str
+    session_id: str | None
     hand_slug: str | None
     bound: bool
+    via: BindingSource = BindingSource.NONE
 
 
-def _is_hand_launched(record: session_registry.SessionRecord) -> bool:
+_UNBOUND = Binding(None, None, bound=False)
+
+
+def _is_hand_launched(record: session_records.SessionRecord) -> bool:
     """A spawn's record always has a result file; a hooks-made hand-launched one never does."""
-    return record.result_file is None and not session_registry.is_t3_record(record)
+    return record.result_file is None
+
+
+def _read_record_softly(slug: str, root: Path, role: str) -> session_records.SessionRecord | None:
+    try:
+        return session_records.read_record(slug, root=root)
+    except (OSError, session_records.CorruptSessionRecord) as exc:
+        logger.warning('cannot read %s record %s: %s', role, slug, exc)
+        return None
 
 
 def _record_vouching_for(
     session_id: str, spawn_slug: str, root: Path
-) -> session_registry.SessionRecord | None:
+) -> session_records.SessionRecord | None:
     """The other record *session_id*'s pointer is vouched for by, if any."""
-    slug = session_registry.resolve_session_slug_for_claude_session_id(session_id, root=root)
+    slug = session_records.resolve_session_slug_for_claude_session_id(session_id, root=root)
     if slug is None or slug == spawn_slug:
         return None
-    try:
-        return session_registry.read_record(slug, root=root)
-    except (OSError, session_registry.CorruptSessionRecord) as exc:
-        logger.warning('cannot read hand-launched record %s: %s', slug, exc)
-        return None
+    return _read_record_softly(slug, root, 'hand-launched')
 
 
-def _fold(hand: session_registry.SessionRecord, root: Path) -> None:
+def _fold(hand: session_records.SessionRecord, root: Path) -> None:
     try:
-        session_registry.mark_session_folded(hand.session_slug, root=root)
-    except (OSError, session_registry.CorruptSessionRecord) as exc:
+        session_reaper.mark_session_folded(hand.session_slug, root=root)
+    except (OSError, session_records.CorruptSessionRecord) as exc:
         logger.warning('cannot fold hand-launched record %s: %s', hand.session_slug, exc)
 
 
-def bind_session(record_dir: str, transcript: Transcript) -> Binding:
-    """Bind *transcript*'s session to the spawn record, then fold its hand-launched record.
+def _bind_to(
+    record_dir: str, session_id: str, hand: session_records.SessionRecord | None, via: BindingSource
+) -> Binding:
+    """Bind *session_id* to the spawn record, then fold *hand*, the hand-launched record that held it.
 
     A session another spawn's record already owns is left alone, unbound.
 
-    The spawn record and both pointers are written before the fold, so a hook
-    event landing in between already resolves to the spawn record.
+    The spawn record and every pointer naming it (session id, owner pid, and
+    its T3 thread when it is t3) are written before the fold, so a hook event
+    landing in between already resolves to the spawn record.
     """
     slug, root = _record_key(record_dir)
-    session_id = transcript.session_id
-    hand = _record_vouching_for(session_id, slug, root)
     if hand is not None and not _is_hand_launched(hand):
         logger.warning(
             'session %s belongs to spawn record %s; not binding it to %s',
@@ -730,26 +800,60 @@ def bind_session(record_dir: str, transcript: Transcript) -> Binding:
     owner_identity = hand.claude_owner_identity if hand else None
     hand_slug = hand.session_slug if hand else None
     try:
-        record = session_registry.read_record(slug, root=root)
+        record = session_records.read_record(slug, root=root)
         if record.claude_launch_session_id is None:
             record.claude_launch_session_id = session_id
         record.claude_session_id = session_id
         if owner_pid is not None:
             record.claude_owner_pid = owner_pid
             record.claude_owner_identity = owner_identity
-        session_registry.write_record(record, root=root)
+        session_records.write_record(record, root=root)
     except Exception as exc:
         logger.warning(f'cannot bind session {session_id} to {record_dir}: {exc}')
         return Binding(session_id, hand_slug, bound=False)
-    session_registry.write_claude_session_pointer(session_id, slug, root=root)
+    session_records.write_claude_session_pointer(session_id, slug, root=root)
     if owner_pid is not None:
-        session_registry.write_session_pointer(owner_pid, slug, root=root)
+        session_records.write_session_pointer(owner_pid, slug, root=root)
+    thread_id = session_records.t3_thread_of(record)
+    if thread_id is not None:
+        session_records.write_t3_thread_pointer(thread_id, slug, root=root)
     if hand is not None:
         _fold(hand, root)
-    return Binding(session_id, hand_slug, bound=True)
+    return Binding(session_id, hand_slug, bound=True, via=via)
 
 
-def _needs_binding(record: session_registry.SessionRecord, cwd: str, found: Transcript) -> bool:
+def bind_session(record_dir: str, transcript: Transcript) -> Binding:
+    """Bind *transcript*'s session to the spawn record, folding the record its session-id pointer names."""
+    slug, root = _record_key(record_dir)
+    hand = _record_vouching_for(transcript.session_id, slug, root)
+    return _bind_to(record_dir, transcript.session_id, hand, BindingSource.TRANSCRIPT)
+
+
+def bind_thread_pointer(record_dir: str, thread_id: str) -> Binding:
+    """Bind the spawn record through *thread_id*'s pointer, which ends naming it.
+
+    A hand-launched record holding the pointer won the race to the thread:
+    its session is bound to the spawn record and it is folded. Another
+    spawn's record is left alone. With no other holder the pointer is
+    written for a t3 spawn record of *thread_id*, bound once a hook bound it.
+    """
+    slug, root = _record_key(record_dir)
+    holder_slug = session_records.resolve_session_slug_for_t3_thread(thread_id, root=root)
+    if holder_slug is not None and holder_slug != slug:
+        holder = _read_record_softly(holder_slug, root, 'thread-pointer holder')
+        if holder is None or not holder.claude_session_id:
+            return _UNBOUND
+        return _bind_to(record_dir, holder.claude_session_id, holder, BindingSource.THREAD_POINTER)
+    record = _read_record_softly(slug, root, 'spawn')
+    if record is None or session_records.t3_thread_of(record) != thread_id:
+        return _UNBOUND
+    session_records.write_t3_thread_pointer(thread_id, slug, root=root)
+    if not record.claude_session_id:
+        return _UNBOUND
+    return Binding(record.claude_session_id, None, bound=True, via=BindingSource.THREAD_POINTER)
+
+
+def _needs_binding(record: session_records.SessionRecord, cwd: str, found: Transcript) -> bool:
     """Unbound, or bound to a session whose transcript the newer *found* has replaced.
 
     A bound transcript that does not exist yet (a fresh ``/clear``) is no
@@ -767,7 +871,7 @@ def _needs_binding(record: session_registry.SessionRecord, cwd: str, found: Tran
 def maintain_binding(record_dir: str, cwd: str) -> None:
     """Bind an unbound record, or re-bind one whose transcript a newer one naming it replaced."""
     slug, root = _record_key(record_dir)
-    record = session_registry.read_record(slug, root=root)
+    record = session_records.read_record(slug, root=root)
     since = _parse_instant(record.start_ts)
     found = discover_transcript(cwd, record_dir, since.timestamp() if since else 0.0)
     if found is not None and _needs_binding(record, cwd, found):
@@ -797,12 +901,13 @@ def await_started(
         time.sleep(min(STARTED_POLL_SECS, remaining))
     if verdict != 'started':
         return _verdict(verdict)
-    binding = _bind_within(record_dir, cwd, since, deadline) if record_dir else None
+    binding = _bind_within(record_dir, thread_id, cwd, since, deadline) if record_dir else None
     return _verdict(
         'started',
         sid=binding.session_id if binding else None,
         hand_slug=binding.hand_slug if binding else None,
         bound='yes' if binding and binding.bound else 'no',
+        via=binding.via if binding else BindingSource.NONE,
     )
 
 
@@ -820,8 +925,12 @@ def _started_verdict(
     return 'started'
 
 
-def _bind_within(record_dir: str, cwd: str, since: float, deadline: float) -> Binding | None:
+def _bind_within(record_dir: str, thread_id: str, cwd: str, since: float, deadline: float) -> Binding | None:
+    """Per poll, the thread pointer first and transcript discovery second, until one binds or *deadline* passes."""
     while True:
+        by_pointer = bind_thread_pointer(record_dir, thread_id)
+        if by_pointer.bound:
+            return by_pointer
         found = discover_transcript(cwd, record_dir, since)
         if found is not None:
             return bind_session(record_dir, found)
@@ -841,6 +950,9 @@ class ThreadState(StrEnum):
     ARCHIVED = 'archived'
     GONE = 'gone'
     UNREACHABLE = 'unreachable'
+
+
+ENDED_THREAD_STATES = frozenset({ThreadState.GONE, ThreadState.ARCHIVED})
 
 
 @dataclass(frozen=True)
@@ -879,10 +991,10 @@ def result_is_final(record_dir: str) -> bool:
     if not record_dir:
         return False
     try:
-        text = (Path(record_dir) / session_registry.RESULT_FILENAME).read_text(encoding='utf-8')
+        text = (Path(record_dir) / session_records.RESULT_FILENAME).read_text(encoding='utf-8')
     except (OSError, ValueError):
         return False
-    return session_registry.parse_result_outcome(text) in session_registry.TERMINAL_RESULT_OUTCOMES
+    return session_records.parse_result_outcome(text) in session_records.TERMINAL_RESULT_OUTCOMES
 
 
 class CallerGone(Exception):
@@ -918,13 +1030,17 @@ def wait(
 def _observe(
     client: t3_mcp_client.T3McpClient | None, thread_id: str, cwd: str, record_dir: str
 ) -> ThreadObservation:
-    """The thread's state, after one sweep of its project and the binding's upkeep."""
-    thread = _read_thread(client, thread_id, read_timeout=CALL_TIMEOUT_SECS)
-    project_id = None if isinstance(thread, ThreadUnread) else thread.get('projectId')
-    if client is not None and isinstance(project_id, str):
-        _sweep_listed_threads(client, project_id, cwd)
+    """The thread's state, then one sweep of its environment and the binding's upkeep."""
+    observation = _observe_thread(client, thread_id)
+    if client is not None:
+        _sweep_listed_threads(client, routine=True)
     if record_dir:
         _maintain_binding_softly(record_dir, cwd)
+    return observation
+
+
+def _observe_thread(client: t3_mcp_client.T3McpClient | None, thread_id: str) -> ThreadObservation:
+    thread = _read_thread(client, thread_id, read_timeout=CALL_TIMEOUT_SECS)
     if isinstance(thread, ThreadUnread):
         return ThreadObservation(ThreadState.GONE if thread.gone else ThreadState.UNREACHABLE)
     if thread.get('archived') is True:
@@ -946,22 +1062,62 @@ def _needs_pause(slice_held: bool, record_dir: str) -> bool:
     return not slice_held and not result_is_final(record_dir)
 
 
-def _sweep_listed_threads(client: t3_mcp_client.T3McpClient, project_id: str, cwd: str) -> None:
-    """Sweep *cwd*'s t3 records against the project's active threads, only from a complete listing."""
+def sweep_t3_sessions(env: Mapping[str, str]) -> str:
+    """One sweep for ``orchestrator/src/orchestrator/harness.py::Harness._sweep_t3_sessions``; a daemon never mints a pairing code."""
+    client = _connect(env, None)
+    if isinstance(client, NoLauncher):
+        return client.verdict()
+    marked = _sweep_listed_threads(client, routine=False)
+    if marked is None:
+        return _verdict('sweep-skipped')
+    return _verdict('swept', environment_id=client.environment_id, marked=len(marked))
+
+
+def _sweep_listed_threads(client: t3_mcp_client.T3McpClient, *, routine: bool) -> list[str] | None:
+    """Sweep this environment's indexed t3 records against its active threads, only from a complete listing.
+
+    An unlisted thread's record is marked only once a read finds the thread
+    gone or archived. A *routine* sweep, one pass of ``wait``, logs its index
+    line at DEBUG unless it marked a record. Returns the marked slugs, or
+    None when the sweep was skipped or failed.
+    """
     listed_at = datetime.now(UTC)
-    threads = _paged(client, 't3_thread_list', {'projectId': project_id}, 'threads')
+    threads = _paged(client, 't3_thread_list', {'allProjects': True}, 'threads')
     thread_ids = None if isinstance(threads, Incomplete) else [thread.get('threadId') for thread in threads]
     if thread_ids is None or not all(isinstance(thread_id, str) for thread_id in thread_ids):
-        logger.warning(f't3 session sweep skipped: no complete thread listing of project {project_id}')
-        return
-    _sweep_project(cwd, dict.fromkeys(map(str, thread_ids), False), listed_at)
-
-
-def _sweep_project(cwd: str, known: Mapping[str, bool], listed_at: datetime) -> None:
+        logger.warning('t3 session sweep skipped: no complete thread listing of this environment')
+        return None
     try:
-        session_registry.mark_t3_sessions_exited(cwd, known, listed_at=listed_at)
+        return session_reaper.mark_t3_sessions_exited(
+            client.environment_id,
+            frozenset(map(str, thread_ids)),
+            listed_at=listed_at,
+            thread_ended=_ThreadEndConfirmer(client),
+            routine=routine,
+        )
     except Exception as exc:
         logger.warning(f't3 session sweep failed: {exc}')
+        return None
+
+
+class _ThreadEndConfirmer:
+    """One sweep's ``thread_ended``: whether a read finds the thread gone or archived.
+
+    After one unreachable read it reads no further thread and answers "not
+    confirmed", as an unreachable read itself does: each such read can cost a
+    full ``CALL_TIMEOUT_SECS``, and ``launch`` waits on its sweep.
+    """
+
+    def __init__(self, client: t3_mcp_client.T3McpClient) -> None:
+        self._client = client
+        self._unreachable = False
+
+    def __call__(self, thread_id: str) -> bool:
+        if self._unreachable:
+            return False
+        state = _observe_thread(self._client, thread_id).state
+        self._unreachable = state is ThreadState.UNREACHABLE
+        return state in ENDED_THREAD_STATES
 
 
 def _maintain_binding_softly(record_dir: str, cwd: str) -> None:
@@ -989,12 +1145,12 @@ def nearest_claude_ancestor(tree: ProcessTree) -> int | None:
 
 def self_record(tree: ProcessTree) -> str:
     claude_pid = nearest_claude_ancestor(tree)
-    slug = session_registry.resolve_session_slug_for_pid(claude_pid) if claude_pid else None
+    slug = session_records.resolve_session_slug_for_pid(claude_pid) if claude_pid else None
     parent = None
     if slug is not None:
         try:
-            parent = session_registry.read_record(slug).parent_session_id
-        except (OSError, session_registry.CorruptSessionRecord) as exc:
+            parent = session_records.read_record(slug).parent_session_id
+        except (OSError, session_records.CorruptSessionRecord) as exc:
             logger.warning('cannot read own record %s: %s', slug, exc)
     return f'slug={_token(slug)} parent={_token(parent)}'
 
@@ -1104,6 +1260,9 @@ def _build_parser() -> argparse.ArgumentParser:
     launch_p.add_argument('--record', required=True, help="record dir, '' when none")
     launch_p.add_argument('--model', default=None)
     launch_p.add_argument('--provider', default=None, help='explicit provider instance id')
+    launch_p.add_argument(
+        '--effort', default=None, type=spawn_effort.EffortLevel, choices=list(spawn_effort.EffortLevel)
+    )
     launch_p.add_argument('--parent', default=None, help="the spawner's record slug")
     launch_p.add_argument('--skip-permissions', action='store_true', help='full-access; approval-required without it')
 
@@ -1147,6 +1306,7 @@ def _dispatch(args: argparse.Namespace) -> str:
             os.environ,
             provider=args.provider,
             parent=args.parent,
+            effort=args.effort,
             skip_permissions=args.skip_permissions,
         )
     if args.verb == 'provider':
@@ -1177,5 +1337,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == '__main__':
-    logging.basicConfig(stream=sys.stderr, format='spawn_t3_lane: %(message)s')
+    logging.basicConfig(stream=sys.stderr, level=logging.INFO, format='spawn_t3_lane: %(message)s')
     sys.exit(main(sys.argv[1:]))

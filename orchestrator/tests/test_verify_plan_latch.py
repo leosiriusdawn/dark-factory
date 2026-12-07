@@ -24,6 +24,8 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.verify import admission_active, admission_policy, run_scoped_verification
 from orchestrator.verify_admission_gate import AdmissionPlan, AdmissionPolicy, gate_for
 
+pytestmark = pytest.mark.medium
+
 
 def _config(tmp_path: Path, **overrides: Any) -> OrchestratorConfig:
     fields: dict[str, Any] = {
@@ -211,8 +213,9 @@ class TestAdmissionStateReads:
             verify_admission_task_slots=3,
             verify_admission_order='arrival',
             verify_admission_background_promote_secs=42.0,
+            verify_admission_priority_age_secs=900.0,
         )
 
         assert admission_policy(config) == AdmissionPolicy(
-            slots=3, order='arrival', promote_after_secs=42.0,
+            slots=3, order='arrival', promote_after_secs=42.0, priority_age_secs=900.0,
         )

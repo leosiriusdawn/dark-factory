@@ -53,6 +53,8 @@ from shared.delivered_check_polarity import (
     polarity_error,
 )
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 # ---------------------------------------------------------------------------
 # TestBuildGrepArgv (task 3500 — step-1 RED / step-2 GREEN)
 # ---------------------------------------------------------------------------

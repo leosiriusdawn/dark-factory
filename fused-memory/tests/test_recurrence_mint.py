@@ -19,7 +19,7 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
-from _fm_helpers import poll_until
+from _fm_polling import poll_until
 from shared.milestone_rearm import rearmed_milestone
 
 from fused_memory.backends import sqlite_task_backend
@@ -38,6 +38,8 @@ from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.models.reconciliation import EventType
 from fused_memory.models.scope import resolve_project_id
 from fused_memory.reconciliation.event_buffer import EventBuffer
+
+pytestmark = pytest.mark.medium
 
 KEY = 'nightly-check'
 INTERVAL_SECS = 86400

@@ -36,17 +36,20 @@ gap in already-landed, already-merged code — not a synthetic-input failure.
 
 from __future__ import annotations
 
-import asyncio
-import contextlib
+import dataclasses
 from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
+import yaml
+from _curator_helpers import exhaustible_embedder, in_memory_corpus_curator
+from shared.pure_gate_provenance import PURE_GATE_FROM_KEY
 
 from fused_memory.middleware.curator_types import CuratorDecision
 from fused_memory.middleware.operational_ask_registry import OperationalAskEntry
 from fused_memory.middleware.operational_routing_guard import OPERATIONAL_LLM_GATE_MARKER_KEY
 from fused_memory.middleware.task_curator import TaskCurator
+from fused_memory.reconciliation.consolidation_gate import build_consolidation_gate_task
 from fused_memory.server.tools import create_mcp_server
 
 
@@ -63,28 +66,32 @@ def passthrough_main_checkout(monkeypatch):
     )
 
 
+_LEGACY_PROBE_ENTRY = OperationalAskEntry(
+    name='zeta_legacy_probe',
+    reason="ζ scenario 5: untagged-legacy operational maintenance probe",
+    title_substrings=['legacy operational maintenance'],
+    description_substrings=['dry-run then apply against a live external store'],
+)
+_LEGACY_PROBE_TITLE = 'Zeta boundary probe: legacy operational maintenance ask'
+_LEGACY_PROBE_DESCRIPTION = (
+    'Recurring housekeeping: dry-run then apply against a live '
+    'external store, zero repo files modified.'
+)
+
+
 async def _build_stack(tmp_path, *, enforce: bool):
     """Construct a live SqliteTaskBackend + EventBuffer + TicketStore +
     real TaskInterceptor + create_mcp_server stack.
 
-    Mirrors ``real_task_stack`` (test_task_tools.py:51-93), with one
-    addition this matrix's normal-path scenarios need: a real, non-None
-    ``config`` (curator enabled — the default) so
-    ``TaskInterceptor._get_curator()`` actually constructs a
-    :class:`TaskCurator` instead of short-circuiting to ``None``. Scenario 1
-    (step-5) neutralizes ``TaskCurator.curate_prepared`` at the class level and needs
-    a REAL curator instance for that patch to matter (proving the boundary,
-    not a merely-absent curator, coerced); scenario 5 (step-7) needs the
-    curator's untagged-legacy substring fallback to genuinely run.
-    ``config.taskmaster`` is explicitly cleared so ``_get_curator()``'s
-    one-shot corpus-backfill background task never fires (it requires a
-    truthy ``config.taskmaster.project_root``) — keeps the stack hermetic
-    regardless of what the ambient fused-memory/config/config.yaml contains.
-    ``config.curator.operational_ask_registry_path`` is set to a fixed
-    placeholder so scenario 5's registry-injection helper (step-6) can
-    short-circuit ``_maybe_route_deterministic``'s ``cfg_path is None``
-    early-out; the placeholder is never actually read from disk because
-    scenario 5 monkeypatches the loader function itself.
+    The interceptor's curator is injected: a REAL :class:`TaskCurator` over
+    an in-memory Qdrant corpus and a constant embedder, so no scenario
+    reaches a network service or the LLM. It is real because scenario 1
+    neutralizes ``TaskCurator.curate_prepared`` at the class level and needs a
+    REAL curator instance for that patch to matter (proving the boundary, not
+    a merely-absent curator, coerced), and scenario 5 needs the curator's
+    untagged-legacy substring fallback to genuinely run. That fallback reads
+    a real operational-ask registry file holding only ``_LEGACY_PROBE_ENTRY``,
+    whose substrings match only scenario 5's probe submissions.
     """
     from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
     from fused_memory.config.schema import CuratorConfig, FusedMemoryConfig, TaskmasterConfig
@@ -101,26 +108,24 @@ async def _build_stack(tmp_path, *, enforce: bool):
     ticket_store = TicketStore(tmp_path / 'zeta_tickets.db')
     await ticket_store.initialize()
 
+    registry_path = tmp_path / 'operational_ask_registry.yaml'
+    registry_path.write_text(yaml.safe_dump([dataclasses.asdict(_LEGACY_PROBE_ENTRY)]))
     config = FusedMemoryConfig()
     config.taskmaster = None
-    config.curator = CuratorConfig(
-        operational_ask_registry_path='zeta_unused_operational_ask_registry.yaml',
+    config.curator = CuratorConfig(operational_ask_registry_path=str(registry_path))
+    curator = in_memory_corpus_curator(exhaustible_embedder(), config, taskmaster=backend)
+
+    interceptor = TaskInterceptor(
+        backend, None, event_buffer, config, ticket_store=ticket_store, curator=curator,
     )
-
-    interceptor = TaskInterceptor(backend, None, event_buffer, config, ticket_store=ticket_store)
     server = create_mcp_server(AsyncMock(), task_interceptor=interceptor)
-    return server, interceptor, backend, event_buffer, ticket_store
+    return server, interceptor, backend, event_buffer
 
 
-async def _teardown_stack(interceptor, ticket_store, event_buffer, backend):
-    """Mirrors real_task_stack's teardown: close ticket_store, cancel any
-    live curator-worker tasks, then close event_buffer and backend."""
-    await ticket_store.close()
-    for _wt in list(interceptor._worker_tasks.values()):
-        if not _wt.done():
-            _wt.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await _wt
+async def _teardown_stack(interceptor, event_buffer, backend):
+    """Close the interceptor (its curator workers, curator and ticket store),
+    then the event buffer and backend."""
+    await interceptor.close()
     await event_buffer.close()
     await backend.close()
 
@@ -128,13 +133,11 @@ async def _teardown_stack(interceptor, ticket_store, event_buffer, backend):
 @pytest_asyncio.fixture
 async def _real_stack(tmp_path):
     """Warn-mode real stack: yields ``(server, interceptor)``."""
-    server, interceptor, backend, event_buffer, ticket_store = await _build_stack(
-        tmp_path, enforce=False,
-    )
+    server, interceptor, backend, event_buffer = await _build_stack(tmp_path, enforce=False)
     try:
         yield server, interceptor
     finally:
-        await _teardown_stack(interceptor, ticket_store, event_buffer, backend)
+        await _teardown_stack(interceptor, event_buffer, backend)
 
 
 @pytest_asyncio.fixture
@@ -146,13 +149,11 @@ async def _enforce_stack(tmp_path):
     — scenario 6 (step-8) needs this to exercise the backend write-boundary
     rejection (the default backend runs warn-only and would not reject).
     """
-    server, interceptor, backend, event_buffer, ticket_store = await _build_stack(
-        tmp_path, enforce=True,
-    )
+    server, interceptor, backend, event_buffer = await _build_stack(tmp_path, enforce=True)
     try:
         yield server, interceptor
     finally:
-        await _teardown_stack(interceptor, ticket_store, event_buffer, backend)
+        await _teardown_stack(interceptor, event_buffer, backend)
 
 
 async def _get_task_meta(server, root: str, task_id: str) -> dict:
@@ -165,21 +166,19 @@ async def _get_task_meta(server, root: str, task_id: str) -> dict:
 
 
 async def _submit_normal_and_get(
-    stack: tuple, root: str, metadata: dict, monkeypatch: pytest.MonkeyPatch,
-) -> dict:
+    stack: tuple, root: str, metadata: dict | None, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[dict, dict]:
     """Drive a NORMAL (non-planning_mode) submit_task -> resolve_ticket ->
     get_task round-trip, with the curator neutralized to a no-op 'create'.
+    Returns ``(submit_result, stored_metadata)``.
 
     Monkeypatches ``TaskCurator.curate_prepared`` at the CLASS level to an
     async stub that answers every bundle with a plain ``action='create'``
-    decision carrying no corpus/LLM-derived routing opinion of its own. Patching the class
-    (rather than a specific instance) matters because the interceptor's
-    curator is lazily constructed inside the ticket worker
-    (``TaskInterceptor._get_curator``) AFTER this helper runs — patching the
-    class before the submit call means whichever instance ``_get_curator``
-    goes on to build still resolves ``.curate_prepared`` through the patched class
-    attribute, so a REAL ``TaskCurator`` is still consulted (proving the
-    boundary — not a merely-absent curator — is what coerces the result).
+    decision carrying no corpus/LLM-derived routing opinion of its own. The
+    stack's injected curator is a real ``TaskCurator`` instance and resolves
+    ``.curate_prepared`` through the patched class attribute, so a REAL
+    curator is still consulted (proving the boundary — not a merely-absent
+    curator — is what coerces the result).
     This isolates the submit-boundary coercion (``inject_operational_routing``,
     task β) as the SOLE possible source of a deterministic pure-gate
     ``task_kind`` on this path: a no-op 'create' decision carries no routing
@@ -213,7 +212,7 @@ async def _submit_normal_and_get(
     assert resolved.get('status') == 'created', f'resolve_ticket did not create: {resolved!r}'
     task_id = resolved['task_id']
 
-    return await _get_task_meta(server, root, task_id)
+    return submit_result, await _get_task_meta(server, root, task_id)
 
 
 # ---------------------------------------------------------------------------
@@ -366,7 +365,7 @@ async def test_normal_submit_operational_gate_coerces_to_pure_gate(
     """
     root = str(tmp_path / 'proj')
 
-    meta = await _submit_normal_and_get(
+    _, meta = await _submit_normal_and_get(
         _real_stack,
         root,
         {'execution_class': 'operational', 'operational_mode': 'gate'},
@@ -378,34 +377,6 @@ async def test_normal_submit_operational_gate_coerces_to_pure_gate(
     assert 'before_done' not in meta, f'got {meta!r}'
 
 
-def _inject_operational_registry(
-    monkeypatch: pytest.MonkeyPatch, entry: OperationalAskEntry,
-) -> None:
-    """Monkeypatch the operational-ask registry loader to return a single
-    injected entry, for scenario 5's untagged-legacy substring-fallback test.
-
-    Patches ``fused_memory.middleware.task_curator.load_operational_registry``
-    at the MODULE level (never the shipped config/operational_ask_registry.yaml —
-    a production-config edit is out of scope for this test-only task).
-    ``TaskCurator._maybe_route_deterministic`` looks this name up in its own
-    module on its first call (lazy-load, then cached on
-    ``self._operational_registry`` for the lifetime of the TaskCurator
-    instance) — so patching that binding before the first call is picked up
-    regardless of whatever (unread — scenario 5 never touches disk) path
-    ``config.curator.operational_ask_registry_path`` names. The curator is
-    deliberately left ACTIVE here (unlike ``_submit_normal_and_get``'s
-    ``TaskCurator.curate_prepared`` neutralization) — scenario 5 must reach
-    ``_maybe_route_deterministic`` for real.
-    """
-    def _fake_load(path):  # noqa: ARG001 — path unread; see docstring
-        return [entry]
-
-    monkeypatch.setattr(
-        'fused_memory.middleware.task_curator.load_operational_registry',
-        _fake_load,
-    )
-
-
 # ---------------------------------------------------------------------------
 # Scenario 5 — untagged legacy ask -> curator substring fallback intact
 # (matrix row 5: the delta-retained untagged-legacy path; NOT owned by the
@@ -414,9 +385,7 @@ def _inject_operational_registry(
 
 
 @pytest.mark.asyncio
-async def test_untagged_legacy_ask_still_routed_by_curator_fallback(
-    _real_stack, tmp_path, monkeypatch,
-):
+async def test_untagged_legacy_ask_still_routed_by_curator_fallback(_real_stack, tmp_path):
     """An UNTAGGED (no execution_class) submission matching a registry entry
     is still routed to a deterministic pure gate by the curator's
     untagged-legacy substring fallback (TaskCurator._maybe_route_deterministic),
@@ -429,14 +398,6 @@ async def test_untagged_legacy_ask_still_routed_by_curator_fallback(
     post-boundary, short-circuiting before any LLM call
     (task_curator.py:1261).
     """
-    entry = OperationalAskEntry(
-        name='zeta_legacy_probe',
-        reason="ζ scenario 5: untagged-legacy operational maintenance probe",
-        title_substrings=['legacy operational maintenance'],
-        description_substrings=['dry-run then apply against a live external store'],
-    )
-    _inject_operational_registry(monkeypatch, entry)
-
     server, _interceptor = _real_stack
     root = str(tmp_path / 'proj')
 
@@ -444,11 +405,8 @@ async def test_untagged_legacy_ask_still_routed_by_curator_fallback(
         'submit_task',
         {
             'project_root': root,
-            'title': 'Zeta boundary probe: legacy operational maintenance ask',
-            'description': (
-                'Recurring housekeeping: dry-run then apply against a live '
-                'external store, zero repo files modified.'
-            ),
+            'title': _LEGACY_PROBE_TITLE,
+            'description': _LEGACY_PROBE_DESCRIPTION,
         },
     )
     assert 'error' not in submit_result, f'submit_task failed unexpectedly: {submit_result!r}'
@@ -465,6 +423,274 @@ async def test_untagged_legacy_ask_still_routed_by_curator_fallback(
 
     assert meta['task_kind'] == 'deterministic', f'got {meta!r}'
     assert meta['always_escalates'] is True, f'got {meta!r}'
+    assert meta[PURE_GATE_FROM_KEY] == 'operational_ask_registry', f'got {meta!r}'
+    # The curator decides route_deterministic inside the ticket worker, after
+    # submit_task has already returned the ticket, so this path's record is the
+    # stamp plus resolve_ticket's route_deterministic reason, never a notice.
+    assert 'routing_notice' not in submit_result, f'got {submit_result!r}'
+
+
+# ---------------------------------------------------------------------------
+# Provenance stamp — every conversion records what triggered it in
+# metadata.pure_gate_from, and the stamp survives both write paths.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_planning_mode_operational_stamp_preserves_siblings_and_survives_update_merge(
+    _real_stack, tmp_path,
+):
+    server, _interceptor = _real_stack
+    root = str(tmp_path / 'proj')
+
+    result = await server._tool_manager.call_tool(
+        'submit_task',
+        {
+            'project_root': root,
+            'title': 'Pure-gate provenance probe: planning_mode stamp',
+            'description': 'Operational ask carrying sibling metadata keys, via planning_mode.',
+            'planning_mode': True,
+            'metadata': {
+                'execution_class': 'operational',
+                'files': ['docs/x.md'],
+                'prd_path': 'plans/x.md',
+                'x_probe_sibling': 'kept',
+            },
+        },
+    )
+    assert 'error' not in result, f'submit_task failed unexpectedly: {result!r}'
+    task_id = result['task_id']
+
+    meta = await _get_task_meta(server, root, task_id)
+
+    assert meta[PURE_GATE_FROM_KEY] == 'execution_class=operational', f'got {meta!r}'
+    assert meta['task_kind'] == 'deterministic', f'got {meta!r}'
+    assert meta['always_escalates'] is True, f'got {meta!r}'
+    assert meta['files'] == ['docs/x.md'], f'got {meta!r}'
+    assert meta['prd_path'] == 'plans/x.md', f'got {meta!r}'
+    assert meta['x_probe_sibling'] == 'kept', f'got {meta!r}'
+    assert meta['human_decomposed'] is True, f'got {meta!r}'
+
+    updated = await server._tool_manager.call_tool(
+        'update_task', {'id': task_id, 'project_root': root, 'metadata': {'x_followup': 1}},
+    )
+    assert 'error' not in updated, f'update_task failed unexpectedly: {updated!r}'
+
+    after = await _get_task_meta(server, root, task_id)
+
+    assert after[PURE_GATE_FROM_KEY] == 'execution_class=operational', f'got {after!r}'
+    assert after['files'] == ['docs/x.md'], f'got {after!r}'
+    assert after['prd_path'] == 'plans/x.md', f'got {after!r}'
+    assert after['x_probe_sibling'] == 'kept', f'got {after!r}'
+    assert after['x_followup'] == 1, f'got {after!r}'
+
+
+@pytest.mark.asyncio
+async def test_normal_submit_operational_stamp_reaches_stored_task(
+    _real_stack, tmp_path, monkeypatch,
+):
+    root = str(tmp_path / 'proj')
+
+    _, meta = await _submit_normal_and_get(
+        _real_stack,
+        root,
+        {'execution_class': 'decision', 'files': ['docs/y.md']},
+        monkeypatch,
+    )
+
+    assert meta[PURE_GATE_FROM_KEY] == 'execution_class=decision', f'got {meta!r}'
+    assert meta['files'] == ['docs/y.md'], f'got {meta!r}'
+
+
+# ---------------------------------------------------------------------------
+# Routing notice — the submit response says when a submit path converted the
+# submission, on both creation paths, and stays silent otherwise.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_planning_mode_operational_response_carries_routing_notice(_real_stack, tmp_path):
+    server, _interceptor = _real_stack
+    root = str(tmp_path / 'proj')
+
+    result = await server._tool_manager.call_tool(
+        'submit_task',
+        {
+            'project_root': root,
+            'title': 'Routing notice probe: planning_mode',
+            'description': 'Operational ask, submitted via planning_mode.',
+            'planning_mode': True,
+            'metadata': {'execution_class': 'operational'},
+        },
+    )
+    assert 'error' not in result, f'submit_task failed unexpectedly: {result!r}'
+
+    assert result['routing_notice']['pure_gate_from'] == 'execution_class=operational', f'got {result!r}'
+    meta = await _get_task_meta(server, root, result['task_id'])
+    assert meta[PURE_GATE_FROM_KEY] == 'execution_class=operational', f'got {meta!r}'
+    assert meta['task_kind'] == 'deterministic', f'got {meta!r}'
+    assert meta['always_escalates'] is True, f'got {meta!r}'
+
+
+@pytest.mark.asyncio
+async def test_normal_submit_operational_ticket_response_carries_routing_notice(
+    _real_stack, tmp_path, monkeypatch,
+):
+    root = str(tmp_path / 'proj')
+
+    submit_result, meta = await _submit_normal_and_get(
+        _real_stack, root, {'execution_class': 'operational'}, monkeypatch,
+    )
+
+    assert 'ticket' in submit_result, f'got {submit_result!r}'
+    assert submit_result['routing_notice']['pure_gate_from'] == 'execution_class=operational', (
+        f'got {submit_result!r}'
+    )
+    assert meta[PURE_GATE_FROM_KEY] == 'execution_class=operational', f'got {meta!r}'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('metadata', [None, {'execution_class': 'code_tdd'}], ids=['none', 'code_tdd'])
+async def test_unconverted_submission_carries_no_routing_notice_or_stamp(
+    _real_stack, tmp_path, metadata,
+):
+    server, _interceptor = _real_stack
+    root = str(tmp_path / 'proj')
+
+    result = await server._tool_manager.call_tool(
+        'submit_task',
+        {
+            'project_root': root,
+            'title': 'Routing notice probe: unconverted',
+            'description': 'An ordinary agent-executable submission, via planning_mode.',
+            'planning_mode': True,
+            'metadata': metadata,
+        },
+    )
+    assert 'error' not in result, f'submit_task failed unexpectedly: {result!r}'
+
+    assert 'routing_notice' not in result, f'got {result!r}'
+    meta = await _get_task_meta(server, root, result['task_id'])
+    assert PURE_GATE_FROM_KEY not in meta, f'got {meta!r}'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('metadata', [None, {'execution_class': 'code_tdd'}], ids=['none', 'code_tdd'])
+async def test_normal_submit_unconverted_ticket_carries_no_routing_notice_or_stamp(
+    _real_stack, tmp_path, monkeypatch, metadata,
+):
+    root = str(tmp_path / 'proj')
+
+    submit_result, meta = await _submit_normal_and_get(_real_stack, root, metadata, monkeypatch)
+
+    assert 'ticket' in submit_result, f'got {submit_result!r}'
+    assert 'routing_notice' not in submit_result, f'got {submit_result!r}'
+    assert PURE_GATE_FROM_KEY not in meta, f'got {meta!r}'
+
+
+@pytest.mark.asyncio
+async def test_planning_mode_failed_write_carries_no_routing_notice(_real_stack, tmp_path, monkeypatch):
+    server, interceptor = _real_stack
+    root = str(tmp_path / 'proj')
+    monkeypatch.setattr(
+        interceptor.taskmaster, 'add_task', AsyncMock(side_effect=RuntimeError('backend down')),
+    )
+
+    result = await server._tool_manager.call_tool(
+        'submit_task',
+        {
+            'project_root': root,
+            'title': 'Routing notice probe: failed planning_mode write',
+            'description': 'Operational ask whose planning_mode insert fails.',
+            'planning_mode': True,
+            'metadata': {'execution_class': 'operational'},
+        },
+    )
+
+    assert result.get('error_type') == 'RuntimeError', f'got {result!r}'
+    assert 'routing_notice' not in result, f'got {result!r}'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('task_kind', 'metadata'),
+    [
+        ('deterministic', {'always_escalates': True, 'execution_class': 'operational'}),
+        ('normal', {'execution_class': 'code_tdd'}),
+    ],
+    ids=['declared_gate', 'code_tdd'],
+)
+async def test_caller_supplied_stamp_is_dropped_at_the_submit_boundary(
+    _real_stack, tmp_path, task_kind, metadata,
+):
+    server, _interceptor = _real_stack
+    root = str(tmp_path / 'proj')
+
+    result = await server._tool_manager.call_tool(
+        'submit_task',
+        {
+            'project_root': root,
+            'title': 'Routing notice probe: caller-supplied stamp',
+            'description': 'Metadata cloned from get_task, still carrying a pure_gate_from stamp.',
+            'planning_mode': True,
+            'task_kind': task_kind,
+            'metadata': {**metadata, PURE_GATE_FROM_KEY: 'execution_class=operational'},
+        },
+    )
+    assert 'error' not in result, f'submit_task failed unexpectedly: {result!r}'
+
+    assert 'routing_notice' not in result, f'got {result!r}'
+    meta = await _get_task_meta(server, root, result['task_id'])
+    assert PURE_GATE_FROM_KEY not in meta, f'got {meta!r}'
+
+
+@pytest.mark.asyncio
+async def test_planning_mode_declared_consolidation_gate_gets_no_notice_or_stamp(_real_stack, tmp_path):
+    server, _interceptor = _real_stack
+    root = str(tmp_path / 'proj')
+    spec = build_consolidation_gate_task(topic='routing-notice-declared-gate')
+
+    result = await server._tool_manager.call_tool(
+        'submit_task', {**spec.as_submit_task_kwargs(), 'project_root': root, 'planning_mode': True},
+    )
+    assert 'error' not in result, f'submit_task failed unexpectedly: {result!r}'
+
+    assert 'routing_notice' not in result, f'got {result!r}'
+    meta = await _get_task_meta(server, root, result['task_id'])
+    assert meta['task_kind'] == 'deterministic', f'got {meta!r}'
+    assert meta['always_escalates'] is True, f'got {meta!r}'
+    assert meta['execution_class'] == 'operational', f'got {meta!r}'
+    assert PURE_GATE_FROM_KEY not in meta, f'got {meta!r}'
+
+
+@pytest.mark.asyncio
+async def test_untagged_declared_gate_routed_by_registry_is_not_stamped(_real_stack, tmp_path):
+    server, _interceptor = _real_stack
+    root = str(tmp_path / 'proj')
+
+    submit_result = await server._tool_manager.call_tool(
+        'submit_task',
+        {
+            'project_root': root,
+            'title': _LEGACY_PROBE_TITLE,
+            'description': _LEGACY_PROBE_DESCRIPTION,
+            'task_kind': 'deterministic',
+            'metadata': {'always_escalates': True},
+        },
+    )
+    assert 'error' not in submit_result, f'submit_task failed unexpectedly: {submit_result!r}'
+
+    resolved = await server._tool_manager.call_tool(
+        'resolve_ticket',
+        {'ticket': submit_result['ticket'], 'project_root': root, 'timeout_seconds': 30},
+    )
+    assert resolved.get('status') == 'created', f'resolve_ticket did not create: {resolved!r}'
+    assert resolved['reason'].startswith('create: route_deterministic'), f'got {resolved!r}'
+
+    meta = await _get_task_meta(server, root, resolved['task_id'])
+    assert meta['task_kind'] == 'deterministic', f'got {meta!r}'
+    assert meta['always_escalates'] is True, f'got {meta!r}'
+    assert PURE_GATE_FROM_KEY not in meta, f'got {meta!r}'
 
 
 # ---------------------------------------------------------------------------
@@ -485,7 +711,7 @@ async def test_invalid_operational_mode_rejected_and_no_task_created(
     reject invalid ``operational_mode`` values by design (see its module
     docstring: ``operational`` + any mode other than ``llm`` takes the plain
     pure-gate branch, preserving the declared ``operational_mode`` verbatim
-    via ``_inject_deterministic_pure_gate``'s shallow copy) — rejection is
+    via ``pure_gate_stamped``'s shallow copy) — rejection is
     owned by the shared ``TaskMetadata`` ``Literal['gate', 'llm']`` enforced
     at the backend WRITE boundary (``parse_metadata(direction='write',
     enforce=True)``), which only an ENFORCE-mode backend

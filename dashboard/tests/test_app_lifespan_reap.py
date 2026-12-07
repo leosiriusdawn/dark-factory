@@ -48,6 +48,8 @@ from dashboard.app import lifespan
 from dashboard.data.mcp_fanout import TTLCache
 from dashboard.loops import _BurndownStore
 
+pytestmark = pytest.mark.medium
+
 
 class TestLifespanReapsDetachedBypassRefreshes:
     """A bypass refresh must not survive the lifespan that spawned it."""
@@ -64,7 +66,7 @@ class TestLifespanReapsDetachedBypassRefreshes:
         import dashboard.data.mcp_fanout as fanout_mod
 
         apply_isolated_env(monkeypatch, tmp_path)
-        monkeypatch.setattr(fanout_mod, '_LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
+        monkeypatch.setattr(fanout_mod, 'LOCK_ACQUIRE_TIMEOUT_SECONDS', 0.05)
 
         wedged: dict[str, asyncio.Task] = {}
         observed: dict[str, bool] = {}

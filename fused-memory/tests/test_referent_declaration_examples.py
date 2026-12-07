@@ -57,6 +57,8 @@ from fused_memory.server.entities_gate import entities_gate
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.utils.referent_resolution import render_referent_declaration_guidance
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 #: The keyword the extractor scans documents for. Pinned below to the LIVE
 #: signature of both write tools, so a parameter rename goes red here instead
 #: of leaving every documented example "valid" under a dead name.

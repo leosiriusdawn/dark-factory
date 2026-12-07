@@ -40,8 +40,9 @@ from typing import Literal
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from _git_fixtures import seed_repo
 from _live_merge_worker import running_merge_worker
-from _merge_lane_fakes import lane_scene_config
+from _merge_lane_fakes import lane_scene_config, remerge_on_main
 from _orch_helpers import make_placeholder_future, wait_responsive
 from _resolution_merges import resolution_merge
 
@@ -63,6 +64,8 @@ from orchestrator.merge_lane.worker import (
     item_merge_wt,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Fixtures (copied from test_merge_queue.py:62-101 — per-file duplication
 # convention, no shared conftest git_ops fixture)
@@ -72,19 +75,7 @@ from orchestrator.merge_lane.worker import (
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
     """Create a temporary git repository with an initial commit."""
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_repo(repo))
-    return repo
-
-
-async def _setup_repo(repo: Path):
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
+    return seed_repo(tmp_path / 'repo')
 
 
 @pytest.fixture
@@ -1066,7 +1057,7 @@ class TestPathEquivalence:
         es_remerge = _make_event_store(tmp_path / 'remerge')
         queue2: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker2 = SpeculativeMergeWorker(git_ops, queue2, event_store=es_remerge)
-        item = await worker2._remerge(remerge_req, time.monotonic())
+        item = await remerge_on_main(worker2, remerge_req, time.monotonic())
 
         # A flowing (non-decided) item means _remerge merged successfully
         # without hitting any guard.  None is a deliberately distinct

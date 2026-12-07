@@ -13,6 +13,8 @@ import suite_census_pinning as pinning
 import suite_census_rust as rust
 from suite_census_fixtures import nextest_project, pytest_project
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 
 def _argv(ecosystem: str, project: Path, out: Path, *extra: str) -> list[str]:
     return [

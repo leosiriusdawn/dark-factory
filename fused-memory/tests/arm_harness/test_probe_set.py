@@ -27,6 +27,8 @@ from fused_memory.arm_harness.probe_set import (
 )
 from fused_memory.backends.falkor_fulltext import build_query
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 CORPUS_SHA = 'b' * 64
 REFERENCE = FrozenReference(
     graph='evalmem_lme_ref_incumbent_a',

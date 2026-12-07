@@ -89,7 +89,7 @@ class TestTheScriptsAreLoadedOnceNotReExecuted:
     """
 
     def test_the_bake_off_script_is_loaded_once(self):
-        import sys  # noqa: PLC0415
+        import sys
 
         first = _load_script(BAKE_OFF_PATH, 'bake_off_storage_shape')
         second = _load_script(BAKE_OFF_PATH, 'bake_off_storage_shape')
@@ -100,7 +100,7 @@ class TestTheScriptsAreLoadedOnceNotReExecuted:
         assert sys.modules['bake_off_storage_shape'] is first
 
     def test_the_selection_script_is_loaded_once(self):
-        import sys  # noqa: PLC0415
+        import sys
 
         first = _load_script(SCRIPT_PATH, 'read_transform_selection')
         second = _load_script(SCRIPT_PATH, 'read_transform_selection')
@@ -131,7 +131,7 @@ def _assert_reexported_from_bake_off(mod: types.ModuleType, name: str) -> None:
     not, is a different object than whatever lives at
     `sys.modules['bake_off_storage_shape']` under this name.
     """
-    import sys  # noqa: PLC0415
+    import sys
 
     fn = getattr(mod, name)  # forces bake_off() to load+register if absent
     assert fn is getattr(sys.modules['bake_off_storage_shape'], name)
@@ -802,7 +802,7 @@ class TestTheContestedTermIsStructurallyZeroToday:
     """
 
     def test_contested_is_not_a_live_vocabulary_key(self):
-        from fused_memory.memory_metadata import RESERVED_VOCABULARY_KEYS  # noqa: PLC0415
+        from fused_memory.memory_metadata import RESERVED_VOCABULARY_KEYS
 
         assert 'contested' not in RESERVED_VOCABULARY_KEYS
         assert set(RESERVED_VOCABULARY_KEYS) == {
@@ -2004,7 +2004,7 @@ PRODUCTION_FIXTURE = FIXTURES_DIR / 'production_query_sample.jsonl'
 
 def _prod_rows(tmp_path, rows):
     """Write `rows` as a production-shaped JSONL fixture."""
-    import json  # noqa: PLC0415
+    import json
 
     path = tmp_path / 'prod.jsonl'
     path.write_text(''.join(json.dumps(r, sort_keys=True) + '\n' for r in rows))
@@ -2703,7 +2703,7 @@ class TestTheV2Impossibility:
 
     def test_the_named_set_matches_the_live_one(self):
         """A hard-coded list here would rot silently the day a key is added."""
-        from fused_memory.memory_metadata import (  # noqa: PLC0415
+        from fused_memory.memory_metadata import (
             RESERVED_VOCABULARY_KEYS,
         )
 
@@ -2849,14 +2849,14 @@ class TestInv5IsLoadOrderIndependent:
         unconditionally execs a new module and overwrites `sys.modules`,
         exactly what a sibling test module's load does.
         """
-        import sys  # noqa: PLC0415
+        import sys
 
         saved = sys.modules.get('bake_off_storage_shape')
         _load_script(BAKE_OFF_PATH, 'bake_off_storage_shape')
         return saved
 
     def _restore_bake_off_module(self, saved):
-        import sys  # noqa: PLC0415
+        import sys
 
         if saved is None:
             sys.modules.pop('bake_off_storage_shape', None)
@@ -3600,9 +3600,11 @@ class TestTheLiveExtendNeverWritesBelowProductionK:
 # and are not a general harness for this file.
 
 
-def _fake_config():
+def _fake_config(recon_dir):
     """A config shaped like the two attributes paths the driver walks."""
     config = types.SimpleNamespace(
+        reconciliation=types.SimpleNamespace(data_dir=str(recon_dir)),
+        taskmaster=None,
         mem0=types.SimpleNamespace(
             collection_prefix='fused',  # the DEFAULT — nothing under it is reapable
             qdrant_url='http://localhost:6333',
@@ -3615,7 +3617,7 @@ def _fake_config():
         ),
         queue=types.SimpleNamespace(data_dir='./data/queue'),
     )
-    config.model_copy = lambda deep=False: _fake_config()
+    config.model_copy = lambda deep=False: _fake_config(recon_dir)
     return config
 
 
@@ -3624,8 +3626,9 @@ class _FakeMemoryService:
 
     initialize_raises = False
 
-    def __init__(self, config):
+    def __init__(self, config, *, write_journal, **_collaborators):
         self.config = config
+        self.write_journal = write_journal
         self.mem0 = object()
         self.closed = False
 
@@ -3635,6 +3638,7 @@ class _FakeMemoryService:
 
     async def close(self):
         self.closed = True
+        await self.write_journal.close()
 
 
 @pytest.mark.asyncio
@@ -3649,15 +3653,15 @@ class TestFetchProductionRankingsHoldsALease:
     """
 
     @staticmethod
-    def _install_doubles(monkeypatch, *, initialize_raises=False):
+    def _install_doubles(monkeypatch, tmp_path, *, initialize_raises=False):
         """Patch the driver's seams at their source; return the observations.
 
         `drop_collections` is the first statement in the driver's `try`, so
         it fires before any collection exists — the instant the lease has to
         already be live.
         """
-        import fused_memory.config.schema as schema_mod  # noqa: PLC0415
-        import fused_memory.services.memory_service as service_mod  # noqa: PLC0415
+        import fused_memory.config.schema as schema_mod
+        import fused_memory.services.memory_service as service_mod
 
         bake = _bake_off()
         reaper = bake.load_cleanup_script()
@@ -3673,16 +3677,16 @@ class TestFetchProductionRankingsHoldsALease:
             return {'queries': {}}
 
         monkeypatch.setattr(_FakeMemoryService, 'initialize_raises', initialize_raises)
-        monkeypatch.setattr(schema_mod, 'FusedMemoryConfig', _fake_config)
+        monkeypatch.setattr(schema_mod, 'FusedMemoryConfig', lambda: _fake_config(tmp_path / 'recon'))
         monkeypatch.setattr(service_mod, 'MemoryService', _FakeMemoryService)
         monkeypatch.setattr(bake, 'drop_collections', _drop_and_look)
         monkeypatch.setattr(bake, 'seed_arm', _seed)
         monkeypatch.setattr(bake, 'fetch_arm', _fetch)
         return reaper, at_drop
 
-    async def test_a_lease_is_live_when_the_pre_run_sweep_fires(self, monkeypatch):
+    async def test_a_lease_is_live_when_the_pre_run_sweep_fires(self, monkeypatch, tmp_path):
         mod = _mod()
-        reaper, at_drop = self._install_doubles(monkeypatch)
+        reaper, at_drop = self._install_doubles(monkeypatch, tmp_path)
 
         await mod.fetch_production_rankings([], project_suffix='utest')
 
@@ -3690,16 +3694,16 @@ class TestFetchProductionRankingsHoldsALease:
         assert len(at_drop[0]) == 1, at_drop[0]
         assert mod.__name__ in at_drop[0][0]['owner'], at_drop[0][0]['owner']
 
-    async def test_the_lease_is_released_once_the_call_returns(self, monkeypatch):
+    async def test_the_lease_is_released_once_the_call_returns(self, monkeypatch, tmp_path):
         mod = _mod()
-        reaper, _ = self._install_doubles(monkeypatch)
+        reaper, _ = self._install_doubles(monkeypatch, tmp_path)
 
         await mod.fetch_production_rankings([], project_suffix='utest')
 
         assert reaper.live_leases() == []
 
     async def test_the_reaper_is_resolved_before_any_resource_is_acquired(
-        self, monkeypatch,
+        self, monkeypatch, tmp_path,
     ):
         """The same acquisition-window property `run_bake_off` carries.
 
@@ -3707,18 +3711,18 @@ class TestFetchProductionRankingsHoldsALease:
         service is built right after it, both before the `with`.  A
         `bake.load_cleanup_script()` evaluated in the `with` header would sit
         after both and before the `try` — the one window where a raise
-        (`_load_sibling_script` raises `FixtureError` when the spec cannot be
-        built) leaks the directory and skips `close()`.
+        (a sibling whose body raises on first load propagates out of
+        `load_script`) leaks the directory and skips `close()`.
 
         Asserted as "NO resolution happens once a resource exists": the
         `ephemeral_collection_prefix()` call above resolves the reaper either
         way, so an index comparison would pass on the unfixed driver.
         """
-        import tempfile  # noqa: PLC0415
+        import tempfile
 
         mod = _mod()
         bake = _bake_off()
-        self._install_doubles(monkeypatch)
+        self._install_doubles(monkeypatch, tmp_path)
         order: list[str] = []
         resolve = bake.load_cleanup_script
         mkdtemp = tempfile.mkdtemp
@@ -3740,7 +3744,7 @@ class TestFetchProductionRankingsHoldsALease:
         assert 'reaper' in order, order
         assert 'reaper' not in order[order.index('queue_dir'):], order
 
-    async def test_the_raising_flag_is_restored_rather_than_left_set(self):
+    async def test_the_raising_flag_is_restored_rather_than_left_set(self, tmp_path):
         """`initialize_raises` is a CLASS attribute, so setting it directly
         would leave the double raising for the rest of the pytest process.
 
@@ -3753,16 +3757,16 @@ class TestFetchProductionRankingsHoldsALease:
         itself depend on collection order.
         """
         with pytest.MonkeyPatch.context() as patcher:
-            self._install_doubles(patcher, initialize_raises=True)
+            self._install_doubles(patcher, tmp_path, initialize_raises=True)
             assert _FakeMemoryService.initialize_raises is True
 
         assert _FakeMemoryService.initialize_raises is False
 
-    async def test_the_lease_is_released_when_the_service_raises(self, monkeypatch):
+    async def test_the_lease_is_released_when_the_service_raises(self, monkeypatch, tmp_path):
         """A failed pass must not hold the cron off any more than a failed
         bake-off does."""
         mod = _mod()
-        reaper, _ = self._install_doubles(monkeypatch, initialize_raises=True)
+        reaper, _ = self._install_doubles(monkeypatch, tmp_path, initialize_raises=True)
 
         with pytest.raises(RuntimeError, match='qdrant unreachable'):
             await mod.fetch_production_rankings([], project_suffix='utest')

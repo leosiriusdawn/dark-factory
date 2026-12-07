@@ -1,8 +1,9 @@
 """A TaskWorkflow for driving ``TaskWorkflow._execute_verify_review_loop``.
 
 EXECUTE and VERIFY succeed at once and the reviewer returns a clean aggregation. The architect
-replan, the amendment and the suggestion routing are spies. A test sets ``wf._review`` (and
-whatever else its branch reaches) and awaits the loop.
+replan, the amendment, the suggestion deferral (``_defer_review_suggestions``, which every
+review-loop exit calls) and the curator router behind it are spies. A test sets ``wf._review``
+(and whatever else its branch reaches) and awaits the loop.
 """
 
 from __future__ import annotations
@@ -13,8 +14,9 @@ from unittest.mock import AsyncMock, MagicMock
 from _orch_helpers import pydantic_spec
 
 from orchestrator.artifacts import ReviewAggregation, TaskArtifacts
-from orchestrator.config import OrchestratorConfig
+from orchestrator.config import OrchestratorConfig, ReviewConfig
 from orchestrator.event_store import EventStore
+from orchestrator.review_suggestions.disposition import SuggestionDisposition
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 __all__ = ['review_loop_workflow']
@@ -51,6 +53,7 @@ def review_loop_workflow(
     ))
     wf._replan = AsyncMock()
     wf._amend = AsyncMock(return_value=True)
+    wf._defer_review_suggestions = AsyncMock(return_value=SuggestionDisposition.DEFERRED)
     wf._route_review_suggestions_to_curator = AsyncMock()
     wf._write_suggestions_to_memory = AsyncMock()
     return wf
@@ -73,7 +76,9 @@ def _config(tmp_path: Path, max_review_cycles: int, max_amendment_rounds: int) -
     config.lock_depth = 2
     config.project_root = tmp_path / 'proj'
     config.suppress_resettled_review_suggestions = False
-    # A real model string keeps TaskWorkflow._reviewer_config_fingerprint deterministic.
+    # The production reviewer generation gives TaskWorkflow._reviewer_config_fingerprint
+    # a roster (a non-None digest); a real model string keeps that digest stable.
+    config.review.reviewer_briefing = ReviewConfig().reviewer_briefing
     config.models = MagicMock()
     config.models.reviewer = 'sonnet'
     return config

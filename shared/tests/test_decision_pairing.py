@@ -51,6 +51,8 @@ from shared.decision_pairing import (
     scan_design_decisions,
 )
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 # ---------------------------------------------------------------------------
 # Specimens, paraphrased from live victim plans.
 # ---------------------------------------------------------------------------

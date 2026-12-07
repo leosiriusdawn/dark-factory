@@ -8,6 +8,10 @@ call's cache-creation — see task 1989.
 
 from __future__ import annotations
 
+import pytest
+
+pytestmark = [pytest.mark.whole_tree_guard]
+
 
 class TestNeutralCliCwd:
     def test_returns_existing_directory(self):

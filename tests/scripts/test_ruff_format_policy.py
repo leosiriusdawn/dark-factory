@@ -62,8 +62,11 @@ from __future__ import annotations
 import pathlib
 import tomllib
 
+import pytest
 import yaml
 from orchestrator.config import _discover_module_configs
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 

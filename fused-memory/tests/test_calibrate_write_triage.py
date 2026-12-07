@@ -24,6 +24,8 @@ from _fm_helpers import load_script_module
 from _jsonl_fixture import parse_jsonl_fixture
 from _write_triage_calibration_fixtures import CALIBRATION_FIXTURES, REIFY_FIXTURE_PATH
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'calibrate_write_triage.py'
 
 UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
@@ -2695,7 +2697,7 @@ class TestCommittedCalibrationIsTraceable:
     @staticmethod
     @functools.cache
     def _committed():
-        import yaml  # noqa: PLC0415
+        import yaml
 
         block = yaml.safe_load(
             TestCommittedCalibrationIsTraceable.CONFIG_PATH.read_text()
@@ -2780,7 +2782,7 @@ class TestCommittedPerCategoryEvidenceIsRecorded:
     @staticmethod
     @functools.cache
     def _committed():
-        import yaml  # noqa: PLC0415
+        import yaml
 
         cls = TestCommittedPerCategoryEvidenceIsRecorded
         block = yaml.safe_load(cls.CONFIG_PATH.read_text()).get('write_triage') or {}

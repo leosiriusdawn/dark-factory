@@ -16,6 +16,8 @@ from polarity_fixture_repo import init_git_repo
 
 from shared.delivered_check_polarity import lint_delivered_checks
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 # ---------------------------------------------------------------------------
 # TestSelfReferentialRefinement (task 3500 — step-7 RED / step-8 GREEN)
 # ---------------------------------------------------------------------------

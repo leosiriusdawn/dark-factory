@@ -49,6 +49,8 @@ from reconciliation.plural_enum_shapes import (
     SUBJECT_POSITIVE_SHAPES,
 )
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 
 def test_extraction_module_imports_nothing_from_the_sweep():
     """The extraction layer sits below the sweep: importing it must never load
@@ -277,7 +279,7 @@ class TestExtractSnapshotEdgeTaskIds:
         cancelled, the over-selection direction the module docstring
         forbids. Same hazard, and the same copula-only remedy, as task
         2824's transitive-verb caveat on
-        task_filter.PRESENT_TENSE_COMPLETION_RE.
+        recon_prose_grammar.PRESENT_TENSE_COMPLETION_RE.
 
         Note the last case is the false-positive twin of
         test_unblocked_is_not_a_blocked_marker: that test only exercises

@@ -38,6 +38,8 @@ import pathlib
 import pytest
 from _ast_guard import calls_named, imported_names_from, parse_python_module
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 SRC_ROOT = pathlib.Path(__file__).parents[1] / 'src' / 'fused_memory'
 
 ASYNC_UTILS_MODULE = 'fused_memory.utils.async_utils'

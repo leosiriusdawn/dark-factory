@@ -1,6 +1,7 @@
 """The isolation one role's agent invocation carries under one config.
 
-Shared by ``TaskWorkflow._invoke`` and the shadow isolation probe, so both read one decision.
+Shared by ``TaskWorkflow._invoke``, ``TaskSteward``, ``ReviewCheckpoint`` and the shadow
+isolation probe, so all of them read one decision.
 """
 
 from __future__ import annotations

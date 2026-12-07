@@ -20,6 +20,8 @@ import lms_manifest
 import pytest
 import yaml
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 _COMMITTED_MANIFEST = (
     Path(__file__).resolve().parents[1] / 'local-model-serving' / 'arms.yaml'
 )

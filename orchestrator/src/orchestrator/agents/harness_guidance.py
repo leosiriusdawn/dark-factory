@@ -158,9 +158,6 @@ NEVER — each of these cost a real session a turn or an entire wait
   timeout SIGTERMs it (exit 143) and you lose EVERYTHING it had observed —
   strictly worse than not waiting at all. The same loop is fine BACKGROUNDED,
   where no foreground timeout applies.
-- `ScheduleWakeup` as a generic delay. It is scoped to `/loop` dynamic mode,
-  requires its `prompt` argument, and does nothing for a one-shot dispatched
-  session.
 """
 
 
@@ -273,9 +270,7 @@ MISSING_REQUIRED_PARAMETER_REJECTION = """\
   invented, means a required sibling is missing rather than the
   deferred-tool problem above — re-emit the whole call with every required
   field supplied; do not edit or drop the field that was already accepted,
-  and do not reach for `ToolSearch`. Catalogued sighting: an `Agent` call
-  that supplied `prompt` and omitted the required `description`, rejected
-  before any sub-agent launched.
+  and do not reach for `ToolSearch`.
 """
 
 

@@ -26,6 +26,8 @@ from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps
 from shared.git_async import run_git
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 # ---------------------------------------------------------------------------
 # Real-git fixture (sync helpers, local to this file)
 # ---------------------------------------------------------------------------

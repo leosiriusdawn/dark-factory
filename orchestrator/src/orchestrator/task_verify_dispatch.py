@@ -19,7 +19,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -35,17 +35,27 @@ from typing import (
 from shared.git_async import run_git
 from shared.safe_io import atomic_write_text
 
+from orchestrator.cold_fallback import reporter_or_log_only
 from orchestrator.config import VerifyTaskHostPolicy
+from orchestrator.task_verify_lane_alarm import DegradedLaneAlarm
 from orchestrator.task_verify_spec import (
     CollapsedOverride,
     build_task_verify_spec,
     collapsed_module_overrides,
 )
 from orchestrator.verify import VerifyResult, run_scoped_verification
-from orchestrator.verify_admission_gate import AdmissionPlan
+from orchestrator.verify_admission_gate import AdmissionPlan, AdmissionPriorityWiring, report_pick
+from orchestrator.verify_cache.remote_view import RemoteCache
+from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
 from orchestrator.verify_hosts import HostPool
-from orchestrator.verify_plan import derive_verify_plan, executed_module_prefixes
+from orchestrator.verify_plan import (
+    NO_SCREEN,
+    derive_verify_plan,
+    executed_module_prefixes,
+    task_screen,
+    with_demanded_modules,
+)
 from orchestrator.verify_runner import RunnerUnavailable
 
 if TYPE_CHECKING:
@@ -79,7 +89,9 @@ class TaskVerifyPort(Protocol):
 
 
 class LocalVerifyPort(TaskVerifyPort, Protocol):
-    """``run_scoped_verification``'s shape with the plan a verify moved between hosts keeps."""
+    """``run_scoped_verification``'s shape with the admission plan the dispatcher began,
+    which carries the priority wiring and whose arrival a verify moved between hosts
+    keeps, and the verify-result cache a local verdict joins."""
 
     async def __call__(
         self,
@@ -95,6 +107,7 @@ class LocalVerifyPort(TaskVerifyPort, Protocol):
         role: Literal['task'] = 'task',
         event_store: EventStore | None = None,
         admission_plan: AdmissionPlan | None = None,
+        verify_cache: CacheAccess | None = None,
     ) -> VerifyResult: ...
 
 
@@ -198,6 +211,12 @@ class DispatchDecision:
     red_confirmed_locally: RedConfirmation | None
     remote_wait_secs: float | None
     """Arrival to the remote turn, when the verify ran remote; else None."""
+    recorded_at: datetime
+    remote_runner: str | None = None
+    """The host whose remote verdict this attempt obtained, even when a local re-run was returned."""
+    host_lane: str = ''
+    host_lane_kept: bool = False
+    host_lane_note: str = ''
 
     def __post_init__(self) -> None:
         if self.reason not in get_args(DispatchReason):
@@ -206,6 +225,16 @@ class DispatchDecision:
             )
         if self.remote_wait_secs is not None and self.remote_wait_secs < 0:
             raise ValueError(f'remote_wait_secs must be >= 0, got {self.remote_wait_secs!r}')
+        if self.recorded_at.utcoffset() != timedelta(0):
+            raise ValueError(f'recorded_at must be a UTC time, got {self.recorded_at!r}')
+        if self.remote_runner is None and (
+            self.host_lane or self.host_lane_kept or self.host_lane_note
+        ):
+            raise ValueError(
+                'a dispatch with no remote result carries no lane facts, got '
+                f'host_lane={self.host_lane!r}, host_lane_kept={self.host_lane_kept!r}, '
+                f'host_lane_note={self.host_lane_note!r}'
+            )
 
     @property
     def decision(self) -> Literal['remote', 'local']:
@@ -226,6 +255,11 @@ class DispatchDecision:
                 self.red_confirmed_locally.to_dict() if self.red_confirmed_locally else None
             ),
             'remote_wait_secs': self.remote_wait_secs,
+            'recorded_at': self.recorded_at.isoformat(),
+            'remote_runner': self.remote_runner,
+            'host_lane': self.host_lane,
+            'host_lane_kept': self.host_lane_kept,
+            'host_lane_note': self.host_lane_note,
         }
 
 
@@ -282,12 +316,21 @@ class _VerifyCall:
     force_workspace: bool
     role: Literal['task']
     event_store: EventStore | None
+    verify_cache: CacheAccess | None
 
-    async def run(
-        self, port: LocalVerifyPort, *, admission_plan: AdmissionPlan | None = None,
+    async def run(self, port: LocalVerifyPort, *, admission_plan: AdmissionPlan) -> VerifyResult:
+        """Call *port* joined to the dispatcher's task-role verify cache (A3)."""
+        return await self._call(port, admission_plan, self.verify_cache)
+
+    async def run_outside_cache(
+        self, port: LocalVerifyPort, *, admission_plan: AdmissionPlan,
     ) -> VerifyResult:
-        """Call *port*; the plan keyword is passed only when a plan is carried."""
-        plan = {} if admission_plan is None else {'admission_plan': admission_plan}
+        """Call *port* with no verify cache, so its verdict is one it ran."""
+        return await self._call(port, admission_plan, None)
+
+    async def _call(
+        self, port: LocalVerifyPort, admission_plan: AdmissionPlan, verify_cache: CacheAccess | None,
+    ) -> VerifyResult:
         return await port(
             self.worktree, self.config, self.module_configs,
             task_files=self.task_files,
@@ -297,15 +340,23 @@ class _VerifyCall:
             force_workspace=self.force_workspace,
             role=self.role,
             event_store=self.event_store,
-            **plan,
+            verify_cache=verify_cache,
+            admission_plan=admission_plan,
         )
 
 
 @dataclass(frozen=True)
 class _TaskScope:
+    """*module_configs* is the task's set widened by every module its plan
+    demands (``verify_plan.py::with_demanded_modules``): the one set the
+    remote spec ships. *executed_prefixes* are the modules the task's own
+    diff executes, its merge screen ids aside, so a ``remote_modules`` policy
+    keys on the task's own work rather than on the screen every task runs."""
+
     tip_sha: str
     base_sha: str | None
     task_files: tuple[str, ...]
+    module_configs: tuple[ModuleConfig, ...]
     executed_prefixes: frozenset[str]
 
 
@@ -322,8 +373,19 @@ class _DecisionDraft:
     cross_check: CrossCheck | None = None
     red_confirmed_locally: RedConfirmation | None = None
     remote_wait_secs: float | None = None
+    remote_runner: str | None = None
+    host_lane: str = ''
+    host_lane_kept: bool = False
+    host_lane_note: str = ''
 
-    def freeze(self) -> DispatchDecision:
+    def note_remote_result(self, host: str, result: VerifyResult) -> None:
+        """Capture the remote verdict's host and lane facts, which a local re-run keeps."""
+        self.remote_runner = host
+        self.host_lane = result.host_lane
+        self.host_lane_kept = result.host_lane_kept
+        self.host_lane_note = result.host_lane_note
+
+    def freeze(self, *, recorded_at: datetime) -> DispatchDecision:
         return DispatchDecision(
             runner=self.runner,
             reason=self.reason if self.reason is not None else 'dispatcher_error',
@@ -334,7 +396,28 @@ class _DecisionDraft:
             cross_check=self.cross_check,
             red_confirmed_locally=self.red_confirmed_locally,
             remote_wait_secs=self.remote_wait_secs,
+            recorded_at=recorded_at,
+            remote_runner=self.remote_runner,
+            host_lane=self.host_lane,
+            host_lane_kept=self.host_lane_kept,
+            host_lane_note=self.host_lane_note,
         )
+
+
+def _planned_scope(
+    call: _VerifyCall, tip_sha: str, base_sha: str | None, files: tuple[str, ...],
+) -> _TaskScope:
+    """*call*'s module set, widened by one merge screen evaluation, and the prefixes its own diff executes.
+
+    Synchronous worktree reads and parsing, so the dispatcher runs it off the
+    event loop.
+    """
+    existing = [f for f in files if (call.worktree / f).is_file()]
+    reader = _worktree_reader(call.worktree)
+    screen = task_screen(call.config, call.module_configs, existing, 'task', reader)
+    modules = tuple(with_demanded_modules(call.config, call.module_configs, existing, 'task', screen))
+    unscreened = derive_verify_plan(existing, list(modules), call.config, reader, role='task', screen=NO_SCREEN)
+    return _TaskScope(tip_sha, base_sha, files, modules, executed_module_prefixes(unscreened))
 
 
 def _worktree_reader(worktree: Path) -> Callable[[str], str | None]:
@@ -377,10 +460,12 @@ class _Left(enum.Enum):
 
 @dataclass(frozen=True)
 class _RemoteVerdict:
-    """The claiming attempt's verdict, with the policy read at its grant, which settles it."""
+    """The claiming attempt's verdict, with the policy read at its grant, which settles it,
+    and the host that returned it."""
 
     result: VerifyResult
     policy: TaskVerifyPolicy
+    host: str
 
 
 _AttemptOutcome = _RemoteVerdict | FallbackReason | Literal[_Left.LEFT]
@@ -452,7 +537,10 @@ class TaskVerifyDispatcher(DispatchRecords):
 
     Shared by every workflow of one orchestrator, so decisions are keyed by
     ``(task_id, attempt_id)`` and the policy is read on every call and at every
-    grant.  Each routed call leaves a dispatch sidecar beside its verify logs.
+    grant.  Each routed call leaves a dispatch sidecar beside its verify logs,
+    and each remote verdict's lane facts go to *lane_alarm*, which reports a
+    lane wanted and not obtained as a cold-build fallback (``cold_fallback.py``).
+    With none given, the alarm's reporter is unbound and only logs.
     """
 
     def __init__(
@@ -462,11 +550,19 @@ class TaskVerifyDispatcher(DispatchRecords):
         *,
         policy_of: Callable[[OrchestratorConfig], TaskVerifyPolicy],
         run_local: LocalVerifyPort = run_scoped_verification,
+        verify_cache: CacheAccess | None = None,
+        priority_wiring: AdmissionPriorityWiring | None = None,
+        lane_alarm: DegradedLaneAlarm | None = None,
     ) -> None:
         self._pool = pool
         self._git_ops = git_ops
         self._policy_of = policy_of
         self._run_local = run_local
+        self._verify_cache = verify_cache
+        self._priority_wiring = priority_wiring
+        self._lane_alarm = lane_alarm if lane_alarm is not None else DegradedLaneAlarm(
+            reporter_or_log_only(None, project_root=git_ops.project_root),
+        )
         self._decisions: dict[tuple[str, int], DispatchDecision] = {}
         self._warned_overrides: set[CollapsedOverride] = set()
         self._remote_verdicts = 0
@@ -487,24 +583,28 @@ class TaskVerifyDispatcher(DispatchRecords):
     ) -> VerifyResult:
         call = _VerifyCall(
             worktree, config, module_configs, task_files, attempt_id, task_id,
-            archive_root, force_workspace, role, event_store,
+            archive_root, force_workspace, role, event_store, self._verify_cache,
         )
         policy = self._policy_of(config)
         if policy.host_policy == 'local':
             self._decisions.pop((task_id, attempt_id), None)
-            return await call.run(self._run_local)
+            return await call.run(self._run_local, admission_plan=self._begin_plan(task_id))
         draft = _DecisionDraft(runner=self._pool.local_name)
         try:
             result = await self._dispatch(call, policy, draft)
         except Exception:
-            self._record(call, draft.freeze())
+            self._record(call, draft.freeze(recorded_at=datetime.now(UTC)))
             raise
-        self._record(call, draft.freeze())
+        self._record(call, draft.freeze(recorded_at=datetime.now(UTC)))
         return result
 
     def decision_for(self, task_id: str, attempt_id: int) -> DispatchDecision | None:
         """The latest decision recorded for this task attempt, if any."""
         return self._decisions.get((task_id, attempt_id))
+
+    def _begin_plan(self, task_id: str) -> AdmissionPlan:
+        """Every task-role plan is born here, so each carries the priority wiring."""
+        return AdmissionPlan.begin(role='task', task_id=task_id, priority_wiring=self._priority_wiring)
 
     async def _dispatch(
         self, call: _VerifyCall, policy: TaskVerifyPolicy, draft: _DecisionDraft,
@@ -517,7 +617,7 @@ class TaskVerifyDispatcher(DispatchRecords):
             return await self._run_local_because(call, draft, 'not_eligible')
         if not self._pool.hosts:
             return await self._run_local_because(call, draft, 'no_host')
-        race = _Race(plan=AdmissionPlan.begin(role='task', task_id=call.task_id))
+        race = _Race(plan=self._begin_plan(call.task_id))
         outcome = await self._race(race, call, draft)
         return await self._after_race(call, race, outcome, draft)
 
@@ -531,6 +631,7 @@ class TaskVerifyDispatcher(DispatchRecords):
         if isinstance(outcome, _RemoteVerdict):
             draft.reason = 'remote'
             draft.remote_wait_secs = race.remote_wait_secs
+            self._lane_alarm.observe(outcome.host, outcome.result, commit=draft.tip_sha or '')
             return await self._settle_remote(call, outcome.policy, outcome.result, draft)
         draft.reason = outcome
         return await call.run(self._run_local, admission_plan=race.plan)
@@ -583,6 +684,7 @@ class TaskVerifyDispatcher(DispatchRecords):
         request = race.plan.request(module=None, scope_kind=None)
         gate_policy = functools.partial(self._pool.policy, host, call.config)
         async with self._pool.gate(host).admit(request, gate_policy) as grant:
+            report_pick(grant)
             policy = self._policy_of(call.config)
             if not race.try_claim(host, policy):
                 return _Left.LEFT
@@ -607,7 +709,7 @@ class TaskVerifyDispatcher(DispatchRecords):
             return 'not_eligible'
         outcome = await self._run_remote(call, scope, host, draft)
         if isinstance(outcome, VerifyResult):
-            return _RemoteVerdict(outcome, policy)
+            return _RemoteVerdict(outcome, policy, host)
         return outcome
 
     async def _settle_remote(
@@ -622,7 +724,12 @@ class TaskVerifyDispatcher(DispatchRecords):
         if not (cross or confirm):
             return remote
         draft.runner = self._pool.local_name
-        local = await self._run_local_because(call, draft, 'cross_check' if cross else 'red_confirm')
+        draft.reason = 'cross_check' if cross else 'red_confirm'
+        # Outside the cache: a parity re-run checks the remote verdict by running
+        # it, and a replayed green would check nothing.
+        local = await call.run_outside_cache(
+            self._run_local, admission_plan=self._begin_plan(call.task_id),
+        )
         if cross:
             draft.cross_check = CrossCheck(remote_passed=remote.passed, local_passed=local.passed)
         if confirm:
@@ -632,9 +739,9 @@ class TaskVerifyDispatcher(DispatchRecords):
     async def _run_local_because(
         self, call: _VerifyCall, draft: _DecisionDraft, reason: DispatchReason,
     ) -> VerifyResult:
-        """Run local under a fresh plan: before any remote queueing, and for parity re-runs (row 39)."""
+        """Run local under a fresh plan, before any remote queueing."""
         draft.reason = reason
-        return await call.run(self._run_local)
+        return await call.run(self._run_local, admission_plan=self._begin_plan(call.task_id))
 
     async def _run_remote(
         self, call: _VerifyCall, scope: _TaskScope, host: str, draft: _DecisionDraft,
@@ -648,13 +755,17 @@ class TaskVerifyDispatcher(DispatchRecords):
             if await self._git_ops.has_uncommitted_work(call.worktree):
                 return 'dirty_tree'
             spec = build_task_verify_spec(
-                call.config, call.module_configs, scope.task_files,
+                call.config, scope.module_configs, scope.task_files,
                 force_workspace=False, attempt_id=call.attempt_id,
                 task_id=call.task_id, tip_sha=scope.tip_sha,
             )
             remote = verifying = asyncio.ensure_future(runner.run_task_verify(
                 spec, task_id=call.task_id, archive_root=call.archive_root,
                 event_store=call.event_store,
+                verify_cache=RemoteCache.of(
+                    call.verify_cache.registry if call.verify_cache is not None else None,
+                    call.config.verify_cache,
+                ),
             ))
             return await self._remote_verdict(verifying, host, draft)
         finally:
@@ -679,6 +790,7 @@ class TaskVerifyDispatcher(DispatchRecords):
             self._pool.mark_unavailable(host, _infra_transient_unavailability(host, result))
             return 'infra_transient'
         draft.runner = host
+        draft.note_remote_result(host, result)
         return result
 
     async def _scope_or_none(self, call: _VerifyCall) -> _TaskScope | None:
@@ -701,12 +813,7 @@ class TaskVerifyDispatcher(DispatchRecords):
         tip_sha = tip.stdout.strip()
         base_sha = await self._git_ops.merge_base_with_main(tip_sha)
         files = await self._task_files(call, tip_sha, base_sha)
-        existing = [f for f in files if (call.worktree / f).is_file()]
-        plan = derive_verify_plan(
-            existing, list(call.module_configs), call.config,
-            _worktree_reader(call.worktree), role='task',
-        )
-        return _TaskScope(tip_sha, base_sha, files, executed_module_prefixes(plan))
+        return await asyncio.to_thread(_planned_scope, call, tip_sha, base_sha, files)
 
     async def _task_files(
         self, call: _VerifyCall, tip_sha: str, base_sha: str | None,
@@ -718,7 +825,7 @@ class TaskVerifyDispatcher(DispatchRecords):
         return tuple(await self._git_ops.get_changed_files(base_sha, tip_sha))
 
     def _eligible(self, call: _VerifyCall, policy: TaskVerifyPolicy, scope: _TaskScope) -> bool:
-        collapsed = collapsed_module_overrides(call.module_configs)
+        collapsed = collapsed_module_overrides(scope.module_configs)
         for override in collapsed:
             self._warn_once(override)
         files_derivable = call.task_files is not None or scope.base_sha is not None
@@ -751,7 +858,7 @@ class TaskVerifyDispatcher(DispatchRecords):
 def _write_sidecar(
     archive_root: Path, task_id: str, attempt_id: int, decision: DispatchDecision,
 ) -> None:
-    stamp = datetime.now(UTC).strftime(_SIDECAR_STAMP_FMT)
+    stamp = decision.recorded_at.strftime(_SIDECAR_STAMP_FMT)
     path = archive_root / task_id / f'attempt-{attempt_id}.dispatch-{stamp}.json'
     try:
         atomic_write_text(

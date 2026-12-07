@@ -37,6 +37,8 @@ from _write_triage_calibration_fixtures import (
 
 from fused_memory.config.schema import FusedMemoryConfig, WriteTriageProjectCalibration
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 SCRIPT_PATH = PACKAGE_ROOT / 'scripts' / 'calibrate_write_triage.py'
 LIVE_STORE_SOURCE = 'live_store_topic_scroll'
 

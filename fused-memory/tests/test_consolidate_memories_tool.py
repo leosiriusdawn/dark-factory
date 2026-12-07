@@ -37,6 +37,8 @@ from fused_memory.server.tools import create_mcp_server
 from fused_memory.server.topic_cluster_store import TopicClusterStore
 from fused_memory.services.memory_service import DescendantScan
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 PROJECT_ID = 'dark_factory'
 # On the default allowlist for both mem0_update arms, so no case here can
 # fail for an authorization reason and be misread as a result.
@@ -1671,6 +1673,8 @@ class TestTheDeleteArmStampsATombstone:
         assert kwargs['deleting_run_id'] == RUN_ID
         # The REVERSE pointer: where the content went.
         assert kwargs['absorbed_by'] == CANONICAL
+        # WHO issued the delete (task 4861), beside the closed `deleter` tag.
+        assert kwargs['deleting_agent_id'] == AGENT
         assert [v['id'] for v in args[2]] == SUPERSEDES
         for victim in args[2]:
             # Pinned end-to-end against the REAL read shape: `metadata` is the

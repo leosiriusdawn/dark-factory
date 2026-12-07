@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import importlib
 import json
 import logging
+import sys
 import threading
 from typing import IO, Any, Literal, overload
 
@@ -25,11 +27,13 @@ import pytest
 from _escalation_queue_probe import probe_escalation_queue_io
 from _fm_helpers import LOOP_FREEDOM_CEILING_SECONDS, LoopFreedomProbe
 from _swallowed_failure_log import swallowed_causes
+from escalation.dedupe import compute_content_fingerprint
 from escalation.queue import EscalationQueue
 from shared.project_layout import escalation_queue_dir
 
 from fused_memory.middleware import curator_escalator
 from fused_memory.middleware.curator_escalator import CuratorEscalator
+from fused_memory.middleware.curator_registry import RegistryHealth, RegistryState
 from fused_memory.middleware.curator_types import CuratorFailureError
 from fused_memory.middleware.curator_zot_duplicate_sweep import (
     DUPLICATE_METADATA_KEY,
@@ -596,6 +600,21 @@ class TestZeroOutputTimeoutEscalation:
         finally:
             handle.close()
 
+    @pytest.mark.asyncio
+    async def test_zot_fingerprint_survives_the_shared_folding_filer(self, tmp_path):
+        """Live pending ZOT records keep folding only while their fold key is unchanged."""
+        handle = _make_orchestrator_layout(tmp_path, hold_lock=True)
+        try:
+            await CuratorEscalator().report_failure(**_zot_report(tmp_path, 'proj-fold'))
+
+            [parent] = _pending_records(tmp_path)
+            assert parent['dedupe_fingerprint'] == compute_content_fingerprint(
+                'curator_zero_output_hang', _PINNED_ZOT_ROOT_CAUSE,
+                affected_ids=['project:proj-fold'],
+            )
+        finally:
+            handle.close()
+
 
 
 class TestReportFailureReturnsZotEscalationId:
@@ -709,15 +728,8 @@ class TestRaisedFailureKeepsZotMarker:
     """Task 5491: the interactive-path raise still says whether it was a ZOT."""
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize('gate', ['no-orchestrator', 'no-escalation-package'])
     @pytest.mark.parametrize('zero_output_timeout', [True, False])
-    async def test_raise_carries_zero_output_timeout(
-        self, tmp_path, monkeypatch, gate, zero_output_timeout,
-    ):
-        if gate == 'no-escalation-package':
-            monkeypatch.setattr(
-                'fused_memory.middleware.curator_escalator.HAS_ESCALATION', False,
-            )
+    async def test_raise_carries_zero_output_timeout(self, tmp_path, zero_output_timeout):
         with pytest.raises(CuratorFailureError) as exc_info:
             await CuratorEscalator().report_failure(
                 project_root=str(tmp_path), project_id='proj-x',
@@ -862,6 +874,14 @@ def _zot_report(root, project_id: str = 'proj-fold') -> dict[str, Any]:
         justification='ZOT', candidate_title='T',
         zero_output_timeout=True, timed_out=True, duration_ms=181_966,
         transcript_turns=0, tools_used=(),
+    )
+
+
+def _streak_alarm(root, project_id: str = 'proj-x') -> dict[str, Any]:
+    return dict(
+        project_root=str(root), project_id=project_id,
+        streak=5, threshold=5,
+        last_justification='llm-failed: RuntimeError: boom', candidate_title='T',
     )
 
 
@@ -1030,35 +1050,139 @@ class TestConsecutiveDegradedEscalation:
             assert 'threshold=5' in body
             assert 'llm-failed: FileNotFoundError: claude' in body
             assert 'T' in body
+            assert 'dedupe_count' in json.loads(body)['detail']
+        finally:
+            handle.close()
+
+    # Recurring runs fold into one pending record per project, mirroring the
+    # ZOT fold (task 3995): every run still counts, as the parent's
+    # dedupe_count. A folded run's own evidence lives in the log, not the record.
+
+    @pytest.mark.asyncio
+    async def test_recurring_alarms_fold_into_one_pending_record(self, tmp_path):
+        handle = _make_orchestrator_layout(tmp_path, hold_lock=True)
+        try:
+            escalator = CuratorEscalator()
+            for _ in range(5):
+                await escalator.report_consecutive_degraded(**_streak_alarm(tmp_path))
+
+            [parent] = _pending_records(tmp_path)
+            assert parent['category'] == 'curator_consecutive_degraded'
+            assert parent['dedupe_fingerprint']
+            assert parent['dedupe_count'] == 4
+            assert len(parent['dedupe_children']) == 4
         finally:
             handle.close()
 
     @pytest.mark.asyncio
-    async def test_bypasses_burst_suppression(self, tmp_path):
-        """Five successive alarms produce five escalations and leave the burst
-        window untouched.
+    async def test_a_folded_run_logs_its_own_cause_at_error(self, tmp_path, caplog):
+        """The record keeps the first run's cause; a later, novel cause is only in the log, so it must be as loud."""
+        handle = _make_orchestrator_layout(tmp_path, hold_lock=True)
+        try:
+            escalator = CuratorEscalator()
+            await escalator.report_consecutive_degraded(**_streak_alarm(tmp_path))
+            with caplog.at_level(logging.ERROR):
+                await escalator.report_consecutive_degraded(**{
+                    **_streak_alarm(tmp_path),
+                    'last_justification': 'llm-failed: NovelClassError: B',
+                    'candidate_title': 'second run',
+                })
 
-        Suppression is exactly what would defeat this alarm: a curator degrading
-        steadily for days trips the threshold repeatedly, and each trip must be
-        visible. Not touching ``_failure_log`` also keeps this path from
-        consuming the ordinary window's budget.
-        """
+            [parent] = _pending_records(tmp_path)
+            assert 'NovelClassError' not in parent['detail']
+            [folded] = [
+                r for r in caplog.records
+                if r.levelno >= logging.ERROR and 'NovelClassError' in r.getMessage()
+            ]
+            assert f"folded into {parent['id']}" in folded.getMessage()
+            assert 'second run' in folded.getMessage()
+        finally:
+            handle.close()
+
+    @pytest.mark.asyncio
+    async def test_detail_points_at_the_log_for_later_runs_causes(self, tmp_path):
+        handle = _make_orchestrator_layout(tmp_path, hold_lock=True)
+        try:
+            await CuratorEscalator().report_consecutive_degraded(**_streak_alarm(tmp_path))
+
+            detail = _only_escalation_detail(tmp_path)
+            assert 'fused-memory log' in detail
+            assert 'consecutive-degraded run for project' in detail
+        finally:
+            handle.close()
+
+    @pytest.mark.asyncio
+    async def test_alarm_after_resolution_is_a_new_record(self, tmp_path):
+        handle = _make_orchestrator_layout(tmp_path, hold_lock=True)
+        try:
+            escalator = CuratorEscalator()
+            await escalator.report_consecutive_degraded(**_streak_alarm(tmp_path))
+            await escalator.report_consecutive_degraded(**_streak_alarm(tmp_path))
+            [parent] = _pending_records(tmp_path)
+            EscalationQueue(tmp_path / 'data' / 'escalations').resolve(
+                parent['id'], 'curator recovered', resolved_by='test',
+            )
+
+            await escalator.report_consecutive_degraded(**_streak_alarm(tmp_path))
+
+            [fresh] = _pending_records(tmp_path)
+            assert fresh['id'] != parent['id']
+        finally:
+            handle.close()
+
+    @pytest.mark.asyncio
+    async def test_folding_is_scoped_to_the_project(self, tmp_path):
+        handle = _make_orchestrator_layout(tmp_path, hold_lock=True)
+        try:
+            escalator = CuratorEscalator()
+            await escalator.report_consecutive_degraded(**_streak_alarm(tmp_path, 'proj-a'))
+            await escalator.report_consecutive_degraded(**_streak_alarm(tmp_path, 'proj-b'))
+
+            records = _pending_records(tmp_path)
+            assert len(records) == 2
+            assert all(r['dedupe_fingerprint'] for r in records)
+            assert records[0]['dedupe_fingerprint'] != records[1]['dedupe_fingerprint']
+        finally:
+            handle.close()
+
+    @pytest.mark.asyncio
+    async def test_folding_never_crosses_the_zot_record(self, tmp_path):
+        """A ZOT outage keeps both records pending: the diagnosis and the backstop."""
+        handle = _make_orchestrator_layout(tmp_path, hold_lock=True)
+        try:
+            await CuratorEscalator().report_failure(**_zot_report(tmp_path))
+            escalator = CuratorEscalator()
+            await escalator.report_consecutive_degraded(**_streak_alarm(tmp_path, 'proj-fold'))
+            await escalator.report_consecutive_degraded(**_streak_alarm(tmp_path, 'proj-fold'))
+            await CuratorEscalator().report_failure(**_zot_report(tmp_path))
+
+            records = _pending_records(tmp_path)
+            by_category = {r['category']: r for r in records}
+            assert len(records) == 2
+            assert by_category['curator_zero_output_hang']['dedupe_count'] == 1
+            assert by_category['curator_consecutive_degraded']['dedupe_count'] == 1
+        finally:
+            handle.close()
+
+    @pytest.mark.asyncio
+    async def test_streak_alarms_leave_the_burst_window_untouched(self, tmp_path):
+        """The ordinary failure budget of three per window survives any number of streak alarms."""
         handle = _make_orchestrator_layout(tmp_path, hold_lock=True)
         try:
             escalator = CuratorEscalator(cooldown_secs=3600.0)
-            for streak in range(5, 10):
-                await escalator.report_consecutive_degraded(
-                    project_root=str(tmp_path),
-                    project_id='proj-x',
-                    streak=streak,
-                    threshold=5,
-                    last_justification='llm-failed: RuntimeError: boom',
-                    candidate_title='T',
+            for _ in range(5):
+                await escalator.report_consecutive_degraded(**_streak_alarm(tmp_path))
+            for _ in range(3):
+                await escalator.report_failure(
+                    project_root=str(tmp_path), project_id='proj-x',
+                    justification='boom', candidate_title='T',
                 )
 
-            files = list((tmp_path / 'data' / 'escalations').glob('esc-*.json'))
-            assert len(files) == 5
-            assert escalator._failure_log == {}
+            categories = sorted(r['category'] for r in _pending_records(tmp_path))
+            assert categories == [
+                'curator_consecutive_degraded',
+                'curator_failure', 'curator_failure', 'curator_failure',
+            ]
         finally:
             handle.close()
 
@@ -1136,9 +1260,30 @@ class TestBackendBinaryUnresolvableEscalation:
                     search_path='/usr/bin:/bin',
                 )
 
-            files = list((tmp_path / 'data' / 'escalations').glob('esc-*.json'))
-            assert len(files) == 4
-            assert escalator._failure_log == {}
+            categories = [r['category'] for r in _pending_records(tmp_path)]
+            assert categories == ['curator_backend_binary_unresolvable'] * 4
+        finally:
+            handle.close()
+
+    @pytest.mark.asyncio
+    async def test_binary_alarms_leave_the_burst_window_untouched(self, tmp_path):
+        """The ordinary failure budget of three per window survives any number of binary alarms."""
+        handle = _make_orchestrator_layout(tmp_path, hold_lock=True)
+        try:
+            escalator = CuratorEscalator(cooldown_secs=3600.0)
+            for _ in range(4):
+                await escalator.report_backend_binary_unresolvable(
+                    project_root=str(tmp_path), project_id='proj-x',
+                    binary_spec='claude', search_path='/usr/bin:/bin',
+                )
+            for _ in range(3):
+                await escalator.report_failure(
+                    project_root=str(tmp_path), project_id='proj-x',
+                    justification='boom', candidate_title='T',
+                )
+
+            categories = [r['category'] for r in _pending_records(tmp_path)]
+            assert categories.count('curator_failure') == 3
         finally:
             handle.close()
 
@@ -1158,6 +1303,101 @@ class TestBackendBinaryUnresolvableEscalation:
         errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
         assert errors, 'a dropped alarm must still be loud in the log'
         assert any('claude' in r.getMessage() for r in errors)
+
+
+def _failed_registry_health(
+    label: str = 'blocklist', config_key: str = 'cancelled_premise_blocklist_path',
+) -> RegistryHealth:
+    return RegistryHealth(
+        label=label,
+        config_key=config_key,
+        state=RegistryState.FAILED,
+        path=f'/srv/config/{label}.yaml',
+        error=f'YamlListFileError: file not found: /srv/config/{label}.yaml',
+        failures=2,
+    )
+
+
+class TestReportRegistryLoadFailed:
+    """A curator guard registry failed to load, so that guard fails open and
+    curation looks like a healthy curator with an empty registry."""
+
+    @pytest.mark.asyncio
+    async def test_queues_one_level_one_escalation_with_remediation(self, tmp_path):
+        handle = _make_orchestrator_layout(tmp_path, hold_lock=True)
+        try:
+            health = _failed_registry_health()
+            await CuratorEscalator().report_registry_load_failed(
+                project_root=str(tmp_path), project_id='proj-x', health=health,
+            )
+
+            [record] = _pending_records(tmp_path)
+            assert record['category'] == 'curator_registry_load_failed'
+            assert record['level'] == 1
+            assert record['task_id'] == curator_escalator._ANCHOR_TASK_ID
+            assert 'blocklist' in record['summary']
+            detail = record['detail']
+            for expected in (
+                'proj-x', 'blocklist', health.config_key, health.path, health.error,
+                'failures=2',
+            ):
+                assert expected in detail
+            assert health.config_key in detail.split('FIX', 1)[1]
+        finally:
+            handle.close()
+
+    @pytest.mark.asyncio
+    async def test_repeat_reports_for_one_label_fold_into_one_record(self, tmp_path):
+        handle = _make_orchestrator_layout(tmp_path, hold_lock=True)
+        try:
+            escalator = CuratorEscalator()
+            for _ in range(2):
+                await escalator.report_registry_load_failed(
+                    project_root=str(tmp_path), project_id='proj-x',
+                    health=_failed_registry_health(),
+                )
+
+            [parent] = _pending_records(tmp_path)
+            assert parent['dedupe_fingerprint']
+            assert parent['dedupe_count'] == 1
+        finally:
+            handle.close()
+
+    @pytest.mark.asyncio
+    async def test_each_label_gets_its_own_record(self, tmp_path):
+        handle = _make_orchestrator_layout(tmp_path, hold_lock=True)
+        try:
+            escalator = CuratorEscalator()
+            await escalator.report_registry_load_failed(
+                project_root=str(tmp_path), project_id='proj-x',
+                health=_failed_registry_health(),
+            )
+            await escalator.report_registry_load_failed(
+                project_root=str(tmp_path), project_id='proj-x',
+                health=_failed_registry_health(
+                    'operational-ask', 'operational_ask_registry_path',
+                ),
+            )
+
+            records = _pending_records(tmp_path)
+            assert len(records) == 2
+            assert records[0]['dedupe_fingerprint'] != records[1]['dedupe_fingerprint']
+        finally:
+            handle.close()
+
+    @pytest.mark.asyncio
+    async def test_no_orchestrator_logs_and_does_not_raise(self, tmp_path, caplog):
+        """Raising here would break the curator's fail-open contract at startup."""
+        with caplog.at_level(logging.ERROR):
+            await CuratorEscalator().report_registry_load_failed(
+                project_root=str(tmp_path), project_id='proj-x',
+                health=_failed_registry_health(),
+            )
+
+        assert not list((tmp_path / 'data' / 'escalations').glob('esc-*.json'))
+        errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+        assert errors, 'a dropped alarm must still be loud in the log'
+        assert any('blocklist' in r.getMessage() for r in errors)
 
 
 _EVERY_ROUTE = [
@@ -1203,6 +1443,11 @@ _EVERY_ROUTE = [
         'report_backend_binary_unresolvable',
         dict(binary_spec='claude', search_path='/usr/bin'),
         id='backend-binary-unresolvable',
+    ),
+    pytest.param(
+        'report_registry_load_failed',
+        dict(health=_failed_registry_health()),
+        id='registry-load-failed',
     ),
 ]
 
@@ -1575,3 +1820,18 @@ class TestPersistStateConcurrency:
                 )
         finally:
             handle.close()
+
+
+class TestEscalationPackageIsRequired:
+    """Task 10057: escalation is a declared dependency; its absence is a loud import error, not a silent degrade."""
+
+    def test_import_fails_loudly_without_the_escalation_package(self, monkeypatch):
+        for name in ('escalation', 'escalation.dedupe', 'escalation.models', 'escalation.queue'):
+            monkeypatch.setitem(sys.modules, name, None)
+        monkeypatch.delitem(sys.modules, curator_escalator.__name__)
+
+        with pytest.raises(ImportError) as exc_info:
+            importlib.import_module(curator_escalator.__name__)
+
+        assert exc_info.value.name is not None
+        assert exc_info.value.name.split('.')[0] == 'escalation'

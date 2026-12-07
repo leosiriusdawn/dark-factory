@@ -80,6 +80,8 @@ from verify_command_invariants import PYRIGHT, anchor_split
 
 from orchestrator import verify_cmd
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 
 def _npx_fronted_segments(cmd: str) -> list[str]:
     """The `&&`-chained segments of *cmd* whose shlex tokens contain the exact token `npx`.

@@ -40,14 +40,14 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastmcp.exceptions import ToolError
-from shared.mcp_markup_middleware import RepairPolicy
 from shared.toolcall_markup import (
     CANONICAL_OPENER_PREFIX,
     INVOKE_CLOSER,
     closer_for,
 )
 
-from fused_memory.server.markup_guard import install_markup_guard
+from fused_memory.middleware.task_facts import NO_TASK_STORE
+from fused_memory.server.boundary_guards import install_boundary_guards
 from fused_memory.server.markup_tripwire import (
     _MARKUP_STORM_THRESHOLD,
     _MARKUP_STORM_WINDOW_SECONDS,
@@ -55,6 +55,8 @@ from fused_memory.server.markup_tripwire import (
 from fused_memory.server.tools import create_mcp_server
 
 _PROJECT_ID = 'dark_factory'
+# What add_memory's and add_episode's replies echo on a server built without a task store.
+_WRITE_PASS_THROUGH = {'id': 'ok', 'task_facts': {'unavailable': NO_TASK_STORE}}
 
 # One specimen per literal in the retired gate's pattern list. _CORPUS_TAIL is
 # the shape of the real corpus specimens (DF 3083 vector 1); the
@@ -86,7 +88,7 @@ def _pass_through(mock_service: AsyncMock, method: str) -> None:
     An unspecced AsyncMock chains AsyncMock all the way down, so
     ``result.model_dump()`` would be an unawaited coroutine unless the return
     value is an explicit MagicMock (mirrors
-    test_add_memory_near_duplicate_gate.py::_configure_pass_through_add_memory).
+    tests/server/write_triage_harness.py::configure_pass_through_add_memory).
     """
     result = MagicMock()
     result.model_dump.return_value = {'id': 'ok'}
@@ -227,8 +229,8 @@ class TestAddMemoryOnlyTheBoundaryRejects:
         )
         mock_service.add_memory.assert_called_once()
 
-        install_markup_guard(
-            server, policy=RepairPolicy.REJECT_WITH_REPAIR, known_projects=None
+        install_boundary_guards(
+            server, known_projects=None, prefix_resolver=None
         )
         mock_service.add_memory.reset_mock()
         with pytest.raises(ToolError) as exc_info:
@@ -247,8 +249,8 @@ class TestAddMemoryOnlyTheBoundaryRejects:
         more than the excerpt, and resubmittable rather than merely diagnostic.
         """
         server, _mock_service = memory_server
-        install_markup_guard(
-            server, policy=RepairPolicy.REJECT_WITH_REPAIR, known_projects=None
+        install_boundary_guards(
+            server, known_projects=None, prefix_resolver=None
         )
 
         with pytest.raises(ToolError) as exc_info:
@@ -281,7 +283,7 @@ class TestAddMemoryOnlyTheBoundaryRejects:
                 'project_id': _PROJECT_ID,
             },
         )
-        assert result == {'id': 'ok'}, f'expected the write to pass through, got: {result!r}'
+        assert result == _WRITE_PASS_THROUGH, f'expected the write to pass through, got: {result!r}'
         mock_service.add_memory.assert_called_once()
         assert mock_service.add_memory.call_args.kwargs['content'] == _CLEAN_CONTENT
 
@@ -295,8 +297,8 @@ class TestAddMemoryOnlyTheBoundaryRejects:
         exercised against the GUARDED server, which is the party that reads it.
         """
         server, mock_service = memory_server
-        install_markup_guard(
-            server, policy=RepairPolicy.REJECT_WITH_REPAIR, known_projects=None
+        install_boundary_guards(
+            server, known_projects=None, prefix_resolver=None
         )
 
         result = await server._tool_manager.call_tool(
@@ -309,7 +311,7 @@ class TestAddMemoryOnlyTheBoundaryRejects:
                 'metadata': {'allow_mcp_markup': True, 'source': 'doc'},
             },
         )
-        assert result == {'id': 'ok'}, f'expected the override to allow the write, got: {result!r}'
+        assert result == _WRITE_PASS_THROUGH, f'expected the override to allow the write, got: {result!r}'
         mock_service.add_memory.assert_called_once()
 
     @pytest.mark.asyncio
@@ -326,8 +328,8 @@ class TestAddMemoryOnlyTheBoundaryRejects:
         the strip would persist a control flag into the corpus.
         """
         server, mock_service = memory_server
-        install_markup_guard(
-            server, policy=RepairPolicy.REJECT_WITH_REPAIR, known_projects=None
+        install_boundary_guards(
+            server, known_projects=None, prefix_resolver=None
         )
 
         await server._tool_manager.call_tool(
@@ -370,8 +372,8 @@ class TestAddMemoryOnlyTheBoundaryRejects:
             await server._tool_manager.call_tool('add_memory', arguments)
         )
 
-        install_markup_guard(
-            server, policy=RepairPolicy.REJECT_WITH_REPAIR, known_projects=None
+        install_boundary_guards(
+            server, known_projects=None, prefix_resolver=None
         )
         mock_service.add_memory.reset_mock()
         with pytest.raises(ToolError) as exc_info:
@@ -408,8 +410,8 @@ class TestAddEpisodeOnlyTheBoundaryRejects:
         )
         mock_service.add_episode.assert_called_once()
 
-        install_markup_guard(
-            server, policy=RepairPolicy.REJECT_WITH_REPAIR, known_projects=None
+        install_boundary_guards(
+            server, known_projects=None, prefix_resolver=None
         )
         mock_service.add_episode.reset_mock()
         with pytest.raises(ToolError) as exc_info:
@@ -426,15 +428,15 @@ class TestAddEpisodeOnlyTheBoundaryRejects:
             'add_episode',
             {'content': _CLEAN_CONTENT, 'agent_id': 'a', 'project_id': _PROJECT_ID},
         )
-        assert result == {'id': 'ok'}, f'expected the write to pass through, got: {result!r}'
+        assert result == _WRITE_PASS_THROUGH, f'expected the write to pass through, got: {result!r}'
         mock_service.add_episode.assert_called_once()
         assert mock_service.add_episode.call_args.kwargs['content'] == _CLEAN_CONTENT
 
     @pytest.mark.asyncio
     async def test_override_lets_deliberate_markup_through(self, memory_server):
         server, mock_service = memory_server
-        install_markup_guard(
-            server, policy=RepairPolicy.REJECT_WITH_REPAIR, known_projects=None
+        install_boundary_guards(
+            server, known_projects=None, prefix_resolver=None
         )
 
         result = await server._tool_manager.call_tool(
@@ -446,7 +448,7 @@ class TestAddEpisodeOnlyTheBoundaryRejects:
                 'metadata': {'allow_mcp_markup': True},
             },
         )
-        assert result == {'id': 'ok'}, f'expected the override to allow the write, got: {result!r}'
+        assert result == _WRITE_PASS_THROUGH, f'expected the override to allow the write, got: {result!r}'
         mock_service.add_episode.assert_called_once()
 
     @pytest.mark.asyncio
@@ -483,8 +485,8 @@ class TestAddEpisodeOnlyTheBoundaryRejects:
             await server._tool_manager.call_tool('add_episode', arguments)
         )
 
-        install_markup_guard(
-            server, policy=RepairPolicy.REJECT_WITH_REPAIR, known_projects=None
+        install_boundary_guards(
+            server, known_projects=None, prefix_resolver=None
         )
         with pytest.raises(ToolError) as exc_info:
             await server._tool_manager.call_tool('add_episode', arguments)
@@ -518,8 +520,8 @@ class TestSubmitTaskOnlyTheBoundaryRejects:
         )
         interceptor.submit_task.assert_called_once()
 
-        install_markup_guard(
-            server, policy=RepairPolicy.REJECT_WITH_REPAIR, known_projects=None
+        install_boundary_guards(
+            server, known_projects=None, prefix_resolver=None
         )
         interceptor.submit_task.reset_mock()
         with pytest.raises(ToolError) as exc_info:
@@ -555,8 +557,8 @@ class TestSubmitTaskOnlyTheBoundaryRejects:
         )
         interceptor.submit_task.assert_called_once()
 
-        install_markup_guard(
-            server, policy=RepairPolicy.REJECT_WITH_REPAIR, known_projects=None
+        install_boundary_guards(
+            server, known_projects=None, prefix_resolver=None
         )
         interceptor.submit_task.reset_mock()
         with pytest.raises(ToolError) as exc_info:
@@ -593,8 +595,8 @@ class TestSubmitTaskOnlyTheBoundaryRejects:
         the JSON-string spelling an agent actually sends over the wire too.
         """
         server, interceptor = task_server
-        install_markup_guard(
-            server, policy=RepairPolicy.REJECT_WITH_REPAIR, known_projects=None
+        install_boundary_guards(
+            server, known_projects=None, prefix_resolver=None
         )
         metadata = {'allow_mcp_markup': True, 'execution_class': 'code_tdd'}
 
@@ -622,8 +624,8 @@ class TestSubmitTaskOnlyTheBoundaryRejects:
         that declares ``metadata``.
         """
         server, interceptor = task_server
-        install_markup_guard(
-            server, policy=RepairPolicy.REJECT_WITH_REPAIR, known_projects=None
+        install_boundary_guards(
+            server, known_projects=None, prefix_resolver=None
         )
 
         await server._tool_manager.call_tool(
@@ -663,8 +665,8 @@ class TestUpdateTaskOnlyTheBoundaryRejects:
         )
         interceptor.update_task.assert_called_once()
 
-        install_markup_guard(
-            server, policy=RepairPolicy.REJECT_WITH_REPAIR, known_projects=None
+        install_boundary_guards(
+            server, known_projects=None, prefix_resolver=None
         )
         interceptor.update_task.reset_mock()
         with pytest.raises(ToolError) as exc_info:
@@ -685,8 +687,8 @@ class TestUpdateTaskOnlyTheBoundaryRejects:
         )
         interceptor.update_task.assert_called_once()
 
-        install_markup_guard(
-            server, policy=RepairPolicy.REJECT_WITH_REPAIR, known_projects=None
+        install_boundary_guards(
+            server, known_projects=None, prefix_resolver=None
         )
         interceptor.update_task.reset_mock()
         with pytest.raises(ToolError) as exc_info:
@@ -720,8 +722,8 @@ class TestUpdateTaskOnlyTheBoundaryRejects:
         blocked.
         """
         server, interceptor = task_server
-        install_markup_guard(
-            server, policy=RepairPolicy.REJECT_WITH_REPAIR, known_projects=None
+        install_boundary_guards(
+            server, known_projects=None, prefix_resolver=None
         )
 
         result = _parse(await server._tool_manager.call_tool(
@@ -748,8 +750,8 @@ class TestUpdateTaskOnlyTheBoundaryRejects:
         outliving the single write that set it.
         """
         server, interceptor = task_server
-        install_markup_guard(
-            server, policy=RepairPolicy.REJECT_WITH_REPAIR, known_projects=None
+        install_boundary_guards(
+            server, known_projects=None, prefix_resolver=None
         )
 
         await server._tool_manager.call_tool(
@@ -826,7 +828,7 @@ _BOUNDARY_SPECIMENS = [
 
 
 def _install_boundary_guard(server) -> None:
-    """Install the guard the way main.py does, minus the safe wrapper.
+    """Install the boundary chain the way main.py does, minus the safe wrapper.
 
     ``known_projects=None`` on purpose: a burst then resolves to no
     project_root and the sink files NOTHING, so this suite cannot write an
@@ -834,8 +836,8 @@ def _install_boundary_guard(server) -> None:
     the storm threshold anyway (each builds its own server, and so its own
     counter), but the belt is free.
     """
-    install_markup_guard(
-        server, policy=RepairPolicy.REJECT_WITH_REPAIR, known_projects=None
+    install_boundary_guards(
+        server, known_projects=None, prefix_resolver=None
     )
 
 
@@ -1142,7 +1144,7 @@ class TestBoundaryPortsTheNonRejectionBehaviours:
             },
         )
 
-        assert result == {'id': 'ok'}, f'expected pass-through, got: {result!r}'
+        assert result == _WRITE_PASS_THROUGH, f'expected pass-through, got: {result!r}'
         mock_service.add_memory.assert_called_once()
         assert mock_service.add_memory.call_args.kwargs['content'] == _LEAKED_INVOKE
 
@@ -1390,10 +1392,8 @@ class TestMarkupStormAtTheBoundary:
         open a queue at a relative directory named after the project.
         """
         server, _mock_service, _interceptor = mixed_server
-        install_markup_guard(
-            server,
-            policy=RepairPolicy.REJECT_WITH_REPAIR,
-            known_projects={_PROJECT_ID: str(tmp_path)},
+        install_boundary_guards(
+            server, known_projects={_PROJECT_ID: str(tmp_path)}, prefix_resolver=None
         )
         calls: list[tuple] = []
 

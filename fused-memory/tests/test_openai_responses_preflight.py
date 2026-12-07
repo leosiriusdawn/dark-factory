@@ -18,6 +18,7 @@ import importlib.util
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _offline_graphiti import connect_offline
 
 from fused_memory.backends.graphiti_client import GraphitiBackend, check_openai_responses_api
 
@@ -118,9 +119,7 @@ class TestGraphitiBackendInitializePreflightWiring:
             graphiti_client_module, 'check_openai_responses_api', sentinel_check,
         )
         # Guard against the RED run reaching a real FalkorDB connection.
-        monkeypatch.setattr(
-            graphiti_client_module, '_MultiTenantFalkorDriver', MagicMock(),
-        )
+        connect_offline(monkeypatch)
         monkeypatch.setattr(
             graphiti_client_module, 'Graphiti', MagicMock(return_value=AsyncMock()),
         )
@@ -147,9 +146,7 @@ class TestGraphitiBackendInitializePreflightWiring:
         monkeypatch.setattr(
             graphiti_client_module, 'check_openai_responses_api', mock_preflight,
         )
-        monkeypatch.setattr(
-            graphiti_client_module, '_MultiTenantFalkorDriver', MagicMock(),
-        )
+        connect_offline(monkeypatch)
         monkeypatch.setattr(
             graphiti_client_module, 'Graphiti', MagicMock(return_value=AsyncMock()),
         )
