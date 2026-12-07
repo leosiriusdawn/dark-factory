@@ -69,14 +69,15 @@ def task_assignment() -> TaskAssignment:
     )
 
 
-def _gated_steward_class(queue: EscalationQueue) -> type:
+def _gated_steward_class(queue: EscalationQueue, *, reports_in_hand: bool = True) -> type:
     """A steward class that holds the pending L0 until the test releases it.
 
     ``start()`` takes the oldest pending L0 in hand.  Once the class-level
     ``release`` is set, its work commits a fix in the worktree, resolves the L0 and publishes
     ``StewardResolved`` tagged with it, as ``TaskSteward`` does.  Reading
     ``escalation_in_hand`` sets the class-level ``asked``, which is how a test observes the
-    workflow consulting the steward.
+    workflow consulting the steward.  With *reports_in_hand* False the
+    property reads None even while the L0 is held, as an idle-looking steward.
 
     The class is itself the ``steward_factory``; every built instance lands in
     ``instances``, so teardown can stop them without reaching into the workflow.
@@ -99,7 +100,7 @@ def _gated_steward_class(queue: EscalationQueue) -> type:
         @property
         def escalation_in_hand(self) -> str | None:
             self.asked.set()
-            return self.in_hand_id
+            return self.in_hand_id if reports_in_hand else None
 
         def set_outcome_channel(self, channel) -> None:
             self._outcome_channel = channel
@@ -299,3 +300,50 @@ class TestDrainGraceWait:
             await _stop_all(steward_cls)
 
         assert outcome == StewardInterrupted('timeout', wip_commits_present=False)
+
+
+SHORT_EXTENSION = 0.3
+
+
+@pytest.mark.asyncio
+class TestAdjudicationWaitGiveUpStopsTheSteward:
+
+    @pytest.mark.parametrize(
+        'reports_in_hand',
+        [
+            pytest.param(True, id='outlives_extension'),
+            pytest.param(False, id='nothing_in_hand'),
+        ],
+    )
+    async def test_a_steward_wait_that_gives_up_stops_the_steward_before_resuming(
+        self, git_repo, task_assignment, tmp_path, reports_in_hand,
+    ):
+        queue = EscalationQueue(tmp_path / 'queue')
+        steward_cls = _gated_steward_class(queue, reports_in_hand=reports_in_hand)
+        workflow, scheduler, tip = await _build_workflow(
+            git_repo, task_assignment, queue, steward_cls, tmp_path,
+            grace=GRACE, extension=SHORT_EXTENSION,
+        )
+
+        try:
+            outcome = await asyncio.wait_for(
+                workflow._mark_blocked('post-merge verify red', merge_phase=True),
+                BOUND,
+            )
+            [fake] = steward_cls.instances
+            stopped_at_return = fake.stopped
+            work_finished_at_return = fake.work_finished
+        finally:
+            await _stop_all(steward_cls)
+
+        assert outcome == WorkflowOutcome.REQUEUED, (
+            'a give-up with work beyond main takes the task-2060 resume arm'
+        )
+        [l0] = queue.get_by_task(TASK_ID, level=0)
+        assert (l0.status, l0.resolved_by) == ('dismissed', 'auto-dismissed')
+        assert stopped_at_return and work_finished_at_return, (
+            'the steward must be stopped before _mark_blocked returns, so no '
+            'steward commit can land after the resume snapshots the tip'
+        )
+        assert fake.fix_sha is None
+        assert _merge_retry_branch_head(scheduler) == tip
