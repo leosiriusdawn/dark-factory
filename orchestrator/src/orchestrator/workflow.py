@@ -20898,8 +20898,8 @@ class TaskWorkflow:
         ``StewardInterrupted('timeout', wip=...)`` is returned, and under
         ``ADJUDICATION`` the steward has been stopped and cleared before the
         status read, so the interruption is real and the wip probe sees its
-        final writes.  Wip/no-wip routing is resolved later, by ``_mark_blocked``'s single branch (the
-        task-2060 fix), not here.  **Cancel-safety amendment**: when
+        final writes.  Wip/no-wip routing is resolved later, by
+        ``_mark_blocked``'s single branch (the task-2060 fix), not here.  **Cancel-safety amendment**: when
         ``self._cancel_event`` is (or becomes) set — whether already set on
         entry, skipping the wait outright, or fired mid-wait — the
         synthesized outcome always carries ``wip_commits_present=False``,
