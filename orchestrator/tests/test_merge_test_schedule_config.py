@@ -10,12 +10,16 @@ import pytest
 import yaml
 from click.testing import CliRunner
 from pydantic import ValidationError
+from shared.config_key_lookup import ConfigKey, ReloadTier, describe_config_key
 
 from orchestrator.cli import main
 from orchestrator.config import RELOADABLE_FIELDS, OrchestratorConfig, apply_reload, load_config
 from orchestrator.merge_test_schedule.model import Mode, Prices, ScheduleParams, StartHazards
-from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig, StartHazardConfig, StopRuleConfig
-from shared.config_key_lookup import ConfigKey, ReloadTier, describe_config_key
+from orchestrator.merge_test_schedule_config import (
+    MergeTestScheduleConfig,
+    StartHazardConfig,
+    StopRuleConfig,
+)
 
 _LEAVES = {
     'mode',
