@@ -8,6 +8,8 @@ from __future__ import annotations
 import dataclasses
 import os
 import sqlite3
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -133,6 +135,41 @@ async def _move(store, git, tip, run_key, *, members=1, moved_from=None, config=
 
 def _tip_above(repo: SchedRepo, files=None) -> str:
     return repo.branch_commit(files or {'README.md': 'tip\n'})
+
+
+@dataclass(frozen=True)
+class _SeamGit:
+    """A real GitCli behind the ScheduleGit seam: each *failing* query answers None, as GitCli does when git
+    fails, and *on_query* runs before every query."""
+
+    real: GitCli
+    failing: frozenset[str] = frozenset()
+    on_query: Callable[[], object] = lambda: None
+
+    def _ask(self, query: str, *args):
+        self.on_query()
+        return None if query in self.failing else getattr(self.real, query)(*args)
+
+    def resolve_commit(self, rev):
+        return self._ask('resolve_commit', rev)
+
+    def main_head(self):
+        return self._ask('main_head')
+
+    def first_parent(self, commit, limit):
+        return self._ask('first_parent', commit, limit)
+
+    def tree_entries(self, commit):
+        return self._ask('tree_entries', commit)
+
+    def changed_paths(self, a, b):
+        return self._ask('changed_paths', a, b)
+
+    def merge_base(self, a, b):
+        return self._ask('merge_base', a, b)
+
+    def blobs(self, ids):
+        return self._ask('blobs', ids)
 
 
 def _red(test_id: str, observed_at: datetime, verdict: FlakeVerdict = FlakeVerdict.fails_in_isolation):
@@ -451,6 +488,31 @@ class TestUnavailable:
         tree = tree_for(_tip_above(repo), repo.head())
         reason = await self._reason(store, git, tree, modules=[ModuleConfig(prefix='A')])
         assert reason is ScheduleUnavailableReason.NO_MODULE_PLAN
+
+
+@pytest.mark.asyncio
+class TestConfigIsReadOncePerCall:
+    async def test_a_reload_during_a_snapshot_changes_nothing_in_it(self, repo, git, store):
+        live = MergeTestScheduleConfig()
+        reloading = _SeamGit(git, on_query=lambda: setattr(live, 'gate_only_modules', []))
+
+        states = await _states(store, reloading, tree_for(_tip_above(repo), repo.head()), config=live)
+
+        assert live.gate_only_modules == []
+        assert states[RG].gate_only is True
+
+    async def test_a_reload_during_a_move_changes_nothing_in_its_bound_check(self, repo, git, store):
+        live = MergeTestScheduleConfig(bound_main_moves=3)
+        reloading = _SeamGit(git, on_query=lambda: setattr(live, 'bound_main_moves', 100))
+        tip = repo.commit({'README.md': '1\n'})
+
+        check = await record_move(
+            store, reloading, tip, members=1, run_key='k1', mode=Mode.LOG,
+            selection=_selection(tip, {G: None}), now=NOW, config=live,
+        )
+
+        assert live.bound_main_moves == 100
+        assert check.breaches == (BoundBreach(G, None, 3),)
 
 
 @pytest.mark.asyncio

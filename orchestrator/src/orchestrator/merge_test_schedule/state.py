@@ -14,7 +14,7 @@ import json
 import logging
 import sqlite3
 from collections import defaultdict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -117,6 +117,25 @@ _INSERT_MOVE = (
 
 
 @dataclass(frozen=True)
+class _StateParams:
+    """The config leaves this module reads, copied at a call's entry so a live reload cannot split one call."""
+
+    history_cap_commits: int
+    bound_main_moves: int
+    gate_only_modules: tuple[str, ...]
+    root_inputs: frozenset[str]
+
+
+def _state_params(config: MergeTestScheduleConfig) -> _StateParams:
+    return _StateParams(
+        history_cap_commits=config.history_cap_commits,
+        bound_main_moves=config.bound_main_moves,
+        gate_only_modules=tuple(config.gate_only_modules),
+        root_inputs=frozenset(config.root_inputs),
+    )
+
+
+@dataclass(frozen=True)
 class ScheduleStore:
     path: Path
     busy_timeout_ms: int = 5000
@@ -193,38 +212,37 @@ class _StoreView:
 _COLD_STORE = _StoreView(coverage={}, moves=(), cursor=0, guard_flags={})
 
 
-def _coverage(conn: sqlite3.Connection) -> dict[str, str]:
-    return dict(conn.execute('SELECT path, covered_commit FROM file_coverage'))
+_AMONG = 'IN (SELECT value FROM json_each(?))'
 
 
-def _moves(conn: sqlite3.Connection) -> tuple[_MoveRow, ...]:
-    rows = conn.execute('SELECT tip_commit, members, run_key FROM main_move ORDER BY seq')
+def _among(keys: Iterable[str]) -> tuple[str]:
+    """The one parameter of an ``_AMONG`` clause: *keys* as a JSON array."""
+    return (json.dumps(list(keys)),)
+
+
+def _coverage(conn: sqlite3.Connection, paths: Iterable[str]) -> dict[str, str]:
+    """The covered commit of each of *paths* that has one."""
+    return dict(conn.execute(f'SELECT path, covered_commit FROM file_coverage WHERE path {_AMONG}', _among(paths)))
+
+
+def _moves(conn: sqlite3.Connection, listing: Iterable[str]) -> tuple[_MoveRow, ...]:
+    """The recorded moves to a commit on *listing*, oldest first; no other row can be placed on it."""
+    rows = conn.execute(
+        f'SELECT tip_commit, members, run_key FROM main_move WHERE tip_commit {_AMONG} ORDER BY seq', _among(listing),
+    )
     return tuple(_MoveRow(*row) for row in rows)
+
+
+def _guard_flags(conn: sqlite3.Connection, blob_ids: Iterable[str]) -> dict[str, bool]:
+    """The cached guard flag of each of *blob_ids* that has one."""
+    rows = conn.execute(f'SELECT blob_id, guard FROM guard_flag WHERE blob_id {_AMONG}', _among(blob_ids))
+    return {blob: bool(flag) for blob, flag in rows}
 
 
 def _read_row(store: ScheduleStore, sql: str, args: tuple[str, ...] = ()) -> tuple[Any, ...] | None:
     """One row from the store, or None when the store or the row does not exist; sqlite errors propagate."""
     with _reading(store) as conn:
         return None if conn is None else conn.execute(sql, args).fetchone()
-
-
-def _read_store(store: ScheduleStore) -> _StoreView | ScheduleUnavailable:
-    try:
-        with _reading(store) as conn:
-            if conn is None:
-                return _COLD_STORE
-            coverage = _coverage(conn)
-            moves = _moves(conn)
-            cursor_rows = conn.execute('SELECT value FROM rotation_cursor WHERE id = 1').fetchall()
-            guards = {blob: bool(flag) for blob, flag in conn.execute('SELECT blob_id, guard FROM guard_flag')}
-    except sqlite3.Error as exc:
-        return _unavailable(ScheduleUnavailableReason.STATE_UNREADABLE, f'{store.path}: {exc}')
-    cursor = cursor_rows[0][0] if cursor_rows else 0
-    if type(cursor) is not int:
-        return _unavailable(
-            ScheduleUnavailableReason.CURSOR_UNAVAILABLE, f'{store.path}: rotation_cursor holds {cursor!r}',
-        )
-    return _StoreView(coverage=coverage, moves=moves, cursor=cursor, guard_flags=guards)
 
 
 @dataclass(frozen=True)
@@ -256,6 +274,28 @@ def _read_history(git: ScheduleGit, tree: TestedTree, history_cap: int) -> _Hist
             ScheduleUnavailableReason.TIP_UNRESOLVED, f'git could not list the history of {root} or the tree of {tip}',
         )
     return _History(tip=tip, root=root, listing=listing, entries=entries, tree_diff=tree_diff)
+
+
+def _read_store(
+    store: ScheduleStore, history: _History, enumeration: Sequence[str],
+) -> _StoreView | ScheduleUnavailable:
+    """The rows bearing on *history*'s tree: its test files' coverage and guard flags, and the moves on its listing."""
+    try:
+        with _reading(store) as conn:
+            if conn is None:
+                return _COLD_STORE
+            coverage = _coverage(conn, enumeration)
+            moves = _moves(conn, history.listing)
+            cursor_rows = conn.execute('SELECT value FROM rotation_cursor WHERE id = 1').fetchall()
+            guards = _guard_flags(conn, (history.entries[path] for path in enumeration))
+    except sqlite3.Error as exc:
+        return _unavailable(ScheduleUnavailableReason.STATE_UNREADABLE, f'{store.path}: {exc}')
+    cursor = cursor_rows[0][0] if cursor_rows else 0
+    if type(cursor) is not int:
+        return _unavailable(
+            ScheduleUnavailableReason.CURSOR_UNAVAILABLE, f'{store.path}: rotation_cursor holds {cursor!r}',
+        )
+    return _StoreView(coverage=coverage, moves=moves, cursor=cursor, guard_flags=guards)
 
 
 @dataclass(frozen=True)
@@ -413,17 +453,18 @@ def _read_snapshot_sync(
     must_run: frozenset[str],
     full_breadth: bool,
     now: datetime,
-    config: MergeTestScheduleConfig,
+    params: _StateParams,
 ) -> ScheduleSnapshot | ScheduleUnavailable:
     if not any(module.test_command for module in module_configs):
         return _unavailable(
             ScheduleUnavailableReason.NO_MODULE_PLAN,
             f'none of the {len(module_configs)} merge modules has a test_command',
         )
-    history = _read_history(git, tree, config.history_cap_commits)
+    history = _read_history(git, tree, params.history_cap_commits)
     if isinstance(history, ScheduleUnavailable):
         return history
-    view = _read_store(store)
+    enumeration = enumerate_test_files(history.entries)
+    view = _read_store(store, history, enumeration)
     if isinstance(view, ScheduleUnavailable):
         return view
     line = _main_line(view.moves, history.listing)
@@ -432,7 +473,6 @@ def _read_snapshot_sync(
         return _unavailable(
             ScheduleUnavailableReason.TIP_UNRESOLVED, f'git could not diff the advances above the newest move to {history.root}',
         )
-    enumeration = enumerate_test_files(history.entries)
     new_members = len(tree.members)
     covered = {
         commit: _covered_at(git, commit, history, line, new_members, in_flight_below)
@@ -446,7 +486,7 @@ def _read_snapshot_sync(
             covered[view.coverage[path]] if path in view.coverage else _NOT_COVERED,
             reds.get(path),
             view.guard_flags,
-            config.gate_only_modules,
+            params.gate_only_modules,
         )
         for path in enumeration
     )
@@ -456,7 +496,7 @@ def _read_snapshot_sync(
         cursor=view.cursor,
         files=files,
         helper_changed_modules=_helper_changed_modules(top_diff, module_configs),
-        root_input_changed=bool(set(config.root_inputs) & (history.tree_diff | top_diff)),
+        root_input_changed=bool(params.root_inputs & (history.tree_diff | top_diff)),
         must_run=must_run,
         full_breadth=full_breadth,
         taken_at=now,
@@ -483,7 +523,8 @@ async def read_snapshot(
     require_aware('read_snapshot now', now)
     return await asyncio.to_thread(
         _read_snapshot_sync,
-        store, git, tuple(flake_rows), tree, in_flight_below, tuple(module_configs), must_run, full_breadth, now, config,
+        store, git, tuple(flake_rows), tree, in_flight_below, tuple(module_configs), must_run, full_breadth, now,
+        _state_params(config),
     )
 
 
@@ -548,15 +589,15 @@ def _bound_check(
     tip_commit: str,
     run_key: str,
     left_out: Sequence[str],
-    config: MergeTestScheduleConfig,
+    params: _StateParams,
 ) -> BoundCheck:
     """S2 at the move: every left-out file whose earlier moves, this run key's rows aside, made it bound due."""
-    with _reading(store) as conn:
-        coverage, moves = ({}, ()) if conn is None else (_coverage(conn), _moves(conn))
-    listing = git.first_parent(tip_commit, config.history_cap_commits)
+    listing = git.first_parent(tip_commit, params.history_cap_commits)
     if listing is None:
         logger.warning('merge test schedule: bound unchecked at %s; every left-out file counts as a breach', tip_commit)
         listing = ()
+    with _reading(store) as conn:
+        coverage, moves = ({}, ()) if conn is None else (_coverage(conn, left_out), _moves(conn, listing))
     line = _main_line([row for row in moves if row.run_key != run_key], listing)
     covered = {path: coverage[path] for path in left_out if path in coverage}
     positions = {commit: line.position(git, tip_commit, commit) for commit in set(covered.values())}
@@ -565,8 +606,8 @@ def _bound_check(
         position = positions[covered[path]] if path in covered else None
         rows = () if position is None else line.rows_above(position)
         uncovered = uncovered_moves(position, (row.run_key for row in rows), 0, 0)
-        if is_bound_due(uncovered, config.bound_main_moves):
-            breaches.append(BoundBreach(path=path, uncovered=uncovered, bound=config.bound_main_moves))
+        if is_bound_due(uncovered, params.bound_main_moves):
+            breaches.append(BoundBreach(path=path, uncovered=uncovered, bound=params.bound_main_moves))
     return BoundCheck(breaches=tuple(breaches))
 
 
@@ -579,13 +620,13 @@ def _record_move_sync(
     mode: Mode,
     selection: MergeTestSelection | None,
     now: datetime,
-    config: MergeTestScheduleConfig,
+    params: _StateParams,
     moved_from: str | None,
 ) -> BoundCheck:
     _write_move(store, tip_commit, members, run_key, mode, selection, now, moved_from)
     if selection is None:
         return BoundCheck(breaches=())
-    return _bound_check(store, git, tip_commit, run_key, sorted(selection.excluded), config)
+    return _bound_check(store, git, tip_commit, run_key, sorted(selection.excluded), params)
 
 
 async def record_move(
@@ -607,7 +648,8 @@ async def record_move(
     first with no run key. A tip already recorded writes nothing.
     """
     return await asyncio.to_thread(
-        _record_move_sync, store, git, tip_commit, members, run_key, mode, selection, now, config, moved_from,
+        _record_move_sync, store, git, tip_commit, members, run_key, mode, selection, now, _state_params(config),
+        moved_from,
     )
 
 
@@ -635,7 +677,7 @@ def _cache_guard_flags_sync(store: ScheduleStore, git: ScheduleGit, commit: str)
         return 0
     wanted = {entries[path] for path in enumerate_test_files(entries)}
     with _writing(store) as conn:
-        uncached = sorted(wanted - {blob for (blob,) in conn.execute('SELECT blob_id FROM guard_flag')})
+        uncached = sorted(wanted - _guard_flags(conn, wanted).keys())
         contents = git.blobs(uncached)
         if contents is None:
             logger.warning('merge test schedule: no guard flags cached; git could not read the blobs of %s', commit)
