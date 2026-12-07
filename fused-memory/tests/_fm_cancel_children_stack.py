@@ -20,6 +20,8 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 from _fm_git_repos import _init_git_repo
+from escalation.models import Escalation
+from escalation.queue import EscalationQueue
 from shared.cancel_dispositions import (
     CancelDispositionEntryVariant,
     ChildDisposition,
@@ -27,6 +29,7 @@ from shared.cancel_dispositions import (
     entries_to_json,
     stamp_entry,
 )
+from shared.project_layout import escalation_queue_dir
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.backends.task_backend_types import StatusWriteNotPersistedResult
@@ -37,6 +40,8 @@ from fused_memory.models.reconciliation import ReconciliationEvent
 from fused_memory.models.scope import resolve_project_id
 from fused_memory.reconciliation.backlog_policy import BacklogPolicy
 from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.reconciliation.journal import ReconciliationJournal
+from fused_memory.reconciliation.targeted import TargetedReconciler
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.write_journal import WriteJournal
 
@@ -99,6 +104,7 @@ class Stack:
     config: FusedMemoryConfig
     server: Any
     others: list[Project] = field(default_factory=list)
+    reconciler: TargetedReconciler | None = None
 
     @property
     def root(self) -> str:
@@ -142,6 +148,17 @@ class Stack:
         buffered = await self.event_buffer.peek_buffered(self.project_id, EVENT_PEEK_LIMIT)
         return [event for event in buffered if event.type == event_type]
 
+    def pending_escalations(self) -> list[Escalation]:
+        return EscalationQueue(escalation_queue_dir(self.root)).get_pending()
+
+    async def settle(self) -> None:
+        """Await the interceptor's background work and what that work spawns.
+
+        Two drain rounds are exhaustive for the backstop: a parent's sweep may late-moot a
+        leaf child, and that child's own reconcile is spawned during the first round."""
+        for _ in range(2):
+            await self.interceptor.drain()
+
 
 StackBuilder = Callable[..., Awaitable[Stack]]
 
@@ -182,11 +199,14 @@ class StackFactory:
         journal_factory: JournalFactory = WriteJournal,
         other_projects: int = 0,
         register_roots: bool = False,
+        backstop: bool = False,
     ) -> Stack:
         """``enforce`` sets ``cancel_children.enforce`` on the stack's config; the factories
         let a test inject a subclass; ``other_projects`` adds that many more git checkouts
         served by the same store, and ``register_roots`` names every project's root in a
-        BacklogPolicy through register_known_project_roots."""
+        BacklogPolicy through register_known_project_roots. ``backstop`` wires a
+        TargetedReconciler both ways as server/main.py does, so a cancel's own post-write
+        reconcile runs the backstop sweep and the sweep's writes re-enter the interceptor."""
         base = self._base / f'stack{self._built}'
         self._built += 1
         base.mkdir()
@@ -216,10 +236,21 @@ class StackFactory:
             policy.register_known_project_roots({
                 known.project_id: known.root for known in (project, *others)
             })
+        reconciler: TargetedReconciler | None = None
+        if backstop:
+            recon_journal = ReconciliationJournal(base / 'recon')
+            await recon_journal.initialize()
+            self._closers.append(recon_journal.close)
+            reconciler = TargetedReconciler(
+                AsyncMock(), backend, recon_journal, config, event_buffer=event_buffer,
+                escalation_queue_factory=EscalationQueue, usage_gate=None,
+            )
         interceptor = TaskInterceptor(
-            backend, None, event_buffer, config=config, backlog_policy=policy,
+            backend, reconciler, event_buffer, config=config, backlog_policy=policy,
             ticket_store=ticket_store,
         )
+        if reconciler is not None:
+            reconciler.task_interceptor = interceptor
         interceptor.set_write_journal(journal)
         self._closers.append(interceptor.close)
         return Stack(
@@ -230,6 +261,7 @@ class StackFactory:
             config=config,
             server=create_mcp_server(AsyncMock(), task_interceptor=interceptor),
             others=others,
+            reconciler=reconciler,
         )
 
     async def close(self) -> None:
