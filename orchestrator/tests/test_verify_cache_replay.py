@@ -40,7 +40,8 @@ from orchestrator.verify_cache.policy import Decision
 from orchestrator.verify_cache.recorder import LegRun
 from orchestrator.verify_cache.registry import Entry, Registry, registry_db_path
 from orchestrator.verify_cache.replay import CacheAccess, ReplayPlan, plan_replay
-from orchestrator.verify_evidence import Leg, UnitOutcome, UnitTier, VerifyUnit
+from orchestrator.verify_categories import FailureCategory
+from orchestrator.verify_evidence import Leg, UnitFailure, UnitOutcome, UnitTier, VerifyUnit, module_leg_unit
 from orchestrator.verify_plan import VerifyPlan
 
 pytestmark = pytest.mark.medium
@@ -439,6 +440,33 @@ class TestSettle:
         assert record.tree is not None
         assert record.tree.key == tree_key
         assert (record.role, record.modes) == ('merge', MERGE_ON)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('decision', [Decision.MISS, Decision.WOULD_HIT, Decision.UNAVAILABLE])
+    async def test_a_red_unit_settles_carrying_the_failure_it_ran_with(self, registry, decision):
+        key = unit_key('module:alpha:type')
+        entry = await record_entry(registry, key) if decision is Decision.WOULD_HIT else None
+        replay = merge_replay({'module:alpha:type': unit_decision(decision, entry, key=key)})
+        failure = UnitFailure(FailureCategory.TYPE_ERROR, '1 error, 0 warnings, 0 informations')
+
+        units, _record = replay.settle(
+            (module_leg_unit('alpha', 'type', 1, failure=failure),),
+            (LegRun('module:alpha:type', clean_leg(Leg.TYPE, rc=1)),),
+        )
+
+        assert units[0].outcome is UnitOutcome.RAN_RED
+        assert units[0].failure == failure
+        assert units[-1].failure is None
+
+    def test_a_green_unit_settles_without_a_failure(self):
+        replay = merge_replay({'module:alpha:type': unit_decision(Decision.MISS, key=unit_key('module:alpha:type'))})
+
+        units, _record = replay.settle(
+            (ran_unit('module:alpha:type'),), (LegRun('module:alpha:type', clean_leg(Leg.TYPE)),),
+        )
+
+        assert units[0].outcome is UnitOutcome.RAN_GREEN
+        assert units[0].failure is None
 
     def test_a_red_unit_makes_the_tree_red(self):
         replay = merge_replay({}, tree=unit_decision(Decision.MISS, key=unit_key('tree', tier=UnitTier.TREE)))
