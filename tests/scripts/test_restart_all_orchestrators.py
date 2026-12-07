@@ -658,6 +658,59 @@ def test_a_malformed_only_exits_2_and_writes_no_lease(
     assert not clock_file.exists(), f"a malformed --only must not stamp the clock. {context}"
 
 
+def test_an_only_run_takes_and_releases_the_lease_and_leaves_the_clock_alone(
+    tmp_path: Path,
+) -> None:
+    """An --only run is a fleet restart the other tiers must not stack on, so
+    it holds the lease; it is not a full-fleet redeploy, so it must not stamp
+    the clock, which would postpone every other unit's redeploy.
+
+    Each run gets its own directory: the fake reports fresh as soon as the
+    restart marker under it exists. The contrasting full run proves the
+    fixture does reach the stamp, so the --only run's untouched clock is the
+    flag's doing.
+    """
+    sentinel = '{"ts": 1.0}'
+
+    only = tmp_path / "only"
+    only.mkdir()
+    only_clock = only / "last_redeploy_orchestrator.json"
+    only_lease = only / "fleet_redeploy_lease.json"
+    only_clock.write_text(sentinel)
+
+    result = _run_script(
+        only, scenario="fresh", clock_file=only_clock, lease_file=only_lease,
+        extra_args=("--only", UNIT_NAME),
+    )
+
+    assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    observations = _assert_held_mid_sweep(only, result)
+    assert UNIT_NAME in {lease["current_unit"] for _, lease in observations}, observations
+    assert not only_lease.exists(), (
+        f"the lease must be released after an --only run; it still holds "
+        f"{only_lease.read_text()!r}"
+    )
+    assert only_clock.read_text() == sentinel, (
+        f"an --only run must leave the fleet-deploy clock byte-identical; got "
+        f"{only_clock.read_text()!r}"
+    )
+
+    full = tmp_path / "full"
+    full.mkdir()
+    full_clock = full / "last_redeploy_orchestrator.json"
+    full_clock.write_text(sentinel)
+
+    result = _run_script(
+        full, scenario="fresh", clock_file=full_clock,
+        lease_file=full / "fleet_redeploy_lease.json",
+    )
+
+    assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert full_clock.read_text() != sentinel, "a full run must stamp the clock"
+    stamped = json.loads(full_clock.read_text())
+    assert isinstance(stamped["ts"], (int, float)), f"ts must be numeric; got {stamped!r}"
+
+
 def test_release_refuses_to_delete_a_lease_recorded_under_another_pid(
     tmp_path: Path,
 ) -> None:
