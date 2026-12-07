@@ -62,6 +62,7 @@ _SRC = Path(__file__).resolve().parent.parent / 'src'
 #: See the module docstring: this list is a contract, not a snapshot.
 PURE_STDLIB_LEAVES = (
     'agent_result',
+    'agentic_turns',
     'asyncio_tasks',
     'backends',
     'branch_names',
