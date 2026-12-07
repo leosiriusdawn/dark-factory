@@ -1323,12 +1323,19 @@ gate's own resolve, is the only path to `done`, so a `task/<id>` branch
 that lands on main under a deterministic task's id is not completion
 evidence. Three consumers of landing evidence skip it: the
 already-landed dispatch gate
-(`orchestrator/src/orchestrator/scheduler.py`), the stranded reconciler
-(`orchestrator/src/orchestrator/harness.py::Harness._reconcile_one_stranded`)
-and the escalation moot sweep
+(`orchestrator/src/orchestrator/scheduler.py::Scheduler._consult_already_landed`),
+the stranded reconciler
+(`orchestrator/src/orchestrator/harness.py::Harness._reconcile_one_stranded`),
+which gives an unclaimed in-progress row the revert it would get with no
+branch, and the escalation moot judge
 (`orchestrator/src/orchestrator/escalation_moot.py::subject_state`). The
-latter two log a WARNING, because such a branch is usually a fix branch
-a sitting named after the gate. Name fix branches for the fix, never
+reconciler and the moot sweep
+(`orchestrator/src/orchestrator/escalation_moot_sweep.py::MootSweep._subject_state`)
+log a WARNING, because such a branch is usually a fix branch a sitting
+named after the gate. One consumer does not skip it yet: the merge lane's
+landed-row reconciler
+(`orchestrator/src/orchestrator/merge_lane/worker.py::reconcile_landed_row`,
+RC-2), which task 13053 covers. Name fix branches for the fix, never
 `task/<gate id>` (task 13052; the 11739 incident of 2026-12-06).
 
 `task_kind` is a first-class `submit_task` parameter (`'normal'` default |
