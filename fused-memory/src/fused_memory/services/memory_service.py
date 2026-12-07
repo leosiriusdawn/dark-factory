@@ -32,6 +32,7 @@ from fused_memory.backends.mem0_client import (
     Mem0Backend,
     split_managed_metadata,
 )
+from fused_memory.backends.relates_to_schema import edge_is_active
 from fused_memory.config.schema import (
     FusedMemoryConfig,
     MemoryMetadataConfig,
@@ -1346,15 +1347,6 @@ def _edge_to_dict(e: Any) -> dict:
     }
 
 
-def _edge_is_retired(edge: Any) -> bool:
-    """True when a graphiti-core ``EntityEdge``'s ``invalid_at`` is set — the
-    Python mirror of backends/relates_to_schema.py::ACTIVE_EDGE_PREDICATE, which
-    explains why ``expired_at`` is deliberately not consulted (a restored edge
-    keeps it).
-    """
-    return getattr(edge, 'invalid_at', None) is not None
-
-
 def _edge_provenance(edge: Any) -> list[str]:
     return [str(ep) for ep in (getattr(edge, 'episodes', None) or [])]
 
@@ -1371,7 +1363,7 @@ def _surviving_search_edges(
     for edge in edges:
         if len(survivors) >= limit:
             break
-        if _edge_is_retired(edge):
+        if not edge_is_active(edge):
             continue
         provenance = _edge_provenance(edge)
         is_planned = bool(provenance) and all(ep in planned_uuids for ep in provenance)
@@ -4330,7 +4322,7 @@ class MemoryService:
         resolved node uuid(s), uncapped. Both branches exclude invalidated
         edges (invalid_at set): the exact branch at the Cypher level
         (backends/relates_to_schema.py::ACTIVE_EDGE_PREDICATE), and the fuzzy
-        branch via `_edge_is_retired` applied to the search() results,
+        branch via `relates_to_schema.py::edge_is_active` applied to the search() results,
         mirroring search()'s own drop (task 312) — so neither branch surfaces
         superseded facts (task 2726). Neither filters on `expired_at`: a
         restored edge keeps it (task 4714).
@@ -4457,7 +4449,7 @@ class MemoryService:
         # backends/relates_to_schema.py::ACTIVE_EDGE_PREDICATE) and as
         # search() (task 312) — otherwise an agent resolving via the fuzzy
         # fallback could silently act on a stale fact (task 2726).
-        edge_data = [_edge_to_dict(e) for e in edges if not _edge_is_retired(e)]
+        edge_data = [_edge_to_dict(e) for e in edges if edge_is_active(e)]
 
         return {'nodes': node_data, 'edges': edge_data}
 
