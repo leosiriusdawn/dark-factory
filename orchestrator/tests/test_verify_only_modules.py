@@ -1,8 +1,9 @@
-"""``run_scoped_verification(only_modules=...)`` runs only the named executed modules (task 12047).
+"""``run_scoped_verification`` narrowed by ``only_modules`` (task 12047) to the
+named executed modules, or by ``only_units`` (task 12046) to the named module legs.
 
 The real scoping runs over the full module set; only ``run_verification``, the
-per-module execution, is a recorder. Each kept module must run exactly as the
-unrestricted plan would have run it.
+per-module execution, is a recorder. Each kept module or leg must run exactly as
+the unrestricted plan would have run it.
 """
 
 from __future__ import annotations
@@ -155,3 +156,110 @@ def test_a_plan_restricted_to_units_keeps_exactly_the_named_runs():
 
     (a_lint,) = [run for run in plan.runs if run.module_prefix == 'A' and planned_run_leg(run) == 'lint']
     assert cut.runs == (a_lint,)
+
+
+@pytest.fixture
+def legged_worktree(worktree: Path) -> Path:
+    for path, text in BOTH_SOURCES.items():
+        (worktree / path).parent.mkdir(parents=True, exist_ok=True)
+        (worktree / path).write_text(text)
+    return worktree
+
+
+@pytest.fixture
+def legged_config(tmp_path: Path) -> OrchestratorConfig:
+    return registry_config(list(LEGGED.values()), project_root=tmp_path, verify_admission_enabled=False)
+
+
+def _verify_units(
+    worktree: Path,
+    config: OrchestratorConfig,
+    task_files: list[str] | None,
+    only_units: frozenset[str] | None,
+    *,
+    role: Literal['merge', 'task'] = 'task',
+    only_modules: frozenset[str] | None = None,
+) -> tuple[_Recorder, VerifyResult]:
+    recorder = _Recorder()
+    with patch.object(verify, 'run_verification', side_effect=recorder.run_verification):
+        result = asyncio.run(verify.run_scoped_verification(
+            worktree, config, list(LEGGED.values()), task_files=task_files, max_retries=0, role=role,
+            only_modules=only_modules, only_units=only_units,
+        ))
+    return recorder, result
+
+
+class TestOnlyUnits:
+    def test_file_scoped_runs_only_the_named_leg_as_the_full_plan_scopes_it(self, legged_worktree, legged_config):
+        full, _ = _verify_units(legged_worktree, legged_config, list(BOTH_SOURCES), None)
+        cut, _ = _verify_units(legged_worktree, legged_config, list(BOTH_SOURCES), frozenset({'module:A:lint'}))
+
+        assert cut.prefixes() == {'A'}
+        assert cut.run_of('A') == (None, full.run_of('A')[1], None)
+        assert full.run_of('A')[1] is not None
+
+    def test_two_units_of_two_modules_run_each_alone(self, legged_worktree, legged_config):
+        full, _ = _verify_units(legged_worktree, legged_config, list(BOTH_SOURCES), None)
+        cut, _ = _verify_units(
+            legged_worktree, legged_config, list(BOTH_SOURCES), frozenset({'module:A:lint', 'module:B:type'}),
+        )
+
+        assert cut.prefixes() == {'A', 'B'}
+        assert cut.run_of('A') == (None, full.run_of('A')[1], None)
+        assert cut.run_of('B') == (None, None, full.run_of('B')[2])
+
+    def test_the_attached_plan_holds_only_the_named_units(self, legged_worktree, legged_config):
+        _, full = _verify_units(legged_worktree, legged_config, list(BOTH_SOURCES), None)
+        _, cut = _verify_units(legged_worktree, legged_config, list(BOTH_SOURCES), frozenset({'module:A:lint'}))
+
+        assert cut.plan is not None and full.plan is not None
+        (a_lint,) = [
+            run for run in full.plan['runs'] if run['module_prefix'] == 'A' and run['reason'].startswith('lint:')
+        ]
+        assert cut.plan['runs'] == [a_lint]
+
+    def test_a_named_unit_the_plan_does_not_execute_does_not_run(self, legged_worktree, legged_config):
+        recorder, _ = _verify_units(
+            legged_worktree, legged_config, list(BOTH_SOURCES), frozenset({'module:A:lint', 'module:C:lint'}),
+        )
+
+        assert recorder.prefixes() == {'A'}
+
+    def test_naming_no_executed_unit_runs_nothing_and_passes(self, legged_worktree, legged_config):
+        recorder, result = _verify_units(
+            legged_worktree, legged_config, list(BOTH_SOURCES), frozenset({'module:C:lint'}),
+        )
+
+        assert recorder.runs == []
+        assert result.passed
+        assert result.units == ()
+
+    @pytest.mark.parametrize('task_files', [None, ['conftest.py']], ids=['subproject-scoped', 'fan-out'])
+    def test_the_unplanned_branches_strip_the_unnamed_legs_and_modules(
+        self, legged_worktree, legged_config, task_files,
+    ):
+        recorder, _ = _verify_units(legged_worktree, legged_config, task_files, frozenset({'module:A:lint'}))
+
+        assert recorder.prefixes() == {'A'}
+        assert recorder.run_of('A') == (None, LEGGED['A'].lint_command, None)
+
+
+class TestOnlyUnitsInvariant:
+    def test_an_empty_set_is_refused(self, legged_worktree, legged_config):
+        with pytest.raises(ValueError, match=r'only_units.*frozenset\(\)'):
+            _verify_units(legged_worktree, legged_config, list(BOTH_SOURCES), frozenset())
+
+    def test_a_merge_verify_is_refused(self, legged_worktree, legged_config):
+        with pytest.raises(ValueError, match=r'only_units.*merge'):
+            _verify_units(legged_worktree, legged_config, list(BOTH_SOURCES), frozenset({'module:A:lint'}), role='merge')
+
+    def test_combining_it_with_only_modules_is_refused(self, legged_worktree, legged_config):
+        with pytest.raises(ValueError, match=r'only_units.*only_modules|only_modules.*only_units'):
+            _verify_units(
+                legged_worktree, legged_config, list(BOTH_SOURCES), frozenset({'module:A:lint'}),
+                only_modules=frozenset({'A'}),
+            )
+
+    def test_a_name_that_is_not_a_module_leg_is_refused_by_name(self, legged_worktree, legged_config):
+        with pytest.raises(ValueError, match=r"only_units.*'A:lint'"):
+            _verify_units(legged_worktree, legged_config, list(BOTH_SOURCES), frozenset({'A:lint'}))
