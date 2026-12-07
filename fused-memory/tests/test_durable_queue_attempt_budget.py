@@ -26,10 +26,6 @@ pytestmark = pytest.mark.medium
 
 _BUDGET_S = 0.2
 _GROUP = 'proj1'
-_TIMING_REASON = (
-    'the queue attempt budget is the behaviour under test: an attempt slower '
-    'than the base budget must overrun it'
-)
 
 # write_queue as production created it before budget_overruns existed.
 _PRE_OVERRUNS_CREATE_TABLE = """\
@@ -82,6 +78,10 @@ def _row(tmp_path, item_id: int) -> dict:
     return dict(row)
 
 
+@pytest.mark.timing(
+    reason='the queue attempt budget is the behaviour under test: an attempt '
+    'slower than the base budget must overrun it',
+)
 class _SlowerThanTheBase:
     """An executor whose every attempt needs 1.5x the base budget."""
 
@@ -99,6 +99,10 @@ async def _completed(q: DurableWriteQueue):
     return stats if stats['counts'].get('completed') else None
 
 
+@pytest.mark.timing(
+    reason='the queue attempt budget is the behaviour under test: an attempt '
+    'slower than the base budget must overrun it',
+)
 async def _kill_without_escalation(tmp_path) -> tuple[int, list]:
     """Run a slower-than-base write through a non-escalating queue until it dies."""
     outcomes: list[tuple[str, str, str | None]] = []
@@ -120,8 +124,11 @@ async def _kill_without_escalation(tmp_path) -> tuple[int, list]:
     return item_id, outcomes
 
 
+@pytest.mark.timing(
+    reason='the queue attempt budget is the behaviour under test: an attempt '
+    'slower than the base budget must overrun it',
+)
 class TestEscalatingAttemptBudget:
-    @pytest.mark.timing(reason=_TIMING_REASON)
     @pytest.mark.asyncio
     async def test_a_write_slower_than_the_base_budget_lands_once_its_budget_escalates(
         self, tmp_path
@@ -143,7 +150,6 @@ class TestEscalatingAttemptBudget:
         assert execute.calls >= 2
         assert _row(tmp_path, item_id)['budget_overruns'] >= 1
 
-    @pytest.mark.timing(reason=_TIMING_REASON)
     @pytest.mark.asyncio
     async def test_without_escalation_the_same_write_dies_overrunning_the_same_budget(
         self, tmp_path
@@ -156,30 +162,6 @@ class TestEscalatingAttemptBudget:
         assert f'{_BUDGET_S}s' in error
         assert _row(tmp_path, item_id)['budget_overruns'] == 2
 
-    @pytest.mark.asyncio
-    async def test_a_failure_that_is_not_the_queue_budget_does_not_escalate(self, tmp_path):
-        calls = 0
-
-        async def backend_times_out_once(value):
-            nonlocal calls
-            calls += 1
-            if calls == 1:
-                raise TimeoutError('backend budget')
-            return {'ok': True}
-
-        q = _queue(tmp_path, backend_times_out_once, write_timeout_max_seconds=8 * _BUDGET_S)
-        await q.initialize()
-        await q.start()
-        try:
-            item_id = await q.enqueue(_write())
-            await poll_until(lambda: _completed(q), timeout=20.0)
-        finally:
-            await q.close()
-
-        assert calls == 2
-        assert _row(tmp_path, item_id)['budget_overruns'] == 0
-
-    @pytest.mark.timing(reason=_TIMING_REASON)
     @pytest.mark.asyncio
     async def test_replay_keeps_the_learned_budget(self, tmp_path):
         item_id, _ = await _kill_without_escalation(tmp_path)
@@ -198,7 +180,30 @@ class TestEscalatingAttemptBudget:
         assert (row['status'], row['attempts'], row['budget_overruns']) == ('pending', 0, 2)
 
 
-class TestBudgetOverrunsColumn:
+class TestBudgetOverrunsCounter:
+    @pytest.mark.asyncio
+    async def test_a_failure_that_is_not_the_queue_budget_does_not_escalate(self, tmp_path):
+        calls = 0
+
+        async def backend_times_out_once(value):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise TimeoutError('backend budget')
+            return {'ok': True}
+
+        q = _queue(tmp_path, backend_times_out_once, write_timeout_max_seconds=8 * _BUDGET_S)
+        await q.initialize()
+        await q.start()
+        try:
+            item_id = await q.enqueue(_write())
+            await poll_until(lambda: _completed(q))
+        finally:
+            await q.close()
+
+        assert calls == 2
+        assert _row(tmp_path, item_id)['budget_overruns'] == 0
+
     @pytest.mark.asyncio
     async def test_a_queue_db_from_before_the_column_is_migrated(self, tmp_path):
         data_dir = tmp_path / 'queue'
@@ -229,7 +234,7 @@ class TestBudgetOverrunsColumn:
             assert _row(tmp_path, item_id)['budget_overruns'] == 0
 
             await q.start()
-            await poll_until(lambda: _completed(q), timeout=20.0)
+            await poll_until(lambda: _completed(q))
         finally:
             await q.close()
 
