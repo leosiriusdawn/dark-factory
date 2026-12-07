@@ -2581,6 +2581,7 @@ async def _attribute_through_dependencies(
             probe['attribution_basis'] = _DEPENDENCY_LANDING_BASIS
             probe['attributing_dependency'] = dependency.task_id
             probe['dependency_landing_commit'] = dependency.landing_commit
+            probe['dependency_attribution_basis'] = facts['attribution_basis']
             return None
     return LandingReason.no_attribution
 
@@ -3017,10 +3018,15 @@ def _dependency_disclosure(verdict: LandingVerdict) -> str:
     probe = verdict.probe
     if not verdict.accepted or probe.get('attribution_basis') != _DEPENDENCY_LANDING_BASIS:
         return ''
+    evidence = (
+        f"made its declared check(s) {_confirmed_check_names(probe['dependency_attribution'][-1])} true"
+        if probe['dependency_attribution_basis'] == _DELIVERED_CHECKS_BASIS
+        else 'touches its declared files'
+    )
     return (
         f" [attributed to done dependency task {probe['attributing_dependency']}: "
         f'{str(verdict.evidence_sha)[:12]} is reachable from its landing '
-        f"{str(probe['dependency_landing_commit'])[:12]} and touches its declarations]"
+        f"{str(probe['dependency_landing_commit'])[:12]} and {evidence}]"
     )
 
 

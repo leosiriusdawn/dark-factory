@@ -87,6 +87,7 @@ class TestDependencyAttribution:
         assert note.startswith(_NOTE)
         assert DEP_TASK in note
         assert scene.dep_landing[:12] in note
+        assert 'touches its declared files' in note
 
     async def test_a_fast_forward_landing_attributes_its_own_work(
         self, scene: DependencyScene,
@@ -162,6 +163,10 @@ class TestDependencyAttribution:
         assert verdict.accepted is True
         assert verdict.probe['attribution_basis'] == 'dependency_landing'
         assert verdict.probe['attributing_dependency'] == DEP_TASK
+        assert verdict.probe['dependency_attribution_basis'] == 'delivered_checks'
+        note = found_on_main_note(_NOTE, verdict)
+        assert "made its declared check(s) fix-19 true" in note
+        assert 'touches' not in note
 
     async def test_a_review_parent_without_a_landing_still_reaches_the_dependency(
         self, scene: DependencyScene,
