@@ -43,12 +43,12 @@ from orchestrator.verify import (
     NodeIdGroup,
     NodeIdGroupRun,
     NodeIdResult,
-    node_id_collection,
+    node_id_collections,
     node_id_module_candidates,
     provision_merge_tree,
     run_node_id_groups,
 )
-from orchestrator.verify_evidence import Leg, UnitOutcome, module_leg_of, units_from_wire
+from orchestrator.verify_evidence import Leg, module_leg_of, red_module_legs, units_from_wire
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +107,10 @@ class ScanInputViolation(ValueError):
         self.invariant = invariant
 
 
+#: The names the control trees' runs go by; a member's request id is never one of them.
+_CONTROL_TREES = frozenset({'root', 'base', 'tip'})
+
+
 def _require(holds: bool, invariant: str, what: str, values: str) -> None:
     if not holds:
         raise ScanInputViolation(invariant, what, values)
@@ -150,6 +154,10 @@ class ScanInput:
         ids = [m.request_id for m in self.members]
         twice = sorted({r for r in ids if ids.count(r) > 1})
         _require(not twice, 'members', 'a request is listed twice', f'request_ids={twice!r}')
+        controls = sorted(_CONTROL_TREES.intersection(ids))
+        _require(
+            not controls, 'members', "a member's request id is a control tree's name", f'request_ids={controls!r}',
+        )
 
 
 def scan_input(
@@ -417,11 +425,7 @@ def _map_check(
     """
     if check.kind is not CheckKind.TEST or not check.test_id:
         return None
-    test_id = check.test_id
-    candidates = node_id_module_candidates(tree, module_configs, test_id) or tuple(
-        (prefix, test_id) for prefix in module_configs
-        if prefix and test_id.split('::', 1)[0].startswith(f'{prefix}/')
-    )
+    candidates = node_id_module_candidates(tree, module_configs, check.test_id, require_file=False)
     if len(candidates) > 1:
         candidates = tuple(c for c in candidates if c[0] in red_test_modules)
     return candidates[0] if len(candidates) == 1 else None
@@ -519,7 +523,11 @@ async def _run_tree_spec(
     except _OverBudget:
         problem = TreeProblem.OVER_BUDGET
     except Exception:
-        logger.warning('culprit scan: tree %s at %s raised', spec.name, spec.start[:12], exc_info=True)
+        logger.warning(
+            'culprit scan: tree %s at %s raised unexpectedly, a defect of the scan itself; '
+            'it reads as provision_failed, so the tree is unsure',
+            spec.name, spec.start[:12], exc_info=True,
+        )
         problem = TreeProblem.PROVISION_FAILED
     return TreeRun(
         tree=spec.name, statuses=progress.statuses, confirm=progress.confirm,
@@ -592,22 +600,28 @@ async def _run_checks(
     ])
     failure: FailureEvidence | None = None
     for group_run in group_runs:
-        for check, qualified in groups[group_run.module].items():
-            result = group_run.results[check.test_id or '']
-            statuses[check] = await _status_of(env, worktree, group_run.module, qualified, result)
-        failure = failure or _failure_of(group_run, statuses, groups[group_run.module])
+        group = groups[group_run.module]
+        statuses.update(await _group_statuses(env, worktree, group_run, group))
+        failure = failure or _failure_of(group_run, statuses, group)
     return statuses, failure
 
 
-async def _status_of(env: _Env, worktree: Path, prefix: str, qualified: str, result: NodeIdResult) -> CheckStatus:
+async def _group_statuses(
+    env: _Env, worktree: Path, group_run: NodeIdGroupRun, group: Mapping[Check, str],
+) -> dict[Check, CheckStatus]:
+    """Each check's status from its result; an id the run did not report is ABSENT when its file collects without it."""
+    results = {check: group_run.results[check.test_id or ''] for check in group}
+    unreported = [group[c] for c, result in results.items() if result.status == 'error' and not result.detail]
+    held = await node_id_collections(worktree, env.config, env.module_configs[group_run.module], unreported)
+    return {check: _status_of(result, held.get(group[check])) for check, result in results.items()}
+
+
+def _status_of(result: NodeIdResult, held: NodeIdCollection | None) -> CheckStatus:
     if result.status == 'pass':
         return CheckStatus.PASS
     if result.status == 'fail':
         return CheckStatus.FAIL
-    if result.status == 'error' and not result.detail:
-        held = await node_id_collection(worktree, env.config, env.module_configs[prefix], qualified)
-        return CheckStatus.ABSENT if held is NodeIdCollection.NOT_IN_FILE else CheckStatus.ERROR
-    return CheckStatus.ERROR
+    return CheckStatus.ABSENT if held is NodeIdCollection.NOT_IN_FILE else CheckStatus.ERROR
 
 
 def _failure_of(
@@ -837,10 +851,8 @@ def _red_test_modules(store: EventStore, task_id: str | None, merge_commit: obje
         logger.warning('culprit scan: the units of a merge_verify row of task %s do not decode', task_id,
                        exc_info=True)
         return frozenset()
-    legs = [(module_leg_of(unit.unit), unit.outcome) for unit in units]
-    return frozenset(
-        leg[0] for leg, outcome in legs if leg is not None and leg[1] is Leg.TEST and outcome is UnitOutcome.RAN_RED
-    )
+    legs = filter(None, map(module_leg_of, red_module_legs(units)))
+    return frozenset(module for module, leg in legs if leg is Leg.TEST)
 
 
 def _scan_of(store: EventStore, observation_id: str) -> ScanInput:

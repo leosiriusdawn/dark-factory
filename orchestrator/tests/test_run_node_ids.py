@@ -17,7 +17,7 @@ from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.verify import (
     NodeIdCollection,
     NodeIdGroup,
-    node_id_collection,
+    node_id_collections,
     node_id_module_candidates,
     provision_merge_tree,
     run_node_id_groups,
@@ -621,6 +621,13 @@ class TestNodeIdModuleCandidates:
 
         assert node_id_module_candidates(tree, modules, ABSENT_FILE) == ()
 
+    def test_without_require_file_a_prefix_led_id_names_its_module_though_its_file_is_absent(self, tmp_path):
+        tree = _make_pkg_lib_tree(tmp_path)
+        modules = {'pkg': _module_config('pkg'), 'lib': _module_config('lib')}
+
+        assert node_id_module_candidates(tree, modules, ABSENT_FILE, require_file=False) == (('pkg', ABSENT_FILE),)
+        assert node_id_module_candidates(tree, modules, 'tests/test_absent.py::test_x', require_file=False) == ()
+
     def test_an_empty_prefix_is_never_a_candidate(self, tmp_path):
         tree = _make_tree(tmp_path)
         modules = {'': _module_config(''), 'pkg': _module_config('pkg')}
@@ -690,8 +697,12 @@ class TestRunNodeIdGroups:
         assert runs[1].results[BAD].status == 'fail'
 
 
+def _collections(tree: Path, qualified_ids: list[str]) -> dict[str, NodeIdCollection]:
+    return asyncio.run(node_id_collections(tree, _make_config(tree), _module_config('pkg'), qualified_ids))
+
+
 def _collection(tree: Path, qualified_id: str) -> NodeIdCollection:
-    return asyncio.run(node_id_collection(tree, _make_config(tree), _module_config('pkg'), qualified_id))
+    return _collections(tree, [qualified_id])[qualified_id]
 
 
 @pytest.mark.large
@@ -733,6 +744,20 @@ class TestNodeIdCollection:
 
         assert _collection(tree, OK) is NodeIdCollection.CONTAINS
         assert _collection(tree, MISSING) is NodeIdCollection.NOT_IN_FILE
+
+    def test_a_file_is_probed_once_however_many_of_its_ids_need_it(self, tmp_path):
+        tree = _make_tree(tmp_path)
+        log = _count_sessions(tree / 'pkg')
+        also_missing = 'pkg/tests/test_probe.py::test_also_missing'
+
+        held = _collections(tree, [OK, MISSING, also_missing])
+
+        assert held == {
+            OK: NodeIdCollection.CONTAINS,
+            MISSING: NodeIdCollection.NOT_IN_FILE,
+            also_missing: NodeIdCollection.NOT_IN_FILE,
+        }
+        assert _sessions(log) == 4
 
 
 @pytest.mark.medium

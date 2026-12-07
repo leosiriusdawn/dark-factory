@@ -115,6 +115,12 @@ class TestScanInputInvariants:
             _scan(('m1', 'm2', 'm1'))
         assert 'm1' in str(caught.value)
 
+    @pytest.mark.parametrize('control', ['root', 'base', 'tip'])
+    def test_a_member_named_as_a_control_tree_is_refused(self, control: str) -> None:
+        with pytest.raises(ScanInputViolation) as caught:
+            _scan(('m1', control))
+        assert repr(control) in str(caught.value)
+
     def test_the_violation_is_a_value_error(self) -> None:
         assert issubclass(ScanInputViolation, ValueError)
 

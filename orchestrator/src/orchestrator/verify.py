@@ -12150,14 +12150,16 @@ async def _run_isolated_confirm_group(
 
 
 def node_id_module_candidates(
-    tree: Path, module_configs: Mapping[str, ModuleConfig], node_id: str,
+    tree: Path, module_configs: Mapping[str, ModuleConfig], node_id: str, *, require_file: bool = True,
 ) -> tuple[tuple[str, str], ...]:
     """Every ``(prefix, qualified id)`` whose module in *tree* holds *node_id*'s file, in *module_configs* order.
 
     ``<tree>/<prefix>/<file>`` existing makes *node_id* module-relative, qualified
     as ``<prefix>/<node_id>``; a ``<prefix>/``-led file existing at
-    ``<tree>/<file>`` is already root-qualified and kept verbatim. An empty
-    prefix is never a candidate: it would match every id.
+    ``<tree>/<file>`` is already root-qualified and kept verbatim. With
+    *require_file* False a ``<prefix>/``-led id names its module whether or
+    not its file is in *tree*. An empty prefix is never a candidate: it would
+    match every id.
     """
     file_part = node_id.split('::', 1)[0]
     candidates: list[tuple[str, str]] = []
@@ -12166,7 +12168,7 @@ def node_id_module_candidates(
             continue
         if (tree / prefix / file_part).exists():
             candidates.append((prefix, f'{prefix}/{node_id}'))
-        elif file_part.startswith(f'{prefix}/') and (tree / file_part).exists():
+        elif file_part.startswith(f'{prefix}/') and (not require_file or (tree / file_part).exists()):
             candidates.append((prefix, node_id))
     return tuple(candidates)
 
@@ -12520,7 +12522,7 @@ def _group_verify(
 
 
 class NodeIdCollection(StrEnum):
-    """What a tree's pytest collection says of one node id (:func:`node_id_collection`)."""
+    """What a tree's pytest collection says of one node id (:func:`node_id_collections`)."""
 
     CONTAINS = 'contains'
     NOT_IN_FILE = 'not_in_file'
@@ -12532,26 +12534,36 @@ _PYTEST_RC_OK = 0
 _PYTEST_RC_NO_TESTS = 5
 
 
-async def node_id_collection(
-    tree: Path, config: OrchestratorConfig, module_config: ModuleConfig, qualified_id: str,
-) -> NodeIdCollection:
-    """Whether *tree* holds *qualified_id*, from pytest ``--collect-only`` exit codes alone.
+async def node_id_collections(
+    tree: Path, config: OrchestratorConfig, module_config: ModuleConfig, qualified_ids: Iterable[str],
+) -> dict[str, NodeIdCollection]:
+    """Whether *tree* holds each of *qualified_ids*, from pytest ``--collect-only`` exit codes alone.
 
-    The id itself is probed first: exit 0 is ``CONTAINS``. pytest exits 4 both
-    for an id missing from a collecting file and for a file or conftest that
-    does not collect, so the id's file is probed next: 0 or 5 (no tests) is
+    Each id is probed first, serially: exit 0 is ``CONTAINS``. pytest exits 4
+    both for an id missing from a collecting file and for a file or conftest
+    that does not collect, so the file of each id not contained is probed
+    next, once however many of its ids need it: 0 or 5 (no tests) is
     ``NOT_IN_FILE``, anything else ``NOT_COLLECTED``. No output is parsed:
     an ``addopts = -q`` listing is not parseable. A probe that cannot be
     formed or run reads ``NOT_COLLECTED``, the fail-safe side; never raises.
     Each probe is the module's test command in ``_node_id_test_config``'s
     form, minus the per-test timeout, plus ``--collect-only``.
     """
-    if await _collect_only_rc(tree, config, module_config, qualified_id) == _PYTEST_RC_OK:
-        return NodeIdCollection.CONTAINS
-    file_rc = await _collect_only_rc(tree, config, module_config, qualified_id.split('::', 1)[0])
-    if file_rc in (_PYTEST_RC_OK, _PYTEST_RC_NO_TESTS):
-        return NodeIdCollection.NOT_IN_FILE
-    return NodeIdCollection.NOT_COLLECTED
+    held: dict[str, NodeIdCollection] = {}
+    by_file: dict[str, NodeIdCollection] = {}
+    for qualified_id in qualified_ids:
+        if await _collect_only_rc(tree, config, module_config, qualified_id) == _PYTEST_RC_OK:
+            held[qualified_id] = NodeIdCollection.CONTAINS
+            continue
+        file_part = qualified_id.split('::', 1)[0]
+        if file_part not in by_file:
+            file_rc = await _collect_only_rc(tree, config, module_config, file_part)
+            by_file[file_part] = (
+                NodeIdCollection.NOT_IN_FILE if file_rc in (_PYTEST_RC_OK, _PYTEST_RC_NO_TESTS)
+                else NodeIdCollection.NOT_COLLECTED
+            )
+        held[qualified_id] = by_file[file_part]
+    return held
 
 
 def _collect_only_command(module_config: ModuleConfig, target: str, *, tree: Path) -> str | None:
@@ -12576,7 +12588,7 @@ async def _collect_only_rc(
     cmd = _collect_only_command(module_config, target, tree=tree)
     if cmd is None:
         logger.info(
-            'node_id_collection: module %r test command %r cannot be made collect-only for %s',
+            'node_id_collections: module %r test command %r cannot be made collect-only for %s',
             module_config.prefix, module_config.test_command, target,
         )
         return None
@@ -12586,7 +12598,7 @@ async def _collect_only_rc(
             env=_resolve_verify_env(config, module_config, role='merge'),
         )
     except Exception:
-        logger.warning('node_id_collection: collecting %s in %s raised', target, tree, exc_info=True)
+        logger.warning('node_id_collections: collecting %s in %s raised', target, tree, exc_info=True)
         return None
     if isinstance(outcome, ScopeLaunchRefused) or outcome[2]:
         return None
