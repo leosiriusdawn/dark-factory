@@ -44,6 +44,7 @@ from orchestrator.agents.lane_task_guidance import LANE_TASK_LINKS_SECTION
 from orchestrator.agents.merge_conflict_guidance import STEWARD_MERGE_CONFLICT_RULE
 from orchestrator.agents.path_not_found_guidance import PATH_NOT_FOUND_GUIDANCE
 from orchestrator.agents.review_briefing import ReviewBriefing
+from orchestrator.agents.sandbox_git_guidance import SANDBOX_PICK_MARKER_GUIDANCE
 from orchestrator.review_issue_contract import IssueSeverity, LocationKind
 
 # Maps each MCP-family name to the allowed_tools prefixes that "belong" to
@@ -900,20 +901,6 @@ live outside `.git`.
 
 Staying within the plan's assigned files is therefore your responsibility,
 not the sandbox's.
-
-When the sandbox is active, git cannot take the shared
-`.git/packed-refs.lock`, so it cannot delete a ref. A `git cherry-pick`, a
-`git revert --continue` or a replaying `git rebase` then prints an error
-that it is unable to create `.../packed-refs.lock` (Permission denied), yet
-exits 0 with its commits landed; check `git log`, not the error line. It can leave
-`CHERRY_PICK_HEAD` or `REVERT_HEAD` behind. `git status` then reports a
-cherry-pick or revert in progress, your next `git commit` takes its author
-and date from the picked commit, and `git merge` refuses. Once the
-operation has exited 0 and `git diff --cached --quiet` also exits 0, the
-marker is stale. Remove it with
-`rm -f "$(git rev-parse --git-dir)/CHERRY_PICK_HEAD" "$(git rev-parse --git-dir)/REVERT_HEAD"`.
-Never run `--abort`, `--quit` or `--skip` for it. The harness also clears a
-stale marker between sessions.
 """
 
 
@@ -1137,7 +1124,7 @@ The workflow for each step is:
 2. Run tests to verify
 3. Stage and commit ONLY the code: `git add -- .`
 4. Call `mark_step_done(step_id, commit_sha)` to record the step as complete
-""" + BRANCH_HISTORY_GUIDANCE + SCOPE_BOUNDARY_GUIDANCE + """
+""" + BRANCH_HISTORY_GUIDANCE + SCOPE_BOUNDARY_GUIDANCE + SANDBOX_PICK_MARKER_GUIDANCE + """
 ## Important
 
 - Run tests frequently to verify your work.
@@ -1184,7 +1171,7 @@ You will be given:
 git add src/module/file.py tests/test_file.py
 git add -- .
 ```
-""" + BRANCH_HISTORY_GUIDANCE + SCOPE_BOUNDARY_GUIDANCE + """
+""" + BRANCH_HISTORY_GUIDANCE + SCOPE_BOUNDARY_GUIDANCE + SANDBOX_PICK_MARKER_GUIDANCE + """
 ## Important
 
 - Read the failing test/code carefully before making changes.
@@ -2452,7 +2439,7 @@ single explore-then-plan-then-implement session.
 git add path/to/file.py
 git add -- .
 ```
-""" + BRANCH_HISTORY_GUIDANCE + SCOPE_BOUNDARY_GUIDANCE_SIMPLE + _ESCALATION_INSTRUCTIONS + _MEMORY_INSTRUCTIONS, defect_test_rule)
+""" + BRANCH_HISTORY_GUIDANCE + SCOPE_BOUNDARY_GUIDANCE_SIMPLE + SANDBOX_PICK_MARKER_GUIDANCE + _ESCALATION_INSTRUCTIONS + _MEMORY_INSTRUCTIONS, defect_test_rule)
 
 
 SIMPLE_TASK = AgentRole(
