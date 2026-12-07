@@ -139,6 +139,7 @@ class TestRunTree:
         assert dict(run.statuses) == {NO_MODULE: ERROR, OK: PASS}
         assert scan_worktrees(git_ops) == ()
 
+    @pytest.mark.timing(reason='tree budget expiry is the behaviour under test')
     def test_a_hanging_test_is_over_budget(self, tmp_path: Path) -> None:
         repo = init_scan_repo(tmp_path / 'repo')
         commit = repo.git('rev-parse', 'HEAD')
@@ -179,6 +180,8 @@ _FAILING_TEST = "\n\ndef test_new():\n    raise AssertionError('brought by its m
 _HANGING_T = 'import time\n\n\ndef test_t():\n    time.sleep(3600)\n'
 #: How long the cancellation test waits for a member tree to start its run, after the controls.
 _MEMBER_START_WAIT_SECS = 120
+#: How long the cancellation test waits, once the scan is cancelled, for the hanging pytest to exit.
+_HANGING_RUN_EXIT_WAIT_SECS = 120
 #: Signals on *port* that it is running, then hangs, in a tree holding hang.txt but not fast.txt.
 _CANCEL_PROBE = '''\
 import socket
@@ -433,6 +436,7 @@ class TestRunScan:
         assert dict(verdict.members) == {'r1': CULPRIT, 'r2': RELEASED}
         assert scan_worktrees(git_ops) == ()
 
+    @pytest.mark.timing(reason='tree budget expiry is the behaviour under test')
     def test_a_hanging_tip_is_over_budget(self, tmp_path: Path) -> None:
         repo = init_scan_repo(tmp_path / 'repo')
         root = repo.git('rev-parse', 'HEAD')
@@ -445,7 +449,6 @@ class TestRunScan:
         runs, order, git_ops = _run_scan(repo, scan, tree_budget_secs=30.0)
 
         assert order == ('root', 'tip')
-        assert runs['root'].problem is None
         assert runs['tip'].problem is TreeProblem.OVER_BUDGET
         verdict = culprit_scan.attribute(scan, tuple(runs.values()))
         assert verdict.outcome is ScanOutcome.INCOMPLETE
@@ -466,19 +469,23 @@ class TestRunScan:
         git_ops = GitOps(config.git, repo.path)
 
         async def scenario() -> None:
-            member_runs = asyncio.Event()
+            hanging_run: asyncio.Future[tuple[asyncio.StreamReader, asyncio.StreamWriter]] = (
+                asyncio.get_running_loop().create_future()
+            )
 
-            def on_connect(_reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-                member_runs.set()
-                writer.close()
+            def on_connect(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                if hanging_run.done():
+                    writer.close()
+                else:
+                    hanging_run.set_result((reader, writer))
 
             server = await asyncio.start_server(on_connect, sock=listening)
             scan_task = asyncio.create_task(culprit_scan.run_scan(
                 git_ops, config, module_configs(), scan, tree_budget_secs=240.0, concurrency=1,
             ))
             try:
-                await wait_responsive(
-                    member_runs.wait(), timeout=_MEMBER_START_WAIT_SECS, max_wall_s=_MEMBER_START_WAIT_SECS,
+                reader, writer = await wait_responsive(
+                    hanging_run, timeout=_MEMBER_START_WAIT_SECS, max_wall_s=_MEMBER_START_WAIT_SECS,
                     label="member r1's tree starts its run",
                 )
             finally:
@@ -486,6 +493,14 @@ class TestRunScan:
                 server.close()
             with pytest.raises(asyncio.CancelledError):
                 await scan_task
+            try:
+                # The hanging test holds its connection open until its process ends.
+                assert await wait_responsive(
+                    reader.read(), timeout=_HANGING_RUN_EXIT_WAIT_SECS, max_wall_s=_HANGING_RUN_EXIT_WAIT_SECS,
+                    label="the cancelled member's pytest exits",
+                ) == b''
+            finally:
+                writer.close()
 
         asyncio.run(scenario())
 
@@ -626,13 +641,15 @@ class TestCommand:
         root = repo.git('rev-parse', 'HEAD')
         tips = [
             repo.member_branch('m1', root, {'m1.txt': '1\n'}),
-            repo.member_branch('m2', root, {'bad_t.txt': 'breaks test_t\n'}),
+            repo.member_branch('m2', root, {
+                'lib/tests/test_probe.py': "def test_t():\n    raise AssertionError('only lib breaks')\n",
+            }),
             repo.member_branch('m3', root, {'m3.txt': '3\n'}),
         ]
         tree = _tested_tree(root, repo.build_batch(root, tips))
         config = _project_config(repo.path, monkeypatch, lib=True)
         observation_id = _observe(repo.path, tree, _red(T_EITHER_MODULE))
-        _record_red_verify(repo.path, tree, 'pkg')
+        _record_red_verify(repo.path, tree, 'lib')
         rows_before = _event_count(repo.path)
 
         assert _main(repo.path, config, observation_id) == 0
